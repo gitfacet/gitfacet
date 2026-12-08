@@ -1,0 +1,9 @@
+#!/bin/sh
+# Usage : new-repo <git|private> <nom>   crée (ou recrée à vide) un dépôt nu.
+set -eu
+root="/srv/$1"
+rm -rf "$root/$2.git"
+git init -q --bare "$root/$2.git"
+git -C "$root/$2.git" config http.receivepack true
+git -C "$root/$2.git" config core.logAllRefUpdates always
+chown -R lighttpd:lighttpd "$root/$2.git"
