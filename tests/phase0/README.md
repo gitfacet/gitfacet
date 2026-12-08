@@ -87,8 +87,9 @@ mettre à jour ces deux valeurs.
 | 17 | Noms piégés poussés : fichier au nom d'un dossier caché (**écrase le dossier** avec `:exclude[::x/]`, pas avec `:exclude[::x]`), casse, lien symbolique, sous-module. |
 | 18 | Vue épinglée sur un commit amont (`…git@<commit><filtre>.git`), push épinglé refusé si l'amont a bougé, amont avancé et conflit, `-o force`. |
 | 19 | Limite des 32 paquets : reproduction, regroupement à chaud, redémarrage du conteneur (~30 s). |
+| 20 | Formes de 14 et 15 avec les chemins cachés sans barre finale (mêmes vues, voisin au nom proche, fichier poussé au nom d'un dossier caché, aussi avec une inclusion sans barre finale) ; adresse épinglée combinée à la coupure dans le temps (clone, avance rapide, push accepté ou refusé, nom de référence annoncé). |
 
-Les scénarios 16 à 19 commencent par un redémarrage à vide de josh, pour garder de la
+Les scénarios 16 à 20 commencent par un redémarrage à vide de josh, pour garder de la
 marge sous la limite de paquets ci-dessous.
 
 ## Limite connue : nombre de paquets dans josh
