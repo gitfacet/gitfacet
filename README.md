@@ -86,9 +86,11 @@ ORG_DOMAIN=my-company.com
 |---|---|
 | **[`site/index.html`](site/index.html)** | **Site web interactif autonome** (zéro dépendance, ouvrir directement dans un navigateur) : schémas SVG, **simulateur interactif `M1..M7`** (Alice / Bob / Carole / GitHub Maître, mode `none` vs `full`, SHAs et filtre Josh compilé en direct), testeur `explain`, protocole commande par commande et roadmap serverless. |
 | **[`docs/architecture.md`](docs/architecture.md)** | Architecture serverless (Cloud Run / Fly vs AWS Lambda, `/tmp` éphémère, upgrades zéro coupure), modèle mathématique $\text{Visible}(C, u, \text{HEAD})$, optimisation `birth_commit`, trace `M1..M5`. |
-| **[`docs/permissions-spec.md`](docs/permissions-spec.md)** | Spécification complète de `.org/admins.yaml`, `.org/groups/*.yaml` et `**/.permissions`, rôles `read`/`write`/`admin`, garde-fous `pre-receive` et compilation `josh-core`. |
+| **[`docs/permissions-spec.md`](docs/permissions-spec.md)** | Spécification complète de `.org/admins.yaml`, `.org/groups/*.yaml` et `**/.permissions`, rôles `read`/`write`/`admin`, **surcharges par fichier (`files:`, format v2)**, algorithme de résolution, garde-fous `pre-receive` et compilation `josh-core`. Schéma : [`docs/permissions.schema.json`](docs/permissions.schema.json). |
 | **[`docs/protocol.md`](docs/protocol.md)** | Spécification protocole commande par commande : `clone`, `add`, `commit`, `worktree`, `pull` (normal / partage / révocation), `push`, `merge`, `rebase`, `cherry-pick`, et gros fichiers en phase 3. |
 | **[`docs/roadmap.md`](docs/roadmap.md)** | Feuille de route MVP serverless sur le périmètre **`skills`**, PoC Phase 0 (validation cold start + `:rev`/`no-splice`/`unapply`) puis V2 (Change Requests UI) et V3 (gros fichiers). |
+| **[`brain/`](brain/)** | Dossier de test « Company Brain » (entreprise fictive Acme) : skill `company-brain/`, `rh/` (politique RH, grille de salaires restreinte par fichier), `dev/` (ADR), `.org/` et `.permissions` v2. |
+| **[`web/`](web/)** | App Next.js minimale, déployée sur Vercel ([git-acl-web.vercel.app](https://git-acl-web.vercel.app)). |
 | **[`examples/company-repo/`](examples/company-repo/)** | Arborescence exemple complète d'un dépôt Company-as-Code (`.org/`, `skills/`, `hr/`, `hr/private/`, `users/`). |
 
 ---

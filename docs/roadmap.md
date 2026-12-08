@@ -34,11 +34,13 @@
 - [ ] **Compilateur `.org/admins.yaml`, `.org/groups/*.yaml` et `**/.permissions`** :
   - Indexation des epochs en RAM/`/tmp`.
   - Calcul `birth_commit(u, path)` → filtre `josh-core`.
+  - Format `.permissions` v2 : surcharges par fichier `files:` (`::fichier` / `:exclude[::fichier]`), validation par `docs/permissions.schema.json`.
   - Endpoint `explain(user, path)`.
 - [ ] **Moteur `pre-receive` :**
   - Contrôles `read` / `write` / `admin` + `owners` de groupes.
   - Protection des sous-dossiers cachés `inherit: false` (`403`).
   - Validation YAML + garde frontière ACL sur commits mixtes + retry court sur `main`.
+  - Diff sémantique de `.permissions` (`admin` dossier vs `admin` fichier) + rejet des entrées `files:` orphelines.
 - [ ] **Front-end Web V1 (embarqué dans le même Docker) :**
   - Arborescence filtrée par `Perm(HEAD, user)` + rendu Markdown.
   - Écran admin simple : ajouter/retirer un utilisateur ou un groupe, partager/révoquer un dossier (= commit direct sur `main`).
