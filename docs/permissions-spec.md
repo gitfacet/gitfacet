@@ -89,7 +89,7 @@ files:
       "@managers": write
 ```
 
-> **Format v2 ≠ V2 produit.** `version: 2` est la version du **format de fichier**. Pour le calendrier produit (`docs/roadmap.md`) : en Phase 1, `push_mode` est validé et stocké, mais toutes les écritures restent directes sur `main` (`docs/protocol.md`). Le garde-fou n° 3 (`pr`) ne s'applique qu'à partir de la Phase 2 (Change Requests).
+> **Format v2 ≠ Phase 2 produit.** `version: 2` est la version du **format de fichier**. Pour le calendrier produit (`docs/roadmap.md`) : en Phase 1, `push_mode` est validé et stocké, mais toutes les écritures restent directes sur `main` (`docs/protocol.md`). Le garde-fou n° 3 (`pr`) ne s'applique qu'à partir de la Phase 2 (Change Requests).
 
 #### Clés de premier niveau
 
@@ -112,7 +112,7 @@ files:
 | `history_on_grant` | celui du dossier | Idem. |
 
 **Règles sur la clé `<nom>` :**
-- Nom exact d'un **fichier enfant direct** du dossier. Pas de `/`, pas de glob, pas de dossier (un sous-dossier a son propre `.permissions`), pas `.permissions` lui-même.
+- Nom exact d'un **fichier enfant direct** du dossier. Pas de `/`, pas de glob, pas de dossier (un sous-dossier a son propre `.permissions`), pas `.permissions` lui-même, ni `.` ou `..`.
 - L'entrée doit désigner un fichier **existant** dans le commit poussé. Une entrée orpheline est rejetée (voir garde-fou n° 7).
 
 #### Sémantique des 3 rôles (inspirée Google Drive / Notion, sans le partage incontrôlé)
@@ -172,26 +172,30 @@ Un employé hors `@rh` voit `rh/` avec **un seul fichier** : `charte-teletravail
 
 ```mermaid
 flowchart TD
-  ROOT["/ (.permissions)<br/>@all: read · admins: admin"]
-  SKILLS["skills/ (.permissions)<br/>inherit: true · push_mode: pr<br/>@all: write · @tech: admin"]
-  HR["hr/ (.permissions)<br/>inherit: false<br/>@hr: write · @hr-directors: admin"]
-  HRPUB["hr/onboarding/<br/>(pas de .permissions)<br/>→ hérite de hr/"]
-  HRPRIV["hr/private/ (.permissions)<br/>inherit: false<br/>@hr-directors: admin"]
+  ROOT["/ (.permissions)<br/>@all: read · etienne: admin"]
+  SKILL["company-brain/ (.permissions)<br/>push_mode: pr<br/>@dev: write"]
+  DEV["dev/ (.permissions)<br/>@dev: write · alice: admin"]
+  DEVADR["dev/choix-tech.md<br/>(files:) push_mode: pr"]
+  RH["rh/ (.permissions)<br/>inherit: true<br/>@all: read · @rh: write · @rh-directors: admin"]
+  RHPOL["rh/politique-rh.md<br/>(files:) push_mode: pr<br/>+ @managers: write"]
+  RHSAL["rh/grille-salaires.md<br/>(files:) inherit: false<br/>@rh-directors: admin"]
 
-  ROOT --> SKILLS
-  ROOT --> HR
-  HR --> HRPUB
-  HR --> HRPRIV
+  ROOT --> SKILL
+  ROOT --> DEV
+  ROOT --> RH
+  DEV --> DEVADR
+  RH --> RHPOL
+  RH --> RHSAL
 
-  style HRPRIV fill:#3b1d2a,stroke:#f87171,color:#fff
-  style HR fill:#2a2518,stroke:#fbbf24,color:#fff
-  style SKILLS fill:#172b28,stroke:#34d399,color:#fff
+  style RHSAL fill:#3b1d2a,stroke:#f87171,color:#fff
+  style RH fill:#2a2518,stroke:#fbbf24,color:#fff
+  style SKILL fill:#172b28,stroke:#34d399,color:#fff
 ```
 
-Dans cet arbre :
-- Un membre de `@ops` voit `skills/`, ne voit **rien** sous `hr/`.
-- Un membre de `@hr` (non directeur) voit `skills/`, `hr/` et `hr/onboarding/`, mais **ne voit même pas l'existence** de `hr/private/`.
-- Un membre de `@hr-directors` voit tout sous `hr/` et peut partager/révoquer via `.permissions`.
+Dans cet arbre (jeu de données de référence [`brain/`](../brain/)) :
+- Un membre de `@dev` (ex. `bob`) lit tout le dépôt sauf `rh/grille-salaires.md`, et écrit dans `company-brain/` et `dev/`.
+- Un membre de `@rh` non directeur (ex. `claire`) écrit dans `rh/`, mais ne voit pas `rh/grille-salaires.md` (seul son nom reste visible dans `rh/.permissions`).
+- Un membre de `@rh-directors` (`carole`) voit tout sous `rh/` et peut partager/révoquer via `rh/.permissions`.
 
 ---
 
@@ -214,7 +218,7 @@ Chaque `git push` passe par ces contrôles atomiques **avant** tout `unapply` ou
 3. **Interdiction de `push` direct si `push_mode: pr` :**
    - Si la cible est `refs/heads/main` (ou la branche par défaut) et qu'au moins un chemin touché est en `push_mode: pr` (dossier ou fichier) → rejet avec consigne explicite (`git push origin <branche>` pour ouvrir une PR).
 4. **Validation syntaxique et sémantique du YAML :**
-   - Rejet de tout `.permissions` ou `.org/groups/*.yaml` invalide : YAML cassé, clé inconnue, rôle inconnu, groupe inexistant, `files:` avec `version: 1`, clé `files` contenant `/`, un glob, un dossier ou `.permissions`.
+   - Rejet de tout `.permissions` ou `.org/groups/*.yaml` invalide : YAML cassé, clé inconnue, rôle inconnu, groupe inexistant, `files:` avec `version: 1`, clé `files` contenant `/`, un glob, un dossier, `.permissions`, `.` ou `..`.
    - Rejet d'une auto-exclusion : suppression du dernier admin de `.org/admins.yaml`, ou entrée `files.<nom>` en `inherit: false` sans aucun `admin` (hors super-admins).
 5. **Frontière de confidentialité des messages de commit :**
    - Si un commit touche des chemins dont les **ensembles de lecteurs diffèrent**, le proxy rejette par défaut (ou exige un flag explicite), pour qu'un message de commit sensible ne fuite jamais vers la zone la plus large. Exemples : `skills/` + `hr/private/`, ou `rh/politique-rh.md` + `rh/grille-salaires.md`. La règle s'applique au niveau fichier.
@@ -235,8 +239,8 @@ $ git-acl explain carole hr/private/salaires.md
 ALLOW (admin)
   ├─ Règle : hr/private/.permissions:6  →  "@hr-directors": admin  (inherit: false)
   ├─ Groupe : .org/groups/hr-directors.yaml:4  →  carole ∈ members
-  ├─ Dernier octroi continu (birth_commit) : M3 (2026-12-02, par antoine, "feat: Carole directrice RH")
-  └─ Historique visible : depuis M3 (history_on_grant: none)
+  ├─ Dernier octroi continu (birth_commit) : 9f3c2a1 (2026-12-02, par antoine, "feat: Carole directrice RH")
+  └─ Historique visible : depuis 9f3c2a1 (history_on_grant: none)
 
 $ git-acl explain claire rh/grille-salaires.md
 DENY (aucun rôle)

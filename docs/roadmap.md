@@ -3,9 +3,9 @@
 ## Choix MVP : simplicité maximale
 
 - **1 seul repo GitHub privé** comme unique source de vérité (zéro PostgreSQL, zéro Redis, zéro volume persistant).
-- **1 seule image Docker open source** déployable en **serverless** (Google Cloud Run ou Fly.io scale-to-zero) configurée par **5 variables d'environnement** (dont OAuth Google Workspace).
-- **Premier périmètre : `skills`** (fichiers texte légers < 200 Mo → cold starts ~2–5 s sans cache externe, pas de gros binaires dès le jour 1).
-- **Écriture directe sur `main` en V1** (création d'utilisateur / partage = commit direct sur `main` par l'admin) ; **Change Requests / PRs en V2**.
+- **1 seule image Docker open source** déployable en **serverless** (Google Cloud Run ou Fly.io scale-to-zero) configurée par **5 variables d'environnement** (dont la connexion OpenID Connect (OIDC, le protocole standard « Se connecter avec Google ») avec Google Workspace).
+- **Premier périmètre : `skills`** (fichiers texte légers sans cache externe, seuils visés dans le tableau de la Phase 0, pas de gros binaires dès le jour 1).
+- **Écriture directe sur `main` en Phase 1** (création d'utilisateur / partage = commit direct sur `main` par l'admin) ; **Change Requests / PRs en Phase 2**.
 
 ---
 
@@ -23,14 +23,23 @@
 - [ ] **Test 3 — Concurrence `main` :**
   - Vérifier le retry court côté proxy quand 10 agents poussent simultanément sur des dossiers disjoints vers GitHub.
 
-**Critère Go / No-Go :** tests 1–3 verts, cold start < 5 s sur repo 50–100 Mo, warm `pull`/`push` < 500 ms.
+**Seuils visés** (hypothèses à mesurer par le test 2 ; ce tableau est la seule référence chiffrée des documents) :
+
+| Grandeur | Valeur visée |
+|---|---|
+| Taille du dépôt servi sans cache persistant | < 200 Mo |
+| Seuil au-delà duquel un cache persistant devient nécessaire | environ 1 Go ou 20 000 commits |
+| Démarrage à froid (premier lancement du conteneur après une période d'inactivité) | < 5 s, mesuré sur 50 Mo puis 200 Mo |
+| Réponse à chaud (`pull` / `push`) | < 500 ms |
+
+**Critère Go / No-Go :** tests 1–3 verts et seuils du tableau ci-dessus atteints.
 
 ---
 
 ## Phase 1 — MVP Open Source Serverless sur `skills` (2 semaines)
 
 - [ ] **Image Docker unique** (`git-acl`, Rust + front-end statique embarqué) déployable en 1 commande sur Cloud Run / Fly / Docker.
-- [ ] **Auth Google Workspace (OAuth GCP)** par variables d'env (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ORG_DOMAIN`, `GITHUB_REPO`, `GITHUB_TOKEN`) + jeton court pour `git` (credential helper / page token).
+- [ ] **Connexion OIDC avec Google Workspace** par variables d'env (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ORG_DOMAIN`, `GITHUB_REPO`, `GITHUB_TOKEN`) + jeton court pour `git` (credential helper / page token).
 - [ ] **Compilateur `.org/admins.yaml`, `.org/groups/*.yaml` et `**/.permissions`** :
   - Indexation des epochs en RAM/`/tmp`.
   - Calcul `birth_commit(u, path)` → filtre `josh-core`.
@@ -41,7 +50,7 @@
   - Protection des sous-dossiers cachés `inherit: false` (`403`).
   - Validation YAML + garde frontière ACL sur commits mixtes + retry court sur `main`.
   - Diff sémantique de `.permissions` (`admin` dossier vs `admin` fichier) + rejet des entrées `files:` orphelines.
-- [ ] **Front-end Web V1 (embarqué dans le même Docker) :**
+- [ ] **Front-end Web de Phase 1 (embarqué dans le même Docker) :**
   - Arborescence filtrée par `Perm(HEAD, user)` + rendu Markdown.
   - Écran admin simple : ajouter/retirer un utilisateur ou un groupe, partager/révoquer un dossier (= commit direct sur `main`).
   - Vue audit `explain` (« pourquoi X a accès à ce dossier »).
@@ -58,6 +67,6 @@
 
 ## Phase 3 — Extension « Company Brain » complet (gros repos & gros fichiers)
 
-- [ ] **Accélération cold start pour gros repos (> 1 Go) :** option `CACHE_BUCKET=gs://...` ou `s3://...` qui sauvegarde/restaure un snapshot du `/tmp` sans changer l'architecture serverless ni ajouter de base de données.
+- [ ] **Accélération cold start pour gros repos (au-delà d'environ 1 Go ou 20 000 commits, voir Phase 0) :** option `CACHE_BUCKET=gs://...` ou `s3://...` qui sauvegarde/restaure un snapshot du `/tmp` sans changer l'architecture serverless ni ajouter de base de données.
 - [ ] **Gros fichiers sous ACL :** interception `/info/lfs/objects/batch` + pointeurs S3 / Google Drive contrôlés par `Perm(HEAD, user)` (URLs pré-signées 60 s).
 - [ ] **Support `history_on_grant: full`** pour le code source et les apps internes + connecteurs IdP supplémentaires (Okta, GitHub, Microsoft Entra).

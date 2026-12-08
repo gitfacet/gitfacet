@@ -28,11 +28,11 @@ flowchart TB
   end
 
   subgraph Serverless["1 Docker Serverless (Cloud Run / Fly scale-to-zero) · 0 DB · 0 volume"]
-    AUTH["1. Auth Google Workspace (OAuth GCP)<br/>5 variables d'env · identité utilisateur"]
+    AUTH["1. Connexion OpenID Connect (OIDC) avec Google Workspace<br/>(protocole standard « Se connecter avec Google »)<br/>5 variables d'env · identité utilisateur"]
     PERM["2. Compilateur .permissions<br/>.org/groups/*.yaml + **/.permissions<br/>→ birth_commit(user, path)"]
     JOSH["3. Moteur josh-core<br/>Vues filtrées réversibles + unapply()<br/>SHAs par vue + :rev() + no-splice"]
     GUARD["4. Garde-fous pre-receive<br/>read / write / admin · inherit:false<br/>retry automatique sur main"]
-    UI["5. Front-end Web embarqué<br/>Arborescence · gestion users/droits<br/>(direct sur main en V1 · PRs en V2)"]
+    UI["5. Front-end Web embarqué<br/>Arborescence · gestion users/droits<br/>(direct sur main en Phase 1 · PRs en Phase 2)"]
     TMP["/tmp éphémère en RAM/disque<br/>(uniquement le temps de vie de l'instance,<br/>0 € au repos, 0 cache externe à opérer)"]
     AUTH --> PERM --> JOSH
     GUARD --> JOSH
@@ -55,28 +55,28 @@ flowchart TB
 
 ```bash
 # Un seul conteneur Docker open source — zéro Postgres, zéro Redis, zéro volume persistant
-GITHUB_REPO=https://github.com/my-org/company-brain.git
+GITHUB_REPO=https://github.com/my-company/company-brain.git
 GITHUB_TOKEN=ghp_... # ou GitHub App
 GOOGLE_CLIENT_ID=...apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=...
 ORG_DOMAIN=my-company.com
 ```
 
-- **Upgrades 0 coupure natifs :** `gcloud run deploy` (ou `fly deploy`) démarre la révision `v2`, bascule le trafic automatiquement dès que `/ready` répond `200`, puis draine `v1`.
+- **Upgrades 0 coupure natifs :** `gcloud run deploy` (ou `fly deploy`) démarre la nouvelle révision, bascule le trafic automatiquement dès que `/ready` répond `200`, puis draine l'ancienne.
 - **0 € au repos :** scale-to-zero natif sur Cloud Run / Fly Machines.
-- **Borne honnête du mode « zéro cache persistant » :** idéal pour le MVP **`skills`** (< 200–500 Mo → cold start ~2–5 s, warm ~200–400 ms). Le jour où un dépôt dépasse ~1 Go, on peut brancher un snapshot GCS/S3 optionnel de `/tmp` sans changer une ligne du protocole.
+- **Borne honnête du mode « zéro cache persistant » :** idéal pour le MVP **`skills`** (dépôt visé < 200 Mo, démarrage à froid visé < 5 s, réponse à chaud visée < 500 ms : hypothèses à mesurer, voir le tableau de la Phase 0 dans [`docs/roadmap.md`](docs/roadmap.md)). Au-delà d'environ 1 Go ou 20 000 commits, on peut brancher un snapshot GCS/S3 optionnel de `/tmp` sans changer une ligne du protocole.
 
 ---
 
 ### Les 4 piliers du design
 
 1. **Company-as-Code dans un seul repo GitHub :** les fichiers, `skills`, users, groupes (`.org/groups/*.yaml`) et droits (`**/.permissions`) vivent tous dans le même dépôt Git privé. **Zéro PostgreSQL, zéro cache externe.**
-2. **Moteur de vues réversibles (`josh-core`, Rust Foundation) :** chaque utilisateur reçoit une chaîne de SHAs de commits Git **100 % valides**, projetée à la volée. Au `git push`, `josh-core` inverse le filtre (`unapply`) pour réinjecter atomiquement le commit sur GitHub avec roundtrip SHA bit-à-bit identique.
+2. **Moteur de vues réversibles (`josh-core`, projet [`josh-project/josh`](https://github.com/josh-project/josh)) :** chaque utilisateur reçoit une chaîne de SHAs de commits Git **100 % valides**, projetée à la volée. Au `git push`, `josh-core` inverse le filtre (`unapply`) pour réinjecter atomiquement le commit sur GitHub avec roundtrip SHA bit-à-bit identique.
 3. **Sémantique d'historique stricte (`birth_commit`) :**
-   - **Partage à `T10` :** le dossier apparaît à `T10` **sans exposer les brouillons `< T10`** (mode `no-splice` par défaut ; option `history_on_grant: full` pour le code). **Fast-forward pur, zéro réécriture.**
+   - **Partage à `T10` :** le dossier apparaît à `T10` **sans exposer les brouillons `< T10`** (mode `no-splice` par défaut ; option `history_on_grant: full` pour le code, prévue en Phase 3). **Fast-forward pur, zéro réécriture.**
    - **Révocation à `T15` :** le dossier disparaît du présent **et** de l'historique local (`T10..T15`), **sans re-télécharger les blobs inchangés** des autres dossiers.
    - **Ré-accès à `T20` :** réapparaît à `T20` en **fast-forward pur**, sans voir `T15..T19`.
-4. **MVP ultra-focalisé :** écriture directe sur `main` + résolution de conflits Git en V1 (comme Notion) ; Change Requests / PRs dans le front-end en V2 ; gros fichiers (LFS / S3 / Drive sous ACL) en V3.
+4. **MVP ultra-focalisé :** écriture directe sur `main` + résolution de conflits Git en Phase 1 (comme Notion) ; Change Requests / PRs dans le front-end en Phase 2 ; gros fichiers (LFS / S3 / Drive sous ACL) en Phase 3.
 
 ---
 
@@ -84,11 +84,11 @@ ORG_DOMAIN=my-company.com
 
 | Ressource | Contenu |
 |---|---|
-| **[`site/index.html`](site/index.html)** | **Site web interactif autonome** (zéro dépendance, ouvrir directement dans un navigateur) : schémas SVG, **simulateur interactif `M1..M7`** (Alice / Bob / Carole / GitHub Maître, mode `none` vs `full`, SHAs et filtre Josh compilé en direct), testeur `explain`, protocole commande par commande et roadmap serverless. |
+| **[`site/index.html`](site/index.html)** | **Site web interactif autonome** (zéro dépendance, ouvrir directement dans un navigateur) : schémas SVG, **simulateur interactif `M1..M7`** (Alice / Bob / Carole / GitHub Maître, mode `none` vs `full`, SHAs et filtre Josh compilé en direct), testeur `explain`, protocole commande par commande et roadmap serverless. Illustratif seulement : le site est resté au format `.permissions` v1 (sans `files:`), et c'est [`docs/permissions-spec.md`](docs/permissions-spec.md) qui fait foi. |
 | **[`docs/architecture.md`](docs/architecture.md)** | Architecture serverless (Cloud Run / Fly vs AWS Lambda, `/tmp` éphémère, upgrades zéro coupure), modèle mathématique $\text{Visible}(C, u, \text{HEAD})$, optimisation `birth_commit`, trace `M1..M5`. |
 | **[`docs/permissions-spec.md`](docs/permissions-spec.md)** | Spécification complète de `.org/admins.yaml`, `.org/groups/*.yaml` et `**/.permissions`, rôles `read`/`write`/`admin`, **surcharges par fichier (`files:`, format v2)**, algorithme de résolution, garde-fous `pre-receive` et compilation `josh-core`. Schéma : [`docs/permissions.schema.json`](docs/permissions.schema.json). |
 | **[`docs/protocol.md`](docs/protocol.md)** | Spécification protocole commande par commande : `clone`, `add`, `commit`, `worktree`, `pull` (normal / partage / révocation), `push`, `merge`, `rebase`, `cherry-pick`, et gros fichiers en phase 3. |
-| **[`docs/roadmap.md`](docs/roadmap.md)** | Feuille de route MVP serverless sur le périmètre **`skills`**, PoC Phase 0 (validation cold start + `:rev`/`no-splice`/`unapply`) puis V2 (Change Requests UI) et V3 (gros fichiers). |
+| **[`docs/roadmap.md`](docs/roadmap.md)** | Feuille de route MVP serverless sur le périmètre **`skills`**, PoC Phase 0 (validation cold start + `:rev`/`no-splice`/`unapply`) puis Phase 1 (MVP), Phase 2 (Change Requests UI) et Phase 3 (gros fichiers). |
 | **[`docs/decisions-a-trancher.md`](docs/decisions-a-trancher.md)** | **Points ouverts à trancher (sync 9 déc.)** : revue sécurité/architecture suite à la PR #1 (`files:`, `push_mode`, `web/` vs 1 Docker, hygiène repo, Go Phase 0). |
 | **[`brain/`](brain/)** | Dossier de test « Company Brain » (entreprise fictive Acme) : skill `company-brain/`, `rh/` (politique RH, grille de salaires restreinte par fichier), `dev/` (ADR), `.org/` et `.permissions` v2. |
 | **[`web/`](web/)** | App Next.js minimale, déployée sur Vercel ([git-acl-web.vercel.app](https://git-acl-web.vercel.app)). |

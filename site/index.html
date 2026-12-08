@@ -645,7 +645,7 @@
       </div>
       <p class="lead">
         Zéro base de données, zéro cache externe, zéro volume persistant. Le conteneur serverless (Google Cloud Run ou Fly scale-to-zero)
-        embarque Auth Google Workspace, Front-end Web, compilateur <code>.permissions</code>, garde-fous <code>pre-receive</code> et <code>josh-core</code>,
+        embarque la connexion OpenID Connect (OIDC, « Se connecter avec Google ») avec Google Workspace, Front-end Web, compilateur <code>.permissions</code>, garde-fous <code>pre-receive</code> et <code>josh-core</code>,
         avec uniquement un <code>/tmp</code> éphémère le temps de vie de l'instance.
       </p>
 
@@ -687,8 +687,8 @@
           <text x="328" y="44" fill="var(--green)" font-size="12" font-weight="700" letter-spacing="0.06em">1 DOCKER SERVERLESS (CLOUD RUN / FLY · 0 DB)</text>
 
           <rect x="328" y="64" width="388" height="58" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-width="1.2"/>
-          <text x="344" y="87" fill="var(--text)" font-size="13.5" font-weight="700">1. Auth Google Workspace + Front-end Web</text>
-          <text x="344" y="107" fill="var(--muted)" font-size="11.5">OAuth GCP (5 env vars) · arbo filtrée · users &amp; .permissions sur main</text>
+          <text x="344" y="87" fill="var(--text)" font-size="13.5" font-weight="700">1. OIDC Google Workspace + Front-end Web</text>
+          <text x="344" y="107" fill="var(--muted)" font-size="11.5">OpenID Connect (5 env vars) · arbo filtrée · users &amp; .permissions sur main</text>
 
           <rect x="328" y="138" width="186" height="92" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-width="1.2"/>
           <text x="342" y="162" fill="var(--text)" font-size="13" font-weight="700">2. Compilateur ACL</text>
@@ -700,15 +700,15 @@
           <text x="544" y="162" fill="var(--amber)" font-size="13" font-weight="700">3. pre-receive Guards</text>
           <text x="544" y="182" fill="var(--muted)" font-size="11.5">read / write / admin</text>
           <text x="544" y="198" fill="var(--muted)" font-size="11.5">Protection inherit:false</text>
-          <text x="544" y="216" fill="var(--amber)" font-size="11.5" font-family="monospace">retry main · PR en V2</text>
+          <text x="544" y="216" fill="var(--amber)" font-size="11.5" font-family="monospace">retry main · PR en Phase 2</text>
 
           <rect x="328" y="248" width="388" height="64" rx="10" fill="var(--bg-elev)" stroke="var(--accent)" stroke-width="1.5"/>
-          <text x="344" y="272" fill="var(--accent)" font-size="14" font-weight="700">4. Moteur josh-core (Rust Foundation)</text>
+          <text x="344" y="272" fill="var(--accent)" font-size="14" font-weight="700">4. Moteur josh-core (josh-project/josh)</text>
           <text x="344" y="294" fill="var(--text)" font-size="12">apply() / unapply() · :rev(&lt;=M:empty) · no-splice · SHAs par vue</text>
 
           <rect x="328" y="326" width="388" height="50" rx="10" fill="var(--bg-code)" stroke="var(--border-strong)" stroke-dasharray="5 4" stroke-width="1.2"/>
           <text x="344" y="347" fill="var(--muted)" font-size="12" font-weight="600">/tmp éphémère uniquement (0 cache externe · 0 volume · 0 € idle)</text>
-          <text x="344" y="365" fill="var(--dim)" font-size="11">Cold start ~2–5 s (&lt;200 Mo) · warm ~200–400 ms · deploy /ready</text>
+          <text x="344" y="365" fill="var(--dim)" font-size="11">Cold start visé &lt; 5 s (&lt; 200 Mo) · warm visé &lt; 500 ms · deploy /ready</text>
 
           <!-- Zone 3: Truth -->
           <rect x="784" y="18" width="262" height="374" rx="14" fill="var(--purple-soft)" fill-opacity="0.45" stroke="var(--border-strong)" stroke-width="1.5"/>
@@ -759,7 +759,7 @@
       <div class="grid-2">
         <div class="card">
           <h3>Déploiement en 5 variables d'env (Cloud Run / Fly)</h3>
-          <pre><code>GITHUB_REPO=https://github.com/my-org/company-brain.git
+          <pre><code>GITHUB_REPO=https://github.com/my-company/company-brain.git
 GITHUB_TOKEN=ghp_...
 GOOGLE_CLIENT_ID=...apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=...
@@ -769,10 +769,10 @@ ORG_DOMAIN=my-company.com</code></pre>
           <h3>Serverless &amp; upgrades sans coupure</h3>
           <p style="font-size: 13.5px; color: var(--muted); margin: 0 0 8px;">
             <strong>Cloud Run / Fly scale-to-zero</strong> (plutôt qu'AWS Lambda, limité à 29 s et sans streaming Git long) :
-            <code>gcloud run deploy</code> démarre <code>v2</code>, bascule le trafic dès <code>/ready = 200</code> et draine <code>v1</code>.
+            <code>gcloud run deploy</code> démarre la nouvelle révision, bascule le trafic dès <code>/ready = 200</code> et draine l'ancienne.
           </p>
           <div class="callout amber" style="margin-top: 8px; padding: 10px 12px; font-size: 13px;">
-            <strong>Borne du « zéro cache » :</strong> parfait pour le MVP <code>skills</code> (&lt; 200–500 Mo → cold start 2–5 s). Au-delà de ~1–2 Go, une simple option <code>CACHE_BUCKET</code> (snapshot GCS/S3 de <code>/tmp</code>) se branche sans rien réécrire.
+            <strong>Borne du « zéro cache » :</strong> parfait pour le MVP <code>skills</code> (dépôt visé &lt; 200 Mo → cold start visé &lt; 5 s, hypothèses à mesurer en Phase 0). Au-delà d'environ 1 Go ou 20 000 commits, une simple option <code>CACHE_BUCKET</code> (snapshot GCS/S3 de <code>/tmp</code>) se branche sans rien réécrire.
           </div>
         </div>
       </div>
@@ -933,7 +933,7 @@ grants:
             <div>
               <h3>Poste durable (Mac / Linux / IDE)</h3>
               <pre><code>git clone --filter=blob:none \
-  https://git.company.internal/company.git
+  https://git.my-company.com/company-brain.git
 git config pull.rebase true</code></pre>
               <p style="font-size: 14px; color: var(--muted); margin-top: 10px;">
                 Ne télécharge que les commits/arbres filtrés et les blobs de <code>HEAD</code>. Les blobs d'historique ancien ne sont récupérés à la demande que lors d'un <code>git show</code> historique.
@@ -942,7 +942,7 @@ git config pull.rebase true</code></pre>
             <div>
               <h3>Sandbox éphémère (Agent IA / conteneur)</h3>
               <pre><code>git clone --depth=1 --filter=blob:none \
-  https://git.company.internal/company.git</code></pre>
+  https://git.my-company.com/company-brain.git</code></pre>
               <p style="font-size: 14px; color: var(--muted); margin-top: 10px;">
                 Télécharge uniquement l'état autorisé à <code>HEAD</code> (quelques Mo, 1–2 s). Aucun nettoyage local nécessaire à la révocation : la sandbox meurt en fin de session.
               </p>
@@ -1019,7 +1019,7 @@ git cherry-pick origin/feat/bob   # ou git merge / rebase</code></pre>
           <h3>Coupler les gros fichiers au même moteur d'ACLs</h3>
           <p style="font-size: 14px; color: var(--muted);">
             <code>josh-proxy</code> nu renvoie un <code>307 Redirect</code> direct vers GitHub sur <code>/info/lfs</code>, ce qui casse dès que les utilisateurs n'ont pas d'accès direct au repo GitHub.
-            En phase 2 (après le MVP <code>skills</code>), <code>git-acl-proxy</code> intercepte <code>/info/lfs/objects/batch</code> (ou des pointeurs S3 / Google Drive), vérifie qu'un chemin pointant vers l'OID est autorisé dans <code>Perm(HEAD, user)</code>, puis renvoie une URL pré-signée courte durée (60 s).
+            En phase 3 (après le MVP <code>skills</code>), le conteneur <code>git-acl</code> intercepte <code>/info/lfs/objects/batch</code> (ou des pointeurs S3 / Google Drive), vérifie qu'un chemin pointant vers l'OID est autorisé dans <code>Perm(HEAD, user)</code>, puis renvoie une URL pré-signée courte durée (60 s).
           </p>
         </div>
       </div>
@@ -1097,7 +1097,7 @@ git cherry-pick origin/feat/bob   # ou git merge / rebase</code></pre>
           <h3>MVP Open Source (1 Docker · 0 DB · 5 env vars)</h3>
           <ul>
             <li>1 image Docker (<code>josh-core</code> + API + Front-end Web) déployable sur Cloud Run / Fly scale-to-zero.</li>
-            <li>Auth Google Workspace (OAuth GCP) + compilateur <code>.org/</code> &amp; <code>.permissions</code> → <code>birth_commit</code> + <code>explain</code>.</li>
+            <li>Connexion OpenID Connect (OIDC, « Se connecter avec Google ») avec Google Workspace + compilateur <code>.org/</code> &amp; <code>.permissions</code> → <code>birth_commit</code> + <code>explain</code>.</li>
             <li>Écriture directe sur <code>main</code> + garde-fous <code>pre-receive</code> + UI simple (arbo, users, partage).</li>
           </ul>
         </div>
@@ -1112,7 +1112,7 @@ git cherry-pick origin/feat/bob   # ou git merge / rebase</code></pre>
         </div>
         <div class="phase-card">
           <div><span class="badge b-amber">Phase 3 · Extension</span></div>
-          <h3>Gros repos (&gt; 1 Go) &amp; gros fichiers sous ACL</h3>
+          <h3>Gros repos (au-delà d'environ 1 Go ou 20 000 commits) &amp; gros fichiers sous ACL</h3>
           <ul>
             <li>Option <code>CACHE_BUCKET</code> (snapshot GCS/S3 de <code>/tmp</code>) pour garder des cold starts courts au-delà de 1 Go.</li>
             <li>Interception <code>/info/lfs/objects/batch</code> + pointeurs S3 / Drive contrôlés par <code>Perm(HEAD, u)</code> + IdPs additionnels.</li>

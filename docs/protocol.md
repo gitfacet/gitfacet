@@ -1,6 +1,6 @@
 # Spécification du protocole — commande par commande
 
-Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-upload-pack` / `git-receive-pack`) pointant vers l'URL du conteneur serverless (`https://git.my-company.com/repo.git`). Aucun client Git modifié n'est requis.
+Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-upload-pack` / `git-receive-pack`) pointant vers l'URL du conteneur serverless (`https://git.my-company.com/company-brain.git`). Aucun client Git modifié n'est requis.
 
 ---
 
@@ -8,12 +8,12 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 
 | Commande | Côté client | Côté serveur (`git-acl` serverless) | Poids réseau typique |
 |---|---|---|---|
-| `git clone` | Standard (`--filter=blob:none`, et `--depth=1` en sandbox) | Auth Google → `birth_commit` → `upload-pack` filtré depuis GitHub | Quelques Mo en sandbox (1–2 s) |
+| `git clone` | Standard (`--filter=blob:none`, et `--depth=1` en sandbox) | Connexion OpenID Connect (OIDC, « Se connecter avec Google ») avec Google Workspace → `birth_commit` → `upload-pack` filtré depuis GitHub | Quelques Mo en sandbox (1–2 s) |
 | `git add` / `commit` / `worktree` / `stash` | 100 % local, offline | Aucun appel | 0 o |
 | `git pull` (normal) | Standard (`pull.rebase true`) | `have G_old` → deltas filtrés | Quelques Ko (fast-forward) |
 | `git pull` (partage `T10`) | Standard | `G1..G9` intacts → envoie `G10` + blobs du dossier partagé | Taille du nouveau dossier (fast-forward) |
 | `git pull` (révocation `T15`) | `pull --rebase` + GC local sur poste durable | `have G9` (et `have G14` si instance chaude) → renvoie métadonnées `G10'..G15'` sans re-télécharger les blobs anciens | Quelques Ko avec `--filter=blob:none` |
-| `git push` | Standard (direct sur `main` en V1) | `pre-receive` ACLs → `unapply` → retry sérialisé vers GitHub | Quelques Ko |
+| `git push` | Standard (direct sur `main` en Phase 1) | `pre-receive` ACLs → `unapply` → retry sérialisé vers GitHub | Quelques Ko |
 | `git merge` / `rebase` / `cherry-pick` | Standard (par branche distante pour le travail d'un collègue) | Projection des branches distantes dans l'espace de SHAs de l'utilisateur | Quelques Ko |
 
 ---
@@ -23,13 +23,13 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 ### `git clone`
 - **Poste durable (Mac / Linux / IDE) :**
   ```bash
-  git clone --filter=blob:none https://git.my-company.com/repo.git
+  git clone --filter=blob:none https://git.my-company.com/company-brain.git
   git config pull.rebase true
   ```
   Télécharge uniquement les commits/arbres filtrés et les blobs de `HEAD`. Les anciens blobs ne sont téléchargés à la demande que lors d'un `git show` historique.
 - **Sandbox éphémère (Agent IA / conteneur jetable) :**
   ```bash
-  git clone --depth=1 --filter=blob:none https://git.my-company.com/repo.git
+  git clone --depth=1 --filter=blob:none https://git.my-company.com/company-brain.git
   ```
   Télécharge uniquement l'état autorisé à `HEAD` (~quelques Mo, 1–2 s). Aucune purge locale nécessaire à la révocation : la sandbox meurt en fin de session.
 
@@ -45,7 +45,7 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 
 #### A. Cas normal (nouveaux commits sur des fichiers autorisés)
 1. Le client négocie `have G_old` via Git Protocol v2 (`git-upload-pack`).
-2. Le conteneur serverless synchronise son `/tmp` depuis GitHub (instantané si chaud, ~2–4 s sur cold start MVP `skills`) et renvoie les deltas filtrés depuis `G_old`.
+2. Le conteneur serverless synchronise son `/tmp` depuis GitHub (instantané si chaud ; démarrage à froid visé < 5 s sur le MVP `skills`, voir le tableau de la Phase 0 dans `roadmap.md`) et renvoie les deltas filtrés depuis `G_old`.
 3. **Fast-forward pur**, quelques Ko.
 
 #### B. Ajout d'un droit à `T10` (partage d'un dossier `hr/`)
@@ -83,7 +83,7 @@ sequenceDiagram
 
 ---
 
-### `git push` — direct sur `main` (V1) et concurrence
+### `git push` — direct sur `main` (Phase 1) et concurrence
 
 1. **Contrôles `pre-receive` :** droits `write`/`admin` par chemin (surcharges par fichier `files:` comprises, cf. `permissions-spec.md`), protection `.org/groups/`, protection des enfants cachés `inherit: false` (`403` sur suppression/renommage parent), validation YAML.
 2. **`unapply` + retry vers GitHub :**
@@ -91,7 +91,7 @@ sequenceDiagram
    - **Équipes disjointes au même instant :** si Bob (équipe `hr`) a poussé 200 ms avant Alice (équipe `ops`), GitHub rejette le 1er essai en non-fast-forward ; le proxy **réessaie automatiquement** (3–5 essais courts) car `filter(new_main, alice)` vaut toujours `G_old` → **transparent pour Alice**.
    - **Conflit sur un même dossier visible :** `filter(new_main, alice) != G_old` → rejet Git standard `non-fast-forward` → Alice fait `git pull --rebase && git push` (résolution de conflit Git native).
 3. **Roundtrip SHA :** tant que le commit ne modifie pas la propre visibilité d'Alice, `filter(M_new, alice) == A_local` au bit près → zéro `REWRITE` côté client.
-4. **Gouvernance par Change Request (V2) :** en V1 tout passe en écriture directe sur `main` (les admins créent/éditent users et `.permissions` par commit direct sur `main`) ; en V2 le front-end Web ajoute des Change Requests avec droits d'accès et `push_mode: pr`.
+4. **Gouvernance par Change Request (Phase 2) :** en Phase 1 tout passe en écriture directe sur `main` (les admins créent/éditent users et `.permissions` par commit direct sur `main`) ; en Phase 2 le front-end Web ajoute des Change Requests avec droits d'accès et `push_mode: pr`.
 
 ---
 

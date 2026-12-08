@@ -4,11 +4,11 @@
 
 | Contrainte | Décision d'architecture |
 |---|---|
-| **Architecture la plus simple possible** | **1 seul conteneur Docker serverless** (Google Cloud Run ou Fly.io scale-to-zero) embarquant Auth Google Workspace + Front-end Web + moteur `.permissions` + `josh-core`. |
+| **Architecture la plus simple possible** | **1 seul conteneur Docker serverless** (Google Cloud Run ou Fly.io scale-to-zero) embarquant la connexion OpenID Connect (OIDC, le protocole standard « Se connecter avec Google ») avec Google Workspace + Front-end Web + moteur `.permissions` + `josh-core`. |
 | **1 seul repo GitHub, zéro DB, zéro cache persistant** | Tout (fichiers, `skills`, users, groupes, `.permissions`) vit dans un unique dépôt Git privé sur GitHub. **Zéro PostgreSQL, zéro Redis, zéro volume persistant à opérer.** |
 | **100 % Git côté clients & agents** | Les employés et agents IA utilisent le vrai binaire `git` (`clone`, `pull`, `push`, `add`, `commit`, `worktree`, `stash`, `merge`, `rebase`, `cherry-pick`) sans fork ni plugin client. |
 | **Upgrades & coûts maîtrisés** | Rolling deploy zéro coupure natif (Cloud Run / Fly) avec `/ready`, scale-to-zero = **0 € au repos**, zéro migration de schéma à gérer. |
-| **MVP focalisé** | Écriture directe sur `main` + conflits Git en V1 (comme Notion) ; Change Requests / PRs dans le front-end en V2 ; gros fichiers (S3/Drive/LFS ACL) en V3. |
+| **MVP focalisé** | Écriture directe sur `main` + conflits Git en Phase 1 (comme Notion) ; Change Requests / PRs dans le front-end en Phase 2 ; gros fichiers (S3/Drive/LFS ACL) en Phase 3. |
 
 ---
 
@@ -23,7 +23,7 @@ flowchart LR
 
   subgraph Serverless["git-acl — 1 Docker Serverless (Cloud Run / Fly scale-to-zero)"]
     direction TB
-    OIDC["1. Auth Google Workspace<br/>OAuth GCP (5 env vars)"]
+    OIDC["1. Connexion OIDC<br/>avec Google Workspace (5 env vars)"]
     UI["Front-end Web<br/>Arbo · users · .permissions"]
     COMP["2. Compilateur ACL<br/>.org/ + **/.permissions<br/>→ birth_commit(u, path)"]
     PRE["3. pre-receive Guards<br/>read / write / admin<br/>inherit:false · retry main"]
@@ -50,14 +50,14 @@ flowchart LR
 
 1. **Pourquoi Google Cloud Run / Fly.io Machines (et PAS AWS Lambda) :**
    - **AWS Lambda** impose un timeout HTTP API Gateway (29 s), un `/tmp` restreint et gère mal le streaming Git Smart HTTP long.
-   - **Google Cloud Run** (ou **Fly.io scale-to-zero**) exécute directement le même conteneur Docker open source avec streaming HTTP natif, plusieurs Go de `/tmp` en RAM/NVMe, scale-to-zero (0 € au repos), et se trouve dans le même projet GCP que l'app OAuth Google Workspace.
+   - **Google Cloud Run** (ou **Fly.io scale-to-zero**) exécute directement le même conteneur Docker open source avec streaming HTTP natif, plusieurs Go de `/tmp` en RAM/NVMe, scale-to-zero (0 € au repos), et se trouve dans le même projet GCP que le client OIDC Google Workspace.
 2. **Comment se comporte l'absence de cache externe :**
    - **Cold start** (1re requête après ~15 min d'inactivité) : le conteneur clone le miroir depuis GitHub dans `/tmp` et indexe les epochs `.permissions`.
-     - Sur le périmètre MVP **`skills`** (10–200 Mo, < 5 000 commits) : **~2 à 5 secondes**.
-   - **Requêtes chaudes** (tant que l'instance Cloud Run reste active) : `/tmp` est déjà peuplé en mémoire/disque éphémère → `git fetch` incrémental depuis GitHub en **~200 à 400 ms** !
-   - **Plafond à connaître :** au-delà de **~1–2 Go** ou **> 20 000 commits**, un cold start complet depuis zéro sur `/tmp` devient trop long (30 s–3 min). Le jour où un dépôt atteint cette taille, on active simplement une option de **snapshot GCS/S3 de `/tmp`** au démarrage/arrêt — **sans changer le protocole ni ajouter de base de données**.
+     - Sur le périmètre MVP **`skills`** (dépôt visé < 200 Mo) : **< 5 secondes visées** (hypothèse à mesurer, voir le tableau de la Phase 0 dans [`roadmap.md`](roadmap.md)).
+   - **Requêtes chaudes** (tant que l'instance Cloud Run reste active) : `/tmp` est déjà peuplé en mémoire/disque éphémère → `git fetch` incrémental depuis GitHub, réponse visée **< 500 ms**.
+   - **Plafond à connaître :** au-delà d'environ **1 Go** ou **20 000 commits**, un cold start complet depuis zéro sur `/tmp` devient trop long (30 s–3 min). Le jour où un dépôt atteint cette taille, on active simplement une option de **snapshot GCS/S3 de `/tmp`** au démarrage/arrêt — **sans changer le protocole ni ajouter de base de données**.
 3. **Upgrades de conteneur sans coupure :**
-   - `gcloud run deploy` démarre la révision `v2`, attend que `GET /ready` réponde `200 OK`, bascule 100 % du trafic sur `v2`, puis laisse finir les requêtes Git en cours sur `v1` (*graceful drain*). **Zéro coupure, rollback en 1 clic, zéro volume critique.**
+   - `gcloud run deploy` démarre la nouvelle révision, attend que `GET /ready` réponde `200 OK`, bascule 100 % du trafic sur elle, puis laisse finir les requêtes Git en cours sur l'ancienne (*graceful drain*). **Zéro coupure, rollback en 1 clic, zéro volume critique.**
 
 ---
 
@@ -78,16 +78,16 @@ Conséquence directe : **visibilité et identité sont couplées**.
 | **Store custom Postgres + S3 + daemon** | Oui | Oui (daemon custom) | **Non** (les agents perdent `git`) | **Non** (Postgres requis) |
 | **`git-acl` (1 Docker Serverless + `josh-core`)** | **Oui (à la volée)** | **Oui (`unapply` natif)** | **Oui (100 % `git`)** | **Oui (0 DB, 0 volume)** |
 
-### Ce que `josh-core` (Rust Foundation) fournit déjà
+### Ce que `josh-core` (projet `josh-project/josh`) fournit déjà
 1. **Filtrage incrémental à la volée :** projection d'un sous-ensemble de chemins en vrai graphe Git sans jamais altérer le repo maître.
 2. **Réversibilité (`unapply`) :** inversion du filtre au `git push` pour réinjecter atomiquement les commits clients dans le monorepo sur GitHub.
-3. **Coupure temporelle et contrôle de greffe :** opérateurs natifs `:rev(<=SHA:empty)` et `:~(history="no-splice")[...]` (vérifiés dans `josh-project/josh`: `tests/filter/history_no_splice.t` et `tests/filter/rev_squash.t`).
+3. **Coupure temporelle et contrôle de greffe :** opérateurs natifs `:rev(...)` et `:~(history="no-splice")[...]` (`no-splice` est couvert dans `josh-project/josh` par `tests/filter/history_no_splice.t` ; la forme `:rev(<=SHA:empty)` utilisée ici est une hypothèse non vérifiée, à valider par les tests de Phase 0 en cours d'écriture sous `tests/phase0/`).
 
 ### Ce que `git-acl` construit au-dessus de `josh-core`
-1. **Auth Google Workspace (OAuth GCP)** + mappage identité → filtre forcé (aucun accès direct au repo GitHub privé ni choix libre du filtre URL).
+1. **Connexion OIDC avec Google Workspace** + mappage identité → filtre forcé (aucun accès direct au repo GitHub privé ni choix libre du filtre URL).
 2. **Compilateur `.org/groups/*.yaml` + `**/.permissions` → filtre Josh** (calcul des `birth_commit` par utilisateur).
 3. **Garde-fous `pre-receive`** (rôles `read`/`write`/`admin`, protection des groupes, interdiction de supprimer un dossier contenant un enfant caché `inherit: false`, retry automatique sur `main`).
-4. **Front-end Web embarqué** pour parcourir les fichiers, gérer les utilisateurs/groupes et éditer `.permissions` (commits directs sur `main` par les admins en V1 ; Change Requests en V2).
+4. **Front-end Web embarqué** pour parcourir les fichiers, gérer les utilisateurs/groupes et éditer `.permissions` (commits directs sur `main` par les admins en Phase 1 ; Change Requests en Phase 2).
 
 ---
 
@@ -151,16 +151,16 @@ sequenceDiagram
   participant Proxy as git-acl (Docker serverless)
   participant GH as GitHub (monorepo maître)
 
-  Note over Alice: HEAD local = A5 (a5a5…) ↔ M5 (5555…)
-  Alice->>Alice: git commit (modifie alice/doc.md) → A6 (a6a6…)
-  Alice->>Proxy: git push origin main (a5a5… → a6a6…)
+  Note over Alice: HEAD local = A4 (a4a4…) ↔ M4 (4444…)
+  Alice->>Alice: git commit (modifie alice/doc.md) → A5 (a5a5…)
+  Alice->>Proxy: git push origin main (a4a4… → a5a5…)
   Proxy->>Proxy: pre-receive : vérifie write(alice, alice/doc.md) + garde-fous
-  Proxy->>GH: fetch latest main (ex. M5bis sur bob.md)
-  Note over Proxy: filter(M5bis, alice) == a5a5… (inchangé !)
-  Proxy->>Proxy: unapply(A6 sur arbre complet de M5bis) → M6 (6666…)<br/>même auteur, date, message
-  Proxy->>GH: push M6 (fast-forward sur M5bis)
+  Proxy->>GH: fetch latest main (ex. M4bis sur bob.md)
+  Note over Proxy: filter(M4bis, alice) == a4a4… (inchangé !)
+  Proxy->>Proxy: unapply(A5 sur arbre complet de M4bis) → M5 (5555…)<br/>même auteur, date, message
+  Proxy->>GH: push M5 (fast-forward sur M4bis)
   GH-->>Proxy: 200 OK
-  Note over Proxy: filter(M6, alice) == a6a6… au bit près !
+  Note over Proxy: filter(M5, alice) == a5a5… au bit près !
   Proxy-->>Alice: ok refs/heads/main (zéro REWRITE local)
 ```
 

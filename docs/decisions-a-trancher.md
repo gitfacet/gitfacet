@@ -80,7 +80,7 @@ Revue de la PR #1 (`d4a3976`) avant de démarrer l'implémentation Phase 0 / Pha
 ---
 
 ### 8. Go immédiat sur le PoC technique Phase 0 (`josh-core` + cold start)
-- **Constat :** le dépôt a ~2 500 lignes de specs/schémas/scaffold, mais **0 ligne de test `josh-core`**. Le seul vrai risque de faisabilité reste :
+- **Constat :** le dépôt a ~2 850 lignes (hors fichier de verrouillage `web/package-lock.json`) de specs/schémas/scaffold, mais **0 ligne de test `josh-core`**. Le seul vrai risque de faisabilité reste :
   1. Le roundtrip `git push` (`unapply`) à travers `:rev(<=M2:empty)` + `no-splice` (et `:exclude[::fichier]` si `files:` est retenu).
   2. Le temps de cold start réel sur Cloud Run / Fly sans cache externe (repo de test 50–200 Mo).
   3. Le volume réseau réel d'un `git fetch` post-révocation (`have` + `--filter=blob:none`).
