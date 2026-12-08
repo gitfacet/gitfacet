@@ -606,34 +606,33 @@
   <main class="container">
     <!-- HERO -->
     <section class="hero">
-      <div class="eyebrow">Git × Notion · Company-as-Code</div>
-      <h1>Un seul repo GitHub.<br>Des droits façon Notion. 100 % vrai <code>git</code>.</h1>
+      <div class="eyebrow">Git × Notion · Company-as-Code · Serverless</div>
+      <h1>Un seul repo GitHub.<br>1 Docker serverless. 100 % vrai <code>git</code>.</h1>
       <p class="hero-sub">
-        Cumuler la gouvernance, l'historique, la réversibilité et la gestion des conflits de <strong>Git</strong>
-        (indispensable aux agents IA : <code>add -p</code>, <code>stash</code>, <code>worktree</code>, <code>rebase</code>)
-        avec l'arborescence à droits granulaires de <strong>Notion / Google Drive</strong> — sans base PostgreSQL comme source de vérité,
-        grâce à des fichiers <code>.permissions</code> dans Git et au moteur de filtrage réversible <strong><code>josh-core</code></strong> (Rust Foundation).
+        L'architecture la plus simple possible : <strong>1 seul dépôt GitHub privé</strong> comme unique source de vérité,
+        <strong>1 seul conteneur Docker serverless</strong> (Google Cloud Run / Fly scale-to-zero — zéro Postgres, zéro Redis, zéro cache persistant),
+        des droits façon Notion stockés dans Git (<code>.permissions</code>) et le moteur de filtrage réversible <strong><code>josh-core</code></strong>.
       </p>
       <div class="kpi-grid">
         <div class="kpi">
           <div class="kpi-label">Source de vérité</div>
           <div class="kpi-value">1 repo GitHub</div>
-          <div class="kpi-sub">Code, skills, groupes et <code>.permissions</code> · zéro lock-in</div>
+          <div class="kpi-sub">Fichiers, users, groupes et <code>.permissions</code> · zéro DB</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Infra serveur</div>
+          <div class="kpi-value">1 Docker Serverless</div>
+          <div class="kpi-sub">Cloud Run / Fly · 5 env vars · 0 € au repos · 0 volume</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Côté client &amp; agents</div>
           <div class="kpi-value">100 % <code>git</code> natif</div>
-          <div class="kpi-sub">Aucun fork, aucun plugin client · sandboxes <code>--depth=1</code></div>
+          <div class="kpi-sub">Aucun fork · sandboxes <code>--depth=1</code> · 0 réécriture au partage</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Partage &amp; ré-accès</div>
-          <div class="kpi-value">0 réécriture</div>
-          <div class="kpi-sub">Fast-forward pur à <code>T10</code> et <code>T20</code> · 0 brouillon antérieur</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">Révocation &amp; bande passante</div>
-          <div class="kpi-value">~Quelques Ko</div>
-          <div class="kpi-sub">Historique purgé à <code>T15</code> sans re-télécharger les blobs inchangés</div>
+          <div class="kpi-label">Upgrades &amp; révocation</div>
+          <div class="kpi-value">0 s de coupure</div>
+          <div class="kpi-sub">Rolling deploy <code>/ready</code> · révocation <code>~Ko</code> via <code>have</code></div>
         </div>
       </div>
     </section>
@@ -642,13 +641,12 @@
     <section id="architecture">
       <div class="section-head">
         <span class="section-num">01</span>
-        <h2>Architecture globale (Stateless Proxy + <code>josh-core</code>)</h2>
+        <h2>Architecture globale (1 Docker Serverless devant GitHub)</h2>
       </div>
       <p class="lead">
-        Le repo GitHub privé unique est l'unique source de vérité. Les employés et les agents IA ne parlent qu'à
-        <code>git-acl-proxy</code> en HTTPS Smart Git standard. Le proxy authentifie l'utilisateur, compile
-        <code>.org/groups/*.yaml</code> + <code>**/.permissions</code> en filtre <code>josh-core</code>, et applique les garde-fous
-        <code>pre-receive</code> avant tout push vers GitHub.
+        Zéro base de données, zéro cache externe, zéro volume persistant. Le conteneur serverless (Google Cloud Run ou Fly scale-to-zero)
+        embarque Auth Google Workspace, Front-end Web, compilateur <code>.permissions</code>, garde-fous <code>pre-receive</code> et <code>josh-core</code>,
+        avec uniquement un <code>/tmp</code> éphémère le temps de vie de l'instance.
       </p>
 
       <div class="diagram-wrap">
@@ -686,15 +684,15 @@
 
           <!-- Zone 2: Proxy -->
           <rect x="310" y="18" width="424" height="374" rx="14" fill="var(--green-soft)" fill-opacity="0.4" stroke="var(--border-strong)" stroke-width="1.5"/>
-          <text x="328" y="44" fill="var(--green)" font-size="12" font-weight="700" letter-spacing="0.06em">GIT-ACL-PROXY (STATELESS · RUST)</text>
+          <text x="328" y="44" fill="var(--green)" font-size="12" font-weight="700" letter-spacing="0.06em">1 DOCKER SERVERLESS (CLOUD RUN / FLY · 0 DB)</text>
 
           <rect x="328" y="64" width="388" height="58" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-width="1.2"/>
-          <text x="344" y="87" fill="var(--text)" font-size="13.5" font-weight="700">1. Auth Gateway (SSO / OIDC / Token court)</text>
-          <text x="344" y="107" fill="var(--muted)" font-size="12">Identifie l'utilisateur · impose son filtre · bloque le choix libre d'URL</text>
+          <text x="344" y="87" fill="var(--text)" font-size="13.5" font-weight="700">1. Auth Google Workspace + Front-end Web</text>
+          <text x="344" y="107" fill="var(--muted)" font-size="11.5">OAuth GCP (5 env vars) · arbo filtrée · users &amp; .permissions sur main</text>
 
           <rect x="328" y="138" width="186" height="92" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-width="1.2"/>
           <text x="342" y="162" fill="var(--text)" font-size="13" font-weight="700">2. Compilateur ACL</text>
-          <text x="342" y="182" fill="var(--muted)" font-size="11.5">Indexe les epochs</text>
+          <text x="342" y="182" fill="var(--muted)" font-size="11.5">Parcourt les epochs</text>
           <text x="342" y="198" fill="var(--muted)" font-size="11.5">.org/groups + .permissions</text>
           <text x="342" y="216" fill="var(--green)" font-size="11.5" font-family="monospace">→ birth_commit(u, path)</text>
 
@@ -702,15 +700,15 @@
           <text x="544" y="162" fill="var(--amber)" font-size="13" font-weight="700">3. pre-receive Guards</text>
           <text x="544" y="182" fill="var(--muted)" font-size="11.5">read / write / admin</text>
           <text x="544" y="198" fill="var(--muted)" font-size="11.5">Protection inherit:false</text>
-          <text x="544" y="216" fill="var(--amber)" font-size="11.5" font-family="monospace">push_mode · retry main</text>
+          <text x="544" y="216" fill="var(--amber)" font-size="11.5" font-family="monospace">retry main · PR en V2</text>
 
           <rect x="328" y="248" width="388" height="64" rx="10" fill="var(--bg-elev)" stroke="var(--accent)" stroke-width="1.5"/>
           <text x="344" y="272" fill="var(--accent)" font-size="14" font-weight="700">4. Moteur josh-core (Rust Foundation)</text>
           <text x="344" y="294" fill="var(--text)" font-size="12">apply() / unapply() · :rev(&lt;=M:empty) · no-splice · SHAs par vue</text>
 
           <rect x="328" y="326" width="388" height="50" rx="10" fill="var(--bg-code)" stroke="var(--border-strong)" stroke-dasharray="5 4" stroke-width="1.2"/>
-          <text x="344" y="348" fill="var(--muted)" font-size="12.5" font-weight="600">Cache local jetable (Sled + ODB overlay + index epochs)</text>
-          <text x="344" y="365" fill="var(--dim)" font-size="11.5">Zéro donnée de vérité · 100 % reconstructible depuis GitHub</text>
+          <text x="344" y="347" fill="var(--muted)" font-size="12" font-weight="600">/tmp éphémère uniquement (0 cache externe · 0 volume · 0 € idle)</text>
+          <text x="344" y="365" fill="var(--dim)" font-size="11">Cold start ~2–5 s (&lt;200 Mo) · warm ~200–400 ms · deploy /ready</text>
 
           <!-- Zone 3: Truth -->
           <rect x="784" y="18" width="262" height="374" rx="14" fill="var(--purple-soft)" fill-opacity="0.45" stroke="var(--border-strong)" stroke-width="1.5"/>
@@ -726,7 +724,7 @@
           <text x="816" y="222" fill="var(--purple)" font-size="11.5" font-weight="600">+ 2 super-admins uniquement</text>
 
           <rect x="800" y="264" width="230" height="106" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-dasharray="5 4" stroke-width="1.2"/>
-          <text x="816" y="290" fill="var(--text)" font-size="13.5" font-weight="700">Phase 2 · Gros fichiers</text>
+          <text x="816" y="290" fill="var(--text)" font-size="13.5" font-weight="700">Phase 3 · Gros fichiers</text>
           <text x="816" y="312" fill="var(--muted)" font-size="12">Pointeurs Git → S3 / Drive</text>
           <text x="816" y="332" fill="var(--muted)" font-size="12">URLs pré-signées (60 s)</text>
           <text x="816" y="352" fill="var(--green)" font-size="11.5">Même moteur Perm(HEAD, u)</text>
@@ -755,6 +753,27 @@
         <div class="formula-note">
           Calculé uniquement sur les quelques <strong>epochs</strong> (commits touchant <code>.permissions</code> ou <code>.org/groups/</code>),
           pas sur les 100 000 commits de contenu.
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Déploiement en 5 variables d'env (Cloud Run / Fly)</h3>
+          <pre><code>GITHUB_REPO=https://github.com/my-org/company-brain.git
+GITHUB_TOKEN=ghp_...
+GOOGLE_CLIENT_ID=...apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=...
+ORG_DOMAIN=my-company.com</code></pre>
+        </div>
+        <div class="card">
+          <h3>Serverless &amp; upgrades sans coupure</h3>
+          <p style="font-size: 13.5px; color: var(--muted); margin: 0 0 8px;">
+            <strong>Cloud Run / Fly scale-to-zero</strong> (plutôt qu'AWS Lambda, limité à 29 s et sans streaming Git long) :
+            <code>gcloud run deploy</code> démarre <code>v2</code>, bascule le trafic dès <code>/ready = 200</code> et draine <code>v1</code>.
+          </p>
+          <div class="callout amber" style="margin-top: 8px; padding: 10px 12px; font-size: 13px;">
+            <strong>Borne du « zéro cache » :</strong> parfait pour le MVP <code>skills</code> (&lt; 200–500 Mo → cold start 2–5 s). Au-delà de ~1–2 Go, une simple option <code>CACHE_BUCKET</code> (snapshot GCS/S3 de <code>/tmp</code>) se branche sans rien réécrire.
+          </div>
         </div>
       </div>
     </section>
@@ -906,7 +925,7 @@ grants:
           <button class="pill-btn" data-tab="pull" type="button"><code>git pull</code> (3 cas)</button>
           <button class="pill-btn" data-tab="push" type="button"><code>git push</code></button>
           <button class="pill-btn" data-tab="merge" type="button"><code>merge / rebase / cherry-pick</code></button>
-          <button class="pill-btn" data-tab="lfs" type="button">Phase 2 · Gros fichiers</button>
+          <button class="pill-btn" data-tab="lfs" type="button">Phase 3 · Gros fichiers</button>
         </div>
 
         <div class="tab-panel active" id="tab-clone">
@@ -1046,11 +1065,11 @@ git cherry-pick origin/feat/bob   # ou git merge / rebase</code></pre>
               <td><span class="badge b-amber">Format propriétaire</span></td>
             </tr>
             <tr class="highlight">
-              <td><strong><code>git-acl</code> (Proxy <code>.permissions</code> + <code>josh-core</code>)</strong></td>
-              <td><span class="badge b-green">Oui</span> À la volée + cache incrémental + <code>:rev</code> / <code>no-splice</code></td>
+              <td><strong><code>git-acl</code> (1 Docker Serverless + <code>josh-core</code>)</strong></td>
+              <td><span class="badge b-green">Oui</span> À la volée + <code>:rev</code> / <code>no-splice</code></td>
               <td><span class="badge b-green">Oui</span> <code>unapply()</code> natif</td>
               <td><span class="badge b-green">Oui</span> 100 % <code>git</code></td>
-              <td><span class="badge b-green">Oui</span> 1 repo GitHub</td>
+              <td><span class="badge b-green">Oui</span> 1 repo GitHub · 0 DB</td>
             </tr>
           </tbody>
         </table>
@@ -1061,42 +1080,42 @@ git cherry-pick origin/feat/bob   # ou git merge / rebase</code></pre>
     <section id="roadmap">
       <div class="section-head">
         <span class="section-num">06</span>
-        <h2>Feuille de route MVP (premier scope : <code>skills</code>)</h2>
+        <h2>Feuille de route MVP Serverless (premier scope : <code>skills</code>)</h2>
       </div>
       <div class="grid-2">
         <div class="phase-card">
           <div><span class="badge b-blue">Phase 0 · 3–5 jours</span></div>
-          <h3>PoC de validation technique <code>josh-core</code></h3>
+          <h3>PoC technique <code>josh-core</code> + Cloud Run</h3>
           <ul>
             <li>Valider le roundtrip <code>git push</code> à travers <code>:rev(&lt;=M2:empty)</code> + <code>no-splice</code> sur le scénario <code>M1..M7</code>.</li>
-            <li>Vérifier le volume réseau d'un <code>git fetch</code> post-révocation avec <code>have</code> (confirmer quelques Ko, pas re-téléchargement des blobs).</li>
-            <li>Bencher RAM/latence du cache compositionnel sur 100 users / 15 équipes / 2 000 commits + 10 pushes disjoints simultanés.</li>
+            <li>Mesurer le cold start réel sur Cloud Run / Fly (0 cache externe, <code>/tmp</code> éphémère) sur un repo <code>skills</code> de 50–200 Mo.</li>
+            <li>Vérifier le retry automatique sur <code>main</code> avec 10 pushes disjoints simultanés.</li>
           </ul>
         </div>
         <div class="phase-card">
-          <div><span class="badge b-green">Phase 1 · 2–3 semaines</span></div>
-          <h3>MVP <code>git-acl-proxy</code> sur le scope <code>skills</code></h3>
+          <div><span class="badge b-green">Phase 1 · 2 semaines</span></div>
+          <h3>MVP Open Source (1 Docker · 0 DB · 5 env vars)</h3>
           <ul>
-            <li>Serveur proxy Rust embarquant <code>josh-core</code> devant le repo GitHub privé.</li>
-            <li>Auth SSO/OIDC + compilateur <code>.org/groups/*.yaml</code> / <code>**/.permissions</code> → <code>birth_commit</code> + <code>explain</code>.</li>
-            <li>Garde-fous <code>pre-receive</code> complets + retry automatique sur <code>main</code> + setup sandboxes <code>--depth=1</code>.</li>
+            <li>1 image Docker (<code>josh-core</code> + API + Front-end Web) déployable sur Cloud Run / Fly scale-to-zero.</li>
+            <li>Auth Google Workspace (OAuth GCP) + compilateur <code>.org/</code> &amp; <code>.permissions</code> → <code>birth_commit</code> + <code>explain</code>.</li>
+            <li>Écriture directe sur <code>main</code> + garde-fous <code>pre-receive</code> + UI simple (arbo, users, partage).</li>
           </ul>
         </div>
         <div class="phase-card">
-          <div><span class="badge b-purple">Phase 2 · 3–4 semaines</span></div>
-          <h3>Interface Web « façon Notion » &amp; gouvernance</h3>
+          <div><span class="badge b-purple">Phase 2 · 3 semaines</span></div>
+          <h3>Change Requests (PRs) &amp; gouvernance UI</h3>
           <ul>
-            <li>Explorateur web filtré par <code>Perm(HEAD, u)</code>, diffs, historique et revert 1 clic.</li>
-            <li>Partage 1 clic qui édite proprement <code>.permissions</code> et <code>.org/groups/</code> par commit/PR.</li>
-            <li>Vue audit <code>explain</code> + file de revue PR pour les dossiers <code>push_mode: pr</code>.</li>
+            <li>Change Requests natives dans le front-end Web, filtrées par droits d'accès du reviewer.</li>
+            <li>Activation <code>push_mode: pr</code> sur les dossiers critiques (<code>skills/</code>, <code>.org/</code>, <code>hr/private/</code>).</li>
+            <li>Historique visuel, diffs et revert 1 clic dans le navigateur.</li>
           </ul>
         </div>
         <div class="phase-card">
           <div><span class="badge b-amber">Phase 3 · Extension</span></div>
-          <h3>Company Brain complet &amp; gros fichiers</h3>
+          <h3>Gros repos (&gt; 1 Go) &amp; gros fichiers sous ACL</h3>
           <ul>
-            <li>Interception <code>/info/lfs/objects/batch</code> + pointeurs S3 / Google Drive sous contrôle <code>Perm(HEAD, u)</code>.</li>
-            <li>Code source &amp; apps internes avec <code>history_on_grant: full</code> et CI/CD GitHub Actions.</li>
+            <li>Option <code>CACHE_BUCKET</code> (snapshot GCS/S3 de <code>/tmp</code>) pour garder des cold starts courts au-delà de 1 Go.</li>
+            <li>Interception <code>/info/lfs/objects/batch</code> + pointeurs S3 / Drive contrôlés par <code>Perm(HEAD, u)</code> + IdPs additionnels.</li>
           </ul>
         </div>
       </div>
