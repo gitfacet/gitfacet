@@ -2,7 +2,7 @@
 
 Définir les contrôles que la passerelle git-acl applique à un `git push` avant toute écriture dans le dépôt amont, le format des refus, et ce que ces contrôles ne couvrent pas. josh-proxy (le logiciel placé derrière la passerelle qui calcule les vues) ne contrôle rien avant d'écrire, ignore en silence une écriture hors de la vue (`tests/phase0/scenarios/05-…`), accepte des pushs vers d'autres branches (16), peut écraser un dossier caché (17), exécute les options de push du client (18) et peut écrire un push qu'il déclare en échec (19) : la passerelle reçoit donc le push elle-même, le contrôle entièrement, puis seulement le transmet à josh. Les numéros entre parenthèses renvoient aux scénarios `tests/phase0/scenarios/NN-…`, qui prouvent le comportement de josh seul.
 
-Termes : le « dépôt amont » est le dépôt GitHub qui fait foi. Le « commit de base » est la tête de `main` du dépôt amont lue au début du push ; tous les rôles du push y sont calculés (capacité `resolution-droits`). Un « chemin modifié » est un fichier ajouté, modifié ou supprimé par un commit par rapport à son parent ; un renommage compte comme une suppression plus un ajout. « Avance rapide » : le nouveau commit prolonge la tête actuelle sans la réécrire. Un « commit de fusion » a plusieurs parents. Un « lien symbolique » est un fichier qui pointe vers un autre chemin ; un « sous-module » est un dépôt Git inclus dans un autre. Deux noms « ne diffèrent que par la casse » quand seules les majuscules et minuscules changent (`Direction` et `direction`) ; ils « ne diffèrent que par la forme Unicode » quand un même caractère accentué est encodé de deux façons (`é` en un seul caractère, ou `e` suivi d'un accent). Sur un poste qui ne distingue pas la casse (macOS et Windows par défaut) ou qui unifie les encodages, ces deux noms désignent le même fichier.
+Termes : le « dépôt amont » est le dépôt GitHub qui fait foi. Le « commit de base » est la tête de `main` du dépôt amont lue au début de la requête HTTP qui reçoit le push (un `git push` fait deux requêtes : l'annonce des références, puis l'envoi des commits) ; tous les rôles du push y sont calculés (capacité `resolution-droits`). Un « chemin modifié » est un fichier ajouté, modifié ou supprimé par un commit par rapport à son parent ; un renommage compte comme une suppression plus un ajout. « Avance rapide » : le nouveau commit prolonge la tête actuelle sans la réécrire. Un « commit de fusion » a plusieurs parents. Un « lien symbolique » est un fichier qui pointe vers un autre chemin ; un « sous-module » est un dépôt Git inclus dans un autre. Deux noms « ne diffèrent que par la casse » quand seules les majuscules et minuscules changent (`Direction` et `direction`) ; ils « ne diffèrent que par la forme Unicode » quand un même caractère accentué est encodé de deux façons (`é` en un seul caractère, ou `e` suivi d'un accent). Sur un poste qui ne distingue pas la casse (macOS et Windows par défaut) ou qui unifie les encodages, ces deux noms désignent le même fichier.
 
 Format de refus, une ligne par motif, au plus 20 lignes puis `… et N autres` : `remote: git-acl: refusé : <chemin> : <code> : <explication>`. Les codes sont `branche`, `avance-rapide`, `fusion`, `non-autorise`, `format`, `lecteurs-differents`, `trop-gros`, `amont`. Jeu de référence : `brain/` migré, décrit dans la capacité `resolution-droits`.
 
@@ -21,6 +21,18 @@ La passerelle SHALL recevoir le push dans un dépôt temporaire, appliquer tous 
 - **GIVEN** le push de bob vient d'être accepté
 - **WHEN** bob lance `git fetch`
 - **THEN** `origin/main` est égal à son commit local, et un clone neuf de bob a la même tête
+
+### Requirement: Dépôt temporaire isolé
+Le dépôt temporaire qui reçoit un push MUST être créé pour ce seul push, dans un dossier qui lui est propre, accessible au seul processus de la passerelle, et supprimé à la fin quel que soit le résultat (accepté, refusé, erreur, connexion coupée). Aucun objet MUST être partagé entre les dépôts temporaires de deux pushs de personnes différentes, même simultanés.
+
+#### Scenario: dossier supprimé après un refus
+- **WHEN** le push de bob est refusé avec le code `non-autorise`
+- **THEN** le dossier temporaire de ce push n'existe plus
+
+#### Scenario: deux pushs simultanés de personnes différentes
+- **GIVEN** carole et bob poussent en même temps sur la même instance
+- **WHEN** on inspecte le dépôt temporaire du push de bob pendant son contrôle
+- **THEN** il ne contient aucun objet de `rh/direction/`, même par un renvoi vers un autre dépôt
 
 ### Requirement: Options de push refusées
 La passerelle MUST NOT annoncer au client la prise en charge des options de push (`git push -o …`), et un push qui en porte MUST être refusé entier, sans rien écrire dans le dépôt amont. Elle MUST NOT transmettre d'option de push à josh-proxy, qui en exécute certaines : `-o force` y force l'écriture et efface des commits cachés, `-o base=…` y crée une branche (scénarios 16 et 18).
@@ -60,13 +72,25 @@ Le premier commit écrit MUST avoir pour parent le commit de base H des contrôl
 - **THEN** le push est refusé avec le code `amont` et rien n'est écrit
 
 ### Requirement: Tout ou rien
-Si un seul contrôle échoue sur un seul commit du push, la passerelle MUST refuser le push entier et n'écrire aucun commit dans le dépôt amont. Le refus SHALL lister tous les motifs trouvés, dans le format de cette capacité.
+Si un seul contrôle échoue sur un seul commit du push, la passerelle MUST refuser le push entier et n'écrire aucun commit dans le dépôt amont. Le refus SHALL lister tous les motifs trouvés, dans le format de cette capacité, selon l'exigence « Un seul motif par chemin ».
 
 #### Scenario: un commit fautif parmi trois
 - **GIVEN** claire pousse trois commits ; seul le deuxième modifie `dev/choix-tech.md`, où elle n'a que `read`
 - **WHEN** elle lance `git push`
 - **THEN** le push est refusé avec `remote: git-acl: refusé : dev/choix-tech.md : non-autorise : écriture non autorisée sur ce chemin`
 - **AND** le dépôt amont n'a reçu aucun des trois commits
+
+### Requirement: Un seul motif par chemin
+Pour chaque chemin poussé, la passerelle SHALL signaler au plus un motif : le premier qui s'applique dans cet ordre, `non-autorise` (exigences « Droits requis pour écrire », « Chemins proches… » et « Variantes de casse… »), puis `format` pour un nom réservé (capacité `format-permissions`), puis les autres contrôles. Le contrôle des mêmes lecteurs MUST n'être effectué, et son motif renvoyé, que si le push ne comporte aucun refus `non-autorise`.
+
+#### Scenario: variante de casse de .permissions dans un dossier inscriptible
+- **GIVEN** `dev/.permissions` existe et alice est `admin` sur `dev/`
+- **WHEN** alice pousse `dev/.Permissions`
+- **THEN** le push est refusé avec une seule ligne : `remote: git-acl: refusé : dev/.Permissions : format : nom réservé, seul .permissions (en minuscules) est accepté`
+
+#### Scenario: variante de casse de .permissions dans un dossier caché
+- **WHEN** claire, qui ne voit pas `rh/direction/`, pousse `rh/direction/.Permissions`
+- **THEN** le push est refusé avec une seule ligne, de code `non-autorise`
 
 ### Requirement: Branche main seule
 Le push SHALL pouvoir seulement mettre à jour `refs/heads/main`. Mettre à jour, créer ou supprimer une autre branche, pousser une étiquette, ou supprimer `main` MUST être refusé par la passerelle avec le code `branche`, sans rien transmettre à josh-proxy : josh accepte un push vers une autre branche existante, même par une adresse limitée à `main` (scénario 16).
@@ -121,7 +145,7 @@ Chaque chemin modifié MUST respecter, dans l'état des droits du commit de base
 - **THEN** le push est accepté
 
 ### Requirement: Refus unique des écritures non autorisées
-Toute écriture non autorisée MUST être refusée avec le code `non-autorise` et l'explication `écriture non autorisée sur ce chemin`, identiques quel que soit le rôle détenu (`aucun`, `read`, `write`), que le chemin existe ou non, et quel que soit le fichier (ordinaire, `.permissions`, `.org/`). Elle MUST NOT être ignorée en silence, et aucun autre motif n'est signalé sur ce chemin. Un refus ne dit donc pas si un dossier caché existe.
+Toute écriture non autorisée MUST être refusée avec le code `non-autorise` et l'explication `écriture non autorisée sur ce chemin`, identiques quel que soit le rôle détenu (`aucun`, `read`, `write`), que le chemin existe ou non, et quel que soit le fichier (ordinaire, `.permissions`, `.org/`). Elle MUST NOT être ignorée en silence. Ce code et ce message ne disent ni le rôle ni si le chemin existe (limite : exigence « Nom caché devinable par qui écrit dans le dossier »).
 
 #### Scenario: écriture dans un dossier caché (05)
 - **GIVEN** bob ne voit pas `rh/direction/`
@@ -151,8 +175,22 @@ Toute écriture non autorisée MUST être refusée avec le code `non-autorise` e
 - **THEN** le push entier est refusé, avec une ligne `non-autorise` pour chacun des deux chemins
 - **AND** rien n'est écrit dans le dépôt amont
 
+### Requirement: Nom caché devinable par qui écrit dans le dossier
+Le produit MUST NOT promettre qu'un refus ne révèle jamais l'existence d'un nom caché : une personne qui a le droit d'écrire dans un dossier peut tester si un nom caché existe dans ce dossier, car pousser à un nom libre est accepté et pousser à un nom caché est refusé. Elle peut le faire sans rien écrire, en ajoutant au même push un chemin refusé à coup sûr. C'est inhérent au contrôle des écritures ; la documentation SHALL le dire.
+
+#### Scenario: claire teste un nom dans rh/
+- **GIVEN** claire a `write` sur `rh/` et ne voit pas `rh/direction/`
+- **WHEN** elle pousse `rh/direction/x.md`, puis `rh/zzz/x.md`
+- **THEN** le premier push est refusé avec le code `non-autorise` et le second est accepté : claire sait que `rh/direction` existe et lui est fermé
+
+#### Scenario: test sans rien écrire
+- **GIVEN** claire n'a que `read` sur `dev/`
+- **WHEN** elle pousse un commit qui modifie `dev/x.md` et crée `rh/zzz/x.md`, puis un autre qui modifie `dev/x.md` et crée `rh/direction/x.md`
+- **THEN** les deux pushs sont refusés et rien n'est écrit
+- **AND** le premier refus n'a qu'une ligne (`dev/x.md`), le second en a deux
+
 ### Requirement: Chemins proches d'un chemin du dépôt refusés
-Un chemin poussé MUST être refusé avec le code `non-autorise` et l'explication unique des écritures non autorisées s'il est égal à un chemin du dépôt amont que la personne ne peut pas lire, s'il en contient un, ou s'il est contenu dans un tel chemin ; josh, lui, peut accepter un fichier au nom d'un dossier caché et écraser ce dossier (scénario 17). Même refus s'il ne diffère d'un chemin du dépôt amont, lisible ou non, que par la casse ou la forme Unicode.
+Un chemin poussé MUST être refusé avec le code `non-autorise` et l'explication unique des écritures non autorisées si lui ou l'un de ses dossiers parents est égal à un chemin du dépôt amont que la personne ne peut pas lire, ou s'il contient un tel chemin. josh peut en effet accepter un fichier au nom d'un dossier caché et écraser ce dossier (scénario 17).
 
 #### Scenario: fichier au nom d'un dossier caché (17)
 - **GIVEN** claire a `write` sur `rh/` et ne voit pas `rh/direction/`
@@ -160,9 +198,17 @@ Un chemin poussé MUST être refusé avec le code `non-autorise` et l'explicatio
 - **THEN** le push est refusé avec `remote: git-acl: refusé : rh/direction : non-autorise : écriture non autorisée sur ce chemin`
 - **AND** `rh/direction/` et son contenu restent intacts dans le dépôt amont
 
+### Requirement: Variantes de casse d'un chemin existant refusées
+Un chemin poussé MUST être refusé avec le code `non-autorise` et l'explication unique des écritures non autorisées si lui ou l'un de ses dossiers parents ne diffère d'un chemin du dépôt amont, lisible ou non, que par la casse ou la forme Unicode. Cette règle ne vise pas un nom de fichier qui ne diffère de `.permissions` que par la casse : il est refusé avec le code `format` (capacité `format-permissions`, exigence « Un seul motif par chemin »).
+
 #### Scenario: variante de casse d'un dossier caché (17)
 - **WHEN** claire pousse `rh/Direction/plan.md`
-- **THEN** le push est refusé avec la même explication `non-autorise`
+- **THEN** le push est refusé avec la même explication `non-autorise`, car le dossier parent `rh/Direction` ne diffère de `rh/direction` que par la casse
+
+#### Scenario: variante de casse d'un fichier lisible
+- **GIVEN** `rh/politique-rh.md` existe et claire a `write` sur `rh/`
+- **WHEN** claire pousse `rh/Politique-RH.md`
+- **THEN** le push est refusé avec le code `non-autorise`
 
 ### Requirement: Noms ambigus, liens symboliques et sous-modules refusés
 Deux chemins d'un même push qui ne diffèrent que par la casse ou la forme Unicode MUST être refusés avec le code `format` et l'explication `nom ambigu`. Les liens symboliques et les sous-modules (fichier `.gitmodules` compris) MUST être refusés partout avec le code `format` et l'explication `liens symboliques et sous-modules refusés`. josh transmet un lien symbolique tel quel et ignore en silence l'entrée d'un sous-module (scénario 17).
@@ -201,8 +247,13 @@ Les chemins modifiés par un même commit MUST avoir les mêmes lecteurs au sens
 #### Scenario: politique RH et grille dans un même commit
 - **GIVEN** `rh/` a pour lecteurs (vrai, {}) et `rh/direction/` (faux, {antoine, carole, etienne})
 - **WHEN** carole pousse un commit qui modifie `rh/politique-rh.md` et `rh/direction/grille-salaires.md`
-- **THEN** le push est refusé avec le code `lecteurs-differents`
+- **THEN** le push est refusé avec `remote: git-acl: refusé : rh/direction/grille-salaires.md : lecteurs-differents : séparez ce commit par dossier`
 - **AND** le même travail poussé en deux commits, un par dossier, est accepté
+
+#### Scenario: déplacement vers un dossier fermé, en deux commits
+- **WHEN** carole déplace `rh/notes-direction.md` vers `rh/direction/notes.md` en un seul commit et pousse
+- **THEN** le push est refusé avec le code `lecteurs-differents`
+- **AND** la suppression de `rh/notes-direction.md` dans un commit, puis l'ajout de `rh/direction/notes.md` dans un second, sont acceptés
 
 #### Scenario: dossiers aux mêmes lecteurs
 - **WHEN** etienne pousse un commit qui modifie `dev/choix-tech.md` et `rh/politique-rh.md`
@@ -211,6 +262,15 @@ Les chemins modifiés par un même commit MUST avoir les mêmes lecteurs au sens
 #### Scenario: fermeture d'un dossier et autre changement dans un même commit
 - **WHEN** carole pousse un commit qui crée `rh/enquetes/.permissions` (`inherit: false`, `"carole": admin`) et modifie `rh/politique-rh.md`
 - **THEN** le push est refusé avec le code `lecteurs-differents`, car dans l'état produit par ce commit `rh/enquetes/` a pour lecteurs (faux, {antoine, carole, etienne})
+
+### Requirement: Motif des lecteurs différents sans fuite
+Le motif `lecteurs-differents` MUST n'être renvoyé que pour un push sans aucun refus `non-autorise` (exigence « Un seul motif par chemin ») : chaque chemin modifié est alors un chemin que la personne peut écrire, donc lire, au commit de base. La ligne SHALL citer le premier chemin modifié du commit dans l'ordre des octets, et lui seul. Sinon, mélanger un chemin libre et un chemin caché donnerait une réponse différente de celle d'un mélange de deux chemins libres.
+
+#### Scenario: chemin caché ou chemin libre mélangé à un chemin inscriptible
+- **GIVEN** bob lit `rh/` sans l'écrire, écrit `dev/` et ne voit pas `rh/direction/`
+- **WHEN** il pousse un commit qui modifie `dev/a.md` et crée `rh/direction/x.md`, puis un commit qui modifie `dev/a.md` et crée `rh/zzz/x.md`
+- **THEN** les deux pushs sont refusés avec une seule ligne, `non-autorise`, sur le chemin sous `rh/`, sans ligne `lecteurs-differents`
+- **AND** bob ne peut pas en déduire que `rh/direction/` existe
 
 ### Requirement: Contenu caché préservé
 Un push MUST NOT modifier un chemin hors de la vue de la personne. Supprimer tout le contenu visible d'un dossier SHALL laisser intacts ses sous-dossiers cachés.
@@ -222,12 +282,13 @@ Un push MUST NOT modifier un chemin hors de la vue de la personne. Supprimer tou
 - **AND** `rh/archives/confidentiel/` et son contenu restent intacts dans le dépôt amont
 
 ### Requirement: Refus du dépôt amont
-Si le dépôt amont refuse l'écriture (panne, règle GitHub), la passerelle MUST refuser le push avec le code `amont`, le motif renvoyé et l'explication `réessayez après git pull --rebase`, sans relance automatique. Aucun commit partiel MUST rester écrit.
+Si le dépôt amont ou josh-proxy refuse l'écriture (panne, règle GitHub), la passerelle MUST refuser le push avec le code `amont` et l'explication fixe `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase`, sans relance automatique. Elle MUST NOT relayer le texte de ce refus, qui peut contenir le filtre (donc des noms cachés) ou des noms de branches ; le journal n'en garde que le code. Aucun commit partiel MUST rester écrit.
 
 #### Scenario: règle GitHub qui refuse
 - **GIVEN** une règle GitHub refuse les écritures sur `main` pendant une maintenance
 - **WHEN** bob pousse un changement autorisé de `dev/choix-tech.md`
-- **THEN** `git push` échoue avec le code `amont` et le motif renvoyé par GitHub, sans le jeton de service
+- **THEN** `git push` échoue avec le code `amont` et l'explication fixe, sans le texte renvoyé par GitHub ou par josh-proxy ni le jeton de service
+- **AND** le journal contient le code `amont` et pas ce texte
 
 ### Requirement: Résultat du push relu dans le dépôt amont
 Un push que josh-proxy déclare en échec peut avoir été écrit (scénario 19). Après chaque tentative d'écriture, la passerelle MUST relire la tête de `main` du dépôt amont et en déduire le résultat annoncé au client, jamais du seul code de retour de josh : réussi si le commit poussé figure dans la vue de la personne pour cette tête ; refusé (code `amont`) si la tête vaut encore le commit de base ; sinon refusé avec le code `amont` et un journal d'alerte.

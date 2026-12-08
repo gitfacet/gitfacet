@@ -11,7 +11,7 @@ L'image SHALL contenir la passerelle git-acl et josh-proxy à la version `r26.08
 
 #### Scenario: même image sur deux architectures
 - **WHEN** on lance l'image sur un serveur amd64 puis sur un Mac arm64
-- **THEN** les deux instances démarrent, et la version de josh-proxy annoncée par `/ready` est `r26.08.28` dans les deux cas
+- **THEN** les deux instances démarrent, et la version de josh-proxy écrite dans le journal de démarrage est `r26.08.28` dans les deux cas
 
 ### Requirement: Processus non privilégié
 Tous les processus de l'image MUST tourner sous un utilisateur non administrateur, sans capacité système supplémentaire, et l'image MUST fonctionner avec un système de fichiers en lecture seule hormis le dossier temporaire `/tmp`.
@@ -36,7 +36,12 @@ josh-proxy MUST être lancé avec `uploadpack.allowAnySHA1InWant`, `uploadpack.a
 - **THEN** la demande d'un objet caché par son identifiant est refusée
 
 ### Requirement: Entretien du dépôt interne de josh
-La passerelle MUST regrouper à chaud les fichiers de paquet du dépôt interne de josh-proxy (dans `/tmp`) avant qu'ils n'atteignent 32, sans arrêter josh ni changer les identifiants des vues, par la commande vérifiée citée dans `design.md`. Au-delà de 32, tout push échoue (scénario 19) et l'option `--gc` de josh ne regroupe que toutes les 60 minutes. Un regroupement qui supprime les objets sans référence (`git repack -a -d` sans `--cruft`) MUST NOT être lancé : il corrompt ce dépôt.
+La passerelle MUST regrouper à chaud les fichiers de paquet du dépôt interne de josh-proxy (dans `/tmp`) dès qu'ils atteignent 20, avec une marge sous la limite de 32 au-delà de laquelle tout push échoue (scénario 19), sans arrêter josh ni changer les identifiants des vues, par la commande vérifiée citée dans `design.md`. `git repack -a -d` sans `--cruft`, qui supprime les objets sans référence, MUST NOT être lancé : il corrompt ce dépôt.
+
+#### Scenario: seuil de regroupement
+- **GIVEN** le dépôt interne de josh compte 19 fichiers de paquet
+- **WHEN** un clone en ajoute un vingtième
+- **THEN** la passerelle lance le regroupement, et il reste ensuite un seul fichier de paquet
 
 #### Scenario: longue série de pushs sur une instance
 - **GIVEN** une instance neuve
@@ -47,6 +52,19 @@ La passerelle MUST regrouper à chaud les fichiers de paquet du dépôt interne 
 - **GIVEN** le dépôt interne de josh compte 34 fichiers de paquet et des clones sont en cours
 - **WHEN** la passerelle lance le regroupement
 - **THEN** il reste un seul fichier de paquet, les clones en cours réussissent, les têtes des vues gardent leurs identifiants et le push suivant réussit
+
+### Requirement: Regroupement jamais simultané d'un push
+Le regroupement du dépôt interne de josh-proxy et la transmission d'un push à josh-proxy MUST s'exclure mutuellement sur une instance, par un verrou : un regroupement attend la fin des pushs en cours de transmission, et un push attend la fin du regroupement en cours. Le regroupement à chaud n'est vérifié que pendant des clones (scénario 19), pas pendant des pushs.
+
+#### Scenario: push arrivé pendant un regroupement
+- **GIVEN** la passerelle a lancé un regroupement
+- **WHEN** le push autorisé de bob est prêt à être transmis à josh-proxy
+- **THEN** la transmission attend la fin du regroupement, puis le push réussit
+
+#### Scenario: pushs simultanés autour d'un regroupement
+- **GIVEN** une instance dont le dépôt interne de josh compte 19 fichiers de paquet
+- **WHEN** dix personnes poussent en même temps des changements autorisés sur des dossiers différents
+- **THEN** aucun push n'échoue à cause du regroupement : chacun est accepté ou refusé avec le code `amont` parce que `main` a changé
 
 ### Requirement: Variables obligatoires
 L'instance MUST exiger : `UPSTREAM_REPO_URL` (adresse https du dépôt amont), `UPSTREAM_TOKEN` (jeton amont), `OIDC_CLIENT_ID` et `OIDC_CLIENT_SECRET` (client web déclaré chez le fournisseur d'identité), `PUBLIC_URL` (adresse https publique de la passerelle, sans chemin, aussi destinataire des jetons d'agents) et `ORG_DOMAIN` (domaine de l'organisation, en minuscules).
@@ -62,7 +80,7 @@ L'instance SHALL accepter `PORT` (défaut 8080) et `OIDC_ISSUER` (défaut `https
 #### Scenario: émetteur non Google signalé
 - **GIVEN** `OIDC_ISSUER=https://idp.acme.test`
 - **WHEN** le conteneur démarre
-- **THEN** le journal de démarrage contient un avertissement qui cite cet émetteur, et `/ready` l'affiche
+- **THEN** l'émetteur est journalisé au démarrage, avec un avertissement qui le cite ; `/ready` ne l'affiche pas
 
 ### Requirement: Erreur de configuration contre panne de réseau
 Une erreur de configuration (variable absente ou mal formée, adresse non https, émetteur annoncé différent de l'émetteur configuré) MUST arrêter le processus avec un code non nul et un message `configuration invalide : …` qui liste toutes les erreurs, sans valeur de secret. Une panne de réseau (fournisseur d'identité ou dépôt amont injoignable) MUST NOT arrêter le processus : `/ready` répond HTTP 503 et la passerelle réessaie régulièrement.
@@ -83,7 +101,7 @@ Une erreur de configuration (variable absente ou mal formée, adresse non https,
 - **THEN** le processus reste en vie, `/healthz` répond HTTP 200 et `/ready` HTTP 503, puis `/ready` passe à HTTP 200 sans redémarrage quand GitHub répond
 
 ### Requirement: Point de contrôle de vie
-`GET /healthz` SHALL répondre HTTP 200 dès que le processus de la passerelle répond, sans authentification et sans dépendre d'aucun service extérieur.
+`GET /healthz` SHALL répondre HTTP 200 dès que le processus de la passerelle répond, sans authentification, sans corps et sans dépendre d'aucun service extérieur.
 
 #### Scenario: fournisseur d'identité indisponible
 - **GIVEN** une instance démarrée, puis le fournisseur d'identité devient injoignable
@@ -91,19 +109,33 @@ Une erreur de configuration (variable absente ou mal formée, adresse non https,
 - **THEN** la réponse est HTTP 200
 
 ### Requirement: Point de contrôle de disponibilité
-`GET /ready` SHALL répondre HTTP 200 seulement si : josh-proxy répond en local avec les trois réglages durcis, la découverte et les clés du fournisseur sont chargées, et le dépôt amont répond avec le jeton amont et contient `main`. Sinon HTTP 503. Le corps MUST lister chaque vérification et son résultat, avec la version de josh-proxy et l'émetteur, sans secret.
+`GET /ready` SHALL répondre HTTP 200 seulement si : josh-proxy répond en local avec les trois réglages durcis, la découverte et les clés du fournisseur sont chargées, et le dépôt amont répond avec le jeton amont et contient `main`. Sinon HTTP 503. Les sondes de l'hébergeur n'envoient pas d'identifiants : `/ready` et `/healthz` sont donc publics et MUST ne renvoyer que le code de réponse, sans version, émetteur ni état du dépôt amont. Le détail va dans le journal, sans secret.
 
 #### Scenario: jeton amont révoqué
 - **GIVEN** le jeton amont a été révoqué sur GitHub
 - **WHEN** la plateforme appelle `/ready`
-- **THEN** la réponse est HTTP 503 et le corps indique `dépôt amont : refusé (401)`
+- **THEN** la réponse est HTTP 503 avec un corps vide, et le journal indique `dépôt amont : refusé (401)`
 
 #### Scenario: instance prête
 - **WHEN** toutes les vérifications réussissent
-- **THEN** `/ready` répond HTTP 200 et le corps indique `josh-proxy r26.08.28`, l'émetteur et `dépôt amont : ok`
+- **THEN** `/ready` répond HTTP 200 sans détail, et le journal indique `josh-proxy r26.08.28`, l'émetteur et `dépôt amont : ok`
+
+### Requirement: Adresses servies
+La passerelle SHALL servir exactement ces adresses : `GET /` (page de connexion), `GET /auth/callback` (retour de connexion), `GET /healthz` et `GET /ready` (points de contrôle), et pour le dépôt `GET /<nom>.git/info/refs?service=git-upload-pack` ou `?service=git-receive-pack` (annonce des références), `POST /<nom>.git/git-upload-pack` (lecture) et `POST /<nom>.git/git-receive-pack` (push). Toute autre adresse MUST recevoir HTTP 404 (sous `/<nom>.git`, après authentification).
+
+#### Scenario: adresse inconnue
+- **WHEN** on appelle `GET /admin` sans identifiants
+- **THEN** la réponse est HTTP 404
+
+### Requirement: Aucune mise en cache des réponses
+Toute réponse de la passerelle MUST porter `Cache-Control: no-store, private` et `Vary: Authorization`. Le premier en-tête interdit à tout navigateur, proxy ou cache intermédiaire de garder la réponse ; le second dit que la réponse dépend des identifiants envoyés, donc qu'une réponse faite pour une personne ne vaut pas pour une autre. La même adresse renvoie en effet un contenu différent selon la personne.
+
+#### Scenario: en-têtes d'une lecture
+- **WHEN** bob lance `git fetch`
+- **THEN** chaque réponse HTTP de la passerelle porte `Cache-Control: no-store, private` et `Vary: Authorization`
 
 ### Requirement: Aucun état durable
-L'instance MUST NOT utiliser de base de données, de volume persistant ni de cache extérieur. Elle SHALL n'écrire que dans le dossier temporaire, dont la perte au redémarrage n'a aucune conséquence fonctionnelle, et plusieurs instances SHALL pouvoir servir en même temps.
+L'instance MUST NOT utiliser de base de données, de volume persistant ni de cache extérieur. Elle SHALL n'écrire que dans le dossier temporaire, dont la perte au redémarrage n'a aucune conséquence fonctionnelle, et plusieurs instances SHALL pouvoir servir en même temps. Sur Cloud Run, ce dossier est en mémoire : le cache de josh et chaque dépôt temporaire de push consomment la mémoire de l'instance.
 
 #### Scenario: opérations réparties sur deux instances
 - **GIVEN** deux instances neuves derrière la même adresse

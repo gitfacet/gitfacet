@@ -20,7 +20,7 @@ Vocabulaire utilisé ici : le **dépôt amont** est le dépôt GitHub qui fait f
 
 **Objectifs**
 1. Une vue filtrée sûre en lecture : aucun objet d'un chemin caché, rien d'antérieur à l'octroi d'un droit.
-2. Un push contrôlé : refus explicite, tout ou rien, sans qu'un refus révèle l'existence d'un chemin caché.
+2. Un push contrôlé : refus explicite, tout ou rien, avec le même code et le même message pour toute écriture non autorisée, qui ne disent ni le rôle ni si le chemin existe (limite : qui écrit dans un dossier peut tester si un nom caché y existe, section 7).
 3. Un format de droits court, sans option acceptée puis ignorée.
 4. Une image unique, sans état, configurable par variables d'environnement.
 
@@ -54,15 +54,21 @@ Vocabulaire utilisé ici : le **dépôt amont** est le dépôt GitHub qui fait f
 
 **Lecture** : la passerelle authentifie, lit la tête H de `main`, calcule le filtre pour H (section 7), vérifie que l'historique est linéaire depuis la plus ancienne coupure, puis relaie l'opération vers l'adresse épinglée sur H, `http://127.0.0.1:<port>/<dépôt>.git@<H><filtre>.git`, avec le jeton de service. Cette adresse sert la vue de H même si `main` a avancé, et n'annonce que `HEAD` et `refs/heads/_<H>` (scénario 18) : la lecture est donc limitée de fait à un seul commit de `main`. La passerelle construit elle-même la liste des références annoncées au client (`HEAD` et `refs/heads/main` seulement, avec l'identifiant de la vue de H) au lieu de relayer celle de josh, et refuse toute demande d'une autre référence. L'adresse ordinaire, elle, servirait toutes les branches et étiquettes du dépôt amont, et une branche non fusionnée échappe à la coupure dans le temps (scénario 16). Le client ne choisit jamais le filtre (scénario 10).
 
+**Une requête, une tête** : un clone ou un fetch fait plusieurs requêtes HTTP (annonce des références, puis demande des objets), et la passerelle ne garde rien entre elles. Chaque requête relit donc la tête de `main` et calcule sur elle ; si la tête a changé entre deux requêtes d'une même opération, la demande qui ne correspond plus est refusée et le client recommence. Sur un dépôt très actif, un clone peut ainsi échouer ponctuellement (mesure : tâche 6.6).
+
+**Réponses jamais mises en cache** : la même adresse renvoie un contenu différent selon la personne ; toute réponse porte donc `Cache-Control: no-store, private` (aucun navigateur ni intermédiaire ne la garde) et `Vary: Authorization` (la réponse dépend des identifiants envoyés). Adresses servies : page de connexion `/`, retour de connexion `/auth/callback`, points de contrôle `/healthz` et `/ready` (code de réponse seul, détail dans le journal, car ils sont publics), et les trois adresses Git du dépôt ; toute autre adresse reçoit 404.
+
+**josh-proxy durci** : trois réglages Git (`uploadpack.allowAnySHA1InWant`, `allowReachableSHA1InWant`, `allowTipSHA1InWant`) sont remis à faux par variables d'environnement au lancement de josh ; sans cela, il donne n'importe quel objet caché demandé par son identifiant (scénario 12).
+
 **Push** (moyens établis au niveau de josh ; montage dans la passerelle à construire et à prouver, tâche 1) :
 1. La passerelle refuse un push qui porte des options (`-o …`) : elle n'annonce pas cette possibilité au client et n'en transmet jamais à josh, qui exécute `-o force` (écriture forcée qui efface des commits cachés) et `-o base=…` (création de branche) (scénarios 16 et 18).
-2. Elle lit la tête H (commit de base) et prépare un dépôt temporaire qui contient la vue de la personne pour H.
+2. Elle lit la tête H (commit de base) et prépare un dépôt temporaire qui contient la vue de la personne pour H. Ce dépôt est propre au push (dossier à part, accessible au seul processus de la passerelle, aucun objet partagé avec un autre push) et supprimé à la fin quel que soit le résultat. Sur Cloud Run, `/tmp` est en mémoire : chaque dépôt temporaire consomme la mémoire de l'instance.
 3. Elle y fait tourner `git receive-pack` (le programme Git qui reçoit un push) avec un contrôle préalable (`pre-receive`) qui applique la capacité `controle-push` à chaque nouveau commit : seule `refs/heads/main` est acceptée (josh accepterait une autre branche, scénario 16), et un chemin poussé qui est, contient ou est contenu dans un chemin caché est refusé (josh peut écraser un dossier caché, scénario 17).
 4. Si tout passe, elle pousse les commits vers `refs/heads/main` de josh par l'adresse épinglée sur H : josh les écrit avec H pour parent, et refuse si `main` a bougé depuis H, que le commit ajouté soit visible ou caché (scénario 18). Repli si ce montage échoue : obtenir de josh les commits amont reconstruits et les pousser soi-même vers GitHub avec une garde sur la tête.
 5. Elle relit la tête de `main` du dépôt amont pour déterminer le résultat annoncé au client : josh peut déclarer en échec un push qu'il a écrit (scénario 19).
 6. Les filtres utilisés ne déplacent jamais les chemins : les chemins de la vue sont les vrais chemins, le contrôle peut se faire sur la vue.
 
-**Entretien de josh** : josh-proxy `r26.08.28` ajoute un fichier de paquet par clone et deux par push dans son dépôt interne ; au-delà de 32, tout push échoue (le 17e push après un démarrage à vide, à 34 paquets), et l'option `--gc` de josh ne regroupe qu'au démarrage puis toutes les 60 minutes (scénario 19). La passerelle lance avant la limite, en tant qu'utilisateur de josh, la commande vérifiée à chaud (1 paquet ensuite, mêmes identifiants de vue, pushs rétablis, clones simultanés sans erreur) :
+**Entretien de josh** : josh-proxy `r26.08.28` ajoute un fichier de paquet par clone et deux par push dans son dépôt interne ; au-delà de 32, tout push échoue (le 17e push après un démarrage à vide, à 34 paquets), et l'option `--gc` de josh ne regroupe qu'au démarrage puis toutes les 60 minutes (scénario 19). La passerelle lance dès 20 paquets, avec une marge sous la limite, en tant qu'utilisateur de josh et sous un verrou qui l'empêche de coïncider avec la transmission d'un push, la commande vérifiée à chaud (1 paquet ensuite, mêmes identifiants de vue, pushs rétablis, clones simultanés sans erreur). Le regroupement à chaud n'est prouvé que pendant des clones, pas pendant des pushs : d'où le verrou, et le test de pushs simultanés (tâche 7.5).
 
 ```sh
 GIT_ALTERNATE_OBJECT_DIRECTORIES=<dossier de josh>/mirror/objects \
@@ -81,17 +87,19 @@ La variable déclare le miroir de josh comme réserve d'objets ; sans elle, un r
 | D4 | Droits par dossier seulement, `files:` refusé | garder `files:` en corrigeant ses failles | décision n°1, option A : coût et failles documentés ; un sous-dossier en `inherit: false` cache même le nom |
 | D5 | Tout ce que le MVP n'applique pas est refusé à la validation, y compris `push_mode` et `history_on_grant` quelle que soit leur valeur | accepter la seule valeur sans effet | un admin ne doit jamais croire protégé ce qui ne l'est pas ; une clé sans effet n'apporte rien (décisions n°2 et n°3) |
 | D6 | `@all` intégré = toute personne humaine du domaine | garder `.org/groups/all.yaml` | une liste à tenir à jour en double de Google Workspace ; un nouvel arrivant oublié ne voit rien. **Conséquence à valider** : un nouvel arrivant voit tout l'historique des dossiers ouverts à `@all` |
-| D7 | Agents déclarés dans `.org/agents.yaml`, identifiant préfixé `agent-`, jamais couverts par `@all` ni membres d'un groupe | variable d'environnement (banc `tests/idp/`) ; agents dans `@all` ou dans des groupes | les droits restent dans le dépôt, auditables ; le préfixe empêche un humain de prendre l'identité d'un agent ; un agent reçoit ses droits explicitement, par son identifiant. **À valider** |
+| D7 | Agents déclarés dans `.org/agents.yaml`, identifiant préfixé `agent-`, jamais couverts par `@all` ni membres d'un groupe | variable d'environnement (banc `tests/idp/`) ; agents dans `@all` ou dans des groupes | les droits restent dans le dépôt, auditables ; le préfixe empêche un humain de prendre l'identité d'un agent ; un agent reçoit ses droits explicitement, par son identifiant. **Limite** : qui peut obtenir un jeton pour le compte de service devient cet agent ; ce contrôle se fait dans Google Cloud, pas dans git-acl (prérequis de déploiement, section 10) |
 | D8 | `.org/` lisible par toute personne humaine, par aucun agent, modifiable par les seuls super-admins ; clé `owners` des groupes refusée | `.org/` régi par le `.permissions` racine ; propriétaires de groupe | une règle fixe évite qu'un `.permissions` racine expose ou cache `.org/` par accident ; sans propriétaires, une seule règle d'écriture sur `.org/` |
 | D9 | Un seul push = un ensemble de commits contrôlés sur le commit de base, tout ou rien | contrôle commit par commit avec écriture partielle | pas de demi-état dans le dépôt amont ; on ne s'accorde pas un droit pour l'utiliser dans le même push |
 | D10 | Commits de fusion refusés au push ; lecture refusée (503) si `main` en contient après une coupure | accepter les fusions | une branche fusionnée après un octroi montre son contenu antérieur (scénario 06) |
 | D11 | Commits dont les chemins n'ont pas les mêmes lecteurs refusés, sans contournement | option de contournement de `docs/permissions-spec.md` | le message d'un commit mixte est visible en entier de tous les lecteurs de chaque chemin (scénario 03) ; l'option n'a jamais été définie |
-| D12 | Un état des droits invalide au milieu de l'historique est transparent : on y lit un chemin si on le lit dans les états valides précédent et suivant ; sans état valide précédent, aucun droit | « invalide = aucun droit » (voir Q3) | une faute faite sur GitHub puis corrigée ne coupe pas l'accès de tout le monde ; l'historique de `brain/` antérieur à la migration reste invisible |
+| D12 | Un état des droits invalide au milieu de l'historique est transparent : on y lit un chemin si on le lit dans les états valides précédent et suivant ; sans état valide précédent, aucun droit | « invalide = aucun droit » (voir T3) | une faute faite sur GitHub puis corrigée ne coupe pas l'accès de tout le monde ; l'historique de `brain/` antérieur à la migration reste invisible |
 | D13 | Pas de relance automatique d'un push refusé par le dépôt amont | relance courte (3 à 5 essais) de `docs/protocol.md` | concurrence non testée ; la personne refait `git pull --rebase` |
 | D14 | Connexion navigateur sans secret propre : `state`, `nonce` et vérificateur PKCE (valeur secrète qui protège le code de connexion) dans un cookie `__Host-`, `HttpOnly`, `Secure`, `SameSite=Lax` de 10 min | session signée par une clé de la passerelle | aucune clé à gérer ni à faire tourner ; plusieurs instances fonctionnent sans partage |
 | D15 | Journal sans chemins de fichiers | journal avec chemins | un nom de fichier peut être confidentiel ; le code de refus suffit au diagnostic |
 | D16 | Visibilité définie commit par commit (règle de la section 7), sur tous les dossiers qui ont porté un `.permissions` dans l'historique | dossiers à droits propres pris à la tête seulement | sinon supprimer, renommer ou ouvrir un dossier fermé expose tout son passé |
-| D17 | Un seul code (`non-autorise`) et un seul message pour toute écriture non autorisée | codes `hors-vue`, `write-requis`, `admin-requis`, `org` distincts | la différence entre « hors vue » et « write requis » prouvait l'existence d'un dossier caché |
+| D17 | Un seul code (`non-autorise`) et un seul message pour toute écriture non autorisée, qui ne disent ni le rôle ni si le chemin existe ; un seul motif par chemin ; le contrôle des mêmes lecteurs n'a lieu que si le push n'a aucun refus `non-autorise` | codes `hors-vue`, `write-requis`, `admin-requis`, `org` distincts | la différence entre « hors vue » et « write requis » prouvait l'existence d'un dossier caché, comme un motif `lecteurs-differents` ajouté ou non selon le chemin caché. Limite assumée : qui écrit dans un dossier peut tester si un nom caché y existe (section 7) |
+| D24 | Refus amont rendu avec un message fixe ; le journal ne garde que le code | relayer le texte de josh ou de GitHub | ce texte peut contenir le filtre, donc des noms cachés, ou des noms de branches |
+| D25 | Décisions de droits prises par requête HTTP, sur la tête lue par cette requête ; une demande qui ne correspond plus à la tête est refusée | un seul état pour toute une opération Git | une opération fait plusieurs requêtes et la passerelle ne garde aucun état entre elles |
 | D18 | Seule la dernière période d'accès ininterrompu est montrée | montrer toutes les périodes d'accès | conséquence directe de D16 ; un clone d'une période antérieure ne peut plus avancer en rapide (scénario 13) |
 | D19 | Valeurs fixes : tolérance d'horloge 60 s, durée de vie maximale d'un jeton 3600 s ; pas de niveau de journal réglable | variables de réglage | moins de configuration à tester |
 | D20 | Lecture et écriture relayées à josh par l'adresse épinglée sur la tête H du calcul (`@<H>`) | adresse ordinaire, avec relecture de la tête et refus si elle a bougé | josh sert la vue de H et refuse un push si `main` a bougé (scénario 18) : la garde est faite par josh, sans fenêtre entre la vérification et l'écriture ; vérifié aussi avec une coupure dans le temps (scénario 20) |
@@ -114,7 +122,7 @@ La variable déclare le miroir de josh comme réserve d'objets ; sans elle, un r
 
 ## 6. Format des fichiers : exemples complets
 
-Liste normative des champs, types, défauts et refus : capacité `format-permissions`. Voici `brain/` migré au format MVP.
+Liste normative des champs, types, défauts et refus : capacité `format-permissions`. Voici `brain/` migré au format MVP. `brain/` est un jeu de données d'exemple rangé dans ce dépôt ; le dépôt amont réel du premier déploiement reste à désigner (question T6).
 
 ```yaml
 # .org/admins.yaml               (push_mode retiré)
@@ -148,7 +156,7 @@ grants:
 ```
 
 ```yaml
-# company-brain/.permissions      (push_mode retiré)
+# company-brain/.permissions      (push_mode retiré ; "agent-brain": read ajouté)
 version: 2
 grants:
   "@dev": write
@@ -186,7 +194,7 @@ grants:
 
 ### Règle
 
-Un chemin est visible dans un commit pour une identité si et seulement si elle a le droit de le lire dans l'état des droits de ce commit **et** dans tous les états des droits suivants jusqu'à la tête (capacité `vue-filtree`, exigence « Règle de visibilité »). `.org/` est à part : visible dans tous les commits pour un humain, jamais pour un agent.
+Un chemin est visible dans un commit pour une identité si et seulement si elle a le droit de le lire dans l'état des droits de ce commit **et** dans tous les états des droits suivants jusqu'à la tête (capacité `vue-filtree`, exigence « Règle de visibilité »). `.org/` est à part : visible pour un humain à partir du premier état des droits valide de l'historique (pas avant), jamais pour un agent.
 
 ### Algorithme
 
@@ -196,7 +204,7 @@ Un chemin est visible dans un commit pour une identité si et seulement si elle 
 4. **Début de période** de chaque cellule : le plus ancien commit de droits G tel que la cellule est lisible dans tous les états de G à H. Pas lisible à H : jamais visible. Lisible depuis le premier commit : pas de coupure.
 5. **Périodes** : une par début distinct G1 < G2 < … < Gk ; la période i montre les cellules dont le début est ≤ Gi.
 6. **Forme** : `:~(history="no-splice")[:rev(<G1:F0,<G2:F1,…,_:Fk)]`. Se lit : « pour les commits antérieurs à G1, garder F0 ; antérieurs à G2, garder F1 ; … ; pour les autres (`_`), garder Fk » ; `history="no-splice"` empêche josh de recoller l'historique antérieur. Les Gi sont des identifiants de commit complets (40 caractères). F0 vaut `empty` si rien n'est visible avant G1. Sans aucune coupure : Fk seul.
-7. **Expression d'une période** (formes du tableau ci-dessous) : si la cellule racine est visible, `:exclude[…]` des sous-arbres cachés ; sinon, composition `:[…]` des sous-arbres visibles. Un sous-arbre caché qui contient une cellule visible s'écrit `:[::d]:exclude[::d/visible/]` (ré-inclusion à l'intérieur de l'exclusion), et ainsi de suite en descendant. Un chemin caché s'écrit **sans barre finale**, un chemin visible **avec** (D23). `.org/` est ajouté pour un humain, exclu pour un agent.
+7. **Expression d'une période** (formes du tableau ci-dessous) : si la cellule racine est visible, `:exclude[…]` des sous-arbres cachés ; sinon, composition `:[…]` des sous-arbres visibles. Un sous-arbre caché qui contient une cellule visible s'écrit `:[::d]:exclude[::d/visible/]` (ré-inclusion à l'intérieur de l'exclusion), et ainsi de suite en descendant. Un chemin caché s'écrit **sans barre finale**, un chemin visible **avec** (D23). `.org/` est ajouté pour un humain à partir du premier état valide (il compte comme une cellule dont le début de période est ce commit), exclu pour un agent.
 
 Exemple, carole devenue directrice RH au commit G, tout le reste étant visible depuis le premier commit :
 `:~(history="no-splice")[:rev(<G:exclude[::rh/direction],_:nop)]` (`nop` : filtre qui ne change rien).
@@ -238,7 +246,10 @@ Exemple, carole devenue directrice RH au commit G, tout le reste étant visible 
 
 - **Commit mixte fait hors passerelle** : son message est visible de tous les lecteurs de chacun de ses chemins (scénario 03).
 - **Restreindre un dossier ne cache pas les messages passés** : un commit ancien qui touchait le dossier restreint et un dossier encore lisible reste visible, avec son message, dans la vue des anciens lecteurs.
-- **Déplacer un fichier vers un dossier fermé** ne cache pas ses anciennes versions, qui restent à leur ancien chemin dans la vue de leurs lecteurs. Conduite à tenir : placer un contenu confidentiel dans un dossier fermé dès sa création ; sinon considérer qu'il est connu des anciens lecteurs.
+- **Déplacer un fichier vers un dossier fermé** ne cache pas ses anciennes versions, qui restent à leur ancien chemin dans la vue de leurs lecteurs. Le déplacement doit en outre se faire en deux commits (suppression, puis ajout) : en un seul, le contrôle des mêmes lecteurs le refuse. Conduite à tenir : placer un contenu confidentiel dans un dossier fermé dès sa création ; sinon considérer qu'il est connu des anciens lecteurs.
+- **Nom caché devinable par qui écrit dans le dossier** : claire, `write` sur `rh/`, voit son push de `rh/direction/x.md` refusé et celui de `rh/zzz/x.md` accepté ; elle sait donc que `rh/direction` existe. Elle peut même tester sans rien écrire, en ajoutant au push un chemin refusé à coup sûr. C'est inhérent au contrôle des écritures ; le message, lui, ne dit ni le rôle ni si le chemin existe.
+- **Clone qui échoue sur un dépôt très actif** : si `main` change entre deux requêtes d'un même clone, le clone est refusé et doit être relancé (section 3).
+- **Plafond de 100 dossiers à droits propres** : il compte tout l'historique, ne diminue jamais, et un dépassement fait hors passerelle coupe le service jusqu'à une version du produit qui relève la valeur (question T5).
 - **Restreindre un dossier ouvert à `@all`** réécrit l'historique dans le clone de chaque personne qui le lisait (mise à jour forcée).
 - **Groupe inconnu** : le refus `groupe inconnu « x »` permet à un admin de dossier de tester l'existence d'un groupe. Sans effet pour un humain, qui lit `.org/` ; un agent admin d'un dossier pourrait l'utiliser.
 - **Clone partiel et clone superficiel** (scénario 12) : `git clone --filter=blob:none` (ne télécharger les contenus qu'à la demande) n'est pas pris en charge, le serveur l'ignore et fait un clone complet de la vue ; `git clone --depth=1` (seulement le dernier commit) fonctionne.
@@ -261,7 +272,7 @@ Le contrôle du push le calcule dans l'état des droits produit par le commit co
 | 6 | Filtre imposé par le serveur | **dans le MVP** | adresse unique, 404 pour toute syntaxe de filtre ; josh-proxy jamais exposé |
 | 7 | Pas d'entrée `files:` orpheline | **sans objet** | `files:` refusé |
 
-Contrôles ajoutés : branche `main` seule, avance rapide, historique linéaire, écriture sur la tête contrôlée (adresse épinglée), options de push refusées, refus unique `non-autorise`, chemins piégés (nom d'un chemin caché, casse, forme Unicode, liens symboliques, sous-modules), taille d'un push, tout ou rien, refus explicite du dépôt amont, résultat relu dans le dépôt amont.
+Contrôles ajoutés : branche `main` seule, avance rapide, historique linéaire, écriture sur la tête contrôlée (adresse épinglée), options de push refusées, refus unique `non-autorise` et un seul motif par chemin, chemins piégés (nom d'un chemin caché, casse, forme Unicode, liens symboliques, sous-modules), taille d'un push, tout ou rien, refus explicite du dépôt amont, résultat relu dans le dépôt amont.
 
 ## 10. Prérequis de déploiement
 
@@ -271,7 +282,8 @@ Ces points ne dépendent pas du produit ; sans eux, ses garanties ne tiennent pa
 2. **Règle GitHub « historique linéaire »** activée sur `main` (GitHub refuse alors les commits de fusion).
 3. **Jeton de service** limité au seul dépôt amont, en lecture et écriture.
 4. **Client OAuth web Google** (application déclarée chez Google pour la connexion) avec l'adresse de retour `PUBLIC_URL/auth/callback`.
-5. **Comptes de service des agents** : jeton demandé avec l'email inclus (capacité `identite`).
+5. **Comptes de service des agents** : dans un projet Google Cloud de l'entreprise, sans clé exportée, avec une liste nominative des personnes et services autorisés à les utiliser (quiconque peut obtenir un jeton pour le compte devient l'agent, D7) ; jeton demandé avec l'email inclus (capacité `identite`).
+6. **Aucun cache partagé** (proxy d'entreprise, réseau de diffusion) entre les clients et la passerelle qui ignorerait `Cache-Control: no-store, private`.
 
 ## 11. Écarts avec les documents existants
 
@@ -284,27 +296,34 @@ Ces points ne dépendent pas du produit ; sans eux, ses garanties ne tiennent pa
 - **`brain/company-brain/SKILL.md`** : cite `rh/grille-salaires.md` et `push_mode: pr` ; mis à jour avec la migration de `brain/`.
 - **`tests/idp/`** : le banc configure les destinataires par `OIDC_AUDIENCES` (avec un client « ligne de commande » `gitacl-cli`), les agents par `OIDC_SERVICE_ACCOUNTS`, et la tolérance d'horloge par variable ; le MVP fixe les destinataires à `OIDC_CLIENT_ID` + `PUBLIC_URL`, lit les agents dans `.org/agents.yaml` et fixe les durées. Le banc devra suivre (tâche 5.6).
 
-## 12. Questions ouvertes pour la réunion
+## 12. Questions pour la réunion
 
-| # | Question | Recommandation |
-|---|---|---|
-| Q0 | **Cadrage.** La coupure dans le temps à l'octroi (ne rien montrer d'antérieur) porte à elle seule environ la moitié de la complexité du MVP : périodes, historique linéaire imposé, états invalides, réécritures d'historique chez les clients. Elle est faisable (scénarios 06, 07, 13, 14). | la garder. Si le MVP doit encore rétrécir, c'est le premier levier, au prix d'un comportement « donner un droit montre tout l'historique » |
-| Q1 | Langage de la passerelle | **Rust** : garde ouverte la voie `josh-core`, binaire unique, choix déjà inscrit dans `brain/dev/choix-tech.md` (ADR-004, fiche de décision d'architecture). Go ou Node seraient plus rapides à écrire ; Node a servi au banc d'identité |
-| Q2 | Le montage du push (dépôt temporaire, contrôle préalable, transmission à josh par l'adresse épinglée) fonctionne-t-il, y compris à travers une vue coupée dans le temps ? Le moyen de la garde existe dans josh (scénario 18) | le prouver d'abord (tâche 1) ; repli : la passerelle écrit elle-même dans GitHub avec une garde sur la tête |
-| Q3 | État des droits invalide au milieu de l'historique : règle « transparent entre deux états valides » (D12) ou règle plus simple « invalide = aucun droit » ? | garder D12. L'alternative est plus simple à coder mais une faute faite sur GitHub puis corrigée coupe l'accès de tout le monde à cet instant : historique réécrit chez tous les clients |
-| Q4 | Propriétaires de groupe (`owners`) retirés : seuls les super-admins modifient `.org/` (D8) | accepter pour le MVP ; réintroduire en phase 2 si les super-admins deviennent un goulot |
-| Q5 | Préfixe `agent-`, agents hors de `@all` et hors des groupes (D7) | accepter |
-| Q6 | `@all` intégré : un nouvel arrivant voit tout l'historique des dossiers ouverts à tous (D6) | accepter : c'est le sens de « toute l'entreprise » ; pour un historique coupé, utiliser un groupe explicite |
-| Q7 | Restreindre un dossier ouvert réécrit l'historique dans le clone de chacun de ses lecteurs | accepter et le documenter ; conseiller de fermer un dossier dès sa création |
-| Q8 | Limites chiffrées : push de 50 Mo, 100 dossiers à droits propres dans l'historique, 50 périodes par filtre | accepter comme valeurs de départ, à ajuster après mesure (tâches 1.6 et 8.7) |
-| Q9 | Vérifier que l'auteur d'un commit correspond à la personne qui pousse | non au MVP : le journal fait foi ; à revoir avec la phase 2 |
-| Q10 | Commits signés | non garanti au MVP ; ajouter un scénario au banc pour savoir ce que josh-proxy fait de la signature |
-| Q11 | Coût d'un push (récupérer toute la vue dans un dépôt temporaire) et démarrage à froid sur Cloud Run | mesurer pendant le MVP (tâches 1.6 et 8.7) contre le tableau de `docs/roadmap.md` ; cache par instance dans `/tmp` si besoin |
-| Q12 | Pushs concurrents (10 agents en même temps) | ajouter le scénario au banc ; pas de relance automatique au MVP |
-| Q13 | Adresse email réattribuée après un départ | MVP : retirer la personne de `.org/` à son départ ; ensuite : table identifiant ↔ identifiant Google permanent (`sub`) |
-| Q14 | Identités externes ou second domaine (décision n°5, option A) | reporter à un format `version: 3` avec principaux préfixés (`user:` / `group:`) |
-| Q15 | Historique de `brain/` antérieur à la migration invisible pour tous (D12) | accepter ; ou repartir d'un dépôt neuf au lancement |
-| Q16 | Montée de version de josh-proxy (`r26.12.04` est sorti le 8/12/2026) | ne monter qu'après un passage vert du banc `tests/phase0/` avec `STRICT_OBSERVATIONS=1` (tout écart de comportement de josh fait alors échouer le banc) |
+Ce qui est une mesure ou une preuve à faire n'est pas une question : c'est dans `tasks.md` (montage du push : tâche 1 ; coût d'un push et démarrage à froid : 1.6 et 8.7 ; pushs simultanés : 7.5 ; clones qui échouent sur un dépôt très actif : 6.6 ; commits signés : 2.8 ; montée de version de josh : 2.9).
+
+### À trancher en réunion
+
+| # | Question | Option A | Option B | Recommandation |
+|---|---|---|---|---|
+| T1 | Coupure dans le temps à l'octroi | la garder : un nouveau lecteur ne voit rien d'antérieur à son droit. Conséquence : environ la moitié de la complexité du MVP (périodes, historique linéaire imposé, états invalides, historique réécrit chez les lecteurs quand on restreint) | « donner un droit montre tout l'historique » du dossier. Conséquence : MVP nettement plus simple, mais tout ce qui a été écrit avant l'octroi devient lisible | **A** : c'est la promesse centrale, et elle est prouvée faisable (scénarios 06, 07, 13, 14, 20). B reste le premier levier si le MVP doit rétrécir |
+| T2 | Langage de la passerelle | Rust. Conséquence : binaire unique, voie ouverte vers `josh-core` (la bibliothèque de josh), déjà inscrit dans `brain/dev/choix-tech.md` | Go ou Node. Conséquence : plus rapide à écrire (Node a servi au banc d'identité), mais `josh-core` exigerait plus tard une réécriture | **A**, Rust |
+| T3 | État des droits invalide au milieu de l'historique (fichier cassé sur GitHub puis corrigé) | « transparent » : on y garde les droits des états valides qui l'entourent (D12). Conséquence : une faute corrigée ne coupe l'accès de personne | « aucun droit » pendant cet état. Conséquence : plus simple à coder, mais une faute corrigée réécrit l'historique chez tous les lecteurs | **A** |
+| T4 | Groupe `@all` | intégré : toute personne du domaine, sans fichier (D6). Conséquence : un nouvel arrivant voit tout l'historique des dossiers ouverts à tous | fichier `.org/groups/all.yaml` tenu à la main. Conséquence : liste en double de Google Workspace ; un arrivant oublié ne voit rien | **A** ; pour un historique coupé, utiliser un groupe explicite |
+| T5 | Limites chiffrées : push de 50 Mo, 100 dossiers à droits propres, 50 périodes d'accès par personne | les garder comme valeurs de départ. Conséquence : les 100 dossiers comptent **tout l'historique** et ne diminuent jamais : c'est un plafond à vie du dépôt ; s'il est dépassé hors passerelle, le service est coupé jusqu'à une nouvelle version du produit qui relève la valeur | relever tout de suite le plafond de dossiers (par exemple 1 000). Conséquence : moins de risque de blocage, mais performances non mesurées | **A**, en mesurant (tâches 1.6, 8.7) et en surveillant le nombre de dossiers |
+| T6 | Dépôt amont réel du premier déploiement | migrer un dépôt existant. Conséquence : son historique antérieur à la migration est invisible pour tous (D12), `.org/` compris | partir d'un dépôt neuf au lancement. Conséquence : rien d'invisible ni de trompeur ; l'ancien dépôt reste archivé à part | **désigner le dépôt en réunion** ; B si l'historique ancien n'apporte rien, puisqu'il serait invisible de toute façon. `brain/` n'est qu'un jeu de données d'exemple rangé dans ce dépôt |
+| T7 | `web/` (application Next.js publiée sur Vercel), `site/` et `examples/` | supprimer `web/` et retirer ou protéger son déploiement public, supprimer `examples/company-repo/`, mettre `site/` à jour ou le supprimer (décisions n°6 et 7, option A) | garder `web/` comme second service. Conséquence : deux déploiements, et une interface qui décrit un format différent du MVP | **A** ; le sort du déploiement Vercel est une décision d'Antoine |
+
+### À acter sans débat
+
+- **Propriétaires de groupe retirés** : seuls les super-admins modifient `.org/` (D8) ; à réintroduire en phase 2 s'ils deviennent un goulot.
+- **Agents** : préfixe `agent-`, jamais dans `@all` ni dans un groupe, droits donnés par leur identifiant (D7).
+- **Restreindre un dossier ouvert** réécrit l'historique chez ses lecteurs : documenté, avec le conseil de fermer un dossier dès sa création.
+- **Auteur d'un commit** non comparé à la personne qui pousse : le journal fait foi.
+- **Commits signés** : rien n'est garanti au MVP (tâche 2.8).
+- **Email réattribué après un départ** : retirer la personne de `.org/` à son départ ; ensuite, table identifiant ↔ identifiant Google permanent.
+- **Identités externes ou second domaine** : reportés à un format `version: 3`.
+- **Pas de relance automatique** d'un push refusé pour cause de concurrence (D13).
+- **Montée de version de josh-proxy** seulement après un passage vert du banc strict (tâche 2.9).
+- **Go MVP sous condition de la tâche 1** (décision n°8).
 
 ## 13. Traçabilité
 
@@ -313,9 +332,9 @@ Ces points ne dépendent pas du produit ; sans eux, ses garanties ne tiennent pa
 | Capacité | Exigence | Test existant |
 |---|---|---|
 | format-permissions | Fichiers de droits reconnus ; Règles YAML communes ; Types stricts ; Champs d'un fichier .permissions ; Clés non prises en charge au MVP ; Principaux et rôles ; Groupe intégré @all ; Fichier .org/admins.yaml ; Fichiers de groupe ; Fichier .org/agents.yaml ; Nombre de dossiers à droits propres limité | à écrire (tests unitaires du validateur) |
-| format-permissions | Fichiers de droits invalides à la tête de main | à écrire (bout en bout) |
+| format-permissions | Fichiers de droits invalides à la tête de main ; Plafond de dossiers dépassé hors passerelle | à écrire (bout en bout) |
 | resolution-droits | Algorithme de résolution ; Ordre des rôles et rôle le plus fort ; Aucun accès par défaut ; Coupure de l'héritage ; Appartenance aux groupes ; Super-admins ; Droits sur les fichiers .permissions ; Droits sur .org ; Dossier sans admin local ; Ensemble des lecteurs d'un chemin | à écrire (tests unitaires sur `brain/` migré) |
-| resolution-droits | Un seul état de référence par opération | à écrire (bout en bout) |
+| resolution-droits | Un seul état de référence par requête ; Cache de droits indexé par la tête | à écrire (bout en bout ; fréquence des échecs : tâche 6.6) |
 | identite | Seule preuve d'identité acceptée | à écrire (jeton d'accès) |
 | identite | Contrôle de l'émetteur | idp 24, 25 ; émetteur injoignable : à écrire |
 | identite | Clés publiques du fournisseur | idp 16, 21, 22 |
@@ -323,11 +342,11 @@ Ces points ne dépendent pas du produit ; sans eux, ses garanties ne tiennent pa
 | identite | Émetteur et destinataire du jeton | idp 11, 12, 13 |
 | identite | Dates du jeton | idp 8, 9, 10, 28 |
 | identite | Nonce de la connexion navigateur | idp 14 |
-| identite | Email présent et vérifié | idp 5, 6 |
+| identite | Email présent et vérifié | idp 5, 6 ; email en majuscules mis en minuscules : à écrire (tâche 5.6) |
 | identite | Reconnaissance d'un agent | idp 4, 15, 20, 27 (table lue dans une variable, à adapter à `.org/agents.yaml`) ; compte personnel déclaré : à écrire |
 | identite | Jeton d'un agent | à écrire (faux fournisseur seulement) |
-| identite | Reconnaissance d'une personne | idp 1, 2, 3, 7 ; préfixe `agent-` : à écrire |
-| identite | Jeton présenté par git | idp 26 à 29 |
+| identite | Reconnaissance d'une personne | idp 1, 3, 7 ; idp 2 à adapter (il passe par le second client `gitacl-cli`, que le MVP n'accepte plus, tâche 5.6) ; préfixe `agent-` : à écrire |
+| identite | Jeton présenté par git | idp 27 à 29 ; idp 26 à adapter (client `gitacl-cli`, tâche 5.6) |
 | identite | Page de connexion | idp 1 (parcours côté fournisseur) ; page : à écrire |
 | identite | Cookie de connexion | à écrire |
 | identite | Jeton non révocable et renouvellement manuel | à écrire |
@@ -357,12 +376,14 @@ Ces points ne dépendent pas du produit ; sans eux, ses garanties ne tiennent pa
 | controle-push | Chemins proches d'un chemin du dépôt refusés | josh : p0-17 (fichier au nom d'un dossier caché qui l'écrase avec `:exclude[::d/]`, ignoré avec `:exclude[::d]` ; casse : dossier distinct) ; passerelle : refus, à écrire |
 | controle-push | Noms ambigus, liens symboliques et sous-modules refusés | josh : p0-17 (lien symbolique transmis tel quel ; sous-module ignoré en silence, `.gitmodules` transmis) ; passerelle : refus, à écrire |
 | controle-push | Résultat du push relu dans le dépôt amont | josh : p0-19 (push déclaré en échec pourtant écrit) ; passerelle : relecture de la tête, à écrire |
-| controle-push | Tout ou rien ; Historique linéaire ; Droits requis pour écrire ; Validation des fichiers de droits modifiés ; Mêmes lecteurs pour tous les chemins d'un commit ; Refus du dépôt amont ; Messages sans fuite ; Taille des pushs et gros fichiers ; Auteurs non contrôlés | à écrire |
+| controle-push | Variantes de casse d'un chemin existant refusées | josh : p0-17 (casse : dossier distinct) ; passerelle : refus, à écrire |
+| controle-push | Tout ou rien ; Un seul motif par chemin ; Dépôt temporaire isolé ; Historique linéaire ; Droits requis pour écrire ; Nom caché devinable par qui écrit dans le dossier ; Validation des fichiers de droits modifiés ; Mêmes lecteurs pour tous les chemins d'un commit ; Motif des lecteurs différents sans fuite ; Refus du dépôt amont ; Messages sans fuite ; Taille des pushs et gros fichiers ; Auteurs non contrôlés | à écrire |
 | image-deployable | josh-proxy durci | josh : p0-12 (configuration du banc) ; dans l'image : à écrire |
 | image-deployable | Entretien du dépôt interne de josh | josh : p0-19 (échec au 17e push, à 34 paquets ; regroupement à chaud vérifié, mêmes identifiants ; `repack -a -d` sans `--cruft` corrompt) ; passerelle : entretien automatique et plus de 40 pushs de suite sur une instance, à écrire (tâche 8.5) |
+| image-deployable | Regroupement jamais simultané d'un push | josh : p0-19 (regroupement à chaud pendant des clones seulement) ; pendant des pushs : à écrire (tâche 7.5) |
 | image-deployable | Aucun état durable | p0-09, p0-11 (josh seul) ; avec la passerelle : à écrire |
 | image-deployable | Jeton amont confiné | p0-10 (passerelle de démonstration) ; à écrire pour la vraie passerelle |
-| image-deployable | Contenu de l'image ; Processus non privilégié ; Un seul port exposé ; Variables obligatoires ; Variables facultatives ; Erreur de configuration contre panne de réseau ; Point de contrôle de vie ; Point de contrôle de disponibilité ; Journal minimal | à écrire |
+| image-deployable | Contenu de l'image ; Processus non privilégié ; Un seul port exposé ; Variables obligatoires ; Variables facultatives ; Erreur de configuration contre panne de réseau ; Point de contrôle de vie ; Point de contrôle de disponibilité ; Adresses servies ; Aucune mise en cache des réponses ; Journal minimal | à écrire |
 
 ## 14. Risques
 

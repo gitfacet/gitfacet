@@ -9,7 +9,7 @@ Les numéros entre parenthèses renvoient à `tests/phase0/scenarios/NN-…`. Je
 ## ADDED Requirements
 
 ### Requirement: Adresse unique du dépôt
-La passerelle SHALL servir le dépôt à la seule adresse `/<nom>.git`, où `<nom>` est le dernier segment de `UPSTREAM_REPO_URL` sans `.git`. Toute autre adresse, y compris une adresse qui contient une syntaxe de filtre josh (`:/`, `::`, `:[`) et les adresses du service de gros fichiers Git LFS (`/<nom>.git/info/lfs/…`), MUST recevoir HTTP 404, après authentification.
+La passerelle SHALL servir le dépôt à la seule adresse `/<nom>.git`, où `<nom>` est le dernier segment de `UPSTREAM_REPO_URL` sans `.git`. Toute adresse qui commence par `/<nom>.git` sans être l'une des trois adresses Git de l'exigence « Adresses servies » (capacité `image-deployable`), y compris une syntaxe de filtre josh (`:/`, `::`, `:[`) et Git LFS (`/<nom>.git/info/lfs/…`), MUST recevoir HTTP 404 après authentification (HTTP 401 sans jeton valide).
 
 #### Scenario: filtre choisi dans l'adresse (10)
 - **WHEN** alice lance `git clone https://git.acme.test/company-brain.git:/.git` avec un jeton valide
@@ -65,7 +65,7 @@ Un chemin SHALL être visible dans un commit de la vue d'une identité si et seu
 - **AND** aucun commit de `rh/direction/` antérieur à G2 n'est présent : ni contenu de la période G1 à R, ni message d'un commit de G1 à G2 ; un fichier écrit entre R et G2 et toujours présent à G2 apparaît seulement dans son état à G2
 
 ### Requirement: Contenu de la vue
-La vue SHALL contenir les chemins visibles selon la règle de visibilité, à leurs vrais chemins, plus `.org/` dans tous les commits si l'identité est une personne humaine. Elle MUST NOT contenir d'objet d'un chemin non visible : ni contenu, ni nom de fichier ou de dossier, ni message d'un commit qui ne touche que des chemins non visibles.
+La vue SHALL contenir les chemins visibles selon la règle de visibilité, à leurs vrais chemins, plus `.org/` si l'identité est une personne humaine, dans chaque commit à partir du premier état des droits valide de l'historique (capacité `resolution-droits`). Elle MUST NOT contenir d'objet d'un chemin non visible : ni contenu, ni nom de fichier ou de dossier, ni message d'un commit qui ne touche que des chemins non visibles.
 
 #### Scenario: vue de claire (01, 02)
 - **WHEN** claire clone
@@ -90,11 +90,11 @@ Un commit qui modifie au moins un chemin visible SHALL apparaître, réduit à s
 - **THEN** il voit le message « révision salaires et ADR », l'auteur, la date, et seulement le changement de `dev/choix-tech.md`
 
 ### Requirement: Vue servie cohérente avec le calcul des droits
-La vue servie MUST être celle du commit de tête H de `main` qui a servi au calcul du filtre. La passerelle SHALL la demander à josh-proxy par l'adresse épinglée sur H, `<dépôt>.git@<H en 40 caractères><filtre>.git`, qui sert la vue de H même si `main` a avancé et n'annonce que cette tête (scénario 18). Elle MUST NOT servir une tête plus récente avec un filtre calculé sur une tête plus ancienne ; une demande qui ne correspond plus à la tête annoncée est refusée.
+La vue servie par une requête MUST être celle du commit de tête H de `main` lu par cette requête, qui a servi au calcul du filtre (capacité `resolution-droits`, exigence « Un seul état de référence par requête »). La passerelle SHALL la demander à josh-proxy par l'adresse épinglée sur H, `<dépôt>.git@<H en 40 caractères><filtre>.git`, qui sert la vue de H même si `main` a avancé (scénario 18). Elle MUST NOT servir une tête plus récente avec un filtre calculé sur une plus ancienne.
 
 #### Scenario: vue épinglée sur la tête du calcul (18)
-- **GIVEN** la passerelle a lu la tête H1 et calculé le filtre de bob sur H1
-- **WHEN** un commit H2 arrive sur `main` avant que la vue ne soit servie
+- **GIVEN** une requête de bob a lu la tête H1 et calculé le filtre de bob sur H1
+- **WHEN** un commit H2 arrive sur `main` pendant cette requête, avant que la vue ne soit servie
 - **THEN** bob reçoit la vue de H1, avec le même identifiant de tête qu'un clone fait quand `main` valait H1, et rien de H2
 
 #### Scenario: droit retiré pendant un clone
@@ -104,7 +104,7 @@ La vue servie MUST être celle du commit de tête H de `main` qui a servi au cal
 - **AND** elle ne reçoit jamais le contenu de `rh/direction/` modifié après H1
 
 ### Requirement: Aucun objet obtenu par son identifiant
-Une demande d'objet qui n'est pas la tête annoncée de `main` MUST être refusée, même si le demandeur connaît l'identifiant d'un objet caché.
+Une demande d'objet qui n'est pas la tête de la vue calculée par la requête (celle annoncée pour `main`) MUST être refusée, même si le demandeur connaît l'identifiant d'un objet caché.
 
 #### Scenario: demande directe d'un objet caché (12)
 - **GIVEN** bob connaît l'identifiant d'un ancien contenu de `rh/direction/grille-salaires.md` et celui d'un commit du dépôt amont
@@ -123,6 +123,7 @@ Pour la règle de visibilité, dans un état des droits invalide (refusé par la
 - **GIVEN** les commits de `brain/` antérieurs à la migration contiennent `files:` et `push_mode: pr`
 - **WHEN** la passerelle calcule les vues
 - **THEN** ces états ne donnent aucun droit, et chaque vue commence au plus tôt au commit de migration
+- **AND** `.org/` lui aussi n'apparaît qu'à partir du commit de migration
 
 ### Requirement: Avance rapide à l'octroi
 Quand une identité reçoit un droit sur un chemin qu'elle ne lisait pas, un clone existant SHALL avancer en avance rapide : les commits déjà reçus gardent leurs identifiants et `git pull --ff-only` réussit, y compris après plusieurs octrois successifs.
@@ -167,7 +168,7 @@ Le produit MUST NOT prétendre effacer le contenu déjà reçu : après révocat
 Le produit MUST NOT promettre qu'un fichier déplacé vers un dossier fermé cache ses anciennes versions : elles restent, à l'ancien chemin, dans la vue de ceux qui lisaient ce chemin. La documentation SHALL dire la conduite à tenir : considérer ce contenu comme connu des anciens lecteurs, et créer un contenu confidentiel directement dans un dossier fermé ; seule une réécriture de l'historique du dépôt amont, hors produit, retire les anciennes versions du serveur.
 
 #### Scenario: grille déplacée dans rh/direction/
-- **GIVEN** `rh/grille-salaires.md`, lisible par `@all`, est déplacé vers `rh/direction/` au commit M
+- **GIVEN** `rh/grille-salaires.md`, lisible par `@all`, est supprimé au commit M puis recréé sous `rh/direction/` au commit suivant (un déplacement en un seul commit est refusé au push, capacité `controle-push`, exigence « Mêmes lecteurs pour tous les chemins d'un commit »)
 - **WHEN** julien clone
 - **THEN** sa vue contient encore les versions de `rh/grille-salaires.md` antérieures à M, et rien de `rh/direction/`
 

@@ -2,7 +2,7 @@
 
 Définir l'algorithme unique qui donne le rôle effectif d'une identité (personne ou agent) sur un chemin du dépôt, dans un état des droits donné, ainsi que les règles propres au dossier `.org/`, aux fichiers `.permissions` et à l'ensemble des lecteurs d'un chemin. Lecture (capacité `vue-filtree`) et écriture (capacité `controle-push`) utilisent toutes deux cet algorithme.
 
-Termes : un « rôle » vaut `aucun`, `read` (lire), `write` (lire et modifier) ou `admin` (lire, modifier et changer les droits). Un « super-admin » est un identifiant listé dans `.org/admins.yaml`. « Hériter » veut dire qu'un dossier reçoit les droits de ses dossiers parents. L'« état des droits » d'un commit est le contenu de tous ses fichiers de droits (`.org/` et les `.permissions`). Une « opération Git » est un `git clone`, `git fetch` (ou `git pull`) ou `git push` complet, que `git` réalise en plusieurs appels HTTP. Le « commit de base » d'un push est la tête de `main` du dépôt amont (le dépôt GitHub qui fait foi) lue au début du push.
+Termes : un « rôle » vaut `aucun`, `read` (lire), `write` (lire et modifier) ou `admin` (lire, modifier et changer les droits). Un « super-admin » est un identifiant listé dans `.org/admins.yaml`. « Hériter » veut dire qu'un dossier reçoit les droits de ses dossiers parents. L'« état des droits » d'un commit est le contenu de tous ses fichiers de droits (`.org/` et les `.permissions`). Une « opération Git » est un `git clone`, `git fetch` (ou `git pull`) ou `git push` complet, que `git` réalise en plusieurs requêtes HTTP (par exemple l'annonce des références, puis la demande ou l'envoi des objets). Le « commit de base » d'un push est la tête de `main` du dépôt amont (le dépôt GitHub qui fait foi) lue au début de la requête qui reçoit les commits poussés.
 
 Jeu de référence des scénarios : `brain/` migré au format MVP, décrit en entier dans `design.md` (section « Format des fichiers : exemples complets »). En résumé : super-admins `antoine` et `etienne` ; groupes `dev` = {alice, bob}, `rh` = {carole, claire}, `rh-directors` = {carole}, `managers` = {alice, julien} ; agent `agent-brain` ; `/.permissions` donne `@all: read` ; `company-brain/` donne `@dev: write` et `agent-brain: read` ; `dev/` donne `@dev: write` et `alice: admin` ; `rh/` donne `@all: read`, `@rh: write`, `@rh-directors: admin` ; `rh/direction/` (qui contient `grille-salaires.md`) a `inherit: false` et donne `@rh-directors: admin`. Zoé (`zoe`) est une employée du domaine qui ne figure dans aucun fichier.
 
@@ -84,7 +84,7 @@ Un fichier `D/.permissions` SHALL être lisible par toute identité qui a au moi
 - **AND** aucune ne contient `rh/direction/.permissions`, que carole, antoine et etienne voient
 
 ### Requirement: Droits sur .org
-Les `grants` des `.permissions` MUST NOT s'appliquer à `.org/`. `.org/` SHALL être lisible par toute personne humaine authentifiée, dans tous les commits, et jamais par un agent. Seuls les super-admins MUST pouvoir créer, modifier ou supprimer un fichier sous `.org/`.
+Les `grants` des `.permissions` MUST NOT s'appliquer à `.org/`. Dans tout état des droits valide, `.org/` SHALL être lisible par toute personne humaine authentifiée, et jamais par un agent ; dans la vue, il apparaît donc à partir du premier état des droits valide de l'historique, pas avant (capacité `vue-filtree`). Seuls les super-admins MUST pouvoir créer, modifier ou supprimer un fichier sous `.org/`.
 
 #### Scenario: membre qui modifie son propre groupe
 - **WHEN** la passerelle calcule les droits de carole sur `.org/groups/rh.yaml`
@@ -116,8 +116,14 @@ L'ensemble des lecteurs d'un chemin P dans un état des droits SHALL être le co
 - **THEN** `dev/choix-tech.md`, `rh/politique-rh.md` et `.org/groups/rh.yaml` ont tous (vrai, {})
 - **AND** `company-brain/SKILL.md` a (vrai, {agent-brain}) et `rh/direction/grille-salaires.md` a (faux, {antoine, carole, etienne})
 
-### Requirement: Un seul état de référence par opération
-Toutes les décisions de droits d'une opération Git MUST reposer sur un seul commit de tête de `main` : pour une lecture, la tête lue au début, qui clôt l'historique des états des droits (règle de visibilité, capacité `vue-filtree`) ; pour un push, le commit de base, dont l'état des droits sert à tous ses commits. Un cache de droits indexé par l'identifiant de ce commit SHALL être permis, car il ne peut pas être périmé ; aucun autre cache de droits MUST exister.
+### Requirement: Un seul état de référence par requête
+Chaque requête HTTP d'une opération Git MUST lire la tête de `main` du dépôt amont et prendre toutes ses décisions de droits sur cet état : en lecture, elle clôt l'historique des états des droits ; pour la requête qui reçoit un push, c'est le commit de base, valable pour tous les commits poussés. La passerelle ne garde rien entre deux requêtes : si la tête a changé entre deux requêtes d'une même opération, la requête qui ne correspond plus MUST être refusée, et le client recommence.
+
+#### Scenario: tête changée entre deux requêtes d'un clone
+- **GIVEN** la première requête du clone de bob (annonce des références) a lu la tête H1 et annoncé la tête de sa vue de H1
+- **WHEN** un commit H2 qui modifie `dev/` arrive sur `main`, puis la requête suivante (demande des objets) lit H2 et reçoit une demande de la tête de vue de H1
+- **THEN** cette requête est refusée et le clone échoue sans rien écrire chez bob
+- **AND** un nouveau `git clone` de bob réussit sur H2
 
 #### Scenario: révocation effective à l'opération suivante
 - **GIVEN** un super-admin retire carole de `.org/groups/rh-directors.yaml` directement sur GitHub
@@ -129,3 +135,11 @@ Toutes les décisions de droits d'une opération Git MUST reposer sur un seul co
 - **WHEN** elle pousse un premier commit qui ajoute `"claire": admin` dans `rh/.permissions` et un second qui crée `rh/notes.md`
 - **THEN** le push entier est refusé, car son rôle est calculé sur le commit de base pour tous les commits du push
 - **AND** `git push` affiche `remote: git-acl: refusé : rh/.permissions : non-autorise : écriture non autorisée sur ce chemin`
+
+### Requirement: Cache de droits indexé par la tête
+Un cache de droits indexé par l'identifiant du commit de tête lu par la requête SHALL être permis, car il ne peut pas être périmé ; aucun autre cache de droits MUST exister. Sur un dépôt très actif, un clone peut échouer ponctuellement quand la tête change entre ses requêtes ; la fréquence de ces échecs est à mesurer.
+
+#### Scenario: cache réutilisé pour la même tête
+- **GIVEN** la passerelle a calculé les droits de bob sur la tête H1
+- **WHEN** une nouvelle requête de bob lit encore H1
+- **THEN** elle peut réutiliser ce calcul ; si elle lit H2, elle recalcule sur H2

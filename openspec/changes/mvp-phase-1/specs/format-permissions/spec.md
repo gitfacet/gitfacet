@@ -21,6 +21,7 @@ La passerelle SHALL traiter comme fichiers de droits exactement : `.org/admins.y
 - **WHEN** Alice, admin de `dev/`, pousse un fichier `dev/.Permissions`
 - **THEN** le push est refusé avec `remote: git-acl: refusé : dev/.Permissions : format : nom réservé, seul .permissions (en minuscules) est accepté`
 - **AND** la raison est que, sur un poste qui ne distingue pas les majuscules (macOS et Windows par défaut), ce fichier remplacerait le vrai `.permissions`
+- **AND** c'est le seul motif signalé pour ce chemin, même si `dev/.permissions` existe (capacité `controle-push`, exigence « Un seul motif par chemin ») ; dans un dossier où la personne ne peut pas écrire, le seul motif est `non-autorise`
 
 #### Scenario: .permissions à la racine reconnu
 - **GIVEN** le fichier `/.permissions` de `brain/` migré
@@ -191,15 +192,28 @@ Un fichier `.org/groups/<nom>.yaml` SHALL avoir un `<nom>` conforme à l'express
 - **THEN** la validation de format réussit ; c'est le jeton de ce compte qui sera refusé (capacité `identite`)
 
 ### Requirement: Nombre de dossiers à droits propres limité
-Le nombre de dossiers qui ont porté un `.permissions` dans au moins un commit de `main` MUST rester d'au plus 100 (valeur à valider par mesure). Un push qui ferait dépasser ce nombre MUST être refusé avec le code `format` et le message `trop de dossiers à droits propres (100 au plus)`. Si ce nombre est dépassé par un commit fait hors passerelle, la tête est traitée comme invalide (exigence suivante).
+Le nombre de dossiers qui ont porté un `.permissions` dans au moins un commit de `main` MUST rester d'au plus 100 (valeur à valider par mesure). Un push qui ferait dépasser ce nombre MUST être refusé avec le code `format` et le message `trop de dossiers à droits propres (100 au plus)`. Ce nombre compte tout l'historique et ne fait que croître : c'est un plafond pour toute la vie du dépôt (dépassement hors passerelle : exigence suivante).
 
 #### Scenario: cent unième dossier refusé
 - **GIVEN** 100 dossiers ont déjà porté un `.permissions` dans l'historique de `main`
 - **WHEN** Alice pousse un nouveau `dev/projet-x/.permissions`
 - **THEN** le push est refusé avec ce message
 
+#### Scenario: supprimer un .permissions ne libère pas de place
+- **GIVEN** 100 dossiers ont déjà porté un `.permissions`, dont `dev/ancien/`, qui n'en porte plus à la tête
+- **WHEN** Alice pousse un nouveau `dev/projet-x/.permissions`
+- **THEN** le push est refusé avec ce message
+
+### Requirement: Plafond de dossiers dépassé hors passerelle
+Si un commit fait hors passerelle porte à plus de 100 le nombre de dossiers à droits propres, la tête MUST être traitée comme invalide (exigence « Fichiers de droits invalides à la tête de main ») et le rester quel que soit le commit suivant, puisque l'historique ne se réduit pas. Le message des super-admins SHALL dire que seule une version ultérieure du produit, qui relève cette valeur, rétablit le service ; aucune correction directe sur GitHub n'est possible.
+
+#### Scenario: cent unième dossier créé directement sur GitHub
+- **GIVEN** 100 dossiers ont déjà porté un `.permissions`, et un super-admin crée sur GitHub un cent unième `.permissions`, puis le supprime
+- **WHEN** Étienne lance `git pull`
+- **THEN** `git` échoue avec le code HTTP 503 et le message `fichier de droits invalide à la tête de main : trop de dossiers à droits propres (100 au plus) : seule une version du produit qui relève cette limite rétablit le service`
+
 ### Requirement: Fichiers de droits invalides à la tête de main
-Si un fichier de droits invalide se trouve à la tête de `main` (ce qui n'arrive que par un commit fait hors passerelle), la passerelle MUST refuser toute opération Git avec le code HTTP 503 (service indisponible), sans rien servir. Le message MUST être générique pour toute identité qui n'est pas super-admin dans le dernier état valide des droits ; seuls ces super-admins reçoivent le nom du fichier et la raison. La correction se fait directement sur GitHub.
+Si un fichier de droits invalide se trouve à la tête de `main` (ce qui n'arrive que par un commit fait hors passerelle), la passerelle MUST refuser toute opération Git avec le code HTTP 503 (service indisponible), sans rien servir. Le message MUST être générique pour toute identité qui n'est pas super-admin dans le dernier état valide des droits ; seuls ces super-admins reçoivent le nom du fichier et la raison. La correction se fait sur GitHub, sauf pour le plafond de dossiers.
 
 #### Scenario: fichier cassé poussé directement sur GitHub
 - **GIVEN** un super-admin a poussé directement sur GitHub un `rh/direction/.permissions` contenant `files:`

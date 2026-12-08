@@ -155,7 +155,7 @@ Pour toute opération Git, la passerelle SHALL lire le jeton dans le mot de pass
 - **THEN** le clone réussit avec l'identité `bob`
 
 ### Requirement: Page de connexion
-`GET /` SHALL envoyer une personne non connectée vers le fournisseur par le parcours « code d'autorisation avec PKCE ». Au retour, la passerelle MUST vérifier `state`, échanger le code avec le vérificateur PKCE, vérifier le jeton, puis afficher l'identifiant, l'heure d'expiration, le jeton et la commande de clone, avec `Cache-Control: no-store` (le navigateur ne garde pas la page).
+`GET /` SHALL envoyer une personne non connectée vers le fournisseur par le parcours « code d'autorisation avec PKCE ». Au retour, la passerelle MUST vérifier `state`, échanger le code avec le vérificateur PKCE, vérifier le jeton, puis afficher l'identifiant, l'heure d'expiration, le jeton et la commande de clone, avec `Cache-Control: no-store, private` (ni le navigateur ni un intermédiaire ne garde la page ; capacité `image-deployable`).
 
 #### Scenario: connexion réussie (1)
 - **GIVEN** alice ouvre `https://git.acme.test/` et se connecte avec son compte `alice@acme.test`
