@@ -199,9 +199,9 @@ Dans cet arbre (jeu de données de référence [`brain/`](../brain/)) :
 
 ---
 
-## 4. Garde-fous `pre-receive` obligatoires côté proxy
+## 4. Garde-fous obligatoires côté proxy
 
-Chaque `git push` passe par ces contrôles atomiques **avant** tout `unapply` ou push vers GitHub. Les rôles sont toujours calculés sur le **commit de base**, avant le changement : on ne peut pas s'accorder un droit et l'utiliser dans le même push.
+Chaque `git push` passe par ces contrôles atomiques **avant** tout `unapply` ou push vers GitHub. josh-proxy n'offre pas ce contrôle : un push vers un chemin hors de la vue n'est pas refusé mais **ignoré en silence** (le client voit un push réussi et son clone diverge ; banc `tests/phase0/`, scénario 05). La passerelle doit donc recevoir le push elle-même, appliquer ces contrôles, puis le transmettre à josh ; ce montage reste à construire. Les rôles sont toujours calculés sur le **commit de base**, avant le changement : on ne peut pas s'accorder un droit et l'utiliser dans le même push.
 
 1. **Vérification de rôle par chemin :**
    - Fichier ordinaire modifié ou supprimé → rôle `write` ou `admin` sur **ce fichier** (rôle effectif, surcharges `files:` comprises).
@@ -221,12 +221,16 @@ Chaque `git push` passe par ces contrôles atomiques **avant** tout `unapply` ou
    - Rejet de tout `.permissions` ou `.org/groups/*.yaml` invalide : YAML cassé, clé inconnue, rôle inconnu, groupe inexistant, `files:` avec `version: 1`, clé `files` contenant `/`, un glob, un dossier, `.permissions`, `.` ou `..`.
    - Rejet d'une auto-exclusion : suppression du dernier admin de `.org/admins.yaml`, ou entrée `files.<nom>` en `inherit: false` sans aucun `admin` (hors super-admins).
 5. **Frontière de confidentialité des messages de commit :**
-   - Si un commit touche des chemins dont les **ensembles de lecteurs diffèrent**, le proxy rejette par défaut (ou exige un flag explicite), pour qu'un message de commit sensible ne fuite jamais vers la zone la plus large. Exemples : `skills/` + `hr/private/`, ou `rh/politique-rh.md` + `rh/grille-salaires.md`. La règle s'applique au niveau fichier.
+   - Si un commit touche des chemins dont les **ensembles de lecteurs diffèrent**, le proxy rejette par défaut (ou exige un flag explicite), pour qu'un message de commit sensible ne fuite jamais vers la zone la plus large. Raison : josh montre un commit mixte dans la vue de quiconque voit une partie de ses chemins, avec son message, son auteur et sa date complets (scénario 03). Exemples : `skills/` + `hr/private/`, ou `rh/politique-rh.md` + `rh/grille-salaires.md`. La règle s'applique au niveau fichier.
 6. **Évaluation en lecture seule de la vue (`josh-core`) :**
-   - Un utilisateur ne peut jamais choisir son filtre URL : le proxy injecte le filtre compilé à partir de son identité authentifiée.
+   - Un utilisateur ne peut jamais choisir son filtre URL : le proxy injecte le filtre compilé à partir de son identité authentifiée. josh ne doit donc jamais être joignable directement, puisque le filtre se choisit dans l'URL (scénario 10).
+   - Le filtre `:pin` n'est jamais émis : il renvoie le dépôt complet, non filtré (scénario 06).
 7. **Pas d'entrée `files:` orpheline :**
    - Dans le commit poussé, chaque clé `files.<nom>` doit désigner un fichier existant.
    - Conséquence voulue : **renommer, déplacer ou supprimer un fichier qui a une entrée explicite oblige à modifier `.permissions` dans le même push**, donc à être `admin` de ce fichier (contrôle n° 1). Un renommage ne peut pas faire perdre une restriction en silence.
+8. **Pas de demande d'objet par identifiant :**
+   - josh-proxy tel que livré force trois réglages git (`uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant`, `uploadpack.allowTipSHA1InWant`) qui autorisent un client à demander n'importe quel objet par son identifiant, même absent de sa vue. Un identifiant de fichier ne dépend que de son contenu : quiconque y a eu accès un jour le connaît.
+   - Les trois réglages sont remis à faux par les variables d'environnement `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` et `GIT_CONFIG_VALUE_n` du conteneur josh. Vérifié par le scénario 12 : l'objet caché est alors refusé. Le push fonctionne toujours avec ces réglages (tous les scénarios tournent sur ce josh durci, dont les pushs des scénarios 04 et 07).
 
 ---
 
@@ -256,14 +260,17 @@ DENY (aucun rôle)
 À chaque mise à jour de `HEAD` (uniquement si un epoch `.permissions` / `.org/` a changé) :
 
 1. Résoudre pour l'utilisateur `u` l'ensemble des **chemins visibles** à `HEAD` (préfixes de dossiers et fichiers isolés), avec leurs exclusions.
-2. Pour chaque chemin visible `P`, parcourir les epochs en arrière depuis `HEAD` pour obtenir `birth_commit(u, P)` et `prev = parent(birth_commit)`. Les entrées `files:` vivent dans `.permissions` : l'index des epochs ne change pas.
+2. Pour chaque chemin visible `P`, parcourir les epochs en arrière depuis `HEAD` pour obtenir `birth_commit(u, P)`. Les entrées `files:` vivent dans `.permissions` : l'index des epochs ne change pas.
 3. Émettre le filtre natif Josh :
    - Dossier visible : `::P/`. Fichier partagé seul (dossier invisible) : `::P` (sélection d'un fichier).
-   - Si `history_on_grant: none` et `birth_commit` postérieur à la racine : `:rev(<=prev:empty)[...]` autour du chemin.
-   - Sous-dossier caché `P/private/` : `:exclude[::P/private/]`. Fichier caché `P/f.md` : `:exclude[::P/f.md]`. Le `.permissions` d'un dossier invisible est exclu avec lui.
-   - Envelopper dans `:~(history="no-splice")[ ... ]` (pour les chemins en `none`).
+   - Plusieurs chemins : `:[::a/,::b/]`.
+   - Sous-dossier caché `P/private/` : `:[…]:exclude[::P/private/]`. Fichier caché `P/f.md` : `:exclude[::P/f.md]`. Le `.permissions` d'un dossier invisible est exclu avec lui.
+   - Si `history_on_grant: none` et `birth_commit` postérieur à la racine : un seul `:rev` au premier niveau, avec une période par octroi, chacune portant le filtre **complet** de la période, le tout enveloppé dans `no-splice`. Pour un droit sur `rh/` accordé au commit `G` à un utilisateur qui voyait déjà `company-brain/` :
+     `:~(history="no-splice")[:rev(<G:[::company-brain/],_:[::company-brain/,::rh/])]`
+     Deux octrois successifs : `:rev(<G1:[F0],<G2:[F1],_:[F2])`. `G` est l'identifiant complet de 40 caractères ; la première règle qui correspond l'emporte et `_` vaut pour tous les autres commits. `:rev` placé dans une composition `:[...]` donne un dépôt vide ; sans `no-splice`, josh greffe l'historique antérieur du chemin et le fait fuir (scénarios 06 et 07).
+   - Limite : la coupure n'est sûre que sur un historique linéaire. Une branche commencée avant `G` et fusionnée après fait apparaître son contenu antérieur (scénario 06).
 
-> **Note sur les droits `read` :** un chemin en `read` est inclus dans le filtre de lecture `josh-core`, et bloqué en écriture par le contrôle n° 1 du `pre-receive` au `git push`.
+> **Note sur les droits `read` :** un chemin en `read` est inclus dans le filtre de lecture `josh-core`, et bloqué en écriture par le contrôle n° 1 du §4 au `git push`.
 
 ---
 

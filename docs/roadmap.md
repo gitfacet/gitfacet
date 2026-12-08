@@ -13,14 +13,17 @@
 
 **Objectif :** lever les 3 risques techniques réels sur un dépôt GitHub de test avant d'écrire l'UI.
 
-- [ ] **Test 1 — Roundtrip `josh-core` sur `:rev(<=M2:empty)` + `no-splice` :**
-  - Vérifier sur `M1..M7` (Alice, Bob, Carole, commit mixte `M2`) que :
-    1. Le partage à `M3` fait un **fast-forward pur** (`A1`/`A2` intacts) sans historique `< M3`.
-    2. Le `git push` d'Alice après `M3` (à travers `:rev(<=M2:empty)` + `no-splice`) réussit en roundtrip SHA identique.
-    3. La révocation à `M6` retire `bob.md` de `M3..M6` et que `git fetch --filter=blob:none` ne transfère que quelques Ko.
-- [ ] **Test 2 — Cold start serverless (0 cache externe) :**
+**État au 8 décembre 2026.** Banc `tests/phase0/` (12 scénarios sur un vrai josh-proxy `r26.08.28`, version épinglée dans `tests/phase0/versions.env`), lancé avec le faux fournisseur d'identité par `tests/run.sh`.
+
+- [x] **Test 1 — Roundtrip `josh-core` sur `:rev` + `no-splice` :**
+  - Filtre vérifié pour un droit accordé au commit `G` : `:~(history="no-splice")[:rev(<G:[::company-brain/],_:[::company-brain/,::rh/])]` (règles d'écriture : `permissions-spec.md` §6). La forme `:rev(<=SHA:empty)` prévue au départ est refusée par josh.
+    1. Le partage fait un **fast-forward pur** sans historique antérieur (scénario 06).
+    2. Le `git push` à travers la vue coupée réussit, avec le même identifiant de commit côté client et côté serveur (scénarios 04 et 07).
+    3. Révocation : un clone existant reçoit une mise à jour forcée et ne télécharge que quelques centaines d'octets (356 o, scénario 08). Le clone partiel `--filter=blob:none` n'est pas pris en charge par josh (scénario 12).
+  - Constats à intégrer au MVP : durcissement de josh contre la demande d'objets par identifiant, push hors vue ignoré en silence par josh (le contrôle doit être fait par la passerelle), coupure sûre seulement sur un historique linéaire (`permissions-spec.md` §4 et §6).
+- [ ] **Test 2 — Cold start serverless (0 cache externe) :** mesuré seulement en local : 0,59 s pour le premier clone après démarrage à vide, sur un dépôt de 47 Mo et 250 commits, en réseau Docker (scénario 11). Ce n'est pas une mesure Cloud Run. Reste à mesurer sur Cloud Run ou Fly avec GitHub réel :
   - Déployer un conteneur minimal sur **Google Cloud Run** (ou Fly scale-to-zero) devant un repo GitHub simulé (50 Mo / 1 000 commits puis 200 Mo / 3 000 commits) et mesurer : temps de cold start `/tmp`, latence warm `pull`/`push`, pic RAM.
-- [ ] **Test 3 — Concurrence `main` :**
+- [ ] **Test 3 — Concurrence `main` (reste à faire) :**
   - Vérifier le retry court côté proxy quand 10 agents poussent simultanément sur des dossiers disjoints vers GitHub.
 
 **Seuils visés** (hypothèses à mesurer par le test 2 ; ce tableau est la seule référence chiffrée des documents) :

@@ -31,7 +31,7 @@ flowchart TB
     AUTH["1. Connexion OpenID Connect (OIDC) avec Google Workspace<br/>(protocole standard « Se connecter avec Google »)<br/>5 variables d'env · identité utilisateur"]
     PERM["2. Compilateur .permissions<br/>.org/groups/*.yaml + **/.permissions<br/>→ birth_commit(user, path)"]
     JOSH["3. Moteur josh-core<br/>Vues filtrées réversibles + unapply()<br/>SHAs par vue + :rev() + no-splice"]
-    GUARD["4. Garde-fous pre-receive<br/>read / write / admin · inherit:false<br/>retry automatique sur main"]
+    GUARD["4. Contrôle du push par la passerelle<br/>read / write / admin · inherit:false<br/>retry automatique sur main"]
     UI["5. Front-end Web embarqué<br/>Arborescence · gestion users/droits<br/>(direct sur main en Phase 1 · PRs en Phase 2)"]
     TMP["/tmp éphémère en RAM/disque<br/>(uniquement le temps de vie de l'instance,<br/>0 € au repos, 0 cache externe à opérer)"]
     AUTH --> PERM --> JOSH
@@ -45,7 +45,7 @@ flowchart TB
   end
 
   A -->|"git clone / pull / push"| AUTH
-  B -->|"git clone --depth=1 --filter=blob:none"| AUTH
+  B -->|"git clone --depth=1"| AUTH
   C -->|"HTTPS (git ou navigateur)"| AUTH
   A -.->|"git push"| GUARD
   JOSH <-->|"Git Smart HTTP"| GH
@@ -73,7 +73,7 @@ ORG_DOMAIN=my-company.com
 1. **Company-as-Code dans un seul repo GitHub :** les fichiers, `skills`, users, groupes (`.org/groups/*.yaml`) et droits (`**/.permissions`) vivent tous dans le même dépôt Git privé. **Zéro PostgreSQL, zéro cache externe.**
 2. **Moteur de vues réversibles (`josh-core`, projet [`josh-project/josh`](https://github.com/josh-project/josh)) :** chaque utilisateur reçoit une chaîne de SHAs de commits Git **100 % valides**, projetée à la volée. Au `git push`, `josh-core` inverse le filtre (`unapply`) pour réinjecter atomiquement le commit sur GitHub avec roundtrip SHA bit-à-bit identique.
 3. **Sémantique d'historique stricte (`birth_commit`) :**
-   - **Partage à `T10` :** le dossier apparaît à `T10` **sans exposer les brouillons `< T10`** (mode `no-splice` par défaut ; option `history_on_grant: full` pour le code, prévue en Phase 3). **Fast-forward pur, zéro réécriture.**
+   - **Partage à `T10` :** le dossier apparaît à `T10` **sans exposer les brouillons `< T10`** (grâce à l'option `no-splice` de josh, à demander explicitement dans chaque filtre : par défaut, josh greffe l'historique antérieur du dossier et le fait fuir ; option `history_on_grant: full` pour le code, prévue en Phase 3). **Fast-forward pur, zéro réécriture.**
    - **Révocation à `T15` :** le dossier disparaît du présent **et** de l'historique local (`T10..T15`), **sans re-télécharger les blobs inchangés** des autres dossiers.
    - **Ré-accès à `T20` :** réapparaît à `T20` en **fast-forward pur**, sans voir `T15..T19`.
 4. **MVP ultra-focalisé :** écriture directe sur `main` + résolution de conflits Git en Phase 1 (comme Notion) ; Change Requests / PRs dans le front-end en Phase 2 ; gros fichiers (LFS / S3 / Drive sous ACL) en Phase 3.
@@ -84,12 +84,14 @@ ORG_DOMAIN=my-company.com
 
 | Ressource | Contenu |
 |---|---|
-| **[`site/index.html`](site/index.html)** | **Site web interactif autonome** (zéro dépendance, ouvrir directement dans un navigateur) : schémas SVG, **simulateur interactif `M1..M7`** (Alice / Bob / Carole / GitHub Maître, mode `none` vs `full`, SHAs et filtre Josh compilé en direct), testeur `explain`, protocole commande par commande et roadmap serverless. Illustratif seulement : le site est resté au format `.permissions` v1 (sans `files:`), et c'est [`docs/permissions-spec.md`](docs/permissions-spec.md) qui fait foi. |
+| **[`site/index.html`](site/index.html)** | **Site web interactif autonome** (zéro dépendance, ouvrir directement dans un navigateur) : schémas SVG, **simulateur interactif `M1..M7`** (Alice / Bob / Carole / GitHub Maître, mode `none` vs `full`, SHAs et filtre Josh compilé en direct), testeur `explain`, protocole commande par commande et roadmap serverless. Illustratif seulement : le site est resté au format `.permissions` v1 (sans `files:`), et c'est [`docs/permissions-spec.md`](docs/permissions-spec.md) qui fait foi pour le format, sauf sur le périmètre du MVP où `openspec/` prime (voir plus bas). |
 | **[`docs/architecture.md`](docs/architecture.md)** | Architecture serverless (Cloud Run / Fly vs AWS Lambda, `/tmp` éphémère, upgrades zéro coupure), modèle mathématique $\text{Visible}(C, u, \text{HEAD})$, optimisation `birth_commit`, trace `M1..M5`. |
-| **[`docs/permissions-spec.md`](docs/permissions-spec.md)** | Spécification complète de `.org/admins.yaml`, `.org/groups/*.yaml` et `**/.permissions`, rôles `read`/`write`/`admin`, **surcharges par fichier (`files:`, format v2)**, algorithme de résolution, garde-fous `pre-receive` et compilation `josh-core`. Schéma : [`docs/permissions.schema.json`](docs/permissions.schema.json). |
+| **[`docs/permissions-spec.md`](docs/permissions-spec.md)** | Spécification complète de `.org/admins.yaml`, `.org/groups/*.yaml` et `**/.permissions`, rôles `read`/`write`/`admin`, **surcharges par fichier (`files:`, format v2)**, algorithme de résolution, garde-fous du push et compilation `josh-core`. Schéma : [`docs/permissions.schema.json`](docs/permissions.schema.json). |
 | **[`docs/protocol.md`](docs/protocol.md)** | Spécification protocole commande par commande : `clone`, `add`, `commit`, `worktree`, `pull` (normal / partage / révocation), `push`, `merge`, `rebase`, `cherry-pick`, et gros fichiers en phase 3. |
 | **[`docs/roadmap.md`](docs/roadmap.md)** | Feuille de route MVP serverless sur le périmètre **`skills`**, PoC Phase 0 (validation cold start + `:rev`/`no-splice`/`unapply`) puis Phase 1 (MVP), Phase 2 (Change Requests UI) et Phase 3 (gros fichiers). |
 | **[`docs/decisions-a-trancher.md`](docs/decisions-a-trancher.md)** | **Points ouverts à trancher (sync 9 déc.)** : revue sécurité/architecture suite à la PR #1 (`files:`, `push_mode`, `web/` vs 1 Docker, hygiène repo, Go Phase 0). |
+| **[`tests/`](tests/)** | Bancs de test : hypothèses josh sur un vrai josh-proxy (`tests/phase0/`) et vérification des jetons d'identité face à un faux fournisseur (`tests/idp/`). Commande unique : `tests/run.sh`. |
+| **[`openspec/`](openspec/)** | La proposition `openspec/changes/mvp-phase-1/` définit le périmètre du MVP ; en cas d'écart sur le MVP, elle prime sur `docs/`, qui décrivent la vision des phases 1 à 3. |
 | **[`brain/`](brain/)** | Dossier de test « Company Brain » (entreprise fictive Acme) : skill `company-brain/`, `rh/` (politique RH, grille de salaires restreinte par fichier), `dev/` (ADR), `.org/` et `.permissions` v2. |
 | **[`web/`](web/)** | App Next.js minimale, déployée sur Vercel ([git-acl-web.vercel.app](https://git-acl-web.vercel.app)). |
 | **[`examples/company-repo/`](examples/company-repo/)** | Arborescence exemple complète d'un dépôt Company-as-Code (`.org/`, `skills/`, `hr/`, `hr/private/`, `users/`). |

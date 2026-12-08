@@ -670,12 +670,12 @@
           <rect x="30" y="64" width="214" height="86" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-width="1.2"/>
           <text x="44" y="88" fill="var(--text)" font-size="14" font-weight="700">Alice · Mac / Claude Code</text>
           <text x="44" y="108" fill="var(--muted)" font-size="12">Vue : alice/ + skills/</text>
-          <text x="44" y="128" fill="var(--green)" font-size="11" font-family="monospace">--filter=blob:none · rebase</text>
+          <text x="44" y="128" fill="var(--green)" font-size="11" font-family="monospace">git clone · pull --rebase</text>
 
           <rect x="30" y="168" width="214" height="86" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-width="1.2"/>
           <text x="44" y="192" fill="var(--text)" font-size="14" font-weight="700">Bob · Sandbox éphémère</text>
           <text x="44" y="212" fill="var(--muted)" font-size="12">Vue : bob.md + skills/</text>
-          <text x="44" y="232" fill="var(--accent)" font-size="11" font-family="monospace">--depth=1 --filter=blob:none</text>
+          <text x="44" y="232" fill="var(--accent)" font-size="11" font-family="monospace">git clone --depth=1</text>
 
           <rect x="30" y="272" width="214" height="86" rx="10" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-width="1.2"/>
           <text x="44" y="296" fill="var(--text)" font-size="14" font-weight="700">Carole · Admin RH / Web UI</text>
@@ -704,7 +704,7 @@
 
           <rect x="328" y="248" width="388" height="64" rx="10" fill="var(--bg-elev)" stroke="var(--accent)" stroke-width="1.5"/>
           <text x="344" y="272" fill="var(--accent)" font-size="14" font-weight="700">4. Moteur josh-core (josh-project/josh)</text>
-          <text x="344" y="294" fill="var(--text)" font-size="12">apply() / unapply() · :rev(&lt;=M:empty) · no-splice · SHAs par vue</text>
+          <text x="344" y="294" fill="var(--text)" font-size="12">apply() / unapply() · :rev(&lt;G:…,_:…) · no-splice · SHAs par vue</text>
 
           <rect x="328" y="326" width="388" height="50" rx="10" fill="var(--bg-code)" stroke="var(--border-strong)" stroke-dasharray="5 4" stroke-width="1.2"/>
           <text x="344" y="347" fill="var(--muted)" font-size="12" font-weight="600">/tmp éphémère uniquement (0 cache externe · 0 volume · 0 € idle)</text>
@@ -932,16 +932,16 @@ grants:
           <div class="grid-2">
             <div>
               <h3>Poste durable (Mac / Linux / IDE)</h3>
-              <pre><code>git clone --filter=blob:none \
+              <pre><code>git clone \
   https://git.my-company.com/company-brain.git
 git config pull.rebase true</code></pre>
               <p style="font-size: 14px; color: var(--muted); margin-top: 10px;">
-                Ne télécharge que les commits/arbres filtrés et les blobs de <code>HEAD</code>. Les blobs d'historique ancien ne sont récupérés à la demande que lors d'un <code>git show</code> historique.
+                Ne télécharge que les commits, arbres et fichiers de la vue filtrée. Le clone partiel <code>--filter=blob:none</code> n'est pas pris en charge : josh l'ignore.
               </p>
             </div>
             <div>
               <h3>Sandbox éphémère (Agent IA / conteneur)</h3>
-              <pre><code>git clone --depth=1 --filter=blob:none \
+              <pre><code>git clone --depth=1 \
   https://git.my-company.com/company-brain.git</code></pre>
               <p style="font-size: 14px; color: var(--muted); margin-top: 10px;">
                 Télécharge uniquement l'état autorisé à <code>HEAD</code> (quelques Mo, 1–2 s). Aucun nettoyage local nécessaire à la révocation : la sandbox meurt en fin de session.
@@ -1087,7 +1087,7 @@ git cherry-pick origin/feat/bob   # ou git merge / rebase</code></pre>
           <div><span class="badge b-blue">Phase 0 · 3–5 jours</span></div>
           <h3>PoC technique <code>josh-core</code> + Cloud Run</h3>
           <ul>
-            <li>Valider le roundtrip <code>git push</code> à travers <code>:rev(&lt;=M2:empty)</code> + <code>no-splice</code> sur le scénario <code>M1..M7</code>.</li>
+            <li>Valider le roundtrip <code>git push</code> à travers <code>:rev(&lt;M3:…,_:…)</code> + <code>no-splice</code> sur le scénario <code>M1..M7</code>.</li>
             <li>Mesurer le cold start réel sur Cloud Run / Fly (0 cache externe, <code>/tmp</code> éphémère) sur un repo <code>skills</code> de 50–200 Mo.</li>
             <li>Vérifier le retry automatique sur <code>main</code> avec 10 pushes disjoints simultanés.</li>
           </ul>
@@ -1322,7 +1322,7 @@ git cherry-pick origin/feat/bob   # ou git merge / rebase</code></pre>
         files.push({ path: 'bob.md', birth: isFull ? 'M1 (full)' : 'M3 (3333)', access: 'read' });
         filter = isFull
           ? ':[ ::alice/, ::bob.md ]   # avec greffe merge à M3 (défaut Josh)'
-          : ':~(history="no-splice")[\n  ::alice/,\n  :rev(<=2222:empty)[::bob.md]\n]';
+          : ':~(history="no-splice")[\n  :rev(<3333:[::alice/],\n       _:[::alice/,::bob.md])\n]';
 
         if (stepIdx === 2) {
           statusText = isFull
@@ -1330,7 +1330,7 @@ git cherry-pick origin/feat/bob   # ou git merge / rebase</code></pre>
             : 'Fast-forward pur a2a2 → a3a3 : A1 et A2 gardent exactement leurs SHAs ; bob.md apparaît sans ses brouillons M1/M2.';
           explain = isFull
             ? 'Mode full : A1 (a1a1) et A2 (a2a2) ne changent PAS. Josh insère un merge commit A3 greffant H1→H2 (noter que M2 apparaît en A2 pour alice/ et en H2 pour bob.md).'
-            : 'Mode none (défaut) : :rev(<=2222:empty) exclut bob.md de M1 et M2 → A1 (a1a1) et A2 (a2a2) sont intacts. A3 pose simplement l\'état de bob.md au-dessus de A2.';
+            : 'Mode none (défaut) : :rev(<3333:…) n\'inclut bob.md qu\'à partir de M3, donc l\'exclut de M1 et M2 → A1 (a1a1) et A2 (a2a2) sont intacts. A3 pose simplement l\'état de bob.md au-dessus de A2.';
         } else if (stepIdx === 3) {
           statusText = 'Fast-forward pur : Alice voit désormais les commits de Bob sur bob.md.';
           explain = 'A4 s\'enchaîne normalement après A3. Le blob de bob.md a le même SHA-1 chez Bob, Alice et GitHub.';
@@ -1369,10 +1369,10 @@ git cherry-pick origin/feat/bob   # ou git merge / rebase</code></pre>
         files.push({ path: 'bob.md', birth: isFull ? 'M1 (full)' : 'M7 (7777)', access: 'read' });
         filter = isFull
           ? ':[ ::alice/, ::bob.md ]   # greffe historique bob.md à M7'
-          : ':~(history="no-splice")[\n  ::alice/,\n  :rev(<=6666:empty)[::bob.md]\n]';
+          : ':~(history="no-splice")[\n  :rev(<7777:[::alice/],\n       _:[::alice/,::bob.md])\n]';
         explain = isFull
           ? 'En mode full, la greffe ré-attache l\'historique complet de bob.md en 2e parent de A7 sans réécrire A1, A2 ni A5\'.'
-          : 'Grâce à l\'intersection continue (birth_commit = M7 → :rev(<=6666:empty)), A1, A2 et A5\' ne bougent pas et Alice ne voit rien de ce qui s\'est passé pendant la coupure M6.';
+          : 'Grâce à l\'intersection continue (birth_commit = M7 → :rev(<7777:…)), A1, A2 et A5\' ne bougent pas et Alice ne voit rien de ce qui s\'est passé pendant la coupure M6.';
       }
 
       return { nodes, sideBranch, statusBadge, statusText, files, filter, explain };

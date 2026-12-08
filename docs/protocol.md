@@ -8,12 +8,12 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 
 | Commande | Côté client | Côté serveur (`git-acl` serverless) | Poids réseau typique |
 |---|---|---|---|
-| `git clone` | Standard (`--filter=blob:none`, et `--depth=1` en sandbox) | Connexion OpenID Connect (OIDC, « Se connecter avec Google ») avec Google Workspace → `birth_commit` → `upload-pack` filtré depuis GitHub | Quelques Mo en sandbox (1–2 s) |
+| `git clone` | Standard (`--depth=1` en sandbox) | Connexion OpenID Connect (OIDC, « Se connecter avec Google ») avec Google Workspace → `birth_commit` → `upload-pack` filtré depuis GitHub | Quelques Mo en sandbox (1–2 s) |
 | `git add` / `commit` / `worktree` / `stash` | 100 % local, offline | Aucun appel | 0 o |
 | `git pull` (normal) | Standard (`pull.rebase true`) | `have G_old` → deltas filtrés | Quelques Ko (fast-forward) |
 | `git pull` (partage `T10`) | Standard | `G1..G9` intacts → envoie `G10` + blobs du dossier partagé | Taille du nouveau dossier (fast-forward) |
-| `git pull` (révocation `T15`) | `pull --rebase` + GC local sur poste durable | `have G9` (et `have G14` si instance chaude) → renvoie métadonnées `G10'..G15'` sans re-télécharger les blobs anciens | Quelques Ko avec `--filter=blob:none` |
-| `git push` | Standard (direct sur `main` en Phase 1) | `pre-receive` ACLs → `unapply` → retry sérialisé vers GitHub | Quelques Ko |
+| `git pull` (révocation `T15`) | `pull --rebase` + GC local sur poste durable | `have G9` (et `have G14` si instance chaude) → renvoie métadonnées `G10'..G15'` sans re-télécharger les blobs anciens | Quelques centaines d'octets (356 o mesurés, `tests/phase0/` scénario 08) |
+| `git push` | Standard (direct sur `main` en Phase 1) | Contrôle des droits par la passerelle → `unapply` → retry sérialisé vers GitHub | Quelques Ko |
 | `git merge` / `rebase` / `cherry-pick` | Standard (par branche distante pour le travail d'un collègue) | Projection des branches distantes dans l'espace de SHAs de l'utilisateur | Quelques Ko |
 
 ---
@@ -23,15 +23,15 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 ### `git clone`
 - **Poste durable (Mac / Linux / IDE) :**
   ```bash
-  git clone --filter=blob:none https://git.my-company.com/company-brain.git
+  git clone https://git.my-company.com/company-brain.git
   git config pull.rebase true
   ```
-  Télécharge uniquement les commits/arbres filtrés et les blobs de `HEAD`. Les anciens blobs ne sont téléchargés à la demande que lors d'un `git show` historique.
+  Télécharge les commits, arbres et fichiers de la vue filtrée uniquement. Le clone partiel (`--filter=blob:none`, qui ne télécharge les anciens fichiers qu'à la demande) **n'est pas pris en charge** : josh l'ignore (« filtering not recognized by server ») et fait un clone complet de la vue. Le permettre exigerait d'autoriser la demande d'objets par identifiant, ce qui rouvre une fuite (`permissions-spec.md` §4, contrôle n° 8 ; scénario 12).
 - **Sandbox éphémère (Agent IA / conteneur jetable) :**
   ```bash
-  git clone --depth=1 --filter=blob:none https://git.my-company.com/company-brain.git
+  git clone --depth=1 https://git.my-company.com/company-brain.git
   ```
-  Télécharge uniquement l'état autorisé à `HEAD` (~quelques Mo, 1–2 s). Aucune purge locale nécessaire à la révocation : la sandbox meurt en fin de session.
+  Télécharge uniquement l'état autorisé à `HEAD` (~quelques Mo, 1–2 s). `--depth=1` fonctionne à travers josh (scénario 12). Aucune purge locale nécessaire à la révocation : la sandbox meurt en fin de session.
 
 ---
 
@@ -50,7 +50,7 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 
 #### B. Ajout d'un droit à `T10` (partage d'un dossier `hr/`)
 1. `birth_commit(u, hr/)` vaut `M10`.
-2. Pour `M1..M9`, `:rev(<=M9:empty)[::hr/]` exclut toujours `hr/` → les SHAs **`G1..G9` sont strictement inchangés**.
+2. Le filtre devient `:~(history="no-splice")[:rev(<M10:[F],_:[F,::hr/])]`, où `F` est le filtre précédent de l'utilisateur et `M10` l'identifiant complet du commit : pour `M1..M9`, `hr/` reste exclu → les SHAs **`G1..G9` sont strictement inchangés**.
 3. Le proxy envoie `G10` (parent = `G9`) + uniquement les blobs de `hr/` à `M10`.
 4. **Fast-forward pur (`G9 → G10`), zéro réécriture, zéro re-téléchargement des autres dossiers.**
 
@@ -59,8 +59,8 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 2. Les commits `G10'..G15'` prennent de nouveaux SHAs (sans `hr/`), tandis que **`G1..G9` restent intacts**.
 3. **Pourquoi on NE re-télécharge PAS 2 Go :**
    - `have G9` est toujours reconnu (même après un cold start serverless où `/tmp` est neuf !) → tout l'historique `T1..T9` est sauté.
-   - Si l'instance est chaude, `have G14` fait également reconnaître tous les blobs/arbres inchangés entre `T10` et `T15` ; et avec `--filter=blob:none`, aucun blob historique n'est de toute façon re-téléchargé.
-   - Seuls les quelques Ko d'objets commits + arbres racines `G10'..G15'` transitent.
+   - Si l'instance est chaude, `have G14` fait également reconnaître tous les blobs/arbres inchangés entre `T10` et `T15`.
+   - Seuls les quelques objets commits + arbres racines `G10'..G15'` transitent (mesuré : 4 objets, 356 octets ; scénario 08).
 4. **Côté poste durable :**
    - `origin/main` fait un *forced update* (`+ G14...G15'`). Avec `pull.rebase true`, Git 2.38+ recale proprement les éventuels commits locaux non poussés.
    - Pour purger physiquement les anciens objets `hr/` du `.git/objects` local (conservés par le reflog par défaut), un hook/helper léger déclenché sur signal serveur exécute :
@@ -73,7 +73,7 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 sequenceDiagram
   participant C as Client (Alice)
   participant P as git-acl (Docker serverless)
-  Note over C: Possède G1..G14 (--filter=blob:none)
+  Note over C: Possède G1..G14
   Note over P: Révocation hr/ à M15 → G10'..G15' (sans hr/)
   C->>P: git fetch (have G14, have G9)
   Note over P: G1..G9 intacts ; blobs ops/ et skills/ ont les MÊMES SHAs
@@ -85,7 +85,7 @@ sequenceDiagram
 
 ### `git push` — direct sur `main` (Phase 1) et concurrence
 
-1. **Contrôles `pre-receive` :** droits `write`/`admin` par chemin (surcharges par fichier `files:` comprises, cf. `permissions-spec.md`), protection `.org/groups/`, protection des enfants cachés `inherit: false` (`403` sur suppression/renommage parent), validation YAML.
+1. **Contrôles avant écriture, par la passerelle :** josh-proxy n'en offre pas, et ignore en silence un push vers un chemin hors de la vue (le client voit un push réussi et son clone diverge ; scénario 05). La passerelle reçoit donc le push elle-même, le contrôle, puis le transmet à josh (montage à construire). Contrôles : droits `write`/`admin` par chemin (surcharges par fichier `files:` comprises, cf. `permissions-spec.md`), protection `.org/groups/`, protection des enfants cachés `inherit: false` (`403` sur suppression/renommage parent), validation YAML.
 2. **`unapply` + retry vers GitHub :**
    - Le proxy récupère le dernier `refs/heads/main` sur GitHub et applique les commits filtrés d'Alice par-dessus (préservant tous les chemins hors de sa vue).
    - **Équipes disjointes au même instant :** si Bob (équipe `hr`) a poussé 200 ms avant Alice (équipe `ops`), GitHub rejette le 1er essai en non-fast-forward ; le proxy **réessaie automatiquement** (3–5 essais courts) car `filter(new_main, alice)` vaut toujours `G_old` → **transparent pour Alice**.

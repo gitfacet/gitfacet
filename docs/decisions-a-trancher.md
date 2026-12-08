@@ -2,6 +2,8 @@
 
 Revue de la PR #1 (`d4a3976`) avant de démarrer l'implémentation Phase 0 / Phase 1. Chaque point résume le constat vérifié dans le dépôt, les options et la recommandation par défaut.
 
+Les recommandations ci-dessous sont reprises comme proposition dans `openspec/changes/mvp-phase-1/`, à valider.
+
 ---
 
 ## P0 — Sécurité & sémantique `.permissions`
@@ -80,10 +82,10 @@ Revue de la PR #1 (`d4a3976`) avant de démarrer l'implémentation Phase 0 / Pha
 ---
 
 ### 8. Go immédiat sur le PoC technique Phase 0 (`josh-core` + cold start)
-- **Constat :** le dépôt a ~2 850 lignes (hors fichier de verrouillage `web/package-lock.json`) de specs/schémas/scaffold, mais **0 ligne de test `josh-core`**. Le seul vrai risque de faisabilité reste :
-  1. Le roundtrip `git push` (`unapply`) à travers `:rev(<=M2:empty)` + `no-splice` (et `:exclude[::fichier]` si `files:` est retenu).
-  2. Le temps de cold start réel sur Cloud Run / Fly sans cache externe (repo de test 50–200 Mo).
-  3. Le volume réseau réel d'un `git fetch` post-révocation (`have` + `--filter=blob:none`).
+- **Constat (mis à jour le 8 décembre 2026) :** au moment de la revue, le dépôt n'avait **aucune ligne de test `josh-core`**. Depuis, le banc `tests/phase0/` existe (12 scénarios sur un vrai josh-proxy, commande `tests/run.sh`) ; résultats détaillés dans la section Phase 0 de [`roadmap.md`](roadmap.md). Les trois risques de départ :
+  1. Le roundtrip `git push` (`unapply`) à travers `:rev` + `no-splice` (et `:exclude[::fichier]` si `files:` est retenu) : **vérifié**, avec une syntaxe de filtre différente de celle prévue (scénarios 05, 06, 07).
+  2. Le temps de cold start réel sur Cloud Run / Fly sans cache externe (repo de test 50–200 Mo) : **mesuré seulement en local**, reste à faire sur Cloud Run ou Fly.
+  3. Le volume réseau réel d'un `git fetch` post-révocation : **vérifié**, quelques centaines d'octets (scénario 08). Le clone partiel `--filter=blob:none` n'est pas pris en charge par josh (scénario 12).
 - **Action proposée :**
   - [ ] Geler les ajouts de spec/UI tant que les **3 tests Phase 0** ne sont pas validés par un petit repo/script exécutable sur `brain/`.
 - **Décision :** _à trancher_

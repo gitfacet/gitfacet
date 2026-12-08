@@ -26,8 +26,8 @@ flowchart LR
     OIDC["1. Connexion OIDC<br/>avec Google Workspace (5 env vars)"]
     UI["Front-end Web<br/>Arbo · users · .permissions"]
     COMP["2. Compilateur ACL<br/>.org/ + **/.permissions<br/>→ birth_commit(u, path)"]
-    PRE["3. pre-receive Guards<br/>read / write / admin<br/>inherit:false · retry main"]
-    CORE["4. Moteur josh-core (Rust)<br/>apply() / unapply()<br/>:rev(&lt;=M:empty) · no-splice"]
+    PRE["3. Contrôle du push<br/>(reçu par git-acl, avant josh)<br/>read / write / admin<br/>inherit:false · retry main"]
+    CORE["4. Moteur josh-core (Rust)<br/>apply() / unapply()<br/>:rev(&lt;G:…,_:…) · no-splice"]
     TMP["/tmp éphémère (RAM/NVMe)<br/>Chaud tant que l'instance vit<br/>Détruit au scale-to-zero"]
     OIDC --> COMP --> CORE
     OIDC --> PRE --> CORE
@@ -81,12 +81,17 @@ Conséquence directe : **visibilité et identité sont couplées**.
 ### Ce que `josh-core` (projet `josh-project/josh`) fournit déjà
 1. **Filtrage incrémental à la volée :** projection d'un sous-ensemble de chemins en vrai graphe Git sans jamais altérer le repo maître.
 2. **Réversibilité (`unapply`) :** inversion du filtre au `git push` pour réinjecter atomiquement les commits clients dans le monorepo sur GitHub.
-3. **Coupure temporelle et contrôle de greffe :** opérateurs natifs `:rev(...)` et `:~(history="no-splice")[...]` (`no-splice` est couvert dans `josh-project/josh` par `tests/filter/history_no_splice.t` ; la forme `:rev(<=SHA:empty)` utilisée ici est une hypothèse non vérifiée, à valider par les tests de Phase 0 en cours d'écriture sous `tests/phase0/`).
+3. **Coupure temporelle et contrôle de greffe :** opérateurs natifs `:rev(...)` et `:~(history="no-splice")[...]`. La construction utilisée (section 4) est **vérifiée** par le banc `tests/phase0/` (josh-proxy `r26.08.28`) : rien d'antérieur à l'octroi n'est visible, un clone existant avance en rapide (scénario 06), le push fonctionne à travers la vue coupée (scénario 07), et les identifiants de commit restent les mêmes après un redémarrage à vide de josh (scénario 09).
+
+**Précautions de déploiement vérifiées (scénarios 06, 10, 12) :**
+- josh-proxy tel que livré autorise à demander n'importe quel objet par son identifiant (réglages git `uploadpack.allowAnySHA1InWant`, `allowReachableSHA1InWant`, `allowTipSHA1InWant` forcés à vrai) : un fichier caché s'obtient alors à travers n'importe quelle vue, par exemple par quelqu'un qui y a eu accès un jour et connaît son identifiant. Les trois réglages doivent être remis à faux par variables d'environnement `GIT_CONFIG_*` (voir `permissions-spec.md` §4).
+- josh ne doit jamais être joignable directement : le filtre se choisit dans l'URL, seule la passerelle doit pouvoir l'imposer.
+- Le filtre `:pin` ne doit pas être utilisé : il renvoie le dépôt complet, non filtré.
 
 ### Ce que `git-acl` construit au-dessus de `josh-core`
 1. **Connexion OIDC avec Google Workspace** + mappage identité → filtre forcé (aucun accès direct au repo GitHub privé ni choix libre du filtre URL).
 2. **Compilateur `.org/groups/*.yaml` + `**/.permissions` → filtre Josh** (calcul des `birth_commit` par utilisateur).
-3. **Garde-fous `pre-receive`** (rôles `read`/`write`/`admin`, protection des groupes, interdiction de supprimer un dossier contenant un enfant caché `inherit: false`, retry automatique sur `main`).
+3. **Contrôle du push avant écriture** (rôles `read`/`write`/`admin`, protection des groupes, interdiction de supprimer un dossier contenant un enfant caché `inherit: false`, retry automatique sur `main`). josh-proxy n'en fournit pas : un push vers un chemin hors de la vue est **ignoré en silence** (le client voit un push réussi et son clone diverge, scénario 05). La passerelle doit donc recevoir le push elle-même, le contrôler, puis le transmettre à josh ; ce montage reste à construire.
 4. **Front-end Web embarqué** pour parcourir les fichiers, gérer les utilisateurs/groupes et éditer `.permissions` (commits directs sur `main` par les admins en Phase 1 ; Change Requests en Phase 2).
 
 ---
@@ -113,13 +118,12 @@ On n'évalue **jamais** les permissions sur chaque commit de contenu :
 2. Une marche arrière sur $E_k \dots E_0$ donne **`birth_commit(u, p)`** = premier commit du dernier intervalle d'accès continu jusqu'à `HEAD` (ou `None`).
 3. Sur une branche linéaire `main` :
    $$p \in \text{Visible}(C, u, \text{HEAD}) \iff \text{birth\_commit}(u, p) \neq \text{None} \;\land\; C \ge \text{birth\_commit}(u, p)$$
-4. Ce résultat se compile directement en filtre natif `josh-core` :
+4. Ce résultat se compile directement en filtre natif `josh-core` (exemple : Alice voit `alice/` depuis toujours et reçoit `bob.md` au commit `M3`) :
    ```josh
-   :~(history="no-splice")[
-     ::alice/,
-     :rev(<=M2:empty)[::bob.md]
-   ]
+   :~(history="no-splice")[:rev(<M3:[::alice/],_:[::alice/,::bob.md])]
    ```
+   `M3` s'écrit avec son identifiant complet de 40 caractères. La première règle qui correspond l'emporte (`<M3` : les commits antérieurs à `M3` ; `_` : tous les autres), chaque période porte son filtre **complet**, et `:rev` doit rester au premier niveau, jamais dans une composition `:[...]` (sinon josh renvoie un dépôt vide). Deux octrois successifs s'écrivent `:rev(<G1:[F0],<G2:[F1],_:[F2])`. Sans `no-splice`, josh greffe l'historique antérieur du chemin et le fait fuir (scénario 06).
+5. **Limite : historique linéaire seulement.** Une branche commencée avant l'octroi et fusionnée après fait apparaître son contenu antérieur à l'octroi, messages compris (scénario 06, variante consignée). La coupure n'est sûre que si `main` reste linéaire pour les chemins concernés.
 
 ---
 
@@ -154,7 +158,7 @@ sequenceDiagram
   Note over Alice: HEAD local = A4 (a4a4…) ↔ M4 (4444…)
   Alice->>Alice: git commit (modifie alice/doc.md) → A5 (a5a5…)
   Alice->>Proxy: git push origin main (a4a4… → a5a5…)
-  Proxy->>Proxy: pre-receive : vérifie write(alice, alice/doc.md) + garde-fous
+  Proxy->>Proxy: contrôle du push (par la passerelle, avant josh) : vérifie write(alice, alice/doc.md) + garde-fous
   Proxy->>GH: fetch latest main (ex. M4bis sur bob.md)
   Note over Proxy: filter(M4bis, alice) == a4a4… (inchangé !)
   Proxy->>Proxy: unapply(A5 sur arbre complet de M4bis) → M5 (5555…)<br/>même auteur, date, message
