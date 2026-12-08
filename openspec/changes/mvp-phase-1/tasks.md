@@ -1,0 +1,102 @@
+## 0. Déjà fait
+
+- [x] 0.1 Banc josh (josh-proxy : serveur qui calcule les vues filtrées) `tests/phase0/` : 19 scénarios sur josh-proxy `r26.08.28` épinglé par digest (empreinte de version), dont le durcissement des trois réglages `uploadpack.*` (scénario 12)
+- [x] 0.2 Banc d'identité `tests/idp/` : 29 cas verts, vérificateur de référence `tests/idp/verifier.mjs`, faux fournisseurs fait main et `navikt/mock-oauth2-server` 7.0.1
+- [x] 0.3 Formes de filtre : période sans accès `<G:empty` et dernière période seulement (scénario 13), « tout sauf » par `:exclude[…]` seul, aussi avec coupure (scénario 14), dossier ouvert dans un dossier fermé et ré-inclusion imbriquée (scénario 15) ; table dans `design.md` section 7
+- [x] 0.4 Branches et étiquettes (scénario 16) : josh sert toutes les références à travers une vue ; fuite d'une branche non fusionnée malgré la coupure ; `@refs/heads/main` limite la lecture, pas l'écriture
+- [x] 0.5 Noms piégés (scénario 17) : un fichier au nom d'un dossier caché l'écrase si l'exclusion porte une barre finale ; règle « exclusion sans barre finale » ; casse, lien symbolique, sous-module
+- [x] 0.6 Vue épinglée et garde au push (scénario 18) : adresse `@<commit de 40 caractères>` ; push par cette adresse refusé si `main` a bougé ; faille `-o force`
+- [x] 0.7 Limite des paquets (scénario 19) : échec au 17e push, push « en échec » pourtant écrit, regroupement à chaud vérifié, commande interdite identifiée
+
+## 1. Preuve du montage du push et de la garde sur la tête (bloquant)
+
+Les moyens sont établis au niveau de josh (tâches 0.6 et 0.7) ; reste à les construire dans la passerelle et à les prouver de bout en bout.
+
+- [ ] 1.1 Ajouter au banc `tests/phase0/` une passerelle minimale qui reçoit un push dans un dépôt temporaire rempli avec la vue, applique un contrôle préalable (`pre-receive`, programme lancé par Git avant d'accepter un push) et transmet les commits à josh par l'adresse épinglée sur la tête H lue au début du push
+- [ ] 1.2 Vérifier : push accepté arrivé au bon chemin, aucune divergence, résultat amont renvoyé au client (y compris un refus amont), à travers une vue simple et une vue coupée dans le temps (comme les scénarios 04 et 07) ; c'est la première fois que l'adresse épinglée est combinée à `:rev`
+- [ ] 1.3 Vérifier : un refus du contrôle préalable n'écrit rien dans le dépôt amont et affiche les lignes `remote: git-acl: refusé : …` dans `git push`
+- [ ] 1.4 Écriture liée à la tête contrôlée : **établi au niveau de josh** (scénario 18 : push par l'adresse épinglée sur H refusé si `main` a bougé, commit ajouté visible ou caché). Reste : le faire par la passerelle, et vérifier qu'un commit arrivé pendant le push donne le refus `amont` sans rien écrire. Repli seulement si ce montage échoue : la passerelle pousse elle-même vers le dépôt amont avec une garde sur la tête
+- [ ] 1.5 Lecture liée à la tête du calcul : **établi au niveau de josh** (scénario 18 : l'adresse épinglée sert la vue de H même si `main` a avancé, et n'annonce qu'une référence). Reste : relais par la passerelle avec réécriture de l'annonce en `HEAD` et `refs/heads/main`, à travers une vue coupée dans le temps
+- [ ] 1.6 Mesurer le coût d'un push (récupération de la vue) sur le dépôt de ~50 Mo du scénario 11 ; décider d'un cache par instance dans `/tmp` si besoin
+- [ ] 1.7 Conclure (on continue ou on s'arrête) sur le montage et la garde ; en cas d'échec, documenter le repli avant d'aller plus loin
+- [ ] 1.8 Résultat relu : provoquer un échec de josh après écriture (limite des paquets, scénario 19) et vérifier que la passerelle annonce le push réussi d'après la tête amont
+
+## 2. Scénarios du banc josh
+
+- [x] 2.1 Scénario 16 : branches et étiquettes annoncées par josh-proxy
+- [x] 2.2 Scénario 17 : fichier portant le nom d'un dossier caché, variantes de casse, lien symbolique, sous-module
+- [x] 2.3 Scénario 18 : vue liée à un commit amont précis, garde contre une tête amont qui a bougé, `-o force`
+- [x] 2.4 Scénario 19 : limite des 32 fichiers de paquet et remède
+- [ ] 2.5 Scénario de bout en bout de la règle de visibilité : filtres calculés par l'algorithme de `design.md` section 7 pour un dossier fermé supprimé, son `.permissions` supprimé, renommé, ouvert (`inherit: false` → `true`), et octroi → révocation → nouvel octroi ; vérifier qu'aucune ancienne version n'est visible ; ré-inclusion sur trois niveaux ; formes des scénarios 14 et 15 rejouées avec des exclusions sans barre finale
+- [ ] 2.6 Scénario : un état des droits invalide puis corrigé ne coupe pas la période d'accès (`design.md` D12)
+
+## 3. Format et validation des fichiers de droits
+
+- [ ] 3.1 Choisir le langage de la passerelle (question ouverte Q1, recommandation Rust) et créer le squelette du projet
+- [ ] 3.2 Lecteur YAML 1.2 (format texte des fichiers de droits) strict : document unique, 64 Kio au plus, sans ancres, alias, étiquettes ni clés en double, booléens `true` et `false` seulement, valeurs nulles refusées
+- [ ] 3.3 Validateurs de `.permissions`, `.org/admins.yaml`, `.org/groups/<nom>.yaml`, `.org/agents.yaml` selon `specs/format-permissions/spec.md`, avec les messages exacts
+- [ ] 3.4 Contrôles de cohérence : groupes cités existants, groupe supprimé encore utilisé, `all.yaml` réservé, agents préfixés `agent-` et absents des groupes, au moins un super-admin, 100 dossiers à droits propres au plus
+- [ ] 3.5 Tests unitaires : chaque scénario de `format-permissions`, et les fichiers actuels de `brain/` refusés avec le bon message
+
+## 4. Résolution des droits
+
+- [ ] 4.1 Algorithme de rôle sur un état des droits (super-admins, héritage, `inherit: false`, rôle le plus fort, aucun accès par défaut)
+- [ ] 4.2 Règles de `.org/` (lecture humains seulement, écriture super-admins seulement) et des `.permissions` (lecture si `read` sur le dossier)
+- [ ] 4.3 Ensemble des lecteurs d'un chemin (`specs/resolution-droits/spec.md`)
+- [ ] 4.4 Tests unitaires : tous les scénarios de `resolution-droits` sur `brain/` migré
+
+## 5. Identité
+
+- [ ] 5.1 Porter les 18 contrôles de `tests/idp/verifier.mjs` dans la passerelle, avec la configuration `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `PUBLIC_URL`, `ORG_DOMAIN`, les durées fixes (60 s, 3600 s) et la table d'agents lue dans `.org/agents.yaml`
+- [ ] 5.2 Refuser les humains dont l'identifiant commence par `agent-`, et les agents hors `.gserviceaccount.com` quand l'émetteur est Google
+- [ ] 5.3 Lecture du jeton dans le mot de passe HTTP Basic (identifiant et mot de passe envoyés par `git`), réponse 401 (non authentifié) avec `WWW-Authenticate`
+- [ ] 5.4 Page de connexion : redirection vers le fournisseur (code d'autorisation avec PKCE, protection standard contre le vol du code), cookie `__Host-` `HttpOnly` `Secure` `SameSite=Lax` de 10 min pour `state`, `nonce` et vérificateur, page de résultat en `Cache-Control: no-store`
+- [ ] 5.5 Émetteur injoignable : processus en vie, `/ready` en 503, nouvelles tentatives
+- [ ] 5.6 Adapter `tests/idp/` à la configuration du MVP (destinataires = `OIDC_CLIENT_ID` + `PUBLIC_URL`, agents dans `.org/agents.yaml`, durées fixes) et le faire tourner contre la passerelle réelle
+- [ ] 5.7 Documenter l'obtention d'un jeton d'agent (`gcloud auth print-identity-token --audiences=<PUBLIC_URL> --include-email`, ou serveur de métadonnées avec `format=full`) ; le vérifier contre le vrai Google dès qu'un compte de service de test existe
+
+## 6. Lecture (vue filtrée)
+
+- [ ] 6.1 Lecture de la tête H de `main` et des états des droits de l'historique à chaque opération Git ; cache autorisé seulement s'il est indexé par l'identifiant de H
+- [ ] 6.2 Calcul des dossiers à droits propres de tout l'historique, des cellules, des débuts de période et du filtre (`design.md` section 7), avec la règle des états invalides (D12)
+- [ ] 6.3 Relais vers josh-proxy local avec le jeton de service, par l'adresse épinglée sur H (`<dépôt>.git@<H><filtre>.git`) ; exclusions écrites sans barre finale ; adresse unique `/<nom>.git`, 404 sinon (LFS compris) ; liste des références construite par la passerelle (`HEAD` et `refs/heads/main` seulement)
+- [ ] 6.4 Refus 503 si un fichier de droits est invalide à la tête (message détaillé aux seuls super-admins), si `main` contient une fusion après la plus ancienne coupure, ou au-delà de 50 périodes ; refus 403 si la vue est vide
+- [ ] 6.5 Tests de bout en bout : tous les scénarios de `vue-filtree`
+
+## 7. Push (contrôle avant écriture)
+
+- [ ] 7.1 Montage et garde retenus à la tâche 1 ; commit de base = tête amont lue au début du push ; écriture par l'adresse épinglée, vers `refs/heads/main` seulement
+- [ ] 7.2 Contrôles : options de push refusées (capacité non annoncée, aucune option transmise à josh), branche, avance rapide, historique linéaire, droits requis, chemins piégés (nom d'un chemin caché, casse, forme Unicode, liens symboliques, sous-modules), format, mêmes lecteurs, taille (50 Mo) ; tout ou rien
+- [ ] 7.3 Messages de refus au format `remote: git-acl: refusé : <chemin> : <code> : <explication>`, 20 lignes au plus ; un seul message `non-autorise` pour toute écriture non autorisée ; aucun nom de chemin, groupe ou fichier que la personne ne peut pas lire
+- [ ] 7.4 Relais du refus amont (code `amont`), sans relance automatique
+- [ ] 7.5 Tests de bout en bout : tous les scénarios de `controle-push` ; scénario de 10 pushs simultanés (question ouverte Q12)
+- [ ] 7.6 Résultat annoncé au client déterminé en relisant la tête de `main` du dépôt amont, jamais d'après le seul code de retour de josh
+
+## 8. Image
+
+- [ ] 8.1 Image unique amd64 et arm64 (processeurs Intel/AMD et ARM) : passerelle + josh-proxy `r26.08.28` par digest, images de base par digest, utilisateur non administrateur, système de fichiers en lecture seule hors `/tmp`
+- [ ] 8.2 josh-proxy lancé sur `127.0.0.1` seulement avec les trois réglages durcis par variables `GIT_CONFIG_*` (variables que Git lit comme des réglages)
+- [ ] 8.3 Lecture et validation de la configuration au démarrage (6 variables obligatoires, 2 facultatives) : arrêt sur erreur de configuration, attente sur panne de réseau ; messages sans secret
+- [ ] 8.4 `/healthz` et `/ready` selon `specs/image-deployable/spec.md`
+- [ ] 8.5 Entretien du dépôt interne de josh-proxy avec la commande vérifiée par le scénario 19 (`design.md` section 3), lancée avant 32 fichiers de paquet ; jamais `git repack -a -d` sans `--cruft` ; test : plus de 40 pushs de suite sur une même instance
+- [ ] 8.6 Journal JSON (texte structuré), une ligne par opération, sans jeton, contenu, chemin ni message de commit
+- [ ] 8.7 Mesure sur Cloud Run (hébergement de conteneurs de Google) : démarrage à froid, lecture et push à chaud, sur 50 puis 200 Mo, comparée au tableau de `docs/roadmap.md`
+
+## 9. Bout en bout
+
+- [ ] 9.1 Banc qui réunit l'image, un dépôt amont protégé et le faux fournisseur d'identité fait main (cas négatifs, rotation de clés) et `navikt/mock-oauth2-server` (parcours navigateur)
+- [ ] 9.2 Rejouer `brain/` migré avec alice, bob, carole, claire, julien, zoé, etienne, antoine et `agent-brain`, et vérifier le tableau de traçabilité de `design.md` section 13 ; mettre à jour chaque ligne « à écrire »
+
+## 10. Mise en conformité des données et des documents
+
+- [ ] 10.1 Migrer `brain/` **directement sur GitHub, en un seul commit, par un super-admin** (la passerelle refuse toute opération tant que la tête est au format actuel) : retirer `files:`, `push_mode` et `owners`, supprimer `.org/groups/all.yaml`, ajouter `antoine` à `.org/admins.yaml`, créer `.org/agents.yaml`, déplacer `rh/grille-salaires.md` dans `rh/direction/` avec son `.permissions` (`design.md` section 6), et mettre à jour `brain/company-brain/SKILL.md` (qui cite `rh/grille-salaires.md` et `push_mode: pr`)
+- [ ] 10.2 Aligner `docs/permissions.schema.json` (profil MVP plus strict, ou note qui renvoie à la spec) et vérifier que les `.permissions` de `brain/` migré y restent valides
+- [ ] 10.3 Aligner `docs/permissions-spec.md`, `docs/architecture.md`, `docs/protocol.md`, `docs/roadmap.md` et `README.md` sur les écarts de `design.md` section 11, après la réunion
+- [ ] 10.4 Documenter pour les utilisateurs : obtenir un jeton, cloner, renouveler, purger son poste après révocation, refaire un clone après un nouvel octroi, `git pull --rebase`, conduite à tenir pour un contenu confidentiel
+- [ ] 10.5 Prérequis de déploiement (`design.md` section 10) : accès direct au dépôt amont limité aux super-admins et au jeton de service, aucune application tierce, règle GitHub « historique linéaire » sur `main`, jeton de service limité au seul dépôt, client OAuth web Google avec l'adresse `PUBLIC_URL/auth/callback`
+
+## 11. Sort de `examples/`, `site/` et `web/` (décisions n°6 et n°7)
+
+- [ ] 11.1 Supprimer `examples/company-repo/` (`brain/` seule fixture)
+- [ ] 11.2 Retirer ou protéger le déploiement public de `web/` sur Vercel (hébergeur web) (décision d'Antoine), puis supprimer `web/` du dépôt
+- [ ] 11.3 `site/index.html` : le mettre à jour au format MVP ou le supprimer, selon la décision de réunion
