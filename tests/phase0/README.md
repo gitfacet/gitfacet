@@ -80,3 +80,16 @@ mettre à jour ces deux valeurs.
 | 10 | Passerelle et jeton de service vers un amont protégé. |
 | 11 | Temps du premier clone après démarrage à vide (~50 Mo). Mesure seulement. |
 | 12 | Demande directe d'un objet caché par son identifiant. |
+| 13 | Période sans aucun accès (`:rev(<G:empty,…)`), vue entièrement vide, droit retiré puis redonné. |
+| 14 | « Tout sauf certains dossiers » (`:exclude[…]` seul), aussi combiné à la coupure dans le temps. |
+| 15 | Dossier ouvert dans un dossier fermé, et exclusion puis ré-inclusion imbriquée. |
+
+## Limite connue : nombre de paquets dans josh
+
+Chaque clone et chaque push ajoutent un fichier de paquet (`.pack`) dans le dépôt
+interne de josh (`/data/git/overlay`). Au-delà de 32 paquets, **tout push** à travers
+josh échoue (`remote: … The slotmap turned out to be too small with 32 entries`,
+push refusé « hook declined ») ; les clones continuent de marcher. La maintenance
+`--gc` de josh ne les regroupe pas assez vite. Une exécution complète monte à environ
+23 paquets (le scénario 09 remet josh à zéro) : en ajoutant des scénarios, surveiller
+cette marge, ou redémarrer josh à vide avant les scénarios de push.
