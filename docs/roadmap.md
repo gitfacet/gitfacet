@@ -13,7 +13,7 @@
 
 **Objectif :** lever les 3 risques techniques réels sur un dépôt GitHub de test avant d'écrire l'UI.
 
-**État au 8 décembre 2026.** Banc `tests/phase0/` (19 scénarios sur un vrai josh-proxy `r26.08.28`, version épinglée dans `tests/phase0/versions.env`), lancé avec le faux fournisseur d'identité par `tests/run.sh`.
+**État au 8 décembre 2026.** Banc `tests/phase0/` (20 scénarios sur un vrai josh-proxy `r26.08.28`, version épinglée dans `tests/phase0/versions.env`), lancé avec le faux fournisseur d'identité par `tests/run.sh`.
 
 - [x] **Test 1 — Roundtrip `josh-core` sur `:rev` + `no-splice` :**
   - Filtre vérifié pour un droit accordé au commit `G` : `:~(history="no-splice")[:rev(<G:[::company-brain/],_:[::company-brain/,::rh/])]` (règles d'écriture : `permissions-spec.md` §6). La forme `:rev(<=SHA:empty)` prévue au départ est refusée par josh.

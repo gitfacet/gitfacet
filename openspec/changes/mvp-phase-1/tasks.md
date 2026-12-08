@@ -1,19 +1,20 @@
 ## 0. Déjà fait
 
-- [x] 0.1 Banc josh (josh-proxy : serveur qui calcule les vues filtrées) `tests/phase0/` : 19 scénarios sur josh-proxy `r26.08.28` épinglé par digest (empreinte de version), dont le durcissement des trois réglages `uploadpack.*` (scénario 12)
+- [x] 0.1 Banc josh (josh-proxy : serveur qui calcule les vues filtrées) `tests/phase0/` : 20 scénarios sur josh-proxy `r26.08.28` épinglé par digest (empreinte de version), dont le durcissement des trois réglages `uploadpack.*` (scénario 12)
 - [x] 0.2 Banc d'identité `tests/idp/` : 29 cas verts, vérificateur de référence `tests/idp/verifier.mjs`, faux fournisseurs fait main et `navikt/mock-oauth2-server` 7.0.1
 - [x] 0.3 Formes de filtre : période sans accès `<G:empty` et dernière période seulement (scénario 13), « tout sauf » par `:exclude[…]` seul, aussi avec coupure (scénario 14), dossier ouvert dans un dossier fermé et ré-inclusion imbriquée (scénario 15) ; table dans `design.md` section 7
 - [x] 0.4 Branches et étiquettes (scénario 16) : josh sert toutes les références à travers une vue ; fuite d'une branche non fusionnée malgré la coupure ; `@refs/heads/main` limite la lecture, pas l'écriture
 - [x] 0.5 Noms piégés (scénario 17) : un fichier au nom d'un dossier caché l'écrase si l'exclusion porte une barre finale ; règle « exclusion sans barre finale » ; casse, lien symbolique, sous-module
 - [x] 0.6 Vue épinglée et garde au push (scénario 18) : adresse `@<commit de 40 caractères>` ; push par cette adresse refusé si `main` a bougé ; faille `-o force`
 - [x] 0.7 Limite des paquets (scénario 19) : échec au 17e push, push « en échec » pourtant écrit, regroupement à chaud vérifié, commande interdite identifiée
+- [x] 0.8 Barres finales et épinglage avec coupure (scénario 20) : formes de 14 et 15 avec chemin caché sans barre finale (mêmes vues, mêmes identifiants), règle « chemin caché sans barre finale, chemin visible avec » ; adresse épinglée combinée à `:rev` (mêmes identifiants, avance rapide, push accepté ou refusé)
 
 ## 1. Preuve du montage du push et de la garde sur la tête (bloquant)
 
 Les moyens sont établis au niveau de josh (tâches 0.6 et 0.7) ; reste à les construire dans la passerelle et à les prouver de bout en bout.
 
 - [ ] 1.1 Ajouter au banc `tests/phase0/` une passerelle minimale qui reçoit un push dans un dépôt temporaire rempli avec la vue, applique un contrôle préalable (`pre-receive`, programme lancé par Git avant d'accepter un push) et transmet les commits à josh par l'adresse épinglée sur la tête H lue au début du push
-- [ ] 1.2 Vérifier : push accepté arrivé au bon chemin, aucune divergence, résultat amont renvoyé au client (y compris un refus amont), à travers une vue simple et une vue coupée dans le temps (comme les scénarios 04 et 07) ; c'est la première fois que l'adresse épinglée est combinée à `:rev`
+- [ ] 1.2 Vérifier : push accepté arrivé au bon chemin, aucune divergence, résultat amont renvoyé au client (y compris un refus amont), à travers une vue simple et une vue coupée dans le temps (comme les scénarios 04 et 07) ; l'adresse épinglée combinée à `:rev` est vérifiée sur josh seul (scénario 20), reste à la vérifier à travers la passerelle
 - [ ] 1.3 Vérifier : un refus du contrôle préalable n'écrit rien dans le dépôt amont et affiche les lignes `remote: git-acl: refusé : …` dans `git push`
 - [ ] 1.4 Écriture liée à la tête contrôlée : **établi au niveau de josh** (scénario 18 : push par l'adresse épinglée sur H refusé si `main` a bougé, commit ajouté visible ou caché). Reste : le faire par la passerelle, et vérifier qu'un commit arrivé pendant le push donne le refus `amont` sans rien écrire. Repli seulement si ce montage échoue : la passerelle pousse elle-même vers le dépôt amont avec une garde sur la tête
 - [ ] 1.5 Lecture liée à la tête du calcul : **établi au niveau de josh** (scénario 18 : l'adresse épinglée sert la vue de H même si `main` a avancé, et n'annonce qu'une référence). Reste : relais par la passerelle avec réécriture de l'annonce en `HEAD` et `refs/heads/main`, à travers une vue coupée dans le temps
@@ -27,8 +28,9 @@ Les moyens sont établis au niveau de josh (tâches 0.6 et 0.7) ; reste à les c
 - [x] 2.2 Scénario 17 : fichier portant le nom d'un dossier caché, variantes de casse, lien symbolique, sous-module
 - [x] 2.3 Scénario 18 : vue liée à un commit amont précis, garde contre une tête amont qui a bougé, `-o force`
 - [x] 2.4 Scénario 19 : limite des 32 fichiers de paquet et remède
-- [ ] 2.5 Scénario de bout en bout de la règle de visibilité : filtres calculés par l'algorithme de `design.md` section 7 pour un dossier fermé supprimé, son `.permissions` supprimé, renommé, ouvert (`inherit: false` → `true`), et octroi → révocation → nouvel octroi ; vérifier qu'aucune ancienne version n'est visible ; ré-inclusion sur trois niveaux ; formes des scénarios 14 et 15 rejouées avec des exclusions sans barre finale
+- [ ] 2.5 Scénario de bout en bout de la règle de visibilité : filtres calculés par l'algorithme de `design.md` section 7 pour un dossier fermé supprimé, son `.permissions` supprimé, renommé, ouvert (`inherit: false` → `true`), et octroi → révocation → nouvel octroi ; vérifier qu'aucune ancienne version n'est visible ; ré-inclusion sur trois niveaux (les formes de 14 et 15 sans barre finale sur les chemins cachés sont vérifiées par le scénario 20)
 - [ ] 2.6 Scénario : un état des droits invalide puis corrigé ne coupe pas la période d'accès (`design.md` D12)
+- [x] 2.7 Scénario 20 : formes de 14 et 15 sans barre finale sur les chemins cachés, voisin au nom proche, fichier au nom d'un dossier ; adresse épinglée avec coupure dans le temps
 
 ## 3. Format et validation des fichiers de droits
 
@@ -59,7 +61,7 @@ Les moyens sont établis au niveau de josh (tâches 0.6 et 0.7) ; reste à les c
 
 - [ ] 6.1 Lecture de la tête H de `main` et des états des droits de l'historique à chaque opération Git ; cache autorisé seulement s'il est indexé par l'identifiant de H
 - [ ] 6.2 Calcul des dossiers à droits propres de tout l'historique, des cellules, des débuts de période et du filtre (`design.md` section 7), avec la règle des états invalides (D12)
-- [ ] 6.3 Relais vers josh-proxy local avec le jeton de service, par l'adresse épinglée sur H (`<dépôt>.git@<H><filtre>.git`) ; exclusions écrites sans barre finale ; adresse unique `/<nom>.git`, 404 sinon (LFS compris) ; liste des références construite par la passerelle (`HEAD` et `refs/heads/main` seulement)
+- [ ] 6.3 Relais vers josh-proxy local avec le jeton de service, par l'adresse épinglée sur H (`<dépôt>.git@<H><filtre>.git`) ; chemins cachés écrits sans barre finale, chemins visibles avec (D23) ; adresse unique `/<nom>.git`, 404 sinon (LFS compris) ; liste des références construite par la passerelle (`HEAD` et `refs/heads/main` seulement)
 - [ ] 6.4 Refus 503 si un fichier de droits est invalide à la tête (message détaillé aux seuls super-admins), si `main` contient une fusion après la plus ancienne coupure, ou au-delà de 50 périodes ; refus 403 si la vue est vide
 - [ ] 6.5 Tests de bout en bout : tous les scénarios de `vue-filtree`
 
