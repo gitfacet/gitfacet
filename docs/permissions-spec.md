@@ -89,6 +89,8 @@ files:
       "@managers": write
 ```
 
+> **Format v2 ≠ V2 produit.** `version: 2` est la version du **format de fichier**. Pour le calendrier produit (`docs/roadmap.md`) : en Phase 1, `push_mode` est validé et stocké, mais toutes les écritures restent directes sur `main` (`docs/protocol.md`). Le garde-fou n° 3 (`pr`) ne s'applique qu'à partir de la Phase 2 (Change Requests).
+
 #### Clés de premier niveau
 
 | Clé | Type | Défaut | Rôle |

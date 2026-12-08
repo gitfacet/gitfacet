@@ -14,6 +14,7 @@ ses propres permissions (`.permissions`) : tu ne vois que ce que l'utilisateur a
 | Sujet | Dossier | Fichiers |
 |---|---|---|
 | Congés, télétravail, notes de frais, onboarding | `rh/` | `politique-rh.md` |
+| Grilles de salaires (restreint : `@rh-directors`) | `rh/` | `grille-salaires.md` |
 | Stack technique, conventions de code, hébergement | `dev/` | `choix-tech.md` |
 
 ## Comment répondre

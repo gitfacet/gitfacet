@@ -85,7 +85,7 @@ sequenceDiagram
 
 ### `git push` — direct sur `main` (V1) et concurrence
 
-1. **Contrôles `pre-receive` :** droits `write`/`admin` par chemin, protection `.org/groups/`, protection des enfants cachés `inherit: false` (`403` sur suppression/renommage parent), validation YAML.
+1. **Contrôles `pre-receive` :** droits `write`/`admin` par chemin (surcharges par fichier `files:` comprises, cf. `permissions-spec.md`), protection `.org/groups/`, protection des enfants cachés `inherit: false` (`403` sur suppression/renommage parent), validation YAML.
 2. **`unapply` + retry vers GitHub :**
    - Le proxy récupère le dernier `refs/heads/main` sur GitHub et applique les commits filtrés d'Alice par-dessus (préservant tous les chemins hors de sa vue).
    - **Équipes disjointes au même instant :** si Bob (équipe `hr`) a poussé 200 ms avant Alice (équipe `ops`), GitHub rejette le 1er essai en non-fast-forward ; le proxy **réessaie automatiquement** (3–5 essais courts) car `filter(new_main, alice)` vaut toujours `G_old` → **transparent pour Alice**.
