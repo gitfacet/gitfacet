@@ -123,7 +123,7 @@ On n'évalue **jamais** les permissions sur chaque commit de contenu :
    :~(history="no-splice")[:rev(<M3:[::alice/],_:[::alice/,::bob.md])]
    ```
    `M3` s'écrit avec son identifiant complet de 40 caractères. La première règle qui correspond l'emporte (`<M3` : les commits antérieurs à `M3` ; `_` : tous les autres), chaque période porte son filtre **complet**, et `:rev` doit rester au premier niveau, jamais dans une composition `:[...]` (sinon josh renvoie un dépôt vide). Deux octrois successifs s'écrivent `:rev(<G1:[F0],<G2:[F1],_:[F2])`. Sans `no-splice`, josh greffe l'historique antérieur du chemin et le fait fuir (scénario 06).
-5. **Limite : historique linéaire seulement.** Une branche commencée avant l'octroi et fusionnée après fait apparaître son contenu antérieur à l'octroi, messages compris (scénario 06, variante consignée). La coupure n'est sûre que si `main` reste linéaire pour les chemins concernés.
+5. **Limite : historique linéaire seulement.** Une branche commencée avant l'octroi et fusionnée après fait apparaître son contenu antérieur à l'octroi, messages compris (scénario 06, variante consignée). La coupure n'est sûre que si `main` reste linéaire pour les chemins concernés. Une autre branche créée avant l'octroi et **non fusionnée** y échappe aussi : josh sert toutes les branches à travers une vue, et celle-ci montre son contenu antérieur à l'octroi (scénario 16). D'où une seule branche servie, `main`.
 
 ---
 

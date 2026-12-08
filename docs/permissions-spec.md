@@ -231,6 +231,19 @@ Chaque `git push` passe par ces contrôles atomiques **avant** tout `unapply` ou
 8. **Pas de demande d'objet par identifiant :**
    - josh-proxy tel que livré force trois réglages git (`uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant`, `uploadpack.allowTipSHA1InWant`) qui autorisent un client à demander n'importe quel objet par son identifiant, même absent de sa vue. Un identifiant de fichier ne dépend que de son contenu : quiconque y a eu accès un jour le connaît.
    - Les trois réglages sont remis à faux par les variables d'environnement `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` et `GIT_CONFIG_VALUE_n` du conteneur josh. Vérifié par le scénario 12 : l'objet caché est alors refusé. Le push fonctionne toujours avec ces réglages (tous les scénarios tournent sur ce josh durci, dont les pushs des scénarios 04 et 07).
+9. **Ne servir que `main`, épinglée sur le commit du calcul :**
+   - josh annonce et sert à travers une vue **toutes** les branches et étiquettes du dépôt, et une branche créée avant un octroi puis jamais fusionnée échappe à la coupure dans le temps : son contenu antérieur et caché fuit (scénario 16). Aucune option de josh ne l'empêche.
+   - Le proxy demande donc à josh la vue du commit de tête qui a servi au calcul des droits, par l'adresse `…/depot.git@<identifiant de 40 caractères><filtre>.git`, qui n'annonce que ce commit (scénario 18), et n'annonce lui-même que `HEAD` et `refs/heads/main`.
+   - Un push vers une autre référence que `refs/heads/main` est refusé par le proxy : josh l'accepterait, même par l'adresse `…@refs/heads/main…`, qui limite seulement la lecture (scénario 16). Le push est transmis à josh par la même adresse épinglée, que josh refuse si `main` a bougé depuis le calcul (scénario 18).
+10. **Ne jamais transmettre les options de push (`git push -o …`) :**
+    - josh annonce à tout client qu'il accepte des options de push et en exécute certaines : `-o force` force l'écriture dans GitHub et efface des commits cachés, ou tout l'historique avec un commit sans parent (scénario 18) ; `-o base=main` crée une branche (scénario 16).
+    - Le proxy n'annonce pas cette possibilité et refuse tout push qui porte des options.
+11. **Exclusions sans barre finale, et refus d'un fichier au nom d'un chemin caché :**
+    - Avec une exclusion écrite avec barre finale (`:exclude[::rh/direction/]`), un fichier poussé nommé `rh/direction` est accepté par josh et **remplace le dossier caché** dans GitHub. Écrite sans barre finale (`:exclude[::rh/direction]`), la même exclusion donne la même vue et ce push est ignoré (scénario 17). Une exclusion s'écrit donc toujours sans barre finale.
+    - En plus, le proxy refuse tout chemin poussé qui est, contient ou est contenu dans un chemin que la personne ne peut pas lire, ou qui n'en diffère que par la casse. Les liens symboliques (transmis tels quels par josh) et les sous-modules (ignorés en silence) sont refusés.
+12. **Entretien du dépôt interne de josh :**
+    - Chaque clone ajoute un fichier de paquet (fichier où Git range ses objets compressés) dans le dépôt interne de josh, chaque push deux. Au-delà de 32, tout push échoue, **mais le push déclaré en échec est quand même écrit dans GitHub** (scénario 19). L'option `--gc` de josh ne regroupe que toutes les 60 minutes.
+    - Le proxy regroupe ces fichiers à chaud avant la limite, avec la commande vérifiée de `tests/phase0/README.md`, et ne lance jamais `git repack -a -d` sans `--cruft`, qui corrompt ce dépôt. Il détermine le résultat d'un push en relisant la tête de `main` sur GitHub, pas d'après le seul code de retour de josh.
 
 ---
 
@@ -264,11 +277,11 @@ DENY (aucun rôle)
 3. Émettre le filtre natif Josh :
    - Dossier visible : `::P/`. Fichier partagé seul (dossier invisible) : `::P` (sélection d'un fichier).
    - Plusieurs chemins : `:[::a/,::b/]`.
-   - Sous-dossier caché `P/private/` : `:[…]:exclude[::P/private/]`. Fichier caché `P/f.md` : `:exclude[::P/f.md]`. Le `.permissions` d'un dossier invisible est exclu avec lui.
+   - Sous-dossier caché `P/private/` : `:[…]:exclude[::P/private]` (sans barre finale, voir §4, garde-fou n° 11). Fichier caché `P/f.md` : `:exclude[::P/f.md]`. Le `.permissions` d'un dossier invisible est exclu avec lui.
    - Si `history_on_grant: none` et `birth_commit` postérieur à la racine : un seul `:rev` au premier niveau, avec une période par octroi, chacune portant le filtre **complet** de la période, le tout enveloppé dans `no-splice`. Pour un droit sur `rh/` accordé au commit `G` à un utilisateur qui voyait déjà `company-brain/` :
      `:~(history="no-splice")[:rev(<G:[::company-brain/],_:[::company-brain/,::rh/])]`
      Deux octrois successifs : `:rev(<G1:[F0],<G2:[F1],_:[F2])`. `G` est l'identifiant complet de 40 caractères ; la première règle qui correspond l'emporte et `_` vaut pour tous les autres commits. `:rev` placé dans une composition `:[...]` donne un dépôt vide ; sans `no-splice`, josh greffe l'historique antérieur du chemin et le fait fuir (scénarios 06 et 07).
-   - Limite : la coupure n'est sûre que sur un historique linéaire. Une branche commencée avant `G` et fusionnée après fait apparaître son contenu antérieur (scénario 06).
+   - Limite : la coupure n'est sûre que sur un historique linéaire. Une branche commencée avant `G` et fusionnée après fait apparaître son contenu antérieur (scénario 06) ; non fusionnée, elle y échappe aussi (scénario 16), d'où `main` seule servie (§4, garde-fou n° 9).
 
 > **Note sur les droits `read` :** un chemin en `read` est inclus dans le filtre de lecture `josh-core`, et bloqué en écriture par le contrôle n° 1 du §4 au `git push`.
 
