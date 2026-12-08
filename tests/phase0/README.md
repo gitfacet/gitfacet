@@ -83,13 +83,30 @@ mettre à jour ces deux valeurs.
 | 13 | Période sans aucun accès (`:rev(<G:empty,…)`), vue entièrement vide, droit retiré puis redonné. |
 | 14 | « Tout sauf certains dossiers » (`:exclude[…]` seul), aussi combiné à la coupure dans le temps. |
 | 15 | Dossier ouvert dans un dossier fermé, et exclusion puis ré-inclusion imbriquée. |
+| 16 | Branches et étiquettes : toutes servies (filtrées) à travers une vue, fuite par une autre branche avec la coupure dans le temps, URL `@refs/heads/main`, push vers une autre branche. |
+| 17 | Noms piégés poussés : fichier au nom d'un dossier caché (**écrase le dossier** avec `:exclude[::x/]`, pas avec `:exclude[::x]`), casse, lien symbolique, sous-module. |
+| 18 | Vue épinglée sur un commit amont (`…git@<commit><filtre>.git`), push épinglé refusé si l'amont a bougé, amont avancé et conflit, `-o force`. |
+| 19 | Limite des 32 paquets : reproduction, regroupement à chaud, redémarrage du conteneur (~30 s). |
+
+Les scénarios 16 à 19 commencent par un redémarrage à vide de josh, pour garder de la
+marge sous la limite de paquets ci-dessous.
 
 ## Limite connue : nombre de paquets dans josh
 
 Chaque clone et chaque push ajoutent un fichier de paquet (`.pack`) dans le dépôt
-interne de josh (`/data/git/overlay`). Au-delà de 32 paquets, **tout push** à travers
-josh échoue (`remote: … The slotmap turned out to be too small with 32 entries`,
-push refusé « hook declined ») ; les clones continuent de marcher. La maintenance
-`--gc` de josh ne les regroupe pas assez vite. Une exécution complète monte à environ
-23 paquets (le scénario 09 remet josh à zéro) : en ajoutant des scénarios, surveiller
-cette marge, ou redémarrer josh à vide avant les scénarios de push.
+interne de josh (`/data/git/overlay`) : un par clone, deux par push. Au-delà de 32
+paquets, **tout push** à travers josh échoue (`remote: … The slotmap turned out to be
+too small with 32 entries`, push refusé « hook declined »), **alors que le commit est
+déjà arrivé dans l'amont** ; les clones continuent de marcher. Scénario 19.
+
+- `--gc` (déjà passé par l'image) regroupe au démarrage puis toutes les 60 minutes
+  seulement : environ 16 pushs suffisent à dépasser la limite entre deux passages.
+- Remède vérifié, sans arrêt de josh et sans changer les identifiants des vues, lancé
+  en utilisateur `git` dans le conteneur :
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES=/data/git/mirror/objects git -C /data/git/overlay repack -d -n -l --cruft --no-write-bitmap-index`
+  (la commande de `--gc`, plus le miroir déclaré comme réserve d'objets ; sans cette
+  variable, un regroupement pendant une requête échoue parfois, sans dégât). Ne jamais lancer
+  `git repack -a -d` sans `--cruft` : le dépôt interne n'a aucune branche, ses objets
+  sont supprimés et josh ne sert plus rien.
+- Redémarrer le conteneur (sans effacer `/data`) remet aussi à 1 paquet. Redémarrer
+  seulement le processus `josh-proxy` arrête tout le conteneur (superviseur s6).
