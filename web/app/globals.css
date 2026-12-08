@@ -1,0 +1,10 @@
+:root { color-scheme: light dark; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+}
+main { max-width: 640px; padding: 2rem; }
+code { font-family: ui-monospace, monospace; }

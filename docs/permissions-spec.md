@@ -58,32 +58,113 @@ members:
 
 > **Synchronisation externe (optionnelle) :** un job CI peut synchroniser des groupes Google Workspace / Okta en ouvrant un commit ou une PR sur `.org/groups/<nom>.yaml`, sans jamais réintroduire de base externe comme source de vérité.
 
-### `**/.permissions`
-Présent dans n'importe quel dossier (et éventuellement à la racine `/`).
+### `**/.permissions` — format v2 (dossier + surcharges par fichier)
+
+Un fichier `.permissions` peut être présent à la racine de **n'importe quel dossier** (y compris `/`). Il a deux portées, comme une page Notion et ses sous-pages :
+
+1. **La portée dossier** (clés de premier niveau) : s'applique au dossier, à tous ses fichiers et à tous ses sous-dossiers qui n'ont pas leur propre `.permissions`.
+2. **La portée fichier** (clé `files:`) : des surcharges pour des **fichiers enfants directs** de ce dossier, nommés un par un.
 
 ```yaml
-version: 1
-inherit: true              # true par défaut ; false coupe tout héritage du dossier parent
-push_mode: direct          # direct (défaut) | pr (interdit git push direct sur main)
-history_on_grant: none     # none (défaut : invisible avant T10) | full (greffe historique au partage)
+version: 2                 # 2 obligatoire dès qu'une clé `files:` est présente
+
+# ── Portée dossier ─────────────────────────────────────────────
+inherit: true              # true (défaut) | false : coupe l'héritage du dossier parent
+push_mode: direct          # direct (défaut) | pr : interdit le push direct sur main
+history_on_grant: none     # none (défaut) | full : greffe l'historique au moment du partage
 grants:
-  "@hr": write
-  "@hr-directors": admin
-  "bob": read
+  "@all": read
+  "@rh": write
+  "@rh-directors": admin
+
+# ── Portée fichier (enfants directs uniquement) ────────────────
+files:
+  "grille-salaires.md":    # restreint : seuls les directeurs RH le voient
+    inherit: false
+    grants:
+      "@rh-directors": admin
+  "politique-rh.md":       # élargi : les managers peuvent aussi l'éditer, via PR
+    push_mode: pr
+    grants:
+      "@managers": write
 ```
+
+#### Clés de premier niveau
+
+| Clé | Type | Défaut | Rôle |
+|---|---|---|---|
+| `version` | `1` \| `2` | — (obligatoire) | `1` : sans `files:`. `2` : autorise `files:`. Un proxy refuse toute clé inconnue, pour qu'une ancienne version ne puisse pas ignorer une restriction en silence. |
+| `inherit` | booléen | `true` | `false` remet à zéro les droits hérités des dossiers parents. |
+| `push_mode` | `direct` \| `pr` | hérité du parent le plus proche, sinon `direct` | `pr` : tout changement sur `main` doit passer par une PR. |
+| `history_on_grant` | `none` \| `full` | hérité du parent le plus proche, sinon `none` | Historique visible avant le partage (voir `architecture.md` §4). |
+| `grants` | map `principal → rôle` | `{}` | Principal = `login` ou `@groupe` (`.org/groups/<groupe>.yaml`). Rôle = `read` \| `write` \| `admin`. |
+| `files` | map `nom de fichier → entrée` | `{}` | Surcharges par fichier (v2 uniquement). |
+
+#### Entrée `files.<nom>`
+
+| Clé | Défaut | Effet |
+|---|---|---|
+| `inherit` | `true` | `true` : **élargit** seulement. Les droits du dossier s'appliquent, et `grants` s'y ajoute (rôle max). `false` : **remplace**. Seuls les `grants` du fichier et les super-admins s'appliquent, ce qui permet de **restreindre**. |
+| `grants` | `{}` | Même syntaxe que pour le dossier. |
+| `push_mode` | celui du dossier | Ex. une politique publiée en `pr` dans un dossier en `direct`. |
+| `history_on_grant` | celui du dossier | Idem. |
+
+**Règles sur la clé `<nom>` :**
+- Nom exact d'un **fichier enfant direct** du dossier. Pas de `/`, pas de glob, pas de dossier (un sous-dossier a son propre `.permissions`), pas `.permissions` lui-même.
+- L'entrée doit désigner un fichier **existant** dans le commit poussé. Une entrée orpheline est rejetée (voir garde-fou n° 7).
 
 #### Sémantique des 3 rôles (inspirée Google Drive / Notion, sans le partage incontrôlé)
 
-| Rôle | Lire (`pull`) | Modifier fichiers (`push`) | Créer sous-dossiers | Modifier `.permissions` (partager / révoquer) |
+| Rôle | Lire (`pull`) | Modifier (`push`) | Créer dans le dossier | Changer le partage |
 |---|---|---|---|---|
 | **`read`** | Oui | Non (`403`) | Non (`403`) | Non (`403`) |
-| **`write`** | Oui | Oui | Oui *(hérite du parent)* | **Non (`403`)** |
-| **`admin`** | Oui | Oui | Oui | **Oui** |
+| **`write`** | Oui | Oui | Oui *(rôle sur le dossier)* | **Non (`403`)** |
+| **`admin`** | Oui | Oui | Oui | **Oui** : `admin` du dossier pour tout le `.permissions`, `admin` d'un fichier pour sa seule entrée `files.<nom>` |
 
-- **Résolution multi-règles :** si un utilisateur matche plusieurs entrées dans les règles actives d'un dossier (ex. via `@all: read` et `@ops: write`), le rôle effectif est le **maximum** (`admin > write > read`), sauf règle explicite `deny` si ajoutée ultérieurement.
-- **Coupure d'héritage (`inherit: false`) :** remet les droits hérités à zéro à ce nœud (seuls les `grants` locaux et les super-admins `.org/admins.yaml` s'appliquent). Les utilisateurs hors `grants` locaux ne voient **ni le sous-dossier, ni son `.permissions`, ni même son nom**.
+- **Plusieurs règles à un même niveau :** si un utilisateur matche plusieurs entrées (ex. `@all: read` et `@rh: write`), il obtient le **maximum** (`admin > write > read`).
+- **Pas de `deny` en v2 :** on ne retire un droit hérité qu'avec `inherit: false`, en relistant qui garde l'accès. C'est plus verbeux mais toujours lisible : la liste complète des personnes qui ont accès est écrite à un seul endroit.
+- **Visibilité :** un dossier ou un fichier sans droit `read` n'existe pas dans la vue de l'utilisateur. Il est absent de l'arbre, de l'historique et de `git log`.
 
----
+> ⚠️ **Le nom d'un fichier restreint reste visible.** `.permissions` suit toujours la **portée dossier** : tout lecteur du dossier lit ce fichier, donc les clés de `files:` (ex. `grille-salaires.md`) et la liste de qui y a accès. Pour cacher jusqu'au **nom**, mettez le fichier dans un sous-dossier en `inherit: false` (son `.permissions` est alors lui aussi invisible).
+
+#### Algorithme de résolution (déterministe)
+
+```text
+role(u, chemin):
+  si u ∈ .org/admins.yaml            → admin
+  r ← aucun
+  pour chaque dossier D de "/" jusqu'au dossier de `chemin` (inclus) :
+      P ← D/.permissions             (absent → on passe)
+      si P.inherit = false           → r ← aucun
+      r ← max(r, match(P.grants, u))
+  si `chemin` est un fichier F et que P_parent.files[F] existe :
+      E ← P_parent.files[F]
+      si E.inherit = false           → r ← aucun
+      r ← max(r, match(E.grants, u))
+  retourner r
+
+match(grants, u) = max des rôles des entrées `u` et `@g` avec u ∈ members(g)
+
+push_mode(chemin), history_on_grant(chemin) =
+  valeur de files[F] si définie, sinon celle du .permissions le plus proche qui la définit, sinon le défaut
+```
+
+Le niveau le plus profond n'« écrase » jamais vers le bas, sauf avec `inherit: false`. Ainsi, un `read` posé sur un fichier ne retire pas le `write` hérité du dossier.
+
+#### Cas élargi : partager un fichier sans son dossier
+
+```yaml
+# rh/.permissions
+version: 2
+grants:
+  "@rh": write
+files:
+  "charte-teletravail.md":
+    grants:
+      "@all": read
+```
+
+Un employé hors `@rh` voit `rh/` avec **un seul fichier** : `charte-teletravail.md`. Il ne voit ni les autres fichiers de `rh/`, ni `rh/.permissions`. Comme dans Notion, une page partagée apparaît à son emplacement, sans le reste de l'espace.
 
 ## 3. Règles d'héritage et arbres imbriqués
 
@@ -114,30 +195,38 @@ Dans cet arbre :
 
 ## 4. Garde-fous `pre-receive` obligatoires côté proxy
 
-Chaque `git push` passe par ces 6 contrôles atomiques **avant** tout `unapply` ou push vers GitHub :
+Chaque `git push` passe par ces contrôles atomiques **avant** tout `unapply` ou push vers GitHub. Les rôles sont toujours calculés sur le **commit de base**, avant le changement : on ne peut pas s'accorder un droit et l'utiliser dans le même push.
 
 1. **Vérification de rôle par chemin :**
-   - Fichier ordinaire modifié/créé/supprimé → l'utilisateur doit avoir `write` ou `admin` sur son dossier au commit de base.
-   - Fichier `.permissions` modifié/créé/supprimé → l'utilisateur doit avoir **`admin`** sur ce dossier (ou sur le dossier parent lors de la création d'un nouveau sous-dossier).
-   - Fichier `.org/groups/<g>.yaml` → l'utilisateur doit être dans `owners` de `<g>` ou dans `.org/admins.yaml`.
-   - Fichier `.org/admins.yaml` → uniquement un membre actuel de `.org/admins.yaml`.
-2. **Protection anti-effacement de sous-dossier caché (`inherit: false`) :**
-   - Si un utilisateur tente de supprimer ou renommer un dossier `D` (ex. `hr/`) qui contient dans le repo maître un sous-dossier `D/private/` invisible pour lui → **rejet `403`**.
-   - Modifier `hr/.permissions` ne lève **jamais** le verrou `inherit: false` de `hr/private/.permissions`.
+   - Fichier ordinaire modifié ou supprimé → rôle `write` ou `admin` sur **ce fichier** (rôle effectif, surcharges `files:` comprises).
+   - Fichier ordinaire créé → `write` sur son dossier.
+   - `.permissions` modifié → le proxy calcule un **diff sémantique YAML** :
+     - changement d'une clé de premier niveau (`inherit`, `grants`, `push_mode`, `history_on_grant`, `version`) → `admin` sur le dossier ;
+     - ajout, modification ou suppression de `files.<nom>` uniquement → `admin` sur le fichier `<nom>` ;
+     - création ou suppression du fichier `.permissions` → `admin` sur le dossier (ou sur le parent lors de la création d'un nouveau sous-dossier).
+   - `.org/groups/<g>.yaml` → l'utilisateur doit être dans `owners` de `<g>` ou dans `.org/admins.yaml`.
+   - `.org/admins.yaml` → uniquement un membre actuel de `.org/admins.yaml`.
+2. **Protection anti-effacement de contenu caché :**
+   - Supprimer ou renommer un dossier `D` qui contient, dans le repo maître, un sous-dossier **ou un fichier** invisible pour l'utilisateur → **rejet `403`**.
+   - Modifier `hr/.permissions` ne lève **jamais** le verrou `inherit: false` de `hr/private/.permissions`. De même, modifier les clés de premier niveau ne touche jamais une entrée `files.<nom>` en `inherit: false`.
 3. **Interdiction de `push` direct si `push_mode: pr` :**
-   - Si la cible est `refs/heads/main` (ou la branche par défaut) et qu'au moins un chemin touché est sous `push_mode: pr` → rejet avec consigne explicite (`git push origin <branche>` pour ouvrir une PR).
-4. **Validation syntaxique YAML :**
-   - Tout `.permissions` ou `.org/groups/*.yaml` invalide (YAML cassé, rôle inconnu, groupe inexistant, auto-lockout supprimant le dernier admin de `.org/admins.yaml`) est rejeté avant d'entrer dans `main`.
+   - Si la cible est `refs/heads/main` (ou la branche par défaut) et qu'au moins un chemin touché est en `push_mode: pr` (dossier ou fichier) → rejet avec consigne explicite (`git push origin <branche>` pour ouvrir une PR).
+4. **Validation syntaxique et sémantique du YAML :**
+   - Rejet de tout `.permissions` ou `.org/groups/*.yaml` invalide : YAML cassé, clé inconnue, rôle inconnu, groupe inexistant, `files:` avec `version: 1`, clé `files` contenant `/`, un glob, un dossier ou `.permissions`.
+   - Rejet d'une auto-exclusion : suppression du dernier admin de `.org/admins.yaml`, ou entrée `files.<nom>` en `inherit: false` sans aucun `admin` (hors super-admins).
 5. **Frontière de confidentialité des messages de commit :**
-   - Si un commit unique touche simultanément deux zones ayant des ensembles de lecteurs différents (ex. `skills/` + `hr/private/`), le proxy rejette par défaut (ou exige un flag explicite) afin qu'un message de commit sensible ne fuite jamais vers la zone la plus large.
+   - Si un commit touche des chemins dont les **ensembles de lecteurs diffèrent**, le proxy rejette par défaut (ou exige un flag explicite), pour qu'un message de commit sensible ne fuite jamais vers la zone la plus large. Exemples : `skills/` + `hr/private/`, ou `rh/politique-rh.md` + `rh/grille-salaires.md`. La règle s'applique au niveau fichier.
 6. **Évaluation en lecture seule de la vue (`josh-core`) :**
    - Un utilisateur ne peut jamais choisir son filtre URL : le proxy injecte le filtre compilé à partir de son identité authentifiée.
+7. **Pas d'entrée `files:` orpheline :**
+   - Dans le commit poussé, chaque clé `files.<nom>` doit désigner un fichier existant.
+   - Conséquence voulue : **renommer, déplacer ou supprimer un fichier qui a une entrée explicite oblige à modifier `.permissions` dans le même push**, donc à être `admin` de ce fichier (contrôle n° 1). Un renommage ne peut pas faire perdre une restriction en silence.
 
 ---
 
 ## 5. Auditabilité (« zéro mystère Notion »)
 
-Parce que toutes les règles sont dans Git, le proxy expose une commande/API `explain(user, path)` déterministe :
+Parce que toutes les règles sont dans Git, le proxy expose une commande/API `explain(user, path)` déterministe, qui suit l'algorithme de résolution pas à pas :
 
 ```text
 $ git-acl explain carole hr/private/salaires.md
@@ -146,6 +235,12 @@ ALLOW (admin)
   ├─ Groupe : .org/groups/hr-directors.yaml:4  →  carole ∈ members
   ├─ Dernier octroi continu (birth_commit) : M3 (2026-12-02, par antoine, "feat: Carole directrice RH")
   └─ Historique visible : depuis M3 (history_on_grant: none)
+
+$ git-acl explain claire rh/grille-salaires.md
+DENY (aucun rôle)
+  ├─ rh/.permissions:5           →  "@rh": write             (portée dossier)
+  ├─ rh/.permissions:11          →  files["grille-salaires.md"].inherit: false  → remise à zéro
+  └─ rh/.permissions:12-13       →  claire ∉ { @rh-directors }
 ```
 
 ---
@@ -154,11 +249,18 @@ ALLOW (admin)
 
 À chaque mise à jour de `HEAD` (uniquement si un epoch `.permissions` / `.org/` a changé) :
 
-1. Résoudre pour l'utilisateur `u` l'ensemble des préfixes visibles à `HEAD` et leurs exclusions (`inherit: false` inaccessibles).
-2. Pour chaque préfixe visible `P`, parcourir les epochs en arrière depuis `HEAD` pour obtenir `birth_commit(u, P)` et `prev = parent(birth_commit)`.
+1. Résoudre pour l'utilisateur `u` l'ensemble des **chemins visibles** à `HEAD` (préfixes de dossiers et fichiers isolés), avec leurs exclusions.
+2. Pour chaque chemin visible `P`, parcourir les epochs en arrière depuis `HEAD` pour obtenir `birth_commit(u, P)` et `prev = parent(birth_commit)`. Les entrées `files:` vivent dans `.permissions` : l'index des epochs ne change pas.
 3. Émettre le filtre natif Josh :
-   - Si `history_on_grant: none` et `birth_commit` postérieur à la racine : `:rev(<=prev:empty)[::P/]`
-   - Si sous-dossier enfant caché `P/private/` : `:exclude[::P/private/]`
+   - Dossier visible : `::P/`. Fichier partagé seul (dossier invisible) : `::P` (sélection d'un fichier).
+   - Si `history_on_grant: none` et `birth_commit` postérieur à la racine : `:rev(<=prev:empty)[...]` autour du chemin.
+   - Sous-dossier caché `P/private/` : `:exclude[::P/private/]`. Fichier caché `P/f.md` : `:exclude[::P/f.md]`. Le `.permissions` d'un dossier invisible est exclu avec lui.
    - Envelopper dans `:~(history="no-splice")[ ... ]` (pour les chemins en `none`).
 
-> **Note sur les droits `read` :** un chemin en `read` est inclus dans le filtre de lecture `josh-core`, et bloqué en écriture par le contrôle #1 du `pre-receive` au `git push`.
+> **Note sur les droits `read` :** un chemin en `read` est inclus dans le filtre de lecture `josh-core`, et bloqué en écriture par le contrôle n° 1 du `pre-receive` au `git push`.
+
+---
+
+## 7. Schéma de validation
+
+Le format est décrit en JSON Schema dans [`permissions.schema.json`](permissions.schema.json). Les éditeurs (VS Code + extension YAML) et la CI peuvent valider chaque `.permissions` avant le push. Le proxy reste l'autorité finale : il ajoute les contrôles que le schéma ne peut pas exprimer (groupes existants, fichiers existants, rôles au commit de base).
