@@ -67,6 +67,7 @@ figcaption { margin-top: 8px; font-weight: 600; }
 .sw.build { background: var(--build-bg); border-color: var(--build); border-style: dashed; }
 .sw.ext { background: var(--ext-bg); border-color: var(--ext); }
 .sw.hide { background: var(--hide-bg); border-color: var(--hide); }
+.sw.n { background: var(--panel); border-color: var(--line); }
 table { border-collapse: collapse; width: 100%; margin: 8px 0 16px; font-size: 0.93rem; }
 th, td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
 th { background: var(--code-bg); }
@@ -83,6 +84,7 @@ th { background: var(--code-bg); }
 .sv-big { fill: var(--fg); font: 16px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace; }
 .sv-hidet { fill: var(--hide); }
 .sv-okt { fill: var(--ok); font-weight: 600; }
+.sv-buildt { fill: var(--build); font-weight: 600; }
 .box-ok { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.5; }
 .box-build { fill: var(--build-bg); stroke: var(--build); stroke-width: 1.5; stroke-dasharray: 6 4; }
 .box-ext { fill: var(--ext-bg); stroke: var(--ext); stroke-width: 1.5; }
@@ -108,115 +110,285 @@ th { background: var(--code-bg); }
 
 <h1>Comment marchent les filtres josh dans git-acl</h1>
 
-<p class="answer"><strong>Oui, le filtre dépend de l'état du dépôt.</strong> À chaque requête, la passerelle git-acl relit la tête de <code>main</code> et tout l'historique des fichiers de droits, en déduit une expression de texte (le filtre) pour la personne qui appelle, et la donne à josh, qui ne fait qu'appliquer cette expression. Le filtre n'est stocké nulle part.</p>
+<p class="answer"><strong>Oui, le filtre dépend de l'état du dépôt.</strong> À chaque requête, la passerelle git-acl demande d'abord à josh les fichiers de droits (passe 1), en déduit une expression de texte (le filtre) pour la personne qui appelle, puis redemande à josh la vue du dépôt avec ce filtre (passe 2). josh ne fait qu'appliquer l'expression. C'est la décision d'Antoine et Étienne du 9/12/2026 ; la passerelle écrite par Étienne fonctionne déjà ainsi, mais ne lit pas encore les deux passes sur le même commit.</p>
 
 <p>Trois idées à retenir :</p>
 <ol class="steps">
   <li><strong>josh ne connaît ni les personnes ni les droits.</strong> Il reçoit un filtre dans l'adresse de la requête et renvoie la « vue » : une copie de l'historique réduite aux chemins gardés, avec ses propres identifiants de commit.</li>
-  <li><strong>La passerelle fabrique le filtre</strong> à partir de deux choses : qui appelle (rendu par la brique d'identité) et les fichiers de droits (<code>.org/…</code> et les <code>.permissions</code>) lus dans le dépôt lui-même, sur tout l'historique de <code>main</code>.</li>
-  <li><strong>Droits et contenu viennent du même commit</strong> : la passerelle lit la tête H, calcule le filtre sur H, puis demande à josh la vue de ce commit H précis.</li>
+  <li><strong>La passerelle fabrique le filtre</strong> à partir de deux choses : qui appelle et les fichiers de droits (<code>.org/…</code> et les <code>.permissions</code>), qu'elle lit dans le dépôt <em>par josh lui-même</em>, avec un filtre qui ne garde que ces fichiers. Elle n'a aucune autre source.</li>
+  <li><strong>Droits et contenu doivent venir du même commit.</strong> C'est la cible (schéma 1 bis) : lire la tête H une fois, puis faire les deux passes sur H. Le code actuel lit les deux à des moments différents, ce qui laisse une fuite de quelques secondes (schéma 1, scénario e2e 08).</li>
 </ol>
 
-<p class="note">Vocabulaire. <strong>josh-proxy</strong> : serveur libre (projet josh) qui calcule à la volée une version filtrée d'un dépôt Git ; version épinglée <code>r26.08.28</code>, utilisée sans modification. <strong>Passerelle</strong> : le programme git-acl, seul point d'entrée, qui tourne dans le même conteneur que josh ; il n'est pas encore codé. <strong>Dépôt amont</strong> : le dépôt GitHub complet, qui fait foi. <strong>Banc</strong> : les scripts de <code>tests/phase0/</code>, qui ont vérifié le comportement réel de josh ; les numéros entre parenthèses (06, 18…) renvoient à ses scénarios. Les références « § » renvoient à <code>openspec/changes/mvp-phase-1/design.md</code>.</p>
+<p class="note">Vocabulaire. <strong>josh-proxy</strong> : serveur libre (projet josh) qui calcule à la volée une version filtrée d'un dépôt Git ; version épinglée <code>r26.08.28</code>, utilisée sans modification. <strong>Passerelle</strong> : le programme git-acl, seul point d'entrée, placé devant josh ; une première version en Rust, écrite par Étienne, existe dans <code>server/</code> : elle sert <code>clone</code> et <code>fetch</code> et refuse tout push. <strong>Dépôt amont</strong> : le dépôt GitHub complet, qui fait foi. <strong>Bancs</strong> : scripts qui vérifient le comportement réel. Un numéro seul entre parenthèses (06, 18…) renvoie à un scénario de <code>tests/phase0/</code> (josh seul) ; « e2e 08 » à un scénario de <code>tests/e2e/</code> (la passerelle de <code>server/</code> devant josh durci) ; « expl. b » à une exploration de <code>tests/e2e/explorations.sh</code> (josh interrogé directement). Les références « § » et « D… » renvoient à <code>openspec/changes/mvp-phase-1/design.md</code>.</p>
 
 <div class="legend" aria-label="Légende des couleurs">
-  <span><i class="sw ok"></i>vérifié sur le banc de test (josh)</span>
+  <span><i class="sw ok"></i>vérifié sur un banc de test</span>
   <span><i class="sw build"></i>à construire dans la passerelle</span>
   <span><i class="sw ext"></i>à l'extérieur (poste, GitHub)</span>
-  <span><i class="sw hide"></i>contenu caché pour la personne</span>
+  <span><i class="sw hide"></i>contenu caché, ou défaut constaté</span>
+  <span><i class="sw n"></i>code actuel de <code>server/</code></span>
 </div>
 
 <!-- ============================ SCHÉMA 1 ============================ -->
-<h2>Schéma 1 — Qui parle à qui pendant un <code>git clone</code> ou un <code>git fetch</code></h2>
+<h2>Schéma 1 — Un <code>git clone</code> par la passerelle d'Étienne : état actuel du code (9/12/2026)</h2>
+
+<p>Exemple réel du banc <code>tests/e2e/</code> (scénario 10) : alice clone le dépôt <code>private/depot</code>. Elle lit tout sauf <code>rh/direction/</code>. Les adresses sont celles que la passerelle envoie à josh, raccourcies par « … » (<code>http://josh:8000/private</code> sur le banc).</p>
 
 <figure>
-<svg viewBox="0 0 960 520" role="img" aria-labelledby="s1t" xmlns="http://www.w3.org/2000/svg">
-  <title id="s1t">Le poste parle à la passerelle, qui lit GitHub, calcule le filtre et appelle josh dans le même conteneur</title>
+<svg viewBox="0 0 960 810" role="img" aria-labelledby="s1t" xmlns="http://www.w3.org/2000/svg">
+  <title id="s1t">Séquence réelle d'un clone : identité par le nom, passe 1 qui lit les droits par josh si le cache a plus de 5 secondes, calcul du filtre, passe 2 qui relaie la requête de git vers josh avec le filtre</title>
   <defs>
     <marker id="m1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
   </defs>
 
-  <!-- Poste -->
-  <rect class="box-ext" x="20" y="150" width="170" height="140" rx="8"/>
-  <text class="sv-b" x="105" y="176" text-anchor="middle">Poste</text>
-  <text class="sv-s" x="105" y="200" text-anchor="middle">git clone / fetch</text>
-  <text class="sv-s" x="105" y="222" text-anchor="middle">le jeton de la</text>
-  <text class="sv-s" x="105" y="240" text-anchor="middle">personne est envoyé</text>
-  <text class="sv-s" x="105" y="258" text-anchor="middle">comme mot de passe</text>
+  <line class="life" x1="70" y1="74" x2="70" y2="770"/>
+  <line class="life" x1="270" y1="74" x2="270" y2="770"/>
+  <line class="life" x1="700" y1="74" x2="700" y2="770"/>
+  <line class="life" x1="890" y1="74" x2="890" y2="770"/>
 
-  <!-- Conteneur -->
-  <rect class="frame" x="225" y="20" width="505" height="480" rx="10"/>
-  <text class="sv-m" x="240" y="42">Conteneur git-acl : une seule image, sans état durable</text>
+  <rect class="box-ext" x="15" y="16" width="110" height="58" rx="8"/>
+  <text class="sv-b" x="70" y="40" text-anchor="middle">Poste</text>
+  <text class="sv-m" x="70" y="60" text-anchor="middle">git d'alice</text>
 
-  <!-- Passerelle -->
-  <rect class="box-build" x="245" y="56" width="465" height="234" rx="8"/>
-  <text class="sv-b" x="262" y="80">Passerelle git-acl — à construire</text>
-  <text class="sv-t" x="262" y="108"><tspan font-weight="700">2</tspan>  Brique d'identité : jeton → « claire »</text>
-  <text class="sv-t" x="262" y="134"><tspan font-weight="700">3</tspan>  Lit dans le dépôt amont la tête H de main</text>
-  <text class="sv-t" x="282" y="154">et l'historique des fichiers de droits</text>
-  <text class="sv-t" x="262" y="180"><tspan font-weight="700">4</tspan>  Calcule le filtre de claire pour l'état H</text>
-  <text class="sv-t" x="262" y="206"><tspan font-weight="700">5</tspan>  Appelle josh à l'adresse épinglée sur H</text>
-  <text class="sv-t" x="262" y="232"><tspan font-weight="700">8</tspan>  Annonce au poste HEAD et main seuls,</text>
-  <text class="sv-t" x="282" y="252">puis relaie les objets de la vue</text>
-  <text class="sv-m" x="262" y="278">Refait 3 et 4 à chaque requête HTTP, sans rien garder</text>
+  <rect class="box-n" x="175" y="16" width="190" height="58" rx="8"/>
+  <text class="sv-b" x="270" y="40" text-anchor="middle">Passerelle</text>
+  <text class="sv-m" x="270" y="60" text-anchor="middle">server/, Rust</text>
 
-  <!-- josh -->
-  <rect class="box-ok" x="245" y="340" width="465" height="145" rx="8"/>
-  <text class="sv-b" x="262" y="364">josh-proxy r26.08.28 — logiciel libre, non modifié</text>
-  <text class="sv-t" x="262" y="390">Écoute sur 127.0.0.1 : jamais joignable de dehors</text>
-  <text class="sv-t" x="262" y="414"><tspan font-weight="700">6</tspan>  Lit le dépôt amont avec le jeton de service et</text>
-  <text class="sv-t" x="282" y="434">en garde une copie dans /tmp (miroir, cache)</text>
-  <text class="sv-t" x="262" y="460"><tspan font-weight="700">7</tspan>  Applique le filtre à l'historique, rend la vue</text>
+  <rect class="box-ok" x="600" y="16" width="200" height="58" rx="8"/>
+  <text class="sv-b" x="700" y="40" text-anchor="middle">josh-proxy</text>
+  <text class="sv-m" x="700" y="60" text-anchor="middle">r26.08.28 durci</text>
 
-  <!-- GitHub -->
-  <rect class="box-ext" x="765" y="120" width="175" height="365" rx="8"/>
-  <text class="sv-b" x="852" y="146" text-anchor="middle">GitHub</text>
-  <text class="sv-s" x="852" y="170" text-anchor="middle">dépôt amont complet,</text>
-  <text class="sv-s" x="852" y="190" text-anchor="middle">seule source de vérité</text>
-  <text class="sv-s" x="852" y="218" text-anchor="middle">contenu caché compris</text>
-  <text class="sv-s" x="852" y="246" text-anchor="middle">fichiers de droits :</text>
-  <text class="sv-c" x="852" y="266" text-anchor="middle">.org/  .permissions</text>
-  <text class="sv-m" x="852" y="440" text-anchor="middle">jamais lu par</text>
-  <text class="sv-m" x="852" y="458" text-anchor="middle">le poste</text>
+  <rect class="box-ext" x="830" y="16" width="120" height="58" rx="8"/>
+  <text class="sv-b" x="890" y="40" text-anchor="middle">Amont</text>
+  <text class="sv-m" x="890" y="60" text-anchor="middle">GitHub</text>
 
-  <!-- Flèches -->
-  <line class="ar" x1="190" y1="190" x2="243" y2="190" marker-end="url(#m1)"/>
-  <circle class="badge" cx="216" cy="190" r="11"/><text class="bt" x="216" y="195" text-anchor="middle">1</text>
+  <!-- 1 -->
+  <text class="sv-t" x="84" y="102"><tspan font-weight="700">1</tspan>  GET info/refs</text>
+  <line class="ar" x1="70" y1="112" x2="268" y2="112" marker-end="url(#m1)"/>
+  <text class="sv-m" x="84" y="130">nom alice, mot de passe x</text>
 
-  <line class="ar" x1="245" y1="250" x2="192" y2="250" marker-end="url(#m1)"/>
-  <circle class="badge" cx="218" cy="250" r="11"/><text class="bt" x="218" y="255" text-anchor="middle">8</text>
+  <!-- 2 -->
+  <rect class="box-n" x="180" y="146" width="400" height="52" rx="6"/>
+  <text class="sv-t" x="194" y="168"><tspan font-weight="700">2</tspan>  identité = nom d'utilisateur « alice »</text>
+  <text class="sv-s sv-hidet" x="214" y="188">mot de passe jamais lu (défaut, e2e 02)</text>
 
-  <line class="ar" x1="710" y1="160" x2="763" y2="160" marker-end="url(#m1)"/>
-  <circle class="badge" cx="737" cy="160" r="11"/><text class="bt" x="737" y="165" text-anchor="middle">3</text>
+  <!-- 3 -->
+  <text class="sv-t" x="286" y="226"><tspan font-weight="700">3</tspan>  passe 1 (git fetch) si règles &gt; 5 s</text>
+  <line class="ar" x1="272" y1="236" x2="698" y2="236" marker-end="url(#m1)"/>
+  <text class="sv-c" x="286" y="254">…/depot.git:[::**/.permissions,::.org/].git</text>
 
-  <line class="ar" x1="300" y1="290" x2="300" y2="338" marker-end="url(#m1)"/>
-  <circle class="badge" cx="300" cy="314" r="11"/><text class="bt" x="300" y="319" text-anchor="middle">5</text>
-  <text class="sv-s" x="318" y="319">adresse épinglée, jeton de service</text>
+  <!-- 4 -->
+  <text class="sv-t" x="716" y="280"><tspan font-weight="700">4</tspan>  récupère</text>
+  <line class="ar" x1="702" y1="290" x2="888" y2="290" marker-end="url(#m1)"/>
+  <text class="sv-m" x="716" y="308">jeton de service</text>
 
-  <line class="ar" x1="660" y1="340" x2="660" y2="292" marker-end="url(#m1)"/>
-  <circle class="badge" cx="660" cy="314" r="11"/><text class="bt" x="660" y="319" text-anchor="middle">7</text>
-  <text class="sv-s" x="642" y="319" text-anchor="end">vue de H</text>
+  <line class="ar" x1="698" y1="336" x2="272" y2="336" marker-end="url(#m1)"/>
+  <text class="sv-s" x="286" y="326">fichiers de droits de la tête du moment</text>
 
-  <line class="ar" x1="710" y1="420" x2="763" y2="420" marker-start="url(#m1)" marker-end="url(#m1)"/>
-  <circle class="badge" cx="737" cy="420" r="11"/><text class="bt" x="737" y="425" text-anchor="middle">6</text>
+  <!-- 5 -->
+  <rect class="box-n" x="180" y="352" width="400" height="100" rx="6"/>
+  <text class="sv-t" x="194" y="376"><tspan font-weight="700">5</tspan>  lit ces fichiers dans son dépôt local,</text>
+  <text class="sv-t" x="214" y="398">garde les règles 5 s, calcule le filtre :</text>
+  <text class="sv-cb" x="214" y="424">:/:exclude[::rh/direction/]</text>
+  <text class="sv-m" x="214" y="444">droits de la tête seule, pour tout l'historique</text>
+
+  <!-- 6 -->
+  <text class="sv-t" x="286" y="478"><tspan font-weight="700">6</tspan>  passe 2 : GET info/refs, jeton de service</text>
+  <line class="ar" x1="272" y1="488" x2="698" y2="488" marker-end="url(#m1)"/>
+  <text class="sv-c" x="286" y="506">…/depot.git:/:exclude[::rh/direction/].git</text>
+
+  <!-- 7 -->
+  <text class="sv-t" x="716" y="530"><tspan font-weight="700">7</tspan>  récupère</text>
+  <line class="ar" x1="702" y1="540" x2="888" y2="540" marker-end="url(#m1)"/>
+
+  <!-- 8 -->
+  <text class="sv-t" x="286" y="576"><tspan font-weight="700">8</tspan>  annonce de josh, relayée telle quelle</text>
+  <line class="ar" x1="698" y1="586" x2="72" y2="586" marker-end="url(#m1)"/>
+  <text class="sv-s sv-hidet" x="286" y="604">toutes les branches et étiquettes (e2e 05)</text>
+
+  <!-- 9 -->
+  <text class="sv-t" x="84" y="638"><tspan font-weight="700">9</tspan>  POST upload-pack</text>
+  <line class="ar" x1="70" y1="648" x2="268" y2="648" marker-end="url(#m1)"/>
+
+  <!-- 10 -->
+  <text class="sv-t" x="286" y="684"><tspan font-weight="700">10</tspan>  même filtre (règles en cache)</text>
+  <line class="ar" x1="272" y1="694" x2="698" y2="694" marker-end="url(#m1)"/>
+  <text class="sv-c" x="286" y="712">…:/:exclude[::rh/direction/].git/git-upload-pack</text>
+
+  <!-- 11 -->
+  <text class="sv-t" x="286" y="742"><tspan font-weight="700">11</tspan>  objets de la vue, relayés au poste</text>
+  <line class="ar" x1="698" y1="752" x2="72" y2="752" marker-end="url(#m1)"/>
+
+  <text class="sv-m" x="20" y="796">Chaque requête vers josh lui fait relire l'amont : 3 récupérations pendant ce clone (e2e 10). Aucune adresse épinglée sur un commit.</text>
 </svg>
-<figcaption>À retenir : le poste ne parle qu'à la passerelle ; c'est elle qui lit les droits dans GitHub et impose le filtre, josh ne fait que l'appliquer.</figcaption>
+<figcaption>À retenir : la passerelle lit déjà les droits par josh (passe 1) puis sert la vue par josh (passe 2), mais les deux passes ne visent pas le même commit, et les règles restent 5 s en mémoire.</figcaption>
 </figure>
 
 <ol class="steps">
-  <li>Le poste envoie sa requête à l'adresse unique du dépôt (par exemple <code>https://git.acme.test/company-brain.git</code>), avec le jeton de la personne comme mot de passe.</li>
-  <li>La brique d'identité dit qui appelle (une personne, ou un agent : un programme déclaré dans <code>.org/agents.yaml</code>). Elle ne lit jamais le dépôt (§3, « Frontière entre la brique et le cœur »).</li>
-  <li>La passerelle lit dans le dépôt amont la tête H de <code>main</code> et les états des droits de tout l'historique, en suivant le premier parent de chaque commit (§3, « Flux d'une requête » ; §7, « Algorithme », étape 1).</li>
-  <li>Elle calcule le filtre de cette identité pour H (§7).</li>
-  <li>Elle appelle josh, dans le conteneur, à l'adresse épinglée sur H, avec le jeton de service (le jeton de la passerelle chez GitHub) : <code>http://127.0.0.1:&lt;port&gt;/&lt;dépôt&gt;.git@&lt;H en 40 caractères&gt;&lt;filtre&gt;.git</code>. <em>Adresse épinglée</em> : l'adresse désigne un commit précis au lieu de la branche ; josh sert la vue de H même si <code>main</code> a avancé entre-temps (18). Sur le banc, le filtre est encodé pour tenir dans une adresse (<code>&lt;</code> devient <code>%3C</code>, <code>"</code> devient <code>%22</code>…).</li>
-  <li>josh lit le dépôt amont avec ce jeton de service et garde dans <code>/tmp</code> une copie (son miroir) et un cache, perdus au redémarrage (§3).</li>
-  <li>josh rend la vue de H. Il annonce <code>HEAD</code> et une référence nommée <code>refs/heads/_&lt;H&gt;</code> (18, 20).</li>
-  <li>La passerelle n'annonce au poste que <code>HEAD</code> et <code>refs/heads/main</code>, construits par elle avec l'identifiant de la tête de la vue, et refuse toute autre référence (§3 ; exigence « Branche main seule »).</li>
+  <li>Le poste envoie l'annonce des références (<code>GET /private/depot.git/info/refs?service=git-upload-pack</code>) avec un en-tête d'authentification simple (HTTP Basic : nom et mot de passe).</li>
+  <li>L'identité est le nom d'utilisateur. Le mot de passe n'est jamais lu : n'importe qui obtient la vue du super-admin en tapant son nom (e2e 02). Sans nom : 401 (non authentifié) ; nom sans aucun droit : 403 (interdit).</li>
+  <li>Si les règles en mémoire ont plus de 5 s, la passerelle lance un <code>git fetch</code> de la branche <code>main</code> vers josh, à l'adresse qui ne garde que les fichiers de droits, dans un dépôt Git local qui lui sert de cache. C'est la passe 1 : un <code>GET …/info/refs</code>, puis un <code>POST …/git-upload-pack</code> seulement si les règles ont changé (e2e 10).</li>
+  <li>josh récupère l'amont avec le jeton de service (le jeton de la passerelle chez GitHub) : il voit la tête du moment, quelle qu'elle soit.</li>
+  <li>La passerelle lit les fichiers reçus et calcule le filtre d'alice d'après les droits de cette tête, appliqués à tout l'historique. Formes produites par le code (<code>server/crates/acl/src/compile.rs</code>) : <code>:/</code> (tout, super-admin), <code>:/:exclude[::rh/direction/]</code> (tout sauf), <code>:[::company-brain/,::dev/]</code> (réunion), <code>::company-brain/</code> (un dossier).</li>
+  <li>C'est la passe 2 : la requête de <code>git</code> est relayée à <code>…/depot.git&lt;filtre&gt;.git/info/refs</code>, sans épinglage, avec le jeton de service à la place des identifiants du poste.</li>
+  <li>josh récupère de nouveau l'amont : si <code>main</code> a avancé depuis l'étape 4, la vue est celle de la nouvelle tête, filtrée avec les anciennes règles.</li>
+  <li>L'annonce de josh est relayée sans changement : toutes les branches et étiquettes de l'amont, filtrées (e2e 05).</li>
+  <li>Le poste demande les objets (<code>POST …/git-upload-pack</code>). josh répond en protocole v0 : une seule négociation (e2e 10).</li>
+  <li>Les règles sont encore en mémoire : même filtre, même adresse non épinglée.</li>
+  <li>josh rend les objets de la vue, relayés au poste en flux continu.</li>
 </ol>
 
-<p><strong>Une requête, une tête.</strong> Un <code>git clone</code> fait plusieurs requêtes HTTP (annonce des références, puis demande des objets). La passerelle ne garde rien entre elles : chaque requête relit la tête et recalcule. Si la tête a changé entre deux requêtes d'un même clone, la seconde est refusée et le client recommence (§3, D25).</p>
+<!-- ============================ SCHÉMA 1 bis ============================ -->
+<h2>Schéma 1 bis — Cible : les deux passes sur le même commit</h2>
 
-<p class="gap"><strong>Ce que la spécification ne fixe pas</strong> (à décider en codant) : le moyen technique de l'étape 3. Elle dit « lit la tête H de <code>main</code> du dépôt amont et les états des droits de l'historique », sans dire si c'est par l'interface de programmation de GitHub, par une copie Git propre à la passerelle, ou autrement. Deux indices seulement : la détection des fichiers déplacés est une commande <code>git log … main</code>, donc il faut un historique Git lisible (§7) ; et un cache n'est permis que s'il est rangé par l'identifiant de H (tâche 6.1). Rien ne dit non plus si la passerelle lit la copie interne de josh.</p>
+<figure>
+<svg viewBox="0 0 960 940" role="img" aria-labelledby="s1bt" xmlns="http://www.w3.org/2000/svg">
+  <title id="s1bt">Séquence cible : identité vérifiée, tête H lue une fois par josh, passe 1 épinglée sur H, filtre calculé pour H, passe 2 épinglée sur H, référence renommée en main</title>
+  <defs>
+    <marker id="m1b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+  </defs>
+
+  <line class="life" x1="70" y1="74" x2="70" y2="900"/>
+  <line class="life" x1="270" y1="74" x2="270" y2="900"/>
+  <line class="life" x1="700" y1="74" x2="700" y2="900"/>
+  <line class="life" x1="890" y1="74" x2="890" y2="900"/>
+
+  <rect class="box-ext" x="15" y="16" width="110" height="58" rx="8"/>
+  <text class="sv-b" x="70" y="40" text-anchor="middle">Poste</text>
+  <text class="sv-m" x="70" y="60" text-anchor="middle">git d'alice</text>
+
+  <rect class="box-build" x="175" y="16" width="190" height="58" rx="8"/>
+  <text class="sv-b" x="270" y="40" text-anchor="middle">Passerelle</text>
+  <text class="sv-m" x="270" y="60" text-anchor="middle">cible</text>
+
+  <rect class="box-ok" x="600" y="16" width="200" height="58" rx="8"/>
+  <text class="sv-b" x="700" y="40" text-anchor="middle">josh-proxy</text>
+  <text class="sv-m" x="700" y="60" text-anchor="middle">r26.08.28 durci</text>
+
+  <rect class="box-ext" x="830" y="16" width="120" height="58" rx="8"/>
+  <text class="sv-b" x="890" y="40" text-anchor="middle">Amont</text>
+  <text class="sv-m" x="890" y="60" text-anchor="middle">GitHub</text>
+
+  <!-- 1 -->
+  <text class="sv-t" x="84" y="102"><tspan font-weight="700">1</tspan>  GET info/refs</text>
+  <line class="ar" x1="70" y1="112" x2="268" y2="112" marker-end="url(#m1b)"/>
+  <text class="sv-m" x="84" y="130">jeton en mot de passe</text>
+
+  <!-- 2 -->
+  <rect class="box-build" x="180" y="146" width="400" height="52" rx="6"/>
+  <text class="sv-t" x="194" y="168"><tspan font-weight="700">2</tspan>  brique d'identité : jeton → « alice »</text>
+  <text class="sv-s sv-buildt" x="214" y="188">à coder (tâches E.1 à E.3, S.1)</text>
+
+  <!-- 3 -->
+  <text class="sv-t" x="286" y="226"><tspan font-weight="700">3</tspan>  lit la tête H de main, une seule fois</text>
+  <line class="ar" x1="272" y1="236" x2="698" y2="236" marker-end="url(#m1b)"/>
+  <text class="sv-c" x="286" y="254">git ls-remote …/depot.git</text>
+  <line class="ar" x1="702" y1="262" x2="888" y2="262" marker-end="url(#m1b)"/>
+  <text class="sv-m" x="716" y="252">récupère</text>
+  <line class="ar" x1="698" y1="300" x2="272" y2="300" marker-end="url(#m1b)"/>
+  <text class="sv-s sv-okt" x="286" y="290">H, identifiant d'origine : vérifié (expl. a)</text>
+
+  <!-- 4 -->
+  <text class="sv-t" x="286" y="342"><tspan font-weight="700">4</tspan>  passe 1, épinglée sur H</text>
+  <line class="ar" x1="272" y1="352" x2="698" y2="352" marker-end="url(#m1b)"/>
+  <text class="sv-c" x="286" y="370">…/depot.git@&lt;H&gt;:[::.org/,::**/.permissions].git</text>
+  <line class="ar" x1="698" y1="410" x2="272" y2="410" marker-end="url(#m1b)"/>
+  <text class="sv-s sv-okt" x="286" y="400">fichiers de droits à H : vérifié (expl. b)</text>
+  <text class="sv-m" x="286" y="428">historique des droits : interface de requêtes (expl. e)</text>
+
+  <!-- 5 -->
+  <rect class="box-build" x="180" y="444" width="400" height="80" rx="6"/>
+  <text class="sv-t" x="194" y="468"><tspan font-weight="700">5</tspan>  calcule le filtre d'alice pour H ;</text>
+  <text class="sv-t" x="214" y="490">règles rangées par H ; fichier invalide → 503</text>
+  <text class="sv-s sv-buildt" x="214" y="512">à coder (S.2, S.4 ; périodes : S.6)</text>
+
+  <!-- 6 -->
+  <text class="sv-t" x="286" y="558"><tspan font-weight="700">6</tspan>  passe 2, épinglée sur le même H</text>
+  <line class="ar" x1="272" y1="568" x2="698" y2="568" marker-end="url(#m1b)"/>
+  <text class="sv-c" x="286" y="586">…/depot.git@&lt;H&gt;:exclude[::rh/direction].git</text>
+  <line class="ar" x1="698" y1="624" x2="272" y2="624" marker-end="url(#m1b)"/>
+  <text class="sv-s sv-okt" x="286" y="614">vue de H, HEAD et refs/heads/_&lt;H&gt; : vérifié (18, 20)</text>
+
+  <!-- 7 -->
+  <rect class="box-build" x="180" y="640" width="400" height="52" rx="6"/>
+  <text class="sv-t" x="194" y="662"><tspan font-weight="700">7</tspan>  renomme _&lt;H&gt; en refs/heads/main</text>
+  <text class="sv-s sv-buildt" x="214" y="682">refuse toute autre référence : à coder (S.5)</text>
+  <text class="sv-t" x="84" y="718">annonce</text>
+  <line class="ar" x1="268" y1="728" x2="72" y2="728" marker-end="url(#m1b)"/>
+  <text class="sv-m" x="84" y="746">HEAD et main</text>
+
+  <!-- 8 -->
+  <text class="sv-t" x="84" y="778"><tspan font-weight="700">8</tspan>  POST upload-pack</text>
+  <line class="ar" x1="70" y1="788" x2="268" y2="788" marker-end="url(#m1b)"/>
+  <rect class="box-build" x="290" y="764" width="390" height="52" rx="6"/>
+  <text class="sv-t" x="304" y="786"><tspan font-weight="700">9</tspan>  relit H : changé → refus, le client</text>
+  <text class="sv-t" x="324" y="806">recommence (D25) ; sinon passe 2 sur H</text>
+
+  <!-- 10 -->
+  <line class="ar" x1="272" y1="844" x2="698" y2="844" marker-end="url(#m1b)"/>
+  <text class="sv-t" x="286" y="836"><tspan font-weight="700">10</tspan>  même adresse @&lt;H&gt;</text>
+  <text class="sv-t" x="286" y="874"><tspan font-weight="700">11</tspan>  objets de la vue de H</text>
+  <line class="ar" x1="698" y1="884" x2="72" y2="884" marker-end="url(#m1b)"/>
+
+  <text class="sv-m" x="20" y="926">Chaque requête vers josh lui fait relire l'amont (expl. d) : c'est pourquoi, une fois H lu, toutes les lectures visent H.</text>
+</svg>
+<figcaption>À retenir : lire la tête une fois, puis faire les deux passes sur l'adresse épinglée sur cette tête ; ainsi aucun contenu n'est servi avec des droits plus anciens que lui.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li>Le poste envoie son jeton comme mot de passe, à l'adresse unique du dépôt.</li>
+  <li>La brique d'identité dit qui appelle (une personne, ou un agent déclaré dans <code>.org/agents.yaml</code>). Elle ne lit jamais le dépôt (§3, « Frontière entre la brique et le cœur »).</li>
+  <li>La passerelle lit par josh l'identifiant H de la tête de <code>main</code>, tel qu'il est dans l'amont : par l'adresse sans filtre (<code>git ls-remote</code>) ou par l'interface de requêtes de josh (<code>{ rev(at:"refs/heads/main") { hash } }</code>) (expl. a). <em>Interface de requêtes</em> : l'adresse <code>/~/graphql/&lt;dépôt&gt;</code> de josh, qui répond à des questions écrites en GraphQL (un langage de requêtes) : texte d'un fichier, liste des fichiers, historique.</li>
+  <li>Passe 1 sur l'adresse épinglée sur H : seulement <code>.org/</code> et les <code>.permissions</code>, 22 objets et 2 Ko sur le petit dépôt du banc (expl. b). <em>Adresse épinglée</em> : l'adresse désigne un commit précis au lieu de la branche ; josh sert la vue de H même si <code>main</code> a avancé entre-temps (18). Pour la coupure dans le temps (schéma 4), il faut aussi l'historique des droits : une seule requête à l'interface de requêtes le rend, avec les identifiants de commit d'origine (expl. e).</li>
+  <li>La passerelle calcule le filtre pour H. Un cache n'est permis que rangé par H : il ne peut pas être périmé. Un fichier de droits invalide à H donne 503 (service indisponible), jamais les anciennes règles.</li>
+  <li>Passe 2 sur l'adresse épinglée sur le même H, avec le filtre d'alice ; un chemin caché s'écrit sans barre finale (§4, D23). josh n'annonce que <code>HEAD</code> et <code>refs/heads/_&lt;H&gt;</code> (18, 20).</li>
+  <li>La passerelle annonce au poste <code>HEAD</code> et <code>refs/heads/main</code>, avec l'identifiant de la tête de la vue, et refuse toute autre référence (§3 ; exigence « Branche main seule »).</li>
+  <li>Le poste demande les objets dans une seconde requête HTTP.</li>
+  <li>La passerelle ne garde rien entre deux requêtes : elle relit la tête. Si elle a changé, la demande est refusée et le client recommence (§3, D25).</li>
+  <li>Sinon, même adresse épinglée sur H.</li>
+  <li>josh rend les objets de la vue de H.</li>
+</ol>
+
+<p class="gap"><strong>Le moyen de lire les droits est fixé : josh</strong> (décision d'Antoine et Étienne du 9/12/2026, §3 et D35). Ni l'interface de programmation de GitHub, ni une copie Git du dépôt amont tenue par la passerelle. Ce que les explorations de <code>tests/e2e/explorations.sh</code> ont établi sur josh durci :</p>
+<ul class="steps">
+  <li><strong>Tête</strong> : <code>git ls-remote</code> sans filtre, ou l'interface de requêtes, donnent l'identifiant d'origine de <code>main</code> (expl. a).</li>
+  <li><strong>Filtre des droits</strong> : <code>:[::.org/,::**/.permissions]</code> ne garde que les fichiers de droits ; <code>::**/</code> prend toutes les profondeurs, racine comprise ; il marche aussi sur l'adresse épinglée sur un commit (expl. b).</li>
+  <li><strong>Historique des droits avec identifiants d'origine</strong>, en une requête : <code>rev(at:"refs/heads/main") { rev(filter:":[::.org/,::**/.permissions]") { history(limit:N) { rev(original:true){hash parents{hash}} files{path text} } } }</code> ; mêmes identifiants que <code>git log -- .org .permissions '*.permissions'</code> dans l'amont ; sans <code>limit</code>, une seule entrée (expl. c, e).</li>
+  <li><strong>Fraîcheur</strong> : chaque annonce des références et chaque requête à l'interface de requêtes font relire l'amont par josh, sans intervalle minimum ; un commit écrit dans l'amont est vu à la requête suivante ; rien n'est relu sans requête (expl. d).</li>
+  <li><strong>Coût</strong> : interface de requêtes 64 ms à froid puis 28 ms (petit dépôt), 420 ms puis 30 ms (dépôt gonflé de 250 commits) ; clone de la vue des droits 0,11 à 0,18 s (expl. f).</li>
+</ul>
+<p class="note">Reste ouvert : le canal de la passe 1 (récupération Git épinglée, comme aujourd'hui sans épinglage, ou interface de requêtes) et la détection des fichiers déplacés sans copie propre (§3, « Lecture des droits par josh, en deux passes » ; tâche S.9). <code>rev(at:"&lt;commit&gt;")</code> échoue sur un commit que josh n'a pas encore vu : la tête doit être lue par josh avant d'être réutilisée (expl. c).</p>
+
+<!-- ============================ ÉTAT ============================ -->
+<h2>État de la passerelle au 9/12/2026</h2>
+
+<p>Banc <code>tests/e2e/</code> : la passerelle de <code>server/</code>, construite telle quelle, devant josh durci et un serveur Git amont local. 10 scénarios ; les 54 propriétés promises par le plan d'Étienne tiennent toutes ; 22 observations ; 12 écarts avec la spécification (§11, « Écarts constatés »).</p>
+
+<h3>Ce qui marche</h3>
+<ul class="steps">
+  <li>Six identités reçoivent exactement leur vue, sans aucun objet caché ; un objet caché demandé par son identifiant est refusé, josh étant durci (e2e 01).</li>
+  <li>Sans identité : 401 ; identité sans droit : 403 (e2e 02).</li>
+  <li>Sans aucune règle valide (démarrage sur une tête invalide) : 503, même pour le super-admin (e2e 03).</li>
+  <li>Une restriction s'applique après le délai de 5 s, au présent comme au passé ; un clone existant reçoit une mise à jour forcée (e2e 04).</li>
+  <li>josh et l'amont ne sont pas joignables du poste ; un filtre écrit dans l'adresse, un autre dépôt ou une demande de gros fichiers (Git LFS) donnent 404 (introuvable) (e2e 05).</li>
+  <li>Un <code>git fetch</code> sans changement ne reçoit rien ; surcoût de la passerelle : 35 ms règles en mémoire, 65 ms quand elles sont relues (e2e 06).</li>
+  <li><code>git push</code> refusé en 403, même pour le super-admin ; amont inchangé (e2e 07).</li>
+</ul>
+
+<h3>Défauts</h3>
+<table>
+  <thead><tr><th>Défaut</th><th>Gravité</th><th>Reproduit par</th><th>Correction la plus simple</th></tr></thead>
+  <tbody>
+    <tr><td>Le mot de passe n'est pas lu : quiconque tape <code>etienne</code> reçoit la vue du super-admin</td><td><strong>bloquant</strong></td><td>e2e 02</td><td>lire le jeton dans le mot de passe et le faire vérifier par la brique d'identité (tâche S.1) ; d'ici là, ne jamais exposer la passerelle hors d'un réseau maîtrisé</td></tr>
+    <tr><td>Droits et vue lus à deux moments : un commit qui ajoute un fichier et restreint son dossier est servi avec les anciennes règles pendant 5 s</td><td><strong>bloquant</strong></td><td>e2e 08</td><td>lire H une fois par requête, faire les deux passes sur <code>@&lt;H&gt;</code>, ranger le cache des règles par H au lieu de 5 s (schéma 1 bis, tâche S.2)</td></tr>
+    <tr><td>josh lancé comme le dit <code>server/README.md</code> n'est pas durci : un blob et un commit cachés sont servis par leur identifiant</td><td><strong>bloquant</strong></td><td>e2e 09</td><td>ajouter au mode d'emploi les trois réglages <code>uploadpack.*</code> à faux (variables <code>GIT_CONFIG_*</code>), comme le banc (tâche S.3)</td></tr>
+    <tr><td>Fichier de droits invalide : les dernières règles valides sont gardées, donc une restriction faite dans le même commit ne s'applique pas</td><td><strong>bloquant</strong></td><td>e2e 03</td><td>répondre 503 quand les règles de la tête sont invalides, sans repli (tâche S.4)</td></tr>
+    <tr><td>Toutes les branches et étiquettes sont annoncées et servies, filtrées</td><td>important</td><td>e2e 05</td><td>avec l'épinglage, josh n'annonce plus qu'une référence ; la renommer en <code>refs/heads/main</code> (tâche S.5)</td></tr>
+    <tr><td>Pas de coupure dans le temps : après un octroi, tout l'historique du dossier est visible</td><td>important</td><td>e2e 04</td><td>filtre par périodes (schéma 4), identifiants d'origine lus par l'interface de requêtes (tâche S.6) ; dépend de la question T1</td></tr>
+    <tr><td>Chemin caché écrit avec barre finale (<code>::rh/direction/</code>)</td><td>important avant le push</td><td>e2e 01</td><td>écrire les exclusions sans barre finale (D23, tâche S.8) ; sans effet tant que le push est refusé</td></tr>
+  </tbody>
+</table>
+<p class="note">Les autres écarts avec la spécification (identifiant dans le nom d'utilisateur, <code>@all</code> en fichier <code>all.yaml</code>, lecture de <code>.org/</code>, agents, majuscules) sont des choix de format à trancher entre les co-auteurs, pas des fuites (tâche S.7).</p>
 
 <!-- ============================ SCHÉMA 2 ============================ -->
 <h2>Schéma 2 — Ce que fait un filtre</h2>
@@ -414,13 +586,14 @@ grants:
   <li>Si la personne lit la racine, le filtre s'écrit « tout sauf » : <code>:exclude[…]</code> des dossiers cachés. Sinon, il s'écrit comme une réunion des dossiers visibles : <code>:[…]</code> (§7, étape 8).</li>
   <li>Un chemin caché s'écrit sans barre finale (<code>::rh/direction</code>), un chemin visible avec (<code>::dev/</code>) : sinon josh laisse un fichier poussé écraser un dossier caché (§4, D23 ; 17, 20).</li>
   <li><code>.org/</code> (les fichiers de l'organisation : super-admins, groupes, agents) est visible pour toute personne, jamais pour un agent (§7, « Règle »).</li>
+  <li>La passerelle de <code>server/</code> lit un format un peu différent (celui de <code>docs/permissions-spec.md</code> v2 : <code>@all</code> est le fichier <code>.org/groups/all.yaml</code>, pas d'agents, <code>.org/</code> suit les droits de la racine) et écrit le filtre de claire <code>:/:exclude[::rh/direction/]</code>, avec barre finale (e2e 01 ; écarts à trancher, §11).</li>
 </ol>
 <p class="note">Hypothèse de l'exemple : ces droits existent depuis le premier commit et n'ont jamais changé, donc aucune borne de temps. Les trois formes sont vérifiées : <code>:exclude[::d]</code> (14, 20), <code>::d/</code> (01), <code>:[::a/,::b/]</code> (02, 03). Les agents servent d'exemple « restreint » parce que, dans <code>brain/</code>, toute personne lit la racine par <code>@all</code>.</p>
 
 <!-- ============================ SCHÉMA 4 ============================ -->
 <h2>Schéma 4 — Le filtre suit l'historique des droits</h2>
 
-<p>Le filtre ne dépend pas seulement de la tête : la passerelle relit l'état des droits de chaque commit de <code>main</code>. Un chemin est visible dans un commit seulement si la personne a le droit de le lire dans ce commit <strong>et dans tous les suivants jusqu'à la tête</strong> (§7, « Règle »). Exemple : carole devient directrice RH au commit G.</p>
+<p>Le filtre ne dépend pas seulement de la tête : la passerelle relit l'état des droits de chaque commit de <code>main</code>. <strong>La passerelle actuelle ne le fait pas encore</strong> : elle applique les droits de la tête à tout l'historique (e2e 04). Les identifiants d'origine des bornes, comme G, viendraient de l'interface de requêtes de josh, qui rend l'historique des droits avec <code>rev(original:true)</code> (expl. e). Un chemin est visible dans un commit seulement si la personne a le droit de le lire dans ce commit <strong>et dans tous les suivants jusqu'à la tête</strong> (§7, « Règle »). Exemple : carole devient directrice RH au commit G.</p>
 
 <figure>
 <svg viewBox="0 0 960 520" role="img" aria-labelledby="s4t" xmlns="http://www.w3.org/2000/svg">
@@ -507,7 +680,7 @@ grants:
 </figure>
 
 <ol class="steps">
-  <li>La passerelle parcourt les états des droits de la racine à H et trouve, pour chaque dossier, le plus ancien commit à partir duquel il est lisible sans interruption jusqu'à H : c'est le début de sa période (§7, étape 4).</li>
+  <li>La passerelle parcourt les états des droits de la racine à H (lus par josh, passe 1) et trouve, pour chaque dossier, le plus ancien commit à partir duquel il est lisible sans interruption jusqu'à H : c'est le début de sa période (§7, étape 4).</li>
   <li>Ces débuts de période, plus les commits où un fichier a été déplacé vers un dossier que la personne ne lit pas, deviennent les bornes, triées du plus ancien au plus récent (§7, étapes 5 et 6). Inversées, elles laissent fuir (21).</li>
   <li>Elle écrit un sous-filtre par période dans un seul <code>:rev(…)</code>, sous <code>:~(history="no-splice")[…]</code> (§7, étape 7). Cet exemple est celui de §7, vérifié par 06, 14 et 20.</li>
   <li>Avec plusieurs bornes : <code>:rev(&lt;B1:F0,&lt;B2:F1,_:F2)</code>. <code>empty</code> veut dire « rien » pour une période sans aucun accès (13).</li>
@@ -654,7 +827,7 @@ grants:
   <li>Elle répond au poste ; un refus garde le même code et le même message pour toute écriture non autorisée (§4, D17, D24).</li>
 </ol>
 
-<p class="gap"><strong>Pas encore prouvé</strong> : tout le montage de la passerelle (étapes 2 à 5, 8 et 9) est la tâche 1 de <code>tasks.md</code>, condition pour continuer. Repli prévu si l'envoi à josh par l'adresse épinglée échoue : obtenir de josh les commits reconstruits et les pousser soi-même à GitHub, avec une garde sur la tête (§3, « Push », point 4).</p>
+<p class="gap"><strong>Pas encore prouvé</strong> : tout le montage de la passerelle (étapes 2 à 5, 8 et 9) est la tâche 1 de <code>tasks.md</code>, condition pour continuer. La passerelle de <code>server/</code> refuse aujourd'hui tout push (403, e2e 07). Repli prévu si l'envoi à josh par l'adresse épinglée échoue : obtenir de josh les commits reconstruits et les pousser soi-même à GitHub, avec une garde sur la tête (§3, « Push », point 4).</p>
 
 <!-- ============================ TABLEAUX ============================ -->
 <h2>Les briques d'un filtre</h2>
@@ -687,23 +860,24 @@ grants:
     <tr><td><code>:rev</code> sans <code>history="no-splice"</code></td><td>l'historique antérieur à l'octroi est recollé : contenu et messages fuient</td><td>06, 13</td></tr>
     <tr><td>toutes les périodes d'accès écrites dans <code>:rev</code></td><td>une ancienne période, révoquée depuis, reste visible</td><td>13</td></tr>
     <tr><td>bornes de <code>:rev</code> hors de l'ordre de l'historique</td><td>le masquage d'un fichier déplacé saute, ou un dossier redevient visible avant son octroi</td><td>21</td></tr>
-    <tr><td>chemin caché avec barre finale : <code>:exclude[::rh/direction/]</code></td><td>un fichier poussé nommé <code>rh/direction</code> écrase le dossier caché dans GitHub</td><td>17, 20</td></tr>
+    <tr><td>chemin caché avec barre finale : <code>:exclude[::rh/direction/]</code></td><td>un fichier poussé nommé <code>rh/direction</code> écrase le dossier caché dans GitHub ; c'est la forme que produit aujourd'hui <code>server/</code>, sans effet tant que le push est refusé</td><td>17, 20 ; e2e 01</td></tr>
     <tr><td>inclusion sans barre finale autour d'une exclusion : <code>:[::rh]:exclude[::rh/direction]</code></td><td>même écrasement du contenu caché</td><td>20</td></tr>
     <tr><td><code>&lt;=G</code> ; <code>::[]</code></td><td>refusés par josh</td><td>06 ; 13</td></tr>
-    <tr><td>adresse sans épinglage</td><td>josh sert toutes les branches et étiquettes ; une branche non fusionnée échappe à la coupure dans le temps</td><td>16</td></tr>
+    <tr><td>adresse sans épinglage</td><td>josh sert toutes les branches et étiquettes ; une branche non fusionnée échappe à la coupure dans le temps ; les droits et la vue peuvent être lus à deux têtes différentes (forme actuelle de <code>server/</code>)</td><td>16 ; e2e 05, 08</td></tr>
   </tbody>
 </table>
 
 <h2>Ce que la passerelle doit faire que josh ne fait pas</h2>
 <ul class="steps">
-  <li><strong>Imposer le filtre.</strong> josh prend le filtre dans l'adresse : il ne doit jamais être joignable, et la passerelle répond 404 (introuvable) à toute adresse qui contient une syntaxe de filtre (10 ; exigence « Adresse unique du dépôt »).</li>
+  <li><strong>Imposer le filtre.</strong> josh prend le filtre dans l'adresse : il ne doit jamais être joignable, et la passerelle répond 404 (introuvable) à toute adresse qui contient une syntaxe de filtre (10 ; exigence « Adresse unique du dépôt »). Fait par <code>server/</code> (e2e 05).</li>
+  <li><strong>Lire droits et vue au même commit.</strong> josh relit l'amont à chaque requête (expl. d) : les deux passes doivent viser l'adresse épinglée sur la même tête H. Pas encore fait (e2e 08).</li>
   <li><strong>Contrôler le push avant josh.</strong> josh ignore en silence un push hors de la vue (05), accepte une autre branche que <code>main</code> (16), laisse un fichier écraser un dossier caché selon l'écriture du filtre (17, 20), et exécute <code>-o force</code> (18) (§4, D2, D21).</li>
-  <li><strong>N'annoncer que <code>main</code>.</strong> À travers une vue, josh sert toutes les branches et étiquettes (16).</li>
-  <li><strong>Refuser les objets demandés par leur identifiant.</strong> Tel que livré, josh donne n'importe quel objet caché si on connaît son identifiant ; trois réglages Git sont remis à faux au lancement (12 ; §4, D3).</li>
+  <li><strong>N'annoncer que <code>main</code>.</strong> À travers une vue, josh sert toutes les branches et étiquettes (16). Pas encore fait (e2e 05).</li>
+  <li><strong>Refuser les objets demandés par leur identifiant.</strong> Tel que livré, josh donne n'importe quel objet caché si on connaît son identifiant ; trois réglages Git sont remis à faux au lancement (12 ; §4, D3). Le mode d'emploi de <code>server/</code> ne le fait pas encore (e2e 09).</li>
   <li><strong>Relire le résultat et entretenir josh.</strong> josh peut annoncer en échec un push écrit, et tout push échoue au-delà de 32 fichiers de paquet dans sa copie interne ; la passerelle relit la tête et regroupe ces fichiers dès 20 (19 ; §3, « Entretien de josh »).</li>
 </ul>
 
-<p class="note">Sources : <code>openspec/changes/mvp-phase-1/design.md</code> (§3, §4, §7, §10), <code>specs/vue-filtree/spec.md</code>, <code>specs/resolution-droits/spec.md</code>, <code>tasks.md</code>, <code>tests/phase0/</code> (README, <code>compose.yaml</code>, <code>lib/common.sh</code>, scénarios). En cas d'écart, la spécification fait foi.</p>
+<p class="note">Sources : <code>openspec/changes/mvp-phase-1/design.md</code> (§3, §4, §7, §10, §11), <code>specs/vue-filtree/spec.md</code>, <code>specs/resolution-droits/spec.md</code>, <code>tasks.md</code>, <code>tests/phase0/</code> (README, <code>compose.yaml</code>, <code>lib/common.sh</code>, scénarios) ; pour l'état actuel : <code>server/</code> (<code>crates/gateway/src/</code>, <code>crates/acl/src/compile.rs</code>, README), <code>docs/plan-passerelle-fetch.md</code>, <code>tests/e2e/</code> (README, scénarios, <code>explorations.sh</code>). Pour ce que la passerelle doit faire, la spécification fait foi ; pour ce qu'elle fait aujourd'hui, le code et le banc <code>tests/e2e/</code>.</p>
 
 </div>
 </body>
