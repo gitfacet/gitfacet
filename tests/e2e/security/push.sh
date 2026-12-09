@@ -84,7 +84,7 @@ pushes_empty() { # pushes_empty <libellé> <dossier d'état>
     [ "$n" = 0 ] && break; sleep 0.2
   done
   if [ "$n" = 0 ]; then ok; else ko "$1 : $n entrée(s) dans pushes/" "$(ls -la "$d")"; fi
-  local m; m="$(stat -f '%Lp' "$d" 2>/dev/null || stat -c '%a' "$d")"
+  local m; m="$(mode_of "$d")"
   if [ "$m" = 700 ]; then ok; else ko "$1 : pushes/ en $m (700 attendu)"; fi
 }
 sc_T_PUSH_06() {

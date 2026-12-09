@@ -227,7 +227,7 @@ sc_T_DOS_10() {
 sc_T_DOS_11() {
   local code
   printf 'Authorization: Basic %s\n' "$(head -c 1048576 /dev/zero | tr '\0' A)" >"$WORK/auth1m.h"
-  code="$(curl -s -o /dev/null -m 30 -w '%{http_code}' -H @"$WORK/auth1m.h" "$GW/private/depot.git/info/refs?$UPLOAD_Q")"
+  code="$(raw_http_header_file "$GW/private/depot.git/info/refs?$UPLOAD_Q" "$WORK/auth1m.h")"
   # 000 : hyper ferme la connexion dès que l'en-tête dépasse son tampon (≈ 400 Kio).
   case "$code" in 000|400|431) ok ;; *) ko "Authorization de 1 Mio : code $code" ;; esac
   local i; for i in $(seq 1 500); do echo "X-En-Tete-$i: v"; done >"$WORK/h500.h"

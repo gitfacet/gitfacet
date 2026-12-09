@@ -184,8 +184,7 @@ sc_T_JWT_15() {
   done
   # Jeton de 1 Mio : trop long pour une ligne de commande, en-tête lu depuis un fichier.
   printf 'Authorization: Basic %s\n' "$(printf 'x:%s' "$big" | base64 | tr -d '\r\n')" >"$WORK/big.h"
-  CODE="$(curl -s -o /dev/null -w '%{http_code}' -H @"$WORK/big.h" \
-    "$JWT_GW/private/depot.git/info/refs?service=git-upload-pack")"
+  CODE="$(raw_http_header_file "$JWT_GW/private/depot.git/info/refs?service=git-upload-pack" "$WORK/big.h")"
   # 000 : hyper ferme la connexion dès que l'en-tête dépasse son tampon (≈ 400 Kio), avant que curl
   # ait fini d'écrire ; le refus est alors la fermeture elle-même.
   case "$CODE" in 000|400|401|431|413) ok ;; *) ko "jeton de 1 Mio : code $CODE" ;; esac

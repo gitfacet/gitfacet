@@ -126,6 +126,41 @@ expect_code() { # expect_code <libellé> <codes acceptés…>
 }
 not_5xx() { case "$CODE" in 5*|000) ko "$1 : code $CODE" ;; *) ok ;; esac; }
 now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
+# mode_of <chemin> : droits en octal (ex. 700, 600), portable Linux/macOS.
+mode_of() { python3 -c 'import os, sys; print(f"{os.stat(sys.argv[1]).st_mode & 0o7777:o}")' "$1"; }
+# raw_http_header_file <url> <fichier_entetes> : GET HTTP/1.1 avec des en-têtes arbitrairement longs
+# (contourne le plafond de ligne de `-H @fichier` dans curl 8.x) ; affiche le code HTTP ou 000.
+raw_http_header_file() {
+  python3 - "$1" "$2" <<'PY'
+import re, socket, sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+port = u.port or (443 if u.scheme == "https" else 80)
+target = (u.path or "/") + (f"?{u.query}" if u.query else "")
+lines = [f"GET {target} HTTP/1.1".encode("ascii"), f"Host: {u.netloc}".encode("ascii"), b"Connection: close"]
+with open(sys.argv[2], "rb") as f:
+    for raw in f:
+        line = raw.rstrip(b"\r\n")
+        if line:
+            lines.append(line)
+req = b"\r\n".join(lines) + b"\r\n\r\n"
+with socket.create_connection((u.hostname, port), timeout=30) as sock:
+    try:
+        sock.sendall(req)
+    except OSError:
+        pass
+    data = b""
+    try:
+        while b"\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        pass
+m = re.match(rb"HTTP/\d\.\d\s+(\d{3})\b", data)
+print(m.group(1).decode("ascii") if m else "000", end="")
+PY
+}
 
 GW_BIN="$REPO_ROOT/server/target/debug/git-acl-gateway"
 # sec_gateway <nom> [VAR=valeur…] : passerelle `dev` dont l'état n'est pas effacé (SEC_STATE pour

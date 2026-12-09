@@ -28,10 +28,12 @@ sc_T_SHA_03() {
   want_refused "want du commit non filtré"
 }
 sc_T_SHA_04() {
-  local port; port="$(start_gateway neuve-sha "$JOSH")" || { ko "passerelle neuve"; return; }
+  sec_gateway neuve-sha || { ko "passerelle neuve"; return; }
+  local port; port="$(cat "$WORK/port-neuve-sha")"
   GW_BASE="http://127.0.0.1:$port" raw_want bob "$(hidden_blob)"
   not_5xx "want sans annonce préalable"
   want_refused "want sans annonce préalable"
+  sec_stop neuve-sha
 }
 sc_T_SHA_05() {
   local req="$WORK/v2.req"

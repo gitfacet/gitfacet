@@ -15,8 +15,6 @@ cli_up() {
   for _ in $(seq 1 100); do [ -s "$WORK/cli-idp/ready.json" ] && return 0; sleep 0.1; done
   return 1
 }
-# mode_of <chemin> : droits en octal (stat GNU ou BSD).
-mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 
 sc_T_CLI_01() {
   cli_up || { ko "faux émetteur ou compilation de gfct"; return; }
