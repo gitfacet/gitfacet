@@ -15,7 +15,7 @@ x-passerelle: &passerelle
       RUST_DIGEST: ${RUST_DIGEST}
       ALPINE_DIGEST: ${ALPINE_DIGEST}
       APK_GIT: ${APK_GIT}
-  image: gitacl-e2e-passerelle:local
+  image: ${GITACL_E2E_PROJECT:-gitacl-e2e}-passerelle:local
 
 services:
   # Même serveur Git amont que tests/phase0 (git http-backend derrière lighttpd).
@@ -27,7 +27,8 @@ services:
         ALPINE_DIGEST: ${ALPINE_DIGEST}
         APK_GIT: ${APK_GIT}
         APK_LIGHTTPD: ${APK_LIGHTTPD}
-    image: gitacl-phase0-upstream:local
+    # Image propre au projet : un autre banc qui la reconstruit ne recrée pas notre amont.
+    image: ${GITACL_E2E_PROJECT:-gitacl-e2e}-upstream:local
 
   # josh-proxy durci, réglages identiques à tests/phase0 (voir son compose.yaml) et au mode
   # d'emploi de server/ ; la passerelle vérifie ce durcissement au démarrage.
