@@ -5,13 +5,22 @@
 //! (`…/<dépôt>.git@<H>:[::**/.permissions,::.org/].git`). Les règles d'un commit ne changent
 //! jamais : la mémoire est rangée par H, sans durée de vie, de taille bornée. Des règles
 //! invalides à H sont un refus (503) : jamais de repli sur les règles d'un autre commit.
+//!
+//! Coupure dans le temps (design.md, section 7) : l'historique des états des droits jusqu'à H
+//! est lu auprès de josh seulement. L'interface de requêtes de josh donne, en une requête, la
+//! liste des commits de la vue des droits avec l'identifiant d'origine de chacun (le commit de
+//! `main` où les droits ont changé) ; le contenu de chaque état vient du dépôt local des
+//! règles, rempli par la récupération de la vue des droits épinglée sur H, qui apporte tout
+//! son historique. Le filtre par périodes en est déduit (`acl::RightsHistory::view`). Quand il
+//! a des bornes, la passerelle vérifie par la même interface que `main` est linéaire depuis la
+//! plus ancienne : sinon 503. Le résultat est gardé en mémoire par (H, identité).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use acl::{Acl, ACL_FILTER};
+use acl::{Acl, PeriodError, RightsHistory, RightsState, View, ACL_FILTER};
 use anyhow::{bail, Context, Result};
 use tokio::process::Command;
 
@@ -19,6 +28,21 @@ use crate::config::Config;
 
 /// Nombre de commits dont les règles sont gardées en mémoire.
 const HEADS_KEPT: usize = 256;
+/// Nombre de vues (tête, identité) gardées en mémoire.
+const VIEWS_KEPT: usize = 4096;
+/// Nombre de têtes dont l'historique des droits et la linéarité sont gardés en mémoire.
+const HISTORIES_KEPT: usize = 64;
+/// États des droits déjà lus, par commit de la vue des droits.
+const STATES_KEPT: usize = 8192;
+/// Limite de lecture de l'historique des droits (nombre de changements de droits). Au-delà,
+/// les états plus anciens ne sont pas lus et rien n'est visible avant le plus ancien état lu :
+/// vue plus restreinte, jamais plus large.
+pub const MAX_RIGHTS_LOG: usize = 5000;
+/// Commits lus par requête quand la passerelle parcourt `main` par le premier parent.
+pub const CHAIN_PAGE: usize = 2000;
+/// Nombre maximal de commits parcourus pour vérifier la linéarité d'une nouvelle tête (hors
+/// parties déjà vérifiées pour une tête antérieure). Au-delà, une borne non atteinte donne 503.
+pub const MAX_CHAIN_WALK: usize = 200_000;
 
 /// Pourquoi les règles d'un commit ne sont pas disponibles. Dans les deux cas : 503.
 #[derive(Debug, Clone)]
@@ -52,6 +76,88 @@ pub trait RulesSource: Send + Sync {
         &self,
         head: &str,
     ) -> impl std::future::Future<Output = Result<(String, Vec<(String, String)>)>> + Send;
+
+    /// Historique de la vue des droits au commit `head`, par le premier parent, du plus récent
+    /// au plus ancien, au plus `limit` entrées. Par défaut (fausses sources des tests du
+    /// relais) : un seul état, celui de `head`, sans commit antérieur (aucune coupure).
+    fn rights_log(
+        &self,
+        head: &str,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<RightsLogEntry>>> + Send {
+        let _ = limit;
+        let head = head.to_string();
+        async move {
+            Ok(vec![RightsLogEntry {
+                filtered: String::new(),
+                original: head,
+                parents: vec![],
+            }])
+        }
+    }
+
+    /// Fichiers de droits d'un commit de la vue des droits (déjà récupéré par `rules_files`).
+    fn rules_files_of(
+        &self,
+        filtered: &str,
+    ) -> impl std::future::Future<Output = Result<(String, Vec<(String, String)>)>> + Send {
+        let filtered = filtered.to_string();
+        async move { bail!("état des droits {filtered} illisible : source sans historique") }
+    }
+
+    /// Commits de `main` à partir de `from` (compris), par le premier parent, au plus `limit`,
+    /// chacun avec ses parents.
+    fn first_parent_history(
+        &self,
+        from: &str,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<(String, Vec<String>)>>> + Send {
+        let _ = limit;
+        let from = from.to_string();
+        async move { bail!("historique de {from} illisible : source sans historique") }
+    }
+}
+
+/// Un commit de la vue des droits et le commit d'origine de `main` qui l'a produit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RightsLogEntry {
+    /// Identifiant dans la vue des droits (`…@H:[::**/.permissions,::.org/]`).
+    pub filtered: String,
+    /// Identifiant d'origine, dans `main`.
+    pub original: String,
+    /// Parents d'origine (vide : premier commit de `main`).
+    pub parents: Vec<String>,
+}
+
+/// Pourquoi la vue d'une identité n'est pas servie.
+#[derive(Debug, Clone)]
+pub enum ViewError {
+    /// Règles de la tête ou historique illisibles, ou règles invalides : 503.
+    Rules(RulesError),
+    /// Filtre impossible à écrire (chemin non représentable, trop long) : 500 ou 503.
+    Period(PeriodError),
+    /// Commit de fusion ou borne hors du premier parent de `main` après la plus ancienne borne.
+    NonLinear { periods: usize },
+}
+
+impl std::fmt::Display for ViewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ViewError::Rules(e) => write!(f, "{e}"),
+            ViewError::Period(e) => write!(f, "{e}"),
+            ViewError::NonLinear { periods } => write!(
+                f,
+                "historique non linéaire sur main après la plus ancienne borne ({periods} périodes)"
+            ),
+        }
+    }
+}
+
+/// Partie linéaire de `main` sous une tête : commits de droits atteints par le premier parent
+/// sans traverser de fusion (une fusion qui est elle-même un commit de droits est comprise).
+#[derive(Debug, Default)]
+struct Chain {
+    linear: HashSet<String>,
 }
 
 /// Petite table bornée : la plus ancienne entrée sort quand elle est pleine.
@@ -90,6 +196,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Bounded<K, V> {
 
 type Rules = Result<Arc<Acl>, RulesError>;
 
+/// Vue d'une identité à une tête : filtre et bornes, aucun accès, ou refus.
+type ViewResult = Result<Option<View>, ViewError>;
+
 pub struct AclStore<S> {
     pub(crate) source: S,
     /// Règles par commit H (valides ou invalides ; jamais les erreurs de lecture).
@@ -99,6 +208,23 @@ pub struct AclStore<S> {
     by_tree: Mutex<Bounded<String, Rules>>,
     /// Une seule lecture de règles à la fois (dépôt local partagé).
     loading: tokio::sync::Mutex<()>,
+    /// Vue par (tête, identité) ; jamais les erreurs de lecture.
+    views: Mutex<Bounded<(String, String), ViewResult>>,
+    /// Historique des états des droits par tête.
+    histories: Mutex<Bounded<String, Arc<RightsHistory>>>,
+    /// État des droits par commit de la vue des droits (`None` : invalide).
+    states: Mutex<Bounded<String, Option<Arc<Acl>>>>,
+    /// Partie linéaire de `main` par tête.
+    chains: Mutex<Bounded<String, Arc<Chain>>>,
+    /// Limites de lecture (constantes du module ; abaissées par les tests).
+    pub(crate) limits: Limits,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub rights_log: usize,
+    pub chain_page: usize,
+    pub chain_walk: usize,
 }
 
 impl<S: RulesSource> AclStore<S> {
@@ -108,6 +234,15 @@ impl<S: RulesSource> AclStore<S> {
             by_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             by_tree: Mutex::new(Bounded::new(HEADS_KEPT)),
             loading: tokio::sync::Mutex::new(()),
+            views: Mutex::new(Bounded::new(VIEWS_KEPT)),
+            histories: Mutex::new(Bounded::new(HISTORIES_KEPT)),
+            states: Mutex::new(Bounded::new(STATES_KEPT)),
+            chains: Mutex::new(Bounded::new(HISTORIES_KEPT)),
+            limits: Limits {
+                rights_log: MAX_RIGHTS_LOG,
+                chain_page: CHAIN_PAGE,
+                chain_walk: MAX_CHAIN_WALK,
+            },
         }
     }
 
@@ -170,6 +305,189 @@ impl<S: RulesSource> AclStore<S> {
     }
 }
 
+impl<S: RulesSource> AclStore<S> {
+    /// Vue de `user` au commit `head` : filtre par périodes, ou `None` si rien n'est visible.
+    pub async fn view_at(&self, head: &str, user: &str) -> Result<Option<View>, ViewError> {
+        let key = (head.to_string(), user.to_string());
+        if let Some(v) = self.views.lock().unwrap().get(&key) {
+            return v;
+        }
+        let r = self.compute_view(head, user).await;
+        let keep = !matches!(r, Err(ViewError::Rules(RulesError::Unavailable(_))));
+        if keep {
+            self.views.lock().unwrap().insert(key, r.clone());
+        }
+        r
+    }
+
+    async fn compute_view(&self, head: &str, user: &str) -> Result<Option<View>, ViewError> {
+        let acl = self.rules_at(head).await.map_err(ViewError::Rules)?;
+        let history = self.history_at(head, acl).await.map_err(ViewError::Rules)?;
+        let view = history.view(user).map_err(ViewError::Period)?;
+        if let Some(v) = &view {
+            if !v.bounds.is_empty() {
+                let rights: HashSet<String> =
+                    history.states.iter().map(|s| s.commit.clone()).collect();
+                let chain = self
+                    .chain_at(head, &rights)
+                    .await
+                    .map_err(ViewError::Rules)?;
+                if !v.bounds.iter().all(|b| chain.linear.contains(b)) {
+                    return Err(ViewError::NonLinear {
+                        periods: v.bounds.len() + 1,
+                    });
+                }
+            }
+        }
+        Ok(view)
+    }
+
+    /// Historique des états des droits de `main` jusqu'à `head` (dont l'état est `acl`).
+    async fn history_at(
+        &self,
+        head: &str,
+        acl: Arc<Acl>,
+    ) -> Result<Arc<RightsHistory>, RulesError> {
+        if let Some(h) = self.histories.lock().unwrap().get(&head.to_string()) {
+            return Ok(h);
+        }
+        let unavailable = |e: anyhow::Error| RulesError::Unavailable(format!("{e:#}"));
+        let mut log = self
+            .source
+            .rights_log(head, self.limits.rights_log + 1)
+            .await
+            .map_err(unavailable)?;
+        let truncated = log.len() > self.limits.rights_log;
+        if truncated {
+            log.truncate(self.limits.rights_log);
+            tracing::error!(
+                %head,
+                limit = self.limits.rights_log,
+                "historique des droits tronqué : rien n'est visible avant le plus ancien état lu"
+            );
+        }
+        let history = if log.is_empty() {
+            // Aucun fichier de droits dans l'historique : un seul état, celui de la tête.
+            RightsHistory::single(head, acl)
+        } else {
+            let _guard = self.loading.lock().await;
+            let mut states = Vec::with_capacity(log.len());
+            for (i, e) in log.iter().enumerate() {
+                let state = if i == 0 {
+                    // Le plus récent état de la vue des droits est celui de la tête.
+                    Some(acl.clone())
+                } else {
+                    self.state_of(&e.filtered).await.map_err(unavailable)?
+                };
+                states.push(RightsState {
+                    commit: e.original.clone(),
+                    acl: state,
+                });
+            }
+            states.reverse();
+            let from_root = !truncated && log.last().is_some_and(|e| e.parents.is_empty());
+            RightsHistory { states, from_root }
+        };
+        let history = Arc::new(history);
+        self.histories
+            .lock()
+            .unwrap()
+            .insert(head.to_string(), history.clone());
+        Ok(history)
+    }
+
+    /// État des droits d'un commit de la vue des droits (`None` : fichiers invalides).
+    async fn state_of(&self, filtered: &str) -> Result<Option<Arc<Acl>>> {
+        if let Some(s) = self.states.lock().unwrap().get(&filtered.to_string()) {
+            return Ok(s);
+        }
+        let (tree, files) = self.source.rules_files_of(filtered).await?;
+        let known = self.by_tree.lock().unwrap().get(&tree);
+        let state = match known {
+            Some(Ok(acl)) => Some(acl),
+            Some(Err(_)) => None,
+            None => match Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))) {
+                Ok(acl) => Some(Arc::new(acl)),
+                Err(e) => {
+                    tracing::warn!(%filtered, "état des droits invalide dans l'historique (règle D12) : {e}");
+                    None
+                }
+            },
+        };
+        self.states
+            .lock()
+            .unwrap()
+            .insert(filtered.to_string(), state.clone());
+        Ok(state)
+    }
+
+    /// Commits de droits atteints depuis `head` par le premier parent sans traverser de fusion.
+    /// Réutilise la partie déjà vérifiée pour une tête antérieure.
+    async fn chain_at(
+        &self,
+        head: &str,
+        rights: &HashSet<String>,
+    ) -> Result<Arc<Chain>, RulesError> {
+        if let Some(c) = self.chains.lock().unwrap().get(&head.to_string()) {
+            return Ok(c);
+        }
+        let unavailable = |e: anyhow::Error| RulesError::Unavailable(format!("{e:#}"));
+        let mut linear = HashSet::new();
+        let mut cur = head.to_string();
+        let mut walked = 0usize;
+        'walk: loop {
+            let page = self
+                .source
+                .first_parent_history(&cur, self.limits.chain_page)
+                .await
+                .map_err(unavailable)?;
+            if page.first().map(|(c, _)| c.as_str()) != Some(cur.as_str()) {
+                return Err(RulesError::Unavailable(format!(
+                    "historique de main incohérent à {cur}"
+                )));
+            }
+            let mut next = None;
+            for (i, (commit, parents)) in page.iter().enumerate() {
+                if i > 0 && Some(commit) != page[i - 1].1.first() {
+                    return Err(RulesError::Unavailable(format!(
+                        "historique de main incohérent après {}",
+                        page[i - 1].0
+                    )));
+                }
+                if commit != head {
+                    if let Some(known) = self.chains.lock().unwrap().get(commit) {
+                        linear.extend(known.linear.iter().cloned());
+                        break 'walk;
+                    }
+                }
+                if rights.contains(commit) {
+                    linear.insert(commit.clone());
+                }
+                walked += 1;
+                if parents.len() != 1 || linear.len() == rights.len() {
+                    break 'walk;
+                }
+                if walked >= self.limits.chain_walk {
+                    tracing::error!(%head, limit = self.limits.chain_walk, "parcours de main interrompu");
+                    break 'walk;
+                }
+                next = Some(parents[0].clone());
+            }
+            match next {
+                Some(n) if page.len() >= self.limits.chain_page => cur = n,
+                // Page incomplète sans racine ni fusion : josh n'a rien rendu de plus.
+                _ => break,
+            }
+        }
+        let chain = Arc::new(Chain { linear });
+        self.chains
+            .lock()
+            .unwrap()
+            .insert(head.to_string(), chain.clone());
+        Ok(chain)
+    }
+}
+
 /// Lecture par josh : tête par son interface de requêtes, règles par `git fetch` de l'adresse
 /// épinglée sur H, dans un dépôt nu local.
 pub struct JoshSource {
@@ -206,14 +524,54 @@ impl JoshSource {
     fn git(&self) -> Command {
         let mut c = Command::new("git");
         c.arg("--git-dir").arg(&self.git_dir);
+        // Jamais de nettoyage automatique : les états anciens de la vue des droits doivent
+        // rester lisibles même quand la référence locale a avancé (historique des droits).
+        let mut config = vec![("gc.auto".to_string(), "0".to_string())];
         // Passé par l'environnement pour ne pas exposer le token dans la liste des processus.
         if let Some(auth) = &self.upstream_auth {
-            c.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
-                .env("GIT_CONFIG_VALUE_0", format!("Authorization: {auth}"));
+            config.push(("http.extraHeader".into(), format!("Authorization: {auth}")));
+        }
+        c.env("GIT_CONFIG_COUNT", config.len().to_string());
+        for (i, (k, v)) in config.into_iter().enumerate() {
+            c.env(format!("GIT_CONFIG_KEY_{i}"), k)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), v);
         }
         c.env("GIT_TERMINAL_PROMPT", "0");
         c
+    }
+
+    /// Requête à l'interface de requêtes de josh ; renvoie `data`.
+    async fn graphql(&self, query: &str) -> Result<serde_json::Value> {
+        let url = format!("{}/~/graphql/{}.git", self.josh_url, self.repo);
+        let mut req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(serde_json::json!({ "query": query }).to_string());
+        if let Some(auth) = &self.upstream_auth {
+            req = req.header("authorization", auth.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .context("josh injoignable (interface de requêtes)")?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        if !status.is_success() {
+            bail!(
+                "josh a répondu {status} : {}",
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            );
+        }
+        let v: serde_json::Value =
+            serde_json::from_slice(&body).context("réponse GraphQL non JSON")?;
+        if let Some(errors) = v.get("errors").filter(|e| !e.is_null()) {
+            bail!("josh : {errors}");
+        }
+        v.get("data").cloned().context("réponse GraphQL sans data")
     }
 
     async fn read_tree(&self, tree: &str) -> Result<Vec<(String, String)>> {
@@ -239,6 +597,56 @@ impl JoshSource {
 
 pub fn is_commit_id(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn hash_of(v: &serde_json::Value) -> Result<String> {
+    let h = v
+        .get("hash")
+        .and_then(|h| h.as_str())
+        .context("identifiant absent")?;
+    if !is_commit_id(h) {
+        bail!("identifiant inattendu : {h:?}");
+    }
+    Ok(h.to_string())
+}
+
+fn parents_of(v: &serde_json::Value) -> Result<Vec<String>> {
+    v.get("parents")
+        .and_then(|p| p.as_array())
+        .context("parents absents")?
+        .iter()
+        .map(hash_of)
+        .collect()
+}
+
+/// Lit l'historique de la vue des droits (`data.rev.rev.history`) : commit de la vue, commit
+/// d'origine et ses parents.
+pub fn parse_rights_log(data: &serde_json::Value) -> Result<Vec<RightsLogEntry>> {
+    let history = data
+        .pointer("/rev/rev/history")
+        .and_then(|h| h.as_array())
+        .context("historique des droits absent")?;
+    history
+        .iter()
+        .map(|e| {
+            let original = e.get("rev").context("commit d'origine absent")?;
+            Ok(RightsLogEntry {
+                filtered: hash_of(e)?,
+                original: hash_of(original)?,
+                parents: parents_of(original)?,
+            })
+        })
+        .collect()
+}
+
+/// Lit `data.rev.history` : commits par le premier parent avec leurs parents.
+pub fn parse_first_parent(data: &serde_json::Value) -> Result<Vec<(String, Vec<String>)>> {
+    data.pointer("/rev/history")
+        .and_then(|h| h.as_array())
+        .context("historique absent")?
+        .iter()
+        .map(|e| Ok((hash_of(e)?, parents_of(e)?)))
+        .collect()
 }
 
 /// Lit `data.rev.hash` dans la réponse de l'interface de requêtes de josh.
@@ -305,6 +713,51 @@ impl RulesSource for JoshSource {
         let tree = tree.trim().to_string();
         let files = self.read_tree(&tree).await?;
         Ok((tree, files))
+    }
+
+    async fn rights_log(&self, head: &str, limit: usize) -> Result<Vec<RightsLogEntry>> {
+        if !is_commit_id(head) {
+            bail!("identifiant de commit invalide : {head:?}");
+        }
+        // Le filtre des droits ne contient ni guillemet ni antislash.
+        let query = format!(
+            "{{ rev(at: \"{head}\") {{ rev(filter: \"{ACL_FILTER}\") {{ history(limit: {limit}) \
+             {{ hash rev(original: true) {{ hash parents {{ hash }} }} }} }} }} }}"
+        );
+        let data = self
+            .graphql(&query)
+            .await
+            .context("historique des droits")?;
+        parse_rights_log(&data)
+    }
+
+    async fn rules_files_of(&self, filtered: &str) -> Result<(String, Vec<(String, String)>)> {
+        if !is_commit_id(filtered) {
+            bail!("identifiant de commit invalide : {filtered:?}");
+        }
+        let tree = run(self
+            .git()
+            .args(["rev-parse", "--verify", &format!("{filtered}^{{tree}}")]))
+        .await
+        .context("état des droits absent du dépôt local")?;
+        let tree = tree.trim().to_string();
+        let files = self.read_tree(&tree).await?;
+        Ok((tree, files))
+    }
+
+    async fn first_parent_history(
+        &self,
+        from: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        if !is_commit_id(from) {
+            bail!("identifiant de commit invalide : {from:?}");
+        }
+        let query = format!(
+            "{{ rev(at: \"{from}\") {{ history(limit: {limit}) {{ hash parents {{ hash }} }} }} }}"
+        );
+        let data = self.graphql(&query).await.context("historique de main")?;
+        parse_first_parent(&data)
     }
 }
 
@@ -487,5 +940,350 @@ mod tests {
         assert!(parse_head_response(br#"{"data":null,"errors":[{"message":"x"}]}"#).is_err());
         assert!(parse_head_response(br#"{"data":{"rev":{"hash":"abc"}}}"#).is_err());
         assert!(parse_head_response(b"<html>").is_err());
+    }
+
+    // ---- Historique des droits, coupure dans le temps et linéarité.
+
+    /// Fausse source avec historique : `main` est une table commit → parents ; chaque commit
+    /// porte un état des droits ; la vue des droits ne garde que les commits qui le changent.
+    struct Hist {
+        parents: HashMap<String, Vec<String>>,
+        rights: HashMap<String, Files>,
+        head: Mutex<String>,
+        fail_log: Mutex<bool>,
+        fail_walk: Mutex<bool>,
+        logs: AtomicUsize,
+        walked: AtomicUsize,
+    }
+
+    fn cid(n: u32) -> String {
+        format!("{n:040x}")
+    }
+    /// Identifiant de la vue des droits d'un commit d'origine.
+    fn fid(c: &str) -> String {
+        format!("f{}", &c[1..])
+    }
+
+    const DIR_CLOSED: &str = "version: 2\ninherit: false\ngrants:\n  etienne: admin\n";
+    const DIR_CLAIRE: &str =
+        "version: 2\ninherit: false\ngrants:\n  etienne: admin\n  claire: read\n";
+    const DIR_BOB: &str = "version: 2\ninherit: false\ngrants:\n  etienne: admin\n  bob: read\n";
+
+    fn rights(direction: &str) -> Files {
+        vec![
+            (".org/admins.yaml".into(), ADMINS.into()),
+            (
+                ".org/groups/rh.yaml".into(),
+                "version: 1\nmembers:\n  - alice\n  - bob\n  - claire\n".into(),
+            ),
+            (".permissions".into(), ROOT_OPEN.into()),
+            ("rh/direction/.permissions".into(), direction.into()),
+        ]
+    }
+
+    impl Hist {
+        /// `main` linéaire : commits 1..=n, état des droits donné par `state(i)`.
+        fn linear(n: u32, state: impl Fn(u32) -> &'static str) -> Hist {
+            let mut parents = HashMap::new();
+            let mut rights = HashMap::new();
+            for i in 1..=n {
+                parents.insert(cid(i), if i == 1 { vec![] } else { vec![cid(i - 1)] });
+                rights.insert(cid(i), super::tests::rights(state(i)));
+            }
+            Hist {
+                parents,
+                rights,
+                head: Mutex::new(cid(n)),
+                fail_log: Mutex::new(false),
+                fail_walk: Mutex::new(false),
+                logs: AtomicUsize::new(0),
+                walked: AtomicUsize::new(0),
+            }
+        }
+        fn first_parent(&self, from: &str) -> Vec<(String, Vec<String>)> {
+            let mut out = vec![];
+            let mut cur = Some(from.to_string());
+            while let Some(c) = cur {
+                let p = self.parents[&c].clone();
+                cur = p.first().cloned();
+                out.push((c, p));
+            }
+            out
+        }
+    }
+
+    impl RulesSource for Hist {
+        async fn head(&self) -> Result<String> {
+            Ok(self.head.lock().unwrap().clone())
+        }
+        async fn rules_files(&self, head: &str) -> Result<(String, Files)> {
+            let f = self.rights.get(head).context("commit inconnu")?;
+            Ok((format!("tree-{}", f[3].1.len()), f.clone()))
+        }
+        async fn rights_log(&self, head: &str, limit: usize) -> Result<Vec<RightsLogEntry>> {
+            if *self.fail_log.lock().unwrap() {
+                bail!("josh : oid not found after fetch");
+            }
+            self.logs.fetch_add(1, Ordering::SeqCst);
+            // Commits dont l'état diffère de celui du premier parent (ou premier commit).
+            let mut log = vec![];
+            for (c, p) in self.first_parent(head) {
+                let changed = p.first().is_none_or(|q| self.rights[q] != self.rights[&c]);
+                if changed {
+                    log.push(RightsLogEntry {
+                        filtered: fid(&c),
+                        original: c,
+                        parents: p,
+                    });
+                }
+            }
+            log.truncate(limit);
+            Ok(log)
+        }
+        async fn rules_files_of(&self, filtered: &str) -> Result<(String, Files)> {
+            let c = format!("0{}", &filtered[1..]);
+            self.rules_files(&c).await
+        }
+        async fn first_parent_history(
+            &self,
+            from: &str,
+            limit: usize,
+        ) -> Result<Vec<(String, Vec<String>)>> {
+            if *self.fail_walk.lock().unwrap() {
+                bail!("josh injoignable");
+            }
+            let mut h = self.first_parent(from);
+            h.truncate(limit);
+            self.walked.fetch_add(h.len(), Ordering::SeqCst);
+            Ok(h)
+        }
+    }
+
+    fn rev(inner: &str) -> String {
+        format!(":~(history=\"no-splice\")[:rev({inner})]")
+    }
+
+    #[tokio::test]
+    async fn grant_cuts_history_and_others_keep_their_filter() {
+        // Octroi à claire au commit 3 de 5.
+        let store =
+            AclStore::with_source(Hist::linear(
+                5,
+                |i| if i < 3 { DIR_CLOSED } else { DIR_CLAIRE },
+            ));
+        let v = store.view_at(&cid(5), "claire").await.unwrap().unwrap();
+        assert_eq!(v.bounds, vec![cid(3)]);
+        assert_eq!(
+            v.filter,
+            rev(&format!("<{}:exclude[::rh/direction/],_:nop", cid(3)))
+        );
+        // bob : aucun changement, filtre simple d'aujourd'hui, sans parcours de main.
+        let b = store.view_at(&cid(5), "bob").await.unwrap().unwrap();
+        assert!(b.bounds.is_empty());
+        assert_eq!(b.filter, ":/:exclude[::rh/direction/]");
+    }
+
+    #[tokio::test]
+    async fn views_are_stable_when_someone_else_changes() {
+        // bob reçoit rh/direction/ au commit 2 ; claire au commit 4.
+        let src = Hist::linear(5, |i| {
+            match i {
+            1 => DIR_CLOSED,
+            2 | 3 => DIR_BOB,
+            _ => "version: 2\ninherit: false\ngrants:\n  etienne: admin\n  bob: read\n  claire: read\n",
+        }
+        });
+        let store = AclStore::with_source(src);
+        let at3 = store.view_at(&cid(3), "bob").await.unwrap().unwrap();
+        let at5 = store.view_at(&cid(5), "bob").await.unwrap().unwrap();
+        assert_eq!(at3, at5);
+        assert_eq!(at5.bounds, vec![cid(2)]);
+        // alice ne lit pas rh/direction/ : même filtre simple avant et après.
+        let a3 = store.view_at(&cid(3), "alice").await.unwrap().unwrap();
+        assert_eq!(a3.filter, ":/:exclude[::rh/direction/]");
+        assert_eq!(Some(a3), store.view_at(&cid(5), "alice").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn result_is_kept_per_head_and_identity() {
+        let store =
+            AclStore::with_source(Hist::linear(
+                4,
+                |i| if i < 3 { DIR_CLOSED } else { DIR_CLAIRE },
+            ));
+        store.view_at(&cid(4), "claire").await.unwrap();
+        let (logs, walked) = (
+            store.source.logs.load(Ordering::SeqCst),
+            store.source.walked.load(Ordering::SeqCst),
+        );
+        assert_eq!(logs, 1);
+        store.view_at(&cid(4), "claire").await.unwrap();
+        store.view_at(&cid(4), "bob").await.unwrap();
+        assert_eq!(store.source.logs.load(Ordering::SeqCst), 1);
+        assert_eq!(store.source.walked.load(Ordering::SeqCst), walked);
+    }
+
+    #[tokio::test]
+    async fn linearity_is_checked_incrementally() {
+        // main : 1..=40, octroi à claire au commit 2, puis 38 commits sans changement de droits.
+        let mut src = Hist::linear(40, |i| if i < 2 { DIR_CLOSED } else { DIR_CLAIRE });
+        src.head = Mutex::new(cid(30));
+        let mut store = AclStore::with_source(src);
+        store.limits.chain_page = 4;
+        store.view_at(&cid(30), "claire").await.unwrap().unwrap();
+        // Parcours de 30 jusqu'à 2 (pages de 4, chevauchement d'un commit par page).
+        let first = store.source.walked.load(Ordering::SeqCst);
+        assert!((29..=40).contains(&first), "{first}");
+        // Nouvelle tête 40 : seuls les 10 nouveaux commits sont parcourus, 30 est déjà vérifié.
+        store.view_at(&cid(40), "claire").await.unwrap().unwrap();
+        let second = store.source.walked.load(Ordering::SeqCst) - first;
+        assert!(second <= 12, "{second}");
+    }
+
+    /// Ajoute une branche fusionnée : le commit `m` devient une fusion de `m-1` et d'un commit
+    /// de branche `b` (créé sur `from`).
+    fn merge_at(src: &mut Hist, m: u32, from: u32) {
+        let b = cid(1000 + m);
+        src.parents.insert(b.clone(), vec![cid(from)]);
+        src.rights.insert(b.clone(), src.rights[&cid(from)].clone());
+        src.parents.insert(cid(m), vec![cid(m - 1), b]);
+    }
+
+    #[tokio::test]
+    async fn merge_after_the_oldest_bound_is_refused() {
+        // Octroi au commit 3, fusion au commit 5 d'une branche partie du commit 2.
+        let mut src = Hist::linear(6, |i| if i < 3 { DIR_CLOSED } else { DIR_CLAIRE });
+        merge_at(&mut src, 5, 2);
+        let store = AclStore::with_source(src);
+        assert!(matches!(
+            store.view_at(&cid(6), "claire").await,
+            Err(ViewError::NonLinear { periods: 2 })
+        ));
+        // bob, sans borne : servi normalement.
+        assert!(store.view_at(&cid(6), "bob").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn merge_before_or_at_the_oldest_bound_is_accepted() {
+        // Fusion au commit 3, octroi au commit 4 : fusion antérieure à la borne.
+        let mut src = Hist::linear(6, |i| if i < 4 { DIR_CLOSED } else { DIR_CLAIRE });
+        merge_at(&mut src, 3, 1);
+        let store = AclStore::with_source(src);
+        assert_eq!(
+            store
+                .view_at(&cid(6), "claire")
+                .await
+                .unwrap()
+                .unwrap()
+                .bounds,
+            vec![cid(4)]
+        );
+        // Fusion qui est elle-même le commit d'octroi : ses ancêtres sont tous avant la borne.
+        let mut src = Hist::linear(6, |i| if i < 4 { DIR_CLOSED } else { DIR_CLAIRE });
+        merge_at(&mut src, 4, 1);
+        let store = AclStore::with_source(src);
+        assert!(store.view_at(&cid(6), "claire").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn bound_out_of_reach_is_refused() {
+        // Parcours plafonné à 3 commits : la borne (commit 2) n'est pas atteinte depuis 8.
+        let mut store =
+            AclStore::with_source(Hist::linear(
+                8,
+                |i| if i < 2 { DIR_CLOSED } else { DIR_CLAIRE },
+            ));
+        store.limits.chain_walk = 3;
+        assert!(matches!(
+            store.view_at(&cid(8), "claire").await,
+            Err(ViewError::NonLinear { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn truncated_rights_history_gives_a_narrower_view() {
+        // Quatre changements de droits, lecture limitée aux deux plus récents.
+        let mut store = AclStore::with_source(Hist::linear(4, |i| match i {
+            1 | 3 => DIR_CLOSED,
+            _ => DIR_CLAIRE,
+        }));
+        store.limits.rights_log = 2;
+        // alice : rien d'antérieur au plus ancien état lu (commit 3).
+        let a = store.view_at(&cid(4), "alice").await.unwrap().unwrap();
+        assert_eq!(a.bounds, vec![cid(3)]);
+        assert_eq!(
+            a.filter,
+            rev(&format!("<{}:empty,_:exclude[::rh/direction/]", cid(3)))
+        );
+        // claire : octroi au commit 4, après le plus ancien état lu.
+        let c = store.view_at(&cid(4), "claire").await.unwrap().unwrap();
+        assert_eq!(c.bounds, vec![cid(3), cid(4)]);
+    }
+
+    #[tokio::test]
+    async fn josh_failures_refuse_and_are_not_remembered() {
+        let store =
+            AclStore::with_source(Hist::linear(
+                3,
+                |i| if i < 2 { DIR_CLOSED } else { DIR_CLAIRE },
+            ));
+        // Interface de requêtes en échec (par exemple commit que josh n'a pas encore vu).
+        *store.source.fail_log.lock().unwrap() = true;
+        for u in ["claire", "bob"] {
+            assert!(matches!(
+                store.view_at(&cid(3), u).await,
+                Err(ViewError::Rules(RulesError::Unavailable(_)))
+            ));
+        }
+        *store.source.fail_log.lock().unwrap() = false;
+        // Parcours de main en échec : seule l'identité qui a une borne est refusée.
+        *store.source.fail_walk.lock().unwrap() = true;
+        assert!(store.view_at(&cid(3), "bob").await.unwrap().is_some());
+        assert!(matches!(
+            store.view_at(&cid(3), "claire").await,
+            Err(ViewError::Rules(RulesError::Unavailable(_)))
+        ));
+        *store.source.fail_walk.lock().unwrap() = false;
+        assert_eq!(
+            store
+                .view_at(&cid(3), "claire")
+                .await
+                .unwrap()
+                .unwrap()
+                .bounds,
+            vec![cid(2)]
+        );
+    }
+
+    #[test]
+    fn graphql_rights_log_parsing() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let o = "0".repeat(40);
+        let data: serde_json::Value = serde_json::from_str(&format!(
+            r#"{{"rev":{{"rev":{{"history":[
+                {{"hash":"{a}","rev":{{"hash":"{b}","parents":[{{"hash":"{o}"}}]}}}},
+                {{"hash":"{o}","rev":{{"hash":"{o}","parents":[]}}}}]}}}}}}"#
+        ))
+        .unwrap();
+        let log = parse_rights_log(&data).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].filtered, a);
+        assert_eq!(log[0].original, b);
+        assert_eq!(log[0].parents, vec![o.clone()]);
+        assert!(log[1].parents.is_empty());
+        let bad: serde_json::Value = serde_json::from_str(
+            r#"{"rev":{"rev":{"history":[{"hash":"x","rev":{"hash":"y","parents":[]}}]}}}"#,
+        )
+        .unwrap();
+        assert!(parse_rights_log(&bad).is_err());
+        let fp: serde_json::Value = serde_json::from_str(&format!(
+            r#"{{"rev":{{"history":[{{"hash":"{a}","parents":[{{"hash":"{b}"}},{{"hash":"{o}"}}]}}]}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            parse_first_parent(&fp).unwrap(),
+            vec![(a.clone(), vec![b.clone(), o.clone()])]
+        );
     }
 }
