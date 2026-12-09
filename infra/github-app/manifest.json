@@ -11,11 +11,11 @@
   ],
   "setup_url": "https://gitfacet.com/api/github/callback",
   "setup_on_update": true,
-  "request_oauth_on_install": false,
+  "request_oauth_on_install": true,
   "public": true,
   "default_permissions": {
     "contents": "write",
     "metadata": "read"
   },
-  "default_events": []
+  "default_events": ["repository"]
 }
