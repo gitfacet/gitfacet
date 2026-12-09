@@ -202,6 +202,29 @@ setup_standard_upstream() { # setup_standard_upstream <nom> [git|private]
   SEED_DIR="$src"
 }
 
+# Dépôt gonflé (scénarios 21 et 22) : même construction que le scénario 11 (250 commits,
+# chacun ajoute ou remplace un fichier aléatoire de 200 Ko, ~47 Mo), mais les fichiers sont
+# rangés en deux dossiers présents dès les deux premiers commits : petit/ (1 commit sur 10,
+# ~10 % du contenu) et gros/ (les 9 autres, ~90 %). company-brain/ change tous les 10 commits.
+seed_bulk() { # seed_bulk <dir>
+  local d="$1" i p
+  git init -q "$d"
+  {
+    i=1
+    while [ "$i" -le 250 ]; do
+      printf 'commit refs/heads/main\ncommitter Gen <gen@exemple.invalid> %d +0000\ndata <<FIN\nbulk %d\nFIN\n' $((1767225600 + i * 60)) "$i"
+      if [ $((i % 10)) -eq 1 ]; then p="petit/f$((i % 25)).bin"; else p="gros/d$((i % 10))/f$((i % 25)).bin"; fi
+      printf 'M 100644 inline %s\ndata 200000\n' "$p"
+      head -c 200000 /dev/urandom; printf '\n'
+      if [ $((i % 10)) -eq 0 ]; then
+        printf 'M 100644 inline company-brain/SKILL.md\ndata <<FIN\nskill %d\nFIN\n' "$i"
+      fi
+      i=$((i + 1))
+    done
+  } | git -C "$d" fast-import --quiet
+  git -C "$d" reset -q --hard main
+}
+
 # ---------------------------------------------------------------------------
 # Inspection d'un clone au niveau des objets Git
 # ---------------------------------------------------------------------------
