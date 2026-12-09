@@ -1,0 +1,92 @@
+# CD étape 1 : assemblage et publication du dossier distribuable autonome `dist/release/`.
+# Ce dossier simule le futur dépôt de publication privé (uniquement `server/` + Dockerfile +
+# entrypoint + railway.toml + versions.env), validé par une construction Docker sans publication sur
+# aucun registre public, puis synchronisé dans `dist/release/` sur `main` et uploadé comme artefact
+# pour `.github/workflows/cd-railway.yml`.
+name: cd-dist
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_to_branch:
+        description: "Synchroniser le dossier dist/release sur main"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cd-dist
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+
+      - name: Assembler le dossier distribuable autonome
+        run: |
+          SOURCE_COMMIT="${{ github.event.workflow_run.head_sha || github.sha }}" \
+            ./dist/assemble.sh /tmp/git-acl-dist-release
+          docker compose -f /tmp/git-acl-dist-release/docker-compose.yml config -q
+          docker compose -f /tmp/git-acl-dist-release/docker-compose.yml --profile compose config -q
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Construire l'image Docker depuis le dossier distribuable
+        uses: docker/build-push-action@v6
+        with:
+          context: /tmp/git-acl-dist-release
+          file: /tmp/git-acl-dist-release/Dockerfile
+          load: true
+          push: false
+          tags: git-acl-release:cd
+          cache-from: type=gha,scope=git-acl-dist
+          cache-to: type=gha,mode=max,scope=git-acl-dist
+
+      - name: Contrôle rapide de l'image assemblée
+        run: |
+          if out=$(docker run --rm -e IDENTITY_PROVIDER=dev git-acl-release:cd 2>&1); then
+            echo "::error::l'image assemblée a démarré sans GITACL_REPO"
+            exit 1
+          fi
+          echo "$out" | grep -q 'GITACL_REPO est obligatoire' || { echo "$out"; exit 1; }
+
+      - name: Publier l'artefact dist-release
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-release
+          path: /tmp/git-acl-dist-release
+          retention-days: 7
+          include-hidden-files: true
+
+      - name: Synchroniser dist/release sur main
+        if: github.event_name != 'workflow_dispatch' || inputs.publish_to_branch
+        run: |
+          set -euo pipefail
+          short_sha=$(awk -F= '/^source_commit=/{print substr($2,1,7)}' /tmp/git-acl-dist-release/DIST_MANIFEST.txt)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          rm -rf dist/release
+          mkdir -p dist
+          cp -a /tmp/git-acl-dist-release dist/release
+          git add -A dist/release
+          if git diff --cached --quiet; then
+            echo "dist/release est déjà à jour."
+            exit 0
+          fi
+          git commit -m "chore(dist): publish dist/release from ${short_sha:-unknown} [skip ci]"
+          git push origin main

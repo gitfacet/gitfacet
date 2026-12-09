@@ -6,6 +6,8 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths-ignore:
+      - "dist/release/**"
 
 permissions:
   contents: read
@@ -98,20 +100,24 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      - name: Syntaxe et analyse de entrypoint.sh
+      - name: Syntaxe et analyse de entrypoint.sh et assemble.sh
         run: |
-          sh -n dist/entrypoint.sh
-          shellcheck -s sh dist/entrypoint.sh
-      - name: Validation de docker-compose.yml
+          sh -n dist/entrypoint.sh dist/assemble.sh
+          shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
+      - name: Assembler le dossier distribuable autonome
+        run: ./dist/assemble.sh /tmp/git-acl-dist-ci
+      - name: Validation de docker-compose.yml (source et autonome)
         run: |
           docker compose -f dist/docker-compose.yml config -q
           docker compose -f dist/docker-compose.yml --profile compose config -q
+          docker compose -f /tmp/git-acl-dist-ci/docker-compose.yml config -q
+          docker compose -f /tmp/git-acl-dist-ci/docker-compose.yml --profile compose config -q
       - uses: docker/setup-buildx-action@v3
-      - name: Construction de l'image (sans publication)
+      - name: Construction de l'image depuis le dossier distribuable (sans publication)
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: dist/Dockerfile
+          context: /tmp/git-acl-dist-ci
+          file: /tmp/git-acl-dist-ci/Dockerfile
           load: true
           push: false
           tags: git-acl-dist:ci

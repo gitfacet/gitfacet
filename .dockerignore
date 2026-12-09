@@ -1,6 +1,7 @@
 # Contexte de construction de dist/Dockerfile (racine du dépôt) : on n'envoie pas à Docker
 # l'historique Git, les dépendances et produits de compilation locaux, ni les secrets.
 .git
+dist/release
 web/node_modules
 web/.next
 server/target

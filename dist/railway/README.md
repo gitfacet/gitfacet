@@ -1,24 +1,30 @@
 # Déployer git-acl sur Railway
 
-Railway construit et exécute directement `dist/Dockerfile` en mode tout-en-un : un seul
-conteneur contient josh-proxy durci (écoute locale sur le port 18000) et la passerelle, qui
-écoute sur le port fourni par Railway (`PORT`). L'image n'est jamais publique.
+Railway construit et exécute le dossier distribuable autonome `dist/release/` en mode
+tout-en-un : un seul conteneur contient josh-proxy durci (écoute locale sur le port 18000) et
+la passerelle, qui écoute sur le port fourni par Railway (`PORT`). Aucune image n'est publiée
+publiquement.
 
-Chaîne de livraison :
+Chaîne CI/CD en 3 étapes :
 
-1. `.github/workflows/cd-railway.yml` se lance après une réussite de `ci.yml` sur `main` (ou
-   manuellement) et déploie directement le dépôt vers Railway (`railway up --ci`) à partir de
-   `dist/Dockerfile`, sans avoir besoin d'identifiants GHCR côté Railway.
-2. En parallèle, `.github/workflows/cd-image.yml` construit `dist/Dockerfile` (amd64 + arm64) et
-   pousse l'image privée sur le registre de conteneurs GitHub (GHCR) pour les déploiements
-   Docker/Compose.
+1. **CI (`.github/workflows/ci.yml`)** : exécute les tests Rust (`server/`, `cli/`), les bancs
+   E2E (`phase0`, `idp`, `e2e-core`), l'assemblage de contrôle via `dist/assemble.sh`, le
+   `docker build` et le smoke test conteneur, sans rien publier ni déployer.
+2. **CD étape 1 (`.github/workflows/cd-dist.yml`)** : après réussite de `ci` sur `main`,
+   assemble le dossier distribuable autonome (`server/` isolé, `Dockerfile`, `entrypoint.sh`,
+   `railway.toml`, `versions.env`, `docker-compose.yml`, `git-acl.example.env`,
+   `DIST_MANIFEST.txt`), vérifie sa construction Docker, publie l'artefact `dist-release` et
+   synchronise `dist/release/` sur `main` (simulant le futur dépôt de publication privé).
+3. **CD étape 2 (`.github/workflows/cd-railway.yml`)** : après réussite de `cd-dist` sur `main`
+   (ou manuellement via `workflow_dispatch`), déploie **uniquement** ce dossier autonome vers
+   Railway via `railway up --ci --path-as-root ... dist/release`.
 
 ## 1. Créer le service
 
-1. Nouveau service Railway rattaché au projet, avec `dockerfilePath = "dist/Dockerfile"` (aucun
-   identifiant GHCR n'est nécessaire puisque le build part directement de `dist/Dockerfile` via
-   `cd-railway.yml`).
-2. **Config-as-code** (Settings) : chemin `dist/railway/railway.toml`.
+1. Nouveau service Railway rattaché au projet, avec `dockerfilePath = "Dockerfile"` (à la racine
+   du dossier autonome `dist/release/`, aucun identifiant de registre externe n'est requis).
+2. **Healthcheck** : `/ready` (délai 60 s, `restartPolicyType = "ON_FAILURE"`), déjà repris dans
+   `dist/release/railway.toml` généré depuis `dist/railway/railway.toml`.
 3. Exposer le service sur un domaine public (Settings → Networking) ; Railway fournit `PORT`.
 
 ## 2. Variables du service
@@ -71,10 +77,8 @@ Si la passerelle ou josh-proxy s'arrête, le conteneur sort en erreur et Railway
 Si l'un des trois secrets `RAILWAY_*` manque, `cd-railway.yml` l'annonce et se termine en
 succès sans rien déployer.
 
-`cd-image.yml` n'a besoin d'aucun secret : il pousse avec le jeton intégré `GITHUB_TOKEN`
-(droit `packages: write`). Le paquet GHCR hérite de la visibilité du dépôt ; s'il apparaît
-public, le workflow échoue. Ne jamais le rendre public (Package settings → Danger Zone).
-
 ## 5. Déployer manuellement
 
-Actions → `cd-railway` → Run workflow (avec un `message` de déploiement facultatif).
+- **Reconstruire et publier `dist/release/`** : Actions → `cd-dist` → Run workflow.
+- **Déployer `dist/release/` sur Railway** : Actions → `cd-railway` → Run workflow (avec un
+  `message` de déploiement facultatif).
