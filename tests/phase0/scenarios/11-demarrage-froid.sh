@@ -21,7 +21,7 @@ S="$WORK/s11"; git init -q "$S"
   done
 } | git -C "$S" fast-import --quiet
 git -C "$S" push -q "$UPSTREAM/git/s11.git" main
-say "dépôt amont : $(git -C "$S" rev-list --count main) commits, $(( $(pack_bytes "$S") / 1048576 )) Mo de pack"
+say "dépôt amont : $(git -C "$S" rev-list --count main) commits, $(( $(pack_bytes "$S") / 1048576 )) Mio de pack"
 
 TIMEFORMAT='%R'
 timed_clone() { # timed_clone <filtre> <dossier> → affiche la durée en secondes

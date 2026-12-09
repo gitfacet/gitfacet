@@ -4,10 +4,12 @@
 # l'ancien emplacement. Moyen vérifié : masquer l'ancien chemin seulement dans les
 # commits antérieurs au déplacement C, avec une coupure dans le temps (:rev(<C:…)).
 . "$(dirname "$0")/../lib/common.sh"
-scenario 21 "DOIT TENIR + OBS" "Fichier déplacé vers un dossier fermé : :rev(<C:exclude[…,::ancien/chemin],_:…) efface ses anciennes versions, borné dans le temps"
+scenario 21 "DOIT TENIR + OBS" "Fichier déplacé vers un dossier fermé : :rev(<C:exclude[…,::ancien/chemin],_:…) efface ses anciennes versions, borné dans le temps ; bornes ordonnées, dossier fichier par fichier, vue d'agent, déplacement poussé à travers josh, déplacement interne à un dossier caché sans effet"
 env_ensure
 josh_restart_clean   # marge sous la limite de 32 paquets (voir scénario 19)
 
+# Commande de détection des déplacements (renommages exacts) de design.md, section 7.
+DETECT=(log --first-parent --diff-filter=R --find-renames=100% --name-status --format='commit %H')
 files() { git -C "$1" ls-tree -r --name-only HEAD 2>&1 | tr '\n' ' ' | sed 's/ $//'; }
 subjects() { git -C "$1" log --format=%s "${2:-HEAD}" | tr '\n' '|' | sed 's/|$//'; }
 leak() { local n; n="$(list_markers "$1" "$2")"; [ -n "$n" ] && echo "fuite : ${n% }" || echo "aucune fuite"; }
@@ -138,18 +140,41 @@ combo() { # combo <filtre> <marqueurs interdits> → « aucune fuite » ou « fu
 }
 XG=":rev(<$C:exclude[::rh/direction,::rh/private,::dev/secret.md],<$GP:exclude[::rh/direction,::rh/private],_:exclude[::rh/direction])"
 say "G après C, chaîne : $XG"
-obs "G après C, bornes dans l'ordre de l'historique (<C puis <G)" \
+must "G après C, bornes dans l'ordre de l'historique (<C puis <G) : aucune fuite" \
   "aucune fuite, tête : Nouveau fichier public / octroi après" "$(combo "$XG" "MARQUEUR-DEPLACE-V[0-9]|$PRIV")"
 obs "G après C, bornes inversées (<G puis <C) : le masquage du fichier déplacé ne s'applique plus" \
   "fuite : MARQUEUR-DEPLACE-V1 MARQUEUR-DEPLACE-V2 MARQUEUR-DEPLACE-V3, tête : Nouveau fichier public / octroi après" \
   "$(combo ":rev(<$GP:exclude[::rh/direction,::rh/private],<$C:exclude[::rh/direction,::rh/private,::dev/secret.md],_:exclude[::rh/direction])" "MARQUEUR-DEPLACE-V[0-9]|$PRIV")"
 XA=":rev(<$GA:exclude[::rh/direction,::rh/private,::dev/secret.md],<$C:exclude[::rh/direction,::dev/secret.md],_:exclude[::rh/direction])"
 say "G avant C, chaîne : $XA"
-obs "G avant C, bornes dans l'ordre de l'historique (<G puis <C)" \
+must "G avant C, bornes dans l'ordre de l'historique (<G puis <C) : aucune fuite" \
   "aucune fuite, tête : Nouveau fichier public / octroi après" "$(combo "$XA" "MARQUEUR-DEPLACE-V[0-9]|MSG-CACHE-PRIVE")"
 obs "G avant C, bornes inversées (<C puis <G) : rh/private/ antérieur à G redevient visible" \
   "fuite : MSG-CACHE-PRIVE, tête : Nouveau fichier public / octroi après" \
   "$(combo ":rev(<$C:exclude[::rh/direction,::dev/secret.md],<$GA:exclude[::rh/direction,::rh/private,::dev/secret.md],_:exclude[::rh/direction])" "MARQUEUR-DEPLACE-V[0-9]|MSG-CACHE-PRIVE")"
+
+# ============ Déplacement poussé à travers josh (git mv dans une vue filtrée) ============
+# Une personne qui lit la source (dev/) et la destination (rh/direction/), mais pas
+# rh/private/, déplace un fichier dans sa copie de la vue et pousse à travers josh.
+FC=':exclude[::rh/private]'
+MV="$WORK/mv"
+run git clone -q "$(view_url s21 "$FC")" "$MV"; must "clone de la vue sans rh/private" 0 "$RC"
+before="$(up_git git s21 rev-parse main)"; priv_before="$(up_git git s21 rev-parse main:rh/private)"
+git -C "$MV" mv dev/autre.md rh/direction/autre.md
+reset_tick 200
+mv_local="$(client_commit "$MV" "déplacement: autre vers direction" "Carole Petit")"
+run git -C "$MV" push origin HEAD:main
+must "push du seul git mv à travers josh accepté" 0 "$RC"
+must "l'amont avance d'un commit posé sur l'ancienne tête, qui ne contient qu'un renommage exact (R100)" \
+  "$before|R100 dev/autre.md rh/direction/autre.md" \
+  "$(up_git git s21 rev-parse main~1)|$(up_git git s21 diff --name-status --find-renames=100% main~1 main | tr '\t' ' ' | tr '\n' ';' | sed 's/;$//')"
+say "amont après ce push : $(up_git git s21 diff --name-status --find-renames=100% main~1 main | tr '\t' ' ')"
+must "la commande de détection, lancée sur l'amont, retrouve ce déplacement" \
+  "R100 dev/autre.md rh/direction/autre.md" \
+  "$(up_git git s21 "${DETECT[@]}" -1 main | grep '^R' | tr '\t' ' ')"
+must "rh/private/, caché pour cette personne, est intact dans l'amont" "$priv_before" "$(up_git git s21 rev-parse main:rh/private)"
+git -C "$MV" fetch -q origin
+must "référence distante = commit local après push (aucune divergence)" "$mv_local" "$(git -C "$MV" rev-parse origin/main)"
 
 # ============ Deux fichiers déplacés à deux moments, puis un dossier entier ============
 setup_standard_upstream s21b
@@ -157,10 +182,12 @@ D="$SEED_DIR"
 reset_tick 30
 write "$D/dev/a.md" "A v1 MARQUEUR-A-V1"; write "$D/dev/b.md" "B v1 MARQUEUR-B-V1"
 write "$D/dev/projet-x/x1.md" "X1 v1 MARQUEUR-X-V1"; write "$D/dev/projet-x/sous/x2.md" "X2 v1 MARQUEUR-X-V1B"
+# ancien.md : dans le dossier, mais supprimé avant le déplacement du dossier (jamais déplacé).
+write "$D/dev/projet-x/ancien.md" "Ancien MARQUEUR-ANCIEN-V1"
 det_commit "$D" "dev: a, b, projet-x v1" "Bob Leroy" >/dev/null
 write "$D/dev/a.md" "A v2 MARQUEUR-A-V2"; write "$D/dev/b.md" "B v2 MARQUEUR-B-V2"
-write "$D/dev/projet-x/x1.md" "X1 v2 MARQUEUR-X-V2"
-det_commit "$D" "dev: a, b, projet-x v2" "Bob Leroy" >/dev/null
+write "$D/dev/projet-x/x1.md" "X1 v2 MARQUEUR-X-V2"; git -C "$D" rm -q dev/projet-x/ancien.md
+det_commit "$D" "dev: a, b, projet-x v2, ancien supprimé" "Bob Leroy" >/dev/null
 mkdir -p "$D/rh/direction"; git -C "$D" mv dev/a.md rh/direction/a.md
 CA="$(det_commit "$D" "déplacement: a" "Diane Roux")"
 write "$D/dev/b.md" "B v3 MARQUEUR-B-V3"
@@ -169,6 +196,9 @@ git -C "$D" mv dev/b.md rh/direction/b.md
 CB="$(det_commit "$D" "déplacement: b" "Diane Roux")"
 git -C "$D" mv dev/projet-x rh/direction/projet-x
 CX="$(det_commit "$D" "déplacement: dossier projet-x" "Diane Roux")"
+# Réorganisation à l'intérieur de rh/direction/ (dossier que bob ne lit pas) : ne masque rien.
+git -C "$D" mv rh/direction/a.md rh/direction/archives-a.md
+CI="$(det_commit "$D" "direction: réorganisation interne" "Diane Roux")"
 write "$D/dev/public.md" "Public MARQUEUR-PUBLIC"
 det_commit "$D" "dev: public" "Bob Leroy" >/dev/null
 git -C "$D" push -q "$UPSTREAM/git/s21b.git" main
@@ -179,7 +209,7 @@ probe_b() { # probe_b <filtre :rev> <marqueurs interdits> <marqueurs attendus>
 }
 X2=":rev(<$CA:exclude[::rh/direction,::dev/a.md,::dev/b.md],<$CB:exclude[::rh/direction,::dev/b.md],_:exclude[::rh/direction])"
 say "deux fichiers, chaîne : $X2"
-obs "deux fichiers déplacés à deux commits (<Ca puis <Cb, chaque période cumule les chemins à masquer)" \
+must "deux fichiers déplacés à deux commits (<Ca puis <Cb, chaque période cumule les chemins à masquer)" \
   "aucune fuite ; attendus : MARQUEUR-PUBLIC MARQUEUR-X-V1 MARQUEUR-X-V2" \
   "$(probe_b "$X2" 'MARQUEUR-[AB]-V[0-9]' 'MARQUEUR-(X-V[12]|PUBLIC)')"
 XX=":rev(<$CX:exclude[::rh/direction,::dev/projet-x],_:exclude[::rh/direction])"
@@ -191,9 +221,72 @@ X3=":rev(<$CA:exclude[::rh/direction,::dev/a.md,::dev/b.md,::dev/projet-x],<$CB:
 obs "les trois déplacements dans une seule chaîne (<Ca, <Cb, <Cx)" "aucune fuite ; attendus : MARQUEUR-PUBLIC" \
   "$(probe_b "$X3" 'MARQUEUR-([AB]-V[0-9]|X-V[0-9B]+)' 'MARQUEUR-PUBLIC')"
 
+# ====== Filtres écrits fichier par fichier à partir de la sortie de la commande de détection ======
+# Règle (design.md, section 7) : un déplacement P→Q au commit C n'est retenu pour une identité
+# que si Q n'est pas visible pour elle à C ET P lui est visible dans une période antérieure à C.
+# Ici les droits ne changent pas pendant cette histoire : il suffit de tester les deux chemins.
+detect_moves() { # detect_moves <dépôt> → « commit ancien nouveau », du plus ancien au plus récent
+  git -C "$1" "${DETECT[@]}" main |
+    awk '$1=="commit"{c=$2; next} $1~/^R100/{l[n++]=c" "$2" "$3} END{for(i=n-1;i>=0;i--) print l[i]}'
+}
+build_rev() { # build_rev <fichier « commit ancien »> <fonction période> <filtre final>
+  local f="$1" per="$2" fin="$3" out="" j plist bornes
+  bornes=( $(awk '!s[$1]++{print $1}' "$f") )
+  for j in "${!bornes[@]}"; do
+    # anciens chemins des déplacements dont le commit est la borne j ou une borne plus récente
+    plist="$(awk -v b="$j" '$1!=p{n++; p=$1} n-1>=b{printf "%s::%s", (k++ ? "," : ""), $2}' "$f")"
+    out="$out<${bornes[$j]}$("$per" "$plist"),"
+  done
+  echo ":rev(${out}_$fin)"
+}
+per_bob() { echo ":exclude[::rh/direction,$1]"; }
+per_agent() { echo ":[::company-brain/,::dev/]:exclude[$1]"; }
+bornes_of() { printf '%s' "$1" | grep -oE '<[0-9a-f]{40}' | tr -d '<' | tr '\n' ' ' | sed 's/ $//'; }
+detect_moves "$D" >"$WORK/moves-all"
+say "déplacements détectés (commit ancien nouveau) :"; while read -r l; do say "  $l"; done <"$WORK/moves-all"
+must "la détection voit aussi la réorganisation interne à rh/direction/" \
+  "$CI rh/direction/a.md rh/direction/archives-a.md" "$(grep "^$CI " "$WORK/moves-all")"
+
+# --- bob : lit tout sauf rh/direction/.
+awk '$3 ~ /^rh\/direction\// && $2 !~ /^rh\/direction\//{print $1, $2}' "$WORK/moves-all" >"$WORK/moves-bob"
+FB="$(build_rev "$WORK/moves-bob" per_bob ':exclude[::rh/direction]')"
+say "bob, filtre fichier par fichier : $FB"
+must "bob : bornes retenues dans l'ordre de l'historique, sans la réorganisation interne" \
+  "$CA $CB $CX" "$(bornes_of "$FB")"
+must "bob : aucune version des fichiers déplacés (a, b, projet-x/x1, projet-x/sous/x2) ; ancien.md et public.md présents" \
+  "aucune fuite ; attendus : MARQUEUR-ANCIEN-V1 MARQUEUR-PUBLIC" \
+  "$(probe_b "$FB" 'MARQUEUR-([AB]-V[0-9]|X-V[0-9B]+)' 'MARQUEUR-(ANCIEN-V1|PUBLIC)')"
+M="$WORK/m"
+must "bob : dev/projet-x/x1.md et dev/projet-x/sous/x2.md absents de tous les arbres" "0" \
+  "$(git -C "$M" rev-list --all --objects | awk '$2=="dev/projet-x/x1.md" || $2=="dev/projet-x/sous/x2.md"' | wc -l | tr -d ' ')"
+must "bob : dev/projet-x/ancien.md, supprimé avant le déplacement, reste visible avec son historique" \
+  "dev: a, b, projet-x v2, ancien supprimé|dev: a, b, projet-x v1 / Ancien MARQUEUR-ANCIEN-V1" \
+  "$(git -C "$M" log --format=%s -- dev/projet-x/ancien.md | tr '\n' '|' | sed 's/|$//') / $(git -C "$M" show "$(git -C "$M" log --format=%H --diff-filter=A -- dev/projet-x/ancien.md)":dev/projet-x/ancien.md 2>&1)"
+
+# --- Réorganisation interne à un dossier caché : borne et exclusion inutiles, vue inchangée.
+cp "$WORK/moves-bob" "$WORK/moves-bob-ancien"; echo "$CI rh/direction/a.md" >>"$WORK/moves-bob-ancien"
+FBX="$(build_rev "$WORK/moves-bob-ancien" per_bob ':exclude[::rh/direction]')"
+say "bob, avec la réorganisation interne retenue à tort : $FBX"
+head_of() { git ls-remote "$(view_url s21b ":~(history=\"no-splice\")[$1]")" refs/heads/main | cut -f1; }
+hb="$(head_of "$FB")"; hbx="$(head_of "$FBX")"
+must "une borne et une exclusion ajoutées pour un déplacement interne à rh/direction/ ne changent pas l'identifiant de tête de la vue" \
+  "identique (40 caractères)" "$([ ${#hb} = 40 ] && [ "$hb" = "$hbx" ] && echo "identique (40 caractères)" || echo "avec : ${hbx:-aucun} ; sans : ${hb:-aucun}")"
+
+# --- Vue d'un agent composée de plusieurs dossiers (company-brain/ et dev/), anciens chemins masqués.
+awk '$3 !~ /^(company-brain|dev)\// && $2 ~ /^(company-brain|dev)\//{print $1, $2}' "$WORK/moves-all" >"$WORK/moves-agent"
+FA="$(build_rev "$WORK/moves-agent" per_agent ':[::company-brain/,::dev/]')"
+say "agent, filtre : $FA"
+FA_DEBUT=":rev(<$CA:[::company-brain/,::dev/]:exclude[::dev/a.md,"; FA_FIN=",_:[::company-brain/,::dev/])"
+must "agent : forme :rev(<C:[::company-brain/,::dev/]:exclude[::dev/a.md,…],…,_:[::company-brain/,::dev/])" \
+  "$CA $CB $CX|$FA_DEBUT|$FA_FIN" \
+  "$(bornes_of "$FA")|${FA:0:${#FA_DEBUT}}|${FA:$((${#FA} - ${#FA_FIN}))}"
+must "agent : aucune version des fichiers déplacés, ancien.md, public.md et la skill présents" \
+  "aucune fuite ; attendus : MARQUEUR-ANCIEN-V1 MARQUEUR-PUBLIC MARQUEUR-SKILL-V1 MARQUEUR-SKILL-V2" \
+  "$(probe_b "$FA" 'MARQUEUR-([AB]-V[0-9]|X-V[0-9B]+)' 'MARQUEUR-(ANCIEN-V1|PUBLIC|SKILL-V[12])')"
+must "agent : fichiers de la vue à la tête" "company-brain/SKILL.md dev/choix-tech.md dev/public.md" "$(files "$M")"
+
 # ====================== Détection déterministe des déplacements ======================
 # La passerelle n'a pas d'état : elle retrouve les déplacements dans le dépôt lui-même.
-DETECT=(log --first-parent --diff-filter=R --find-renames=100% --name-status --format='commit %H')
 say "détection : git ${DETECT[*]} main"
 T="$WORK/det"; git init -q "$T"; reset_tick 300
 mkdir -p "$T/dev/projet-x/sous" "$T/rh/direction"
@@ -225,13 +318,17 @@ say "non détectés : renommage + modification dans le même commit, suppression
 say "jumeaux de même contenu : appariement par nom de fichier identique d'abord (jumeau-2>jumeau-2), le reste dans l'ordre des noms"
 say "dossier : un renommage par fichier, le dossier n'apparaît pas en tant que tel"
 
-# Temps sur le dépôt gonflé (~47 Mo, 250 commits) + deux renommages à la fin.
+# Temps sur le dépôt gonflé (~47 Mio, 250 commits) + deux renommages à la fin.
 K="$WORK/bulk"; seed_bulk "$K"
 git -C "$K" mv petit rh-direction-petit; det_commit "$K" "dossier petit déplacé" >/dev/null
 git -C "$K" mv gros/d2/f2.bin rh-direction-f2.bin; det_commit "$K" "fichier déplacé" >/dev/null
 TIMEFORMAT='%R'
 t_det="$( { time git -C "$K" "${DETECT[@]}" main >"$WORK/det.out"; } 2>&1 )"
-say "dépôt gonflé : $(git -C "$K" rev-list --count main) commits, $(( $(pack_bytes "$K") / 1048576 )) Mo ; détection en ${t_det} s, $(grep -c '^R100' "$WORK/det.out") renommages trouvés"
+say "dépôt gonflé : $(git -C "$K" rev-list --count main) commits, $(( $(pack_bytes "$K") / 1048576 )) Mio ; détection en ${t_det} s (ordre de grandeur, machine locale), $(grep -c '^R100' "$WORK/det.out") renommages trouvés ; $(git --version)"
 obs "détection sur le dépôt gonflé" "2 commits avec renommage, 6 renommages" \
   "$(grep -c '^commit' "$WORK/det.out") commits avec renommage, $(grep -c '^R100' "$WORK/det.out") renommages"
+# La limite de détection des renommages de git (diff.renameLimit) ne s'applique pas aux
+# renommages exacts : même sortie avec la limite la plus basse.
+obs "détection insensible à diff.renameLimit (valeur 1 contre valeur par défaut)" "même sortie" \
+  "$([ "$(git -C "$K" -c diff.renameLimit=1 "${DETECT[@]}" main)" = "$(cat "$WORK/det.out")" ] && echo "même sortie" || echo "sortie différente")"
 finish

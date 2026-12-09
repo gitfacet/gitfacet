@@ -2,11 +2,11 @@
 # Coût d'une restriction de dossier pour les copies existantes : un dossier ouvert depuis
 # le début de l'historique devient caché ; chaque ancien lecteur voit son historique réécrit.
 . "$(dirname "$0")/../lib/common.sh"
-scenario 22 "OBSERVATION" "Restreindre un dossier présent depuis le début, sur ~47 Mo / 250 commits : temps, octets, réalignement et nettoyage des copies existantes (mesure, sans seuil)"
+scenario 22 "OBSERVATION" "Restreindre un dossier présent depuis le début, sur ~47 Mio / 250 commits : temps, octets, réalignement et nettoyage des copies existantes (mesure, sans seuil)"
 env_ensure
 josh_restart_clean   # marge sous la limite de 32 paquets (voir scénario 19)
 
-TIMEFORMAT='%R'
+TIMEFORMAT='%R'   # temps en secondes : ordre de grandeur sur la machine locale, réseau non compris
 ko() { echo "$(( $1 / 1024 )) Kio"; }
 # Dépôt gonflé : petit/ porte ~10 % du contenu, gros/ ~90 % (voir seed_bulk).
 new_upstream git s22
@@ -14,7 +14,7 @@ S="$WORK/s22"; seed_bulk "$S"
 git -C "$S" push -q "$UPSTREAM/git/s22.git" main
 size_of() { git -C "$S" rev-list --objects main | awk -v p="$1/" 'index($2,p)==1{print $1}' |
   git -C "$S" cat-file --batch-check='%(objectsize)' | awk '{s+=$1} END{print s+0}'; }
-say "dépôt amont : $(git -C "$S" rev-list --count main) commits, $(( $(pack_bytes "$S") / 1048576 )) Mo de pack ; contenu de petit/ : $(( $(size_of petit) / 1048576 )) Mo, de gros/ : $(( $(size_of gros) / 1048576 )) Mo"
+say "dépôt amont : $(git -C "$S" rev-list --count main) commits, $(( $(pack_bytes "$S") / 1048576 )) Mio de pack ; contenu de petit/ : $(( $(size_of petit) / 1048576 )) Mio, de gros/ : $(( $(size_of gros) / 1048576 )) Mio (1 Mio = 1 048 576 octets)"
 
 # Copie existante de la vue complète (tout lisible).
 BASE="$WORK/base"
@@ -97,8 +97,14 @@ write "$R2b/notes/bob-2b.md" "Note locale 2 bis"
 reset_tick 401; client_commit "$R2b" "bob: note locale 2 bis" "Bob Leroy" >/dev/null
 git -C "$R2b" remote set-url origin "$(view_url s22 "$F")"
 run git -C "$R2b" pull origin main
-obs "(2 bis) même cas, git pull sans option" "refusé (Need to specify how to reconcile divergent branches)" \
+obs "(2 bis) même cas, git pull sans option et sans réglage pull.rebase" "refusé (Need to specify how to reconcile divergent branches)" \
   "$([ "$RC" != 0 ] && printf '%s' "$OUT" | grep -q 'Need to specify how to reconcile divergent branches' && echo "refusé (Need to specify how to reconcile divergent branches)" || echo "code $RC : $(grep1 'fatal|Merge|Fast' | cut -c1-80)")"
+# Avec le réglage pull.rebase true (recommandé par docs/protocol.md), git pull sans option
+# rebase : il se comporte comme git pull --rebase. Essai sur une copie à part.
+R2c="$WORK/r2c"; rm -rf "$R2c"; cp -a "$R2b" "$R2c"
+run git -C "$R2c" -c pull.rebase=true pull origin main
+obs "(2 ter) même cas, git pull sans option avec pull.rebase true" "réussi : 1 commit rejoué" \
+  "$([ "$RC" = 0 ] && echo réussi || echo "échec ($RC)") : $(git -C "$R2c" rev-list --count origin/main..HEAD) commit rejoué"
 run git -C "$R2b" pull --no-rebase origin main
 obs "(2 bis) git pull --no-rebase (fusion)" "refusé (refusing to merge unrelated histories)" \
   "$([ "$RC" != 0 ] && printf '%s' "$OUT" | grep -q 'refusing to merge unrelated histories' && echo "refusé (refusing to merge unrelated histories)" || echo "code $RC : $(grep1 'fatal|Merge' | cut -c1-80)")"

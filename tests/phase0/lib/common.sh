@@ -203,7 +203,7 @@ setup_standard_upstream() { # setup_standard_upstream <nom> [git|private]
 }
 
 # Dépôt gonflé (scénarios 21 et 22) : même construction que le scénario 11 (250 commits,
-# chacun ajoute ou remplace un fichier aléatoire de 200 Ko, ~47 Mo), mais les fichiers sont
+# chacun ajoute ou remplace un fichier aléatoire de 200 000 octets, ~47 Mio), mais les fichiers sont
 # rangés en deux dossiers présents dès les deux premiers commits : petit/ (1 commit sur 10,
 # ~10 % du contenu) et gros/ (les 9 autres, ~90 %). company-brain/ change tous les 10 commits.
 seed_bulk() { # seed_bulk <dir>
