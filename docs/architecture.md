@@ -1,22 +1,31 @@
-# Architecture technique — `git-acl` (Serverless)
+# Architecture technique — `git-acl` / GitFacet
 
 ## 1. Principes directeurs
 
 | Contrainte | Décision d'architecture |
 |---|---|
-| **Architecture la plus simple possible** | **1 seul conteneur Docker serverless** (Google Cloud Run ou Fly.io scale-to-zero) embarquant la connexion OpenID Connect (OIDC, le protocole standard « Se connecter avec Google ») avec Google Workspace + Front-end Web + moteur `.permissions` + `josh-core`. |
-| **1 seul repo GitHub, zéro DB, zéro cache persistant** | Tout (fichiers, `skills`, users, groupes, `.permissions`) vit dans un unique dépôt Git privé sur GitHub. **Zéro PostgreSQL, zéro Redis, zéro volume persistant à opérer.** |
-| **100 % Git côté clients & agents** | Les employés et agents IA utilisent le vrai binaire `git` (`clone`, `pull`, `push`, `add`, `commit`, `worktree`, `stash`, `merge`, `rebase`, `cherry-pick`) sans fork ni plugin client. |
-| **Upgrades & coûts maîtrisés** | Rolling deploy zéro coupure natif (Cloud Run / Fly) avec `/ready`, scale-to-zero = **0 € au repos**, zéro migration de schéma à gérer. |
-| **MVP focalisé** | Écriture directe sur `main` + conflits Git en Phase 1 (comme Notion) ; Change Requests / PRs dans le front-end en Phase 2 ; gros fichiers (S3/Drive/LFS ACL) en Phase 3. |
+| **1 seul binaire serveur (`server`)** | **1 seul binaire Rust** assemblant `gateway`, `auth` (OIDC pur), `upstream` (`WorkspaceResolver`), `core` et **`JoshPool`** (sous-processus `josh-proxy` durcis sur `127.0.0.1`). Même chemin de code en open source (`JOSH_POOL_MAX_WORKERS=1`) et en managé multi-tenant sur 1 service Railway (`JOSH_POOL_MAX_WORKERS=N`). |
+| **1 dépôt GitHub privé par workspace** | Tout (fichiers, `skills`, users, groupes, `.org/`, `.permissions`) vit dans le dépôt Git privé du workspace. **Zéro DB en mode open source (mono-tenant)** ; Postgres uniquement dans le mode managé multi-tenant pour router `(workspace, org_id) → repo + installation GitHub App`. |
+| **Authentification OIDC seulement** | Un seul moteur `OidcAuthenticator` (OIDC Discovery + JWKS + claim mapping déclaratif + presets `clerk`, `google`, `generic`), couplé à la découverte CLI **RFC 9728** (`GET /.well-known/oauth-protected-resource`). Aucun fournisseur `dev` sans vérification dans le binaire : en dev et tests E2E, utiliser un faux IdP OIDC local (`tests/idp/`). |
+| **100 % Git côté clients & agents** | Les employés et agents IA utilisent le vrai binaire `git` (`clone`, `pull`, `push`, `add`, `commit`, `worktree`, `stash`, `merge`, `rebase`, `cherry-pick`) sans fork ni plugin client, avec une CLI optionnelle (`login` OIDC + `git credential helper` scopé par URL). |
+| **Pipelines de livraison découplées** | Une image Docker générique multi-arch publiée sur GHCR ([issue #12](https://github.com/eltonio450/git-acl/issues/12)), consommée par digest par la pipeline propriétaire Clerk → 1 service Railway ([issue #13](https://github.com/eltonio450/git-acl/issues/13)) et la pipeline Google Workspace OIDC ([issue #14](https://github.com/eltonio450/git-acl/issues/14)). Rolling deploy zéro coupure avec `/ready`. |
+| **MVP focalisé** | Écriture directe sur `main` + conflits Git en Phase 1 (comme Notion) ; Change Requests / PRs dans le front-end Web dédié en Phase 2 ; gros fichiers (S3/Drive/LFS ACL) en Phase 3. |
 
 ---
 
-## 1 bis. Architecture modulaire du serveur : OIDC, `WorkspaceResolver` et `JoshPool`
+## 2. Architecture modulaire du serveur (`server`)
 
-> **Schéma visuel complet (4 SVG, cycle de vie `JoshPool` et issues associées) :** [`docs/architecture-serveur.html`](architecture-serveur.html).
+> **Schéma visuel complet (4 SVG, cycle de vie `JoshPool` et issues associées) :** [`docs/architecture-serveur.html`](architecture-serveur.html).  
+> **Détail du calcul et des filtres Josh en deux passes :** [`docs/josh-filtres.html`](josh-filtres.html).
 
-Le serveur (`server`) est un **unique binaire Rust** découpé en **4 modules** assemblés par `gateway` :
+Le **serveur (`server`)** désigne l'ensemble des composants déployés, assemblés par la couche HTTP d'entrée (`gateway`) autour de **4 modules** :
+
+1. **`auth` (`OidcAuthenticator`)** — ni proxy Git, ni plugin dynamique `.so`/WASM, ni webhook custom : modèle **OAuth 2.0 Resource Server** (OIDC Discovery + JWKS + claim mapping déclaratif + presets `clerk`, `google`, `generic`). Renvoie une `Identity` typée (`human` | `agent_email` | `agent_id`) accompagnée des claims vérifiés (`org_id`, `hd`, `aud`), un refus `401` (`WWW-Authenticate: Basic`), ou `503` (sans `WWW-Authenticate` pour ne pas faire effacer un jeton valide côté `git`). Zéro accès au dépôt, aux `.permissions` ou à une DB.
+2. **`upstream` (`WorkspaceResolver`)** — seule brique composable entre l'image open source et le service managé multi-tenant :
+   - **`StaticWorkspaceResolver`** (open source, 0 DB) : lit le workspace unique `default` dans les variables d'environnement.
+   - **`ClerkDbWorkspaceResolver`** (managé Railway) : vérifie `org_id` Clerk contre Postgres (`workspace → repo_url + github_app_installation_id`) et gère le cache RAM des tokens GitHub App.
+3. **`core`** — lecture des droits en **deux passes épinglées sur le même `HEAD H`** (D35, D20), résolution des rôles (`.org/` + `**/.permissions`), compilation des filtres (`:rev` / `no-splice`, D28) et contrôle `pre-receive` avant écriture. Les droits fins restent toujours dans le dépôt Git, jamais en DB.
+4. **`josh-proxy` via `JoshPool`** — lance paresseusement 1 sous-processus `josh-proxy` durci (`uploadpack.allow*SHA1InWant=false`, D3) et 1 dossier `<cache_dir>/<workspace_id>` sur port loopback dédié (`127.0.0.1:<port>`). En open source, `JOSH_POOL_MAX_WORKERS=1` ; en managé Railway, `JOSH_POOL_MAX_WORKERS=N`.
 
 ```mermaid
 flowchart LR
@@ -25,62 +34,40 @@ flowchart LR
   AUTH --> UP["2. upstream (WorkspaceResolver)<br/>Open source: env vars (0 DB)<br/>Managé Railway: Clerk org_id + Postgres"]
   UP --> CORE["3. core (ACL + Push)<br/>2 passes sur même HEAD H<br/>cache LRU (workspace_id, H)"]
   CORE --> POOL["4. JoshPool (127.0.0.1)<br/>1 josh-proxy durci / workspace_id<br/>N=1 open source · N=multi Railway"]
-  POOL --> GH[("Dépôt(s) mère(s) GitHub")]
+  POOL --> GH[("Dépôt(s) mère(s) GitHub<br/>main linéaire · ruleset D30")]
 ```
 
 | Mode | `auth` | `upstream` (`WorkspaceResolver`) | `JoshPool` (`JOSH_POOL_MAX_WORKERS`) | Caches |
 |---|---|---|---|---|
-| **Open source** (`#12`, `#14`) | `OidcAuthenticator` (Google, Okta, Entra, Keycloak…) | `StaticWorkspaceResolver` (1 repo par env vars, **0 DB**) | **`1`** worker durci sur `/tmp/josh/default` | Tout sur `default` |
-| **Managé Railway** (`#13`) | Même `OidcAuthenticator` (Clerk JWKS + `org_id`) | `ClerkDbWorkspaceResolver` (Postgres + GitHub App tokens RAM) | **`N`** workers isolés sur volume `/cache/josh/<ws_id>` (idle kill 0 Mo RAM, éviction LRU &gt; 80 %, `repack --cruft` verrouillé par workspace) | Isolés par `workspace_id` (`core` sur `(ws_id, H)`) |
+| **Open source** ([`#12`](https://github.com/eltonio450/git-acl/issues/12), [`#14`](https://github.com/eltonio450/git-acl/issues/14)) | `OidcAuthenticator` (Google, Okta, Entra, Keycloak…) | `StaticWorkspaceResolver` (1 repo par env vars, **0 DB**) | **`1`** worker durci sur `/tmp/josh/default` | Tout sur `default` |
+| **Managé Railway** ([`#13`](https://github.com/eltonio450/git-acl/issues/13)) | Même `OidcAuthenticator` (Clerk JWKS + `org_id`) | `ClerkDbWorkspaceResolver` (Postgres + GitHub App tokens RAM) | **`N`** workers isolés sur volume `/cache/josh/<ws_id>` (idle kill 0 Mo RAM, éviction LRU &gt; 80 %, `repack --cruft` verrouillé par workspace) | Isolés par `workspace_id` (`core` sur `(ws_id, H)`) |
 
----
+### Caching, cycle de vie `JoshPool` et isolation multi-tenant
 
-## 2. Architecture globale (1 Docker Serverless devant GitHub)
+- **Pourquoi 1 service Railway + `JoshPool` isolé (et jamais 1 `josh-proxy` partagé ni 1 machine par client) :**
+  - **Pas de `josh-proxy` mutualisé :** `josh-proxy` range tous les dépôts dans un magasin Git unique (`/data/git/mirror` + `/data/git/overlay`) et échoue globalement au-delà de 32 fichiers `.pack` (~16 pushs, scénario 19). Un défaut ou un OOM impacterait tous les clients.
+  - **Pas de machine dédiée par client dès le départ :** éviter le provisioning API, DNS/TLS par client et les cold starts complets après chaque scale-to-zero.
+  - **1 service Railway + volume `/cache/josh` + `JoshPool` :** tuer le processus `josh-proxy` après ~10 min d'inactivité libère la RAM (**0 Mo**), tout en **conservant `/cache/josh/<workspace_id>` chaud sur disque** pour un redémarrage en ~50 ms et un `git fetch` incrémental.
+- **Cycle de vie d'un worker (`workspace_id`) :** spawn paresseux sur `127.0.0.1:<port>` → exécution isolée avec entretien `git repack -d -n -l --cruft --no-write-bitmap-index` verrouillé par `workspace_id` dès 20 paquets → arrêt idle (~10 min, dossier conservé chaud) → éviction LRU disque par dossier si le volume dépasse 80 %.
 
-```mermaid
-flowchart LR
-  subgraph Client["Poste local ou Sandbox éphémère"]
-    GIT["git CLI standard<br/>(add, commit, worktree,<br/>stash, merge, rebase)"]
-    WEB["Navigateur<br/>(Front-end Web embarqué)"]
-  end
+| Cache | Clé d'isolation | Stockage &amp; éviction | Garantie de sécurité |
+|---|---|---|---|
+| **Josh (`mirror/`, `overlay/`)** | `workspace_id` | Volume disque (`<cache>/<ws_id>`) · arrêt process idle, éviction LRU &gt; 80 % | Aucun objet SHA ni plafond de 32 `.pack` partagés ; `allow*SHA1InWant=false` |
+| **ACL `core`** | `(workspace_id, head_sha H)` | RAM · LRU borné (jamais de TTL temporel) | Aucun décalage entre droits et vue (`e2e-08`) ; aucune fuite inter-tenants |
+| **JWKS `auth`** | `issuer` | RAM (~5 Ko) · rechargement sur `kid` inconnu | Clés publiques uniquement ; `503` sans `WWW-Authenticate` si l'IdP est injoignable |
+| **Tokens `upstream`** | `workspace_id` / `installation_id` | RAM uniquement · TTL ~50 min | Jamais écrits sur disque, jamais loggués ni transmis au client |
 
-  subgraph Serverless["git-acl — 1 Docker Serverless (Cloud Run / Fly scale-to-zero)"]
-    direction TB
-    OIDC["1. Connexion OIDC<br/>avec Google Workspace (5 env vars)"]
-    UI["Front-end Web<br/>Arbo · users · .permissions"]
-    COMP["2. Compilateur ACL<br/>.org/ + **/.permissions<br/>→ birth_commit(u, path)"]
-    PRE["3. Contrôle du push<br/>(reçu par git-acl, avant josh)<br/>read / write / admin<br/>inherit:false · retry main"]
-    CORE["4. Moteur josh-core (Rust)<br/>apply() / unapply()<br/>:rev(&lt;G:…,_:…) · no-splice"]
-    TMP["/tmp éphémère (RAM/NVMe)<br/>Chaud tant que l'instance vit<br/>Détruit au scale-to-zero"]
-    OIDC --> COMP --> CORE
-    OIDC --> PRE --> CORE
-    OIDC --> UI --> PRE
-    CORE -.- TMP
-  end
+Et côté HTTP, aucune réponse n'est mise en cache par un intermédiaire : `Cache-Control: no-store, private` et `Vary: Authorization`.
 
-  subgraph Truth["Unique source de vérité — 0 infra storage"]
-    GH[("GitHub Private Monorepo<br/>Skills · Docs · Code<br/>.org/ · **/.permissions")]
-    OBJ[("Phase 3 : S3 / Drive<br/>Pointeurs gros fichiers<br/>contrôlés par Perm(HEAD, u)")]
-  end
+### Déploiement, pipelines de spécialisation et limites honnêtes
 
-  GIT <-->|"HTTPS Smart Git"| OIDC
-  WEB <-->|"HTTPS"| OIDC
-  CORE <-->|"Git Smart HTTP (token)"| GH
-  OIDC -.->|"Phase 3"| OBJ
-```
-
-### Serverless pur & « zéro cache » : réalité technique et limites honnêtes
-
-1. **Pourquoi Google Cloud Run / Fly.io Machines (et PAS AWS Lambda) :**
+1. **Image générique + pipelines par digest :** le dépôt `eltonio450/git-acl` publie une unique image multi-arch (`#12`, `JOSH_POOL_MAX_WORKERS=1`, `0` secret). La pipeline propriétaire Clerk → Railway (`#13`) et la pipeline Google Workspace OIDC (`#14`) consomment cette même image par son digest `@sha256:...` sans forker le cœur open source.
+2. **Pourquoi Cloud Run / Fly.io Machines / Railway (et PAS AWS Lambda) :**
    - **AWS Lambda** impose un timeout HTTP API Gateway (29 s), un `/tmp` restreint et gère mal le streaming Git Smart HTTP long.
-   - **Google Cloud Run** (ou **Fly.io scale-to-zero**) exécute directement le même conteneur Docker open source avec streaming HTTP natif, plusieurs Go de `/tmp` en RAM/NVMe, scale-to-zero (0 € au repos), et se trouve dans le même projet GCP que le client OIDC Google Workspace.
-2. **Comment se comporte l'absence de cache externe :**
-   - **Cold start** (1re requête après ~15 min d'inactivité) : le conteneur clone le miroir depuis GitHub dans `/tmp` et indexe les epochs `.permissions`.
-     - Sur le périmètre MVP **`skills`** (dépôt visé < 200 Mo) : **< 5 secondes visées** (hypothèse à mesurer, voir le tableau de la Phase 0 dans [`roadmap.md`](roadmap.md)).
-   - **Requêtes chaudes** (tant que l'instance Cloud Run reste active) : `/tmp` est déjà peuplé en mémoire/disque éphémère → `git fetch` incrémental depuis GitHub, réponse visée **< 500 ms**.
-   - **Seuil de performance à connaître** (hypothèse à mesurer, pas une limite imposée aux utilisateurs : celles-ci sont les limites de GitHub, décision D26 de [`design.md`](../openspec/changes/mvp-phase-1/design.md)) : au-delà d'environ **1 Go** ou **20 000 commits**, un cold start complet depuis zéro sur `/tmp` devient trop long (30 s–3 min). Le jour où un dépôt atteint cette taille, on active simplement une option de **snapshot GCS/S3 de `/tmp`** au démarrage/arrêt — **sans changer le protocole ni ajouter de base de données**.
-3. **Upgrades de conteneur sans coupure :**
-   - `gcloud run deploy` démarre la nouvelle révision, attend que `GET /ready` réponde `200 OK`, bascule 100 % du trafic sur elle, puis laisse finir les requêtes Git en cours sur l'ancienne (*graceful drain*). **Zéro coupure, rollback en 1 clic, zéro volume critique.**
+   - **Cloud Run**, **Fly.io** et **Railway** exécutent le conteneur Docker avec streaming HTTP natif et un disque/RAM suffisant pour recevoir des pushs jusqu'aux limites de GitHub (fichier ≤ 100 Mio, push ≤ 2 Gio, décision D26 de [`design.md`](../openspec/changes/mvp-phase-1/design.md)).
+3. **Cold start vs chaud (mode mono-tenant éphémère sans volume) :**
+   - **Cold start :** sur le périmètre MVP `skills` (< 200 Mo), démarrage à froid visé < 5 s et réponse à chaud < 500 ms (hypothèses à mesurer, [`roadmap.md`](roadmap.md)). Au-delà d'environ 1 Go ou 20 000 commits, un volume persistant (comme sur Railway) ou un snapshot GCS/S3 de `/tmp` évite le re-clone complet.
+4. **Upgrades sans coupure :** la nouvelle révision répond `200 OK` sur `GET /ready` avant bascule du trafic et drainage des requêtes en cours.
 
 ---
 
@@ -94,30 +81,31 @@ commit_SHA = SHA1( root_tree_SHA + parent_SHA + author + committer + message )
 
 Conséquence directe : **visibilité et identité sont couplées**.
 
-| Approche | Historique filtré par ACL ? | Réversible (`git push`) ? | Client `git` standard ? | Zéro DB / Serverless ? |
+| Approche | Historique filtré par ACL ? | Réversible (`git push`) ? | Client `git` standard ? | Architecture légère ? |
 |---|---|---|---|---|
 | **Git natif (`sparse-checkout` / `--filter=blob:none`)** | Non (commits, messages et arbres globaux exposés ; `403` plante le client) | Oui | Oui | Oui |
 | **`git filter-repo` / `git subtree`** | Oui (copie statique one-shot) | Non / fragile | Oui | Non |
-| **Store custom Postgres + S3 + daemon** | Oui | Oui (daemon custom) | **Non** (les agents perdent `git`) | **Non** (Postgres requis) |
-| **`git-acl` (1 Docker Serverless + `josh-core`)** | **Oui (à la volée)** | **Oui (`unapply` natif)** | **Oui (100 % `git`)** | **Oui (0 DB, 0 volume)** |
+| **Store custom Postgres + S3 + daemon** | Oui | Oui (daemon custom) | **Non** (les agents perdent `git`) | **Non** |
+| **`git-acl` (`server` + `josh-proxy`)** | **Oui (à la volée)** | **Oui (`unapply` natif)** | **Oui (100 % `git`)** | **Oui (0 DB en open source)** |
 
 Comment la passerelle fabrique un filtre josh à partir des fichiers de droits, expliqué en cinq schémas : [`josh-filtres.html`](josh-filtres.html).
 
-### Ce que `josh-core` (projet `josh-project/josh`) fournit déjà
+### Ce que `josh-proxy` (projet `josh-project/josh`) fournit déjà
 1. **Filtrage incrémental à la volée :** projection d'un sous-ensemble de chemins en vrai graphe Git sans jamais altérer le repo maître.
 2. **Réversibilité (`unapply`) :** inversion du filtre au `git push` pour réinjecter atomiquement les commits clients dans le monorepo sur GitHub.
-3. **Coupure temporelle et contrôle de greffe :** opérateurs natifs `:rev(...)` et `:~(history="no-splice")[...]`. La construction utilisée (section 4) est **vérifiée** par le banc `tests/phase0/` (josh-proxy `r26.08.28`) : rien d'antérieur à l'octroi n'est visible, un clone existant avance en rapide (scénario 06), le push fonctionne à travers la vue coupée (scénario 07), et les identifiants de commit restent les mêmes après un redémarrage à vide de josh (scénario 09).
+3. **Coupure temporelle et contrôle de greffe :** opérateurs natifs `:rev(...)` et `:~(history="no-splice")[...]`. La construction utilisée (section 4) est **vérifiée** par le banc `tests/phase0/` (josh-proxy `r26.08.28`) : rien d'antérieur à l'octroi n'est visible, un clone existant avance en rapide (scénario 06), le push fonctionne à travers la vue coupée (scénario 07), et les identifiants de commit restent les mêmes après un redémarrage à vide de josh (scénario 09). *(L'intégration directe de la bibliothèque `josh-core` reste une évolution ultérieure.)*
 
 **Précautions de déploiement vérifiées (scénarios 06, 10, 12) :**
-- josh-proxy tel que livré autorise à demander n'importe quel objet par son identifiant (réglages git `uploadpack.allowAnySHA1InWant`, `allowReachableSHA1InWant`, `allowTipSHA1InWant` forcés à vrai) : un fichier caché s'obtient alors à travers n'importe quelle vue, par exemple par quelqu'un qui y a eu accès un jour et connaît son identifiant. Les trois réglages doivent être remis à faux par variables d'environnement `GIT_CONFIG_*` (voir `permissions-spec.md` §4).
-- josh ne doit jamais être joignable directement : le filtre se choisit dans l'URL, seule la passerelle doit pouvoir l'imposer.
+- josh-proxy tel que livré autorise à demander n'importe quel objet par son identifiant (réglages git `uploadpack.allowAnySHA1InWant`, `allowReachableSHA1InWant`, `allowTipSHA1InWant` forcés à vrai) : un fichier caché s'obtient alors à travers n'importe quelle vue, par exemple par quelqu'un qui y a eu accès un jour et connaît son identifiant. Les trois réglages doivent être remis à faux par variables d'environnement `GIT_CONFIG_*` dans chaque worker `JoshPool` (voir `permissions-spec.md` §4).
+- josh ne doit jamais être joignable directement : il écoute uniquement sur `127.0.0.1` derrière `server` ; le filtre se choisit dans l'URL interne et seule la passerelle l'impose.
 - Le filtre `:pin` ne doit pas être utilisé : il renvoie le dépôt complet, non filtré.
 
-### Ce que `git-acl` construit au-dessus de `josh-core`
-1. **Connexion OIDC avec Google Workspace** + mappage identité → filtre forcé (aucun accès direct au repo GitHub privé ni choix libre du filtre URL). Au MVP, l'identité est une brique interchangeable que la passerelle interroge à chaque requête (« qui a fait cette requête ? ») : fournisseur `oidc` (Google Workspace) par défaut, fournisseur `dev` pour le développement local, et une CLI qui fournit le jeton à `git` (échange du 9/12/2026 ; [`design.md`](../openspec/changes/mvp-phase-1/design.md), section 3).
-2. **Compilateur `.org/groups/*.yaml` + `**/.permissions` → filtre Josh** (calcul des `birth_commit` par utilisateur).
-3. **Contrôle du push avant écriture** (rôles `read`/`write`/`admin`, protection des groupes, interdiction de supprimer un dossier contenant un enfant caché `inherit: false`, retry automatique sur `main`). josh-proxy n'en fournit pas : un push vers un chemin hors de la vue est **ignoré en silence** (le client voit un push réussi et son clone diverge, scénario 05). La passerelle doit donc recevoir le push elle-même, le contrôler, puis le transmettre à josh ; ce montage reste à construire.
-4. **Front-end Web embarqué** pour parcourir les fichiers, gérer les utilisateurs/groupes et éditer `.permissions` (commits directs sur `main` par les admins en Phase 1 ; Change Requests en Phase 2).
+### Ce que `git-acl` construit au-dessus de `josh-proxy`
+1. **Module `auth` OIDC pur + CLI :** `OidcAuthenticator` (OIDC Discovery + JWKS + claim mapping déclaratif, presets `clerk`/`google`/`generic`, aucun fournisseur `dev` sans vérification) + endpoint de découverte RFC 9728 (`GET /.well-known/oauth-protected-resource`) pour la CLI.
+2. **Module `upstream` (`WorkspaceResolver`) :** `StaticWorkspaceResolver` (open source, 0 DB) ou `ClerkDbWorkspaceResolver` (managé Railway multi-tenant).
+3. **Module `core` :** lecture des droits en deux passes épinglées sur le même `HEAD H` (D35, D20), compilateur `.org/` + `**/.permissions` → `birth_commit` + `:rev`/`no-splice` + déplacements D28, et contrôle `pre-receive` du push avant écriture sur l'adresse épinglée `@<H>` (car josh-proxy ignore en silence un push hors vue, scénario 05).
+4. **Module `JoshPool` :** supervision de sous-processus `josh-proxy` durcis par `workspace_id`, arrêt idle à 0 Mo RAM, éviction LRU disque et entretien `repack --cruft` verrouillé par workspace.
+5. **Site web produit & portail séparés (`stream:web`, [#11](https://github.com/eltonio450/git-acl/issues/11)) :** landing GitFacet, documentation CLI/self-hosting et onboarding vers la version managée, hors du binaire `server`.
 
 ---
 

@@ -1,11 +1,21 @@
-# Feuille de route — MVP Serverless `skills` → Produit complet
+# Feuille de route — `git-acl` / GitFacet
 
-## Choix MVP : simplicité maximale
+## Choix d'architecture & Streams actifs (9 déc. 2026)
 
-- **1 seul repo GitHub privé** comme unique source de vérité (zéro PostgreSQL, zéro Redis, zéro volume persistant).
-- **1 seule image Docker open source** déployable en **serverless** (Google Cloud Run ou Fly.io scale-to-zero) configurée par **5 variables d'environnement** (dont la connexion OpenID Connect (OIDC, le protocole standard « Se connecter avec Google ») avec Google Workspace).
-- **Premier périmètre : `skills`** (fichiers texte légers sans cache externe, seuils visés dans le tableau de la Phase 0, pas de gros binaires dès le jour 1).
-- **Écriture directe sur `main` en Phase 1** (création d'utilisateur / partage = commit direct sur `main` par l'admin) ; **Change Requests / PRs en Phase 2**.
+- **1 seul binaire serveur (`server`)**, 4 modules : `auth` (**OIDC seulement**, découverte CLI **RFC 9728** `/.well-known/oauth-protected-resource`, aucun mode `dev` sans vérification dans le binaire ; faux IdP OIDC local [`tests/idp/`](../tests/idp/README.md)), `upstream` (**`WorkspaceResolver`**), `core` (2 passes épinglées `@<H>` + contrôle push) et **`JoshPool`** (`josh-proxy` durci sur `127.0.0.1` par `workspace_id`). Schémas détaillés : [`docs/architecture-serveur.html`](architecture-serveur.html).
+- **1 image Docker générique open source ([`#12`](https://github.com/eltonio450/git-acl/issues/12)) :** `StaticWorkspaceResolver` + `JoshPool` avec **`JOSH_POOL_MAX_WORKERS=1`**, zéro PostgreSQL, configurable par variables d'environnement.
+- **2 pipelines de spécialisation par digest :**
+  - **Offre propriétaire managée Clerk → 1 service Railway ([`#13`](https://github.com/eltonio450/git-acl/issues/13)) :** `ClerkDbWorkspaceResolver` (Postgres + GitHub App tokens RAM) + `JoshPool` (**`JOSH_POOL_MAX_WORKERS=N`**) sur volume `/cache/josh/<ws_id>` (process idle tué à 0 Mo RAM, dossier conservé chaud sur disque, éviction LRU > 80 %).
+  - **Déploiement Google Workspace OIDC ([`#14`](https://github.com/eltonio450/git-acl/issues/14)) :** même image générique `#12` (`StaticWorkspaceResolver` + `JOSH_POOL_MAX_WORKERS=1`, zéro DB), déployable sur Cloud Run ou Railway.
+- **Suivi actif sur les issues GitHub ([`eltonio450/git-acl`](https://github.com/eltonio450/git-acl/issues)) :**
+  - `stream:auth` : [`#3`](https://github.com/eltonio450/git-acl/issues/3) (protocole OIDC & RFC 9728) · [`#4`](https://github.com/eltonio450/git-acl/issues/4) (`OidcAuthenticator` + `tests/idp`) · [`#5`](https://github.com/eltonio450/git-acl/issues/5) (profils Clerk & Google)
+  - `stream:cli` : [`#6`](https://github.com/eltonio450/git-acl/issues/6) (socle CLI multi-serveurs & credential helper) · [`#7`](https://github.com/eltonio450/git-acl/issues/7) (PKCE & Device Flow)
+  - `stream:e2e-core` : [`#8`](https://github.com/eltonio450/git-acl/issues/8) (lecture durcie 2 passes) · [`#9`](https://github.com/eltonio450/git-acl/issues/9) (push contrôlé épinglé) · [`#10`](https://github.com/eltonio450/git-acl/issues/10) (`:rev`/`no-splice` & déplacements) · [`#15`](https://github.com/eltonio450/git-acl/issues/15) (`WorkspaceResolver` & `JoshPool`)
+  - `stream:web` : [`#11`](https://github.com/eltonio450/git-acl/issues/11) (site web GitFacet & portail version managée)
+  - `stream:deploy` : [`#12`](https://github.com/eltonio450/git-acl/issues/12) (image Docker générique GHCR) · [`#13`](https://github.com/eltonio450/git-acl/issues/13) (pipeline Clerk → Railway) · [`#14`](https://github.com/eltonio450/git-acl/issues/14) (pipeline Google OIDC)
+- **Premier périmètre :** `skills` (fichiers texte légers, seuils visés dans le tableau de la Phase 0) ; **écriture directe sur `main` en Phase 1**, **Change Requests / PRs en Phase 2**.
+
+*(État de `server/` au 9/12/2026 : la lecture en deux passes sur la même tête épinglée, l'annonce de `main` seule, le refus fail-closed `503` et le durcissement `josh-proxy` sont implémentés en `0e58363` / `dae03e7` ; restent l'auth OIDC, `WorkspaceResolver`/`JoshPool`, le push contrôlé et la coupure temporelle.)*
 
 ---
 
@@ -49,25 +59,17 @@ Ces valeurs sont des hypothèses de performance à mesurer, pas des limites impo
 
 ---
 
-## Phase 1 — MVP Open Source Serverless sur `skills` (2 semaines)
+## Phase 1 — MVP Open Source & Offre Managée (`stream:*`, `#3`–`#15`)
 
-- [ ] **Image Docker unique** (`git-acl`, Rust + front-end statique embarqué) déployable en 1 commande sur Cloud Run / Fly / Docker.
-- [ ] **Connexion OIDC avec Google Workspace** par variables d'env (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ORG_DOMAIN`, `GITHUB_REPO`, `GITHUB_TOKEN`) + jeton court pour `git` (credential helper / page token).
-  - *Note (MVP, échange du 9/12/2026)* : l'identité devient une brique interchangeable que la passerelle interroge à chaque requête (« qui a fait cette requête ? ») : fournisseur `oidc` (Google Workspace) par défaut, fournisseur `dev` (le mot de passe est l'identifiant, développement local seulement) ; une CLI fournit le jeton à `git`. Les variables sont renommées (`OIDC_*`, `UPSTREAM_*`). Référence : [`design.md`](../openspec/changes/mvp-phase-1/design.md), section 3, et capacités `identite` et `cli`.
-- [ ] **Compilateur `.org/admins.yaml`, `.org/groups/*.yaml` et `**/.permissions`** :
-  - Indexation des epochs en RAM/`/tmp`.
-  - Calcul `birth_commit(u, path)` → filtre `josh-core`.
-  - Format `.permissions` v2 : surcharges par fichier `files:` (`::fichier` / `:exclude[::fichier]`), validation par `docs/permissions.schema.json`.
-  - Endpoint `explain(user, path)`.
-- [ ] **Moteur `pre-receive` :**
-  - Contrôles `read` / `write` / `admin` + `owners` de groupes.
-  - Protection des sous-dossiers cachés `inherit: false` (`403`).
-  - Validation YAML + garde frontière ACL sur commits mixtes + retry court sur `main`.
-  - Diff sémantique de `.permissions` (`admin` dossier vs `admin` fichier) + rejet des entrées `files:` orphelines.
-- [ ] **Front-end Web de Phase 1 (embarqué dans le même Docker) :**
-  - Arborescence filtrée par `Perm(HEAD, user)` + rendu Markdown.
-  - Écran admin simple : ajouter/retirer un utilisateur ou un groupe, partager/révoquer un dossier (= commit direct sur `main`).
-  - Vue audit `explain` (« pourquoi X a accès à ce dossier »).
+- [ ] **Image Docker générique (`#12`) & pipelines de déploiement (`#13` Clerk/Railway, `#14` Google OIDC) :** `server` (Rust) + `josh-proxy` durci supervisé par `JoshPool` (`JOSH_POOL_MAX_WORKERS=1` en open source, `N` sur 1 service Railway multi-tenant).
+- [ ] **Authentification OIDC seulement (`#3`–`#5`) & CLI (`#6`–`#7`) :** `OidcAuthenticator` (OIDC Discovery + JWKS + claim mapping déclaratif + presets `clerk`, `google`, `generic`), découverte CLI RFC 9728 (`GET /.well-known/oauth-protected-resource`), PKCE / Device Flow et `git credential helper` scopé par URL. Aucun fournisseur `dev` sans vérification dans le binaire : faux IdP OIDC local (`tests/idp/`) pour le dev et les bancs E2E.
+- [ ] **`WorkspaceResolver` & `JoshPool` (`#15`) :** trait `WorkspaceResolver` (`StaticWorkspaceResolver` vs `ClerkDbWorkspaceResolver`), isolation disque/RAM par `workspace_id`, arrêt idle à 0 Mo RAM, éviction LRU disque (> 80 %) et `repack --cruft` verrouillé par workspace.
+- [ ] **Compilateur `.org/` + `**/.permissions` & lecture sécurisée (`#8`, `#10`) :**
+  - Deux passes sur la même tête épinglée `@<H>`, cache ACL indexé par `(workspace_id, H)`, fail-closed `503`.
+  - Calcul `birth_commit(u, path)` → filtre `josh` (`:rev` + `no-splice` + masquage des déplacements D28).
+- [ ] **Moteur `pre-receive` (`#9`) :**
+  - Contrôles `read` / `write` / `admin`, protection des sous-dossiers cachés `inherit: false` et de `.org/`, refus unique `non-autorise`, garde frontière lecteurs + renommages exacts D29, seuils GitHub (100 Mio / 2 Gio), transmission par adresse épinglée `@<H>`.
+- [ ] **Site web produit GitFacet (`#11`) :** landing, documentation CLI/self-hosting et point d'entrée vers la version managée Clerk/Railway (séparé du binaire `server`).
 
 ---
 

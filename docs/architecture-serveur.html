@@ -459,6 +459,45 @@ th { background: var(--ga-subtle); font-weight: 600; }
   </tbody>
 </table>
 
+<!-- ======================= DÉCISIONS ======================= -->
+<h2>6. Décisions d'architecture actées (9 déc. 2026)</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Sujet</th>
+      <th>Décision retenue</th>
+      <th>Justification</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Module <code>auth</code></strong></td>
+      <td>OIDC seulement (ni proxy Git, ni plugin <code>.so</code>/WASM, ni webhook custom)</td>
+      <td>Standard OIDC Discovery + JWKS + RFC 9728 ; composable via claim mapping et presets (<code>clerk</code>, <code>google</code>, <code>generic</code>)</td>
+    </tr>
+    <tr>
+      <td><strong>Mode dev local</strong></td>
+      <td>Zéro fournisseur <code>dev</code> sans vérification dans le binaire</td>
+      <td>Remplacé par un faux IdP OIDC local (<code>tests/idp/</code>) : même code partout, zéro backdoor</td>
+    </tr>
+    <tr>
+      <td><strong>Multi-tenant</strong></td>
+      <td>1 seul service Railway + <code>WorkspaceResolver</code> + <code>JoshPool(N)</code></td>
+      <td>Pas d'ops par client ni cold start complet à chaque réveil, tout en gardant les caches <code>josh-proxy</code> isolés par <code>workspace_id</code></td>
+    </tr>
+    <tr>
+      <td><strong>Mode open source</strong></td>
+      <td>Même <code>JoshPool</code> avec <code>JOSH_POOL_MAX_WORKERS=1</code></td>
+      <td>Un seul chemin de code ; le binaire lance et supervise lui-même son <code>josh-proxy</code> durci</td>
+    </tr>
+    <tr>
+      <td><strong>Séparation des droits</strong></td>
+      <td>Appartenance workspace dans Clerk/DB ; droits fins dans Git (<code>.org/</code> + <code>.permissions</code>)</td>
+      <td><code>core</code> et les règles par dossier restent 100 % Git, sans duplication en base de données</td>
+    </tr>
+  </tbody>
+</table>
+
 </div>
 </body>
 </html>
