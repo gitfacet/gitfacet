@@ -139,7 +139,7 @@ Dans `grants`, une clé MUST être soit un identifiant, soit `@all`, soit `@` su
 - **THEN** le push est refusé avec le code `format` et le message `rôle inconnu « owner » (read, write ou admin)`
 
 ### Requirement: Groupe intégré @all
-`@all` SHALL désigner toute personne humaine authentifiée du domaine de l'organisation, sans fichier. Il MUST NOT inclure les agents déclarés dans `.org/agents.yaml`. Le fichier `.org/groups/all.yaml` MUST être refusé, puisque ce nom est réservé.
+`@all` SHALL désigner toute personne humaine authentifiée de l'organisation, c'est-à-dire toute personne que reconnaît la brique d'identité (capacité `identite`), sans fichier. Il MUST NOT inclure les agents déclarés dans `.org/agents.yaml`. Le fichier `.org/groups/all.yaml` MUST être refusé, puisque ce nom est réservé.
 
 #### Scenario: all.yaml refusé
 - **GIVEN** le fichier `.org/groups/all.yaml` actuel de `brain/`

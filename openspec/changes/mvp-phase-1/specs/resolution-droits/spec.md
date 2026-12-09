@@ -58,7 +58,7 @@ Quand un `.permissions` contient `inherit: false`, les rôles hérités des doss
 - **THEN** elle obtient toujours `aucun`
 
 ### Requirement: Appartenance aux groupes
-Une entrée `@g` SHALL désigner exactement les identifiants listés dans `members` de `.org/groups/g.yaml`. `@all` SHALL désigner toute personne humaine authentifiée du domaine, jamais un agent. Un agent n'est membre d'aucun groupe et reçoit ses droits par son identifiant. La comparaison des identifiants MUST être exacte.
+Une entrée `@g` SHALL désigner exactement les identifiants listés dans `members` de `.org/groups/g.yaml`. `@all` SHALL désigner toute personne humaine authentifiée (capacité `identite`), jamais un agent. Un agent n'est membre d'aucun groupe et reçoit ses droits par son identifiant. La comparaison des identifiants MUST être exacte.
 
 #### Scenario: agent jamais couvert par @all
 - **GIVEN** `/.permissions` donne `@all: read`

@@ -1,6 +1,6 @@
 ## Purpose
 
-Définir l'image de conteneur unique qui livre le MVP de git-acl : ce qu'elle contient, comment on la configure, quand elle s'arrête et quand elle attend, comment une plateforme (Cloud Run, Fly, Docker) sait qu'elle est vivante et prête, ce qu'elle garde, comment elle entretient josh-proxy et ce qu'elle journalise ; et ce que le déploiement doit poser sur le dépôt amont pour que ses garanties tiennent.
+Définir l'image de conteneur unique qui livre le MVP de git-acl : ce qu'elle contient, comment on la configure (selon le fournisseur d'identité choisi, `oidc` ou `dev`, capacité `identite`), quand elle s'arrête et quand elle attend, comment une plateforme (Cloud Run, Fly, Docker) sait qu'elle est vivante et prête, ce qu'elle garde, comment elle entretient josh-proxy et ce qu'elle journalise ; et ce que le déploiement doit poser sur le dépôt amont pour que ses garanties tiennent.
 
 Une « règle de branche » (*ruleset* chez GitHub) est un réglage du dépôt GitHub qui restreint qui peut écrire sur une branche ; sa « liste d'exemption » (*bypass list*) nomme les seuls acteurs qui y échappent. Un « administrateur du dépôt GitHub » est un compte qui a le rôle d'administration du dépôt (ou de propriétaire de l'organisation) chez GitHub ; il peut modifier ou désactiver la règle.
 
@@ -69,20 +69,30 @@ Le regroupement du dépôt interne de josh-proxy et la transmission d'un push à
 - **THEN** aucun push n'échoue à cause du regroupement : chacun est accepté ou refusé avec le code `amont` parce que `main` a changé
 
 ### Requirement: Variables obligatoires
-L'instance MUST exiger : `UPSTREAM_REPO_URL` (adresse https du dépôt amont), `UPSTREAM_TOKEN` (jeton amont), `OIDC_CLIENT_ID` et `OIDC_CLIENT_SECRET` (client web déclaré chez le fournisseur d'identité), `PUBLIC_URL` (adresse https publique de la passerelle, sans chemin, aussi destinataire des jetons d'agents) et `ORG_DOMAIN` (domaine de l'organisation, en minuscules).
+L'instance MUST toujours exiger `UPSTREAM_REPO_URL` (adresse https du dépôt amont) et `UPSTREAM_TOKEN` (jeton amont). Avec le fournisseur d'identité `oidc` (capacité `identite`), elle MUST exiger aussi `OIDC_CLIENT_ID` et `OIDC_CLIENT_SECRET` (client web déclaré chez le fournisseur d'identité), `PUBLIC_URL` (adresse https publique de la passerelle, sans chemin, aussi destinataire des jetons d'agents) et `ORG_DOMAIN` (domaine de l'organisation, en minuscules).
 
 #### Scenario: variable obligatoire absente
-- **GIVEN** `ORG_DOMAIN` n'est pas défini
+- **GIVEN** `IDENTITY_PROVIDER` n'est pas défini et `ORG_DOMAIN` n'est pas défini
 - **WHEN** le conteneur démarre
 - **THEN** le processus s'arrête avec un code non nul et le message `configuration invalide : ORG_DOMAIN est obligatoire`
 
+#### Scenario: instance en dev avec deux variables
+- **GIVEN** `IDENTITY_PROVIDER=dev`, `UPSTREAM_REPO_URL` et `UPSTREAM_TOKEN` définis, aucune autre variable
+- **WHEN** le conteneur démarre
+- **THEN** l'instance démarre, avec l'avertissement du fournisseur `dev` (capacité `identite`)
+
 ### Requirement: Variables facultatives
-L'instance SHALL accepter `PORT` (défaut 8080) et `OIDC_ISSUER` (défaut `https://accounts.google.com`). Aucune autre variable ne change le comportement.
+L'instance SHALL accepter `PORT` (défaut 8080), `IDENTITY_PROVIDER` (`oidc` ou `dev`, défaut `oidc`, capacité `identite`) et, avec `oidc` seulement, `OIDC_ISSUER` (défaut `https://accounts.google.com`). Avec `dev`, les variables `OIDC_*`, `PUBLIC_URL` et `ORG_DOMAIN` MUST être ignorées et leurs noms écrits au démarrage dans un avertissement. Aucune autre variable ne change le comportement.
 
 #### Scenario: émetteur non Google signalé
 - **GIVEN** `OIDC_ISSUER=https://idp.acme.test`
 - **WHEN** le conteneur démarre
 - **THEN** l'émetteur est journalisé au démarrage, avec un avertissement qui le cite ; `/ready` ne l'affiche pas
+
+#### Scenario: variables oidc ignorées en dev
+- **GIVEN** `IDENTITY_PROVIDER=dev` et `ORG_DOMAIN=acme.test` défini
+- **WHEN** le conteneur démarre
+- **THEN** le journal de démarrage contient un avertissement qui cite `ORG_DOMAIN` comme ignorée
 
 ### Requirement: Erreur de configuration contre panne de réseau
 Une erreur de configuration (variable absente ou mal formée, adresse non https, émetteur annoncé différent de l'émetteur configuré) MUST arrêter le processus avec un code non nul et un message `configuration invalide : …` qui liste toutes les erreurs, sans valeur de secret. Une panne de réseau (fournisseur d'identité ou dépôt amont injoignable) MUST NOT arrêter le processus : `/ready` répond HTTP 503 et la passerelle réessaie régulièrement.
@@ -111,7 +121,7 @@ Une erreur de configuration (variable absente ou mal formée, adresse non https,
 - **THEN** la réponse est HTTP 200
 
 ### Requirement: Point de contrôle de disponibilité
-`GET /ready` SHALL répondre HTTP 200 seulement si : josh-proxy répond en local avec les trois réglages durcis, la découverte et les clés du fournisseur sont chargées, et le dépôt amont répond avec le jeton amont et contient `main`. Sinon HTTP 503. Les sondes de l'hébergeur n'envoient pas d'identifiants : `/ready` et `/healthz` sont donc publics et MUST ne renvoyer que le code de réponse, sans version, émetteur ni état du dépôt amont. Le détail va dans le journal, sans secret.
+`GET /ready` SHALL répondre HTTP 200 seulement si : josh-proxy répond en local avec les trois réglages durcis, avec `oidc`, la découverte et les clés de l'émetteur sont chargées, et le dépôt amont répond avec le jeton amont et contient `main`. Sinon HTTP 503. Les sondes de l'hébergeur n'envoient pas d'identifiants : `/ready` et `/healthz` sont donc publics et MUST ne renvoyer que le code de réponse, sans version, émetteur ni état du dépôt amont. Le détail va dans le journal, sans secret.
 
 #### Scenario: jeton amont révoqué
 - **GIVEN** le jeton amont a été révoqué sur GitHub
@@ -123,7 +133,7 @@ Une erreur de configuration (variable absente ou mal formée, adresse non https,
 - **THEN** `/ready` répond HTTP 200 sans détail, et le journal indique `josh-proxy r26.08.28`, l'émetteur et `dépôt amont : ok`
 
 ### Requirement: Adresses servies
-La passerelle SHALL servir exactement ces adresses : `GET /` (page de connexion), `GET /auth/callback` (retour de connexion), `GET /healthz` et `GET /ready` (points de contrôle), et pour le dépôt `GET /<nom>.git/info/refs?service=git-upload-pack` ou `?service=git-receive-pack` (annonce des références), `POST /<nom>.git/git-upload-pack` (lecture) et `POST /<nom>.git/git-receive-pack` (push). Toute autre adresse MUST recevoir HTTP 404 (sous `/<nom>.git`, après authentification).
+La passerelle SHALL servir exactement ces adresses : avec `oidc` seulement `GET /` (page de connexion) et `GET /auth/callback` (retour), `GET /healthz` et `GET /ready` (points de contrôle), et pour le dépôt `GET /<nom>.git/info/refs?service=git-upload-pack` ou `?service=git-receive-pack` (annonce des références), `POST /<nom>.git/git-upload-pack` (lecture) et `POST /<nom>.git/git-receive-pack` (push). Toute autre adresse MUST recevoir HTTP 404 (sous `/<nom>.git`, après authentification).
 
 #### Scenario: adresse inconnue
 - **WHEN** on appelle `GET /admin` sans identifiants
@@ -202,7 +212,7 @@ Après la mise en service, une écriture directe sur GitHub SHALL rester excepti
 - **THEN** la passerelle sert de nouveau les vues dès l'opération suivante
 
 ### Requirement: Journal minimal
-L'instance SHALL écrire une ligne JSON (format texte structuré) par opération sur la sortie standard : date, identifiant et type (humain ou agent) ou `anonyme`, opération (`connexion`, `lecture`, `push`, `contrôle`), résultat, code HTTP, durée, et pour un push les têtes amont avant et après et les codes de refus. Elle MUST NOT y écrire de jeton, de contenu de fichier, de chemin ni de message de commit.
+L'instance SHALL écrire une ligne JSON (format texte structuré) par opération sur la sortie standard : date, fournisseur d'identité actif (`oidc` ou `dev`), identifiant et type (humain ou agent) ou `anonyme`, opération (`connexion`, `lecture`, `push`, `contrôle`), résultat, code HTTP, durée, et pour un push les têtes amont avant et après et les codes de refus. Elle MUST NOT y écrire de jeton, de contenu de fichier, de chemin ni de message de commit.
 
 #### Scenario: push refusé journalisé
 - **WHEN** bob pousse `rh/direction/notes.md` et reçoit un refus `non-autorise`
