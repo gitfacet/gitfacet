@@ -31,6 +31,6 @@ must "requêtes relayées pour le clone (client en protocole v2, servi en v0 : u
   "$(printf '%s\n' "$G" | grep ' fetch' | grep -oE 'rest=[^ ]*' | sed 's/rest=//' | tr '\n' ' ' | sed 's/ $//')"
 must "règles lues une fois, à l'adresse épinglée sur H avec le filtre des fichiers de droits" "1" \
   "$(printf '%s\n' "$SEQ" | grep '@<H>:\[::\*\*/.permissions' | grep -c 'info/refs' || true)"
-obs "tête lue par l'interface de requêtes de josh : une fois, pour l'annonce (la demande d'objets suit l'annonce)" "1" \
+obs "interface de requêtes de josh : deux fois, pour l'annonce seulement (tête, puis historique des droits à H ; la demande d'objets suit l'annonce)" "2" \
   "$(printf '%s\n' "$SEQ" | grep -c 'graphql' || true)"
 finish

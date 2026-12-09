@@ -35,10 +35,10 @@ impl std::fmt::Display for CompileError {
 impl std::error::Error for CompileError {}
 
 /// Un élément de la composition : un dossier ou un fichier inclus, avec ses exclusions.
-struct Item {
+pub(crate) struct Item {
     /// `""` pour la racine, `d/` pour un dossier, `d/f` pour un fichier.
-    include: String,
-    excludes: Vec<String>,
+    pub(crate) include: String,
+    pub(crate) excludes: Vec<String>,
 }
 
 /// On refuse plutôt que d'échapper : un échappement raté pourrait élargir la vue.
@@ -53,7 +53,7 @@ fn check(path: &str) -> Result<(), CompileError> {
     }
 }
 
-fn join(dir: &str, name: &str) -> String {
+pub(crate) fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
     } else {
@@ -61,41 +61,84 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-impl Acl {
-    /// Dossiers à `.permissions` dont le plus proche ancêtre à `.permissions` est `dir`.
-    fn rule_children(&self) -> BTreeMap<&str, Vec<&str>> {
-        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for dir in self.perms.keys().filter(|d| !d.is_empty()) {
+/// Arbre des cellules : dossiers à droits propres (racine comprise) et entrées `files:`.
+/// Une cellule est un dossier de l'arbre moins ses sous-dossiers de l'arbre et ses fichiers
+/// surchargés ; tous ses chemins ont le même rôle dans un état des droits donné.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CellTree {
+    /// Dossier → sous-dossiers de l'arbre dont il est le plus proche ancêtre dans l'arbre.
+    children: BTreeMap<String, Vec<String>>,
+    /// Dossier → noms des fichiers qui y ont une entrée `files:`.
+    files: BTreeMap<String, Vec<String>>,
+}
+
+impl CellTree {
+    /// Arbre construit sur un ensemble de dossiers (`""` = racine) et d'entrées `files:`.
+    pub(crate) fn new<'a>(
+        dirs: impl IntoIterator<Item = &'a str>,
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> CellTree {
+        let dirs: std::collections::BTreeSet<&str> = dirs.into_iter().collect();
+        let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for dir in dirs.iter().filter(|d| !d.is_empty()) {
             let mut p = parent_dir(dir);
-            while !p.is_empty() && !self.perms.contains_key(p) {
+            while !p.is_empty() && !dirs.contains(p) {
                 p = parent_dir(p);
             }
-            children.entry(p).or_default().push(dir);
+            children
+                .entry(p.to_string())
+                .or_default()
+                .push(dir.to_string());
         }
-        children
+        let mut by_dir: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        for (dir, name) in files {
+            by_dir
+                .entry(dir.to_string())
+                .or_default()
+                .insert(name.to_string());
+        }
+        CellTree {
+            children,
+            files: by_dir
+                .into_iter()
+                .map(|(d, n)| (d, n.into_iter().collect()))
+                .collect(),
+        }
     }
 
-    /// Filtre Josh de la vue de `user`. `Ok(None)` : l'utilisateur ne voit rien.
-    pub fn compile(&self, user: &str) -> Result<Option<String>, CompileError> {
-        if self.is_admin(user) {
-            return Ok(Some(ALL.to_string()));
-        }
-        let children = self.rule_children();
+    /// Chemins de toutes les cellules : dossiers (`""`, `a`, `a/b`) et fichiers (`a/f`).
+    pub(crate) fn cells(&self) -> (Vec<String>, Vec<String>) {
+        let mut dirs = vec![String::new()];
+        dirs.extend(self.children.values().flatten().cloned());
+        let files = self
+            .files
+            .iter()
+            .flat_map(|(d, names)| names.iter().map(move |n| join(d, n)))
+            .collect();
+        (dirs, files)
+    }
+
+    /// Éléments de la composition pour une visibilité donnée des dossiers et des fichiers.
+    pub(crate) fn items(
+        &self,
+        vis_dir: &dyn Fn(&str) -> bool,
+        vis_file: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<Item>, CompileError> {
         let mut items = Vec::new();
-        self.walk(user, "", None, &children, &mut items)?;
-        Ok(render(&items))
+        self.walk(vis_dir, vis_file, "", None, &mut items)?;
+        Ok(items)
     }
 
     /// `open` : index de l'élément qui inclut déjà ce dossier, s'il est visible par héritage de vue.
     fn walk(
         &self,
-        user: &str,
+        vis_dir: &dyn Fn(&str) -> bool,
+        vis_file: &dyn Fn(&str) -> bool,
         dir: &str,
         open: Option<usize>,
-        children: &BTreeMap<&str, Vec<&str>>,
         items: &mut Vec<Item>,
     ) -> Result<(), CompileError> {
-        let visible = self.dir_role(user, dir).is_some();
+        let visible = vis_dir(dir);
         let cur = match (visible, open) {
             (true, Some(i)) => Some(i),
             (true, None) => {
@@ -120,35 +163,60 @@ impl Acl {
             (false, None) => None,
         };
 
-        if let Some(p) = self.perms.get(dir) {
-            for name in p.files.keys() {
-                let path = join(dir, name);
-                let file_visible = self.file_role(user, &path).is_some();
-                match cur {
-                    Some(i) if !file_visible => {
-                        check(&path)?;
-                        items[i].excludes.push(path);
-                    }
-                    None if file_visible => {
-                        check(&path)?;
-                        items.push(Item {
-                            include: path,
-                            excludes: vec![],
-                        });
-                    }
-                    _ => {}
+        for name in self.files.get(dir).into_iter().flatten() {
+            let path = join(dir, name);
+            let file_visible = vis_file(&path);
+            match cur {
+                Some(i) if !file_visible => {
+                    check(&path)?;
+                    items[i].excludes.push(path);
                 }
+                None if file_visible => {
+                    check(&path)?;
+                    items.push(Item {
+                        include: path,
+                        excludes: vec![],
+                    });
+                }
+                _ => {}
             }
         }
 
-        for child in children.get(dir).into_iter().flatten() {
-            self.walk(user, child, cur, children, items)?;
+        for child in self.children.get(dir).into_iter().flatten() {
+            self.walk(vis_dir, vis_file, child, cur, items)?;
         }
         Ok(())
     }
 }
 
-fn render(items: &[Item]) -> Option<String> {
+impl Acl {
+    /// Arbre des cellules de ce seul état des droits.
+    pub(crate) fn cell_tree(&self) -> CellTree {
+        CellTree::new(
+            self.perms.keys().map(String::as_str),
+            self.perms
+                .iter()
+                .flat_map(|(d, p)| p.files.keys().map(move |n| (d.as_str(), n.as_str()))),
+        )
+    }
+
+    /// Filtre Josh de la vue de `user`. `Ok(None)` : l'utilisateur ne voit rien.
+    /// Droits de cet état appliqués à tout l'historique ; la coupure dans le temps est
+    /// calculée par [`crate::RightsHistory::view`].
+    pub fn compile(&self, user: &str) -> Result<Option<String>, CompileError> {
+        if self.is_admin(user) {
+            return Ok(Some(ALL.to_string()));
+        }
+        let items = self
+            .cell_tree()
+            .items(&|d| self.dir_role(user, d).is_some(), &|f| {
+                self.file_role(user, f).is_some()
+            })?;
+        Ok(render(&items))
+    }
+}
+
+pub(crate) fn render(items: &[Item]) -> Option<String> {
     let parts: Vec<String> = items
         .iter()
         .map(|it| {

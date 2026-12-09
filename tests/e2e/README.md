@@ -6,7 +6,7 @@ parlent qu'à la passerelle, avec leur seul nom ; **aucun filtre n'est écrit da
 c'est la passerelle qui le calcule à partir des fichiers de droits du dépôt.
 
 ```bash
-tests/e2e/run.sh            # tous les scénarios (environ 4 minutes, + 1 à 2 minutes de compilation la 1re fois)
+tests/e2e/run.sh            # tous les scénarios (environ 5 minutes, + 1 à 2 minutes de compilation la 1re fois)
 tests/e2e/run.sh 04 08      # seulement les scénarios cités
 tests/e2e/explorations.sh   # questions ouvertes sur josh (GraphQL, filtres, fraîcheur), sans passerelle
 ```
@@ -18,7 +18,8 @@ change. Les ÉCARTS à la spécification sont comptés à part et ne font jamais
 Prérequis : `bash`, `git`, `docker compose`, `curl`, `perl`, `python3` (relais du scénario 12)
 et `jq` pour `explorations.sh`.
 Tout ce que le banc démarre (projet Docker `gitacl-e2e`, dossiers sous `tests/e2e/.work/`)
-est détruit à la fin.
+est détruit à la fin. `GITACL_E2E_PROJECT=<nom>` change le nom du projet Docker et des images
+construites (amont, passerelle) : deux bancs peuvent tourner en même temps sur la même machine.
 
 > **Identité (9 décembre 2026)** : les passerelles du banc tournent en `IDENTITY_PROVIDER=oidc`
 > devant un fournisseur d'identité simulé (service `idp`, https, clés RSA tirées au démarrage) ;
@@ -69,19 +70,24 @@ La passerelle tourne avec ses réglages par défaut (branche `main`), sauf
 | 01 | Six identités : vue exacte, aucun objet caché, blob caché refusé par identifiant | 17/17 | 2/2 | 3 |
 | 02 | Identité absente ou vide → 401 ; inconnue → 403 ; mot de passe ignoré | 5/5 | 2/2 | 4 |
 | 03 | Fichier de droits invalide à la tête : 503 pour tous, `/ready` 503, motif journalisé ; reprise seule après correction | 13/13 | 0/0 | 0 |
-| 04 | Octroi puis restriction : appliqués dès la requête suivante ; historique antérieur visible ; clone existant réécrit | 5/5 | 5/5 | 1 |
+| 04 | Octroi puis restriction : appliqués dès la requête suivante ; rien d'antérieur à l'octroi ; clone existant mis à jour par avance rapide après l'octroi | 10/10 | 0/0 | 0 |
 | 05 | josh et l'amont non publiés ; filtre ou commit forgé → 404 ; seules `HEAD` (→ `main`) et `main` annoncées, en v2 et v0 ; ni branche ni étiquette servie, même au super-admin | 19/19 | 0/0 | 0 |
 | 06 | Fetch sans changement : rien reçu ; coût du premier passage | 6/6 | 1/1 | 0 |
 | 07 | `git push` → 403, même super-admin ; amont inchangé | 6/6 | 0/0 | 0 |
 | 08 | Commit qui ajoute un secret et ferme son dossier : jamais servi avec les anciennes règles, même en clonant aussitôt (6 clones v2/v0, 1 fetch) | 7/7 | 0/0 | 0 |
 | 09 | Mode d'emploi de `server/` : josh durci partout ; passerelle devant josh non durci : refuse de démarrer | 8/8 | 1/1 | 0 |
-| 10 | Séquence HTTP d'un clone : toutes les requêtes vers josh épinglées sur la même tête | 5/5 | 1/1 | 0 |
+| 10 | Séquence HTTP d'un clone : toutes les requêtes vers josh épinglées sur la même tête ; interface de requêtes appelée deux fois (tête, historique des droits) | 5/5 | 1/1 | 0 |
 | 11 | Protocoles v2 et v0 : `ls-remote`, `clone`, `clone --depth 1`, `fetch`, `fetch --depth 1`, `pull`, demande compressée (gzip) | 20/20 | 0/0 | 0 |
 | 12 | `main` avance entre l'annonce et la demande d'objets d'un clone (v2, v0) ou d'un fetch : réussite avec la vue annoncée, rien au-delà de ses droits | 15/15 | 0/0 | 0 |
 | 13 | Dépôt réel `etdej/git-acl-demo` (`a98ef33`) : vues des 6 rôles (`etienne`, `alice`, `bob`, `claire`, `carole`, `julien`), rejets auth (401/403), 4 pushs refusés sans fuite et amont inchangé | 85/85 | 0/0 | 0 |
+| 20 | Coupure dans le temps : quatre octrois et deux restrictions, cinq clones vérifiés commit par commit (noms, contenus, messages) contre un oracle écrit à la main ; vues des autres inchangées ; fetch ordinaire après un octroi ; durées | 29/29 | 0/0 | 0 |
 
-Code de sortie 0. Huit écarts à la spécification restent consignés (01, 02, 04) : identité,
-`@all`, `.org/`, agents, majuscules, barre finale des exclusions, coupure dans le temps.
+Code de sortie 0. Sept écarts à la spécification restent consignés (01, 02) : identité,
+`@all`, `.org/`, agents, majuscules, barre finale des exclusions.
+
+Avant la coupure dans le temps (même date, passerelle du commit `6c9d3cb`) : 04 montrait
+l'historique antérieur à l'octroi (écart consigné) ; 20 échoue (21/29) : 32 chemins illisibles
+montrés à claire et bob, fetch de claire forcé après un octroi.
 
 Avant les corrections (même date, passerelle du commit `574646b`) : 03 gardait les anciennes
 règles (4/4 tenues, mais l'écart était consigné) ; 05 annonçait toutes les branches et
@@ -95,17 +101,29 @@ josh non durci ; 11 et 12 n'existaient pas. Douze écarts consignés au lieu de 
 3. **`main` qui bouge pendant un clone (12).** La demande d'objets est servie au commit annoncé à cette identité, avec ses règles : le clone réussit avec la vue annoncée ; le fetch suivant reçoit la nouvelle.
 4. **Règles invalides (03)** : 503 pour tous et `/ready` 503 jusqu'au commit qui les corrige ; plus de repli sur les règles d'avant.
 5. **josh durci (09)** : le mode d'emploi et le test de `server/` le durcissent ; la passerelle refuse de démarrer devant un josh qui annonce `allow-tip-sha1-in-want` ou `allow-reachable-sha1-in-want`.
-6. **Restent ouverts** : le mot de passe n'est pas lu (02) ; pas de coupure dans le temps (04) ; les écarts de format (01, 02).
+6. **Coupure dans le temps (04, 20).** Aucun commit d'une vue ne montre un chemin que la personne ne pouvait pas lire à ce commit, ou ne peut pas lire à la tête. La passerelle lit l'historique des droits à H par l'interface de requêtes de josh (identifiants d'origine des seuls commits qui changent les droits) et compose un filtre par périodes, par exemple pour claire (20) : `:~(history="no-splice")[:rev(<G3:exclude[::dev/,::rh/direction/],<G4:exclude[::dev/],_:nop)]`. Une personne sans changement de droits garde le filtre simple d'aujourd'hui : mêmes identifiants de commit, ses clones avancent par un fetch ordinaire. Un octroi n'ajoute qu'un commit à la vue de la personne (fetch en avance rapide, 6 objets dans 20).
+7. **Restent ouverts** : le mot de passe n'est pas lu (02) ; les écarts de format (01, 02) ; les fichiers déplacés hors d'un dossier protégé (D28, D29) ; le message d'un commit qui touche à la fois un chemin visible et un chemin caché reste visible.
 
 ### Séquence d'un clone (scénario 10)
 
 1. Client → passerelle : `GET /private/depot.git/info/refs?service=git-upload-pack`.
 2. Passerelle → josh : `POST /~/graphql/private/depot.git` (`{ rev(at:"refs/heads/main") { hash } }`) : tête H.
 3. Si les règles de H ne sont pas en mémoire, passerelle → josh : `git fetch` de `…/private/depot.git@H:[::**/.permissions,::.org/].git` (`GET …/info/refs`, puis `POST …/git-upload-pack`).
+3 bis. Si l'historique des droits de H n'est pas en mémoire, passerelle → josh : `POST /~/graphql/private/depot.git` (`rev(at:H){rev(filter:<droits>){history(limit:5001){hash rev(original:true){hash parents{hash}}}}}`) ; les états anciens sont lus dans la récupération de l'étape 3. Si la personne a des bornes, la passerelle vérifie aussi par cette interface que `main` n'a aucune fusion après la plus ancienne (parcours du premier parent, gardé d'une tête à l'autre).
 4. Passerelle → josh : `GET /private/depot.git@H<filtre>.git/info/refs` ; l'annonce est réécrite (`HEAD` → `main`).
 5. Client → passerelle → josh : `POST /private/depot.git@H<filtre>.git/git-upload-pack`, au H annoncé à cette identité (sans relire la tête).
 
-Coût mesuré (06, petit dépôt) : `git ls-remote` 44 ms en médiane quand les règles de la tête sont en mémoire, 68 ms quand la tête vient de changer (règles relues). Avant : 28 à 35 ms en cache, 37 à 65 ms à la relecture.
+Coût mesuré (06, petit dépôt) : `git ls-remote` 46 ms en médiane quand les règles de la tête sont en mémoire, 81 ms quand la tête vient de changer (règles et historique des droits relus). Avant : 44 ms et 68 ms (et, plus tôt encore, 28 à 35 ms et 37 à 65 ms).
+
+Coût de la coupure dans le temps (20, dépôt de 16 commits, médianes en ms, avant = passerelle de `6c9d3cb` sur la même machine) :
+
+| Identité | Périodes | `ls-remote` premier après démarrage | `ls-remote` ensuite | `clone` |
+|---|---|---|---|---|
+| alice | aucune | 113 (avant 52) | 47 (avant 48) | 156 (avant 137) |
+| bob | deux | 56 (avant 56) | 47 (avant 48) | 144 (avant 147) |
+| claire | trois | 58 (avant 59) | 45 (avant 53) | 146 (avant 162) |
+
+Le premier appel après démarrage paie la lecture de l'historique des droits (une fois par tête, pour toutes les identités) ; ensuite l'écart reste dans le bruit de mesure.
 
 ## Explorations (`explorations.sh`)
 

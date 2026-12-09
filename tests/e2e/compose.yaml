@@ -16,7 +16,7 @@ x-passerelle: &passerelle
       RUST_DIGEST: ${RUST_DIGEST}
       ALPINE_DIGEST: ${ALPINE_DIGEST}
       APK_GIT: ${APK_GIT}
-  image: ${PASSERELLE_IMAGE:-gitacl-e2e-passerelle:local}
+  image: ${GITACL_E2E_PROJECT:-gitacl-e2e}-passerelle:local
   # Le fournisseur simulé (certificat et clés) est lu dans IDP_DIR ; la passerelle fait
   # confiance à son autorité de test par SSL_CERT_FILE.
   volumes:
@@ -32,7 +32,8 @@ services:
         ALPINE_DIGEST: ${ALPINE_DIGEST}
         APK_GIT: ${APK_GIT}
         APK_LIGHTTPD: ${APK_LIGHTTPD}
-    image: gitacl-phase0-upstream:local
+    # Image propre au projet : un autre banc qui la reconstruit ne recrée pas notre amont.
+    image: ${GITACL_E2E_PROJECT:-gitacl-e2e}-upstream:local
 
   # josh-proxy durci, réglages identiques à tests/phase0 (voir son compose.yaml) et au mode
   # d'emploi de server/ ; la passerelle vérifie ce durcissement au démarrage.

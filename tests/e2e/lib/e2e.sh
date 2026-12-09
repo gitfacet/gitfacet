@@ -12,12 +12,13 @@ export TMPDIR="$E2E_DIR/.work"
 # shellcheck disable=SC1091
 . "$E2E_DIR/versions.env"
 
-# Nom du projet Docker : GITACL_E2E_PROJECT permet à plusieurs bancs de tourner en même temps
-# (conteneurs, réseau, image de la passerelle et fichiers du fournisseur d'identité distincts).
+# Nom du projet Docker Compose (et de l'image de la passerelle) : surchargeable pour faire
+# tourner plusieurs bancs en même temps sur la même machine (GITACL_E2E_PROJECT=…).
 PROJECT="${GITACL_E2E_PROJECT:-gitacl-e2e}"
-PASSERELLE_IMAGE="$PROJECT-passerelle:local"
+export GITACL_E2E_PROJECT="$PROJECT"
+# Fichiers du fournisseur d'identité simulé, propres à chaque projet.
 IDP_DIR="$E2E_DIR/.work/idp-$PROJECT"
-export PASSERELLE_IMAGE IDP_DIR
+export IDP_DIR
 COMPOSE=(docker compose -p "$PROJECT" --env-file "$PHASE0_DIR/versions.env" --env-file "$E2E_DIR/versions.env"
   -f "$E2E_DIR/compose.yaml" ${E2E_EXPLORE:+-f "$E2E_DIR/compose.explore.yaml"})
 REPO_PATH=/srv/private/depot.git

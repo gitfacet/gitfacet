@@ -10,10 +10,11 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use base64::Engine;
 
-use crate::acl_store::{AclStore, Bounded, JoshSource, RulesError, RulesSource};
+use crate::acl_store::{AclStore, Bounded, JoshSource, RulesError, RulesSource, ViewError};
 use crate::config::Config;
 use crate::identity::{Provider, Verdict};
 use crate::pktline::{self, PktError, UploadRequest};
+use acl::PeriodError;
 
 /// Durée pendant laquelle une annonce faite à une identité reste utilisable pour la demande
 /// d'objets qui la suit (un clone ou un fetch : quelques requêtes en quelques secondes).
@@ -190,23 +191,14 @@ fn bad_gateway() -> Response<Body> {
     )
 }
 
-/// Filtre de `user` aux règles du commit `head`, ou la réponse de refus.
+/// Filtre de `user` au commit `head` (coupure dans le temps comprise), ou la réponse de refus.
 async fn filter_at<S: RulesSource>(
     app: &App<S>,
     user: &str,
     head: &str,
 ) -> Result<String, Response<Body>> {
-    let acl = match app.store.rules_at(head).await {
-        Ok(acl) => acl,
-        Err(e) => {
-            if matches!(e, RulesError::Unavailable(_)) {
-                tracing::error!(%user, %head, "{e}");
-            }
-            return Err(unavailable());
-        }
-    };
-    match acl.compile(user) {
-        Ok(Some(f)) => Ok(f),
+    match app.store.view_at(head, user).await {
+        Ok(Some(v)) => Ok(v.filter),
         Ok(None) => {
             tracing::info!(%user, %head, "aucun accès");
             Err(text(
@@ -214,11 +206,32 @@ async fn filter_at<S: RulesSource>(
                 "git-acl : aucun accès à ce dépôt",
             ))
         }
-        Err(e) => {
+        Err(ViewError::Rules(e)) => {
+            if matches!(e, RulesError::Unavailable(_)) {
+                tracing::error!(%user, %head, "{e}");
+            }
+            Err(unavailable())
+        }
+        Err(ViewError::Period(PeriodError::Compile(e))) => {
             tracing::error!(%user, %head, "compilation du filtre impossible : {e}");
             Err(text(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "git-acl : règles non compilables",
+            ))
+        }
+        Err(ViewError::Period(e)) => {
+            // Journal sans filtre ni chemin : la cause, le nombre de périodes, la longueur.
+            tracing::error!(%user, %head, "vue indisponible : {e}");
+            Err(text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "git-acl : vue indisponible : prévenez un super-admin",
+            ))
+        }
+        Err(e @ ViewError::NonLinear { .. }) => {
+            tracing::error!(%user, %head, "{e}");
+            Err(text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "git-acl : historique non linéaire sur main : coupure dans le temps non sûre",
             ))
         }
     }
