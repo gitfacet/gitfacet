@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Banc E2E de non-régression OIDC + CLI `gfct` + compatibilité Clerk/Railway :
-# - R1 : profil Clerk (ORG_DOMAIN et OIDC_AUDIENCES absents, OIDC_CLI_CLIENT_ID seul),
+# - R1 : profil Clerk (OIDC_AUDIENCES absent, OIDC_CLI_CLIENT_ID seul, ORG_DOMAIN obligatoire
+#        depuis SEC-02 : domaine des emails signés par le banc),
 #        GITHUB_REPO en URL sans .git, /healthz, /ready, /.well-known/oauth-protected-resource
-# - R2 : jetons OIDC Clerk 24 h (86 400 s) acceptés, 86 401 s refusés en vrai git clone
+# - R2 : jetons OIDC Clerk 24 h (86 400 s) acceptés avec OIDC_MAX_LIFETIME_SECS=86400 explicite
+#        (défaut 3 600 s depuis SEC-08), 86 401 s refusés en vrai git clone
 # - R3 : gfct auth git-credential réel : 401 → erase (id_token effacé, refresh_token gardé)
 #        → renouvellement automatique → git clone réussi
 # - R4 : surcharge OIDC_MAX_LIFETIME_SECS=3600 refuse 86 400 s et accepte 3 600 s
@@ -115,6 +117,7 @@ start_gw() {
     IDENTITY_PROVIDER=oidc \
     OIDC_ISSUER="$ISSUER" \
     OIDC_CLI_CLIENT_ID=gfct-cli-test \
+    ORG_DOMAIN=externe.example \
     GITHUB_REPO=https://github.com/private/depot \
     GITHUB_TOKEN=jeton-de-service-amont \
     GITACL_UPSTREAM_USER=svc \
@@ -146,10 +149,10 @@ ok() { echo "PASS  $1"; PASS=$((PASS + 1)); }
 ko() { echo "FAIL  $1 ($2)"; FAIL=$((FAIL + 1)); }
 
 GW1_PORT="$(free_port)"
-start_gw clerk "$GW1_PORT"
+start_gw clerk "$GW1_PORT" OIDC_MAX_LIFETIME_SECS=86400
 GW1="http://127.0.0.1:$GW1_PORT"
 
-# R1 : profil Clerk (sans ORG_DOMAIN ni OIDC_AUDIENCES), GITHUB_REPO HTTPS sans .git, /healthz, /ready, RFC 9728.
+# R1 : profil Clerk (sans OIDC_AUDIENCES, ORG_DOMAIN posé), GITHUB_REPO HTTPS sans .git, /healthz, /ready, RFC 9728.
 hz=$(curl -s -o /dev/null -w '%{http_code}' "$GW1/healthz")
 rd=$(curl -s -o /dev/null -w '%{http_code}' "$GW1/ready")
 wk=$(curl -s "$GW1/.well-known/oauth-protected-resource")
@@ -167,7 +170,7 @@ T_OVER=$(sign_claim "{\"iss\":\"$ISSUER\",\"sub\":\"user_alice\",\"aud\":\"gfct-
 if git -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_24H" | base64 | tr -d '\r\n')" \
   clone -q "$GW1/private/depot.git" "$WORK/c-r2-ok" && \
   [ -f "$WORK/c-r2-ok/dev/notes.md" ] && [ ! -e "$WORK/c-r2-ok/rh/direction/grille-salaires.md" ]; then
-  ok "R2a jeton 24h (86400s) sans ORG_DOMAIN accepté en git clone filtré"
+  ok "R2a jeton 24h (86400s, OIDC_MAX_LIFETIME_SECS=86400) accepté en git clone filtré"
 else
   ko "R2a jeton 24h accepté" "échec clone 24h"
 fi

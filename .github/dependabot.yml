@@ -1,0 +1,28 @@
+# Mises à jour automatiques des dépendances (docs/security/remediation-plan.md, A3) : chaque
+# semaine, une PR par écosystème ; les actions restent épinglées par empreinte de commit.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /server
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /cli
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /tests/idp
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /dist
+    schedule:
+      interval: weekly

@@ -2,7 +2,7 @@
 
 État : 9 décembre 2026, commit audité `e22268e`. Méthode : lecture complète du code (`server/`, `cli/`, `dist/`, `.github/workflows/`, `web/`, `tests/`), plus deux mesures sur l'image josh-proxy épinglée. Aucun banc de test n'a été lancé.
 
-**28 constats : 2 critiques, 8 hauts, 14 moyens, 4 bas.** Contexte : [`threat-model.md`](threat-model.md). Corrections détaillées : [`remediation-plan.md`](remediation-plan.md).
+**28 constats : 2 critiques, 8 hauts, 14 moyens, 4 bas.** Statut des corrections de la Vague 2 (lot passerelle, distribution et CI) : voir « Statut des corrections » ci-dessous. Contexte : [`threat-model.md`](threat-model.md). Corrections détaillées : [`remediation-plan.md`](remediation-plan.md).
 
 ## Lecture
 
@@ -42,6 +42,34 @@
 | SEC-26 | BASSE | confirmé | Passerelle : divers | Passerelle |
 | SEC-27 | BASSE | confirmé | CLI `gfct` : fichiers, retour local, contrôles du jeton | CLI |
 | SEC-28 | BASSE | confirmé | Distribution et dépendances : divers | Distribution, CI |
+
+## Statut des corrections
+
+Mise à jour : 9 décembre 2026, branche `t3/wave2a-security-hardening` (lots A, B1–B5, C et F de [`remediation-plan.md`](remediation-plan.md)). Preuve : `tests/e2e/run-security.sh`, 75 scénarios, tous verts ; `T-PUSH-01/02` rouges avant correctif (commit `e54b202`), verts après.
+
+| Statut | Constats |
+|---|---|
+| Corrigé, prouvé par le banc | SEC-01, 02, 03, 04, 05, 06, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 28 |
+| Corrigé côté passerelle (durée de vie 1 h, `nbf`) ; reste la partie CLI | SEC-08 → lot D |
+| Hors de ce lot | SEC-07, 24 (web, lot E) ; SEC-27 (CLI, lot D : `T-CLI-01` affiche une note non bloquante pour le dossier en 0700 tant que le lot D n'est pas fusionné) |
+| Exigences de conception, sans code en Vague 2 | SEC-09, 10 (les limites prennent déjà une clé extensible au locataire) |
+
+Fuites trouvées par le banc pendant la correction, corrigées dans le même lot :
+
+1. **Demande d'objets non annoncés.** Une demande d'objets dont l'identifiant n'a pas été annoncé à l'identité est refusée (`403`) au lieu d'être relayée.
+2. **Corps de l'amont dans le journal.** Un refus de push par l'amont (crochet `pre-receive`) recopiait sa sortie dans le journal de la passerelle ; seul le code d'état est désormais journalisé (`T-FUITE-04`).
+
+Écarts assumés par rapport au plan :
+
+1. Sans droit d'écriture, le corps d'un push est refusé au-delà de 4 Mio (avant toute lecture du reste).
+2. La limite de pushs par minute est inactive en mode `dev` (bancs de test).
+3. `/ready` ne garde en mémoire que les succès (5 s), jamais les échecs.
+4. Le dossier d'état existant est ramené en 0700 au lieu d'être refusé (sauf lien symbolique ou autre propriétaire).
+5. Le `docker-compose.yml` n'a plus de mémoire temporaire exécutable pour josh : `/tmp` entier est sans exécution, et `T-CONT-05` prouve que josh fonctionne ainsi.
+6. Adresse de plus de 8 Kio : `414` ; en-tête de 1 Mio : connexion fermée ou `431`, la passerelle reste vivante (`T-JWT-15`).
+7. La CLI Railway est installée en binaire officiel vérifié par empreinte, et non par `npm` (le paquet télécharge ce binaire sans vérification).
+8. `zizmor` (analyse des workflows) tourne hors ligne en CI ; l'exception `RUSTSEC-2024-0449` (`serde_yaml`) est datée et revue le 9 mars 2027 dans `deny.toml`.
+9. Image : paquets Alpine de la base josh mis à jour à la construction (`apk upgrade`), 0 vulnérabilité corrigeable au scan `trivy`.
 
 ## Ce qui tient
 

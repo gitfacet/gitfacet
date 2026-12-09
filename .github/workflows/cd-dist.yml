@@ -3,10 +3,19 @@
 # entrypoint + railway.toml + versions.env), validé par une construction Docker sans publication sur
 # aucun registre public, puis synchronisé dans `dist/release/` sur `main` et uploadé comme artefact
 # pour `.github/workflows/cd-railway.yml`.
+#
+# Durcissement (docs/security/remediation-plan.md, lot A) :
+# - `package` lit seulement (jeton en lecture, non conservé par checkout) et lance les scripts du
+#   dépôt ; il calcule l'empreinte de chaque fichier assemblé (DIST_SHA256SUMS) ;
+# - `publish` a seul le droit d'écrire et ne lance aucun script du dépôt : il vérifie les
+#   empreintes, copie l'artefact, commit et pousse ;
+# - lancement automatique seulement après un `ci` réussi sur un push vers `main` de ce dépôt.
 name: cd-dist
 
 on:
-  workflow_run:
+  # Déclencheur à privilèges : chaque job vérifie que l'exécution ci vient d'un push sur main
+  # de ce dépôt (jamais d'une PR ni d'une copie du dépôt).
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [ci]
     types: [completed]
     branches: [main]
@@ -19,7 +28,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: cd-dist
@@ -27,25 +36,34 @@ concurrency:
 
 jobs:
   package:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
 
       - name: Assembler le dossier distribuable autonome
+        env:
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
-          SOURCE_COMMIT="${{ github.event.workflow_run.head_sha || github.sha }}" \
-            ./dist/assemble.sh /tmp/git-acl-dist-release
+          ./dist/assemble.sh /tmp/git-acl-dist-release
           docker compose -f /tmp/git-acl-dist-release/docker-compose.yml config -q
           docker compose -f /tmp/git-acl-dist-release/docker-compose.yml --profile compose config -q
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Construire l'image Docker depuis le dossier distribuable
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: /tmp/git-acl-dist-release
           file: /tmp/git-acl-dist-release/Dockerfile
@@ -63,30 +81,72 @@ jobs:
           fi
           echo "$out" | grep -Eq 'GITACL_REPO.*est obligatoire' || { echo "$out"; exit 1; }
 
+      - name: Empreintes du dossier assemblé (DIST_SHA256SUMS)
+        working-directory: /tmp/git-acl-dist-release
+        run: |
+          set -euo pipefail
+          find . -type f ! -name DIST_SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >"$RUNNER_TEMP/sums"
+          mv "$RUNNER_TEMP/sums" DIST_SHA256SUMS
+          wc -l DIST_SHA256SUMS
+
       - name: Publier l'artefact dist-release
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-release
           path: /tmp/git-acl-dist-release
           retention-days: 7
           include-hidden-files: true
 
+  publish:
+    needs: package
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_to_branch) ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # Ce job n'exécute aucun script du dépôt. Jeton non conservé par checkout : passé au seul
+      # `git push`, par l'environnement de cette commande.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Télécharger l'artefact dist-release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-release
+          path: ${{ runner.temp }}/dist-release
+
+      - name: Vérifier les empreintes
+        working-directory: ${{ runner.temp }}/dist-release
+        run: sha256sum --strict --quiet -c DIST_SHA256SUMS
+
       - name: Synchroniser dist/release sur main
-        if: github.event_name != 'workflow_dispatch' || inputs.publish_to_branch
+        env:
+          DIST_DIR: ${{ runner.temp }}/dist-release
+          PUSH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          short_sha=$(awk -F= '/^source_commit=/{print substr($2,1,7)}' /tmp/git-acl-dist-release/DIST_MANIFEST.txt)
+          short_sha=$(awk -F= '/^source_commit=/{print substr($2,1,7)}' "$DIST_DIR/DIST_MANIFEST.txt")
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin main
-          git checkout -B main origin/main
           rm -rf dist/release
           mkdir -p dist
-          cp -a /tmp/git-acl-dist-release dist/release
+          cp -a "$DIST_DIR" dist/release
           git add -A dist/release
           if git diff --cached --quiet; then
             echo "dist/release est déjà à jour."
             exit 0
           fi
-          git commit -m "chore(dist): publish dist/release from ${short_sha:-unknown} [skip ci]"
-          git push origin main
+          git commit --no-verify -m "chore(dist): publish dist/release from ${short_sha:-unknown} [skip ci]"
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git push origin HEAD:main

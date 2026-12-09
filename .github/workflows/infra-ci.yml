@@ -150,8 +150,10 @@ jobs:
           tofu_wrapper: false
       - name: Base d'état (lecture seule)
         id: tfstate
+        env:
+          PROD_INFRA_ENABLED: ${{ vars.PROD_INFRA_ENABLED }}
         run: |
-          if [[ "$ROOT" == "prod" && "${{ vars.PROD_INFRA_ENABLED }}" != "true" ]]; then
+          if [[ "$ROOT" == "prod" && "$PROD_INFRA_ENABLED" != "true" ]]; then
             echo "::notice::Plan prod désactivé tant que PROD_INFRA_ENABLED != true (voir issue #25)"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0

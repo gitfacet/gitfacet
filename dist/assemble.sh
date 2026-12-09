@@ -46,6 +46,8 @@ fi
 cp -R "$repo_root/server/crates" "$stage/server/crates"
 find "$stage/server" -type d -name target -prune -exec rm -rf {} +
 find "$stage/server" -type f -name '*.local.env' -delete
+# Clés de test (SEC-28) : seulement pour `cargo test`, inutiles à `cargo build --release`.
+find "$stage/server" -type f -path '*/tests/fixtures/*.pem' -delete
 
 # 2. Fichiers d'exécution et versions épinglées.
 cp "$repo_root/dist/entrypoint.sh" "$stage/entrypoint.sh"
@@ -55,10 +57,10 @@ cp "$repo_root/dist/git-acl.example.env" "$stage/git-acl.example.env"
 
 # 3. Dockerfile adapté à la racine du dossier autonome.
 sed \
-  -e 's#COPY dist/entrypoint\.sh /usr/local/bin/entrypoint\.sh#COPY entrypoint.sh /usr/local/bin/entrypoint.sh#' \
+  -e 's#COPY --chmod=0755 dist/entrypoint\.sh /usr/local/bin/entrypoint\.sh#COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh#' \
   -e 's#docker build -f dist/Dockerfile -t git-acl \.#docker build -t git-acl .#' \
   "$repo_root/dist/Dockerfile" > "$stage/Dockerfile"
-grep -q '^COPY entrypoint\.sh /usr/local/bin/entrypoint\.sh$' "$stage/Dockerfile"
+grep -q '^COPY --chmod=0755 entrypoint\.sh /usr/local/bin/entrypoint\.sh$' "$stage/Dockerfile"
 
 # 4. .dockerignore autonome.
 cat <<'EOF' > "$stage/.dockerignore"
@@ -66,6 +68,11 @@ server/target
 *.local.env
 **/*.local.env
 .git
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/hosts.json
 EOF
 
 # 5. railway.toml adapté à la racine du dossier autonome.

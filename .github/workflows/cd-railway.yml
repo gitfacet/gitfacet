@@ -1,14 +1,22 @@
-# CD étape 2 : déploiement continu sur Railway uniquement depuis le dossier distribuable autonome
-# `dist/release/`. Se lance après une réussite de `cd-dist` sur `main`, ou manuellement via
-# `workflow_dispatch`. Aucune image n'est publiée ni tirée depuis un registre public.
-# Réglages et secrets : dist/railway/README.md.
-# Sans RAILWAY_TOKEN, RAILWAY_SERVICE_ID ou RAILWAY_ENVIRONMENT_ID : annonce et succès, sans
-# rien déployer.
+# CD étape 3 : déploiement continu sur Railway uniquement depuis le dossier distribuable autonome
+# `dist/release/`. Se lance après une réussite de `cd-e2e-live` (chaînée sur `cd-dist` sur `main`),
+# ou manuellement via `workflow_dispatch` depuis `main` : un déploiement manuel redéploie le
+# `dist/release` déjà présent sur `main`, sans rien ré-assembler. Aucune image n'est publiée ni
+# tirée depuis un registre public. Réglages et secrets : dist/railway/README.md.
+#
+# Jeton Railway, au choix :
+# - RAILWAY_API_TOKEN (espace de travail « Git Facet ») : identifiants retrouvés par nom avec
+#   infra/scripts/railway-ids.sh s'il existe (projet : variable RAILWAY_PROJECT_NAME, défaut
+#   gitfacet-oss-demo ; environnement production ; service gateway) ;
+# - sinon RAILWAY_TOKEN (jeton de projet) avec RAILWAY_SERVICE_ID et RAILWAY_ENVIRONMENT_ID.
+# Sans aucun des deux : annonce et succès, sans rien déployer.
 name: cd-railway
 
 on:
-  workflow_run:
-    workflows: [cd-dist]
+  # Déclencheur à privilèges : le job vérifie que l'exécution cd-e2e-live vient d'un push ou
+  # d'un chaînage workflow_run sur main de ce dépôt (jamais d'une PR ni d'une copie du dépôt).
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [cd-e2e-live]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -28,61 +36,114 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: production
+    permissions:
+      actions: read
+      contents: read
     steps:
+      - name: Récupérer le dépôt (scripts Railway, dist/release de main)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
       - name: Télécharger l'artefact dist-release
         if: github.event_name == 'workflow_run'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist-release
-          path: dist/release
+          path: ${{ runner.temp }}/dist-release
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Récupérer le dépôt (déclenchement manuel)
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v5
-
-      - name: Assembler dist/release si absent (déclenchement manuel)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Choisir et vérifier le dossier à déployer
+        id: source
+        env:
+          EVENT: ${{ github.event_name }}
+          ARTIFACT_DIR: ${{ runner.temp }}/dist-release
         run: |
-          if [ ! -f dist/release/Dockerfile ]; then
-            ./dist/assemble.sh dist/release
+          set -euo pipefail
+          if [ "$EVENT" = workflow_run ]; then
+            src="$ARTIFACT_DIR"
+          else
+            src="$GITHUB_WORKSPACE/dist/release"
           fi
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
+          if [ ! -f "$src/Dockerfile" ]; then
+            echo "::error::$src/Dockerfile introuvable"
+            exit 1
+          fi
+          if [ -f "$src/DIST_SHA256SUMS" ]; then
+            (cd "$src" && sha256sum --strict --quiet -c DIST_SHA256SUMS)
+          elif [ "$EVENT" = workflow_run ]; then
+            echo "::error::DIST_SHA256SUMS absent de l'artefact"
+            exit 1
+          else
+            echo "::warning::dist/release de main sans DIST_SHA256SUMS (publié avant le lot A)"
+          fi
+          echo "dir=$src" >>"$GITHUB_OUTPUT"
 
       - name: Déployer dist/release sur Railway
         env:
-          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-          RAILWAY_SERVICE_ID: ${{ secrets.RAILWAY_SERVICE_ID }}
-          RAILWAY_ENVIRONMENT_ID: ${{ secrets.RAILWAY_ENVIRONMENT_ID }}
+          API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+          PROJECT_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          SECRET_SERVICE_ID: ${{ secrets.RAILWAY_SERVICE_ID }}
+          SECRET_ENVIRONMENT_ID: ${{ secrets.RAILWAY_ENVIRONMENT_ID }}
+          PROJECT_NAME: ${{ vars.RAILWAY_PROJECT_NAME || 'gitfacet-oss-demo' }}
           INPUT_MESSAGE: ${{ inputs.message }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          DEPLOY_DIR: ${{ steps.source.outputs.dir }}
         run: |
           set -euo pipefail
-          if [ -z "$RAILWAY_TOKEN" ] || [ -z "$RAILWAY_SERVICE_ID" ] || [ -z "$RAILWAY_ENVIRONMENT_ID" ]; then
-            echo "::notice::Déploiement Railway ignoré : secrets RAILWAY_TOKEN, RAILWAY_SERVICE_ID et RAILWAY_ENVIRONMENT_ID requis (voir dist/railway/README.md)."
+          commit_sha="${RUN_SHA:-$GITHUB_SHA}"
+          msg="${INPUT_MESSAGE:-CI deploy ${commit_sha:0:7}}"
+          if [ -n "$API_TOKEN" ] && [ -f infra/scripts/railway-ids.sh ]; then
+            # GITHUB_ENV vide : identifiants gardés dans ce seul pas, pas dans l'environnement du job.
+            ids_rc=0
+            ids=$(RAILWAY_API_TOKEN="$API_TOKEN" GITHUB_ENV='' bash infra/scripts/railway-ids.sh "$PROJECT_NAME" production gateway) || ids_rc=$?
+            if [ "$ids_rc" -eq 4 ]; then
+              echo "::notice::Projet $PROJECT_NAME introuvable dans le workspace Git Facet : lancer infra-ci (apply=oss-demo) pour l'amorcer"
+              exit 0
+            elif [ "$ids_rc" -ne 0 ]; then
+              exit "$ids_rc"
+            fi
+            project_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_PROJECT_ID=//p')
+            environment_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_ENVIRONMENT_ID=//p')
+            service_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_SERVICE_ID=//p')
+            set -- --project "$project_id"
+            token_name=RAILWAY_API_TOKEN token="$API_TOKEN"
+          elif [ -n "$PROJECT_TOKEN" ] && [ -n "$SECRET_SERVICE_ID" ] && [ -n "$SECRET_ENVIRONMENT_ID" ]; then
+            environment_id="$SECRET_ENVIRONMENT_ID" service_id="$SECRET_SERVICE_ID"
+            set --
+            token_name=RAILWAY_TOKEN token="$PROJECT_TOKEN"
+          else
+            echo "::notice::Déploiement Railway ignoré : RAILWAY_API_TOKEN (avec infra/scripts/railway-ids.sh) ou RAILWAY_TOKEN + RAILWAY_SERVICE_ID + RAILWAY_ENVIRONMENT_ID requis (voir dist/railway/README.md)."
             exit 0
           fi
 
-          if [ ! -f dist/release/Dockerfile ]; then
-            echo "::error::dist/release/Dockerfile introuvable"
-            exit 1
-          fi
+          # CLI Railway en version exacte, binaire officiel vérifié par empreinte (le paquet npm
+          # @railway/cli télécharge ce même binaire dans un script d'installation non vérifié).
+          railway_version=5.75.0
+          railway_sha256=ba5d9fb5dce1c59789f4216e6b754becd75025ed740388452be55aae83720400
+          curl -fsSL -o "$RUNNER_TEMP/railway.tgz" \
+            "https://github.com/railwayapp/cli/releases/download/v${railway_version}/railway-v${railway_version}-x86_64-unknown-linux-musl.tar.gz"
+          echo "$railway_sha256  $RUNNER_TEMP/railway.tgz" | sha256sum --strict -c -
+          tar -xzf "$RUNNER_TEMP/railway.tgz" -C "$RUNNER_TEMP" railway
+          railway="$RUNNER_TEMP/railway"
 
-          npm install --no-audit --no-fund -g @railway/cli
-
-          commit_sha="${RUN_SHA:-$GITHUB_SHA}"
-          msg="${INPUT_MESSAGE:-CI deploy ${commit_sha:0:7}}"
-          railway up --ci \
+          # Un seul jeton exporté, sous le nom attendu par la CLI.
+          env "$token_name=$token" "$railway" up --ci \
             --path-as-root \
-            --service "$RAILWAY_SERVICE_ID" \
-            --environment "$RAILWAY_ENVIRONMENT_ID" \
+            "$@" \
+            --service "$service_id" \
+            --environment "$environment_id" \
             --message "$msg" \
-            dist/release
+            "$DEPLOY_DIR"
           echo "::notice::Déploiement Railway lancé depuis dist/release : $msg"
