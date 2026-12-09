@@ -5,7 +5,7 @@
 scenario 11 "DOIT TENIR" "Protocoles v2 et v0 : ls-remote, clone, clone --depth 1, fetch après commit, pull, demande gzip ; seule main, vue exacte"
 env_ensure
 reset_depot
-VUE_ALICE=".org/admins.yaml .org/groups/all.yaml .org/groups/dev.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/politique-rh.md"
+VUE_ALICE=".org/admins.yaml .org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/politique-rh.md"
 CACHE='MARQUEUR-SECRET|MARQUEUR-DIRECTION-PERMS|MSG-CACHE'
 refs_of() { git -C "$1" for-each-ref --format='%(refname)' | tr '\n' ' ' | sed 's/ $//'; }
 

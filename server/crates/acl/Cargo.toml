@@ -8,3 +8,4 @@ description = "Modèle, parsing et compilation des .permissions git-acl en filtr
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
+unicode-normalization = "0.1"

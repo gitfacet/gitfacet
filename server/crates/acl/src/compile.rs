@@ -42,7 +42,7 @@ pub(crate) struct Item {
 }
 
 /// On refuse plutôt que d'échapper : un échappement raté pourrait élargir la vue.
-fn check(path: &str) -> Result<(), CompileError> {
+pub(crate) fn check(path: &str) -> Result<(), CompileError> {
     let ok = path
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
@@ -155,7 +155,9 @@ impl CellTree {
                 Some(items.len() - 1)
             }
             (false, Some(i)) => {
-                let path = format!("{dir}/");
+                // Chemin caché sans barre finale (D23) : exclut aussi un fichier qui porterait
+                // ce nom, que josh pourrait sinon écrire par-dessus le dossier caché.
+                let path = dir.to_string();
                 check(&path)?;
                 items[i].excludes.push(path);
                 None

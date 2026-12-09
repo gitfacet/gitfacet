@@ -77,25 +77,30 @@ fn demo_filters() {
     assert_eq!(f("etienne").as_deref(), Some(":/"));
     assert_eq!(
         f("alice").as_deref(),
-        Some(":[:/:exclude[::direction/,::rh/grille-salaires.md,::rh/confidentiel/,::users/bob/],::direction/annonce-reorg.md]")
+        Some(":[:/:exclude[::direction,::rh/grille-salaires.md,::rh/confidentiel,::users/bob],::direction/annonce-reorg.md]")
     );
     assert_eq!(
         f("bob").as_deref(),
-        Some(":/:exclude[::direction/,::rh/grille-salaires.md,::rh/confidentiel/,::users/alice/]")
+        Some(":/:exclude[::direction,::rh/grille-salaires.md,::rh/confidentiel,::users/alice]")
     );
     assert_eq!(
         f("carole").as_deref(),
-        Some(":/:exclude[::direction/,::users/alice/,::users/bob/]")
+        Some(":/:exclude[::direction,::users/alice,::users/bob]")
     );
     assert_eq!(
         f("claire").as_deref(),
-        Some(":/:exclude[::direction/,::rh/grille-salaires.md,::rh/confidentiel/,::users/alice/,::users/bob/]")
+        Some(":/:exclude[::direction,::rh/grille-salaires.md,::rh/confidentiel,::users/alice,::users/bob]")
     );
     assert_eq!(
         f("julien").as_deref(),
-        Some(":[:/:exclude[::direction/,::rh/grille-salaires.md,::rh/confidentiel/,::users/alice/,::users/bob/],::direction/annonce-reorg.md]")
+        Some(":[:/:exclude[::direction,::rh/grille-salaires.md,::rh/confidentiel,::users/alice,::users/bob],::direction/annonce-reorg.md]")
     );
-    assert_eq!(f("mallory"), None);
+    // @all intégré : une identité absente de tous les fichiers lit ce que lit @all, même si
+    // l'ancien .org/groups/all.yaml ne la cite pas (fichier ignoré).
+    assert_eq!(
+        f("mallory").as_deref(),
+        Some(":/:exclude[::direction,::rh/grille-salaires.md,::rh/confidentiel,::users/alice,::users/bob]")
+    );
 }
 
 #[test]
@@ -104,7 +109,7 @@ fn company_filters_without_root_rules() {
     let f = |u: &str| a.compile(u).unwrap();
     assert_eq!(
         f("claire").as_deref(),
-        Some(":[::hr/:exclude[::hr/private/],::skills/]")
+        Some(":[::hr/:exclude[::hr/private],::skills/]")
     );
     assert_eq!(f("carole").as_deref(), Some(":[::hr/,::skills/]"));
     assert_eq!(f("alice").as_deref(), Some(":[::skills/,::users/alice/]"));

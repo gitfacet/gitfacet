@@ -20,7 +20,7 @@ use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use acl::{Acl, PeriodError, RightsHistory, RightsState, View, ACL_FILTER};
+use acl::{Acl, Move, PeriodError, RightsHistory, RightsState, View, ACL_FILTER};
 use anyhow::{bail, Context, Result};
 use tokio::process::Command;
 
@@ -43,6 +43,8 @@ pub const CHAIN_PAGE: usize = 2000;
 /// Nombre maximal de commits parcourus pour vérifier la linéarité d'une nouvelle tête (hors
 /// parties déjà vérifiées pour une tête antérieure). Au-delà, une borne non atteinte donne 503.
 pub const MAX_CHAIN_WALK: usize = 200_000;
+/// Commits lus par requête quand la passerelle cherche les renommages exacts de `main`.
+pub const RENAMES_PAGE: usize = 500;
 
 /// Pourquoi les règles d'un commit ne sont pas disponibles. Dans les deux cas : 503.
 #[derive(Debug, Clone)]
@@ -116,6 +118,76 @@ pub trait RulesSource: Send + Sync {
         let from = from.to_string();
         async move { bail!("historique de {from} illisible : source sans historique") }
     }
+
+    /// Commits de `main` à partir de `from` (compris), par le premier parent, au plus `limit`,
+    /// chacun avec ses parents et ses renommages exacts. Par défaut (fausses sources) : aucun
+    /// commit lu, donc aucun déplacement.
+    fn exact_renames_at(
+        &self,
+        from: &str,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<CommitRenames>>> + Send {
+        let _ = (from, limit);
+        async move { Ok(vec![]) }
+    }
+
+    /// Tous les fichiers de `main` au commit `head` (chemins complets), visibles ou non.
+    fn all_paths_at(
+        &self,
+        head: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<String>>> + Send {
+        let _ = head;
+        async move { Ok(vec![]) }
+    }
+}
+
+/// Un commit de `main` et ses renommages exacts (ancien chemin, nouveau chemin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRenames {
+    pub commit: String,
+    pub parents: Vec<String>,
+    pub renames: Vec<(String, String)>,
+}
+
+/// Apparie les fichiers supprimés et ajoutés d'un commit qui ont le même contenu : d'abord à
+/// nom de fichier égal, puis dans l'ordre des chemins. Chaque chemin sert au plus une fois.
+pub fn pair_renames(
+    deleted: &[(String, String)],
+    added: &[(String, String)],
+) -> Vec<(String, String)> {
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let mut by_hash: std::collections::BTreeMap<&str, (Vec<&str>, Vec<&str>)> = Default::default();
+    for (path, hash) in deleted {
+        by_hash.entry(hash).or_default().0.push(path);
+    }
+    for (path, hash) in added {
+        by_hash.entry(hash).or_default().1.push(path);
+    }
+    let mut out = Vec::new();
+    for (_, (mut from, mut to)) in by_hash {
+        from.sort();
+        to.sort();
+        let mut used_to = vec![false; to.len()];
+        let mut left = Vec::new();
+        for f in from {
+            match (0..to.len()).find(|&i| !used_to[i] && base(to[i]) == base(f)) {
+                Some(i) => {
+                    used_to[i] = true;
+                    out.push((f.to_string(), to[i].to_string()));
+                }
+                None => left.push(f),
+            }
+        }
+        let mut rest = (0..to.len()).filter(|&i| !used_to[i]);
+        for f in left {
+            match rest.next() {
+                Some(i) => out.push((f.to_string(), to[i].to_string())),
+                None => break,
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Un commit de la vue des droits et le commit d'origine de `main` qui l'a produit.
@@ -326,8 +398,13 @@ impl<S: RulesSource> AclStore<S> {
         let view = history.view(user).map_err(ViewError::Period)?;
         if let Some(v) = &view {
             if !v.bounds.is_empty() {
-                let rights: HashSet<String> =
-                    history.states.iter().map(|s| s.commit.clone()).collect();
+                // Bornes possibles : commits des états des droits et commits de déplacement.
+                let rights: HashSet<String> = history
+                    .states
+                    .iter()
+                    .map(|s| s.commit.clone())
+                    .chain(history.moves.iter().map(|m| m.commit.clone()))
+                    .collect();
                 let chain = self
                     .chain_at(head, &rights)
                     .await
@@ -386,7 +463,12 @@ impl<S: RulesSource> AclStore<S> {
             }
             states.reverse();
             let from_root = !truncated && log.last().is_some_and(|e| e.parents.is_empty());
-            RightsHistory { states, from_root }
+            let moves = self.moves_at(head, &states).await?;
+            RightsHistory {
+                states,
+                from_root,
+                moves,
+            }
         };
         let history = Arc::new(history);
         self.histories
@@ -394,6 +476,102 @@ impl<S: RulesSource> AclStore<S> {
             .unwrap()
             .insert(head.to_string(), history.clone());
         Ok(history)
+    }
+
+    /// Renommages exacts de `main` depuis le premier état lu jusqu'à `head`, du plus ancien au
+    /// plus récent, chacun avec l'indice de l'état des droits en vigueur. Le parcours s'arrête au
+    /// commit du premier état, au premier commit de `main` ou à une fusion (au-delà, aucune
+    /// borne n'est possible : `chain_at`). Trop long : 503, jamais une vue plus large.
+    async fn moves_at(&self, head: &str, states: &[RightsState]) -> Result<Vec<Move>, RulesError> {
+        let unavailable = |e: anyhow::Error| RulesError::Unavailable(format!("{e:#}"));
+        let Some(mut idx) = states.len().checked_sub(1) else {
+            return Ok(vec![]);
+        };
+        let mut moves = Vec::new();
+        let mut cur = head.to_string();
+        let mut walked = 0usize;
+        'walk: loop {
+            let page = self
+                .source
+                .exact_renames_at(&cur, RENAMES_PAGE)
+                .await
+                .map_err(unavailable)?;
+            if page.is_empty() {
+                break;
+            }
+            if page[0].commit != cur {
+                return Err(RulesError::Unavailable(format!(
+                    "historique de main incohérent à {cur}"
+                )));
+            }
+            let mut next = None;
+            for (i, c) in page.iter().enumerate() {
+                if i > 0 && Some(&c.commit) != page[i - 1].parents.first() {
+                    return Err(RulesError::Unavailable(format!(
+                        "historique de main incohérent après {}",
+                        page[i - 1].commit
+                    )));
+                }
+                if c.parents.len() > 1 {
+                    if !c.renames.is_empty() || idx > 0 {
+                        tracing::warn!(commit = %c.commit, "fusion sur main : déplacements antérieurs ignorés");
+                    }
+                    break 'walk;
+                }
+                for (from, to) in &c.renames {
+                    moves.push(Move {
+                        commit: c.commit.clone(),
+                        state: idx,
+                        from: from.clone(),
+                        to: to.clone(),
+                    });
+                }
+                walked += 1;
+                if c.commit == states[idx].commit {
+                    if idx == 0 {
+                        break 'walk;
+                    }
+                    idx -= 1;
+                }
+                if c.parents.is_empty() {
+                    break 'walk;
+                }
+                if walked >= self.limits.chain_walk {
+                    return Err(RulesError::Unavailable(format!(
+                        "recherche des déplacements interrompue après {walked} commits"
+                    )));
+                }
+                next = Some(c.parents[0].clone());
+            }
+            match next {
+                Some(n) if page.len() >= RENAMES_PAGE => cur = n,
+                _ => break,
+            }
+        }
+        moves.reverse();
+        Ok(moves)
+    }
+
+    /// Fichiers de droits au commit `head` : chemin → texte.
+    pub async fn rights_files_at(
+        &self,
+        head: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, RulesError> {
+        let _guard = self.loading.lock().await;
+        let (_, files) = self
+            .source
+            .rules_files(head)
+            .await
+            .map_err(|e| RulesError::Unavailable(format!("{e:#}")))?;
+        Ok(files.into_iter().collect())
+    }
+
+    /// Tous les fichiers de `main` au commit `head`.
+    pub async fn all_paths_at(&self, head: &str) -> Result<Vec<String>, RulesError> {
+        self.source
+            .all_paths_at(head)
+            .await
+            .map_err(|e| RulesError::Unavailable(format!("{e:#}")))
     }
 
     /// État des droits d'un commit de la vue des droits (`None` : fichiers invalides).
@@ -759,6 +937,92 @@ impl RulesSource for JoshSource {
         let data = self.graphql(&query).await.context("historique de main")?;
         parse_first_parent(&data)
     }
+
+    async fn exact_renames_at(&self, from: &str, limit: usize) -> Result<Vec<CommitRenames>> {
+        if !is_commit_id(from) {
+            bail!("identifiant de commit invalide : {from:?}");
+        }
+        let query = format!(
+            "{{ rev(at: \"{from}\") {{ history(limit: {limit}) {{ hash parents {{ hash }} \
+             changedFiles {{ from {{ path hash }} to {{ path hash }} }} }} }} }}"
+        );
+        let data = self.graphql(&query).await.context("renommages de main")?;
+        parse_renames(&data)
+    }
+
+    async fn all_paths_at(&self, head: &str) -> Result<Vec<String>> {
+        if !is_commit_id(head) {
+            bail!("identifiant de commit invalide : {head:?}");
+        }
+        let query = format!("{{ rev(at: \"{head}\") {{ files {{ path }} }} }}");
+        let data = self.graphql(&query).await.context("fichiers de main")?;
+        parse_paths(&data)
+    }
+}
+
+/// Lit `data.rev.history` avec les fichiers changés : renommages exacts de chaque commit.
+pub fn parse_renames(data: &serde_json::Value) -> Result<Vec<CommitRenames>> {
+    let side = |v: &serde_json::Value| -> Result<Option<(String, String)>> {
+        if v.is_null() {
+            return Ok(None);
+        }
+        let path = v
+            .get("path")
+            .and_then(|p| p.as_str())
+            .context("chemin absent")?;
+        let hash = v
+            .get("hash")
+            .and_then(|p| p.as_str())
+            .context("contenu absent")?;
+        Ok(Some((path.to_string(), hash.to_string())))
+    };
+    data.pointer("/rev/history")
+        .and_then(|h| h.as_array())
+        .context("historique absent")?
+        .iter()
+        .map(|e| {
+            let mut deleted = Vec::new();
+            let mut added = Vec::new();
+            let changed = e
+                .get("changedFiles")
+                .and_then(|c| c.as_array())
+                .context("fichiers changés absents")?;
+            for c in changed {
+                let null = serde_json::Value::Null;
+                let from = side(c.get("from").unwrap_or(&null))?;
+                let to = side(c.get("to").unwrap_or(&null))?;
+                match (from, to) {
+                    (Some(f), None) => deleted.push(f),
+                    (None, Some(t)) => added.push(t),
+                    (Some(f), Some(t)) if f.0 != t.0 => {
+                        deleted.push(f);
+                        added.push(t);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(CommitRenames {
+                commit: hash_of(e)?,
+                parents: parents_of(e)?,
+                renames: pair_renames(&deleted, &added),
+            })
+        })
+        .collect()
+}
+
+/// Lit `data.rev.files` : chemins de tous les fichiers.
+pub fn parse_paths(data: &serde_json::Value) -> Result<Vec<String>> {
+    data.pointer("/rev/files")
+        .and_then(|h| h.as_array())
+        .context("liste des fichiers absente")?
+        .iter()
+        .map(|f| {
+            f.get("path")
+                .and_then(|p| p.as_str())
+                .map(str::to_string)
+                .context("chemin absent")
+        })
+        .collect()
 }
 
 async fn run(cmd: &mut Command) -> Result<String> {
@@ -1075,12 +1339,12 @@ mod tests {
         assert_eq!(v.bounds, vec![cid(3)]);
         assert_eq!(
             v.filter,
-            rev(&format!("<{}:exclude[::rh/direction/],_:nop", cid(3)))
+            rev(&format!("<{}:exclude[::rh/direction],_:nop", cid(3)))
         );
         // bob : aucun changement, filtre simple d'aujourd'hui, sans parcours de main.
         let b = store.view_at(&cid(5), "bob").await.unwrap().unwrap();
         assert!(b.bounds.is_empty());
-        assert_eq!(b.filter, ":/:exclude[::rh/direction/]");
+        assert_eq!(b.filter, ":/:exclude[::rh/direction]");
     }
 
     #[tokio::test]
@@ -1100,7 +1364,7 @@ mod tests {
         assert_eq!(at5.bounds, vec![cid(2)]);
         // alice ne lit pas rh/direction/ : même filtre simple avant et après.
         let a3 = store.view_at(&cid(3), "alice").await.unwrap().unwrap();
-        assert_eq!(a3.filter, ":/:exclude[::rh/direction/]");
+        assert_eq!(a3.filter, ":/:exclude[::rh/direction]");
         assert_eq!(Some(a3), store.view_at(&cid(5), "alice").await.unwrap());
     }
 
@@ -1213,7 +1477,7 @@ mod tests {
         assert_eq!(a.bounds, vec![cid(3)]);
         assert_eq!(
             a.filter,
-            rev(&format!("<{}:empty,_:exclude[::rh/direction/]", cid(3)))
+            rev(&format!("<{}:empty,_:exclude[::rh/direction]", cid(3)))
         );
         // claire : octroi au commit 4, après le plus ancien état lu.
         let c = store.view_at(&cid(4), "claire").await.unwrap().unwrap();
@@ -1253,6 +1517,54 @@ mod tests {
                 .bounds,
             vec![cid(2)]
         );
+    }
+
+    #[test]
+    fn renames_pair_same_content_same_name_first() {
+        let s = |p: &str, h: &str| (p.to_string(), h.to_string());
+        // Même contenu : d'abord le même nom de fichier, puis l'ordre des noms.
+        let deleted = vec![s("a/x.md", "h1"), s("a/y.md", "h1"), s("a/z.md", "h2")];
+        let added = vec![s("b/y.md", "h1"), s("b/w.md", "h1"), s("b/z.md", "h3")];
+        assert_eq!(
+            pair_renames(&deleted, &added),
+            vec![
+                ("a/x.md".to_string(), "b/w.md".to_string()),
+                ("a/y.md".to_string(), "b/y.md".to_string()),
+            ]
+        );
+        // Plus de suppressions que d'ajouts : les suppressions sans contrepartie restent seules.
+        assert_eq!(
+            pair_renames(&[s("a", "h"), s("b", "h")], &[s("c", "h")]),
+            vec![("a".to_string(), "c".to_string())]
+        );
+        assert!(pair_renames(&[s("a", "h")], &[s("b", "autre")]).is_empty());
+    }
+
+    #[test]
+    fn graphql_renames_parsing() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let data: serde_json::Value = serde_json::from_str(&format!(
+            r#"{{"rev":{{"history":[
+                {{"hash":"{a}","parents":[{{"hash":"{b}"}}],"changedFiles":[
+                    {{"from":{{"path":"rh/a.md","hash":"h1"}},"to":null}},
+                    {{"from":null,"to":{{"path":"dev/a.md","hash":"h1"}}}},
+                    {{"from":{{"path":"dev/n.md","hash":"h2"}},"to":{{"path":"dev/n.md","hash":"h3"}}}}]}},
+                {{"hash":"{b}","parents":[],"changedFiles":[]}}]}}}}"#
+        ))
+        .unwrap();
+        let r = parse_renames(&data).unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].commit, a);
+        assert_eq!(r[0].parents, vec![b.clone()]);
+        assert_eq!(
+            r[0].renames,
+            vec![("rh/a.md".to_string(), "dev/a.md".to_string())]
+        );
+        assert!(r[1].renames.is_empty() && r[1].parents.is_empty());
+        let bad: serde_json::Value =
+            serde_json::from_str(r#"{"rev":{"history":[{"hash":"x","parents":[]}]}}"#).unwrap();
+        assert!(parse_renames(&bad).is_err());
     }
 
     #[test]

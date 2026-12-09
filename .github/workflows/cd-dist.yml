@@ -61,7 +61,7 @@ jobs:
             echo "::error::l'image assemblée a démarré sans GITACL_REPO"
             exit 1
           fi
-          echo "$out" | grep -q 'GITACL_REPO est obligatoire' || { echo "$out"; exit 1; }
+          echo "$out" | grep -Eq 'GITACL_REPO.*est obligatoire' || { echo "$out"; exit 1; }
 
       - name: Publier l'artefact dist-release
         uses: actions/upload-artifact@v4

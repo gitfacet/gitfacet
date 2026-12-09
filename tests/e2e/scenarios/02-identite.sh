@@ -78,7 +78,11 @@ must "le jeton n'apparaît jamais dans le journal" 0 \
 
 # Clé inconnue, puis rotation : l'émetteur publie B. Un jeton à clé inconnue (C, jamais
 # publiée) vient d'être refusé ; la vraie rotation suit de peu.
-must "signé par une clé non publiée (kid C) → 401" 401 "$(code -u "x:$(jwt_rs256 C "$(claims_person etienne)")" "$U")"
+# Clé inconnue moins de 30 s après le dernier chargement des clés : la passerelle ne peut pas
+# trancher et répond 503 (sans WWW-Authenticate) au lieu de 401 (4f54290) ; jamais d'accès.
+kid_c="$(code -u "x:$(jwt_rs256 C "$(claims_person etienne)")" "$U")"
+[ "$kid_c" = 401 ] || [ "$kid_c" = 503 ] && kid_c=refusé
+must "signé par une clé non publiée (kid C) → refusé (401, ou 503 pendant le délai de rechargement)" "refusé" "$kid_c"
 idp_publish A B
 sleep 2
 T_BOB_B="$(jwt_rs256 B "$(claims_person bob)")"
@@ -112,8 +116,8 @@ must "fournisseur revenu → /ready 200 sans redémarrage" 200 "$(code "$GATEWAY
 must "fournisseur revenu → jeton valide accepté" 200 "$(code -u "x:$T_ALICE" "$U")"
 
 # Écarts restants entre le format de droits lu par server/ et la spécification.
-ecart "@all intégré : toute personne reconnue lit ce que @all lit (D6)" "mallory lit la racine" \
-  "403 : @all est le groupe .org/groups/all.yaml, mallory n'y est pas"
+# @all intégré (D6) : en place, vérifié par le banc core (tests/e2e/run-core.sh, zoe) ; ce jeu
+# ouvre la racine au groupe déclaré @employes, d'où le 403 de mallory plus haut.
 ecart "agent déclaré, désigné par son email de compte de service → identité agent (identite)" \
   "brain-reader@acme-ci.iam.gserviceaccount.com → agent-brain" \
   "$(code -u "x:$(jwt_rs256 A "$(claims_person x '{"email":"brain-reader@acme-ci.iam.gserviceaccount.com"}' | jq -c 'del(.hd)')")" "$U") (aucune notion d'agent dans la brique d'identité)"

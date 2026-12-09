@@ -263,6 +263,208 @@ pub fn decode_body(body: &[u8], encoding: Option<&str>, limit: usize) -> Result<
     }
 }
 
+// ---- Envoi (receive-pack).
+
+/// Capacités annoncées pour l'envoi. Ni `push-options`, ni `atomic`, ni `push-cert` :
+/// la passerelle ne transmet jamais d'option à josh.
+pub const RECEIVE_CAPS: &str =
+    "report-status delete-refs side-band-64k quiet ofs-delta agent=git-acl";
+
+/// Annonce v0 pour `info/refs?service=git-receive-pack` : la seule référence
+/// `refs/heads/<branch>`, à l'identifiant de la vue de l'identité (`None` : vue vide).
+pub fn build_receive_advertisement(branch: &str, tip: Option<&str>) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_data(&mut out, b"# service=git-receive-pack\n");
+    push_flush(&mut out);
+    match tip {
+        Some(v) => push_data(
+            &mut out,
+            format!("{v} refs/heads/{branch}\0{RECEIVE_CAPS}\n").as_bytes(),
+        ),
+        None => push_data(
+            &mut out,
+            format!("{ZERO_ID} capabilities^{{}}\0{RECEIVE_CAPS}\n").as_bytes(),
+        ),
+    }
+    push_flush(&mut out);
+    out
+}
+
+/// Une commande de mise à jour de référence : `<ancien> <nouveau> <référence>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefCommand {
+    pub old: String,
+    pub new: String,
+    pub name: String,
+}
+
+impl RefCommand {
+    pub fn is_delete(&self) -> bool {
+        self.new == ZERO_ID
+    }
+}
+
+/// Requête d'envoi (`POST …/git-receive-pack`) lue par la passerelle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiveRequest<'a> {
+    pub commands: Vec<RefCommand>,
+    /// Capacités demandées par le client (sur la première commande).
+    pub caps: Vec<String>,
+    /// Vrai si le client envoie des options de push (jamais annoncées : refus).
+    pub push_options: bool,
+    /// Vrai si le client envoie des lignes `shallow` (dépôt superficiel).
+    pub shallow: bool,
+    /// Paquet d'objets qui suit les commandes (vide pour une suppression).
+    pub pack: &'a [u8],
+}
+
+impl ReceiveRequest<'_> {
+    pub fn has_cap(&self, cap: &str) -> bool {
+        self.caps.iter().any(|c| c == cap)
+    }
+}
+
+/// Lit une pkt-line au début de `buf` : (paquet, reste).
+fn next_pkt(buf: &[u8]) -> Result<(Pkt<'_>, &[u8]), PktError> {
+    if buf.len() < 4 {
+        return Err(PktError::Malformed("longueur tronquée"));
+    }
+    let len = std::str::from_utf8(&buf[..4])
+        .ok()
+        .and_then(|s| usize::from_str_radix(s, 16).ok())
+        .ok_or(PktError::Malformed("longueur non hexadécimale"))?;
+    match len {
+        0 => Ok((Pkt::Flush, &buf[4..])),
+        1 => Ok((Pkt::Delim, &buf[4..])),
+        2 => Ok((Pkt::ResponseEnd, &buf[4..])),
+        3 => Err(PktError::Malformed("longueur 3")),
+        n if buf.len() < n => Err(PktError::Malformed("ligne tronquée")),
+        n => Ok((Pkt::Data(&buf[4..n]), &buf[n..])),
+    }
+}
+
+/// Découpe une requête d'envoi : commandes jusqu'au premier flush, options de push
+/// éventuelles, puis le paquet d'objets brut.
+pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError> {
+    let mut rest = body;
+    let mut commands = Vec::new();
+    let mut caps: Vec<String> = Vec::new();
+    let mut shallow = false;
+    loop {
+        let (pkt, r) = next_pkt(rest)?;
+        rest = r;
+        let d = match pkt {
+            Pkt::Flush => break,
+            Pkt::Data(d) => d,
+            _ => return Err(PktError::Malformed("paquet spécial dans les commandes")),
+        };
+        let line = std::str::from_utf8(d).map_err(|_| PktError::Malformed("non UTF-8"))?;
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        if let Some(id) = line.strip_prefix("shallow ") {
+            if !is_hex40(id) {
+                return Err(PktError::Malformed("ligne shallow"));
+            }
+            shallow = true;
+            continue;
+        }
+        if line.starts_with("push-cert") {
+            return Err(PktError::Malformed("certificat de push non pris en charge"));
+        }
+        let (cmd, c) = match line.split_once('\0') {
+            Some((cmd, c)) => (cmd, Some(c)),
+            None => (line, None),
+        };
+        if let Some(c) = c {
+            if !commands.is_empty() {
+                return Err(PktError::Malformed("capacités après la première commande"));
+            }
+            caps = c
+                .split(' ')
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        let mut parts = cmd.splitn(3, ' ');
+        let (old, new, name) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(o), Some(n), Some(r)) if is_hex40(o) && is_hex40(n) && !r.is_empty() => (o, n, r),
+            _ => return Err(PktError::Malformed("commande de mise à jour")),
+        };
+        commands.push(RefCommand {
+            old: old.to_ascii_lowercase(),
+            new: new.to_ascii_lowercase(),
+            name: name.to_string(),
+        });
+    }
+    if commands.is_empty() {
+        return Err(PktError::Malformed("aucune commande"));
+    }
+    let push_options = caps.iter().any(|c| c == "push-options");
+    if push_options {
+        // Les options suivent les commandes jusqu'au flush suivant ; jamais lues ni relayées.
+        loop {
+            let (pkt, r) = next_pkt(rest)?;
+            rest = r;
+            if pkt == Pkt::Flush {
+                break;
+            }
+        }
+    }
+    Ok(ReceiveRequest {
+        commands,
+        caps,
+        push_options,
+        shallow,
+        pack: rest,
+    })
+}
+
+/// Taille maximale d'une donnée dans un paquet de bande (side-band-64k).
+const SIDEBAND_MAX: usize = 65520 - 5;
+
+/// Résultat d'un envoi pour le client : messages (bande 2) puis rapport `unpack ok` et
+/// `ok`/`ng` par référence (bande 1) si le client a demandé `side-band-64k` ; sinon le
+/// rapport seul (les messages ne peuvent pas être transmis).
+pub fn receive_result(
+    sideband: bool,
+    report_status: bool,
+    messages: &[String],
+    refs: &[(String, Result<(), String>)],
+) -> Vec<u8> {
+    let mut status = Vec::new();
+    if report_status {
+        push_data(&mut status, b"unpack ok\n");
+        for (name, r) in refs {
+            let line = match r {
+                Ok(()) => format!("ok {name}\n"),
+                Err(why) => format!("ng {name} {why}\n"),
+            };
+            push_data(&mut status, line.as_bytes());
+        }
+        push_flush(&mut status);
+    }
+    if !sideband {
+        return status;
+    }
+    let mut out = Vec::new();
+    for m in messages {
+        let mut d = vec![2u8];
+        d.extend_from_slice(m.as_bytes());
+        d.push(b'\n');
+        for chunk in d[1..].chunks(SIDEBAND_MAX) {
+            let mut p = vec![2u8];
+            p.extend_from_slice(chunk);
+            push_data(&mut out, &p);
+        }
+    }
+    for chunk in status.chunks(SIDEBAND_MAX) {
+        let mut p = vec![1u8];
+        p.extend_from_slice(chunk);
+        push_data(&mut out, &p);
+    }
+    push_flush(&mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +687,115 @@ mod tests {
         assert!(decode_body(&plain, Some("gzip"), 1 << 20).is_err());
         assert!(decode_body(&plain, Some("br"), 1 << 20).is_err());
         assert_eq!(decode_body(&plain, None, 3), Err(PktError::TooLarge));
+    }
+
+    // ---- Envoi.
+
+    const O: &str = "1111111111111111111111111111111111111111";
+    const N: &str = "2222222222222222222222222222222222222222";
+
+    #[test]
+    fn receive_advertisement_has_only_the_branch_and_no_push_options() {
+        let adv = build_receive_advertisement("main", Some(V));
+        let lines = refs_of(&adv);
+        assert_eq!(lines[0], "# service=git-receive-pack\n");
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].starts_with(&format!("{V} refs/heads/main\0")));
+        assert!(lines[1].contains("report-status"));
+        assert!(lines[1].contains("side-band-64k"));
+        assert!(!lines[1].contains("push-options"));
+        assert!(!lines[1].contains("atomic"));
+        let empty = refs_of(&build_receive_advertisement("main", None));
+        assert!(empty[1].starts_with(&format!("{ZERO_ID} capabilities^{{}}\0")));
+    }
+
+    #[test]
+    fn receive_request_commands_caps_and_pack() {
+        let first = format!("{O} {N} refs/heads/main\0report-status side-band-64k agent=git/2\n");
+        let mut body = pkts(&[Some(&first), None]);
+        body.extend_from_slice(b"PACK\x00\x00\x00\x02rest");
+        let r = parse_receive_request(&body).unwrap();
+        assert_eq!(
+            r.commands,
+            vec![RefCommand {
+                old: O.into(),
+                new: N.into(),
+                name: "refs/heads/main".into()
+            }]
+        );
+        assert!(r.has_cap("side-band-64k") && r.has_cap("report-status"));
+        assert!(!r.push_options && !r.shallow);
+        assert_eq!(r.pack, b"PACK\x00\x00\x00\x02rest");
+
+        // Deux commandes, dont une suppression ; pas de paquet.
+        let first = format!("{O} {N} refs/heads/main\0report-status\n");
+        let second = format!("{O} {ZERO_ID} refs/heads/essai\n");
+        let body = pkts(&[Some(&first), Some(&second), None]);
+        let r = parse_receive_request(&body).unwrap();
+        assert_eq!(r.commands.len(), 2);
+        assert!(r.commands[1].is_delete());
+        assert!(r.pack.is_empty());
+    }
+
+    #[test]
+    fn receive_request_push_options_are_detected_and_skipped() {
+        let first = format!("{O} {N} refs/heads/main\0report-status push-options\n");
+        let mut body = pkts(&[
+            Some(&first),
+            None,
+            Some("force\n"),
+            Some("base=main\n"),
+            None,
+        ]);
+        body.extend_from_slice(b"PACK");
+        let r = parse_receive_request(&body).unwrap();
+        assert!(r.push_options);
+        assert_eq!(r.pack, b"PACK");
+    }
+
+    #[test]
+    fn receive_request_malformed() {
+        assert!(parse_receive_request(b"").is_err());
+        assert!(parse_receive_request(b"0000").is_err());
+        assert!(parse_receive_request(&pkts(&[Some("bonjour\n"), None])).is_err());
+        let bad = format!("{O} {N}\0report-status\n");
+        assert!(parse_receive_request(&pkts(&[Some(&bad), None])).is_err());
+        let shallow = format!("shallow {O}\n");
+        let cmd = format!("{O} {N} refs/heads/main\0report-status\n");
+        let body = pkts(&[Some(&shallow), Some(&cmd), None]);
+        assert!(parse_receive_request(&body).unwrap().shallow);
+    }
+
+    #[test]
+    fn receive_result_with_and_without_sideband() {
+        let refs = vec![(
+            "refs/heads/main".to_string(),
+            Err("refusé par git-acl".to_string()),
+        )];
+        let msgs = vec![
+            "git-acl: refusé : dev/x : non-autorise : écriture non autorisée sur ce chemin"
+                .to_string(),
+        ];
+        let plain = receive_result(false, true, &msgs, &refs);
+        assert_eq!(
+            refs_of(&plain),
+            vec!["unpack ok\n", "ng refs/heads/main refusé par git-acl\n"]
+        );
+        let sb = receive_result(true, true, &msgs, &refs);
+        let p = parse(&sb).unwrap();
+        assert_eq!(p.last(), Some(&Pkt::Flush));
+        let Pkt::Data(m) = p[0] else { panic!() };
+        assert_eq!(m[0], 2);
+        assert_eq!(&m[1..], format!("{}\n", msgs[0]).as_bytes());
+        let Pkt::Data(st) = p[1] else { panic!() };
+        assert_eq!(st[0], 1);
+        assert_eq!(refs_of(&st[1..]), refs_of(&plain));
+        let ok = receive_result(true, true, &[], &[("refs/heads/main".into(), Ok(()))]);
+        let p = parse(&ok).unwrap();
+        let Pkt::Data(st) = p[0] else { panic!() };
+        assert_eq!(
+            refs_of(&st[1..]),
+            vec!["unpack ok\n", "ok refs/heads/main\n"]
+        );
     }
 }

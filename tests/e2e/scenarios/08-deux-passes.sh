@@ -39,7 +39,7 @@ say "fetch du clone existant : $(grep1 'forced|main|fatal')"
 # Chaque requête relayée à josh est épinglée, et le filtre appliqué est celui des règles du
 # même commit : à S, le filtre de claire ne contient plus rh/.
 logS="$(gw_logs | grep 'user=claire ' | grep "head=$S")"
-must "requêtes de claire au commit S : toutes avec le filtre des règles de S (rh/ exclu)" "filter=:/:exclude[::rh/]" \
+must "requêtes de claire au commit S : toutes avec le filtre des règles de S (rh/ exclu)" "filter=:/:exclude[::rh]" \
   "$(printf '%s\n' "$logS" | grep ' fetch' | grep -o 'filter=[^ ]*' | sort -u | tr '\n' ' ' | sed 's/ $//')"
 must "aucune requête de claire au commit S avec le filtre de H0" "0" \
   "$(f0="$(gw_logs | grep 'user=claire ' | grep "head=$H0" | grep -o 'filter=[^ ]*' | head -1)"; printf '%s\n' "$logS" | grep -cF -- "$f0" || true)"

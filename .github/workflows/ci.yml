@@ -129,7 +129,7 @@ jobs:
           if out=$(docker run --rm -e IDENTITY_PROVIDER=dev git-acl-dist:ci 2>&1); then
             echo "::error::l'image a démarré sans GITACL_REPO"; exit 1
           fi
-          echo "$out" | grep -q 'GITACL_REPO est obligatoire' || { echo "$out"; exit 1; }
+          echo "$out" | grep -Eq 'GITACL_REPO.*est obligatoire' || { echo "$out"; exit 1; }
           # Tout-en-un : josh-proxy + passerelle, écoute sur PORT ; /ready répond (503 tant que
           # l'amont, volontairement injoignable, n'a pas permis de vérifier josh).
           docker run -d --name smoke -p 127.0.0.1:19090:19090 \

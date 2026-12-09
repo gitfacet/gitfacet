@@ -16,10 +16,10 @@ vue() {
   say "$who : filtre calculé par la passerelle = $(last_filter "$who")"
 }
 CACHE_DIRECTION='MARQUEUR-SECRET-GRILLE|MARQUEUR-DIRECTION-PERMS|MSG-CACHE-GRILLE|grille\.md'
-vue etienne ".org/admins.yaml .org/groups/all.yaml .org/groups/dev.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
+vue etienne ".org/admins.yaml .org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
 must "etienne (super-admin) : même tête que l'amont (vue non filtrée)" "$(up_git rev-parse main)" "$(git -C "$WORK/v-etienne" rev-parse HEAD)"
-vue alice ".org/admins.yaml .org/groups/all.yaml .org/groups/dev.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/politique-rh.md" "$CACHE_DIRECTION"
-vue carole ".org/admins.yaml .org/groups/all.yaml .org/groups/dev.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
+vue alice ".org/admins.yaml .org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/politique-rh.md" "$CACHE_DIRECTION"
+vue carole ".org/admins.yaml .org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
 vue bob "company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md" \
   "$CACHE_DIRECTION|MARQUEUR-POLITIQUE|MARQUEUR-RH-PERMS|MARQUEUR-PERMS-RACINE|admins\.yaml"
 # agent-brain : la brique d'identité oidc ne rend que des personnes (identifiant sans préfixe
@@ -43,9 +43,9 @@ say "preuve : $(grep1 'not our ref|error|fatal')"
 # Écarts de forme avec la spécification du MVP (constatés, non corrigés).
 ecart "chemin caché écrit avec barre finale dans l'exclusion (D23)" ":exclude[::rh/direction] (sans barre finale)" "$(last_filter alice)"
 ecart ".org/ visible par toute personne humaine (resolution-droits, « Droits sur .org »)" \
-  "bob (personne hors @all) voit .org/" "bob ne voit pas .org/ : $(files_of "$WORK/v-bob" | grep -c '\.org/' || true) fichier"
+  "bob (personne hors @employes) voit .org/" "bob ne voit pas .org/ : $(files_of "$WORK/v-bob" | grep -c '\.org/' || true) fichier"
 ecart "agent jamais lecteur de .org/, @all n'inclut pas les agents" "notion d'agent (.org/agents.yaml)" \
-  "aucune notion d'agent : agent-brain est un nom comme un autre, il recevrait .org/ s'il était dans all.yaml"
+  "aucune notion d'agent : agent-brain est un nom comme un autre, il recevrait .org/ s'il était dans employes.yaml"
 obs "forme des filtres produits (droits de la tête seule, appliqués à tout l'historique)" \
   "filtre statique, aucun :rev" "$(gw_logs | grep -q 'rev(' && echo 'contient :rev' || echo 'filtre statique, aucun :rev')"
 finish

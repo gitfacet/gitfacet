@@ -4,6 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
+/// Groupe intégré : toute personne authentifiée. `.org/groups/all.yaml` est ignoré en lecture
+/// (rétrocompatibilité) et refusé au push.
+pub const ALL_GROUP: &str = "all";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {

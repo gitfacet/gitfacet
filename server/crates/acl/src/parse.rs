@@ -143,7 +143,7 @@ pub fn permissions_dir(path: &str) -> Option<&str> {
     }
 }
 
-fn group_name(path: &str) -> Option<&str> {
+pub(crate) fn group_name(path: &str) -> Option<&str> {
     let name = path.strip_prefix(".org/groups/")?;
     let name = name
         .strip_suffix(".yaml")
@@ -174,6 +174,10 @@ impl Acl {
                     Err(e) => errors.push(format!("{path} : {e}")),
                 }
             } else if let Some(name) = group_name(path) {
+                if name == crate::model::ALL_GROUP {
+                    // @all est intégré : un ancien all.yaml est ignoré (jamais une restriction).
+                    continue;
+                }
                 match serde_yaml::from_str::<RawGroup>(text) {
                     Ok(g) => {
                         acl.groups.insert(
@@ -197,7 +201,10 @@ impl Acl {
                         errors.push(format!(
                             "/{dir} {label} : principal invalide \"{principal}\""
                         ));
-                    } else if principal.starts_with('@') && !acl.groups.contains_key(name) {
+                    } else if principal.starts_with('@')
+                        && name != crate::model::ALL_GROUP
+                        && !acl.groups.contains_key(name)
+                    {
                         errors.push(format!(
                             "/{dir} {label} : groupe inexistant \"{principal}\""
                         ));

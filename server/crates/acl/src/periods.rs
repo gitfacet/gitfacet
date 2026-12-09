@@ -13,14 +13,18 @@
 //! Forme : `:~(history="no-splice")[:rev(<B1:F0,<B2:F1,…,_:Fk)]` (formes vérifiées par
 //! `tests/phase0`, scénarios 06, 13, 14 et 21). Sans borne, le filtre simple de l'état de H.
 //!
-//! Non traité ici : les fichiers déplacés (D28), qui ajouteraient des bornes et des chemins
-//! exclus ; et la vérification que l'historique est linéaire, faite par la passerelle.
+//! Fichiers déplacés (D28) : un renommage exact de P vers Q au commit C est *retenu* pour
+//! l'identité si Q n'est pas visible à C et si P était lisible dans un état antérieur à C ; P
+//! est alors masqué dans tous les commits antérieurs à C (borne supplémentaire `<C`, exclusion
+//! de P fichier par fichier dans les périodes où P est dans une cellule visible).
+//! La vérification que l'historique est linéaire est faite par la passerelle.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use crate::compile::{render, CellTree, CompileError, Item, ALL};
+use crate::compile::{check, render, CellTree, CompileError, Item, ALL};
 use crate::model::Acl;
+use crate::resolve::parent_dir;
 
 /// Longueur maximale d'un filtre par périodes, en octets. josh-proxy `r26.08.28` refuse une
 /// adresse d'environ 73 000 octets et accepte 29 000 (banc e2e, 9/12/2026) ; au-delà de cette
@@ -45,7 +49,28 @@ pub struct RightsHistory {
     /// commits antérieurs sans droits (commit de migration) ou si l'historique lu a été tronqué :
     /// rien n'est alors visible avant le premier état lu (vue plus restreinte, jamais plus large).
     pub from_root: bool,
+    /// Renommages exacts de `main` (design.md section 7), du plus ancien au plus récent, à partir
+    /// du premier état lu. Vide si aucun.
+    pub moves: Vec<Move>,
 }
+
+/// Renommage exact d'un fichier dans un commit de `main` (même contenu, chemin changé).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    /// Identifiant d'origine (40 caractères) du commit qui déplace.
+    pub commit: String,
+    /// Indice de l'état des droits en vigueur à ce commit (le dernier état dont le commit est
+    /// ce commit ou l'un de ses ancêtres).
+    pub state: usize,
+    /// Ancien chemin.
+    pub from: String,
+    /// Nouveau chemin.
+    pub to: String,
+}
+
+/// Position d'un commit dans l'historique : (état des droits en vigueur, rang du commit après
+/// le commit de cet état ; 0 = le commit de l'état lui-même).
+type Key = (usize, usize);
 
 /// Filtre d'une identité et ses bornes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +131,34 @@ impl RightsHistory {
                 acl: Some(acl),
             }],
             from_root: true,
+            moves: vec![],
         }
+    }
+
+    /// Clé de chaque déplacement, dans l'ordre de l'historique. Un déplacement dont l'état est
+    /// hors de l'historique lu est ignoré (rien n'est visible avant le premier état).
+    fn move_keys(&self) -> Vec<(Key, &Move)> {
+        let mut out = Vec::with_capacity(self.moves.len());
+        let mut prev: Option<(usize, &str)> = None;
+        let mut rank = 0;
+        for m in &self.moves {
+            let Some(state) = self.states.get(m.state) else {
+                continue;
+            };
+            let key = if m.commit == state.commit {
+                (m.state, 0)
+            } else {
+                match prev {
+                    Some((s, c)) if s == m.state && c == m.commit => {}
+                    Some((s, _)) if s == m.state => rank += 1,
+                    _ => rank = 1,
+                }
+                prev = Some((m.state, m.commit.as_str()));
+                (m.state, rank)
+            };
+            out.push((key, m));
+        }
+        out
     }
 
     /// Lisibilité d'un chemin dans chaque état. État invalide (D12) : lisible seulement s'il
@@ -173,31 +225,64 @@ impl RightsHistory {
         let tree = CellTree::new(dirs, files);
         let (dir_cells, file_cells) = tree.cells();
 
-        let dir_starts: Vec<(String, Option<Start>)> = dir_cells
+        let dir_cells: HashMap<String, Cell> = dir_cells
             .into_iter()
             .map(|d| {
-                let r = self.readable(|a| a.dir_role(user, &d).is_some());
-                let s = self.start(&r);
-                (d, s)
+                let readable = self.readable(|a| a.dir_role(user, &d).is_some());
+                let start = self.start(&readable);
+                (d, Cell { start, readable })
             })
             .collect();
-        let file_starts: Vec<(String, Option<Start>)> = file_cells
+        let file_cells: HashMap<String, Cell> = file_cells
             .into_iter()
             .map(|f| {
-                let r = self.readable(|a| a.file_role(user, &f).is_some());
-                let s = self.start(&r);
-                (f, s)
+                let readable = self.readable(|a| a.file_role(user, &f).is_some());
+                let start = self.start(&readable);
+                (f, Cell { start, readable })
             })
             .collect();
+        let cell_of = |path: &str| -> &Cell {
+            if let Some(c) = file_cells.get(path) {
+                return c;
+            }
+            let mut d = parent_dir(path);
+            loop {
+                if let Some(c) = dir_cells.get(d) {
+                    return c;
+                }
+                d = parent_dir(d);
+            }
+        };
 
-        let bounds: BTreeSet<usize> = dir_starts
-            .iter()
-            .chain(&file_starts)
-            .filter_map(|(_, s)| match s {
-                Some(Start::At(i)) => Some(*i),
-                _ => None,
-            })
-            .collect();
+        // Déplacements retenus, parcourus du plus récent au plus ancien (règle en chaîne).
+        let mut retained: Vec<(Key, String)> = Vec::new();
+        for (key, m) in self.move_keys().into_iter().rev() {
+            let (j, rank) = key;
+            let target_visible = match cell_of(&m.to).start {
+                Some(Start::Always) => true,
+                Some(Start::At(i)) => i <= j,
+                None => false,
+            } && !retained.iter().any(|(k, p)| *k > key && *p == m.to);
+            if target_visible {
+                continue;
+            }
+            let before = if rank == 0 { j } else { j + 1 };
+            if cell_of(&m.from).readable[..before].iter().any(|r| *r) {
+                retained.push((key, m.from.clone()));
+            }
+        }
+
+        let mut bounds: BTreeMap<Key, String> = BTreeMap::new();
+        for c in dir_cells.values().chain(file_cells.values()) {
+            if let Some(Start::At(i)) = c.start {
+                bounds.insert((i, 0), self.states[i].commit.clone());
+            }
+        }
+        for (key, m) in self.move_keys() {
+            if retained.iter().any(|(k, p)| *k == key && *p == m.from) {
+                bounds.entry(key).or_insert_with(|| m.commit.clone());
+            }
+        }
 
         if bounds.is_empty() {
             // Aucune coupure : exactement le filtre d'aujourd'hui (mêmes identifiants de vue).
@@ -206,37 +291,46 @@ impl RightsHistory {
                 bounds: vec![],
             }));
         }
-        if dir_starts
-            .iter()
-            .chain(&file_starts)
-            .all(|(_, s)| s.is_none())
+        if dir_cells
+            .values()
+            .chain(file_cells.values())
+            .all(|c| c.start.is_none())
         {
             return Ok(None);
         }
 
-        let dir_starts: HashMap<String, Option<Start>> = dir_starts.into_iter().collect();
-        let file_starts: HashMap<String, Option<Start>> = file_starts.into_iter().collect();
-        let lookup =
-            |cells: &HashMap<String, Option<Start>>, path: &str| cells.get(path).copied().flatten();
-        // Période p : visible si le début est `Always`, ou un état d'indice < seuil.
-        let period = |limit: Option<usize>| -> Result<String, CompileError> {
+        let start_of =
+            |cells: &HashMap<String, Cell>, path: &str| cells.get(path).and_then(|c| c.start);
+        // Période qui précède la borne `limit` (None : la dernière, jusqu'à H).
+        let period = |limit: Option<Key>| -> Result<String, CompileError> {
             let keep = |s: Option<Start>| match (s, limit) {
                 (Some(Start::Always), _) => true,
-                (Some(Start::At(i)), Some(l)) => i < l,
+                (Some(Start::At(i)), Some(l)) => (i, 0) < l,
                 (Some(Start::At(_)), None) => true,
                 (None, _) => false,
             };
-            let items = tree.items(&|d| keep(lookup(&dir_starts, d)), &|f| {
-                keep(lookup(&file_starts, f))
+            let mut items = tree.items(&|d| keep(start_of(&dir_cells, d)), &|f| {
+                keep(start_of(&file_cells, f))
             })?;
+            if let Some(l) = limit {
+                let mut masked: BTreeSet<&str> = BTreeSet::new();
+                for (k, p) in &retained {
+                    if *k >= l {
+                        masked.insert(p);
+                    }
+                }
+                for p in masked {
+                    mask(&mut items, p)?;
+                }
+            }
             Ok(render_rev(&items))
         };
 
-        let bounds: Vec<usize> = bounds.into_iter().collect();
         let mut parts = Vec::with_capacity(bounds.len() + 1);
-        for &b in &bounds {
-            // Commits antérieurs à l'état b : cellules dont le début est antérieur à b.
-            parts.push(format!("<{}:{}", self.states[b].commit, period(Some(b))?));
+        for (&b, commit) in &bounds {
+            // Commits antérieurs à la borne b : cellules dont le début est antérieur à b, moins
+            // les anciens chemins des déplacements retenus à b ou après.
+            parts.push(format!("<{}:{}", commit, period(Some(b))?));
         }
         parts.push(format!("_:{}", period(None)?));
         let filter = format!(":~(history=\"no-splice\")[:rev({})]", parts.join(","));
@@ -248,12 +342,44 @@ impl RightsHistory {
         }
         Ok(Some(View {
             filter,
-            bounds: bounds
-                .iter()
-                .map(|&b| self.states[b].commit.clone())
-                .collect(),
+            bounds: bounds.into_values().collect(),
         }))
     }
+}
+
+/// Lisibilité d'une cellule dans chaque état, et son début de période.
+struct Cell {
+    start: Option<Start>,
+    readable: Vec<bool>,
+}
+
+/// Masque le fichier `path` dans une période : exclusion ajoutée à l'élément qui le contient
+/// (le plus long préfixe inclus), sauf s'il y est déjà caché ; élément retiré s'il n'inclut que
+/// ce fichier. Rien si le chemin n'est pas visible dans cette période.
+fn mask(items: &mut Vec<Item>, path: &str) -> Result<(), CompileError> {
+    let covers = |inc: &str| inc.is_empty() || (inc.ends_with('/') && path.starts_with(inc));
+    if let Some(i) = items.iter().position(|it| it.include == path) {
+        items.remove(i);
+        return Ok(());
+    }
+    let Some(i) = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| covers(&it.include))
+        .max_by_key(|(_, it)| it.include.len())
+        .map(|(i, _)| i)
+    else {
+        return Ok(());
+    };
+    let hidden = items[i]
+        .excludes
+        .iter()
+        .any(|e| e == path || path.starts_with(&format!("{}/", e.trim_end_matches('/'))));
+    if !hidden {
+        check(path)?;
+        items[i].excludes.push(path.to_string());
+    }
+    Ok(())
 }
 
 /// Une période à l'intérieur de `:rev(…)` : la même expression que le filtre simple, écrite
@@ -308,6 +434,7 @@ mod tests {
         RightsHistory {
             states,
             from_root: true,
+            moves: vec![],
         }
     }
     fn c(n: u8) -> String {
@@ -324,7 +451,6 @@ mod tests {
     }
 
     const ROOT_ALL: &str = "version: 2\ngrants:\n  \"@all\": read\n";
-    const GROUP_ALL: &str = "version: 1\nmembers:\n  - alice\n  - bob\n  - claire\n";
     const DIR_CLOSED: &str = "version: 2\ninherit: false\ngrants:\n  \"@rh-directors\": admin\n";
     const DIR_CLAIRE: &str =
         "version: 2\ninherit: false\ngrants:\n  \"@rh-directors\": admin\n  claire: read\n";
@@ -336,7 +462,6 @@ mod tests {
         state(
             &c(commit),
             &[
-                (".org/groups/all.yaml", GROUP_ALL),
                 (".org/groups/rh-directors.yaml", rhd),
                 (".permissions", ROOT_ALL),
                 ("rh/direction/.permissions", dir),
@@ -351,7 +476,7 @@ mod tests {
         assert_eq!(v.bounds, vec![c(2)]);
         assert_eq!(
             v.filter,
-            nsp(&format!("<{}:exclude[::rh/direction/],_:nop", c(2)))
+            nsp(&format!("<{}:exclude[::rh/direction],_:nop", c(2)))
         );
     }
 
@@ -363,10 +488,10 @@ mod tests {
         ]);
         assert_eq!(
             filter(&h, "claire"),
-            nsp(&format!("<{}:exclude[::rh/direction/],_:nop", c(2)))
+            nsp(&format!("<{}:exclude[::rh/direction],_:nop", c(2)))
         );
-        // carole, déjà membre (hors @all) : rien ne change pour elle.
-        assert_eq!(filter(&h, "carole"), "::rh/direction/");
+        // carole, déjà membre : rien ne change pour elle (tout le dépôt, @all intégré).
+        assert_eq!(filter(&h, "carole"), ":/");
     }
 
     #[test]
@@ -377,7 +502,7 @@ mod tests {
             base(3, DIR_CLOSED, RHD),
         ]);
         // Restriction : appliquée à tout l'historique, filtre simple sans borne.
-        assert_eq!(filter(&h, "claire"), ":/:exclude[::rh/direction/]");
+        assert_eq!(filter(&h, "claire"), ":/:exclude[::rh/direction]");
         assert!(view(&h, "claire").unwrap().bounds.is_empty());
     }
 
@@ -391,7 +516,7 @@ mod tests {
         ]);
         assert_eq!(
             filter(&h, "claire"),
-            nsp(&format!("<{}:exclude[::rh/direction/],_:nop", c(4)))
+            nsp(&format!("<{}:exclude[::rh/direction],_:nop", c(4)))
         );
     }
 
@@ -405,7 +530,6 @@ mod tests {
             state(
                 &c(n),
                 &[
-                    (".org/groups/all.yaml", GROUP_ALL),
                     (".permissions", ROOT_ALL),
                     ("rh/.permissions", rh),
                     ("dev/.permissions", dev),
@@ -419,7 +543,7 @@ mod tests {
         assert_eq!(
             v.filter,
             nsp(&format!(
-                "<{}:exclude[::dev/,::rh/],<{}:exclude[::rh/],_:nop",
+                "<{}:exclude[::dev,::rh],<{}:exclude[::rh],_:nop",
                 c(2),
                 c(3)
             ))
@@ -430,7 +554,7 @@ mod tests {
         assert_eq!(
             filter(&h, "bob"),
             nsp(&format!(
-                "<{}:exclude[::dev/,::rh/],<{}:exclude[::dev/],_:nop",
+                "<{}:exclude[::dev,::rh],<{}:exclude[::dev],_:nop",
                 c(2),
                 c(3)
             ))
@@ -439,7 +563,10 @@ mod tests {
 
     #[test]
     fn grant_without_root_access_uses_composition() {
-        // bob hors @all : company-brain/ depuis toujours, dev/ accordé au commit 2.
+        // Racine réservée à @employes (sans bob) : company-brain/ depuis toujours, dev/ accordé
+        // au commit 2.
+        let root = "version: 2\ngrants:\n  \"@employes\": read\n";
+        let emp = "version: 1\nmembers:\n  - alice\n";
         let cb = "version: 2\ngrants:\n  bob: write\n";
         let dev = "version: 2\ngrants:\n  alice: write\n";
         let dev_b = "version: 2\ngrants:\n  alice: write\n  bob: write\n";
@@ -447,8 +574,8 @@ mod tests {
             state(
                 &c(n),
                 &[
-                    (".org/groups/all.yaml", "version: 1\nmembers:\n  - alice\n"),
-                    (".permissions", ROOT_ALL),
+                    (".org/groups/employes.yaml", emp),
+                    (".permissions", root),
                     ("company-brain/.permissions", cb),
                     ("dev/.permissions", dev),
                 ],
@@ -466,10 +593,7 @@ mod tests {
         let h = hist(vec![
             state(
                 &c(1),
-                &[
-                    (".permissions", ROOT_ALL),
-                    (".org/groups/all.yaml", "version: 1\nmembers:\n  - alice\n"),
-                ],
+                &[(".permissions", root), (".org/groups/employes.yaml", emp)],
             ),
             s(2, dev_b),
         ]);
@@ -481,14 +605,29 @@ mod tests {
     }
 
     #[test]
+    fn builtin_all_ignores_legacy_all_yaml() {
+        // Un ancien .org/groups/all.yaml ne restreint plus @all : zoe, citée nulle part, lit.
+        let s = state(
+            &c(1),
+            &[
+                (".org/groups/all.yaml", "version: 1\nmembers:\n  - alice\n"),
+                (".permissions", ROOT_ALL),
+            ],
+        );
+        let h = hist(vec![s]);
+        assert_eq!(filter(&h, "zoe"), ":/");
+    }
+
+    #[test]
     fn person_without_change_keeps_the_simple_filter() {
         let h = hist(vec![base(1, DIR_CLOSED, RHD), base(2, DIR_CLAIRE, RHD)]);
         // alice ne lit pas rh/direction/ ; rien n'a changé pour elle.
         let at_head = h.states[1].acl.as_ref().unwrap().compile("alice").unwrap();
         assert_eq!(filter(&h, "alice"), at_head.unwrap());
-        assert_eq!(filter(&h, "alice"), ":/:exclude[::rh/direction/]");
+        assert_eq!(filter(&h, "alice"), ":/:exclude[::rh/direction]");
         assert_eq!(filter(&h, "etienne"), ":/");
-        assert_eq!(filter(&h, "mallory"), "-");
+        // @all intégré : une identité citée nulle part lit ce que lit @all.
+        assert_eq!(filter(&h, "mallory"), ":/:exclude[::rh/direction]");
     }
 
     #[test]
@@ -514,7 +653,6 @@ mod tests {
         s2 = state(
             &s2.commit,
             &[
-                (".org/groups/all.yaml", GROUP_ALL),
                 (".org/groups/rh-directors.yaml", RHD),
                 (".permissions", ROOT_ALL),
                 ("rh/direction/.permissions", DIR_CLOSED),
@@ -524,7 +662,7 @@ mod tests {
         let h = hist(vec![base(1, DIR_CLOSED, RHD), s2]);
         let v = view(&h, "bob").unwrap();
         assert!(v.bounds.is_empty());
-        assert_eq!(v.filter, ":/:exclude[::juridique/,::rh/direction/]");
+        assert_eq!(v.filter, ":/:exclude[::juridique,::rh/direction]");
     }
 
     #[test]
@@ -534,7 +672,6 @@ mod tests {
         let s2 = state(
             &c(2),
             &[
-                (".org/groups/all.yaml", GROUP_ALL),
                 (".org/groups/rh-directors.yaml", RHD),
                 (".permissions", ROOT_ALL),
             ],
@@ -542,7 +679,7 @@ mod tests {
         let h = hist(vec![base(1, DIR_CLOSED, RHD), s2]);
         assert_eq!(
             filter(&h, "claire"),
-            nsp(&format!("<{}:exclude[::rh/direction/],_:nop", c(2)))
+            nsp(&format!("<{}:exclude[::rh/direction],_:nop", c(2)))
         );
     }
 
@@ -553,11 +690,7 @@ mod tests {
         let s = |n, rh| {
             state(
                 &c(n),
-                &[
-                    (".org/groups/all.yaml", GROUP_ALL),
-                    (".permissions", ROOT_ALL),
-                    ("rh/.permissions", rh),
-                ],
+                &[(".permissions", ROOT_ALL), ("rh/.permissions", rh)],
             )
         };
         let h = hist(vec![s(1, rh), s(2, rh_c)]);
@@ -603,15 +736,16 @@ mod tests {
         let h = RightsHistory {
             states: vec![base(5, DIR_CLOSED, RHD), base(6, DIR_CLAIRE, RHD)],
             from_root: false,
+            moves: vec![],
         };
         assert_eq!(
             filter(&h, "alice"),
-            nsp(&format!("<{}:empty,_:exclude[::rh/direction/]", c(5)))
+            nsp(&format!("<{}:empty,_:exclude[::rh/direction]", c(5)))
         );
         assert_eq!(
             filter(&h, "claire"),
             nsp(&format!(
-                "<{}:empty,<{}:exclude[::rh/direction/],_:nop",
+                "<{}:empty,<{}:exclude[::rh/direction],_:nop",
                 c(5),
                 c(6)
             ))
@@ -629,7 +763,6 @@ mod tests {
             acl: Some(Arc::new(
                 Acl::from_files([
                     (".org/admins.yaml", admins),
-                    (".org/groups/all.yaml", GROUP_ALL),
                     (".permissions", ROOT_ALL),
                     ("rh/direction/.permissions", DIR_CLOSED),
                     (".org/groups/rh-directors.yaml", RHD),
@@ -643,7 +776,7 @@ mod tests {
         ]);
         assert_eq!(
             filter(&h, "alice"),
-            nsp(&format!("<{}:exclude[::rh/direction/],_:nop", c(2)))
+            nsp(&format!("<{}:exclude[::rh/direction],_:nop", c(2)))
         );
     }
 
@@ -708,6 +841,155 @@ mod tests {
         );
         let h = hist(vec![s1, s2]);
         assert!(matches!(h.view("bob"), Err(PeriodError::Compile(_))));
+    }
+
+    fn mv(commit: u8, state: usize, from: &str, to: &str) -> Move {
+        Move {
+            commit: c(commit),
+            state,
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+    fn with_moves(mut h: RightsHistory, moves: Vec<Move>) -> RightsHistory {
+        h.moves = moves;
+        h
+    }
+
+    #[test]
+    fn move_into_closed_folder_masks_old_path_before_the_move() {
+        // Design §7, scénario 21 : bob lit tout sauf rh/direction ; dev/secret.md y est déplacé
+        // au commit 5 (aucun changement de droits depuis l'état 1).
+        let h = with_moves(
+            hist(vec![base(1, DIR_CLOSED, RHD)]),
+            vec![mv(5, 0, "dev/secret.md", "rh/direction/secret.md")],
+        );
+        let v = view(&h, "bob").unwrap();
+        assert_eq!(v.bounds, vec![c(5)]);
+        assert_eq!(
+            v.filter,
+            nsp(&format!(
+                "<{}:exclude[::rh/direction,::dev/secret.md],_:exclude[::rh/direction]",
+                c(5)
+            ))
+        );
+        // carole lit la destination : déplacement non retenu, filtre simple.
+        assert_eq!(filter(&h, "carole"), ":/");
+        assert_eq!(filter(&h, "etienne"), ":/");
+    }
+
+    #[test]
+    fn two_moves_bounds_in_history_order() {
+        let h = with_moves(
+            hist(vec![base(1, DIR_CLOSED, RHD)]),
+            vec![
+                mv(3, 0, "dev/a.md", "rh/direction/a.md"),
+                mv(5, 0, "dev/b.md", "rh/direction/b.md"),
+                // Réorganisation interne à un dossier caché : non retenue.
+                mv(6, 0, "rh/direction/a.md", "rh/direction/archives-a.md"),
+            ],
+        );
+        assert_eq!(
+            filter(&h, "bob"),
+            nsp(&format!(
+                "<{}:exclude[::rh/direction,::dev/a.md,::dev/b.md],<{}:exclude[::rh/direction,::dev/b.md],_:exclude[::rh/direction]",
+                c(3),
+                c(5)
+            ))
+        );
+    }
+
+    #[test]
+    fn move_combined_with_grant_after_the_move() {
+        // Octroi de rh/direction à claire au commit 4 (état 1), après le déplacement au commit 2
+        // (état 0) : bornes dans l'ordre de l'historique, <2 puis <4.
+        let h = with_moves(
+            hist(vec![base(1, DIR_CLOSED, RHD), base(4, DIR_CLAIRE, RHD)]),
+            vec![mv(2, 0, "rh/notes.md", "rh/direction/notes.md")],
+        );
+        // Pour claire, la destination est visible à partir de 4 seulement : invisible au commit
+        // 2, donc rh/notes.md masqué avant 2.
+        assert_eq!(
+            filter(&h, "claire"),
+            nsp(&format!(
+                "<{}:exclude[::rh/direction,::rh/notes.md],<{}:exclude[::rh/direction],_:nop",
+                c(2),
+                c(4)
+            ))
+        );
+    }
+
+    #[test]
+    fn move_at_a_rights_commit_and_chain() {
+        // Le commit 2 change les droits ET déplace ; puis rh/x.md → dev/x.md (visible) au
+        // commit 3 n'est pas retenu.
+        let h = with_moves(
+            hist(vec![
+                base(1, DIR_CLOSED, RHD),
+                base(2, DIR_CLOSED, RHD_CLAIRE),
+            ]),
+            vec![
+                mv(2, 1, "rh/a.md", "rh/direction/a.md"),
+                mv(3, 1, "rh/x.md", "dev/x.md"),
+            ],
+        );
+        // bob ne lit pas rh/direction : rh/a.md masqué avant 2.
+        assert_eq!(
+            filter(&h, "bob"),
+            nsp(&format!(
+                "<{}:exclude[::rh/direction,::rh/a.md],_:exclude[::rh/direction]",
+                c(2)
+            ))
+        );
+        // Chaîne : P→Q puis Q→R, R invisible ; Q masqué avant le 2e, donc invisible au 1er.
+        let h = with_moves(
+            hist(vec![base(1, DIR_CLOSED, RHD)]),
+            vec![
+                mv(3, 0, "dev/p.md", "dev/q.md"),
+                mv(4, 0, "dev/q.md", "rh/direction/r.md"),
+            ],
+        );
+        assert_eq!(
+            filter(&h, "bob"),
+            nsp(&format!(
+                "<{}:exclude[::rh/direction,::dev/p.md,::dev/q.md],<{}:exclude[::rh/direction,::dev/q.md],_:exclude[::rh/direction]",
+                c(3),
+                c(4)
+            ))
+        );
+    }
+
+    #[test]
+    fn move_of_never_readable_path_is_ignored() {
+        // P jamais lisible avant C : ni borne ni exclusion.
+        let h = with_moves(
+            hist(vec![base(1, DIR_CLOSED, RHD)]),
+            vec![mv(3, 0, "rh/direction/a.md", "rh/direction/b/a.md")],
+        );
+        assert_eq!(filter(&h, "bob"), ":/:exclude[::rh/direction]");
+    }
+
+    #[test]
+    fn move_masking_in_a_composition() {
+        // Vue composée (racine non lisible) : l'exclusion va dans l'élément qui couvre P.
+        let root = "version: 2\ngrants: {}\n";
+        let cb = "version: 2\ngrants:\n  bob: read\n";
+        let s = state(
+            &c(1),
+            &[
+                (".permissions", root),
+                ("company-brain/.permissions", cb),
+                ("dev/.permissions", cb),
+            ],
+        );
+        let h = with_moves(hist(vec![s]), vec![mv(3, 0, "dev/a.md", "rh/a.md")]);
+        assert_eq!(
+            filter(&h, "bob"),
+            nsp(&format!(
+                "<{}:[::company-brain/,::dev/:exclude[::dev/a.md]],_:[::company-brain/,::dev/]",
+                c(3)
+            ))
+        );
     }
 
     #[test]
