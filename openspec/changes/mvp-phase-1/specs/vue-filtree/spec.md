@@ -82,12 +82,17 @@ La vue SHALL contenir les chemins visibles selon la règle de visibilité, à le
 - **THEN** ce commit et son message n'apparaissent pas
 
 ### Requirement: Commit mixte visible en entier
-Un commit qui modifie au moins un chemin visible SHALL apparaître, réduit à ses changements visibles, avec son message, son auteur et sa date d'origine. Le produit MUST NOT promettre qu'un tel message ne révèle rien : la capacité `controle-push` refuse ces commits au push, et la règle de branche du dépôt amont (capacité `image-deployable`) empêche d'en créer hors passerelle, sauf si un administrateur du dépôt GitHub la lève (cas résiduel).
+Un commit qui modifie au moins un chemin visible SHALL apparaître, réduit à ses changements visibles, avec son message, son auteur et sa date d'origine. Le produit MUST NOT promettre qu'un tel message ne révèle rien : `controle-push` ne compare que les lecteurs du moment, donc un commit accepté devient mixte après une restriction ou un déplacement ultérieur ; hors passerelle, la règle de branche empêche d'en créer, sauf levée par un administrateur du dépôt.
 
 #### Scenario: commit mixte fait hors passerelle, cas résiduel (03)
 - **GIVEN** un administrateur du dépôt GitHub a levé la règle de branche de `main`, puis un super-admin a fait directement sur GitHub un commit « révision salaires et ADR » qui modifie `rh/direction/grille-salaires.md` et `dev/choix-tech.md`
 - **WHEN** bob lance `git log -p`
 - **THEN** il voit le message « révision salaires et ADR », l'auteur, la date, et seulement le changement de `dev/choix-tech.md`
+
+#### Scenario: commit accepté devenu mixte après un déplacement (21)
+- **GIVEN** un commit « secret v3 et autre », accepté au push parce que `dev/secret.md` et `dev/autre.md` avaient les mêmes lecteurs, puis le déplacement de `dev/secret.md` vers `rh/direction/` au commit C
+- **WHEN** bob, qui ne lit pas `rh/direction/`, lance `git log -p`
+- **THEN** il voit ce commit avec son message « secret v3 et autre », réduit au changement de `dev/autre.md`
 
 ### Requirement: Vue servie cohérente avec le calcul des droits
 La vue servie par une requête MUST être celle du commit de tête H de `main` lu par cette requête, qui a servi au calcul du filtre (capacité `resolution-droits`, exigence « Un seul état de référence par requête »). La passerelle SHALL la demander à josh-proxy par l'adresse épinglée sur H, `<dépôt>.git@<H en 40 caractères><filtre>.git`, qui sert la vue de H même si `main` a avancé (scénario 18). Elle MUST NOT servir une tête plus récente avec un filtre calculé sur une plus ancienne.
@@ -130,6 +135,12 @@ Pour la règle de visibilité, dans un état des droits invalide (refusé par la
 - **WHEN** bob clone à travers la passerelle
 - **THEN** sa vue commence au commit M : aucun des 300 commits antérieurs, ni leurs messages, n'y figure
 
+#### Scenario: dépôt déjà utilisé avec renommage et fusion avant la migration
+- **GIVEN** un dépôt existant dont l'historique antérieur au commit de migration M contient un renommage exact de `dev/a.md` vers `rh/a.md`, puis un commit de fusion
+- **WHEN** bob, qui lit `dev/` mais pas `rh/` à partir de M, clone à travers la passerelle
+- **THEN** le renommage n'est pas retenu (aucun droit avant M), son filtre n'a aucune borne antérieure à M, et sa vue est servie sans refus 503
+- **AND** sa vue commence au commit M
+
 ### Requirement: Avance rapide à l'octroi
 Quand une identité reçoit un droit sur un chemin qu'elle ne lisait pas, un clone existant SHALL avancer en avance rapide : les commits déjà reçus gardent leurs identifiants et `git pull --ff-only` réussit, y compris après plusieurs octrois successifs.
 
@@ -153,12 +164,12 @@ Quand un droit de lecture est retiré, y compris par la personne elle-même dans
 - **THEN** `git fetch` affiche `(forced update)` pour `origin/main`, comme pour toute personne qui lisait `rh/`
 
 #### Scenario: volume reçu quand le dossier restreint existait depuis le début (22)
-- **GIVEN** un dépôt de 47 Mo et 250 commits dont un dossier présent depuis le premier commit porte environ 10 % du contenu, et une copie existante de la vue complète
+- **GIVEN** un dépôt de 47 Mio (environ 50 Mo) et 250 commits dont un dossier présent depuis le premier commit porte environ 10 % du contenu, et une copie existante de la vue complète
 - **WHEN** ce dossier devient caché pour la personne puis elle lance `git fetch`
-- **THEN** tous les commits de sa vue changent d'identifiant et elle reçoit à peu près autant qu'un clone neuf de sa nouvelle vue (43 Mo), faute de commit commun avec l'ancienne copie
+- **THEN** tous les commits de sa vue changent d'identifiant et elle reçoit à peu près autant qu'un clone neuf de sa nouvelle vue (43 Mio, environ 45 Mo), faute de commit commun avec l'ancienne copie
 
 ### Requirement: Réalignement d'une copie après une réécriture
-La documentation SHALL donner, pour une copie dont l'historique a été réécrit (révocation, restriction d'un dossier, déplacement masqué), les commandes qui la réalignent sans perdre le travail local : sans commit local, `git fetch` puis `git reset --hard origin/main` ; avec des commits locaux sur des fichiers restés visibles, `git pull --rebase` ; sinon, la suite `git format-patch` puis `git apply --exclude`. Elle MUST aussi donner la commande de nettoyage du disque.
+La documentation SHALL donner, pour une copie dont l'historique a été réécrit (révocation, restriction d'un dossier, fichier déplacé vers un chemin invisible), les commandes qui la réalignent sans perdre le travail local : sans commit local, `git fetch` puis `git reset --hard origin/main` ; avec des commits locaux sur des fichiers restés visibles, `git pull --rebase` ; sinon, la suite `git format-patch` puis `git apply --exclude`. Elle MUST aussi donner la commande de nettoyage du disque.
 
 #### Scenario: copie sans commit local (22)
 - **GIVEN** zoé n'a aucun commit local et sa vue vient d'être réécrite
@@ -169,7 +180,8 @@ La documentation SHALL donner, pour une copie dont l'historique a été réécri
 - **GIVEN** zoé a un commit local non envoyé qui modifie `company-brain/SKILL.md`, resté visible, et sa vue vient d'être réécrite
 - **WHEN** elle lance `git pull --rebase` puis `git push`
 - **THEN** son commit est rejoué sur la nouvelle vue et le push est accepté
-- **AND** `git pull` sans option et `git pull --no-rebase` échouent (« Need to specify how to reconcile divergent branches », « refusing to merge unrelated histories ») : la documentation le dit
+- **AND** avec le réglage `pull.rebase true`, recommandé par `docs/protocol.md`, `git pull` sans option réussit de la même façon
+- **AND** sans ce réglage, `git pull` sans option échoue (« Need to specify how to reconcile divergent branches »), et `git pull --no-rebase` échoue toujours (« refusing to merge unrelated histories ») : la documentation le dit
 
 #### Scenario: commit local qui touche le dossier devenu caché (22)
 - **GIVEN** zoé a un commit local qui modifie `petit/f1.bin`, devenu caché, et `notes/zoe.md`, resté visible
@@ -178,9 +190,9 @@ La documentation SHALL donner, pour une copie dont l'historique a été réécri
 - **AND** la suite documentée réussit : `git rebase --abort`, `git format-patch --binary -1 -o <dossier>`, `git reset --hard origin/main`, `git apply --index --exclude='petit/*' <fichier>`, commit et push, qui n'écrit que `notes/zoe.md`
 
 #### Scenario: nettoyage du disque après réécriture (22)
-- **GIVEN** la copie de zoé, alignée par `git reset --hard origin/main`, occupe encore 91 Mo dont l'ancien contenu
+- **GIVEN** la copie de zoé, alignée par `git reset --hard origin/main`, occupe encore 91 Mio (environ 95 Mo) dont l'ancien contenu
 - **WHEN** elle lance `git reflog expire --expire=now --all && git gc --prune=now`
-- **THEN** la copie ne contient plus d'objet de l'ancien contenu et occupe à peu près la taille de sa nouvelle vue (43 Mo)
+- **THEN** la copie ne contient plus d'objet de l'ancien contenu et occupe à peu près la taille de sa nouvelle vue (43 Mio, environ 45 Mo)
 
 ### Requirement: Nouvel octroi après une révocation
 Après un nouvel octroi, un clone fait pendant une période d'accès antérieure SHALL NOT pouvoir avancer en rapide, puisque cette période n'est plus montrée. La documentation MUST dire quoi faire : refaire un clone, ou remettre son clone à zéro (`git fetch` puis `git reset --hard origin/main`).
@@ -200,7 +212,7 @@ Le produit MUST NOT prétendre effacer le contenu déjà reçu : après révocat
 - **AND** il n'est plus présent après `git reset --hard origin/main`, `git reflog expire --expire=now --all` et `git gc --prune=now`
 
 ### Requirement: Fichier déplacé vers un chemin invisible
-Si un commit C de `main` déplace un fichier du chemin P vers le chemin Q (renommage exact : chemin changé, contenu identique) et que Q n'est pas visible au commit C dans la vue d'une identité, alors P MUST NOT être visible dans aucun commit antérieur à C de cette vue. La règle SHALL s'appliquer fichier par fichier et en chaîne (P→Q puis Q→R). Les déplacements SHALL être retrouvés à partir du seul dépôt amont, par la commande de `design.md` (section 7).
+Un déplacement de P vers Q au commit C de `main` (renommage exact) est retenu pour une identité si Q n'est pas visible au commit C dans sa vue et si P lui serait visible, par la seule règle des droits, dans au moins une période antérieure à C. Alors P MUST NOT être visible dans aucun commit antérieur à C de sa vue. Un déplacement non retenu SHALL n'ajouter ni borne ni chemin exclu. La règle s'applique fichier par fichier et en chaîne.
 
 #### Scenario: déplacement simple vers un dossier fermé (21)
 - **GIVEN** `dev/secret.md` a eu trois versions, puis le commit C le déplace par `git mv` vers `rh/direction/secret.md` sans le modifier ; bob lit tout sauf `rh/direction/`
@@ -208,6 +220,12 @@ Si un commit C de `main` déplace un fichier du chemin P vers le chemin Q (renom
 - **THEN** aucun objet de son clone ne contient une version de `dev/secret.md`, et `dev/secret.md` n'apparaît dans aucun commit de sa vue
 - **AND** le commit C et les commits qui ne modifiaient que `dev/secret.md` sont absents de sa vue, messages compris
 - **AND** un commit qui modifiait aussi `dev/autre.md` reste, avec son message d'origine, réduit au changement de `dev/autre.md`
+
+#### Scenario: déplacement poussé à travers une vue (21)
+- **GIVEN** bob lit tout sauf `rh/private/` et lance `git mv dev/autre.md rh/direction/autre.md`, sans autre changement
+- **WHEN** il pousse ce commit
+- **THEN** le push est accepté et le dépôt amont reçoit un seul commit, un renommage exact de `dev/autre.md` vers `rh/direction/autre.md`, que la commande de détection retrouve
+- **AND** `rh/private/` est intact et l'historique amont ne diverge pas
 
 #### Scenario: lectrice de la destination (21)
 - **GIVEN** le même déplacement ; carole lit `dev/` et `rh/direction/`
@@ -231,8 +249,9 @@ Si un commit C de `main` déplace un fichier du chemin P vers le chemin Q (renom
 
 #### Scenario: dossier déplacé, fichier par fichier (21)
 - **GIVEN** `dev/projet-x/` contenait `x1.md`, `sous/x2.md` et `ancien.md` ; `ancien.md` a été supprimé, puis le commit C déplace le dossier vers `rh/direction/projet-x/`
-- **WHEN** bob clone
-- **THEN** aucune version de `dev/projet-x/x1.md` ni de `dev/projet-x/sous/x2.md` n'apparaît dans sa vue
+- **WHEN** la passerelle calcule le filtre de bob à partir de la sortie de la commande de détection, puis bob clone
+- **THEN** le filtre exclut `dev/projet-x/x1.md` et `dev/projet-x/sous/x2.md` un par un, sans exclure le dossier entier
+- **AND** aucune version de ces deux fichiers n'apparaît dans sa vue
 - **AND** les versions de `dev/projet-x/ancien.md`, qui n'a pas été déplacé, restent visibles avant sa suppression, comme pour tout fichier supprimé
 
 #### Scenario: dossier d'arrivée fermé après le déplacement
@@ -244,6 +263,23 @@ Si un commit C de `main` déplace un fichier du chemin P vers le chemin Q (renom
 - **GIVEN** le déplacement C de `dev/secret.md` vers `rh/direction/`, et l'octroi de `rh/private/` à bob au commit G, avant ou après C
 - **WHEN** bob clone
 - **THEN** sa vue ne contient ni version de `dev/secret.md` antérieure à C, ni contenu de `rh/private/` antérieur à G
+- **AND** les bornes C et G sont écrites dans l'ordre de l'historique, chaque période cumulant ses restrictions
+
+#### Scenario: deux fichiers déplacés à deux commits (21)
+- **GIVEN** `dev/a.md` est déplacé vers `rh/direction/` au commit Ca, puis `dev/b.md` au commit Cb
+- **WHEN** bob clone
+- **THEN** sa vue ne contient aucune version de `dev/a.md` antérieure à Ca, ni de `dev/b.md` antérieure à Cb
+
+#### Scenario: vue d'un agent composée de plusieurs dossiers (21)
+- **GIVEN** un agent lit `company-brain/` et `dev/`, et `dev/a.md` est déplacé vers `rh/direction/` au commit C
+- **WHEN** l'agent clone
+- **THEN** sa vue ne contient aucune version de `dev/a.md`, et sa tête ne contient que les fichiers de `company-brain/` et `dev/`
+
+#### Scenario: réorganisation interne à un dossier non lu (21)
+- **GIVEN** bob ne lit pas `rh/direction/`, et le commit CI renomme `rh/direction/a.md` en `rh/direction/archives-a.md`
+- **WHEN** la passerelle calcule le filtre de bob
+- **THEN** ce déplacement n'est pas retenu : le filtre n'a ni borne en CI ni exclusion de `rh/direction/a.md`
+- **AND** un filtre qui les contiendrait donnerait le même identifiant de tête : la vue de bob est inchangée
 
 #### Scenario: copie existante faite avant le déplacement (21)
 - **GIVEN** bob a cloné avant le commit C
@@ -265,13 +301,18 @@ Seul un renommage exact est un déplacement au sens de l'exigence « Fichier dé
 - **THEN** sa vue contient encore les versions de `rh/notes-direction.md` antérieures à sa suppression
 
 ### Requirement: Historique linéaire exigé pour la coupure
-Si `main` contient un commit de fusion postérieur à la plus ancienne borne du filtre d'une identité (début de période ou déplacement masqué), la passerelle MUST refuser la lecture à cette identité avec HTTP 503 et le message `historique non linéaire sur main : coupure dans le temps non sûre`, car une branche fusionnée peut alors montrer du contenu antérieur à la borne : le filtre ne suit que les ancêtres de chaque borne.
+Si `main` contient un commit de fusion postérieur à la plus ancienne borne du filtre d'une identité (début de période ou déplacement retenu), la passerelle MUST refuser la lecture à cette identité avec HTTP 503 et le message `historique non linéaire sur main : coupure dans le temps non sûre`, car une branche fusionnée peut alors montrer du contenu antérieur à la borne : le filtre ne suit que les ancêtres de chaque borne.
 
 #### Scenario: branche fusionnée après un octroi (06)
 - **GIVEN** pendant une levée de la règle de branche (cas résiduel), une branche commencée avant l'octroi de `rh/direction/` à carole a été fusionnée sur GitHub après cet octroi
 - **WHEN** carole lance `git fetch`
 - **THEN** la passerelle répond HTTP 503 avec ce message et carole ne reçoit aucun objet
 - **AND** bob, dont la vue n'a pas de coupure après la fusion, lit normalement
+
+#### Scenario: fusion antérieure au commit de migration
+- **GIVEN** un dépôt déjà utilisé dont l'historique contient un commit de fusion antérieur au commit de migration M
+- **WHEN** bob clone
+- **THEN** la plus ancienne borne de son filtre est au plus tôt M, la fusion ne lui est pas postérieure, et la lecture est servie
 
 ### Requirement: Identifiants de commit stables
 Pour un même état du dépôt amont, la vue d'une identité SHALL avoir les mêmes identifiants de commit à chaque opération, quelle que soit l'instance du conteneur et y compris après un redémarrage à vide.

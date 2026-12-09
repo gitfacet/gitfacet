@@ -93,7 +93,7 @@ Avec le fournisseur `dev`, le jeton SHALL être l'identifiant lui-même, pris te
 - **THEN** il obtient les droits de super-admin d'etienne ; c'est la raison des garde-fous du fournisseur `dev`
 
 ### Requirement: Fournisseur dev jamais implicite
-Le fournisseur `dev` MUST NOT être choisi par défaut, ni par repli quand le fournisseur `oidc` est mal configuré ou que le fournisseur d'identité est injoignable. Il SHALL être actif seulement si `IDENTITY_PROVIDER` vaut exactement `dev`.
+Le fournisseur `dev` MUST NOT être choisi par défaut, ni par repli quand le fournisseur `oidc` est mal configuré ou que le fournisseur d'identité est injoignable. Il SHALL être actif seulement si `IDENTITY_PROVIDER` vaut exactement `dev`. Avec `dev`, la présence d'une variable `OIDC_*` MUST arrêter le démarrage avec `configuration invalide : variables OIDC_* interdites avec IDENTITY_PROVIDER=dev : <noms>`, pour qu'une configuration de production basculée par erreur ne démarre pas.
 
 #### Scenario: configuration oidc incomplète
 - **GIVEN** `IDENTITY_PROVIDER` n'est pas défini et `OIDC_CLIENT_ID` est absent
@@ -104,6 +104,11 @@ Le fournisseur `dev` MUST NOT être choisi par défaut, ni par repli quand le fo
 - **GIVEN** le fournisseur `oidc` est actif et Google ne répond pas
 - **WHEN** alice présente `alice` comme mot de passe
 - **THEN** `/ready` répond HTTP 503 et la requête d'alice reçoit HTTP 401, car `alice` n'est pas un jeton d'identité ; aucun repli vers `dev` n'a lieu
+
+#### Scenario: configuration de production basculée sur dev par erreur
+- **GIVEN** une configuration `oidc` complète, avec `OIDC_CLIENT_ID` et `OIDC_CLIENT_SECRET`, dans laquelle `IDENTITY_PROVIDER` a été changé en `dev`
+- **WHEN** le conteneur démarre
+- **THEN** le processus s'arrête avec un code non nul et `configuration invalide : variables OIDC_* interdites avec IDENTITY_PROVIDER=dev : OIDC_CLIENT_ID, OIDC_CLIENT_SECRET`, sans servir aucune requête
 
 ### Requirement: Fournisseur dev signalé
 Avec le fournisseur `dev`, la passerelle MUST écrire au démarrage, sur la sortie d'erreur et dans le journal, l'avertissement `ATTENTION : fournisseur d'identité dev actif : le mot de passe est pris pour l'identité, n'importe qui peut se faire passer pour n'importe qui ; ne jamais exposer cette instance à un réseau non maîtrisé`. Chaque ligne de journal d'opération MUST porter `fournisseur` à `dev`.
@@ -119,7 +124,7 @@ Avec le fournisseur `dev`, la passerelle MUST écrire au démarrage, sur la sort
 - **THEN** la ligne de journal de l'opération porte `fournisseur` à `dev`
 
 ### Requirement: Fournisseur dev documenté comme dangereux
-La documentation du fournisseur `dev` MUST dire : qu'il sert seulement au développement, aux démonstrations locales et à la construction de la CLI ; que quiconque joint l'instance peut y prendre n'importe quelle identité, super-admin compris, sans expiration ; qu'une instance en `dev` ne doit jamais être exposée à un réseau que l'on ne maîtrise pas ; et qu'elle ne doit jamais pointer vers un dépôt amont réel.
+La documentation du fournisseur `dev` MUST dire : qu'il sert seulement au développement, aux démonstrations locales et à la construction de la CLI ; que quiconque joint l'instance peut y prendre n'importe quelle identité, super-admin compris, sans expiration ; qu'une instance en `dev` ne doit jamais être exposée à un réseau que l'on ne maîtrise pas ; et qu'elle ne doit jamais pointer vers un dépôt qui contient des données réelles ou sensibles.
 
 #### Scenario: documentation de déploiement
 - **WHEN** on lit la section de la documentation qui présente `IDENTITY_PROVIDER=dev`

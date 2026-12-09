@@ -9,11 +9,12 @@ Termes : une « image » est le paquet qu'on déploie ; une « instance » est u
 ## ADDED Requirements
 
 ### Requirement: Contenu de l'image
-L'image SHALL contenir la passerelle git-acl et josh-proxy à la version `r26.08.28`, désignée par son digest, non modifié. Elle MUST être publiée pour amd64 et arm64 sous un même nom, et toutes les images de base MUST être désignées par leur digest.
+L'image SHALL contenir la passerelle git-acl, josh-proxy à la version `r26.08.28` désignée par son digest, non modifié, et git à une version épinglée, écrite dans le journal de démarrage (la détection des déplacements en dépend). Elle MUST être publiée pour amd64 et arm64 sous un même nom ; toutes les images de base MUST être désignées par leur digest. Une montée de version de git SHALL être testée avant mise en service.
 
 #### Scenario: même image sur deux architectures
 - **WHEN** on lance l'image sur un serveur amd64 puis sur un Mac arm64
 - **THEN** les deux instances démarrent, et la version de josh-proxy écrite dans le journal de démarrage est `r26.08.28` dans les deux cas
+- **AND** la version de git écrite dans le journal de démarrage est la même dans les deux cas, celle épinglée dans l'image
 
 ### Requirement: Processus non privilégié
 Tous les processus de l'image MUST tourner sous un utilisateur non administrateur, sans capacité système supplémentaire, et l'image MUST fonctionner avec un système de fichiers en lecture seule hormis le dossier temporaire `/tmp`.
@@ -82,17 +83,22 @@ L'instance MUST toujours exiger `UPSTREAM_REPO_URL` (adresse https du dépôt am
 - **THEN** l'instance démarre, avec l'avertissement du fournisseur `dev` (capacité `identite`)
 
 ### Requirement: Variables facultatives
-L'instance SHALL accepter `PORT` (défaut 8080), `IDENTITY_PROVIDER` (`oidc` ou `dev`, défaut `oidc`, capacité `identite`) et, avec `oidc` seulement, `OIDC_ISSUER` (défaut `https://accounts.google.com`). Avec `dev`, les variables `OIDC_*`, `PUBLIC_URL` et `ORG_DOMAIN` MUST être ignorées et leurs noms écrits au démarrage dans un avertissement. Aucune autre variable ne change le comportement.
+L'instance SHALL accepter `PORT` (défaut 8080), `IDENTITY_PROVIDER` (`oidc` ou `dev`, défaut `oidc`, capacité `identite`) et, avec `oidc` seulement, `OIDC_ISSUER` (défaut `https://accounts.google.com`). Avec `dev`, toute variable `OIDC_*` MUST arrêter le démarrage (capacité `identite`) ; `PUBLIC_URL` et `ORG_DOMAIN` MUST être ignorées et leurs noms écrits au démarrage dans un avertissement. Aucune autre variable ne change le comportement.
 
 #### Scenario: émetteur non Google signalé
 - **GIVEN** `OIDC_ISSUER=https://idp.acme.test`
 - **WHEN** le conteneur démarre
 - **THEN** l'émetteur est journalisé au démarrage, avec un avertissement qui le cite ; `/ready` ne l'affiche pas
 
-#### Scenario: variables oidc ignorées en dev
-- **GIVEN** `IDENTITY_PROVIDER=dev` et `ORG_DOMAIN=acme.test` défini
+#### Scenario: variables de production ignorées en dev
+- **GIVEN** `IDENTITY_PROVIDER=dev` et `ORG_DOMAIN=acme.test` défini, sans variable `OIDC_*`
 - **WHEN** le conteneur démarre
 - **THEN** le journal de démarrage contient un avertissement qui cite `ORG_DOMAIN` comme ignorée
+
+#### Scenario: variable OIDC_* refusée en dev
+- **GIVEN** `IDENTITY_PROVIDER=dev` et `OIDC_ISSUER=https://accounts.google.com` défini
+- **WHEN** le conteneur démarre
+- **THEN** le processus s'arrête avec un code non nul et un message `configuration invalide : …` qui cite `OIDC_ISSUER`
 
 ### Requirement: Erreur de configuration contre panne de réseau
 Une erreur de configuration (variable absente ou mal formée, adresse non https, émetteur annoncé différent de l'émetteur configuré) MUST arrêter le processus avec un code non nul et un message `configuration invalide : …` qui liste toutes les erreurs, sans valeur de secret. Une panne de réseau (fournisseur d'identité ou dépôt amont injoignable) MUST NOT arrêter le processus : `/ready` répond HTTP 503 et la passerelle réessaie régulièrement.
