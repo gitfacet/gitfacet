@@ -1,0 +1,32 @@
+name: gitfacet-demo-harness
+services:
+  upstream:
+    build:
+      context: ./upstream
+      args:
+        ALPINE_DIGEST: ${ALPINE_DIGEST}
+        APK_GIT: ${APK_GIT}
+        APK_LIGHTTPD: ${APK_LIGHTTPD}
+    image: gitfacet-demo-harness-upstream:local
+    volumes:
+      - ./.cache:/cache:ro
+    ports:
+      - "127.0.0.1::80"
+
+  # josh-proxy durci (uploadpack.allow*SHA1InWant=false) branché sur l'upstream Docker.
+  josh:
+    image: joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
+    environment:
+      JOSH_REMOTE: http://upstream:80
+      JOSH_HTTP_PORT: "8000"
+      GIT_CONFIG_COUNT: "3"
+      GIT_CONFIG_KEY_0: uploadpack.allowAnySHA1InWant
+      GIT_CONFIG_VALUE_0: "false"
+      GIT_CONFIG_KEY_1: uploadpack.allowReachableSHA1InWant
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: uploadpack.allowTipSHA1InWant
+      GIT_CONFIG_VALUE_2: "false"
+    ports:
+      - "127.0.0.1::8000"
+    depends_on:
+      - upstream
