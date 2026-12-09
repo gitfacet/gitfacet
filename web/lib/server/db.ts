@@ -1,32 +1,44 @@
 import "server-only";
-import { neon } from "@neondatabase/serverless";
-import type { Workspace } from "@/lib/repo-token";
+import pg from "pg";
 
-let client: ReturnType<typeof neon> | null = null;
-function sql() {
-  if (!client) {
+// Un seul groupe de connexions par processus. Le chiffrement se règle dans DATABASE_URL
+// (`?sslmode=require` pour une adresse publique, rien pour postgres.railway.internal).
+let pool: pg.Pool | null = null;
+
+function getPool(): pg.Pool {
+  if (!pool) {
     const url = process.env.DATABASE_URL;
-    if (!url) throw new Error("DATABASE_URL is not set");
-    client = neon(url);
+    if (!url) throw new Error("DATABASE_URL absente");
+    pool = new pg.Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 5_000, idleTimeoutMillis: 30_000 });
+    pool.on("error", (err) => console.error("postgres: connexion inactive en erreur", err.message));
   }
-  return client;
+  return pool;
 }
 
-export async function findWorkspaceByRepo(repo: string): Promise<Workspace | null> {
-  const rows = (await sql()`
-    SELECT w.id, w.clerk_org_id, w.slug, r.github_repo, r.github_app_installation_id
-    FROM workspace_repos r
-    JOIN workspaces w ON w.id = r.workspace_id
-    WHERE r.github_repo = ${repo}
-    LIMIT 1
-  `) as Record<string, unknown>[];
-  const r = rows[0];
-  if (!r) return null;
-  return {
-    id: r.id as string,
-    clerkOrgId: r.clerk_org_id as string,
-    slug: r.slug as string,
-    githubRepo: r.github_repo as string,
-    githubAppInstallationId: r.github_app_installation_id == null ? null : Number(r.github_app_installation_id),
-  };
+export type Queryable = { query<R extends pg.QueryResultRow = pg.QueryResultRow>(text: string, params?: unknown[]): Promise<pg.QueryResult<R>> };
+
+/** Requête paramétrée ($1, $2…), jamais de concaténation. */
+export function query<R extends pg.QueryResultRow = pg.QueryResultRow>(text: string, params: unknown[] = []) {
+  return getPool().query<R>(text, params);
 }
+
+export async function withTransaction<T>(fn: (client: Queryable) => Promise<T>): Promise<T> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const out = await fn(client);
+    await client.query("COMMIT");
+    return out;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function ping(): Promise<void> {
+  await query("SELECT 1");
+}
+
+export const pgPool = { query, withTransaction };

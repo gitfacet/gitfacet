@@ -1,0 +1,114 @@
+// Routes d'organisation (§4.3.2) : lecture par tout membre, modification par `org:admin` seulement,
+// toujours limitées à l'organisation Clerk active.
+import type { InstallationRow, RepoRecord, Store } from "./store.ts";
+
+export type OrgSession = { userId: string; orgId: string | null; orgRole: string | null };
+
+export type ApiResult = { status: number; body: unknown };
+
+const err = (status: number, error: string): ApiResult => ({ status, body: { error } });
+
+/** Toute route qui modifie vérifie que `Origin` vaut exactement `APP_URL`. */
+export function checkOrigin(origin: string | null, appUrl: string | undefined): boolean {
+  if (!origin || !appUrl) return false;
+  try {
+    return new URL(appUrl).origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+export const isAdmin = (s: OrgSession | null) => !!s?.orgId && s.orgRole === "org:admin";
+
+export type OrgView = {
+  workspace: { id: string; slug: string; name: string } | null;
+  installations: (Omit<InstallationRow, "clerkOrgId" | "workspaceId"> & { repos: Omit<RepoRecord, "workspaceId">[] })[];
+};
+
+export async function loadOrgView(orgId: string, store: Store): Promise<OrgView> {
+  const ws = await store.getWorkspaceByOrg(orgId);
+  if (!ws) return { workspace: null, installations: [] };
+  const [insts, repos] = await Promise.all([store.listInstallations(ws.id), store.listWorkspaceRepos(ws.id)]);
+  return {
+    workspace: { id: ws.id, slug: ws.slug, name: ws.name },
+    installations: insts
+      .filter((i) => i.status !== "deleted")
+      .map(({ clerkOrgId: _c, workspaceId: _w, ...i }) => ({
+        ...i,
+        repos: repos
+          .filter((r) => r.installationId === i.installationId)
+          .sort((a, b) => a.githubRepo.localeCompare(b.githubRepo))
+          .map(({ workspaceId: _x, ...r }) => r),
+      })),
+  };
+}
+
+export async function listOrgRepos(session: OrgSession | null, store: Store): Promise<ApiResult> {
+  if (!session?.orgId) return err(403, "forbidden");
+  return { status: 200, body: await loadOrgView(session.orgId, store) };
+}
+
+async function ownedRepo(session: OrgSession, id: string, store: Store): Promise<RepoRecord | null> {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
+  const ws = await store.getWorkspaceByOrg(session.orgId!);
+  const repo = await store.getRepo(id);
+  return ws && repo && repo.workspaceId === ws.id ? repo : null;
+}
+
+async function ownedInstallation(session: OrgSession, rawId: string, store: Store): Promise<InstallationRow | null> {
+  if (!/^[0-9]{1,18}$/.test(rawId)) return null;
+  const ws = await store.getWorkspaceByOrg(session.orgId!);
+  const inst = await store.getInstallation(Number(rawId));
+  return ws && inst && inst.workspaceId === ws.id && inst.status !== "deleted" ? inst : null;
+}
+
+export type MutationCtx = { session: OrgSession | null; origin: string | null; appUrl: string | undefined; store: Store };
+
+function guard(ctx: MutationCtx): ApiResult | null {
+  if (!checkOrigin(ctx.origin, ctx.appUrl)) return err(403, "bad_origin");
+  if (!ctx.session?.orgId) return err(403, "forbidden");
+  if (!isAdmin(ctx.session)) return err(403, "not_admin");
+  return null;
+}
+
+export async function patchRepo(ctx: MutationCtx, id: string, body: unknown): Promise<ApiResult> {
+  const g = guard(ctx);
+  if (g) return g;
+  const enabled = (body as { enabled?: unknown } | null)?.enabled;
+  if (typeof enabled !== "boolean") return err(400, "invalid_request");
+  const repo = await ownedRepo(ctx.session!, id, ctx.store);
+  if (!repo) return err(404, "not_found");
+  await ctx.store.setRepoEnabled(repo.id, enabled);
+  return { status: 200, body: { id: repo.id, enabled } };
+}
+
+export async function syncOrgInstallation(
+  ctx: MutationCtx,
+  rawId: string,
+  sync: (id: number) => Promise<unknown>,
+): Promise<ApiResult> {
+  const g = guard(ctx);
+  if (g) return g;
+  const inst = await ownedInstallation(ctx.session!, rawId, ctx.store);
+  if (!inst) return err(404, "not_found");
+  try {
+    await sync(inst.installationId);
+  } catch {
+    return err(503, "github_unavailable");
+  }
+  return { status: 200, body: { ok: true } };
+}
+
+export async function detachOrgInstallation(
+  ctx: MutationCtx,
+  rawId: string,
+  forgetTokens: (id: number) => void,
+): Promise<ApiResult> {
+  const g = guard(ctx);
+  if (g) return g;
+  const inst = await ownedInstallation(ctx.session!, rawId, ctx.store);
+  if (!inst) return err(404, "not_found");
+  await ctx.store.withTransaction((tx) => tx.detachInstallation(inst.installationId));
+  forgetTokens(inst.installationId);
+  return { status: 200, body: { ok: true } };
+}

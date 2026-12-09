@@ -50,7 +50,8 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 
-type RepoInfo = { owner: string; name: string; url: string };
+// `rawBase` : route serveur qui lit un fichier avec le jeton d'installation (dépôts privés).
+type RepoInfo = { owner: string; name: string; url: string; rawBase?: string };
 type VisMap = ReturnType<typeof visibilityMap> | null;
 
 const ADMIN_VIEW = "__admin__";
@@ -698,7 +699,13 @@ function Details({
         </CardContent>
       </Card>
 
-      {type === "file" && canRead && <FilePreview url={`https://raw.githubusercontent.com/${repo.owner}/${repo.name}/${sha}/${path}`} />}
+      {type === "file" && canRead && <FilePreview
+          url={
+            repo.rawBase
+              ? `${repo.rawBase}?${new URLSearchParams({ sha, path })}`
+              : `https://raw.githubusercontent.com/${repo.owner}/${repo.name}/${sha}/${path}`
+          }
+        />}
     </div>
   );
 }

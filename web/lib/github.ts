@@ -1,42 +1,39 @@
-// Lecture du dépôt de test sur GitHub (serveur uniquement).
-//
-// Coût par affichage :
-//  - 1 lecture de la ref `main` via le protocole Git smart-HTTP (hors quota de l'API REST), revalidée toutes les 30 s ;
-//  - l'arbre récursif (API REST) et les contenus (raw.githubusercontent.com) sont indexés par SHA de commit,
-//    donc immuables : mis en cache sans expiration. Un nouvel appel API n'a lieu qu'après un push.
+// Lecture d'un dépôt GitHub pour l'explorateur des droits (serveur uniquement).
+// Le dépôt, la branche et un jeton d'installation en lecture seule (`contents: read`) sont fournis
+// par l'appelant, après vérification que le dépôt appartient à l'organisation active.
+// Le modèle est gardé en mémoire par (dépôt, commit) : un commit ne change pas.
 import type { Entry, RepoModel } from "./acl.ts";
 import { buildModel } from "./model.ts";
 
-export const REPO = { owner: "etdej", name: "git-acl-demo", branch: "main" } as const;
-export const REPO_URL = `https://github.com/${REPO.owner}/${REPO.name}`;
+export type RepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
 
-const apiHeaders = (): HeadersInit => ({
-  Accept: "application/vnd.github+json",
+const MODEL_CACHE_MAX = 50;
+const models = new Map<string, RepoModel>();
+
+const headers = (token: string, accept = "application/vnd.github+json"): HeadersInit => ({
+  Accept: accept,
   "X-GitHub-Api-Version": "2022-11-28",
-  ...(process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
+  "User-Agent": "gitfacet-web",
+  Authorization: `token ${token}`,
 });
 
-async function headSha(): Promise<string> {
-  const res = await fetch(`${REPO_URL}.git/info/refs?service=git-upload-pack`, { next: { revalidate: 30 } });
-  if (res.ok) {
-    const m = (await res.text()).match(new RegExp(`([0-9a-f]{40}) refs/heads/${REPO.branch}\\n`));
-    if (m) return m[1];
-  }
-  // Repli : API REST.
-  const api = await fetch(`https://api.github.com/repos/${REPO.owner}/${REPO.name}/commits/${REPO.branch}`, {
-    headers: { ...apiHeaders(), Accept: "application/vnd.github.sha" },
-    next: { revalidate: 30 },
+const base = (s: RepoSource) =>
+  `${s.apiUrl.replace(/\/+$/, "")}/repos/${encodeURIComponent(s.owner)}/${encodeURIComponent(s.name)}`;
+
+async function headSha(s: RepoSource): Promise<string> {
+  const res = await fetch(`${base(s)}/commits/${encodeURIComponent(s.branch)}`, {
+    headers: headers(s.token, "application/vnd.github.sha"),
+    cache: "no-store",
   });
-  if (!api.ok) throw new Error(`Impossible de lire ${REPO.branch} (${api.status})`);
-  return (await api.text()).trim();
+  if (!res.ok) throw new Error(`Impossible de lire la branche ${s.branch} (${res.status})`);
+  const sha = (await res.text()).trim();
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Réponse inattendue de GitHub");
+  return sha;
 }
 
-async function tree(sha: string): Promise<Entry[]> {
-  const res = await fetch(`https://api.github.com/repos/${REPO.owner}/${REPO.name}/git/trees/${sha}?recursive=1`, {
-    headers: apiHeaders(),
-    cache: "force-cache",
-  });
-  if (!res.ok) throw new Error(`API GitHub : ${res.status} ${res.statusText} (quota anonyme : 60 requêtes/h par IP)`);
+async function tree(s: RepoSource, sha: string): Promise<Entry[]> {
+  const res = await fetch(`${base(s)}/git/trees/${sha}?recursive=1`, { headers: headers(s.token), cache: "no-store" });
+  if (!res.ok) throw new Error(`API GitHub : ${res.status}`);
   const body = (await res.json()) as { truncated: boolean; tree: { path: string; type: string }[] };
   if (body.truncated) throw new Error("Arbre tronqué par GitHub (> 100 000 entrées) : parcours par sous-arbre non implémenté");
   return body.tree
@@ -44,14 +41,25 @@ async function tree(sha: string): Promise<Entry[]> {
     .map((t) => ({ path: t.path, type: t.type === "tree" ? "dir" : "file" }));
 }
 
-export async function rawText(sha: string, path: string): Promise<string> {
-  const res = await fetch(`https://raw.githubusercontent.com/${REPO.owner}/${REPO.name}/${sha}/${path}`, { cache: "force-cache" });
+/** Contenu brut d'un fichier au commit `sha`. */
+export async function rawText(s: RepoSource, sha: string, path: string): Promise<string> {
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  const res = await fetch(`${base(s)}/contents/${encoded}?ref=${sha}`, {
+    headers: headers(s.token, "application/vnd.github.raw+json"),
+    cache: "no-store",
+  });
   if (!res.ok) throw new Error(`Lecture de ${path} impossible (${res.status})`);
   return res.text();
 }
 
-export async function loadRepo(): Promise<{ sha: string; model: RepoModel }> {
-  const sha = await headSha();
-  const model = await buildModel(await tree(sha), (p) => rawText(sha, p));
+export async function loadRepo(s: RepoSource): Promise<{ sha: string; model: RepoModel }> {
+  const sha = await headSha(s);
+  const key = `${s.owner}/${s.name}@${sha}`;
+  let model = models.get(key);
+  if (!model) {
+    model = await buildModel(await tree(s, sha), (p) => rawText(s, sha, p));
+    models.set(key, model);
+    while (models.size > MODEL_CACHE_MAX) models.delete(models.keys().next().value as string);
+  }
   return { sha, model };
 }
