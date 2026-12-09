@@ -1,8 +1,10 @@
+> **Document archivé le 9 décembre 2026 — ne fait plus foi.** Remplacé par l'état d'avancement de [`docs/README.md`](../README.md) et les ADR [`docs/adr/`](../adr/README.md). Les résultats de la Phase 0 restent valables ; les choix « OIDC seulement » et « image publique GHCR » ne le sont plus. Index : [`docs/archive/README.md`](README.md).
+
 # Feuille de route — `git-acl` / GitFacet
 
 ## Choix d'architecture & Streams actifs (9 déc. 2026)
 
-- **1 seul binaire serveur (`server`)**, 4 modules : `auth` (**OIDC seulement**, découverte CLI **RFC 9728** `/.well-known/oauth-protected-resource`, aucun mode `dev` sans vérification dans le binaire ; faux IdP OIDC local [`tests/idp/`](../tests/idp/README.md)), `upstream` (**`WorkspaceResolver`**), `core` (2 passes épinglées `@<H>` + contrôle push) et **`JoshPool`** (`josh-proxy` durci sur `127.0.0.1` par `workspace_id`). Schémas détaillés : [`docs/architecture-serveur.html`](architecture-serveur.html).
+- **1 seul binaire serveur (`server`)**, 4 modules : `auth` (**OIDC seulement**, découverte CLI **RFC 9728** `/.well-known/oauth-protected-resource`, aucun mode `dev` sans vérification dans le binaire ; faux IdP OIDC local [`tests/idp/`](../../tests/idp/README.md)), `upstream` (**`WorkspaceResolver`**), `core` (2 passes épinglées `@<H>` + contrôle push) et **`JoshPool`** (`josh-proxy` durci sur `127.0.0.1` par `workspace_id`). Schémas détaillés : [`docs/architecture-serveur.html`](architecture-serveur.html).
 - **1 image Docker générique open source ([`#12`](https://github.com/eltonio450/git-acl/issues/12)) :** `StaticWorkspaceResolver` + `JoshPool` avec **`JOSH_POOL_MAX_WORKERS=1`**, zéro PostgreSQL, configurable par variables d'environnement.
 - **2 pipelines de spécialisation par digest :**
   - **Offre propriétaire managée Clerk → 1 service Railway ([`#13`](https://github.com/eltonio450/git-acl/issues/13)) :** `ClerkDbWorkspaceResolver` (Postgres + GitHub App tokens RAM) + `JoshPool` (**`JOSH_POOL_MAX_WORKERS=N`**) sur volume `/cache/josh/<ws_id>` (process idle tué à 0 Mo RAM, dossier conservé chaud sur disque, éviction LRU > 80 %).
@@ -53,7 +55,7 @@
 | Démarrage à froid (premier lancement du conteneur après une période d'inactivité) | < 5 s, mesuré sur 50 Mo puis 200 Mo |
 | Réponse à chaud (`pull` / `push`) | < 500 ms |
 
-Ces valeurs sont des hypothèses de performance à mesurer, pas des limites imposées aux utilisateurs : les seules limites imposées sont celles de GitHub (fichier de plus de 100 Mio et push de plus de 2 Gio refusés ; 1 Mio = 1 048 576 octets, 1 Gio = 1 024 Mio), décision D26 de [`openspec/changes/mvp-phase-1/design.md`](../openspec/changes/mvp-phase-1/design.md).
+Ces valeurs sont des hypothèses de performance à mesurer, pas des limites imposées aux utilisateurs : les seules limites imposées sont celles de GitHub (fichier de plus de 100 Mio et push de plus de 2 Gio refusés ; 1 Mio = 1 048 576 octets, 1 Gio = 1 024 Mio), décision D26 de [`openspec/changes/mvp-phase-1/design.md`](../../openspec/changes/mvp-phase-1/design.md).
 
 **Critère Go / No-Go :** tests 1–3 verts et seuils du tableau ci-dessus atteints.
 

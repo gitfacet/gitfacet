@@ -1,3 +1,5 @@
+> **Document archivé le 9 décembre 2026 — ne fait plus foi.** Remplacé par [`docs/architecture-modules.md`](../architecture-modules.md) et les ADR [`docs/adr/`](../adr/README.md). Contredit les décisions actuelles : authentification « OIDC seulement » (le fournisseur `dev` existe pour le banc E2E, ADR-005), image publique sur GHCR (image privée, ADR-004), `JoshPool` multi-tenant (cible non construite). Index : [`docs/archive/README.md`](README.md).
+
 # Architecture technique — `git-acl` / GitFacet
 
 ## 1. Principes directeurs
@@ -16,7 +18,7 @@
 ## 2. Architecture modulaire du serveur (`server`)
 
 > **Schéma visuel complet (4 SVG, cycle de vie `JoshPool` et issues associées) :** [`docs/architecture-serveur.html`](architecture-serveur.html).  
-> **Détail du calcul et des filtres Josh en deux passes :** [`docs/josh-filtres.html`](josh-filtres.html).
+> **Détail du calcul et des filtres Josh en deux passes :** [`docs/josh-filtres.html`](../josh-filtres.html).
 
 Le **serveur (`server`)** désigne l'ensemble des composants déployés, assemblés par la couche HTTP d'entrée (`gateway`) autour de **4 modules** :
 
@@ -64,7 +66,7 @@ Et côté HTTP, aucune réponse n'est mise en cache par un intermédiaire : `Cac
 1. **Image générique + pipelines par digest :** le dépôt `eltonio450/git-acl` publie une unique image multi-arch (`#12`, `JOSH_POOL_MAX_WORKERS=1`, `0` secret). La pipeline propriétaire Clerk → Railway (`#13`) et la pipeline Google Workspace OIDC (`#14`) consomment cette même image par son digest `@sha256:...` sans forker le cœur open source.
 2. **Pourquoi Cloud Run / Fly.io Machines / Railway (et PAS AWS Lambda) :**
    - **AWS Lambda** impose un timeout HTTP API Gateway (29 s), un `/tmp` restreint et gère mal le streaming Git Smart HTTP long.
-   - **Cloud Run**, **Fly.io** et **Railway** exécutent le conteneur Docker avec streaming HTTP natif et un disque/RAM suffisant pour recevoir des pushs jusqu'aux limites de GitHub (fichier ≤ 100 Mio, push ≤ 2 Gio, décision D26 de [`design.md`](../openspec/changes/mvp-phase-1/design.md)).
+   - **Cloud Run**, **Fly.io** et **Railway** exécutent le conteneur Docker avec streaming HTTP natif et un disque/RAM suffisant pour recevoir des pushs jusqu'aux limites de GitHub (fichier ≤ 100 Mio, push ≤ 2 Gio, décision D26 de [`design.md`](../../openspec/changes/mvp-phase-1/design.md)).
 3. **Cold start vs chaud (mode mono-tenant éphémère sans volume) :**
    - **Cold start :** sur le périmètre MVP `skills` (< 200 Mo), démarrage à froid visé < 5 s et réponse à chaud < 500 ms (hypothèses à mesurer, [`roadmap.md`](roadmap.md)). Au-delà d'environ 1 Go ou 20 000 commits, un volume persistant (comme sur Railway) ou un snapshot GCS/S3 de `/tmp` évite le re-clone complet.
 4. **Upgrades sans coupure :** la nouvelle révision répond `200 OK` sur `GET /ready` avant bascule du trafic et drainage des requêtes en cours.
@@ -88,7 +90,7 @@ Conséquence directe : **visibilité et identité sont couplées**.
 | **Store custom Postgres + S3 + daemon** | Oui | Oui (daemon custom) | **Non** (les agents perdent `git`) | **Non** |
 | **`git-acl` (`server` + `josh-proxy`)** | **Oui (à la volée)** | **Oui (`unapply` natif)** | **Oui (100 % `git`)** | **Oui (0 DB en open source)** |
 
-Comment la passerelle fabrique un filtre josh à partir des fichiers de droits, expliqué en cinq schémas : [`josh-filtres.html`](josh-filtres.html).
+Comment la passerelle fabrique un filtre josh à partir des fichiers de droits, expliqué en cinq schémas : [`josh-filtres.html`](../josh-filtres.html).
 
 ### Ce que `josh-proxy` (projet `josh-project/josh`) fournit déjà
 1. **Filtrage incrémental à la volée :** projection d'un sous-ensemble de chemins en vrai graphe Git sans jamais altérer le repo maître.
