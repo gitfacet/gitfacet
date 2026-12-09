@@ -6,15 +6,17 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 
 ## 1. Vue d'ensemble des opérations
 
-| Commande | Côté client | Côté serveur (`git-acl` serverless) | Poids réseau typique |
+| Commande | Côté client | Côté serveur (`server`) | Poids réseau typique |
 |---|---|---|---|
-| `git clone` | Standard (`--depth=1` en sandbox) ; jeton fourni à `git` par la CLI git-acl ou collé comme mot de passe | Identité établie par la brique d'identité (fournisseur `oidc` : OpenID Connect, « Se connecter avec Google », avec Google Workspace ; fournisseur `dev` en développement local seulement, voir `design.md` section 3 du MVP) → `birth_commit` → `upload-pack` filtré depuis GitHub | Quelques Mo en sandbox (1–2 s) |
+| `git clone` | Standard (`--depth=1` en sandbox) ; jeton OIDC obtenu via la CLI (découverte **RFC 9728** `/.well-known/oauth-protected-resource` → PKCE / Device Flow) et fourni à `git` par le credential helper scopé par URL, ou collé comme mot de passe | `auth` (`OidcAuthenticator` : JWT + JWKS → `Identity` + claims ; `401` avec `WWW-Authenticate: Basic`, `503` sans `WWW-Authenticate` si IdP injoignable) → `WorkspaceResolver` → `core` (`birth_commit`, 2 passes `@<H>`) → `JoshPool` (`josh-proxy` durci) | Quelques Mo en sandbox (1–2 s) |
 | `git add` / `commit` / `worktree` / `stash` | 100 % local, offline | Aucun appel | 0 o |
 | `git pull` (normal) | Standard (`pull.rebase true`) | `have G_old` → deltas filtrés | Quelques Ko (fast-forward) |
 | `git pull` (partage `T10`) | Standard | `G1..G9` intacts → envoie `G10` + blobs du dossier partagé | Taille du nouveau dossier (fast-forward) |
-| `git pull` (révocation `T15`) | `pull --rebase` + GC local sur poste durable | `have G9` (et `have G14` si instance chaude) → renvoie métadonnées `G10'..G15'` sans re-télécharger les blobs anciens | Quelques centaines d'octets (356 o mesurés, `tests/phase0/` scénario 08) si la période d'accès retirée est récente ; presque toute la vue, comme un clone neuf, si le dossier était lisible depuis le début (scénario 22) |
-| `git push` | Standard (direct sur `main` en Phase 1) | Contrôle des droits par la passerelle → `unapply` → retry sérialisé vers GitHub | Quelques Ko |
+| `git pull` (révocation `T15`) | `pull --rebase` + GC local sur poste durable | `have G9` (et `have G14` si le dossier `JoshPool` du workspace est chaud) → renvoie métadonnées `G10'..G15'` sans re-télécharger les blobs anciens | Quelques centaines d'octets (356 o mesurés, `tests/phase0/` scénario 08) si la période d'accès retirée est récente ; presque toute la vue, comme un clone neuf, si le dossier était lisible depuis le début (scénario 22) |
+| `git push` | Standard (direct sur `main` en Phase 1) | Contrôle des droits par `core` → `unapply` via `JoshPool` sur adresse épinglée `@<H>` | Quelques Ko |
 | `git merge` / `rebase` / `cherry-pick` | Standard (par branche distante pour le travail d'un collègue) | Projection des branches distantes dans l'espace de SHAs de l'utilisateur | Quelques Ko |
+
+> **CLI & assistant d'identifiants :** la CLI découvre le mode OIDC de n'importe quel serveur (managé Clerk ou custom OIDC) via `GET /.well-known/oauth-protected-resource`, configure `git` uniquement pour l'URL exacte enregistrée (`credential.<url>.helper`), n'efface le jeton que sur `HTTP 401` (`credential erase`), et le conserve sur `HTTP 503` (sans `WWW-Authenticate`). En dev/tests locaux, utiliser un faux IdP OIDC (`tests/idp/`) plutôt qu'un mode sans vérification. Architecture complète : [`docs/architecture-serveur.html`](architecture-serveur.html).
 
 ---
 
@@ -45,7 +47,7 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 
 #### A. Cas normal (nouveaux commits sur des fichiers autorisés)
 1. Le client négocie `have G_old` via Git Protocol v2 (`git-upload-pack`).
-2. Le conteneur serverless synchronise son `/tmp` depuis GitHub (instantané si chaud ; démarrage à froid visé < 5 s sur le MVP `skills`, voir le tableau de la Phase 0 dans `roadmap.md`) et renvoie les deltas filtrés depuis `G_old`.
+2. `WorkspaceResolver` identifie le dépôt du workspace et `JoshPool` réveille ou réutilise le worker `josh-proxy` dédié (dossier `/tmp/josh/default` en mono-tenant, ou `/cache/josh/<workspace_id>` conservé chaud sur disque en managé Railway après arrêt idle ; cache ACL `core` indexé par `(workspace_id, HEAD H)`), puis renvoie les deltas filtrés depuis `G_old`.
 3. **Fast-forward pur**, quelques Ko.
 
 #### B. Ajout d'un droit à `T10` (partage d'un dossier `hr/`)
@@ -58,8 +60,8 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 1. `birth_commit(u, hr/)` passe à `None`.
 2. Les commits `G10'..G15'` prennent de nouveaux SHAs (sans `hr/`), tandis que **`G1..G9` restent intacts**.
 3. **Pourquoi on NE re-télécharge PAS 2 Go :**
-   - `have G9` est toujours reconnu (même après un cold start serverless où `/tmp` est neuf !) → tout l'historique `T1..T9` est sauté.
-   - Si l'instance est chaude, `have G14` fait également reconnaître tous les blobs/arbres inchangés entre `T10` et `T15`.
+   - `have G9` est toujours reconnu (même après un redémarrage complet à vide) → tout l'historique `T1..T9` est sauté.
+   - Si le dossier du worker `JoshPool` (`<cache_dir>/<workspace_id>`) est chaud sur disque, `have G14` fait également reconnaître tous les blobs/arbres inchangés entre `T10` et `T15`.
    - Seuls les quelques objets commits + arbres racines `G10'..G15'` transitent (mesuré : 4 objets, 356 octets ; scénario 08).
    - Exception mesurée par le scénario 22 : quand le dossier retiré était lisible depuis le début de l'historique, aucun commit n'est commun avec l'ancienne copie, qui retélécharge presque toute sa vue, autant qu'un clone neuf (43 Mio, soit environ 45 Mo, sur un dépôt de 47 Mio, soit environ 50 Mo ; 1 Mio = 1 048 576 octets).
 4. **Côté poste durable :**
