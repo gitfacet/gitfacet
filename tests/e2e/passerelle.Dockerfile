@@ -1,4 +1,4 @@
-# Image de la passerelle Rust d'Étienne (server/), construite telle quelle pour le banc e2e.
+# Image de la passerelle Rust (server/), construite telle quelle pour le banc e2e.
 # Contexte de construction : server/ (voir compose.yaml). Aucun fichier de server/ n'est modifié.
 ARG RUST_TAG
 ARG RUST_DIGEST

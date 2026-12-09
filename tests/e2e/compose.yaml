@@ -29,8 +29,8 @@ services:
         APK_LIGHTTPD: ${APK_LIGHTTPD}
     image: gitacl-phase0-upstream:local
 
-  # josh-proxy durci, réglages identiques à tests/phase0 (voir son compose.yaml) : la passerelle
-  # d'Étienne n'en demande pas d'autre.
+  # josh-proxy durci, réglages identiques à tests/phase0 (voir son compose.yaml) et au mode
+  # d'emploi de server/ ; la passerelle vérifie ce durcissement au démarrage.
   josh:
     image: *josh-image
     environment:
@@ -46,7 +46,7 @@ services:
     depends_on:
       - upstream
 
-  # Passerelle d'Étienne, réglages par défaut sauf le dépôt et le jeton de service.
+  # Passerelle de server/, réglages par défaut sauf le dépôt et le jeton de service.
   passerelle:
     <<: *passerelle
     environment:
@@ -62,7 +62,7 @@ services:
       - josh
 
   # Comparaison seulement (scénario 09) : la même passerelle devant josh-proxy tel que livré,
-  # c'est-à-dire tel que le lance server/README.md.
+  # sans les trois réglages. Elle doit refuser de démarrer (code 2) dès que le dépôt existe.
   josh-vanilla:
     image: *josh-image
     environment:

@@ -47,10 +47,12 @@ up_push() { # up_push <dossier> [référence locale] [référence amont]
 }
 new_depot() { up_exec new-repo private depot; }
 
+# Attend la passerelle principale (josh vérifié durci, règles de la tête valides). La passerelle
+# de comparaison, devant josh non durci, n'est jamais prête : elle refuse de démarrer (09).
 wait_gateway() {
   local i
   for i in $(seq 1 120); do
-    curl -fs -o /dev/null "$GATEWAY/ready" && curl -fs -o /dev/null "$GATEWAY_VANILLA/ready" && return 0
+    curl -fs -o /dev/null "$GATEWAY/ready" && return 0
     sleep 0.5
   done
   echo "passerelle pas prête" >&2; "${COMPOSE[@]}" logs --tail 30 passerelle >&2; return 1
@@ -58,7 +60,7 @@ wait_gateway() {
 
 env_up() {
   echo "Démarrage de l'environnement ($PROJECT, josh-proxy $JOSH_TAG, passerelle Rust de server/)..."
-  "${COMPOSE[@]}" up -d --build --wait --quiet-pull >"$WORK/compose-up.log" 2>&1 || {
+  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" up -d --build --wait --quiet-pull >"$WORK/compose-up.log" 2>&1 || {
     cat "$WORK/compose-up.log" >&2; return 1; }
   resolve_ports
   # Jeu de données de référence, puis attente des passerelles (elles chargent les règles).
@@ -82,13 +84,71 @@ env_ensure() {
 # Recrée la passerelle (conteneur neuf, donc règles en mémoire et dépôt des règles effacés).
 gateway_restart() {
   "${COMPOSE[@]}" rm -sf passerelle >/dev/null 2>&1
-  "${COMPOSE[@]}" up -d --wait passerelle >/dev/null 2>&1
+  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" up -d --wait passerelle >/dev/null 2>&1
   resolve_ports
 }
 gw_logs() { "${COMPOSE[@]}" logs --no-color --no-log-prefix passerelle 2>/dev/null; }
 # Dernier filtre journalisé par la passerelle pour une identité.
 last_filter() { gw_logs | grep "user=$1 " | grep -o 'filter=[^ ]*' | tail -1 | cut -d= -f2-; }
-TTL=5   # GITACL_ACL_TTL_SECS par défaut de la passerelle
+
+# Relais HTTP local qui exécute une commande juste avant de transmettre la première demande
+# d'objets (POST git-upload-pack) d'un clone : fait bouger main au milieu d'une opération.
+# pause_proxy_start <commande> : exporte PAUSE_URL (même chemin que la passerelle) et PAUSE_LOG.
+pause_proxy_start() {
+  PAUSE_LOG="$WORK/pause-$$-$RANDOM.log"; : >"$PAUSE_LOG"
+  local pf="$PAUSE_LOG.port"; rm -f "$pf"
+  python3 -I "$E2E_DIR/lib/pause-proxy.py" "$GATEWAY" "$pf" "$1" 2>>"$PAUSE_LOG" &
+  PAUSE_PID=$!
+  local i; for i in $(seq 1 50); do [ -s "$pf" ] && break; sleep 0.1; done
+  PAUSE_PORT="$(cat "$pf")"
+  export PAUSE_LOG PAUSE_PID PAUSE_PORT
+}
+pause_url() { echo "http://$1:x@127.0.0.1:${PAUSE_PORT}/private/depot.git"; }
+pause_proxy_stop() { kill "$PAUSE_PID" 2>/dev/null; wait "$PAUSE_PID" 2>/dev/null; true; }
+
+# ---------------------------------------------------------------------------
+# Dépôt de démonstration réel. Le bundle est téléchargé une seule fois sur l'hôte,
+# puis réinjecté dans l'amont Docker sans appel réseau lors des réinitialisations.
+# ---------------------------------------------------------------------------
+DEMO_REPO_URL="${DEMO_REPO_URL:-https://github.com/etdej/git-acl-demo}"
+DEMO_REPO_REF="${DEMO_REPO_REF:-a98ef33}"
+
+ensure_demo_bundle() {
+  local cache_dir="$E2E_DIR/.cache" bundle="$E2E_DIR/.cache/demo-${DEMO_REPO_REF}.bundle"
+  local temporary
+  mkdir -p "$cache_dir"
+  if [ -s "$bundle" ] && git bundle verify "$bundle" >/dev/null 2>&1; then
+    return 0
+  fi
+  rm -f "$bundle"
+  temporary="$(mktemp -d "$cache_dir/.demo-fetch.XXXXXX")"
+  echo "Téléchargement initial du bundle $DEMO_REPO_URL@$DEMO_REPO_REF" >&2
+  if ! git clone --mirror "$DEMO_REPO_URL" "$temporary/mirror" >&2 ||
+    ! git -C "$temporary/mirror" rev-parse --verify "${DEMO_REPO_REF}^{commit}" >/dev/null 2>&1 ||
+    ! git -C "$temporary/mirror" bundle create "$temporary/demo.bundle" --all >/dev/null 2>&1; then
+    rm -rf "$temporary"
+    return 1
+  fi
+  mv "$temporary/demo.bundle" "$bundle"
+  rm -rf "$temporary"
+}
+
+setup_demo() {
+  local bundle="$E2E_DIR/.cache/demo-${DEMO_REPO_REF}.bundle"
+  ensure_demo_bundle || return 1
+  new_depot || return 1
+  "${COMPOSE[@]}" exec -T -u lighttpd upstream sh -c \
+    'cat >/tmp/demo.bundle && git -C /srv/private/depot.git fetch -q /tmp/demo.bundle refs/heads/main && sha=$(git -C /srv/private/depot.git rev-parse FETCH_HEAD) && git -C /srv/private/depot.git update-ref refs/heads/main "$sha" && git -C /srv/private/depot.git symbolic-ref HEAD refs/heads/main && rm -f /tmp/demo.bundle' \
+    <"$bundle" || return 1
+  DEMO_SHA="$(up_git rev-parse main)"
+  export DEMO_SHA
+}
+
+reset_demo() {
+  setup_demo || return 1
+  gateway_restart || return 1
+  wait_gateway
+}
 
 # ---------------------------------------------------------------------------
 # Jeu de données, au format que la passerelle lit réellement (docs/permissions-spec.md v2 :

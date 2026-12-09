@@ -1,12 +1,12 @@
 # Banc de bout en bout : la passerelle Rust devant josh-proxy
 
-Ce banc fait tourner la passerelle d'Étienne (`server/`, binaire `git-acl-gateway`), construite
+Ce banc fait tourner la passerelle de `server/` (binaire `git-acl-gateway`), construite
 telle quelle, devant `josh-proxy` durci et un vrai serveur Git amont. Les clients `git` ne
 parlent qu'à la passerelle, avec leur seul nom ; **aucun filtre n'est écrit dans les tests** :
 c'est la passerelle qui le calcule à partir des fichiers de droits du dépôt.
 
 ```bash
-tests/e2e/run.sh            # tous les scénarios (environ 4 minutes, + 1 minute de compilation la 1re fois)
+tests/e2e/run.sh            # tous les scénarios (environ 4 minutes, + 1 à 2 minutes de compilation la 1re fois)
 tests/e2e/run.sh 04 08      # seulement les scénarios cités
 tests/e2e/explorations.sh   # questions ouvertes sur josh (GraphQL, filtres, fraîcheur), sans passerelle
 ```
@@ -15,7 +15,8 @@ Code de sortie : 0 si toutes les propriétés DOIT TENIR tiennent ; 1 sinon ; 3 
 l'environnement ne démarre pas. `STRICT_OBSERVATIONS=1` rend aussi 4 quand une observation
 change. Les ÉCARTS à la spécification sont comptés à part et ne font jamais échouer.
 
-Prérequis : `bash`, `git`, `docker compose`, `curl`, `perl` (et `jq` pour `explorations.sh`).
+Prérequis : `bash`, `git`, `docker compose`, `curl`, `perl`, `python3` (relais du scénario 12)
+et `jq` pour `explorations.sh`.
 Tout ce que le banc démarre (projet Docker `gitacl-e2e`, dossiers sous `tests/e2e/.work/`)
 est détruit à la fin.
 
@@ -26,10 +27,10 @@ est détruit à la fin.
 | `upstream` | Serveur Git amont de `tests/phase0` (lighttpd + `git http-backend`), dépôt `private/depot`, compte de service `svc` | non |
 | `josh` | `josh-proxy` `r26.08.28` épinglé par empreinte, durci (trois réglages `uploadpack.*SHA1InWant` à faux) | non |
 | `passerelle` | Passerelle Rust compilée depuis `server/` (`passerelle.Dockerfile`, image Rust épinglée dans `versions.env`) | oui, `127.0.0.1`, port choisi par Docker |
-| `josh-vanilla`, `passerelle-vanilla` | Même passerelle devant josh tel que le lance `server/README.md`, pour le scénario 09 seulement | passerelle seulement |
+| `josh-vanilla`, `passerelle-vanilla` | Même passerelle devant josh tel que livré, sans les trois réglages, pour le scénario 09 seulement : la passerelle refuse d'y démarrer | passerelle seulement (tant qu'elle tourne) |
 
-La passerelle tourne avec ses réglages par défaut (cache des règles 5 s, branche `main`),
-sauf `GITACL_REPO=private/depot` et le jeton de service de l'amont.
+La passerelle tourne avec ses réglages par défaut (branche `main`), sauf
+`GITACL_REPO=private/depot` et le jeton de service de l'amont.
 
 ## Jeu de données
 
@@ -51,40 +52,49 @@ sauf `GITACL_REPO=private/depot` et le jeton de service de l'amont.
 - **OBSERVATION** : comportement constaté au-delà de ce qu'il promet, consigné avec sa valeur.
 - **ÉCART SPEC** : différence avec la spécification du MVP (`openspec/changes/mvp-phase-1/`), consignée telle quelle, jamais corrigée ni masquée.
 
-## Scénarios et résultats (9 décembre 2026)
+## Scénarios et résultats (9 décembre 2026, après les corrections de `server/`)
 
 | N° | Ce qui est vérifié | DOIT TENIR | Obs. | Écarts |
 |---|---|---|---|---|
 | 01 | Six identités : vue exacte, aucun objet caché, blob caché refusé par identifiant | 17/17 | 2/2 | 3 |
 | 02 | Identité absente ou vide → 401 ; inconnue → 403 ; mot de passe ignoré | 5/5 | 2/2 | 4 |
-| 03 | Fichier de droits invalide : anciennes règles gardées ; 503 seulement à froid | 4/4 | 2/2 | 1 |
-| 04 | Octroi puis restriction : appliqués après le délai du cache ; historique antérieur visible ; clone existant réécrit | 5/5 | 6/6 | 1 |
-| 05 | josh et l'amont non publiés ; filtre forgé → 404 ; toutes les branches et étiquettes servies, filtrées | 8/8 | 2/2 | 1 |
+| 03 | Fichier de droits invalide à la tête : 503 pour tous, `/ready` 503, motif journalisé ; reprise seule après correction | 13/13 | 0/0 | 0 |
+| 04 | Octroi puis restriction : appliqués dès la requête suivante ; historique antérieur visible ; clone existant réécrit | 5/5 | 5/5 | 1 |
+| 05 | josh et l'amont non publiés ; filtre ou commit forgé → 404 ; seules `HEAD` (→ `main`) et `main` annoncées, en v2 et v0 ; ni branche ni étiquette servie, même au super-admin | 19/19 | 0/0 | 0 |
 | 06 | Fetch sans changement : rien reçu ; coût du premier passage | 6/6 | 1/1 | 0 |
 | 07 | `git push` → 403, même super-admin ; amont inchangé | 6/6 | 0/0 | 0 |
-| 08 | Commit qui ajoute un secret et restreint le dossier : fuite pendant le cache | 0/0 | 2/2 | 1 |
-| 09 | josh non durci : blob et commit cachés servis par identifiant | 0/0 | 3/3 | 1 |
-| 10 | Séquence HTTP d'un clone (journaux passerelle et josh) | 3/3 | 2/2 | 0 |
+| 08 | Commit qui ajoute un secret et ferme son dossier : jamais servi avec les anciennes règles, même en clonant aussitôt (6 clones v2/v0, 1 fetch) | 7/7 | 0/0 | 0 |
+| 09 | Mode d'emploi de `server/` : josh durci partout ; passerelle devant josh non durci : refuse de démarrer | 8/8 | 1/1 | 0 |
+| 10 | Séquence HTTP d'un clone : toutes les requêtes vers josh épinglées sur la même tête | 5/5 | 1/1 | 0 |
+| 11 | Protocoles v2 et v0 : `ls-remote`, `clone`, `clone --depth 1`, `fetch`, `fetch --depth 1`, `pull`, demande compressée (gzip) | 20/20 | 0/0 | 0 |
+| 12 | `main` avance entre l'annonce et la demande d'objets d'un clone (v2, v0) ou d'un fetch : réussite avec la vue annoncée, rien au-delà de ses droits | 15/15 | 0/0 | 0 |
 
-Code de sortie 0. Douze écarts à la spécification, détaillés par chaque scénario.
+Code de sortie 0. Huit écarts à la spécification restent consignés (01, 02, 04) : identité,
+`@all`, `.org/`, agents, majuscules, barre finale des exclusions, coupure dans le temps.
+
+Avant les corrections (même date, passerelle du commit `574646b`) : 03 gardait les anciennes
+règles (4/4 tenues, mais l'écart était consigné) ; 05 annonçait toutes les branches et
+étiquettes ; 08 servait le secret pendant les 5 s du cache ; 09 servait un blob caché devant
+josh non durci ; 11 et 12 n'existaient pas. Douze écarts consignés au lieu de huit.
 
 ### Ce qu'il faut retenir
 
-1. **Fuite possible pendant 5 s (08).** Les règles viennent d'un `git fetch` séparé, gardé 5 s en cache ; la vue josh est calculée à la tête du moment, sans épinglage. Un commit qui ajoute un fichier et le restreint dans le même temps est servi avec les anciennes règles pendant ce délai.
-2. **Le mot de passe n'est pas lu (02).** L'identité est le nom d'utilisateur ; n'importe qui obtient la vue du super-admin en tapant `etienne`. Le plan le présente comme provisoire.
-3. **josh doit être durci (09).** Lancée comme le dit `server/README.md`, la passerelle sert un blob caché à qui connaît son identifiant. Durci (01), le même essai est refusé.
-4. **Règles invalides (03).** La passerelle garde les dernières règles valides au lieu de répondre 503 ; une restriction faite dans le même commit qu'une erreur de syntaxe ne s'applique donc pas.
-5. **Toutes les branches et étiquettes sont annoncées (05)**, filtrées ; la spécification n'annonce que `main`.
-6. **Pas de coupure dans le temps (04)** : après un octroi, tout l'historique du dossier devient visible ; le plan le reconnaît.
+1. **Un commit par requête (08, 10, 12).** La passerelle lit la tête H une fois par requête (interface de requêtes de josh), les règles de H par l'adresse épinglée `…@H:[::**/.permissions,::.org/].git`, et relaie vers `…@H<filtre>.git`. Un commit qui ajoute un fichier et ferme son dossier n'est jamais servi avec les règles d'avant, même en clonant aussitôt.
+2. **Une seule branche (05, 11).** La passerelle réécrit l'annonce de josh (`HEAD`, `refs/heads/_<H>`) en `HEAD` → `refs/heads/main` et `refs/heads/main` ; elle parle v0 à josh et au client, un client v2 se replie sur v0.
+3. **`main` qui bouge pendant un clone (12).** La demande d'objets est servie au commit annoncé à cette identité, avec ses règles : le clone réussit avec la vue annoncée ; le fetch suivant reçoit la nouvelle.
+4. **Règles invalides (03)** : 503 pour tous et `/ready` 503 jusqu'au commit qui les corrige ; plus de repli sur les règles d'avant.
+5. **josh durci (09)** : le mode d'emploi et le test de `server/` le durcissent ; la passerelle refuse de démarrer devant un josh qui annonce `allow-tip-sha1-in-want` ou `allow-reachable-sha1-in-want`.
+6. **Restent ouverts** : le mot de passe n'est pas lu (02) ; pas de coupure dans le temps (04) ; les écarts de format (01, 02).
 
 ### Séquence d'un clone (scénario 10)
 
 1. Client → passerelle : `GET /private/depot.git/info/refs?service=git-upload-pack`.
-2. Si le cache des règles a expiré, passerelle → josh : `git fetch` de `…/private/depot.git:[::**/.permissions,::.org/].git` (un `GET …/info/refs`, puis un `POST …/git-upload-pack` seulement si les règles ont changé).
-3. Passerelle → josh : `GET /private/depot.git<filtre>.git/info/refs`, filtre calculé pour l'identité (ex. alice : `:/:exclude[::rh/direction/]`).
-4. Client → passerelle → josh : `POST /private/depot.git<filtre>.git/git-upload-pack`. josh répond en protocole v0 : une seule négociation.
+2. Passerelle → josh : `POST /~/graphql/private/depot.git` (`{ rev(at:"refs/heads/main") { hash } }`) : tête H.
+3. Si les règles de H ne sont pas en mémoire, passerelle → josh : `git fetch` de `…/private/depot.git@H:[::**/.permissions,::.org/].git` (`GET …/info/refs`, puis `POST …/git-upload-pack`).
+4. Passerelle → josh : `GET /private/depot.git@H<filtre>.git/info/refs` ; l'annonce est réécrite (`HEAD` → `main`).
+5. Client → passerelle → josh : `POST /private/depot.git@H<filtre>.git/git-upload-pack`, au H annoncé à cette identité (sans relire la tête).
 
-Chaque requête vers josh déclenche une récupération de l'amont par josh (3 pendant ce clone).
+Coût mesuré (06, petit dépôt) : `git ls-remote` 44 ms en médiane quand les règles de la tête sont en mémoire, 68 ms quand la tête vient de changer (règles relues). Avant : 28 à 35 ms en cache, 37 à 65 ms à la relecture.
 
 ## Explorations (`explorations.sh`)
 
@@ -97,7 +107,7 @@ josh publié sur `127.0.0.1` seulement pour ce script (`compose.explore.yaml`).
 | c. Ce que lit GraphQL (`/~/graphql/<dépôt>`) | Texte d'un fichier à une révision, avec ou sans filtre ; liste des fichiers ; historique avec identifiants d'origine (`rev(original:true)`, `limit` obligatoire, sinon une seule entrée) ; fichiers modifiés (un renommage = suppression + ajout du même blob). `rev(at:"<commit>")` échoue sur un commit que josh n'a pas encore vu ; `at:"refs/heads/main"` marche. |
 | d. Fraîcheur | Chaque requête GraphQL et chaque `info/refs` déclenche une récupération de l'amont (aucun intervalle minimum) ; aucune récupération sans requête. Un commit poussé dans l'amont est vu à la requête suivante. |
 | e. Historique des droits avec identifiants d'origine | Une seule requête GraphQL : `rev(at:"refs/heads/main") { rev(filter:":[::.org/,::**/.permissions]") { history(limit:N) { rev(original:true){hash parents{hash}} files{path text} } } }`. Identifiants identiques à `git log -- .org .permissions '*.permissions'` dans l'amont. |
-| f. Coût du premier passage | GraphQL : 64 ms à froid, 28 ms ensuite (petit) ; 420 ms puis 30 ms (gonflé). Clone de la vue des droits : 0,11 à 0,18 s. Fetch sans changement : 0,05 s. Passerelle (06) : `ls-remote` 35 ms en cache, 65 ms quand les règles sont relues. |
+| f. Coût du premier passage | GraphQL : 64 ms à froid, 28 ms ensuite (petit) ; 420 ms puis 30 ms (gonflé). Clone de la vue des droits : 0,11 à 0,18 s. Fetch sans changement : 0,05 s. Passerelle (06) : voir « Séquence d'un clone ». |
 
 ## Fichiers
 
@@ -105,6 +115,7 @@ josh publié sur `127.0.0.1` seulement pour ce script (`compose.explore.yaml`).
 |---|---|
 | `compose.yaml`, `compose.explore.yaml` | Services du banc ; surcharge qui publie josh pour les explorations |
 | `passerelle.Dockerfile`, `versions.env` | Construction de la passerelle depuis `server/` avec une image Rust épinglée |
-| `lib/e2e.sh` | Démarrage, jeu de données, écriture dans l'amont, journaux, `ecart` ; réutilise `tests/phase0/lib/common.sh` |
+| `lib/e2e.sh` | Démarrage, jeu de données, écriture dans l'amont, journaux, `ecart`, relais du scénario 12 ; réutilise `tests/phase0/lib/common.sh` |
+| `lib/pause-proxy.py` | Relais HTTP local qui retient la première demande d'objets d'un clone le temps d'écrire un commit dans l'amont (scénario 12) |
 | `scenarios/NN-*.sh` | Un scénario par fichier, lançable seul |
 | `run.sh` | Lance les scénarios et affiche le tableau des résultats |
