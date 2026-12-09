@@ -13,6 +13,7 @@ ARG JOSH_DIGEST=sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786
 
 # --- Construction : binaire musl statique-compatible avec l'Alpine de l'image josh. ---
 FROM rust:${RUST_TAG}@${RUST_DIGEST} AS build
+# Étape de construction seulement (jamais dans l'image finale) : en-têtes musl pour ring.
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY server/ ./
@@ -23,15 +24,20 @@ RUN cargo build --release --locked -p git-acl-gateway
 # s6 (/init, lancé en root) : entrypoint.sh démarre josh-proxy directement en tant que git. ---
 FROM joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
 
-COPY --from=build /src/target/release/git-acl-gateway /usr/local/bin/git-acl-gateway
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/git-acl-gateway /usr/local/bin/entrypoint.sh \
- && install -d -o git -g git -m 0750 /tmp/git-acl /tmp/josh-data
+COPY --from=build --chmod=0755 /src/target/release/git-acl-gateway /usr/local/bin/git-acl-gateway
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+# Paquets Alpine de l'image josh mis à niveau (failles corrigées depuis sa publication, porte
+# security-image) ; puis aucun binaire ne doit pouvoir changer d'identité (SEC-23) ; dossiers de
+# travail privés.
+RUN apk upgrade --no-cache \
+ && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
+ && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /tmp/josh-data
 
 LABEL org.opencontainers.image.title="git-acl" \
       org.opencontainers.image.description="Passerelle git-acl + josh-proxy durci (image privée)"
 
-USER git
+# Utilisateur non-root git de l'image josh, en numérique (contrôlable sans /etc/passwd).
+USER 2001:2001
 WORKDIR /home/git
 # RUST_LOG vaut pour la passerelle et pour josh-proxy (qui, sans elle, journalise tout en TRACE).
 ENV HOME=/home/git \
@@ -39,4 +45,7 @@ ENV HOME=/home/git \
     RUST_LOG=info \
     NO_COLOR=1
 EXPOSE 8080
+# Vivant seulement (/healthz) : un josh en panne ne doit pas faire redémarrer en boucle.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \
+  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

@@ -25,8 +25,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use acl::push_policy::{
     self, check_push, needs_text, render_refusals, Change, Code, Entry, PushCommit, PushContext,
@@ -39,11 +39,13 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::acl_store::RulesSource;
-use crate::pktline::{self, ReceiveRequest};
+use crate::gitcmd::{self, Input};
+use crate::pktline;
 use crate::proxy::{
     bad_gateway, current_head, filter_at, no_store, pinned_advertisement, text, unavailable, App,
     JOSH_HARDENED,
 };
+use crate::secret::Secret;
 
 /// Filtre josh neutre : le dépôt amont tel quel.
 const UNFILTERED: &str = ":/";
@@ -126,6 +128,35 @@ impl Outcome {
     }
 }
 
+/// Délai d'inactivité maximal entre deux blocs du corps d'un push.
+const BODY_IDLE: Duration = Duration::from_secs(30);
+/// Débit minimal moyen d'un corps de push après [`BODY_IDLE`] (connexions lentes, SEC-05).
+const MIN_BODY_RATE: u64 = 1024;
+/// Corps lu au plus pour une identité sans aucun droit d'écriture : de quoi rendre le motif
+/// par chemin d'un petit push, jamais une bombe de décompression (SEC-04).
+const NO_WRITE_BODY_CAP: u64 = 4 << 20;
+/// Refus unique d'un paquet invalide ou incomplet (SEC-03) : même message quel que soit
+/// l'objet manquant, sans identifiant.
+const BAD_PACK: &str = "paquet incomplet ou objet Git invalide";
+const TOO_MANY: &str = "trop de pushs, réessayez dans une minute";
+
+/// Résumé journalisable d'un refus d'écriture : les lignes « response status » que josh ajoute,
+/// sans le corps de la réponse de l'amont (texte libre, éventuellement sensible).
+fn upstream_summary(err: &str) -> String {
+    let statuses: Vec<&str> = err
+        .lines()
+        .filter_map(|l| {
+            let i = l.find("response status:")?;
+            Some(l[i + "response status:".len()..].trim())
+        })
+        .collect();
+    if statuses.is_empty() {
+        "git push a échoué (détail de l'amont non journalisé)".to_string()
+    } else {
+        format!("statut amont {}", statuses.join(", "))
+    }
+}
+
 /// `POST git-receive-pack`.
 pub async fn receive<S: RulesSource>(
     app: &App<S>,
@@ -137,34 +168,121 @@ pub async fn receive<S: RulesSource>(
         return unavailable();
     }
     let branch_ref = format!("refs/heads/{}", app.cfg.branch);
-    let max_push = usize::try_from(app.cfg.max_push_bytes).unwrap_or(usize::MAX);
+    let limit = app.cfg.max_push_bytes.saturating_add(COMMANDS_SLACK as u64);
     let (parts, body) = req.into_parts();
-    let encoding = parts
+    // (a) Taille annoncée, avant toute lecture.
+    let declared = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if declared.is_some_and(|n| n > limit) {
+        tracing::info!(%user, "push trop gros (taille annoncée)");
+        return too_big(&branch_ref);
+    }
+    let gzip = match parts
         .headers
         .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let raw = match axum::body::to_bytes(body, max_push.saturating_add(COMMANDS_SLACK)).await {
-        Ok(b) => b,
-        Err(_) => {
+        .map(|v| v.to_str().unwrap_or("?").trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("identity") => false,
+        Some("gzip") | Some("x-gzip") => true,
+        Some(_) => return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible"),
+    };
+    // (b) Droits d'écriture à H, avant de lire le corps.
+    let head = match current_head(app).await {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let may_write = match app.store.rules_at(&head).await {
+        Ok(acl) => acl.may_write_somewhere(user),
+        Err(e) => {
+            tracing::error!(%user, %head, "push : {e}");
+            return unavailable();
+        }
+    };
+    // (c) Permis de traitement, sans attente.
+    let Some(_permit) = app.limits.try_push() else {
+        tracing::info!(%user, "push refusé : trop de pushs en cours");
+        let mut r = text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "git-acl : trop de pushs en cours, réessayez",
+        );
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, "5".parse().unwrap());
+        return r;
+    };
+    let work = match Work::new(&app.cfg.state_dir, app.cfg.upstream_auth.clone()).await {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!(%user, "push impossible : {e:#}");
+            return bad_gateway();
+        }
+    };
+    let cap = if may_write {
+        limit
+    } else {
+        limit.min(NO_WRITE_BODY_CAP)
+    };
+    let refuse_no_write = |branch_ref: &str| {
+        text(
+            StatusCode::FORBIDDEN,
+            &Refusal::new(branch_ref, Code::NonAutorise).line(),
+        )
+    };
+    let raw_path = work.dir.join("incoming");
+    match read_body_to_file(body, &raw_path, cap).await {
+        Ok(()) => {}
+        Err(BodyError::TooBig) if !may_write => {
+            tracing::info!(%user, "push refusé : aucun droit d'écriture (corps non lu)");
+            return refuse_no_write(&branch_ref);
+        }
+        Err(BodyError::TooBig) => {
             tracing::info!(%user, "push trop gros");
             return too_big(&branch_ref);
         }
-    };
-    let plain = match pktline::decode_body(
-        &raw,
-        encoding.as_deref(),
-        max_push.saturating_add(COMMANDS_SLACK),
-    ) {
-        Ok(b) => b,
-        Err(pktline::PktError::TooLarge) => return too_big(&branch_ref),
-        Err(e) => {
-            tracing::info!(%user, "push illisible : {e}");
+        Err(BodyError::Io(e)) => {
+            tracing::info!(%user, "push interrompu : {e}");
             return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible");
         }
+    }
+    let plain_path = if gzip {
+        let plain = work.dir.join("incoming.plain");
+        let (src, dst) = (raw_path.clone(), plain.clone());
+        match tokio::task::spawn_blocking(move || gunzip_file(&src, &dst, cap)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(BodyError::TooBig)) if !may_write => return refuse_no_write(&branch_ref),
+            Ok(Err(BodyError::TooBig)) => return too_big(&branch_ref),
+            Ok(Err(BodyError::Io(e))) => {
+                tracing::info!(%user, "push illisible : {e}");
+                return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible");
+            }
+            Err(e) => {
+                tracing::error!(%user, "décompression impossible : {e}");
+                return bad_gateway();
+            }
+        }
+        let _ = std::fs::remove_file(&raw_path);
+        plain
+    } else {
+        raw_path
     };
-    drop(raw);
-    if plain.as_slice() == b"0000" {
+    let total = match std::fs::metadata(&plain_path) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            tracing::error!(%user, "corps du push illisible : {e}");
+            return bad_gateway();
+        }
+    };
+    let head_bytes = match read_head(&plain_path, COMMANDS_SLACK) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(%user, "corps du push illisible : {e}");
+            return bad_gateway();
+        }
+    };
+    if head_bytes.as_slice() == b"0000" && total == 4 {
         // Sonde de git avant un gros envoi (corps « 0000 ») : vérifie seulement l'accès.
         return no_store(
             Response::builder()
@@ -177,19 +295,25 @@ pub async fn receive<S: RulesSource>(
                 .unwrap(),
         );
     }
-    let request = match pktline::parse_receive_request(&plain) {
+    let request = match pktline::parse_receive_request(&head_bytes) {
         Ok(r) => r,
         Err(e) => {
             tracing::info!(%user, "push illisible : {e}");
             return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible");
         }
     };
+    let offset = (head_bytes.len() - request.pack.len()) as u64;
+    let pack = PackFile {
+        path: plain_path,
+        offset,
+        len: total - offset,
+    };
     let outcome = Outcome {
         sideband: request.has_cap("side-band-64k"),
         report: request.has_cap("report-status"),
         refs: request.commands.iter().map(|c| c.name.clone()).collect(),
     };
-    if request.pack.len() as u64 > app.cfg.max_push_bytes {
+    if pack.len > app.cfg.max_push_bytes {
         let refs: Vec<Refusal> = request
             .commands
             .iter()
@@ -217,8 +341,13 @@ pub async fn receive<S: RulesSource>(
         // Deux commandes sur la même référence.
         return outcome.respond(&[Refusal::new(branch_ref, Code::Branche)]);
     }
+    // Limite par identité (SEC-15), comptée avant tout travail git.
+    if !app.limits.allow_push(user) {
+        tracing::info!(%user, "push refusé : limite de débit");
+        return outcome.respond(&[Refusal::with(branch_ref, Code::Debit, TOO_MANY)]);
+    }
 
-    match run_push(app, user, &command, &request).await {
+    match run_push(app, user, &command, work, &pack).await {
         Ok(Verdict::Accepted { head, new }) => {
             tracing::info!(%user, base = %head, commit = %new, "push accepté");
             outcome.respond(&[])
@@ -233,6 +362,100 @@ pub async fn receive<S: RulesSource>(
             bad_gateway()
         }
     }
+}
+
+/// Paquet reçu, dans un fichier du dépôt temporaire.
+struct PackFile {
+    path: PathBuf,
+    offset: u64,
+    len: u64,
+}
+
+impl PackFile {
+    fn open(&self) -> Result<std::fs::File> {
+        use std::io::{Seek, SeekFrom};
+        let mut f = std::fs::File::open(&self.path)?;
+        f.seek(SeekFrom::Start(self.offset))?;
+        Ok(f)
+    }
+}
+
+enum BodyError {
+    TooBig,
+    Io(String),
+}
+
+/// Corps lu en flux vers `path` (0600), au plus `cap` octets ; coupé après [`BODY_IDLE`] sans
+/// données ou si le débit moyen tombe sous [`MIN_BODY_RATE`].
+async fn read_body_to_file(body: Body, path: &Path, cap: u64) -> Result<(), BodyError> {
+    use http_body_util::BodyExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| BodyError::Io(e.to_string()))?;
+    let mut file = tokio::fs::File::from_std(file);
+    let mut body = body;
+    let started = std::time::Instant::now();
+    let mut written: u64 = 0;
+    loop {
+        let frame = match tokio::time::timeout(BODY_IDLE, body.frame()).await {
+            Err(_) => return Err(BodyError::Io("corps inactif".into())),
+            Ok(None) => break,
+            Ok(Some(Err(e))) => return Err(BodyError::Io(e.to_string())),
+            Ok(Some(Ok(f))) => f,
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        written += data.len() as u64;
+        if written > cap {
+            return Err(BodyError::TooBig);
+        }
+        file.write_all(&data)
+            .await
+            .map_err(|e| BodyError::Io(e.to_string()))?;
+        let elapsed = started.elapsed();
+        if elapsed > BODY_IDLE && written < MIN_BODY_RATE * elapsed.as_secs() {
+            return Err(BodyError::Io("corps trop lent".into()));
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| BodyError::Io(e.to_string()))?;
+    Ok(())
+}
+
+/// Décompression gzip en flux de `src` vers `dst`, au plus `cap` octets décompressés.
+fn gunzip_file(src: &Path, dst: &Path, cap: u64) -> Result<(), BodyError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let io = |e: std::io::Error| BodyError::Io(e.to_string());
+    let input = std::fs::File::open(src).map_err(io)?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)
+        .map_err(io)?;
+    let mut dec = flate2::read::GzDecoder::new(std::io::BufReader::new(input)).take(cap + 1);
+    let n = std::io::copy(&mut dec, &mut out).map_err(io)?;
+    if n > cap {
+        return Err(BodyError::TooBig);
+    }
+    Ok(())
+}
+
+/// Début du fichier (commandes du push), au plus `max` octets.
+fn read_head(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(max as u64)
+        .read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 fn codes(r: &[Refusal]) -> String {
@@ -259,7 +482,8 @@ async fn run_push<S: RulesSource>(
     app: &App<S>,
     user: &str,
     cmd: &pktline::RefCommand,
-    request: &ReceiveRequest<'_>,
+    work: Work,
+    pack: &PackFile,
 ) -> Result<Verdict> {
     let branch_ref = cmd.name.clone();
     let refuse = |code: Code| {
@@ -300,8 +524,8 @@ async fn run_push<S: RulesSource>(
         }
     };
 
-    // 3. Dépôt temporaire.
-    let work = Work::new(&app.cfg.state_dir, app.cfg.upstream_auth.clone()).await?;
+    // 3. Dépôt temporaire (créé avant la lecture du corps) : vue de l'identité et objets
+    // poussés seulement, jamais H non filtré.
     let pinned = git_url(&app.cfg.josh_pinned_url(&head, &filter));
 
     // 4. Vue de l'identité à H.
@@ -334,12 +558,27 @@ async fn run_push<S: RulesSource>(
         return refuse(Code::AvanceRapide);
     }
 
-    // 6. Paquet reçu.
-    if !request.pack.is_empty() {
-        work.index_pack(request.pack).await?;
+    // 6. Paquet reçu : objets valides (`--strict`), taille bornée, puis tout ce que le nouveau
+    // commit référence doit être présent (SEC-03).
+    let bad_pack = || {
+        Ok(Verdict::Refused(vec![Refusal::with(
+            branch_ref.clone(),
+            Code::Format,
+            BAD_PACK,
+        )]))
+    };
+    if pack.len > 0 {
+        if let Err(e) = work.index_pack(pack, app.cfg.max_push_bytes).await {
+            tracing::info!(%user, "paquet refusé : {e:#}");
+            return bad_pack();
+        }
     }
     if work.object_type(&cmd.new).await.as_deref() != Some("commit") {
         return refuse(Code::AvanceRapide);
+    }
+    if !work.is_complete(&cmd.new, base.as_deref()).await? {
+        tracing::info!(%user, "paquet refusé : objets manquants");
+        return bad_pack();
     }
 
     // 7. Descendance et historique linéaire.
@@ -397,7 +636,24 @@ async fn run_push<S: RulesSource>(
         return Ok(Verdict::Refused(refusals));
     }
 
-    // 9. Rejeu sur H, puis écriture par josh sans filtre, épinglée sur H.
+    // 9. Rejeu sur H dans un second dépôt (SEC-03) : H non filtré n'entre jamais dans le
+    // premier. Garde-fou : chaque objet rejoué est présent dans le premier dépôt (vue de
+    // l'identité + objets poussés, complet d'après l'étape 6).
+    let replayed: Vec<&str> = pushed
+        .iter()
+        .flat_map(|c| &c.changes)
+        .filter_map(|c| c.new.as_ref())
+        .filter(|e| e.mode != MODE_GITLINK)
+        .map(|e| e.oid.as_str())
+        .collect();
+    if !work.all_present(&replayed).await? {
+        bail!("objet rejoué absent du dépôt du push : rien n'est écrit");
+    }
+    let replay = Work::new(&app.cfg.state_dir, app.cfg.upstream_auth.clone()).await?;
+    replay.borrow_objects_of(&work)?;
+    // Le premier dépôt reste en vie : le second emprunte ses objets.
+    let _first = work;
+    let work = replay;
     let upstream = git_url(&app.cfg.josh_pinned_url(&head, UNFILTERED));
     let refspec = format!("+refs/heads/_{head}:refs/heads/amont");
     work.run(&[
@@ -417,8 +673,9 @@ async fn run_push<S: RulesSource>(
         .run(&["push", "--quiet", "--no-verify", &upstream, &target])
         .await;
     if let Err(e) = &written {
-        // Le message de josh ou de l'amont reste au journal, jamais transmis au client.
-        tracing::warn!(%user, %head, "écriture refusée par josh : {e:#}");
+        // Jamais transmis au client ; au journal, seulement les codes HTTP rapportés par josh :
+        // le corps de la réponse de l'amont est un texte libre (T-FUITE-04, SEC-25).
+        tracing::warn!(%user, %head, "écriture refusée par josh : {}", upstream_summary(&format!("{e:#}")));
     }
 
     // 10. Relecture de la tête.
@@ -501,7 +758,7 @@ static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Dépôt nu temporaire d'un push, supprimé à la fin.
 struct Work {
     dir: PathBuf,
-    upstream_auth: Option<String>,
+    upstream_auth: Option<Secret>,
 }
 
 impl Drop for Work {
@@ -511,14 +768,10 @@ impl Drop for Work {
 }
 
 impl Work {
-    async fn new(state_dir: &Path, upstream_auth: Option<String>) -> Result<Self> {
+    async fn new(state_dir: &Path, upstream_auth: Option<Secret>) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let root = state_dir.join("pushes");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&root)
-            .with_context(|| format!("création de {}", root.display()))?;
+        crate::config::private_dir(&root)?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -538,99 +791,40 @@ impl Work {
         Ok(work)
     }
 
-    /// `git` isolé : aucune configuration globale ou système (ni option de push, ni aide aux
-    /// identifiants), identifiants de service par l'environnement, jamais dans les arguments.
+    /// `git` isolé (gitcmd) : environnement vidé, aucune configuration globale ou système,
+    /// identifiants de service par l'environnement, jamais dans les arguments.
     fn git(&self) -> Command {
-        let mut c = Command::new("git");
-        c.arg("--git-dir").arg(&self.dir);
-        c.env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE");
-        let mut config = vec![
-            ("gc.auto".to_string(), "0".to_string()),
-            ("core.hooksPath".to_string(), "/dev/null".to_string()),
-            ("receive.autogc".to_string(), "false".to_string()),
-        ];
-        if let Some(auth) = &self.upstream_auth {
-            config.push(("http.extraHeader".into(), format!("Authorization: {auth}")));
-        }
-        c.env("GIT_CONFIG_COUNT", config.len().to_string());
-        for (i, (k, v)) in config.into_iter().enumerate() {
-            c.env(format!("GIT_CONFIG_KEY_{i}"), k)
-                .env(format!("GIT_CONFIG_VALUE_{i}"), v);
-        }
-        c.stdin(Stdio::null());
-        c
+        gitcmd::git_command(&self.dir, self.upstream_auth.as_ref())
     }
 
     async fn run(&self, args: &[&str]) -> Result<String> {
-        let out = self.git().args(args).output().await?;
-        if !out.status.success() {
-            bail!(
-                "git {} a échoué : {}",
-                args.first().unwrap_or(&""),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        String::from_utf8(out.stdout).context("sortie git non UTF-8")
+        let out = gitcmd::run(self.git().args(args), Input::None).await?;
+        String::from_utf8(out).context("sortie git non UTF-8")
     }
 
     async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
-        let mut child = self
-            .git()
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdin = child.stdin.take().context("entrée de git")?;
-        let input = input.to_vec();
-        let writer = tokio::spawn(async move {
-            let r = stdin.write_all(&input).await;
-            drop(stdin);
-            r
-        });
-        let out = child.wait_with_output().await?;
-        let _ = writer.await;
-        if !out.status.success() {
-            bail!(
-                "git {} a échoué : {}",
-                args.first().unwrap_or(&""),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(out.stdout)
+        gitcmd::run(self.git().args(args), Input::Bytes(input)).await
     }
 
     /// `git` avec l'index temporaire du rejeu.
     async fn run_index(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
-        let mut child = self
-            .git()
-            .env("GIT_INDEX_FILE", self.dir.join("index-rejeu"))
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdin = child.stdin.take().context("entrée de git")?;
-        let input = input.to_vec();
-        let writer = tokio::spawn(async move {
-            let r = stdin.write_all(&input).await;
-            drop(stdin);
-            r
-        });
-        let out = child.wait_with_output().await?;
-        let _ = writer.await;
-        if !out.status.success() {
-            bail!(
-                "git {} a échoué : {}",
-                args.first().unwrap_or(&""),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(out.stdout)
+        let mut cmd = self.git();
+        cmd.env("GIT_INDEX_FILE", self.dir.join("index-rejeu"))
+            .args(args);
+        gitcmd::run(&mut cmd, Input::Bytes(input)).await
+    }
+
+    /// Le second dépôt lit les objets du premier (`objects/info/alternates`), sans transfert
+    /// ni protocole `file` (SEC-21).
+    fn borrow_objects_of(&self, other: &Work) -> Result<()> {
+        let objects = other.dir.join("objects");
+        let mut line = objects
+            .to_str()
+            .context("chemin du dépôt temporaire non UTF-8")?
+            .to_string();
+        line.push('\n');
+        std::fs::write(self.dir.join("objects/info/alternates"), line)?;
+        Ok(())
     }
 
     /// Rejoue les commits poussés sur l'arbre complet de `head` : chaque commit garde ses
@@ -685,11 +879,44 @@ impl Work {
         Ok(parent)
     }
 
-    async fn index_pack(&self, pack: &[u8]) -> Result<()> {
-        self.run_bytes(&["index-pack", "--stdin", "--fix-thin"], pack)
-            .await
-            .context("paquet reçu illisible")?;
+    /// Lecture du paquet reçu : objets contrôlés (`--strict`, liens compris), taille bornée.
+    async fn index_pack(&self, pack: &PackFile, max_bytes: u64) -> Result<()> {
+        let max = format!("--max-input-size={max_bytes}");
+        let file = pack.open()?;
+        gitcmd::run(
+            self.git()
+                .args(["index-pack", "--stdin", "--fix-thin", "--strict", &max]),
+            Input::File(file),
+        )
+        .await
+        .context("paquet reçu illisible")?;
         Ok(())
+    }
+
+    /// Tout objet atteignable depuis `new` (hors vue `base`) est présent (SEC-03).
+    async fn is_complete(&self, new: &str, base: Option<&str>) -> Result<bool> {
+        let not_base = base.map(|b| format!("^{b}"));
+        let mut args = vec!["rev-list", "--objects", "--missing=print", new];
+        if let Some(nb) = &not_base {
+            args.push(nb);
+        }
+        let out = gitcmd::output(self.git().args(&args), Input::None).await?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        Ok(!out
+            .stdout
+            .split(|b| *b == b'\n')
+            .any(|l| l.first() == Some(&b'?')))
+    }
+
+    /// Tous ces objets sont présents dans ce dépôt (sans emprunt).
+    async fn all_present(&self, oids: &[&str]) -> Result<bool> {
+        if oids.is_empty() {
+            return Ok(true);
+        }
+        let sizes = self.sizes(oids).await;
+        Ok(sizes.is_ok_and(|s| oids.iter().all(|o| s.contains_key(*o))))
     }
 
     async fn object_type(&self, id: &str) -> Option<String> {
@@ -700,14 +927,12 @@ impl Work {
     }
 
     async fn is_ancestor(&self, a: &str, b: &str) -> Result<bool> {
-        let st = self
-            .git()
-            .args(["merge-base", "--is-ancestor", a, b])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await?;
-        match st.code() {
+        let out = gitcmd::output(
+            self.git().args(["merge-base", "--is-ancestor", a, b]),
+            Input::None,
+        )
+        .await?;
+        match out.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => bail!("git merge-base a échoué"),
@@ -771,7 +996,12 @@ impl Work {
         if mode == 0 {
             return Ok(None);
         }
-        let size = sizes.get(oid).copied().unwrap_or(0);
+        // Échec fermé : un objet sans taille connue est un objet absent.
+        let size = match sizes.get(oid) {
+            Some(n) => *n,
+            None if mode == MODE_GITLINK => 0,
+            None => bail!("objet absent du paquet"),
+        };
         let text = match text_of {
             Some(path)
                 if needs_text(path) && mode != MODE_GITLINK && size <= MAX_RIGHTS_FILE_BYTES =>
@@ -803,12 +1033,14 @@ impl Work {
             .run_bytes(&["cat-file", "--batch-check"], input.as_bytes())
             .await?;
         for line in String::from_utf8_lossy(&out).lines() {
-            // "<oid> <type> <taille>" ou "<oid> missing"
+            // "<oid> <type> <taille>" ; "<oid> missing" : échec fermé.
             let mut f = line.split(' ');
-            if let (Some(oid), Some(_), Some(size)) = (f.next(), f.next(), f.next()) {
-                if let Ok(n) = size.parse() {
+            match (f.next(), f.next(), f.next()) {
+                (Some(oid), Some(_), Some(size)) => {
+                    let n = size.parse().context("taille illisible")?;
                     sizes.insert(oid.to_string(), n);
                 }
+                _ => bail!("objet absent du paquet"),
             }
         }
         Ok(sizes)
@@ -917,6 +1149,16 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_body_is_not_logged() {
+        let err = "git push --quiet a échoué : remote: josh-proxy: pre-receive hook\n\
+                   remote: upstream: response status: 500 Internal Server Error\n\
+                   remote: upstream: response body:\nremote: remote: refusé: SECRET-X\n";
+        let s = upstream_summary(err);
+        assert_eq!(s, "statut amont 500 Internal Server Error");
+        assert!(!upstream_summary("remote: SECRET-X").contains("SECRET"));
+    }
 
     #[test]
     fn git_url_encodes_filter_characters() {
@@ -1079,7 +1321,7 @@ mod tests {
     async fn work_dir_is_private_and_removed() {
         use std::os::unix::fs::PermissionsExt;
         let state = std::env::temp_dir().join(format!("git-acl-test-{}", std::process::id()));
-        let work = Work::new(&state, Some("Basic secret".into()))
+        let work = Work::new(&state, Some(Secret::new("Basic secret")))
             .await
             .unwrap();
         let dir = work.dir.clone();

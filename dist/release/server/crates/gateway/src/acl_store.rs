@@ -25,6 +25,8 @@ use anyhow::{bail, Context, Result};
 use tokio::process::Command;
 
 use crate::config::Config;
+use crate::gitcmd::{self, Input};
+use crate::secret::{loggable, Secret};
 
 /// Nombre de commits dont les règles sont gardées en mémoire.
 const HEADS_KEPT: usize = 256;
@@ -297,7 +299,12 @@ pub(crate) struct Limits {
     pub rights_log: usize,
     pub chain_page: usize,
     pub chain_walk: usize,
+    /// Attente maximale du verrou de lecture des règles (SEC-05) : au-delà, 503.
+    pub loading_wait: std::time::Duration,
 }
+
+/// Attente maximale par défaut du verrou de lecture : une commande git plus une marge.
+pub const LOADING_WAIT: std::time::Duration = std::time::Duration::from_secs(150);
 
 impl<S: RulesSource> AclStore<S> {
     pub fn with_source(source: S) -> Self {
@@ -314,11 +321,19 @@ impl<S: RulesSource> AclStore<S> {
                 rights_log: MAX_RIGHTS_LOG,
                 chain_page: CHAIN_PAGE,
                 chain_walk: MAX_CHAIN_WALK,
+                loading_wait: LOADING_WAIT,
             },
         }
     }
 
     /// Tête actuelle, lue par josh à chaque appel.
+    /// Verrou de lecture, attendu au plus `loading_wait` (jamais une attente sans fin).
+    async fn lock_loading(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, RulesError> {
+        tokio::time::timeout(self.limits.loading_wait, self.loading.lock())
+            .await
+            .map_err(|_| RulesError::Unavailable("lecture des règles trop longue".into()))
+    }
+
     pub async fn head(&self) -> Result<String, RulesError> {
         self.source
             .head()
@@ -331,7 +346,7 @@ impl<S: RulesSource> AclStore<S> {
         if let Some(r) = self.by_head.lock().unwrap().get(&head.to_string()) {
             return r;
         }
-        let _guard = self.loading.lock().await;
+        let _guard = self.lock_loading().await?;
         if let Some(r) = self.by_head.lock().unwrap().get(&head.to_string()) {
             return r;
         }
@@ -447,7 +462,7 @@ impl<S: RulesSource> AclStore<S> {
             // Aucun fichier de droits dans l'historique : un seul état, celui de la tête.
             RightsHistory::single(head, acl)
         } else {
-            let _guard = self.loading.lock().await;
+            let _guard = self.lock_loading().await?;
             let mut states = Vec::with_capacity(log.len());
             for (i, e) in log.iter().enumerate() {
                 let state = if i == 0 {
@@ -557,7 +572,7 @@ impl<S: RulesSource> AclStore<S> {
         &self,
         head: &str,
     ) -> Result<std::collections::BTreeMap<String, String>, RulesError> {
-        let _guard = self.loading.lock().await;
+        let _guard = self.lock_loading().await?;
         let (_, files) = self
             .source
             .rules_files(head)
@@ -673,7 +688,7 @@ pub struct JoshSource {
     josh_url: String,
     repo: String,
     branch: String,
-    upstream_auth: Option<String>,
+    upstream_auth: Option<Secret>,
     http: reqwest::Client,
 }
 
@@ -682,12 +697,9 @@ const LOCAL_REF: &str = "refs/git-acl/acl";
 impl JoshSource {
     pub async fn new(cfg: &Config, http: reqwest::Client) -> Result<Self> {
         let git_dir = cfg.state_dir.join("acl.git");
+        crate::config::private_dir(&git_dir)?;
         if !git_dir.join("HEAD").exists() {
-            tokio::fs::create_dir_all(&git_dir).await?;
-            run(Command::new("git")
-                .args(["init", "--bare", "-q"])
-                .arg(&git_dir))
-            .await?;
+            run(gitcmd::git_command(&git_dir, None).args(["init", "--bare", "-q"])).await?;
         }
         Ok(JoshSource {
             git_dir,
@@ -699,23 +711,10 @@ impl JoshSource {
         })
     }
 
+    /// `git` isolé (gitcmd) : jamais de nettoyage automatique (les états anciens de la vue des
+    /// droits doivent rester lisibles), jeton passé par l'environnement.
     fn git(&self) -> Command {
-        let mut c = Command::new("git");
-        c.arg("--git-dir").arg(&self.git_dir);
-        // Jamais de nettoyage automatique : les états anciens de la vue des droits doivent
-        // rester lisibles même quand la référence locale a avancé (historique des droits).
-        let mut config = vec![("gc.auto".to_string(), "0".to_string())];
-        // Passé par l'environnement pour ne pas exposer le token dans la liste des processus.
-        if let Some(auth) = &self.upstream_auth {
-            config.push(("http.extraHeader".into(), format!("Authorization: {auth}")));
-        }
-        c.env("GIT_CONFIG_COUNT", config.len().to_string());
-        for (i, (k, v)) in config.into_iter().enumerate() {
-            c.env(format!("GIT_CONFIG_KEY_{i}"), k)
-                .env(format!("GIT_CONFIG_VALUE_{i}"), v);
-        }
-        c.env("GIT_TERMINAL_PROMPT", "0");
-        c
+        gitcmd::git_command(&self.git_dir, self.upstream_auth.as_ref())
     }
 
     /// Requête à l'interface de requêtes de josh ; renvoie `data`.
@@ -727,7 +726,7 @@ impl JoshSource {
             .header("content-type", "application/json")
             .body(serde_json::json!({ "query": query }).to_string());
         if let Some(auth) = &self.upstream_auth {
-            req = req.header("authorization", auth.as_str());
+            req = req.header("authorization", auth.expose());
         }
         let resp = req
             .send()
@@ -738,34 +737,39 @@ impl JoshSource {
         if !status.is_success() {
             bail!(
                 "josh a répondu {status} : {}",
-                String::from_utf8_lossy(&body)
-                    .chars()
-                    .take(300)
-                    .collect::<String>()
+                loggable(&String::from_utf8_lossy(&body), 300)
             );
         }
         let v: serde_json::Value =
             serde_json::from_slice(&body).context("réponse GraphQL non JSON")?;
         if let Some(errors) = v.get("errors").filter(|e| !e.is_null()) {
-            bail!("josh : {errors}");
+            bail!("josh : {}", loggable(&errors.to_string(), 300));
         }
         v.get("data").cloned().context("réponse GraphQL sans data")
     }
 
     async fn read_tree(&self, tree: &str) -> Result<Vec<(String, String)>> {
-        let listing = run(self.git().args(["ls-tree", "-r", "-z", tree])).await?;
+        let listing = run(self.git().args(["ls-tree", "-r", "-z", "-l", tree])).await?;
         let mut files = Vec::new();
         for entry in listing.split('\0').filter(|e| !e.is_empty()) {
-            // "<mode> <type> <sha>\t<path>"
+            // "<mode> <type> <sha> <taille>\t<path>"
             let (meta, path) = entry
                 .split_once('\t')
                 .context("sortie ls-tree inattendue")?;
-            let mut parts = meta.split(' ');
-            let (_mode, kind, sha) = (parts.next(), parts.next(), parts.next());
+            let mut parts = meta.split_whitespace();
+            let (_mode, kind, sha, size) = (parts.next(), parts.next(), parts.next(), parts.next());
             if kind != Some("blob") {
                 continue;
             }
             let sha = sha.context("sortie ls-tree inattendue")?;
+            // Fichier de droits trop gros (SEC-26.4) : jamais lu en mémoire.
+            let size: u64 = size.and_then(|n| n.parse().ok()).unwrap_or(u64::MAX);
+            if size > acl::push_policy::MAX_RIGHTS_FILE_BYTES {
+                bail!(
+                    "fichier de droits de {size} octets (limite {} octets)",
+                    acl::push_policy::MAX_RIGHTS_FILE_BYTES
+                );
+            }
             let text = run(self.git().args(["cat-file", "blob", sha])).await?;
             files.push((path.to_string(), text));
         }
@@ -854,7 +858,7 @@ impl RulesSource for JoshSource {
             .header("content-type", "application/json")
             .body(serde_json::json!({ "query": query }).to_string());
         if let Some(auth) = &self.upstream_auth {
-            req = req.header("authorization", auth.as_str());
+            req = req.header("authorization", auth.expose());
         }
         let resp = req.send().await.context("josh injoignable (tête)")?;
         let status = resp.status();
@@ -862,7 +866,7 @@ impl RulesSource for JoshSource {
         if !status.is_success() {
             bail!(
                 "josh a répondu {status} à la lecture de la tête : {}",
-                String::from_utf8_lossy(&body).trim()
+                loggable(String::from_utf8_lossy(&body).trim(), 300)
             );
         }
         parse_head_response(&body)
@@ -1025,22 +1029,10 @@ pub fn parse_paths(data: &serde_json::Value) -> Result<Vec<String>> {
         .collect()
 }
 
+/// Commande git bornée dans le temps (gitcmd) ; jamais l'environnement dans l'erreur.
 async fn run(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output().await?;
-    if !out.status.success() {
-        // Seulement les arguments : le Debug de Command afficherait aussi l'env (donc le token).
-        let args: Vec<_> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        bail!(
-            "git {} a échoué : {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    String::from_utf8(out.stdout).context("sortie git non UTF-8")
+    let out = gitcmd::run(cmd, Input::None).await?;
+    String::from_utf8(out).context("sortie git non UTF-8")
 }
 
 #[cfg(test)]
@@ -1166,6 +1158,33 @@ mod tests {
         *store.source.head.lock().unwrap() = H4.into();
         let head = store.head().await.unwrap();
         assert!(!sees_rh(&store.rules_at(&head).await.unwrap()));
+    }
+
+    /// Source lente : une seconde requête n'attend jamais sans fin le verrou de lecture (SEC-05).
+    struct Slow;
+    impl RulesSource for Slow {
+        async fn head(&self) -> Result<String> {
+            Ok(H1.into())
+        }
+        async fn rules_files(&self, _head: &str) -> Result<(String, Vec<(String, String)>)> {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            bail!("trop lent")
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_source_gives_bounded_503() {
+        let mut store = AclStore::with_source(Slow);
+        store.limits.loading_wait = std::time::Duration::from_millis(200);
+        let store = Arc::new(store);
+        let s1 = store.clone();
+        let first = tokio::spawn(async move { s1.rules_at(H1).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let t = std::time::Instant::now();
+        let second = store.rules_at(H2).await;
+        assert!(matches!(second, Err(RulesError::Unavailable(_))));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        first.abort();
     }
 
     #[tokio::test]

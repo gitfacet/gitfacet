@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_yaml::Value;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::compile::check as filter_path_ok;
 use crate::model::{Acl, Role, ALL_GROUP};
 use crate::parse::{group_name, permissions_dir};
 use crate::resolve::{base_name, parent_dir};
@@ -44,6 +45,8 @@ pub enum Code {
     FichierTropGros,
     PushTropGros,
     Amont,
+    /// Trop de pushs de la même identité en une minute (SEC-15).
+    Debit,
 }
 
 impl Code {
@@ -58,6 +61,7 @@ impl Code {
             Code::FichierTropGros => "fichier-trop-gros",
             Code::PushTropGros => "push-trop-gros",
             Code::Amont => "amont",
+            Code::Debit => "trop-de-pushs",
         }
     }
 
@@ -75,8 +79,9 @@ impl Code {
             Code::FichierTropGros => {
                 "fichier de plus de 100 Mio, refusé par GitHub (Git LFS non pris en charge)"
             }
-            Code::PushTropGros => "push de plus de 2 Gio, refusé par GitHub : poussez en plusieurs fois",
+            Code::PushTropGros => "push trop volumineux pour la passerelle : poussez en plusieurs fois",
             Code::Amont => "le dépôt amont a refusé l'écriture : réessayez après git pull --rebase",
+            Code::Debit => "trop de pushs, réessayez dans une minute",
         }
     }
 
@@ -468,6 +473,18 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             ));
         }
         if let Some(new) = &c.new {
+            if p.chars().any(char::is_control) {
+                // Le nom est réécrit dans la ligne de refus : jamais de saut de ligne renvoyé.
+                let shown: String = p
+                    .chars()
+                    .map(|ch| if ch.is_control() { '?' } else { ch })
+                    .collect();
+                reasons.add(Refusal::with(
+                    &shown,
+                    Code::Format,
+                    "caractère de contrôle dans le nom",
+                ));
+            }
             if new.mode == MODE_SYMLINK || new.mode == MODE_GITLINK || name == ".gitmodules" {
                 reasons.add(Refusal::with(
                     p,
@@ -494,6 +511,32 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             }
         }
         seen.insert(p);
+    }
+
+    // 1 bis. Noms que le filtre josh ne sait pas écrire (SEC-14) : un `.permissions` dans un
+    // dossier hors liste blanche, ou le déplacement d'un tel fichier vers un dossier aux
+    // lecteurs différents, rendraient le filtre de certaines identités non compilable.
+    const UNSUPPORTED: &str = "nom de dossier non pris en charge";
+    for c in commits.iter().flat_map(|c| &c.changes) {
+        let p = c.path.as_str();
+        if c.new.is_some()
+            && base_name(p) == ".permissions"
+            && filter_path_ok(parent_dir(p)).is_err()
+        {
+            reasons.add(Refusal::with(p, Code::Format, UNSUPPORTED));
+        }
+    }
+    for commit in commits {
+        let Some(pairs) = exact_renames(&commit.changes) else {
+            continue;
+        };
+        let u = universe(acl);
+        for (src, dst) in pairs {
+            let exotic = filter_path_ok(&src).is_err() || filter_path_ok(&dst).is_err();
+            if exotic && readers(acl, &u, &dst) != readers(acl, &u, &src) {
+                reasons.add(Refusal::with(dst.as_str(), Code::Format, UNSUPPORTED));
+            }
+        }
     }
 
     // 2. Fichiers de droits, validés dans l'état produit par chaque commit.
@@ -1737,5 +1780,62 @@ mod tests {
         let l = render_refusals(&r);
         assert_eq!(l.len(), 21);
         assert_eq!(l[20], "git-acl: … et 5 autres");
+    }
+
+    /// SEC-14 : un `.permissions` dans un dossier que le filtre josh ne sait pas écrire, ou le
+    /// déplacement d'un fichier au nom exotique vers des lecteurs différents, est refusé.
+    #[test]
+    fn control_characters_in_names_are_refused() {
+        let f = fx();
+        assert_eq!(
+            check(&f, "bob", vec![commit(vec![add("dev/x\ny.md", "x")])]),
+            one("dev/x?y.md", Format)
+        );
+    }
+
+    #[test]
+    fn exotic_folder_names_are_refused() {
+        let f = fx();
+        for p in [
+            "dev/à voir/.permissions",
+            "dev/a]:[::rh/.permissions",
+            "dev/nom avec espace/.permissions",
+        ] {
+            assert_eq!(
+                check(&f, "alice", vec![commit(vec![add(p, "x")])]),
+                one(p, Format),
+                "{p}"
+            );
+        }
+        // Un fichier ordinaire au nom exotique reste accepté là où il est créé.
+        assert!(check(
+            &f,
+            "bob",
+            vec![commit(vec![add("dev/nom avec espace.md", "e")])]
+        )
+        .is_empty());
+        // Son déplacement vers un dossier aux lecteurs différents est refusé.
+        let mv = vec![commit(vec![
+            del("rh/x y.md", "e"),
+            add("rh/direction/x y.md", "e"),
+        ])];
+        assert_eq!(check(&f, "carole", mv), one("rh/direction/x y.md", Format));
+        // Même déplacement avec un nom ordinaire : accepté (vers un dossier plus fermé).
+        let mv = vec![commit(vec![
+            del("rh/xy.md", "e"),
+            add("rh/direction/xy.md", "e"),
+        ])];
+        assert!(check(&f, "carole", mv).is_empty());
+    }
+
+    #[test]
+    fn may_write_somewhere() {
+        let f = fx();
+        for u in ["alice", "bob", "carole", "antoine", "claire"] {
+            assert!(f.acl.may_write_somewhere(u), "{u}");
+        }
+        for u in ["julien", "zoe", ""] {
+            assert!(!f.acl.may_write_somewhere(u), "{u}");
+        }
     }
 }

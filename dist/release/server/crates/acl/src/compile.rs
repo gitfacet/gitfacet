@@ -42,7 +42,8 @@ pub(crate) struct Item {
 }
 
 /// On refuse plutôt que d'échapper : un échappement raté pourrait élargir la vue.
-pub(crate) fn check(path: &str) -> Result<(), CompileError> {
+/// Public : le contrôle du push applique la même liste blanche (SEC-14).
+pub fn check(path: &str) -> Result<(), CompileError> {
     let ok = path
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));

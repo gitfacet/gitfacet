@@ -2,3 +2,8 @@ server/target
 *.local.env
 **/*.local.env
 .git
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/hosts.json

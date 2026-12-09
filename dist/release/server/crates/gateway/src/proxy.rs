@@ -13,7 +13,9 @@ use base64::Engine;
 use crate::acl_store::{AclStore, Bounded, JoshSource, RulesError, RulesSource, ViewError};
 use crate::config::Config;
 use crate::identity::{Provider, Verdict};
+use crate::limits::{josh_pack_count, Limits, MAX_JOSH_PACKS, READY_TTL};
 use crate::pktline::{self, PktError, UploadRequest};
+use crate::secret::loggable;
 use acl::PeriodError;
 
 /// Durée pendant laquelle une annonce faite à une identité reste utilisable pour la demande
@@ -26,6 +28,8 @@ const ANNOUNCES_KEPT: usize = 4096;
 const MAX_REQUEST_BODY: usize = 32 << 20;
 /// Taille maximale d'une annonce de josh (deux références attendues).
 const MAX_ADVERTISEMENT: usize = 1 << 20;
+/// Attente maximale du corps d'une demande d'objets.
+const UPLOAD_BODY_WAIT: Duration = Duration::from_secs(30);
 
 /// État du durcissement de josh, vu par la passerelle.
 pub const JOSH_UNKNOWN: u8 = 0;
@@ -42,11 +46,18 @@ pub struct App<S = JoshSource> {
     pub josh: AtomicU8,
     /// Brique d'identité : « qui a fait cette requête ? ».
     pub identity: Provider,
+    /// Limites de ressources (pushs simultanés, débit, mémoire de `/ready`).
+    pub limits: Limits,
+    /// Dernière tête de la branche lue par une requête : invalide la mémoire de `/ready`.
+    pub last_head: Mutex<Option<String>>,
 }
 
 impl<S: RulesSource> App<S> {
     pub fn new(cfg: Config, store: AclStore<S>, http: reqwest::Client, identity: Provider) -> Self {
+        let limits = Limits::new(cfg.limits);
         App {
+            limits,
+            last_head: Mutex::new(None),
             cfg,
             store,
             http,
@@ -123,7 +134,15 @@ pub fn route(repo: &str, method: &Method, path: &str, query: Option<&str>) -> Ro
     else {
         return Route::NotFound;
     };
-    let service = query.and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("service=")));
+    // Un seul paramètre `service` : en double, la requête est ambiguë (T-URL-05).
+    let mut services = query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .filter_map(|kv| kv.strip_prefix("service="));
+    let service = match (services.next(), services.next()) {
+        (Some(s), None) => Some(s),
+        _ => None,
+    };
     match (method, rest, service) {
         (&Method::GET, "info/refs", Some("git-upload-pack")) => Route::Advertise,
         (&Method::POST, "git-upload-pack", _) => Route::Upload,
@@ -235,10 +254,30 @@ pub(crate) async fn filter_at<S: RulesSource>(
 }
 
 pub(crate) async fn current_head<S: RulesSource>(app: &App<S>) -> Result<String, Response<Body>> {
-    app.store.head().await.map_err(|e| {
+    let head = app.store.head().await.map_err(|e| {
         tracing::error!("tête de {} illisible : {e}", app.cfg.branch);
         unavailable()
-    })
+    })?;
+    *app.last_head.lock().unwrap() = Some(head.clone());
+    Ok(head)
+}
+
+/// Filtre pour un journal d'information : longueur et début de son empreinte SHA-256 (le
+/// texte du filtre nomme des chemins ; il n'est journalisé qu'au niveau `debug`).
+pub(crate) fn filter_id(filter: &str) -> String {
+    let d = ring::digest::digest(&ring::digest::SHA256, filter.as_bytes());
+    d.as_ref()[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Longueur maximale chemin + paramètres (T-DOS-11) : bien au-delà de toute adresse Git.
+const MAX_URI_LEN: usize = 8 * 1024;
+
+/// Chemin qui ressemble à une requête Git (SEC-17) : authentifié avant de répondre 404, pour
+/// ne pas révéler à un anonyme quels dépôts existent.
+fn git_shaped(path: &str) -> bool {
+    path.contains("/info/refs")
+        || path.ends_with("/git-upload-pack")
+        || path.ends_with("/git-receive-pack")
 }
 
 pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response<Body> {
@@ -248,6 +287,9 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
 pub async fn handle_with<S: RulesSource>(app: Arc<App<S>>, req: Request<Body>) -> Response<Body> {
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
+    if path.len() + query.as_deref().map_or(0, str::len) > MAX_URI_LEN {
+        return text(StatusCode::URI_TOO_LONG, "git-acl : adresse trop longue");
+    }
 
     if path == "/ready" {
         return ready(&app).await;
@@ -257,11 +299,11 @@ pub async fn handle_with<S: RulesSource>(app: Arc<App<S>>, req: Request<Body>) -
         return text(StatusCode::OK, "ok");
     }
     if path == PROTECTED_RESOURCE_PATH && req.method() == Method::GET {
-        return protected_resource(&app, req.headers());
+        return protected_resource(&app);
     }
 
     let route = route(&app.cfg.repo, req.method(), &path, query.as_deref());
-    if route == Route::NotFound {
+    if route == Route::NotFound && !git_shaped(&path) {
         return text(StatusCode::NOT_FOUND, "introuvable");
     }
 
@@ -271,14 +313,19 @@ pub async fn handle_with<S: RulesSource>(app: Arc<App<S>>, req: Request<Body>) -
     let user = match app.identity.identify(&basic_user, &password).await {
         Verdict::Person(id) => id,
         Verdict::Refused(why) => {
-            tracing::info!(provider = app.identity.name(), "jeton refusé : {why}");
+            tracing::info!(
+                provider = app.identity.name(),
+                "jeton refusé : {}",
+                loggable(&why, 200)
+            );
             return unauthorized();
         }
         Verdict::Unavailable(why) => {
             // Pas de WWW-Authenticate : git ne doit pas effacer le jeton enregistré.
             tracing::error!(
                 provider = app.identity.name(),
-                "identité indisponible : {why}"
+                "identité indisponible : {}",
+                loggable(&why, 200)
             );
             return text(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -302,29 +349,24 @@ pub async fn handle_with<S: RulesSource>(app: Arc<App<S>>, req: Request<Body>) -
 /// Découverte pour la CLI (RFC 9728) : émetteur OIDC et client OAuth de `gfct auth login`.
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
 
-fn protected_resource<S: RulesSource>(app: &App<S>, headers: &HeaderMap) -> Response<Body> {
+/// L'adresse annoncée vient de `PUBLIC_URL` (obligatoire en OIDC), jamais de l'en-tête `Host`
+/// (SEC-13). Le jeton n'est accepté que comme mot de passe HTTP Basic : aucun
+/// `bearer_methods_supported` n'est annoncé (la CLI ne le lit pas).
+fn protected_resource<S: RulesSource>(app: &App<S>) -> Response<Body> {
     let Some(oidc) = app.identity.oidc_config() else {
         return text(StatusCode::NOT_FOUND, "introuvable");
     };
-    let resource = match std::env::var("PUBLIC_URL").ok().filter(|v| !v.is_empty()) {
-        Some(u) => u.trim_end_matches('/').to_string(),
-        None => {
-            let host = headers
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("localhost");
-            let proto = headers
-                .get("x-forwarded-proto")
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or("https");
-            format!("{proto}://{host}")
-        }
+    let Some(resource) = app.cfg.public_url.clone() else {
+        tracing::error!("PUBLIC_URL absent : découverte indisponible");
+        return text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "git-acl : PUBLIC_URL non configuré",
+        );
     };
     let mut doc = serde_json::json!({
         "resource": resource,
         "resource_name": "GitFacet",
         "authorization_servers": [oidc.issuer],
-        "bearer_methods_supported": ["header"],
     });
     if let Some(id) = &oidc.cli_client_id {
         doc["gitfacet_cli_client_id"] = id.clone().into();
@@ -341,21 +383,39 @@ fn protected_resource<S: RulesSource>(app: &App<S>, headers: &HeaderMap) -> Resp
     )
 }
 
+/// Aptitude à servir. Un succès est gardé `READY_TTL` tant que la tête vue par les requêtes ne
+/// change pas ; un échec n'est jamais gardé. Une seule sonde à la fois (SEC-15).
 async fn ready<S: RulesSource>(app: &App<S>) -> Response<Body> {
     if app.josh.load(Ordering::SeqCst) != JOSH_HARDENED {
         return text(StatusCode::SERVICE_UNAVAILABLE, "pas prêt");
     }
+    if let Some(dir) = &app.cfg.josh_local_dir {
+        let packs = josh_pack_count(dir);
+        if packs > MAX_JOSH_PACKS {
+            tracing::warn!(packs, "dépôt interne de josh trop fragmenté");
+            return text(StatusCode::SERVICE_UNAVAILABLE, "josh : trop de paquets");
+        }
+    }
+    let mut cache = app.limits.ready.lock().await;
+    let seen = app.last_head.lock().unwrap().clone();
+    if let Some((at, head)) = cache.as_ref() {
+        if at.elapsed() < READY_TTL && seen.as_deref().is_none_or(|s| s == head) {
+            return text(StatusCode::OK, "ok");
+        }
+    }
+    *cache = None;
     if !app.identity.is_ready().await {
         return text(
             StatusCode::SERVICE_UNAVAILABLE,
             "fournisseur d'identité indisponible",
         );
     }
-    let ok = match app.store.head().await {
-        Ok(h) => app.store.rules_at(&h).await.is_ok(),
-        Err(_) => false,
+    let head = match current_head(app).await {
+        Ok(h) => h,
+        Err(_) => return text(StatusCode::SERVICE_UNAVAILABLE, "règles indisponibles"),
     };
-    if ok {
+    if app.store.rules_at(&head).await.is_ok() {
+        *cache = Some((Instant::now(), head));
         text(StatusCode::OK, "ok")
     } else {
         text(StatusCode::SERVICE_UNAVAILABLE, "règles indisponibles")
@@ -372,7 +432,8 @@ async fn advertise<S: RulesSource>(app: &App<S>, user: &str) -> Response<Body> {
         Ok(f) => f,
         Err(r) => return r,
     };
-    tracing::info!(%user, %head, %filter, rest = %"info/refs", "fetch");
+    tracing::info!(%user, %head, filter_len = filter.len(), filter_sha = %filter_id(&filter), rest = %"info/refs", "fetch");
+    tracing::debug!(%user, %head, %filter, "fetch : filtre");
     let adv = match pinned_advertisement(app, user, &head, &filter).await {
         Ok(a) => a,
         Err(r) => return r,
@@ -406,7 +467,7 @@ pub(crate) async fn pinned_advertisement<S: RulesSource>(
     );
     let mut out = app.http.get(&url);
     if let Some(auth) = &app.cfg.upstream_auth {
-        out = out.header("authorization", auth.as_str());
+        out = out.header("authorization", auth.expose());
     }
     let resp = match out.send().await {
         Ok(r) => r,
@@ -430,7 +491,7 @@ pub(crate) async fn pinned_advertisement<S: RulesSource>(
     };
     if !status.is_success() {
         tracing::error!(%user, %head, %status, "josh refuse l'annonce : {}",
-            String::from_utf8_lossy(&raw).chars().take(300).collect::<String>());
+            loggable(&String::from_utf8_lossy(&raw), 300));
         return Err(bad_gateway());
     }
     let rewritten = pktline::decode_body(&raw, encoding.as_deref(), MAX_ADVERTISEMENT)
@@ -458,9 +519,15 @@ async fn upload<S: RulesSource>(app: &App<S>, user: &str, req: Request<Body>) ->
         return unavailable();
     }
     let (parts, body) = req.into_parts();
-    let raw = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
-        Ok(b) => b,
-        Err(_) => {
+    let raw = match tokio::time::timeout(
+        UPLOAD_BODY_WAIT,
+        axum::body::to_bytes(body, MAX_REQUEST_BODY),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Err(_) => return text(StatusCode::REQUEST_TIMEOUT, "git-acl : demande trop lente"),
+        Ok(Err(_)) => {
             return text(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "git-acl : demande trop volumineuse",
@@ -492,22 +559,50 @@ async fn upload<S: RulesSource>(app: &App<S>, user: &str, req: Request<Body>) ->
         }
     };
 
-    let (head, pinned) = match app.announced_head(user, &wants) {
-        Some(h) => (h, "annonce"),
-        None => match current_head(app).await {
-            Ok(h) => (h, "tête"),
+    // Chaque `want` doit être la pointe de la vue annoncée à cette identité : en HTTP (sans
+    // état), git upload-pack chez josh sert tout objet atteignable depuis ses références
+    // internes, vues non filtrées comprises (SEC-01, mesuré par T-SHA-02).
+    let announced = app.announced_head(user, &wants).filter(|h| {
+        wants
+            .iter()
+            .all(|w| app.announced_head(user, std::slice::from_ref(w)).as_ref() == Some(h))
+    });
+    let (head, pinned, filter) = match announced {
+        Some(h) => match filter_at(app, user, &h).await {
+            Ok(f) => (h, "annonce", f),
             Err(r) => return r,
         },
-    };
-    let filter = match filter_at(app, user, &head).await {
-        Ok(f) => f,
-        Err(r) => return r,
+        None => {
+            let head = match current_head(app).await {
+                Ok(h) => h,
+                Err(r) => return r,
+            };
+            let filter = match filter_at(app, user, &head).await {
+                Ok(f) => f,
+                Err(r) => return r,
+            };
+            let adv = match pinned_advertisement(app, user, &head, &filter).await {
+                Ok(a) => a,
+                Err(r) => return r,
+            };
+            match &adv.tip {
+                Some(tip) if wants.iter().all(|w| w == tip) => {
+                    app.remember(user, tip, &head);
+                    (head, "tête", filter)
+                }
+                _ => {
+                    tracing::warn!(%user, wants = wants.len(), "demande d'objets non annoncés refusée");
+                    return text(StatusCode::FORBIDDEN, "git-acl : objet non annoncé");
+                }
+            }
+        }
     };
     let url = format!(
         "{}/git-upload-pack",
         app.cfg.josh_pinned_url(&head, &filter)
     );
-    tracing::info!(%user, %head, %filter, rest = %"git-upload-pack", commit = %pinned, "fetch");
+    tracing::info!(%user, %head, filter_len = filter.len(), filter_sha = %filter_id(&filter), rest = %"git-upload-pack", commit = %pinned, "fetch");
+    tracing::debug!(%user, %head, %filter, "fetch : filtre");
 
     let mut out = app.http.post(&url);
     for name in REQUEST_HEADERS {
@@ -516,7 +611,7 @@ async fn upload<S: RulesSource>(app: &App<S>, user: &str, req: Request<Body>) ->
         }
     }
     if let Some(auth) = &app.cfg.upstream_auth {
-        out = out.header("authorization", auth.as_str());
+        out = out.header("authorization", auth.expose());
     }
     let resp = match out.body(plain).send().await {
         Ok(r) => r,
@@ -525,6 +620,13 @@ async fn upload<S: RulesSource>(app: &App<S>, user: &str, req: Request<Body>) ->
             return bad_gateway();
         }
     };
+    if resp.status() != reqwest::StatusCode::OK {
+        let status = resp.status();
+        let body = resp.bytes().await.unwrap_or_default();
+        tracing::error!(%user, %head, %status, "josh refuse la demande d'objets : {}",
+            loggable(&String::from_utf8_lossy(&body), 300));
+        return bad_gateway();
+    }
     let mut builder = Response::builder().status(resp.status().as_u16());
     for name in RESPONSE_HEADERS {
         for v in resp.headers().get_all(*name) {
@@ -553,7 +655,7 @@ pub async fn check_josh<S: RulesSource>(app: &App<S>) -> Result<(), PktError> {
     );
     let mut out = app.http.get(&url);
     if let Some(auth) = &app.cfg.upstream_auth {
-        out = out.header("authorization", auth.as_str());
+        out = out.header("authorization", auth.expose());
     }
     let resp = out
         .send()
@@ -579,6 +681,20 @@ mod tests {
     use super::*;
 
     const R: &str = "etdej/git-acl-demo";
+
+    #[test]
+    fn duplicate_service_is_not_routed() {
+        let q = Some("service=git-upload-pack&service=git-receive-pack");
+        assert_eq!(
+            route(
+                "private/depot",
+                &Method::GET,
+                "/private/depot.git/info/refs",
+                q
+            ),
+            Route::NotFound
+        );
+    }
 
     #[test]
     fn routes() {
@@ -794,6 +910,9 @@ mod tests {
             upstream_auth: None,
             max_file_bytes: crate::config::DEFAULT_MAX_FILE_BYTES,
             max_push_bytes: crate::config::DEFAULT_MAX_PUSH_BYTES,
+            limits: Default::default(),
+            public_url: None,
+            josh_local_dir: None,
         };
         let store = AclStore::with_source(Src {
             head: Mutex::new(H1.into()),
@@ -886,6 +1005,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlong_uri_is_414() {
+        let (app, _) = gateway(false).await;
+        let uri = format!("/private/depot.git/info/refs?service={}", "a".repeat(9000));
+        let (st, _) = call(&app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::URI_TOO_LONG);
+    }
+
+    #[tokio::test]
     async fn protected_resource_oidc_announces_issuer_and_cli_client() {
         let (dev, _) = gateway(false).await;
         let oidc = crate::identity::Oidc::new(crate::identity::OidcConfig {
@@ -896,10 +1023,34 @@ mod tests {
             cli_client_id: Some("gfct-cli".into()),
             cli_client_secret: None,
             max_lifetime: crate::identity::DEFAULT_MAX_LIFETIME,
+            allow_multi_org: false,
         })
         .unwrap();
-        let app = Arc::new(App::new(
+        // Sans PUBLIC_URL : jamais d'adresse tirée de l'en-tête Host (SEC-13).
+        let unset = Arc::new(App::new(
             dev.cfg.clone(),
+            AclStore::with_source(Src {
+                head: Mutex::new(H1.into()),
+            }),
+            reqwest::Client::new(),
+            Provider::Oidc(Box::new(
+                crate::identity::Oidc::new(oidc.cfg_for_tests()).unwrap(),
+            )),
+        ));
+        let (st, body) = call(
+            &unset,
+            Request::get(PROTECTED_RESOURCE_PATH)
+                .header("host", "evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!String::from_utf8_lossy(&body).contains("evil.example"));
+        let mut cfg = dev.cfg.clone();
+        cfg.public_url = Some("https://git.acme.test".into());
+        let app = Arc::new(App::new(
+            cfg,
             AclStore::with_source(Src {
                 head: Mutex::new(H1.into()),
             }),
@@ -909,7 +1060,7 @@ mod tests {
         let (st, body) = call(
             &app,
             Request::get(PROTECTED_RESOURCE_PATH)
-                .header("host", "git.acme.test")
+                .header("host", "evil.example")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -917,6 +1068,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(doc["resource"], "https://git.acme.test");
+        assert!(doc.get("bearer_methods_supported").is_none());
         assert_eq!(doc["authorization_servers"][0], "https://clerk.acme.test");
         assert_eq!(doc["gitfacet_cli_client_id"], "gfct-cli");
         assert!(doc.get("gitfacet_cli_client_secret").is_none());
@@ -979,13 +1131,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(f1, f2);
-        let (st, out) = upload_req(&app, "claire", H2, false).await;
+        let tip2 = view_id(H2, &f2);
+        let (st, out) = upload_req(&app, "claire", &tip2, false).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(out, format!("pin={H2} filter={f2} wants={H2}"));
+        assert_eq!(out, format!("pin={H2} filter={f2} wants={tip2}"));
+
+        // Un identifiant qui n'est pas la pointe annoncée (commit non filtré, objet caché) est
+        // refusé : josh servirait tout objet atteignable depuis ses références internes.
+        let (st, _) = upload_req(&app, "claire", H2, false).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
 
         // L'annonce faite à claire ne sert pas à une autre identité : table rangée par identité.
-        let (_, out) = upload_req(&app, "etienne", &tip1, false).await;
-        assert!(out.starts_with(&format!("pin={H2} filter=:/ ")), "{out}");
+        let (st, _) = upload_req(&app, "etienne", &tip1, false).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
 
         // Nouvelle annonce : elle suit H2.
         let (_, body) = info_refs(&app, "claire").await;
@@ -1081,6 +1239,9 @@ mod tests {
             upstream_auth: None,
             max_file_bytes: crate::config::DEFAULT_MAX_FILE_BYTES,
             max_push_bytes: crate::config::DEFAULT_MAX_PUSH_BYTES,
+            limits: Default::default(),
+            public_url: None,
+            josh_local_dir: None,
         };
         let app = App::new(
             cfg,
