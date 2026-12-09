@@ -1,0 +1,13 @@
+# Contexte de construction de dist/Dockerfile (racine du dépôt) : on n'envoie pas à Docker
+# l'historique Git, les dépendances et produits de compilation locaux, ni les secrets.
+.git
+web/node_modules
+web/.next
+server/target
+cli/target
+tests/e2e/.work
+tests/phase0/.work
+tests/e2e/.cache
+*.local.env
+**/*.local.env
+.claude

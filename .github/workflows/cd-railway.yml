@@ -1,0 +1,63 @@
+# Déploiement continu sur Railway directement depuis dist/Dockerfile via Railway CLI.
+# Se lance après une réussite de `ci` sur main, ou manuellement via workflow_dispatch.
+# Aucun tirage d'image GHCR n'est requis côté Railway. Réglages et secrets : dist/railway/README.md.
+# Sans RAILWAY_TOKEN, RAILWAY_SERVICE_ID ou RAILWAY_ENVIRONMENT_ID : annonce et succès, sans
+# rien déployer.
+name: cd-railway
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      message:
+        description: "Message du déploiement Railway"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-railway
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Déployer sur Railway
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          RAILWAY_SERVICE_ID: ${{ secrets.RAILWAY_SERVICE_ID }}
+          RAILWAY_ENVIRONMENT_ID: ${{ secrets.RAILWAY_ENVIRONMENT_ID }}
+          INPUT_MESSAGE: ${{ inputs.message }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RAILWAY_TOKEN" ] || [ -z "$RAILWAY_SERVICE_ID" ] || [ -z "$RAILWAY_ENVIRONMENT_ID" ]; then
+            echo "::notice::Déploiement Railway ignoré : secrets RAILWAY_TOKEN, RAILWAY_SERVICE_ID et RAILWAY_ENVIRONMENT_ID requis (voir dist/railway/README.md)."
+            exit 0
+          fi
+
+          npm install --no-audit --no-fund -g @railway/cli
+
+          commit_sha="${RUN_SHA:-$GITHUB_SHA}"
+          msg="${INPUT_MESSAGE:-CI deploy ${commit_sha:0:7}}"
+          railway up --ci \
+            --service "$RAILWAY_SERVICE_ID" \
+            --environment "$RAILWAY_ENVIRONMENT_ID" \
+            --message "$msg"
+          echo "::notice::Déploiement Railway lancé : $msg"

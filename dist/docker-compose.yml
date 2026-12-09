@@ -1,0 +1,69 @@
+# Exemple de déploiement de l'image distribuable git-acl (image PRIVÉE, jamais publique).
+#
+# Mode tout-en-un (défaut) : un seul conteneur, josh-proxy durci + passerelle.
+#   cp dist/git-acl.example.env dist/git-acl.local.env   # puis remplir (fichier ignoré par Git)
+#   docker compose -f dist/docker-compose.yml up --build
+#
+# Mode composé (profil « compose ») : josh-proxy dans son propre conteneur, la même image ne
+# lance alors que la passerelle (GITACL_JOSH_URL défini). Utile pour partager un josh-proxy
+# entre plusieurs passerelles ou le placer devant un amont local au lieu de GitHub :
+#   docker compose -f dist/docker-compose.yml --profile compose up --build git-acl-gateway
+# Pour un amont local (ex. le serveur de tests/phase0/upstream), remplacer JOSH_REMOTE de josh
+# par son adresse sur le réseau du projet (ex. http://upstream:80).
+#
+# Image : construite localement depuis la racine du dépôt, ou tirée du registre privé avec
+#   GITACL_IMAGE=ghcr.io/<propriétaire>/git-acl:latest docker compose ... up
+# (après `docker login ghcr.io` avec un jeton ayant le droit read:packages).
+name: git-acl
+
+x-image: &image
+  image: ${GITACL_IMAGE:-git-acl:local}
+  build:
+    context: ..
+    dockerfile: dist/Dockerfile
+
+x-env-file: &env-file
+  env_file:
+    - path: ./git-acl.local.env
+      required: false
+
+services:
+  # --- Mode tout-en-un. ---
+  git-acl:
+    <<: [*image, *env-file]
+    # Réglages (identité, dépôt, jeton) : dans git-acl.local.env. Une variable listée ici
+    # écraserait celle du fichier, d'où le strict minimum.
+    environment:
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:8080:8080"
+    # Init minimal en PID 1 : récupère les processus orphelins de josh-proxy.
+    init: true
+    restart: unless-stopped
+
+  # --- Mode composé : josh-proxy séparé, durci par les trois réglages Git. ---
+  josh:
+    profiles: [compose]
+    image: joshproject/josh-proxy:r26.08.28@sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b
+    environment:
+      JOSH_REMOTE: ${JOSH_REMOTE:-https://github.com}
+      JOSH_HTTP_PORT: "8000"
+      GIT_CONFIG_COUNT: "3"
+      GIT_CONFIG_KEY_0: uploadpack.allowAnySHA1InWant
+      GIT_CONFIG_VALUE_0: "false"
+      GIT_CONFIG_KEY_1: uploadpack.allowReachableSHA1InWant
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: uploadpack.allowTipSHA1InWant
+      GIT_CONFIG_VALUE_2: "false"
+    restart: unless-stopped
+
+  git-acl-gateway:
+    profiles: [compose]
+    <<: [*image, *env-file]
+    environment:
+      GITACL_JOSH_URL: http://josh:8000
+    ports:
+      - "127.0.0.1:8081:8080"
+    depends_on:
+      - josh
+    restart: unless-stopped

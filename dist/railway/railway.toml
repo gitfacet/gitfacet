@@ -1,0 +1,19 @@
+# Configuration Railway du service git-acl (voir README.md à côté).
+# Railway lit railway.toml à la racine du dépôt par défaut : renseigner le chemin
+# « dist/railway/railway.toml » dans Settings → Config-as-code du service.
+#
+# Déploiement normal : Railway construit et déploie directement dist/Dockerfile via
+# .github/workflows/cd-railway.yml (`railway up --ci`) après réussite de `ci`. L'image
+# privée GHCR publiée par `cd-image.yml` sert aux déploiements Docker/Compose.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "dist/Dockerfile"
+
+[deploy]
+# /ready répond 200 seulement quand la passerelle peut servir (josh-proxy vérifié durci,
+# clés de l'émetteur d'identité chargées) : Railway ne bascule le trafic qu'à ce moment-là.
+healthcheckPath = "/ready"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
