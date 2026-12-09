@@ -1,0 +1,85 @@
+# Banc de bout en bout : client git → passerelle Rust (server/) → josh-proxy durci → amont.
+# Lancé par lib/e2e.sh avec :
+#   docker compose -p gitacl-e2e --env-file ../phase0/versions.env --env-file versions.env
+# Seules les passerelles publient un port (127.0.0.1, numéro choisi par Docker) : josh-proxy
+# et l'amont ne sont joignables que sur le réseau interne du projet.
+name: gitacl-e2e
+
+x-josh-image: &josh-image joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
+x-passerelle: &passerelle
+  build:
+    context: ../../server
+    dockerfile: ../tests/e2e/passerelle.Dockerfile
+    args:
+      RUST_TAG: ${RUST_TAG}
+      RUST_DIGEST: ${RUST_DIGEST}
+      ALPINE_DIGEST: ${ALPINE_DIGEST}
+      APK_GIT: ${APK_GIT}
+  image: gitacl-e2e-passerelle:local
+
+services:
+  # Même serveur Git amont que tests/phase0 (git http-backend derrière lighttpd).
+  # Dépôt servi : /private/depot.git, protégé par le compte de service svc.
+  upstream:
+    build:
+      context: ../phase0/upstream
+      args:
+        ALPINE_DIGEST: ${ALPINE_DIGEST}
+        APK_GIT: ${APK_GIT}
+        APK_LIGHTTPD: ${APK_LIGHTTPD}
+    image: gitacl-phase0-upstream:local
+
+  # josh-proxy durci, réglages identiques à tests/phase0 (voir son compose.yaml) : la passerelle
+  # d'Étienne n'en demande pas d'autre.
+  josh:
+    image: *josh-image
+    environment:
+      JOSH_REMOTE: http://upstream:80
+      JOSH_HTTP_PORT: "8000"
+      GIT_CONFIG_COUNT: "3"
+      GIT_CONFIG_KEY_0: uploadpack.allowAnySHA1InWant
+      GIT_CONFIG_VALUE_0: "false"
+      GIT_CONFIG_KEY_1: uploadpack.allowReachableSHA1InWant
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: uploadpack.allowTipSHA1InWant
+      GIT_CONFIG_VALUE_2: "false"
+    depends_on:
+      - upstream
+
+  # Passerelle d'Étienne, réglages par défaut sauf le dépôt et le jeton de service.
+  passerelle:
+    <<: *passerelle
+    environment:
+      GITACL_REPO: private/depot
+      GITACL_JOSH_URL: http://josh:8000
+      GITACL_UPSTREAM_USER: svc
+      GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
+      RUST_LOG: info
+      NO_COLOR: "1"
+    ports:
+      - "127.0.0.1::8080"
+    depends_on:
+      - josh
+
+  # Comparaison seulement (scénario 09) : la même passerelle devant josh-proxy tel que livré,
+  # c'est-à-dire tel que le lance server/README.md.
+  josh-vanilla:
+    image: *josh-image
+    environment:
+      JOSH_REMOTE: http://upstream:80
+      JOSH_HTTP_PORT: "8000"
+    depends_on:
+      - upstream
+  passerelle-vanilla:
+    <<: *passerelle
+    environment:
+      GITACL_REPO: private/depot
+      GITACL_JOSH_URL: http://josh-vanilla:8000
+      GITACL_UPSTREAM_USER: svc
+      GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
+      RUST_LOG: info
+      NO_COLOR: "1"
+    ports:
+      - "127.0.0.1::8080"
+    depends_on:
+      - josh-vanilla
