@@ -101,15 +101,15 @@ L'instance SHALL accepter `PORT` (défaut 8080), `IDENTITY_PROVIDER` (`oidc` ou 
 - **THEN** le processus s'arrête avec un code non nul et un message `configuration invalide : …` qui cite `OIDC_ISSUER`
 
 ### Requirement: Erreur de configuration contre panne de réseau
-Une erreur de configuration (variable absente ou mal formée, adresse non https, émetteur annoncé différent de l'émetteur configuré) MUST arrêter le processus avec un code non nul et un message `configuration invalide : …` qui liste toutes les erreurs, sans valeur de secret. Une panne de réseau (fournisseur d'identité ou dépôt amont injoignable) MUST NOT arrêter le processus : `/ready` répond HTTP 503 et la passerelle réessaie régulièrement.
+Une erreur de configuration (variable absente ou mal formée, adresse non https, émetteur annoncé différent de l'émetteur configuré) MUST arrêter le processus avec un code non nul et un message `configuration invalide : …` qui liste toutes les erreurs, sans valeur de secret. Une panne de réseau (fournisseur d'identité ou dépôt amont injoignable) MUST NOT arrêter le processus : `/ready` et les requêtes Git qui en dépendent répondent HTTP 503, et la passerelle réessaie.
 
 #### Scenario: adresse non https
-- **GIVEN** `PUBLIC_URL=http://git.acme.test`
+- **GIVEN** le fournisseur `oidc` est actif et `PUBLIC_URL=http://git.acme.test`
 - **WHEN** le conteneur démarre
 - **THEN** il s'arrête avec `configuration invalide : PUBLIC_URL doit être en https`
 
 #### Scenario: plusieurs erreurs sans secret
-- **GIVEN** `UPSTREAM_TOKEN` vaut `ghp_secret123` et `ORG_DOMAIN` et `PUBLIC_URL` sont absents
+- **GIVEN** le fournisseur `oidc` est actif, `UPSTREAM_TOKEN` vaut `ghp_secret123` et `ORG_DOMAIN` et `PUBLIC_URL` sont absents
 - **WHEN** le conteneur démarre
 - **THEN** le message cite `ORG_DOMAIN est obligatoire` et `PUBLIC_URL est obligatoire`, et `ghp_secret123` n'apparaît pas dans la sortie
 
@@ -136,14 +136,21 @@ Une erreur de configuration (variable absente ou mal formée, adresse non https,
 
 #### Scenario: instance prête
 - **WHEN** toutes les vérifications réussissent
-- **THEN** `/ready` répond HTTP 200 sans détail, et le journal indique `josh-proxy r26.08.28`, l'émetteur et `dépôt amont : ok`
+- **THEN** `/ready` répond HTTP 200 sans détail, et le journal indique `josh-proxy r26.08.28`, avec `oidc` l'émetteur, et `dépôt amont : ok`
+- **AND** avec `dev`, le journal de démarrage contient en plus une ligne JSON qui porte `fournisseur` à `dev` et l'avertissement du fournisseur `dev` en entier (capacité `identite`)
 
 ### Requirement: Adresses servies
-La passerelle SHALL servir exactement ces adresses : avec `oidc` seulement `GET /` (page de connexion) et `GET /auth/callback` (retour), `GET /healthz` et `GET /ready` (points de contrôle), et pour le dépôt `GET /<nom>.git/info/refs?service=git-upload-pack` ou `?service=git-receive-pack` (annonce des références), `POST /<nom>.git/git-upload-pack` (lecture) et `POST /<nom>.git/git-receive-pack` (push). Toute autre adresse MUST recevoir HTTP 404 (sous `/<nom>.git`, après authentification).
+Avec tout fournisseur, la passerelle SHALL servir `GET /healthz`, `GET /ready` et, pour le dépôt, `GET /<nom>.git/info/refs?service=git-upload-pack` ou `?service=git-receive-pack`, `POST /<nom>.git/git-upload-pack` et `POST /<nom>.git/git-receive-pack`. Avec `oidc` seulement, elle SHALL servir aussi `GET /` (page de connexion) et `GET /auth/callback` (retour de connexion). Toute autre adresse MUST recevoir HTTP 404 (sous `/<nom>.git`, après authentification).
 
 #### Scenario: adresse inconnue
 - **WHEN** on appelle `GET /admin` sans identifiants
 - **THEN** la réponse est HTTP 404
+
+#### Scenario: pas de page de connexion avec dev
+- **GIVEN** le fournisseur `dev` est actif
+- **WHEN** on appelle `GET /`, puis `GET /auth/callback`
+- **THEN** les deux réponses sont HTTP 404
+- **AND** `GET /healthz` répond HTTP 200, comme avec `oidc`
 
 ### Requirement: Aucune mise en cache des réponses
 Toute réponse de la passerelle MUST porter `Cache-Control: no-store, private` et `Vary: Authorization`. Le premier en-tête interdit à tout navigateur, proxy ou cache intermédiaire de garder la réponse ; le second dit que la réponse dépend des identifiants envoyés, donc qu'une réponse faite pour une personne ne vaut pas pour une autre. La même adresse renvoie en effet un contenu différent selon la personne.
