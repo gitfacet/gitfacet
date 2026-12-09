@@ -5,11 +5,15 @@
 //! - `erase` (git l'appelle après un 401) : efface le jeton d'identité présenté. Git ne
 //!   l'appelle pas sur un 503 : le jeton est alors gardé.
 //! - `store` : rien à faire, le jeton est déjà enregistré.
+//!
+//! Lecture, renouvellement et écriture se font sous le verrou exclusif de `hosts.json`.
+//! Une valeur contenant un saut de ligne, un retour chariot ou un octet nul n'est jamais
+//! écrite vers git (elle permettrait d'injecter un autre champ du protocole).
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use crate::login::{decode_claims, now, refresh};
 use crate::store::Store;
@@ -51,7 +55,16 @@ pub fn run(operation: &str) -> Result<()> {
     }
 }
 
+/// Refuse une valeur qui casserait le protocole ligne à ligne de git.
+fn protocol_safe(field: &str, value: &str) -> Result<()> {
+    if value.contains(['\n', '\r', '\0']) {
+        bail!("{field} contient un caractère interdit (saut de ligne ou octet nul) : refusé");
+    }
+    Ok(())
+}
+
 fn get(origin: &str, out: &mut impl Write) -> Result<()> {
+    let _lock = Store::lock()?;
     let mut st = Store::load()?;
     let Some(host) = st.hosts.get_mut(origin) else {
         return Ok(());
@@ -73,7 +86,7 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
             }
             match refresh(host) {
                 Ok(t) => {
-                    let id = t.id_token.unwrap();
+                    let id = t.id_token.unwrap_or_default();
                     host.id_token = Some(id.clone());
                     if t.refresh_token.is_some() {
                         host.refresh_token = t.refresh_token;
@@ -90,12 +103,15 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
     };
     let host = &st.hosts[origin];
     let username = host.email.as_deref().unwrap_or("gfct");
-    writeln!(out, "username={username}")?;
-    writeln!(out, "password={token}")?;
+    protocol_safe("username", username)?;
+    protocol_safe("password", &token)?;
+    // Une seule écriture : rien n'est émis si l'une des deux valeurs est refusée.
+    out.write_all(format!("username={username}\npassword={token}\n").as_bytes())?;
     Ok(())
 }
 
 fn erase(origin: &str, password: Option<&str>) -> Result<()> {
+    let _lock = Store::lock()?;
     let mut st = Store::load()?;
     let Some(host) = st.hosts.get_mut(origin) else {
         return Ok(());
@@ -116,17 +132,19 @@ mod tests {
     use base64::Engine;
 
     fn jwt(exp: i64) -> String {
+        jwt_iss(exp, "https://idp.acme.test")
+    }
+
+    fn jwt_iss(exp: i64, iss: &str) -> String {
         let p = URL_SAFE_NO_PAD.encode(format!(
-            r#"{{"email":"alice@acme.test","aud":"gfct","exp":{exp}}}"#
+            r#"{{"iss":"{iss}","email":"alice@acme.test","aud":"gfct","exp":{exp}}}"#
         ));
         format!("h.{p}.s")
     }
 
     fn with_store<F: FnOnce()>(f: F) {
-        // Les tests partagent l'environnement du processus : un seul à la fois.
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("gfct-test-{}-{}", std::process::id(), now()));
+        let _g = crate::store::tests::env_lock();
+        let dir = crate::store::tests::temp_config_dir("cred");
         std::env::set_var("GF_CONFIG_DIR", &dir);
         let mut st = Store::default();
         st.hosts.insert(
@@ -206,9 +224,11 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        let new_tok = jwt(now() + 86_400);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        // Émetteur et point de jeton sur la boucle locale (D9 : même machine, accepté).
+        let issuer = format!("http://{addr}");
+        let new_tok = jwt_iss(now() + 86_400, &issuer);
         let new_tok_srv = new_tok.clone();
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -251,6 +271,7 @@ mod tests {
             let mut st = Store::load().unwrap();
             let host = st.hosts.get_mut("https://git.acme.test").unwrap();
             let old_tok = host.id_token.clone().unwrap();
+            host.issuer = issuer.clone();
             host.token_endpoint = format!("http://{addr}/oauth/token");
             host.refresh_token = Some("rt-init".into());
             st.save().unwrap();
@@ -272,5 +293,33 @@ mod tests {
             assert_eq!(after_get.refresh_token.as_deref(), Some("rt-new"));
         });
         srv.join().unwrap();
+    }
+
+    /// D10 : une valeur contenant \n, \r ou \0 n'est jamais écrite vers git.
+    #[test]
+    fn d10_refuses_protocol_injection() {
+        for bad_email in [
+            "alice@acme.test\nhost=evil.example",
+            "alice@acme.test\rx",
+            "alice\0@acme.test",
+        ] {
+            with_store(|| {
+                let mut st = Store::load().unwrap();
+                st.hosts.get_mut("https://git.acme.test").unwrap().email = Some(bad_email.into());
+                st.save().unwrap();
+                let mut out = Vec::new();
+                assert!(get("https://git.acme.test", &mut out).is_err());
+                assert!(out.is_empty(), "{:?}", String::from_utf8_lossy(&out));
+            });
+        }
+        with_store(|| {
+            let mut st = Store::load().unwrap();
+            let h = st.hosts.get_mut("https://git.acme.test").unwrap();
+            h.id_token = Some(format!("{}\nprotocol=http", jwt(now() + 3000)));
+            st.save().unwrap();
+            let mut out = Vec::new();
+            assert!(get("https://git.acme.test", &mut out).is_err());
+            assert!(out.is_empty());
+        });
     }
 }
