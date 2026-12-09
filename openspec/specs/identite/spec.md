@@ -101,7 +101,7 @@ L'émetteur `OIDC_ISSUER` MUST être en https. Au démarrage, la passerelle SHAL
 - **THEN** la passerelle recharge les clés et accepte le jeton
 
 ### Requirement: Contrôles du jeton (fournisseur oidc)
-Un jeton MUST être refusé (HTTP 401) sauf si tous ces contrôles réussissent : algorithme RS256 seul (`none` et HMAC refusés) ; signature valide pour la clé désignée ; `iss` égal à l'émetteur ; `aud` unique et présent dans `OIDC_AUDIENCES` ; `exp` non dépassé de plus de 60 s ; `iat` pas dans le futur de plus de 60 s ; durée de vie `exp - iat` d'au plus 3 600 s ; `email` présent et `email_verified` vrai ; `hd`, s'il est présent, égal à `ORG_DOMAIN` (obligatoire avec Google) ; email du domaine `ORG_DOMAIN` ; si `OIDC_ORG_ID` est défini, `org_id` égal à cette valeur. L'identifiant rendu SHALL être la partie de l'email avant `@`, en minuscules, soumise à l'exigence « Forme de l'identité rendue ».
+Un jeton MUST être refusé (HTTP 401) sauf si tous ces contrôles réussissent : algorithme RS256 seul (`none` et HMAC refusés) ; signature valide pour la clé désignée ; `iss` égal à l'émetteur ; `aud` unique et présent dans `OIDC_AUDIENCES` ; `exp` non dépassé de plus de 60 s ; `iat` pas dans le futur de plus de 60 s ; durée de vie `exp - iat` d'au plus `OIDC_MAX_LIFETIME_SECS` (défaut `86400` s / 24 h) ; `email` présent et `email_verified` vrai ; `hd`, s'il est présent, égal à `ORG_DOMAIN` (obligatoire avec Google) ; email du domaine `ORG_DOMAIN` ; si `OIDC_ORG_ID` est défini, `org_id` égal à cette valeur. L'identifiant rendu SHALL être la partie de l'email avant `@`, en minuscules, soumise à l'exigence « Forme de l'identité rendue ».
 
 #### Scenario: identité valide
 - **WHEN** alice présente un jeton dont `email` vaut `Alice@acme.test`, `email_verified` vrai, avec `ORG_DOMAIN=acme.test`
@@ -130,7 +130,7 @@ Avec le fournisseur `oidc`, `GET /.well-known/oauth-protected-resource` SHALL r�
 - **THEN** la réponse est HTTP 404
 
 ### Requirement: Jeton non révocable
-Un jeton accepté SHALL rester accepté jusqu'à son expiration (au plus 1 h), même si la personne quitte l'organisation entre-temps, puisque la passerelle ne garde aucun état. Les droits, eux, sont recalculés à chaque opération Git. Le renouvellement est fait par la CLI (capacité `cli`).
+Un jeton accepté SHALL rester accepté jusqu'à son expiration (au plus `OIDC_MAX_LIFETIME_SECS`, 24 h par défaut), même si la personne quitte l'organisation entre-temps, puisque la passerelle ne garde aucun état. Les droits, eux, sont recalculés à chaque opération Git. Le renouvellement est fait par la CLI (capacité `cli`).
 
 #### Scenario: départ pendant la validité du jeton
 - **GIVEN** le compte de julien est suspendu chez l'émetteur à 10 h 00, alors que son jeton expire à 10 h 40
