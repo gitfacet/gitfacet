@@ -50,6 +50,7 @@ services:
   passerelle:
     <<: *passerelle
     environment:
+      IDENTITY_PROVIDER: dev
       GITACL_REPO: private/depot
       GITACL_JOSH_URL: http://josh:8000
       GITACL_UPSTREAM_USER: svc
@@ -73,6 +74,7 @@ services:
   passerelle-vanilla:
     <<: *passerelle
     environment:
+      IDENTITY_PROVIDER: dev
       GITACL_REPO: private/depot
       GITACL_JOSH_URL: http://josh-vanilla:8000
       GITACL_UPSTREAM_USER: svc

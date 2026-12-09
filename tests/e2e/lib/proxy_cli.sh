@@ -129,6 +129,7 @@ start_rust_gateway() {
   rm -rf "$state_dir"
   mkdir -p "$E2E_WORK" "$state_dir"
   : >"$LOGFILE"
+  IDENTITY_PROVIDER=dev \
   GITACL_LISTEN="127.0.0.1:$port" \
   GITACL_JOSH_URL="$josh_url" \
   GITACL_REPO="private/depot" \

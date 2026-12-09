@@ -3,6 +3,7 @@
 
 mod acl_store;
 mod config;
+mod identity;
 mod pktline;
 mod proxy;
 
@@ -20,15 +21,18 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg = config::Config::from_env()?;
-    tracing::warn!(
-        "MVP : l'identité est le nom d'utilisateur de Authorization: Basic, sans vérification du mot de passe"
-    );
+    let identity = identity::Provider::new(identity::ProviderConfig::from_env()?).await?;
+    if let identity::Provider::Dev = identity {
+        tracing::warn!(
+            "IDENTITY_PROVIDER=dev : l'identité est le nom d'utilisateur HTTP Basic, sans vérification. Jamais en production."
+        );
+    }
     let http = reqwest::Client::new();
     let source = acl_store::JoshSource::new(&cfg, http.clone()).await?;
     let store = acl_store::AclStore::with_source(source);
 
     let listen = cfg.listen;
-    let app = Arc::new(proxy::App::new(cfg, store, http));
+    let app = Arc::new(proxy::App::new(cfg, store, http, identity));
 
     // Contrôle du durcissement de josh : tant qu'il n'est pas fait, aucune demande d'objets
     // n'est relayée et /ready répond 503. Un josh non durci arrête la passerelle.
@@ -63,7 +67,7 @@ async fn main() -> Result<()> {
         .with_state(app.clone());
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!(%listen, repo = %app.cfg.repo, branch = %app.cfg.branch, josh = %app.cfg.josh_url, "git-acl prêt");
+    tracing::info!(%listen, repo = %app.cfg.repo, branch = %app.cfg.branch, josh = %app.cfg.josh_url, identity = app.identity.name(), "git-acl prêt");
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
