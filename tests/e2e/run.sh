@@ -7,6 +7,11 @@
 # sont comptés à part et ne font pas échouer), 1 sinon, 3 si l'environnement ne démarre pas.
 set -u -o pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+case "${1:-}" in
+  up|reset|inspect|proxy-test|self-test|down)
+    exec bash "$HERE/lib/proxy_cli.sh" "$@"
+    ;;
+esac
 . "$HERE/lib/e2e.sh"
 
 SCENARIOS=()

@@ -1,16 +1,14 @@
 #!/usr/bin/env bash
 set -u -o pipefail
 
-ROOT=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 REPO_ROOT=$(cd "$ROOT/../.." && pwd)
 if [[ -d "$HOME/.cargo/bin" ]]; then
   PATH="$HOME/.cargo/bin:$PATH"
   export PATH
 fi
-source "$ROOT/lib/harness.sh"
+source "$ROOT/lib/proxy_harness.sh"
 
-DEMO_REPO_URL="${DEMO_REPO_URL:-https://github.com/etdej/git-acl-demo}"
-DEMO_REPO_REF="${DEMO_REPO_REF:-a98ef33}"
 PIDFILE="$E2E_WORK/proxy.pid"
 LOGFILE="$E2E_WORK/proxy.log"
 
@@ -32,34 +30,13 @@ josh_port() {
   compose port josh 8000 | sed -nE 's/.*:([0-9]+)$/\1/p'
 }
 
-ensure_demo_bundle() {
-  local cache_dir="$ROOT/.cache"
-  local bundle="$cache_dir/demo-${DEMO_REPO_REF}.bundle"
-  mkdir -p "$cache_dir" "$(dirname "$bundle")"
-  if [[ -s "$bundle" ]] && git bundle verify "$bundle" >/dev/null 2>&1; then
-    return 0
-  fi
-
-  local temporary
-  temporary=$(mktemp -d "$cache_dir/.demo-fetch.XXXXXX")
-  trap 'rm -rf "$temporary"' RETURN
-  echo "Téléchargement initial du bundle $DEMO_REPO_URL@$DEMO_REPO_REF" >&2
-  git clone --mirror "$DEMO_REPO_URL" "$temporary/mirror" >&2
-  git -C "$temporary/mirror" rev-parse --verify "$DEMO_REPO_REF^{commit}" >/dev/null
-  git -C "$temporary/mirror" bundle create "$temporary/demo.bundle" --all
-  mv "$temporary/demo.bundle" "$bundle"
-  rm -rf "$temporary"
-  trap - RETURN
-}
-
 reset_repo() {
-  ensure_demo_bundle || die "impossible de préparer le bundle demo"
-  compose exec -T -e DEMO_REPO_REF="$DEMO_REPO_REF" upstream /usr/local/bin/seed-repo || die "réinitialisation upstream"
+  setup_demo || die "réinitialisation upstream"
 }
 
 up() {
   ensure_demo_bundle || die "impossible de préparer le bundle demo"
-  compose up -d --build upstream josh || die "démarrage Docker"
+  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain compose up -d --build upstream josh || die "démarrage Docker"
   reset_repo
   local port jport
   port=$(upstream_port)
@@ -67,15 +44,15 @@ up() {
   [[ -n "$port" ]] || die "port upstream introuvable"
   [[ -n "$jport" ]] || die "port josh introuvable"
   echo "UPSTREAM_PROVIDER=http-token"
-  echo "UPSTREAM_REPO_URL=http://127.0.0.1:$port/private/demo.git"
-  echo "UPSTREAM_TOKEN=test-upstream-token"
+  echo "UPSTREAM_REPO_URL=http://127.0.0.1:$port/private/depot.git"
+  echo "UPSTREAM_TOKEN=jeton-de-service-amont"
   echo "JOSH_URL=http://127.0.0.1:$jport"
   echo "IDENTITY_PROVIDER=dev"
-  echo "REPO_NAME=demo"
+  echo "REPO_NAME=depot"
   echo "GITACL_JOSH_URL=http://127.0.0.1:$jport"
-  echo "GITACL_REPO=private/demo"
+  echo "GITACL_REPO=private/depot"
   echo "GITACL_UPSTREAM_USER=svc"
-  echo "GITACL_UPSTREAM_TOKEN=test-upstream-token"
+  echo "GITACL_UPSTREAM_TOKEN=jeton-de-service-amont"
 }
 
 inspect_repo() {
@@ -83,9 +60,9 @@ inspect_repo() {
   echo "Branches:"
   upstream_branches
   echo "Historique:"
-  upstream_exec git -C /srv/private/demo.git log --oneline -n 10
+  upstream_exec git -C /srv/private/depot.git log --oneline -n 10
   echo "Arborescence de main:"
-  upstream_exec git -C /srv/private/demo.git ls-tree -r --name-only main
+  upstream_exec git -C /srv/private/depot.git ls-tree -r --name-only main
 }
 
 stop_proxy() {
@@ -124,7 +101,7 @@ wait_proxy_ready() {
 start_proxy_command() {
   local command=$1
   local port=$2
-  local upstream_url="http://127.0.0.1:$(upstream_port)/private/demo.git"
+  local upstream_url="http://127.0.0.1:$(upstream_port)/private/depot.git"
   local josh_url="http://127.0.0.1:$(josh_port)"
   mkdir -p "$E2E_WORK"
   : >"$LOGFILE"
@@ -132,9 +109,9 @@ start_proxy_command() {
   IDENTITY_PROVIDER=dev \
   UPSTREAM_PROVIDER=http-token \
   UPSTREAM_REPO_URL="$upstream_url" \
-  UPSTREAM_TOKEN=test-upstream-token \
+  UPSTREAM_TOKEN=jeton-de-service-amont \
   JOSH_URL="$josh_url" \
-  REPO_NAME=demo \
+  REPO_NAME=depot \
   sh -c "$command" >"$LOGFILE" 2>&1 &
   echo $! >"$PIDFILE"
   if ! wait_proxy_ready "http://127.0.0.1:$port"; then
@@ -154,12 +131,11 @@ start_rust_gateway() {
   : >"$LOGFILE"
   GITACL_LISTEN="127.0.0.1:$port" \
   GITACL_JOSH_URL="$josh_url" \
-  GITACL_REPO="private/demo" \
+  GITACL_REPO="private/depot" \
   GITACL_BRANCH="main" \
   GITACL_STATE_DIR="$state_dir" \
-  GITACL_ACL_TTL_SECS=1 \
   GITACL_UPSTREAM_USER="svc" \
-  GITACL_UPSTREAM_TOKEN="test-upstream-token" \
+  GITACL_UPSTREAM_TOKEN="jeton-de-service-amont" \
   RUST_LOG="${RUST_LOG:-warn}" \
   "$REPO_ROOT/server/target/debug/git-acl-gateway" >"$LOGFILE" 2>&1 &
   echo $! >"$PIDFILE"
@@ -172,7 +148,7 @@ start_rust_gateway() {
 run_case_list() {
   local requested=$1
   if [[ -z "$requested" ]]; then
-    find "$ROOT/cases" -maxdepth 1 -type f -name '[0-9][0-9]-*.sh' -print \
+    find "$ROOT/proxy-cases" -maxdepth 1 -type f -name '[0-9][0-9]-*.sh' -print \
       | sort \
       | sed -E 's#^.*/([0-9][0-9])-.*\.sh$#\1#'
     return
@@ -204,7 +180,7 @@ test_suite() {
         shift 2
         ;;
       --help|-h)
-        echo "usage: $0 test [--gateway | --proxy-url URL | --proxy-cmd CMD] [01 02 ...]"
+        echo "usage: $0 proxy-test [--gateway | --proxy-url URL | --proxy-cmd CMD] [01 02 ...]"
         return 0
         ;;
       *)
@@ -222,13 +198,13 @@ test_suite() {
     local port
     port=$(free_port)
     start_rust_gateway "$port" || die "démarrage de git-acl-gateway"
-    proxy_url="http://127.0.0.1:$port/private/demo.git"
+    proxy_url="http://127.0.0.1:$port/private/depot.git"
     proxy_started=1
   elif [[ -n "$proxy_command" ]]; then
     local port
     port=$(free_port)
     start_proxy_command "$proxy_command" "$port" || die "démarrage du proxy"
-    proxy_url="http://127.0.0.1:$port/demo.git"
+    proxy_url="http://127.0.0.1:$port/depot.git"
     proxy_started=1
   fi
   PROXY_URL=$proxy_url
@@ -244,7 +220,7 @@ test_suite() {
   printf '%-5s | %-7s | %-6s | %-34s | %s\n' "CAS" "STATUT" "DURÉE" "RÉPONSE CLIENT" "ÉTAT FINAL REPO AMONT"
   printf '%s\n' "----- | ------- | ------ | ---------------------------------- | ------------------------------------"
   for case_id in "${case_ids[@]}"; do
-    case_file=$(find "$ROOT/cases" -maxdepth 1 -type f -name "$case_id-*.sh" -print -quit)
+    case_file=$(find "$ROOT/proxy-cases" -maxdepth 1 -type f -name "$case_id-*.sh" -print -quit)
     [[ -n "$case_file" ]] || { echo "cas introuvable: $case_id" >&2; overall=1; continue; }
     reset_repo >/dev/null || { overall=1; continue; }
     BASE_SHA=$(upstream_head)
@@ -282,18 +258,18 @@ self_test() {
   up
   inspect_repo
   local initial_sha
-  initial_sha=$(upstream_exec git -C /srv/private/demo.git rev-parse 'a98ef33^{commit}')
+  initial_sha=$(upstream_exec git -C /srv/private/depot.git rev-parse 'a98ef33^{commit}')
   [[ "$(upstream_head)" == "$initial_sha" ]] || die "SHA initial inattendu"
   local fixture_directory
   for fixture_directory in company-brain dev direction rh users; do
-    upstream_exec git -C /srv/private/demo.git ls-tree -d --name-only main \
+    upstream_exec git -C /srv/private/depot.git ls-tree -d --name-only main \
       | grep -Fxq "$fixture_directory" || die "fixture absente: $fixture_directory"
   done
 
   local port
   port=$(free_port)
   start_proxy_command "python3 '$ROOT/lib/passthrough_stub.py'" "$port" || die "démarrage stub"
-  PROXY_URL="http://127.0.0.1:$port/demo.git"
+  PROXY_URL="http://127.0.0.1:$port/depot.git"
   export PROXY_URL
   rm -rf "$E2E_WORK/self-alice" "$E2E_WORK/self-bob"
   client_clone alice "$E2E_WORK/self-alice" || die "clone alice"
@@ -371,11 +347,11 @@ case "${1:-}" in
   up) up ;;
   reset) reset_repo ;;
   inspect) inspect_repo ;;
-  test) test_suite "$@" ;;
+  proxy-test) test_suite "$@" ;;
   self-test) self_test ;;
   down) down "$@" ;;
   *)
-    echo "usage: $0 {up|reset|inspect|test|self-test|down [--purge-cache]}" >&2
+    echo "usage: $0 {up|reset|inspect|proxy-test|self-test|down [--purge-cache]}" >&2
     exit 2
     ;;
 esac

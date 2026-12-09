@@ -120,7 +120,7 @@ ensure_demo_bundle() {
   local cache_dir="$E2E_DIR/.cache" bundle="$E2E_DIR/.cache/demo-${DEMO_REPO_REF}.bundle"
   local temporary
   mkdir -p "$cache_dir"
-  if [ -s "$bundle" ] && git bundle verify "$bundle" >/dev/null 2>&1; then
+  if [ -s "$bundle" ] && git bundle list-heads "$bundle" >/dev/null 2>&1; then
     return 0
   fi
   rm -f "$bundle"

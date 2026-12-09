@@ -1,0 +1,11 @@
+# Surcharge réservée aux commandes du harnais proxy local.
+# Le banc standard (tests/e2e/run.sh avec des numéros de scénario) ne charge jamais ce fichier.
+services:
+  upstream:
+    ports:
+      - "127.0.0.1::80"
+    volumes:
+      - ./.cache:/cache:ro
+  josh:
+    ports:
+      - "127.0.0.1::8000"
