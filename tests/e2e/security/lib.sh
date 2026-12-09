@@ -1,0 +1,123 @@
+# shellcheck shell=bash
+# Aides du banc de sécurité (docs/security/remediation-plan.md § 8.3). Chargé après
+# tests/e2e/core/lib.sh (amont, josh, passerelles `dev`, assertions ok/ko/check).
+
+SEC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Marqueurs de secrets (§ 8.2).
+MARK_UPSTREAM="SECRET-AMONT-7f3a9c"
+MARK_CLI="SECRET-CLI-5e1b2d"
+MARKERS="$MARK_UPSTREAM $MARK_CLI MARQUEUR-SECRET-GRILLE MARQUEUR-SECRET-AUDIT"
+RESP_DIR="$WORK/responses"
+mkdir -p "$RESP_DIR"
+RESP_SEQ=0
+
+CODE=""; HDRS=""; BODY=""
+_auth_args() { # _auth_args <identité|anon|jwt:<jeton>> : en-tête Authorization en tableau AUTH
+  AUTH=()
+  case "$1" in
+    anon) ;;
+    jwt:*) AUTH=(-H "Authorization: Basic $(printf 'x:%s' "${1#jwt:}" | base64 | tr -d '\r\n')") ;;
+    *) AUTH=(-H "Authorization: Basic $(printf '%s:%s' "$1" "$1" | base64 | tr -d '\r\n')") ;;
+  esac
+}
+_next_resp() {
+  RESP_SEQ=$((RESP_SEQ + 1))
+  HDRS="$RESP_DIR/$RESP_SEQ.h"; BODY="$RESP_DIR/$RESP_SEQ.b"
+}
+# raw_get <identité|anon> <chemin brut> [options curl…] : CODE, HDRS, BODY ; chemin non normalisé.
+raw_get() {
+  local who="$1" path="$2"; shift 2
+  _auth_args "$who"; _next_resp
+  CODE="$(curl --path-as-is -s -m 30 -D "$HDRS" -o "$BODY" -w '%{http_code}' "${AUTH[@]}" "$@" \
+    "${GW_BASE:-$GW}$path")"
+}
+# raw_post <identité> <chemin> <type de contenu> <fichier> [options curl…]
+raw_post() {
+  local who="$1" path="$2" ctype="$3" file="$4"; shift 4
+  _auth_args "$who"; _next_resp
+  CODE="$(curl --path-as-is -s -m "${RAW_MAX_TIME:-60}" -D "$HDRS" -o "$BODY" -w '%{http_code}' \
+    "${AUTH[@]}" -H "Content-Type: $ctype" --data-binary "@$file" "$@" "${GW_BASE:-$GW}$path")"
+}
+# pkt <texte> : ligne au format Git (longueur hexadécimale sur 4 chiffres + texte).
+pkt() { printf '%04x%s' $((${#1} + 4)) "$1"; }
+# pkt_nul <avant> <après> : ligne contenant un octet nul entre les deux parties.
+pkt_nul() { printf '%04x%s\0%s' $((${#1} + ${#2} + 5)) "$1" "$2"; }
+
+# pack_of <dossier> <oid…> : paquet sur la sortie standard contenant exactement ces objets.
+pack_of() {
+  local dir="$1"; shift
+  printf '%s\n' "$@" | git -C "$dir" pack-objects --stdout -q
+}
+# receive_body <ancien> <nouveau> <fichier paquet> <sortie> : demande git-receive-pack brute.
+receive_body() {
+  { pkt_nul "$1 $2 refs/heads/main" " report-status"; printf '0000'; cat "$3"; } >"$4"
+}
+# raw_push <identité> <ancien> <nouveau> <fichier paquet> [gzip] : annonce puis envoi.
+raw_push() {
+  local who="$1" old="$2" new="$3" pack="$4" gz="${5:-}" req
+  raw_get "$who" "/private/depot.git/info/refs?service=git-receive-pack"
+  req="$WORK/raw-push-$RESP_SEQ.req"
+  receive_body "$old" "$new" "$pack" "$req"
+  if [ "$gz" = gzip ]; then
+    gzip -c "$req" >"$req.gz"
+    raw_post "$who" /private/depot.git/git-receive-pack application/x-git-receive-pack-request "$req.gz" \
+      -H "Content-Encoding: gzip"
+  else
+    raw_post "$who" /private/depot.git/git-receive-pack application/x-git-receive-pack-request "$req"
+  fi
+}
+# raw_want <identité> <oid> : demande git-upload-pack v0 d'un seul objet.
+raw_want() {
+  local who="$1" oid="$2" req="$WORK/raw-want.req"
+  { pkt "want $oid multi_ack side-band-64k"$'\n'; printf '0000'; pkt $'done\n'; } >"$req"
+  raw_post "$who" /private/depot.git/git-upload-pack application/x-git-upload-pack-request "$req"
+}
+# forge_jwt <alg> <kid|-> <claims json> [clé] : jeton forgé (none, HS256, en-tête arbitraire).
+# alg=none : signature vide ; HS256 : clé = contenu du fichier [clé] ; RAW:<json d'en-tête>.
+forge_jwt() {
+  python3 - "$@" <<'PY'
+import base64, hashlib, hmac, json, sys
+alg, kid, claims = sys.argv[1], sys.argv[2], sys.argv[3]
+key = open(sys.argv[4], "rb").read() if len(sys.argv) > 4 else b""
+b = lambda x: base64.urlsafe_b64encode(x).rstrip(b"=").decode()
+if alg.startswith("RAW:"):
+    header = json.loads(alg[4:])
+else:
+    header = {"alg": alg, "typ": "JWT"}
+    if kid != "-":
+        header["kid"] = kid
+msg = b(json.dumps(header).encode()) + "." + b(claims.encode())
+if header.get("alg") == "HS256":
+    sig = b(hmac.new(key, msg.encode(), hashlib.sha256).digest())
+else:
+    sig = ""
+print(msg + "." + sig)
+PY
+}
+# oidc_code <jeton> : code HTTP de l'annonce avec Basic x:<jeton> (GW_BASE = passerelle oidc).
+oidc_code() {
+  raw_get "jwt:$1" "/private/depot.git/info/refs?service=git-upload-pack"
+  printf '%s' "$CODE"
+}
+# assert_no_marker <libellé> <fichier…> : échec si un marqueur apparaît.
+assert_no_marker() {
+  local label="$1" f m hit=""; shift
+  for f in "$@"; do
+    [ -e "$f" ] || continue
+    for m in $MARKERS; do
+      if grep -a -q -F -- "$m" "$f" 2>/dev/null; then hit="$hit $m@$(basename "$f")"; fi
+    done
+  done
+  if [ -z "$hit" ]; then ok; else ko "$label : marqueur trouvé :$hit"; fi
+}
+gw_rss() { ps -o rss= -p "$1" 2>/dev/null | tr -d ' '; }
+# gw_pid <port> : processus passerelle qui écoute sur ce port.
+gw_pid() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1; }
+hdr() { grep -i "^$1:" "$HDRS" | head -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ //'; }
+expect_code() { # expect_code <libellé> <codes acceptés…>
+  local label="$1" c; shift
+  for c in "$@"; do [ "$CODE" = "$c" ] && { ok; return 0; }; done
+  ko "$label : code $CODE, attendu $*" "$(head -c 300 "$BODY" 2>/dev/null)"
+}
+not_5xx() { case "$CODE" in 5*|000) ko "$1 : code $CODE" ;; *) ok ;; esac; }
+now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
