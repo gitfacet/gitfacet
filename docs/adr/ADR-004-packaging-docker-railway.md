@@ -8,11 +8,14 @@ La passerelle doit tourner à côté de josh-proxy durci, devant le dépôt GitH
 
 ## Décision
 
-1. **Une image générique, construite depuis `dist/Dockerfile`** : passerelle compilée en mode release et josh-proxy épinglé et durci (`uploadpack.allow*SHA1InWant=false`). La même image sert partout ; seule la configuration change.
-2. **Image privée uniquement.** Elle est publiée dans un registre privé (ou construite directement par Railway depuis le dépôt privé), jamais dans un registre public.
-3. **Railway pour le déploiement réel** : `IDENTITY_PROVIDER=oidc` avec l'application OIDC réelle (`OIDC_ISSUER`, `OIDC_AUDIENCES`, `ORG_DOMAIN`, `OIDC_CLI_CLIENT_ID`…), devant le vrai dépôt GitHub (`GITACL_REPO`, `GITACL_UPSTREAM_TOKEN`). Les secrets sont des variables de l'hôte, jamais dans le dépôt. Le déploiement attend que `/ready` réponde 200.
+1. **Une image générique, assemblée depuis `dist/Dockerfile` via `dist/assemble.sh`** : passerelle compilée en mode release et josh-proxy épinglé et durci (`uploadpack.allow*SHA1InWant=false`). La même image sert partout ; seule la configuration change.
+2. **Image privée uniquement (aucun registre public).** Le workflow CD prépare un dossier distribuable autonome (`dist/release/`, contenant uniquement le code source isolé `server/` et les fichiers Docker/Railway, simulant le futur dépôt de publication privé) puis Railway construit directement cette image privée.
+3. **Railway pour le déploiement réel** : `IDENTITY_PROVIDER=oidc` avec l'application OIDC réelle (`OIDC_ISSUER`, `OIDC_AUDIENCES`, `OIDC_CLI_CLIENT_ID`… et `ORG_DOMAIN` selon le fournisseur), devant le vrai dépôt GitHub (`GITACL_REPO`, `GITACL_UPSTREAM_TOKEN`). Les secrets sont des variables de l'hôte, jamais dans le dépôt. Le déploiement attend que `/ready` réponde 200.
 4. **Banc E2E séparé** : `IDENTITY_PROVIDER=dev` devant un dépôt Git local en conteneur, construit depuis `tests/e2e/passerelle.Dockerfile` ; aucun secret, aucun accès à Railway ni à GitHub.
-5. **Intégration continue** (`.github/workflows/`) : le banc E2E à chaque demande de fusion ; la construction de l'image privée et le déploiement Railway seulement depuis `main`.
+5. **Chaîne CI/CD en 3 étapes** (`.github/workflows/`) :
+   - **`ci.yml`** : vérifie les tests Rust (`server/`, `cli/`), les bancs E2E (`phase0`, `idp`, `e2e-core`), l'assemblage `dist/assemble.sh` et la construction + smoke test Docker sur chaque PR et push sur `main`, sans publication ;
+   - **`cd-dist.yml`** : après réussite de `ci` sur `main`, assemble et publie le dossier autonome `dist/release/` (et l'artefact `dist-release`) après validation du build Docker ;
+   - **`cd-railway.yml`** : après réussite de `cd-dist` sur `main`, déploie uniquement `dist/release/` sur Railway (`railway up --ci --path-as-root ... dist/release`).
 
 ## Conséquences
 
