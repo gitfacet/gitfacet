@@ -1,0 +1,6 @@
+# Exceptions de trivy (porte security-image, .github/workflows/ci.yml).
+# Une ligne par identifiant, précédée d'un commentaire : date d'ajout, raison, date de revue
+# (90 jours au plus). Jamais d'exception pour une faille corrigeable : mettre l'image à niveau.
+#
+# Aucune exception au 2026-12-09 : les paquets Alpine de l'image josh sont mis à niveau dans
+# dist/Dockerfile, les failles sans correctif sont écartées par --ignore-unfixed.

@@ -12,3 +12,10 @@ tests/e2e/.cache
 *.local.env
 **/*.local.env
 .claude
+# Secrets possibles (SEC-28) : fichiers d'environnement, clés, jetons de la CLI.
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+!server/crates/**/tests/fixtures/*.pem
+**/hosts.json

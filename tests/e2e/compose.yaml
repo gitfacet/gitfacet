@@ -82,7 +82,13 @@ services:
       GITACL_JOSH_URL: http://josh:8000
       GITACL_UPSTREAM_USER: svc
       GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
-      RUST_LOG: info
+      # PUBLIC_URL obligatoire en OIDC (SEC-13) ; adresse vue depuis le réseau du banc.
+      PUBLIC_URL: http://passerelle:8080
+      # Passerelle en conteneur : écoute hors boucle locale admise si un scénario la passe en
+      # IDENTITY_PROVIDER=dev (SEC-19).
+      GITACL_DEV_ALLOW_REMOTE: "1"
+      # Le filtre n'est journalisé en clair qu'au niveau debug (SEC-25) ; lu par last_filter.
+      RUST_LOG: info,git_acl_gateway=debug
       NO_COLOR: "1"
     ports:
       - "127.0.0.1::8080"
@@ -111,7 +117,13 @@ services:
       GITACL_JOSH_URL: http://josh-vanilla:8000
       GITACL_UPSTREAM_USER: svc
       GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
-      RUST_LOG: info
+      # PUBLIC_URL obligatoire en OIDC (SEC-13) ; adresse vue depuis le réseau du banc.
+      PUBLIC_URL: http://passerelle:8080
+      # Passerelle en conteneur : écoute hors boucle locale admise si un scénario la passe en
+      # IDENTITY_PROVIDER=dev (SEC-19).
+      GITACL_DEV_ALLOW_REMOTE: "1"
+      # Le filtre n'est journalisé en clair qu'au niveau debug (SEC-25) ; lu par last_filter.
+      RUST_LOG: info,git_acl_gateway=debug
       NO_COLOR: "1"
     ports:
       - "127.0.0.1::8080"

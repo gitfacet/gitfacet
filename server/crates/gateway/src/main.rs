@@ -108,7 +108,15 @@ async fn main() -> Result<()> {
         ))
         .with_state(app.clone());
     let router = axum::Router::new()
-        .route("/healthz", axum::routing::get(|| async { "ok\n" }))
+        .route(
+            "/healthz",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CACHE_CONTROL, "no-store, private")],
+                    "ok\n",
+                )
+            }),
+        )
         .merge(limited);
 
     let listener = tokio::net::TcpListener::bind(listen).await?;

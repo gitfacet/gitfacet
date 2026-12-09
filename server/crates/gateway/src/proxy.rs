@@ -134,7 +134,15 @@ pub fn route(repo: &str, method: &Method, path: &str, query: Option<&str>) -> Ro
     else {
         return Route::NotFound;
     };
-    let service = query.and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("service=")));
+    // Un seul paramètre `service` : en double, la requête est ambiguë (T-URL-05).
+    let mut services = query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .filter_map(|kv| kv.strip_prefix("service="));
+    let service = match (services.next(), services.next()) {
+        (Some(s), None) => Some(s),
+        _ => None,
+    };
     match (method, rest, service) {
         (&Method::GET, "info/refs", Some("git-upload-pack")) => Route::Advertise,
         (&Method::POST, "git-upload-pack", _) => Route::Upload,
@@ -261,6 +269,9 @@ pub(crate) fn filter_id(filter: &str) -> String {
     d.as_ref()[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Longueur maximale chemin + paramètres (T-DOS-11) : bien au-delà de toute adresse Git.
+const MAX_URI_LEN: usize = 8 * 1024;
+
 /// Chemin qui ressemble à une requête Git (SEC-17) : authentifié avant de répondre 404, pour
 /// ne pas révéler à un anonyme quels dépôts existent.
 fn git_shaped(path: &str) -> bool {
@@ -276,6 +287,9 @@ pub async fn handle(State(app): State<Arc<App>>, req: Request<Body>) -> Response
 pub async fn handle_with<S: RulesSource>(app: Arc<App<S>>, req: Request<Body>) -> Response<Body> {
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
+    if path.len() + query.as_deref().map_or(0, str::len) > MAX_URI_LEN {
+        return text(StatusCode::URI_TOO_LONG, "git-acl : adresse trop longue");
+    }
 
     if path == "/ready" {
         return ready(&app).await;
@@ -545,16 +559,43 @@ async fn upload<S: RulesSource>(app: &App<S>, user: &str, req: Request<Body>) ->
         }
     };
 
-    let (head, pinned) = match app.announced_head(user, &wants) {
-        Some(h) => (h, "annonce"),
-        None => match current_head(app).await {
-            Ok(h) => (h, "tête"),
+    // Chaque `want` doit être la pointe de la vue annoncée à cette identité : en HTTP (sans
+    // état), git upload-pack chez josh sert tout objet atteignable depuis ses références
+    // internes, vues non filtrées comprises (SEC-01, mesuré par T-SHA-02).
+    let announced = app.announced_head(user, &wants).filter(|h| {
+        wants
+            .iter()
+            .all(|w| app.announced_head(user, std::slice::from_ref(w)).as_ref() == Some(h))
+    });
+    let (head, pinned, filter) = match announced {
+        Some(h) => match filter_at(app, user, &h).await {
+            Ok(f) => (h, "annonce", f),
             Err(r) => return r,
         },
-    };
-    let filter = match filter_at(app, user, &head).await {
-        Ok(f) => f,
-        Err(r) => return r,
+        None => {
+            let head = match current_head(app).await {
+                Ok(h) => h,
+                Err(r) => return r,
+            };
+            let filter = match filter_at(app, user, &head).await {
+                Ok(f) => f,
+                Err(r) => return r,
+            };
+            let adv = match pinned_advertisement(app, user, &head, &filter).await {
+                Ok(a) => a,
+                Err(r) => return r,
+            };
+            match &adv.tip {
+                Some(tip) if wants.iter().all(|w| w == tip) => {
+                    app.remember(user, tip, &head);
+                    (head, "tête", filter)
+                }
+                _ => {
+                    tracing::warn!(%user, wants = wants.len(), "demande d'objets non annoncés refusée");
+                    return text(StatusCode::FORBIDDEN, "git-acl : objet non annoncé");
+                }
+            }
+        }
     };
     let url = format!(
         "{}/git-upload-pack",
@@ -640,6 +681,20 @@ mod tests {
     use super::*;
 
     const R: &str = "etdej/git-acl-demo";
+
+    #[test]
+    fn duplicate_service_is_not_routed() {
+        let q = Some("service=git-upload-pack&service=git-receive-pack");
+        assert_eq!(
+            route(
+                "private/depot",
+                &Method::GET,
+                "/private/depot.git/info/refs",
+                q
+            ),
+            Route::NotFound
+        );
+    }
 
     #[test]
     fn routes() {
@@ -950,6 +1005,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlong_uri_is_414() {
+        let (app, _) = gateway(false).await;
+        let uri = format!("/private/depot.git/info/refs?service={}", "a".repeat(9000));
+        let (st, _) = call(&app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::URI_TOO_LONG);
+    }
+
+    #[tokio::test]
     async fn protected_resource_oidc_announces_issuer_and_cli_client() {
         let (dev, _) = gateway(false).await;
         let oidc = crate::identity::Oidc::new(crate::identity::OidcConfig {
@@ -1068,13 +1131,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(f1, f2);
-        let (st, out) = upload_req(&app, "claire", H2, false).await;
+        let tip2 = view_id(H2, &f2);
+        let (st, out) = upload_req(&app, "claire", &tip2, false).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(out, format!("pin={H2} filter={f2} wants={H2}"));
+        assert_eq!(out, format!("pin={H2} filter={f2} wants={tip2}"));
+
+        // Un identifiant qui n'est pas la pointe annoncée (commit non filtré, objet caché) est
+        // refusé : josh servirait tout objet atteignable depuis ses références internes.
+        let (st, _) = upload_req(&app, "claire", H2, false).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
 
         // L'annonce faite à claire ne sert pas à une autre identité : table rangée par identité.
-        let (_, out) = upload_req(&app, "etienne", &tip1, false).await;
-        assert!(out.starts_with(&format!("pin={H2} filter=:/ ")), "{out}");
+        let (st, _) = upload_req(&app, "etienne", &tip1, false).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
 
         // Nouvelle annonce : elle suit H2.
         let (_, body) = info_refs(&app, "claire").await;

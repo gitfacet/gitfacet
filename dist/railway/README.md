@@ -33,23 +33,36 @@ Chaîne CI/CD en 3 étapes :
 |---|---|---|
 | `IDENTITY_PROVIDER` | oui | `oidc`. (`dev` accepte n'importe qui sans contrôle : jamais en production.) |
 | `OIDC_ISSUER` | oui | Adresse https du fournisseur d'identité, ex. `https://accounts.google.com`. |
-| `OIDC_AUDIENCES` | oui | Destinataires admis des jetons (champ `aud`), séparés par des virgules. |
+| `OIDC_AUDIENCES` | oui (ou `OIDC_CLI_CLIENT_ID`) | Destinataires admis des jetons (champ `aud`), séparés par des virgules. |
 | `OIDC_CLI_CLIENT_ID` | non | Identifiant du client OAuth de la CLI `gfct` ; doit figurer dans `OIDC_AUDIENCES`. |
-| `ORG_DOMAIN` | selon fournisseur | Requis pour certains fournisseurs (ex. Google) : domaine des emails acceptés ; facultatif pour d'autres (ex. Clerk). |
-| `OIDC_ORG_ID` | non | Clerk seulement : n'accepter que les jetons de cette organisation. |
-| `PUBLIC_URL` | conseillé | Adresse publique de la passerelle (ex. `https://git-acl.up.railway.app`), annoncée à la CLI. |
+| `ORG_DOMAIN` | l'un des deux | Domaine des emails acceptés (obligatoire avec Google). |
+| `OIDC_ORG_ID` | l'un des deux | Clerk : n'accepter que les jetons de cette organisation. Sans `ORG_DOMAIN` ni `OIDC_ORG_ID`, la passerelle refuse de démarrer. |
+| `PUBLIC_URL` | oui | Adresse publique de la passerelle (ex. `https://git-acl.up.railway.app`), annoncée à la CLI. |
 | `GITHUB_REPO` ou `GITACL_REPO` | oui | Dépôt protégé, `owner/repo` (une URL GitHub complète est aussi acceptée). |
 | `GITHUB_TOKEN` ou `GITACL_UPSTREAM_TOKEN` | oui si dépôt privé ou push | Jeton de service sur ce dépôt avec accès en lecture (et écriture `contents: write` pour autoriser `git push` vers l'amont). |
 | `JOSH_REMOTE` | non | Amont de josh-proxy, défaut `https://github.com`. |
 
 Réglages fins, rarement utiles : `GITACL_BRANCH` (branche des règles, défaut `main`),
 `JOSH_INTERNAL_PORT` (port local de josh, défaut 18000, doit différer de `PORT`),
-`RUST_LOG` (verbosité, défaut `info`). La liste complète est dans `server/README.md`.
+`RUST_LOG` (verbosité, défaut `info`), limites `GITACL_MAX_PUSH_BYTES`, `GITACL_MAX_CONCURRENT_PUSHES`,
+`GITACL_PUSHES_PER_MINUTE`, `GITACL_GIT_TIMEOUT_SECS`. La liste complète est dans `server/README.md`.
 
 Disque : le cache de josh-proxy (`/tmp/josh-data`) et l'état de la passerelle
 (`/tmp/git-acl`) sont éphémères ; ils se reconstruisent au démarrage. Si vous montez un volume
 Railway pour garder le cache, il doit être accessible en écriture à l'utilisateur `git`
 (UID 2001).
+
+## Durcissement de l'image
+
+- Compte `git` numérique (UID 2001), aucun programme setuid, paquets Alpine mis à jour à la
+  construction ; `/healthz` et `/ready` répondent sans authentification et sans cache.
+- josh-proxy n'écoute que sur `127.0.0.1` ; seule la passerelle est exposée.
+- Avec `docker compose` (`dist/docker-compose.yml`) : système de fichiers en lecture seule,
+  `/tmp` en mémoire sans droit d'exécution, toutes les capacités Linux retirées,
+  `no-new-privileges`, limites de processus et de mémoire. Pour un gros dépôt, montez un volume
+  nommé sur `/tmp/josh-data`.
+- L'artefact `dist-release` porte `DIST_SHA256SUMS` ; `cd-railway` vérifie chaque empreinte
+  avant de déployer et ne ré-assemble rien.
 
 ## 3. Contrôle de santé : `/ready` et non `/healthz`
 
@@ -70,15 +83,17 @@ Si la passerelle ou josh-proxy s'arrête, le conteneur sort en erreur et Railway
 
 | Secret | Utilisé par | Rôle |
 |---|---|---|
+| `RAILWAY_API_TOKEN` | `cd-railway.yml` | Jeton d'espace de travail : les identifiants sont retrouvés par nom (variable `RAILWAY_PROJECT_NAME`, défaut `gitfacet-oss-demo`). Prioritaire sur les trois suivants. |
 | `RAILWAY_TOKEN` | `cd-railway.yml` | Jeton de projet Railway (Project Token, utilisé par `railway up --ci`). |
 | `RAILWAY_SERVICE_ID` | `cd-railway.yml` | Identifiant du service (Settings du service, ou `Ctrl/Cmd+K` → « Copy Service ID »). |
 | `RAILWAY_ENVIRONMENT_ID` | `cd-railway.yml` | Identifiant de l'environnement (ex. `production`). |
 
-Si l'un des trois secrets `RAILWAY_*` manque, `cd-railway.yml` l'annonce et se termine en
-succès sans rien déployer.
+Les secrets se rangent dans l'environnement GitHub `production` (le job `deploy` y est
+rattaché : on peut y exiger une approbation). Sans `RAILWAY_API_TOKEN` ni les trois autres,
+`cd-railway.yml` l'annonce et se termine en succès sans rien déployer.
 
 ## 5. Déployer manuellement
 
-- **Reconstruire et publier `dist/release/`** : Actions → `cd-dist` → Run workflow.
-- **Déployer `dist/release/` sur Railway** : Actions → `cd-railway` → Run workflow (avec un
-  `message` de déploiement facultatif).
+- **Reconstruire et publier `dist/release/`** : Actions → `cd-dist` → Run workflow (depuis `main` seulement).
+- **Déployer `dist/release/` sur Railway** : Actions → `cd-railway` → Run workflow, depuis `main`
+  seulement (avec un `message` de déploiement facultatif).

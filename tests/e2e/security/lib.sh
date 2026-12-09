@@ -2,11 +2,16 @@
 # Aides du banc de sécurité (docs/security/remediation-plan.md § 8.3). Chargé après
 # tests/e2e/core/lib.sh (amont, josh, passerelles `dev`, assertions ok/ko/check).
 
+# shellcheck disable=SC2034 # utilisé par les blocs (jwt.sh, dos.sh)
 SEC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Marqueurs de secrets (§ 8.2).
 MARK_UPSTREAM="SECRET-AMONT-7f3a9c"
 MARK_CLI="SECRET-CLI-5e1b2d"
-MARKERS="$MARK_UPSTREAM $MARK_CLI MARQUEUR-SECRET-GRILLE MARQUEUR-SECRET-AUDIT"
+# Le banc core authentifie l'amont avec « jeton-de-service-amont » : valeur reprise comme marqueur
+# (§ 8.2), en clair et dans l'en-tête Basic encodé.
+MARK_CORE_TOKEN="jeton-de-service-amont"
+MARK_CORE_BASIC="$(printf 'svc:%s' "$MARK_CORE_TOKEN" | base64 | tr -d '\r\n')"
+MARKERS="$MARK_UPSTREAM $MARK_CLI $MARK_CORE_TOKEN $MARK_CORE_BASIC MARQUEUR-SECRET-GRILLE MARQUEUR-SECRET-AUDIT"
 RESP_DIR="$WORK/responses"
 mkdir -p "$RESP_DIR"
 RESP_SEQ=0
@@ -28,15 +33,15 @@ _next_resp() {
 raw_get() {
   local who="$1" path="$2"; shift 2
   _auth_args "$who"; _next_resp
-  CODE="$(curl --path-as-is -s -m 30 -D "$HDRS" -o "$BODY" -w '%{http_code}' "${AUTH[@]}" "$@" \
+  CODE="$(curl -g --path-as-is -s -m 30 -D "$HDRS" -o "$BODY" -w '%{http_code}' ${AUTH[@]+"${AUTH[@]}"} "$@" \
     "${GW_BASE:-$GW}$path")"
 }
 # raw_post <identité> <chemin> <type de contenu> <fichier> [options curl…]
 raw_post() {
   local who="$1" path="$2" ctype="$3" file="$4"; shift 4
   _auth_args "$who"; _next_resp
-  CODE="$(curl --path-as-is -s -m "${RAW_MAX_TIME:-60}" -D "$HDRS" -o "$BODY" -w '%{http_code}' \
-    "${AUTH[@]}" -H "Content-Type: $ctype" --data-binary "@$file" "$@" "${GW_BASE:-$GW}$path")"
+  CODE="$(curl -g --path-as-is -s -m "${RAW_MAX_TIME:-60}" -D "$HDRS" -o "$BODY" -w '%{http_code}' \
+    ${AUTH[@]+"${AUTH[@]}"} -H "Content-Type: $ctype" --data-binary "@$file" "$@" "${GW_BASE:-$GW}$path")"
 }
 # pkt <texte> : ligne au format Git (longueur hexadécimale sur 4 chiffres + texte).
 pkt() { printf '%04x%s' $((${#1} + 4)) "$1"; }
@@ -121,3 +126,41 @@ expect_code() { # expect_code <libellé> <codes acceptés…>
 }
 not_5xx() { case "$CODE" in 5*|000) ko "$1 : code $CODE" ;; *) ok ;; esac; }
 now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
+
+GW_BIN="$REPO_ROOT/server/target/debug/git-acl-gateway"
+# sec_gateway <nom> [VAR=valeur…] : passerelle `dev` dont l'état n'est pas effacé (SEC_STATE pour
+# le réutiliser). Écrit le port dans $WORK/port-<nom> et le processus dans $WORK/pid-<nom> ;
+# rend 1 si elle n'est pas prête en 30 s. Variables par défaut identiques à start_gateway.
+sec_gateway() {
+  local name="$1" port state; shift
+  port="$(free_port)"; state="${SEC_STATE:-$WORK/state-$name}"
+  mkdir -p "$state"
+  env IDENTITY_PROVIDER=dev GITACL_LISTEN="127.0.0.1:$port" GITACL_JOSH_URL="$JOSH" \
+    GITACL_REPO=private/depot GITACL_STATE_DIR="$state" \
+    GITACL_UPSTREAM_USER=svc GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
+    RUST_LOG="${RUST_LOG:-info}" NO_COLOR=1 "$@" \
+    "$GW_BIN" >>"$WORK/gateway-$name.log" 2>&1 &
+  echo "$!" >"$WORK/pid-$name"; echo "$port" >"$WORK/port-$name"
+  local _i
+  for _i in $(seq 1 150); do
+    curl -fs -o /dev/null "http://127.0.0.1:$port/${SEC_WAIT:-ready}" && return 0
+    kill -0 "$(cat "$WORK/pid-$name")" 2>/dev/null || break
+    sleep 0.2
+  done
+  echo "passerelle $name pas prête :" >&2; tail -20 "$WORK/gateway-$name.log" >&2
+  return 1
+}
+sec_stop() { # sec_stop <nom> [signal]
+  local pid; pid="$(cat "$WORK/pid-$1" 2>/dev/null)" || return 0
+  kill "-${2:-TERM}" "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  rm -f "$WORK/pid-$1"
+}
+# Toutes les passerelles du banc : celles de core (ports connus) et celles de sec_gateway.
+sec_stop_all() {
+  local f p
+  for f in "$WORK"/pid-*; do [ -e "$f" ] && sec_stop "${f##*/pid-}"; done
+  for p in ${GW_PORT:-} ${GW_SMALL_PORT:-}; do
+    p="$(gw_pid "$p")"; [ -n "$p" ] && kill "$p" 2>/dev/null
+  done
+  return 0
+}

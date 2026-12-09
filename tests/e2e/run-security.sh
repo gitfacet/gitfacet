@@ -24,10 +24,15 @@ for tool in docker cargo git curl python3 openssl gzip; do
   command -v "$tool" >/dev/null || { echo "prérequis absent : $tool" >&2; exit 1; }
 done
 
-ALL_TESTS="T-PUSH-01 T-PUSH-02"
+ALL_TESTS="$(for f in "$HERE"/security/[a-z]*.sh; do sed -nE "s/^sc_(T_[A-Z]+_[0-9]+)\(\).*/\1/p" "$f"; done | tr _ - | tr "\n" " ")"
+# T-FUITE-05 relit tous les journaux et corps enregistrés : toujours en dernier.
+ALL_TESTS="$(printf '%s' "$ALL_TESTS" | sed 's/T-FUITE-05 //') T-FUITE-05"
 ids="${*:-$ALL_TESTS}"
 
 security_down() {
+  sec_stop_all
+  [ -n "${IDP_PID:-}" ] && kill "$IDP_PID" 2>/dev/null
+  docker rm -f gitacl-sec "${PROJECT}-josh-vanilla" >/dev/null 2>&1
   core_down
   [ -z "${KEEP:-}" ] && rm -rf "$CORE_WORK"
 }

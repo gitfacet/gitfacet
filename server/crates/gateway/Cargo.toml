@@ -10,7 +10,7 @@ name = "git-acl-gateway"
 path = "src/main.rs"
 
 [dependencies]
-acl = { path = "../acl" }
+acl = { path = "../acl", version = "0.1.0" }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"

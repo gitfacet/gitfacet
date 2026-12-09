@@ -473,6 +473,18 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             ));
         }
         if let Some(new) = &c.new {
+            if p.chars().any(char::is_control) {
+                // Le nom est réécrit dans la ligne de refus : jamais de saut de ligne renvoyé.
+                let shown: String = p
+                    .chars()
+                    .map(|ch| if ch.is_control() { '?' } else { ch })
+                    .collect();
+                reasons.add(Refusal::with(
+                    &shown,
+                    Code::Format,
+                    "caractère de contrôle dans le nom",
+                ));
+            }
             if new.mode == MODE_SYMLINK || new.mode == MODE_GITLINK || name == ".gitmodules" {
                 reasons.add(Refusal::with(
                     p,
@@ -1772,6 +1784,15 @@ mod tests {
 
     /// SEC-14 : un `.permissions` dans un dossier que le filtre josh ne sait pas écrire, ou le
     /// déplacement d'un fichier au nom exotique vers des lecteurs différents, est refusé.
+    #[test]
+    fn control_characters_in_names_are_refused() {
+        let f = fx();
+        assert_eq!(
+            check(&f, "bob", vec![commit(vec![add("dev/x\ny.md", "x")])]),
+            one("dev/x?y.md", Format)
+        );
+    }
+
     #[test]
     fn exotic_folder_names_are_refused() {
         let f = fx();

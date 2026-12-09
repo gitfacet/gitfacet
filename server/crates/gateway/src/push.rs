@@ -140,6 +140,23 @@ const NO_WRITE_BODY_CAP: u64 = 4 << 20;
 const BAD_PACK: &str = "paquet incomplet ou objet Git invalide";
 const TOO_MANY: &str = "trop de pushs, réessayez dans une minute";
 
+/// Résumé journalisable d'un refus d'écriture : les lignes « response status » que josh ajoute,
+/// sans le corps de la réponse de l'amont (texte libre, éventuellement sensible).
+fn upstream_summary(err: &str) -> String {
+    let statuses: Vec<&str> = err
+        .lines()
+        .filter_map(|l| {
+            let i = l.find("response status:")?;
+            Some(l[i + "response status:".len()..].trim())
+        })
+        .collect();
+    if statuses.is_empty() {
+        "git push a échoué (détail de l'amont non journalisé)".to_string()
+    } else {
+        format!("statut amont {}", statuses.join(", "))
+    }
+}
+
 /// `POST git-receive-pack`.
 pub async fn receive<S: RulesSource>(
     app: &App<S>,
@@ -656,8 +673,9 @@ async fn run_push<S: RulesSource>(
         .run(&["push", "--quiet", "--no-verify", &upstream, &target])
         .await;
     if let Err(e) = &written {
-        // Le message de josh ou de l'amont reste au journal, jamais transmis au client.
-        tracing::warn!(%user, %head, "écriture refusée par josh : {e:#}");
+        // Jamais transmis au client ; au journal, seulement les codes HTTP rapportés par josh :
+        // le corps de la réponse de l'amont est un texte libre (T-FUITE-04, SEC-25).
+        tracing::warn!(%user, %head, "écriture refusée par josh : {}", upstream_summary(&format!("{e:#}")));
     }
 
     // 10. Relecture de la tête.
@@ -1131,6 +1149,16 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_body_is_not_logged() {
+        let err = "git push --quiet a échoué : remote: josh-proxy: pre-receive hook\n\
+                   remote: upstream: response status: 500 Internal Server Error\n\
+                   remote: upstream: response body:\nremote: remote: refusé: SECRET-X\n";
+        let s = upstream_summary(err);
+        assert_eq!(s, "statut amont 500 Internal Server Error");
+        assert!(!upstream_summary("remote: SECRET-X").contains("SECRET"));
+    }
 
     #[test]
     fn git_url_encodes_filter_characters() {
