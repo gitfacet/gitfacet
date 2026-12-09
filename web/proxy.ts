@@ -1,13 +1,21 @@
-import { clerkMiddleware } from "@clerk/nextjs/server";
+import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 
-// Session Clerk pour le front ; la protection se fait page par page (auth.protect()).
-// Les routes /api/internal/* sont exclues du matcher : elles sont appelées par la
-// passerelle avec un secret partagé (INTERNAL_API_SECRET), pas par un navigateur.
-export default clerkMiddleware();
+// Échec fermé (SEC-24.1) : toute page et toute route passe par Clerk et exige une session,
+// sauf les pages de connexion et d'inscription.
+const isPublic = createRouteMatcher(["/sign-in(.*)", "/sign-up(.*)"]);
 
+export default clerkMiddleware(async (auth, req) => {
+  if (!isPublic(req)) await auth.protect();
+});
+
+// Hors du filtre Clerk, chacune avec sa propre authentification :
+// - api/internal : secret partagé avec la passerelle (INTERNAL_API_SECRET) ;
+// - api/github/webhook : signature HMAC de GitHub ;
+// - api/health : public, contrôle de santé de Railway et de la passerelle.
+// Les fichiers statiques et _next sont exclus aussi.
 export const config = {
   matcher: [
-    "/((?!_next|api/internal|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
-    "/(api(?!/internal)|trpc)(.*)",
+    "/((?!_next|api/internal|api/github/webhook|api/health|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
+    "/(api(?!/internal|/github/webhook|/health)|trpc)(.*)",
   ],
 };

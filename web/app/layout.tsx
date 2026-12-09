@@ -11,8 +11,8 @@ const geist = Geist({ subsets: ["latin"], variable: "--font-sans" });
 const geistMono = Geist_Mono({ subsets: ["latin"], variable: "--font-mono" });
 
 export const metadata: Metadata = {
-  title: "git-acl · explorateur de permissions",
-  description: "Git × Notion — Company-as-Code",
+  title: "GitFacet",
+  description: "Dépôts GitHub filtrés par droits, pour votre organisation",
 };
 
 // Suit le thème du système (shadcn utilise la classe .dark).

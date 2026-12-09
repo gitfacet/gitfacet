@@ -1,5 +1,6 @@
 // Résolution des permissions git-acl (format .permissions v2), sans dépendance :
-// importable côté serveur comme côté client. Suit docs/permissions-spec.md.
+// importable côté serveur comme côté client. Suit la spécification openspec/specs/format-permissions
+// et openspec/specs/resolution-droits.
 
 export type Role = "read" | "write" | "admin";
 export type RoleOrNone = Role | "none";

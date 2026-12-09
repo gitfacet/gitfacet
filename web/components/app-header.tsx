@@ -4,12 +4,11 @@ import { OrganizationSwitcher, Show, UserButton } from "@clerk/nextjs";
 export function AppHeader() {
   return (
     <Show when="signed-in">
-      <header className="flex items-center justify-between border-b px-4 py-2">
-        <span className="text-sm font-semibold">GitFacet</span>
-        <div className="flex items-center gap-3">
-          <Link href="/git-token" className="text-sm text-muted-foreground hover:text-foreground">
-            Jeton Git
-          </Link>
+      <header className="flex items-center justify-between gap-2 border-b px-4 py-2">
+        <Link href="/" className="text-sm font-semibold">
+          GitFacet
+        </Link>
+        <div className="flex min-w-0 items-center gap-3">
           <OrganizationSwitcher hidePersonal afterSelectOrganizationUrl="/" afterCreateOrganizationUrl="/" />
           <UserButton />
         </div>

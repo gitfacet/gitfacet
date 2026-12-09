@@ -1,10 +1,58 @@
 import type { NextConfig } from "next";
 
+// Origine de l'API frontale de Clerk, lue dans la clé publique (pk_<env>_<base64("<hôte>$")>).
+// Figée à la construction, comme la clé elle-même.
+function clerkFrontendApi(): string[] {
+  const key = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY ?? "";
+  const m = key.match(/^pk_(?:test|live)_([A-Za-z0-9+/=_-]+)$/);
+  if (!m) return [];
+  try {
+    const host = Buffer.from(m[1], "base64").toString("utf8").replace(/\$$/, "");
+    return /^[a-z0-9.-]+$/i.test(host) ? [`https://${host}`] : [];
+  } catch {
+    return [];
+  }
+}
+
+const clerk = [...clerkFrontendApi(), "https://*.clerk.accounts.dev", "https://*.clerk.com"];
+const dev = process.env.NODE_ENV !== "production";
+
+// Politique de contenu compatible Clerk (scripts et appels vers l'API frontale, images,
+// défi anti-robot de Cloudflare dans un cadre, travailleurs en blob:).
+const csp = [
+  "default-src 'self'",
+  `script-src 'self' 'unsafe-inline'${dev ? " 'unsafe-eval'" : ""} ${clerk.join(" ")} https://challenges.cloudflare.com`,
+  `connect-src 'self' ${clerk.join(" ")} https://clerk-telemetry.com https://*.clerk-telemetry.com https://raw.githubusercontent.com`,
+  "img-src 'self' data: https://img.clerk.com https://avatars.githubusercontent.com",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self' data:",
+  "frame-src 'self' https://challenges.cloudflare.com",
+  "worker-src 'self' blob:",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "object-src 'none'",
+].join("; ");
+
+const securityHeaders = [
+  { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains" },
+  { key: "Content-Security-Policy", value: csp },
+  { key: "X-Content-Type-Options", value: "nosniff" },
+  { key: "X-Frame-Options", value: "DENY" },
+  { key: "Referrer-Policy", value: "no-referrer" },
+  { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
+];
+
 const nextConfig: NextConfig = {
+  // Image Docker autonome (web/Dockerfile) : .next/standalone/server.js.
+  output: "standalone",
   devIndicators: false,
-  // La page du jeton Git ne doit être gardée ni par le navigateur ni par un intermédiaire.
+  poweredByHeader: false,
   async headers() {
-    return [{ source: "/git-token", headers: [{ key: "Cache-Control", value: "no-store, private" }] }];
+    return [
+      { source: "/(.*)", headers: securityHeaders },
+      { source: "/api/(.*)", headers: [{ key: "Cache-Control", value: "no-store" }] },
+    ];
   },
 };
 

@@ -1,12 +1,14 @@
-// node --test lib/acl.test.ts  (Node ≥ 23 : types retirés nativement)
-import { test } from "node:test";
+// DEMO_REPO=<copie locale du dépôt de démonstration> node --test lib/acl.test.ts
+// Sans DEMO_REPO (CI de web/, aucun accès réseau), ces tests sont sautés.
+import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { resolve, visibilityMap, knownUsers } from "./acl.ts";
 import { buildModel } from "./model.ts";
 
-const ROOT = process.env.DEMO_REPO!;
+const ROOT = process.env.DEMO_REPO ?? "";
+const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { skip: ROOT ? false : "DEMO_REPO absent" }, fn);
 function walk(dir: string, rel = ""): { path: string; type: "file" | "dir" }[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
     if (e.name === ".git") return [];
@@ -14,7 +16,9 @@ function walk(dir: string, rel = ""): { path: string; type: "file" | "dir" }[] {
     return e.isDirectory() ? [{ path: p, type: "dir" as const }, ...walk(path.join(dir, e.name), p)] : [{ path: p, type: "file" as const }];
   });
 }
-const model = await buildModel(walk(ROOT), async (p) => fs.readFileSync(path.join(ROOT, p), "utf8"));
+const model = ROOT
+  ? await buildModel(walk(ROOT), async (p) => fs.readFileSync(path.join(ROOT, p), "utf8"))
+  : await buildModel([], async () => "");
 const role = (u: string, p: string, t: "file" | "dir" = "file") => resolve(model, u, p, t).role;
 
 test("aucune erreur de parsing", () => {

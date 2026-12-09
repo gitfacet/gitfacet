@@ -1,0 +1,17 @@
+node_modules
+.next
+.git
+.env*
+!.env.example
+*.local.env
+.clerk
+.vercel
+*.tsbuildinfo
+next-env.d.ts
+Dockerfile
+.dockerignore
+railway.toml
+scripts
+**/*.test.ts
+**/*.test.mjs
+lib/testing
