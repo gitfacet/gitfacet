@@ -90,8 +90,8 @@ ORG_DOMAIN=my-company.com
 | **[`docs/protocol.md`](docs/protocol.md)** | Spécification protocole commande par commande : `clone`, `add`, `commit`, `worktree`, `pull` (normal / partage / révocation), `push`, `merge`, `rebase`, `cherry-pick`, et gros fichiers en phase 3. |
 | **[`docs/roadmap.md`](docs/roadmap.md)** | Feuille de route MVP serverless sur le périmètre **`skills`**, PoC Phase 0 (validation cold start + `:rev`/`no-splice`/`unapply`) puis V2 (Change Requests UI) et V3 (gros fichiers). |
 | **[`docs/decisions-a-trancher.md`](docs/decisions-a-trancher.md)** | **Points ouverts à trancher (sync 9 déc.)** : revue sécurité/architecture suite à la PR #1 (`files:`, `push_mode`, `web/` vs 1 Docker, hygiène repo, Go Phase 0). |
-| **[`brain/`](brain/)** | Dossier de test « Company Brain » (entreprise fictive Acme) : skill `company-brain/`, `rh/` (politique RH, grille de salaires restreinte par fichier), `dev/` (ADR), `.org/` et `.permissions` v2. |
-| **[`web/`](web/)** | App Next.js minimale, déployée sur Vercel ([git-acl-web.vercel.app](https://git-acl-web.vercel.app)). |
+| **[`etdej/git-acl-demo`](https://github.com/etdej/git-acl-demo)** | Dépôt public de test « Company Brain » (entreprise fictive Acme), ex-dossier `brain/` : skill `company-brain/`, `rh/` (politique RH, grille de salaires restreinte par fichier), `dev/` (ADR), `direction/` (dossier caché + fichier partagé seul), `users/`, `.org/` et `.permissions` v2. |
+| **[`web/`](web/)** | Explorateur de l'arborescence et des permissions de `etdej/git-acl-demo`, déployé sur Vercel ([git-acl-web.vercel.app](https://git-acl-web.vercel.app)). |
 | **[`examples/company-repo/`](examples/company-repo/)** | Arborescence exemple complète d'un dépôt Company-as-Code (`.org/`, `skills/`, `hr/`, `hr/private/`, `users/`). |
 
 ---

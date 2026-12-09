@@ -1,5 +1,0 @@
-version: 2
-# Toute modification de la skill passe par une PR.
-push_mode: pr
-grants:
-  "@dev": write
