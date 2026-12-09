@@ -162,22 +162,23 @@ reset_demo() {
 }
 
 # ---------------------------------------------------------------------------
-# Jeu de données, au format que la passerelle lit réellement (docs/permissions-spec.md v2 :
-# @all = .org/groups/all.yaml, files: accepté). Chaque fichier porte un marqueur unique.
-#   etienne : super-admin            alice : @all + @dev, lit tout sauf rh/direction/
-#   bob     : @dev seulement (hors @all) : company-brain/ et dev/
-#   claire  : @all + @rh             carole : @all + @rh + @rh-directors (lit rh/direction/)
+# Jeu de données, au format que la passerelle lit réellement (docs/permissions-spec.md v2).
+# @all est intégré (toute personne authentifiée) : la racine est donc ouverte au groupe déclaré
+# @employes, pour garder une personne hors de la racine. Chaque fichier porte un marqueur unique.
+#   etienne : super-admin            alice : @employes + @dev, lit tout sauf rh/direction/
+#   bob     : @dev seulement (hors @employes) : company-brain/ et dev/
+#   claire  : @employes + @rh        carole : @employes + @rh + @rh-directors (lit rh/direction/)
 #   agent-brain : company-brain/ seulement, nommément
 # ---------------------------------------------------------------------------
 seed_e2e() {
   local d="$1"
   git init -q "$d"
   write "$d/.org/admins.yaml" $'version: 1\nadmins:\n  - etienne'
-  write "$d/.org/groups/all.yaml" $'version: 1\nmembers:\n  - alice\n  - carole\n  - claire'
+  write "$d/.org/groups/employes.yaml" $'version: 1\nmembers:\n  - alice\n  - carole\n  - claire'
   write "$d/.org/groups/dev.yaml" $'version: 1\nmembers:\n  - alice\n  - bob'
   write "$d/.org/groups/rh.yaml" $'version: 1\nmembers:\n  - carole\n  - claire'
   write "$d/.org/groups/rh-directors.yaml" $'version: 1\nmembers:\n  - carole'
-  write "$d/.permissions" $'version: 2\ngrants:\n  "@all": read\n# MARQUEUR-PERMS-RACINE'
+  write "$d/.permissions" $'version: 2\ngrants:\n  "@employes": read\n# MARQUEUR-PERMS-RACINE'
   write "$d/company-brain/.permissions" $'version: 2\ngrants:\n  "@dev": write\n  "agent-brain": read'
   write "$d/company-brain/SKILL.md" "Skill v1 MARQUEUR-SKILL-V1"
   echo "C1=$(det_commit "$d" "init: règles et company-brain" "Etienne Durand")"

@@ -2,55 +2,42 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://git-acl.dev/schemas/permissions.schema.json",
   "title": "git-acl .permissions",
-  "description": "Format d'un fichier .permissions (portée dossier + surcharges par fichier). Voir docs/permissions-spec.md.",
+  "description": "Format strict d'un fichier .permissions accepté au push : granularité dossier seule (ADR-001). Voir openspec/specs/format-permissions/spec.md. L'ancien format (files:, push_mode, history_on_grant) est dans docs/archive/permissions-v2.schema.json.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version"],
+  "required": [
+    "version"
+  ],
   "properties": {
-    "version": { "enum": [1, 2] },
-    "inherit": { "type": "boolean", "default": true },
-    "push_mode": { "$ref": "#/$defs/pushMode" },
-    "history_on_grant": { "$ref": "#/$defs/historyOnGrant" },
-    "grants": { "$ref": "#/$defs/grants" },
-    "files": {
-      "type": "object",
-      "description": "Surcharges pour des fichiers enfants directs du dossier (nom exact).",
-      "propertyNames": {
-        "type": "string",
-        "minLength": 1,
-        "not": {
-          "anyOf": [
-            { "pattern": "/" },
-            { "pattern": "[*?\\[\\]]" },
-            { "const": ".permissions" },
-            { "const": "." },
-            { "const": ".." }
-          ]
-        }
-      },
-      "additionalProperties": { "$ref": "#/$defs/fileEntry" }
+    "version": {
+      "const": 2,
+      "description": "Seule valeur acceptée au push."
+    },
+    "inherit": {
+      "type": "boolean",
+      "default": true,
+      "description": "false : le dossier n'hérite d'aucun droit de son parent (seuls ses grants et les super-admins s'appliquent)."
+    },
+    "grants": {
+      "$ref": "#/$defs/grants"
     }
   },
-  "if": { "required": ["files"] },
-  "then": { "properties": { "version": { "const": 2 } } },
   "$defs": {
-    "role": { "enum": ["read", "write", "admin"] },
-    "pushMode": { "enum": ["direct", "pr"] },
-    "historyOnGrant": { "enum": ["none", "full"] },
+    "role": {
+      "enum": [
+        "read",
+        "write",
+        "admin"
+      ]
+    },
     "grants": {
       "type": "object",
-      "description": "principal → rôle. Principal = login ou @groupe.",
-      "propertyNames": { "pattern": "^@?[A-Za-z0-9][A-Za-z0-9._-]*$" },
-      "additionalProperties": { "$ref": "#/$defs/role" }
-    },
-    "fileEntry": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "inherit": { "type": "boolean", "default": true },
-        "push_mode": { "$ref": "#/$defs/pushMode" },
-        "history_on_grant": { "$ref": "#/$defs/historyOnGrant" },
-        "grants": { "$ref": "#/$defs/grants" }
+      "description": "principal → rôle. Principal = identifiant (alice), @all (toute personne authentifiée) ou @groupe (.org/groups/<groupe>.yaml). Le préfixe agent- est réservé.",
+      "propertyNames": {
+        "pattern": "^(@all|@[a-z0-9][a-z0-9-]*|(?!agent-)[a-z0-9][a-z0-9._-]*)$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/role"
       }
     }
   }

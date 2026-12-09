@@ -24,8 +24,10 @@ impl Acl {
         self.admins.contains(user)
     }
 
-    fn matches(&self, principal: &str, user: &str) -> bool {
+    /// `@all` (intégré) désigne toute personne authentifiée, sans fichier de groupe.
+    pub(crate) fn matches(&self, principal: &str, user: &str) -> bool {
         match principal.strip_prefix('@') {
+            Some(crate::model::ALL_GROUP) => true,
             Some(g) => self.groups.get(g).is_some_and(|m| m.contains(user)),
             None => principal == user,
         }

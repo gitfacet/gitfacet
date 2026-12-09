@@ -21,8 +21,11 @@ CASE_UPSTREAM_SUMMARY=
 run_git() {
   local user="$1"
   shift
-  local output_file="$E2E_WORK/out-$$-${BASHPID:-0}"
-  local error_file="$E2E_WORK/err-$$-${BASHPID:-0}"
+  # mktemp : deux appels parallèles (cas 05) ne partagent jamais leurs fichiers ($BASHPID
+  # n'existe pas dans le bash 3.2 de macOS).
+  local output_file error_file
+  output_file="$(mktemp "$E2E_WORK/out.XXXXXX")"
+  error_file="$(mktemp "$E2E_WORK/err.XXXXXX")"
   local git_options=(-c credential.helper=)
   if [ "$user" != anon ]; then
     local token

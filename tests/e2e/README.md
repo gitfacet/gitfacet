@@ -9,7 +9,19 @@ c'est la passerelle qui le calcule à partir des fichiers de droits du dépôt.
 tests/e2e/run.sh            # tous les scénarios (environ 5 minutes, + 1 à 2 minutes de compilation la 1re fois)
 tests/e2e/run.sh 04 08      # seulement les scénarios cités
 tests/e2e/explorations.sh   # questions ouvertes sur josh (GraphQL, filtres, fraîcheur), sans passerelle
+tests/e2e/run-core.sh       # les 82 scénarios de SCENARIOS.md (module core), environ 4 minutes
+tests/e2e/run-core.sh L05 X04   # seulement les scénarios cités
 ```
+
+**Banc `core` (`run-core.sh`, `core/`)** : chaque scénario de [`SCENARIOS.md`](SCENARIOS.md)
+part du jeu de référence (§2, variante « sans `@all` » pour L03, L08, A05) rechargé dans un amont
+Git local, et vérifie deux choses : ce que voit le client `git` (sortie, code de retour, fichiers,
+historique) et l'état de l'amont (tête, arbres, branches, historique linéaire). Passerelles
+lancées sur le poste en `IDENTITY_PROVIDER=dev` (une principale, une à 1 Mio par fichier pour
+X12, une derrière un relais qui modifie l'amont juste avant l'écriture pour X15) ; josh et
+l'amont dans le projet Docker `gitacl-core`, arrêté à la fin sauf avec `KEEP=1`. Entre deux
+scénarios, les paquets internes de josh sont regroupés (josh r26.08.28 ne lit plus son dépôt
+au-delà de 32 paquets). Journaux : `tests/e2e/.work/core/gateway-*.log`.
 
 Code de sortie : 0 si toutes les propriétés DOIT TENIR tiennent ; 1 sinon ; 3 si
 l'environnement ne démarre pas. `STRICT_OBSERVATIONS=1` rend aussi 4 quand une observation
@@ -73,7 +85,7 @@ La passerelle tourne avec ses réglages par défaut (branche `main`), sauf
 | 04 | Octroi puis restriction : appliqués dès la requête suivante ; rien d'antérieur à l'octroi ; clone existant mis à jour par avance rapide après l'octroi | 10/10 | 0/0 | 0 |
 | 05 | josh et l'amont non publiés ; filtre ou commit forgé → 404 ; seules `HEAD` (→ `main`) et `main` annoncées, en v2 et v0 ; ni branche ni étiquette servie, même au super-admin | 19/19 | 0/0 | 0 |
 | 06 | Fetch sans changement : rien reçu ; coût du premier passage | 6/6 | 1/1 | 0 |
-| 07 | `git push` → 403, même super-admin ; amont inchangé | 6/6 | 0/0 | 0 |
+| 07 | `git push` : accepté là où l'identité écrit (super-admin partout), refusé ailleurs et hors de `main` sans fuite ; amont linéaire | 15/15 | 0/0 | 0 |
 | 08 | Commit qui ajoute un secret et ferme son dossier : jamais servi avec les anciennes règles, même en clonant aussitôt (6 clones v2/v0, 1 fetch) | 7/7 | 0/0 | 0 |
 | 09 | Mode d'emploi de `server/` : josh durci partout ; passerelle devant josh non durci : refuse de démarrer | 8/8 | 1/1 | 0 |
 | 10 | Séquence HTTP d'un clone : toutes les requêtes vers josh épinglées sur la même tête ; interface de requêtes appelée deux fois (tête, historique des droits) | 5/5 | 1/1 | 0 |

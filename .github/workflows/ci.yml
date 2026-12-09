@@ -1,0 +1,152 @@
+# Intégration continue : formatage, analyse et tests Rust (server/, cli/), bancs de bout en bout
+# (tests/), et construction de l'image distribuable (dist/, sans publication).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "dist/release/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Même version de Rust que l'image (dist/versions.env, RUST_TAG).
+  RUST_TOOLCHAIN: 1.91.1
+
+jobs:
+  server-rust:
+    name: server (fmt, clippy, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  cli-rust:
+    name: cli (fmt, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+      - run: cargo fmt --check
+      - run: cargo test --locked
+
+  e2e-phase0:
+    name: e2e phase0 (hypothèses josh)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: tests/phase0/run.sh
+
+  e2e-idp:
+    name: e2e idp (fournisseur d'identité)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: tests/idp/run.sh
+
+  e2e-core:
+    name: e2e core (passerelle + josh)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: Banc de bout en bout
+        run: |
+          if [ -x tests/e2e/run-core.sh ] || [ -f tests/e2e/run-core.sh ]; then
+            bash tests/e2e/run-core.sh
+          else
+            bash tests/e2e/run.sh
+          fi
+
+  dist-docker-build:
+    name: dist (entrypoint, compose, image)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Syntaxe et analyse de entrypoint.sh et assemble.sh
+        run: |
+          sh -n dist/entrypoint.sh dist/assemble.sh
+          shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
+      - name: Assembler le dossier distribuable autonome
+        run: ./dist/assemble.sh /tmp/git-acl-dist-ci
+      - name: Validation de docker-compose.yml (source et autonome)
+        run: |
+          docker compose -f dist/docker-compose.yml config -q
+          docker compose -f dist/docker-compose.yml --profile compose config -q
+          docker compose -f /tmp/git-acl-dist-ci/docker-compose.yml config -q
+          docker compose -f /tmp/git-acl-dist-ci/docker-compose.yml --profile compose config -q
+      - uses: docker/setup-buildx-action@v3
+      - name: Construction de l'image depuis le dossier distribuable (sans publication)
+        uses: docker/build-push-action@v6
+        with:
+          context: /tmp/git-acl-dist-ci
+          file: /tmp/git-acl-dist-ci/Dockerfile
+          load: true
+          push: false
+          tags: git-acl-dist:ci
+          cache-from: type=gha,scope=git-acl-dist
+          cache-to: type=gha,mode=max,scope=git-acl-dist
+      - name: Essai de démarrage de l'image
+        run: |
+          # Sans dépôt : la passerelle doit refuser de démarrer, en le disant.
+          if out=$(docker run --rm -e IDENTITY_PROVIDER=dev git-acl-dist:ci 2>&1); then
+            echo "::error::l'image a démarré sans GITACL_REPO"; exit 1
+          fi
+          echo "$out" | grep -Eq 'GITACL_REPO.*est obligatoire' || { echo "$out"; exit 1; }
+          # Tout-en-un : josh-proxy + passerelle, écoute sur PORT ; /ready répond (503 tant que
+          # l'amont, volontairement injoignable, n'a pas permis de vérifier josh).
+          docker run -d --name smoke -p 127.0.0.1:19090:19090 \
+            -e IDENTITY_PROVIDER=dev -e GITACL_REPO=test/repo -e PORT=19090 \
+            -e JOSH_REMOTE=http://127.0.0.1:1 git-acl-dist:ci
+          code=000
+          for _ in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19090/ready || true)
+            [ "$code" != 000 ] && break
+            sleep 1
+          done
+          docker logs smoke
+          docker rm -f smoke >/dev/null
+          [ "$code" = 503 ] || { echo "::error::/ready a répondu $code (attendu 503)"; exit 1; }

@@ -44,12 +44,14 @@ pub struct OidcConfig {
     pub issuer: String,
     /// Valeurs admises pour `aud` (le jeton doit en porter une seule).
     pub audiences: Vec<String>,
-    /// Domaine de l'organisation : l'email doit être `<identifiant>@<ORG_DOMAIN>`.
-    pub org_domain: String,
+    /// Domaine de l'organisation : l'email doit être `<identifiant>@<ORG_DOMAIN>`. Obligatoire
+    /// avec Google. Absent (autre émetteur) : tout email vérifié est accepté, l'identité est la
+    /// partie avant `@` (l'émetteur choisit qui peut se connecter, ex. une organisation Clerk).
+    pub org_domain: Option<String>,
     /// Clerk : si défini, le champ `org_id` du jeton doit valoir cette organisation.
     pub org_id: Option<String>,
     /// Client OAuth public de la CLI `gfct` (PKCE, redirection sur 127.0.0.1), annoncé par
-    /// `/.well-known/oauth-protected-resource`. Doit figurer dans `audiences`.
+    /// `/.well-known/oauth-protected-resource`. Ajouté à `audiences` s'il n'y figure pas.
     pub cli_client_id: Option<String>,
     /// Secret du client de la CLI, seulement pour un client « application de bureau »
     /// dont le secret n'est pas confidentiel (Google). Publié tel quel aux clients.
@@ -80,7 +82,11 @@ impl ProviderConfig {
         match std::env::var("IDENTITY_PROVIDER").ok().as_deref() {
             None | Some("oidc") => Ok(ProviderConfig::Oidc(OidcConfig::from_env()?)),
             Some("dev") => {
-                let set: Vec<&str> = OIDC_VARS.iter().copied().filter(|v| var(v).is_some()).collect();
+                let set: Vec<&str> = OIDC_VARS
+                    .iter()
+                    .copied()
+                    .filter(|v| var(v).is_some())
+                    .collect();
                 if !set.is_empty() {
                     bail!(
                         "configuration invalide : variables OIDC_* interdites avec IDENTITY_PROVIDER=dev : {}",
@@ -96,6 +102,11 @@ impl ProviderConfig {
 
 impl OidcConfig {
     pub fn from_env() -> Result<Self> {
+        Self::from_lookup(var)
+    }
+
+    /// Lecture de la configuration ; `var` rend `None` pour une variable absente ou vide.
+    pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let issuer = var("OIDC_ISSUER")
             .context("configuration invalide : OIDC_ISSUER est obligatoire")?
             .trim_end_matches('/')
@@ -103,26 +114,33 @@ impl OidcConfig {
         if !issuer.starts_with("https://") {
             bail!("configuration invalide : OIDC_ISSUER doit être en https : {issuer}");
         }
-        let audiences: Vec<String> = var("OIDC_AUDIENCES")
+        let mut audiences: Vec<String> = var("OIDC_AUDIENCES")
             .unwrap_or_default()
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        let cli_client_id = var("OIDC_CLI_CLIENT_ID").map(|v| v.trim().to_string());
+        if let Some(id) = &cli_client_id {
+            // Le jeton obtenu par la CLI porte son propre client comme destinataire.
+            if !audiences.contains(id) {
+                audiences.push(id.clone());
+            }
+        }
         if audiences.is_empty() {
-            bail!("configuration invalide : OIDC_AUDIENCES est obligatoire");
+            bail!("configuration invalide : OIDC_AUDIENCES ou OIDC_CLI_CLIENT_ID est obligatoire");
         }
         let org_domain = var("ORG_DOMAIN")
-            .context("configuration invalide : ORG_DOMAIN est obligatoire")?
-            .trim()
-            .to_lowercase();
-        let cli_client_id = var("OIDC_CLI_CLIENT_ID");
-        if let Some(id) = &cli_client_id {
-            if !audiences.contains(id) {
-                bail!(
-                    "configuration invalide : OIDC_CLI_CLIENT_ID {id} doit figurer dans OIDC_AUDIENCES"
-                );
+            .map(|d| d.trim().to_lowercase())
+            .filter(|d| !d.is_empty());
+        if org_domain.is_none() {
+            if issuer == GOOGLE_ISSUER {
+                bail!("configuration invalide : ORG_DOMAIN est obligatoire avec Google");
             }
+            tracing::warn!(
+                %issuer,
+                "ORG_DOMAIN absent : tout email vérifié par l'émetteur est accepté (identité = partie avant @)"
+            );
         }
         let cli_client_secret = var("OIDC_CLI_CLIENT_SECRET");
         if cli_client_secret.is_some() && cli_client_id.is_none() {
@@ -203,16 +221,21 @@ pub fn check_claims(cfg: &OidcConfig, c: &Claims, now: i64) -> Result<String, St
     }
     // Domaine : Google signe `hd` pour un compte Workspace ; Clerk n'en a pas, l'email
     // vérifié suffit. S'il est présent, `hd` doit valoir le domaine (contrôle 15).
-    match &c.hd {
-        Some(hd) if hd.to_lowercase() != cfg.org_domain => return Err(format!("hd={hd}")),
-        None if cfg.issuer == GOOGLE_ISSUER => {
+    match (&c.hd, &cfg.org_domain) {
+        (Some(hd), Some(want)) if hd.to_lowercase() != *want => return Err(format!("hd={hd}")),
+        (None, _) if cfg.issuer == GOOGLE_ISSUER => {
             return Err("hd absent (compte hors Workspace)".into())
         }
         _ => {}
     }
     let (local, domain) = email.split_once('@').ok_or("email sans @")?;
-    if domain != cfg.org_domain {
-        return Err(format!("email hors du domaine {} : {domain}", cfg.org_domain));
+    if domain.is_empty() {
+        return Err("email sans domaine".into());
+    }
+    if let Some(want) = &cfg.org_domain {
+        if domain != want {
+            return Err(format!("email hors du domaine {want} : {domain}"));
+        }
     }
     if !is_person_id(local) {
         return Err(format!("identifiant invalide : {local:?}"));
@@ -280,6 +303,15 @@ impl Provider {
         }
     }
 
+    /// Prêt à trancher (`/ready`) : en `oidc`, clés de l'émetteur chargées au moins une fois
+    /// (nouvel essai à chaque appel tant qu'elles ne le sont pas).
+    pub async fn is_ready(&self) -> bool {
+        match self {
+            Provider::Dev => true,
+            Provider::Oidc(o) => o.ready().await,
+        }
+    }
+
     /// `user` et `password` viennent de `Authorization: Basic`.
     pub async fn identify(&self, user: &str, password: &str) -> Verdict {
         match self {
@@ -316,6 +348,14 @@ impl Oidc {
             }),
             refresh: Mutex::new(()),
         })
+    }
+
+    async fn ready(&self) -> bool {
+        if self.keys.read().await.last_refresh.is_some() {
+            return true;
+        }
+        let _guard = self.refresh.lock().await;
+        self.keys.read().await.last_refresh.is_some() || self.refresh_keys().await.is_ok()
     }
 
     async fn refresh_keys(&self) -> Result<(), Fetch> {
@@ -385,10 +425,12 @@ impl Oidc {
             if let Some(key) = k.by_kid.get(kid) {
                 return Ok(Some(key.clone()));
             }
-            if k.jwks_uri.is_some()
-                && k.last_refresh.is_some_and(|t| t.elapsed() < JWKS_COOLDOWN)
-            {
-                return Ok(None);
+            if k.jwks_uri.is_some() && k.last_refresh.is_some_and(|t| t.elapsed() < JWKS_COOLDOWN) {
+                // Rechargement trop récent pour trancher : la clé peut venir d'une rotation.
+                // « Indisponible » (503) et non refus (401), sinon git efface un jeton valide.
+                return Err(format!(
+                    "clé {kid:?} inconnue, clés rechargées il y a moins de {JWKS_COOLDOWN:?}"
+                ));
             }
         }
         match self.refresh_keys().await {
@@ -460,7 +502,7 @@ mod tests {
         OidcConfig {
             issuer: ISS.into(),
             audiences: vec!["https://git.acme.test".into()],
-            org_domain: "acme.test".into(),
+            org_domain: Some("acme.test".into()),
             org_id: None,
             cli_client_id: None,
             cli_client_secret: None,
@@ -551,7 +593,10 @@ mod tests {
         assert!(refused(check(without("email_verified"))));
         assert!(refused(check(with("email_verified", json!(false)))));
         assert!(refused(check(with("email", json!("alice@acme-labs.test")))));
-        assert!(refused(check(with("email", json!("agent-brain@acme.test")))));
+        assert!(refused(check(with(
+            "email",
+            json!("agent-brain@acme.test")
+        ))));
         assert!(refused(check(with("email", json!("élodie@acme.test")))));
         assert!(refused(check(with("hd", json!("evil.test")))));
         assert!(refused(check(without("sub"))));
@@ -566,6 +611,75 @@ mod tests {
         assert!(refused(check_with(&c, without("org_id"))));
     }
 
+    fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| {
+            vars.iter()
+                .find(|(k, v)| k == name && !v.is_empty())
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    #[test]
+    fn cli_client_is_added_to_audiences() {
+        let c = OidcConfig::from_lookup(lookup(&[
+            ("OIDC_ISSUER", ISS),
+            ("OIDC_AUDIENCES", "https://git.acme.test"),
+            ("OIDC_CLI_CLIENT_ID", "cli-123"),
+            ("ORG_DOMAIN", "Acme.Test"),
+        ]))
+        .unwrap();
+        assert_eq!(c.audiences, vec!["https://git.acme.test", "cli-123"]);
+        assert_eq!(c.org_domain.as_deref(), Some("acme.test"));
+        // Le client de la CLI seul suffit.
+        let c = OidcConfig::from_lookup(lookup(&[
+            ("OIDC_ISSUER", ISS),
+            ("OIDC_CLI_CLIENT_ID", "cli-123"),
+        ]))
+        .unwrap();
+        assert_eq!(c.audiences, vec!["cli-123"]);
+        assert!(OidcConfig::from_lookup(lookup(&[("OIDC_ISSUER", ISS)])).is_err());
+    }
+
+    #[test]
+    fn org_domain_mandatory_only_with_google() {
+        assert!(OidcConfig::from_lookup(lookup(&[
+            ("OIDC_ISSUER", GOOGLE_ISSUER),
+            ("OIDC_CLI_CLIENT_ID", "cli.apps.googleusercontent.com"),
+        ]))
+        .is_err());
+        let c = OidcConfig::from_lookup(lookup(&[
+            ("OIDC_ISSUER", ISS),
+            ("OIDC_AUDIENCES", "https://git.acme.test"),
+        ]))
+        .unwrap();
+        assert_eq!(c.org_domain, None);
+    }
+
+    #[test]
+    fn without_org_domain_any_verified_email_gives_its_local_part() {
+        let mut c = cfg();
+        c.org_domain = None;
+        assert_eq!(
+            check_with(&c, with("email", json!("Alice@ailleurs.test"))),
+            Verdict::Person("alice".into())
+        );
+        assert!(refused(check_with(
+            &c,
+            with("email_verified", json!(false))
+        )));
+        assert!(refused(check_with(
+            &c,
+            with("email", json!("agent-x@acme.test"))
+        )));
+        assert!(refused(check_with(&c, with("email", json!("alice@")))));
+        // Avec ORG_DOMAIN : contrôle strict.
+        assert!(refused(check(with("email", json!("alice@ailleurs.test")))));
+    }
+
     #[test]
     fn google_requires_hd() {
         let mut c = cfg();
@@ -575,6 +689,42 @@ mod tests {
         let mut ok = g;
         ok["hd"] = json!("acme.test");
         assert_eq!(check_with(&c, ok), Verdict::Person("alice".into()));
+    }
+
+    /// Oidc dont les clés ont été chargées à l'instant (`k1` = clé de test) ; émetteur injoignable.
+    fn loaded() -> Oidc {
+        let mut c = cfg();
+        c.issuer = "https://127.0.0.1:1".into();
+        let o = Oidc::new(c).unwrap();
+        {
+            let mut k = o.keys.try_write().unwrap();
+            k.jwks_uri = Some("https://127.0.0.1:1/jwks".into());
+            k.by_kid
+                .insert("k1".into(), DecodingKey::from_rsa_pem(PUB).unwrap());
+            k.last_refresh = Some(Instant::now());
+        }
+        o
+    }
+
+    #[tokio::test]
+    async fn unknown_kid_during_cooldown_is_unavailable() {
+        let o = loaded();
+        let mut h = Header::new(Algorithm::RS256);
+        h.kid = Some("k2".into());
+        let t = encode(&h, &base(), &EncodingKey::from_rsa_pem(OTHER).unwrap()).unwrap();
+        // Clés rechargées à l'instant : k2 peut venir d'une rotation, on ne peut pas trancher.
+        assert!(matches!(o.verify(&t).await, Verdict::Unavailable(_)));
+        // Clé connue : jugée normalement (ici refus de date, pas « indisponible »).
+        let known = sign(&base(), PRIV, Algorithm::RS256);
+        assert!(refused(o.verify(&known).await));
+    }
+
+    #[tokio::test]
+    async fn ready_only_once_keys_are_loaded() {
+        assert!(loaded().ready().await);
+        let mut c = cfg();
+        c.issuer = "https://127.0.0.1:1".into();
+        assert!(!Oidc::new(c).unwrap().ready().await);
     }
 
     #[test]

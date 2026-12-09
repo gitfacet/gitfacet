@@ -1,0 +1,87 @@
+# CD étape 2 : déploiement continu sur Railway uniquement depuis le dossier distribuable autonome
+# `dist/release/`. Se lance après une réussite de `cd-dist` sur `main`, ou manuellement via
+# `workflow_dispatch`. Aucune image n'est publiée ni tirée depuis un registre public.
+# Réglages et secrets : dist/railway/README.md.
+# Sans RAILWAY_TOKEN, RAILWAY_SERVICE_ID ou RAILWAY_ENVIRONMENT_ID : annonce et succès, sans
+# rien déployer.
+name: cd-railway
+
+on:
+  workflow_run:
+    workflows: [cd-dist]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      message:
+        description: "Message du déploiement Railway"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-railway
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Télécharger l'artefact dist-release
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-release
+          path: dist/release
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Récupérer le dépôt (déclenchement manuel)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v5
+
+      - name: Assembler dist/release si absent (déclenchement manuel)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ ! -f dist/release/Dockerfile ]; then
+            ./dist/assemble.sh dist/release
+          fi
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Déployer dist/release sur Railway
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          RAILWAY_SERVICE_ID: ${{ secrets.RAILWAY_SERVICE_ID }}
+          RAILWAY_ENVIRONMENT_ID: ${{ secrets.RAILWAY_ENVIRONMENT_ID }}
+          INPUT_MESSAGE: ${{ inputs.message }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RAILWAY_TOKEN" ] || [ -z "$RAILWAY_SERVICE_ID" ] || [ -z "$RAILWAY_ENVIRONMENT_ID" ]; then
+            echo "::notice::Déploiement Railway ignoré : secrets RAILWAY_TOKEN, RAILWAY_SERVICE_ID et RAILWAY_ENVIRONMENT_ID requis (voir dist/railway/README.md)."
+            exit 0
+          fi
+
+          if [ ! -f dist/release/Dockerfile ]; then
+            echo "::error::dist/release/Dockerfile introuvable"
+            exit 1
+          fi
+
+          npm install --no-audit --no-fund -g @railway/cli
+
+          commit_sha="${RUN_SHA:-$GITHUB_SHA}"
+          msg="${INPUT_MESSAGE:-CI deploy ${commit_sha:0:7}}"
+          railway up --ci \
+            --path-as-root \
+            --service "$RAILWAY_SERVICE_ID" \
+            --environment "$RAILWAY_ENVIRONMENT_ID" \
+            --message "$msg" \
+            dist/release
+          echo "::notice::Déploiement Railway lancé depuis dist/release : $msg"

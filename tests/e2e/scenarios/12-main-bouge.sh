@@ -52,7 +52,7 @@ for v in 2 0; do
     "$(git -C "$d" ls-tree --name-only origin/main | grep -qx rh && echo "rh présent" || echo "rh absent")|$(list_markers "$d" 'MARQUEUR-SECRET-S|MSG-CACHE-S|licenciements')"
 done
 must "journal : demandes d'objets de claire servies au commit annoncé H0 avec le filtre de H0 (clone de référence, v2, v0)" "3" \
-  "$(gw_logs | grep 'user=claire ' | grep 'rest=git-upload-pack' | grep "head=$H0" | grep 'commit=annonce' | grep -c 'filter=:/:exclude\[::rh/direction/\]' || true)"
+  "$(gw_logs | grep 'user=claire ' | grep 'rest=git-upload-pack' | grep "head=$H0" | grep 'commit=annonce' | grep -c 'filter=:/:exclude\[::rh/direction\]' || true)"
 
 # --- (b) fetch de bob (dev/ seulement) ; pendant ce fetch, un commit modifie dev/ : le fetch
 # reçoit l'état annoncé, le suivant reçoit le nouveau.

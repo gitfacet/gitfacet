@@ -1,4 +1,5 @@
-//! git-acl : passerelle Git Smart HTTP devant josh-proxy (fetch filtré par utilisateur).
+//! git-acl : passerelle Git Smart HTTP devant josh-proxy (fetch filtré et push contrôlé par
+//! utilisateur).
 //! Voir docs/plan-passerelle-fetch.md et server/README.md.
 
 mod acl_store;
@@ -6,6 +7,7 @@ mod config;
 mod identity;
 mod pktline;
 mod proxy;
+mod push;
 
 use std::sync::Arc;
 use std::time::Duration;
