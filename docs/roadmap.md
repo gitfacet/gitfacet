@@ -43,6 +43,8 @@
 | Démarrage à froid (premier lancement du conteneur après une période d'inactivité) | < 5 s, mesuré sur 50 Mo puis 200 Mo |
 | Réponse à chaud (`pull` / `push`) | < 500 ms |
 
+Ces valeurs sont des hypothèses de performance à mesurer, pas des limites imposées aux utilisateurs : les seules limites imposées sont celles de GitHub (fichier de plus de 100 Mio et push de plus de 2 Gio refusés ; 1 Mio = 1 048 576 octets, 1 Gio = 1 024 Mio), décision D26 de [`openspec/changes/mvp-phase-1/design.md`](../openspec/changes/mvp-phase-1/design.md).
+
 **Critère Go / No-Go :** tests 1–3 verts et seuils du tableau ci-dessus atteints.
 
 ---

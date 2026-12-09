@@ -55,7 +55,7 @@ flowchart LR
    - **Cold start** (1re requête après ~15 min d'inactivité) : le conteneur clone le miroir depuis GitHub dans `/tmp` et indexe les epochs `.permissions`.
      - Sur le périmètre MVP **`skills`** (dépôt visé < 200 Mo) : **< 5 secondes visées** (hypothèse à mesurer, voir le tableau de la Phase 0 dans [`roadmap.md`](roadmap.md)).
    - **Requêtes chaudes** (tant que l'instance Cloud Run reste active) : `/tmp` est déjà peuplé en mémoire/disque éphémère → `git fetch` incrémental depuis GitHub, réponse visée **< 500 ms**.
-   - **Plafond à connaître :** au-delà d'environ **1 Go** ou **20 000 commits**, un cold start complet depuis zéro sur `/tmp` devient trop long (30 s–3 min). Le jour où un dépôt atteint cette taille, on active simplement une option de **snapshot GCS/S3 de `/tmp`** au démarrage/arrêt — **sans changer le protocole ni ajouter de base de données**.
+   - **Seuil de performance à connaître** (hypothèse à mesurer, pas une limite imposée aux utilisateurs : celles-ci sont les limites de GitHub, décision D26 de [`design.md`](../openspec/changes/mvp-phase-1/design.md)) : au-delà d'environ **1 Go** ou **20 000 commits**, un cold start complet depuis zéro sur `/tmp` devient trop long (30 s–3 min). Le jour où un dépôt atteint cette taille, on active simplement une option de **snapshot GCS/S3 de `/tmp`** au démarrage/arrêt — **sans changer le protocole ni ajouter de base de données**.
 3. **Upgrades de conteneur sans coupure :**
    - `gcloud run deploy` démarre la nouvelle révision, attend que `GET /ready` réponde `200 OK`, bascule 100 % du trafic sur elle, puis laisse finir les requêtes Git en cours sur l'ancienne (*graceful drain*). **Zéro coupure, rollback en 1 clic, zéro volume critique.**
 

@@ -64,7 +64,7 @@ ORG_DOMAIN=my-company.com
 
 - **Upgrades 0 coupure natifs :** `gcloud run deploy` (ou `fly deploy`) démarre la nouvelle révision, bascule le trafic automatiquement dès que `/ready` répond `200`, puis draine l'ancienne.
 - **0 € au repos :** scale-to-zero natif sur Cloud Run / Fly Machines.
-- **Borne honnête du mode « zéro cache persistant » :** idéal pour le MVP **`skills`** (dépôt visé < 200 Mo, démarrage à froid visé < 5 s, réponse à chaud visée < 500 ms : hypothèses à mesurer, voir le tableau de la Phase 0 dans [`docs/roadmap.md`](docs/roadmap.md)). Au-delà d'environ 1 Go ou 20 000 commits, on peut brancher un snapshot GCS/S3 optionnel de `/tmp` sans changer une ligne du protocole.
+- **Borne honnête du mode « zéro cache persistant » :** idéal pour le MVP **`skills`** (dépôt visé < 200 Mo, démarrage à froid visé < 5 s, réponse à chaud visée < 500 ms : hypothèses à mesurer, voir le tableau de la Phase 0 dans [`docs/roadmap.md`](docs/roadmap.md)). Au-delà d'environ 1 Go ou 20 000 commits, on peut brancher un snapshot GCS/S3 optionnel de `/tmp` sans changer une ligne du protocole. Ces seuils ne limitent pas les utilisateurs : les seules limites imposées sont celles de GitHub (fichier de 100 Mio et push de 2 Gio au plus), décision D26 de [`design.md`](openspec/changes/mvp-phase-1/design.md).
 
 ---
 
