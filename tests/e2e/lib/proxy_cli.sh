@@ -51,6 +51,7 @@ up() {
   echo "REPO_NAME=depot"
   echo "GITACL_JOSH_URL=http://127.0.0.1:$jport"
   echo "GITACL_REPO=private/depot"
+  echo "UPSTREAM_BACKEND=local-git"
   echo "GITACL_UPSTREAM_USER=svc"
   echo "GITACL_UPSTREAM_TOKEN=jeton-de-service-amont"
 }
@@ -130,6 +131,7 @@ start_rust_gateway() {
   mkdir -p "$E2E_WORK" "$state_dir"
   : >"$LOGFILE"
   IDENTITY_PROVIDER=dev \
+  UPSTREAM_BACKEND=local-git \
   GITACL_LISTEN="127.0.0.1:$port" \
   GITACL_JOSH_URL="$josh_url" \
   GITACL_REPO="private/depot" \

@@ -10,6 +10,8 @@
 #   docker compose -f dist/docker-compose.yml --profile compose up --build git-acl-gateway
 # Pour un amont local (ex. le serveur de tests/phase0/upstream), remplacer JOSH_REMOTE de josh
 # par son adresse sur le réseau du projet (ex. http://upstream:80).
+# En mode composé, la passerelle n'entretient pas les paquets du josh séparé (GITACL_JOSH_DIR
+# absent, avertissement au démarrage) : josh-proxy tourne avec --gc, à surveiller sous forte charge.
 #
 # Image : construite localement depuis la racine du dépôt, ou tirée du registre privé avec
 #   GITACL_IMAGE=ghcr.io/<propriétaire>/git-acl:latest docker compose ... up

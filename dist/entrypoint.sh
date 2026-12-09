@@ -6,12 +6,13 @@
 # Mode tout-en-un : sinon → josh-proxy durci écoute en local sur JOSH_INTERNAL_PORT, la
 #                  passerelle écoute sur PORT (Railway) ou GITACL_LISTEN, et ce script les
 #                  surveille : si l'un s'arrête, l'autre est arrêté et le conteneur sort.
+#                  La passerelle entretient elle-même les paquets du dépôt interne de josh
+#                  (GITACL_JOSH_DIR, seuils GITACL_REPACK_SOFT_PACKS / GITACL_REPACK_HARD_PACKS).
 #
 # Variables propres à ce script (toutes facultatives) :
 #   JOSH_REMOTE         amont de josh-proxy           (défaut https://github.com)
 #   JOSH_INTERNAL_PORT  port local de josh-proxy      (défaut 18000)
 #   JOSH_LOCAL_DIR      cache de josh-proxy           (défaut /tmp/josh-data)
-#   JOSH_MAX_PACKS      paquets avant regroupement    (défaut 16)
 #   PORT                port imposé par l'hébergeur   (→ GITACL_LISTEN=0.0.0.0:$PORT)
 #   GITHUB_REPO         alias de GITACL_REPO          (owner/repo ou URL GitHub)
 #   GITHUB_TOKEN        alias de GITACL_UPSTREAM_TOKEN
@@ -81,12 +82,11 @@ josh_dir="${JOSH_LOCAL_DIR:-/tmp/josh-data}"
 state_dir="${GITACL_STATE_DIR:-/tmp/git-acl}"
 listen="${GITACL_LISTEN:-0.0.0.0:${PORT:-8080}}"
 listen_port="${listen##*:}"
-max_packs="${JOSH_MAX_PACKS:-16}"
 check_port JOSH_INTERNAL_PORT "$josh_port"
 check_port "port d'écoute de la passerelle" "$listen_port"
-case "$max_packs" in
-  '' | *[!0-9]*) log "JOSH_MAX_PACKS invalide : « $max_packs »"; exit 2 ;;
-esac
+if [ -n "${JOSH_MAX_PACKS:-}" ]; then
+  log "JOSH_MAX_PACKS est ignorée : la passerelle regroupe les paquets (GITACL_REPACK_SOFT_PACKS)"
+fi
 
 if [ "$josh_port" = "$listen_port" ]; then
   log "JOSH_INTERNAL_PORT ($josh_port) doit différer du port de la passerelle ($listen_port)"
@@ -109,35 +109,18 @@ log "josh-proxy durci démarré (pid $josh_pid, port $josh_port → ${JOSH_REMOT
 log "josh-proxy écoute sur toutes les interfaces, port $josh_port : ne publier que le port de la passerelle"
 
 export GITACL_JOSH_URL="http://127.0.0.1:${josh_port}"
-export GITACL_JOSH_LOCAL_DIR="$josh_dir"
+# Dossier de josh : la passerelle y compte les paquets et les regroupe (#16), sans jamais
+# couper une écriture en cours.
+export GITACL_JOSH_DIR="$josh_dir"
 /usr/local/bin/git-acl-gateway &
 gw_pid=$!
 log "git-acl-gateway démarrée (pid $gw_pid, écoute $listen)"
 
-# Regroupement des paquets du dépôt interne de josh (SEC-15) : au-delà de 32 paquets, josh ne
-# lit plus son dépôt. Méthode mesurée sûre en Phase 0 (scénario 19) ; jamais `repack -a -d`,
-# qui corrompt le dépôt interne.
-repack_loop() {
-  while :; do
-    sleep 60
-    n=$(find "$josh_dir/overlay/objects/pack" -maxdepth 1 -name '*.pack' 2>/dev/null | wc -l)
-    if [ "$n" -gt "$max_packs" ]; then
-      log "dépôt interne de josh : $n paquets, regroupement"
-      GIT_ALTERNATE_OBJECT_DIRECTORIES="$josh_dir/mirror/objects" \
-        git -C "$josh_dir/overlay" repack -d -n -l --cruft --no-write-bitmap-index -q \
-        || log "regroupement en échec (nouvel essai dans 60 s)"
-    fi
-  done
-}
-repack_loop &
-repack_pid=$!
-
 # Arrêt demandé : la passerelle s'arrête proprement sur INT ou TERM (elle attend la fin des
-# requêtes en cours) ; TERM pour josh-proxy et la boucle de regroupement.
+# requêtes en cours) ; TERM pour josh-proxy.
 stop_all() {
   kill -INT "$gw_pid" 2>/dev/null || true
   kill -TERM "$josh_pid" 2>/dev/null || true
-  kill -TERM "$repack_pid" 2>/dev/null || true
 }
 signalled=0
 trap 'signalled=1; stop_all' TERM INT
@@ -162,7 +145,6 @@ wait "$first_pid" 2>/dev/null || rc=$?
 stop_all
 wait "$gw_pid" 2>/dev/null || true
 wait "$josh_pid" 2>/dev/null || true
-wait "$repack_pid" 2>/dev/null || true
 
 # Arrêt demandé par un signal : sortie normale. Sinon, l'arrêt d'un des deux processus est
 # anormal (même avec le code 0) : sortie en erreur pour que l'hébergeur redémarre.

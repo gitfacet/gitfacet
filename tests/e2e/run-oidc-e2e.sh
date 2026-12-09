@@ -119,8 +119,9 @@ start_gw() {
     OIDC_CLI_CLIENT_ID=gfct-cli-test \
     ORG_DOMAIN=externe.example \
     GITHUB_REPO=https://github.com/private/depot \
-    GITHUB_TOKEN=jeton-de-service-amont \
+    UPSTREAM_BACKEND=local-git \
     GITACL_UPSTREAM_USER=svc \
+    GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
     GITACL_JOSH_URL="$JOSH_URL" \
     GITACL_LISTEN="127.0.0.1:$port" \
     GITACL_STATE_DIR="$state" \
@@ -244,7 +245,10 @@ push_out=$(git -C "$WORK/c-r2-ok" -c credential.helper= -c "http.extraHeader=Aut
 HEAD_AFTER="$(up_git rev-parse refs/heads/main | tr -d '\r')"
 up_exec rm -f "$REPO_PATH/hooks/pre-receive"
 
+# #23 : refus d'écriture de l'amont classé (prévenir l'administrateur, pas de « pull --rebase »).
 if printf '%s' "$push_out" | grep -q 'git-acl: refusé : refs/heads/main : amont :' && \
+  printf '%s' "$push_out" | grep -q "prévenez l'administrateur" && \
+  ! printf '%s' "$push_out" | grep -q 'pull --rebase' && \
   ! printf '%s' "$push_out" | grep -qE 'secret-amont-interdit-xyz|jeton-de-service-amont|127\.0\.0\.1:'"$JOSH_PORT" && \
   [ "$HEAD_BEFORE" = "$HEAD_AFTER" ]; then
   ok "R5 refus push amont : code amont, HEAD intact et zéro fuite de secret/URL"

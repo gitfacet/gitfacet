@@ -114,7 +114,7 @@ seed_all() {
   seed_build "$WORK/seed" $'version: 2\ngrants:\n  "@all": read' $'\n  "@all": read'
   seed_build "$WORK/seed-sans-all" $'version: 2\ngrants: {}' ""
 }
-# reset_depot [sans-all] : amont = jeu de référence (ou sa variante sans @all à la racine).
+# reset_depot [sans-all] : amont = jeu de référence (ou sa variante sans @all : racine et rh/).
 reset_depot() {
   local bundle="$WORK/seed.bundle"
   [ "${1:-}" = sans-all ] && bundle="$WORK/seed-sans-all.bundle"
@@ -149,7 +149,7 @@ start_gateway() { # start_gateway <nom> <url de josh> [variables supplémentaire
   shift 2
   port="$(free_port)"; state="$WORK/state-$name"
   rm -rf "$state"; mkdir -p "$state"
-  env IDENTITY_PROVIDER=dev GITACL_LISTEN="127.0.0.1:$port" GITACL_JOSH_URL="$josh" \
+  env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$port" GITACL_JOSH_URL="$josh" \
     GITACL_REPO=private/depot GITACL_STATE_DIR="$state" \
     GITACL_UPSTREAM_USER=svc GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
     RUST_LOG="${RUST_LOG:-info}" NO_COLOR=1 "$@" \
