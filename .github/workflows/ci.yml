@@ -100,6 +100,23 @@ jobs:
             bash tests/e2e/run.sh
           fi
 
+  e2e-oidc-cli:
+    name: e2e oidc + gfct (régressions prod)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            server
+            cli
+      - name: Banc E2E OIDC + CLI gfct
+        run: bash tests/e2e/run-oidc-e2e.sh
+
   dist-docker-build:
     name: dist (entrypoint, compose, image)
     runs-on: ubuntu-latest
@@ -129,24 +146,5 @@ jobs:
           tags: git-acl-dist:ci
           cache-from: type=gha,scope=git-acl-dist
           cache-to: type=gha,mode=max,scope=git-acl-dist
-      - name: Essai de démarrage de l'image
-        run: |
-          # Sans dépôt : la passerelle doit refuser de démarrer, en le disant.
-          if out=$(docker run --rm -e IDENTITY_PROVIDER=dev git-acl-dist:ci 2>&1); then
-            echo "::error::l'image a démarré sans GITACL_REPO"; exit 1
-          fi
-          echo "$out" | grep -Eq 'GITACL_REPO.*est obligatoire' || { echo "$out"; exit 1; }
-          # Tout-en-un : josh-proxy + passerelle, écoute sur PORT ; /ready répond (503 tant que
-          # l'amont, volontairement injoignable, n'a pas permis de vérifier josh).
-          docker run -d --name smoke -p 127.0.0.1:19090:19090 \
-            -e IDENTITY_PROVIDER=dev -e GITACL_REPO=test/repo -e PORT=19090 \
-            -e JOSH_REMOTE=http://127.0.0.1:1 git-acl-dist:ci
-          code=000
-          for _ in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19090/ready || true)
-            [ "$code" != 000 ] && break
-            sleep 1
-          done
-          docker logs smoke
-          docker rm -f smoke >/dev/null
-          [ "$code" = 503 ] || { echo "::error::/ready a répondu $code (attendu 503)"; exit 1; }
+      - name: Contrôles packaging, workflows et image conteneur
+        run: VERIFY_DOCKER_IMAGE=git-acl-dist:ci bash tests/ci/verify-dist-and-workflows.sh

@@ -51,6 +51,10 @@ forged="$(printf '%s' "$T_ALICE" | cut -d. -f1).$(claims_person etienne | b64url
 must "émis pour quelqu'un d'autre : jeton d'alice dont l'email est remplacé par etienne → 401" 401 "$(code -u "x:$forged" "$U")"
 must "expiré (obtenu il y a 1 h 05) → 401" 401 \
   "$(code -u "x:$(etienne_with "$(printf '{"iat":%s,"exp":%s}' $((NOW - 3900)) $((NOW - 300)))")" "$U")"
+must "durée de vie de 24 h (86 400 s, Clerk) → 200" 200 \
+  "$(code -u "x:$(etienne_with "$(printf '{"iat":%s,"exp":%s}' "$NOW" $((NOW + 86400)))")" "$U")"
+must "durée de vie > 24 h (86 401 s) → 401" 401 \
+  "$(code -u "x:$(etienne_with "$(printf '{"iat":%s,"exp":%s}' "$NOW" $((NOW + 86401)))")" "$U")"
 must "durée de vie de 30 jours → 401" 401 "$(code -u "x:$(etienne_with "$(printf '{"exp":%s}' $((NOW + 2592000)))")" "$U")"
 must "émis dans le futur (iat dans 10 min) → 401" 401 \
   "$(code -u "x:$(etienne_with "$(printf '{"iat":%s,"exp":%s}' $((NOW + 600)) $((NOW + 1200)))")" "$U")"
