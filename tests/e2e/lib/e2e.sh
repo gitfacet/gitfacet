@@ -12,7 +12,12 @@ export TMPDIR="$E2E_DIR/.work"
 # shellcheck disable=SC1091
 . "$E2E_DIR/versions.env"
 
-PROJECT=gitacl-e2e
+# Nom du projet Docker : GITACL_E2E_PROJECT permet à plusieurs bancs de tourner en même temps
+# (conteneurs, réseau, image de la passerelle et fichiers du fournisseur d'identité distincts).
+PROJECT="${GITACL_E2E_PROJECT:-gitacl-e2e}"
+PASSERELLE_IMAGE="$PROJECT-passerelle:local"
+IDP_DIR="$E2E_DIR/.work/idp-$PROJECT"
+export PASSERELLE_IMAGE IDP_DIR
 COMPOSE=(docker compose -p "$PROJECT" --env-file "$PHASE0_DIR/versions.env" --env-file "$E2E_DIR/versions.env"
   -f "$E2E_DIR/compose.yaml" ${E2E_EXPLORE:+-f "$E2E_DIR/compose.explore.yaml"})
 REPO_PATH=/srv/private/depot.git
@@ -30,8 +35,10 @@ resolve_ports() {
 }
 
 # Adresse du dépôt par la passerelle pour une identité (nom d'utilisateur Basic ; mot de passe « x »).
-gw_url() { echo "http://$1:${2:-x}@127.0.0.1:${GW_PORT}/private/depot.git"; }
-gwv_url() { echo "http://$1:x@127.0.0.1:${GWV_PORT}/private/depot.git"; }
+# Le mot de passe est un jeton du fournisseur simulé (token_for, plus bas) ; le nom
+# d'utilisateur (« x » par défaut, 2e argument) est ignoré par la passerelle.
+gw_url() { echo "http://${2:-x}:$(token_for "$1")@127.0.0.1:${GW_PORT}/private/depot.git"; }
+gwv_url() { echo "http://x:$(token_for "$1")@127.0.0.1:${GWV_PORT}/private/depot.git"; }
 
 up_exec() { "${COMPOSE[@]}" exec -T upstream "$@"; }
 up_git() { "${COMPOSE[@]}" exec -T -u lighttpd upstream git -C "$REPO_PATH" "$@"; }
@@ -59,6 +66,7 @@ wait_gateway() {
 }
 
 env_up() {
+  idp_files || return 1
   echo "Démarrage de l'environnement ($PROJECT, josh-proxy $JOSH_TAG, passerelle Rust de server/)..."
   COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" up -d --build --wait --quiet-pull >"$WORK/compose-up.log" 2>&1 || {
     cat "$WORK/compose-up.log" >&2; return 1; }
@@ -67,7 +75,7 @@ env_up() {
   setup_e2e
   wait_gateway
 }
-env_down() { "${COMPOSE[@]}" down -v --remove-orphans -t 3 >/dev/null 2>&1 || true; }
+env_down() { "${COMPOSE[@]}" down -v --remove-orphans -t 3 >/dev/null 2>&1 || true; rm -rf "$IDP_DIR"; }
 
 env_ensure() {
   if [ "${GITACL_ENV_MANAGED:-0}" = 1 ]; then
@@ -82,11 +90,13 @@ env_ensure() {
 }
 
 # Recrée la passerelle (conteneur neuf, donc règles en mémoire et dépôt des règles effacés).
-gateway_restart() {
-  "${COMPOSE[@]}" rm -sf passerelle >/dev/null 2>&1
-  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" up -d --wait passerelle >/dev/null 2>&1
+# service_restart <service> : idem pour un autre service.
+service_restart() {
+  "${COMPOSE[@]}" rm -sf "$1" >/dev/null 2>&1
+  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" up -d --wait --no-deps "$1" >/dev/null 2>&1
   resolve_ports
 }
+gateway_restart() { service_restart passerelle; }
 gw_logs() { "${COMPOSE[@]}" logs --no-color --no-log-prefix passerelle 2>/dev/null; }
 # Dernier filtre journalisé par la passerelle pour une identité.
 last_filter() { gw_logs | grep "user=$1 " | grep -o 'filter=[^ ]*' | tail -1 | cut -d= -f2-; }
@@ -103,7 +113,7 @@ pause_proxy_start() {
   PAUSE_PORT="$(cat "$pf")"
   export PAUSE_LOG PAUSE_PID PAUSE_PORT
 }
-pause_url() { echo "http://$1:x@127.0.0.1:${PAUSE_PORT}/private/depot.git"; }
+pause_url() { echo "http://x:$(token_for "$1")@127.0.0.1:${PAUSE_PORT}/private/depot.git"; }
 pause_proxy_stop() { kill "$PAUSE_PID" 2>/dev/null; wait "$PAUSE_PID" 2>/dev/null; true; }
 
 # ---------------------------------------------------------------------------
@@ -228,4 +238,91 @@ finish() {
   cleanup_work
   [ "$MUST_KO" -eq 0 ]
   exit $?
+}
+
+# ---------------------------------------------------------------------------
+# Faux fournisseur d'identité OpenID Connect (service idp, émetteur https://idp:8443).
+# Tout est fabriqué ici avec openssl : autorité de test, certificat du nom « idp », clés de
+# signature RSA A, B (publiables) et C (jamais publiée). Les jetons sont signés sur le poste.
+# ---------------------------------------------------------------------------
+IDP_ISSUER="https://idp:8443"
+
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+# Écrit la clé publique <nom> au format JWK (identifiant de clé = <nom>).
+idp_jwk() {
+  local n
+  n="$(openssl rsa -in "$IDP_DIR/keys/$1.pem" -noout -modulus 2>/dev/null | cut -d= -f2 | tr -d '\n' |
+    perl -pe 's/([0-9A-F]{2})/chr hex $1/gie' | b64url)"
+  printf '{"kty":"RSA","use":"sig","alg":"RS256","kid":"%s","n":"%s","e":"AQAB"}' "$1" "$n"
+}
+# idp_publish <nom>... : clés publiées à l'adresse jwks_uri.
+idp_publish() {
+  local k sep="" out='{"keys":['
+  for k in "$@"; do out="$out$sep$(idp_jwk "$k")"; sep=","; done
+  printf '%s]}' "$out" >"$IDP_DIR/www/jwks"
+}
+
+idp_files() {
+  local d="$IDP_DIR" k
+  rm -rf "$d"; mkdir -p "$d/tls" "$d/keys" "$d/www/.well-known"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=autorite de test git-acl" \
+    -keyout "$d/tls/ca.key" -out "$d/tls/ca.pem" 2>/dev/null || return 1
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=idp" -keyout "$d/tls/idp.key" -out "$d/tls/idp.csr" 2>/dev/null || return 1
+  printf 'subjectAltName=DNS:idp\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' >"$d/tls/ext"
+  openssl x509 -req -in "$d/tls/idp.csr" -CA "$d/tls/ca.pem" -CAkey "$d/tls/ca.key" -CAcreateserial \
+    -days 2 -extfile "$d/tls/ext" -out "$d/tls/idp.pem" 2>/dev/null || return 1
+  for k in A B C; do openssl genrsa -out "$d/keys/$k.pem" 2048 2>/dev/null || return 1; done
+  printf '{"issuer":"%s","jwks_uri":"%s/jwks","id_token_signing_alg_values_supported":["RS256"]}' \
+    "$IDP_ISSUER" "$IDP_ISSUER" >"$d/www/.well-known/openid-configuration"
+  idp_publish A
+  cat >"$d/lighttpd.conf" <<'CONF'
+server.document-root = "/idp/www"
+server.port = 8443
+server.username = "lighttpd"
+server.groupname = "lighttpd"
+server.modules = ( "mod_openssl" )
+ssl.engine = "enable"
+ssl.pemfile = "/idp/tls/idp.pem"
+ssl.privkey = "/idp/tls/idp.key"
+mimetype.assign = ( "" => "application/json" )
+CONF
+  chmod -R a+rX "$d"
+}
+
+# jwt_rs256 <clé> <charge JSON> [identifiant de clé annoncé] : jeton signé RS256.
+jwt_rs256() {
+  local h p
+  h="$(printf '{"alg":"RS256","typ":"JWT","kid":"%s"}' "${3:-$1}" | b64url)"
+  p="$(printf '%s' "$2" | b64url)"
+  printf '%s.%s.%s' "$h" "$p" "$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -sign "$IDP_DIR/keys/$1.pem" -binary | b64url)"
+}
+# jwt_hs256 <secret (fichier)> <charge JSON> <kid> : jeton HMAC (confusion d'algorithme).
+jwt_hs256() {
+  local h p
+  h="$(printf '{"alg":"HS256","typ":"JWT","kid":"%s"}' "$3" | b64url)"
+  p="$(printf '%s' "$2" | b64url)"
+  printf '%s.%s.%s' "$h" "$p" "$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -mac HMAC -macopt "key:$(cat "$1")" -binary | b64url)"
+}
+# jwt_none <charge JSON> : jeton sans signature (alg: none).
+jwt_none() {
+  printf '%s.%s.' "$(printf '{"alg":"none","typ":"JWT","kid":"A"}' | b64url)" "$(printf '%s' "$1" | b64url)"
+}
+# Charge d'un jeton de personne : claims_person <login> [champs JSON supplémentaires ou remplacés].
+claims_person() {
+  local now extra="${2:-}"; now="$(date +%s)"; [ -n "$extra" ] || extra='{}'
+  jq -cn --arg iss "$IDP_ISSUER" --arg login "$1" --argjson now "$now" --argjson extra "$extra" \
+    '{iss:$iss, aud:"gitacl-web", sub:("id-"+$login), iat:$now, exp:($now+3600),
+      email:($login+"@acme.test"), email_verified:true, hd:"acme.test"} + $extra'
+}
+
+# « git en tant que X » : seul endroit où le banc fabrique l'identité présentée à la passerelle.
+# token_for <identifiant> : jeton valide du fournisseur simulé pour <identifiant>@acme.test
+# (clé A, toujours publiée). gw_url, gwv_url, pause_url et basic_as l'appellent : changer la
+# façon de présenter une identité se fait ici, sans toucher aux scénarios.
+token_for() { jwt_rs256 A "$(claims_person "$1")"; }
+# basic_as <identifiant> : « utilisateur:mot de passe » pour curl -u (jeton en mot de passe).
+basic_as() { printf 'x:%s' "$(token_for "$1")"; }
+wait_ready() { # wait_ready <adresse> [essais]
+  local i; for i in $(seq 1 "${2:-120}"); do curl -fs -o /dev/null "$1/ready" && return 0; sleep 0.5; done; return 1
 }

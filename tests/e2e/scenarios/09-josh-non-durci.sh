@@ -33,13 +33,13 @@ must "chaque lancement documenté met les trois réglages uploadpack.* à false"
 # --- (b) Même passerelle devant josh tel que livré (josh-vanilla, sans ces réglages).
 "${COMPOSE[@]}" up -d passerelle-vanilla >/dev/null 2>&1
 etat=""
-for _ in $(seq 1 60); do
+for _ in $(seq 1 240); do  # jusqu'à 2 min : sous charge, josh-vanilla tarde à répondre à la sonde
   etat="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$("${COMPOSE[@]}" ps -aq passerelle-vanilla)" 2>/dev/null)"
   [ "${etat%% *}" = exited ] && break; sleep 0.5
 done
 must "passerelle devant josh non durci : s'arrête d'elle-même (code 2)" "exited 2" "$etat"
 must "son journal donne le motif" "oui" \
-  "$("${COMPOSE[@]}" logs --no-color passerelle-vanilla 2>/dev/null | grep -q 'josh-proxy non durci' && echo oui || echo non)"
+  "$("${COMPOSE[@]}" logs --no-color passerelle-vanilla 2>/dev/null | grep 'josh-proxy non durci' >/dev/null && echo oui || echo non)"
 say "journal : $("${COMPOSE[@]}" logs --no-color --no-log-prefix passerelle-vanilla 2>/dev/null | grep -m1 'non durci' | sed 's/.*ERROR//' | cut -c1-220)"
 resolve_ports
 run git clone -q "$(gwv_url alice)" "$WORK/v"

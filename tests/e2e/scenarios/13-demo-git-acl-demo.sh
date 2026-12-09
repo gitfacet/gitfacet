@@ -50,8 +50,8 @@ check_demo_user julien \
   "direction/strategie-2027.md rh/confidentiel/enquete-interne.md rh/grille-salaires.md users/alice/notes.md users/bob/notes.md"
 
 must "sans auth → 401" 401 "$(code "$GATEWAY/private/depot.git/info/refs?service=git-upload-pack")"
-must "identifiant invalide ../bad → 401" 401 "$(code -u '../bad:x' "$GATEWAY/private/depot.git/info/refs?service=git-upload-pack")"
-must "utilisateur inconnu mallory → 403" 403 "$(code -u 'mallory:x' "$GATEWAY/private/depot.git/info/refs?service=git-upload-pack")"
+must "identifiant invalide ../bad → 401" 401 "$(code -u "$(basic_as ../bad)" "$GATEWAY/private/depot.git/info/refs?service=git-upload-pack")"
+must "utilisateur inconnu mallory → 403" 403 "$(code -u "$(basic_as mallory)" "$GATEWAY/private/depot.git/info/refs?service=git-upload-pack")"
 
 deny_push() {
   local label="$1" relpath="$2" refspec="$3"

@@ -17,8 +17,8 @@ pousse() { # pousse <identité> <fichier>
 }
 pousse alice dev/nouveau.md
 pousse etienne rh/nouveau.md
-must "receive-pack annoncé : 403" 403 "$(code -u alice:x "$GATEWAY/private/depot.git/info/refs?service=git-receive-pack")"
-must "POST git-receive-pack : 403" 403 "$(code -u etienne:x -X POST -H 'Content-Type: application/x-git-receive-pack-request' --data-binary '' "$GATEWAY/private/depot.git/git-receive-pack")"
+must "receive-pack annoncé : 403" 403 "$(code -u "$(basic_as alice)" "$GATEWAY/private/depot.git/info/refs?service=git-receive-pack")"
+must "POST git-receive-pack : 403" 403 "$(code -u "$(basic_as etienne)" -X POST -H 'Content-Type: application/x-git-receive-pack-request' --data-binary '' "$GATEWAY/private/depot.git/git-receive-pack")"
 must "amont inchangé" "$head0" "$(up_git rev-parse main)"
 must "aucun contenu poussé dans l'amont" "0" "$(up_git log --all --format=%s | grep -c 'push de' || true)"
 finish

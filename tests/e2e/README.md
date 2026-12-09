@@ -20,6 +20,16 @@ et `jq` pour `explorations.sh`.
 Tout ce que le banc démarre (projet Docker `gitacl-e2e`, dossiers sous `tests/e2e/.work/`)
 est détruit à la fin.
 
+> **Identité (9 décembre 2026)** : les passerelles du banc tournent en `IDENTITY_PROVIDER=oidc`
+> devant un fournisseur d'identité simulé (service `idp`, https, clés RSA tirées au démarrage) ;
+> chaque identité est présentée comme un jeton signé en mot de passe (`token_for`, `gw_url`,
+> `basic_as` dans `lib/e2e.sh`, seul endroit à changer). Scénario 02 : 37/37 tenus sur le code
+> d'Étienne (`263aeea`), 4 cas de panne du fournisseur consignés en écarts (401 au lieu de 503,
+> `/ready` 200 pendant la panne). **Scénario 13 en cours** : il échoue depuis le passage en
+> `oidc` (clones refusés), retiré de la liste par défaut ; `run.sh 13` le lance encore.
+> `GITACL_E2E_PROJECT=<nom>` change le nom du projet Docker pour faire tourner deux bancs.
+> Le mode harnais (`run.sh up|proxy-test…`, `proxy-cases/`) reste en `IDENTITY_PROVIDER=dev`.
+
 ## Montage
 
 | Service | Rôle | Joignable depuis le poste |

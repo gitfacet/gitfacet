@@ -14,11 +14,11 @@ must "amont : aucun port publié sur le poste" "" "$(published upstream 80)"
 must "ports publiés par le projet : passerelles seulement" "" \
   "$(docker ps --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Label "com.docker.compose.service"}} {{.Ports}}' | grep -- '->' | awk '{print $1}' | grep -vE '^passerelle(-vanilla)?$' || true)"
 must "filtre forgé dans l'adresse (…depot.git:/.git) → 404" 404 \
-  "$(code -u alice:x "$GATEWAY/private/depot.git:/.git/info/refs?service=git-upload-pack")"
+  "$(code -u "$(basic_as alice)" "$GATEWAY/private/depot.git:/.git/info/refs?service=git-upload-pack")"
 must "commit forgé dans l'adresse (…depot.git@<commit>.git) → 404" 404 \
-  "$(code -u alice:x "$GATEWAY/private/depot.git@$C4.git/info/refs?service=git-upload-pack")"
-must "autre dépôt de l'amont → 404" 404 "$(code -u etienne:x "$GATEWAY/private/autre.git/info/refs?service=git-upload-pack")"
-must "Git LFS → 404" 404 "$(code -u alice:x "$GATEWAY/private/depot.git/info/lfs/objects/batch")"
+  "$(code -u "$(basic_as alice)" "$GATEWAY/private/depot.git@$C4.git/info/refs?service=git-upload-pack")"
+must "autre dépôt de l'amont → 404" 404 "$(code -u "$(basic_as etienne)" "$GATEWAY/private/autre.git/info/refs?service=git-upload-pack")"
+must "Git LFS → 404" 404 "$(code -u "$(basic_as alice)" "$GATEWAY/private/depot.git/info/lfs/objects/batch")"
 
 # Branche et étiquette dans l'amont, la branche modifie le dossier caché à alice.
 git -C "$SEED_DIR" checkout -q -b brouillon

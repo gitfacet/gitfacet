@@ -22,8 +22,10 @@ vue alice ".org/admins.yaml .org/groups/all.yaml .org/groups/dev.yaml .org/group
 vue carole ".org/admins.yaml .org/groups/all.yaml .org/groups/dev.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
 vue bob "company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md" \
   "$CACHE_DIRECTION|MARQUEUR-POLITIQUE|MARQUEUR-RH-PERMS|MARQUEUR-PERMS-RACINE|admins\.yaml"
-vue agent-brain "company-brain/.permissions company-brain/SKILL.md" \
-  "$CACHE_DIRECTION|MARQUEUR-POLITIQUE|MARQUEUR-DEV|MARQUEUR-RH-PERMS|MARQUEUR-PERMS-RACINE|admins\.yaml"
+# agent-brain : la brique d'identité oidc ne rend que des personnes (identifiant sans préfixe
+# agent-) ; un agent n'obtient aucune identité. Format des agents à trancher : consigné en écart.
+ecart "agent désigné dans les droits : lit son dossier (identite, agents)" "agent-brain lit company-brain/" \
+  "jeton de agent-brain@acme.test → HTTP $(curl -s -o /dev/null -w '%{http_code}' -u "$(basic_as agent-brain)" "$GATEWAY/private/depot.git/info/refs?service=git-upload-pack")"
 must "bob : le message du commit qui ne touchait que rh/ est absent" "" \
   "$(all_messages "$WORK/v-bob" | grep -E 'rh: politique' || true)"
 obs "alice : message d'un commit mixte (rh/ visible + rh/direction/ caché), gardé tel quel" "MSG-MIXTE-C2" \

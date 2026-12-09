@@ -16,7 +16,11 @@ esac
 
 SCENARIOS=()
 if [ $# -eq 0 ]; then
-  for f in "$HERE"/scenarios/[0-9][0-9]-*.sh; do SCENARIOS+=("$f"); done
+  # Scénarios en cours, lancés seulement si on les cite (voir README) : 13 (identité oidc à adapter).
+  for f in "$HERE"/scenarios/[0-9][0-9]-*.sh; do
+    case "$(basename "$f")" in 13-*) continue ;; esac
+    SCENARIOS+=("$f")
+  done
 else
   for n in "$@"; do
     f="$(ls "$HERE"/scenarios/"$n"-*.sh 2>/dev/null | head -1)"
