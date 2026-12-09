@@ -86,6 +86,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
       - name: Banc de bout en bout
         run: |
           if [ -x tests/e2e/run-core.sh ] || [ -f tests/e2e/run-core.sh ]; then
