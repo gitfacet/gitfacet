@@ -116,6 +116,15 @@ L'ensemble des lecteurs d'un chemin P dans un état des droits SHALL être le co
 - **THEN** `dev/choix-tech.md`, `rh/politique-rh.md` et `.org/groups/rh.yaml` ont tous (vrai, {})
 - **AND** `company-brain/SKILL.md` a (vrai, {agent-brain}) et `rh/direction/grille-salaires.md` a (faux, {antoine, carole, etienne})
 
+### Requirement: Lecteurs inclus dans ceux d'un autre chemin
+Avec (A_P, S_P) et (A_Q, S_Q) les ensembles des lecteurs des chemins P et Q dans un même état des droits, les lecteurs de Q SHALL être inclus dans ceux de P si et seulement si : A_Q vrai implique A_P vrai, et chaque identifiant de S_Q est dans S_P ou, quand A_P est vrai, est une personne humaine (identifiant sans préfixe `agent-`). Ainsi toute identité qui lit Q lit aussi P. Deux chemins aux mêmes lecteurs ont chacun des lecteurs inclus dans ceux de l'autre.
+
+#### Scenario: inclusions dans brain
+- **GIVEN** `brain/` migré
+- **WHEN** la passerelle compare les lecteurs
+- **THEN** ceux de `rh/direction/grille-salaires.md` (faux, {antoine, carole, etienne}) sont inclus dans ceux de `rh/politique-rh.md` (vrai, {})
+- **AND** ceux de `rh/politique-rh.md` (vrai, {}) sont inclus dans ceux de `company-brain/SKILL.md` (vrai, {agent-brain}), mais pas l'inverse, car `agent-brain` ne lit pas `rh/`
+
 ### Requirement: Un seul état de référence par requête
 Chaque requête HTTP d'une opération Git MUST lire la tête de `main` du dépôt amont et prendre toutes ses décisions de droits sur cet état : en lecture, elle clôt l'historique des états des droits ; pour la requête qui reçoit un push, c'est le commit de base, valable pour tous les commits poussés. La passerelle ne garde rien entre deux requêtes : si la tête a changé entre deux requêtes d'une même opération, la requête qui ne correspond plus MUST être refusée, et le client recommence.
 
@@ -126,7 +135,7 @@ Chaque requête HTTP d'une opération Git MUST lire la tête de `main` du dépô
 - **AND** un nouveau `git clone` de bob réussit sur H2
 
 #### Scenario: révocation effective à l'opération suivante
-- **GIVEN** un super-admin retire carole de `.org/groups/rh-directors.yaml` directement sur GitHub
+- **GIVEN** un super-admin retire carole de `.org/groups/rh-directors.yaml` par un push à travers la passerelle
 - **WHEN** carole lance `git fetch` une seconde plus tard
 - **THEN** la passerelle lit la nouvelle tête, calcule les droits sur cet état, et `rh/direction/` n'est plus dans sa vue
 

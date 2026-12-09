@@ -1,6 +1,8 @@
 ## Purpose
 
-Définir l'image de conteneur unique qui livre le MVP de git-acl : ce qu'elle contient, comment on la configure, quand elle s'arrête et quand elle attend, comment une plateforme (Cloud Run, Fly, Docker) sait qu'elle est vivante et prête, ce qu'elle garde, comment elle entretient josh-proxy et ce qu'elle journalise.
+Définir l'image de conteneur unique qui livre le MVP de git-acl : ce qu'elle contient, comment on la configure, quand elle s'arrête et quand elle attend, comment une plateforme (Cloud Run, Fly, Docker) sait qu'elle est vivante et prête, ce qu'elle garde, comment elle entretient josh-proxy et ce qu'elle journalise ; et ce que le déploiement doit poser sur le dépôt amont pour que ses garanties tiennent.
+
+Une « règle de branche » (*ruleset* chez GitHub) est un réglage du dépôt GitHub qui restreint qui peut écrire sur une branche ; sa « liste d'exemption » (*bypass list*) nomme les seuls acteurs qui y échappent. Un « administrateur du dépôt GitHub » est un compte qui a le rôle d'administration du dépôt (ou de propriétaire de l'organisation) chez GitHub ; il peut modifier ou désactiver la règle.
 
 Termes : une « image » est le paquet qu'on déploie ; une « instance » est une copie qui tourne. Le « digest » d'une image est son empreinte, qui désigne une version exacte et immuable. amd64 et arm64 sont les deux familles de processeurs visées (serveurs Intel/AMD, et puces ARM comme les Mac récents). Un « processus non privilégié » tourne sans les droits d'administrateur du système. Le « point de contrôle de vie » dit si le processus répond ; le « point de contrôle de disponibilité » dit s'il peut servir des opérations Git. josh-proxy est le logiciel placé derrière la passerelle qui calcule les vues filtrées. Le « jeton amont » est le jeton de service qui donne accès au dépôt GitHub. Un « fichier de paquet » est un fichier où Git range des objets compressés. Codes HTTP cités : 200 succès, 503 service indisponible.
 
@@ -154,6 +156,50 @@ Le jeton amont MUST être utilisé seulement entre l'instance et le dépôt amon
 - **GIVEN** le dépôt amont refuse un push de bob
 - **WHEN** la passerelle relaie le refus
 - **THEN** ni la réponse à bob ni le journal ne contiennent le jeton amont, et le dépôt amont n'a vu que le jeton amont
+
+### Requirement: Écriture sur main réservée à la passerelle
+Le dépôt amont MUST porter une règle de branche active sur `main` qui en bloque la mise à jour, la suppression et l'écriture forcée, exige un historique linéaire, et n'exempte que l'identité avec laquelle la passerelle écrit dans l'amont. Sans elle, les garanties du contrôle du push ne tiennent pas. L'accès en lecture au dépôt GitHub MUST être réservé séparément aux super-admins et à cette identité : la règle ne limite pas la lecture.
+
+#### Scenario: push direct d'un super-admin
+- **GIVEN** la règle de branche est active sur `main`
+- **WHEN** etienne, administrateur du dépôt GitHub, pousse un commit sur `main` avec son propre compte GitHub, sans passer par la passerelle
+- **THEN** GitHub refuse le push et `main` est inchangé
+
+#### Scenario: push à travers la passerelle
+- **GIVEN** la règle de branche est active sur `main`
+- **WHEN** bob pousse un changement autorisé de `dev/choix-tech.md` à travers la passerelle
+- **THEN** le push est accepté, car la passerelle écrit avec l'identité exemptée
+
+#### Scenario: modification par l'interface web ou fusion d'une demande de fusion
+- **GIVEN** la règle de branche est active sur `main`
+- **WHEN** un administrateur du dépôt modifie un fichier de `main` dans l'interface web de GitHub, ou fusionne une demande de fusion vers `main`
+- **THEN** GitHub refuse l'écriture (à confirmer par un essai réel sur GitHub.com, que la documentation de GitHub ne tranche pas)
+
+### Requirement: Ordre de mise en service
+La mise en service d'un dépôt SHALL suivre cet ordre : (1) un super-admin fait directement sur GitHub le commit de migration qui ajoute `.org/` et les `.permissions` ; (2) un administrateur du dépôt active la règle de branche de `main` ; (3) la passerelle démarre. Après l'étape 2, toute écriture sur `main` MUST passer par la passerelle : aucune demande de fusion fusionnée sur GitHub, aucun robot ni intégration continue qui écrit directement.
+
+#### Scenario: robot qui écrivait directement
+- **GIVEN** une intégration continue poussait chaque nuit un fichier généré sur `main` avec un jeton GitHub
+- **WHEN** elle pousse après l'étape 2
+- **THEN** GitHub refuse son push ; pour continuer, elle doit pousser à travers la passerelle, comme un agent déclaré dans `.org/agents.yaml`
+
+#### Scenario: dépôt déjà utilisé
+- **GIVEN** un dépôt utilisé depuis des mois, sans fichier de droits
+- **WHEN** il est mis en service dans cet ordre
+- **THEN** son historique antérieur au commit de migration est invisible à travers la passerelle (capacité `vue-filtree`, exigence « États des droits invalides dans l'historique »)
+
+### Requirement: Procédure de secours sur le dépôt amont
+Après la mise en service, une écriture directe sur GitHub SHALL rester exceptionnelle et suivre cette procédure : un administrateur du dépôt GitHub désactive volontairement la règle de branche, fait la correction directement sur GitHub, puis réactive la règle. Ce qui est écrit pendant ce temps échappe à tous les contrôles du push ; la documentation MUST le dire, avec les moyens de GitHub pour le constater après coup (historique des versions de la règle, journal d'audit).
+
+#### Scenario: plus aucun super-admin réel
+- **GIVEN** `.org/admins.yaml` ne contient plus que `etiene`, identifiant qui n'existe pas
+- **WHEN** un administrateur du dépôt GitHub lève la règle, corrige `.org/admins.yaml` sur GitHub, puis réactive la règle
+- **THEN** etienne redevient super-admin à l'opération suivante, et toute écriture repasse par la passerelle
+
+#### Scenario: fichier de droits invalide à la tête
+- **GIVEN** la passerelle répond HTTP 503 à tous parce qu'un fichier de droits invalide est à la tête de `main`, donc refuse aussi tout push
+- **WHEN** un administrateur du dépôt applique la procédure pour corriger ce fichier
+- **THEN** la passerelle sert de nouveau les vues dès l'opération suivante
 
 ### Requirement: Journal minimal
 L'instance SHALL écrire une ligne JSON (format texte structuré) par opération sur la sortie standard : date, identifiant et type (humain ou agent) ou `anonyme`, opération (`connexion`, `lecture`, `push`, `contrôle`), résultat, code HTTP, durée, et pour un push les têtes amont avant et après et les codes de refus. Elle MUST NOT y écrire de jeton, de contenu de fichier, de chemin ni de message de commit.

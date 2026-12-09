@@ -158,7 +158,7 @@ Dans `grants`, une clé MUST être soit un identifiant, soit `@all`, soit `@` su
 - **GIVEN** Étienne remplace par erreur `etienne` par `etiene`, et antoine n'est plus dans la liste
 - **WHEN** il pousse ce `.org/admins.yaml`
 - **THEN** la validation de format réussit, car `etiene` est un identifiant valide
-- **AND** plus aucun super-admin réel n'existe ; la correction se fait directement sur GitHub par un propriétaire du dépôt GitHub
+- **AND** plus aucun super-admin réel n'existe ; la correction se fait directement sur GitHub par un administrateur du dépôt GitHub, selon la procédure de secours (capacité `image-deployable`, exigence « Procédure de secours sur le dépôt amont »)
 
 #### Scenario: liste vide refusée
 - **WHEN** Étienne pousse un `.org/admins.yaml` contenant `admins: []`
@@ -210,10 +210,10 @@ Un fichier `.org/groups/<nom>.yaml` SHALL avoir un `<nom>` conforme à l'express
 - **THEN** la validation de format réussit ; c'est le jeton de ce compte qui sera refusé (capacité `identite`)
 
 ### Requirement: Fichiers de droits invalides à la tête de main
-Si un fichier de droits invalide, y compris un fichier de plus de 64 Kio, se trouve à la tête de `main` (ce qui n'arrive que par un commit fait hors passerelle), la passerelle MUST refuser toute opération Git avec le code HTTP 503 (service indisponible), sans rien servir. Le message MUST être générique pour toute identité qui n'est pas super-admin dans le dernier état valide des droits ; seuls ces super-admins reçoivent le nom du fichier et la raison. La correction se fait sur GitHub.
+Si un fichier de droits invalide, y compris de plus de 64 Kio, se trouve à la tête de `main` (seulement possible hors passerelle, pendant une levée de la règle de branche), la passerelle MUST refuser toute opération Git avec le code HTTP 503 (service indisponible), sans rien servir. Le message MUST être générique sauf pour les super-admins du dernier état valide des droits, qui reçoivent le nom du fichier et la raison. La correction suit la procédure de secours (capacité `image-deployable`).
 
 #### Scenario: fichier cassé poussé directement sur GitHub
-- **GIVEN** un super-admin a poussé directement sur GitHub un `rh/direction/.permissions` contenant `files:`
+- **GIVEN** pendant une levée de la règle de branche, un super-admin a poussé directement sur GitHub un `rh/direction/.permissions` contenant `files:`
 - **WHEN** bob lance `git pull`
 - **THEN** `git` échoue avec le code HTTP 503 et le message `dépôt indisponible : droits en cours de correction, réessayez plus tard`, sans nom de fichier
 - **AND** Bob ne reçoit aucun objet
@@ -224,7 +224,7 @@ Si un fichier de droits invalide, y compris un fichier de plus de 64 Kio, se tro
 - **THEN** `git` échoue avec le code HTTP 503 et le message `fichier de droits invalide à la tête de main : rh/direction/.permissions : clé « files » non prise en charge au MVP`
 
 #### Scenario: fichier trop gros poussé directement sur GitHub
-- **GIVEN** un super-admin a poussé directement sur GitHub un `.org/agents.yaml` de 70 000 octets
+- **GIVEN** pendant une levée de la règle de branche, un super-admin a poussé directement sur GitHub un `.org/agents.yaml` de 70 000 octets
 - **WHEN** bob, puis Étienne, lancent `git pull`
 - **THEN** les deux échouent avec le code HTTP 503 ; bob reçoit le message générique, sans nom de fichier
 - **AND** Étienne reçoit `fichier de droits invalide à la tête de main : .org/agents.yaml : fichier de droits de 70000 octets, limite 65536 octets`

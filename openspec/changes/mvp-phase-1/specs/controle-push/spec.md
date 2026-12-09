@@ -2,7 +2,7 @@
 
 Définir les contrôles que la passerelle git-acl applique à un `git push` avant toute écriture dans le dépôt amont, le format des refus, et ce que ces contrôles ne couvrent pas. josh-proxy (le logiciel placé derrière la passerelle qui calcule les vues) ne contrôle rien avant d'écrire, ignore en silence une écriture hors de la vue (`tests/phase0/scenarios/05-…`), accepte des pushs vers d'autres branches (16), peut écraser un dossier caché (17), exécute les options de push du client (18) et peut écrire un push qu'il déclare en échec (19) : la passerelle reçoit donc le push elle-même, le contrôle entièrement, puis seulement le transmet à josh. Les numéros entre parenthèses renvoient aux scénarios `tests/phase0/scenarios/NN-…`, qui prouvent le comportement de josh seul.
 
-Termes : le « paquet » d'un push est l'ensemble compressé des objets que `git` envoie. Le « dépôt amont » est le dépôt GitHub qui fait foi. Le « commit de base » est la tête de `main` du dépôt amont lue au début de la requête HTTP qui reçoit le push (un `git push` fait deux requêtes : l'annonce des références, puis l'envoi des commits) ; tous les rôles du push y sont calculés (capacité `resolution-droits`). Un « chemin modifié » est un fichier ajouté, modifié ou supprimé par un commit par rapport à son parent ; un renommage compte comme une suppression plus un ajout. « Avance rapide » : le nouveau commit prolonge la tête actuelle sans la réécrire. Un « commit de fusion » a plusieurs parents. Un « lien symbolique » est un fichier qui pointe vers un autre chemin ; un « sous-module » est un dépôt Git inclus dans un autre. Deux noms « ne diffèrent que par la casse » quand seules les majuscules et minuscules changent (`Direction` et `direction`) ; ils « ne diffèrent que par la forme Unicode » quand un même caractère accentué est encodé de deux façons (`é` en un seul caractère, ou `e` suivi d'un accent). Sur un poste qui ne distingue pas la casse (macOS et Windows par défaut) ou qui unifie les encodages, ces deux noms désignent le même fichier.
+Termes : le « paquet » d'un push est l'ensemble compressé des objets que `git` envoie. Le « dépôt amont » est le dépôt GitHub qui fait foi. Le « commit de base » est la tête de `main` du dépôt amont lue au début de la requête HTTP qui reçoit le push (un `git push` fait deux requêtes : l'annonce des références, puis l'envoi des commits) ; tous les rôles du push y sont calculés (capacité `resolution-droits`). Un « chemin modifié » est un fichier ajouté, modifié ou supprimé par un commit par rapport à son parent ; un renommage compte comme une suppression plus un ajout, sauf pour l'exigence « Commit fait uniquement de déplacements ». Un « renommage exact » est un fichier dont le chemin change sans que son contenu change dans le même commit (`git mv` sans modification). « Avance rapide » : le nouveau commit prolonge la tête actuelle sans la réécrire. Un « commit de fusion » a plusieurs parents. Un « lien symbolique » est un fichier qui pointe vers un autre chemin ; un « sous-module » est un dépôt Git inclus dans un autre. Deux noms « ne diffèrent que par la casse » quand seules les majuscules et minuscules changent (`Direction` et `direction`) ; ils « ne diffèrent que par la forme Unicode » quand un même caractère accentué est encodé de deux façons (`é` en un seul caractère, ou `e` suivi d'un accent). Sur un poste qui ne distingue pas la casse (macOS et Windows par défaut) ou qui unifie les encodages, ces deux noms désignent le même fichier.
 
 Unités de taille, celles de la documentation de GitHub : 1 Mio (mébioctet) = 1 048 576 octets ; 1 Gio (gibioctet) = 1 024 Mio = 1 073 741 824 octets. Les limites de taille du contenu du dépôt sont celles de GitHub, ni plus strictes ni plus larges (décision D26 de `design.md`) ; seule limite propre, 64 Kio par fichier de droits (capacité `format-permissions`, D27).
 
@@ -239,7 +239,7 @@ Tout fichier de droits créé ou modifié MUST respecter la capacité `format-pe
 - **THEN** le push est refusé avec le code `format` et l'explication `.org/admins.yaml est obligatoire`
 
 ### Requirement: Mêmes lecteurs pour tous les chemins d'un commit
-Les chemins modifiés par un même commit MUST avoir les mêmes lecteurs au sens de la capacité `resolution-droits` (exigence « Ensemble des lecteurs d'un chemin »), calculés dans l'état des droits produit par ce commit, qui est celui où la vue le montre ; sinon refus avec le code `lecteurs-differents` et l'explication `séparez ce commit par dossier`. Aucune option de contournement n'existe. Ce contrôle protège le message de commit, visible de tous les lecteurs de chaque chemin.
+Les chemins modifiés par un même commit MUST avoir les mêmes lecteurs au sens de la capacité `resolution-droits`, calculés dans l'état des droits produit par ce commit ; sinon refus avec le code `lecteurs-differents` et l'explication `séparez ce commit par dossier ; pour déplacer un fichier, renommez-le seul (git mv) puis modifiez-le dans un commit suivant`. Seule exception : l'exigence « Commit fait uniquement de déplacements ». Ce contrôle protège le message de commit.
 
 #### Scenario: skill et politique RH dans un même commit
 - **GIVEN** `company-brain/` a pour lecteurs (vrai, {agent-brain}) et `rh/` (vrai, {})
@@ -249,13 +249,13 @@ Les chemins modifiés par un même commit MUST avoir les mêmes lecteurs au sens
 #### Scenario: politique RH et grille dans un même commit
 - **GIVEN** `rh/` a pour lecteurs (vrai, {}) et `rh/direction/` (faux, {antoine, carole, etienne})
 - **WHEN** carole pousse un commit qui modifie `rh/politique-rh.md` et `rh/direction/grille-salaires.md`
-- **THEN** le push est refusé avec `remote: git-acl: refusé : rh/direction/grille-salaires.md : lecteurs-differents : séparez ce commit par dossier`
+- **THEN** le push est refusé avec `remote: git-acl: refusé : rh/direction/grille-salaires.md : lecteurs-differents : séparez ce commit par dossier ; pour déplacer un fichier, renommez-le seul (git mv) puis modifiez-le dans un commit suivant`
 - **AND** le même travail poussé en deux commits, un par dossier, est accepté
 
-#### Scenario: déplacement vers un dossier fermé, en deux commits
-- **WHEN** carole déplace `rh/notes-direction.md` vers `rh/direction/notes.md` en un seul commit et pousse
-- **THEN** le push est refusé avec le code `lecteurs-differents`
-- **AND** la suppression de `rh/notes-direction.md` dans un commit, puis l'ajout de `rh/direction/notes.md` dans un second, sont acceptés
+#### Scenario: déplacement avec modification vers un dossier fermé
+- **WHEN** carole déplace `rh/notes-direction.md` vers `rh/direction/notes.md` et modifie son contenu dans le même commit, puis pousse
+- **THEN** le push est refusé avec le code `lecteurs-differents` et l'explication qui dit de renommer d'abord, seul, puis de modifier dans un commit suivant
+- **AND** un premier commit qui ne fait que `git mv rh/notes-direction.md rh/direction/notes.md`, suivi d'un second qui modifie `rh/direction/notes.md`, est accepté (exigence « Commit fait uniquement de déplacements »)
 
 #### Scenario: dossiers aux mêmes lecteurs
 - **WHEN** etienne pousse un commit qui modifie `dev/choix-tech.md` et `rh/politique-rh.md`
@@ -273,6 +273,32 @@ Le motif `lecteurs-differents` MUST n'être renvoyé que pour un push sans aucun
 - **WHEN** il pousse un commit qui modifie `dev/a.md` et crée `rh/direction/x.md`, puis un commit qui modifie `dev/a.md` et crée `rh/zzz/x.md`
 - **THEN** les deux pushs sont refusés avec une seule ligne, `non-autorise`, sur le chemin sous `rh/`, sans ligne `lecteurs-differents`
 - **AND** bob ne peut pas en déduire que `rh/direction/` existe
+
+### Requirement: Commit fait uniquement de déplacements
+Un commit dont tous les changements sont des renommages exacts (détection de `design.md`, section 7) SHALL passer le contrôle des mêmes lecteurs si toutes ses destinations ont les mêmes lecteurs entre elles et si, pour chaque renommage de P vers Q, les lecteurs de Q sont inclus dans ceux de P (capacité `resolution-droits`), dans l'état produit par ce commit. Sinon ce contrôle MUST s'appliquer comme à tout commit. Les autres contrôles, dont les droits requis sur P et sur Q, restent inchangés.
+
+#### Scenario: fichier déplacé vers un dossier fermé par un renommage seul (21)
+- **GIVEN** carole a `write` sur `rh/` et `admin` sur `rh/direction/`
+- **WHEN** elle pousse un commit qui ne fait que `git mv rh/notes-direction.md rh/direction/notes.md`
+- **THEN** le push est accepté, car (faux, {antoine, carole, etienne}) est inclus dans (vrai, {})
+- **AND** pour julien, qui lit `rh/` sans lire `rh/direction/`, ce commit est absent de la vue et les anciennes versions de `rh/notes-direction.md` aussi (capacité `vue-filtree`)
+
+#### Scenario: dossier entier déplacé par un renommage seul
+- **WHEN** carole pousse un commit qui ne fait que `git mv rh/projet-x rh/direction/projet-x`, dossier de trois fichiers sans `.permissions`
+- **THEN** le push est accepté : trois renommages exacts, vers des destinations aux mêmes lecteurs, inclus dans ceux de la source
+
+#### Scenario: renommage vers des lecteurs plus larges
+- **WHEN** carole pousse un commit qui ne fait que `git mv rh/direction/bilan.md rh/bilan.md`
+- **THEN** le push est refusé avec le code `lecteurs-differents`, car les lecteurs de `rh/` ne sont pas inclus dans ceux de `rh/direction/`
+
+#### Scenario: renommages vers des destinations aux lecteurs différents
+- **GIVEN** etienne, super-admin, peut écrire partout
+- **WHEN** il pousse un commit qui ne fait que deux renommages exacts, `rh/a.md` vers `rh/direction/a.md` et `rh/b.md` vers `dev/b.md`
+- **THEN** le push est refusé avec le code `lecteurs-differents` : chaque destination a des lecteurs inclus dans ceux de sa source, mais les deux destinations n'ont pas les mêmes lecteurs, et le message du commit serait visible des lecteurs de `dev/` qui ne lisent pas `rh/direction/`
+
+#### Scenario: renommage accompagné d'un autre changement
+- **WHEN** carole pousse un commit qui fait `git mv rh/notes-direction.md rh/direction/notes.md` et modifie `rh/politique-rh.md`
+- **THEN** le push est refusé avec le code `lecteurs-differents`, car tous les changements du commit ne sont pas des renommages exacts
 
 ### Requirement: Contenu caché préservé
 Un push MUST NOT modifier un chemin hors de la vue de la personne. Supprimer tout le contenu visible d'un dossier SHALL laisser intacts ses sous-dossiers cachés.
@@ -352,7 +378,7 @@ Git LFS (extension qui stocke les gros fichiers hors du dépôt) n'est pas pris 
 - **THEN** le pointeur est contrôlé et écrit comme un fichier ordinaire, et l'envoi du contenu vers `/company-brain.git/info/lfs/…` reçoit HTTP 404
 
 ### Requirement: Auteurs non contrôlés
-La passerelle SHALL transmettre l'auteur et le committer de chaque commit tels quels, sans les comparer à l'identité authentifiée ; la trace fiable de qui a poussé est son journal (capacité `image-deployable`). Les commits écrits hors passerelle, directement sur GitHub, échappent à tous les contrôles de cette capacité (voir les prérequis de déploiement dans `design.md`).
+La passerelle SHALL transmettre l'auteur et le committer de chaque commit tels quels, sans les comparer à l'identité authentifiée ; la trace fiable de qui a poussé est son journal (capacité `image-deployable`). Un commit écrit hors passerelle, possible seulement si un administrateur du dépôt GitHub lève la règle de branche de `main` (capacité `image-deployable`), échappe à tous les contrôles de cette capacité.
 
 #### Scenario: auteur déclaré différent
 - **WHEN** bob pousse un commit dont l'auteur déclaré est « Carole Petit »
