@@ -12,6 +12,7 @@ use base64::Engine;
 
 use crate::acl_store::{AclStore, Bounded, JoshSource, RulesError, RulesSource, ViewError};
 use crate::config::Config;
+use crate::identity::{Provider, Verdict};
 use crate::pktline::{self, PktError, UploadRequest};
 use acl::PeriodError;
 
@@ -39,14 +40,22 @@ pub struct App<S = JoshSource> {
     pub announced: Mutex<Bounded<(String, String), (String, Instant)>>,
     /// Aucune demande d'objets n'est relayée tant que josh n'a pas été vu durci.
     pub josh: AtomicU8,
+    /// Brique d'identité : « qui a fait cette requête ? ».
+    pub identity: Provider,
 }
 
 impl<S: RulesSource> App<S> {
-    pub fn new(cfg: Config, store: AclStore<S>, http: reqwest::Client) -> Self {
+    pub fn new(
+        cfg: Config,
+        store: AclStore<S>,
+        http: reqwest::Client,
+        identity: Provider,
+    ) -> Self {
         App {
             cfg,
             store,
             http,
+            identity,
             announced: Mutex::new(Bounded::new(ANNOUNCES_KEPT)),
             josh: AtomicU8::new(JOSH_UNKNOWN),
         }
@@ -127,8 +136,8 @@ pub fn route(repo: &str, method: &Method, path: &str, query: Option<&str>) -> Ro
     }
 }
 
-/// Identité = nom d'utilisateur de `Authorization: Basic`. Le mot de passe est ignoré (MVP).
-pub fn basic_user(headers: &HeaderMap) -> Option<String> {
+/// `(utilisateur, mot de passe)` de `Authorization: Basic`. Le jeton est le mot de passe.
+pub fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, b64) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
@@ -138,8 +147,8 @@ pub fn basic_user(headers: &HeaderMap) -> Option<String> {
         .decode(b64.trim())
         .ok()?;
     let raw = String::from_utf8(raw).ok()?;
-    let user = raw.split_once(':').map_or(raw.as_str(), |(u, _)| u);
-    acl::is_valid_name(user).then(|| user.to_string())
+    let (user, password) = raw.split_once(':').unwrap_or((raw.as_str(), ""));
+    Some((user.to_string(), password.to_string()))
 }
 
 fn no_store(mut r: Response<Body>) -> Response<Body> {
@@ -259,8 +268,23 @@ pub async fn handle_with<S: RulesSource>(app: Arc<App<S>>, req: Request<Body>) -
         Route::NotFound => return text(StatusCode::NOT_FOUND, "introuvable"),
     }
 
-    let Some(user) = basic_user(req.headers()) else {
+    let Some((basic_user, password)) = basic_credentials(req.headers()) else {
         return unauthorized();
+    };
+    let user = match app.identity.identify(&basic_user, &password).await {
+        Verdict::Person(id) => id,
+        Verdict::Refused(why) => {
+            tracing::info!(provider = app.identity.name(), "jeton refusé : {why}");
+            return unauthorized();
+        }
+        Verdict::Unavailable(why) => {
+            // Pas de WWW-Authenticate : git ne doit pas effacer le jeton enregistré.
+            tracing::error!(provider = app.identity.name(), "identité indisponible : {why}");
+            return text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "git-acl : fournisseur d'identité indisponible",
+            );
+        }
     };
     if app.josh.load(Ordering::SeqCst) == JOSH_UNSAFE {
         return unavailable();
@@ -568,22 +592,19 @@ mod tests {
     }
 
     #[test]
-    fn basic_auth_username() {
+    fn basic_auth_credentials() {
         let enc = |s: &str| {
             format!(
                 "Basic {}",
                 base64::engine::general_purpose::STANDARD.encode(s)
             )
         };
-        assert_eq!(
-            basic_user(&auth(&enc("claire:x"))).as_deref(),
-            Some("claire")
-        );
-        assert_eq!(basic_user(&auth(&enc("claire"))).as_deref(), Some("claire"));
-        assert_eq!(basic_user(&auth(&enc("@rh:x"))), None);
-        assert_eq!(basic_user(&auth(&enc(":x"))), None);
-        assert_eq!(basic_user(&auth("Bearer abc")), None);
-        assert_eq!(basic_user(&HeaderMap::new()), None);
+        let c = |u: &str, p: &str| Some((u.to_string(), p.to_string()));
+        assert_eq!(basic_credentials(&auth(&enc("claire:x"))), c("claire", "x"));
+        assert_eq!(basic_credentials(&auth(&enc("claire"))), c("claire", ""));
+        assert_eq!(basic_credentials(&auth(&enc("x:a.b:c"))), c("x", "a.b:c"));
+        assert_eq!(basic_credentials(&auth("Bearer abc")), None);
+        assert_eq!(basic_credentials(&HeaderMap::new()), None);
     }
 
     // ---- Passerelle complète devant un faux josh (serveur HTTP local) et une fausse source.
@@ -712,7 +733,7 @@ mod tests {
         let store = AclStore::with_source(Src {
             head: Mutex::new(H1.into()),
         });
-        let app = Arc::new(App::new(cfg, store, reqwest::Client::new()));
+        let app = Arc::new(App::new(cfg, store, reqwest::Client::new(), Provider::Dev));
         (app, seen)
     }
 
@@ -950,6 +971,7 @@ mod tests {
                 head: Mutex::new(H1.into()),
             }),
             reqwest::Client::new(),
+            Provider::Dev,
         );
         app.remember("claire", "aa", H1);
         assert_eq!(

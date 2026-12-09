@@ -40,7 +40,7 @@ if ! josh_up 2>/dev/null; then
 fi
 
 (cd "$HERE" && cargo build -q -p git-acl-gateway)
-GITACL_LISTEN=127.0.0.1:$PORT GITACL_JOSH_URL=$JOSH_URL GITACL_REPO=$REPO \
+IDENTITY_PROVIDER=dev GITACL_LISTEN=127.0.0.1:$PORT GITACL_JOSH_URL=$JOSH_URL GITACL_REPO=$REPO \
   GITACL_STATE_DIR=$WORK/state RUST_LOG=${RUST_LOG:-warn} \
   "$HERE/target/debug/git-acl-gateway" &
 GW_PID=$!
