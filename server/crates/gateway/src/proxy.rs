@@ -895,6 +895,7 @@ mod tests {
             org_id: None,
             cli_client_id: Some("gfct-cli".into()),
             cli_client_secret: None,
+            max_lifetime: crate::identity::DEFAULT_MAX_LIFETIME,
         })
         .unwrap();
         let app = Arc::new(App::new(

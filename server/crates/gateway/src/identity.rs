@@ -20,9 +20,10 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
 
 pub const GOOGLE_ISSUER: &str = "https://accounts.google.com";
-/// Tolérance d'horloge, durée de vie maximale : valeurs fixes (spec, contrôles 8 à 10).
+/// Tolérance d'horloge (60 s) et durée de vie maximale par défaut d'un jeton (24 h ; Clerk
+/// OAuth émet des jetons d'identité de 86 400 s, réglable via `OIDC_MAX_LIFETIME_SECS`).
 const CLOCK_SKEW: i64 = 60;
-const MAX_LIFETIME: i64 = 3600;
+pub const DEFAULT_MAX_LIFETIME: i64 = 86_400;
 /// Délai minimal entre deux rechargements des clés déclenchés par un `kid` inconnu.
 const JWKS_COOLDOWN: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,6 +57,8 @@ pub struct OidcConfig {
     /// Secret du client de la CLI, seulement pour un client « application de bureau »
     /// dont le secret n'est pas confidentiel (Google). Publié tel quel aux clients.
     pub cli_client_secret: Option<String>,
+    /// Durée de vie maximale (`exp - iat`) acceptée pour un jeton d'identité, en secondes.
+    pub max_lifetime: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -64,28 +67,30 @@ pub enum ProviderConfig {
     Oidc(OidcConfig),
 }
 
-fn var(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
 const OIDC_VARS: &[&str] = &[
     "OIDC_ISSUER",
     "OIDC_AUDIENCES",
     "OIDC_ORG_ID",
     "OIDC_CLI_CLIENT_ID",
     "OIDC_CLI_CLIENT_SECRET",
+    "OIDC_MAX_LIFETIME_SECS",
     "ORG_DOMAIN",
 ];
 
 impl ProviderConfig {
     pub fn from_env() -> Result<Self> {
-        match std::env::var("IDENTITY_PROVIDER").ok().as_deref() {
-            None | Some("oidc") => Ok(ProviderConfig::Oidc(OidcConfig::from_env()?)),
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let var_nonempty = |name: &str| get(name).filter(|v| !v.is_empty());
+        match get("IDENTITY_PROVIDER").as_deref() {
+            None | Some("oidc") => Ok(ProviderConfig::Oidc(OidcConfig::from_lookup(var_nonempty)?)),
             Some("dev") => {
                 let set: Vec<&str> = OIDC_VARS
                     .iter()
                     .copied()
-                    .filter(|v| var(v).is_some())
+                    .filter(|v| var_nonempty(v).is_some())
                     .collect();
                 if !set.is_empty() {
                     bail!(
@@ -101,10 +106,6 @@ impl ProviderConfig {
 }
 
 impl OidcConfig {
-    pub fn from_env() -> Result<Self> {
-        Self::from_lookup(var)
-    }
-
     /// Lecture de la configuration ; `var` rend `None` pour une variable absente ou vide.
     pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let issuer = var("OIDC_ISSUER")
@@ -146,6 +147,13 @@ impl OidcConfig {
         if cli_client_secret.is_some() && cli_client_id.is_none() {
             bail!("configuration invalide : OIDC_CLI_CLIENT_SECRET sans OIDC_CLI_CLIENT_ID");
         }
+        let max_lifetime = match var("OIDC_MAX_LIFETIME_SECS") {
+            None => DEFAULT_MAX_LIFETIME,
+            Some(v) => match v.trim().parse::<i64>() {
+                Ok(n) if n > 0 => n,
+                _ => bail!("configuration invalide : OIDC_MAX_LIFETIME_SECS invalide : {v:?}"),
+            },
+        };
         Ok(OidcConfig {
             issuer,
             audiences,
@@ -153,6 +161,7 @@ impl OidcConfig {
             org_id: var("OIDC_ORG_ID"),
             cli_client_id,
             cli_client_secret,
+            max_lifetime,
         })
     }
 }
@@ -198,8 +207,12 @@ pub fn check_claims(cfg: &OidcConfig, c: &Claims, now: i64) -> Result<String, St
     if c.iat > now + CLOCK_SKEW {
         return Err("iat : émis dans le futur".into());
     }
-    if c.exp - c.iat > MAX_LIFETIME {
-        return Err(format!("durée de vie {}s > {MAX_LIFETIME}s", c.exp - c.iat));
+    if c.exp - c.iat > cfg.max_lifetime {
+        return Err(format!(
+            "durée de vie {}s > {}s",
+            c.exp - c.iat,
+            cfg.max_lifetime
+        ));
     }
     // Organisation Clerk (facultatif).
     if let Some(want) = &cfg.org_id {
@@ -506,6 +519,7 @@ mod tests {
             org_id: None,
             cli_client_id: None,
             cli_client_secret: None,
+            max_lifetime: DEFAULT_MAX_LIFETIME,
         }
     }
 
@@ -735,5 +749,49 @@ mod tests {
         assert!(!is_person_id("agent-brain"));
         assert!(!is_person_id(".x"));
         assert!(!is_person_id(""));
+    }
+
+    #[test]
+    fn max_lifetime_default_and_override() {
+        // Par défaut 86 400 s (Clerk OAuth) : accepté jusqu'à 24 h, refusé au-delà.
+        assert_eq!(
+            check(with("exp", json!(T0 + 86_400))),
+            Verdict::Person("alice".into())
+        );
+        assert!(refused(check(with("exp", json!(T0 + 86_401)))));
+
+        // Surcharge OIDC_MAX_LIFETIME_SECS=3600 : 1 h accepté, 24 h refusé.
+        let strict = OidcConfig::from_lookup(lookup(&[
+            ("OIDC_ISSUER", ISS),
+            ("OIDC_AUDIENCES", "https://git.acme.test"),
+            ("OIDC_MAX_LIFETIME_SECS", "3600"),
+        ]))
+        .unwrap();
+        assert_eq!(strict.max_lifetime, 3600);
+        assert_eq!(check_with(&strict, base()), Verdict::Person("alice".into()));
+        assert!(refused(check_with(
+            &strict,
+            with("exp", json!(T0 + 86_400))
+        )));
+
+        for bad in ["0", "-10", "abc"] {
+            assert!(
+                OidcConfig::from_lookup(lookup(&[
+                    ("OIDC_ISSUER", ISS),
+                    ("OIDC_AUDIENCES", "https://git.acme.test"),
+                    ("OIDC_MAX_LIFETIME_SECS", bad),
+                ]))
+                .is_err(),
+                "{bad}"
+            );
+        }
+
+        let err = ProviderConfig::from_lookup(lookup(&[
+            ("IDENTITY_PROVIDER", "dev"),
+            ("OIDC_MAX_LIFETIME_SECS", "3600"),
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("OIDC_MAX_LIFETIME_SECS"), "{err}");
     }
 }
