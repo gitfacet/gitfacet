@@ -1,7 +1,7 @@
-# CD étape 2 : déploiement continu sur Railway uniquement depuis le dossier distribuable autonome
-# `dist/release/`. Se lance après une réussite de `cd-dist` (déclenchée par un push sur `main` de
-# ce dépôt), ou manuellement via `workflow_dispatch` depuis `main` : un déploiement manuel redéploie
-# le `dist/release` déjà présent sur `main`, sans rien ré-assembler. Aucune image n'est publiée ni
+# CD étape 3 : déploiement continu sur Railway uniquement depuis le dossier distribuable autonome
+# `dist/release/`. Se lance après une réussite de `cd-e2e-live` (chaînée sur `cd-dist` sur `main`),
+# ou manuellement via `workflow_dispatch` depuis `main` : un déploiement manuel redéploie le
+# `dist/release` déjà présent sur `main`, sans rien ré-assembler. Aucune image n'est publiée ni
 # tirée depuis un registre public. Réglages et secrets : dist/railway/README.md.
 #
 # Jeton Railway, au choix :
@@ -13,10 +13,10 @@
 name: cd-railway
 
 on:
-  # Déclencheur à privilèges : le job vérifie que l'exécution cd-dist vient d'un push sur main
-  # de ce dépôt (jamais d'une PR ni d'une copie du dépôt).
+  # Déclencheur à privilèges : le job vérifie que l'exécution cd-e2e-live vient d'un push ou
+  # d'un chaînage workflow_run sur main de ce dépôt (jamais d'une PR ni d'une copie du dépôt).
   workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [cd-dist]
+    workflows: [cd-e2e-live]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -39,7 +39,7 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
+       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
@@ -106,7 +106,14 @@ jobs:
           msg="${INPUT_MESSAGE:-CI deploy ${commit_sha:0:7}}"
           if [ -n "$API_TOKEN" ] && [ -f infra/scripts/railway-ids.sh ]; then
             # GITHUB_ENV vide : identifiants gardés dans ce seul pas, pas dans l'environnement du job.
-            ids=$(RAILWAY_API_TOKEN="$API_TOKEN" GITHUB_ENV='' bash infra/scripts/railway-ids.sh "$PROJECT_NAME" production gateway)
+            ids_rc=0
+            ids=$(RAILWAY_API_TOKEN="$API_TOKEN" GITHUB_ENV='' bash infra/scripts/railway-ids.sh "$PROJECT_NAME" production gateway) || ids_rc=$?
+            if [ "$ids_rc" -eq 4 ]; then
+              echo "::notice::Projet $PROJECT_NAME introuvable dans le workspace Git Facet : lancer infra-ci (apply=oss-demo) pour l'amorcer"
+              exit 0
+            elif [ "$ids_rc" -ne 0 ]; then
+              exit "$ids_rc"
+            fi
             project_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_PROJECT_ID=//p')
             environment_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_ENVIRONMENT_ID=//p')
             service_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_SERVICE_ID=//p')

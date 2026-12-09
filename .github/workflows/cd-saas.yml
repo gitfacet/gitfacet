@@ -24,7 +24,8 @@
 name: cd-saas
 
 on:
-  workflow_run:
+  # Déclencheur à privilèges : gate vérifie branche main, push et même dépôt avant tout travail.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [ci]
     types: [completed]
     branches: [main]
@@ -65,9 +66,10 @@ jobs:
   gate:
     # workflow_run privilégié : seulement un push sur ce dépôt, jamais une copie externe.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
@@ -218,10 +220,11 @@ jobs:
           echo "gateway_image=$gw" >> "$GITHUB_OUTPUT"
           echo "web_image=$web" >> "$GITHUB_OUTPUT"
       - name: Versions des outils
-        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
+        id: tofu_ver
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
-          tofu_version: ${{ env.OPENTOFU_VERSION }}
+          tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
       - name: Base d'état
         run: bash infra/bootstrap/create-tfstate-db.sh
@@ -312,10 +315,11 @@ jobs:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
       - name: Versions des outils
-        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
+        id: tofu_ver
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
-          tofu_version: ${{ env.OPENTOFU_VERSION }}
+          tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
       - name: Base d'état
         run: bash infra/bootstrap/create-tfstate-db.sh
@@ -417,10 +421,11 @@ jobs:
           echo "gateway_image=$gw" >> "$GITHUB_OUTPUT"
           echo "web_image=$web" >> "$GITHUB_OUTPUT"
       - name: Versions des outils
-        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
+        id: tofu_ver
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
-          tofu_version: ${{ env.OPENTOFU_VERSION }}
+          tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
       - name: Base d'état
         run: bash infra/bootstrap/create-tfstate-db.sh
@@ -488,10 +493,11 @@ jobs:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
       - name: Versions des outils
-        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
+        id: tofu_ver
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
-          tofu_version: ${{ env.OPENTOFU_VERSION }}
+          tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
       - name: Base d'état
         run: bash infra/bootstrap/create-tfstate-db.sh

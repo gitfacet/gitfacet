@@ -10,7 +10,8 @@
 name: cd-e2e-live
 
 on:
-  workflow_run:
+  # Déclencheur à privilèges : le job vérifie que cd-dist provient bien de main sur ce dépôt.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [cd-dist]
     types: [completed]
     branches: [main]
@@ -32,7 +33,7 @@ jobs:
     # `cd-dist` est lui-même lancé par `workflow_run` (après `ci` sur un push de main) : son
     # événement vaut donc `workflow_run`, ou `push` s'il est un jour lancé directement.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
        github.event.workflow_run.head_branch == 'main' &&
@@ -69,9 +70,7 @@ jobs:
           workspaces: cli
 
       - name: Construire gfct
-        run: |
-          cargo build --release --locked --manifest-path cli/Cargo.toml
-          echo "$GITHUB_WORKSPACE/cli/target/release" >> "$GITHUB_PATH"
+        run: cargo build --release --locked --manifest-path cli/Cargo.toml
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
@@ -89,7 +88,7 @@ jobs:
         env:
           CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
           GITACL_IMAGE: git-acl-release:live
-        run: bash tests/e2e/run-cd-live-github.sh
+        run: PATH="$GITHUB_WORKSPACE/cli/target/release:$PATH" bash tests/e2e/run-cd-live-github.sh
 
       - name: Remise à zéro du dépôt de test et libération du verrou
         if: always()

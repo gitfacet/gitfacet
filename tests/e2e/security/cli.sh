@@ -2,9 +2,7 @@
 # Bloc CLI — `gfct` (remediation-plan.md § 8.4 ; T-CLI-02..04 relèvent des tests unitaires de cli/).
 #
 # T-CLI-01 : après un renouvellement de session sur le faux émetteur officiel
-# (tests/e2e/oidc/mock-idp.py), `hosts.json` doit être en 0600 (bloquant).
-# Le dossier en 0700 (SEC-27.1) relève du lot D (cli/**) : en attendant sa fusion, un écart est
-# affiché en « NOTE » sans faire échouer le test, pour ne pas bloquer la CI.
+# (tests/e2e/oidc/mock-idp.py), le dossier doit être en 0700 et `hosts.json` en 0600 (SEC-27.1).
 
 CLI_IDP_PID=""
 cli_up() {
@@ -40,9 +38,5 @@ PY
   case "$out" in *password=*) ok ;; *) ko "renouvellement de session" "$out" ;; esac
   local fm dm; fm="$(mode_of "$dir/hosts.json")"; dm="$(mode_of "$dir")"
   if [ "$fm" = 600 ]; then ok; else ko "hosts.json en $fm (600 attendu)"; fi
-  # Dossier : créé ici (la connexion complète demande un navigateur) ; gfct doit le resserrer à 0700
-  # quand il y écrit (SEC-27.1). Non bloquant avant le lot D.
-  if [ "$dm" != 700 ]; then
-    echo "    NOTE : T-CLI-01 dossier de configuration en $dm (0700 attendu, SEC-27.1) : correctif du lot D (cli/**), non bloquant"
-  fi
+  if [ "$dm" = 700 ]; then ok; else ko "dossier de configuration en $dm (0700 attendu, SEC-27.1)"; fi
 }

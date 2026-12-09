@@ -109,9 +109,15 @@ assert "DIST_SHA256SUMS" in pkg_text, "cd-dist:package doit produire DIST_SHA256
 up_steps = [s for s in package["steps"] if str(s.get("uses") or "").startswith("actions/upload-artifact")]
 assert up_steps and (up_steps[0].get("with") or {}).get("include-hidden-files") is True
 
-# cd-railway : mêmes conditions, environnement production, empreintes vérifiées, pas de ré-assemblage.
-deploy = workflows["cd-railway.yml"]["jobs"]["deploy"]
+# cd-railway : chaîné après cd-e2e-live, mêmes gardes de branche/dépôt, environnement production,
+# empreintes vérifiées, pas de ré-assemblage.
+cd_railway_wf = workflows["cd-railway.yml"]
+wr_on = cd_railway_wf.get("on", cd_railway_wf.get(True, {})).get("workflow_run") or {}
+assert wr_on.get("workflows") == ["cd-e2e-live"], f"cd-railway doit suivre cd-e2e-live : {wr_on}"
+deploy = cd_railway_wf["jobs"]["deploy"]
 guarded("cd-railway.yml", "deploy", deploy)
+guarded("cd-e2e-live.yml", "live", workflows["cd-e2e-live.yml"]["jobs"]["live"])
+guarded("cd-saas.yml", "gate", workflows["cd-saas.yml"]["jobs"]["gate"])
 assert deploy.get("environment") == "production", "cd-railway:deploy environnement production"
 deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
 assert "sha256sum" in deploy_runs and "-c DIST_SHA256SUMS" in deploy_runs, "cd-railway : sha256sum -c"
