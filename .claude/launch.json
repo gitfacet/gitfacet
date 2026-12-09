@@ -36,23 +36,10 @@
     },
     {
       "name": "gateway",
-      "runtimeExecutable": "env",
+      "runtimeExecutable": "sh",
       "runtimeArgs": [
-        "GITACL_STATE_DIR=/tmp/git-acl-gateway-state",
-        "GITACL_REPO=etdej/git-acl-demo",
-        "GITACL_LISTEN=127.0.0.1:8081",
-        "GITACL_JOSH_URL=http://127.0.0.1:8001",
-        "PUBLIC_URL=http://127.0.0.1:8081",
-        "OIDC_ISSUER=https://living-terrapin-9026.clerk.accounts.dev",
-        "OIDC_AUDIENCES=http://127.0.0.1:8080,ph6kn6f0JpWeAmwn",
-        "OIDC_CLI_CLIENT_ID=ph6kn6f0JpWeAmwn",
-        "ORG_DOMAIN=gmail.com",
-        "cargo",
-        "run",
-        "--manifest-path",
-        "server/Cargo.toml",
-        "-p",
-        "git-acl-gateway"
+        "-c",
+        "set -a; [ -f .claude/gateway.local.env ] && . ./.claude/gateway.local.env; set +a; exec env GITACL_STATE_DIR=/tmp/git-acl-gateway-state GITACL_REPO=etdej/git-acl-demo GITACL_LISTEN=127.0.0.1:8081 GITACL_JOSH_URL=http://127.0.0.1:8001 PUBLIC_URL=http://127.0.0.1:8081 OIDC_ISSUER=https://living-terrapin-9026.clerk.accounts.dev OIDC_AUDIENCES=http://127.0.0.1:8080,ph6kn6f0JpWeAmwn OIDC_CLI_CLIENT_ID=ph6kn6f0JpWeAmwn ORG_DOMAIN=gmail.com cargo run --manifest-path server/Cargo.toml -p git-acl-gateway"
       ],
       "port": 8081
     }
