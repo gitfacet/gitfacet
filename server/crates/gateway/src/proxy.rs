@@ -255,6 +255,9 @@ pub async fn handle_with<S: RulesSource>(app: Arc<App<S>>, req: Request<Body>) -
     if path == "/ready" {
         return ready(&app).await;
     }
+    if path == PROTECTED_RESOURCE_PATH && req.method() == Method::GET {
+        return protected_resource(&app, req.headers());
+    }
 
     let route = route(&app.cfg.repo, req.method(), &path, query.as_deref());
     match route {
@@ -295,6 +298,48 @@ pub async fn handle_with<S: RulesSource>(app: Arc<App<S>>, req: Request<Body>) -
     } else {
         upload(&app, &user, req).await
     }
+}
+
+/// Découverte pour la CLI (RFC 9728) : émetteur OIDC et client OAuth de `gf auth login`.
+pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
+
+fn protected_resource<S: RulesSource>(app: &App<S>, headers: &HeaderMap) -> Response<Body> {
+    let Some(oidc) = app.identity.oidc_config() else {
+        return text(StatusCode::NOT_FOUND, "introuvable");
+    };
+    let resource = match std::env::var("PUBLIC_URL").ok().filter(|v| !v.is_empty()) {
+        Some(u) => u.trim_end_matches('/').to_string(),
+        None => {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("localhost");
+            let proto = headers
+                .get("x-forwarded-proto")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("https");
+            format!("{proto}://{host}")
+        }
+    };
+    let mut doc = serde_json::json!({
+        "resource": resource,
+        "resource_name": "GitFacet",
+        "authorization_servers": [oidc.issuer],
+        "bearer_methods_supported": ["header"],
+    });
+    if let Some(id) = &oidc.cli_client_id {
+        doc["gitfacet_cli_client_id"] = id.clone().into();
+    }
+    if let Some(secret) = &oidc.cli_client_secret {
+        doc["gitfacet_cli_client_secret"] = secret.clone().into();
+    }
+    no_store(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(doc.to_string()))
+            .unwrap(),
+    )
 }
 
 async fn ready<S: RulesSource>(app: &App<S>) -> Response<Body> {
@@ -805,6 +850,47 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn protected_resource_dev_is_404() {
+        let (app, _) = gateway(false).await;
+        let (st, _) = call(&app, Request::get(PROTECTED_RESOURCE_PATH).body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn protected_resource_oidc_announces_issuer_and_cli_client() {
+        let (dev, _) = gateway(false).await;
+        let oidc = crate::identity::Oidc::new(crate::identity::OidcConfig {
+            issuer: "https://clerk.acme.test".into(),
+            audiences: vec!["gf-cli".into()],
+            org_domain: "acme.test".into(),
+            org_id: None,
+            cli_client_id: Some("gf-cli".into()),
+            cli_client_secret: None,
+        })
+        .unwrap();
+        let app = Arc::new(App::new(
+            dev.cfg.clone(),
+            AclStore::with_source(Src { head: Mutex::new(H1.into()) }),
+            reqwest::Client::new(),
+            Provider::Oidc(Box::new(oidc)),
+        ));
+        let (st, body) = call(
+            &app,
+            Request::get(PROTECTED_RESOURCE_PATH)
+                .header("host", "git.acme.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["resource"], "https://git.acme.test");
+        assert_eq!(doc["authorization_servers"][0], "https://clerk.acme.test");
+        assert_eq!(doc["gitfacet_cli_client_id"], "gf-cli");
+        assert!(doc.get("gitfacet_cli_client_secret").is_none());
     }
 
     #[tokio::test]

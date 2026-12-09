@@ -48,6 +48,12 @@ pub struct OidcConfig {
     pub org_domain: String,
     /// Clerk : si défini, le champ `org_id` du jeton doit valoir cette organisation.
     pub org_id: Option<String>,
+    /// Client OAuth public de la CLI `gf` (PKCE, redirection sur 127.0.0.1), annoncé par
+    /// `/.well-known/oauth-protected-resource`. Doit figurer dans `audiences`.
+    pub cli_client_id: Option<String>,
+    /// Secret du client de la CLI, seulement pour un client « application de bureau »
+    /// dont le secret n'est pas confidentiel (Google). Publié tel quel aux clients.
+    pub cli_client_secret: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,7 +66,14 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-const OIDC_VARS: &[&str] = &["OIDC_ISSUER", "OIDC_AUDIENCES", "OIDC_ORG_ID", "ORG_DOMAIN"];
+const OIDC_VARS: &[&str] = &[
+    "OIDC_ISSUER",
+    "OIDC_AUDIENCES",
+    "OIDC_ORG_ID",
+    "OIDC_CLI_CLIENT_ID",
+    "OIDC_CLI_CLIENT_SECRET",
+    "ORG_DOMAIN",
+];
 
 impl ProviderConfig {
     pub fn from_env() -> Result<Self> {
@@ -103,11 +116,25 @@ impl OidcConfig {
             .context("configuration invalide : ORG_DOMAIN est obligatoire")?
             .trim()
             .to_lowercase();
+        let cli_client_id = var("OIDC_CLI_CLIENT_ID");
+        if let Some(id) = &cli_client_id {
+            if !audiences.contains(id) {
+                bail!(
+                    "configuration invalide : OIDC_CLI_CLIENT_ID {id} doit figurer dans OIDC_AUDIENCES"
+                );
+            }
+        }
+        let cli_client_secret = var("OIDC_CLI_CLIENT_SECRET");
+        if cli_client_secret.is_some() && cli_client_id.is_none() {
+            bail!("configuration invalide : OIDC_CLI_CLIENT_SECRET sans OIDC_CLI_CLIENT_ID");
+        }
         Ok(OidcConfig {
             issuer,
             audiences,
             org_domain,
             org_id: var("OIDC_ORG_ID"),
+            cli_client_id,
+            cli_client_secret,
         })
     }
 }
@@ -235,6 +262,14 @@ impl Provider {
                 }
                 Ok(Provider::Oidc(Box::new(oidc)))
             }
+        }
+    }
+
+    /// Configuration OIDC, absente avec `dev`.
+    pub fn oidc_config(&self) -> Option<&OidcConfig> {
+        match self {
+            Provider::Dev => None,
+            Provider::Oidc(o) => Some(&o.cfg),
         }
     }
 
@@ -427,6 +462,8 @@ mod tests {
             audiences: vec!["https://git.acme.test".into()],
             org_domain: "acme.test".into(),
             org_id: None,
+            cli_client_id: None,
+            cli_client_secret: None,
         }
     }
 
