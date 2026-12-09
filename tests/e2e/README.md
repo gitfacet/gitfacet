@@ -68,6 +68,7 @@ La passerelle tourne avec ses réglages par défaut (branche `main`), sauf
 | 10 | Séquence HTTP d'un clone : toutes les requêtes vers josh épinglées sur la même tête | 5/5 | 1/1 | 0 |
 | 11 | Protocoles v2 et v0 : `ls-remote`, `clone`, `clone --depth 1`, `fetch`, `fetch --depth 1`, `pull`, demande compressée (gzip) | 20/20 | 0/0 | 0 |
 | 12 | `main` avance entre l'annonce et la demande d'objets d'un clone (v2, v0) ou d'un fetch : réussite avec la vue annoncée, rien au-delà de ses droits | 15/15 | 0/0 | 0 |
+| 13 | Dépôt réel `etdej/git-acl-demo` (`a98ef33`) : vues des 6 rôles (`etienne`, `alice`, `bob`, `claire`, `carole`, `julien`), rejets auth (401/403), 4 pushs refusés sans fuite et amont inchangé | 85/85 | 0/0 | 0 |
 
 Code de sortie 0. Huit écarts à la spécification restent consignés (01, 02, 04) : identité,
 `@all`, `.org/`, agents, majuscules, barre finale des exclusions, coupure dans le temps.
@@ -109,13 +110,31 @@ josh publié sur `127.0.0.1` seulement pour ce script (`compose.explore.yaml`).
 | e. Historique des droits avec identifiants d'origine | Une seule requête GraphQL : `rev(at:"refs/heads/main") { rev(filter:":[::.org/,::**/.permissions]") { history(limit:N) { rev(original:true){hash parents{hash}} files{path text} } } }`. Identifiants identiques à `git log -- .org .permissions '*.permissions'` dans l'amont. |
 | f. Coût du premier passage | GraphQL : 64 ms à froid, 28 ms ensuite (petit) ; 420 ms puis 30 ms (gonflé). Clone de la vue des droits : 0,11 à 0,18 s. Fetch sans changement : 0,05 s. Passerelle (06) : voir « Séquence d'un clone ». |
 
+## Mode harnais proxy local (`up`, `proxy-test`, `self-test`)
+
+En plus des 13 scénarios Docker ci-dessus, `tests/e2e/run.sh` expose des sous-commandes pour tester un binaire proxy local (celui de `server/` via `--gateway`, ou tout autre binaire via `--proxy-cmd` / `--proxy-url`) contre le dépôt `etdej/git-acl-demo` chargé dans le même conteneur `upstream` + `josh` durci (ports publiés sur `127.0.0.1` uniquement via `compose.dev.yaml`) :
+
+```bash
+tests/e2e/run.sh up                                  # démarre upstream (etdej/git-acl-demo) + josh et affiche les env vars
+tests/e2e/run.sh proxy-test --gateway 01 02 04       # compile/lance server/ et évalue réponse client + état final amont
+tests/e2e/run.sh proxy-test --proxy-cmd '<cmd>'      # branche un binaire proxy en cours de dev (IDENTITY_PROVIDER=dev)
+tests/e2e/run.sh inspect                             # HEAD, branches, historique et arborescence de l'amont
+tests/e2e/run.sh reset                               # réinitialise l'amont au commit a98ef33 depuis .cache/
+tests/e2e/run.sh self-test                           # valide le harnais de bout en bout via passthrough_stub.py
+tests/e2e/run.sh down [--purge-cache]                # arrête les conteneurs et nettoie .work/
+```
+
+Les 5 cas de `proxy-cases/` (`01` visibilité Alice, `02` rôles & 401, `03` écriture autorisée, `04` écriture refusée/collision/branche, `05` concurrence parallèle + rebase) évaluent systématiquement la **réponse renvoyée au client** et l'**état final du dépôt amont**. Sur la passerelle actuelle de `server/` (lecture seule), `01`, `02` et `04` passent ; `03` et `05` servent de cible dès que le push sera implémenté.
+
 ## Fichiers
 
 | Fichier | Rôle |
 |---|---|
-| `compose.yaml`, `compose.explore.yaml` | Services du banc ; surcharge qui publie josh pour les explorations |
+| `compose.yaml`, `compose.explore.yaml`, `compose.dev.yaml` | Services du banc ; surcharges optionnelles pour `explorations.sh` et le mode harnais proxy local |
 | `passerelle.Dockerfile`, `versions.env` | Construction de la passerelle depuis `server/` avec une image Rust épinglée |
-| `lib/e2e.sh` | Démarrage, jeu de données, écriture dans l'amont, journaux, `ecart`, relais du scénario 12 ; réutilise `tests/phase0/lib/common.sh` |
+| `lib/e2e.sh` | Démarrage, jeu de données, bundle `etdej/git-acl-demo`, écriture dans l'amont, journaux, `ecart`, relais du scénario 12 ; réutilise `tests/phase0/lib/common.sh` |
+| `lib/proxy_cli.sh`, `lib/proxy_harness.sh`, `lib/passthrough_stub.py` | Sous-commandes du harnais proxy local (`up`, `proxy-test`, `self-test`, `inspect`, `reset`, `down`) et assertions client + amont |
 | `lib/pause-proxy.py` | Relais HTTP local qui retient la première demande d'objets d'un clone le temps d'écrire un commit dans l'amont (scénario 12) |
-| `scenarios/NN-*.sh` | Un scénario par fichier, lançable seul |
-| `run.sh` | Lance les scénarios et affiche le tableau des résultats |
+| `scenarios/NN-*.sh` | Scénarios `01` à `13` du banc standard Docker, lançables seuls |
+| `proxy-cases/NN-*.sh` | Cas `01` à `05` du mode harnais proxy local (visibilité, écriture, concurrence) |
+| `run.sh` | Point d'entrée unique : scénarios `01`..`13` ou sous-commandes harnais proxy |

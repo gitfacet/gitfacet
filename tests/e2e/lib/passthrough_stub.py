@@ -12,9 +12,9 @@ from urllib.parse import urlsplit
 
 
 UPSTREAM = urlsplit(
-    os.environ.get("UPSTREAM_REPO_URL", "http://127.0.0.1:80/private/demo.git")
+    os.environ.get("UPSTREAM_REPO_URL", "http://127.0.0.1:80/private/depot.git")
 )
-UPSTREAM_TOKEN = os.environ.get("UPSTREAM_TOKEN", "test-upstream-token")
+UPSTREAM_TOKEN = os.environ.get("UPSTREAM_TOKEN", "jeton-de-service-amont")
 PORT = int(os.environ.get("PORT", "8080"))
 VALID_ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
@@ -134,7 +134,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.read_request_body()
         incoming = urlsplit(self.path)
         upstream_path = incoming.path
-        prefix = "/demo.git"
+        prefix = "/depot.git"
         if upstream_path == prefix or upstream_path.startswith(prefix + "/"):
             upstream_path = f"{UPSTREAM.path.rstrip('/')}{upstream_path[len(prefix):]}"
         if incoming.query:

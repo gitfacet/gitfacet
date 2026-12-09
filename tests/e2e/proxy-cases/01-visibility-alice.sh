@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -u -o pipefail
-source "$(dirname "$0")/../lib/harness.sh"
+source "$(dirname "$0")/../lib/proxy_harness.sh"
 
 failures=0
 check() {
