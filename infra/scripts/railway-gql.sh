@@ -17,15 +17,18 @@ railway_gql() {
     echo "railway_gql: RAILWAY_API_TOKEN est vide" >&2
     return 1
   fi
-  local body response status attempt=0 delay=2
+  local body response hdr status attempt=0 delay=2
   body=$(jq -cn --arg q "$query" --argjson v "$variables" '{query: $q, variables: $v}')
   response=$(mktemp)
+  hdr=$(mktemp)
+  chmod 600 "$response" "$hdr"
+  printf 'Authorization: Bearer %s\n' "$RAILWAY_API_TOKEN" > "$hdr"
   while :; do
     attempt=$((attempt + 1))
-    # Le jeton passe par un fichier d'en-têtes anonyme (substitution de processus) : il
-    # n'apparaît jamais dans la ligne de commande de curl.
+    # Le jeton passe par un fichier d'en-têtes 0600 : il n'apparaît jamais dans la ligne
+    # de commande de curl ni via un descripteur fermé par tableau Bash.
     status=$(curl -sS -o "$response" -w '%{http_code}' --max-time 60 \
-      -H @<(printf 'Authorization: Bearer %s\n' "$RAILWAY_API_TOKEN") \
+      -H "@$hdr" \
       -H 'Content-Type: application/json' \
       --data-binary @- "$endpoint" <<<"$body") || status=000
     if [[ $status == 429 || $status == 5?? || $status == 000 ]] && ((attempt <= 3)); then
@@ -35,6 +38,7 @@ railway_gql() {
     fi
     break
   done
+  rm -f "$hdr"
   if [[ $status != 200 ]]; then
     echo "railway_gql: HTTP $status : $(jq -r '[.errors[]?.message] | join("; ")' "$response" 2>/dev/null || true)" >&2
     rm -f "$response"

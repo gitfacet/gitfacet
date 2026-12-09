@@ -17,9 +17,15 @@ fi
 api=${CLERK_API_URL:-https://api.clerk.com}
 
 post() { # <chemin> <corps>
+  local hdr rc=0
+  hdr=$(mktemp)
+  chmod 600 "$hdr"
+  printf 'Authorization: Bearer %s\n' "$CLERK_SECRET_KEY" > "$hdr"
   curl -fsS --max-time 30 -X POST \
-    -H @<(printf 'Authorization: Bearer %s\n' "$CLERK_SECRET_KEY") \
-    -H 'Content-Type: application/json' --data-binary "$2" "$api$1"
+    -H "@$hdr" \
+    -H 'Content-Type: application/json' --data-binary "$2" "$api$1" || rc=$?
+  rm -f "$hdr"
+  return "$rc"
 }
 
 session_id=$(post /v1/sessions "$(jq -cn --arg u "$1" '{user_id: $u}')" | jq -r '.id')

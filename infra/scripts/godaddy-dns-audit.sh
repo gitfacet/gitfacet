@@ -14,9 +14,13 @@ api=${GODADDY_API_URL:-https://api.godaddy.com/v3/domains}
 managed='["@","www","git","staging","git-staging","demo","clerk","accounts"]'
 
 all='[]' page=1
+hdr=$(mktemp)
+chmod 600 "$hdr"
+trap 'rm -f "$hdr"' EXIT
+printf 'Authorization: Bearer %s\n' "$GODADDY_API_TOKEN" > "$hdr"
 while :; do
   body=$(curl -fsS --max-time 30 \
-    -H @<(printf 'Authorization: Bearer %s\n' "$GODADDY_API_TOKEN") \
+    -H "@$hdr" \
     -H 'Accept: application/json' \
     "$api/zones/$zone/dns-records?page=$page&pageSize=100")
   items=$(jq -c '.items // []' <<<"$body")

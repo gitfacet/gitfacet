@@ -176,10 +176,14 @@ case_clone_own() {
 }
 
 case_other_denied() {
-  local t=$1 o code
+  local t=$1 o hdr code
   o=$(other_of "$t")
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(jwt "$t")") \
-    "$(gw_url "$o")/info/refs?service=git-upload-pack")
+  hdr=$(mktemp)
+  chmod 600 "$hdr"
+  printf 'Authorization: Bearer %s\n' "$(jwt "$t")" > "$hdr"
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -H "@$hdr" \
+    "$(gw_url "$o")/info/refs?service=git-upload-pack") || code=000
+  rm -f "$hdr"
   [[ $code == 403 || $code == 404 ]] || { echo "lecture du dépôt de $o : HTTP $code"; return 1; }
   local out
   if out=$(gw_git "$(jwt "$t")" ls-remote "$(gw_url "$o")" 2>&1); then echo "ls-remote de $o accepté"; return 1; fi

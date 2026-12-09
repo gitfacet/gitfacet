@@ -159,6 +159,13 @@ GODADDY_API_TOKEN=dry-run "$root/infra/scripts/godaddy-dns-audit.sh" dryrun.test
 check "audit : A préexistant sur @ signalé, code 2 (rc=$rc)" test "$rc" = 2
 check "audit : commande tofu import proposée" grep -q 'tofu import' "$work/audit.log"
 
+# ---------------------------------------------------------------- 0. portabilité curl
+echo "== 0. portabilité des scripts curl (pas de -H @<(...))"
+no_proc_sub_headers() {
+  ! grep -rn '@<(' "$root/infra/scripts" "$root/infra/bootstrap" "$root/tests/e2e/run-saas-tenants.sh"
+}
+check "aucun -H @<( dans infra/ et run-saas-tenants.sh" no_proc_sub_headers
+
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. migrations Postgres"
 mig=$root/web/scripts/test-migrations.sh

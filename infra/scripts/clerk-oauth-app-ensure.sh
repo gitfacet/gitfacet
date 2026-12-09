@@ -12,9 +12,15 @@ api=${CLERK_API_URL:-https://api.clerk.com}
 url="$api/v1/oauth_applications/$OAUTH_APPLICATION_ID"
 
 clerk() { # <méthode> [corps JSON]
-  local args=(-fsS --max-time 30 -X "$1" -H @<(printf 'Authorization: Bearer %s\n' "$CLERK_API_KEY"))
+  local hdr rc=0
+  hdr=$(mktemp)
+  chmod 600 "$hdr"
+  printf 'Authorization: Bearer %s\n' "$CLERK_API_KEY" > "$hdr"
+  local args=(-fsS --max-time 30 -X "$1" -H "@$hdr")
   if (($# > 1)); then args+=(-H 'Content-Type: application/json' --data-binary "$2"); fi
-  curl "${args[@]}" "$url"
+  curl "${args[@]}" "$url" || rc=$?
+  rm -f "$hdr"
+  return "$rc"
 }
 
 conforme() { # <objet> -> 0 si pkce et adresses conformes

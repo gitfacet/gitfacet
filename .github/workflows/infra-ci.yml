@@ -149,14 +149,31 @@ jobs:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
           tofu_wrapper: false
       - name: Base d'état (lecture seule)
+        id: tfstate
         run: |
+          if [[ "$ROOT" == "prod" && "${{ vars.PROD_INFRA_ENABLED }}" != "true" ]]; then
+            echo "::notice::Plan prod désactivé tant que PROD_INFRA_ENABLED != true (voir issue #25)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ -z "$RAILWAY_API_TOKEN" ]]; then
             echo "::error::RAILWAY_API_TOKEN absent : plan impossible"
             exit 1
           fi
-          bash infra/bootstrap/create-tfstate-db.sh --print-only
+          rc=0
+          bash infra/bootstrap/create-tfstate-db.sh --print-only || rc=$?
+          if [[ "$rc" -eq 3 ]]; then
+            echo "::notice::Base d'état gitfacet-tfstate non encore amorcée : plan ignoré (lancer infra-ci en workflow_dispatch pour amorcer)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$rc" -ne 0 ]]; then
+            exit "$rc"
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
       - name: tofu plan
         id: plan
+        if: steps.tfstate.outputs.skip != 'true'
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
