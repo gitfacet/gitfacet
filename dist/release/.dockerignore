@@ -1,0 +1,4 @@
+server/target
+*.local.env
+**/*.local.env
+.git

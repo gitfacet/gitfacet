@@ -1,0 +1,19 @@
+# Modèle Railway du service git-acl (voir README.md à côté).
+# Lors de l'assemblage par `dist/assemble.sh`, ce fichier devient `railway.toml` à la racine du
+# dossier distribuable autonome `dist/release/` (avec `dockerfilePath = "Dockerfile"`).
+#
+# Déploiement normal : Railway construit et déploie directement `dist/release/Dockerfile` via
+# `.github/workflows/cd-railway.yml` (`railway up --ci --path-as-root ... dist/release`) après
+# réussite de `ci.yml` puis `cd-dist.yml`. Aucune image publique n'est publiée.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+# /ready répond 200 seulement quand la passerelle peut servir (josh-proxy vérifié durci,
+# clés de l'émetteur d'identité chargées) : Railway ne bascule le trafic qu'à ce moment-là.
+healthcheckPath = "/ready"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
