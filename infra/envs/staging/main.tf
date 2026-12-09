@@ -1,0 +1,75 @@
+# SaaS, préproduction. Crée le projet gitfacet-saas (environnement par défaut « staging ») ;
+# la racine prod lit son identifiant dans cet état.
+
+resource "railway_project" "saas" {
+  name                     = "gitfacet-saas"
+  workspace_id             = var.workspace_id
+  default_environment_name = "staging"
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+module "clerk" {
+  source                   = "../../modules/clerk"
+  env_name                 = "staging"
+  gateway_public_url       = "https://${var.gateway_domain}"
+  manage_instance_settings = true
+  jwt_template_name        = "git-acl-staging"
+  e2e_tenants              = var.e2e_tenants
+}
+
+module "railway" {
+  source             = "../../modules/railway"
+  providers          = { railway = railway, railwayc = railwayc }
+  environment_id     = railway_project.saas.default_environment_id
+  gateway_image      = var.gateway_image
+  web_image          = var.web_image
+  ghcr_pull_username = var.ghcr_pull_username
+  ghcr_pull_token    = var.ghcr_pull_token
+  web_domain         = var.web_domain
+  gateway_domain     = var.gateway_domain
+  secrets_version    = var.secrets_version
+  gateway_variables = {
+    IDENTITY_PROVIDER  = "oidc"
+    OIDC_ISSUER        = var.oidc_issuer
+    OIDC_CLI_CLIENT_ID = module.clerk.gfct_client_id
+    OIDC_AUDIENCES     = "https://${var.gateway_domain}"
+    PUBLIC_URL         = "https://${var.gateway_domain}"
+  }
+  web_variables = {
+    NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = var.clerk_publishable_key
+    NEXT_PUBLIC_CLERK_SIGN_IN_URL     = "/sign-in"
+    NEXT_PUBLIC_CLERK_SIGN_UP_URL     = "/sign-up"
+    CLERK_GIT_JWT_TEMPLATE            = "git-acl-staging"
+    GITACL_PUBLIC_URL                 = "https://${var.gateway_domain}"
+  }
+  web_secret_variables = {
+    CLERK_SECRET_KEY          = var.clerk_secret_key
+    GITHUB_APP_ID             = var.github_app.id
+    GITHUB_APP_PRIVATE_KEY    = var.github_app.private_key
+    GITHUB_APP_WEBHOOK_SECRET = var.github_app.webhook_secret
+    GITHUB_APP_CLIENT_ID      = var.github_app.client_id
+    GITHUB_APP_CLIENT_SECRET  = var.github_app.client_secret
+  }
+}
+
+module "dns" {
+  source    = "../../modules/dns"
+  providers = { restapi.godaddy = restapi.godaddy }
+  zone      = var.zone
+  records   = module.railway.dns_records
+}
+
+module "github" {
+  count       = var.manage_github ? 1 : 0
+  source      = "../../modules/github"
+  repository  = var.github_repository
+  environment = "staging"
+  environment_variables = {
+    WEB_URL        = "https://${var.web_domain}"
+    GATEWAY_URL    = "https://${var.gateway_domain}"
+    OIDC_ISSUER    = var.oidc_issuer
+    GFCT_CLIENT_ID = module.clerk.gfct_client_id
+  }
+}

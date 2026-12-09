@@ -1,0 +1,89 @@
+# Projet SaaS : site (web), passerelle (gateway), Postgres géré et cache josh, dans UN
+# environnement Railway. lachieh/railway range chaque réglage par environnement ; les domaines
+# personnalisés passent par terraform-community-providers/railway (railwayc), seul à rendre
+# les enregistrements DNS attendus.
+
+resource "random_password" "internal_api_secret" {
+  length  = 64
+  special = false
+}
+
+resource "railway_database" "postgres" {
+  environment_id = var.environment_id
+  name           = "postgres"
+  engine         = "postgres"
+}
+
+resource "railway_volume" "josh_cache" {
+  environment_id = var.environment_id
+  name           = "josh-cache"
+  size_mb        = var.josh_cache_size_mb
+}
+
+resource "railway_service" "web" {
+  environment_id = var.environment_id
+  name           = "web"
+  source         = { image = { image = var.web_image } }
+  deploy = {
+    registry_credentials       = { username = var.ghcr_pull_username, password = var.ghcr_pull_token }
+    healthcheck_path           = "/sign-in"
+    healthcheck_timeout        = 120
+    restart_policy_type        = "ON_FAILURE"
+    restart_policy_max_retries = 10
+    # Migrations dans le réseau privé, avant la bascule du trafic : un échec garde
+    # l'ancienne version en service.
+    pre_deploy_command = var.web_migrate_command
+  }
+  variables = merge(var.web_variables, { PORT = "3000", HOSTNAME = "::" })
+  secret_variables = merge(var.web_secret_variables, {
+    INTERNAL_API_SECRET = random_password.internal_api_secret.result
+  })
+  secret_variables_version = var.secrets_version
+  variable_references = {
+    DATABASE_URL = { resource = railway_database.postgres.address, output = "DATABASE_URL" }
+  }
+  wait_for_deployment = { timeout = "15m" }
+}
+
+resource "railway_service" "gateway" {
+  environment_id = var.environment_id
+  name           = "gateway"
+  source         = { image = { image = var.gateway_image } }
+  deploy = {
+    registry_credentials       = { username = var.ghcr_pull_username, password = var.ghcr_pull_token }
+    healthcheck_path           = "/ready"
+    healthcheck_timeout        = 120
+    restart_policy_type        = "ON_FAILURE"
+    restart_policy_max_retries = 10
+  }
+  variables = merge(var.gateway_variables, {
+    PORT                  = "8080"
+    INTERNAL_API_URL      = "http://web.railway.internal:3000"
+    JOSH_POOL_MAX_WORKERS = tostring(var.josh_pool_max_workers)
+    JOSH_CACHE_DIR        = "/cache/josh"
+    RAILWAY_RUN_UID       = "0"
+  })
+  secret_variables = merge(var.gateway_secret_variables, {
+    INTERNAL_API_SECRET = random_password.internal_api_secret.result
+  })
+  secret_variables_version = var.secrets_version
+  volume_mounts            = { "/cache/josh" = railway_volume.josh_cache.name }
+  wait_for_deployment      = { timeout = "15m" }
+  depends_on               = [railway_service.web]
+}
+
+resource "railway_custom_domain" "web" {
+  provider       = railwayc
+  domain         = var.web_domain
+  environment_id = var.environment_id
+  service_id     = railway_service.web.railway_id
+  target_port    = 3000
+}
+
+resource "railway_custom_domain" "gateway" {
+  provider       = railwayc
+  domain         = var.gateway_domain
+  environment_id = var.environment_id
+  service_id     = railway_service.gateway.railway_id
+  target_port    = 8080
+}

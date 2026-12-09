@@ -1,0 +1,19 @@
+output "environment_id" {
+  value = railway_environment.production.id
+}
+
+output "deployed_images" {
+  value = module.railway.deployed_images
+}
+
+output "service_ids" {
+  value = module.railway.service_ids
+}
+
+output "gfct_client_id" {
+  value = module.clerk.gfct_client_id
+}
+
+output "dns_records" {
+  value = module.dns.record_ids
+}
