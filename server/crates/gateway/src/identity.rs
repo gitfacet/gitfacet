@@ -48,7 +48,7 @@ pub struct OidcConfig {
     pub org_domain: String,
     /// Clerk : si défini, le champ `org_id` du jeton doit valoir cette organisation.
     pub org_id: Option<String>,
-    /// Client OAuth public de la CLI `gf` (PKCE, redirection sur 127.0.0.1), annoncé par
+    /// Client OAuth public de la CLI `gfct` (PKCE, redirection sur 127.0.0.1), annoncé par
     /// `/.well-known/oauth-protected-resource`. Doit figurer dans `audiences`.
     pub cli_client_id: Option<String>,
     /// Secret du client de la CLI, seulement pour un client « application de bureau »

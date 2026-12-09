@@ -1,11 +1,11 @@
-//! `gf auth login --url <passerelle>` : connexion OIDC (code d'autorisation + PKCE).
+//! `gfct auth login --url <passerelle>` : connexion OIDC (code d'autorisation + PKCE).
 //!
 //! 1. Découverte RFC 9728 sur la passerelle (`/.well-known/oauth-protected-resource`) :
 //!    émetteur OIDC et client OAuth de la CLI (`--issuer`, `--client-id` la remplacent).
 //! 2. Découverte OIDC de l'émetteur, connexion dans le navigateur, retour sur
 //!    `http://127.0.0.1:<port>/callback`, échange du code avec le vérificateur PKCE.
 //! 3. Jeton d'identité (et jeton de renouvellement) enregistrés pour cette seule passerelle ;
-//!    git configuré pour appeler `gf auth git-credential` pour cette seule adresse.
+//!    git configuré pour appeler `gfct auth git-credential` pour cette seule adresse.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -87,7 +87,7 @@ pub struct IdClaims {
 pub fn http() -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .timeout(HTTP_TIMEOUT)
-        .user_agent(concat!("gf/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("gfct/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }
 
@@ -301,7 +301,7 @@ pub fn run(args: LoginArgs) -> Result<()> {
     eprintln!("Ouvrez cette adresse dans votre navigateur si elle ne s'ouvre pas :\n\n  {auth}\n");
     if !args.no_browser {
         if let Err(e) = open_browser(auth.as_str()) {
-            eprintln!("gf : navigateur non ouvert ({e:#})");
+            eprintln!("gfct : navigateur non ouvert ({e:#})");
         }
     }
     let code = wait_for_code(&listener, &state)?;
@@ -329,7 +329,7 @@ pub fn run(args: LoginArgs) -> Result<()> {
         bail!("jeton d'identité refusé : destiné à un autre client que {client_id}");
     }
     if tokens.refresh_token.is_none() {
-        eprintln!("gf : pas de jeton de renouvellement ; il faudra se reconnecter à l'expiration du jeton (1 h au plus)");
+        eprintln!("gfct : pas de jeton de renouvellement ; il faudra se reconnecter à l'expiration du jeton (1 h au plus)");
     }
 
     let mut st = Store::load()?;
@@ -358,7 +358,7 @@ pub fn run(args: LoginArgs) -> Result<()> {
             .unwrap_or_default()
     );
     if !args.skip_git_config {
-        eprintln!("✓ git utilise gf pour les identifiants de {origin}");
+        eprintln!("✓ git utilise gfct pour les identifiants de {origin}");
     }
     Ok(())
 }
@@ -476,9 +476,9 @@ fn respond(stream: &mut TcpStream, status: u16, msg: &str) {
 }
 
 /// Comme `gh auth setup-git` : pour cette seule adresse, vide la liste des assistants hérités
-/// puis déclare `gf`. Le jeton n'est jamais écrit dans la configuration de git.
+/// puis déclare `gfct`. Le jeton n'est jamais écrit dans la configuration de git.
 pub fn configure_git(origin: &str) -> Result<()> {
-    let exe = std::env::current_exe().context("chemin de gf introuvable")?;
+    let exe = std::env::current_exe().context("chemin de gfct introuvable")?;
     let exe = exe.to_string_lossy();
     let helper = format!("!'{}' auth git-credential", exe.replace('\'', "'\\''"));
     let key = format!("credential.{origin}.helper");
@@ -513,10 +513,10 @@ mod tests {
     #[test]
     fn claims_and_audience() {
         let payload = URL_SAFE_NO_PAD
-            .encode(r#"{"email":"alice@acme.test","aud":["gf"],"nonce":"n","exp":1}"#);
+            .encode(r#"{"email":"alice@acme.test","aud":["gfct"],"nonce":"n","exp":1}"#);
         let c = decode_claims(&format!("h.{payload}.s")).unwrap();
         assert_eq!(c.email.as_deref(), Some("alice@acme.test"));
-        assert!(aud_contains(&c.aud, "gf"));
+        assert!(aud_contains(&c.aud, "gfct"));
         assert!(!aud_contains(&c.aud, "other"));
         assert!(decode_claims("pas-un-jwt").is_err());
     }

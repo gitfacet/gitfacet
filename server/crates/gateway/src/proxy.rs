@@ -300,7 +300,7 @@ pub async fn handle_with<S: RulesSource>(app: Arc<App<S>>, req: Request<Body>) -
     }
 }
 
-/// Découverte pour la CLI (RFC 9728) : émetteur OIDC et client OAuth de `gf auth login`.
+/// Découverte pour la CLI (RFC 9728) : émetteur OIDC et client OAuth de `gfct auth login`.
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
 
 fn protected_resource<S: RulesSource>(app: &App<S>, headers: &HeaderMap) -> Response<Body> {
@@ -864,10 +864,10 @@ mod tests {
         let (dev, _) = gateway(false).await;
         let oidc = crate::identity::Oidc::new(crate::identity::OidcConfig {
             issuer: "https://clerk.acme.test".into(),
-            audiences: vec!["gf-cli".into()],
+            audiences: vec!["gfct-cli".into()],
             org_domain: "acme.test".into(),
             org_id: None,
-            cli_client_id: Some("gf-cli".into()),
+            cli_client_id: Some("gfct-cli".into()),
             cli_client_secret: None,
         })
         .unwrap();
@@ -889,7 +889,7 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(doc["resource"], "https://git.acme.test");
         assert_eq!(doc["authorization_servers"][0], "https://clerk.acme.test");
-        assert_eq!(doc["gitfacet_cli_client_id"], "gf-cli");
+        assert_eq!(doc["gitfacet_cli_client_id"], "gfct-cli");
         assert!(doc.get("gitfacet_cli_client_secret").is_none());
     }
 

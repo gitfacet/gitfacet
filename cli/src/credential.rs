@@ -1,4 +1,4 @@
-//! `gf auth git-credential get|store|erase` : assistant d'identifiants appelé par git.
+//! `gfct auth git-credential get|store|erase` : assistant d'identifiants appelé par git.
 //!
 //! - `get` : rend le jeton d'identité seulement si protocole, hôte et port sont exactement
 //!   ceux d'une passerelle enregistrée ; le renouvelle s'il expire dans moins de 2 min.
@@ -67,7 +67,7 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
         None => {
             if host.refresh_token.is_none() {
                 eprintln!(
-                    "gf : session expirée pour {origin} ; lancez `gf auth login --url {origin}`"
+                    "gfct : session expirée pour {origin} ; lancez `gfct auth login --url {origin}`"
                 );
                 return Ok(());
             }
@@ -82,14 +82,14 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
                     id
                 }
                 Err(e) => {
-                    eprintln!("gf : renouvellement impossible pour {origin} ({e:#}) ; lancez `gf auth login --url {origin}`");
+                    eprintln!("gfct : renouvellement impossible pour {origin} ({e:#}) ; lancez `gfct auth login --url {origin}`");
                     return Ok(());
                 }
             }
         }
     };
     let host = &st.hosts[origin];
-    let username = host.email.as_deref().unwrap_or("gf");
+    let username = host.email.as_deref().unwrap_or("gfct");
     writeln!(out, "username={username}")?;
     writeln!(out, "password={token}")?;
     Ok(())
@@ -117,7 +117,7 @@ mod tests {
 
     fn jwt(exp: i64) -> String {
         let p = URL_SAFE_NO_PAD.encode(format!(
-            r#"{{"email":"alice@acme.test","aud":"gf","exp":{exp}}}"#
+            r#"{{"email":"alice@acme.test","aud":"gfct","exp":{exp}}}"#
         ));
         format!("h.{p}.s")
     }
@@ -126,14 +126,14 @@ mod tests {
         // Les tests partagent l'environnement du processus : un seul à la fois.
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("gf-test-{}-{}", std::process::id(), now()));
+        let dir = std::env::temp_dir().join(format!("gfct-test-{}-{}", std::process::id(), now()));
         std::env::set_var("GF_CONFIG_DIR", &dir);
         let mut st = Store::default();
         st.hosts.insert(
             "https://git.acme.test".into(),
             Host {
                 issuer: "https://idp.acme.test".into(),
-                client_id: "gf".into(),
+                client_id: "gfct".into(),
                 client_secret: None,
                 token_endpoint: "https://idp.acme.test/token".into(),
                 id_token: Some(jwt(now() + 3000)),

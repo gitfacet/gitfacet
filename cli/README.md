@@ -1,15 +1,15 @@
-# `gf` — CLI GitFacet
+# `gfct` — CLI GitFacet
 
 Connexion OIDC à une passerelle GitFacet et configuration de `git` pour son adresse, à la
 manière de `gh auth login`.
 
 ```bash
-cargo install --path cli        # installe le binaire `gf`
-gf auth login --url https://git.acme.test
+cargo install --path cli        # installe le binaire `gfct`
+gfct auth login --url https://git.acme.test
 git clone https://git.acme.test/acme/brain.git
 ```
 
-## `gf auth login --url <passerelle>`
+## `gfct auth login --url <passerelle>`
 
 1. **Découverte (RFC 9728)** : `GET <passerelle>/.well-known/oauth-protected-resource` donne
    l'émetteur OIDC (`authorization_servers`) et le client OAuth de la CLI
@@ -27,7 +27,7 @@ git clone https://git.acme.test/acme/brain.git
    ```
    [credential "https://git.acme.test"]
        helper =
-       helper = !'/chemin/vers/gf' auth git-credential
+       helper = !'/chemin/vers/gfct' auth git-credential
    ```
    La première ligne vide les assistants hérités (trousseau…), comme `gh`. Le jeton n'est
    jamais écrit dans la configuration de git.
@@ -36,11 +36,11 @@ git clone https://git.acme.test/acme/brain.git
 (le chemin est ignoré). `http` n'est accepté que sur la boucle locale (`localhost`,
 `127.0.0.1`).
 
-## Assistant d'identifiants (`gf auth git-credential`, appelé par git)
+## Assistant d'identifiants (`gfct auth git-credential`, appelé par git)
 
 - `get` : rend le jeton seulement si protocole, hôte et port sont exactement ceux d'une
   passerelle enregistrée ; le renouvelle s'il expire dans moins de 2 min. Sans jeton de
-  renouvellement valide : rien, et un message invite à relancer `gf auth login`.
+  renouvellement valide : rien, et un message invite à relancer `gfct auth login`.
 - `erase` (après un `401`) : efface le jeton d'identité refusé. git ne l'appelle pas sur
   un `503` : le jeton est gardé.
 

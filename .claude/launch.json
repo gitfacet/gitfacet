@@ -4,8 +4,57 @@
     {
       "name": "web",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["--prefix", "web", "run", "dev", "--", "--port", "3100"],
+      "runtimeArgs": [
+        "--prefix",
+        "web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "3100"
+      ],
       "port": 3100
+    },
+    {
+      "name": "josh",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "GIT_CONFIG_COUNT=3",
+        "GIT_CONFIG_KEY_0=uploadpack.allowAnySHA1InWant",
+        "GIT_CONFIG_VALUE_0=false",
+        "GIT_CONFIG_KEY_1=uploadpack.allowReachableSHA1InWant",
+        "GIT_CONFIG_VALUE_1=false",
+        "GIT_CONFIG_KEY_2=uploadpack.allowTipSHA1InWant",
+        "GIT_CONFIG_VALUE_2=false",
+        "/Users/etienne/.cargo/bin/josh-proxy",
+        "--remote=https://github.com",
+        "--local=/tmp/git-acl-josh-cache",
+        "--port",
+        "8001"
+      ],
+      "port": 8001
+    },
+    {
+      "name": "gateway",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "GITACL_STATE_DIR=/tmp/git-acl-gateway-state",
+        "GITACL_REPO=etdej/git-acl-demo",
+        "GITACL_LISTEN=127.0.0.1:8081",
+        "GITACL_JOSH_URL=http://127.0.0.1:8001",
+        "PUBLIC_URL=http://127.0.0.1:8081",
+        "OIDC_ISSUER=https://living-terrapin-9026.clerk.accounts.dev",
+        "OIDC_AUDIENCES=http://127.0.0.1:8080,ph6kn6f0JpWeAmwn",
+        "OIDC_CLI_CLIENT_ID=ph6kn6f0JpWeAmwn",
+        "ORG_DOMAIN=gmail.com",
+        "cargo",
+        "run",
+        "--manifest-path",
+        "server/Cargo.toml",
+        "-p",
+        "git-acl-gateway"
+      ],
+      "port": 8081
     }
   ]
 }

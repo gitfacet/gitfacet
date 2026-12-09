@@ -1,9 +1,9 @@
-//! `gf` : CLI GitFacet.
+//! `gfct` : CLI GitFacet.
 //!
-//! `gf auth login --url <passerelle>` connecte la personne par OIDC (code d'autorisation +
+//! `gfct auth login --url <passerelle>` connecte la personne par OIDC (code d'autorisation +
 //! PKCE, retour sur 127.0.0.1), enregistre le jeton d'identité pour cette seule passerelle
-//! et déclare `gf` comme assistant d'identifiants de git pour cette adresse, à la manière
-//! de `gh auth login`. `gf auth git-credential` est appelée par git, jamais à la main.
+//! et déclare `gfct` comme assistant d'identifiants de git pour cette adresse, à la manière
+//! de `gh auth login`. `gfct auth git-credential` est appelée par git, jamais à la main.
 
 mod credential;
 mod login;
@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "gf", version, about = "GitFacet CLI")]
+#[command(name = "gfct", version, about = "GitFacet CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -52,7 +52,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("gf : {e:#}");
+            eprintln!("gfct : {e:#}");
             ExitCode::FAILURE
         }
     }

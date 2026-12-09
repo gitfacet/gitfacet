@@ -3,10 +3,10 @@ name = "gitfacet-cli"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "gf : CLI GitFacet — connexion OIDC à une passerelle et assistant d'identifiants git."
+description = "gfct : CLI GitFacet — connexion OIDC à une passerelle et assistant d'identifiants git."
 
 [[bin]]
-name = "gf"
+name = "gfct"
 path = "src/main.rs"
 
 [dependencies]
