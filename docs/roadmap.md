@@ -53,6 +53,7 @@ Ces valeurs sont des hypothèses de performance à mesurer, pas des limites impo
 
 - [ ] **Image Docker unique** (`git-acl`, Rust + front-end statique embarqué) déployable en 1 commande sur Cloud Run / Fly / Docker.
 - [ ] **Connexion OIDC avec Google Workspace** par variables d'env (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ORG_DOMAIN`, `GITHUB_REPO`, `GITHUB_TOKEN`) + jeton court pour `git` (credential helper / page token).
+  - *Note (MVP, échange du 9/12/2026)* : l'identité devient une brique interchangeable que la passerelle interroge à chaque requête (« qui a fait cette requête ? ») : fournisseur `oidc` (Google Workspace) par défaut, fournisseur `dev` (le mot de passe est l'identifiant, développement local seulement) ; une CLI fournit le jeton à `git`. Les variables sont renommées (`OIDC_*`, `UPSTREAM_*`). Référence : [`design.md`](../openspec/changes/mvp-phase-1/design.md), section 3, et capacités `identite` et `cli`.
 - [ ] **Compilateur `.org/admins.yaml`, `.org/groups/*.yaml` et `**/.permissions`** :
   - Indexation des epochs en RAM/`/tmp`.
   - Calcul `birth_commit(u, path)` → filtre `josh-core`.
