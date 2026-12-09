@@ -108,7 +108,7 @@ $$\text{Visible}(C, u, \text{HEAD}) = \bigcap_{t = C}^{\text{HEAD}} \text{Perm}(
 |---|---|---|
 | **1. Commit normal** | Flux habituel sur les fichiers autorisés | **Fast-forward pur**, 0 réécriture |
 | **2. Partage à `T10`** (Carole rejoint RH, ou doc juridique après 50 brouillons) | Le fichier apparaît dans son état à `T10` ; **zéro fuite des brouillons `< T10`** ni des fichiers supprimés avant `T10` | **Fast-forward pur**, `T1..T9` intacts |
-| **3. Révocation à `T15`** | Le fichier disparaît du présent **et** de l'historique `T10..T15` | **Seul cas de réécriture locale** (`T10..T15` chez le seul utilisateur révoqué, jamais sur GitHub) |
+| **3. Révocation à `T15`** | Le fichier disparaît du présent **et** de l'historique `T10..T15` | **Réécriture locale** (`T10..T15` chez le seul utilisateur révoqué, jamais sur GitHub) ; même effet quand un dossier est restreint ou un fichier déplacé vers un dossier fermé, chez chacun de leurs anciens lecteurs |
 | **4. Ré-accès à `T20`** (après retrait à `T15`) | Le fichier réapparaît à `T20` ; **zéro vue sur `T15..T19`** ni sur l'avant-révocation | **Fast-forward pur**, `T1..T19` intacts |
 
 ### Pourquoi ce calcul est rapide — l'astuce `birth_commit`

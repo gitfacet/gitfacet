@@ -1,6 +1,6 @@
 # Spécification des permissions — `.permissions` & `.org/`
 
-Toutes les règles d'accès et définitions d'équipes vivent **dans le dépôt GitHub unique** (*Company-as-Code*). Chaque changement de droit est un commit (ou une PR) auditable et réversible par `git revert`.
+Toutes les règles d'accès et définitions d'équipes vivent **dans le dépôt GitHub unique** (*Company-as-Code*). Chaque changement de droit est un commit auditable et réversible par `git revert`.
 
 ---
 
@@ -56,7 +56,7 @@ members:
   - julien
 ```
 
-> **Synchronisation externe (optionnelle) :** un job CI peut synchroniser des groupes Google Workspace / Okta en ouvrant un commit ou une PR sur `.org/groups/<nom>.yaml`, sans jamais réintroduire de base externe comme source de vérité.
+> **Synchronisation externe (optionnelle) :** un job CI peut synchroniser des groupes Google Workspace / Okta en poussant un commit sur `.org/groups/<nom>.yaml`, sans jamais réintroduire de base externe comme source de vérité.
 
 ### `**/.permissions` — format v2 (dossier + surcharges par fichier)
 

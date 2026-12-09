@@ -61,7 +61,7 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
    - `have G9` est toujours reconnu (même après un cold start serverless où `/tmp` est neuf !) → tout l'historique `T1..T9` est sauté.
    - Si l'instance est chaude, `have G14` fait également reconnaître tous les blobs/arbres inchangés entre `T10` et `T15`.
    - Seuls les quelques objets commits + arbres racines `G10'..G15'` transitent (mesuré : 4 objets, 356 octets ; scénario 08).
-   - Exception mesurée par le scénario 22 : quand le dossier retiré était lisible depuis le début de l'historique, aucun commit n'est commun avec l'ancienne copie, qui retélécharge presque toute sa vue, autant qu'un clone neuf (43 Mo sur un dépôt de 47 Mo).
+   - Exception mesurée par le scénario 22 : quand le dossier retiré était lisible depuis le début de l'historique, aucun commit n'est commun avec l'ancienne copie, qui retélécharge presque toute sa vue, autant qu'un clone neuf (43 Mio, soit environ 45 Mo, sur un dépôt de 47 Mio, soit environ 50 Mo ; 1 Mio = 1 048 576 octets).
 4. **Côté poste durable :**
    - `origin/main` fait un *forced update* (`+ G14...G15'`). Avec `pull.rebase true`, Git 2.38+ recale proprement les éventuels commits locaux non poussés.
    - Pour purger physiquement les anciens objets `hr/` du `.git/objects` local (conservés par le reflog par défaut), un hook/helper léger déclenché sur signal serveur exécute :
