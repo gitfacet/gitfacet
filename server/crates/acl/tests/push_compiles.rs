@@ -1,6 +1,6 @@
 //! Propriété (SEC-14, remediation-plan B2.10) : tout push de fichiers de droits accepté par
 //! `check_push` laisse des règles qui se compilent pour chaque identité. Jeu d'essai : les
-//! règles de examples/company-repo, des noms de dossiers variés (dont exotiques) et plusieurs
+//! règles de tests/fixtures/company-repo, des noms de dossiers variés (dont exotiques) et plusieurs
 //! auteurs.
 
 use std::collections::BTreeMap;
@@ -35,7 +35,7 @@ fn is_rights(p: &str) -> bool {
 
 #[test]
 fn accepted_rights_pushes_always_compile() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/company-repo");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/company-repo");
     let mut all = BTreeMap::new();
     walk(&root, "", &mut all);
     let rights: BTreeMap<String, String> = all

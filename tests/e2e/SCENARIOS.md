@@ -81,8 +81,8 @@ Tous les scénarios partent de ce dépôt initial unique, réinitialisé proprem
 | `claire` | Non | `@rh` | **`write` sur un parent (`rh/`, `rh/archives/`) qui contient des sous-dossiers cachés** (scénarios critiques de collision & suppression) |
 | `julien` | Non | `@managers` | `read` via `@all` + accès au sous-dossier ré-ouvert `rh/direction/annonce-publique/` et `juridique/`, 0 écriture |
 | `zoe` | Non | **Aucun groupe** | Utilisateur authentifié sans groupe : vérifie que `@all` intégré donne `read` partout où `@all` s'applique, 0 écriture |
-| `prestataire` | Non | `@dev` | Utilisé sur la **variante sans `@all` à la racine** (`L08`, `A05`) : accès limité à `company-brain/` et `dev/` |
-| `fantome` | Non | **Aucun groupe** | Utilisé sur la **variante sans `@all` à la racine** (`L03`) : authentifié mais aucun droit → vue vide (`403`) |
+| `prestataire` | Non | `@dev` | Utilisé sur la **variante sans `@all`** (`L08`, `A05`) : accès limité à `company-brain/` et `dev/` |
+| `fantome` | Non | **Aucun groupe** | Utilisé sur la **variante sans `@all`** (`L03`) : authentifié mais aucun droit → vue vide (`403`) |
 
 ### 2.2 Arborescence et règles `.permissions` (granularité dossier uniquement)
 
@@ -117,8 +117,8 @@ Légende : `-` = `aucun` (invisible), `R` = `read`, `W` = `write`, `A` = `admin`
 | `julien` | R | R | R | R | R | R | - | R | - | - | - | R |
 | `zoe` | R | R | R | R | R | R | - | - | - | - | - | - |
 
-> **Variante sans `@all` à la racine** (`/.permissions` avec `grants: {}`, utilisé uniquement par `L03`, `L08`, `A05`) :
-> - `prestataire` (`@dev`) : `W` sur `company-brain/`, `dev/`, `dev/sous-dossier/`, `dev/archives/` ; `-` partout ailleurs (y compris `/`, `.org/`, `rh/`, `users/`, `juridique/`).
+> **Variante sans `@all`** : `/.permissions` avec `grants: {}` **et** `rh/.permissions` sans la ligne `"@all": read`, utilisée uniquement par `L03`, `L08`, `A05` (`reset_depot sans-all`). Droits attendus, calculés avec ces deux fichiers :
+> - `prestataire` (`@dev`) : `W` sur `company-brain/`, `dev/`, `dev/sous-dossier/`, `dev/archives/` ; `-` partout ailleurs (y compris `/`, `.org/`, `rh/` et `rh/archives/`, `users/`, `juridique/`).
 > - `fantome` (aucun groupe) : `-` partout → **HTTP `403`** (vue vide).
 
 ---

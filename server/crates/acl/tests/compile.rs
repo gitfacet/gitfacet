@@ -1,5 +1,5 @@
 //! Tests sur les règles réelles de etdej/git-acl-demo (copiées dans fixtures/demo)
-//! et sur examples/company-repo. Les cas de rôle reprennent web/lib/acl.test.ts.
+//! et sur tests/fixtures/company-repo. Les cas de rôle reprennent web/lib/acl.test.ts.
 
 use std::path::Path;
 
@@ -35,7 +35,7 @@ fn demo() -> Acl {
 }
 
 fn company() -> Acl {
-    load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/company-repo"))
+    load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/company-repo"))
 }
 
 #[test]

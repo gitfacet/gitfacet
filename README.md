@@ -32,7 +32,6 @@ git (alice) ──HTTPS──▶ passerelle git-acl ──adresse épinglée @H 
 | [`tests/`](tests/README.md) | Bancs : Phase 0 (josh seul), fournisseur d'identité simulé, E2E de bout en bout |
 | [`openspec/`](openspec/specs/README.md) | Spécifications canoniques (`openspec/specs/`) et propositions de changement (`openspec/changes/`) |
 | [`docs/`](docs/README.md) | Décisions (ADR), architecture, archive |
-| [`examples/company-repo/`](examples/company-repo/) | Dépôt d'exemple, lu par les tests de `server/crates/acl` |
 | [`site/`](site/index.html), [`web/`](web/) | Page de présentation statique et interface web Next.js (avenir décidé dans le ticket #11) |
 
 ## Se connecter avec `gfct`
