@@ -24,6 +24,20 @@ impl Acl {
         self.admins.contains(user)
     }
 
+    /// Vrai si `user` a un rôle d'écriture quelque part (super-admin, ou une portée qui lui
+    /// donne `write` ou `admin`). Faux : tout push de cette identité sera refusé, la passerelle
+    /// répond sans lire le corps (SEC-04).
+    pub fn may_write_somewhere(&self, user: &str) -> bool {
+        self.is_admin(user)
+            || self.perms.values().any(|p| {
+                std::iter::once(&p.folder).chain(p.files.values()).any(|s| {
+                    s.grants
+                        .iter()
+                        .any(|(pr, r)| *r >= Role::Write && self.matches(pr, user))
+                })
+            })
+    }
+
     /// `@all` (intégré) désigne toute personne authentifiée, sans fichier de groupe.
     pub(crate) fn matches(&self, principal: &str, user: &str) -> bool {
         match principal.strip_prefix('@') {
