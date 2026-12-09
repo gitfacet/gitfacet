@@ -14,7 +14,9 @@ acl = { path = "../acl" }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
+flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["stream"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "net", "signal"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "net", "signal", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

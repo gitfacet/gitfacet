@@ -1,11 +1,13 @@
 //! git-acl : passerelle Git Smart HTTP devant josh-proxy (fetch filtré par utilisateur).
-//! Voir docs/plan-passerelle-fetch.md.
+//! Voir docs/plan-passerelle-fetch.md et server/README.md.
 
 mod acl_store;
 mod config;
+mod pktline;
 mod proxy;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -21,23 +23,47 @@ async fn main() -> Result<()> {
     tracing::warn!(
         "MVP : l'identité est le nom d'utilisateur de Authorization: Basic, sans vérification du mot de passe"
     );
-    let store = acl_store::AclStore::new(&cfg).await?;
-    if let Err(e) = store.current().await {
-        tracing::warn!("règles pas encore chargées (nouvel essai à la prochaine requête) : {e:#}");
-    }
+    let http = reqwest::Client::new();
+    let source = acl_store::JoshSource::new(&cfg, http.clone()).await?;
+    let store = acl_store::AclStore::with_source(source);
 
     let listen = cfg.listen;
-    let app = Arc::new(proxy::App {
-        cfg,
-        store,
-        http: reqwest::Client::new(),
+    let app = Arc::new(proxy::App::new(cfg, store, http));
+
+    // Contrôle du durcissement de josh : tant qu'il n'est pas fait, aucune demande d'objets
+    // n'est relayée et /ready répond 503. Un josh non durci arrête la passerelle.
+    let probe = app.clone();
+    tokio::spawn(async move {
+        let mut warned = false;
+        loop {
+            match proxy::check_josh(&probe).await {
+                Ok(()) => {
+                    tracing::info!("josh-proxy durci : vérifié");
+                    return;
+                }
+                Err(e @ pktline::PktError::NotHardened(_)) => {
+                    tracing::error!("{e} ; la passerelle refuse de démarrer");
+                    std::process::exit(2);
+                }
+                Err(e) => {
+                    if !warned {
+                        tracing::warn!(
+                            "josh pas encore vérifié (nouvel essai chaque seconde) : {e}"
+                        );
+                        warned = true;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
     });
+
     let router = axum::Router::new()
         .fallback(proxy::handle)
         .with_state(app.clone());
 
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!(%listen, repo = %app.cfg.repo, josh = %app.cfg.josh_url, "git-acl prêt");
+    tracing::info!(%listen, repo = %app.cfg.repo, branch = %app.cfg.branch, josh = %app.cfg.josh_url, "git-acl prêt");
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
