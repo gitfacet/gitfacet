@@ -12,6 +12,29 @@
 
 ---
 
+## 1 bis. Architecture modulaire du serveur : OIDC, `WorkspaceResolver` et `JoshPool`
+
+> **Schéma visuel complet (4 SVG, cycle de vie `JoshPool` et issues associées) :** [`docs/architecture-serveur.html`](architecture-serveur.html).
+
+Le serveur (`server`) est un **unique binaire Rust** découpé en **4 modules** assemblés par `gateway` :
+
+```mermaid
+flowchart LR
+  CLI["git + CLI gitfacet<br/>(RFC 9728)"] --> GW["gateway (HTTP Smart Git)<br/>no-store · Vary: Authorization"]
+  GW --> AUTH["1. auth (OidcAuthenticator)<br/>JWT + JWKS → Identity + claims<br/>401 / 503 · 0 DB"]
+  AUTH --> UP["2. upstream (WorkspaceResolver)<br/>Open source: env vars (0 DB)<br/>Managé Railway: Clerk org_id + Postgres"]
+  UP --> CORE["3. core (ACL + Push)<br/>2 passes sur même HEAD H<br/>cache LRU (workspace_id, H)"]
+  CORE --> POOL["4. JoshPool (127.0.0.1)<br/>1 josh-proxy durci / workspace_id<br/>N=1 open source · N=multi Railway"]
+  POOL --> GH[("Dépôt(s) mère(s) GitHub")]
+```
+
+| Mode | `auth` | `upstream` (`WorkspaceResolver`) | `JoshPool` (`JOSH_POOL_MAX_WORKERS`) | Caches |
+|---|---|---|---|---|
+| **Open source** (`#12`, `#14`) | `OidcAuthenticator` (Google, Okta, Entra, Keycloak…) | `StaticWorkspaceResolver` (1 repo par env vars, **0 DB**) | **`1`** worker durci sur `/tmp/josh/default` | Tout sur `default` |
+| **Managé Railway** (`#13`) | Même `OidcAuthenticator` (Clerk JWKS + `org_id`) | `ClerkDbWorkspaceResolver` (Postgres + GitHub App tokens RAM) | **`N`** workers isolés sur volume `/cache/josh/<ws_id>` (idle kill 0 Mo RAM, éviction LRU &gt; 80 %, `repack --cruft` verrouillé par workspace) | Isolés par `workspace_id` (`core` sur `(ws_id, H)`) |
+
+---
+
 ## 2. Architecture globale (1 Docker Serverless devant GitHub)
 
 ```mermaid

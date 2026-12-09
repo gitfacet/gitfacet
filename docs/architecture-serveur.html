@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture modulaire du serveur — git-acl / GitFacet</title>
+<style>
+:root {
+  --ga-fg: var(--foreground, #181a1f);
+  --ga-muted: var(--muted-foreground, #5a6270);
+  --ga-card: var(--card, #ffffff);
+  --ga-subtle: var(--secondary, #f3f5f8);
+  --ga-border: var(--border, #cfd6e0);
+  --ga-code-bg: var(--code-background, #eef1f6);
+  --ga-ok: var(--success, #15803d);
+  --ga-ok-bg: rgba(21, 128, 61, 0.11);
+  --ga-acc: var(--info, var(--accent, #2563eb));
+  --ga-acc-bg: rgba(37, 99, 235, 0.11);
+  --ga-warn: var(--warning, #b45309);
+  --ga-warn-bg: rgba(180, 83, 9, 0.11);
+  --ga-err: var(--destructive, #b91c1c);
+  --ga-err-bg: rgba(185, 28, 28, 0.11);
+  --ga-purp: #7c3aed;
+  --ga-purp-bg: rgba(124, 58, 237, 0.11);
+  --ga-r: var(--radius, 10px);
+  --ga-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  --ga-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ga-fg: var(--foreground, #e7ebf3);
+    --ga-muted: var(--muted-foreground, #9aa4b5);
+    --ga-card: var(--card, #1c212b);
+    --ga-subtle: var(--secondary, #232936);
+    --ga-border: var(--border, #343d4f);
+    --ga-code-bg: var(--code-background, #262d3b);
+    --ga-ok: var(--success, #4ade80);
+    --ga-ok-bg: rgba(74, 222, 128, 0.13);
+    --ga-acc: var(--info, var(--accent, #60a5fa));
+    --ga-acc-bg: rgba(96, 165, 250, 0.14);
+    --ga-warn: var(--warning, #fbbf24);
+    --ga-warn-bg: rgba(251, 191, 36, 0.13);
+    --ga-err: var(--destructive, #f87171);
+    --ga-err-bg: rgba(248, 113, 113, 0.13);
+    --ga-purp: #a78bfa;
+    --ga-purp-bg: rgba(167, 139, 250, 0.14);
+  }
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ga-fg);
+  font: 13.5px/1.42 var(--ga-sans);
+}
+.wrap {
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+}
+h1 { font-size: 1.28rem; line-height: 1.22; margin: 0 0 6px; }
+h2 { font-size: 1.04rem; margin: 16px 0 6px; padding-top: 10px; border-top: 1px solid var(--ga-border); }
+p { margin: 0 0 8px; }
+.lead {
+  background: var(--ga-card);
+  border: 1px solid var(--ga-border);
+  border-left: 4px solid var(--ga-acc);
+  border-radius: var(--ga-r);
+  padding: 10px 14px;
+  margin: 0 0 10px;
+}
+.muted { color: var(--ga-muted); font-size: 0.92em; }
+code {
+  font-family: var(--ga-mono);
+  font-size: 0.88em;
+  background: var(--ga-code-bg);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+a { color: var(--ga-acc); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 4px 0 10px;
+  font-size: 0.85em;
+  color: var(--ga-muted);
+}
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 14px; height: 11px; border-radius: 3px; border: 1.5px solid; display: inline-block; }
+.sw-acc { background: var(--ga-acc-bg); border-color: var(--ga-acc); }
+.sw-ok { background: var(--ga-ok-bg); border-color: var(--ga-ok); }
+.sw-purp { background: var(--ga-purp-bg); border-color: var(--ga-purp); }
+.sw-warn { background: var(--ga-warn-bg); border-color: var(--ga-warn); }
+.sw-err { background: var(--ga-err-bg); border-color: var(--ga-err); }
+figure { margin: 6px 0 10px; }
+figcaption { margin-top: 4px; font-size: 0.86em; color: var(--ga-muted); }
+svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  background: var(--ga-card);
+  border: 1px solid var(--ga-border);
+  border-radius: var(--ga-r);
+}
+.sv-b { fill: var(--ga-fg); font: 600 12.5px var(--ga-sans); }
+.sv-t { fill: var(--ga-fg); font: 11.5px var(--ga-sans); }
+.sv-m { fill: var(--ga-muted); font: 11px var(--ga-sans); }
+.sv-c { fill: var(--ga-fg); font: 10.8px var(--ga-mono); }
+.sv-cb { fill: var(--ga-fg); font: 600 11.5px var(--ga-mono); }
+.box-card { fill: var(--ga-subtle); stroke: var(--ga-border); stroke-width: 1.4; }
+.box-acc { fill: var(--ga-acc-bg); stroke: var(--ga-acc); stroke-width: 1.5; }
+.box-ok { fill: var(--ga-ok-bg); stroke: var(--ga-ok); stroke-width: 1.5; }
+.box-purp { fill: var(--ga-purp-bg); stroke: var(--ga-purp); stroke-width: 1.5; }
+.box-warn { fill: var(--ga-warn-bg); stroke: var(--ga-warn); stroke-width: 1.5; stroke-dasharray: 5 3; }
+.box-err { fill: var(--ga-err-bg); stroke: var(--ga-err); stroke-width: 1.5; }
+.zone { fill: none; stroke: var(--ga-border); stroke-width: 1.3; stroke-dasharray: 6 4; }
+.ar { stroke: var(--ga-fg); stroke-width: 1.5; fill: none; }
+.ar-m { stroke: var(--ga-muted); stroke-width: 1.3; stroke-dasharray: 4 3; fill: none; }
+.mk { fill: var(--ga-fg); }
+.mk-m { fill: var(--ga-muted); }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 6px 0 10px;
+  font-size: 0.88em;
+  background: var(--ga-card);
+  border: 1px solid var(--ga-border);
+  border-radius: var(--ga-r);
+  overflow: hidden;
+}
+th, td {
+  border-bottom: 1px solid var(--ga-border);
+  padding: 5px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+tr:last-child td { border-bottom: none; }
+th { background: var(--ga-subtle); font-weight: 600; }
+.tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 0.82em;
+  font-family: var(--ga-mono);
+  background: var(--ga-subtle);
+  border: 1px solid var(--ga-border);
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Architecture modulaire du serveur <code>git-acl</code> (OIDC · <code>WorkspaceResolver</code> · <code>JoshPool</code>)</h1>
+
+<div class="lead">
+  <strong>Principe unique :</strong> un seul binaire serveur (<code>server</code>) assemble 4 modules — <code>auth</code> (OIDC pur), <code>upstream</code> (<code>WorkspaceResolver</code>), <code>core</code> et <code>JoshPool</code> (sous-processus <code>josh-proxy</code> durcis). En open source, <code>JoshPool</code> tourne simplement avec <code>JOSH_POOL_MAX_WORKERS=1</code> ; en managé Railway multi-tenant, <code>JOSH_POOL_MAX_WORKERS=N</code> isole strictement chaque workspace sur disque et en RAM sans multiplier les machines.
+</div>
+
+<div class="legend" aria-label="Légende">
+  <span><i class="sw sw-acc"></i>Open source / socle générique</span>
+  <span><i class="sw sw-purp"></i>Spécialisation multi-tenant (Clerk + DB)</span>
+  <span><i class="sw sw-ok"></i>Isolation vérifiée / durcie</span>
+  <span><i class="sw sw-warn"></i>Process éphémère / à la demande</span>
+  <span><i class="sw sw-err"></i>Règle de sécurité / éviction</span>
+</div>
+
+<!-- ======================= SCHÉMA 1 ======================= -->
+<h2>1. Le serveur (<code>server</code>) et ses 4 modules</h2>
+<figure>
+<svg viewBox="0 0 840 296" role="img" aria-labelledby="s1-title" xmlns="http://www.w3.org/2000/svg">
+  <title id="s1-title">Flux d'une requête dans server : clients vers gateway, auth OIDC, upstream WorkspaceResolver, core et JoshPool</title>
+  <defs>
+    <marker id="m1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+    <marker id="m1m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk-m"/></marker>
+  </defs>
+
+  <!-- Cadre serveur -->
+  <rect class="zone" x="196" y="10" width="474" height="276" rx="10"/>
+  <text class="sv-b" x="210" y="30">server (1 binaire Rust · seul point d'entrée exposé)</text>
+
+  <!-- Clients à gauche -->
+  <rect class="box-card" x="10" y="40" width="146" height="74" rx="8"/>
+  <text class="sv-b" x="83" y="61" text-anchor="middle">Clients &amp; Agents</text>
+  <text class="sv-m" x="83" y="79" text-anchor="middle">git CLI + CLI gitfacet</text>
+  <text class="sv-c" x="83" y="98" text-anchor="middle">Basic pass = JWT OIDC</text>
+
+  <!-- IdP externe -->
+  <rect class="box-card" x="10" y="172" width="146" height="90" rx="8"/>
+  <text class="sv-b" x="83" y="193" text-anchor="middle">IdP OIDC externe</text>
+  <text class="sv-m" x="83" y="211" text-anchor="middle">Clerk (managé)</text>
+  <text class="sv-m" x="83" y="227" text-anchor="middle">Google · Okta · Mock</text>
+  <text class="sv-c" x="83" y="246" text-anchor="middle">JWKS + Discovery</text>
+
+  <!-- Gateway -->
+  <rect class="box-acc" x="210" y="44" width="222" height="60" rx="8"/>
+  <text class="sv-b" x="321" y="64" text-anchor="middle">gateway (HTTP Smart Git)</text>
+  <text class="sv-m" x="321" y="81" text-anchor="middle">no-store · Vary: Authorization</text>
+  <text class="sv-c" x="321" y="96" text-anchor="middle">RFC 9728 protected-resource</text>
+
+  <!-- 1. auth -->
+  <rect class="box-acc" x="210" y="120" width="222" height="68" rx="8"/>
+  <text class="sv-b" x="321" y="140" text-anchor="middle">1. auth (OidcAuthenticator)</text>
+  <text class="sv-m" x="321" y="157" text-anchor="middle">JWT + JWKS → Identity + claims</text>
+  <text class="sv-c" x="321" y="174" text-anchor="middle">401 refus · 503 IdP HS · 0 DB</text>
+
+  <!-- 2. upstream -->
+  <rect class="box-purp" x="210" y="204" width="222" height="68" rx="8"/>
+  <text class="sv-b" x="321" y="224" text-anchor="middle">2. upstream (WorkspaceResolver)</text>
+  <text class="sv-m" x="321" y="241" text-anchor="middle">(req, identity, claims) →</text>
+  <text class="sv-c" x="321" y="258" text-anchor="middle">{ ws_id, repo_url, token }</text>
+
+  <!-- 3. core -->
+  <rect class="box-ok" x="456" y="44" width="202" height="104" rx="8"/>
+  <text class="sv-b" x="557" y="65" text-anchor="middle">3. core (ACL + Push)</text>
+  <text class="sv-m" x="557" y="83" text-anchor="middle">2 passes sur même HEAD H</text>
+  <text class="sv-m" x="557" y="99" text-anchor="middle">.org/ + .permissions → filtre</text>
+  <text class="sv-m" x="557" y="115" text-anchor="middle">:rev / no-splice · pre-receive</text>
+  <text class="sv-c" x="557" y="134" text-anchor="middle">cache LRU (ws_id, H)</text>
+
+  <!-- 4. JoshPool -->
+  <rect class="box-ok" x="456" y="166" width="202" height="106" rx="8"/>
+  <text class="sv-b" x="557" y="187" text-anchor="middle">4. JoshPool (127.0.0.1)</text>
+  <text class="sv-m" x="557" y="205" text-anchor="middle">1 process josh-proxy / ws_id</text>
+  <text class="sv-m" x="557" y="221" text-anchor="middle">durci: allow*SHA1InWant=false</text>
+  <text class="sv-m" x="557" y="237" text-anchor="middle">repack --cruft isolé (20 packs)</text>
+  <text class="sv-c" x="557" y="256" text-anchor="middle">N=1 OS · N=multi managé</text>
+
+  <!-- GitHub Upstream -->
+  <rect class="box-card" x="696" y="156" width="134" height="114" rx="8"/>
+  <text class="sv-b" x="763" y="181" text-anchor="middle">Dépôt(s) mère(s)</text>
+  <text class="sv-m" x="763" y="200" text-anchor="middle">GitHub privé(s)</text>
+  <text class="sv-m" x="763" y="217" text-anchor="middle">main linéaire</text>
+  <text class="sv-c" x="763" y="236" text-anchor="middle">ruleset D30</text>
+  <text class="sv-m" x="763" y="254" text-anchor="middle">(passerelle seule)</text>
+
+  <!-- Flèches -->
+  <line class="ar" x1="156" y1="74" x2="208" y2="74" marker-end="url(#m1)"/>
+  <line class="ar-m" x1="83" y1="114" x2="83" y2="170" marker-end="url(#m1m)"/>
+  <path class="ar-m" d="M 156,216 L 176,216 L 176,154 L 208,154" marker-end="url(#m1m)"/>
+  <line class="ar" x1="321" y1="104" x2="321" y2="118" marker-end="url(#m1)"/>
+  <line class="ar" x1="321" y1="188" x2="321" y2="202" marker-end="url(#m1)"/>
+  <path class="ar" d="M 432,238 L 444,238 L 444,96 L 454,96" marker-end="url(#m1)"/>
+  <line class="ar" x1="557" y1="148" x2="557" y2="164" marker-end="url(#m1)"/>
+  <line class="ar" x1="658" y1="216" x2="694" y2="216" marker-end="url(#m1)"/>
+</svg>
+<figcaption>Schéma 1 — Le module <code>auth</code> reste purement OIDC (RFC 9728 + JWKS). Le routage multi-tenant passe exclusivement par le trait <code>WorkspaceResolver</code> et le pool <code>JoshPool</code>.</figcaption>
+</figure>
+
+<!-- ======================= SCHÉMA 2 ======================= -->
+<h2>2. Même binaire, deux modes : Open Source (<code>N=1</code>) vs Managé Railway (<code>N=multi</code>)</h2>
+<figure>
+<svg viewBox="0 0 840 296" role="img" aria-labelledby="s2-title" xmlns="http://www.w3.org/2000/svg">
+  <title id="s2-title">Comparaison entre le déploiement open source mono-tenant (max_workers=1) et le déploiement managé multi-tenant sur Railway (max_workers=N)</title>
+  <defs>
+    <marker id="m2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+  </defs>
+
+  <!-- Colonne gauche : Open Source -->
+  <rect class="zone" x="10" y="10" width="398" height="276" rx="10"/>
+  <text class="sv-b" x="24" y="32">Open Source · JOSH_POOL_MAX_WORKERS=1</text>
+  <text class="sv-m" x="24" y="49">1 repo · 0 DB · Google / Okta / Entra / Keycloak</text>
+
+  <rect class="box-acc" x="24" y="64" width="370" height="44" rx="7"/>
+  <text class="sv-b" x="38" y="83">auth : OidcAuthenticator</text>
+  <text class="sv-c" x="38" y="99">OIDC_ISSUER + ORG_DOMAIN + preset</text>
+
+  <rect class="box-acc" x="24" y="118" width="370" height="48" rx="7"/>
+  <text class="sv-b" x="38" y="138">upstream : StaticWorkspaceResolver</text>
+  <text class="sv-c" x="38" y="155">env vars → { id: "default", repo_url }</text>
+
+  <rect class="box-ok" x="24" y="176" width="370" height="40" rx="7"/>
+  <text class="sv-b" x="38" y="195">core (identique)</text>
+  <text class="sv-m" x="38" y="209">droits lus dans .org/ + .permissions du repo</text>
+
+  <rect class="box-ok" x="24" y="226" width="370" height="46" rx="7"/>
+  <text class="sv-b" x="38" y="245">JoshPool (N=1) → 1 worker durci</text>
+  <text class="sv-c" x="38" y="262">/tmp/josh/default · 127.0.0.1:p0</text>
+
+  <!-- Colonne droite : Managé Railway -->
+  <rect class="zone" x="432" y="10" width="398" height="276" rx="10"/>
+  <text class="sv-b" x="446" y="32">Managé Railway · JOSH_POOL_MAX_WORKERS=N</text>
+  <text class="sv-m" x="446" y="49">1 seul service Railway + Postgres + volume /cache/josh</text>
+
+  <rect class="box-acc" x="446" y="64" width="370" height="44" rx="7"/>
+  <text class="sv-b" x="460" y="83">auth : même OidcAuthenticator (Clerk)</text>
+  <text class="sv-c" x="460" y="99">JWKS Clerk → { user, claims.org_id }</text>
+
+  <rect class="box-purp" x="446" y="118" width="370" height="48" rx="7"/>
+  <text class="sv-b" x="460" y="138">upstream : ClerkDbWorkspaceResolver</text>
+  <text class="sv-c" x="460" y="155">org_id + DB → repo + GitHub App token (RAM)</text>
+
+  <rect class="box-ok" x="446" y="176" width="370" height="40" rx="7"/>
+  <text class="sv-b" x="460" y="195">core (identique · 0 règle en DB)</text>
+  <text class="sv-m" x="460" y="209">droits toujours dans .org/ + .permissions du client</text>
+
+  <rect class="box-ok" x="446" y="226" width="370" height="46" rx="7"/>
+  <text class="sv-b" x="460" y="245">JoshPool (N=multi) → 1 worker / workspace</text>
+  <text class="sv-c" x="460" y="262">/cache/josh/acme (:p1) · /cache/josh/beta (:p2)</text>
+</svg>
+<figcaption>Schéma 2 — Pas d'embranchement dans <code>core</code> ni dans <code>auth</code> : seul le plugin Rust de résolution de workspace change entre l'image open source et le service managé Railway.</figcaption>
+</figure>
+
+<!-- ======================= SCHÉMA 3 ======================= -->
+<h2>3. Cycle de vie <code>JoshPool</code> et isolation des 4 caches</h2>
+<figure>
+<svg viewBox="0 0 840 156" role="img" aria-labelledby="s3-title" xmlns="http://www.w3.org/2000/svg">
+  <title id="s3-title">Cycle de vie d'un worker JoshPool par workspace : spawn sur dossier chaud, exécution isolée, arrêt idle à 0 Mo RAM, éviction LRU disque</title>
+  <defs>
+    <marker id="m3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+  </defs>
+
+  <rect class="box-card" x="10" y="20" width="166" height="92" rx="8"/>
+  <text class="sv-b" x="93" y="42" text-anchor="middle">1. Dossier workspace</text>
+  <text class="sv-c" x="93" y="61" text-anchor="middle">/cache/josh/&lt;ws&gt;/</text>
+  <text class="sv-m" x="93" y="79" text-anchor="middle">absent (cold) ou</text>
+  <text class="sv-m" x="93" y="95" text-anchor="middle">conservé chaud (0 Mo RAM)</text>
+
+  <rect class="box-ok" x="210" y="20" width="200" height="92" rx="8"/>
+  <text class="sv-b" x="310" y="42" text-anchor="middle">2. Worker actif (127.0.0.1)</text>
+  <text class="sv-m" x="310" y="60" text-anchor="middle">josh-proxy durci dédié</text>
+  <text class="sv-m" x="310" y="76" text-anchor="middle">mirror/ + overlay/ isolés</text>
+  <text class="sv-c" x="310" y="95" text-anchor="middle">repack --cruft dès 20 packs</text>
+
+  <rect class="box-warn" x="442" y="20" width="174" height="92" rx="8"/>
+  <text class="sv-b" x="529" y="42" text-anchor="middle">3. Veille (idle ~10 min)</text>
+  <text class="sv-m" x="529" y="61" text-anchor="middle">process josh tué</text>
+  <text class="sv-b" x="529" y="78" text-anchor="middle">0 Mo RAM consommé</text>
+  <text class="sv-m" x="529" y="95" text-anchor="middle">disque gardé pour fetch</text>
+
+  <rect class="box-err" x="648" y="20" width="182" height="92" rx="8"/>
+  <text class="sv-b" x="739" y="42" text-anchor="middle">4. Éviction LRU</text>
+  <text class="sv-m" x="739" y="61" text-anchor="middle">si disque &gt; 80 %</text>
+  <text class="sv-m" x="739" y="77" text-anchor="middle">ou workers &gt; N</text>
+  <text class="sv-c" x="739" y="95" text-anchor="middle">purge dossier le + vieux</text>
+
+  <line class="ar" x1="176" y1="56" x2="208" y2="56" marker-end="url(#m3)"/>
+  <text class="sv-m" x="192" y="48" text-anchor="middle">~50ms</text>
+  <line class="ar" x1="410" y1="56" x2="440" y2="56" marker-end="url(#m3)"/>
+  <line class="ar" x1="616" y1="56" x2="646" y2="56" marker-end="url(#m3)"/>
+  <path class="ar" d="M 529,112 L 529,138 L 310,138 L 310,114" marker-end="url(#m3)"/>
+  <text class="sv-m" x="420" y="132" text-anchor="middle">nouvelle requête → redémarrage à chaud sur le même dossier</text>
+</svg>
+<figcaption>Schéma 3 — Tuer le process inactif libère la RAM sans perdre le miroir Git sur disque ; la limite de 32 paquets et le verrou de <code>repack --cruft</code> restent strictement confinés à un seul workspace.</figcaption>
+</figure>
+
+<table>
+  <thead>
+    <tr>
+      <th>Cache</th>
+      <th>Clé d'isolation</th>
+      <th>Stockage &amp; éviction</th>
+      <th>Garantie de sécurité</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Josh</strong> (<code>mirror/</code>, <code>overlay/</code>)</td>
+      <td><code>workspace_id</code></td>
+      <td>Disque (<code>&lt;cache&gt;/&lt;ws&gt;</code>) · process idle tué, éviction LRU disque &gt; 80 %</td>
+      <td>Aucun objet SHA ni limite de 32 paquets partagés ; <code>allow*SHA1InWant=false</code></td>
+    </tr>
+    <tr>
+      <td><strong>ACL <code>core</code></strong></td>
+      <td><code>(workspace_id, head_sha H)</code></td>
+      <td>RAM · LRU borné (pas de TTL temporel)</td>
+      <td>Zéro décalage entre droits et vue ; pas de fuite inter-tenants</td>
+    </tr>
+    <tr>
+      <td><strong>JWKS <code>auth</code></strong></td>
+      <td><code>issuer</code></td>
+      <td>RAM (~5 Ko) · refresh sur <code>kid</code> inconnu</td>
+      <td>Clés publiques uniquement ; <code>503</code> sans <code>WWW-Authenticate</code> si IdP HS</td>
+    </tr>
+    <tr>
+      <td><strong>Tokens <code>upstream</code></strong></td>
+      <td><code>workspace_id</code> / <code>install_id</code></td>
+      <td>RAM uniquement · TTL ~50 min</td>
+      <td>Jamais écrits sur disque, jamais loggués ni renvoyés au client</td>
+    </tr>
+  </tbody>
+</table>
+
+<!-- ======================= SCHÉMA 4 ======================= -->
+<h2>4. Pipelines de livraison : image générique → Clerk (Railway) &amp; Google</h2>
+<figure>
+<svg viewBox="0 0 840 198" role="img" aria-labelledby="s4-title" xmlns="http://www.w3.org/2000/svg">
+  <title id="s4-title">Pipeline de build d'image Docker générique GHCR puis spécialisation vers Railway multi-tenant avec Clerk et vers Google Workspace OIDC</title>
+  <defs>
+    <marker id="m4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+  </defs>
+
+  <rect class="box-card" x="12" y="54" width="166" height="88" rx="8"/>
+  <text class="sv-b" x="95" y="79" text-anchor="middle">Repo open source</text>
+  <text class="sv-c" x="95" y="99" text-anchor="middle">eltonio450/git-acl</text>
+  <text class="sv-m" x="95" y="119" text-anchor="middle">server + CLI + specs</text>
+
+  <rect class="box-acc" x="218" y="46" width="212" height="104" rx="8"/>
+  <text class="sv-b" x="324" y="69" text-anchor="middle">Image Docker générique (#12)</text>
+  <text class="sv-c" x="324" y="88" text-anchor="middle">ghcr.io/.../git-acl@sha256:…</text>
+  <text class="sv-m" x="324" y="107" text-anchor="middle">multi-arch · non-root · 0 secret</text>
+  <text class="sv-c" x="324" y="126" text-anchor="middle">JOSH_POOL_MAX_WORKERS=1</text>
+
+  <rect class="box-purp" x="478" y="14" width="350" height="78" rx="8"/>
+  <text class="sv-b" x="492" y="36">Pipeline Managé Clerk → Railway (#13)</text>
+  <text class="sv-m" x="492" y="54">1 service Railway + Postgres + volume /cache/josh</text>
+  <text class="sv-c" x="492" y="72">ClerkDbWorkspaceResolver · max_workers=N</text>
+
+  <rect class="box-ok" x="478" y="108" width="350" height="78" rx="8"/>
+  <text class="sv-b" x="492" y="130">Pipeline Google Workspace OIDC (#14)</text>
+  <text class="sv-m" x="492" y="148">Cloud Run ou Railway · accounts.google.com</text>
+  <text class="sv-c" x="492" y="166">StaticWorkspaceResolver · max_workers=1 · 0 DB</text>
+
+  <line class="ar" x1="178" y1="98" x2="216" y2="98" marker-end="url(#m4)"/>
+  <path class="ar" d="M 430,82 L 454,82 L 454,53 L 476,53" marker-end="url(#m4)"/>
+  <path class="ar" d="M 430,114 L 454,114 L 454,147 L 476,147" marker-end="url(#m4)"/>
+</svg>
+<figcaption>Schéma 4 — Les deux pipelines consomment exactement le même digest GHCR (<code>#12</code>) : rollback et promotion suivent la même mécanique.</figcaption>
+</figure>
+
+<!-- ======================= FEUILLE DE ROUTE ======================= -->
+<h2>5. Streams et issues GitHub associées</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Stream</th>
+      <th>Issues</th>
+      <th>Objet</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><span class="tag">stream:auth</span></td>
+      <td><a href="https://github.com/eltonio450/git-acl/issues/3">#3</a> · <a href="https://github.com/eltonio450/git-acl/issues/4">#4</a> · <a href="https://github.com/eltonio450/git-acl/issues/5">#5</a></td>
+      <td>Protocole OIDC &amp; RFC 9728, <code>OidcAuthenticator</code> + <code>tests/idp</code>, profils Clerk &amp; Google</td>
+    </tr>
+    <tr>
+      <td><span class="tag">stream:cli</span></td>
+      <td><a href="https://github.com/eltonio450/git-acl/issues/6">#6</a> · <a href="https://github.com/eltonio450/git-acl/issues/7">#7</a></td>
+      <td>Socle CLI + helper multi-serveurs, flux OIDC PKCE &amp; Device Flow</td>
+    </tr>
+    <tr>
+      <td><span class="tag">stream:e2e-core</span></td>
+      <td><a href="https://github.com/eltonio450/git-acl/issues/8">#8</a> · <a href="https://github.com/eltonio450/git-acl/issues/9">#9</a> · <a href="https://github.com/eltonio450/git-acl/issues/10">#10</a> · <a href="https://github.com/eltonio450/git-acl/issues/15">#15</a></td>
+      <td>Lecture durcie 2 passes, push épinglé, <code>:rev</code>/<code>no-splice</code>, <code>WorkspaceResolver</code> &amp; <code>JoshPool</code></td>
+    </tr>
+    <tr>
+      <td><span class="tag">stream:web</span></td>
+      <td><a href="https://github.com/eltonio450/git-acl/issues/11">#11</a></td>
+      <td>Site web GitFacet (landing, doc CLI/self-hosting, entrée version managée)</td>
+    </tr>
+    <tr>
+      <td><span class="tag">stream:deploy</span></td>
+      <td><a href="https://github.com/eltonio450/git-acl/issues/12">#12</a> · <a href="https://github.com/eltonio450/git-acl/issues/13">#13</a> · <a href="https://github.com/eltonio450/git-acl/issues/14">#14</a></td>
+      <td>Image Docker générique GHCR, pipeline Clerk → Railway, pipeline Google OIDC</td>
+    </tr>
+  </tbody>
+</table>
+
+</div>
+</body>
+</html>
