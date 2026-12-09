@@ -16,8 +16,10 @@ Vocabulaire utilisé ici : le **dépôt amont** est le dépôt GitHub qui fait f
   - **21** : un fichier déplacé par un renommage seul vers un dossier fermé, au commit C, disparaît avec toutes ses anciennes versions de la vue de qui ne lit pas la destination, avec `:rev(<C:exclude[…,::ancien/chemin],_:…)` ; un fichier recréé plus tard au même chemin reste visible ; push accepté à travers cette vue ; une copie faite avant C reçoit une mise à jour forcée ; combinaison avec un autre octroi vérifiée, **bornes dans l'ordre de l'historique sinon fuite** ; deux déplacements à deux commits ; dossier déplacé masqué fichier par fichier à partir de la sortie de la commande de détection, un fichier supprimé du dossier avant le déplacement restant visible avec son historique ; vue d'un agent composée de plusieurs dossiers avec anciens chemins masqués ; un `git mv` poussé à travers josh arrive dans le dépôt amont comme un renommage exact, sans autre changement ; une borne et une exclusion ajoutées pour une réorganisation interne à un dossier caché ne changent pas l'identifiant de tête de la vue ; la commande de détection des renommages exacts prend de l'ordre du centième de seconde (0,006 à 0,012 s mesurés) sur un dépôt de 47 Mio (environ 50 Mo) et 252 commits (ordre de grandeur, machine locale).
   - **22** : restreindre un dossier présent depuis le premier commit fait retélécharger à chaque copie existante presque toute sa nouvelle vue, autant qu'un clone neuf (43 Mio, soit environ 45 Mo, sur un dépôt de 47 Mio, soit environ 50 Mo, quand le dossier caché porte 10 % du contenu) ; réalignement et nettoyage des copies vérifiés (section 7, « Limites connues »).
 - Le banc `tests/idp/` (29 cas verts) a fixé la vérification d'identité sans secret ni état ; c'est le banc du fournisseur `oidc`.
+- **Passerelle d'Étienne (9/12/2026)** : une première passerelle en Rust existe dans `server/` (plan : `docs/plan-passerelle-fetch.md`). Elle sert `clone` et `fetch` à travers josh-proxy et refuse tout push (HTTP 403). Le banc de bout en bout `tests/e2e/` la fait tourner telle quelle devant josh-proxy `r26.08.28` durci et un serveur Git amont local : 10 scénarios, 54 propriétés promises par le plan toutes tenues, 22 observations, 12 écarts avec cette spécification (section « Écarts constatés entre `server/` et cette spécification »). Le même banc contient des explorations de josh (`tests/e2e/explorations.sh`, questions a à f) qui ont servi à la décision D35.
+- **Décision d'Antoine et Étienne du 9/12/2026 (D35)** : la passerelle lit les fichiers de droits par josh-proxy, construit le filtre, puis réinterroge josh-proxy avec ce filtre ; aucune autre source.
 - **Échange d'architecture du 9/12/2026** (rapporté par Antoine) : trois briques, proxy, brique d'identité et CLI ; l'identité devient une brique interchangeable dès le départ, dont la première implémentation est le fournisseur `dev` (le jeton est l'identifiant) ; la première chose à construire est la CLI avec ce fournisseur (section 3, « Trois briques » ; D31 à D34 ; capacité `cli`, proposée ; `tasks.md`, étape E).
-- Reste à construire et à prouver : la passerelle qui reçoit le push, le contrôle, puis le transmet à josh par l'adresse épinglée (tâche 1). Sur josh seul, l'adresse épinglée fonctionne aussi à travers une vue coupée dans le temps (scénario 20).
+- Reste à construire et à prouver : dans la lecture, les deux passes sur le même commit, la coupure dans le temps et l'annonce de `main` seule (la passerelle de `server/` ne les fait pas encore) ; la passerelle qui reçoit le push, le contrôle, puis le transmet à josh par l'adresse épinglée (tâche 1). Sur josh seul, l'adresse épinglée fonctionne aussi à travers une vue coupée dans le temps (scénario 20).
 
 ## 2. Objectifs et non-objectifs
 
@@ -107,27 +109,62 @@ Les contrôles 1, 2, 3, 5, 8, 9 et 11 relèvent du standard et ne changent pas ;
  git clone/fetch/pull ──HTTPS──▶  PORT  ┌───────────────────────────────────────────┐
  git push            ──(jeton en      │ Passerelle git-acl (seul port exposé)        │
                        mot de passe)  │  1. brique d'identité : qui est-ce ? ────────┼──▶ Google (fournisseur oidc)
- navigateur ──────── GET / ─────────▶ │  2. lit la tête H de main et les états       │
-   (page de connexion)               │     des droits de l'historique ──────────────┼──┐
-                                      │  3. calcule le filtre de la personne pour H  │  │
-                                      │  4a. lecture : annonce main et HEAD seuls,   │  │
-                                      │      sert la vue de H via josh               │  │
-                                      │  4b. push : reçoit dans /tmp, contrôle,      │  │
-                                      │      écrit avec H pour parent, sinon rien    │  │
-                                      │  5. entretient le dépôt interne de josh      │  │
-                                      └──────────────┬───────────────────────────────┘  │
-                                                     │ http://127.0.0.1 + filtre         │
-                                                     │ + jeton de service                 │
-                                      ┌──────────────▼───────────────────────────────┐  │
-                                      │ josh-proxy r26.08.28 (non modifié,           │  │
-                                      │ 3 réglages durcis, local seulement)          ├──┴──▶ dépôt amont
+ navigateur ──────── GET / ─────────▶ │  2. lit par josh la tête H de main, puis     │
+   (page de connexion)               │     (passe 1) les états des droits à H       │
+                                      │  3. calcule le filtre de la personne pour H  │
+                                      │  4a. lecture (passe 2) : sert par josh la    │
+                                      │      vue de H, annonce main et HEAD seuls    │
+                                      │  4b. push : reçoit dans /tmp, contrôle,      │
+                                      │      écrit avec H pour parent, sinon rien    │
+                                      │  5. entretient le dépôt interne de josh      │
+                                      └──────────────┬───────────────────────────────┘
+                                                     │ http://127.0.0.1 + filtre
+                                                     │ (filtre des droits en passe 1)
+                                                     │ + jeton de service
+                                      ┌──────────────▼───────────────────────────────┐
+                                      │ josh-proxy r26.08.28 (non modifié,           │
+                                      │ 3 réglages durcis, local seulement)          ├─────▶ dépôt amont
                                       └──────────────────────────────────────────────┘        (main)
                                       /tmp : cache de josh et dépôts temporaires, perdus au redémarrage
 ```
 
-**Lecture** : la passerelle authentifie, lit la tête H de `main`, calcule le filtre pour H (section 7), vérifie que l'historique est linéaire depuis la plus ancienne borne du filtre (début de période ou déplacement retenu), puis relaie l'opération vers l'adresse épinglée sur H, `http://127.0.0.1:<port>/<dépôt>.git@<H><filtre>.git`, avec le jeton de service. Cette adresse sert la vue de H même si `main` a avancé, et n'annonce que `HEAD` et `refs/heads/_<H>` (scénario 18) : la lecture est donc limitée de fait à un seul commit de `main`. La passerelle construit elle-même la liste des références annoncées au client (`HEAD` et `refs/heads/main` seulement, avec l'identifiant de la vue de H) au lieu de relayer celle de josh, et refuse toute demande d'une autre référence. L'adresse ordinaire, elle, servirait toutes les branches et étiquettes du dépôt amont, et une branche non fusionnée échappe à la coupure dans le temps (scénario 16). Le client ne choisit jamais le filtre (scénario 10).
+La passerelle ne lit jamais le dépôt amont elle-même : tout ce qu'elle sait du dépôt (tête, fichiers de droits, contenu servi) lui vient de josh-proxy (D35, « Lecture des droits par josh » ci-dessous).
+
+**Lecture** : la passerelle authentifie, lit par josh la tête H de `main` (identifiant d'origine), lit par josh les états des droits à H (passe 1), calcule le filtre pour H (section 7), vérifie que l'historique est linéaire depuis la plus ancienne borne du filtre (début de période ou déplacement retenu), puis relaie l'opération vers l'adresse épinglée sur H, `http://127.0.0.1:<port>/<dépôt>.git@<H><filtre>.git`, avec le jeton de service (passe 2). Cette adresse sert la vue de H même si `main` a avancé, et n'annonce que `HEAD` et `refs/heads/_<H>` (scénario 18) : la lecture est donc limitée de fait à un seul commit de `main`. La passerelle construit elle-même la liste des références annoncées au client (`HEAD` et `refs/heads/main` seulement, avec l'identifiant de la vue de H) au lieu de relayer celle de josh, et refuse toute demande d'une autre référence. L'adresse ordinaire, elle, servirait toutes les branches et étiquettes du dépôt amont, et une branche non fusionnée échappe à la coupure dans le temps (scénario 16). Le client ne choisit jamais le filtre (scénario 10).
 
 **Une requête, une tête** : un clone ou un fetch fait plusieurs requêtes HTTP (annonce des références, puis demande des objets), et la passerelle ne garde rien entre elles. Chaque requête relit donc la tête de `main` et calcule sur elle ; si la tête a changé entre deux requêtes d'une même opération, la demande qui ne correspond plus est refusée et le client recommence. Sur un dépôt très actif, un clone peut ainsi échouer ponctuellement (mesure : tâche 6.6).
+
+### Lecture des droits par josh, en deux passes (D35)
+
+**Décidé par Antoine et Étienne le 9/12/2026.** La passerelle interroge d'abord josh-proxy pour obtenir les fichiers de droits, construit le filtre à partir de là, puis réinterroge josh-proxy avec ce filtre. Aucune autre source : ni l'interface de programmation de GitHub, ni une copie Git du dépôt amont tenue par la passerelle. Ce que la passerelle garde en mémoire ou sur disque (par exemple le dépôt local des règles de `server/`) ne contient que ce que josh lui a rendu.
+
+Déroulé pour une requête, sous la forme que la spécification exige (adresses relatives à josh, `<H>` en 40 caractères) :
+
+1. **Tête** : la passerelle lit l'identifiant d'origine H de `refs/heads/main`, par l'adresse sans filtre (`git ls-remote …/<dépôt>.git`) ou par l'interface de requêtes de josh (`{ rev(at:"refs/heads/main") { hash } }`).
+2. **Passe 1, droits** : elle lit les fichiers de droits de H à l'adresse épinglée `…/<dépôt>.git@<H>:[::.org/,::**/.permissions].git` (ou `:[::**/.permissions,::.org/]`, même contenu ; c'est la forme de `server/`). Pour l'historique des droits nécessaire à la coupure dans le temps (section 7), l'interface de requêtes rend en une seule demande chaque état des droits avec l'identifiant de commit d'origine (`rev(original:true)`).
+3. **Filtre** : calculé pour H (section 7). Un fichier de droits invalide à H donne HTTP 503, jamais les anciennes règles (capacité `format-permissions`, « Fichiers de droits invalides à la tête de main »).
+4. **Passe 2, vue** : la requête de `git` est relayée à `…/<dépôt>.git@<H><filtre>.git/…` (D20) ; la passerelle annonce `HEAD` et `refs/heads/main` à la place de `refs/heads/_<H>`.
+
+**Vérifié par les explorations de `tests/e2e/explorations.sh`** (josh-proxy `r26.08.28` durci, sans passerelle) :
+
+| Question | Constat | Exploration |
+|---|---|---|
+| Tête de `main` avec son identifiant d'origine | `git ls-remote` sans filtre, ou `{ rev(at:"refs/heads/main") { hash } }` : identifiant de l'amont | a |
+| Filtre qui ne garde que les fichiers de droits | `:[::.org/,::**/.permissions]` ; `::**/` prend toutes les profondeurs, racine comprise ; marche aussi sur l'adresse épinglée `@<H>` ; petit (22 objets, 2 Ko sur le petit dépôt) | b |
+| Ce que lit l'interface de requêtes (`/~/graphql/<dépôt>`) | texte d'un fichier à une révision, avec ou sans filtre ; liste des fichiers ; historique avec identifiants d'origine (`limit` obligatoire, sinon une seule entrée) ; fichiers modifiés (un renommage y est une suppression et un ajout du même contenu) ; `rev(at:"<commit>")` échoue sur un commit que josh n'a pas encore vu, `at:"refs/heads/main"` marche | c |
+| Fraîcheur | chaque requête à l'interface de requêtes et chaque annonce des références (`info/refs`) fait relire l'amont par josh, sans intervalle minimum ; rien sans requête ; un commit écrit dans l'amont est vu à la requête suivante | d |
+| Historique des droits avec identifiants d'origine | une requête : `rev(at:"refs/heads/main") { rev(filter:":[::.org/,::**/.permissions]") { history(limit:N) { rev(original:true){hash parents{hash}} files{path text} } } }` ; identifiants identiques à `git log -- .org .permissions '*.permissions'` dans l'amont | e |
+| Coût de la passe 1 | interface de requêtes : 64 ms à froid puis 28 ms (petit dépôt), 420 ms puis 30 ms (dépôt gonflé de 250 commits) ; clone de la vue des droits 0,11 à 0,18 s ; fetch sans changement 0,05 s | f |
+
+**Ce que la décision exige pour rester sûre** :
+- **Les deux passes sur le même commit.** josh relit l'amont à chaque requête (exploration d) : deux passes non épinglées lisent deux états différents si `main` bouge entre elles. Le banc l'a reproduit avec la passerelle de `server/`, qui garde en plus les règles 5 s : un commit qui ajoute un fichier et restreint son dossier est servi avec les anciennes règles (scénario e2e 08). Les deux passes MUST donc viser l'adresse épinglée sur la même tête H, lue une seule fois par requête ; un cache de règles n'est permis que rangé par H (capacité `resolution-droits`, « Cache de droits indexé par la tête »).
+- **Fichier de droits invalide ⇒ refus (503)**, jamais les dernières règles valides : sinon une restriction faite dans le même commit qu'une erreur ne s'applique pas (scénario e2e 03).
+- **josh-proxy durci** (D3) dans toute façon documentée de le lancer : sans les trois réglages `uploadpack.*`, un objet caché est servi par son identifiant à travers la passerelle (scénario e2e 09).
+
+**Ce qui reste ouvert** (non tranché par la décision) :
+- par quel canal de josh lire la passe 1 : récupération Git de la vue des droits épinglée sur H (forme actuelle de `server/`, sans épinglage) ou interface de requêtes (seule à rendre l'historique avec les identifiants d'origine en une demande) ;
+- comment détecter les fichiers déplacés (section 7) sans copie propre : par les fichiers modifiés de l'interface de requêtes (même contenu supprimé et ajouté dans un commit, exploration c), ou par la commande `git log … --find-renames=100%` lancée sur une vue complète récupérée par josh ; ni l'un ni l'autre n'est encore essayé, et l'équivalence avec la commande de la section 7 (premier parent, appariement des fichiers de même contenu) reste à vérifier ;
+- `rev(at:"<H>")` échoue sur un commit que josh n'a pas encore vu (exploration c) : la tête doit être lue par josh avant d'être réutilisée, ce que l'ordre ci-dessus respecte.
 
 **Réponses jamais mises en cache** : la même adresse renvoie un contenu différent selon la personne ; toute réponse porte donc `Cache-Control: no-store, private` (aucun navigateur ni intermédiaire ne la garde) et `Vary: Authorization` (la réponse dépend des identifiants envoyés). Adresses servies : page de connexion `/` et retour de connexion `/auth/callback` (fournisseur `oidc` seulement), points de contrôle `/healthz` et `/ready` (code de réponse seul, détail dans le journal, car ils sont publics), et les trois adresses Git du dépôt ; toute autre adresse reçoit 404.
 
@@ -190,6 +227,7 @@ La variable déclare le miroir de josh comme réserve d'objets ; sans elle, un r
 | D32 | **Fournisseur `dev`, le jeton est l'identifiant — principe acté par l'échange du 9/12/2026 ; nom `dev`, variable `IDENTITY_PROVIDER` et garde-fous proposés, à confirmer**. **Amende la règle « aucun mode test dans le produit »** (posée par `tests/idp/README.md` et le vérificateur de référence) : amendée le 9/12/2026, à la suite de cet échange. Ce qui reste vrai : le fournisseur `oidc` n'a aucun mode test, seule la configuration change entre Google et le faux fournisseur. Ce qui change : le produit a un second fournisseur, `dev`, jamais choisi par défaut ni par repli, signalé au démarrage et dans chaque ligne de journal (capacité `identite`) | option `--as alice` sur la CLI ; garder « aucun mode test » et construire d'abord avec Google | construire la CLI en premier sans dépendre de Google ni d'un faux fournisseur ; avec `dev`, le cœur est exercé par la même interface qu'avec `oidc`. Risque : un interrupteur qui permet de se faire passer pour n'importe qui ; parades : garde-fous et question T11 |
 | D33 | **Frontière : la brique dit seulement « qui est-ce »** ; tout ce qui vient du dépôt (`.org/agents.yaml`, groupes, `@all`, super-admins) reste dans le cœur — choix de cette proposition | brique qui lit aussi la table des agents | la table se lit à la tête de chaque requête (D25) ; une brique sans accès au dépôt peut devenir un service externe (T10, option 2) sans changer d'interface ; une seule table d'agents pour tous les fournisseurs |
 | D34 | **Réponse typée et réponse « indisponible » — choix de cette proposition (relecture du 9/12/2026), à confirmer**. La brique rend une identité typée (personne ; agent désigné par son email, avec exactement un `@` ; agent désigné par son identifiant, rendu par `dev` seulement), un refus (HTTP 401) ou « indisponible » (HTTP 503, sans repli). Le cœur cherche un email parmi les clés de `.org/agents.yaml` seulement, un identifiant parmi les valeurs seulement | interface à deux réponses sans type (identité ou refus) | une panne du fournisseur donnait 401 et faisait effacer par `git` un jeton valide ; sans type, un email `agent-brain` d'un émetteur non Google pouvait prendre l'identité de l'agent `agent-brain` (section 3) |
+| D35 | **Lecture des droits par josh, en deux passes — décidé par Antoine et Étienne le 9/12/2026**. La passerelle lit d'abord les fichiers de droits par josh-proxy (passe 1, filtre qui ne garde que `.org/` et les `.permissions`), construit le filtre de la personne, puis réinterroge josh-proxy avec ce filtre (passe 2). Aucune autre source. Pour rester sûr : les deux passes à l'adresse épinglée sur la même tête H, lue une fois par requête (D20, D25) ; fichier de droits invalide à H ⇒ HTTP 503. Détail et explorations : section 3, « Lecture des droits par josh, en deux passes » | interface de programmation de GitHub ; copie Git du dépôt amont tenue par la passerelle | raisons non consignées par les co-auteurs ; constats qui la soutiennent : une seule source de lecture, déjà en place et durcie, sans second accès à GitHub ; josh relit l'amont à chaque requête et rend la tête et l'historique des droits avec les identifiants d'origine (explorations a à e de `tests/e2e/explorations.sh`) ; c'est le montage de `server/` |
 
 ### Limites retenues (D26)
 
@@ -484,6 +522,27 @@ Après la mise en service, une écriture directe sur GitHub est **exceptionnelle
 - **`tests/idp/`** : le banc configure les destinataires par `OIDC_AUDIENCES` (avec un client « ligne de commande » `gitacl-cli`), les agents par `OIDC_SERVICE_ACCOUNTS`, et la tolérance d'horloge par variable ; le MVP fixe les destinataires à `OIDC_CLIENT_ID` + `PUBLIC_URL`, lit les agents dans `.org/agents.yaml` et fixe les durées. Le banc devra suivre (tâche 5.6). Il reste le banc du seul fournisseur `oidc` ; sa phrase « aucun mode test » vaut pour ce fournisseur, la règle produit étant amendée par D32.
 - **Identité dans `README.md`, `docs/architecture.md`, `docs/protocol.md`** : la connexion OIDC avec Google Workspace y est la seule identité ; au MVP, c'est le fournisseur `oidc` d'une brique interchangeable, à côté du fournisseur `dev` (D31, D32). Une note de renvoi y est ajoutée.
 
+### Écarts constatés entre `server/` et cette spécification au 9/12/2026
+
+Source : les douze écarts consignés par le banc `tests/e2e/` (fonction `ecart` de chaque scénario, résumé dans `tests/e2e/README.md`), qui fait tourner la passerelle de `server/` telle quelle. Le banc écrit son jeu de données au format que `server/` lit réellement, celui de `docs/permissions-spec.md` v2 (`@all` est le fichier `.org/groups/all.yaml`). Ce tableau **n'arbitre pas** : la dernière colonne dit seulement de quelle nature est chaque écart. Trois natures : **défaut de sécurité reproduit** (le banc montre un contenu servi à qui ne devrait pas le lire) ; **pas encore construit** (la fonction de la spécification n'existe pas encore dans `server/`) ; **choix de format à trancher** (`server/` suit un autre format ou une autre règle de droits que cette spécification ; à trancher entre Antoine et Étienne).
+
+| Point | Spécification | `server/` constaté | Scénario e2e | Nature |
+|---|---|---|---|---|
+| Lecture des droits et de la vue au même commit (section 3, D20, D35) | le contenu d'un commit n'est jamais servi avec des droits antérieurs à ce commit | règles gardées 5 s, lues par une récupération séparée ; vue de josh non épinglée, à la tête du moment : un commit qui ajoute un fichier et restreint son dossier est servi avec les anciennes règles pendant ce délai | 08 | défaut de sécurité reproduit |
+| Fichier de droits invalide à la tête (`format-permissions`) | HTTP 503 pour tous, rien servi | dernières règles valides gardées ; une restriction faite dans le même commit n'est pas appliquée ; 503 seulement si aucune règle valide n'a jamais été chargée | 03 | défaut de sécurité reproduit |
+| josh-proxy durci (D3, `image-deployable`) | objet caché refusé quand on le demande par son identifiant | `server/README.md` lance josh-proxy sans les trois réglages `uploadpack.*` : blob et commit cachés servis par leur identifiant (refusés quand josh est durci, scénario 01) | 09 | défaut de sécurité reproduit |
+| Branche `main` seule (section 3, D20) | seules `HEAD` et `refs/heads/main` annoncées | toutes les branches et étiquettes annoncées et servies, filtrées (rien du dossier caché dans la branche) | 05 | pas encore construit |
+| Coupure dans le temps (`vue-filtree`, « Règle de visibilité » ; section 7) | rien d'antérieur à l'octroi | droits de la tête appliqués à tout l'historique : après un octroi, les versions antérieures du dossier sont visibles (comportement « historique complet » reconnu par `docs/plan-passerelle-fetch.md` §4) | 04 | pas encore construit |
+| Chemin caché sans barre finale (D23) | `:exclude[::rh/direction]` | `:exclude[::rh/direction/]` | 01 | pas encore construit (règle qui ne compte qu'au push, refusé en bloc par `server/`) |
+| Identifiant présenté par `git` (`identite`, « Fournisseur dev ») | le jeton, envoyé comme mot de passe, est l'identifiant | l'identifiant est le nom d'utilisateur, le mot de passe n'est pas lu (utilisateur `x`, mot de passe `alice` → identité `x`) | 02 | choix de format à trancher |
+| `@all` intégré (D6) | toute personne reconnue lit ce que `@all` lit | `@all` est le groupe `.org/groups/all.yaml` ; une personne absente du fichier ne lit pas la racine (403) | 02 | choix de format à trancher |
+| Lecture de `.org/` (`resolution-droits`, « Droits sur .org ») | `.org/` visible par toute personne humaine | `.org/` suit les droits de la racine : une personne hors `@all` ne le voit pas | 01 | choix de format à trancher |
+| Agents (D7, `.org/agents.yaml`) | un agent n'est jamais lecteur de `.org/` ni membre de `@all` | aucune notion d'agent : `agent-brain` est un nom comme un autre | 01 | choix de format à trancher |
+| Agent non déclaré (`identite`) | HTTP 401 | aucune notion d'agent : `agent-inconnu` est un nom sans droit (403) | 02 | choix de format à trancher |
+| Majuscules dans un identifiant (`format-permissions`) | refusées | `Alice` accepté, nom distinct de `alice`, sans droit | 02 | choix de format à trancher |
+
+Hors de ces douze écarts, le banc consigne deux comportements qui touchent aussi la sécurité : le mot de passe n'est pas vérifié, n'importe qui obtient la vue du super-admin en se présentant sous son nom (scénario e2e 02, observation ; `server/` l'annonce au démarrage et dans son mode d'emploi, et le plan le dit provisoire) ; et une copie faite pendant un octroi garde sur disque le contenu retiré ensuite (scénario e2e 04, observation ; limite 4 déjà acceptée).
+
 ## 12. Questions pour la réunion
 
 Ce qui est une mesure ou une preuve à faire n'est pas une question : c'est dans `tasks.md` (montage du push : tâche 1 ; coût d'un push et démarrage à froid : 1.6 et 8.7 ; taille de filtre acceptée par josh : 6.7 et 6.8 ; mémoire d'un push de 2 Gio : 7.7 ; pushs simultanés : 7.5 ; clones qui échouent sur un dépôt très actif : 6.6 ; commits signés : 2.8 ; montée de version de josh : 2.9 ; essai réel de la règle de branche GitHub : 10.7).
@@ -528,12 +587,12 @@ T10, T11 et T12 viennent de l'échange d'architecture du 9/12/2026. La question 
 
 ## 13. Traçabilité
 
-« À écrire » : aucun test existant ne couvre l'exigence. `p0-NN` renvoie à `tests/phase0/scenarios/NN-…` (22 scénarios) ; `idp n` aux cas de `tests/idp/cases.mjs`. **josh** : ce que le scénario prouve sur josh-proxy seul, sans passerelle (c'est soit le moyen que la passerelle utilisera, soit la faille qu'elle doit fermer). **passerelle** : ce qui reste à construire et à tester dans la passerelle ; tant que ce test n'existe pas, l'exigence n'est pas prouvée.
+« À écrire » : aucun test existant ne couvre l'exigence. `p0-NN` renvoie à `tests/phase0/scenarios/NN-…` (22 scénarios) ; `e2e-NN` à `tests/e2e/scenarios/NN-…` (10 scénarios, passerelle de `server/` devant josh durci) ; `idp n` aux cas de `tests/idp/cases.mjs`. **josh** : ce que le scénario prouve sur josh-proxy seul, sans passerelle (c'est soit le moyen que la passerelle utilisera, soit la faille qu'elle doit fermer). **passerelle** : ce qui reste à construire et à tester dans la passerelle ; tant que ce test n'existe pas, l'exigence n'est pas prouvée.
 
 | Capacité | Exigence | Test existant |
 |---|---|---|
 | format-permissions | Fichiers de droits reconnus ; Règles YAML communes ; Taille d'un fichier de droits limitée ; Types stricts ; Champs d'un fichier .permissions ; Clés non prises en charge au MVP ; Principaux et rôles ; Groupe intégré @all ; Fichier .org/admins.yaml ; Fichiers de groupe ; Fichier .org/agents.yaml | à écrire (tests unitaires du validateur) |
-| format-permissions | Fichiers de droits invalides à la tête de main | à écrire (bout en bout) |
+| format-permissions | Fichiers de droits invalides à la tête de main | e2e-03 (écart : `server/` garde les dernières règles valides ; 503 seulement sans aucune règle valide) |
 | resolution-droits | Algorithme de résolution ; Ordre des rôles et rôle le plus fort ; Aucun accès par défaut ; Coupure de l'héritage ; Appartenance aux groupes ; Super-admins ; Droits sur les fichiers .permissions ; Droits sur .org ; Dossier sans admin local ; Ensemble des lecteurs d'un chemin ; Lecteurs inclus dans ceux d'un autre chemin | à écrire (tests unitaires sur `brain/` migré) |
 | resolution-droits | Un seul état de référence par requête ; Cache de droits indexé par la tête | à écrire (bout en bout ; fréquence des échecs : tâche 6.6) |
 | identite | Interface de la brique d'identité (dont « indisponible » → 503) ; Forme de l'identité rendue (dont le type) ; Agents reconnus par le cœur (dont l'email qui imite un identifiant d'agent) ; Jeton invisible du reste du produit | à écrire (tests de conformité à l'interface, tâche E.5) ; agents : idp 15, 20, 27 avec la table lue dans une variable |
@@ -554,16 +613,16 @@ T10, T11 et T12 viennent de l'échange d'architecture du 9/12/2026. La question 
 | identite | Cookie de connexion (fournisseur oidc) | à écrire |
 | identite | Jeton non révocable et renouvellement manuel (fournisseur oidc) | à écrire |
 | cli | Connexion à une passerelle ; Connexion en mode dev ; Jeton fourni à git pour la seule passerelle enregistrée ; Déconnexion et effacement du jeton ; Qui suis-je | à écrire (tâche E.9) |
-| vue-filtree | Adresse unique du dépôt | p0-10 (filtre dans l'adresse refusé par la passerelle de démonstration) ; LFS : à écrire |
-| vue-filtree | Branche main seule | josh : p0-16 (toutes les branches et étiquettes servies à travers une vue ; fuite d'une branche non fusionnée malgré la coupure ; `@refs/heads/main` limite la lecture), p0-18 (l'adresse épinglée n'annonce qu'une référence) ; passerelle : liste des références et refus d'une autre référence, à écrire |
+| vue-filtree | Adresse unique du dépôt | p0-10 (filtre dans l'adresse refusé par la passerelle de démonstration) ; e2e-05 (`server/` : filtre forgé, autre dépôt et LFS → 404 ; josh et l'amont non publiés) |
+| vue-filtree | Branche main seule | josh : p0-16 (toutes les branches et étiquettes servies à travers une vue ; fuite d'une branche non fusionnée malgré la coupure ; `@refs/heads/main` limite la lecture), p0-18 (l'adresse épinglée n'annonce qu'une référence) ; passerelle : liste des références et refus d'une autre référence, à écrire (e2e-05 : `server/` annonce toutes les branches et étiquettes, écart) |
 | vue-filtree | Règle de visibilité | p0-06 (octroi), p0-13 (dernière période seulement), p0-21 (masquage d'un ancien chemin), filtres écrits à la main ; calcul automatique et cas suppression, renommage, ouverture : à écrire (tâche 2.5) |
-| vue-filtree | Contenu de la vue | p0-01, p0-02, p0-03, p0-14, p0-15, p0-17, p0-20 (chemin caché sans barre finale : mêmes vues et mêmes identifiants) |
+| vue-filtree | Contenu de la vue | p0-01, p0-02, p0-03, p0-14, p0-15, p0-17, p0-20 (chemin caché sans barre finale : mêmes vues et mêmes identifiants) ; e2e-01 (six identités à travers `server/`, filtre calculé par la passerelle, droits de la tête seule) |
 | vue-filtree | Commit mixte visible en entier | p0-03 (observation) ; p0-21 (commit devenu mixte après un déplacement, message visible : observation) |
-| vue-filtree | Vue servie cohérente avec le calcul des droits | josh : p0-18 (vue d'un commit amont précis par l'adresse épinglée, même si `main` a avancé), p0-20 (avec coupure dans le temps : mêmes identifiants, avance rapide) ; passerelle : relais par l'adresse épinglée, à écrire (tâches 1.2, 1.5) |
-| vue-filtree | Aucun objet obtenu par son identifiant | p0-12 |
+| vue-filtree | Vue servie cohérente avec le calcul des droits | josh : p0-18 (vue d'un commit amont précis par l'adresse épinglée, même si `main` a avancé), p0-20 (avec coupure dans le temps : mêmes identifiants, avance rapide) ; passerelle : relais par l'adresse épinglée, à écrire (tâches 1.2, 1.5, S.2) ; e2e-08 (`server/` : écart reproduit, contenu servi avec des règles antérieures) |
+| vue-filtree | Aucun objet obtenu par son identifiant | p0-12 ; e2e-01 (à travers `server/`, josh durci : refusé) ; e2e-09 (josh lancé comme le dit `server/README.md` : servi) |
 | vue-filtree | États des droits invalides dans l'historique | à écrire |
 | vue-filtree | Avance rapide à l'octroi | p0-06, p0-14 |
-| vue-filtree | Révocation | p0-08 ; p0-22 (restriction d'un dossier présent depuis le début : mise à jour forcée, volume reçu ; mesure) ; à travers la passerelle : à écrire |
+| vue-filtree | Révocation | p0-08 ; p0-22 (restriction d'un dossier présent depuis le début : mise à jour forcée, volume reçu ; mesure) ; e2e-04 (à travers `server/`, après le délai de 5 s du cache des règles) |
 | vue-filtree | Réalignement d'une copie après une réécriture | p0-22 (réalignement sans commit local, avec `pull --rebase`, avec correctif ; nettoyage du disque) ; documentation : à écrire (tâche 10.4) |
 | vue-filtree | Nouvel octroi après une révocation | p0-13 (clone d'une période antérieure refusé, « Diverging branches ») |
 | vue-filtree | Limite de la révocation sur le poste client | p0-08 (observation) |
@@ -584,7 +643,7 @@ T10, T11 et T12 viennent de l'échange d'architecture du 9/12/2026. La question 
 | controle-push | Résultat du push relu dans le dépôt amont | josh : p0-19 (push déclaré en échec pourtant écrit) ; passerelle : relecture de la tête, à écrire |
 | controle-push | Variantes de casse d'un chemin existant refusées | josh : p0-17 (casse : dossier distinct) ; passerelle : refus, à écrire |
 | controle-push | Tout ou rien ; Un seul motif par chemin ; Dépôt temporaire isolé ; Historique linéaire ; Droits requis pour écrire ; Nom caché devinable par qui écrit dans le dossier ; Validation des fichiers de droits modifiés ; Mêmes lecteurs pour tous les chemins d'un commit ; Motif des lecteurs différents sans fuite ; Commit fait uniquement de déplacements (josh : p0-21, `git mv` poussé à travers une vue, arrivé dans le dépôt amont comme un renommage exact seul ; passerelle : à écrire) ; Refus du dépôt amont ; Messages sans fuite ; Taille d'un fichier limitée comme sur GitHub ; Taille d'un push limitée comme sur GitHub ; Gros fichiers et Git LFS non pris en charge ; Auteurs non contrôlés | à écrire (seuils réels de GitHub : tâche 7.8) |
-| image-deployable | josh-proxy durci | josh : p0-12 (configuration du banc) ; dans l'image : à écrire |
+| image-deployable | josh-proxy durci | josh : p0-12 (configuration du banc) ; e2e-09 (lancement documenté par `server/README.md` non durci : écart) ; dans l'image : à écrire |
 | image-deployable | Entretien du dépôt interne de josh | josh : p0-19 (échec au 17e push, à 34 paquets ; regroupement à chaud vérifié, mêmes identifiants ; `repack -a -d` sans `--cruft` corrompt) ; passerelle : entretien automatique et plus de 40 pushs de suite sur une instance, à écrire (tâche 8.5) |
 | image-deployable | Regroupement jamais simultané d'un push | josh : p0-19 (regroupement à chaud pendant des clones seulement) ; pendant des pushs : à écrire (tâche 7.5) |
 | image-deployable | Aucun état durable | p0-09, p0-11 (josh seul) ; avec la passerelle : à écrire |
@@ -597,7 +656,7 @@ T10, T11 et T12 viennent de l'échange d'architecture du 9/12/2026. La question 
 | Risque | Effet | Parade |
 |---|---|---|
 | Le montage du push ne fonctionne pas comme prévu | tout le contrôle d'écriture est à revoir | tâche 1 en premier ; repli : la passerelle écrit elle-même dans GitHub |
-| Lier la vue servie et l'écriture au commit de tête contrôlé | un droit retiré ou un dossier fermé entre le calcul et l'opération passerait avec les droits d'avant | **moyen trouvé** dans josh : l'adresse épinglée sur H sert la vue de H et refuse un push si `main` a bougé (scénario 18, D20), aussi à travers une vue coupée dans le temps (scénario 20). Reste le montage dans la passerelle (tâche 1) |
+| Lier la vue servie et l'écriture au commit de tête contrôlé | un droit retiré ou un dossier fermé entre le calcul et l'opération passerait avec les droits d'avant | **moyen trouvé** dans josh : l'adresse épinglée sur H sert la vue de H et refuse un push si `main` a bougé (scénario 18, D20), aussi à travers une vue coupée dans le temps (scénario 20). Reste le montage dans la passerelle (tâche 1 ; pour la lecture, tâche S.2) : la passerelle de `server/` lit encore droits et vue séparément, et la fuite est reproduite (scénario e2e 08) |
 | Accumulation des fichiers de paquet dans josh (32 au plus) | tout push échoue sur une instance au 17e push après un démarrage à vide ; les lectures continuent | regroupement à chaud par la passerelle avec la commande vérifiée (section 3, scénario 19) ; jamais `git repack -a -d` sans `--cruft` ; test de plus de 40 pushs de suite |
 | josh sert toutes les branches et étiquettes, et une branche non fusionnée échappe à la coupure dans le temps (scénario 16) | fuite de contenu caché et de contenu antérieur à un octroi | adresse épinglée (une seule référence servie) ; liste des références construite par la passerelle |
 | josh accepte un push vers une autre branche, même par une adresse limitée à `main` (scénario 16) | écriture non contrôlée dans le dépôt amont | refus `branche` par la passerelle ; seule `refs/heads/main` est transmise |
