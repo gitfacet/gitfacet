@@ -8,7 +8,7 @@ Le client utilise **le vrai binaire `git`** via HTTPS Smart Protocol (`git-uploa
 
 | Commande | Côté client | Côté serveur (`git-acl` serverless) | Poids réseau typique |
 |---|---|---|---|
-| `git clone` | Standard (`--depth=1` en sandbox) | Connexion OpenID Connect (OIDC, « Se connecter avec Google ») avec Google Workspace → `birth_commit` → `upload-pack` filtré depuis GitHub | Quelques Mo en sandbox (1–2 s) |
+| `git clone` | Standard (`--depth=1` en sandbox) ; jeton fourni à `git` par la CLI git-acl ou collé comme mot de passe | Identité établie par la brique d'identité (fournisseur `oidc` : OpenID Connect, « Se connecter avec Google », avec Google Workspace ; fournisseur `dev` en développement local seulement, voir `design.md` section 3 du MVP) → `birth_commit` → `upload-pack` filtré depuis GitHub | Quelques Mo en sandbox (1–2 s) |
 | `git add` / `commit` / `worktree` / `stash` | 100 % local, offline | Aucun appel | 0 o |
 | `git pull` (normal) | Standard (`pull.rebase true`) | `have G_old` → deltas filtrés | Quelques Ko (fast-forward) |
 | `git pull` (partage `T10`) | Standard | `G1..G9` intacts → envoie `G10` + blobs du dossier partagé | Taille du nouveau dossier (fast-forward) |

@@ -89,7 +89,7 @@ Conséquence directe : **visibilité et identité sont couplées**.
 - Le filtre `:pin` ne doit pas être utilisé : il renvoie le dépôt complet, non filtré.
 
 ### Ce que `git-acl` construit au-dessus de `josh-core`
-1. **Connexion OIDC avec Google Workspace** + mappage identité → filtre forcé (aucun accès direct au repo GitHub privé ni choix libre du filtre URL).
+1. **Connexion OIDC avec Google Workspace** + mappage identité → filtre forcé (aucun accès direct au repo GitHub privé ni choix libre du filtre URL). Au MVP, l'identité est une brique interchangeable que la passerelle interroge à chaque requête (« qui a fait cette requête ? ») : fournisseur `oidc` (Google Workspace) par défaut, fournisseur `dev` pour le développement local, et une CLI qui fournit le jeton à `git` (échange du 9/12/2026 ; [`design.md`](../openspec/changes/mvp-phase-1/design.md), section 3).
 2. **Compilateur `.org/groups/*.yaml` + `**/.permissions` → filtre Josh** (calcul des `birth_commit` par utilisateur).
 3. **Contrôle du push avant écriture** (rôles `read`/`write`/`admin`, protection des groupes, interdiction de supprimer un dossier contenant un enfant caché `inherit: false`, retry automatique sur `main`). josh-proxy n'en fournit pas : un push vers un chemin hors de la vue est **ignoré en silence** (le client voit un push réussi et son clone diverge, scénario 05). La passerelle doit donc recevoir le push elle-même, le contrôler, puis le transmettre à josh ; ce montage reste à construire.
 4. **Front-end Web embarqué** pour parcourir les fichiers, gérer les utilisateurs/groupes et éditer `.permissions` (commits directs sur `main` par les admins en Phase 1 ; Change Requests en Phase 2).

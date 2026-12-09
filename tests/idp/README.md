@@ -6,6 +6,14 @@ récupération de ses clés publiques, puis vérification de la signature, de l'
 du destinataire, des dates, du domaine Google Workspace (`hd`) et de l'email vérifié.
 Seule l'adresse du fournisseur change ; il n'y a aucun mode test dans le vérificateur.
 
+Ce banc est celui du fournisseur d'identité `oidc` de la passerelle. Depuis l'échange
+d'architecture du 9/12/2026, l'identité est une brique interchangeable et le produit a
+aussi un fournisseur `dev` (le mot de passe est pris pour l'identifiant), jamais actif par
+défaut : la règle « aucun mode test dans le produit » est amendée par la décision D32 de
+`openspec/changes/mvp-phase-1/design.md`. Elle reste vraie pour le vérificateur `oidc`.
+Le client OAuth `gitacl-cli` des cas 2 et 26 est une application déclarée chez le
+fournisseur d'identité, pas la CLI de git-acl.
+
 ## Prérequis
 
 Docker (arm64 ou amd64), Node 22 ou plus et npm, `openssl`, `git`, `curl`. Rien n'est

@@ -52,6 +52,7 @@ Les recommandations ci-dessous sont reprises comme proposition dans `openspec/ch
 - **Options :**
   - [ ] **Option A (Recommandée pour garder le futur ouvert) :** séparer explicitement `groups:` et `users:` (ou préfixer `group:rh` / `user:alice@acme.com`), pour supporter nativement les emails dès le jour 1.
   - [ ] **Option B :** assumer `login` mono-domaine (`ORG_DOMAIN`) en v1/v2 et faire un `version: 3` le jour où les externes arrivent.
+- **Élément versé au dossier (échange d'architecture du 9/12/2026, sans trancher) :** un outil open source qui ne gère que la connexion unique d'entreprise (SSO, *single sign-on* : une seule connexion, celle de l'entreprise, ouvre tous les outils) prend comme identifiant de membre l'identifiant que lui donne cette connexion unique. L'identité devenant une brique interchangeable, la forme de l'identifiant rendu dépendra du fournisseur (`design.md` du MVP, D31).
 - **Décision :** _à trancher_
 
 ---
