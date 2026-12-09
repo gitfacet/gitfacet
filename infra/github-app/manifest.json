@@ -1,0 +1,21 @@
+{
+  "name": "GitFacet",
+  "url": "https://gitfacet.com",
+  "description": "GitFacet sert à chaque personne une vue filtrée d'un dépôt Git selon ses droits, et contrôle chaque push avant de l'écrire dans le dépôt GitHub d'origine.",
+  "hook_attributes": {
+    "url": "https://gitfacet.com/api/github/webhook",
+    "active": true
+  },
+  "callback_urls": [
+    "https://gitfacet.com/api/github/callback"
+  ],
+  "setup_url": "https://gitfacet.com/api/github/callback",
+  "setup_on_update": true,
+  "request_oauth_on_install": true,
+  "public": true,
+  "default_permissions": {
+    "contents": "write",
+    "metadata": "read"
+  },
+  "default_events": ["repository"]
+}
