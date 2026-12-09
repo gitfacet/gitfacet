@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Filtres josh dans git-acl</title>
+<style>
+:root {
+  --bg: #fafaf8;
+  --panel: #ffffff;
+  --fg: #1d1d1f;
+  --muted: #5f6368;
+  --line: #c4c6ca;
+  --ok: #1e7a46;
+  --ok-bg: #e5f3ea;
+  --build: #a85400;
+  --build-bg: #fdefdc;
+  --ext: #33568a;
+  --ext-bg: #e7edf7;
+  --hide: #b3261e;
+  --hide-bg: #fbe7e5;
+  --code-bg: #f0f0ee;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16181c;
+    --panel: #1f2228;
+    --fg: #e8e8ea;
+    --muted: #a2a6ad;
+    --line: #474d56;
+    --ok: #63cc90;
+    --ok-bg: #16301f;
+    --build: #f2a654;
+    --build-bg: #3a2813;
+    --ext: #93b5ea;
+    --ext-bg: #1a2639;
+    --hide: #f28b82;
+    --hide-bg: #3b1b19;
+    --code-bg: #262a31;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.55 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+.wrap { max-width: 1000px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 1.7rem; line-height: 1.25; margin: 0 0 12px; }
+h2 { font-size: 1.3rem; margin: 48px 0 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+h3 { font-size: 1.05rem; margin: 20px 0 6px; }
+p, li { max-width: 70ch; }
+.answer { font-size: 1.12rem; background: var(--panel); border-left: 4px solid var(--fg); padding: 12px 16px; margin: 0 0 16px; max-width: none; }
+code, .mono { font-family: ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace; font-size: 0.9em; }
+code { background: var(--code-bg); padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+pre { background: var(--code-bg); padding: 10px 12px; border-radius: 6px; overflow-x: auto; font-size: 0.88rem; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+figure { margin: 16px 0; }
+svg { width: 100%; height: auto; display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+figcaption { margin-top: 8px; font-weight: 600; }
+.steps { margin: 8px 0; padding-left: 22px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 12px 0 4px; font-size: 0.92rem; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 18px; height: 14px; border-radius: 3px; border: 2px solid; display: inline-block; }
+.sw.ok { background: var(--ok-bg); border-color: var(--ok); }
+.sw.build { background: var(--build-bg); border-color: var(--build); border-style: dashed; }
+.sw.ext { background: var(--ext-bg); border-color: var(--ext); }
+.sw.hide { background: var(--hide-bg); border-color: var(--hide); }
+table { border-collapse: collapse; width: 100%; margin: 8px 0 16px; font-size: 0.93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
+th { background: var(--code-bg); }
+.note { color: var(--muted); font-size: 0.93rem; }
+.gap { background: var(--build-bg); border: 1px dashed var(--build); border-radius: 6px; padding: 8px 12px; }
+
+/* Schémas : toutes les couleurs passent par les variables */
+.sv-t { fill: var(--fg); font: 14px -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.sv-b { fill: var(--fg); font: 600 14px -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.sv-s { fill: var(--fg); font: 13px -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.sv-m { fill: var(--muted); font: 13px -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.sv-c { fill: var(--fg); font: 13px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+.sv-cb { fill: var(--fg); font: 600 14px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+.sv-big { fill: var(--fg); font: 16px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+.sv-hidet { fill: var(--hide); }
+.sv-okt { fill: var(--ok); font-weight: 600; }
+.box-ok { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.5; }
+.box-build { fill: var(--build-bg); stroke: var(--build); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.box-ext { fill: var(--ext-bg); stroke: var(--ext); stroke-width: 1.5; }
+.box-hide { fill: var(--hide-bg); stroke: var(--hide); stroke-width: 1.5; }
+.box-n { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
+.ghost { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 4 4; }
+.frame { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 8 5; }
+.ar { stroke: var(--fg); stroke-width: 1.6; fill: none; }
+.ln { stroke: var(--line); stroke-width: 1.2; fill: none; }
+.life { stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 5 5; fill: none; }
+.mk { fill: var(--fg); }
+.badge { fill: var(--fg); }
+.bt { fill: var(--panel); font: 600 13px -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+.dot-n { fill: var(--panel); stroke: var(--fg); stroke-width: 1.5; }
+.dot-h { fill: var(--hide-bg); stroke: var(--hide); stroke-width: 1.5; }
+.dot-g { fill: var(--build-bg); stroke: var(--build); stroke-width: 2; }
+.dot-ok { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.5; }
+.ul { stroke: var(--fg); stroke-width: 2; fill: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Comment marchent les filtres josh dans git-acl</h1>
+
+<p class="answer"><strong>Oui, le filtre dépend de l'état du dépôt.</strong> À chaque requête, la passerelle git-acl relit la tête de <code>main</code> et tout l'historique des fichiers de droits, en déduit une expression de texte (le filtre) pour la personne qui appelle, et la donne à josh, qui ne fait qu'appliquer cette expression. Le filtre n'est stocké nulle part.</p>
+
+<p>Trois idées à retenir :</p>
+<ol class="steps">
+  <li><strong>josh ne connaît ni les personnes ni les droits.</strong> Il reçoit un filtre dans l'adresse de la requête et renvoie la « vue » : une copie de l'historique réduite aux chemins gardés, avec ses propres identifiants de commit.</li>
+  <li><strong>La passerelle fabrique le filtre</strong> à partir de deux choses : qui appelle (rendu par la brique d'identité) et les fichiers de droits (<code>.org/…</code> et les <code>.permissions</code>) lus dans le dépôt lui-même, sur tout l'historique de <code>main</code>.</li>
+  <li><strong>Droits et contenu viennent du même commit</strong> : la passerelle lit la tête H, calcule le filtre sur H, puis demande à josh la vue de ce commit H précis.</li>
+</ol>
+
+<p class="note">Vocabulaire. <strong>josh-proxy</strong> : serveur libre (projet josh) qui calcule à la volée une version filtrée d'un dépôt Git ; version épinglée <code>r26.08.28</code>, utilisée sans modification. <strong>Passerelle</strong> : le programme git-acl, seul point d'entrée, qui tourne dans le même conteneur que josh ; il n'est pas encore codé. <strong>Dépôt amont</strong> : le dépôt GitHub complet, qui fait foi. <strong>Banc</strong> : les scripts de <code>tests/phase0/</code>, qui ont vérifié le comportement réel de josh ; les numéros entre parenthèses (06, 18…) renvoient à ses scénarios. Les références « § » renvoient à <code>openspec/changes/mvp-phase-1/design.md</code>.</p>
+
+<div class="legend" aria-label="Légende des couleurs">
+  <span><i class="sw ok"></i>vérifié sur le banc de test (josh)</span>
+  <span><i class="sw build"></i>à construire dans la passerelle</span>
+  <span><i class="sw ext"></i>à l'extérieur (poste, GitHub)</span>
+  <span><i class="sw hide"></i>contenu caché pour la personne</span>
+</div>
+
+<!-- ============================ SCHÉMA 1 ============================ -->
+<h2>Schéma 1 — Qui parle à qui pendant un <code>git clone</code> ou un <code>git fetch</code></h2>
+
+<figure>
+<svg viewBox="0 0 960 520" role="img" aria-labelledby="s1t" xmlns="http://www.w3.org/2000/svg">
+  <title id="s1t">Le poste parle à la passerelle, qui lit GitHub, calcule le filtre et appelle josh dans le même conteneur</title>
+  <defs>
+    <marker id="m1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+  </defs>
+
+  <!-- Poste -->
+  <rect class="box-ext" x="20" y="150" width="170" height="140" rx="8"/>
+  <text class="sv-b" x="105" y="176" text-anchor="middle">Poste</text>
+  <text class="sv-s" x="105" y="200" text-anchor="middle">git clone / fetch</text>
+  <text class="sv-s" x="105" y="222" text-anchor="middle">le jeton de la</text>
+  <text class="sv-s" x="105" y="240" text-anchor="middle">personne est envoyé</text>
+  <text class="sv-s" x="105" y="258" text-anchor="middle">comme mot de passe</text>
+
+  <!-- Conteneur -->
+  <rect class="frame" x="225" y="20" width="505" height="480" rx="10"/>
+  <text class="sv-m" x="240" y="42">Conteneur git-acl : une seule image, sans état durable</text>
+
+  <!-- Passerelle -->
+  <rect class="box-build" x="245" y="56" width="465" height="234" rx="8"/>
+  <text class="sv-b" x="262" y="80">Passerelle git-acl — à construire</text>
+  <text class="sv-t" x="262" y="108"><tspan font-weight="700">2</tspan>  Brique d'identité : jeton → « claire »</text>
+  <text class="sv-t" x="262" y="134"><tspan font-weight="700">3</tspan>  Lit dans le dépôt amont la tête H de main</text>
+  <text class="sv-t" x="282" y="154">et l'historique des fichiers de droits</text>
+  <text class="sv-t" x="262" y="180"><tspan font-weight="700">4</tspan>  Calcule le filtre de claire pour l'état H</text>
+  <text class="sv-t" x="262" y="206"><tspan font-weight="700">5</tspan>  Appelle josh à l'adresse épinglée sur H</text>
+  <text class="sv-t" x="262" y="232"><tspan font-weight="700">8</tspan>  Annonce au poste HEAD et main seuls,</text>
+  <text class="sv-t" x="282" y="252">puis relaie les objets de la vue</text>
+  <text class="sv-m" x="262" y="278">Refait 3 et 4 à chaque requête HTTP, sans rien garder</text>
+
+  <!-- josh -->
+  <rect class="box-ok" x="245" y="340" width="465" height="145" rx="8"/>
+  <text class="sv-b" x="262" y="364">josh-proxy r26.08.28 — logiciel libre, non modifié</text>
+  <text class="sv-t" x="262" y="390">Écoute sur 127.0.0.1 : jamais joignable de dehors</text>
+  <text class="sv-t" x="262" y="414"><tspan font-weight="700">6</tspan>  Lit le dépôt amont avec le jeton de service et</text>
+  <text class="sv-t" x="282" y="434">en garde une copie dans /tmp (miroir, cache)</text>
+  <text class="sv-t" x="262" y="460"><tspan font-weight="700">7</tspan>  Applique le filtre à l'historique, rend la vue</text>
+
+  <!-- GitHub -->
+  <rect class="box-ext" x="765" y="120" width="175" height="365" rx="8"/>
+  <text class="sv-b" x="852" y="146" text-anchor="middle">GitHub</text>
+  <text class="sv-s" x="852" y="170" text-anchor="middle">dépôt amont complet,</text>
+  <text class="sv-s" x="852" y="190" text-anchor="middle">seule source de vérité</text>
+  <text class="sv-s" x="852" y="218" text-anchor="middle">contenu caché compris</text>
+  <text class="sv-s" x="852" y="246" text-anchor="middle">fichiers de droits :</text>
+  <text class="sv-c" x="852" y="266" text-anchor="middle">.org/  .permissions</text>
+  <text class="sv-m" x="852" y="440" text-anchor="middle">jamais lu par</text>
+  <text class="sv-m" x="852" y="458" text-anchor="middle">le poste</text>
+
+  <!-- Flèches -->
+  <line class="ar" x1="190" y1="190" x2="243" y2="190" marker-end="url(#m1)"/>
+  <circle class="badge" cx="216" cy="190" r="11"/><text class="bt" x="216" y="195" text-anchor="middle">1</text>
+
+  <line class="ar" x1="245" y1="250" x2="192" y2="250" marker-end="url(#m1)"/>
+  <circle class="badge" cx="218" cy="250" r="11"/><text class="bt" x="218" y="255" text-anchor="middle">8</text>
+
+  <line class="ar" x1="710" y1="160" x2="763" y2="160" marker-end="url(#m1)"/>
+  <circle class="badge" cx="737" cy="160" r="11"/><text class="bt" x="737" y="165" text-anchor="middle">3</text>
+
+  <line class="ar" x1="300" y1="290" x2="300" y2="338" marker-end="url(#m1)"/>
+  <circle class="badge" cx="300" cy="314" r="11"/><text class="bt" x="300" y="319" text-anchor="middle">5</text>
+  <text class="sv-s" x="318" y="319">adresse épinglée, jeton de service</text>
+
+  <line class="ar" x1="660" y1="340" x2="660" y2="292" marker-end="url(#m1)"/>
+  <circle class="badge" cx="660" cy="314" r="11"/><text class="bt" x="660" y="319" text-anchor="middle">7</text>
+  <text class="sv-s" x="642" y="319" text-anchor="end">vue de H</text>
+
+  <line class="ar" x1="710" y1="420" x2="763" y2="420" marker-start="url(#m1)" marker-end="url(#m1)"/>
+  <circle class="badge" cx="737" cy="420" r="11"/><text class="bt" x="737" y="425" text-anchor="middle">6</text>
+</svg>
+<figcaption>À retenir : le poste ne parle qu'à la passerelle ; c'est elle qui lit les droits dans GitHub et impose le filtre, josh ne fait que l'appliquer.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li>Le poste envoie sa requête à l'adresse unique du dépôt (par exemple <code>https://git.acme.test/company-brain.git</code>), avec le jeton de la personne comme mot de passe.</li>
+  <li>La brique d'identité dit qui appelle (une personne, ou un agent : un programme déclaré dans <code>.org/agents.yaml</code>). Elle ne lit jamais le dépôt (§3, « Frontière entre la brique et le cœur »).</li>
+  <li>La passerelle lit dans le dépôt amont la tête H de <code>main</code> et les états des droits de tout l'historique, en suivant le premier parent de chaque commit (§3, « Flux d'une requête » ; §7, « Algorithme », étape 1).</li>
+  <li>Elle calcule le filtre de cette identité pour H (§7).</li>
+  <li>Elle appelle josh, dans le conteneur, à l'adresse épinglée sur H, avec le jeton de service (le jeton de la passerelle chez GitHub) : <code>http://127.0.0.1:&lt;port&gt;/&lt;dépôt&gt;.git@&lt;H en 40 caractères&gt;&lt;filtre&gt;.git</code>. <em>Adresse épinglée</em> : l'adresse désigne un commit précis au lieu de la branche ; josh sert la vue de H même si <code>main</code> a avancé entre-temps (18). Sur le banc, le filtre est encodé pour tenir dans une adresse (<code>&lt;</code> devient <code>%3C</code>, <code>"</code> devient <code>%22</code>…).</li>
+  <li>josh lit le dépôt amont avec ce jeton de service et garde dans <code>/tmp</code> une copie (son miroir) et un cache, perdus au redémarrage (§3).</li>
+  <li>josh rend la vue de H. Il annonce <code>HEAD</code> et une référence nommée <code>refs/heads/_&lt;H&gt;</code> (18, 20).</li>
+  <li>La passerelle n'annonce au poste que <code>HEAD</code> et <code>refs/heads/main</code>, construits par elle avec l'identifiant de la tête de la vue, et refuse toute autre référence (§3 ; exigence « Branche main seule »).</li>
+</ol>
+
+<p><strong>Une requête, une tête.</strong> Un <code>git clone</code> fait plusieurs requêtes HTTP (annonce des références, puis demande des objets). La passerelle ne garde rien entre elles : chaque requête relit la tête et recalcule. Si la tête a changé entre deux requêtes d'un même clone, la seconde est refusée et le client recommence (§3, D25).</p>
+
+<p class="gap"><strong>Ce que la spécification ne fixe pas</strong> (à décider en codant) : le moyen technique de l'étape 3. Elle dit « lit la tête H de <code>main</code> du dépôt amont et les états des droits de l'historique », sans dire si c'est par l'interface de programmation de GitHub, par une copie Git propre à la passerelle, ou autrement. Deux indices seulement : la détection des fichiers déplacés est une commande <code>git log … main</code>, donc il faut un historique Git lisible (§7) ; et un cache n'est permis que s'il est rangé par l'identifiant de H (tâche 6.1). Rien ne dit non plus si la passerelle lit la copie interne de josh.</p>
+
+<!-- ============================ SCHÉMA 2 ============================ -->
+<h2>Schéma 2 — Ce que fait un filtre</h2>
+
+<figure>
+<svg viewBox="0 0 960 480" role="img" aria-labelledby="s2t" xmlns="http://www.w3.org/2000/svg">
+  <title id="s2t">L'historique réel, le filtre exclude rh/direction, et la vue de bob avec de nouveaux identifiants</title>
+  <defs>
+    <marker id="m2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+  </defs>
+
+  <text class="sv-b" x="190" y="30" text-anchor="middle">Historique réel de main (GitHub)</text>
+  <text class="sv-m" x="190" y="50" text-anchor="middle">du plus ancien (en haut) au plus récent</text>
+  <text class="sv-b" x="480" y="30" text-anchor="middle">Filtre</text>
+  <text class="sv-b" x="770" y="30" text-anchor="middle">Vue de bob (rendue par josh)</text>
+  <text class="sv-m" x="770" y="50" text-anchor="middle">mêmes lignes, alignées</text>
+
+  <!-- Colonne gauche -->
+  <rect class="box-ext" x="20" y="70" width="340" height="48" rx="6"/>
+  <text class="sv-t" x="34" y="90"><tspan class="sv-c">a1f3</tspan>  « init »</text>
+  <text class="sv-m" x="34" y="108">touche .org/ et .permissions</text>
+
+  <rect class="box-ext" x="20" y="130" width="340" height="48" rx="6"/>
+  <text class="sv-t" x="34" y="150"><tspan class="sv-c">b7c2</tspan>  « ADR v1 »</text>
+  <text class="sv-m" x="34" y="168">touche dev/</text>
+
+  <rect class="box-hide" x="20" y="190" width="340" height="48" rx="6"/>
+  <text class="sv-t" x="34" y="210"><tspan class="sv-c">c9e4</tspan>  « grille v2 »</text>
+  <text class="sv-m" x="34" y="228">touche seulement rh/direction/</text>
+
+  <rect class="box-ext" x="20" y="250" width="340" height="48" rx="6"/>
+  <text class="sv-t" x="34" y="270"><tspan class="sv-c">d05a</tspan>  « ADR v2 et grille v3 »</text>
+  <text class="sv-m" x="34" y="288">touche dev/ et rh/direction/</text>
+
+  <rect class="box-ext" x="20" y="310" width="340" height="48" rx="6"/>
+  <text class="sv-t" x="34" y="330"><tspan class="sv-c">e8b1</tspan>  « skill v2 »</text>
+  <text class="sv-m" x="34" y="348">touche company-brain/</text>
+
+  <rect class="box-ext" x="20" y="376" width="340" height="88" rx="6"/>
+  <text class="sv-b" x="34" y="398">Arborescence de e8b1 (tête)</text>
+  <text class="sv-c" x="34" y="422">.org/  .permissions  company-brain/</text>
+  <text class="sv-c" x="34" y="444">dev/   <tspan class="sv-hidet">rh/direction/grille.md</tspan></text>
+
+  <!-- Filtre -->
+  <line class="ar" x1="362" y1="225" x2="378" y2="225" marker-end="url(#m2)"/>
+  <rect class="box-build" x="380" y="170" width="200" height="112" rx="8"/>
+  <text class="sv-b" x="480" y="194" text-anchor="middle">filtre de bob</text>
+  <text class="sv-c" x="480" y="220" text-anchor="middle">:exclude[</text>
+  <text class="sv-c" x="480" y="240" text-anchor="middle">::rh/direction]</text>
+  <text class="sv-m" x="480" y="266" text-anchor="middle">appliqué à chaque commit</text>
+  <line class="ar" x1="582" y1="225" x2="598" y2="225" marker-end="url(#m2)"/>
+
+  <!-- Colonne droite -->
+  <rect class="box-ok" x="600" y="70" width="340" height="48" rx="6"/>
+  <text class="sv-t" x="614" y="90"><tspan class="sv-c">41d0</tspan>  « init »</text>
+  <text class="sv-m" x="614" y="108">même contenu, autre identifiant</text>
+
+  <rect class="box-ok" x="600" y="130" width="340" height="48" rx="6"/>
+  <text class="sv-t" x="614" y="150"><tspan class="sv-c">5a9b</tspan>  « ADR v1 »</text>
+  <text class="sv-m" x="614" y="168">parent : 41d0</text>
+
+  <rect class="ghost" x="600" y="190" width="340" height="48" rx="6"/>
+  <text class="sv-m" x="614" y="210">c9e4 a disparu, message compris :</text>
+  <text class="sv-m" x="614" y="228">il ne touchait qu'un chemin caché</text>
+
+  <rect class="box-ok" x="600" y="250" width="340" height="48" rx="6"/>
+  <text class="sv-t" x="614" y="270"><tspan class="sv-c">7c3e</tspan>  « ADR v2 et grille v3 »</text>
+  <text class="sv-m" x="614" y="288">réduit à dev/ ; parent : 5a9b</text>
+
+  <rect class="box-ok" x="600" y="310" width="340" height="48" rx="6"/>
+  <text class="sv-t" x="614" y="330"><tspan class="sv-c">8f62</tspan>  « skill v2 »</text>
+  <text class="sv-m" x="614" y="348">parent : 7c3e</text>
+
+  <rect class="box-ok" x="600" y="376" width="340" height="88" rx="6"/>
+  <text class="sv-b" x="614" y="398">Arborescence de 8f62 (tête de la vue)</text>
+  <text class="sv-c" x="614" y="422">.org/  .permissions  company-brain/</text>
+  <text class="sv-c" x="614" y="444">dev/   <tspan class="sv-m">(pas de rh/direction/)</tspan></text>
+</svg>
+<figcaption>À retenir : un filtre ne supprime rien dans GitHub ; josh fabrique une histoire parallèle, avec ses propres identifiants, d'où le chemin caché a disparu.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li>Le filtre <code>:exclude[::rh/direction]</code> veut dire « tout sauf le dossier <code>rh/direction</code> ». josh l'applique à chaque commit de l'historique (§7 ; 14, 20).</li>
+  <li>Un commit qui ne touchait que des chemins cachés disparaît, message compris (03 ; exigence « Contenu de la vue »).</li>
+  <li>Un commit qui touchait aussi un chemin visible reste, réduit à sa partie visible, avec son message, son auteur et sa date d'origine (03 ; exigence « Commit mixte visible en entier »). Le contrôle du push empêche d'en créer de nouveaux (§4, D11).</li>
+  <li>Comme le contenu change, chaque commit de la vue a un nouvel identifiant. Même filtre et même historique donnent toujours les mêmes identifiants, même après un redémarrage à vide de josh (09) : c'est ce qui permet à un clone existant d'avancer normalement.</li>
+</ol>
+<p class="note">Identifiants abrégés et inventés pour l'exemple ; en vrai ils font 40 caractères.</p>
+
+<!-- ============================ SCHÉMA 3 ============================ -->
+<h2>Schéma 3 — Du fichier de droits au filtre</h2>
+
+<p>Les droits sont posés dossier par dossier, dans un fichier <code>.permissions</code> (format du MVP, produit minimum utilisable). Exemple tiré du jeu <code>brain/</code> migré (§6), avec un agent <code>agent-ci</code> ajouté pour l'illustration :</p>
+
+<pre><code># rh/.permissions
+version: 2
+grants:
+  "@all": read
+  "@rh": write
+  "@rh-directors": admin
+
+# rh/direction/.permissions
+version: 2
+inherit: false
+grants:
+  "@rh-directors": admin</code></pre>
+
+<p class="note"><code>grants</code> : qui a quel rôle. Rôles : <code>read</code> (lire), <code>write</code> (lire et modifier), <code>admin</code> (lire, modifier et changer les droits). <code>@all</code> : toute personne reconnue, jamais un agent ; <code>@rh</code> : le groupe décrit dans <code>.org/groups/rh.yaml</code>. <code>inherit: false</code> : le dossier ne reçoit pas les droits de ses parents, c'est un « dossier fermé » (défaut : <code>true</code>).</p>
+
+<figure>
+<svg viewBox="0 0 960 520" role="img" aria-labelledby="s3t" xmlns="http://www.w3.org/2000/svg">
+  <title id="s3t">Tableau des dossiers et de ce que lisent claire, agent-brain et agent-ci, puis le filtre de chacun</title>
+
+  <text class="sv-b" x="30" y="34">Dossiers et droits (état à la tête)</text>
+  <text class="sv-m" x="30" y="52">chaque dossier hérite de ses parents, sauf inherit: false</text>
+
+  <text class="sv-b" x="560" y="34" text-anchor="middle">claire</text>
+  <text class="sv-m" x="560" y="52" text-anchor="middle">personne</text>
+  <text class="sv-b" x="715" y="34" text-anchor="middle">agent-brain</text>
+  <text class="sv-m" x="715" y="52" text-anchor="middle">agent</text>
+  <text class="sv-b" x="870" y="34" text-anchor="middle">agent-ci</text>
+  <text class="sv-m" x="870" y="52" text-anchor="middle">agent</text>
+
+  <line class="ln" x1="20" y1="62" x2="940" y2="62"/>
+
+  <!-- ligne 0 : racine -->
+  <text class="sv-cb" x="30" y="84">/ (racine)</text>
+  <text class="sv-s" x="30" y="104">@all : read · etienne : admin</text>
+  <text class="sv-okt sv-t" x="560" y="96" text-anchor="middle">lit</text>
+  <text class="sv-m" x="715" y="96" text-anchor="middle">—</text>
+  <text class="sv-m" x="870" y="96" text-anchor="middle">—</text>
+  <line class="ln" x1="20" y1="116" x2="940" y2="116"/>
+
+  <!-- ligne 1 : .org -->
+  <text class="sv-cb" x="30" y="138">.org/</text>
+  <text class="sv-s" x="30" y="158">règle fixe : lu par toute personne, par aucun agent</text>
+  <text class="sv-okt sv-t" x="560" y="150" text-anchor="middle">lit</text>
+  <text class="sv-m" x="715" y="150" text-anchor="middle">—</text>
+  <text class="sv-m" x="870" y="150" text-anchor="middle">—</text>
+  <line class="ln" x1="20" y1="170" x2="940" y2="170"/>
+
+  <!-- ligne 2 : company-brain -->
+  <text class="sv-cb" x="30" y="192">company-brain/</text>
+  <text class="sv-s" x="30" y="212">@dev : write · agent-brain : read · agent-ci : read</text>
+  <text class="sv-okt sv-t" x="560" y="204" text-anchor="middle">lit</text>
+  <text class="sv-okt sv-t" x="715" y="204" text-anchor="middle">lit</text>
+  <text class="sv-okt sv-t" x="870" y="204" text-anchor="middle">lit</text>
+  <line class="ln" x1="20" y1="224" x2="940" y2="224"/>
+
+  <!-- ligne 3 : dev -->
+  <text class="sv-cb" x="30" y="246">dev/</text>
+  <text class="sv-s" x="30" y="266">@dev : write · alice : admin · agent-ci : read</text>
+  <text class="sv-okt sv-t" x="560" y="258" text-anchor="middle">lit</text>
+  <text class="sv-m" x="715" y="258" text-anchor="middle">—</text>
+  <text class="sv-okt sv-t" x="870" y="258" text-anchor="middle">lit</text>
+  <line class="ln" x1="20" y1="278" x2="940" y2="278"/>
+
+  <!-- ligne 4 : rh -->
+  <text class="sv-cb" x="30" y="300">rh/</text>
+  <text class="sv-s" x="30" y="320">@all : read · @rh : write · @rh-directors : admin</text>
+  <text class="sv-okt sv-t" x="560" y="312" text-anchor="middle">lit</text>
+  <text class="sv-m" x="715" y="312" text-anchor="middle">—</text>
+  <text class="sv-m" x="870" y="312" text-anchor="middle">—</text>
+  <line class="ln" x1="20" y1="332" x2="940" y2="332"/>
+
+  <!-- ligne 5 : rh/direction -->
+  <text class="sv-cb sv-hidet" x="30" y="354">rh/direction/</text>
+  <text class="sv-s" x="30" y="374">inherit: false · @rh-directors : admin</text>
+  <text class="sv-m" x="560" y="366" text-anchor="middle">—</text>
+  <text class="sv-m" x="715" y="366" text-anchor="middle">—</text>
+  <text class="sv-m" x="870" y="366" text-anchor="middle">—</text>
+  <line class="ln" x1="20" y1="386" x2="940" y2="386"/>
+
+  <!-- Filtres obtenus -->
+  <rect class="box-build" x="20" y="404" width="300" height="100" rx="8"/>
+  <text class="sv-b" x="34" y="428">claire → filtre</text>
+  <text class="sv-c" x="34" y="456">:exclude[::rh/direction]</text>
+  <text class="sv-m" x="34" y="484">tout, sauf le dossier fermé</text>
+
+  <rect class="box-build" x="330" y="404" width="300" height="100" rx="8"/>
+  <text class="sv-b" x="344" y="428">agent-brain → filtre</text>
+  <text class="sv-c" x="344" y="456">::company-brain/</text>
+  <text class="sv-m" x="344" y="484">un seul dossier ; jamais .org/</text>
+
+  <rect class="box-build" x="640" y="404" width="300" height="100" rx="8"/>
+  <text class="sv-b" x="654" y="428">agent-ci → filtre</text>
+  <text class="sv-c" x="654" y="456">:[::company-brain/,::dev/]</text>
+  <text class="sv-m" x="654" y="484">réunion de deux dossiers</text>
+</svg>
+<figcaption>À retenir : la passerelle traduit « qui lit quoi » en une liste de chemins à garder ou à retirer ; josh ne voit que cette liste, jamais les fichiers de droits.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li>Pour chaque dossier, la passerelle calcule le rôle de l'identité en suivant l'héritage (§7, « Algorithme », étapes 2 et 3).</li>
+  <li>Si la personne lit la racine, le filtre s'écrit « tout sauf » : <code>:exclude[…]</code> des dossiers cachés. Sinon, il s'écrit comme une réunion des dossiers visibles : <code>:[…]</code> (§7, étape 8).</li>
+  <li>Un chemin caché s'écrit sans barre finale (<code>::rh/direction</code>), un chemin visible avec (<code>::dev/</code>) : sinon josh laisse un fichier poussé écraser un dossier caché (§4, D23 ; 17, 20).</li>
+  <li><code>.org/</code> (les fichiers de l'organisation : super-admins, groupes, agents) est visible pour toute personne, jamais pour un agent (§7, « Règle »).</li>
+</ol>
+<p class="note">Hypothèse de l'exemple : ces droits existent depuis le premier commit et n'ont jamais changé, donc aucune borne de temps. Les trois formes sont vérifiées : <code>:exclude[::d]</code> (14, 20), <code>::d/</code> (01), <code>:[::a/,::b/]</code> (02, 03). Les agents servent d'exemple « restreint » parce que, dans <code>brain/</code>, toute personne lit la racine par <code>@all</code>.</p>
+
+<!-- ============================ SCHÉMA 4 ============================ -->
+<h2>Schéma 4 — Le filtre suit l'historique des droits</h2>
+
+<p>Le filtre ne dépend pas seulement de la tête : la passerelle relit l'état des droits de chaque commit de <code>main</code>. Un chemin est visible dans un commit seulement si la personne a le droit de le lire dans ce commit <strong>et dans tous les suivants jusqu'à la tête</strong> (§7, « Règle »). Exemple : carole devient directrice RH au commit G.</p>
+
+<figure>
+<svg viewBox="0 0 960 520" role="img" aria-labelledby="s4t" xmlns="http://www.w3.org/2000/svg">
+  <title id="s4t">Ligne de temps de main avec la borne G, la vue de carole avant et après G, et le filtre annoté</title>
+  <defs>
+    <marker id="m4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+  </defs>
+
+  <text class="sv-m" x="40" y="24">main, du plus ancien au plus récent</text>
+  <line class="ar" x1="60" y1="70" x2="900" y2="70" marker-end="url(#m4)"/>
+
+  <text class="sv-cb" x="100" y="48" text-anchor="middle">C1</text>
+  <circle class="dot-n" cx="100" cy="70" r="12"/>
+  <text class="sv-s" x="100" y="102" text-anchor="middle">premier commit</text>
+
+  <text class="sv-cb" x="240" y="48" text-anchor="middle">C2</text>
+  <circle class="dot-h" cx="240" cy="70" r="12"/>
+  <text class="sv-s" x="240" y="102" text-anchor="middle">grille v1</text>
+
+  <text class="sv-cb" x="380" y="48" text-anchor="middle">C3</text>
+  <circle class="dot-h" cx="380" cy="70" r="12"/>
+  <text class="sv-s" x="380" y="102" text-anchor="middle">grille v2</text>
+
+  <text class="sv-cb" x="520" y="48" text-anchor="middle">G</text>
+  <circle class="dot-g" cx="520" cy="70" r="12"/>
+  <text class="sv-s" x="520" y="102" text-anchor="middle">carole ajoutée à</text>
+  <text class="sv-s" x="520" y="120" text-anchor="middle">rh-directors.yaml</text>
+
+  <text class="sv-cb" x="660" y="48" text-anchor="middle">C5</text>
+  <circle class="dot-n" cx="660" cy="70" r="12"/>
+  <text class="sv-s" x="660" y="102" text-anchor="middle">dev/ modifié</text>
+
+  <text class="sv-cb" x="800" y="48" text-anchor="middle">H</text>
+  <circle class="dot-n" cx="800" cy="70" r="12"/>
+  <text class="sv-s" x="800" y="102" text-anchor="middle">tête lue par</text>
+  <text class="sv-s" x="800" y="120" text-anchor="middle">la requête</text>
+
+  <!-- borne -->
+  <line class="life" x1="450" y1="36" x2="450" y2="262"/>
+  <text class="sv-b" x="450" y="282" text-anchor="middle">borne : le commit G</text>
+
+  <rect class="box-n" x="40" y="148" width="400" height="96" rx="8"/>
+  <text class="sv-b" x="56" y="172">Commits avant G</text>
+  <text class="sv-t" x="56" y="196">on garde tout sauf rh/direction</text>
+  <text class="sv-t" x="56" y="220">→ C2 et C3 n'existent pas dans sa vue</text>
+
+  <rect class="box-ok" x="460" y="148" width="460" height="96" rx="8"/>
+  <text class="sv-b" x="476" y="172">G et après</text>
+  <text class="sv-t" x="476" y="196">on garde tout</text>
+  <text class="sv-t" x="476" y="220">→ rh/direction/ apparaît à G, dans son état à G</text>
+
+  <!-- filtre annoté -->
+  <text class="sv-m" x="40" y="314">filtre de carole calculé sur H :</text>
+  <text class="sv-big" x="40" y="342" textLength="231.2" lengthAdjust="spacingAndGlyphs">:~(history="no-splice")[</text>
+  <text class="sv-big" x="271.2" y="342" textLength="48.2" lengthAdjust="spacingAndGlyphs">:rev(</text>
+  <text class="sv-big" x="319.3" y="342" textLength="28.9" lengthAdjust="spacingAndGlyphs">&lt;G:</text>
+  <text class="sv-big" x="348.2" y="342" textLength="221.5" lengthAdjust="spacingAndGlyphs">exclude[::rh/direction]</text>
+  <text class="sv-big" x="569.8" y="342" textLength="28.9" lengthAdjust="spacingAndGlyphs">,_:</text>
+  <text class="sv-big" x="598.7" y="342" textLength="28.9" lengthAdjust="spacingAndGlyphs">nop</text>
+  <text class="sv-big" x="627.6" y="342" textLength="19.3" lengthAdjust="spacingAndGlyphs">)]</text>
+
+  <line class="ul" x1="42" y1="352" x2="269" y2="352"/>
+  <line class="ul" x1="273" y1="352" x2="317" y2="352"/>
+  <line class="ul" x1="321" y1="352" x2="346" y2="352"/>
+  <line class="ul" x1="350" y1="352" x2="568" y2="352"/>
+  <line class="ul" x1="572" y1="352" x2="596" y2="352"/>
+  <line class="ul" x1="601" y1="352" x2="626" y2="352"/>
+
+  <circle class="badge" cx="155" cy="370" r="10"/><text class="bt" x="155" y="375" text-anchor="middle">a</text>
+  <circle class="badge" cx="295" cy="370" r="10"/><text class="bt" x="295" y="375" text-anchor="middle">b</text>
+  <circle class="badge" cx="334" cy="370" r="10"/><text class="bt" x="334" y="375" text-anchor="middle">c</text>
+  <circle class="badge" cx="459" cy="370" r="10"/><text class="bt" x="459" y="375" text-anchor="middle">d</text>
+  <circle class="badge" cx="584" cy="370" r="10"/><text class="bt" x="584" y="375" text-anchor="middle">e</text>
+  <circle class="badge" cx="613" cy="370" r="10"/><text class="bt" x="613" y="375" text-anchor="middle">f</text>
+
+  <text class="sv-t" x="40" y="404"><tspan font-weight="700">a</tspan>  no-splice : ne jamais recoller l'historique d'avant la borne ; sans lui, le passé du dossier fuit (06, 13)</text>
+  <text class="sv-t" x="40" y="426"><tspan font-weight="700">b</tspan>  :rev( … ) : un filtre différent selon la période ; un seul :rev, au premier niveau</text>
+  <text class="sv-t" x="40" y="448"><tspan font-weight="700">c</tspan>  &lt;G : « pour les commits antérieurs à G » ; G s'écrit en entier, 40 caractères</text>
+  <text class="sv-t" x="40" y="470"><tspan font-weight="700">d</tspan>  ce qu'on garde avant G : tout sauf le dossier fermé</text>
+  <text class="sv-t" x="40" y="492"><tspan font-weight="700">e</tspan>  _ : « tous les autres commits » ; la première règle qui correspond l'emporte</text>
+  <text class="sv-t" x="40" y="514"><tspan font-weight="700">f</tspan>  nop : filtre qui ne change rien ; après G, carole lit tout</text>
+</svg>
+<figcaption>À retenir : chaque changement de droit dans l'historique devient une borne du filtre ; avant la borne on applique l'ancien périmètre, après le nouveau.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li>La passerelle parcourt les états des droits de la racine à H et trouve, pour chaque dossier, le plus ancien commit à partir duquel il est lisible sans interruption jusqu'à H : c'est le début de sa période (§7, étape 4).</li>
+  <li>Ces débuts de période, plus les commits où un fichier a été déplacé vers un dossier que la personne ne lit pas, deviennent les bornes, triées du plus ancien au plus récent (§7, étapes 5 et 6). Inversées, elles laissent fuir (21).</li>
+  <li>Elle écrit un sous-filtre par période dans un seul <code>:rev(…)</code>, sous <code>:~(history="no-splice")[…]</code> (§7, étape 7). Cet exemple est celui de §7, vérifié par 06, 14 et 20.</li>
+  <li>Avec plusieurs bornes : <code>:rev(&lt;B1:F0,&lt;B2:F1,_:F2)</code>. <code>empty</code> veut dire « rien » pour une période sans aucun accès (13).</li>
+</ol>
+
+<h3>Au commit suivant qui modifie les droits</h3>
+<p>Pousser un changement de <code>.permissions</code> ou d'un groupe crée une nouvelle tête. À la requête suivante, la passerelle recalcule le filtre de chaque appelant sur cette tête ; il ne change que pour les identités dont les droits ont changé (exigence « Révocation effective à l'opération suivante » de la capacité <code>resolution-droits</code>).</p>
+
+<figure>
+<svg viewBox="0 0 960 260" role="img" aria-labelledby="s4bt" xmlns="http://www.w3.org/2000/svg">
+  <title id="s4bt">Droit accordé : le clone avance normalement. Droit retiré ou fichier déplacé : l'historique de la vue est réécrit</title>
+
+  <rect class="box-ok" x="20" y="16" width="450" height="226" rx="8"/>
+  <text class="sv-b" x="36" y="42">Droit accordé (06)</text>
+  <line class="ln" x1="60" y1="92" x2="240" y2="92"/>
+  <circle class="dot-n" cx="60" cy="92" r="9"/>
+  <circle class="dot-n" cx="105" cy="92" r="9"/>
+  <circle class="dot-n" cx="150" cy="92" r="9"/>
+  <circle class="dot-ok" cx="195" cy="92" r="9"/>
+  <circle class="dot-ok" cx="240" cy="92" r="9"/>
+  <text class="sv-s" x="262" y="88">anciens commits inchangés,</text>
+  <text class="sv-s" x="262" y="106">nouveaux à la suite</text>
+  <text class="sv-t" x="36" y="144">Le filtre gagne une borne.</text>
+  <text class="sv-t" x="36" y="166">Les commits déjà reçus gardent leurs identifiants :</text>
+  <text class="sv-t" x="36" y="188">git pull --ff-only réussit.</text>
+  <text class="sv-m" x="36" y="216">Avance rapide : le nouvel historique prolonge l'ancien.</text>
+
+  <rect class="box-hide" x="490" y="16" width="450" height="226" rx="8"/>
+  <text class="sv-b" x="506" y="42">Droit retiré, ou fichier déplacé vers</text>
+  <text class="sv-b" x="506" y="60">un dossier fermé (08, 21, 22)</text>
+  <line class="ln" x1="530" y1="84" x2="665" y2="84"/>
+  <line class="ln" x1="530" y1="84" x2="575" y2="110"/>
+  <line class="ln" x1="575" y1="110" x2="620" y2="110"/>
+  <circle class="dot-n" cx="530" cy="84" r="9"/>
+  <circle class="dot-n" cx="575" cy="84" r="9"/>
+  <circle class="dot-n" cx="620" cy="84" r="9"/>
+  <circle class="dot-n" cx="665" cy="84" r="9"/>
+  <circle class="dot-h" cx="575" cy="110" r="9"/>
+  <circle class="dot-h" cx="620" cy="110" r="9"/>
+  <text class="sv-s" x="686" y="88">ancienne vue</text>
+  <text class="sv-s" x="686" y="114">nouvelle vue, réécrite</text>
+  <text class="sv-t" x="506" y="144">Le chemin disparaît de tout l'historique.</text>
+  <text class="sv-t" x="506" y="166">git fetch affiche « forced update ».</text>
+  <text class="sv-t" x="506" y="188">Le contenu déjà reçu reste sur le poste</text>
+  <text class="sv-t" x="506" y="210">jusqu'au nettoyage (git gc) : le serveur</text>
+  <text class="sv-t" x="506" y="232">ne peut pas l'effacer.</text>
+</svg>
+<figcaption>À retenir : ajouter un droit prolonge la vue ; retirer un droit la réécrit, et chaque copie existante doit se réaligner.</figcaption>
+</figure>
+
+<ul class="steps">
+  <li><strong>Mise à jour forcée</strong> : l'historique déjà reçu est remplacé ; <code>git pull --ff-only</code> échoue (08). Les commits antérieurs à l'ancienne période d'accès gardent leurs identifiants (exigence « Révocation »).</li>
+  <li>Si le dossier retiré existait depuis le premier commit, tous les identifiants changent et chaque copie retélécharge presque autant qu'un clone neuf (22 : 43 Mio reçus sur un dépôt de 47 Mio).</li>
+  <li>Après une révocation suivie d'un nouvel octroi, seule la dernière période est montrée : un clone de la première période ne peut plus avancer en rapide (13 ; §4, D18).</li>
+  <li>Réalignement documenté : sans commit local, <code>git fetch</code> puis <code>git reset --hard origin/main</code> ; avec des commits locaux, <code>git pull --rebase</code> (22).</li>
+</ul>
+
+<!-- ============================ SCHÉMA 5 ============================ -->
+<h2>Schéma 5 — Le chemin d'un <code>git push</code></h2>
+
+<figure>
+<svg viewBox="0 0 960 635" role="img" aria-labelledby="s5t" xmlns="http://www.w3.org/2000/svg">
+  <title id="s5t">Le poste pousse, la passerelle contrôle, josh reporte dans le dépôt réel, GitHub reçoit, la passerelle relit le résultat</title>
+  <defs>
+    <marker id="m5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="mk"/></marker>
+  </defs>
+
+  <!-- Lignes de vie -->
+  <line class="life" x1="95" y1="76" x2="95" y2="618"/>
+  <line class="life" x1="375" y1="76" x2="375" y2="618"/>
+  <line class="life" x1="680" y1="76" x2="680" y2="508"/>
+  <line class="life" x1="870" y1="76" x2="870" y2="584"/>
+
+  <!-- En-têtes -->
+  <rect class="box-ext" x="20" y="16" width="150" height="58" rx="8"/>
+  <text class="sv-b" x="95" y="40" text-anchor="middle">Poste</text>
+  <text class="sv-m" x="95" y="60" text-anchor="middle">à l'extérieur</text>
+
+  <rect class="box-build" x="190" y="16" width="370" height="58" rx="8"/>
+  <text class="sv-b" x="375" y="40" text-anchor="middle">Passerelle git-acl</text>
+  <text class="sv-m" x="375" y="60" text-anchor="middle">à construire et à prouver (tâche 1)</text>
+
+  <rect class="box-ok" x="580" y="16" width="200" height="58" rx="8"/>
+  <text class="sv-b" x="680" y="40" text-anchor="middle">josh-proxy</text>
+  <text class="sv-m" x="680" y="60" text-anchor="middle">vérifié (04, 07, 18, 20)</text>
+
+  <rect class="box-ext" x="800" y="16" width="140" height="58" rx="8"/>
+  <text class="sv-b" x="870" y="40" text-anchor="middle">GitHub</text>
+  <text class="sv-m" x="870" y="60" text-anchor="middle">dépôt amont</text>
+
+  <!-- 1 -->
+  <text class="sv-t" x="110" y="102"><tspan font-weight="700">1</tspan>  git push sur sa vue</text>
+  <line class="ar" x1="95" y1="112" x2="373" y2="112" marker-end="url(#m5)"/>
+
+  <!-- 2-4 -->
+  <rect class="box-build" x="200" y="128" width="350" height="148" rx="8"/>
+  <text class="sv-t" x="214" y="152"><tspan font-weight="700">2</tspan>  refuse tout push avec options (-o)</text>
+  <text class="sv-t" x="214" y="176"><tspan font-weight="700">3</tspan>  lit la tête H (commit de base)</text>
+  <text class="sv-t" x="232" y="196">et un dépôt temporaire avec la vue de H</text>
+  <text class="sv-t" x="214" y="220"><tspan font-weight="700">4</tspan>  contrôle chaque commit : main seule,</text>
+  <text class="sv-t" x="232" y="240">droit d'écrire, aucune fusion, mêmes</text>
+  <text class="sv-t" x="232" y="260">lecteurs, noms piégés ; tout ou rien</text>
+
+  <!-- 5 -->
+  <text class="sv-t" x="392" y="302"><tspan font-weight="700">5</tspan>  adresse épinglée sur H</text>
+  <line class="ar" x1="375" y1="312" x2="678" y2="312" marker-end="url(#m5)"/>
+  <text class="sv-m" x="392" y="330">vers refs/heads/main</text>
+
+  <!-- 6 -->
+  <rect class="box-ok" x="590" y="342" width="180" height="134" rx="8"/>
+  <text class="sv-s" x="602" y="364"><tspan font-weight="700">6</tspan>  reporte les commits</text>
+  <text class="sv-s" x="602" y="384">dans le dépôt réel :</text>
+  <text class="sv-s" x="602" y="404">contenu caché remis,</text>
+  <text class="sv-s" x="602" y="424">H pour parent ;</text>
+  <text class="sv-s" x="602" y="444">refuse si main a bougé</text>
+  <text class="sv-s" x="602" y="464">depuis H</text>
+
+  <!-- 7 -->
+  <text class="sv-t" x="694" y="498"><tspan font-weight="700">7</tspan>  écrit main</text>
+  <line class="ar" x1="680" y1="508" x2="868" y2="508" marker-end="url(#m5)"/>
+  <rect class="box-ext" x="805" y="520" width="130" height="40" rx="6"/>
+  <text class="sv-s" x="870" y="545" text-anchor="middle">main avance</text>
+
+  <!-- 8 -->
+  <text class="sv-t" x="392" y="576"><tspan font-weight="700">8</tspan>  relit la tête de main : le push est-il écrit ?</text>
+  <line class="ar" x1="375" y1="584" x2="868" y2="584" marker-end="url(#m5)"/>
+
+  <!-- 9 -->
+  <text class="sv-t" x="110" y="608"><tspan font-weight="700">9</tspan>  accepté, ou refusé</text>
+  <line class="ar" x1="375" y1="618" x2="97" y2="618" marker-end="url(#m5)"/>
+</svg>
+<figcaption>À retenir : josh sait reporter un push dans le dépôt réel, mais ne contrôle rien ; tout le contrôle est à la passerelle, et ce montage n'est pas encore prouvé.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li>La personne pousse les commits faits sur sa vue, avec les chemins réels : les filtres ne déplacent jamais de chemin, le contrôle peut donc se faire sur la vue (§3, « Push », point 6).</li>
+  <li>Un push avec options (<code>-o …</code>) est refusé : josh exécute <code>-o force</code>, qui efface des commits cachés (18), et <code>-o base=…</code>, qui crée une branche (16) (§4, D21).</li>
+  <li>La passerelle lit la tête H, le « commit de base », et prépare un dépôt temporaire propre à ce push, contenant la vue de H, supprimé à la fin (§3, « Push », point 2).</li>
+  <li>Elle y reçoit le push avec <code>git receive-pack</code> (le programme Git qui reçoit un push) et un contrôle avant acceptation (<code>pre-receive</code>) : <code>main</code> seule, rôle suffisant sur chaque chemin, aucune fusion, mêmes lecteurs pour tous les chemins d'un commit, aucun nom proche d'un chemin caché. Tout ou rien (§3, point 3 ; §4, D9 à D11, D17).</li>
+  <li>Elle transmet à josh par l'adresse épinglée sur H, vers <code>refs/heads/main</code> (§3, point 4 ; §4, D20).</li>
+  <li>josh réécrit les commits pour le dépôt réel, en remettant le contenu caché, avec H pour parent ; il refuse si <code>main</code> a bougé depuis H, que le commit ajouté soit visible ou caché (18, 20). Un push par la vue arrive au bon chemin et laisse le reste intact (04, 07).</li>
+  <li>GitHub reçoit l'écriture. Une règle de branche y réserve l'écriture sur <code>main</code> à la seule passerelle (§4, D30 ; §10, prérequis 1).</li>
+  <li>La passerelle relit la tête de <code>main</code> : josh peut annoncer un échec pour un push qu'il a pourtant écrit (19 ; §4, D22).</li>
+  <li>Elle répond au poste ; un refus garde le même code et le même message pour toute écriture non autorisée (§4, D17, D24).</li>
+</ol>
+
+<p class="gap"><strong>Pas encore prouvé</strong> : tout le montage de la passerelle (étapes 2 à 5, 8 et 9) est la tâche 1 de <code>tasks.md</code>, condition pour continuer. Repli prévu si l'envoi à josh par l'adresse épinglée échoue : obtenir de josh les commits reconstruits et les pousser soi-même à GitHub, avec une garde sur la tête (§3, « Push », point 4).</p>
+
+<!-- ============================ TABLEAUX ============================ -->
+<h2>Les briques d'un filtre</h2>
+<p>Seulement des formes vérifiées sur josh-proxy <code>r26.08.28</code> (tableau de §7, « Formes de filtre et d'adresse vérifiées »).</p>
+<table>
+  <thead><tr><th>Forme</th><th>Ce qu'elle veut dire</th><th>Où elle sert</th><th>Preuve</th></tr></thead>
+  <tbody>
+    <tr><td><code>::dev/</code></td><td>garder ce dossier</td><td>vue d'un seul dossier (agent)</td><td>01</td></tr>
+    <tr><td><code>::dev/choix-tech.md</code></td><td>garder ce fichier</td><td>composition d'une vue</td><td>02</td></tr>
+    <tr><td><code>:[::company-brain/,::dev/]</code></td><td>réunir plusieurs chemins</td><td>vue de plusieurs dossiers</td><td>02, 03</td></tr>
+    <tr><td><code>:exclude[::rh/direction]</code></td><td>tout sauf ces chemins</td><td>personne qui lit la racine ; un nouveau dossier à la racine apparaît sans changer le filtre</td><td>14, 17, 20</td></tr>
+    <tr><td><code>:[::rh/]:exclude[::rh/direction]</code></td><td>un dossier, moins un sous-dossier</td><td>sous-dossier fermé dans un dossier lu</td><td>02, 20</td></tr>
+    <tr><td><code>:exclude[:[::rh]:exclude[::rh/public/]]</code></td><td>tout sauf <code>rh</code>, mais garder <code>rh/public/</code></td><td>dossier ouvert dans un dossier fermé</td><td>15, 20</td></tr>
+    <tr><td><code>:rev(&lt;G:F0,_:F1)</code></td><td>F0 pour les commits antérieurs à G, F1 pour les autres</td><td>coupure dans le temps à chaque changement de droit ou déplacement</td><td>06, 07, 21</td></tr>
+    <tr><td><code>empty</code></td><td>ne rien garder</td><td>période sans aucun accès : <code>:rev(&lt;G:empty,_:F)</code></td><td>13</td></tr>
+    <tr><td><code>nop</code></td><td>ne rien changer</td><td>période où tout est lu : <code>:rev(&lt;G:exclude[::d],_:nop)</code></td><td>14, 20</td></tr>
+    <tr><td><code>:~(history="no-splice")[…]</code></td><td>ne pas recoller l'historique d'avant une borne</td><td>toujours autour de <code>:rev</code></td><td>06, 13</td></tr>
+    <tr><td><code>:exclude[::rh/direction,::dev/secret.md]</code> dans la période avant C</td><td>masquer l'ancien chemin d'un fichier déplacé</td><td>fichier déplacé au commit C vers un dossier fermé</td><td>21</td></tr>
+    <tr><td><code>…/dépôt.git@&lt;H en 40 caractères&gt;&lt;filtre&gt;.git</code></td><td>adresse épinglée : la vue du commit H, même si <code>main</code> a avancé</td><td>toute lecture et toute écriture de la passerelle</td><td>18, 20</td></tr>
+  </tbody>
+</table>
+
+<h2>Les pièges</h2>
+<p>Formes interdites ou trompeuses (§7, « Formes interdites » ; §4, D23).</p>
+<table>
+  <thead><tr><th>Piège</th><th>Conséquence constatée</th><th>Preuve</th></tr></thead>
+  <tbody>
+    <tr><td><code>:pin[…]</code></td><td>josh renvoie le dépôt complet, non filtré</td><td>06</td></tr>
+    <tr><td><code>:rev</code> placé dans une composition <code>:[…, :rev(…)]</code></td><td>josh ne filtre pas : dépôt vide</td><td>06</td></tr>
+    <tr><td><code>:rev</code> sans <code>history="no-splice"</code></td><td>l'historique antérieur à l'octroi est recollé : contenu et messages fuient</td><td>06, 13</td></tr>
+    <tr><td>toutes les périodes d'accès écrites dans <code>:rev</code></td><td>une ancienne période, révoquée depuis, reste visible</td><td>13</td></tr>
+    <tr><td>bornes de <code>:rev</code> hors de l'ordre de l'historique</td><td>le masquage d'un fichier déplacé saute, ou un dossier redevient visible avant son octroi</td><td>21</td></tr>
+    <tr><td>chemin caché avec barre finale : <code>:exclude[::rh/direction/]</code></td><td>un fichier poussé nommé <code>rh/direction</code> écrase le dossier caché dans GitHub</td><td>17, 20</td></tr>
+    <tr><td>inclusion sans barre finale autour d'une exclusion : <code>:[::rh]:exclude[::rh/direction]</code></td><td>même écrasement du contenu caché</td><td>20</td></tr>
+    <tr><td><code>&lt;=G</code> ; <code>::[]</code></td><td>refusés par josh</td><td>06 ; 13</td></tr>
+    <tr><td>adresse sans épinglage</td><td>josh sert toutes les branches et étiquettes ; une branche non fusionnée échappe à la coupure dans le temps</td><td>16</td></tr>
+  </tbody>
+</table>
+
+<h2>Ce que la passerelle doit faire que josh ne fait pas</h2>
+<ul class="steps">
+  <li><strong>Imposer le filtre.</strong> josh prend le filtre dans l'adresse : il ne doit jamais être joignable, et la passerelle répond 404 (introuvable) à toute adresse qui contient une syntaxe de filtre (10 ; exigence « Adresse unique du dépôt »).</li>
+  <li><strong>Contrôler le push avant josh.</strong> josh ignore en silence un push hors de la vue (05), accepte une autre branche que <code>main</code> (16), laisse un fichier écraser un dossier caché selon l'écriture du filtre (17, 20), et exécute <code>-o force</code> (18) (§4, D2, D21).</li>
+  <li><strong>N'annoncer que <code>main</code>.</strong> À travers une vue, josh sert toutes les branches et étiquettes (16).</li>
+  <li><strong>Refuser les objets demandés par leur identifiant.</strong> Tel que livré, josh donne n'importe quel objet caché si on connaît son identifiant ; trois réglages Git sont remis à faux au lancement (12 ; §4, D3).</li>
+  <li><strong>Relire le résultat et entretenir josh.</strong> josh peut annoncer en échec un push écrit, et tout push échoue au-delà de 32 fichiers de paquet dans sa copie interne ; la passerelle relit la tête et regroupe ces fichiers dès 20 (19 ; §3, « Entretien de josh »).</li>
+</ul>
+
+<p class="note">Sources : <code>openspec/changes/mvp-phase-1/design.md</code> (§3, §4, §7, §10), <code>specs/vue-filtree/spec.md</code>, <code>specs/resolution-droits/spec.md</code>, <code>tasks.md</code>, <code>tests/phase0/</code> (README, <code>compose.yaml</code>, <code>lib/common.sh</code>, scénarios). En cas d'écart, la spécification fait foi.</p>
+
+</div>
+</body>
+</html>

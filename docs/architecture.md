@@ -78,6 +78,8 @@ Conséquence directe : **visibilité et identité sont couplées**.
 | **Store custom Postgres + S3 + daemon** | Oui | Oui (daemon custom) | **Non** (les agents perdent `git`) | **Non** (Postgres requis) |
 | **`git-acl` (1 Docker Serverless + `josh-core`)** | **Oui (à la volée)** | **Oui (`unapply` natif)** | **Oui (100 % `git`)** | **Oui (0 DB, 0 volume)** |
 
+Comment la passerelle fabrique un filtre josh à partir des fichiers de droits, expliqué en cinq schémas : [`josh-filtres.html`](josh-filtres.html).
+
 ### Ce que `josh-core` (projet `josh-project/josh`) fournit déjà
 1. **Filtrage incrémental à la volée :** projection d'un sous-ensemble de chemins en vrai graphe Git sans jamais altérer le repo maître.
 2. **Réversibilité (`unapply`) :** inversion du filtre au `git push` pour réinjecter atomiquement les commits clients dans le monorepo sur GitHub.
