@@ -1,0 +1,160 @@
+// Store en mémoire pour les tests : mêmes règles d'unicité que le schéma SQL (0001, 0002).
+import { randomUUID } from "node:crypto";
+import type { InstallationRow, RepoRecord, Store, WorkspaceRow } from "../store.ts";
+
+export type MemoryState = {
+  workspaces: WorkspaceRow[];
+  installations: InstallationRow[];
+  repos: RepoRecord[];
+  deliveries: Set<string>;
+  writes: number;
+  calls: Record<string, number>;
+};
+
+export function memoryState(): MemoryState {
+  return { workspaces: [], installations: [], repos: [], deliveries: new Set(), writes: 0, calls: {} };
+}
+
+export function memoryStore(s: MemoryState = memoryState()): Store & { state: MemoryState } {
+  const count = (name: string) => (s.calls[name] = (s.calls[name] ?? 0) + 1);
+  const write = () => s.writes++;
+  const store: Store & { state: MemoryState } = {
+    state: s,
+    async withTransaction(fn) {
+      count("withTransaction");
+      return fn(store);
+    },
+    async getWorkspaceByOrg(org) {
+      count("getWorkspaceByOrg");
+      return s.workspaces.find((w) => w.clerkOrgId === org) ?? null;
+    },
+    async upsertWorkspace(org, slug, name) {
+      write();
+      const w = s.workspaces.find((x) => x.clerkOrgId === org);
+      if (w) {
+        w.name = name;
+        return w;
+      }
+      const row = { id: randomUUID(), clerkOrgId: org, slug, name };
+      s.workspaces.push(row);
+      return row;
+    },
+    async getInstallation(id) {
+      count("getInstallation");
+      return s.installations.find((i) => i.installationId === id) ?? null;
+    },
+    async listInstallations(ws) {
+      return s.installations.filter((i) => i.workspaceId === ws);
+    },
+    async linkInstallation(ws, inst) {
+      const existing = s.installations.find((i) => i.installationId === inst.installationId);
+      if (existing && existing.workspaceId !== ws.id) return "already_linked";
+      write();
+      if (existing) {
+        Object.assign(existing, { accountLogin: inst.accountLogin, repositorySelection: inst.repositorySelection, htmlUrl: inst.htmlUrl, status: "active" });
+      } else {
+        s.installations.push({
+          installationId: inst.installationId,
+          workspaceId: ws.id,
+          clerkOrgId: ws.clerkOrgId,
+          accountId: inst.accountId,
+          accountLogin: inst.accountLogin,
+          accountType: inst.accountType,
+          repositorySelection: inst.repositorySelection,
+          htmlUrl: inst.htmlUrl,
+          status: "active",
+          lastSyncedAt: null,
+          lastSyncError: null,
+        });
+      }
+      return "ok";
+    },
+    async updateInstallation(id, f) {
+      write();
+      const i = s.installations.find((x) => x.installationId === id);
+      if (i) Object.assign(i, Object.fromEntries(Object.entries(f).filter(([, v]) => v !== undefined)));
+    },
+    async setSyncResult(id, error) {
+      write();
+      const i = s.installations.find((x) => x.installationId === id);
+      if (i) Object.assign(i, { lastSyncedAt: new Date().toISOString(), lastSyncError: error });
+    },
+    async markInstallationDeleted(id) {
+      write();
+      s.repos = s.repos.filter((r) => r.installationId !== id);
+      const i = s.installations.find((x) => x.installationId === id);
+      if (i) i.status = "deleted";
+    },
+    async detachInstallation(id) {
+      write();
+      s.repos = s.repos.filter((r) => r.installationId !== id);
+      s.installations = s.installations.filter((x) => x.installationId !== id);
+    },
+    async listRepos(id) {
+      return s.repos.filter((r) => r.installationId === id);
+    },
+    async listWorkspaceRepos(ws) {
+      return s.repos.filter((r) => r.workspaceId === ws);
+    },
+    async getRepo(id) {
+      return s.repos.find((r) => r.id === id) ?? null;
+    },
+    async upsertRepo(inst, repo, enabledIfNew) {
+      if (s.repos.some((r) => r.githubRepo === repo.githubRepo && r.githubRepoId !== repo.githubRepoId)) return "conflict";
+      const byId = s.repos.find((r) => r.githubRepoId === repo.githubRepoId);
+      if (byId && byId.installationId !== inst.installationId) return "conflict";
+      write();
+      if (byId) Object.assign(byId, { githubRepo: repo.githubRepo, defaultBranch: repo.defaultBranch, private: repo.private });
+      else
+        s.repos.push({
+          id: randomUUID(),
+          workspaceId: inst.workspaceId,
+          installationId: inst.installationId,
+          githubRepo: repo.githubRepo,
+          githubRepoId: repo.githubRepoId,
+          defaultBranch: repo.defaultBranch,
+          private: repo.private,
+          enabled: enabledIfNew,
+        });
+      return "ok";
+    },
+    async deleteRepos(ids) {
+      write();
+      s.repos = s.repos.filter((r) => !ids.includes(r.id));
+    },
+    async setRepoEnabled(id, enabled) {
+      write();
+      const r = s.repos.find((x) => x.id === id);
+      if (r) r.enabled = enabled;
+    },
+    async recordDelivery(id) {
+      if (s.deliveries.has(id)) return false;
+      s.deliveries.add(id);
+      return true;
+    },
+  };
+  return store;
+}
+
+/** Faux `fetch` : routeur par « MÉTHODE chemin » (chemin sans origine, requête comprise). */
+export type FakeRoute = (req: { method: string; path: string; headers: Record<string, string>; body: string | null }) => {
+  status: number;
+  body?: unknown;
+  headers?: Record<string, string>;
+} | Promise<{ status: number; body?: unknown; headers?: Record<string, string> }>;
+
+export function fakeFetch(routes: Record<string, FakeRoute>, log: { method: string; path: string; body: string | null; headers: Record<string, string> }[] = []) {
+  const fn = async (url: string, init: RequestInit = {}) => {
+    const u = new URL(url);
+    const method = (init.method ?? "GET").toUpperCase();
+    const path = u.pathname + u.search;
+    const headers = Object.fromEntries(new Headers(init.headers).entries());
+    const body = typeof init.body === "string" ? init.body : null;
+    log.push({ method, path, body, headers });
+    const route = routes[`${method} ${path}`] ?? routes[`${method} ${u.pathname}`];
+    if (!route) return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+    const r = await route({ method, path, headers, body });
+    return new Response(r.body === undefined ? null : JSON.stringify(r.body), { status: r.status, headers: r.headers });
+  };
+  return Object.assign(fn, { log });
+}

@@ -1,57 +1,116 @@
-// Résolution « utilisateur + dépôt GitHub → jeton d'accès au dépôt ».
-// Appelée uniquement par la passerelle (ClerkDbWorkspaceResolver), jamais par un navigateur.
-// Les dépendances sont injectées pour tester la logique sans Clerk ni Neon.
+// Interface interne I4 : « utilisateur Clerk + dépôt GitHub → jeton d'installation limité au dépôt ».
+// Appelée uniquement par la passerelle SaaS (gitacl-tenant-saas), jamais par un navigateur.
+// Les dépendances sont injectées pour tester la logique sans Clerk, Postgres ni GitHub.
+import { ForbiddenError } from "./errors.ts";
 
-export type Workspace = {
-  id: string;
-  clerkOrgId: string;
-  slug: string;
+/** Dépôt exposé : `enabled`, d'une installation `active`, dans l'espace de travail d'une des organisations. */
+export type RepoRow = {
+  workspaceId: string;
+  workspaceSlug: string;
   githubRepo: string;
-  githubAppInstallationId: number | null;
+  githubRepoId: number;
+  installationId: number;
+  defaultBranch: string;
 };
 
+export type RepoToken = { token: string; expiresAt: string };
+
 export type RepoTokenDeps = {
-  findWorkspaceByRepo(repo: string): Promise<Workspace | null>;
-  isOrgMember(clerkOrgId: string, userId: string): Promise<boolean>;
-  /** Jeton GitHub pour le dépôt ; `null` quand aucun n'est nécessaire (dépôt public). */
-  getRepoToken(ws: Workspace): Promise<string | null>;
+  /** Organisations Clerk dont l'utilisateur est membre (appelé à chaque demande valide). */
+  listUserOrgIds(userId: string): Promise<string[]>;
+  /** Une seule requête SQL, appelée à chaque demande valide, même avec une liste vide. */
+  findRepoForOrgs(repo: string, orgIds: string[]): Promise<RepoRow | null>;
+  /** Jeton d'installation limité au dépôt. Lève `ForbiddenError` (→ 403) ou une autre erreur (→ 503). */
+  getRepoToken(row: RepoRow, opts: { refresh: boolean }): Promise<RepoToken>;
+};
+
+export type RepoTokenOk = {
+  workspace_id: string;
+  workspace_slug: string;
+  repo: string;
+  branch: string;
+  token: string;
+  expires_at: string;
 };
 
 export type RepoTokenResult =
-  | { status: 200; body: { workspace_id: string; workspace_slug: string; repo: string; token: string | null } }
+  | { status: 200; body: RepoTokenOk }
   | { status: 400; body: { error: "invalid_request"; detail: string } }
-  | { status: 403; body: { error: "forbidden" } };
+  | { status: 403; body: { error: "forbidden" } }
+  | { status: 503; body: { error: "unavailable" } };
 
 const REPO_RE = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
 const USER_RE = /^user_[A-Za-z0-9]+$/;
+export const MAX_REPO_LENGTH = 140;
 
-/** "Owner/Name", "owner/name.git", "https://github.com/owner/name" → "owner/name". */
-export function normalizeRepo(input: string): string | null {
-  let s = input.trim().toLowerCase();
-  s = s.replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, "").replace(/\/+$/, "");
-  return REPO_RE.test(s) ? s : null;
+/**
+ * `owner/name` strict (SEC-24.3) : minuscules, deux segments, aucun segment `.`/`..`,
+ * aucun segment commençant par `.` ou finissant par `.git`, 140 caractères au plus.
+ */
+export function isValidRepo(s: string): boolean {
+  if (s.length > MAX_REPO_LENGTH || !REPO_RE.test(s)) return false;
+  return s.split("/").every((seg) => seg !== "." && seg !== ".." && !seg.startsWith(".") && !seg.endsWith(".git"));
 }
 
+/** Saisie humaine : "Owner/Name", "owner/name.git", "https://github.com/owner/name" → "owner/name". */
+export function normalizeRepo(input: string): string | null {
+  let s = input.trim().toLowerCase();
+  s = s.replace(/^https?:\/\/github\.com\//, "").replace(/\/+$/, "").replace(/\.git$/, "");
+  return isValidRepo(s) ? s : null;
+}
+
+export function isValidUserId(s: unknown): s is string {
+  return typeof s === "string" && s.length <= 64 && USER_RE.test(s);
+}
+
+const FORBIDDEN = { status: 403, body: { error: "forbidden" } } as const;
+const UNAVAILABLE = { status: 503, body: { error: "unavailable" } } as const;
+
 export async function resolveRepoToken(
-  input: { user_id?: unknown; repo?: unknown },
+  input: { user_id?: unknown; repo?: unknown; refresh?: unknown },
   deps: RepoTokenDeps,
+  log: (msg: string, err?: unknown) => void = (m, e) => console.error(m, e instanceof Error ? e.message : ""),
 ): Promise<RepoTokenResult> {
-  const { user_id: userId, repo: rawRepo } = input;
-  if (typeof userId !== "string" || !USER_RE.test(userId)) {
+  const { user_id: userId, repo: rawRepo, refresh = false } = input;
+  if (!isValidUserId(userId)) {
     return { status: 400, body: { error: "invalid_request", detail: "user_id must be a Clerk user id (user_...)" } };
   }
-  const repo = typeof rawRepo === "string" ? normalizeRepo(rawRepo) : null;
-  if (!repo) {
+  const repo = typeof rawRepo === "string" ? rawRepo.toLowerCase() : "";
+  if (!isValidRepo(repo)) {
     return { status: 400, body: { error: "invalid_request", detail: "repo must be 'owner/name'" } };
   }
-
-  // Dépôt inconnu et utilisateur non membre renvoient la même réponse :
-  // l'appelant ne doit pas pouvoir sonder quels dépôts sont enregistrés.
-  const ws = await deps.findWorkspaceByRepo(repo);
-  if (!ws || !(await deps.isOrgMember(ws.clerkOrgId, userId))) {
-    return { status: 403, body: { error: "forbidden" } };
+  if (typeof refresh !== "boolean") {
+    return { status: 400, body: { error: "invalid_request", detail: "refresh must be a boolean" } };
   }
 
-  const token = await deps.getRepoToken(ws);
-  return { status: 200, body: { workspace_id: ws.id, workspace_slug: ws.slug, repo, token } };
+  // Coût constant : Clerk puis Postgres sont toujours appelés une fois, quel que soit le cas.
+  // Dépôt inconnu, désactivé, installation suspendue ou non-membre donnent la même réponse.
+  let row: RepoRow | null;
+  try {
+    const orgIds = await deps.listUserOrgIds(userId);
+    row = await deps.findRepoForOrgs(repo, orgIds);
+  } catch (err) {
+    log("repo-token: clerk/postgres indisponible", err);
+    return UNAVAILABLE;
+  }
+  if (!row) return FORBIDDEN;
+
+  try {
+    const t = await deps.getRepoToken(row, { refresh });
+    return {
+      status: 200,
+      body: {
+        workspace_id: row.workspaceId,
+        workspace_slug: row.workspaceSlug,
+        repo,
+        branch: row.defaultBranch,
+        token: t.token,
+        expires_at: t.expiresAt,
+      },
+    };
+  } catch (err) {
+    if (err instanceof ForbiddenError || (err as Error)?.name === "ForbiddenError") return FORBIDDEN;
+    log("repo-token: github indisponible", err);
+    return UNAVAILABLE;
+  }
 }

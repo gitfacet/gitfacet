@@ -1,0 +1,130 @@
+// Route interne POST /api/internal/repo-token : secret (E1), corps (E2), interface I4.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { checkInternalSecret, handleRepoTokenRequest, resetInternalWarning } from "./internal-api.ts";
+import { createTokenProvider } from "./github-app.ts";
+import { generateKeyPairSync } from "node:crypto";
+import type { RepoRow, RepoTokenDeps } from "./repo-token.ts";
+
+const SECRET = "test-secret-0123456789abcdef0123456789";
+const OLD = "old-secret-0123456789abcdef0123456789ab";
+const ENV = { current: SECRET };
+const ROW: RepoRow = { workspaceId: "ws-uuid", workspaceSlug: "acme", githubRepo: "acme/docs", githubRepoId: 42, installationId: 7, defaultBranch: "main" };
+
+const deps: RepoTokenDeps = {
+  listUserOrgIds: async (u) => (u === "user_alice" ? ["org_acme"] : []),
+  findRepoForOrgs: async (repo, orgs) => (repo === "acme/docs" && orgs.includes("org_acme") ? ROW : null),
+  getRepoToken: async () => ({ token: "ghs_TESTTOKEN", expiresAt: "2026-12-09T15:04:05Z" }),
+};
+
+function req(body: unknown, headers: Record<string, string> = {}): Request {
+  return new Request("http://web.railway.internal:3000/api/internal/repo-token", {
+    method: "POST",
+    headers: { authorization: `Bearer ${SECRET}`, "content-type": "application/json", ...headers },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+test("secret : absent, faux, préfixe, trop court → refus ; courant et précédent acceptés", () => {
+  const quiet = () => {};
+  assert.equal(checkInternalSecret(null, ENV, quiet), false);
+  assert.equal(checkInternalSecret("Bearer nope", ENV, quiet), false);
+  assert.equal(checkInternalSecret(`Bearer ${SECRET.slice(0, -1)}`, ENV, quiet), false);
+  assert.equal(checkInternalSecret(`Bearer ${SECRET}x`, ENV, quiet), false);
+  assert.equal(checkInternalSecret(`Bearer ${SECRET}`, ENV, quiet), true);
+  assert.equal(checkInternalSecret(`Bearer ${OLD}`, { current: SECRET, previous: OLD }, quiet), true);
+  assert.equal(checkInternalSecret(`Bearer short`, { current: SECRET, previous: "short" }, quiet), false);
+});
+
+test("secret de moins de 32 caractères : route désactivée, une seule ligne d'erreur", () => {
+  resetInternalWarning();
+  const lines: string[] = [];
+  const short = "x".repeat(31);
+  assert.equal(checkInternalSecret(`Bearer ${short}`, { current: short }, (m) => lines.push(m)), false);
+  assert.equal(checkInternalSecret(`Bearer ${short}`, { current: short }, (m) => lines.push(m)), false);
+  assert.equal(lines.length, 1);
+  assert.ok(!lines[0].includes(short));
+});
+
+test("401 sans secret ou secret faux, corps exact", async () => {
+  for (const auth of [undefined, "Bearer wrong", `Basic ${SECRET}`]) {
+    const r = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }, auth ? { authorization: auth } : { authorization: "" }), deps, ENV);
+    assert.equal(r.status, 401);
+    assert.deepEqual(await r.json(), { error: "unauthorized" });
+    assert.equal(r.headers.get("cache-control"), "no-store");
+  }
+});
+
+test("200 : champs exacts et Cache-Control: no-store", async () => {
+  const r = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs", refresh: false }), deps, ENV);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await r.json(), {
+    workspace_id: "ws-uuid",
+    workspace_slug: "acme",
+    repo: "acme/docs",
+    branch: "main",
+    token: "ghs_TESTTOKEN",
+    expires_at: "2026-12-09T15:04:05Z",
+  });
+});
+
+test("400 : Content-Type autre que JSON, corps > 4 Kio, JSON invalide, entrées mal formées", async () => {
+  const bad = [
+    req({ user_id: "user_alice", repo: "acme/docs" }, { "content-type": "text/plain" }),
+    req({ user_id: "user_alice", repo: "acme/docs", pad: "x".repeat(5000) }),
+    req("{not json"),
+    req([1, 2]),
+    req({ user_id: "alice", repo: "acme/docs" }),
+    req({ user_id: "user_alice", repo: "acme/.." }),
+  ];
+  for (const r of bad) {
+    const res = await handleRepoTokenRequest(r, deps, ENV);
+    assert.equal(res.status, 400);
+    assert.equal(((await res.json()) as { error: string }).error, "invalid_request");
+  }
+  const ok = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }, { "content-type": "application/json; charset=utf-8" }), deps, ENV);
+  assert.equal(ok.status, 200);
+});
+
+test("403 identique pour les quatre refus ; 503 si une dépendance échoue", async () => {
+  const bodies = new Set<string>();
+  for (const [user, repo] of [
+    ["user_alice", "acme/other"],
+    ["user_mallory", "acme/docs"],
+  ]) {
+    const r = await handleRepoTokenRequest(req({ user_id: user, repo }), deps, ENV);
+    assert.equal(r.status, 403);
+    bodies.add(await r.text());
+  }
+  assert.deepEqual([...bodies], ['{"error":"forbidden"}']);
+  const down = await handleRepoTokenRequest(
+    req({ user_id: "user_alice", repo: "acme/docs" }),
+    { ...deps, listUserOrgIds: async () => Promise.reject(new Error("clerk down")) },
+    ENV,
+  );
+  assert.equal(down.status, 503);
+  assert.deepEqual(await down.json(), { error: "unavailable" });
+});
+
+test("refresh: true contourne le cache des jetons d'installation", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  let n = 0;
+  const provider = createTokenProvider({
+    appId: "1",
+    privateKey: () => privateKey,
+    client: {
+      createInstallationToken: async () => ({ token: `ghs_T${++n}`, expires_at: new Date(Date.now() + 3600_000).toISOString() }),
+      getInstallation: async () => null,
+      listInstallationRepos: async () => [],
+    },
+  });
+  const d: RepoTokenDeps = { ...deps, getRepoToken: (row, o) => provider.repoToken(row, o) };
+  const t1 = await (await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }), d, ENV)).json();
+  const t2 = await (await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }), d, ENV)).json();
+  const t3 = await (await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs", refresh: true }), d, ENV)).json();
+  assert.equal(t1.token, "ghs_T1");
+  assert.equal(t2.token, "ghs_T1");
+  assert.equal(t3.token, "ghs_T2");
+  assert.equal(n, 2);
+});
