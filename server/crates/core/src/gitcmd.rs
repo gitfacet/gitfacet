@@ -32,6 +32,7 @@ const KEPT_ENV: &[&str] = &["PATH", "HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 /// Réglages imposés à chaque commande (`GIT_CONFIG_COUNT`).
 const HARDENED: &[(&str, &str)] = &[
     ("gc.auto", "0"),
+    ("core.fsmonitor", "false"),
     ("core.hooksPath", "/dev/null"),
     ("receive.autogc", "false"),
     ("http.followRedirects", "false"),
@@ -182,6 +183,7 @@ mod tests {
             "http.followRedirects",
             "protocol.file.allow",
             "core.hooksPath",
+            "core.fsmonitor",
             "http.extraHeader",
         ] {
             assert!(keys.iter().any(|x| x == k), "{k}");
