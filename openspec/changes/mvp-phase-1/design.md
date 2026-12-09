@@ -62,11 +62,13 @@ Vocabulaire utilisé ici : le **dépôt amont** est le dépôt GitHub qui fait f
 
 **Push** (moyens établis au niveau de josh ; montage dans la passerelle à construire et à prouver, tâche 1) :
 1. La passerelle refuse un push qui porte des options (`-o …`) : elle n'annonce pas cette possibilité au client et n'en transmet jamais à josh, qui exécute `-o force` (écriture forcée qui efface des commits cachés) et `-o base=…` (création de branche) (scénarios 16 et 18).
-2. Elle lit la tête H (commit de base) et prépare un dépôt temporaire qui contient la vue de la personne pour H. Ce dépôt est propre au push (dossier à part, accessible au seul processus de la passerelle, aucun objet partagé avec un autre push) et supprimé à la fin quel que soit le résultat. Sur Cloud Run, `/tmp` est en mémoire : chaque dépôt temporaire consomme la mémoire de l'instance.
+2. Elle lit la tête H (commit de base) et prépare un dépôt temporaire qui contient la vue de la personne pour H. Ce dépôt est propre au push (dossier à part, accessible au seul processus de la passerelle, aucun objet partagé avec un autre push) et supprimé à la fin quel que soit le résultat. Sur Cloud Run, `/tmp` est en mémoire : chaque dépôt temporaire consomme la mémoire de l'instance. Un push pouvant atteindre 2 Gio, limite de GitHub (D26), la mémoire et le dossier temporaire de l'instance doivent être dimensionnés pour le recevoir (tâche 7.7, prérequis de déploiement n° 7).
 3. Elle y fait tourner `git receive-pack` (le programme Git qui reçoit un push) avec un contrôle préalable (`pre-receive`) qui applique la capacité `controle-push` à chaque nouveau commit : seule `refs/heads/main` est acceptée (josh accepterait une autre branche, scénario 16), et un chemin poussé qui est, contient ou est contenu dans un chemin caché est refusé (josh peut écraser un dossier caché, scénario 17).
 4. Si tout passe, elle pousse les commits vers `refs/heads/main` de josh par l'adresse épinglée sur H : josh les écrit avec H pour parent, et refuse si `main` a bougé depuis H, que le commit ajouté soit visible ou caché (scénario 18). Repli si ce montage échoue : obtenir de josh les commits amont reconstruits et les pousser soi-même vers GitHub avec une garde sur la tête.
 5. Elle relit la tête de `main` du dépôt amont pour déterminer le résultat annoncé au client : josh peut déclarer en échec un push qu'il a écrit (scénario 19).
 6. Les filtres utilisés ne déplacent jamais les chemins : les chemins de la vue sont les vrais chemins, le contrôle peut se faire sur la vue.
+
+**Taille d'un push** (D26) : la passerelle compte les octets du paquet pendant la réception et n'en stocke aucun au-delà de 2 Gio (exigence de la capacité `controle-push`). **Objectif**, pas encore exigence faute de preuve : refuser le plus tôt possible, dès la taille annoncée par la requête quand elle dépasse le seuil, ou dès le franchissement du seuil, sans attendre la fin de la réception. Reste à vérifier que `git push` affiche alors le message de refus au lieu d'une connexion coupée (tâche 7.7). Le seuil s'applique au paquet reçu du client ; josh reconstruit les commits avant de les envoyer à GitHub, dont la mesure peut donc différer légèrement : au voisinage du seuil, GitHub peut encore refuser, et la personne reçoit alors le refus `amont` (tâche 7.8).
 
 **Entretien de josh** : josh-proxy `r26.08.28` ajoute un fichier de paquet par clone et deux par push dans son dépôt interne ; au-delà de 32, tout push échoue (le 17e push après un démarrage à vide, à 34 paquets), et l'option `--gc` de josh ne regroupe qu'au démarrage puis toutes les 60 minutes (scénario 19). La passerelle lance dès 20 paquets, avec une marge sous la limite, en tant qu'utilisateur de josh et sous un verrou qui l'empêche de coïncider avec la transmission d'un push, la commande vérifiée à chaud (1 paquet ensuite, mêmes identifiants de vue, pushs rétablis, clones simultanés sans erreur). Le regroupement à chaud n'est prouvé que pendant des clones, pas pendant des pushs : d'où le verrou, et le test de pushs simultanés (tâche 7.5).
 
@@ -106,6 +108,27 @@ La variable déclare le miroir de josh comme réserve d'objets ; sans elle, un r
 | D21 | Un push qui porte des options (`-o …`) est **refusé**, pas débarrassé de ses options : la passerelle n'annonce pas cette possibilité, `git` refuse donc lui-même avant d'envoyer | retirer les options et continuer | une option acceptée puis ignorée trompe la personne (même principe que D5) ; josh exécute `-o force` et `-o base` (scénarios 16, 18) |
 | D22 | Résultat du push déterminé en relisant la tête amont | se fier au code de retour de josh | josh peut déclarer en échec un push qu'il a écrit (scénario 19) |
 | D23 | Un chemin caché (celui qu'une exclusion retire) s'écrit sans barre finale, un chemin visible (inclusion, ré-inclusion) avec : `:exclude[::d]`, `:[::a/]:exclude[::a/d]`, `:exclude[:[::d]:exclude[::d/ouvert/]]` | barre finale partout, ou nulle part | mêmes vues et mêmes identifiants dans tous les cas (scénario 20), mais josh accepte un fichier poussé au nom `d` et écrase le contenu caché de `d` si `d` porte une barre finale dans une exclusion (scénarios 17, 20) ou si l'inclusion qui contient l'exclusion n'en porte pas (`:[::a]:exclude[::a/d]`, scénario 20) ; la passerelle refuse de toute façon ce fichier (capacité `controle-push`) |
+| D26 | **Limites calquées sur celles de GitHub — tranché par Antoine le 9/12/2026** (ancienne question T5). La passerelle applique les seuils de refus de GitHub, ni plus stricts ni plus larges, en les vérifiant elle-même avant toute écriture ; elle n'impose aucun plafond propre (ni nombre de dossiers à droits propres, ni nombre de périodes) ; les seuils d'avertissement et les recommandations de GitHub ne sont pas reproduits au MVP. Détail : tableau « Limites retenues » ci-dessous | push de 50 Mo, 100 dossiers à droits propres pour toute la vie du dépôt, 50 périodes par personne, valeurs propres au produit | la passerelle ne doit pas être plus restrictive que GitHub ; et sans contrôle propre, un fichier trop gros pour GitHub donnerait le refus `amont`, au message fixe (D24), incompréhensible pour la personne |
+
+### Limites retenues (D26)
+
+Unités de la documentation de GitHub : 1 Mio (mébioctet) = 1 048 576 octets ; 1 Gio (gibioctet) = 1 024 Mio ; 1 Mo = 1 000 000 octets. Relevé du 9/12/2026.
+
+| Limite | Valeur chez GitHub | Bloquant chez GitHub | Appliquée par la passerelle | Page GitHub |
+|---|---|---|---|---|
+| Taille d'un fichier | refus au-delà de 100 Mio | oui | **oui** : code `fichier-trop-gros` | https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github |
+| Taille d'un fichier : avertissement | au-delà de 50 Mio | non (avertissement) | non | https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github |
+| Taille d'un objet Git (fichier, liste de dossier, commit) | 1 Mo recommandé ; refus au-delà de 100 Mo | oui au-delà de 100 Mo | **oui pour les fichiers** (seuil de 100 Mio de la page des gros fichiers) ; une liste de dossier ou un commit de cette taille n'est pas contrôlé : GitHub le refuse, d'où le refus `amont` | https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits |
+| Taille d'un push | 2 Gio (« 2GB » sur la page des limites) | oui | **oui** : code `push-trop-gros` | https://docs.github.com/en/get-started/using-git/troubleshooting-the-2-gb-push-limit ; https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits |
+| Fichier ajouté par le navigateur | 25 Mio | oui, dans l'interface web seulement | sans objet (pas d'interface d'écriture web) | https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github |
+| Taille du dépôt | moins de 1 Go idéalement, moins de 5 Go fortement recommandé ; 10 Go sur disque recommandé au plus | non | non | https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github ; https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits |
+| Entrées dans un même dossier | 3 000 | non | non | https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits |
+| Profondeur de dossiers | 50 | non | non | https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits |
+| Nombre de branches | 5 000 | non | sans objet (`main` seule) | https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits |
+| Rythme des pushs | 6 par minute et par dépôt | non | non | https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits |
+| Rythme des lectures Git | 15 par seconde et par dépôt | non | non | https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits |
+
+Les deux pages de GitHub n'emploient pas la même unité pour le fichier (100 Mio, 100 Mo) ni pour le push (2 Gio, « 2GB ») : la passerelle retient la valeur de la page dédiée (100 Mio, 2 Gio), à confirmer sur un dépôt GitHub de test (tâche 7.8). Sans plafond propre, le nombre de dossiers à droits propres et de périodes n'est borné que par ce que josh-proxy accepte : au-delà, la vue de l'identité concernée est indisponible (capacité `vue-filtree`, exigence « Vue impossible à calculer ou à servir » ; mesure : tâche 6.7).
 
 ## 5. Les 8 décisions ouvertes
 
@@ -249,7 +272,8 @@ Exemple, carole devenue directrice RH au commit G, tout le reste étant visible 
 - **Déplacer un fichier vers un dossier fermé** ne cache pas ses anciennes versions, qui restent à leur ancien chemin dans la vue de leurs lecteurs. Le déplacement doit en outre se faire en deux commits (suppression, puis ajout) : en un seul, le contrôle des mêmes lecteurs le refuse. Conduite à tenir : placer un contenu confidentiel dans un dossier fermé dès sa création ; sinon considérer qu'il est connu des anciens lecteurs.
 - **Nom caché devinable par qui écrit dans le dossier** : claire, `write` sur `rh/`, voit son push de `rh/direction/x.md` refusé et celui de `rh/zzz/x.md` accepté ; elle sait donc que `rh/direction` existe. Elle peut même tester sans rien écrire, en ajoutant au push un chemin refusé à coup sûr. C'est inhérent au contrôle des écritures ; le message, lui, ne dit ni le rôle ni si le chemin existe.
 - **Clone qui échoue sur un dépôt très actif** : si `main` change entre deux requêtes d'un même clone, le clone est refusé et doit être relancé (section 3).
-- **Plafond de 100 dossiers à droits propres** : il compte tout l'historique, ne diminue jamais, et un dépassement fait hors passerelle coupe le service jusqu'à une version du produit qui relève la valeur (question T5).
+- **Taille du filtre** : aucun plafond fixe de dossiers à droits propres ni de périodes (D26). Le plafond technique de josh-proxy reste à mesurer (tâche 6.7) et sera consigné ici ; au-delà, la vue de l'identité concernée est indisponible (HTTP 503), jamais élargie.
+- **Fichier de plus de 100 Mio** : impossible à stocker, comme sur GitHub sans Git LFS (D26).
 - **Restreindre un dossier ouvert à `@all`** réécrit l'historique dans le clone de chaque personne qui le lisait (mise à jour forcée).
 - **Groupe inconnu** : le refus `groupe inconnu « x »` permet à un admin de dossier de tester l'existence d'un groupe. Sans effet pour un humain, qui lit `.org/` ; un agent admin d'un dossier pourrait l'utiliser.
 - **Clone partiel et clone superficiel** (scénario 12) : `git clone --filter=blob:none` (ne télécharger les contenus qu'à la demande) n'est pas pris en charge, le serveur l'ignore et fait un clone complet de la vue ; `git clone --depth=1` (seulement le dernier commit) fonctionne.
@@ -272,7 +296,7 @@ Le contrôle du push le calcule dans l'état des droits produit par le commit co
 | 6 | Filtre imposé par le serveur | **dans le MVP** | adresse unique, 404 pour toute syntaxe de filtre ; josh-proxy jamais exposé |
 | 7 | Pas d'entrée `files:` orpheline | **sans objet** | `files:` refusé |
 
-Contrôles ajoutés : branche `main` seule, avance rapide, historique linéaire, écriture sur la tête contrôlée (adresse épinglée), options de push refusées, refus unique `non-autorise` et un seul motif par chemin, chemins piégés (nom d'un chemin caché, casse, forme Unicode, liens symboliques, sous-modules), taille d'un push, tout ou rien, refus explicite du dépôt amont, résultat relu dans le dépôt amont.
+Contrôles ajoutés : branche `main` seule, avance rapide, historique linéaire, écriture sur la tête contrôlée (adresse épinglée), options de push refusées, refus unique `non-autorise` et un seul motif par chemin, chemins piégés (nom d'un chemin caché, casse, forme Unicode, liens symboliques, sous-modules), taille d'un fichier et d'un push aux seuils de GitHub (D26), tout ou rien, refus explicite du dépôt amont, résultat relu dans le dépôt amont.
 
 ## 10. Prérequis de déploiement
 
@@ -284,6 +308,7 @@ Ces points ne dépendent pas du produit ; sans eux, ses garanties ne tiennent pa
 4. **Client OAuth web Google** (application déclarée chez Google pour la connexion) avec l'adresse de retour `PUBLIC_URL/auth/callback`.
 5. **Comptes de service des agents** : dans un projet Google Cloud de l'entreprise, sans clé exportée, avec une liste nominative des personnes et services autorisés à les utiliser (quiconque peut obtenir un jeton pour le compte devient l'agent, D7) ; jeton demandé avec l'email inclus (capacité `identite`).
 6. **Aucun cache partagé** (proxy d'entreprise, réseau de diffusion) entre les clients et la passerelle qui ignorerait `Cache-Control: no-store, private`.
+7. **Mémoire et dossier temporaire de l'instance** dimensionnés pour recevoir un push de 2 Gio, limite de GitHub (D26) : la passerelle reçoit tout push dans un dépôt temporaire avant de le contrôler, et sur Cloud Run ce dossier consomme la mémoire de l'instance. Valeur à fixer après mesure (tâche 7.7).
 
 ## 11. Écarts avec les documents existants
 
@@ -291,6 +316,7 @@ Ces points ne dépendent pas du produit ; sans eux, ses garanties ne tiennent pa
 - **`docs/permissions.schema.json`** : accepte majuscules, `version: 1`, `files`, `push_mode`, `history_on_grant`, `owners` ; le MVP en est un sous-ensemble strict. Vérifier `brain/` migré contre lui est une tâche (10.2), pas une exigence.
 - **`docs/architecture.md`** : josh-proxy en processus local au lieu de `josh-core` embarqué ; la syntaxe `:rev(<=M2:empty)[::bob.md]` est refusée par josh, la forme retenue est celle de la section 7 ; `:rev` ne peut pas être dans une composition ; plus de front-end web embarqué au MVP ; la passerelle filtre elle-même la liste des références.
 - **`docs/protocol.md`** : `--filter=blob:none` n'est pas pris en charge (le serveur l'ignore) ; pas de relance automatique du push ; pas de branches distantes `feat/bob` ni de projection de branches ; la purge « déclenchée sur signal serveur » est impossible, seule la documentation de la commande de purge est livrée ; le volume d'un fetch après révocation n'est mesuré que sur un petit dépôt (4 objets) ; après un nouvel octroi, un clone d'une période antérieure doit être refait.
+- **Limites chiffrées** : les seuils de `docs/roadmap.md`, `docs/architecture.md` et `README.md` (dépôt visé < 200 Mo, cache persistant au-delà d'environ 1 Go ou 20 000 commits, délais de démarrage) sont des hypothèses de performance à mesurer, pas des limites imposées ; les seules limites imposées aux utilisateurs sont celles de GitHub (D26).
 - **`docs/roadmap.md`** : `explain`, écran admin et `files:` sortent de la phase 1 ; 6 variables obligatoires et 2 facultatives au lieu de 5 ; renommage des variables (`GITHUB_REPO` → `UPSTREAM_REPO_URL`, `GITHUB_TOKEN` → `UPSTREAM_TOKEN`, `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` → `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET`) ; **critère Go / No-Go assoupli** : les tests 2 (démarrage à froid sur Cloud Run) et 3 (concurrence) ne bloquent plus le MVP, la condition devient la tâche 1.
 - **`README.md`** : mêmes points (variables, `josh-core`, `--filter=blob:none`, interface web).
 - **`brain/company-brain/SKILL.md`** : cite `rh/grille-salaires.md` et `push_mode: pr` ; mis à jour avec la migration de `brain/`.
@@ -298,7 +324,7 @@ Ces points ne dépendent pas du produit ; sans eux, ses garanties ne tiennent pa
 
 ## 12. Questions pour la réunion
 
-Ce qui est une mesure ou une preuve à faire n'est pas une question : c'est dans `tasks.md` (montage du push : tâche 1 ; coût d'un push et démarrage à froid : 1.6 et 8.7 ; pushs simultanés : 7.5 ; clones qui échouent sur un dépôt très actif : 6.6 ; commits signés : 2.8 ; montée de version de josh : 2.9).
+Ce qui est une mesure ou une preuve à faire n'est pas une question : c'est dans `tasks.md` (montage du push : tâche 1 ; coût d'un push et démarrage à froid : 1.6 et 8.7 ; taille de filtre acceptée par josh : 6.7 ; mémoire d'un push de 2 Gio : 7.7 ; pushs simultanés : 7.5 ; clones qui échouent sur un dépôt très actif : 6.6 ; commits signés : 2.8 ; montée de version de josh : 2.9).
 
 ### À trancher en réunion
 
@@ -308,9 +334,10 @@ Ce qui est une mesure ou une preuve à faire n'est pas une question : c'est dans
 | T2 | Langage de la passerelle | Rust. Conséquence : binaire unique, voie ouverte vers `josh-core` (la bibliothèque de josh), déjà inscrit dans `brain/dev/choix-tech.md` | Go ou Node. Conséquence : plus rapide à écrire (Node a servi au banc d'identité), mais `josh-core` exigerait plus tard une réécriture | **A**, Rust |
 | T3 | État des droits invalide au milieu de l'historique (fichier cassé sur GitHub puis corrigé) | « transparent » : on y garde les droits des états valides qui l'entourent (D12). Conséquence : une faute corrigée ne coupe l'accès de personne | « aucun droit » pendant cet état. Conséquence : plus simple à coder, mais une faute corrigée réécrit l'historique chez tous les lecteurs | **A** |
 | T4 | Groupe `@all` | intégré : toute personne du domaine, sans fichier (D6). Conséquence : un nouvel arrivant voit tout l'historique des dossiers ouverts à tous | fichier `.org/groups/all.yaml` tenu à la main. Conséquence : liste en double de Google Workspace ; un arrivant oublié ne voit rien | **A** ; pour un historique coupé, utiliser un groupe explicite |
-| T5 | Limites chiffrées : push de 50 Mo, 100 dossiers à droits propres, 50 périodes d'accès par personne | les garder comme valeurs de départ. Conséquence : les 100 dossiers comptent **tout l'historique** et ne diminuent jamais : c'est un plafond à vie du dépôt ; s'il est dépassé hors passerelle, le service est coupé jusqu'à une nouvelle version du produit qui relève la valeur | relever tout de suite le plafond de dossiers (par exemple 1 000). Conséquence : moins de risque de blocage, mais performances non mesurées | **A**, en mesurant (tâches 1.6, 8.7) et en surveillant le nombre de dossiers |
 | T6 | Dépôt amont réel du premier déploiement | migrer un dépôt existant. Conséquence : son historique antérieur à la migration est invisible pour tous (D12), `.org/` compris | partir d'un dépôt neuf au lancement. Conséquence : rien d'invisible ni de trompeur ; l'ancien dépôt reste archivé à part | **désigner le dépôt en réunion** ; B si l'historique ancien n'apporte rien, puisqu'il serait invisible de toute façon. `brain/` n'est qu'un jeu de données d'exemple rangé dans ce dépôt |
 | T7 | `web/` (application Next.js publiée sur Vercel), `site/` et `examples/` | supprimer `web/` et retirer ou protéger son déploiement public, supprimer `examples/company-repo/`, mettre `site/` à jour ou le supprimer (décisions n°6 et 7, option A) | garder `web/` comme second service. Conséquence : deux déploiements, et une interface qui décrit un format différent du MVP | **A** ; le sort du déploiement Vercel est une décision d'Antoine |
+
+La question T5 (limites chiffrées) est tranchée : limites calquées sur celles de GitHub, décision D26 ; les numéros T6 et T7 sont gardés pour ne pas casser les renvois.
 
 ### À acter sans débat
 
@@ -331,8 +358,8 @@ Ce qui est une mesure ou une preuve à faire n'est pas une question : c'est dans
 
 | Capacité | Exigence | Test existant |
 |---|---|---|
-| format-permissions | Fichiers de droits reconnus ; Règles YAML communes ; Types stricts ; Champs d'un fichier .permissions ; Clés non prises en charge au MVP ; Principaux et rôles ; Groupe intégré @all ; Fichier .org/admins.yaml ; Fichiers de groupe ; Fichier .org/agents.yaml ; Nombre de dossiers à droits propres limité | à écrire (tests unitaires du validateur) |
-| format-permissions | Fichiers de droits invalides à la tête de main ; Plafond de dossiers dépassé hors passerelle | à écrire (bout en bout) |
+| format-permissions | Fichiers de droits reconnus ; Règles YAML communes ; Types stricts ; Champs d'un fichier .permissions ; Clés non prises en charge au MVP ; Principaux et rôles ; Groupe intégré @all ; Fichier .org/admins.yaml ; Fichiers de groupe ; Fichier .org/agents.yaml | à écrire (tests unitaires du validateur) |
+| format-permissions | Fichiers de droits invalides à la tête de main | à écrire (bout en bout) |
 | resolution-droits | Algorithme de résolution ; Ordre des rôles et rôle le plus fort ; Aucun accès par défaut ; Coupure de l'héritage ; Appartenance aux groupes ; Super-admins ; Droits sur les fichiers .permissions ; Droits sur .org ; Dossier sans admin local ; Ensemble des lecteurs d'un chemin | à écrire (tests unitaires sur `brain/` migré) |
 | resolution-droits | Un seul état de référence par requête ; Cache de droits indexé par la tête | à écrire (bout en bout ; fréquence des échecs : tâche 6.6) |
 | identite | Seule preuve d'identité acceptée | à écrire (jeton d'accès) |
@@ -366,7 +393,7 @@ Ce qui est une mesure ou une preuve à faire n'est pas une question : c'est dans
 | vue-filtree | Historique linéaire exigé pour la coupure | p0-06 (constat de la fuite) ; refus 503 : à écrire |
 | vue-filtree | Identifiants de commit stables | p0-09 |
 | vue-filtree | Vue vide | p0-13 (josh sert un dépôt vide, d'où le refus par la passerelle) ; refus 403 : à écrire |
-| vue-filtree | Nombre de périodes limité | à écrire |
+| vue-filtree | Vue impossible à calculer ou à servir | à écrire (plafond technique de josh : tâche 6.7) |
 | controle-push | Contrôle avant écriture | josh : p0-04, p0-07 (push à travers une vue) ; passerelle : montage, à écrire (tâche 1) |
 | controle-push | Options de push refusées | josh : p0-18 (`-o force` efface un commit caché, ou remplace tout l'historique avec un commit sans parent ; options annoncées à tout client), p0-16 (`-o base=main` crée une branche) ; passerelle : refus, à écrire |
 | controle-push | Écriture sur la tête contrôlée | josh : p0-18 (push par l'adresse épinglée accepté si `main` n'a pas bougé, refusé s'il a avancé d'un commit visible ou caché), p0-20 (même garde avec coupure dans le temps) ; passerelle : transmission par l'adresse épinglée, à écrire (tâches 1.2, 1.4) |
@@ -377,7 +404,7 @@ Ce qui est une mesure ou une preuve à faire n'est pas une question : c'est dans
 | controle-push | Noms ambigus, liens symboliques et sous-modules refusés | josh : p0-17 (lien symbolique transmis tel quel ; sous-module ignoré en silence, `.gitmodules` transmis) ; passerelle : refus, à écrire |
 | controle-push | Résultat du push relu dans le dépôt amont | josh : p0-19 (push déclaré en échec pourtant écrit) ; passerelle : relecture de la tête, à écrire |
 | controle-push | Variantes de casse d'un chemin existant refusées | josh : p0-17 (casse : dossier distinct) ; passerelle : refus, à écrire |
-| controle-push | Tout ou rien ; Un seul motif par chemin ; Dépôt temporaire isolé ; Historique linéaire ; Droits requis pour écrire ; Nom caché devinable par qui écrit dans le dossier ; Validation des fichiers de droits modifiés ; Mêmes lecteurs pour tous les chemins d'un commit ; Motif des lecteurs différents sans fuite ; Refus du dépôt amont ; Messages sans fuite ; Taille des pushs et gros fichiers ; Auteurs non contrôlés | à écrire |
+| controle-push | Tout ou rien ; Un seul motif par chemin ; Dépôt temporaire isolé ; Historique linéaire ; Droits requis pour écrire ; Nom caché devinable par qui écrit dans le dossier ; Validation des fichiers de droits modifiés ; Mêmes lecteurs pour tous les chemins d'un commit ; Motif des lecteurs différents sans fuite ; Refus du dépôt amont ; Messages sans fuite ; Taille d'un fichier limitée comme sur GitHub ; Taille d'un push limitée comme sur GitHub ; Gros fichiers et Git LFS non pris en charge ; Auteurs non contrôlés | à écrire (seuils réels de GitHub : tâche 7.8) |
 | image-deployable | josh-proxy durci | josh : p0-12 (configuration du banc) ; dans l'image : à écrire |
 | image-deployable | Entretien du dépôt interne de josh | josh : p0-19 (échec au 17e push, à 34 paquets ; regroupement à chaud vérifié, mêmes identifiants ; `repack -a -d` sans `--cruft` corrompt) ; passerelle : entretien automatique et plus de 40 pushs de suite sur une instance, à écrire (tâche 8.5) |
 | image-deployable | Regroupement jamais simultané d'un push | josh : p0-19 (regroupement à chaud pendant des clones seulement) ; pendant des pushs : à écrire (tâche 7.5) |
@@ -400,7 +427,9 @@ Ce qui est une mesure ou une preuve à faire n'est pas une question : c'est dans
 | Écriture directe sur GitHub (super-admins, intégrations) | contourne tous les contrôles : commits mixtes, fusions, fichiers invalides | prérequis de déploiement (section 10) ; fichier invalide à la tête → 503 jusqu'à correction |
 | Contenu déjà cloné après révocation | reste sur le poste | documenté ; bacs à sable jetables pour les agents |
 | Message d'un commit mixte fait hors passerelle | visible par tous les lecteurs de chaque chemin | documenté ; contrôle au push pour tout ce qui passe par la passerelle |
-| La chaîne de filtre grossit avec les octrois | opérations plus lentes pour une personne qui a reçu beaucoup de droits successifs | limite de 50 périodes ; à mesurer ; `josh-core` ensuite |
+| La chaîne de filtre grossit avec les octrois | opérations plus lentes pour une personne qui a reçu beaucoup de droits successifs ; au-delà de ce que josh accepte, vue indisponible (503) pour elle | aucun plafond fixe (D26) ; mesure (tâche 6.7) ; alerte dans le journal au-delà d'un seuil ; `josh-core` ensuite |
+| Sans plafond, un admin de dossier fait grossir le filtre de toutes les personnes en créant beaucoup de dossiers à droits propres, qui comptent pour tout l'historique | lectures plus lentes pour tous, voire vue indisponible (503) | mesure du plafond technique de josh (tâche 6.7) ; surveillance du nombre de dossiers à droits propres et de la longueur des filtres ; alerte dans le journal au-delà d'un seuil, sans refus |
+| Push de près de 2 Gio (limite de GitHub) reçu dans `/tmp`, en mémoire sur Cloud Run | instance saturée, pushs ou lectures simultanés en échec | aucun octet stocké au-delà de 2 Gio ; mémoire et dossier temporaire dimensionnés (prérequis n° 7, tâche 7.7) ; refus le plus tôt possible pendant la réception (objectif, section 3) |
 | Jeton d'identité d'une heure | friction (reconnexion toutes les heures) | page de connexion au MVP ; assistant d'identifiants juste après |
 | Jeton de service avec écriture sur tout le dépôt | une instance compromise peut tout lire et écrire | droits minimaux (un seul dépôt), jamais journalisé ni transmis, josh-proxy jamais exposé |
 | Changement de comportement de josh-proxy à une montée de version | fuite ou panne silencieuse | version épinglée par digest ; banc rejoué avec `STRICT_OBSERVATIONS=1` avant toute montée |

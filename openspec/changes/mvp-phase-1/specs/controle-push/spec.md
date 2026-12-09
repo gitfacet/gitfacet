@@ -2,9 +2,11 @@
 
 Définir les contrôles que la passerelle git-acl applique à un `git push` avant toute écriture dans le dépôt amont, le format des refus, et ce que ces contrôles ne couvrent pas. josh-proxy (le logiciel placé derrière la passerelle qui calcule les vues) ne contrôle rien avant d'écrire, ignore en silence une écriture hors de la vue (`tests/phase0/scenarios/05-…`), accepte des pushs vers d'autres branches (16), peut écraser un dossier caché (17), exécute les options de push du client (18) et peut écrire un push qu'il déclare en échec (19) : la passerelle reçoit donc le push elle-même, le contrôle entièrement, puis seulement le transmet à josh. Les numéros entre parenthèses renvoient aux scénarios `tests/phase0/scenarios/NN-…`, qui prouvent le comportement de josh seul.
 
-Termes : le « dépôt amont » est le dépôt GitHub qui fait foi. Le « commit de base » est la tête de `main` du dépôt amont lue au début de la requête HTTP qui reçoit le push (un `git push` fait deux requêtes : l'annonce des références, puis l'envoi des commits) ; tous les rôles du push y sont calculés (capacité `resolution-droits`). Un « chemin modifié » est un fichier ajouté, modifié ou supprimé par un commit par rapport à son parent ; un renommage compte comme une suppression plus un ajout. « Avance rapide » : le nouveau commit prolonge la tête actuelle sans la réécrire. Un « commit de fusion » a plusieurs parents. Un « lien symbolique » est un fichier qui pointe vers un autre chemin ; un « sous-module » est un dépôt Git inclus dans un autre. Deux noms « ne diffèrent que par la casse » quand seules les majuscules et minuscules changent (`Direction` et `direction`) ; ils « ne diffèrent que par la forme Unicode » quand un même caractère accentué est encodé de deux façons (`é` en un seul caractère, ou `e` suivi d'un accent). Sur un poste qui ne distingue pas la casse (macOS et Windows par défaut) ou qui unifie les encodages, ces deux noms désignent le même fichier.
+Termes : le « paquet » d'un push est l'ensemble compressé des objets que `git` envoie. Le « dépôt amont » est le dépôt GitHub qui fait foi. Le « commit de base » est la tête de `main` du dépôt amont lue au début de la requête HTTP qui reçoit le push (un `git push` fait deux requêtes : l'annonce des références, puis l'envoi des commits) ; tous les rôles du push y sont calculés (capacité `resolution-droits`). Un « chemin modifié » est un fichier ajouté, modifié ou supprimé par un commit par rapport à son parent ; un renommage compte comme une suppression plus un ajout. « Avance rapide » : le nouveau commit prolonge la tête actuelle sans la réécrire. Un « commit de fusion » a plusieurs parents. Un « lien symbolique » est un fichier qui pointe vers un autre chemin ; un « sous-module » est un dépôt Git inclus dans un autre. Deux noms « ne diffèrent que par la casse » quand seules les majuscules et minuscules changent (`Direction` et `direction`) ; ils « ne diffèrent que par la forme Unicode » quand un même caractère accentué est encodé de deux façons (`é` en un seul caractère, ou `e` suivi d'un accent). Sur un poste qui ne distingue pas la casse (macOS et Windows par défaut) ou qui unifie les encodages, ces deux noms désignent le même fichier.
 
-Format de refus, une ligne par motif, au plus 20 lignes puis `… et N autres` : `remote: git-acl: refusé : <chemin> : <code> : <explication>`. Les codes sont `branche`, `avance-rapide`, `fusion`, `non-autorise`, `format`, `lecteurs-differents`, `trop-gros`, `amont`. Jeu de référence : `brain/` migré, décrit dans la capacité `resolution-droits`.
+Unités de taille, celles de la documentation de GitHub : 1 Mio (mébioctet) = 1 048 576 octets ; 1 Gio (gibioctet) = 1 024 Mio = 1 073 741 824 octets. Les limites de taille sont celles de GitHub, ni plus strictes ni plus larges (décision D26 de `design.md`).
+
+Format de refus, une ligne par motif, au plus 20 lignes puis `… et N autres` : `remote: git-acl: refusé : <chemin> : <code> : <explication>`. Pour les codes `branche` et `push-trop-gros`, `<chemin>` est le nom de la référence poussée. Les codes sont `branche`, `avance-rapide`, `fusion`, `non-autorise`, `format`, `lecteurs-differents`, `fichier-trop-gros`, `push-trop-gros`, `amont`. Jeu de référence : `brain/` migré, décrit dans la capacité `resolution-droits`.
 
 ## ADDED Requirements
 
@@ -310,12 +312,44 @@ Aucun message de refus, d'erreur de format ou d'indisponibilité MUST nommer un 
 - **WHEN** bob pousse `rh/direction/notes.md`
 - **THEN** le message cite `rh/direction/notes.md` mais ne dit pas si ce dossier existe ni qui le lit
 
-### Requirement: Taille des pushs et gros fichiers
-Un push dont le paquet reçu (ensemble compressé des objets envoyés par `git`) dépasse 50 Mo (valeur à valider par mesure) MUST être refusé avec le code `trop-gros` et l'explication `push de plus de 50 Mo refusé`, sans rien écrire. Git LFS (extension qui stocke les gros fichiers hors du dépôt) n'est pas pris en charge : la passerelle répond HTTP 404 à ses demandes (capacité `vue-filtree`), et un fichier de pointeur LFS est traité comme un fichier ordinaire.
+### Requirement: Taille d'un fichier limitée comme sur GitHub
+Un chemin dont un nouveau commit du push contient une version de plus de 100 Mio (104 857 600 octets), seuil où GitHub refuse un fichier, MUST être refusé avec le code `fichier-trop-gros` et l'explication `fichier de plus de 100 Mio, refusé par GitHub (Git LFS non pris en charge)`, sans rien écrire. La passerelle fait ce contrôle elle-même : elle ne relaie pas le texte d'un refus amont. Un fichier de 100 Mio ou moins SHALL être accepté sans avertissement.
 
-#### Scenario: push trop gros
-- **WHEN** bob pousse un commit qui ajoute une vidéo de 80 Mo dans `dev/`
-- **THEN** le push est refusé avec le code `trop-gros` et le dépôt amont n'est pas modifié
+#### Scenario: fichier juste au-dessus du seuil
+- **WHEN** bob pousse un commit qui ajoute `dev/demo.mp4` de 104 857 601 octets (100 Mio et 1 octet)
+- **THEN** le push est refusé avec `remote: git-acl: refusé : dev/demo.mp4 : fichier-trop-gros : fichier de plus de 100 Mio, refusé par GitHub (Git LFS non pris en charge)`
+- **AND** le dépôt amont n'est pas modifié
+
+#### Scenario: fichier au seuil accepté
+- **WHEN** bob pousse un commit qui ajoute `dev/demo.mp4` de 104 857 600 octets (100 Mio exactement)
+- **THEN** le push est accepté, sans message d'avertissement de la passerelle
+
+#### Scenario: gros fichier ajouté puis supprimé dans le même push
+- **WHEN** bob pousse deux commits : le premier ajoute `dev/demo.mp4` de 150 Mio, le second le supprime
+- **THEN** le push est refusé avec le code `fichier-trop-gros` sur `dev/demo.mp4`, car GitHub refuserait le fichier présent dans le premier commit
+
+#### Scenario: gros fichier dans un dossier caché
+- **WHEN** claire, qui ne voit pas `rh/direction/`, pousse `rh/direction/x.bin` de 150 Mio
+- **THEN** le push est refusé avec une seule ligne, de code `non-autorise` (exigence « Un seul motif par chemin »)
+
+### Requirement: Taille d'un push limitée comme sur GitHub
+Un push dont le paquet reçu (objets compressés envoyés par `git`) dépasse 2 Gio (2 147 483 648 octets), limite d'un push chez GitHub, MUST être refusé avec le code `push-trop-gros` et l'explication `push de plus de 2 Gio, refusé par GitHub : poussez en plusieurs fois`, sans rien écrire dans le dépôt amont. Les octets reçus au-delà de ce seuil MUST NOT être stockés dans le dépôt temporaire. Un paquet de 2 Gio ou moins SHALL être contrôlé normalement.
+
+#### Scenario: push juste au-dessus du seuil
+- **WHEN** bob pousse en une fois des commits sur `dev/` dont le paquet fait 2 Gio et 1 Mio, chaque fichier faisant moins de 100 Mio
+- **THEN** le push est refusé avec la seule ligne `remote: git-acl: refusé : refs/heads/main : push-trop-gros : push de plus de 2 Gio, refusé par GitHub : poussez en plusieurs fois`
+- **AND** le dépôt amont n'est pas modifié, et le dossier temporaire du push n'a jamais dépassé 2 Gio de paquet reçu
+
+#### Scenario: push juste en dessous du seuil
+- **WHEN** bob pousse en une fois des commits sur `dev/` dont le paquet fait 2 Gio moins 1 Mio, chaque fichier faisant moins de 100 Mio
+- **THEN** la passerelle ne refuse pas le push pour sa taille et applique les autres contrôles
+
+### Requirement: Gros fichiers et Git LFS non pris en charge
+Git LFS (extension qui stocke les gros fichiers hors du dépôt) n'est pas pris en charge au MVP : la passerelle SHALL répondre HTTP 404 à ses demandes (capacité `vue-filtree`) et traiter un fichier de pointeur LFS comme un fichier ordinaire. Un fichier de plus de 100 Mio ne peut donc pas être stocké dans le dépôt, comme sur GitHub sans LFS ; la documentation MUST le dire.
+
+#### Scenario: pointeur LFS poussé
+- **WHEN** bob pousse `dev/maquette.psd` sous forme de pointeur LFS (petit fichier texte), avec LFS activé sur son poste
+- **THEN** le pointeur est contrôlé et écrit comme un fichier ordinaire, et l'envoi du contenu vers `/company-brain.git/info/lfs/…` reçoit HTTP 404
 
 ### Requirement: Auteurs non contrôlés
 La passerelle SHALL transmettre l'auteur et le committer de chaque commit tels quels, sans les comparer à l'identité authentifiée ; la trace fiable de qui a poussé est son journal (capacité `image-deployable`). Les commits écrits hors passerelle, directement sur GitHub, échappent à tous les contrôles de cette capacité (voir les prérequis de déploiement dans `design.md`).

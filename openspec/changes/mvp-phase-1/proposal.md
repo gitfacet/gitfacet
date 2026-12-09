@@ -27,6 +27,7 @@ La réunion doit accepter ces limites, inhérentes au produit ou au MVP (détail
 4. **Contenu déjà cloné** : après retrait d'un droit, ce qui a été téléchargé reste sur le poste ; le serveur ne peut ni l'effacer ni le vérifier.
 5. **Nom caché devinable** : une personne qui a le droit d'écrire dans un dossier peut tester si un nom caché existe dans ce dossier (son push y est refusé, ailleurs accepté).
 6. **Commits faits directement sur GitHub** : ils échappent à tous les contrôles du push ; seuls les super-admins doivent pouvoir le faire.
+7. **Limites de taille de GitHub** : la passerelle applique les mêmes seuils de refus que GitHub, ni plus ni moins (fichier de plus de 100 Mio, push de plus de 2 Gio ; 1 Mio = 1 048 576 octets, 1 Gio = 1 024 Mio). Sans Git LFS, un fichier plus gros ne peut pas être stocké, comme sur GitHub. Aucun plafond propre au produit (décision D26 de `design.md`, tranchée par Antoine le 9/12/2026).
 
 ### Ce qui est prouvé et ce qui reste à prouver
 
@@ -50,7 +51,7 @@ Les tests prouvent le comportement de josh-proxy et des contrôles d'identité d
 | Commande `explain` et interface web au-delà de la page de connexion | absentes | 2 |
 | Assistant d'identifiants Git (renouvellement automatique du jeton) | absent ; copier-coller du jeton depuis la page | 1 bis (première suite) |
 | Identités externes au domaine, second domaine | refusées | à décider (décision n°5) |
-| Gros fichiers (Git LFS, l'extension Git pour gros fichiers ; stockage objet) | demandes LFS refusées (HTTP 404) ; push de plus de 50 Mo refusé | 3 |
+| Gros fichiers (Git LFS, l'extension Git pour gros fichiers ; stockage objet) | demandes LFS refusées (HTTP 404) ; seuils de refus de GitHub : fichier de plus de 100 Mio, push de plus de 2 Gio | 3 |
 | Cache persistant (sauvegarde du dossier temporaire) | absent | 3 |
 | Purge du poste client après révocation | impossible côté serveur ; documentée | non prévue |
 | Bibliothèque `josh-core` embarquée | absente ; josh-proxy utilisé tel quel | évolution après MVP |
@@ -76,4 +77,4 @@ Les tests prouvent le comportement de josh-proxy et des contrôles d'identité d
 - **Documents** : `docs/permissions-spec.md`, `docs/permissions.schema.json`, `docs/protocol.md`, `docs/architecture.md`, `docs/roadmap.md` et `README.md` divergent de cette proposition sur les points listés dans `design.md` (section « Écarts avec les documents existants ») ; ils seront alignés après la réunion. Les résultats du banc josh, eux, sont déjà repris dans `docs/roadmap.md`, `docs/permissions-spec.md` (garde-fous) et `docs/architecture.md`.
 - **Déploiement** : prérequis côté GitHub (accès direct réservé aux super-admins et au jeton de service, règle « historique linéaire » sur `main`, jeton de service à droits minimaux) et côté Google (un client OAuth, c'est-à-dire l'application déclarée chez Google pour la connexion, de type « application web » ; comptes de service des agents dans un projet de l'entreprise, sans clé exportée, avec la liste nominative de qui peut les utiliser). Détail : `design.md`, section « Prérequis de déploiement ».
 - **Dépôt** : sort de `examples/`, `site/` et `web/` à trancher (question T7 de `design.md`).
-- **Questions à trancher en réunion** : sept, avec options et recommandation (`design.md`, section 12).
+- **Questions à trancher en réunion** : six, avec options et recommandation (`design.md`, section 12) ; celle des limites chiffrées est tranchée (D26).

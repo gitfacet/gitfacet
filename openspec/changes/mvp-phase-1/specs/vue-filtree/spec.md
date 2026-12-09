@@ -2,7 +2,7 @@
 
 Définir ce qu'une identité reçoit quand elle lit le dépôt avec `git clone`, `git fetch` ou `git pull` à travers la passerelle : quelles références, quels fichiers, quels commits, quels objets, depuis quand, et ce qui se passe quand un droit est accordé ou retiré. Dire aussi ce que le produit ne peut pas garantir sur le poste de la personne.
 
-Termes : un « objet » Git est un élément stocké dans un dépôt (contenu de fichier, liste d'un dossier, commit) ; son « identifiant » est une empreinte de 40 caractères calculée sur son contenu. La « vue » d'une identité est le dépôt filtré qu'elle reçoit ; ses commits ont des identifiants propres à la vue. josh-proxy est le logiciel placé derrière la passerelle qui calcule les vues ; un « filtre » est l'expression qui lui dit quoi garder. L'« état des droits » d'un commit est le contenu de ses fichiers de droits (`.org/` et les `.permissions`) ; les états des droits de `main` se lisent en suivant le premier parent de chaque commit, de la racine de l'historique jusqu'à la tête. Un « dossier à droits propres » est un dossier qui porte un `.permissions` dans au moins un état des droits de cet historique, même s'il n'en porte plus à la tête. Un « dossier fermé » est un dossier dont le `.permissions` contient `inherit: false`. « Avance rapide » (fast-forward) : la nouvelle version prolonge l'historique déjà reçu sans le réécrire. « Mise à jour forcée » (forced update) : l'historique reçu est remplacé. Une « opération Git » est un `clone`, `fetch` ou `push` complet (capacité `resolution-droits`). Codes HTTP cités : 403 interdit, 404 introuvable, 503 service indisponible.
+Termes : un « objet » Git est un élément stocké dans un dépôt (contenu de fichier, liste d'un dossier, commit) ; son « identifiant » est une empreinte de 40 caractères calculée sur son contenu. La « vue » d'une identité est le dépôt filtré qu'elle reçoit ; ses commits ont des identifiants propres à la vue. josh-proxy est le logiciel placé derrière la passerelle qui calcule les vues ; un « filtre » est l'expression qui lui dit quoi garder. L'« état des droits » d'un commit est le contenu de ses fichiers de droits (`.org/` et les `.permissions`) ; les états des droits de `main` se lisent en suivant le premier parent de chaque commit, de la racine de l'historique jusqu'à la tête. Un « dossier à droits propres » est un dossier qui porte un `.permissions` dans au moins un état des droits de cet historique, même s'il n'en porte plus à la tête. Une « période » du filtre d'une identité commence à chaque commit où un nouveau chemin devient visible pour elle. Un « dossier fermé » est un dossier dont le `.permissions` contient `inherit: false`. « Avance rapide » (fast-forward) : la nouvelle version prolonge l'historique déjà reçu sans le réécrire. « Mise à jour forcée » (forced update) : l'historique reçu est remplacé. Une « opération Git » est un `clone`, `fetch` ou `push` complet (capacité `resolution-droits`). Codes HTTP cités : 403 interdit, 404 introuvable, 503 service indisponible.
 
 Les numéros entre parenthèses renvoient à `tests/phase0/scenarios/NN-…`. Jeu de référence : `brain/` migré, décrit dans la capacité `resolution-droits`. Adresse du dépôt dans les exemples : `https://git.acme.test/company-brain.git`.
 
@@ -197,10 +197,22 @@ Si une identité authentifiée n'a aucun chemin visible à la tête, la passerel
 - **WHEN** il lance `git clone`
 - **THEN** la passerelle répond HTTP 403 avec ce message
 
-### Requirement: Nombre de périodes limité
-Le filtre d'une identité MUST compter au plus 50 périodes (valeur à valider par mesure), une période commençant à chaque commit où un nouveau chemin devient visible pour elle. Au-delà, la passerelle MUST refuser la lecture à cette identité avec HTTP 503 et le message `trop de périodes d'accès (50 au plus) : prévenez un super-admin`.
+### Requirement: Vue impossible à calculer ou à servir
+Si la vue d'une identité ne peut pas être calculée ou servie pour une raison technique (filtre trop long pour josh-proxy, erreur ou délai dépassé de josh), la passerelle MUST répondre HTTP 503 à cette seule identité avec le message `vue indisponible : prévenez un super-admin`, sans rien servir, et MUST NOT servir une vue plus large ni un autre filtre. Le journal SHALL donner la cause, le nombre de dossiers à droits propres et de périodes, la longueur du filtre, sans filtre ni chemin.
 
-#### Scenario: identité aux octrois trop nombreux
-- **GIVEN** zoé a reçu, un par un, des droits sur 51 dossiers dans 51 commits différents
+#### Scenario: filtre refusé par josh
+- **GIVEN** le filtre de zoé, qui a reçu des droits sur de nombreux dossiers dans des commits différents, est refusé par josh-proxy parce que trop long
 - **WHEN** elle clone
-- **THEN** la passerelle répond HTTP 503 avec ce message, et les autres identités lisent normalement
+- **THEN** la passerelle répond HTTP 503 avec ce message et zoé ne reçoit aucun objet
+- **AND** les autres identités lisent normalement
+- **AND** le journal indique la cause, les deux nombres et la longueur du filtre, sans le filtre ni aucun chemin
+
+#### Scenario: aucun repli vers une vue plus large
+- **GIVEN** josh-proxy échoue à calculer la vue coupée dans le temps de carole
+- **WHEN** carole lance `git fetch`
+- **THEN** la passerelle répond HTTP 503 et ne réessaie pas avec un filtre sans coupure ni avec le filtre d'une autre identité
+
+#### Scenario: aucun plafond fixe de périodes ni de dossiers
+- **GIVEN** zoé a reçu, un par un, des droits sur 51 dossiers dans 51 commits différents, et josh-proxy accepte son filtre
+- **WHEN** elle clone
+- **THEN** elle reçoit sa vue normalement
