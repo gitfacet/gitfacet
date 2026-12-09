@@ -346,6 +346,9 @@ async fn ready<S: RulesSource>(app: &App<S>) -> Response<Body> {
     if app.josh.load(Ordering::SeqCst) != JOSH_HARDENED {
         return text(StatusCode::SERVICE_UNAVAILABLE, "pas prêt");
     }
+    if !app.identity.is_ready().await {
+        return text(StatusCode::SERVICE_UNAVAILABLE, "fournisseur d'identité indisponible");
+    }
     let ok = match app.store.head().await {
         Ok(h) => app.store.rules_at(&h).await.is_ok(),
         Err(_) => false,

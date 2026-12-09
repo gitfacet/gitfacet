@@ -280,6 +280,15 @@ impl Provider {
         }
     }
 
+    /// Prêt à trancher (`/ready`) : en `oidc`, clés de l'émetteur chargées au moins une fois
+    /// (nouvel essai à chaque appel tant qu'elles ne le sont pas).
+    pub async fn is_ready(&self) -> bool {
+        match self {
+            Provider::Dev => true,
+            Provider::Oidc(o) => o.ready().await,
+        }
+    }
+
     /// `user` et `password` viennent de `Authorization: Basic`.
     pub async fn identify(&self, user: &str, password: &str) -> Verdict {
         match self {
@@ -316,6 +325,14 @@ impl Oidc {
             }),
             refresh: Mutex::new(()),
         })
+    }
+
+    async fn ready(&self) -> bool {
+        if self.keys.read().await.last_refresh.is_some() {
+            return true;
+        }
+        let _guard = self.refresh.lock().await;
+        self.keys.read().await.last_refresh.is_some() || self.refresh_keys().await.is_ok()
     }
 
     async fn refresh_keys(&self) -> Result<(), Fetch> {
@@ -388,7 +405,11 @@ impl Oidc {
             if k.jwks_uri.is_some()
                 && k.last_refresh.is_some_and(|t| t.elapsed() < JWKS_COOLDOWN)
             {
-                return Ok(None);
+                // Rechargement trop récent pour trancher : la clé peut venir d'une rotation.
+                // « Indisponible » (503) et non refus (401), sinon git efface un jeton valide.
+                return Err(format!(
+                    "clé {kid:?} inconnue, clés rechargées il y a moins de {JWKS_COOLDOWN:?}"
+                ));
             }
         }
         match self.refresh_keys().await {
@@ -575,6 +596,42 @@ mod tests {
         let mut ok = g;
         ok["hd"] = json!("acme.test");
         assert_eq!(check_with(&c, ok), Verdict::Person("alice".into()));
+    }
+
+    /// Oidc dont les clés ont été chargées à l'instant (`k1` = clé de test) ; émetteur injoignable.
+    fn loaded() -> Oidc {
+        let mut c = cfg();
+        c.issuer = "https://127.0.0.1:1".into();
+        let o = Oidc::new(c).unwrap();
+        {
+            let mut k = o.keys.try_write().unwrap();
+            k.jwks_uri = Some("https://127.0.0.1:1/jwks".into());
+            k.by_kid
+                .insert("k1".into(), DecodingKey::from_rsa_pem(PUB).unwrap());
+            k.last_refresh = Some(Instant::now());
+        }
+        o
+    }
+
+    #[tokio::test]
+    async fn unknown_kid_during_cooldown_is_unavailable() {
+        let o = loaded();
+        let mut h = Header::new(Algorithm::RS256);
+        h.kid = Some("k2".into());
+        let t = encode(&h, &base(), &EncodingKey::from_rsa_pem(OTHER).unwrap()).unwrap();
+        // Clés rechargées à l'instant : k2 peut venir d'une rotation, on ne peut pas trancher.
+        assert!(matches!(o.verify(&t).await, Verdict::Unavailable(_)));
+        // Clé connue : jugée normalement (ici refus de date, pas « indisponible »).
+        let known = sign(&base(), PRIV, Algorithm::RS256);
+        assert!(refused(o.verify(&known).await));
+    }
+
+    #[tokio::test]
+    async fn ready_only_once_keys_are_loaded() {
+        assert!(loaded().ready().await);
+        let mut c = cfg();
+        c.issuer = "https://127.0.0.1:1".into();
+        assert!(!Oidc::new(c).unwrap().ready().await);
     }
 
     #[test]
