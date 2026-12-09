@@ -37,7 +37,7 @@ Les moyens sont établis au niveau de josh (tâches 0.6 et 0.7) ; reste à les c
 ## 3. Format et validation des fichiers de droits
 
 - [ ] 3.1 Appliquer le choix du langage de la passerelle (`design.md`, question T2, recommandation Rust) et créer le squelette du projet
-- [ ] 3.2 Lecteur YAML 1.2 (format texte des fichiers de droits) strict : document unique, 64 Kio au plus, sans ancres, alias, étiquettes ni clés en double, booléens `true` et `false` seulement, valeurs nulles refusées
+- [ ] 3.2 Lecteur YAML 1.2 (format texte des fichiers de droits) strict : document unique, sans ancres, alias, étiquettes ni clés en double, booléens `true` et `false` seulement, valeurs nulles refusées ; taille contrôlée avant toute analyse, 64 Kio (65 536 octets) au plus par fichier de droits (D27), refus `format` avec la taille constatée et la limite ; tests : 65 536 octets accepté, 65 537 refusé, fichier trop gros dans un dossier non inscriptible (`non-autorise` seul)
 - [ ] 3.3 Validateurs de `.permissions`, `.org/admins.yaml`, `.org/groups/<nom>.yaml`, `.org/agents.yaml` selon `specs/format-permissions/spec.md`, avec les messages exacts
 - [ ] 3.4 Contrôles de cohérence : groupes cités existants, groupe supprimé encore utilisé, `all.yaml` réservé, agents préfixés `agent-` et absents des groupes, au moins un super-admin (aucun plafond de dossiers à droits propres : décision D26 de `design.md`)
 - [ ] 3.5 Tests unitaires : chaque scénario de `format-permissions`, et les fichiers actuels de `brain/` refusés avec le bon message

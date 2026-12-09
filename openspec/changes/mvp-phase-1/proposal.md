@@ -27,7 +27,7 @@ La réunion doit accepter ces limites, inhérentes au produit ou au MVP (détail
 4. **Contenu déjà cloné** : après retrait d'un droit, ce qui a été téléchargé reste sur le poste ; le serveur ne peut ni l'effacer ni le vérifier.
 5. **Nom caché devinable** : une personne qui a le droit d'écrire dans un dossier peut tester si un nom caché existe dans ce dossier (son push y est refusé, ailleurs accepté).
 6. **Commits faits directement sur GitHub** : ils échappent à tous les contrôles du push ; seuls les super-admins doivent pouvoir le faire.
-7. **Limites de taille de GitHub** : la passerelle applique les mêmes seuils de refus que GitHub, ni plus ni moins (fichier de plus de 100 Mio, push de plus de 2 Gio ; 1 Mio = 1 048 576 octets, 1 Gio = 1 024 Mio). Sans Git LFS, un fichier plus gros ne peut pas être stocké, comme sur GitHub. Aucun plafond propre au produit (décision D26 de `design.md`, tranchée par Antoine le 9/12/2026).
+7. **Limites de taille de GitHub** : la passerelle applique les mêmes seuils de refus que GitHub, ni plus ni moins (fichier de plus de 100 Mio, push de plus de 2 Gio ; 1 Mio = 1 048 576 octets, 1 Gio = 1 024 Mio). Sans Git LFS, un fichier plus gros ne peut pas être stocké, comme sur GitHub. Aucun plafond propre au produit sur le contenu du dépôt (décision D26 de `design.md`, tranchée par Antoine le 9/12/2026). Seule limite propre : 64 Kio (65 536 octets ; 1 Kio = 1 024 octets) par fichier de droits, soit environ 4 000 membres par groupe ou de l'ordre de 800 à 1 000 agents au total (D27, gardée par Antoine le 9/12/2026).
 
 ### Ce qui est prouvé et ce qui reste à prouver
 

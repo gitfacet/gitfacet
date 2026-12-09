@@ -29,7 +29,7 @@ La passerelle SHALL traiter comme fichiers de droits exactement : `.org/admins.y
 - **THEN** ce fichier est validé et ses `grants` s'appliquent à tout le dépôt hors `.org/`
 
 ### Requirement: Règles YAML communes
-Chaque fichier de droits MUST être un document YAML 1.2 unique, encodé en UTF-8, d'au plus 64 Kio, dont la racine est un dictionnaire (clés → valeurs). Les ancres, alias et étiquettes YAML (mécanismes de renvoi et de typage) MUST être refusés, ainsi que les clés en double et toute clé non listée par ce format. Les commentaires `#` sont permis et sans effet.
+Chaque fichier de droits MUST être un document YAML 1.2 unique, encodé en UTF-8, de taille limitée (exigence « Taille d'un fichier de droits limitée »), dont la racine est un dictionnaire (clés → valeurs). Les ancres, alias et étiquettes YAML (mécanismes de renvoi et de typage) MUST être refusés, ainsi que les clés en double et toute clé non listée par ce format. Les commentaires `#` sont permis et sans effet.
 
 #### Scenario: clé inconnue refusée
 - **GIVEN** Carole, admin de `rh/`
@@ -45,6 +45,24 @@ Chaque fichier de droits MUST être un document YAML 1.2 unique, encodé en UTF-
 - **GIVEN** un `rh/.permissions` dont l'indentation est cassée
 - **WHEN** Carole le pousse
 - **THEN** le push est refusé avec le code `format`, le chemin `rh/.permissions` et le numéro de ligne de l'erreur
+
+### Requirement: Taille d'un fichier de droits limitée
+Un fichier de droits MUST mesurer au plus 64 Kio (kibioctets ; 1 Kio = 1 024 octets), soit 65 536 octets, mesurés sur son contenu tel qu'il est stocké dans Git, en octets. Au push, un fichier plus gros MUST être refusé avec le code `format` et l'explication `fichier de droits de <taille> octets, limite 65536 octets`, taille constatée écrite en chiffres sans séparateur, sans autre motif pour ce chemin. À la tête de `main`, c'est un fichier de droits invalide comme un autre.
+
+#### Scenario: fichier de 65 536 octets accepté
+- **GIVEN** un `.org/groups/dev.yaml` valide de 65 536 octets exactement (environ 4 000 membres)
+- **WHEN** Étienne, super-admin, le pousse
+- **THEN** la validation de format réussit
+
+#### Scenario: fichier de 65 537 octets refusé
+- **GIVEN** un `dev/.permissions` de 65 537 octets, par ailleurs valide
+- **WHEN** Alice, admin de `dev/`, le pousse
+- **THEN** le push est refusé avec une seule ligne pour ce chemin : `remote: git-acl: refusé : dev/.permissions : format : fichier de droits de 65537 octets, limite 65536 octets`
+- **AND** le dépôt amont n'est pas modifié
+
+#### Scenario: fichier trop gros dans un dossier non inscriptible
+- **WHEN** claire, qui ne voit pas `rh/direction/`, pousse un `rh/direction/.permissions` de 70 000 octets
+- **THEN** le push est refusé avec une seule ligne pour ce chemin, de code `non-autorise` (capacité `controle-push`, exigence « Un seul motif par chemin »), sans la taille ni la limite
 
 ### Requirement: Types stricts
 Une clé présente MUST avoir une valeur du type attendu ; une valeur d'un autre type est refusée. Seuls `true` et `false` SHALL être des booléens : `yes`, `no`, `on`, `off` et leurs variantes MUST être refusés là où un booléen est attendu. Une clé suivie de rien (valeur nulle) MUST être refusée.
@@ -192,7 +210,7 @@ Un fichier `.org/groups/<nom>.yaml` SHALL avoir un `<nom>` conforme à l'express
 - **THEN** la validation de format réussit ; c'est le jeton de ce compte qui sera refusé (capacité `identite`)
 
 ### Requirement: Fichiers de droits invalides à la tête de main
-Si un fichier de droits invalide se trouve à la tête de `main` (ce qui n'arrive que par un commit fait hors passerelle), la passerelle MUST refuser toute opération Git avec le code HTTP 503 (service indisponible), sans rien servir. Le message MUST être générique pour toute identité qui n'est pas super-admin dans le dernier état valide des droits ; seuls ces super-admins reçoivent le nom du fichier et la raison. La correction se fait sur GitHub.
+Si un fichier de droits invalide, y compris un fichier de plus de 64 Kio, se trouve à la tête de `main` (ce qui n'arrive que par un commit fait hors passerelle), la passerelle MUST refuser toute opération Git avec le code HTTP 503 (service indisponible), sans rien servir. Le message MUST être générique pour toute identité qui n'est pas super-admin dans le dernier état valide des droits ; seuls ces super-admins reçoivent le nom du fichier et la raison. La correction se fait sur GitHub.
 
 #### Scenario: fichier cassé poussé directement sur GitHub
 - **GIVEN** un super-admin a poussé directement sur GitHub un `rh/direction/.permissions` contenant `files:`
@@ -204,3 +222,9 @@ Si un fichier de droits invalide se trouve à la tête de `main` (ce qui n'arriv
 - **GIVEN** le même état de `main`
 - **WHEN** Étienne, super-admin, lance `git pull`
 - **THEN** `git` échoue avec le code HTTP 503 et le message `fichier de droits invalide à la tête de main : rh/direction/.permissions : clé « files » non prise en charge au MVP`
+
+#### Scenario: fichier trop gros poussé directement sur GitHub
+- **GIVEN** un super-admin a poussé directement sur GitHub un `.org/agents.yaml` de 70 000 octets
+- **WHEN** bob, puis Étienne, lancent `git pull`
+- **THEN** les deux échouent avec le code HTTP 503 ; bob reçoit le message générique, sans nom de fichier
+- **AND** Étienne reçoit `fichier de droits invalide à la tête de main : .org/agents.yaml : fichier de droits de 70000 octets, limite 65536 octets`
