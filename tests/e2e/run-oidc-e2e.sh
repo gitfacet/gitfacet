@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# Banc E2E de non-régression OIDC + CLI `gfct` + compatibilité Clerk/Railway :
+# - R1 : profil Clerk (ORG_DOMAIN et OIDC_AUDIENCES absents, OIDC_CLI_CLIENT_ID seul),
+#        GITHUB_REPO en URL sans .git, /healthz, /ready, /.well-known/oauth-protected-resource
+# - R2 : jetons OIDC Clerk 24 h (86 400 s) acceptés, 86 401 s refusés en vrai git clone
+# - R3 : gfct auth git-credential réel : 401 → erase (id_token effacé, refresh_token gardé)
+#        → renouvellement automatique → git clone réussi
+# - R4 : surcharge OIDC_MAX_LIFETIME_SECS=3600 refuse 86 400 s et accepte 3 600 s
+# - R5 : refus push par l'amont sans fuite de détail interne, jeton amont ni URL josh
+#
+# Usage : tests/e2e/run-oidc-e2e.sh
+set -u -o pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+PHASE0_DIR="$HERE/../phase0"
+PROJECT="${GITACL_OIDC_E2E_PROJECT:-gitacl-oidc-e2e}"
+WORK="$HERE/.work/oidc-e2e"
+REPO_PATH=/srv/private/depot.git
+if [ -d "$HOME/.cargo/bin" ]; then PATH="$HOME/.cargo/bin:$PATH"; export PATH; fi
+
+for bin in docker cargo git curl python3 openssl; do
+  command -v "$bin" >/dev/null || { echo "prérequis manquant : $bin" >&2; exit 2; }
+done
+
+compose() {
+  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain docker compose -p "$PROJECT" \
+    --env-file "$PHASE0_DIR/versions.env" --env-file "$HERE/versions.env" \
+    -f "$HERE/compose.yaml" -f "$HERE/compose.dev.yaml" "$@"
+}
+josh_port() { compose port josh 8000 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
+up_exec() { compose exec -T -u lighttpd upstream "$@"; }
+up_git() { up_exec git -C "$REPO_PATH" "$@"; }
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+
+GW_PIDS=""
+IDP_PID=""
+cleanup() {
+  for p in $GW_PIDS; do kill "$p" 2>/dev/null || true; done
+  for p in $GW_PIDS; do wait "$p" 2>/dev/null || true; done
+  [ -n "$IDP_PID" ] && kill "$IDP_PID" 2>/dev/null || true
+  [ -n "$IDP_PID" ] && wait "$IDP_PID" 2>/dev/null || true
+  if [ -z "${KEEP:-}" ]; then
+    compose down -v -t 3 >/dev/null 2>&1 || true
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+rm -rf "$WORK"
+mkdir -p "$WORK/idp" "$WORK/gf"
+
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL="$WORK/gitconfig"
+export GIT_CEILING_DIRECTORIES="$WORK"
+export GIT_TERMINAL_PROMPT=0
+cat >"$GIT_CONFIG_GLOBAL" <<'EOF'
+[init]
+	defaultBranch = main
+[advice]
+	detachedHead = false
+[core]
+	hooksPath = /dev/null
+EOF
+
+echo "Compilation passerelle et CLI gfct…"
+(cd "$REPO_ROOT/server" && cargo build -q --locked -p git-acl-gateway) || exit 1
+(cd "$REPO_ROOT/cli" && cargo build -q --locked) || exit 1
+GW_BIN="$REPO_ROOT/server/target/debug/git-acl-gateway"
+GFCT_BIN="$REPO_ROOT/cli/target/debug/gfct"
+
+echo "Démarrage faux fournisseur OIDC et infrastructure Docker ($PROJECT)…"
+python3 "$HERE/oidc/mock-idp.py" serve "$WORK/idp" "$WORK/idp/ready.json" >"$WORK/idp.log" 2>&1 &
+IDP_PID=$!
+for _ in $(seq 1 60); do
+  [ -s "$WORK/idp/ready.json" ] && break
+  sleep 0.1
+done
+[ -s "$WORK/idp/ready.json" ] || { echo "mock-idp pas prêt" >&2; exit 1; }
+
+ISSUER=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))['issuer'])")
+TOKEN_ENDPOINT=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))['token_endpoint'])")
+CA_CERT=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))['ca_cert'])")
+
+compose up -d --build --quiet-pull upstream josh >"$WORK/compose.log" 2>&1 || { cat "$WORK/compose.log" >&2; exit 1; }
+JOSH_PORT="$(josh_port)"
+[ -n "$JOSH_PORT" ] || { echo "port josh introuvable" >&2; exit 1; }
+JOSH_URL="http://127.0.0.1:$JOSH_PORT"
+
+# Initialisation du dépôt de test sur upstream.
+up_exec new-repo private depot >/dev/null 2>&1 || compose exec -T upstream new-repo private depot
+seed="$WORK/seed"
+mkdir -p "$seed/.org/groups" "$seed/dev" "$seed/rh/direction"
+printf 'version: 1\nadmins:\n  - etienne\n' >"$seed/.org/admins.yaml"
+printf 'version: 1\nmembers:\n  - alice\n' >"$seed/.org/groups/dev.yaml"
+printf 'version: 2\ngrants:\n  "@all": read\n' >"$seed/.permissions"
+printf 'README OK\n' >"$seed/README.md"
+printf 'version: 2\ngrants:\n  "@dev": write\n' >"$seed/dev/.permissions"
+printf 'Notes dev\n' >"$seed/dev/notes.md"
+printf 'version: 2\ninherit: false\ngrants:\n  etienne: admin\n' >"$seed/rh/direction/.permissions"
+printf 'SECRET_SALAIRE_42\n' >"$seed/rh/direction/grille-salaires.md"
+git -C "$seed" init -q -b main
+git -C "$seed" add -A
+GIT_AUTHOR_DATE='2026-01-01T09:00:00Z' GIT_COMMITTER_DATE='2026-01-01T09:00:00Z' \
+  git -C "$seed" -c user.name=Setup -c user.email=setup@example.test commit -q -m "init"
+git -C "$seed" bundle create "$WORK/seed.bundle" main >/dev/null 2>&1
+up_exec sh -c "cat >/tmp/seed.bundle && git -C $REPO_PATH fetch -q /tmp/seed.bundle '+main:refs/heads/main' && rm -f /tmp/seed.bundle" <"$WORK/seed.bundle"
+
+start_gw() {
+  local name="$1" port="$2"
+  local state="$WORK/state-$name"
+  shift 2
+  rm -rf "$state"; mkdir -p "$state"
+  env -i PATH="$PATH" HOME="$HOME" \
+    IDENTITY_PROVIDER=oidc \
+    OIDC_ISSUER="$ISSUER" \
+    OIDC_CLI_CLIENT_ID=gfct-cli-test \
+    GITHUB_REPO=https://github.com/private/depot \
+    GITHUB_TOKEN=jeton-de-service-amont \
+    GITACL_UPSTREAM_USER=svc \
+    GITACL_JOSH_URL="$JOSH_URL" \
+    GITACL_LISTEN="127.0.0.1:$port" \
+    GITACL_STATE_DIR="$state" \
+    PUBLIC_URL="http://127.0.0.1:$port" \
+    SSL_CERT_FILE="$CA_CERT" \
+    RUST_LOG=info NO_COLOR=1 "$@" \
+    "$GW_BIN" >"$WORK/gw-$name.log" 2>&1 &
+  GW_PIDS="$GW_PIDS $!"
+  for _ in $(seq 1 150); do
+    if curl -fs -o /dev/null "http://127.0.0.1:$port/ready"; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "passerelle $name pas prête :" >&2
+  cat "$WORK/gw-$name.log" >&2
+  return 1
+}
+
+sign_claim() {
+  python3 "$HERE/oidc/mock-idp.py" sign "$WORK/idp" "$1"
+}
+
+PASS=0; FAIL=0
+ok() { echo "PASS  $1"; PASS=$((PASS + 1)); }
+ko() { echo "FAIL  $1 ($2)"; FAIL=$((FAIL + 1)); }
+
+GW1_PORT="$(free_port)"
+start_gw clerk "$GW1_PORT"
+GW1="http://127.0.0.1:$GW1_PORT"
+
+# R1 : profil Clerk (sans ORG_DOMAIN ni OIDC_AUDIENCES), GITHUB_REPO HTTPS sans .git, /healthz, /ready, RFC 9728.
+hz=$(curl -s -o /dev/null -w '%{http_code}' "$GW1/healthz")
+rd=$(curl -s -o /dev/null -w '%{http_code}' "$GW1/ready")
+wk=$(curl -s "$GW1/.well-known/oauth-protected-resource")
+if [ "$hz" = 200 ] && [ "$rd" = 200 ] && printf '%s' "$wk" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['authorization_servers']==['$ISSUER']; assert d['gitfacet_cli_client_id']=='gfct-cli-test'; assert d['resource']=='$GW1'"; then
+  ok "R1 profil Clerk + GITHUB_REPO URL + /healthz /ready RFC9728"
+else
+  ko "R1 profil Clerk" "hz=$hz rd=$rd wk=$wk"
+fi
+
+# R2 : jeton Clerk 24h (86400s) accepté, 86401s refusé en vrai git clone.
+NOW=$(date +%s)
+T_24H=$(sign_claim "{\"iss\":\"$ISSUER\",\"sub\":\"user_alice\",\"aud\":\"gfct-cli-test\",\"email\":\"alice@externe.example\",\"email_verified\":true,\"iat\":$NOW,\"exp\":$((NOW + 86400))}")
+T_OVER=$(sign_claim "{\"iss\":\"$ISSUER\",\"sub\":\"user_alice\",\"aud\":\"gfct-cli-test\",\"email\":\"alice@externe.example\",\"email_verified\":true,\"iat\":$NOW,\"exp\":$((NOW + 86401))}")
+
+if git -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_24H" | base64 | tr -d '\r\n')" \
+  clone -q "$GW1/private/depot.git" "$WORK/c-r2-ok" && \
+  [ -f "$WORK/c-r2-ok/dev/notes.md" ] && [ ! -e "$WORK/c-r2-ok/rh/direction/grille-salaires.md" ]; then
+  ok "R2a jeton 24h (86400s) sans ORG_DOMAIN accepté en git clone filtré"
+else
+  ko "R2a jeton 24h accepté" "échec clone 24h"
+fi
+
+if ! git -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_OVER" | base64 | tr -d '\r\n')" \
+  clone -q "$GW1/private/depot.git" "$WORK/c-r2-ko" 2>/dev/null; then
+  ok "R2b jeton 86401s (> 24h) refusé"
+else
+  ko "R2b jeton 86401s refusé" "clone accepté à tort"
+fi
+
+# R3 : gfct auth git-credential : 401 -> erase -> conservation refresh_token -> refresh auto -> clone OK.
+python3 - <<PY
+import json, pathlib
+p = pathlib.Path("$WORK/gf/hosts.json")
+p.write_text(json.dumps({
+  "hosts": {
+    "$GW1": {
+      "issuer": "$ISSUER",
+      "client_id": "gfct-cli-test",
+      "token_endpoint": "$TOKEN_ENDPOINT",
+      "id_token": "$T_OVER",
+      "refresh_token": "valid-refresh-token",
+      "email": "alice@externe.example"
+    }
+  }
+}))
+PY
+
+if ! GF_CONFIG_DIR="$WORK/gf" git -c credential.helper= \
+  -c "credential.helper=!'$GFCT_BIN' auth git-credential" \
+  clone -q "$GW1/private/depot.git" "$WORK/c-r3-1" 2>/dev/null; then
+  :
+fi
+erased_ok=$(python3 -c "import json; h=json.load(open('$WORK/gf/hosts.json'))['hosts']['$GW1']; print('OK' if h['id_token'] is None and h['refresh_token']=='valid-refresh-token' else 'NO')")
+
+if [ "$erased_ok" = OK ] && \
+  GF_CONFIG_DIR="$WORK/gf" git -c credential.helper= \
+    -c "credential.helper=!'$GFCT_BIN' auth git-credential" \
+    clone -q "$GW1/private/depot.git" "$WORK/c-r3-2" && \
+  [ -f "$WORK/c-r3-2/dev/notes.md" ] && \
+  refreshed_ok=$(python3 -c "import json; h=json.load(open('$WORK/gf/hosts.json'))['hosts']['$GW1']; print('OK' if h['id_token'] and h['refresh_token']=='valid-refresh-token-2' else 'NO')") && \
+  [ "$refreshed_ok" = OK ]; then
+  ok "R3 gfct erase sur 401 puis renouvellement automatique et git clone OK"
+else
+  ko "R3 gfct erase + refresh" "erased=$erased_ok"
+fi
+
+# R4 : surcharge OIDC_MAX_LIFETIME_SECS=3600.
+GW2_PORT="$(free_port)"
+start_gw strict "$GW2_PORT" OIDC_MAX_LIFETIME_SECS=3600
+GW2="http://127.0.0.1:$GW2_PORT"
+T_1H=$(sign_claim "{\"iss\":\"$ISSUER\",\"sub\":\"user_alice\",\"aud\":\"gfct-cli-test\",\"email\":\"alice@externe.example\",\"email_verified\":true,\"iat\":$NOW,\"exp\":$((NOW + 3600))}")
+
+if ! git -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_24H" | base64 | tr -d '\r\n')" \
+  clone -q "$GW2/private/depot.git" "$WORK/c-r4-ko" 2>/dev/null && \
+  git -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_1H" | base64 | tr -d '\r\n')" \
+  clone -q "$GW2/private/depot.git" "$WORK/c-r4-ok"; then
+  ok "R4 OIDC_MAX_LIFETIME_SECS=3600 refuse 24h et accepte 1h"
+else
+  ko "R4 OIDC_MAX_LIFETIME_SECS=3600" "comportement inattendu"
+fi
+
+# R5 : refus d'écriture amont (403/hook) ne fuit ni secret amont, ni erreur brute, ni URL interne josh.
+up_exec sh -c "printf '#!/bin/sh\necho Write access to repository not granted: secret-amont-interdit-xyz >&2\nexit 1\n' > $REPO_PATH/hooks/pre-receive && chmod +x $REPO_PATH/hooks/pre-receive"
+HEAD_BEFORE="$(up_git rev-parse refs/heads/main | tr -d '\r')"
+printf 'nouvelle note\n' > "$WORK/c-r2-ok/dev/notes.md"
+git -C "$WORK/c-r2-ok" -c user.name=alice -c user.email=alice@externe.example commit -qam "r5: upstream fail"
+push_out=$(git -C "$WORK/c-r2-ok" -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_24H" | base64 | tr -d '\r\n')" \
+  push origin HEAD:main 2>&1 || true)
+HEAD_AFTER="$(up_git rev-parse refs/heads/main | tr -d '\r')"
+up_exec rm -f "$REPO_PATH/hooks/pre-receive"
+
+if printf '%s' "$push_out" | grep -q 'git-acl: refusé : refs/heads/main : amont :' && \
+  ! printf '%s' "$push_out" | grep -qE 'secret-amont-interdit-xyz|jeton-de-service-amont|127\.0\.0\.1:'"$JOSH_PORT" && \
+  [ "$HEAD_BEFORE" = "$HEAD_AFTER" ]; then
+  ok "R5 refus push amont : code amont, HEAD intact et zéro fuite de secret/URL"
+else
+  ko "R5 refus push amont" "out=$push_out"
+fi
+
+echo
+echo "oidc-e2e : $PASS/$((PASS + FAIL)) scénarios OK"
+[ "$FAIL" -eq 0 ]

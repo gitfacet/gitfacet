@@ -200,4 +200,77 @@ mod tests {
             assert!(out.is_empty());
         });
     }
+
+    #[test]
+    fn erase_then_get_refreshes_id_token() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let new_tok = jwt(now() + 86_400);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let new_tok_srv = new_tok.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut n = 0;
+            loop {
+                let k = stream.read(&mut buf[n..]).unwrap();
+                if k == 0 {
+                    break;
+                }
+                n += k;
+                let s = String::from_utf8_lossy(&buf[..n]);
+                if let Some((hdr, body)) = s.split_once("\r\n\r\n") {
+                    let cl: usize = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= cl {
+                        assert!(body.contains("grant_type=refresh_token"), "{body}");
+                        assert!(body.contains("refresh_token=rt-init"), "{body}");
+                        assert!(body.contains("client_id=gfct"), "{body}");
+                        break;
+                    }
+                }
+            }
+            let json = format!(r#"{{"id_token":"{new_tok_srv}","refresh_token":"rt-new"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json.len(),
+                json
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        with_store(|| {
+            let mut st = Store::load().unwrap();
+            let host = st.hosts.get_mut("https://git.acme.test").unwrap();
+            let old_tok = host.id_token.clone().unwrap();
+            host.token_endpoint = format!("http://{addr}/oauth/token");
+            host.refresh_token = Some("rt-init".into());
+            st.save().unwrap();
+
+            // Après un 401, git appelle erase : seul id_token est effacé, refresh_token survit.
+            erase("https://git.acme.test", Some(&old_tok)).unwrap();
+            let after_erase = &Store::load().unwrap().hosts["https://git.acme.test"];
+            assert!(after_erase.id_token.is_none());
+            assert_eq!(after_erase.refresh_token.as_deref(), Some("rt-init"));
+
+            // L'appel get suivant renouvelle via refresh_token et persiste le nouveau jeton.
+            let mut out = Vec::new();
+            get("https://git.acme.test", &mut out).unwrap();
+            let s = String::from_utf8(out).unwrap();
+            assert_eq!(s, format!("username=alice@acme.test\npassword={new_tok}\n"));
+
+            let after_get = &Store::load().unwrap().hosts["https://git.acme.test"];
+            assert_eq!(after_get.id_token.as_deref(), Some(new_tok.as_str()));
+            assert_eq!(after_get.refresh_token.as_deref(), Some("rt-new"));
+        });
+        srv.join().unwrap();
+    }
 }
