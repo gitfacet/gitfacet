@@ -41,7 +41,7 @@ flowchart TB
   end
 
   subgraph Truth["Unique source de vérité — Zéro lock-in"]
-    GH[("Dépôt GitHub privé unique<br/>Code · Skills · Docs · .org/ · .permissions<br/>Accès direct : Proxy (token) + Admins")]
+    GH[("Dépôt GitHub privé unique<br/>Code · Skills · Docs · .org/ · .permissions<br/>Écriture sur main : passerelle seule (règle de branche)")]
   end
 
   A -->|"git clone / pull / push"| AUTH
