@@ -1,0 +1,61 @@
+# Lancé par lib/common.sh avec : docker compose -p gitacl-phase0 --env-file versions.env
+# Ports côté hôte : liés à 127.0.0.1, numéro choisi par Docker (lu ensuite par `docker compose port`).
+name: gitacl-phase0
+
+x-josh-image: &josh-image joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
+
+services:
+  upstream:
+    build:
+      context: ./upstream
+      args:
+        ALPINE_DIGEST: ${ALPINE_DIGEST}
+        APK_GIT: ${APK_GIT}
+        APK_LIGHTTPD: ${APK_LIGHTTPD}
+    image: gitacl-phase0-upstream:local
+    ports:
+      - "127.0.0.1::80"
+
+  # josh-proxy durci : configuration utilisée par tous les scénarios.
+  # josh-proxy force dans son code uploadpack.allowAnySHA1InWant=true (et Reachable, Tip)
+  # sur son dépôt interne : n'importe quel objet du dépôt complet peut alors être demandé
+  # par son identifiant à travers n'importe quelle vue. Les variables GIT_CONFIG_* ci-dessous
+  # priment sur la configuration du dépôt et remettent ces trois options à false
+  # (vérifié par le scénario 12).
+  josh:
+    image: *josh-image
+    environment:
+      JOSH_REMOTE: http://upstream:80
+      JOSH_HTTP_PORT: "8000"
+      GIT_CONFIG_COUNT: "3"
+      GIT_CONFIG_KEY_0: uploadpack.allowAnySHA1InWant
+      GIT_CONFIG_VALUE_0: "false"
+      GIT_CONFIG_KEY_1: uploadpack.allowReachableSHA1InWant
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: uploadpack.allowTipSHA1InWant
+      GIT_CONFIG_VALUE_2: "false"
+    ports:
+      - "127.0.0.1::8000"
+    depends_on:
+      - upstream
+
+  # josh-proxy tel que livré, sans durcissement : sert uniquement de comparaison (scénario 12).
+  josh-vanilla:
+    image: *josh-image
+    environment:
+      JOSH_REMOTE: http://upstream:80
+      JOSH_HTTP_PORT: "8000"
+    ports:
+      - "127.0.0.1::8000"
+    depends_on:
+      - upstream
+
+  gateway:
+    image: nginx:${NGINX_TAG}@${NGINX_DIGEST}
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./gateway/htpasswd:/etc/nginx/htpasswd:ro
+    ports:
+      - "127.0.0.1::8080"
+    depends_on:
+      - josh

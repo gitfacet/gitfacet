@@ -1,0 +1,7 @@
+# Surcharge utilisée seulement par explorations.sh : publie josh sur 127.0.0.1 (port choisi
+# par Docker) pour l'interroger directement depuis le poste. Le banc normal (run.sh) ne
+# l'utilise pas : josh n'y est joignable que par la passerelle.
+services:
+  josh:
+    ports:
+      - "127.0.0.1::8000"

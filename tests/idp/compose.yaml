@@ -1,0 +1,17 @@
+# Faux fournisseur d'identite pour les tests git-acl. Lance par run.sh (projet « gitacl-idp »).
+services:
+  mock-idp:
+    # Version epinglee par tag ET empreinte (image multi-architecture amd64 + arm64).
+    image: ghcr.io/navikt/mock-oauth2-server:7.0.1@sha256:eb07a0a65007c34c40c7b849592a47e6299128a514a5c6c582a53451cc6e3390
+    ports:
+      # Port hote aleatoire par defaut ; GITACL_IDP_PORT pour le fixer.
+      - "127.0.0.1:${GITACL_IDP_PORT:-}:8080"
+    volumes:
+      - ./.work/tls:/tls:ro
+    environment:
+      # HTTPS obligatoire, comme pour Google : le verificateur refuse un emetteur en http.
+      JSON_CONFIG: >-
+        {"interactiveLogin": true,
+         "httpServer": {"type": "NettyWrapper",
+           "ssl": {"keystoreFile": "/tls/idp.p12", "keystoreType": "PKCS12",
+                   "keystorePassword": "changeit", "keyPassword": "changeit"}}}

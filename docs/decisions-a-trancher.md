@@ -2,6 +2,8 @@
 
 Revue de la PR #1 (`d4a3976`) avant de démarrer l'implémentation Phase 0 / Phase 1. Chaque point résume le constat vérifié dans le dépôt, les options et la recommandation par défaut.
 
+Les recommandations ci-dessous sont reprises comme proposition dans `openspec/changes/mvp-phase-1/`, à valider.
+
 ---
 
 ## P0 — Sécurité & sémantique `.permissions`
@@ -50,6 +52,7 @@ Revue de la PR #1 (`d4a3976`) avant de démarrer l'implémentation Phase 0 / Pha
 - **Options :**
   - [ ] **Option A (Recommandée pour garder le futur ouvert) :** séparer explicitement `groups:` et `users:` (ou préfixer `group:rh` / `user:alice@acme.com`), pour supporter nativement les emails dès le jour 1.
   - [ ] **Option B :** assumer `login` mono-domaine (`ORG_DOMAIN`) en v1/v2 et faire un `version: 3` le jour où les externes arrivent.
+- **Élément versé au dossier (échange d'architecture du 9/12/2026, sans trancher) :** un outil open source qui ne gère que la connexion unique d'entreprise (SSO, *single sign-on* : une seule connexion, celle de l'entreprise, ouvre tous les outils) prend comme identifiant de membre l'identifiant que lui donne cette connexion unique. L'identité devenant une brique interchangeable, la forme de l'identifiant rendu dépendra du fournisseur (`design.md` du MVP, D31).
 - **Décision :** _à trancher_
 
 ---
@@ -80,10 +83,10 @@ Revue de la PR #1 (`d4a3976`) avant de démarrer l'implémentation Phase 0 / Pha
 ---
 
 ### 8. Go immédiat sur le PoC technique Phase 0 (`josh-core` + cold start)
-- **Constat :** le dépôt a ~2 500 lignes de specs/schémas/scaffold, mais **0 ligne de test `josh-core`**. Le seul vrai risque de faisabilité reste :
-  1. Le roundtrip `git push` (`unapply`) à travers `:rev(<=M2:empty)` + `no-splice` (et `:exclude[::fichier]` si `files:` est retenu).
-  2. Le temps de cold start réel sur Cloud Run / Fly sans cache externe (repo de test 50–200 Mo).
-  3. Le volume réseau réel d'un `git fetch` post-révocation (`have` + `--filter=blob:none`).
+- **Constat (mis à jour le 8 décembre 2026) :** au moment de la revue, le dépôt n'avait **aucune ligne de test `josh-core`**. Depuis, le banc `tests/phase0/` existe (22 scénarios sur un vrai josh-proxy, commande `tests/run.sh`) ; résultats détaillés dans la section Phase 0 de [`roadmap.md`](roadmap.md). Les trois risques de départ :
+  1. Le roundtrip `git push` (`unapply`) à travers `:rev` + `no-splice` (et `:exclude[::fichier]` si `files:` est retenu) : **vérifié**, avec une syntaxe de filtre différente de celle prévue (scénarios 05, 06, 07).
+  2. Le temps de cold start réel sur Cloud Run / Fly sans cache externe (repo de test 50–200 Mo) : **mesuré seulement en local**, reste à faire sur Cloud Run ou Fly.
+  3. Le volume réseau réel d'un `git fetch` post-révocation : **vérifié**, quelques centaines d'octets (scénario 08) pour un petit dépôt et une période d'accès récente. Exception mesurée par le scénario 22 : quand le dossier retiré était lisible depuis le début de l'historique, aucun commit n'est commun avec l'ancienne copie, qui retélécharge presque toute sa vue, autant qu'un clone neuf (43 Mio, soit environ 45 Mo, sur un dépôt de 47 Mio, soit environ 50 Mo ; 1 Mio = 1 048 576 octets). Le clone partiel `--filter=blob:none` n'est pas pris en charge par josh (scénario 12).
 - **Action proposée :**
   - [ ] Geler les ajouts de spec/UI tant que les **3 tests Phase 0** ne sont pas validés par un petit repo/script exécutable sur `brain/`.
 - **Décision :** _à trancher_
