@@ -1,0 +1,116 @@
+# CD étape 2 : test de bout en bout sur le vrai GitHub, entre `cd-dist` et `cd-railway`.
+# L'image construite depuis le dossier distribuable `dist-release` est lancée comme en
+# production devant https://github.com/gitfacet/git-acl-cd-e2e ; `tests/e2e/run-cd-live-github.sh`
+# prouve qu'elle filtre les lectures et n'écrit dans GitHub que ce qui est permis. En cas de
+# succès, `dist-release` est republié pour `cd-railway`.
+#
+# Secret requis : CD_E2E_GITHUB_TOKEN (écriture sur le dépôt de test seulement). Sans lui, le
+# travail échoue : un test sauté laisserait passer le déploiement.
+# Spécification : docs/design/infra-iac-cicd-blueprint.md §5.2, docs/design/opus-infra-package.md §6.5.
+name: cd-e2e-live
+
+on:
+  workflow_run:
+    workflows: [cd-dist]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: cd-e2e-live-github
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: 1.91.1
+
+jobs:
+  live:
+    # `cd-dist` est lui-même lancé par `workflow_run` (après `ci` sur un push de main) : son
+    # événement vaut donc `workflow_run`, ou `push` s'il est un jour lancé directement.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Télécharger l'artefact dist-release de cd-dist
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-release
+          path: /tmp/git-acl-dist-live
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Assembler le dossier distribuable (lancement manuel)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: ./dist/assemble.sh /tmp/git-acl-dist-live
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: cli
+
+      - name: Construire gfct
+        run: |
+          cargo build --release --locked --manifest-path cli/Cargo.toml
+          echo "$GITHUB_WORKSPACE/cli/target/release" >> "$GITHUB_PATH"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Construire l'image depuis le dossier distribuable
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: /tmp/git-acl-dist-live
+          file: /tmp/git-acl-dist-live/Dockerfile
+          load: true
+          push: false
+          tags: git-acl-release:live
+          cache-from: type=gha,scope=git-acl-dist
+
+      - name: Banc de bout en bout sur GitHub
+        env:
+          CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
+          GITACL_IMAGE: git-acl-release:live
+        run: bash tests/e2e/run-cd-live-github.sh
+
+      - name: Remise à zéro du dépôt de test et libération du verrou
+        if: always()
+        env:
+          CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
+        run: bash tests/e2e/run-cd-live-github.sh --reset-only
+
+      - name: Publier les journaux du banc
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cd-e2e-live-logs
+          path: tests/e2e/.work/cd-live/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Republier l'artefact dist-release pour cd-railway
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-release
+          path: /tmp/git-acl-dist-live
+          retention-days: 7
+          include-hidden-files: true

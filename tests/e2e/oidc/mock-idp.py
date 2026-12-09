@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
-"""Faux fournisseur OIDC local pour tests/e2e/run-oidc-e2e.sh (stdlib Python + openssl)."""
+"""Faux fournisseur OIDC local pour les bancs E2E (stdlib Python + openssl).
+
+- run-oidc-e2e.sh : renouvellement `valid-refresh-token` → `valid-refresh-token-2` (inchangé).
+- run-cd-live-github.sh : connexion réelle de `gfct auth login` par code d'autorisation + PKCE
+  (`GET /authorize` approuve immédiatement l'identité `login_hint`, sinon `MOCK_IDP_USER`,
+  sinon `alice`), échange `authorization_code` et renouvellement `rt-<identité>`.
+"""
 
 import base64
+import hashlib
+import secrets
 import http.server
 import json
 import os
@@ -65,6 +73,19 @@ def sign_jwt(signing_pem: pathlib.Path, claims: dict, kid: str = "k1") -> str:
         stderr=subprocess.DEVNULL,
     )
     return f"{header}.{payload}.{b64url(sig)}"
+
+
+# Identités connues : nom → (sub, email), convention de run-oidc-e2e.sh.
+IDENTITIES = {
+    name: {"sub": f"user_{name}", "email": f"{name}@externe.example"}
+    for name in ("alice", "bob", "etienne")
+}
+CODE_TTL_SECS = 60
+ID_TOKEN_TTL_SECS = 3600
+
+
+def pkce_s256(verifier: str) -> str:
+    return b64url(hashlib.sha256(verifier.encode("ascii")).digest())
 
 
 def init_pki(work: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path, dict]:
@@ -180,6 +201,34 @@ def init_pki(work: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Pa
 def serve(work: pathlib.Path, ready_file: pathlib.Path):
     ca_crt, tls_key, tls_crt, signing_pem, jwk = init_pki(work)
     state = {"issuer": "", "token_endpoint": ""}
+    # Codes d'autorisation à usage unique : code → paramètres mémorisés.
+    codes: dict = {}
+    codes_lock = threading.Lock()
+
+    def identity_token(name: str, client_id: str, nonce=None) -> str:
+        ident = IDENTITIES[name]
+        now = int(time.time())
+        claims = {
+            "iss": state["issuer"],
+            "sub": ident["sub"],
+            "aud": client_id,
+            "email": ident["email"],
+            "email_verified": True,
+            "iat": now,
+            "exp": now + ID_TOKEN_TTL_SECS,
+        }
+        if nonce:
+            claims["nonce"] = nonce
+        return sign_jwt(signing_pem, claims)
+
+    def token_body(name: str, client_id: str, nonce=None) -> dict:
+        return {
+            "id_token": identity_token(name, client_id, nonce),
+            "access_token": f"at-{secrets.token_urlsafe(16)}",
+            "refresh_token": f"rt-{name}",
+            "token_type": "Bearer",
+            "expires_in": ID_TOKEN_TTL_SECS,
+        }
 
     class OidcHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -193,8 +242,45 @@ def serve(work: pathlib.Path, ready_file: pathlib.Path):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _authorize(self, query: str):
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(query, keep_blank_values=True).items()}
+            required = ("response_type", "client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method")
+            missing = [k for k in required if not q.get(k)]
+            if missing:
+                self._json(400, {"error": "invalid_request", "error_description": f"manquant : {','.join(missing)}"})
+                return
+            if q["response_type"] != "code" or q["code_challenge_method"] != "S256":
+                self._json(400, {"error": "invalid_request", "error_description": "code + S256 exigés"})
+                return
+            if not q["redirect_uri"].startswith("http://127.0.0.1:"):
+                self._json(400, {"error": "invalid_request", "error_description": "redirect_uri hors boucle locale"})
+                return
+            name = q.get("login_hint") or os.environ.get("MOCK_IDP_USER") or "alice"
+            if name not in IDENTITIES:
+                self._json(400, {"error": "invalid_request", "error_description": "identité inconnue"})
+                return
+            code = secrets.token_urlsafe(24)
+            with codes_lock:
+                codes[code] = {
+                    "client_id": q["client_id"],
+                    "redirect_uri": q["redirect_uri"],
+                    "code_challenge": q["code_challenge"],
+                    "nonce": q.get("nonce") or None,
+                    "identity": name,
+                    "expires": time.time() + CODE_TTL_SECS,
+                }
+            sep = "&" if "?" in q["redirect_uri"] else "?"
+            location = q["redirect_uri"] + sep + urllib.parse.urlencode({"code": code, "state": q["state"]})
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self):
-            if self.path == "/.well-known/openid-configuration":
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == "/authorize":
+                self._authorize(parsed.query)
+            elif self.path == "/.well-known/openid-configuration":
                 iss = state["issuer"]
                 self._json(
                     200,
@@ -231,6 +317,18 @@ def serve(work: pathlib.Path, ready_file: pathlib.Path):
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length).decode("utf-8")
             form = urllib.parse.parse_qs(raw)
+            grant = form.get("grant_type", [""])[0]
+            if grant == "authorization_code":
+                self._authorization_code({k: v[0] for k, v in form.items()})
+                return
+            refresh = form.get("refresh_token", [""])[0]
+            if grant == "refresh_token" and refresh.startswith("rt-") and refresh[3:] in IDENTITIES:
+                client_id = form.get("client_id", [""])[0]
+                if not client_id:
+                    self._json(400, {"error": "invalid_request"})
+                    return
+                self._json(200, token_body(refresh[3:], client_id))
+                return
             if form.get("grant_type") != ["refresh_token"] or form.get("refresh_token") != [
                 "valid-refresh-token"
             ]:
@@ -258,6 +356,22 @@ def serve(work: pathlib.Path, ready_file: pathlib.Path):
                     "expires_in": 86400,
                 },
             )
+
+        def _authorization_code(self, form: dict):
+            code = form.get("code", "")
+            with codes_lock:
+                entry = codes.pop(code, None)  # usage unique, même en cas d'échec
+            if (
+                entry is None
+                or entry["expires"] < time.time()
+                or form.get("client_id") != entry["client_id"]
+                or form.get("redirect_uri") != entry["redirect_uri"]
+                or not form.get("code_verifier")
+                or not secrets.compare_digest(pkce_s256(form["code_verifier"]), entry["code_challenge"])
+            ):
+                self._json(400, {"error": "invalid_grant"})
+                return
+            self._json(200, token_body(entry["identity"], entry["client_id"], entry["nonce"]))
 
     oidc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OidcHandler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
