@@ -33,7 +33,7 @@ export default async function RepoPage({
   let explorer: React.ReactNode;
   if (!record.enabled) {
     explorer = (
-      <p className="text-sm text-muted-foreground">Ce dépôt n&apos;est pas exposé par GitFacet. Un administrateur peut l&apos;activer depuis le tableau de bord.</p>
+      <p className="text-sm text-muted-foreground">This repository isn&apos;t served by GitFacet. An admin can enable it from the dashboard.</p>
     );
   } else {
     try {
@@ -50,8 +50,8 @@ export default async function RepoPage({
         />
       );
     } catch (err) {
-      console.error("explorateur :", (err as Error).message);
-      explorer = <p className="text-sm text-muted-foreground">Les droits de ce dépôt n&apos;ont pas pu être lus sur GitHub. Réessayez dans un instant.</p>;
+      console.error("explorer:", (err as Error).message);
+      explorer = <p className="text-sm text-muted-foreground">This repository&apos;s permissions couldn&apos;t be read from GitHub. Try again in a moment.</p>;
     }
   }
 
@@ -60,26 +60,26 @@ export default async function RepoPage({
       <div className="mx-auto w-full max-w-4xl space-y-6 px-4 pt-6 sm:px-6">
         <Link href="/" className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
           <ArrowLeft className="size-4" />
-          Tableau de bord
+          Dashboard
         </Link>
         <div className="space-y-1">
           <h1 className="break-all font-mono text-xl font-semibold tracking-tight sm:text-2xl">{record.githubRepo}</h1>
           <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
             <span className="inline-flex items-center gap-1">
               {record.private ? <Lock className="size-3.5" /> : <Globe className="size-3.5" />}
-              {record.private ? "Privé" : "Public"}
+              {record.private ? "Private" : "Public"}
             </span>
             <span className="inline-flex items-center gap-1">
               <GitBranch className="size-3.5" />
-              Branche servie : {record.defaultBranch}
+              Served branch: {record.defaultBranch}
             </span>
           </p>
         </div>
         {record.enabled && (
           <Card>
             <CardHeader>
-              <CardTitle>Cloner avec GitFacet</CardTitle>
-              <CardDescription>Connectez-vous une fois avec gfct, puis clonez : vous ne recevez que ce que vos droits permettent de lire.</CardDescription>
+              <CardTitle>Clone with GitFacet</CardTitle>
+              <CardDescription>Sign in once with gfct, then clone: you only receive what your rights let you read.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-2">
               {commands.map((c) => (

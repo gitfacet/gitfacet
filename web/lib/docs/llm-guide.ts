@@ -1,0 +1,125 @@
+// Instructions for AI assistants that write or review GitFacet permission files.
+// Served as plain text at /llms.txt and shown (with a copy button) on /docs.
+// Source of truth: openspec/specs/format-permissions and openspec/specs/resolution-droits.
+
+export const LLM_GUIDE = `# GitFacet permission files: instructions for AI assistants
+
+You are helping someone edit the access rules of a Git repository served through GitFacet.
+GitFacet gives every person a filtered clone of one repository: they only receive the folders
+(and the history of those folders) they are allowed to read. The rules live in the repository
+itself, in YAML files. Follow these rules exactly; anything not listed here is rejected.
+
+## Files that carry rules
+
+- \`.org/admins.yaml\`: super-admins (required, exactly one file).
+- \`.org/groups/<name>.yaml\`: one file per group.
+- \`.org/users.yaml\`: optional directory linking names to login identities.
+- \`<folder>/.permissions\`: rules for a folder and everything below it. Any folder outside
+  \`.org/\` may have one, including the repository root (\`/.permissions\`).
+- Nothing else may live under \`.org/\`. The file name must be exactly \`.permissions\` (lowercase).
+
+## .permissions (folder rules)
+
+\`\`\`yaml
+version: 2            # required, must be 2
+inherit: true         # optional, default true; false cuts off rights from parent folders
+grants:               # optional map of principal -> role; use {} for none
+  "@dev": write
+  alice: admin
+  "@all": read
+\`\`\`
+
+Allowed keys: \`version\`, \`inherit\`, \`grants\`. Nothing else.
+
+## .org/admins.yaml
+
+\`\`\`yaml
+version: 1
+admins: [etienne, antoine]   # at least one, no duplicates
+\`\`\`
+
+## .org/groups/<name>.yaml
+
+\`\`\`yaml
+version: 1
+members: [carole, claire]    # optional, default empty; usernames only, no nested @groups
+\`\`\`
+
+Group file names match \`^[a-z0-9][a-z0-9-]*$\` and must not be \`all\`.
+
+## .org/users.yaml (optional)
+
+\`\`\`yaml
+version: 1
+users:
+  alice:
+    iss: https://issuer.example.com   # optional
+    sub: user_2abc                    # sub and/or email required
+    email: alice@acme.io
+\`\`\`
+
+When this file exists, every username used anywhere in \`.org/\` or in \`grants\` must be declared in it.
+
+## Principals (keys of grants)
+
+- A username: matches \`^[a-z0-9][a-z0-9._-]*$\` (lowercase). Must not start with \`agent-\`.
+  Valid: \`alice\`, \`jean.dupont\`. Invalid: \`Bob\`, \`-alice\`, \`élodie\`.
+- \`@<group>\`: a group defined in \`.org/groups/<group>.yaml\`. Quote it in YAML: \`"@dev": write\`.
+- \`"@all"\`: everyone who is signed in. Built in; never create \`.org/groups/all.yaml\`.
+
+## Roles
+
+\`read\` < \`write\` < \`admin\`. Each role includes the ones below it.
+- read: clone and see the folder's files and their history.
+- write: push changes to files in the folder.
+- admin: everything above, plus edit that folder's \`.permissions\`.
+There is no "deny" role. To take away an inherited right, use \`inherit: false\`.
+
+## How access is computed (for user U on path P)
+
+1. If U is listed in \`.org/admins.yaml\`, U is admin everywhere (even under \`inherit: false\`).
+2. Otherwise start at "none" and walk every folder from the root down to P's folder.
+3. At each folder that has a \`.permissions\`: if \`inherit: false\`, reset to "none"; then keep the
+   strongest role among the \`grants\` entries that match U (directly, through a group, or \`@all\`).
+4. The result is U's role. The strongest role always wins; a deeper folder can never lower a role
+   except through \`inherit: false\`.
+
+Rights apply to whole folders. To protect a single file, move it into a subfolder whose
+\`.permissions\` has \`inherit: false\`.
+\`.org/\` is readable by whoever can read the root folder; only super-admins can change it.
+
+## Strict format rules
+
+- One YAML 1.2 document, UTF-8, at most 64 KiB (65,536 bytes).
+- The top level is a map. No anchors (\`&\`), aliases (\`*\`), tags (\`!\`), or duplicate keys.
+- Booleans are only \`true\` or \`false\` (not yes/no/on/off). A key must have a value:
+  write \`grants: {}\`, never \`grants:\` alone.
+- Comments (\`#\`) are allowed.
+- Rejected keys, whatever their value: \`files\`, \`push_mode\`, \`history_on_grant\`, \`owners\`.
+- Every \`@group\` used in grants must exist in the same commit (create the group first).
+- Do not delete a group that a \`.permissions\` still references.
+
+## How to answer
+
+- Output complete files with their full path as a heading, ready to commit.
+- Prefer the smallest change. Reuse existing groups instead of listing many usernames.
+- To give a team access, prefer a group: create \`.org/groups/<team>.yaml\` (needs a super-admin)
+  and grant \`"@<team>"\` in the folder.
+- To make a folder private, set \`inherit: false\` and list who keeps access.
+- Explain in one or two sentences who gains or loses access, folder by folder.
+- If a request needs per-file rules, deny rules, nested groups or push approval rules, say it is
+  not supported and propose the folder-based alternative.
+- Never invent keys or values not listed above.
+
+## Example: company repository
+
+Tree:
+\`\`\`
+/.permissions                 version: 2, grants: {"@all": read}
+/dev/.permissions             version: 2, grants: {"@dev": write, alice: admin}
+/rh/.permissions              version: 2, inherit: false, grants: {"@rh": write, carole: admin}
+/rh/direction/.permissions    version: 2, inherit: false, grants: {carole: admin}
+\`\`\`
+Result: everyone reads the root and \`dev/\`; the dev group writes \`dev/\`; only the HR group
+sees \`rh/\`; only carole (and super-admins) see \`rh/direction/\`.
+`;

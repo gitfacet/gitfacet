@@ -6,14 +6,14 @@ import { Loader2, RefreshCw, Unlink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-const MESSAGES: Record<string, string> = {
-  not_admin: "Action réservée aux administrateurs de l'organisation.",
-  bad_origin: "Requête refusée (origine inattendue).",
-  not_found: "Élément introuvable : rechargez la page.",
-  github_unavailable: "GitHub ne répond pas. Réessayez dans un instant.",
+export const MESSAGES: Record<string, string> = {
+  not_admin: "Only workspace admins can do this.",
+  bad_origin: "Request refused (unexpected origin).",
+  not_found: "Not found. Reload the page.",
+  github_unavailable: "GitHub isn't responding. Try again in a moment.",
 };
 
-async function call(url: string, method: string, body?: unknown): Promise<string | null> {
+export async function call(url: string, method: string, body?: unknown): Promise<string | null> {
   try {
     const res = await fetch(url, {
       method,
@@ -22,13 +22,13 @@ async function call(url: string, method: string, body?: unknown): Promise<string
     });
     if (res.ok) return null;
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    return MESSAGES[data.error ?? ""] ?? "L'opération a échoué. Réessayez.";
+    return MESSAGES[data.error ?? ""] ?? "That didn't work. Please try again.";
   } catch {
-    return "Connexion impossible. Vérifiez votre réseau.";
+    return "Couldn't reach the server. Check your connection.";
   }
 }
 
-function useAction() {
+export function useAction() {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,16 +58,16 @@ export function InstallationActions({ installationId, account }: { installationI
           onClick={() => sync.run(() => call(`/api/org/installations/${installationId}/sync`, "POST"))}
         >
           {sync.busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-          Synchroniser
+          Sync
         </Button>
         {!confirming ? (
           <Button variant="ghost" size="sm" onClick={() => setConfirming(true)}>
             <Unlink />
-            Détacher
+            Disconnect
           </Button>
         ) : (
           <span className="flex items-center gap-2 text-xs">
-            <span>Détacher {account} ?</span>
+            <span>Disconnect {account}?</span>
             <Button
               variant="destructive"
               size="sm"
@@ -75,10 +75,10 @@ export function InstallationActions({ installationId, account }: { installationI
               onClick={() => detach.run(() => call(`/api/org/installations/${installationId}`, "DELETE"))}
             >
               {detach.busy && <Loader2 className="animate-spin" />}
-              Confirmer
+              Confirm
             </Button>
             <Button variant="ghost" size="sm" onClick={() => setConfirming(false)}>
-              Annuler
+              Cancel
             </Button>
           </span>
         )}
@@ -97,7 +97,7 @@ export function RepoToggle({ repoId, enabled, name }: { repoId: string; enabled:
         type="button"
         role="switch"
         aria-checked={value}
-        aria-label={`Exposer ${name} par GitFacet`}
+        aria-label={`Serve ${name} through GitFacet`}
         disabled={action.busy}
         onClick={() => {
           const next = !value;
@@ -121,6 +121,25 @@ export function RepoToggle({ repoId, enabled, name }: { repoId: string; enabled:
         />
       </button>
       {action.error && <span className="text-xs text-destructive">{action.error}</span>}
+    </span>
+  );
+}
+
+/** Re-reads an installation's repositories from GitHub (button only, no disconnect). */
+export function SyncButton({ installationId, label = "Sync" }: { installationId: number; label?: string }) {
+  const sync = useAction();
+  return (
+    <span className="inline-flex flex-col items-start gap-1">
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={sync.busy}
+        onClick={() => sync.run(() => call(`/api/org/installations/${installationId}/sync`, "POST"))}
+      >
+        {sync.busy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+        {label}
+      </Button>
+      {sync.error && <span className="text-xs text-destructive">{sync.error}</span>}
     </span>
   );
 }

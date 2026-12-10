@@ -1,0 +1,91 @@
+// Team: invitations are reserved to admins of the active organization, Origin is checked.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { getTeam, inviteMembers, isEmail, revokeInvitation, splitEmails, type Invitation, type Member, type TeamClient } from "./team.ts";
+
+const APP = "https://gitfacet.com";
+const admin = { userId: "user_ad", orgId: "org_a", orgRole: "org:admin" };
+const member = { userId: "user_m", orgId: "org_a", orgRole: "org:member" };
+
+function fakeClient() {
+  const members: Record<string, Member[]> = {
+    org_a: [{ userId: "user_ad", name: "Ada", email: "ada@acme.io", role: "org:admin", imageUrl: null }],
+    org_b: [],
+  };
+  const invitations: Record<string, Invitation[]> = { org_a: [{ id: "orginv_1", email: "bob@acme.io", role: "org:member", createdAt: 1 }], org_b: [{ id: "orginv_b", email: "x@b.io", role: "org:member", createdAt: 1 }] };
+  const sent: { org: string; email: string; role: string }[] = [];
+  const revoked: string[] = [];
+  const client: TeamClient = {
+    listMembers: async (o) => members[o] ?? [],
+    listInvitations: async (o) => invitations[o] ?? [],
+    invite: async (org, _u, email, role) => {
+      if (email === "taken@acme.io") return "duplicate";
+      sent.push({ org, email, role });
+      return "ok";
+    },
+    revoke: async (_o, id) => void revoked.push(id),
+  };
+  return { client, sent, revoked };
+}
+
+test("splitting and validating addresses", () => {
+  assert.deepEqual(splitEmails(" A@x.io, b@y.io;\n<c@z.io>  "), ["a@x.io", "b@y.io", "c@z.io"]);
+  for (const ok of ["a@x.io", "first.last+tag@sub.example.com"]) assert.ok(isEmail(ok), ok);
+  for (const bad of ["", "a", "a@", "@x.io", "a@x", "a b@x.io", "a@-x.io", "a@x..io"]) assert.equal(isEmail(bad), false, bad);
+});
+
+test("a member reads the team but can neither invite nor revoke", async () => {
+  const { client, sent, revoked } = fakeClient();
+  const team = await getTeam(member, client);
+  assert.equal(team.status, 200);
+  const ctx = { session: member, origin: APP, appUrl: APP };
+  assert.equal((await inviteMembers(ctx, { emails: ["new@acme.io"] }, client)).status, 403);
+  assert.equal((await revokeInvitation(ctx, "orginv_1", client)).status, 403);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(revoked, []);
+});
+
+test("no active organization or a bad origin: refused", async () => {
+  const { client, sent } = fakeClient();
+  assert.equal((await getTeam({ userId: "u", orgId: null, orgRole: null }, client)).status, 403);
+  assert.equal((await inviteMembers({ session: admin, origin: "https://evil.com", appUrl: APP }, { emails: ["a@b.io"] }, client)).status, 403);
+  assert.deepEqual(sent, []);
+});
+
+test("an admin invites, skipping duplicates and existing members", async () => {
+  const { client, sent } = fakeClient();
+  const ctx = { session: admin, origin: APP, appUrl: APP };
+  const r = await inviteMembers(ctx, { emails: ["new@acme.io, ADA@acme.io", "bob@acme.io", "new@acme.io", "taken@acme.io"], role: "org:admin" }, client);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body, {
+    sent: ["new@acme.io"],
+    skipped: [
+      { email: "ada@acme.io", reason: "member" },
+      { email: "bob@acme.io", reason: "pending" },
+      { email: "taken@acme.io", reason: "duplicate" },
+    ],
+  });
+  assert.deepEqual(sent, [{ org: "org_a", email: "new@acme.io", role: "org:admin" }]);
+});
+
+test("rejected input: unknown role, invalid address, empty or oversized list", async () => {
+  const { client, sent } = fakeClient();
+  const ctx = { session: admin, origin: APP, appUrl: APP };
+  assert.equal((await inviteMembers(ctx, { emails: ["a@b.io"], role: "org:owner" }, client)).status, 400);
+  const bad = await inviteMembers(ctx, { emails: ["a@b.io", "nope"] }, client);
+  assert.deepEqual([bad.status, (bad.body as { invalid: string[] }).invalid], [400, ["nope"]]);
+  assert.equal((await inviteMembers(ctx, { emails: [" , "] }, client)).status, 400);
+  assert.equal((await inviteMembers(ctx, { emails: [42] }, client)).status, 400);
+  const many = Array.from({ length: 21 }, (_, i) => `u${i}@acme.io`);
+  assert.equal((await inviteMembers(ctx, { emails: many }, client)).status, 400);
+  assert.deepEqual(sent, []);
+});
+
+test("revocation limited to the active organization's invitations", async () => {
+  const { client, revoked } = fakeClient();
+  const ctx = { session: admin, origin: APP, appUrl: APP };
+  assert.equal((await revokeInvitation(ctx, "orginv_b", client)).status, 404);
+  assert.equal((await revokeInvitation(ctx, "../x", client)).status, 404);
+  assert.equal((await revokeInvitation(ctx, "orginv_1", client)).status, 200);
+  assert.deepEqual(revoked, ["orginv_1"]);
+});

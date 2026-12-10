@@ -1,7 +1,7 @@
 // Retour d'installation (§4.3.4) et rattachement par choix (§4.3.5).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CLAIM_COOKIE, handleCallback, handleClaim, startInstall, type ClaimDeps } from "./github-install.ts";
+import { CLAIM_COOKIE, NEXT_COOKIE, handleCallback, handleClaim, parseNext, retarget, startInstall, type ClaimDeps } from "./github-install.ts";
 import { createInstallState } from "./github-state.ts";
 import type { GhInstallation } from "./github-app.ts";
 import { memoryStore } from "./testing/memory-store.ts";
@@ -64,6 +64,25 @@ test("démarrage : administrateur seulement, state et cookie posés", () => {
   const out = startInstall({ userId: "user_a", orgId: "org_a", orgRole: "org:admin" }, deps);
   assert.ok("redirect" in out && out.redirect.startsWith("https://github.com/apps/gitfacet/installations/new?state=v1."));
   assert.ok("cookies" in out && out.cookies[0].name === "gf_install" && out.cookies[0].maxAge === 600);
+});
+
+test("return to onboarding: cookie set or cleared, redirects rewritten", () => {
+  const { deps } = setup();
+  const admin = { userId: "user_a", orgId: "org_a", orgRole: "org:admin" };
+  const onb = startInstall(admin, deps, "onboarding");
+  assert.ok("cookies" in onb);
+  assert.deepEqual(onb.cookies.find((c) => c.name === NEXT_COOKIE), { name: NEXT_COOKIE, value: "onboarding", maxAge: 1800, path: "/api/github" });
+  const dash = startInstall(admin, deps);
+  assert.ok("cookies" in dash && dash.cookies.find((c) => c.name === NEXT_COOKIE)?.maxAge === 0);
+
+  assert.equal(parseNext("onboarding"), "onboarding");
+  for (const raw of [null, "", "/evil", "https://evil.com", "dashboard"]) assert.equal(parseNext(raw), null, String(raw));
+
+  assert.equal(retarget("/?connected=acme", "onboarding"), "/onboarding?connected=acme");
+  assert.equal(retarget("/", "onboarding"), "/onboarding");
+  assert.equal(retarget("/connect/choose", "onboarding"), "/connect/choose");
+  assert.equal(retarget("/sign-in", "onboarding"), "/sign-in");
+  assert.equal(retarget("/?github_error=state", null), "/?github_error=state");
 });
 
 test("cas nominal : espace de travail, installation écrits, synchronisation, jeton révoqué", async () => {

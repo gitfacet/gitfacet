@@ -25,7 +25,7 @@ function readScope(map: YAMLMap, lc: LineCounter, label: string, errors: string[
       const principal = isScalar(item.key) ? String(item.key.value) : "";
       const role = isScalar(item.value) ? String(item.value.value) : "";
       if (!ROLES.has(role)) {
-        errors.push(`${label} : rôle inconnu "${role}" pour ${principal}`);
+        errors.push(`${label}: unknown role "${role}" for ${principal}`);
         continue;
       }
       grants.push({ principal, role: role as Role, line: lineOf(lc, item.key) ?? 0 });
@@ -46,22 +46,22 @@ export function parsePermissions(dir: string, path: string, text: string): PermF
   const errors = doc.errors.map((e) => e.message);
   const root = isMap(doc.contents) ? doc.contents : null;
   const empty: Scope = { inherit: true, grants: [] };
-  if (!root) return { dir, path, version: 0, folder: empty, files: {}, errors: [...errors, "document YAML vide ou invalide"] };
+  if (!root) return { dir, path, version: 0, folder: empty, files: {}, errors: [...errors, "empty or invalid YAML document"] };
 
   const versionPair = findPair(root, "version");
   const version = versionPair && isScalar(versionPair.value) ? Number(versionPair.value.value) : 0;
-  if (version !== 1 && version !== 2) errors.push(`version invalide : ${version}`);
+  if (version !== 1 && version !== 2) errors.push(`invalid version: ${version}`);
 
-  const folder = readScope(root, lc, "dossier", errors);
+  const folder = readScope(root, lc, "folder", errors);
   const files: Record<string, Scope> = {};
   const filesPair = findPair(root, "files");
   if (filesPair) {
-    if (version !== 2) errors.push("files: exige version: 2");
+    if (version !== 2) errors.push("files: requires version: 2");
     if (isMap(filesPair.value)) {
       for (const item of filesPair.value.items) {
         const name = isScalar(item.key) ? String(item.key.value) : "";
         if (!isMap(item.value)) {
-          errors.push(`files["${name}"] doit être un objet`);
+          errors.push(`files["${name}"] must be an object`);
           continue;
         }
         files[name] = { ...readScope(item.value, lc, `files["${name}"]`, errors), line: lineOf(lc, item.key) };

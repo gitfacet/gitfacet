@@ -56,7 +56,7 @@ type VisMap = ReturnType<typeof visibilityMap> | null;
 
 const ADMIN_VIEW = "__admin__";
 
-/* ─────────────────────────── petits composants ─────────────────────────── */
+/* ─────────────────────────── small components ─────────────────────────── */
 
 const ROLE_STYLE: Record<RoleOrNone, string> = {
   admin: "bg-violet-600 text-white dark:bg-violet-500",
@@ -64,7 +64,7 @@ const ROLE_STYLE: Record<RoleOrNone, string> = {
   read: "bg-sky-600 text-white dark:bg-sky-500",
   none: "border-border bg-transparent text-muted-foreground",
 };
-const ROLE_LABEL: Record<RoleOrNone, string> = { admin: "Admin", write: "Écriture", read: "Lecture", none: "Aucun accès" };
+const ROLE_LABEL: Record<RoleOrNone, string> = { admin: "Admin", write: "Write", read: "Read", none: "No access" };
 
 function RoleBadge({ role, compact }: { role: RoleOrNone; compact?: boolean }) {
   if (compact)
@@ -105,11 +105,11 @@ function Hint({ children, tip }: { children: React.ReactNode; tip: React.ReactNo
 
 function Marker({ kind }: { kind: "private" | "restricted" | "widened" | "files" | "error" }) {
   const spec = {
-    private: { icon: Lock, label: "privé", cls: "text-rose-600 dark:text-rose-400", tip: "Dossier en inherit: false : l'héritage est coupé." },
-    restricted: { icon: Lock, label: "restreint", cls: "text-rose-600 dark:text-rose-400", tip: "Surcharge files: en inherit: false : le fichier est plus restreint que son dossier." },
-    widened: { icon: Share2, label: "élargi", cls: "text-amber-600 dark:text-amber-400", tip: "Surcharge files: : le fichier est partagé plus largement que son dossier." },
-    files: { icon: KeyRound, label: "files:", cls: "text-muted-foreground", tip: "Ce dossier contient des surcharges par fichier." },
-    error: { icon: TriangleAlert, label: "erreur", cls: "text-destructive", tip: "Le .permissions de ce dossier contient des erreurs." },
+    private: { icon: Lock, label: "private", cls: "text-rose-600 dark:text-rose-400", tip: "Folder with inherit: false: inheritance is cut off." },
+    restricted: { icon: Lock, label: "restricted", cls: "text-rose-600 dark:text-rose-400", tip: "files: override with inherit: false: the file is more restricted than its folder." },
+    widened: { icon: Share2, label: "widened", cls: "text-amber-600 dark:text-amber-400", tip: "files: override: the file is shared more widely than its folder." },
+    files: { icon: KeyRound, label: "files:", cls: "text-muted-foreground", tip: "This folder has per-file overrides." },
+    error: { icon: TriangleAlert, label: "error", cls: "text-destructive", tip: "This folder's .permissions file has errors." },
   }[kind];
   const Icon = spec.icon;
   return (
@@ -222,7 +222,7 @@ export default function Explorer({
       return n;
     });
 
-  const viewItems = [{ value: ADMIN_VIEW, label: "Vue admin (tout le dépôt)" }, ...users.map((u) => ({ value: u, label: u }))];
+  const viewItems = [{ value: ADMIN_VIEW, label: "Admin view (whole repository)" }, ...users.map((u) => ({ value: u, label: u }))];
 
   const renderTree = (dir: string, depth: number): React.ReactNode =>
     (children.get(dir) ?? []).map((e) => {
@@ -247,7 +247,7 @@ export default function Explorer({
           >
             <button
               type="button"
-              aria-label={open ? "Replier" : "Déplier"}
+              aria-label={open ? "Collapse" : "Expand"}
               className={cn("flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground", !isDir && "invisible")}
               onClick={(ev) => {
                 ev.stopPropagation();
@@ -264,7 +264,7 @@ export default function Explorer({
             <span className="ml-auto flex items-center">
               {v &&
                 (v.vis === "traverse" ? (
-                  <Hint tip="Aucun droit sur ce dossier : il n'apparaît que pour mener à un fichier partagé.">
+                  <Hint tip="No rights on this folder: it only appears to lead to a shared file.">
                     <Badge variant="outline" className="h-5 rounded-md px-1.5 text-[10px] font-normal">
                       transit
                     </Badge>
@@ -287,7 +287,7 @@ export default function Explorer({
             <ShieldCheck className="size-4" />
           </div>
           <span className="font-semibold tracking-tight">git-acl</span>
-          <span className="hidden text-sm text-muted-foreground sm:inline">Explorateur de permissions</span>
+          <span className="hidden text-sm text-muted-foreground sm:inline">Permissions explorer</span>
         </div>
         <Separator orientation="vertical" className="mx-1 h-5" />
         <a
@@ -304,7 +304,7 @@ export default function Explorer({
         </a>
         <div className="ml-auto flex items-center gap-2">
           <Eye className="size-4 text-muted-foreground" />
-          <span className="hidden text-sm text-muted-foreground md:inline">Voir en tant que</span>
+          <span className="hidden text-sm text-muted-foreground md:inline">View as</span>
           <Select items={viewItems} value={viewAs || ADMIN_VIEW} onValueChange={(v) => setViewAs(!v || v === ADMIN_VIEW ? "" : String(v))}>
             <SelectTrigger className="min-w-60">
               <SelectValue />
@@ -373,7 +373,7 @@ function Legend({ viewAs }: { viewAs: string }) {
           <div className="flex items-center gap-2">
             <Avatar name={viewAs} className="size-5 text-[10px]" />
             <span>
-              Vue Git de <span className="font-medium text-foreground">{viewAs}</span> : les chemins sans droit sont absents.
+              Git view of <span className="font-medium text-foreground">{viewAs}</span>: paths without rights are left out.
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -465,7 +465,7 @@ function ScopeBlock({
           )}
         </div>
         <div className="mt-2 flex flex-wrap gap-1.5">
-          {scope.grants.length === 0 && <span className="text-sm text-muted-foreground">Aucun grant à ce niveau.</span>}
+          {scope.grants.length === 0 && <span className="text-sm text-muted-foreground">No grants at this level.</span>}
           {scope.grants.map((g) => (
             <a
               key={g.principal}
@@ -573,7 +573,7 @@ function Details({
           <div>
             <h1 className="text-xl font-semibold tracking-tight">{path ? baseName(path) : `${repo.owner}/${repo.name}`}</h1>
             <p className="text-sm text-muted-foreground">
-              {type === "dir" ? "Dossier" : "Fichier"} · {withAccess} personne{withAccess > 1 ? "s" : ""} sur {users.length} y {withAccess > 1 ? "ont" : "a"} accès
+              {type === "dir" ? "Folder" : "File"} · {withAccess} of {users.length} {users.length === 1 ? "person has" : "people have"} access
             </p>
           </div>
         </div>
@@ -583,20 +583,20 @@ function Details({
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Avatar name={viewAs} /> Accès de {viewAs}
+              <Avatar name={viewAs} /> {viewAs}&apos;s access
               <span className="ml-auto">
                 <RoleBadge role={me.role} />
               </span>
             </CardTitle>
             <CardDescription>
               {visRole?.vis === "traverse"
-                ? `Dossier affiché en transit : ${viewAs} n'y a aucun droit, mais voit un fichier partagé à l'intérieur.`
-                : "Chaque règle appliquée, de la racine vers ce chemin (équivalent de git-acl explain)."}
+                ? `Folder shown in transit: ${viewAs} has no rights on it, but can see a shared file inside.`
+                : "Every rule applied, from the root down to this path (same as git-acl explain)."}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <ol className="space-y-2.5">
-              {me.steps.length === 0 && <li className="text-sm text-muted-foreground">Aucune règle ne donne accès à {viewAs}.</li>}
+              {me.steps.length === 0 && <li className="text-sm text-muted-foreground">No rule gives {viewAs} access.</li>}
               {me.steps.map((s, i) => {
                 const { icon: Icon, cls } = STEP_ICON[s.kind];
                 return (
@@ -630,11 +630,11 @@ function Details({
 
       <Card>
         <CardHeader>
-          <CardTitle>Règles applicables</CardTitle>
-          <CardDescription>Les fichiers .permissions lus de la racine vers {path ? baseName(path) : "la racine"}. Cliquer ouvre la ligne sur GitHub.</CardDescription>
+          <CardTitle>Applicable rules</CardTitle>
+          <CardDescription>The .permissions files read from the root down to {path ? baseName(path) : "the root"}. Click to open the line on GitHub.</CardDescription>
         </CardHeader>
         <CardContent>
-          {chain.length === 0 && !fileEntry && <p className="text-sm text-muted-foreground">Aucun .permissions sur ce chemin.</p>}
+          {chain.length === 0 && !fileEntry && <p className="text-sm text-muted-foreground">No .permissions on this path.</p>}
           {chain.map((p, i) => (
             <ScopeBlock
               key={p.path}
@@ -653,16 +653,16 @@ function Details({
 
       <Card>
         <CardHeader>
-          <CardTitle>Qui a accès</CardTitle>
-          <CardDescription>Cliquer sur une ligne pour voir le dépôt avec les yeux de cette personne.</CardDescription>
+          <CardTitle>Who has access</CardTitle>
+          <CardDescription>Click a row to see the repository through that person&apos;s eyes.</CardDescription>
         </CardHeader>
         <CardContent>
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className="w-40">Personne</TableHead>
-                <TableHead className="w-32">Rôle</TableHead>
-                <TableHead>Règle décisive</TableHead>
+                <TableHead className="w-40">Person</TableHead>
+                <TableHead className="w-32">Role</TableHead>
+                <TableHead>Deciding rule</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -684,13 +684,13 @@ function Details({
                       <span className="flex items-center gap-1.5">
                         <RoleBadge role={a.role} />
                         {a.role !== "none" && a.pushMode === "pr" && (
-                          <Hint tip="push_mode: pr : les modifications passent par une PR.">
+                          <Hint tip="push_mode: pr: changes go through a pull request.">
                             <GitPullRequest className="size-3.5 text-muted-foreground" />
                           </Hint>
                         )}
                       </span>
                     </TableCell>
-                    <TableCell className="max-w-0 truncate text-muted-foreground">{decisive ? decisive.text : "Aucune règle"}</TableCell>
+                    <TableCell className="max-w-0 truncate text-muted-foreground">{decisive ? decisive.text : "No rule"}</TableCell>
                   </TableRow>
                 );
               })}
@@ -716,7 +716,7 @@ function FilePreview({ url }: { url: string }) {
     let alive = true;
     setText(null);
     fetch(url)
-      .then((r) => (r.ok ? r.text() : `Erreur ${r.status}`))
+      .then((r) => (r.ok ? r.text() : `Error ${r.status}`))
       .then((t) => alive && setText(t))
       .catch((e) => alive && setText(String(e)));
     return () => {

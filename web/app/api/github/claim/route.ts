@@ -1,5 +1,5 @@
 // POST /api/github/claim — rattache une installation choisie dans la liste signée du cookie gf_claim (§4.3.5).
-import { CLAIM_COOKIE, claimCandidates, handleClaim } from "@/lib/github-install";
+import { CLAIM_COOKIE, NEXT_COOKIE, claimCandidates, handleClaim, parseNext, retarget } from "@/lib/github-install";
 import { checkOrigin } from "@/lib/org";
 import { currentSession } from "@/lib/server/clerk";
 import { installDeps } from "@/lib/server/install-deps";
@@ -17,8 +17,11 @@ export async function POST(req: Request) {
   }
   const body = await req.json().catch(() => null);
   const out = await handleClaim(body, await currentSession(), readCookie(req, CLAIM_COOKIE), deps);
-  const res = jsonNoStore(out.body, out.status);
-  for (const c of out.cookies) {
+  const next = parseNext(readCookie(req, NEXT_COOKIE));
+  const done = typeof out.body.redirect === "string";
+  const res = jsonNoStore(done ? { ...out.body, redirect: retarget(out.body.redirect as string, next) } : out.body, out.status);
+  const cookies = done ? [...out.cookies, { name: NEXT_COOKIE, value: "", maxAge: 0, path: "/api/github" }] : out.cookies;
+  for (const c of cookies) {
     res.cookies.set({ name: c.name, value: c.value, maxAge: c.maxAge, path: c.path, httpOnly: true, secure: true, sameSite: "lax" });
   }
   return res;

@@ -1,9 +1,14 @@
-import { SignIn } from "@clerk/nextjs";
+import { Suspense } from "react";
+import { redirect } from "next/navigation";
+import { auth } from "@clerk/nextjs/server";
+import { SignInForm } from "@/components/auth/sign-in-form";
 
-export default function Page() {
+export default async function Page() {
+  // Already signed in: nothing to do here.
+  if ((await auth()).userId) redirect("/");
   return (
-    <main className="flex min-h-[70vh] items-center justify-center p-8">
-      <SignIn />
-    </main>
+    <Suspense>
+      <SignInForm />
+    </Suspense>
   );
 }

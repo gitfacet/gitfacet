@@ -1,9 +1,14 @@
-import { SignUp } from "@clerk/nextjs";
+import { Suspense } from "react";
+import { redirect } from "next/navigation";
+import { auth } from "@clerk/nextjs/server";
+import { SignUpForm } from "@/components/auth/sign-up-form";
 
-export default function Page() {
+export default async function Page({ searchParams }: { searchParams: Promise<{ __clerk_ticket?: string }> }) {
+  // Already signed in: go to the app, unless this is an invitation link to accept.
+  if ((await auth()).userId && !(await searchParams).__clerk_ticket) redirect("/");
   return (
-    <main className="flex min-h-[70vh] items-center justify-center p-8">
-      <SignUp />
-    </main>
+    <Suspense>
+      <SignUpForm />
+    </Suspense>
   );
 }

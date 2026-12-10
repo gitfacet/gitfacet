@@ -17,18 +17,18 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const sha = url.searchParams.get("sha") ?? "";
   const path = url.searchParams.get("path") ?? "";
   if (!/^[0-9a-f]{40}$/.test(sha) || !path || path.length > 1024 || path.split("/").some((s) => s === "" || s === "." || s === "..")) {
-    return text("Requête invalide", 400);
+    return text("Bad request", 400);
   }
   const session = await currentSession();
-  if (!session?.orgId) return text("Introuvable", 404);
+  if (!session?.orgId) return text("Not found", 404);
   try {
     const repo = await findOrgRepoById(session.orgId, id);
-    if (!repo || !repo.enabled) return text("Introuvable", 404);
+    if (!repo || !repo.enabled) return text("Not found", 404);
     const token = await tokens().readToken(repo);
     const [owner, name] = repo.githubRepo.split("/");
     return text(await rawText({ apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token }, sha, path));
   } catch (err) {
     console.error("raw:", (err as Error).message);
-    return text("Lecture impossible", 503);
+    return text("Unavailable", 503);
   }
 }

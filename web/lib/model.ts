@@ -28,7 +28,7 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
   for (const p of Object.values(perms)) {
     for (const name of Object.keys(p.files)) {
       const full = p.dir ? `${p.dir}/${name}` : name;
-      if (!fileSet.has(full)) p.errors.push(`entrée orpheline files["${name}"] : ${full} n'existe pas`);
+      if (!fileSet.has(full)) p.errors.push(`orphan entry files["${name}"]: ${full} does not exist`);
     }
   }
 

@@ -16,7 +16,7 @@ export function ChooseInstallation() {
     fetch("/api/github/claim")
       .then(async (r) => (r.ok ? ((await r.json()) as { accounts: Account[] }).accounts : Promise.reject(r.status)))
       .then(setAccounts)
-      .catch(() => setError("Ce choix a expiré. Recommencez la connexion depuis le tableau de bord."));
+      .catch(() => setError("This choice has expired. Start connecting GitHub again from the dashboard."));
   }, []);
 
   async function choose(id: number) {
@@ -35,13 +35,13 @@ export function ChooseInstallation() {
       }
       setError(
         data.error === "not_admin"
-          ? "Vous n'administrez plus cette organisation."
+          ? "You are no longer an admin of this workspace."
           : data.error === "github_unavailable"
-            ? "GitHub ne répond pas. Réessayez dans un instant."
-            : "Ce compte ne peut pas être rattaché. Recommencez depuis le tableau de bord.",
+            ? "GitHub isn't responding. Try again in a moment."
+            : "This account can't be linked. Start again from the dashboard.",
       );
     } catch {
-      setError("Connexion impossible. Vérifiez votre réseau.");
+      setError("Couldn't reach the server. Check your connection.");
     }
     setBusy(null);
   }
@@ -50,14 +50,14 @@ export function ChooseInstallation() {
     return (
       <div className="space-y-3">
         <p role="alert" className="text-sm text-destructive">{error}</p>
-        <Link href="/" className="text-sm underline">Retour au tableau de bord</Link>
+        <Link href="/" className="text-sm underline">Back to dashboard</Link>
       </div>
     );
   }
   if (!accounts) {
     return (
       <p className="flex items-center gap-2 text-sm text-muted-foreground">
-        <Loader2 className="size-4 animate-spin" /> Chargement…
+        <Loader2 className="size-4 animate-spin" /> Loading…
       </p>
     );
   }
@@ -68,11 +68,11 @@ export function ChooseInstallation() {
           <li key={a.id} className="flex items-center justify-between gap-3 px-3 py-3">
             <div className="min-w-0">
               <p className="truncate font-mono text-sm font-medium">{a.login}</p>
-              <p className="text-xs text-muted-foreground">{a.type === "Organization" ? "Organisation GitHub" : "Compte personnel"}</p>
+              <p className="text-xs text-muted-foreground">{a.type === "Organization" ? "GitHub organization" : "Personal account"}</p>
             </div>
             <Button size="sm" disabled={busy !== null} onClick={() => choose(a.id)}>
               {busy === a.id && <Loader2 className="animate-spin" />}
-              Rattacher
+              Link
             </Button>
           </li>
         ))}

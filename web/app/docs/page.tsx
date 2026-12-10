@@ -1,0 +1,401 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+import { Bot, ExternalLink, Info } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { CopyBlock } from "@/components/docs/copy-block";
+import { LLM_GUIDE } from "@/lib/docs/llm-guide";
+
+export const metadata: Metadata = { title: "Permissions language · GitFacet docs" };
+
+const SECTIONS = [
+  { id: "overview", label: "Overview" },
+  { id: "quick-start", label: "Quick start" },
+  { id: "permissions-file", label: ".permissions" },
+  { id: "principals", label: "Who: principals" },
+  { id: "roles", label: "What: roles" },
+  { id: "resolution", label: "How access is computed" },
+  { id: "org", label: "Admins, groups, users" },
+  { id: "view", label: "What people receive" },
+  { id: "recipes", label: "Recipes" },
+  { id: "rules", label: "Format rules and limits" },
+  { id: "llm", label: "For AI assistants" },
+];
+
+function H2({ id, children }: { id: string; children: React.ReactNode }) {
+  return (
+    <h2 id={id} className="scroll-mt-20 border-b pb-2 text-xl font-semibold tracking-tight">
+      <a href={`#${id}`} className="hover:underline">
+        {children}
+      </a>
+    </h2>
+  );
+}
+
+function Code({ children }: { children: React.ReactNode }) {
+  return <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[0.85em]">{children}</code>;
+}
+
+function Pre({ title, children }: { title?: string; children: string }) {
+  return (
+    <figure className="overflow-hidden rounded-lg border">
+      {title && <figcaption className="border-b bg-muted/60 px-3 py-1.5 font-mono text-xs text-muted-foreground">{title}</figcaption>}
+      <pre className="overflow-x-auto bg-muted/30 px-4 py-3 font-mono text-xs leading-5">{children}</pre>
+    </figure>
+  );
+}
+
+function Note({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex gap-2 rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-sm">
+      <Info className="mt-0.5 size-4 shrink-0 text-sky-600 dark:text-sky-400" />
+      <div>{children}</div>
+    </div>
+  );
+}
+
+export default function DocsPage() {
+  return (
+    <div className="mx-auto flex w-full max-w-6xl gap-10 px-4 py-8 sm:px-6">
+      <aside className="sticky top-6 hidden h-fit w-52 shrink-0 lg:block">
+        <p className="mb-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">Permissions language</p>
+        <nav className="space-y-0.5 text-sm">
+          {SECTIONS.map((s) => (
+            <a key={s.id} href={`#${s.id}`} className="block rounded-md px-2 py-1 text-muted-foreground hover:bg-muted hover:text-foreground">
+              {s.label}
+            </a>
+          ))}
+        </nav>
+      </aside>
+
+      <article className="min-w-0 flex-1 space-y-10 text-[0.95rem] leading-7">
+        <header className="space-y-2">
+          <p className="text-sm text-muted-foreground">Documentation</p>
+          <h1 className="text-3xl font-semibold tracking-tight">The permissions language</h1>
+          <p className="text-muted-foreground">
+            GitFacet gives every person a filtered clone of one repository. Who sees what is decided by small YAML files that live in the
+            repository itself, versioned and reviewed like any other change.
+          </p>
+        </header>
+
+        <section className="space-y-4">
+          <H2 id="overview">Overview</H2>
+          <p>Three kinds of files carry the rules:</p>
+          <ul className="list-disc space-y-1 pl-6">
+            <li>
+              <Code>.org/admins.yaml</Code>: the super-admins, who can see and change everything.
+            </li>
+            <li>
+              <Code>.org/groups/&lt;name&gt;.yaml</Code>: named groups of people, used as <Code>@name</Code>.
+            </li>
+            <li>
+              <Code>&lt;folder&gt;/.permissions</Code>: who can read, write or administer a folder and everything below it.
+            </li>
+          </ul>
+          <p>
+            Rights are attached to <strong>folders</strong>, they flow down to subfolders, and the strongest one wins. A folder becomes
+            private with <Code>inherit: false</Code>. Nobody has access unless a rule grants it.
+          </p>
+          <Note>
+            Rules are read from the latest commit on <Code>main</Code>. Change them by committing on GitHub; GitFacet applies the new rules
+            on the next clone or fetch.
+          </Note>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="quick-start">Quick start</H2>
+          <p>A company repository where everyone reads the docs, developers write code, and HR is private:</p>
+          <Pre title="repository layout">{`.
+├── .org/
+│   ├── admins.yaml
+│   └── groups/
+│       ├── dev.yaml
+│       └── rh.yaml
+├── .permissions          # everyone signed in can read
+├── docs/
+├── dev/
+│   └── .permissions      # @dev writes, alice administers
+└── rh/
+    ├── .permissions      # private to @rh
+    └── direction/
+        └── .permissions  # private to carole`}</Pre>
+          <div className="grid gap-3 md:grid-cols-2">
+            <Pre title="/.permissions">{`version: 2
+grants:
+  "@all": read`}</Pre>
+            <Pre title="dev/.permissions">{`version: 2
+grants:
+  "@dev": write
+  alice: admin`}</Pre>
+            <Pre title="rh/.permissions">{`version: 2
+inherit: false
+grants:
+  "@rh": write
+  carole: admin`}</Pre>
+            <Pre title="rh/direction/.permissions">{`version: 2
+inherit: false
+grants:
+  carole: admin`}</Pre>
+          </div>
+          <p>
+            Result: everyone reads <Code>/</Code>, <Code>docs/</Code> and <Code>dev/</Code>; the <Code>dev</Code> group also writes{" "}
+            <Code>dev/</Code>; only the <Code>rh</Code> group sees <Code>rh/</Code>; only carole (and super-admins) see{" "}
+            <Code>rh/direction/</Code>.
+          </p>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="permissions-file">The .permissions file</H2>
+          <p>
+            Put a file named exactly <Code>.permissions</Code> in any folder outside <Code>.org/</Code>, including the repository root.
+          </p>
+          <div className="overflow-hidden rounded-lg border">
+            <table className="w-full text-sm">
+              <thead className="bg-muted/60 text-left">
+                <tr>
+                  <th className="px-3 py-2 font-medium">Key</th>
+                  <th className="px-3 py-2 font-medium">Type</th>
+                  <th className="px-3 py-2 font-medium">Meaning</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                <tr>
+                  <td className="px-3 py-2"><Code>version</Code></td>
+                  <td className="px-3 py-2">integer, required</td>
+                  <td className="px-3 py-2">Always <Code>2</Code>.</td>
+                </tr>
+                <tr>
+                  <td className="px-3 py-2"><Code>inherit</Code></td>
+                  <td className="px-3 py-2"><Code>true</Code> / <Code>false</Code>, default <Code>true</Code></td>
+                  <td className="px-3 py-2">
+                    <Code>false</Code> ignores every right coming from parent folders: only this file&apos;s grants (and super-admins) apply here
+                    and below.
+                  </td>
+                </tr>
+                <tr>
+                  <td className="px-3 py-2"><Code>grants</Code></td>
+                  <td className="px-3 py-2">map, optional</td>
+                  <td className="px-3 py-2">
+                    Principal → role. Absent or <Code>{"{}"}</Code> means this folder adds no rights of its own.
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p>Any other key is rejected.</p>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="principals">Who: principals</H2>
+          <ul className="list-disc space-y-2 pl-6">
+            <li>
+              <strong>A username</strong>, such as <Code>alice</Code> or <Code>jean.dupont</Code>: lowercase letters, digits, dots, dashes
+              and underscores, starting with a letter or digit. <Code>Bob</Code>, <Code>-alice</Code> and <Code>élodie</Code> are invalid,
+              and names starting with <Code>agent-</Code> are reserved.
+            </li>
+            <li>
+              <strong>A group</strong>, written <Code>&quot;@dev&quot;</Code> for <Code>.org/groups/dev.yaml</Code>. Quote it: a bare{" "}
+              <Code>@</Code> is not valid at the start of a YAML key.
+            </li>
+            <li>
+              <strong>
+                <Code>&quot;@all&quot;</Code>
+              </strong>
+              : everyone who is signed in. It is built in, with no file to maintain; new employees are covered automatically.
+            </li>
+          </ul>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="roles">What: roles</H2>
+          <div className="grid gap-3 sm:grid-cols-3">
+            {[
+              { role: "read", desc: "Clone and fetch the folder: its files and their history." },
+              { role: "write", desc: "Everything read allows, plus pushing changes to files in the folder." },
+              { role: "admin", desc: "Everything write allows, plus editing the folder's .permissions." },
+            ].map((r) => (
+              <div key={r.role} className="space-y-1 rounded-lg border p-3">
+                <Badge variant="secondary" className="font-mono">
+                  {r.role}
+                </Badge>
+                <p className="text-sm text-muted-foreground">{r.desc}</p>
+              </div>
+            ))}
+          </div>
+          <p>
+            Roles are ordered <Code>read</Code> &lt; <Code>write</Code> &lt; <Code>admin</Code>. There is no &quot;deny&quot;: to remove
+            an inherited right, close the folder with <Code>inherit: false</Code> and list who keeps access.
+          </p>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="resolution">How access is computed</H2>
+          <p>
+            For a person <em>U</em> and a path <em>P</em>:
+          </p>
+          <ol className="list-decimal space-y-2 pl-6">
+            <li>
+              If <em>U</em> is listed in <Code>.org/admins.yaml</Code>, <em>U</em> is <Code>admin</Code> everywhere, including inside
+              folders with <Code>inherit: false</Code>.
+            </li>
+            <li>
+              Otherwise start with <strong>no access</strong>, and walk every folder from the root down to the folder that contains{" "}
+              <em>P</em>.
+            </li>
+            <li>
+              At each folder that has a <Code>.permissions</Code>: if it says <Code>inherit: false</Code>, reset to no access; then keep
+              the <strong>strongest</strong> role among the grants that match <em>U</em> (by name, through a group, or through{" "}
+              <Code>@all</Code>).
+            </li>
+          </ol>
+          <p>
+            A deeper folder can add rights but never lower them, except through <Code>inherit: false</Code>. Rights apply to whole folders;
+            to protect one file, move it into its own subfolder.
+          </p>
+          <Note>
+            The repository page in GitFacet has a <strong>View as</strong> selector that shows, for any person, the role on each folder and
+            the exact rules that produced it.
+          </Note>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="org">Admins, groups and users</H2>
+          <p>
+            Everything under <Code>.org/</Code> is changed by super-admins only. It is readable by whoever can read the root folder.
+          </p>
+          <div className="grid gap-3 md:grid-cols-2">
+            <Pre title=".org/admins.yaml">{`version: 1
+admins: [etienne, antoine]   # at least one`}</Pre>
+            <Pre title=".org/groups/rh.yaml">{`version: 1
+members: [carole, claire]`}</Pre>
+          </div>
+          <ul className="list-disc space-y-1 pl-6">
+            <li>
+              Group file names use lowercase letters, digits and dashes. <Code>all</Code> is reserved.
+            </li>
+            <li>Groups contain usernames only: no nested groups, no duplicates.</li>
+            <li>A group must exist before a folder grants it, and can&apos;t be deleted while a folder still uses it.</li>
+          </ul>
+          <p>
+            Optionally, <Code>.org/users.yaml</Code> links each username to a sign-in identity. When it exists, every username used in the
+            rules must be declared there:
+          </p>
+          <Pre title=".org/users.yaml">{`version: 1
+users:
+  alice:
+    sub: user_2abc            # identity provider subject
+    email: alice@acme.io      # verified email, for a pending link`}</Pre>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="view">What people receive</H2>
+          <ul className="list-disc space-y-2 pl-6">
+            <li>A clone contains only the folders the person can read. Other folders don&apos;t exist in their copy.</li>
+            <li>
+              A folder they can&apos;t read but that leads to a folder they can read appears only as a path, with no files of its own.
+            </li>
+            <li>
+              History is filtered too: commits, file contents and messages are limited to what the person can read. A folder shared today
+              shows up from today on; a folder taken away disappears from their history.
+            </li>
+            <li>
+              Only the <Code>main</Code> branch is served.
+            </li>
+          </ul>
+          <Note>
+            Pushing through GitFacet is not available yet: change files and rules directly on GitHub for now. When pushes open, each one
+            will be checked against these same rules before it reaches GitHub.
+          </Note>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="recipes">Recipes</H2>
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <h3 className="font-medium">Give a team write access to a folder</h3>
+              <Pre title="product/.permissions">{`version: 2
+grants:
+  "@product": write
+  "@all": read`}</Pre>
+            </div>
+            <div className="space-y-2">
+              <h3 className="font-medium">Make a folder private</h3>
+              <Pre title="finance/.permissions">{`version: 2
+inherit: false
+grants:
+  "@finance": write
+  dana: admin`}</Pre>
+            </div>
+            <div className="space-y-2">
+              <h3 className="font-medium">Protect a single file</h3>
+              <p>
+                Rules can&apos;t target one file. Move it to a subfolder, for example <Code>dev/secrets/keys.md</Code>, and close that
+                subfolder:
+              </p>
+              <Pre title="dev/secrets/.permissions">{`version: 2
+inherit: false
+grants:
+  alice: admin`}</Pre>
+            </div>
+            <div className="space-y-2">
+              <h3 className="font-medium">Archive a folder (super-admins only)</h3>
+              <Pre title="archives/.permissions">{`version: 2
+inherit: false
+grants: {}`}</Pre>
+            </div>
+          </div>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="rules">Format rules and limits</H2>
+          <ul className="list-disc space-y-2 pl-6">
+            <li>One YAML document, UTF-8, at most 64 KiB, whose top level is a map. Comments are fine.</li>
+            <li>
+              No anchors (<Code>&amp;</Code>), aliases (<Code>*</Code>), tags (<Code>!</Code>) or duplicate keys.
+            </li>
+            <li>
+              Booleans are only <Code>true</Code> and <Code>false</Code> (not <Code>yes</Code>, <Code>no</Code>, <Code>on</Code>,{" "}
+              <Code>off</Code>).
+            </li>
+            <li>
+              Every key needs a value: write <Code>{"grants: {}"}</Code>, not <Code>grants:</Code> on its own.
+            </li>
+            <li>
+              The name is exactly <Code>.permissions</Code>; variants such as <Code>.Permissions</Code> are rejected. Nothing else may live
+              under <Code>.org/</Code>.
+            </li>
+            <li>
+              Not supported, rejected whatever their value: <Code>files</Code> (per-file rules), <Code>push_mode</Code>,{" "}
+              <Code>history_on_grant</Code>, <Code>owners</Code>.
+            </li>
+          </ul>
+          <Note>
+            If an invalid rules file reaches <Code>main</Code>, GitFacet stops serving the repository until it is fixed, rather than guess.
+            Super-admins see which file is at fault. Older demo repositories that still use <Code>version: 1</Code> or <Code>files:</Code>{" "}
+            are read for compatibility.
+          </Note>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="llm">
+            <span className="inline-flex items-center gap-2">
+              <Bot className="size-5" /> For AI assistants
+            </span>
+          </H2>
+          <p>
+            Want an assistant (Claude, ChatGPT, Copilot…) to write or review your rules? Paste the instructions below into the conversation,
+            or point a tool at{" "}
+            <Link href="/llms.txt" className="inline-flex items-center gap-1 font-medium underline-offset-4 hover:underline">
+              /llms.txt <ExternalLink className="size-3" />
+            </Link>
+            . They describe the format exactly, so the assistant won&apos;t invent keys GitFacet would reject.
+          </p>
+          <p className="text-sm text-muted-foreground">
+            Good requests name people and folders: &quot;Give the design group read access to <Code>product/</Code>, and make{" "}
+            <Code>product/pricing/</Code> visible only to dana and the finance group.&quot;
+          </p>
+          <CopyBlock text={LLM_GUIDE} label="Copy instructions" maxHeight="28rem" />
+        </section>
+      </article>
+    </div>
+  );
+}

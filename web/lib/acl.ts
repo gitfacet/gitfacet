@@ -94,13 +94,13 @@ function applyScope(
 ) {
   if (!scope.inherit) {
     acc.role = "none";
-    acc.steps.push({ kind: "reset", source, line: scope.inheritLine, text: `${label} : inherit: false → droits hérités remis à zéro` });
+    acc.steps.push({ kind: "reset", source, line: scope.inheritLine, text: `${label}: inherit: false → inherited rights reset` });
   }
   for (const rule of scope.grants) {
     if (!matches(rule, user, org)) continue;
     acc.role = maxRole(acc.role, rule.role);
     const via = rule.principal.startsWith("@") ? ` (${user} ∈ ${rule.principal})` : "";
-    acc.steps.push({ kind: "grant", source, line: rule.line, text: `${label} : "${rule.principal}": ${rule.role}${via}` });
+    acc.steps.push({ kind: "grant", source, line: rule.line, text: `${label}: "${rule.principal}": ${rule.role}${via}` });
   }
 }
 
@@ -131,7 +131,7 @@ export function resolve(repo: RepoModel, user: string, path: string, type: Entry
   if (repo.org.admins.includes(user)) {
     return {
       role: "admin",
-      steps: [{ kind: "superadmin", source: ".org/admins.yaml", text: `${user} est super-admin (.org/admins.yaml)` }, ...acc.steps],
+      steps: [{ kind: "superadmin", source: ".org/admins.yaml", text: `${user} is a super-admin (.org/admins.yaml)` }, ...acc.steps],
       pushMode,
       historyOnGrant,
     };

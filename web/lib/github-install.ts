@@ -5,6 +5,26 @@ import type { Store, WorkspaceRow } from "./store.ts";
 
 export const INSTALL_COOKIE = "gf_install";
 export const CLAIM_COOKIE = "gf_claim";
+/** Where to return after installing: `onboarding`, otherwise the dashboard. */
+export const NEXT_COOKIE = "gf_next";
+
+export type NextPage = "onboarding";
+
+export function parseNext(raw: string | null | undefined): NextPage | null {
+  return raw === "onboarding" ? "onboarding" : null;
+}
+
+/**
+ * Sends the user back to onboarding instead of the dashboard when the install started there.
+ * Only redirects to `/` (with or without a query) are rewritten; `/connect/choose` and
+ * `/sign-in` are left as they are.
+ */
+export function retarget(redirect: string, next: NextPage | null): string {
+  if (next !== "onboarding") return redirect;
+  if (redirect === "/") return "/onboarding";
+  if (redirect.startsWith("/?")) return `/onboarding${redirect.slice(1)}`;
+  return redirect;
+}
 
 export type Session = { userId: string; orgId: string | null; orgRole: string | null };
 
@@ -35,11 +55,19 @@ const clear = (name: string): CookieOp => ({ name, value: "", maxAge: 0, path: "
 export function startInstall(
   session: Session | null,
   deps: Pick<InstallDeps, "stateSecret" | "appSlug" | "webUrl" | "nowSec">,
+  next: NextPage | null = null,
 ): { status: 403 } | Outcome {
   if (!session?.orgId || session.orgRole !== "org:admin") return { status: 403 };
   const { state, nonce } = createInstallState(session.userId, session.orgId, deps.stateSecret, deps.nowSec());
   const url = `${deps.webUrl.replace(/\/+$/, "")}/apps/${encodeURIComponent(deps.appSlug)}/installations/new?state=${encodeURIComponent(state)}`;
-  return { redirect: url, cookies: [{ name: INSTALL_COOKIE, value: nonce, maxAge: 600, path: "/api/github" }] };
+  return {
+    redirect: url,
+    cookies: [
+      { name: INSTALL_COOKIE, value: nonce, maxAge: 600, path: "/api/github" },
+      // Always written: an install started from the dashboard clears an earlier choice.
+      { name: NEXT_COOKIE, value: next ?? "", maxAge: next ? 1800 : 0, path: "/api/github" },
+    ],
+  };
 }
 
 // ---------------------------------------------------------------------------

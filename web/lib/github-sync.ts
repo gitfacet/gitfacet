@@ -48,7 +48,7 @@ export async function syncInstallation(installationId: number, deps: SyncDeps): 
   try {
     repos = await deps.client.listInstallationRepos(await deps.metadataToken(installationId));
   } catch (err) {
-    await deps.store.setSyncResult(installationId, "GitHub injoignable pendant la synchronisation");
+    await deps.store.setSyncResult(installationId, "GitHub was unreachable during sync");
     throw err;
   }
 
@@ -59,7 +59,7 @@ export async function syncInstallation(installationId: number, deps: SyncDeps): 
     for (const r of repos) {
       const name = r.full_name.toLowerCase();
       if (!isValidRepo(name) || !BRANCH_RE.test(r.default_branch) || r.default_branch.includes("..")) {
-        conflicts.push(`${name} (nom ou branche non pris en charge)`);
+        conflicts.push(`${name} (unsupported name or branch)`);
         continue;
       }
       seen.add(r.id);
@@ -68,13 +68,13 @@ export async function syncInstallation(installationId: number, deps: SyncDeps): 
         { githubRepoId: r.id, githubRepo: name, defaultBranch: r.default_branch, private: r.private },
         selection === "selected",
       );
-      if (res === "conflict") conflicts.push(`${name} (déjà rattaché ailleurs)`);
+      if (res === "conflict") conflicts.push(`${name} (already linked elsewhere)`);
     }
     const gone = (await tx.listRepos(installationId)).filter((r) => !seen.has(r.githubRepoId)).map((r) => r.id);
     if (gone.length) await tx.deleteRepos(gone);
   });
 
-  const error = conflicts.length ? `Dépôts ignorés : ${conflicts.slice(0, 10).join(", ")}` : null;
+  const error = conflicts.length ? `Skipped repositories: ${conflicts.slice(0, 10).join(", ")}` : null;
   if (error) log(`sync ${installationId}: ${error}`);
   await deps.store.setSyncResult(installationId, error);
   deps.forgetTokens(installationId);

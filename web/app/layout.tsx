@@ -12,10 +12,10 @@ const geistMono = Geist_Mono({ subsets: ["latin"], variable: "--font-mono" });
 
 export const metadata: Metadata = {
   title: "GitFacet",
-  description: "Dépôts GitHub filtrés par droits, pour votre organisation",
+  description: "GitHub repositories filtered by permissions, for your whole team",
 };
 
-// Suit le thème du système (shadcn utilise la classe .dark).
+// Follows the system theme (shadcn uses the .dark class).
 const themeScript = `(() => {
   const m = window.matchMedia("(prefers-color-scheme: dark)");
   const apply = () => document.documentElement.classList.toggle("dark", m.matches);
@@ -26,7 +26,7 @@ const themeScript = `(() => {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <ClerkProvider>
-    <html lang="fr" className={cn("font-sans antialiased", geist.variable, geistMono.variable)} suppressHydrationWarning>
+    <html lang="en" className={cn("font-sans antialiased", geist.variable, geistMono.variable)} suppressHydrationWarning>
       <body>
         <Script id="theme" strategy="beforeInteractive">
           {themeScript}

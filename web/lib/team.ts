@@ -1,0 +1,94 @@
+// A workspace's team: readable by any member, invitations by `org:admin` only, always scoped
+// to the active Clerk organization. Clerk sits behind the TeamClient interface.
+import { checkOrigin, isAdmin, type ApiResult, type OrgSession } from "./org.ts";
+
+export type Role = "org:member" | "org:admin";
+export const ROLES: Role[] = ["org:member", "org:admin"];
+
+export type Member = { userId: string; name: string; email: string | null; role: string; imageUrl: string | null };
+export type Invitation = { id: string; email: string; role: string; createdAt: number };
+export type Team = { members: Member[]; invitations: Invitation[] };
+
+export interface TeamClient {
+  listMembers(orgId: string): Promise<Member[]>;
+  /** Pending invitations only. */
+  listInvitations(orgId: string): Promise<Invitation[]>;
+  invite(orgId: string, inviterUserId: string, email: string, role: Role): Promise<"ok" | "duplicate">;
+  revoke(orgId: string, invitationId: string, requestingUserId: string): Promise<void>;
+}
+
+export type TeamCtx = { session: OrgSession | null; origin: string | null; appUrl: string | undefined };
+
+export const MAX_INVITES = 20;
+const EMAIL_RE = /^[^\s@<>(),;:"[\]]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+
+const err = (status: number, error: string, extra: Record<string, unknown> = {}): ApiResult => ({
+  status,
+  body: { error, ...extra },
+});
+
+function guard(ctx: TeamCtx): ApiResult | null {
+  if (!checkOrigin(ctx.origin, ctx.appUrl)) return err(403, "bad_origin");
+  if (!ctx.session?.orgId) return err(403, "forbidden");
+  if (!isAdmin(ctx.session)) return err(403, "not_admin");
+  return null;
+}
+
+/** Splits free-form input (commas, semicolons, spaces, new lines). */
+export function splitEmails(raw: string): string[] {
+  return raw
+    .split(/[\s,;]+/)
+    .map((e) => e.trim().replace(/^<|>$/g, "").toLowerCase())
+    .filter(Boolean);
+}
+
+export const isEmail = (e: string) => e.length <= 254 && EMAIL_RE.test(e);
+
+export async function getTeam(session: OrgSession | null, client: TeamClient): Promise<ApiResult> {
+  if (!session?.orgId) return err(403, "forbidden");
+  const [members, invitations] = await Promise.all([client.listMembers(session.orgId), client.listInvitations(session.orgId)]);
+  return { status: 200, body: { members, invitations } satisfies Team };
+}
+
+export type InviteResult = { sent: string[]; skipped: { email: string; reason: "member" | "pending" | "duplicate" }[] };
+
+export async function inviteMembers(ctx: TeamCtx, body: unknown, client: TeamClient): Promise<ApiResult> {
+  const g = guard(ctx);
+  if (g) return g;
+  const b = body as { emails?: unknown; role?: unknown } | null;
+  const role = b?.role ?? "org:member";
+  if (typeof role !== "string" || !ROLES.includes(role as Role)) return err(400, "invalid_role");
+  const raw = Array.isArray(b?.emails) ? b.emails : typeof b?.emails === "string" ? [b.emails] : null;
+  if (!raw || raw.some((e) => typeof e !== "string")) return err(400, "invalid_request");
+  const emails = [...new Set((raw as string[]).flatMap(splitEmails))];
+  if (emails.length === 0) return err(400, "no_email");
+  if (emails.length > MAX_INVITES) return err(400, "too_many", { max: MAX_INVITES });
+  const invalid = emails.filter((e) => !isEmail(e));
+  if (invalid.length) return err(400, "invalid_email", { invalid });
+
+  const { orgId, userId } = ctx.session!;
+  const [members, pending] = await Promise.all([client.listMembers(orgId!), client.listInvitations(orgId!)]);
+  const memberEmails = new Set(members.map((m) => m.email?.toLowerCase()).filter(Boolean));
+  const pendingEmails = new Set(pending.map((i) => i.email.toLowerCase()));
+
+  const out: InviteResult = { sent: [], skipped: [] };
+  for (const email of emails) {
+    if (memberEmails.has(email)) out.skipped.push({ email, reason: "member" });
+    else if (pendingEmails.has(email)) out.skipped.push({ email, reason: "pending" });
+    else if ((await client.invite(orgId!, userId, email, role as Role)) === "duplicate") out.skipped.push({ email, reason: "duplicate" });
+    else out.sent.push(email);
+  }
+  return { status: 200, body: out };
+}
+
+export async function revokeInvitation(ctx: TeamCtx, id: string, client: TeamClient): Promise<ApiResult> {
+  const g = guard(ctx);
+  if (g) return g;
+  if (!/^orginv_[A-Za-z0-9]{1,64}$/.test(id)) return err(404, "not_found");
+  const { orgId, userId } = ctx.session!;
+  // The invitation must belong to the active organization.
+  const pending = await client.listInvitations(orgId!);
+  if (!pending.some((i) => i.id === id)) return err(404, "not_found");
+  await client.revoke(orgId!, id, userId);
+  return { status: 200, body: { ok: true } };
+}
