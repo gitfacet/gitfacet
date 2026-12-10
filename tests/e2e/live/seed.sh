@@ -31,7 +31,7 @@ put() { mkdir -p "$(dirname "$dir/$1")"; printf '%b' "$2" >"$dir/$1"; }
 
 # Note: fixture contents and commit message below are intentionally immutable so the
 # resulting commit SHA stays pinned to tests/e2e/live/SEED_SHA.
-put .org/users.yaml              'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  etienne:\n    admin: true\n    email: etienne@externe.example\n'
+put .org/users.yaml              'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  bob:\n    email: bob@externe.example\n  etienne:\n    admin: true\n    email: etienne@externe.example\n'
 put .org/groups/dev.yaml         'version: 1\nmembers:\n  - alice\n'
 put .permissions                 'version: 2\ngrants:\n  "@all": read\n'
 put README.md                    '# git-acl-cd-e2e\n\nDépôt de test du banc cd-e2e-live de GitFacet.\nIl est remis à zéro à chaque exécution : ne rien y garder.\n'
