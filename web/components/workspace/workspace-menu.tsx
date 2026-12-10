@@ -143,7 +143,7 @@ export function UserMenu() {
             disabled={busy}
             onClick={async () => {
               setBusy(true);
-              await signOut({ redirectUrl: "/sign-in" });
+              await signOut({ redirectUrl: "/home" });
             }}
           >
             {busy ? <Loader2 className="size-4 animate-spin" /> : <LogOut className="size-4" />}

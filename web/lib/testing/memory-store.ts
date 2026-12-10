@@ -28,6 +28,10 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
       count("getWorkspaceByOrg");
       return s.workspaces.find((w) => w.clerkOrgId === org) ?? null;
     },
+    async getWorkspaceBySlug(slug) {
+      count("getWorkspaceBySlug");
+      return s.workspaces.find((w) => w.slug === slug.toLowerCase()) ?? null;
+    },
     async upsertWorkspace(org, slug, name) {
       write();
       const w = s.workspaces.find((x) => x.clerkOrgId === org);

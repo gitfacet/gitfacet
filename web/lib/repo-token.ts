@@ -18,8 +18,11 @@ export type RepoToken = { token: string; expiresAt: string };
 export type RepoTokenDeps = {
   /** Organisations Clerk dont l'utilisateur est membre (appelé à chaque demande valide). */
   listUserOrgIds(userId: string): Promise<string[]>;
-  /** Une seule requête SQL, appelée à chaque demande valide, même avec une liste vide. */
-  findRepoForOrgs(repo: string, orgIds: string[]): Promise<RepoRow | null>;
+  /**
+   * Une seule requête SQL, appelée à chaque demande valide, même avec une liste vide.
+   * `workspace` (slug) limits the lookup to that workspace; `null` searches all of them.
+   */
+  findRepoForOrgs(repo: string, orgIds: string[], workspace: string | null): Promise<RepoRow | null>;
   /** Jeton d'installation limité au dépôt. Lève `ForbiddenError` (→ 403) ou une autre erreur (→ 503). */
   getRepoToken(row: RepoRow, opts: { refresh: boolean }): Promise<RepoToken>;
 };
@@ -41,6 +44,8 @@ export type RepoTokenResult =
 
 const REPO_RE = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
 const USER_RE = /^user_[A-Za-z0-9]+$/;
+/** Workspace slug as `slugify` writes it (the first segment of `<workspace>/gh/<owner>/<repo>.git`). */
+const WORKSPACE_RE = /^[a-z0-9][a-z0-9-]{1,38}$/;
 export const MAX_REPO_LENGTH = 140;
 
 /**
@@ -67,17 +72,21 @@ const FORBIDDEN = { status: 403, body: { error: "forbidden" } } as const;
 const UNAVAILABLE = { status: 503, body: { error: "unavailable" } } as const;
 
 export async function resolveRepoToken(
-  input: { user_id?: unknown; repo?: unknown; refresh?: unknown },
+  input: { user_id?: unknown; workspace?: unknown; repo?: unknown; refresh?: unknown },
   deps: RepoTokenDeps,
   log: (msg: string, err?: unknown) => void = (m, e) => console.error(m, e instanceof Error ? e.message : ""),
 ): Promise<RepoTokenResult> {
-  const { user_id: userId, repo: rawRepo, refresh = false } = input;
+  const { user_id: userId, workspace: rawWorkspace = null, repo: rawRepo, refresh = false } = input;
   if (!isValidUserId(userId)) {
     return { status: 400, body: { error: "invalid_request", detail: "user_id must be a Clerk user id (user_...)" } };
   }
   const repo = typeof rawRepo === "string" ? rawRepo.toLowerCase() : "";
   if (!isValidRepo(repo)) {
     return { status: 400, body: { error: "invalid_request", detail: "repo must be 'owner/name'" } };
+  }
+  const workspace = typeof rawWorkspace === "string" ? rawWorkspace.toLowerCase() : rawWorkspace;
+  if (workspace !== null && (typeof workspace !== "string" || !WORKSPACE_RE.test(workspace))) {
+    return { status: 400, body: { error: "invalid_request", detail: "workspace must be a workspace slug" } };
   }
   if (typeof refresh !== "boolean") {
     return { status: 400, body: { error: "invalid_request", detail: "refresh must be a boolean" } };
@@ -88,7 +97,7 @@ export async function resolveRepoToken(
   let row: RepoRow | null;
   try {
     const orgIds = await deps.listUserOrgIds(userId);
-    row = await deps.findRepoForOrgs(repo, orgIds);
+    row = await deps.findRepoForOrgs(repo, orgIds, workspace);
   } catch (err) {
     log("repo-token: clerk/postgres indisponible", err);
     return UNAVAILABLE;

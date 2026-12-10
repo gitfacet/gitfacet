@@ -117,3 +117,21 @@ test("503 si Clerk, Postgres ou GitHub échoue ; 403 si GitHub refuse", async ()
     body: { error: "forbidden" },
   });
 });
+
+test("workspace: the lookup is limited to the workspace named by the clone URL", async () => {
+  const seen: (string | null)[] = [];
+  const d = deps({
+    findRepoForOrgs: async (repo, orgs, workspace) => {
+      seen.push(workspace);
+      return repo === "acme/docs" && orgs.includes("org_acme") && (workspace === null || workspace === "acme") ? ROW : null;
+    },
+  });
+  assert.equal((await resolveRepoToken({ user_id: "user_alice", workspace: "Acme", repo: "acme/docs" }, d)).status, 200);
+  assert.equal((await resolveRepoToken({ user_id: "user_alice", workspace: "globex", repo: "acme/docs" }, d)).status, 403);
+  assert.equal((await resolveRepoToken({ user_id: "user_alice", repo: "acme/docs" }, d)).status, 200);
+  assert.deepEqual(seen, ["acme", "globex", null]);
+  for (const bad of ["", "a", "-acme", "ac_me", "a/b", 42, true]) {
+    const r = await resolveRepoToken({ user_id: "user_alice", workspace: bad, repo: "acme/docs" }, d);
+    assert.equal(r.status, 400, String(bad));
+  }
+});

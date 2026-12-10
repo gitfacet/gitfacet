@@ -91,8 +91,8 @@ test("sans organisation active → 403", async () => {
 });
 
 test("commandes à copier", () => {
-  assert.deepEqual(repoCommands("https://git.gitfacet.com/", "acme/company-brain"), [
-    "gfct auth login --url https://git.gitfacet.com/acme/company-brain.git",
-    "git clone https://git.gitfacet.com/acme/company-brain.git",
+  assert.deepEqual(repoCommands("https://git.gitfacet.com/", "acme", "acme-inc/company-brain"), [
+    "gfct auth login --url https://git.gitfacet.com/acme/gh/acme-inc/company-brain.git",
+    "git clone https://git.gitfacet.com/acme/gh/acme-inc/company-brain.git",
   ]);
 });

@@ -4,9 +4,9 @@ Application Next.js qui relie une **organisation Clerk** à des **dépôts GitHu
 
 ## Ce que fait l'application
 
-1. **Tableau de bord** (`/`) : dépôts de l'organisation Clerk active, regroupés par installation GitHub. Un administrateur connecte des dépôts, synchronise, active ou désactive un dépôt, détache une installation. Un membre voit la liste et les commandes.
-2. **Page d'un dépôt** (`/repos/<owner>/<repo>`) : les deux commandes à copier (`gfct auth login --url …` puis `git clone …`) et l'explorateur des droits.
-3. **Interface interne** (`POST /api/internal/repo-token`) : la passerelle demande « cet utilisateur peut-il lire ce dépôt, et avec quel jeton ? ». Réponse à coût constant, même refus pour tous les cas négatifs.
+1. **Workspace dashboard** (`/<workspace>`): dépôts de l'organisation Clerk active, regroupés par installation GitHub. Un administrateur connecte des dépôts, synchronise, active ou désactive un dépôt, détache une installation. Un membre voit la liste et les commandes.
+2. **Replica page** (`/<workspace>/gh/<owner>/<repo>`, named `<workspace>/gh/<owner>/<repo>`; the old `/repos/<owner>/<repo>` redirects there). Signed-out visitors to `/` land on the public home page `/home`; signed-in users go to their workspace at `/<workspace>`. The page shows the two commands to copy (`gfct auth login --url …`, then `git clone …`) and the permissions explorer. The clone URL names the replica too: `<gateway>/<workspace>/gh/<owner>/<repo>.git`; the gateway still accepts the older `<gateway>/<owner>/<repo>.git`.
+3. **Internal API** (`POST /api/internal/repo-token`): the gateway asks "can this user read this repository, and with which token?". It sends `workspace` (the slug from the clone URL) when the URL names one, and the lookup is then limited to that workspace. Réponse à coût constant, même refus pour tous les cas négatifs.
 4. **Santé** (`GET /api/health`) : 200 si Postgres répond, sinon 503.
 
 ## Commandes

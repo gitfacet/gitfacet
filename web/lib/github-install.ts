@@ -2,6 +2,7 @@
 import type { GhInstallation, GitHubClient } from "./github-app.ts";
 import { createClaim, createInstallState, verifyClaim, verifyInstallState } from "./github-state.ts";
 import type { Store, WorkspaceRow } from "./store.ts";
+import { isReservedWorkspaceSlug } from "./workspace-paths.ts";
 
 export const INSTALL_COOKIE = "gf_install";
 export const CLAIM_COOKIE = "gf_claim";
@@ -91,10 +92,10 @@ async function provesAccountAdmin(
   return false;
 }
 
-function slugify(raw: string | null, fallback: string): string {
-  const RESERVED = new Set(["api", "healthz", "ready", "well-known", "admin", "login", "static", "git", "www"]);
+export function slugify(raw: string | null, fallback: string): string {
   let s = (raw ?? "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 39);
-  if (s.length < 2 || RESERVED.has(s) || !/^[a-z0-9]/.test(s)) {
+  // The slug is the first segment of the workspace's URLs (/<slug>/...): never an app route.
+  if (s.length < 2 || isReservedWorkspaceSlug(s) || !/^[a-z0-9]/.test(s)) {
     s = `org-${fallback.toLowerCase().replace(/[^a-z0-9]/g, "").slice(-12)}`;
   }
   return s;

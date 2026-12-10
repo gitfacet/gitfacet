@@ -6,11 +6,14 @@
 //! (`user_…`) a accès au dépôt `owner/repo`, et reçoit l'espace de travail, la branche servie et
 //! un jeton d'installation GitHub limité à ce dépôt.
 //!
+//! Clone URLs name the workspace: `<workspace>/gh/<owner>/<repo>.git` (see [`parse_target`]).
+//! The legacy `<owner>/<repo>.git` form still resolves, in any of the person's workspaces.
+//!
 //! Deux caches en mémoire vive seulement :
 //!
 //! | Cache        | Clé                        | Durée de vie                                   | Taille |
 //! |--------------|----------------------------|------------------------------------------------|--------|
-//! | Appartenances| `(sujet, dépôt)`           | 60 s (positif), 10 s (négatif)                 | 10 000 |
+//! | Appartenances| `(sujet, chemin)`          | 60 s (positif), 10 s (négatif)                 | 10 000 |
 //! | Jetons amont | `(espace de travail, dépôt)`| min(45 min, `expires_at` − 5 min)             | 2 000  |
 //!
 //! Le cache des jetons n'est consulté qu'après une appartenance positive fraîche : un jeton en
@@ -230,6 +233,56 @@ pub fn normalize_repo(raw: &str) -> Option<String> {
     (owner_ok && name_ok).then_some(lower)
 }
 
+/// What a SaaS clone URL names: a GitHub repository `owner/name`, and the workspace whose replica
+/// it is when the URL says so. The path has already passed `RepoPath::parse`.
+///
+/// - `<workspace>/gh/<owner>/<name>`: the replica of `owner/name` in workspace `<workspace>`;
+/// - `<owner>/<name>` (legacy form, kept so existing clones keep working): `owner/name` in any of
+///   the person's workspaces that exposes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaasTarget {
+    /// Workspace slug, lowercase.
+    pub workspace: Option<String>,
+    /// GitHub repository `owner/name`, lowercase.
+    pub repo: String,
+}
+
+impl SaasTarget {
+    /// Key for the membership cache and in-flight calls: the normalized path.
+    pub fn key(&self) -> String {
+        match &self.workspace {
+            Some(ws) => format!("{ws}/gh/{}", self.repo),
+            None => self.repo.clone(),
+        }
+    }
+}
+
+/// Parses a repository path into a [`SaasTarget`]; `None` for any other shape.
+pub fn parse_target(raw: &str) -> Option<SaasTarget> {
+    let lower = raw.to_ascii_lowercase();
+    let segs: Vec<&str> = lower.split('/').collect();
+    match segs.as_slice() {
+        [_, _] => Some(SaasTarget {
+            workspace: None,
+            repo: normalize_repo(&lower)?,
+        }),
+        [ws, "gh", owner, name] if is_workspace_slug(ws) => Some(SaasTarget {
+            workspace: Some((*ws).to_string()),
+            repo: normalize_repo(&format!("{owner}/{name}"))?,
+        }),
+        _ => None,
+    }
+}
+
+/// Workspace slug as `web` writes it (`slugify`): `^[a-z0-9][a-z0-9-]{1,38}$`.
+pub fn is_workspace_slug(s: &str) -> bool {
+    let b = s.as_bytes();
+    (2..=39).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
 /// Sujet Clerk : `^user_[A-Za-z0-9]+$`.
 pub fn is_clerk_user(s: &str) -> bool {
     s.len() <= 255
@@ -404,6 +457,9 @@ impl std::fmt::Debug for ClerkSaasResolver {
 #[derive(serde::Serialize)]
 struct RepoTokenRequest<'a> {
     user_id: &'a str,
+    /// Workspace slug named by the clone URL; absent for the legacy `owner/name` form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<&'a str>,
     repo: &'a str,
     refresh: bool,
 }
@@ -411,7 +467,6 @@ struct RepoTokenRequest<'a> {
 #[derive(serde::Deserialize)]
 struct RepoTokenResponse {
     workspace_id: String,
-    #[allow(dead_code)]
     workspace_slug: Option<String>,
     repo: String,
     branch: String,
@@ -444,12 +499,11 @@ impl ClerkSaasResolver {
 
     /// Réponse depuis les caches : `Some(Ok)` accès, `Some(Err(Unknown))` refus frais, `None`
     /// appel nécessaire.
-    fn cached(&self, subject: &str, repo: &str) -> Option<Result<Resolution, TenantError>> {
+    fn cached(&self, subject: &str, t: &SaasTarget) -> Option<Result<Resolution, TenantError>> {
         let now = Instant::now();
+        let repo = t.repo.as_str();
         let c = self.caches.lock().unwrap();
-        let m = c
-            .memberships
-            .get(&(subject.to_string(), repo.to_string()))?;
+        let m = c.memberships.get(&(subject.to_string(), t.key()))?;
         if m.until <= now {
             return None;
         }
@@ -470,8 +524,8 @@ impl ClerkSaasResolver {
 
     /// Un seul appel réseau à la fois pour une même clé ; les appels simultanés partagent son
     /// résultat.
-    async fn shared_call(&self, subject: &str, repo: &str) -> Outcome {
-        let key = (subject.to_string(), repo.to_string());
+    async fn shared_call(&self, subject: &str, t: &SaasTarget) -> Outcome {
+        let key = (subject.to_string(), t.key());
         let cell = self
             .inflight
             .lock()
@@ -482,7 +536,7 @@ impl ClerkSaasResolver {
         let out = cell
             .get_or_init(|| async {
                 // Un appel concurrent a peut-être rempli les caches entre-temps.
-                match self.cached(subject, repo) {
+                match self.cached(subject, t) {
                     Some(Ok(r)) => Outcome::Granted {
                         workspace_id: r.tenant.id,
                         branch: r.tenant.branch,
@@ -491,7 +545,7 @@ impl ClerkSaasResolver {
                         },
                     },
                     Some(Err(_)) => Outcome::Unknown,
-                    None => self.call(subject, repo).await,
+                    None => self.call(subject, t).await,
                 }
             })
             .await
@@ -504,11 +558,14 @@ impl ClerkSaasResolver {
     }
 
     /// `POST /api/internal/repo-token`, puis mise à jour des caches.
-    async fn call(&self, subject: &str, repo: &str) -> Outcome {
+    async fn call(&self, subject: &str, t: &SaasTarget) -> Outcome {
+        let repo = t.repo.as_str();
+        let key = t.key();
         let refresh = self.caches.lock().unwrap().refresh.contains(repo);
         let url = format!("{}/api/internal/repo-token", self.cfg.control_url);
         let body = RepoTokenRequest {
             user_id: subject,
+            workspace: t.workspace.as_deref(),
             repo,
             refresh,
         };
@@ -542,7 +599,7 @@ impl ClerkSaasResolver {
         match status {
             200 => {}
             403 => {
-                self.remember(subject, repo, None);
+                self.remember(subject, &key, None);
                 return Outcome::Unknown;
             }
             400 => {
@@ -586,6 +643,13 @@ impl ClerkSaasResolver {
             return Outcome::Unavailable(
                 "plan de contrôle : dépôt rendu différent du dépôt demandé".into(),
             );
+        }
+        if let Some(ws) = &t.workspace {
+            if parsed.workspace_slug.as_deref() != Some(ws.as_str()) {
+                return Outcome::Unavailable(
+                    "plan de contrôle : espace de travail rendu différent de celui demandé".into(),
+                );
+            }
         }
         if !valid_branch(&parsed.branch) {
             return Outcome::Unavailable("plan de contrôle : branche non conforme".into());
@@ -645,7 +709,7 @@ impl ClerkSaasResolver {
                 );
             }
         }
-        self.remember(subject, repo, Some(grant.clone()));
+        self.remember(subject, &key, Some(grant.clone()));
         Outcome::Granted {
             workspace_id: grant.0,
             branch: grant.1,
@@ -653,14 +717,15 @@ impl ClerkSaasResolver {
         }
     }
 
-    fn remember(&self, subject: &str, repo: &str, grant: Option<(String, String)>) {
+    /// `key` is [`SaasTarget::key`].
+    fn remember(&self, subject: &str, key: &str, grant: Option<(String, String)>) {
         let now = Instant::now();
         let ttl = if grant.is_some() {
             self.cfg.membership_ttl
         } else {
             self.cfg.negative_ttl()
         };
-        let key = (subject.to_string(), repo.to_string());
+        let key = (subject.to_string(), key.to_string());
         let mut c = self.caches.lock().unwrap();
         if c.memberships.len() >= MAX_MEMBERSHIPS && !c.memberships.contains_key(&key) {
             c.memberships.retain(|_, m| m.until > now);
@@ -747,22 +812,22 @@ impl TenantResolver for ClerkSaasResolver {
         target: &RequestTarget<'_>,
         identity: &AuthenticatedIdentity,
     ) -> Result<Resolution, TenantError> {
-        let Some(repo) = normalize_repo(target.repo_path.as_str()) else {
+        let Some(t) = parse_target(target.repo_path.as_str()) else {
             return Err(TenantError::Unknown);
         };
         let subject = identity.external_subject.as_str();
         if !is_clerk_user(subject) {
             return Err(TenantError::Unknown);
         }
-        if let Some(r) = self.cached(subject, &repo) {
+        if let Some(r) = self.cached(subject, &t) {
             return r;
         }
-        match self.shared_call(subject, &repo).await {
+        match self.shared_call(subject, &t).await {
             Outcome::Granted {
                 workspace_id,
                 branch,
                 token,
-            } => Ok(resolution(&workspace_id, &repo, &branch, &token)),
+            } => Ok(resolution(&workspace_id, &t.repo, &branch, &token)),
             Outcome::Unknown => Err(TenantError::Unknown),
             Outcome::Unavailable(why) => Err(TenantError::Unavailable(why)),
         }

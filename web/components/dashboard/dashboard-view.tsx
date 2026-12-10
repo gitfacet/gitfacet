@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { OrgView } from "@/lib/org";
+import { replicaName, replicaPath } from "@/lib/workspace-paths";
 import { InstallationActions, RepoToggle } from "./actions";
 
 export type Flash = { kind: "ok" | "info" | "error"; text: string } | null;
@@ -41,7 +42,7 @@ function ConnectButton() {
     // Plain link: the route redirects to GitHub (no prefetch).
     <a href="/api/github/install" className={buttonVariants({ size: "lg" })}>
       <FolderGit2 />
-      Connect GitHub repositories
+      Manage GitHub access
     </a>
   );
 }
@@ -117,8 +118,8 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                   {inst.repos.map((r) => (
                     <li key={r.id} className="flex items-center gap-3 px-3 py-2.5">
                       <div className="min-w-0 flex-1">
-                        <Link href={`/repos/${r.githubRepo}`} className="block truncate font-mono text-sm font-medium hover:underline">
-                          {r.githubRepo}
+                        <Link href={view.workspace ? replicaPath(view.workspace.slug, r.githubRepo) : "/"} className="block truncate font-mono text-sm font-medium hover:underline">
+                          {view.workspace ? replicaName(view.workspace.slug, r.githubRepo) : r.githubRepo}
                         </Link>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                           <span className="inline-flex items-center gap-1">

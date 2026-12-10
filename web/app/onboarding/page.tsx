@@ -13,6 +13,7 @@ import { CreateWorkspace } from "@/components/workspace/create-workspace";
 import { InviteForm } from "@/components/team/invite-form";
 import { TeamList } from "@/components/team/team-list";
 import { repoCommands } from "@/lib/commands";
+import { replicaName } from "@/lib/workspace-paths";
 import { onboarding } from "@/lib/onboarding";
 import { loadOrgView, type OrgView } from "@/lib/org";
 import type { Team } from "@/lib/team";
@@ -84,7 +85,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
       {current === "github" && <GithubStep view={view} configured={githubAppConfigured()} />}
       {current === "repos" && <ReposStep view={view} enabledCount={enabled.length} />}
       {current === "team" && <TeamStep team={team} me={userId} />}
-      {current === "done" && <DoneStep repos={enabled.map((r) => r.githubRepo)} gateway={gatewayUrl()} invited={team.invitations.length} />}
+      {current === "done" && <DoneStep repos={enabled.map((r) => r.githubRepo)} workspace={view.workspace?.slug ?? null} gateway={gatewayUrl()} invited={team.invitations.length} />}
     </main>
   );
 }
@@ -265,7 +266,7 @@ function TeamStep({ team, me }: { team: Team; me: string }) {
   );
 }
 
-function DoneStep({ repos, gateway, invited }: { repos: string[]; gateway: string; invited: number }) {
+function DoneStep({ repos, workspace, gateway, invited }: { repos: string[]; workspace: string | null; gateway: string; invited: number }) {
   const first = repos[0];
   return (
     <Card>
@@ -279,10 +280,10 @@ function DoneStep({ repos, gateway, invited }: { repos: string[]; gateway: strin
           {invited > 0 && `, ${invited} invitation${invited === 1 ? "" : "s"} pending`}. Here&apos;s how to clone a filtered view:
         </CardDescription>
       </CardHeader>
-      {first && (
+      {first && workspace && (
         <CardContent className="space-y-2">
-          <p className="font-mono text-sm font-medium">{first}</p>
-          {repoCommands(gateway, first).map((c) => (
+          <p className="font-mono text-sm font-medium">{replicaName(workspace, first)}</p>
+          {repoCommands(gateway, workspace, first).map((c) => (
             <CopyCommand key={c} command={c} />
           ))}
         </CardContent>

@@ -49,6 +49,11 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       return r ? toWs(r) : null;
     },
 
+    async getWorkspaceBySlug(slug) {
+      const [r] = await q(`SELECT id, clerk_org_id, slug, name FROM workspaces WHERE slug = $1`, [slug.toLowerCase()]);
+      return r ? toWs(r) : null;
+    },
+
     async upsertWorkspace(clerkOrgId, slug, name) {
       const existing = await store.getWorkspaceByOrg(clerkOrgId);
       if (existing) {
@@ -191,7 +196,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
 export const store: Store = makeStore({ query: (t, p) => query(t, p) } as Queryable, false);
 
 /** Requête unique de la route interne (§4.5, étape 4). */
-export async function findRepoForOrgs(repo: string, orgIds: string[]): Promise<RepoRow | null> {
+export async function findRepoForOrgs(repo: string, orgIds: string[], workspace: string | null = null): Promise<RepoRow | null> {
   const [r] = (
     await query(
       `SELECT w.id AS workspace_id, w.slug, r.github_repo, r.github_repo_id, r.github_app_installation_id, r.default_branch
@@ -203,8 +208,9 @@ export async function findRepoForOrgs(repo: string, orgIds: string[]): Promise<R
           AND r.github_repo_id IS NOT NULL
           AND i.status = 'active'
           AND w.clerk_org_id = ANY($2::text[])
+          AND ($3::text IS NULL OR w.slug = $3)
         LIMIT 1`,
-      [repo, orgIds],
+      [repo, orgIds, workspace],
     )
   ).rows as Row[];
   if (!r) return null;

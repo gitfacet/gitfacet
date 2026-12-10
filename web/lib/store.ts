@@ -44,6 +44,7 @@ export interface Store {
   // Espaces de travail
   getWorkspaceByOrg(clerkOrgId: string): Promise<WorkspaceRow | null>;
   /** Crée ou met à jour l'espace de travail de l'organisation Clerk. */
+  getWorkspaceBySlug(slug: string): Promise<WorkspaceRow | null>;
   upsertWorkspace(clerkOrgId: string, slug: string, name: string): Promise<WorkspaceRow>;
 
   // Installations
