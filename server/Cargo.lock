@@ -346,7 +346,7 @@ dependencies = [
  "acl",
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "flate2",
  "futures-core",
  "gitacl-core",
@@ -391,7 +391,7 @@ name = "gitacl-identity-oidc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "gitacl-core",
  "jsonwebtoken",
  "reqwest",
@@ -431,7 +431,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "gitacl-core",
  "reqwest",
  "serde",
@@ -455,7 +455,7 @@ name = "gitacl-upstream-github"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "gitacl-core",
  "tokio",
 ]
@@ -465,7 +465,7 @@ name = "gitacl-upstream-local-git"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "gitacl-core",
  "tokio",
 ]
