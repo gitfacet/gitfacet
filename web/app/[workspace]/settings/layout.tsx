@@ -7,8 +7,9 @@ import { workspaceAccess } from "@/lib/server/workspace";
 export const dynamic = "force-dynamic";
 
 /** /<workspace>/settings/*: a side menu of sections (General, Team) next to the open one. */
-export default async function SettingsLayout({ params, children }: LayoutProps<"/[workspace]/settings">) {
-  const { workspace: slug } = await params;
+// `params` is typed loosely: Next's generated LayoutProps types it `Promise<unknown>`, and CI type-checks without them.
+export default async function SettingsLayout({ params, children }: { params: Promise<unknown>; children: React.ReactNode }) {
+  const { workspace: slug } = (await params) as { workspace: string };
   const access = await workspaceAccess(slug);
   if (access.kind === "none") notFound();
   if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.clerkOrgId} name={access.workspace.name} />;
