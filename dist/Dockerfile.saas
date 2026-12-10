@@ -1,0 +1,58 @@
+# Image SaaS multi-locataire GitFacet : passerelle gitfacet-saas + réserve de josh-proxy
+# (un processus par espace de travail, lancés par la passerelle). Construite depuis la racine :
+#   docker build -f dist/Dockerfile.saas -t gitfacet-saas .
+# Banc hermétique seulement (jamais en production) :
+#   docker build -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev -t gitfacet-saas:e2e .
+# Mêmes images de base épinglées que dist/Dockerfile (tests/e2e/versions.env, tests/phase0/versions.env).
+
+ARG RUST_TAG=1.91.1-alpine3.22
+ARG RUST_DIGEST=sha256:8efbfb788786eeb127adc581394349c5fb567712156e0f8c2e499acadbc23756
+ARG JOSH_TAG=r26.08.28
+ARG JOSH_DIGEST=sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b
+
+# --- Construction : binaire musl compatible avec l'Alpine de l'image josh. ---
+FROM rust:${RUST_TAG}@${RUST_DIGEST} AS build
+ARG CARGO_FEATURES=""
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY server/ ./
+RUN cargo build --release --locked -p gitfacet-saas ${CARGO_FEATURES:+--features "$CARGO_FEATURES"}
+
+# --- Exécution : image josh-proxy officielle (Alpine 3.22, git dans /opt/git-install/bin ;
+# utilisateur git, UID/GID 2001). Son superviseur s6 n'est pas utilisé : la passerelle lance
+# elle-même les josh-proxy. ---
+FROM joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
+
+COPY --from=build --chmod=0755 /src/target/release/gitfacet-saas /usr/local/bin/gitfacet-saas
+COPY --chmod=0755 dist/saas/entrypoint.sh /usr/local/bin/entrypoint.sh
+# Paquets Alpine mis à niveau (failles corrigées depuis la publication de l'image josh) ;
+# su-exec pour abandonner les droits root après la préparation du volume (l'image josh n'a que
+# le setpriv de busybox, qui ne change pas d'utilisateur) ; tini en processus n° 1, qui ramasse
+# les processus git orphelins laissés par chaque josh-proxy arrêté (la passerelle ne le fait
+# pas, ils resteraient zombies jusqu'à la limite de processus) ; aucun binaire ne garde de bit
+# setuid/setgid (SEC-23) ; dossiers de travail privés.
+RUN apk upgrade --no-cache \
+ && apk add --no-cache su-exec tini \
+ && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
+ && install -d -o 0 -g 0 -m 0755 /cache \
+ && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /cache/josh
+
+LABEL org.opencontainers.image.title="gitfacet-saas" \
+      org.opencontainers.image.description="Passerelle GitFacet multi-locataire + réserve de josh-proxy"
+
+WORKDIR /home/git
+# Le conteneur démarre en root : entrypoint.sh donne le volume /cache/josh (monté en root par
+# Railway) à l'utilisateur git, puis abandonne ses droits et remplace son propre processus
+# (n° 1) par tini, qui lance la passerelle : aucun processus ne reste en root.
+ENV HOME=/home/git \
+    GITACL_STATE_DIR=/tmp/git-acl \
+    JOSH_POOL_CACHE_DIR=/cache/josh \
+    JOSH_POOL_MAX_WORKERS=4 \
+    JOSH_PROXY_BIN=/usr/bin/josh-proxy \
+    RUST_LOG=info \
+    NO_COLOR=1
+VOLUME ["/cache/josh"]
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \
+  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

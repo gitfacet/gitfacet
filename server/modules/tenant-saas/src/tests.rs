@@ -1,0 +1,621 @@
+//! Tests de `ClerkSaasResolver` contre un faux plan de contrôle (axum, boucle locale).
+
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::Json;
+use gitacl_core::RepoPath;
+
+const SECRET: &str = "secret-de-test-0123456789abcdefghijkl";
+const WS: &str = "0b7c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3";
+const TOKEN: &str = "ghs_jetonDeTestTresSecret42";
+
+#[derive(Clone)]
+struct Fake {
+    inner: Arc<Mutex<FakeState>>,
+    calls: Arc<AtomicUsize>,
+}
+
+struct FakeState {
+    status: u16,
+    body: serde_json::Value,
+    health: u16,
+    delay: Duration,
+    requests: Vec<(Option<String>, serde_json::Value)>,
+}
+
+fn grant_body(repo: &str, expires_at: &str) -> serde_json::Value {
+    serde_json::json!({
+        "workspace_id": WS,
+        "workspace_slug": "acme",
+        "repo": repo,
+        "branch": "main",
+        "token": TOKEN,
+        "expires_at": expires_at,
+    })
+}
+
+fn rfc3339(unix: i64) -> String {
+    // Inverse de days_from_civil (Howard Hinnant), pour fabriquer des échéances.
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
+fn in_hours(h: i64) -> String {
+    rfc3339(unix_now() + h * 3600)
+}
+
+async fn start(status: u16, body: serde_json::Value) -> (Fake, String) {
+    let fake = Fake {
+        inner: Arc::new(Mutex::new(FakeState {
+            status,
+            body,
+            health: 200,
+            delay: Duration::ZERO,
+            requests: vec![],
+        })),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let app =
+        axum::Router::new()
+            .route(
+                "/api/internal/repo-token",
+                post(
+                    |State(f): State<Fake>,
+                     headers: HeaderMap,
+                     Json(v): Json<serde_json::Value>| async move {
+                        f.calls.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|h| h.to_str().ok())
+                            .map(str::to_string);
+                        let (status, body, delay) = {
+                            let mut s = f.inner.lock().unwrap();
+                            s.requests.push((auth, v));
+                            (s.status, s.body.clone(), s.delay)
+                        };
+                        tokio::time::sleep(delay).await;
+                        (StatusCode::from_u16(status).unwrap(), body.to_string())
+                    },
+                ),
+            )
+            .route(
+                "/api/health",
+                get(|State(f): State<Fake>| async move {
+                    let s = f.inner.lock().unwrap().health;
+                    (StatusCode::from_u16(s).unwrap(), "{\"ok\":true}")
+                }),
+            )
+            .with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (fake, format!("http://{addr}"))
+}
+
+fn cfg(url: &str) -> SaasConfig {
+    SaasConfig {
+        control_url: url.to_string(),
+        secret: Secret::new(SECRET),
+        membership_ttl: DEFAULT_MEMBERSHIP_TTL,
+        token_ttl: DEFAULT_TOKEN_TTL,
+        timeout: Duration::from_millis(1500),
+    }
+}
+
+fn identity(subject: &str) -> AuthenticatedIdentity {
+    AuthenticatedIdentity {
+        person: "alice".into(),
+        external_subject: subject.into(),
+    }
+}
+
+async fn resolve(
+    r: &ClerkSaasResolver,
+    path: &str,
+    subject: &str,
+) -> Result<Resolution, TenantError> {
+    let p = RepoPath::parse(path).unwrap();
+    let target = RequestTarget {
+        host: "git.test",
+        repo_path: &p,
+    };
+    r.resolve(&target, &identity(subject)).await
+}
+
+fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |n| {
+        vars.iter()
+            .find(|(k, _)| *k == n)
+            .map(|(_, v)| v.to_string())
+    }
+}
+
+// ------------------------------------------------------------------ configuration
+
+#[test]
+fn configuration_defaults_and_bounds() {
+    let base = [
+        ("GITFACET_CONTROL_URL", "http://web.railway.internal:3000/"),
+        ("INTERNAL_API_SECRET", SECRET),
+    ];
+    let c = SaasConfig::from_lookup(lookup(&base)).unwrap();
+    assert_eq!(c.control_url, "http://web.railway.internal:3000");
+    assert_eq!(c.membership_ttl, Duration::from_secs(60));
+    assert_eq!(c.token_ttl, Duration::from_secs(2700));
+    assert_eq!(c.timeout, Duration::from_millis(3000));
+    assert_eq!(c.negative_ttl(), Duration::from_secs(10));
+
+    let with = |extra: (&'static str, &'static str)| {
+        let mut v = base.to_vec();
+        v.push(extra);
+        SaasConfig::from_lookup(lookup(&v))
+    };
+    assert_eq!(
+        with(("GITFACET_MEMBERSHIP_TTL_SECS", "2"))
+            .unwrap()
+            .negative_ttl(),
+        Duration::from_secs(2)
+    );
+    assert!(with(("GITFACET_MEMBERSHIP_TTL_SECS", "0")).is_err());
+    assert!(with(("GITFACET_MEMBERSHIP_TTL_SECS", "301")).is_err());
+    assert!(with(("GITFACET_TOKEN_TTL_SECS", "59")).is_err());
+    assert!(with(("GITFACET_TOKEN_TTL_SECS", "2701")).is_err());
+    assert_eq!(
+        with(("GITFACET_TOKEN_TTL_SECS", "60")).unwrap().token_ttl,
+        Duration::from_secs(60)
+    );
+    assert!(with(("GITFACET_CONTROL_TIMEOUT_MS", "x")).is_err());
+}
+
+#[test]
+fn missing_variables_are_named_and_secret_never_printed() {
+    let e = SaasConfig::from_lookup(lookup(&[]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("GITFACET_CONTROL_URL"), "{e}");
+    let e = SaasConfig::from_lookup(lookup(&[("GITFACET_CONTROL_URL", "https://web.test")]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("INTERNAL_API_SECRET"), "{e}");
+    let short = "trop-court-mais-secret";
+    let e = SaasConfig::from_lookup(lookup(&[
+        ("GITFACET_CONTROL_URL", "https://web.test"),
+        ("INTERNAL_API_SECRET", short),
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("32") && !e.contains(short), "{e}");
+    let c = SaasConfig::from_lookup(lookup(&[
+        ("GITFACET_CONTROL_URL", "https://web.test"),
+        ("INTERNAL_API_SECRET", SECRET),
+    ]))
+    .unwrap();
+    assert!(!format!("{c:?}").contains(SECRET));
+}
+
+#[test]
+fn http_refused_outside_allowed_cases() {
+    for ok in [
+        "https://web.test",
+        "https://web.test:8443/",
+        "http://web.railway.internal:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+        "http://[::1]:3000",
+    ] {
+        assert!(check_control_url(ok, false).is_ok(), "{ok}");
+    }
+    for bad in [
+        "http://web.test",
+        "http://web.test:3000",
+        "http://railway.internal.evil.test",
+        "http://127.0.0.2:3000",
+        "ftp://web.test",
+        "web.test",
+        "https://user:pw@web.test",
+        "https://web.test/api",
+        "https://web.test?x=1",
+        "https://",
+    ] {
+        assert!(check_control_url(bad, false).is_err(), "{bad}");
+    }
+    assert!(check_control_url("http://control:8080", true).is_ok());
+    assert!(check_control_url("ftp://control", true).is_err());
+}
+
+// ------------------------------------------------------------------ validation
+
+#[test]
+fn repo_and_subject_validation() {
+    assert_eq!(
+        normalize_repo("Acme/Company-Brain").as_deref(),
+        Some("acme/company-brain")
+    );
+    assert_eq!(normalize_repo("a/b.c_d").as_deref(), Some("a/b.c_d"));
+    for bad in [
+        "acme",
+        "a/b/c",
+        "_acme/x",
+        "-a/x",
+        ".a/x",
+        "a.b/x",
+        &format!("{}/x", "a".repeat(40)),
+    ] {
+        assert!(normalize_repo(bad).is_none(), "{bad}");
+    }
+    assert!(normalize_repo(&format!("{}/x", "a".repeat(39))).is_some());
+    assert!(is_clerk_user("user_2abcDEF"));
+    for bad in [
+        "user_",
+        "alice",
+        "user_a-b",
+        "USER_x",
+        "user_ab\n",
+        "org_123",
+    ] {
+        assert!(!is_clerk_user(bad), "{bad}");
+    }
+}
+
+#[test]
+fn rfc3339_parser() {
+    assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(parse_rfc3339("2026-12-09T15:04:05Z"), Some(1_796_828_645));
+    assert_eq!(
+        parse_rfc3339("2026-12-09T15:04:05.123Z"),
+        Some(1_796_828_645)
+    );
+    assert_eq!(
+        parse_rfc3339("2026-12-09T16:04:05+01:00"),
+        Some(1_796_828_645)
+    );
+    assert_eq!(
+        parse_rfc3339("2026-12-09T14:04:05-01:00"),
+        Some(1_796_828_645)
+    );
+    assert_eq!(parse_rfc3339("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+    for bad in [
+        "",
+        "2026-12-09",
+        "2026-12-09T15:04:05",
+        "2026-13-09T15:04:05Z",
+        "2025-02-29T00:00:00Z",
+        "2026-12-09T24:00:00Z",
+        "2026-12-09T15:04:05Zx",
+        "2026-12-09T15:04:05.Z",
+        "2026-12-09T15:04:05+0100",
+        "2026/12/09T15:04:05Z",
+        "２026-12-09T15:04:05Z",
+    ] {
+        assert!(parse_rfc3339(bad).is_none(), "{bad}");
+    }
+    for t in [0, 1_796_828_645, 951_782_400, 4_102_444_799] {
+        assert_eq!(parse_rfc3339(&rfc3339(t)), Some(t));
+    }
+}
+
+// ------------------------------------------------------------------ réponses de web
+
+#[tokio::test]
+async fn ok_200_gives_resolution_with_basic_token() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let res = resolve(&r, "Acme/Brain", "user_2abc").await.unwrap();
+    assert_eq!(res.tenant.id, WS);
+    assert_eq!(res.tenant.repo, "acme/brain");
+    assert_eq!(res.tenant.branch, "main");
+    let expected = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{TOKEN}"))
+    );
+    assert_eq!(
+        res.upstream.authorization.as_deref(),
+        Some(expected.as_str())
+    );
+    let s = fake.inner.lock().unwrap();
+    let (auth, body) = &s.requests[0];
+    assert_eq!(auth.as_deref(), Some(format!("Bearer {SECRET}").as_str()));
+    assert_eq!(
+        body,
+        &serde_json::json!({"user_id": "user_2abc", "repo": "acme/brain", "refresh": false})
+    );
+}
+
+#[tokio::test]
+async fn ok_200_with_invalid_fields_is_unavailable() {
+    let mut cases = vec![];
+    let mut b = grant_body("acme/brain", &in_hours(1));
+    b["workspace_id"] = "../etc".into();
+    cases.push(b);
+    cases.push(grant_body("acme/other", &in_hours(1)));
+    let mut b = grant_body("acme/brain", &in_hours(1));
+    b["branch"] = "-x".into();
+    cases.push(b);
+    let mut b = grant_body("acme/brain", &in_hours(1));
+    b["expires_at"] = "demain".into();
+    cases.push(b);
+    let mut b = grant_body("acme/brain", &in_hours(1));
+    b["token"] = "a b\r\nX: y".into();
+    cases.push(b);
+    cases.push(serde_json::json!({"ok": true}));
+    for body in cases {
+        let (_fake, url) = start(200, body.clone()).await;
+        let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+        assert!(
+            matches!(
+                resolve(&r, "acme/brain", "user_1").await,
+                Err(TenantError::Unavailable(_))
+            ),
+            "{body}"
+        );
+        assert_eq!(r.cache_sizes(), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn forbidden_403_is_unknown_and_cached_negatively() {
+    let (fake, url) = start(403, serde_json::json!({"error": "forbidden"})).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unknown)
+    ));
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unknown)
+    ));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    // Entrée négative : même si web change d'avis, refus pendant sa durée de vie.
+    {
+        let mut s = fake.inner.lock().unwrap();
+        s.status = 200;
+        s.body = grant_body("acme/brain", &in_hours(1));
+    }
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unknown)
+    ));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn bad_request_400_is_unknown_without_negative_entry() {
+    let (fake, url) = start(
+        400,
+        serde_json::json!({"error": "invalid_request", "detail": "x"}),
+    )
+    .await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unknown)
+    ));
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unknown)
+    ));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn unauthorized_401_is_unavailable() {
+    let (_fake, url) = start(401, serde_json::json!({"error": "unauthorized"})).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    match resolve(&r, "acme/brain", "user_1").await {
+        Err(TenantError::Unavailable(why)) => {
+            assert!(why.contains("401") && !why.contains(SECRET), "{why}")
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+#[tokio::test]
+async fn unavailable_503_timeout_unreadable_and_network_errors() {
+    let (_fake, url) = start(503, serde_json::json!({"error": "unavailable"})).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unavailable(_))
+    ));
+
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    fake.inner.lock().unwrap().delay = Duration::from_millis(800);
+    let mut c = cfg(&url);
+    c.timeout = Duration::from_millis(200);
+    let r = ClerkSaasResolver::new(c).unwrap();
+    let t0 = Instant::now();
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unavailable(_))
+    ));
+    // Un seul nouvel essai sur erreur de transport.
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    assert!(t0.elapsed() < Duration::from_millis(1500));
+
+    let (_fake, url) = start(200, serde_json::json!("pas un objet")).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unavailable(_))
+    ));
+
+    // Port fermé : erreur réseau.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let r = ClerkSaasResolver::new(cfg(&format!("http://127.0.0.1:{port}"))).unwrap();
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unavailable(_))
+    ));
+    assert!(matches!(r.probe().await, Err(TenantError::Unavailable(_))));
+}
+
+#[tokio::test]
+async fn non_conforming_repo_or_subject_is_unknown_without_network() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    for path in ["acme", "a/b/c", "_x/y", "a/b/c/d"] {
+        assert!(
+            matches!(resolve(&r, path, "user_1").await, Err(TenantError::Unknown)),
+            "{path}"
+        );
+    }
+    for subject in ["alice", "user_", "user_a-b", ""] {
+        assert!(
+            matches!(
+                resolve(&r, "acme/brain", subject).await,
+                Err(TenantError::Unknown)
+            ),
+            "{subject}"
+        );
+    }
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+}
+
+// ------------------------------------------------------------------ caches
+
+#[tokio::test]
+async fn second_call_within_ttl_has_no_network() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+    resolve(&r, "ACME/brain", "user_1").await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    // Autre sujet : sa propre appartenance est vérifiée.
+    resolve(&r, "acme/brain", "user_2").await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn expired_membership_calls_again() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let mut c = cfg(&url);
+    c.membership_ttl = Duration::from_millis(300);
+    let r = ClerkSaasResolver::new(c).unwrap();
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Le jeton est encore en cache, mais l'appartenance doit être revérifiée.
+    {
+        let mut s = fake.inner.lock().unwrap();
+        s.status = 403;
+        s.body = serde_json::json!({"error": "forbidden"});
+    }
+    assert!(matches!(
+        resolve(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unknown)
+    ));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn upstream_denied_forces_refresh_on_next_call() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let res = resolve(&r, "acme/brain", "user_1").await.unwrap();
+    r.upstream_denied(&res.tenant).await;
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+    let s = fake.inner.lock().unwrap();
+    let refresh: Vec<bool> = s
+        .requests
+        .iter()
+        .map(|(_, b)| b["refresh"].as_bool().unwrap())
+        .collect();
+    assert_eq!(refresh, vec![false, true]);
+}
+
+#[tokio::test]
+async fn concurrent_calls_share_one_request() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    fake.inner.lock().unwrap().delay = Duration::from_millis(200);
+    let r = Arc::new(ClerkSaasResolver::new(cfg(&url)).unwrap());
+    let mut tasks = vec![];
+    for _ in 0..5 {
+        let r = r.clone();
+        tasks.push(tokio::spawn(async move {
+            resolve(&r, "acme/brain", "user_1")
+                .await
+                .map(|x| x.tenant.id)
+        }));
+    }
+    for t in tasks {
+        assert_eq!(t.await.unwrap().unwrap(), WS);
+    }
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn token_never_cached_more_than_45_minutes() {
+    // Échéance lointaine : bornée à 45 min.
+    let (_f, url) = start(200, grant_body("acme/brain", &in_hours(10))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+    let life = r.token_life(WS, "acme/brain").unwrap();
+    assert!(
+        life <= Duration::from_secs(2700) && life > Duration::from_secs(2690),
+        "{life:?}"
+    );
+
+    // Échéance dans 20 min : 15 min (moins 5 min de marge).
+    let (_f, url) = start(200, grant_body("acme/brain", &rfc3339(unix_now() + 1200))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+    let life = r.token_life(WS, "acme/brain").unwrap();
+    assert!(
+        life <= Duration::from_secs(900) && life > Duration::from_secs(890),
+        "{life:?}"
+    );
+
+    // Échéance dans 4 min : accès rendu, jeton pas gardé.
+    let (fake, url) = start(200, grant_body("acme/brain", &rfc3339(unix_now() + 240))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+    assert!(r.token_life(WS, "acme/brain").is_none());
+    resolve(&r, "acme/brain", "user_1").await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn debug_never_shows_the_token_or_secret() {
+    let (_f, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let res = resolve(&r, "acme/brain", "user_1").await.unwrap();
+    let d = format!("{r:?} {:?} {:?}", res.upstream, r.config());
+    assert!(!d.contains(TOKEN) && !d.contains(SECRET), "{d}");
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{TOKEN}"));
+    assert!(!d.contains(&encoded), "{d}");
+}
+
+#[tokio::test]
+async fn probe_follows_health() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    assert!(matches!(r.probe().await, Ok(None)));
+    fake.inner.lock().unwrap().health = 503;
+    assert!(matches!(r.probe().await, Err(TenantError::Unavailable(_))));
+    assert_eq!(r.name(), "saas");
+}

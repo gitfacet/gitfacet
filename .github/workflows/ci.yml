@@ -264,7 +264,7 @@ jobs:
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
       - name: trivy config (dist/, infra/ s'il existe)
         run: |
-          trivy config --exit-code 1 --severity HIGH,CRITICAL dist/
+          trivy config --exit-code 1 --severity HIGH,CRITICAL --ignorefile .trivyignore.yaml dist/
           if [ -d infra ]; then trivy config --exit-code 1 --severity HIGH,CRITICAL infra/; fi
       - name: actionlint
         run: actionlint
