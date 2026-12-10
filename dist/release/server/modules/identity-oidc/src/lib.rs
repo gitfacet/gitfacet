@@ -7,9 +7,8 @@
 //! Identité à deux champs : `person` (identifiant des fichiers de droits, partie avant `@` de
 //! l'email vérifié ou revendication choisie par `OIDC_USER_CLAIM`) et `external_subject` (`sub`).
 //!
-//! Fermé par défaut (SEC-02) : sans `ORG_DOMAIN` ni `OIDC_ORG_ID`, le démarrage échoue, sauf
-//! `OIDC_ALLOW_ANY_VERIFIED_EMAIL=1` (bancs) ou `allow_multi_org` posé par programme (binaire
-//! SaaS, jamais lu depuis l'environnement).
+//! Repository membership is restricted by `.org/users.yaml`; `ORG_DOMAIN` and `OIDC_ORG_ID`
+//! provide optional identity-provider defense in depth.
 //!
 //! La brique rend une identité, un refus (401) ou « indisponible » (503) ; elle ne décide
 //! d'aucun droit.
@@ -47,9 +46,7 @@ pub struct OidcConfig {
     pub issuer: String,
     /// Valeurs admises pour `aud` (le jeton doit en porter une seule).
     pub audiences: Vec<String>,
-    /// Domaine de l'organisation : l'email doit être `<identifiant>@<ORG_DOMAIN>`. Obligatoire
-    /// avec Google. Absent (autre émetteur) : tout email vérifié est accepté, l'identité est la
-    /// partie avant `@` (l'émetteur choisit qui peut se connecter, ex. une organisation Clerk).
+    /// Optional organization domain. When set, verified email and Google `hd` are required to match.
     pub org_domain: Option<String>,
     /// Clerk : si défini, le champ `org_id` du jeton doit valoir cette organisation.
     pub org_id: Option<String>,
@@ -126,30 +123,13 @@ impl OidcConfig {
             .map(|d| d.trim().to_lowercase())
             .filter(|d| !d.is_empty());
         let org_id = var("OIDC_ORG_ID").map(|v| v.trim().to_string());
-        let allow_any = var("OIDC_ALLOW_ANY_VERIFIED_EMAIL").as_deref() == Some("1");
-        if org_domain.is_none() {
-            if issuer == GOOGLE_ISSUER {
-                bail!("configuration invalide : ORG_DOMAIN est obligatoire avec Google");
-            }
-            match (&org_id, allow_any || allow_multi_org) {
-                (None, false) => bail!(
-                    "configuration invalide : ORG_DOMAIN ou OIDC_ORG_ID est obligatoire \
-                     (OIDC_ALLOW_ANY_VERIFIED_EMAIL=1 pour accepter tout email vérifié)"
-                ),
-                (None, true) if allow_multi_org => tracing::info!(
-                    %issuer,
-                    "plusieurs organisations admises : appartenance vérifiée par le plan de contrôle"
-                ),
-                (None, true) => tracing::warn!(
-                    %issuer,
-                    "OIDC_ALLOW_ANY_VERIFIED_EMAIL=1 : tout email vérifié par l'émetteur est accepté \
-                     (identité = partie avant @). Jamais en production."
-                ),
-                (Some(_), _) => tracing::warn!(
-                    "OIDC_ORG_ID sans ORG_DOMAIN : deux emails de domaines différents avec la même \
-                     partie locale sont la même personne"
-                ),
-            }
+        if var("OIDC_ALLOW_ANY_VERIFIED_EMAIL").is_some() {
+            tracing::warn!(%issuer, "OIDC_ALLOW_ANY_VERIFIED_EMAIL is deprecated and has no effect");
+        }
+        if org_domain.is_none() && org_id.is_none() {
+            tracing::info!(%issuer, "no ORG_DOMAIN or OIDC_ORG_ID configured: repository access restricted strictly to .org/users.yaml");
+        } else if org_id.is_some() && org_domain.is_none() {
+            tracing::warn!(%issuer, "OIDC_ORG_ID without ORG_DOMAIN: local parts from different email domains may collide");
         }
         let cli_client_secret = var("OIDC_CLI_CLIENT_SECRET");
         if cli_client_secret.is_some() && cli_client_id.is_none() {
@@ -314,7 +294,7 @@ pub fn check_claims(
         (Some(hd), Some(want)) if hd.to_lowercase() != *want => {
             return Err(format!("hd={}", loggable(hd, 200)))
         }
-        (None, _) if cfg.issuer == GOOGLE_ISSUER => {
+        (None, Some(_)) if cfg.issuer == GOOGLE_ISSUER => {
             return Err("hd absent (compte hors Workspace)".into())
         }
         _ => {}
@@ -904,15 +884,14 @@ mod tests {
             ("OIDC_CLI_CLIENT_ID", "cli.apps.googleusercontent.com"),
             ("OIDC_ALLOW_ANY_VERIFIED_EMAIL", "1"),
         ]))
-        .is_err());
-        // Ni domaine ni organisation : démarrage refusé (SEC-02).
-        let err = OidcConfig::from_lookup(lookup(&[
+        .is_ok());
+        // Neither filter is required at startup.
+        let c = OidcConfig::from_lookup(lookup(&[
             ("OIDC_ISSUER", ISS),
             ("OIDC_AUDIENCES", "https://git.acme.test"),
         ]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("ORG_DOMAIN ou OIDC_ORG_ID"), "{err}");
+        .unwrap();
+        assert!(c.org_domain.is_none() && c.org_id.is_none());
         // Organisation seule, ou ouverture explicite : accepté.
         for extra in [
             ("OIDC_ORG_ID", "org_1"),
@@ -926,13 +905,13 @@ mod tests {
             .unwrap();
             assert_eq!(c.org_domain, None);
         }
-        // Une autre valeur que 1 n'ouvre rien.
+        // Other values are ignored as deprecated compatibility input.
         assert!(OidcConfig::from_lookup(lookup(&[
             ("OIDC_ISSUER", ISS),
             ("OIDC_AUDIENCES", "https://git.acme.test"),
             ("OIDC_ALLOW_ANY_VERIFIED_EMAIL", "true"),
         ]))
-        .is_err());
+        .is_ok());
     }
 
     #[test]
@@ -1028,6 +1007,7 @@ mod tests {
     fn google_requires_hd() {
         let mut c = cfg();
         c.issuer = GOOGLE_ISSUER.into();
+        c.org_domain = Some("acme.test".into());
         let g = with("iss", json!("accounts.google.com"));
         assert!(refused(check_with(&c, g.clone())));
         let mut ok = g;
@@ -1207,9 +1187,9 @@ mod tests {
 
     #[test]
     fn multi_org_is_programmatic_only() {
-        // Ni domaine ni organisation : refus par l'environnement, accepté par programme.
+        // Neither filter is accepted by the environment and by programmatic multi-org mode.
         let vars = [("OIDC_ISSUER", ISS), ("OIDC_AUDIENCES", "x")];
-        assert!(OidcConfig::from_lookup(lookup(&vars)).is_err());
+        assert!(OidcConfig::from_lookup(lookup(&vars)).is_ok());
         let c = OidcConfig::from_lookup_with(lookup(&vars), true).unwrap();
         assert!(c.allow_multi_org);
         // Une variable d'environnement ne l'active jamais.

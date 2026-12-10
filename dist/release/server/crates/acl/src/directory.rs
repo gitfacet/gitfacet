@@ -30,21 +30,22 @@ pub enum Person {
     Bound(String),
     /// Entrée sans `sub` reconnue par son email vérifié : à lier en ajoutant `sub`.
     Pending(String),
-    /// Inconnu de l'annuaire : un nom qui n'y figure pas, donc qui n'a que les droits de `@all`.
-    Unlisted(String),
 }
 
 impl Person {
     pub fn name(&self) -> &str {
         match self {
-            Person::Derived(n) | Person::Bound(n) | Person::Pending(n) | Person::Unlisted(n) => n,
+            Person::Derived(n) | Person::Bound(n) | Person::Pending(n) => n,
         }
     }
 }
 
 /// Refus : le nom calculé appartient à une autre personne de l'annuaire.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NameTaken(pub String);
+pub enum DirectoryError {
+    Unlisted,
+    NameTaken(String),
+}
 
 fn issuer_matches(entry: &UserEntry, issuer: &str) -> bool {
     entry
@@ -61,7 +62,7 @@ impl Acl {
     /// 3. Entrée sans `sub` dont l'email vaut l'email vérifié : le nom de l'entrée (en attente).
     /// 4. Sinon le nom du fournisseur, s'il n'est pas déclaré ; déclaré pour quelqu'un d'autre :
     ///    refus, pour qu'un autre compte ne prenne jamais les droits d'un nom déjà attribué.
-    pub fn resolve_person(&self, who: Claimed<'_>) -> Result<Person, NameTaken> {
+    pub fn resolve_person(&self, who: Claimed<'_>) -> Result<Person, DirectoryError> {
         let users = &self.users;
         let Some(issuer) = who.issuer else {
             return Ok(Person::Derived(who.derived.to_string()));
@@ -80,9 +81,9 @@ impl Acl {
             }
         }
         if users.contains_key(who.derived) {
-            return Err(NameTaken(who.derived.to_string()));
+            return Err(DirectoryError::NameTaken(who.derived.to_string()));
         }
-        Ok(Person::Unlisted(who.derived.to_string()))
+        Err(DirectoryError::Unlisted)
     }
 }
 
@@ -155,7 +156,7 @@ mod tests {
         let a = acl(DIR);
         let mut w = who("user_1", None, "zoe");
         w.issuer = Some("https://other.test");
-        assert_eq!(a.resolve_person(w), Ok(Person::Unlisted("zoe".into())));
+        assert_eq!(a.resolve_person(w), Err(DirectoryError::Unlisted));
     }
 
     #[test]
@@ -168,7 +169,7 @@ mod tests {
         // etienne a un sub : son email ne suffit plus.
         assert_eq!(
             a.resolve_person(who("user_9", Some("etienne@acme.test"), "etienne")),
-            Err(NameTaken("etienne".into()))
+            Err(DirectoryError::NameTaken("etienne".into()))
         );
     }
 
@@ -177,11 +178,11 @@ mod tests {
         let a = acl(DIR);
         assert_eq!(
             a.resolve_person(who("user_7", Some("etienne@gmail.com"), "etienne")),
-            Err(NameTaken("etienne".into()))
+            Err(DirectoryError::NameTaken("etienne".into()))
         );
         assert_eq!(
             a.resolve_person(who("user_7", Some("zoe@gmail.com"), "zoe")),
-            Ok(Person::Unlisted("zoe".into()))
+            Err(DirectoryError::Unlisted)
         );
     }
 
