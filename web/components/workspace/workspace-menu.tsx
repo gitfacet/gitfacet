@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useClerk, useOrganization, useOrganizationList, useUser } from "@clerk/nextjs";
-import { Check, ChevronsUpDown, Loader2, LogOut, Plus } from "lucide-react";
+import { Check, ChevronsUpDown, Loader2, LogOut, Plus, Settings, Users } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /** Closes a popover on outside click or Escape. */
@@ -48,6 +48,11 @@ export function WorkspaceSwitcher() {
   // Clerk's client loads after the page: keep the slot's size instead of flashing a wrong label.
   if (!orgLoaded) return <span className="block h-8 w-36 animate-pulse rounded-lg bg-muted" aria-hidden />;
 
+  function go(href: string) {
+    setOpen(false);
+    router.push(href);
+  }
+
   async function choose(id: string) {
     if (!setActive || id === organization?.id) return setOpen(false);
     setSwitching(id);
@@ -73,6 +78,17 @@ export function WorkspaceSwitcher() {
       </button>
       {open && (
         <div role="menu" className={cn(panel, "right-0")}>
+          {organization && (
+            <>
+              <button role="menuitem" type="button" className={item} onClick={() => go("/settings")}>
+                <Settings className="size-4" /> Workspace settings
+              </button>
+              <button role="menuitem" type="button" className={item} onClick={() => go("/team")}>
+                <Users className="size-4" /> Team
+              </button>
+              <div className="my-1 h-px bg-border" />
+            </>
+          )}
           <p className="px-2 py-1 text-xs font-medium text-muted-foreground">Workspaces</p>
           {!isLoaded ? (
             <p className="flex items-center gap-2 px-2 py-1.5 text-sm text-muted-foreground">
@@ -96,10 +112,7 @@ export function WorkspaceSwitcher() {
             role="menuitem"
             type="button"
             className={item}
-            onClick={() => {
-              setOpen(false);
-              router.push("/onboarding?step=workspace&new=1");
-            }}
+            onClick={() => go("/onboarding?step=workspace&new=1")}
           >
             <Plus className="size-4" /> New workspace
           </button>
