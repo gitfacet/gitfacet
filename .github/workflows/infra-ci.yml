@@ -195,6 +195,12 @@ jobs:
             if [[ -z "${TF_VAR_github_app:-}" ]]; then
               export TF_VAR_github_app='{"id":"plan","private_key":"plan","webhook_secret":"plan","client_id":"plan","client_secret":"plan"}'
             fi
+            if [[ -z "${TF_VAR_ghcr_pull_username:-}" ]]; then
+              export TF_VAR_ghcr_pull_username='plan'
+            fi
+            if [[ -z "${TF_VAR_ghcr_pull_token:-}" ]]; then
+              export TF_VAR_ghcr_pull_token='plan'
+            fi
           fi
           rc=0
           tofu -chdir="$dir" plan "${args[@]}" > plan.log 2>&1 || rc=$?

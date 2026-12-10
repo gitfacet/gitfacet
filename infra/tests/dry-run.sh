@@ -171,6 +171,11 @@ smoke_repo_path_valid() {
       "$root/tests/e2e/smoke-deployed.sh"
 }
 check "smoke-deployed.sh cible un chemin <org>/<repo>.git par défaut" smoke_repo_path_valid
+infra_ci_plan_placeholders() {
+  grep -Fq 'TF_VAR_ghcr_pull_username=' "$root/.github/workflows/infra-ci.yml" &&
+    grep -Fq 'TF_VAR_ghcr_pull_token=' "$root/.github/workflows/infra-ci.yml"
+}
+check "infra-ci.yml pose des valeurs d'attente plan-only pour ghcr_pull" infra_ci_plan_placeholders
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. migrations Postgres"
