@@ -1,5 +1,5 @@
 package=git-acl-dist
-source_commit=68fa4aae2b6cb12de61e81264bac985271a1a321
+source_commit=069775a33e159bdc705a64df544f628c17ed9028
 # Versions épinglées de l'image distribuable (dist/Dockerfile). Identiques à
 # tests/phase0/versions.env (josh) et tests/e2e/versions.env (Rust) : changer une version ici
 # impose de la changer aussi dans les bancs de test, et inversement.
