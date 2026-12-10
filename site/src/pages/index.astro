@@ -1,17 +1,23 @@
 ---
 import Base from '../layouts/Base.astro';
+import BrandMark from '../components/BrandMark.astro';
+import FacetViewer from '../components/FacetViewer.astro';
+import HeroPrism from '../components/HeroPrism.astro';
+import PermissionsExample from '../components/PermissionsExample.astro';
+import Venn from '../components/Venn.astro';
+import { circles } from '../data/venn';
 
 const APP_URL = 'https://app.gitfacet.com';
 const REPO_URL = 'https://github.com/gitfacet/gitfacet-server';
 
-const pillars = [
+const guarantees = [
   {
-    title: 'Un dépôt, des facettes filtrées',
-    text: 'Toute l’entreprise vit dans un seul dépôt Git. Chaque personne et chaque agent IA reçoit une facette : un clone qui ne contient que les dossiers qu’il a le droit de lire.',
+    title: 'Zéro fuite, historique compris',
+    text: 'Un dossier interdit n’apparaît ni dans l’arborescence, ni dans l’historique, ni dans les messages de commit. Ce qu’une identité ne peut pas lire ne lui est jamais envoyé.',
   },
   {
-    title: 'Push contrôlé sans fuite',
-    text: 'Les droits d’écriture sont vérifiés à chaque push, dossier par dossier. Un fichier interdit n’apparaît ni dans l’arborescence ni dans l’historique des commits.',
+    title: 'Push contrôlé à chaque fois',
+    text: 'Les droits d’écriture sont vérifiés à chaque push, dossier par dossier. Modifier un fichier .permissions demande le rôle admin sur son dossier.',
   },
   {
     title: 'Open-source ou hébergé',
@@ -21,87 +27,137 @@ const pillars = [
 ---
 
 <Base
-  title="GitFacet — Git × Notion, un dépôt filtré par personne"
-  description="Un seul dépôt Git, des facettes filtrées par personne et par agent IA. Contrôle d’accès par dossier, zéro fuite dans l’historique, 100 % compatible git."
+  title="GitFacet — un seul dépôt Git, une facette par personne et par agent IA"
+  description="Git-based, Skills, With authorizations : GitFacet réunit les trois. Un seul dépôt Git, des fichiers .permissions par dossier, et une facette filtrée pour chaque humain et chaque agent IA, historique compris."
 >
   <header class="site-header">
     <div class="container">
-      <a class="brand" href="/">GitFacet</a>
+      <a class="brand" href="/">
+        <BrandMark />
+        GitFacet
+      </a>
       <nav class="nav" aria-label="Navigation principale">
+        <a class="nav-section" href="#equation">Le diagramme</a>
+        <a class="nav-section" href="#facettes">Les facettes</a>
+        <a class="nav-section" href="#permissions">Les droits</a>
         <a href={REPO_URL} rel="noopener">GitHub</a>
         <a href={APP_URL}>Se connecter</a>
       </nav>
     </div>
   </header>
 
-  <main>
+  <main id="contenu">
     <section class="hero">
-      <div class="container">
-        <p class="eyebrow">Git × Notion</p>
-        <h1>Un seul dépôt Git, des facettes filtrées par personne et par agent IA.</h1>
-        <p class="lead">
-          GitFacet ajoute un contrôle d’accès par dossier à un dépôt Git ordinaire. Chacun clone
-          uniquement ce qu’il a le droit de voir, sans aucune fuite dans l’historique, avec les
-          commandes <code>git</code> et <code>gfct</code> habituelles.
-        </p>
-        <div class="actions">
-          <a class="button button-primary" href={APP_URL}>Ouvrir l’application</a>
-          <a class="button" href={REPO_URL} rel="noopener">Code source sur GitHub</a>
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <ul class="equation" aria-label="Les trois exigences réunies par GitFacet">
+            {circles.map((circle) => <li class:list={['term', `term-${circle.id}`]}>{circle.label}</li>)}
+          </ul>
+          <h1>
+            <span>Un seul dépôt Git.</span>
+            <span class="dim">Une facette par personne et par agent IA.</span>
+          </h1>
+          <p class="lead">
+            GitFacet ajoute des droits d’accès par dossier à un dépôt Git ordinaire. Chaque humain et chaque agent IA
+            clone uniquement ce qu’il a le droit de voir — arborescence et historique compris — avec les commandes
+            <code>git</code> habituelles.
+          </p>
+          <div class="actions">
+            <a class="button button-primary" href={APP_URL}>Ouvrir l’application</a>
+            <a class="button" href={REPO_URL} rel="noopener">Code source sur GitHub</a>
+          </div>
+          <ul class="hero-facts">
+            <li><strong>1</strong> <span class="label">dépôt</span></li>
+            <li><strong>N</strong> <span class="label">facettes filtrées</span></li>
+            <li><strong>0</strong> <span class="label">fuite</span></li>
+          </ul>
         </div>
+        <HeroPrism />
       </div>
     </section>
 
-    <section class="section" aria-labelledby="piliers">
+    <section class="section" id="equation" aria-labelledby="equation-title">
       <div class="container">
-        <h2 id="piliers">Comment ça marche</h2>
+        <div class="section-head">
+          <div>
+            <p class="label">01 · L’équation</p>
+            <h2 id="equation-title">Trois exigences. Aujourd’hui, on n’en obtient que deux à la fois.</h2>
+          </div>
+          <p class="section-intro">
+            Chaque cercle est une qualité que l’on attend de la mémoire d’une entreprise. Chaque intersection de deux
+            cercles existe déjà, et bute sur ce que le troisième apporterait. Choisissez une zone du schéma, ou suivez
+            la visite guidée.
+          </p>
+        </div>
+        <Venn />
+      </div>
+    </section>
+
+    <section class="section section-alt" id="facettes" aria-labelledby="facettes-title">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="label">02 · Les facettes</p>
+            <h2 id="facettes-title">Un dépôt entre. Une facette par identité en sort.</h2>
+          </div>
+          <p class="section-intro">
+            Choisissez qui clone. L’arborescence et le journal des commits se filtrent ensemble : ce qu’une identité n’a
+            pas le droit de lire disparaît entièrement de son clone.
+          </p>
+        </div>
+        <FacetViewer />
+      </div>
+    </section>
+
+    <section class="section" id="permissions" aria-labelledby="permissions-title">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="label">03 · Les droits</p>
+            <h2 id="permissions-title">Les droits vivent dans le dépôt, dossier par dossier.</h2>
+          </div>
+          <p class="section-intro">
+            Un fichier <code>.permissions</code> posé dans un dossier dit qui peut le lire, y écrire ou l’administrer.
+            Trois clés suffisent : <code>version</code>, <code>inherit</code> et <code>grants</code>. Voici les quatre
+            fichiers de l’exemple ci-dessus.
+          </p>
+        </div>
+        <PermissionsExample />
+      </div>
+    </section>
+
+    <section class="section section-alt" id="garanties" aria-labelledby="garanties-title">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <p class="label">04 · Les garanties</p>
+            <h2 id="garanties-title">Ce que GitFacet garantit.</h2>
+          </div>
+        </div>
         <ul class="pillars">
           {
-            pillars.map((pillar) => (
+            guarantees.map((guarantee, index) => (
               <li class="pillar">
-                <h3>{pillar.title}</h3>
-                <p>{pillar.text}</p>
+                <p class="label">Garantie {index + 1}</p>
+                <h3>{guarantee.title}</h3>
+                <p>{guarantee.text}</p>
               </li>
             ))
           }
         </ul>
-      </div>
-    </section>
 
-    <section class="section" aria-labelledby="exemple">
-      <div class="container">
-        <h2 id="exemple">Exemple concret</h2>
-        <p>
-          Un fichier <code>.permissions</code> posé dans un dossier décrit qui peut le lire et
-          qui peut y écrire. Le reste est automatique.
-        </p>
-        <div class="example">
-          <figure>
-            <figcaption><code>finance/.permissions</code> et <code>finance/salaires/.permissions</code></figcaption>
-            <pre><code><span class="comment"># finance/.permissions — équipe finance en écriture, direction et bot en lecture</span>
-version: 2
-grants:
-  "@finance": write
-  "@direction": read
-  "compta-bot": read
-
-<span class="comment"># finance/salaires/.permissions — sous-dossier isolé, invisible aux autres</span>
-version: 2
-inherit: false
-grants:
-  "@direction": admin</code></pre>
-          </figure>
-          <figure>
-            <figcaption>Dans le terminal</figcaption>
-            <pre><code><span class="comment"># Se connecter une fois</span>
-gfct auth login --url https://git.acme.example
-
-<span class="comment"># Cloner sa facette du dépôt</span>
-git clone https://git.acme.example/acme/company.git
-
-<span class="comment"># Travailler comme d’habitude</span>
-git add . &amp;&amp; git commit -m "Budget T3"
-git push</code></pre>
-          </figure>
+        <div class="closing">
+          <div>
+            <h2>Donnez à chacun sa facette.</h2>
+            <p>
+              Un seul dépôt pour toute l’entreprise, lisible par chaque équipe et chaque agent IA dans la limite exacte
+              de ses droits.
+            </p>
+          </div>
+          <div class="actions">
+            <a class="button button-primary" href={APP_URL}>Ouvrir l’application</a>
+            <a class="button" href={REPO_URL} rel="noopener">Code source sur GitHub</a>
+          </div>
         </div>
       </div>
     </section>

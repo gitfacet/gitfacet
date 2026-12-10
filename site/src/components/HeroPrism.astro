@@ -1,0 +1,88 @@
+---
+/*
+ * Illustration du hero : un faisceau (les 5 dossiers du dépôt) traverse un prisme et ressort
+ * en 4 facettes, une par identité. Chaque facette ne garde que les brins que l'identité peut
+ * lire : le dessin est calculé à partir des mêmes droits que le visualiseur (src/data/facets.ts).
+ * Purement décoratif pour les lecteurs d'écran : le texte du hero dit la même chose.
+ */
+import '../styles/prism.css';
+import { folders, identities, roleOn } from '../data/facets';
+
+const VIEW = { top: 60, width: 520, height: 300 };
+const MID_Y = VIEW.top + VIEW.height / 2;
+/* Prisme : triangle isocèle pointe en haut. */
+const APEX = { x: 236, y: 84 };
+const BASE_Y = 320;
+const HALF_BASE = 104;
+const SLOPE = HALF_BASE / (BASE_Y - APEX.y);
+const leftFace = (y: number): number => APEX.x - (y - APEX.y) * SLOPE;
+const rightFace = (y: number): number => APEX.x + (y - APEX.y) * SLOPE;
+
+const STRAND_GAP_IN = 9;
+const STRAND_GAP_OUT = 7;
+const RAY_END_X = 372;
+const LABEL_X = 384;
+
+/** Dossier le plus sensible de l'exemple : son brin est le seul en couleur. */
+const SECRET = 'finance/salaires';
+
+const r = (n: number): string => n.toFixed(1);
+
+const strandsIn = folders.map((folder, i) => {
+  const y = MID_Y + (i - (folders.length - 1) / 2) * STRAND_GAP_IN;
+  return { secret: folder.scope === SECRET, d: `M 8 ${r(y)} L ${r(leftFace(y) + 2)} ${r(y)}` };
+});
+
+const rays = identities.map((identity, k) => {
+  const endY = MID_Y - 96 + k * 64;
+  const exitY = MID_Y - 24 + k * 16;
+  const visible = folders.filter((folder) => roleOn(identity, folder.scope) !== null);
+  const strands = visible.map((folder, j) => {
+    const offset = j - (visible.length - 1) / 2;
+    const y0 = exitY + offset * 2.5;
+    const y1 = endY + offset * STRAND_GAP_OUT;
+    return { secret: folder.scope === SECRET, d: `M ${r(rightFace(y0) - 2)} ${r(y0)} L ${RAY_END_X} ${r(y1)}` };
+  });
+  return { identity, endY, strands, count: visible.length };
+});
+
+const prism = `M ${APEX.x} ${APEX.y} L ${APEX.x + HALF_BASE} ${BASE_Y} L ${APEX.x - HALF_BASE} ${BASE_Y} Z`;
+const heart = { x: APEX.x, y: APEX.y + (BASE_Y - APEX.y) * 0.62 };
+const faces = [
+  { id: 'git', d: `M ${APEX.x} ${APEX.y} L ${heart.x} ${heart.y} L ${APEX.x - HALF_BASE} ${BASE_Y} Z` },
+  { id: 'auth', d: `M ${APEX.x} ${APEX.y} L ${heart.x} ${heart.y} L ${APEX.x + HALF_BASE} ${BASE_Y} Z` },
+  { id: 'skills', d: `M ${APEX.x - HALF_BASE} ${BASE_Y} L ${heart.x} ${heart.y} L ${APEX.x + HALF_BASE} ${BASE_Y} Z` },
+];
+---
+
+<svg class="prism" viewBox={`0 ${VIEW.top} ${VIEW.width} ${VIEW.height}`} aria-hidden="true" focusable="false">
+  <text class="prism-caption" x="8" y={MID_Y - 34}>1 dépôt Git</text>
+  <text class="prism-caption prism-caption--muted" x="8" y={MID_Y + 48}>{folders.length} dossiers</text>
+
+  <g class="prism-in">
+    {strandsIn.map((strand) => <path class:list={['prism-strand', { 'is-secret': strand.secret }]} d={strand.d} pathLength="1" />)}
+  </g>
+
+  <g class="prism-out">
+    {
+      rays.map((ray, k) => (
+        <g class={`prism-ray prism-ray--${k + 1}`}>
+          {ray.strands.map((strand) => <path class:list={['prism-strand', { 'is-secret': strand.secret }]} d={strand.d} pathLength="1" />)}
+          <text class="prism-label" x={LABEL_X} y={ray.endY + 1}>
+            {ray.identity.principal}
+          </text>
+          <text class="prism-count" x={LABEL_X} y={ray.endY + 20}>
+            {ray.count} / {folders.length}
+          </text>
+        </g>
+      ))
+    }
+  </g>
+
+  <g class="prism-body">
+    <path class="prism-fill" d={prism} />
+    {faces.map((face) => <path class={`prism-face prism-face--${face.id}`} d={face.d} />)}
+    <path class="prism-edge" d={prism} />
+    <text class="prism-mark" x={APEX.x} y={BASE_Y + 26}>.permissions</text>
+  </g>
+</svg>

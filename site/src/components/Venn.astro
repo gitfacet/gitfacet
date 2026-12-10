@@ -1,0 +1,411 @@
+---
+/*
+ * Diagramme de Venn interactif à 3 cercles et 7 zones.
+ * Sans JavaScript : le schéma est statique et les 7 panneaux sont tous affichés (noscript.css).
+ * Avec JavaScript : onglets accessibles, zones cliquables, survol, visite guidée.
+ */
+import '../styles/venn.css';
+import { circles, coreEdges, coreFacets, DEFAULT_ZONE, RADIUS, VIEWBOX, zones } from '../data/venn';
+import type { Zone } from '../data/venn';
+
+const LINE_HEIGHT = { circle: 25, pair: 15.5, core: 34 } as const;
+const INDEX_HEIGHT = 17;
+const NOTE_HEIGHT = 19;
+
+/** Position verticale de chaque ligne du libellé d'une zone, centré sur son point d'ancrage. */
+function layout(zone: Zone) {
+  const lineHeight = LINE_HEIGHT[zone.kind];
+  const total = INDEX_HEIGHT + zone.svgLines.length * lineHeight + (zone.svgNote ? NOTE_HEIGHT : 0);
+  let cursor = zone.anchor.y - total / 2;
+  const index = { y: Math.round(cursor + INDEX_HEIGHT * 0.7) };
+  cursor += INDEX_HEIGHT;
+  const lines = zone.svgLines.map((text) => {
+    const y = Math.round(cursor + lineHeight * 0.78);
+    cursor += lineHeight;
+    return { text, y };
+  });
+  const note = zone.svgNote ? { text: zone.svgNote, y: Math.round(cursor + NOTE_HEIGHT * 0.72) } : null;
+  return { index, lines, note };
+}
+
+/** Angle des hachures de chaque intersection : elles rayonnent depuis le centre du schéma. */
+const HATCH_ANGLE: Partial<Record<Zone['id'], number>> = { 'git-skills': 30, 'auth-skills': 90, 'git-auth': -30 };
+
+const pairs = zones.filter((zone) => zone.kind === 'pair');
+const total = zones.length;
+const defaultZone = zones.find((zone) => zone.id === DEFAULT_ZONE);
+---
+
+<div class="venn has-selection" data-venn data-default={DEFAULT_ZONE}>
+  <div class="venn-figure">
+    <svg
+      class="venn-svg"
+      viewBox={`0 0 ${VIEWBOX.width} ${VIEWBOX.height}`}
+      role="img"
+      aria-labelledby="venn-title venn-desc"
+    >
+      <title id="venn-title">Diagramme de Venn : Git-based, Skills, With authorizations</title>
+      <desc id="venn-desc">
+        Trois cercles qui se recouvrent. Chaque intersection de deux cercles est une impasse actuelle : Coding agent
+        as company brain, Classic company brain, Multiple Git repos. Le centre, commun aux trois, est GitFacet.
+      </desc>
+
+      <defs>
+        {
+          pairs.map((zone) => (
+            <pattern
+              id={`venn-hatch-${zone.id}`}
+              class={`venn-hatch venn-hatch--${zone.id}`}
+              width="10"
+              height="10"
+              patternUnits="userSpaceOnUse"
+              patternTransform={`rotate(${HATCH_ANGLE[zone.id] ?? 0})`}
+            >
+              <line class={`venn-hatch-line venn-ink--${zone.circles[0]}`} x1="0" y1="2.5" x2="10" y2="2.5" />
+              <line class={`venn-hatch-line venn-ink--${zone.circles[1]}`} x1="0" y1="7.5" x2="10" y2="7.5" />
+            </pattern>
+          ))
+        }
+      </defs>
+
+      <g class="venn-zones">
+        {
+          zones.map((zone) => (
+            <g
+              class:list={['venn-zone', `venn-zone--${zone.kind}`, `venn-zone--${zone.id}`, { 'is-active': zone.id === DEFAULT_ZONE }]}
+              data-zone={zone.id}
+            >
+              <path class="venn-zone-fill" d={zone.d} />
+              {zone.kind === 'pair' && <path class="venn-zone-hatch" d={zone.d} fill={`url(#venn-hatch-${zone.id})`} />}
+              {
+                zone.kind === 'core' &&
+                  coreFacets.map((facet) => <path class={`venn-core-facet venn-core-facet--${facet.id}`} d={facet.d} />)
+              }
+            </g>
+          ))
+        }
+      </g>
+
+      <g class="venn-rings">
+        {
+          circles.map((circle) => (
+            <circle
+              class:list={['venn-ring', `venn-ring--${circle.id}`, { 'is-on': defaultZone?.circles.includes(circle.id) }]}
+              data-circle={circle.id}
+              cx={circle.center.x.toFixed(2)}
+              cy={circle.center.y.toFixed(2)}
+              r={RADIUS}
+              pathLength="1"
+            />
+          ))
+        }
+      </g>
+
+      <g class="venn-core-edges">
+        {coreEdges.map((d) => <path class="venn-core-edge" d={d} pathLength="1" />)}
+      </g>
+
+      <g class="venn-outlines">
+        {
+          zones.map((zone) => (
+            <path
+              class:list={['venn-outline', { 'is-active': zone.id === DEFAULT_ZONE }]}
+              data-zone={zone.id}
+              d={zone.d}
+            />
+          ))
+        }
+      </g>
+
+      <g class="venn-labels">
+        {
+          zones.map((zone) => {
+            const text = layout(zone);
+            return (
+              <g
+                class:list={['venn-label', `venn-label--${zone.kind}`, { 'is-active': zone.id === DEFAULT_ZONE }]}
+                data-zone={zone.id}
+              >
+                <text class="venn-label-index" x={zone.anchor.x} y={text.index.y}>
+                  {zone.index}
+                </text>
+                {
+                  text.lines.map((line) => (
+                    <text class="venn-label-line" x={zone.anchor.x} y={line.y}>
+                      {line.text}
+                    </text>
+                  ))
+                }
+                {
+                  text.note && (
+                    <text class="venn-label-note" x={zone.anchor.x} y={text.note.y}>
+                      {text.note.text}
+                    </text>
+                  )
+                }
+                {
+                  zone.kind === 'pair' && (
+                    <text class="venn-label-solo" x={zone.anchor.x} y={zone.anchor.y + 8}>
+                      {zone.index}
+                    </text>
+                  )
+                }
+              </g>
+            );
+          })
+        }
+      </g>
+    </svg>
+  </div>
+
+  <div class="venn-side">
+    <nav class="venn-tabs" data-venn-tabs aria-label="Les 7 zones du diagramme">
+      {
+        zones.map((zone) => (
+          <a
+            class:list={['venn-tab', `venn-tab--${zone.kind}`, { 'is-active': zone.id === DEFAULT_ZONE }]}
+            id={`venn-tab-${zone.id}`}
+            href={`#zone-${zone.id}`}
+            data-zone={zone.id}
+            data-circles={zone.circles.join(' ')}
+          >
+            <span class="venn-tab-index">{zone.index}</span>
+            <span class="venn-tab-label">{zone.tab}</span>
+          </a>
+        ))
+      }
+    </nav>
+
+    <div class="venn-controls" data-venn-controls hidden>
+      <button type="button" class="button button-small" data-venn-prev aria-label="Zone précédente">
+        <span aria-hidden="true">←</span>
+      </button>
+      <button type="button" class="button button-small" data-venn-next aria-label="Zone suivante">
+        <span aria-hidden="true">→</span>
+      </button>
+      <button type="button" class="button button-small venn-tour" data-venn-tour aria-pressed="false">
+        <span class="venn-tour-idle">Visite guidée</span>
+        <span class="venn-tour-busy">Arrêter la visite</span>
+      </button>
+      <p class="label venn-step" aria-hidden="true">
+        <span data-venn-step>{defaultZone?.index}</span> / {String(total).padStart(2, '0')}
+      </p>
+    </div>
+
+    <div class="venn-panels">
+      {
+        zones.map((zone) => (
+          <article
+            class:list={['venn-panel', `venn-panel--${zone.kind}`, { 'is-active': zone.id === DEFAULT_ZONE }]}
+            id={`zone-${zone.id}`}
+            data-zone={zone.id}
+          >
+            <p class="label venn-panel-kicker">
+              <span class="venn-panel-index">{zone.index}</span> {zone.kicker}
+            </p>
+            <h3 class="venn-panel-title">{zone.label}</h3>
+            <ul class="venn-terms" aria-label="Exigences couvertes">
+              {
+                circles.map((circle) => {
+                  const covered = zone.circles.includes(circle.id);
+                  return (
+                    <li class:list={['venn-term', `venn-term--${circle.id}`, { 'is-missing': !covered }]}>
+                      <span class="venn-term-mark" aria-hidden="true" />
+                      {circle.label}
+                      <span class="visually-hidden">{covered ? ' : oui' : ' : non'}</span>
+                    </li>
+                  );
+                })
+              }
+            </ul>
+            <div class="venn-panel-body">
+              <section class="venn-block venn-block--gain">
+                <h4 class="label">{zone.gain.title}</h4>
+                <p>{zone.gain.text}</p>
+                {zone.gain.points && <ul>{zone.gain.points.map((point) => <li>{point}</li>)}</ul>}
+              </section>
+              <section class="venn-block venn-block--gap">
+                <h4 class="label">{zone.gap.title}</h4>
+                <p>{zone.gap.text}</p>
+                {zone.gap.points && <ul>{zone.gap.points.map((point) => <li>{point}</li>)}</ul>}
+              </section>
+            </div>
+          </article>
+        ))
+      }
+    </div>
+  </div>
+</div>
+
+<script>
+  /* Durée d'une étape de la visite guidée : doit rester égale à --tour-step dans tokens.css. */
+  const TOUR_STEP_MS = 5200;
+  /* Délai avant qu'un survol ne change le panneau, pour ignorer les passages rapides. */
+  const HOVER_DELAY_MS = 70;
+
+  function initVenn(root: HTMLElement): void {
+    const tablist = root.querySelector<HTMLElement>('[data-venn-tabs]');
+    const tabs = Array.from(root.querySelectorAll<HTMLAnchorElement>('.venn-tab'));
+    const panels = Array.from(root.querySelectorAll<HTMLElement>('.venn-panel'));
+    const marked = Array.from(root.querySelectorAll<HTMLElement | SVGElement>('[data-zone]'));
+    const rings = Array.from(root.querySelectorAll<SVGElement>('[data-circle]'));
+    const hitZones = Array.from(root.querySelectorAll<SVGGElement>('.venn-zone'));
+    const controls = root.querySelector<HTMLElement>('[data-venn-controls]');
+    const stepLabel = root.querySelector<HTMLElement>('[data-venn-step]');
+    const tourButton = root.querySelector<HTMLButtonElement>('[data-venn-tour]');
+    if (!tablist || tabs.length === 0) return;
+
+    const order = tabs.map((tab) => tab.dataset.zone ?? '');
+    const fromHash = window.location.hash.replace('#zone-', '');
+    let selected = order.includes(fromHash) ? fromHash : (root.dataset.default ?? order[order.length - 1] ?? '');
+    let preview: string | null = null;
+    let hoverTimer = 0;
+    let tourTimer = 0;
+
+    /* Rôles d'onglets posés ici seulement : sans script, ce sont de simples liens d'ancre. */
+    tablist.setAttribute('role', 'tablist');
+    for (const tab of tabs) {
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-controls', `zone-${tab.dataset.zone}`);
+    }
+    for (const panel of panels) {
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', `venn-tab-${panel.dataset.zone}`);
+      panel.setAttribute('tabindex', '0');
+    }
+    controls?.removeAttribute('hidden');
+    root.classList.add('is-enhanced');
+
+    function paint(): void {
+      const shown = preview ?? selected;
+      const shownTab = tabs.find((tab) => tab.dataset.zone === shown);
+      const covered = (shownTab?.dataset.circles ?? '').split(' ');
+      for (const element of marked) element.classList.toggle('is-active', element.dataset.zone === shown);
+      for (const ring of rings) ring.classList.toggle('is-on', covered.includes(ring.dataset.circle ?? ''));
+      for (const tab of tabs) {
+        const isSelected = tab.dataset.zone === selected;
+        tab.setAttribute('aria-selected', String(isSelected));
+        tab.setAttribute('tabindex', isSelected ? '0' : '-1');
+      }
+      if (stepLabel) stepLabel.textContent = String(order.indexOf(shown) + 1).padStart(2, '0');
+    }
+
+    function select(zone: string, focusTab = false): void {
+      if (!order.includes(zone)) return;
+      selected = zone;
+      preview = null;
+      paint();
+      if (focusTab) tabs[order.indexOf(zone)]?.focus();
+    }
+
+    function step(delta: number, focusTab = false): void {
+      const next = (order.indexOf(selected) + delta + order.length) % order.length;
+      select(order[next] ?? selected, focusTab);
+    }
+
+    function stopTour(): void {
+      window.clearTimeout(tourTimer);
+      root.classList.remove('is-touring');
+      tourButton?.setAttribute('aria-pressed', 'false');
+    }
+
+    function tourTick(): void {
+      tourTimer = window.setTimeout(() => {
+        if (order.indexOf(selected) >= order.length - 1) {
+          stopTour();
+          return;
+        }
+        step(1);
+        tourTick();
+      }, TOUR_STEP_MS);
+    }
+
+    function startTour(): void {
+      stopTour();
+      select(order[0] ?? selected);
+      root.classList.add('is-touring');
+      tourButton?.setAttribute('aria-pressed', 'true');
+      tourTick();
+    }
+
+    for (const tab of tabs) {
+      tab.addEventListener('click', (event) => {
+        event.preventDefault();
+        stopTour();
+        select(tab.dataset.zone ?? selected);
+      });
+    }
+
+    tablist.addEventListener('keydown', (event) => {
+      const keys: Record<string, () => void> = {
+        ArrowRight: () => step(1, true),
+        ArrowDown: () => step(1, true),
+        ArrowLeft: () => step(-1, true),
+        ArrowUp: () => step(-1, true),
+        Home: () => select(order[0] ?? selected, true),
+        End: () => select(order[order.length - 1] ?? selected, true),
+        ' ': () => select((event.target as HTMLElement).dataset.zone ?? selected, true),
+      };
+      const action = keys[event.key];
+      if (!action) return;
+      event.preventDefault();
+      stopTour();
+      action();
+    });
+
+    for (const zone of hitZones) {
+      const id = zone.dataset.zone ?? '';
+      zone.addEventListener('click', () => {
+        stopTour();
+        select(id);
+      });
+      zone.addEventListener('pointerenter', (event) => {
+        if (event.pointerType !== 'mouse' || root.classList.contains('is-touring')) return;
+        window.clearTimeout(hoverTimer);
+        hoverTimer = window.setTimeout(() => {
+          preview = id;
+          paint();
+        }, HOVER_DELAY_MS);
+      });
+      zone.addEventListener('pointerleave', () => {
+        window.clearTimeout(hoverTimer);
+        if (preview === null) return;
+        preview = null;
+        paint();
+      });
+    }
+
+    root.querySelector('[data-venn-prev]')?.addEventListener('click', () => {
+      stopTour();
+      step(-1);
+    });
+    root.querySelector('[data-venn-next]')?.addEventListener('click', () => {
+      stopTour();
+      step(1);
+    });
+    tourButton?.addEventListener('click', () => {
+      if (root.classList.contains('is-touring')) stopTour();
+      else startTour();
+    });
+
+    paint();
+
+    /* L'animation d'entrée attend que le schéma soit à l'écran. */
+    if ('IntersectionObserver' in window) {
+      root.classList.add('is-waiting');
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (!entries.some((entry) => entry.isIntersecting)) return;
+          root.classList.remove('is-waiting');
+          observer.disconnect();
+        },
+        { threshold: 0.3 },
+      );
+      const figure = root.querySelector('.venn-figure');
+      if (figure) observer.observe(figure);
+    }
+  }
+
+  const venn = document.querySelector<HTMLElement>('[data-venn]');
+  if (venn) initVenn(venn);
+</script>

@@ -1,7 +1,10 @@
 # site/ — landing publique GitFacet
 
 Page de présentation publique de GitFacet, construite avec [Astro](https://astro.build)
-en **site 100 % statique** (HTML + CSS, aucun JavaScript livré au navigateur).
+en **site 100 % statique**. Elle s'articule autour d'un diagramme de Venn interactif
+(`Git-based`, `Skills`, `With authorizations`) et d'un visualiseur « 1 dépôt → N facettes ».
+Un seul petit script est livré au navigateur (les interactions du diagramme), dans un fichier
+`/_astro/*.js` ; la page reste lisible en entier sans JavaScript.
 
 Elle est indépendante de l'application web (`web/`, Next.js), servie ailleurs
 (`https://app.gitfacet.com`). Les choix visuels sont décrits dans [`DESIGN.md`](DESIGN.md).

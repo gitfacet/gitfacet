@@ -1,0 +1,53 @@
+---
+/*
+ * Exemple concret : les fichiers .permissions du dépôt d'exemple, et le terminal d'un membre
+ * de l'équipe finance. Le YAML est généré à partir de src/data/facets.ts, la même source que
+ * le visualiseur : ce qui est écrit ici est exactement ce qui y est appliqué.
+ * Format conforme à ADR-001 (granularité dossier) : seules les clés version, inherit et grants.
+ */
+import '../styles/code.css';
+import { commits, commitVisibleTo, facetHash, identities, permissionsFiles } from '../data/facets';
+
+const GATEWAY = 'https://git.acme.example';
+const REPO = 'acme/company';
+
+const filePath = (dir: string): string => (dir === '' ? '.permissions' : `${dir}/.permissions`);
+
+const finance = identities.find((identity) => identity.id === 'finance');
+const financeLog = finance
+  ? commits
+      .map((commit, index) => ({ commit, hash: facetHash(finance, index) }))
+      .filter(({ commit }) => commitVisibleTo(commit, finance))
+  : [];
+---
+
+<div class="example">
+  <div class="example-files">
+    {
+      permissionsFiles.map((file) => (
+        <figure class:list={['codecard', { 'is-closed': file.inherit === false }]}>
+          <figcaption class="codecard-head">
+            <span class="codecard-path">{filePath(file.dir)}</span>
+            {file.dir === '' && <span class="codecard-tag">racine</span>}
+            {file.inherit === false && <span class="codecard-tag codecard-tag--accent">dossier fermé</span>}
+          </figcaption>
+          <pre class="codecard-body"><code><span class="line"><span class="tok-key">version</span>: <span class="tok-value">{file.version}</span></span>{file.inherit !== undefined && <span class="line"><span class="tok-key">inherit</span>: <span class="tok-accent">{String(file.inherit)}</span></span>}<span class="line"><span class="tok-key">grants</span>:</span>{Object.entries(file.grants).map(([principal, role]) => <span class="line">{'  '}<span class="tok-string">"{principal}"</span>: <span class="tok-value">{role}</span></span>)}</code></pre>
+          <p class="codecard-caption">{file.caption}</p>
+        </figure>
+      ))
+    }
+  </div>
+
+  <figure class="codecard terminal">
+    <figcaption class="codecard-head">
+      <span class="codecard-path">Terminal</span>
+      <span class="codecard-tag">membre de @finance</span>
+    </figcaption>
+    <pre class="codecard-body"><code><span class="line tok-comment"># 1. Se connecter une fois à la passerelle</span><span class="line"><span class="tok-prompt">$</span> gfct auth login --url {GATEWAY}</span><span class="line tok-ok">✓ git utilise gfct pour les identifiants de {GATEWAY}</span><span class="line"> </span><span class="line tok-comment"># 2. Cloner : on reçoit sa facette, pas le dépôt entier</span><span class="line"><span class="tok-prompt">$</span> git clone {GATEWAY}/{REPO}.git</span><span class="line"><span class="tok-prompt">$</span> cd company &amp;&amp; ls</span><span class="line tok-out">finance  produit</span><span class="line"><span class="tok-prompt">$</span> ls finance</span><span class="line tok-out">budget-t3.md</span><span class="line"> </span><span class="line tok-comment"># 3. L’historique est filtré lui aussi</span><span class="line"><span class="tok-prompt">$</span> git log --oneline</span>{financeLog.map(({ commit, hash }) => <span class="line tok-out"><span class="tok-key">{hash}</span> {commit.message}</span>)}<span class="line"> </span><span class="line tok-comment"># 4. Travailler comme d’habitude</span><span class="line"><span class="tok-prompt">$</span> git add . &amp;&amp; git commit -m "Budget T4"</span><span class="line"><span class="tok-prompt">$</span> git push</span></code></pre>
+    <p class="codecard-caption">
+      <code>gfct</code> est l’outil en ligne de commande de GitFacet : il connecte <code>git</code> à la passerelle une
+      fois pour toutes. Ensuite, tout se fait avec les commandes <code>git</code> habituelles. Ni
+      <code>direction/</code> ni <code>finance/salaires/</code> n’apparaissent : pour ce clone, ils n’existent pas.
+    </p>
+  </figure>
+</div>
