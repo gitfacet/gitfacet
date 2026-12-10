@@ -1,0 +1,138 @@
+"""Faux plan de contrôle `web` du banc multi-locataire (interface I4 du plan SaaS).
+
+    POST /api/internal/repo-token   {"user_id", "repo", "refresh"}  (Bearer INTERNAL_API_SECRET)
+    GET  /api/health                200 {"ok":true} ou 503
+
+L'état (membres, dépôts, jetons) est relu à chaque requête dans STATE_FILE ; le banc le
+modifie pendant le test. Chaque appel est journalisé dans CALLS_FILE (une ligne JSON, sans
+jeton). Réponses exactement au format I4 :
+
+    200 {"workspace_id","workspace_slug","repo","branch","token","expires_at"}
+    400 {"error":"invalid_request","detail":"…"}
+    401 {"error":"unauthorized"}
+    403 {"error":"forbidden"}
+    503 {"error":"unavailable"}
+
+Jetons : `token` est le jeton courant. Si `cached_token` est présent, il est rendu tant que
+`refresh` vaut faux (cache de `web` encore plein) ; `refresh: true` rend `token` et vide ce
+cache.
+"""
+
+import datetime
+import hmac
+import json
+import os
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+STATE_FILE = os.environ.get("STATE_FILE", "/state/state.json")
+CALLS_FILE = os.environ.get("CALLS_FILE", "/state/calls.log")
+SECRET = os.environ.get("INTERNAL_API_SECRET", "")
+USER_RE = re.compile(r"^user_[A-Za-z0-9]+$")
+REPO_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
+LOCK = threading.Lock()
+
+
+def load():
+    with open(STATE_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def log_call(entry):
+    with open(CALLS_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("control: %s\n" % (fmt % args))
+
+    def reply(self, code, body):
+        data = json.dumps(body, separators=(",", ":")).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path != "/api/health":
+            self.reply(404, {"error": "not_found"})
+            return
+        healthy = load().get("health", True)
+        self.reply(200 if healthy else 503, {"ok": True} if healthy else {"error": "unavailable"})
+
+    def do_POST(self):
+        if self.path != "/api/internal/repo-token":
+            self.reply(404, {"error": "not_found"})
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if 0 < length <= 65536 else b""
+        auth = self.headers.get("Authorization") or ""
+        entry = {"forwarded": self.headers.get("X-Forwarded-For") is not None}
+        with LOCK:
+            code, body = self.decide(auth, raw, entry)
+            entry["status"] = code
+            log_call(entry)
+        self.reply(code, body)
+
+    def decide(self, auth, raw, entry):
+        expected = "Bearer " + SECRET
+        if not SECRET or not hmac.compare_digest(auth.encode(), expected.encode()):
+            return 401, {"error": "unauthorized"}
+        try:
+            req = json.loads(raw)
+            user, repo = req["user_id"], req["repo"]
+            refresh = req.get("refresh", False)
+        except (ValueError, KeyError, TypeError):
+            return 400, {"error": "invalid_request", "detail": "corps illisible"}
+        entry.update({"user_id": user, "repo": repo, "refresh": refresh})
+        if not isinstance(user, str) or not USER_RE.match(user):
+            return 400, {"error": "invalid_request", "detail": "user_id"}
+        if not isinstance(repo, str) or not REPO_RE.match(repo):
+            return 400, {"error": "invalid_request", "detail": "repo"}
+        if not isinstance(refresh, bool):
+            return 400, {"error": "invalid_request", "detail": "refresh"}
+        state = load()
+        if state.get("unavailable"):
+            return 503, {"error": "unavailable"}
+        info = state.get("repos", {}).get(repo)
+        orgs = state.get("members", {}).get(user, [])
+        if not info or not info.get("enabled", True) or info["org"] not in orgs:
+            return 403, {"error": "forbidden"}
+        if refresh or "cached_token" not in info:
+            token = info["token"]
+            if info.pop("cached_token", None) is not None:
+                save(state)
+        else:
+            token = info["cached_token"]
+        expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+        return 200, {
+            "workspace_id": info["workspace_id"],
+            "workspace_slug": info["slug"],
+            "repo": repo,
+            "branch": info.get("branch", "main"),
+            "token": token,
+            "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+
+def main():
+    port = int(os.environ.get("PORT", "8080"))
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
