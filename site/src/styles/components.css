@@ -1,0 +1,77 @@
+/* Reusable GitFacet components beyond buttons: role badges, status callouts, form fields, cards.
+   Every value comes from tokens.css. Shown on /brand. */
+
+/* Role badges: admin, write and read differ by visual weight (solid, outline, dashed), never by hue. */
+.role {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0.1em 0.55em;
+  border: var(--border-strong) solid var(--color-line-strong);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  line-height: var(--leading-normal);
+  white-space: nowrap;
+}
+.role-admin { background: var(--color-text); color: var(--color-on-ink); }
+.role-write { background: var(--color-surface); color: var(--color-text); }
+.role-read { border-style: dashed; color: var(--color-muted); border-color: var(--color-muted); }
+.role-none { border-color: var(--color-line); color: var(--color-muted); text-decoration: line-through; }
+
+/* Status callouts: a hard left rule, a tinted ground, a mono label. */
+.callout {
+  display: grid;
+  gap: var(--space-1);
+  max-width: var(--measure);
+  padding: var(--space-4) var(--space-5);
+  border-left: var(--space-1) solid var(--color-line-strong);
+  background: var(--color-surface);
+}
+.callout > :last-child { margin-bottom: 0; }
+.callout .label { color: inherit; }
+.callout-success { border-color: var(--color-success); background: var(--color-success-bg); }
+.callout-success .label { color: var(--color-success); }
+.callout-danger { border-color: var(--color-danger); background: var(--color-danger-bg); }
+.callout-danger .label { color: var(--color-danger); }
+.callout-warning { border-color: var(--color-warning); background: var(--color-warning-bg); }
+.callout-warning .label { color: var(--color-warning); }
+
+/* Form fields. */
+.field { display: grid; gap: var(--space-2); max-width: 28rem; }
+.field-hint { margin: 0; font-size: var(--text-sm); color: var(--color-muted); }
+.input {
+  width: 100%;
+  padding: var(--space-3) var(--space-4);
+  border: var(--border-strong) solid var(--color-line-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+.input-mono { font-family: var(--font-mono); }
+.input:focus-visible {
+  outline: none;
+  box-shadow: var(--offset-shadow) var(--offset-shadow) 0 var(--color-skills);
+}
+.input[aria-invalid="true"] { border-color: var(--color-danger); }
+
+/* Card: a drafting sheet with a hard offset shadow. */
+.card {
+  padding: var(--space-6);
+  border: var(--border-strong) solid var(--color-line-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  box-shadow: var(--offset-shadow) var(--offset-shadow) 0 var(--color-text);
+}
+.card > :last-child { margin-bottom: 0; }
+
+/* Pigment dot: marks which requirement a piece of content belongs to. */
+.pigment { display: inline-block; width: 0.75em; height: 0.75em; vertical-align: baseline; }
+.pigment-git { background: var(--color-git); }
+.pigment-skills { background: var(--color-skills); }
+.pigment-auth { background: var(--color-auth); }

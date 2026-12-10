@@ -1,21 +1,24 @@
 /*
- * Jetons de design de la landing GitFacet — direction « Facette / Prisme architectural ».
- * Toute couleur, taille, espacement, police ou durée passe par ces variables (voir DESIGN.md).
- * Le thème sombre ne redéfinit que des couleurs.
+ * GitFacet design tokens — "Facet / architectural prism" direction.
+ * Every color, size, spacing, font and duration goes through these variables (see DESIGN.md and
+ * brand/README.md). The dark theme only redefines colors.
+ *
+ * This file is the source of truth: brand/tokens.json is generated from it
+ * (`npm run tokens`) and `npm run tokens:check` fails when the two drift apart.
  */
 :root {
   color-scheme: light dark;
 
   /* Papier et encre (thème clair) */
-  --color-bg: #f4f1ea;
-  --color-surface: #fbf9f4;
-  --color-sunken: #eae6db;
+  --color-bg: #f3f5f4;
+  --color-surface: #fbfcfb;
+  --color-sunken: #e6eae8;
   --color-text: #15181b;
   --color-muted: #474c52;
-  --color-line: #cdc7b9;
+  --color-line: #cbd2cf;
   --color-line-strong: #15181b;
-  --color-grid: rgb(21 24 27 / 0.055);
-  --color-on-ink: #f4f1ea;
+  --color-grid: rgb(21 24 27 / 0.06);
+  --color-on-ink: #f3f5f4;
 
   /* Les trois pigments du Venn : un par cercle. Version « trait » et version « texte » (plus sombre). */
   --color-git: #c8431f;
@@ -24,6 +27,18 @@
   --color-skills-text: #1e3c8c;
   --color-auth: #a47606;
   --color-auth-text: #6e4f00;
+
+  /* Fixed brand colors: the same in both themes (logo grounds, assets). */
+  --brand-paper: #f3f5f4;
+  --brand-ink: #15181b;
+
+  /* Product status. Never reuse the three pigments for status: they name the three requirements. */
+  --color-success: #2c6a3c;
+  --color-success-bg: #e3ecdf;
+  --color-danger: #ad1f35;
+  --color-danger-bg: #f6e1df;
+  --color-warning: #8a4b00;
+  --color-warning-bg: #f3e6cf;
 
   /* Blocs de code : toujours sombres, dans les deux thèmes */
   --color-code-bg: #121518;
@@ -81,6 +96,9 @@
   --border-width: 1px;
   --border-strong: 1.5px;
   --offset-shadow: 5px;
+  --measure: 68ch;
+  --z-header: 10;
+  --z-overlay: 20;
 
   /* Mouvement */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -110,6 +128,13 @@
     --color-skills-text: #9dbcff;
     --color-auth: #e6b84a;
     --color-auth-text: #e6b84a;
+
+    --color-success: #86d49e;
+    --color-success-bg: #15261b;
+    --color-danger: #ff8f9c;
+    --color-danger-bg: #2e1518;
+    --color-warning: #f2a65a;
+    --color-warning-bg: #2b2012;
 
     --color-code-bg: #07090a;
   }

@@ -7,14 +7,16 @@ import monoFont from '@fontsource-variable/jetbrains-mono/files/jetbrains-mono-l
 interface Props {
   title: string;
   description: string;
+  /** Page language; new pages are written in English. */
+  lang?: 'fr' | 'en';
 }
 
-const { title, description } = Astro.props;
+const { title, description, lang = 'fr' } = Astro.props;
 const canonical = new URL(Astro.url.pathname, Astro.site);
 ---
 
 <!doctype html>
-<html lang="fr">
+<html lang={lang}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -24,7 +26,7 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="preload" href={sansFont} as="font" type="font/woff2" crossorigin />
     <link rel="preload" href={monoFont} as="font" type="font/woff2" crossorigin />
-    <meta name="theme-color" content="#f4f1ea" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#f3f5f4" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#0f1113" media="(prefers-color-scheme: dark)" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content={title} />
@@ -36,7 +38,7 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
     <!-- Sans JavaScript : feuille de style qui déplie tout le contenu interactif. Placée dans
          le corps pour être chargée après les feuilles principales et l'emporter sur elles. -->
     <noscript><link rel="stylesheet" href="/noscript.css" /></noscript>
-    <a class="skip-link" href="#contenu">Aller au contenu</a>
+    <a class="skip-link" href="#contenu">{lang === 'en' ? 'Skip to content' : 'Aller au contenu'}</a>
     <slot />
   </body>
 </html>

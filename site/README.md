@@ -7,7 +7,7 @@ Un seul petit script est livré au navigateur (les interactions du diagramme), d
 `/_astro/*.js` ; la page reste lisible en entier sans JavaScript.
 
 Elle est indépendante de l'application web (`web/`, Next.js), servie ailleurs
-(`https://app.gitfacet.com`). Les choix visuels sont décrits dans [`DESIGN.md`](DESIGN.md).
+(`https://app.gitfacet.com`). Les choix visuels sont décrits dans [`DESIGN.md`](DESIGN.md). The brand and design system (logo, colors, type, components, voice, tokens) are in [`brand/README.md`](brand/README.md) and on the `/brand` page.
 
 ## Prérequis
 

@@ -1,7 +1,7 @@
 # Design de la landing GitFacet
 
 Direction artistique : **« Facette / Prisme architectural »**. La page ressemble à une planche
-d'architecte : papier chaud, encre, grille de précision, trois pigments primaires. Elle raconte
+d'architecte : papier froid (film de dessin), encre, grille de précision, trois pigments primaires. Elle raconte
 une seule idée, portée par un diagramme de Venn interactif : GitFacet est l'intersection de
 trois exigences que l'on n'obtient aujourd'hui que deux par deux.
 
@@ -24,7 +24,12 @@ trois exigences que l'on n'obtient aujourd'hui que deux par deux.
 
 | Fichier | Rôle |
 | --- | --- |
-| `src/styles/tokens.css` | Jetons de design (variables CSS). Seul fichier à changer pour un nouveau thème. |
+| `src/styles/tokens.css` | Jetons de design (variables CSS). Seul fichier à changer pour un nouveau thème. Exported to `brand/tokens.json` by `npm run tokens`. |
+| `src/styles/components.css` | Reusable components: role badges, status callouts, fields, cards, pigment dots. |
+| `src/styles/brand.css` | Layout of the `/brand` page. |
+| `src/pages/brand.astro` | Living brand and design system page (`/brand`). |
+| `brand/` | Brand guide (`brand/README.md`), generated tokens, logo generator. |
+| `public/brand/` | Logo, mark, app icon and social card (SVG). |
 | `src/styles/fonts.css` | Déclaration des deux polices auto-hébergées. |
 | `src/styles/global.css` | Base, mise en page, en-tête, hero, boutons, sections, pied de page. |
 | `src/styles/venn.css` | Diagramme de Venn : états des zones, onglets, panneau, animation d'entrée. |
@@ -72,11 +77,11 @@ Rapport de contraste WCAG du texte sur son fond, pris sur le moins favorable des
 
 | Couleur de texte | Clair | Sombre |
 | --- | --- | --- |
-| Texte courant (`--color-text`) | 15,8 | 15,4 |
-| Texte secondaire (`--color-muted`) | 7,7 | 7,8 |
-| Vermillon (`--color-git-text`) | 6,6 | 7,3 |
-| Cobalt (`--color-skills-text`) | 9,0 | 9,3 |
-| Ocre (`--color-auth-text`) | 6,7 | 9,5 |
+| Texte courant (`--color-text`) | 16,3 | 15,4 |
+| Texte secondaire (`--color-muted`) | 7,9 | 7,8 |
+| Vermillon (`--color-git-text`) | 6,8 | 7,3 |
+| Cobalt (`--color-skills-text`) | 9,2 | 9,3 |
+| Ocre (`--color-auth-text`) | 6,9 | 9,5 |
 | Texte sur encre (`--color-on-ink` sur `--color-text`) | 15,8 | 16,5 |
 | Code : texte, commentaire, clé, chaîne (sur `--color-code-bg`) | 7,6 à 15,0 | 8,3 à 16,3 |
 

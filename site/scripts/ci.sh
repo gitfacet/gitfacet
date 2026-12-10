@@ -11,6 +11,9 @@ export ASTRO_TELEMETRY_DISABLED=1
 echo "==> npm ci"
 npm ci --no-audit --no-fund
 
+echo "==> design tokens"
+node scripts/tokens.mjs --check
+
 echo "==> astro check"
 npx --no-install astro check
 

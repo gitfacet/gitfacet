@@ -1,6 +1,7 @@
 /* Styles de base et mise en page. Aucune valeur brute de couleur : tout vient de tokens.css. */
 @import "./fonts.css";
 @import "./tokens.css";
+@import "./components.css";
 
 *,
 *::before,
