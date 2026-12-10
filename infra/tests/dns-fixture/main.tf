@@ -1,23 +1,28 @@
-# Racine minimale de l'essai à blanc (infra/tests/dry-run.sh) : état local, fournisseur REST
-# branché sur le faux GoDaddy de mock-apis.py, appel du vrai module dns.
+# Minimal root for the dry run (infra/tests/dry-run.sh): local state, cloudflare provider
+# pointed at the fake Cloudflare of mock-apis.py, calls the real dns and site-edge modules.
 terraform {
   required_version = ">= 1.11"
   required_providers {
-    restapi = { source = "Mastercard/restapi", version = "~> 3.0.0" }
+    cloudflare = { source = "cloudflare/cloudflare", version = "~> 5.0" }
   }
 }
 
-variable "godaddy_uri" {
-  description = "Adresse du faux GoDaddy (…/v3/domains)."
+variable "cloudflare_api_url" {
+  description = "Address of the fake Cloudflare (…/client/v4)."
   type        = string
-  default     = "http://127.0.0.1:1/v3/domains"
+  default     = "http://127.0.0.1:1/client/v4"
 }
 
-variable "godaddy_api_token" {
-  description = "Jeton factice : le faux service exige seulement la présence de l'en-tête."
+variable "cloudflare_api_token" {
+  description = "Dummy token: the fake service only checks that the header is present."
   type        = string
-  default     = "dry-run"
+  default     = "dry-run-token-0000000000000000000000000000"
   sensitive   = true
+}
+
+variable "zone_id" {
+  type    = string
+  default = "0123456789abcdef0123456789abcdef"
 }
 
 variable "zone" {
@@ -27,31 +32,44 @@ variable "zone" {
 
 variable "records" {
   type = map(object({
-    name = string
-    type = string
-    data = string
-    ttl  = optional(number, 600)
+    name    = string
+    type    = string
+    data    = string
+    ttl     = optional(number, 1)
+    proxied = optional(bool, false)
   }))
   default = {}
 }
 
-provider "restapi" {
-  alias                 = "godaddy"
-  uri                   = var.godaddy_uri
-  bearer_token          = var.godaddy_api_token
-  id_attribute          = "recordId"
-  write_returns_object  = true
-  create_returns_object = true
-  headers               = { Accept = "application/json", "Content-Type" = "application/json" }
+variable "manage_edge" {
+  description = "Also apply the site-edge module (www redirect ruleset and zone settings)."
+  type        = bool
+  default     = false
+}
+
+provider "cloudflare" {
+  api_token = var.cloudflare_api_token
+  base_url  = var.cloudflare_api_url
 }
 
 module "dns" {
-  source    = "../../modules/dns"
-  providers = { restapi.godaddy = restapi.godaddy }
-  zone      = var.zone
-  records   = var.records
+  source  = "../../modules/dns"
+  zone_id = var.zone_id
+  zone    = var.zone
+  records = var.records
+}
+
+module "edge" {
+  count          = var.manage_edge ? 1 : 0
+  source         = "../../modules/site-edge"
+  zone_id        = var.zone_id
+  canonical_host = var.zone
 }
 
 output "record_ids" {
   value = module.dns.record_ids
+}
+
+output "ruleset_id" {
+  value = one(module.edge[*].ruleset_id)
 }

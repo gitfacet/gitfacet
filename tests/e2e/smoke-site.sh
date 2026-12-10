@@ -3,13 +3,24 @@
 #   1. <URL>/healthz répond 200 (réessais : SMOKE_RETRIES fois, SMOKE_SLEEP secondes d'écart) ;
 #   2. <URL>/ répond 200, avec les en-têtes Content-Security-Policy et X-Frame-Options: DENY,
 #      et contient « GitFacet » et « Coding agent as company brain » ;
-#   3. chaque fichier /_astro/… cité par la page (href= ou src=) répond 200.
-# Usage : bash tests/e2e/smoke-site.sh [URL]   (défaut https://www.gitfacet.com)
+#   3. chaque fichier /_astro/… cité par la page (href= ou src=) répond 200 ;
+#   4. www redirect: <SITE_REDIRECT_FROM>/ and <SITE_REDIRECT_FROM>/healthz?smoke=1 answer 301 with
+#      Location <URL>/ and <URL>/healthz?smoke=1 (path and query string kept), without following it.
+#      SITE_REDIRECT_FROM defaults to https://www.gitfacet.com when URL is the production
+#      https://gitfacet.com, and is disabled otherwise (local or non-production URL). Set it to
+#      another origin to check that one, or to an empty value to skip the check.
+# Usage : bash tests/e2e/smoke-site.sh [URL]   (défaut https://gitfacet.com)
 # Compatible bash 3.2 (macOS) : ni mapfile, ni tableau associatif, ni ${var,,}.
 set -euo pipefail
 
-base=${1:-https://www.gitfacet.com}
+base=${1:-https://gitfacet.com}
 base=${base%/}
+if [ "$base" = https://gitfacet.com ]; then
+  redirect_from=${SITE_REDIRECT_FROM-https://www.gitfacet.com}
+else
+  redirect_from=${SITE_REDIRECT_FROM-}
+fi
+redirect_from=${redirect_from%/}
 retries=${SMOKE_RETRIES:-30}
 pause=${SMOKE_SLEEP:-5}
 
@@ -82,6 +93,29 @@ while IFS= read -r asset; do
   code=$(fetch "$base$asset")
   if [ "$code" = 200 ]; then ok "$asset : 200"; else ko "$asset : code $code"; fi
 done <"$work/assets"
+
+# 4. Redirection www -> canonical address (never followed: the answer itself is checked).
+# <url> -> HTTP code; Location header (CR removed) in $work/location.
+fetch_no_follow() {
+  local c
+  : >"$work/headers"
+  c=$(curl -sS --max-time 20 -o /dev/null -D "$work/headers" -w '%{http_code}' "$1" 2>/dev/null) || true
+  tr -d '\r' <"$work/headers" | sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//p' | tail -n 1 >"$work/location"
+  echo "${c:-000}"
+}
+if [ -n "$redirect_from" ]; then
+  for suffix in / '/healthz?smoke=1'; do
+    code=$(fetch_no_follow "$redirect_from$suffix")
+    location=$(cat "$work/location")
+    if [ "$code" = 301 ] && [ "$location" = "$base$suffix" ]; then
+      ok "$redirect_from$suffix : 301 -> $location"
+    else
+      ko "$redirect_from$suffix : code $code, Location « $location » (attendu 301 -> $base$suffix)"
+    fi
+  done
+else
+  echo "SAUTÉ  redirection www (SITE_REDIRECT_FROM vide ou URL hors production)"
+fi
 
 if [ "$failures" -gt 0 ]; then
   echo "smoke-site : $failures échec(s) sur $base" >&2

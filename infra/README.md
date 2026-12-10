@@ -1,6 +1,6 @@
 # `infra/` — infrastructure déclarative de GitFacet
 
-OpenTofu décrit tout ce qui tourne hors du code : projets Railway, DNS GoDaddy, client OAuth
+OpenTofu décrit tout ce qui tourne hors du code : projets Railway, DNS Cloudflare, client OAuth
 Clerk, environnements et règles GitHub. Rien ne s'applique depuis un poste : les créations
 réelles passent par les workflows `infra-ci.yml` (démo) et `cd-saas.yml` (SaaS).
 
@@ -20,13 +20,14 @@ Vocabulaire : une **racine** est un dossier `envs/<nom>/` appliqué d'un bloc av
 | `versions.tofu.env` | Versions d'OpenTofu et de Trivy (analyse de configuration) lues par les workflows |
 | `bootstrap/create-tfstate-db.sh` | Crée si besoin la base Postgres qui garde l'état, et rend son adresse |
 | `modules/railway` | Site, passerelle, Postgres et cache du SaaS dans un environnement Railway |
-| `modules/dns` | Enregistrements DNS par l'API GoDaddy v3 |
+| `modules/dns` | DNS records in the Cloudflare zone (`cloudflare/cloudflare` v5), DNS only unless `proxied = true` |
+| `modules/site-edge` | Cloudflare edge of the landing page: 301 from `www` to the apex (Single Redirect rule) and zone TLS settings |
 | `modules/clerk` | Client OAuth de la CLI `gfct`, modèle de jeton Git, organisations de test |
 | `modules/github` | Environnement GitHub Actions, ses variables et secrets, règle sur `main` |
 | `envs/oss-demo` | Démo open source `gitfacet-oss-demo` (`demo.gitfacet.com`) |
-| `envs/site` | Landing statique Astro (`site/`), projet `gitfacet-site`, service `landing` (`www.gitfacet.com`) |
+| `envs/site` | Landing statique Astro (`site/`), projet `gitfacet-site`, service `landing` (`https://gitfacet.com`, `www` redirected) |
 | `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, préproduction et production |
-| `scripts/` | Appels Railway, Clerk et GoDaddy que les fournisseurs ne savent pas faire |
+| `scripts/` | Appels Railway et Clerk que les fournisseurs ne savent pas faire |
 | `github-app/` | Manifeste de l'App GitHub (verrouillé) et script de création |
 | `tests/` | Faux services et essai à blanc (`dry-run.sh`) |
 
@@ -64,7 +65,8 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # adresse, sans
 | `RAILWAY_API_TOKEN` | `TF_VAR_railway_token` (les deux fournisseurs Railway) ; `PG_CONN_STR` par l'amorçage |
 | `CLERK_SECRET_KEY` | `CLERK_API_KEY` (fournisseur Clerk) et `TF_VAR_clerk_secret_key` |
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `TF_VAR_clerk_publishable_key` |
-| `GODADDY_API_TOKEN` | `TF_VAR_godaddy_api_token` |
+| `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
+| `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (fournisseur GitHub) ; absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
 | `GITHUB_APP_ID`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (secrets d'environnement) | `TF_VAR_github_app` (objet JSON) |
@@ -77,36 +79,59 @@ de la démo, obligatoire depuis le durcissement SEC-02).
 Le jeton Railway n'est jamais exporté sous le nom `RAILWAY_TOKEN` : la CLI Railway lirait ce
 nom comme un jeton de projet.
 
-## 4. Reprendre un enregistrement DNS existant
+## 4. DNS on Cloudflare
 
-Un enregistrement déjà présent sur un nom géré (`@`, `www`, `git`, `staging`, `git-staging`,
-`demo`, `clerk`, `accounts`) fait échouer la création. Avant la première application :
+The `gitfacet.com` zone is hosted by Cloudflare (Free plan); every record is described in
+OpenTofu. The API token only has rights on this zone (zone read, DNS, zone settings, SSL,
+dynamic redirects).
+
+| Domain | Content | Cloudflare record | OpenTofu root |
+|---|---|---|---|
+| `gitfacet.com` | Canonical address of the static Astro landing page (`site/`), deployed by `cd-site.yml` | CNAME on `@` to Railway (CNAME flattening), DNS only | `envs/site` |
+| `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | `AAAA 100::` placeholder, proxied, plus a Single Redirect rule | `envs/site` (`modules/site-edge`) |
+| `app.gitfacet.com` | Next.js web application (`web/`), variable `web_domain` | CNAME, DNS only | `envs/prod` |
+| `git.gitfacet.com` | SaaS gateway, variable `gateway_domain` | CNAME, DNS only | `envs/prod` |
+| `demo.gitfacet.com` | Open source demo | CNAME, DNS only | `envs/oss-demo` |
+| `staging.gitfacet.com`, `git-staging.gitfacet.com` | Pre-production | CNAME, DNS only | `envs/staging` |
+
+- **CNAME flattening.** Cloudflare accepts a CNAME on the zone apex `@` and answers it with the
+  target's addresses, so the apex points at Railway like any subdomain.
+- **DNS only (`proxied = false`) by default.** Railway then sees the real requests, issues and
+  renews the TLS certificate itself (ACME), and `git push` / `git clone` on `git.*` and `demo.*`
+  avoid the 100 MB request body limit of the Cloudflare Free proxy. Clerk records must stay
+  DNS only as well.
+- **`www` only exists for the redirect.** Its `AAAA 100::` record (a discard address, never
+  reached) is proxied so that Cloudflare receives the requests and answers the 301 itself.
+- **Zone settings** (`modules/site-edge`): SSL mode `strict` (Cloudflare checks the origin
+  certificate), always use HTTPS, TLS 1.2 minimum. They cannot be "destroyed": removing them
+  from the code only stops managing them.
+- **Validations of `modules/dns`:** `proxied = true` is refused on any type other than A, AAAA
+  and CNAME (TXT included); `ttl` is `1` (automatic) or between 60 and 86 400 seconds; a proxied
+  record always gets `ttl = 1`. Names are sent fully qualified and TXT values without
+  surrounding quotes, as the API returns them, so that plans stay empty.
+- `scripts/railway-domain-status.sh` shows the record Railway actually expects and the state of
+  its certificate.
+
+An existing record on a managed name makes the creation fail. To take it over rather than
+delete it (key = key of the `records` table, e.g. `gateway-route`; record identifier from the
+Cloudflare dashboard or API):
 
 ```bash
-GODADDY_API_TOKEN=… bash infra/scripts/godaddy-dns-audit.sh gitfacet.com
+tofu -chdir=infra/envs/<root> import \
+  'module.dns.cloudflare_dns_record.record["<key>"]' '<zone_id>/<record_id>'
 ```
 
-Code 2 s'il trouve un conflit, avec la commande à copier. Pour reprendre l'enregistrement
-plutôt que le supprimer (clé = clé de la table `records`, par exemple `gateway-route`) :
+### Migration from GoDaddy
 
-```bash
-tofu -chdir=infra/envs/<racine> import \
-  'module.dns.restapi_object.record["<clé>"]' /zones/gitfacet.com/dns-records/<recordId>
-```
-
-GoDaddy refuse un CNAME sur `@` (racine de la zone). Décision D1, découpage des domaines :
-
-| Domaine | Contenu | Racine OpenTofu |
-|---|---|---|
-| `www.gitfacet.com` | Landing statique Astro (`site/`), déployée par `cd-site.yml` | `envs/site` |
-| `gitfacet.com` | Redirection vers `https://www.gitfacet.com`, réglée dans l'interface GoDaddy (le jeton n'a pas le droit `domains.forward:update`) | aucune |
-| `app.gitfacet.com` | Application web Next.js (`web/`), variable `web_domain` | `envs/prod` |
-| `git.gitfacet.com` | Passerelle SaaS, variable `gateway_domain` | `envs/prod` |
-| `demo.gitfacet.com` | Démo open source | `envs/oss-demo` |
-
-La validation « pas de CNAME sur `@` » du module `dns` reste en place comme garde-fou.
-`scripts/railway-domain-status.sh` affiche le type d'enregistrement que Railway attend
-réellement et l'état du certificat.
+The four roots used to manage their records through the GoDaddy v3 API (`Mastercard/restapi`).
+Each root now has a `removed { from = module.dns.restapi_object.record, destroy = false }`
+block: the next plan "forgets" those records (`N to forget`) without any call to GoDaddy and
+without GoDaddy token, and creates their Cloudflare equivalents. OpenTofu 1.13 still needs a
+`restapi` provider configuration to read such a state, so each root keeps a token-less stub
+pointing at a closed local port (`http://127.0.0.1:9`): refreshing the forgotten records fails
+locally and is ignored. Step 11 of `tests/dry-run.sh` proves it on `envs/site` with a synthetic
+state and a proxy that records any outgoing request. Once every state is migrated, delete the
+`removed` blocks, the `restapi` stubs and their lock file entries.
 
 ## 5. Migration depuis `gitfacet-demo`
 
@@ -130,7 +155,7 @@ tofu fmt -check -recursive infra
 for r in infra/envs/oss-demo infra/envs/site infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
   tofu -chdir="$r" init -backend=false -input=false && tofu -chdir="$r" validate
 done
-bash infra/tests/dry-run.sh          # faux Railway, GoDaddy et Clerk ; aucun secret
+bash infra/tests/dry-run.sh          # fake Railway, Cloudflare and Clerk; no secret
 trivy config --exit-code 1 --severity HIGH,CRITICAL infra
 bash infra/github-app/create-app.sh staging --dry-run
 ```

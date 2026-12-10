@@ -4,16 +4,21 @@ variable "railway_token" {
   sensitive   = true
 }
 
-variable "godaddy_api_token" {
-  description = "Jeton GoDaddy API v3 (secret GODADDY_API_TOKEN)."
+variable "cloudflare_api_token" {
+  description = "Cloudflare API token scoped to the zone (secret CLOUDFLARE_API_TOKEN)."
   type        = string
   sensitive   = true
 }
 
-variable "godaddy_api_url" {
-  description = "Base de l'API DNS GoDaddy v3."
+variable "cloudflare_api_url" {
+  description = "Base URL of the Cloudflare v4 API."
   type        = string
-  default     = "https://api.godaddy.com/v3/domains"
+  default     = "https://api.cloudflare.com/client/v4"
+}
+
+variable "cloudflare_zone_id" {
+  description = "Cloudflare zone identifier of gitfacet.com (repository variable CLOUDFLARE_ZONE_ID)."
+  type        = string
 }
 
 variable "workspace_id" {
@@ -53,7 +58,7 @@ variable "oidc_issuer" {
 }
 
 variable "web_domain" {
-  description = "Domaine de l'application web (web/). Décision D1 : app.gitfacet.com, la landing site/ étant sur www.gitfacet.com (infra/envs/site)."
+  description = "Domaine de l'application web (web/). app.gitfacet.com; the landing page site/ is on the gitfacet.com apex (infra/envs/site)."
   type        = string
   default     = "app.gitfacet.com"
 }
@@ -65,14 +70,19 @@ variable "gateway_domain" {
 }
 
 variable "clerk_dns_records" {
-  description = "Les cinq CNAME de l'instance Clerk de production, copiés une fois depuis le tableau de bord Clerk."
+  description = "The five CNAMEs of the production Clerk instance, copied once from the Clerk dashboard. Clerk requires them DNS only (proxied = false)."
   type = map(object({
-    name = string
-    type = string
-    data = string
-    ttl  = optional(number, 600)
+    name    = string
+    type    = string
+    data    = string
+    ttl     = optional(number, 1)
+    proxied = optional(bool, false)
   }))
   default = {}
+  validation {
+    condition     = alltrue([for r in values(var.clerk_dns_records) : !r.proxied])
+    error_message = "Clerk records must stay DNS only (proxied = false)."
+  }
 }
 
 variable "reviewer_user_ids" {

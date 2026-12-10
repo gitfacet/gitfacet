@@ -14,7 +14,8 @@ fi
 if [[ -n ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-} ]]; then
   export TF_VAR_clerk_publishable_key=$NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY
 fi
-if [[ -n ${GODADDY_API_TOKEN:-} ]]; then export TF_VAR_godaddy_api_token=$GODADDY_API_TOKEN; fi
+if [[ -n ${CLOUDFLARE_API_TOKEN:-} ]]; then export TF_VAR_cloudflare_api_token=$CLOUDFLARE_API_TOKEN; fi
+if [[ -n ${CLOUDFLARE_ZONE_ID:-} ]]; then export TF_VAR_cloudflare_zone_id=$CLOUDFLARE_ZONE_ID; fi
 if [[ -n ${GHCR_PULL_TOKEN:-} ]]; then export TF_VAR_ghcr_pull_token=$GHCR_PULL_TOKEN; fi
 if [[ -n ${GHCR_PULL_USERNAME:-} ]]; then export TF_VAR_ghcr_pull_username=$GHCR_PULL_USERNAME; fi
 

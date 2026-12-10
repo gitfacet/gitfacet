@@ -1,4 +1,4 @@
 output "record_ids" {
-  description = "recordId GoDaddy de chaque enregistrement, par clé."
-  value       = { for k, r in restapi_object.record : k => r.id }
+  description = "Cloudflare identifier of each record, by key."
+  value       = { for k, r in cloudflare_dns_record.record : k => r.id }
 }

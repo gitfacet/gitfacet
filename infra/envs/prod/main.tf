@@ -60,14 +60,26 @@ module "railway" {
   }
 }
 
-# Décision D1 tranchée : l'application web/ est sur app.gitfacet.com (CNAME possible), la landing
-# site/ sur www.gitfacet.com (racine infra/envs/site). La validation « pas de CNAME sur @ » du
-# module dns reste un garde-fou : ne pas la contourner.
+# Domain split: the web/ application is on app.gitfacet.com, the gateway on git.gitfacet.com, the
+# landing page site/ on the gitfacet.com apex (infra/envs/site). Every record here stays DNS only
+# (proxied = false, the module default): Railway issues the TLS certificates itself, Clerk requires
+# DNS-only CNAMEs, and git push/clone avoid the 100 MB request limit of the Cloudflare Free proxy.
 module "dns" {
-  source    = "../../modules/dns"
-  providers = { restapi.godaddy = restapi.godaddy }
-  zone      = var.zone
-  records   = merge(module.railway.dns_records, var.clerk_dns_records)
+  source  = "../../modules/dns"
+  zone_id = var.cloudflare_zone_id
+  zone    = var.zone
+  records = merge(module.railway.dns_records, var.clerk_dns_records)
+}
+
+# Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy
+# v3 API are dropped from the state without any call to GoDaddy (no token needed); the
+# cloudflare_dns_record resources above recreate them in the Cloudflare zone. No-op when the
+# state holds none.
+removed {
+  from = module.dns.restapi_object.record
+  lifecycle {
+    destroy = false
+  }
 }
 
 module "github" {

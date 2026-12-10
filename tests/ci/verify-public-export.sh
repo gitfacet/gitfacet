@@ -321,7 +321,7 @@ scan_forbidden() {
 }
 scan_forbidden "module ou paquet privé" 'tenant[-_]saas|josh[-_]pool|crates/saas|gitfacet[-_]saas'
 scan_forbidden "symbole privé" 'ClerkSaasResolver|JoshPool'
-scan_forbidden "nom de secret privé" 'INTERNAL_API_SECRET|RAILWAY_API_TOKEN|GODADDY_API_TOKEN|CLERK_SECRET_KEY'
+scan_forbidden "nom de secret privé" 'INTERNAL_API_SECRET|RAILWAY_API_TOKEN|GODADDY_API_TOKEN|CLOUDFLARE_API_TOKEN|CLERK_SECRET_KEY'
 scan_forbidden "identifiant d'infrastructure privée" 'glorious-leech|0bd3c23c-5f19-401e-9671-801c378e8e30'
 scan_forbidden "dépôt ou compte privé" 'eltonio450|git-acl-cd-e2e|gitfacet/gitfacet([^a-zA-Z0-9_-]|$)'
 scan_forbidden "renvoi vers un dossier privé" '(^|[^[:alnum:]_.-])(web|infra|openspec)/|docs/(security|design)/|\.github'
