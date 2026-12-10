@@ -15,7 +15,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 manifest_file=$here/manifest.json
-repo=${GITHUB_APP_REPO:-eltonio450/git-acl}
+repo=${GITHUB_APP_REPO:-gitfacet/gitfacet}
 org=${GITHUB_APP_ORG:-gitfacet}
 port=8765
 redirect_url="http://127.0.0.1:$port/created"

@@ -1,6 +1,7 @@
 # Contrôles de l'infrastructure déclarative (infra/). Plan directeur §7.1, cahier des charges §8.1.
 #
-# - static, security, dry-run : sans aucun secret, sur chaque demande de fusion.
+# - verify (statique, Trivy, essai à blanc) : sans aucun secret, une seule machine, sur chaque
+#   demande de fusion.
 # - plan (oss-demo, site, staging, prod) : avec les secrets ; jamais pour une demande venant d'une
 #   copie externe du dépôt. Résumé du plan en commentaire (un par racine, mis à jour).
 # - apply-oss-demo, apply-site : seulement par lancement manuel sur main avec l'entrée
@@ -38,9 +39,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  static:
+  # Contrôles sans aucun secret, sur une seule machine : statique, analyse Trivy, essai à blanc.
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -79,39 +81,15 @@ jobs:
             infra/github-app/manifest.json
           bash infra/github-app/create-app.sh staging --dry-run \
             | jq -e '.name == "GitFacet Staging" and .public == false and .request_oauth_on_install == true'
-
-  security:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Versions des outils
-        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
       - name: Analyse de configuration (Trivy)
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src "aquasec/trivy:${TRIVY_VERSION}" \
             config --exit-code 1 --severity HIGH,CRITICAL infra
-
-  dry-run:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Versions des outils
-        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
-        with:
-          tofu_version: ${{ env.OPENTOFU_VERSION }}
-          tofu_wrapper: false
       - name: Essai à blanc contre les faux services
         run: bash infra/tests/dry-run.sh
 
   plan:
-    needs: [static]
+    needs: [verify]
     # Les secrets ne sont pas disponibles pour une copie externe du dépôt.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -189,8 +167,8 @@ jobs:
             images=$(tofu -chdir="$dir" output -json deployed_images 2>/dev/null || echo '{}')
             gw=$(jq -r '.gateway // empty' <<<"$images" 2>/dev/null || true)
             web=$(jq -r '.web // empty' <<<"$images" 2>/dev/null || true)
-            args+=(-var "gateway_image=${gw:-ghcr.io/eltonio450/gitfacet-gateway-saas:bootstrap}")
-            args+=(-var "web_image=${web:-ghcr.io/eltonio450/gitfacet-web:bootstrap}")
+            args+=(-var "gateway_image=${gw:-ghcr.io/gitfacet/gitfacet-gateway-saas:bootstrap}")
+            args+=(-var "web_image=${web:-ghcr.io/gitfacet/gitfacet-web:bootstrap}")
             # Les secrets de l'App GitHub sont rangés dans les environnements staging et
             # production, inaccessibles à une branche : valeurs d'attente pour le plan seulement.
             # Railway ne reçoit des variables secrètes qu'à l'application (jamais dans le plan).
@@ -239,7 +217,7 @@ jobs:
             }
 
   apply-oss-demo:
-    needs: [static, security, dry-run]
+    needs: [verify]
     if: github.event_name == 'workflow_dispatch' && inputs.apply == 'oss-demo' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -274,7 +252,7 @@ jobs:
           tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color
 
   apply-site:
-    needs: [static, security, dry-run]
+    needs: [verify]
     if: github.event_name == 'workflow_dispatch' && inputs.apply == 'site' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30

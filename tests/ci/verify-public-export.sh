@@ -323,7 +323,7 @@ scan_forbidden "module ou paquet privé" 'tenant[-_]saas|josh[-_]pool|crates/saa
 scan_forbidden "symbole privé" 'ClerkSaasResolver|JoshPool'
 scan_forbidden "nom de secret privé" 'INTERNAL_API_SECRET|RAILWAY_API_TOKEN|GODADDY_API_TOKEN|CLERK_SECRET_KEY'
 scan_forbidden "identifiant d'infrastructure privée" 'glorious-leech|0bd3c23c-5f19-401e-9671-801c378e8e30'
-scan_forbidden "dépôt ou compte privé" 'eltonio450|git-acl-cd-e2e'
+scan_forbidden "dépôt ou compte privé" 'eltonio450|git-acl-cd-e2e|gitfacet/gitfacet([^a-zA-Z0-9_-]|$)'
 scan_forbidden "renvoi vers un dossier privé" '(^|[^[:alnum:]_.-])(web|infra|openspec)/|docs/(security|design)/|\.github'
 scan_forbidden "jeton GitHub" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
 scan_forbidden "clé secrète sk_test_ / sk_live_" 'sk_(test|live)_[A-Za-z0-9]{8,}'

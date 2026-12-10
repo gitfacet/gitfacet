@@ -1,6 +1,12 @@
 # Intégration continue : formatage, analyse et tests Rust (server/, cli/), bancs de bout en bout
 # (tests/), construction de l'image distribuable (dist/, sans publication) et portes de sécurité
 # (docs/security/remediation-plan.md § 9) : toutes bloquantes, aucune en continue-on-error.
+#
+# Un seul job `ci` sur une seule machine : Rust compilé une fois (cache partagé par les bancs),
+# image distribuable construite une fois et réutilisée par tous les bancs qui en ont besoin.
+# La première étape (`changes`) calcule, d'après les fichiers modifiés, quels blocs lancer ;
+# un changement de ce workflow, de deny.toml ou de .trivyignore* relance tout.
+#
 # Actions épinglées par empreinte de commit (40 caractères) ; outils en version exacte.
 name: ci
 
@@ -10,6 +16,12 @@ on:
     branches: [main]
     paths-ignore:
       - "dist/release/**"
+  workflow_dispatch:
+    inputs:
+      full_run:
+        description: "Tout relancer, sans filtrage par chemins"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -30,182 +42,162 @@ env:
   ZIZMOR_VERSION: 1.33.1
 
 jobs:
-  server-rust:
-    name: server (fmt, clippy, tests)
+  ci:
+    name: ci (une machine, filtrage par chemins)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: server
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      # --- Portée : quels blocs lancer d'après les fichiers modifiés. ---
+      - name: Détection des fichiers modifiés
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CUR_SHA: ${{ github.sha }}
+          INPUT_FULL_RUN: ${{ inputs.full_run }}
+        run: |
+          set -uo pipefail
+          FLAGS="rust dist public_export web site infra workflows phase0"
+          all=false
+          files=""
+          has_commit() { [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null; }
+          diff_or_all() {
+            if ! files=$(git diff --name-only "$1"); then
+              echo "git diff $1 en échec : tout est relancé"
+              all=true
+            fi
+          }
+          case "$EVENT_NAME" in
+            workflow_dispatch)
+              if [ "${INPUT_FULL_RUN:-true}" = "true" ]; then
+                all=true
+              else
+                base=$(git merge-base origin/main "$CUR_SHA" 2>/dev/null || true)
+                if has_commit "$base"; then diff_or_all "$base..$CUR_SHA"; else all=true; fi
+              fi
+              ;;
+            pull_request)
+              if has_commit "${PR_BASE_SHA:-}"; then diff_or_all "$PR_BASE_SHA...$CUR_SHA"; else all=true; fi
+              ;;
+            push)
+              if [ -n "${BEFORE_SHA:-}" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+                && has_commit "$BEFORE_SHA"; then
+                diff_or_all "$BEFORE_SHA..$CUR_SHA"
+              else
+                all=true
+              fi
+              ;;
+            *)
+              all=true
+              ;;
+          esac
+          declare -A F=()
+          for f in $FLAGS; do F[$f]=false; done
+          if [ "$all" != true ]; then
+            while IFS= read -r p; do
+              [ -n "$p" ] || continue
+              case "$p" in
+                .github/workflows/ci.yml|deny.toml|.trivyignore*) all=true ;;
+              esac
+              case "$p" in server/*|cli/*|tests/e2e/*|tests/phase0/*|deny.toml) F[rust]=true ;; esac
+              case "$p" in dist/*|server/*|cli/*|tests/ci/*|.trivyignore*|.github/workflows/*) F[dist]=true ;; esac
+              case "$p" in server/*|cli/*|dist/*|tests/ci/*) F[public_export]=true ;; esac
+              case "$p" in web/*|tests/idp/*) F[web]=true ;; esac
+              case "$p" in site/*) F[site]=true ;; esac
+              case "$p" in infra/*) F[infra]=true ;; esac
+              case "$p" in .github/workflows/*|tests/ci/*|dist/*|infra/*|site/*) F[workflows]=true ;; esac
+              case "$p" in server/*|tests/phase0/*) F[phase0]=true ;; esac
+            done <<<"$files"
+          fi
+          if [ "$all" = true ]; then
+            for f in $FLAGS; do F[$f]=true; done
+          fi
+          {
+            echo "all=$all"
+            for f in $FLAGS; do echo "$f=${F[$f]}"; done
+          } >>"$GITHUB_OUTPUT"
+          {
+            echo "### Portée de la CI ($EVENT_NAME)"
+            echo
+            echo "| bloc | lancé |"
+            echo "|---|---|"
+            echo "| all | $all |"
+            for f in $FLAGS; do echo "| $f | ${F[$f]} |"; done
+            echo
+            echo "<details><summary>Fichiers modifiés</summary>"
+            echo
+            echo '```'
+            if [ "$all" = true ] && [ -z "$files" ]; then echo "(tous)"; else printf '%s\n' "$files"; fi
+            echo '```'
+            echo "</details>"
+          } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+          echo "all=$all"
+          for f in $FLAGS; do echo "$f=${F[$f]}"; done
+
+      # --- Outils partagés, installés une seule fois. ---
+      - name: Libérer de la place disque (bancs Rust et images Docker)
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: server
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-
-  cli-rust:
-    name: cli (fmt, tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: cli
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: rustfmt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: cli
-      - run: cargo fmt --check
-      - run: cargo test --locked
-
-  e2e-phase0:
-    name: e2e phase0 (hypothèses josh)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - run: tests/phase0/run.sh
-
-  e2e-idp:
-    name: e2e idp (fournisseur d'identité)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 22
-      - run: tests/idp/run.sh
-
-  e2e-core:
-    name: e2e core (passerelle + josh)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: server
-      - name: Banc de bout en bout
-        run: |
-          if [ -x tests/e2e/run-core.sh ] || [ -f tests/e2e/run-core.sh ]; then
-            bash tests/e2e/run-core.sh
-          else
-            bash tests/e2e/run.sh
-          fi
-
-  e2e-oidc-cli:
-    name: e2e oidc + gfct (régressions prod)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
         with:
           workspaces: |
             server
             cli
-      - name: Banc E2E OIDC + CLI gfct
-        run: bash tests/e2e/run-oidc-e2e.sh
-
-  e2e-security:
-    name: e2e sécurité (banc d'attaque)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            server
-            cli
-      # Le banc construit lui-même l'image durcie (dist/assemble.sh + docker build).
-      - name: Banc de sécurité
-        run: bash tests/e2e/run-security.sh
-
-  e2e-endurance:
-    name: e2e endurance (entretien des paquets de josh)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      # Image tout-en-un construite par le banc (dist/assemble.sh + docker build) : 45 clones et
-      # 45 pushs, jamais plus de 28 paquets dans le dépôt interne de josh (#16).
-      - name: Banc d'endurance
-        run: bash tests/e2e/run-endurance.sh
-
-  e2e-multitenant:
-    name: e2e multi-locataire (si présent)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      # Le banc multi-locataire arrive avec le lot SaaS : sans lui, le job passe sans rien lancer.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        if: hashFiles('tests/e2e/run-multitenant-e2e.sh') != ''
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: hashFiles('tests/e2e/run-multitenant-e2e.sh') != ''
-        with:
-          workspaces: server
-      - name: Banc multi-locataire
-        if: hashFiles('tests/e2e/run-multitenant-e2e.sh') != ''
-        run: bash tests/e2e/run-multitenant-e2e.sh
-      - name: Banc multi-locataire absent
-        if: hashFiles('tests/e2e/run-multitenant-e2e.sh') == ''
-        run: echo "tests/e2e/run-multitenant-e2e.sh absent, rien à lancer"
-
-  security-rust:
-    name: sécurité Rust (cargo audit, cargo deny)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
         with:
-          tool: cargo-audit@0.23.0,cargo-deny@0.22.1
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.1,cargo-cyclonedx@0.5.10
+      - name: Installer trivy, actionlint et zizmor (versions exactes, empreintes vérifiées)
+        if: steps.changes.outputs.workflows == 'true' || steps.changes.outputs.dist == 'true' || steps.changes.outputs.public_export == 'true' || steps.changes.outputs.site == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
+          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
+          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
+          pipx install "zizmor==${ZIZMOR_VERSION}"
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      # Node 24 satisfait les exigences de web/ (>=24), site/ (>=22.23.4) et tests/idp/ (>=22).
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        if: steps.changes.outputs.web == 'true' || steps.changes.outputs.site == 'true' || steps.changes.outputs.dist == 'true'
+        with:
+          node-version: "24"
+
+      # --- Rust : formatage, analyse, tests, dépendances (une seule compilation). ---
+      - name: server — cargo fmt, clippy, test
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
+        working-directory: server
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      - name: cli — cargo fmt, test
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
+        working-directory: cli
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo test --locked
       - name: cargo audit (server, cli ; exceptions de deny.toml)
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
         run: |
           set -euo pipefail
           ignores=()
@@ -218,136 +210,52 @@ jobs:
             echo "::endgroup::"
           done
       - name: cargo deny (server, cli)
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
         run: |
+          set -euo pipefail
           for d in server cli; do
             cargo deny --manifest-path "$d/Cargo.toml" --config deny.toml check advisories bans licenses sources
           done
 
-  security-npm:
-    name: sécurité npm (audit, signatures)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 22
-      - name: npm audit (web, tests/idp)
-        run: |
-          for d in web tests/idp; do
-            echo "::group::$d"
-            (cd "$d" && npm ci --ignore-scripts --no-fund && npm audit --omit=dev --audit-level=high && npm audit signatures)
-            echo "::endgroup::"
-          done
-
-  security-config:
-    name: sécurité configuration (trivy config, actionlint, zizmor)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - name: Installer trivy, actionlint et zizmor (versions exactes, empreintes vérifiées)
+      # --- Bancs de bout en bout qui réutilisent server/target et cli/target. ---
+      - name: e2e phase0 (hypothèses josh)
+        if: steps.changes.outputs.phase0 == 'true'
+        run: tests/phase0/run.sh
+      - name: e2e core (passerelle + josh)
+        if: steps.changes.outputs.rust == 'true'
+        run: bash tests/e2e/run-core.sh
+      - name: e2e oidc + gfct (régressions prod)
+        if: steps.changes.outputs.rust == 'true'
+        run: bash tests/e2e/run-oidc-e2e.sh
+      # Construit sa propre image (dist/Dockerfile.saas, fonction identity-dev) : supprimée ensuite.
+      - name: e2e multi-locataire
+        if: steps.changes.outputs.rust == 'true'
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
-          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
-          pipx install "zizmor==${ZIZMOR_VERSION}"
-          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      - name: trivy config (dist/, infra/ s'il existe)
-        run: |
-          trivy config --exit-code 1 --severity HIGH,CRITICAL --ignorefile .trivyignore.yaml dist/
-          if [ -d infra ]; then trivy config --exit-code 1 --severity HIGH,CRITICAL infra/; fi
-      - name: actionlint
-        run: actionlint
-      - name: zizmor (analyse statique des workflows)
-        run: zizmor --offline .github/workflows
+          bash tests/e2e/run-multitenant-e2e.sh
+          docker image rm -f gitfacet-saas:e2e >/dev/null 2>&1 || true
+          df -h /
 
-  web:
-    name: web (types, lint, build)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 22
-      - run: npm ci --no-fund
-      - run: npx --no-install tsc --noEmit
-      - run: npm run lint --if-present
-      - run: npm test --if-present
-      - name: npm run build (variables factices)
-        env:
-          NEXT_TELEMETRY_DISABLED: "1"
-          # Clé publique Clerk factice au bon format (pk_test_ + base64 de « exemple.clerk.accounts.dev$ »).
-          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_ZXhlbXBsZS5jbGVyay5hY2NvdW50cy5kZXYk
-          CLERK_SECRET_KEY: sk_test_factice
-          DATABASE_URL: postgres://ci:ci@127.0.0.1:5432/ci
-          GITACL_PUBLIC_URL: https://passerelle.exemple.test
-          INTERNAL_API_SECRET: ci-factice-ci-factice-ci-factice-ci-factice
-        run: npm run build
-
-  site:
-    name: site (Astro check, build, CSP, Trivy)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: "24"
-      - name: Installation figée, astro check, build, contrôle CSP (site/scripts/ci.sh)
-        run: bash site/scripts/ci.sh
-      - name: npm audit (dépendances livrées)
-        run: (cd site && npm audit --omit=dev --audit-level=high)
-      - name: Installer trivy (version exacte, empreinte vérifiée)
-        run: |
-          set -euo pipefail
-          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
-          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      - name: trivy config (site/, Dockerfile et nginx)
-        run: trivy config --config site/trivy.yaml --exit-code 1 --severity HIGH,CRITICAL site
-
-  dist-docker-build:
-    name: dist (entrypoint, compose, image, scans, SBOM)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
+      # --- Image distribuable : construite une fois, réutilisée par tous les bancs suivants. ---
       - name: Syntaxe et analyse de entrypoint.sh et assemble.sh
+        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
         run: |
           sh -n dist/entrypoint.sh dist/assemble.sh
           shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
       - name: Assembler le dossier distribuable autonome
+        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
         run: ./dist/assemble.sh /tmp/git-acl-dist-ci
       - name: Validation de docker-compose.yml (source et autonome)
+        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
         run: |
           docker compose -f dist/docker-compose.yml config -q
           docker compose -f dist/docker-compose.yml --profile compose config -q
           docker compose -f /tmp/git-acl-dist-ci/docker-compose.yml config -q
           docker compose -f /tmp/git-acl-dist-ci/docker-compose.yml --profile compose config -q
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true' || steps.changes.outputs.public_export == 'true'
       - name: Construction de l'image depuis le dossier distribuable (sans publication)
+        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: /tmp/git-acl-dist-ci
@@ -358,33 +266,27 @@ jobs:
           cache-from: type=gha,scope=git-acl-dist
           cache-to: type=gha,mode=max,scope=git-acl-dist
       - name: Contrôles packaging, workflows et image conteneur
+        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
         run: VERIFY_DOCKER_IMAGE=git-acl-dist:ci bash tests/ci/verify-dist-and-workflows.sh
+      - name: e2e sécurité (banc d'attaque, image déjà construite)
+        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
+        run: SECURITY_IMAGE=git-acl-dist:ci bash tests/e2e/run-security.sh
+      # 45 clones et 45 pushs, jamais plus de 28 paquets dans le dépôt interne de josh (#16).
+      - name: e2e endurance (entretien des paquets de josh, image déjà construite)
+        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
+        run: ENDURANCE_IMAGE=git-acl-dist:ci bash tests/e2e/run-endurance.sh
 
       # --- security-image : failles corrigeables et secrets dans l'image. ---
-      - name: Installer trivy (version exacte, empreinte vérifiée)
-        run: |
-          set -euo pipefail
-          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
-          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
       - name: security-image — failles hautes et critiques corrigeables
+        if: steps.changes.outputs.dist == 'true'
         run: trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore git-acl-dist:ci
       - name: security-image — secrets dans les couches
+        if: steps.changes.outputs.dist == 'true'
         run: trivy image --scanners secret --exit-code 1 git-acl-dist:ci
 
       # --- sbom : inventaires CycloneDX de l'image, des crates et du web. ---
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: cargo-cyclonedx@0.5.10
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 22
       - name: sbom — inventaires
+        if: steps.changes.outputs.dist == 'true'
         run: |
           set -euo pipefail
           mkdir -p /tmp/sbom
@@ -399,47 +301,26 @@ jobs:
           done
           ls -l /tmp/sbom
       - name: sbom — artefact
+        if: steps.changes.outputs.dist == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: /tmp/sbom
           retention-days: 90
 
-  # Export open source vers le dépôt public gitfacet/gitfacet-server (dist/public-repo/README.md) :
-  # ce que cd-public-pr proposerait est assemblé et contrôlé à chaque PR, sans rien publier.
-  public-export:
-    name: export public (contenu, Rust, image, scans, workflows publics)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: rustfmt, clippy
-      - name: Installer trivy, actionlint et zizmor (versions exactes, empreintes vérifiées)
-        run: |
-          set -euo pipefail
-          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
-          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
-          pipx install "zizmor==${ZIZMOR_VERSION}"
-          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      - name: Syntaxe et analyse des scripts d'export et de contrôle
+      # --- Export open source vers le dépôt public gitfacet/gitfacet-server (dist/public-repo/README.md) :
+      # ce que cd-public-pr proposerait est assemblé et contrôlé, sans rien publier. ---
+      - name: export public — syntaxe et analyse des scripts d'export et de contrôle
+        if: steps.changes.outputs.public_export == 'true'
         run: |
           sh -n dist/assemble-public.sh
           shellcheck -s sh dist/assemble-public.sh
           shellcheck tests/ci/verify-public-export.sh tests/ci/verify-public-sync.sh tests/ci/test-public-sync.sh
-      - name: Assembler l'export public
+      - name: export public — assembler
+        if: steps.changes.outputs.public_export == 'true'
         run: ./dist/assemble-public.sh /tmp/gitfacet-server-public-ci
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - name: Construction de l'image depuis l'export (sans publication)
+      - name: export public — construction de l'image (sans publication)
+        if: steps.changes.outputs.public_export == 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: /tmp/gitfacet-server-public-ci
@@ -449,9 +330,11 @@ jobs:
           tags: gitfacet-server-public:ci
           cache-from: type=gha,scope=gitfacet-server-public
           cache-to: type=gha,mode=max,scope=gitfacet-server-public
-      - name: Contrôler l'export (contenu privé, Rust, image, scans, workflows publics)
-        run: PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci bash tests/ci/verify-public-export.sh /tmp/gitfacet-server-public-ci
-      - name: Export avec les fichiers de gouvernance (premier commit du dépôt public)
+      - name: export public — contrôles (contenu privé, Rust, image, scans, workflows publics)
+        if: steps.changes.outputs.public_export == 'true'
+        run: PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci VERIFY_PUBLIC_TARGET_DIR="$RUNNER_TEMP/public-verify-target" bash tests/ci/verify-public-export.sh /tmp/gitfacet-server-public-ci
+      - name: export public — fichiers de gouvernance (premier commit du dépôt public)
+        if: steps.changes.outputs.public_export == 'true'
         run: |
           set -euo pipefail
           ./dist/assemble-public.sh --with-governance /tmp/gitfacet-server-public-bootstrap
@@ -462,5 +345,69 @@ jobs:
           a=$(./dist/assemble-public.sh --tree-hash /tmp/gitfacet-server-public-ci)
           b=$(./dist/assemble-public.sh --tree-hash /tmp/gitfacet-server-public-bootstrap)
           test "$a" = "$b" || { echo "::error::empreintes différentes avec et sans gouvernance"; exit 1; }
-      - name: Contrôle de synchronisation — tests hermétiques (faux serveurs locaux)
+      - name: export public — synchronisation, tests hermétiques (faux serveurs locaux)
+        if: steps.changes.outputs.public_export == 'true'
         run: bash tests/ci/test-public-sync.sh
+
+      # --- Configuration : trivy config, actionlint, zizmor. ---
+      - name: trivy config (dist/, infra/ s'il existe)
+        if: steps.changes.outputs.workflows == 'true'
+        run: |
+          set -euo pipefail
+          trivy config --exit-code 1 --severity HIGH,CRITICAL --ignorefile .trivyignore.yaml dist/
+          if [ -d infra ]; then trivy config --exit-code 1 --severity HIGH,CRITICAL infra/; fi
+      - name: actionlint
+        if: steps.changes.outputs.workflows == 'true'
+        run: actionlint
+      - name: zizmor (analyse statique des workflows)
+        if: steps.changes.outputs.workflows == 'true'
+        run: zizmor --offline .github/workflows
+      - name: Contrôles packaging et workflows (sans image)
+        if: steps.changes.outputs.workflows == 'true' && steps.changes.outputs.dist != 'true' && steps.changes.outputs.rust != 'true'
+        run: bash tests/ci/verify-dist-and-workflows.sh
+
+      # --- Site vitrine (site/). ---
+      - name: site — installation figée, astro check, build, contrôle CSP (site/scripts/ci.sh)
+        if: steps.changes.outputs.site == 'true'
+        run: bash site/scripts/ci.sh
+      - name: site — npm audit (dépendances livrées)
+        if: steps.changes.outputs.site == 'true'
+        run: (cd site && npm audit --omit=dev --audit-level=high)
+      - name: site — trivy config (Dockerfile et nginx)
+        if: steps.changes.outputs.site == 'true'
+        run: trivy config --config site/trivy.yaml --exit-code 1 --severity HIGH,CRITICAL site
+
+      # --- Application web (web/) et fournisseur d'identité de test (tests/idp/). ---
+      - name: npm audit (web, tests/idp)
+        if: steps.changes.outputs.web == 'true'
+        run: |
+          set -euo pipefail
+          for d in web tests/idp; do
+            echo "::group::$d"
+            (cd "$d" && npm ci --ignore-scripts --no-fund && npm audit --omit=dev --audit-level=high && npm audit signatures)
+            echo "::endgroup::"
+          done
+      - name: e2e idp (fournisseur d'identité)
+        if: steps.changes.outputs.web == 'true'
+        run: tests/idp/run.sh
+      - name: web — npm ci, types, lint, tests
+        if: steps.changes.outputs.web == 'true'
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npm ci --no-fund
+          npx --no-install tsc --noEmit
+          npm run lint --if-present
+          npm test --if-present
+      - name: web — npm run build (variables factices)
+        if: steps.changes.outputs.web == 'true'
+        working-directory: web
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+          # Clé publique Clerk factice au bon format (pk_test_ + base64 de « exemple.clerk.accounts.dev$ »).
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_ZXhlbXBsZS5jbGVyay5hY2NvdW50cy5kZXYk
+          CLERK_SECRET_KEY: sk_test_factice
+          DATABASE_URL: postgres://ci:ci@127.0.0.1:5432/ci
+          GITACL_PUBLIC_URL: https://passerelle.exemple.test
+          INTERNAL_API_SECRET: ci-factice-ci-factice-ci-factice-ci-factice
+        run: npm run build
