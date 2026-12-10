@@ -1,0 +1,9 @@
+---
+/* Emblème GitFacet : le cœur du diagramme de Venn (zone commune aux trois cercles), taillé en trois facettes. */
+import { coreEdges, corePath, coreViewBox } from '../data/venn';
+---
+
+<svg class="brand-mark" viewBox={coreViewBox} aria-hidden="true" focusable="false">
+  <path class="mark-body" d={corePath}></path>
+  {coreEdges.map((d) => <path class="mark-edge" d={d} />)}
+</svg>

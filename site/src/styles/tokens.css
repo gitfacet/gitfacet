@@ -1,63 +1,116 @@
 /*
- * Jetons de design de la landing GitFacet.
- * Toute couleur, taille, espacement ou police passe par ces variables :
- * un futur thème (voir DESIGN.md) ne réécrit que ce fichier.
+ * Jetons de design de la landing GitFacet — direction « Facette / Prisme architectural ».
+ * Toute couleur, taille, espacement, police ou durée passe par ces variables (voir DESIGN.md).
+ * Le thème sombre ne redéfinit que des couleurs.
  */
 :root {
   color-scheme: light dark;
 
-  /* Couleurs (thème clair par défaut) */
-  --color-bg: #ffffff;
-  --color-surface: #f6f7f9;
-  --color-text: #111827;
-  --color-muted: #4b5563;
-  --color-border: #e5e7eb;
-  --color-accent: #1d4ed8;
-  --color-accent-contrast: #ffffff;
-  --color-code-bg: #0f172a;
-  --color-code-text: #e2e8f0;
-  --color-code-comment: #94a3b8;
+  /* Papier et encre (thème clair) */
+  --color-bg: #f4f1ea;
+  --color-surface: #fbf9f4;
+  --color-sunken: #eae6db;
+  --color-text: #15181b;
+  --color-muted: #474c52;
+  --color-line: #cdc7b9;
+  --color-line-strong: #15181b;
+  --color-grid: rgb(21 24 27 / 0.055);
+  --color-on-ink: #f4f1ea;
+
+  /* Les trois pigments du Venn : un par cercle. Version « trait » et version « texte » (plus sombre). */
+  --color-git: #c8431f;
+  --color-git-text: #9c2f10;
+  --color-skills: #2548a6;
+  --color-skills-text: #1e3c8c;
+  --color-auth: #a47606;
+  --color-auth-text: #6e4f00;
+
+  /* Blocs de code : toujours sombres, dans les deux thèmes */
+  --color-code-bg: #121518;
+  --color-code-line: #2a2f35;
+  --color-code-text: #ebe8e1;
+  --color-code-muted: #a2a8ae;
+  --color-code-key: #e6b84a;
+  --color-code-string: #9dbcff;
+  --color-code-ok: #8fd6a4;
+  --color-code-accent: #f58a66;
 
   /* Typographie */
-  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --font-sans: "Archivo Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --text-xs: 0.75rem;
   --text-sm: 0.875rem;
-  --text-base: 1rem;
-  --text-lg: 1.125rem;
-  --text-xl: 1.375rem;
-  --text-2xl: clamp(1.75rem, 1.2rem + 2.4vw, 2.75rem);
-  --leading-tight: 1.15;
+  --text-base: 1.0625rem;
+  --text-lg: 1.25rem;
+  --text-xl: clamp(1.375rem, 1.1rem + 1.1vw, 1.75rem);
+  --text-2xl: clamp(1.625rem, 1.2rem + 1.9vw, 2.5rem);
+  --text-3xl: clamp(2.25rem, 1.3rem + 3.6vw, 3.5rem);
+  --leading-tight: 1.04;
+  --leading-snug: 1.25;
   --leading-normal: 1.6;
   --weight-normal: 400;
+  --weight-medium: 500;
   --weight-semibold: 600;
   --weight-bold: 700;
+  --weight-black: 800;
+  /* Largeur des caractères (axe « wdth » d'Archivo) : étroit pour les étiquettes, large pour les titres. */
+  --stretch-narrow: 88%;
+  --stretch-normal: 100%;
+  --stretch-wide: 118%;
+  --tracking-tight: -0.025em;
+  --tracking-label: 0.08em;
 
   /* Espacements */
   --space-1: 0.25rem;
   --space-2: 0.5rem;
   --space-3: 0.75rem;
   --space-4: 1rem;
+  --space-5: 1.25rem;
   --space-6: 1.5rem;
   --space-8: 2rem;
+  --space-10: 2.5rem;
   --space-12: 3rem;
   --space-16: 4rem;
+  --space-24: 6rem;
 
   /* Mise en page */
-  --content-width: 64rem;
-  --gutter: 1rem;
-  --radius: 8px;
+  --content-width: 76rem;
+  --gutter: clamp(1rem, 4vw, 2.5rem);
+  --grid-cell: 4rem;
+  --radius: 2px;
   --border-width: 1px;
+  --border-strong: 1.5px;
+  --offset-shadow: 5px;
+
+  /* Mouvement */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --duration-fast: 160ms;
+  --duration: 320ms;
+  --duration-slow: 720ms;
+  /* Durée d'une étape de la visite guidée : doit rester égale à TOUR_STEP_MS dans Venn.astro. */
+  --tour-step: 5200ms;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --color-bg: #0b0f17;
-    --color-surface: #121826;
-    --color-text: #f3f4f6;
-    --color-muted: #9ca3af;
-    --color-border: #1f2937;
-    --color-accent: #93c5fd;
-    --color-accent-contrast: #0b0f17;
-    --color-code-bg: #05080f;
+    --color-bg: #0f1113;
+    --color-surface: #16191c;
+    --color-sunken: #0a0c0d;
+    --color-text: #f2efe8;
+    --color-muted: #a8adb3;
+    --color-line: #30353b;
+    --color-line-strong: #f2efe8;
+    --color-grid: rgb(242 239 232 / 0.05);
+    --color-on-ink: #0f1113;
+
+    --color-git: #f26b45;
+    --color-git-text: #f58a66;
+    --color-skills: #86a6f7;
+    --color-skills-text: #9dbcff;
+    --color-auth: #e6b84a;
+    --color-auth-text: #e6b84a;
+
+    --color-code-bg: #07090a;
   }
 }

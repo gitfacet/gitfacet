@@ -1,0 +1,110 @@
+/* Illustration du hero : faisceau → prisme → facettes. Animation d'entrée en CSS seul. */
+
+.prism {
+  display: block;
+  width: 100%;
+  max-width: 34rem;
+  height: auto;
+  margin-inline: auto;
+  overflow: visible;
+}
+
+.prism-strand {
+  fill: none;
+  stroke: var(--color-text);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.prism-strand.is-secret {
+  stroke: var(--color-git);
+  stroke-width: 2.75;
+}
+
+.prism-fill { fill: var(--color-bg); }
+.prism-face { fill-opacity: 0.2; }
+.prism-face--git { fill: var(--color-git); }
+.prism-face--skills { fill: var(--color-skills); }
+.prism-face--auth { fill: var(--color-auth); }
+.prism-edge {
+  fill: none;
+  stroke: var(--color-text);
+  stroke-width: 2.5;
+  stroke-linejoin: round;
+}
+
+.prism text { font-family: var(--font-mono); }
+.prism-caption {
+  fill: var(--color-text);
+  font-size: 14px;
+  font-weight: var(--weight-bold);
+}
+.prism-caption--muted,
+.prism-count {
+  fill: var(--color-muted);
+  font-size: 12px;
+  font-weight: var(--weight-medium);
+}
+.prism-label {
+  fill: var(--color-text);
+  font-size: 15px;
+  font-weight: var(--weight-bold);
+}
+.prism-mark {
+  fill: var(--color-git-text);
+  font-size: 12px;
+  font-weight: var(--weight-bold);
+  text-anchor: middle;
+}
+
+@media (max-width: 40rem) {
+  .prism-caption { font-size: 18px; }
+  .prism-caption--muted,
+  .prism-count,
+  .prism-mark { font-size: 15px; }
+  .prism-label { font-size: 19px; }
+}
+
+/* Entrée : le faisceau arrive, le prisme apparaît, les quatre facettes partent l'une après l'autre. */
+.prism-in .prism-strand {
+  animation: prism-draw 620ms var(--ease-in-out) backwards;
+}
+.prism-body {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: prism-pop 560ms var(--ease-out) 380ms backwards;
+}
+.prism-ray .prism-strand {
+  animation: prism-draw 640ms var(--ease-out) backwards;
+}
+.prism-ray text,
+.prism-caption {
+  animation: prism-fade 420ms var(--ease-out) backwards;
+}
+.prism-ray--1 .prism-strand { animation-delay: 820ms; }
+.prism-ray--2 .prism-strand { animation-delay: 940ms; }
+.prism-ray--3 .prism-strand { animation-delay: 1060ms; }
+.prism-ray--4 .prism-strand { animation-delay: 1180ms; }
+.prism-ray--1 text { animation-delay: 1220ms; }
+.prism-ray--2 text { animation-delay: 1340ms; }
+.prism-ray--3 text { animation-delay: 1460ms; }
+.prism-ray--4 text { animation-delay: 1580ms; }
+
+@keyframes prism-draw {
+  from {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes prism-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.82);
+  }
+}
+@keyframes prism-fade {
+  from { opacity: 0; }
+}

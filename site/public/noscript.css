@@ -1,0 +1,22 @@
+/*
+ * Chargée seulement quand JavaScript est désactivé (balise <noscript> de Base.astro).
+ * Le diagramme de Venn reste un schéma statique, et ses 7 panneaux explicatifs sont tous
+ * affichés à la suite : rien n'est caché derrière une interaction.
+ */
+.venn { grid-template-columns: minmax(0, 1fr); }
+.venn-controls { display: none; }
+.venn-panels {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
+  gap: var(--space-8);
+  min-height: 0;
+}
+.venn-panel,
+.venn-panel.is-active { display: block; }
+.venn-panel.is-active > * { animation: none; }
+.venn-panel--core { grid-column: 1 / -1; }
+.venn-tab.is-active {
+  background: var(--color-surface);
+  color: var(--color-text);
+  border-color: var(--color-line);
+}
