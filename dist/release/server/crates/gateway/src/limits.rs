@@ -1,15 +1,15 @@
 //! Limites de ressources (SEC-04, SEC-05, SEC-12, SEC-15) derrière une petite interface : chaque
-//! limite reçoit une clé (aujourd'hui l'identité, plus tard précédée du locataire, SEC-10).
+//! limite reçoit une clé (l'espace de travail puis l'identité, SEC-10). L'entretien des paquets
+//! de josh est dans `gitacl_core::maintenance` (#16).
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// Réglages, lus par `Config` (variables `GITACL_*`).
+/// Réglages, lus par `GatewayConfig` (variables `GITACL_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LimitsConfig {
     /// Pushs traités en même temps (`GITACL_MAX_CONCURRENT_PUSHES`).
@@ -29,7 +29,7 @@ impl Default for LimitsConfig {
         LimitsConfig {
             max_concurrent_pushes: 2,
             max_connections: 256,
-            git_timeout_secs: crate::gitcmd::DEFAULT_GIT_TIMEOUT_SECS,
+            git_timeout_secs: gitacl_core::gitcmd::DEFAULT_GIT_TIMEOUT_SECS,
             upstream_timeout_secs: 60,
             pushes_per_minute: 6,
         }
@@ -67,16 +67,14 @@ const RATE_KEYS: usize = 4096;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Durée de mémoire de `/ready`.
 pub const READY_TTL: Duration = Duration::from_secs(5);
-/// Au-delà, josh ne lit plus son dépôt (32 paquets) : `/ready` répond 503 avant.
-pub const MAX_JOSH_PACKS: usize = 28;
 
 pub struct Limits {
     pub cfg: LimitsConfig,
     pushes: Arc<Semaphore>,
     rate: Mutex<HashMap<String, VecDeque<Instant>>>,
-    /// Dernier succès de `/ready` (moment, tête) ; le verrou est tenu pendant la sonde (une
+    /// Dernier succès de `/ready` (moment, dépôt, tête) ; le verrou est tenu pendant la sonde (une
     /// seule à la fois).
-    pub ready: tokio::sync::Mutex<Option<(Instant, String)>>,
+    pub ready: tokio::sync::Mutex<Option<(Instant, gitacl_core::RepoKey, String)>>,
 }
 
 impl Limits {
@@ -136,17 +134,6 @@ impl Limits {
     fn tracked(&self) -> usize {
         self.rate.lock().unwrap().len()
     }
-}
-
-/// Nombre de paquets d'objets du dépôt interne de josh (`<dir>/overlay/objects/pack`).
-pub fn josh_pack_count(josh_dir: &Path) -> usize {
-    std::fs::read_dir(josh_dir.join("overlay/objects/pack"))
-        .map(|d| {
-            d.filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().ends_with(".pack"))
-                .count()
-        })
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

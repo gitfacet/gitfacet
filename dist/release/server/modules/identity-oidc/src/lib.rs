@@ -1,11 +1,15 @@
-//! Brique d'identité : « qui a fait cette requête ? », à partir du jeton reçu de `git`.
+//! Module `identity-oidc` : « qui a fait cette requête ? », à partir du jeton reçu de `git`.
 //!
-//! Deux fournisseurs (capacité `identite`, openspec/changes/mvp-phase-1) :
-//! - `oidc` : le mot de passe HTTP Basic est un jeton d'identité OpenID Connect (JWT RS256)
-//!   signé par l'émetteur configuré. Fonctionne avec Clerk (jeton de « JWT template »)
-//!   comme avec Google Workspace : découverte, clés publiques (JWKS), signature,
-//!   `iss`, `aud`, dates, email vérifié, domaine de l'organisation.
-//! - `dev` : le nom d'utilisateur HTTP Basic est l'identité, sans vérification.
+//! Le mot de passe HTTP Basic est un jeton d'identité OpenID Connect (JWT RS256) signé par
+//! l'émetteur configuré. Fonctionne avec Clerk comme avec Google Workspace : découverte, clés
+//! publiques (JWKS), signature, `iss`, `aud`, dates, email vérifié, domaine de l'organisation.
+//!
+//! Identité à deux champs : `person` (identifiant des fichiers de droits, partie avant `@` de
+//! l'email vérifié ou revendication choisie par `OIDC_USER_CLAIM`) et `external_subject` (`sub`).
+//!
+//! Fermé par défaut (SEC-02) : sans `ORG_DOMAIN` ni `OIDC_ORG_ID`, le démarrage échoue, sauf
+//! `OIDC_ALLOW_ANY_VERIFIED_EMAIL=1` (bancs) ou `allow_multi_org` posé par programme (binaire
+//! SaaS, jamais lu depuis l'environnement).
 //!
 //! La brique rend une identité, un refus (401) ou « indisponible » (503) ; elle ne décide
 //! d'aucun droit.
@@ -14,6 +18,10 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use gitacl_core::{
+    is_external_subject, is_person_id, loggable, AuthenticatedIdentity, IdentityProvider,
+    ProtectedResourceMetadata, Verdict,
+};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
@@ -31,16 +39,6 @@ const MIN_RSA_BITS: usize = 2048;
 /// Délai minimal entre deux rechargements des clés déclenchés par un `kid` inconnu.
 const JWKS_COOLDOWN: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// Personne de l'organisation, identifiant conforme à `^[a-z0-9][a-z0-9._-]*$`.
-    Person(String),
-    /// Jeton refusé → HTTP 401. Le motif va au journal, jamais au client.
-    Refused(String),
-    /// Un service dont dépend la brique ne répond pas → HTTP 503, sans repli.
-    Unavailable(String),
-}
 
 #[derive(Debug, Clone)]
 pub struct OidcConfig {
@@ -63,59 +61,44 @@ pub struct OidcConfig {
     pub cli_client_secret: Option<String>,
     /// Durée de vie maximale (`exp - iat`) acceptée pour un jeton d'identité, en secondes.
     pub max_lifetime: i64,
-    /// Plusieurs organisations admises : l'appartenance est vérifiée ailleurs (binaire SaaS).
-    /// Jamais lu depuis l'environnement ; toujours `false` ici (wave2-reconciliation).
+    /// Plusieurs organisations admises : l'appartenance est vérifiée ailleurs (binaire SaaS,
+    /// par `web`). Jamais lu depuis l'environnement ; posé seulement par
+    /// [`OidcConfig::from_env_multi_org`] (wave2-reconciliation, arbitrage 4).
     pub allow_multi_org: bool,
+    /// Revendication qui donne `person` (`OIDC_USER_CLAIM`). `None` : partie avant `@` de
+    /// l'email vérifié.
+    pub user_claim: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub enum ProviderConfig {
-    Dev,
-    Oidc(OidcConfig),
-}
-
-const OIDC_VARS: &[&str] = &[
-    "OIDC_ISSUER",
-    "OIDC_AUDIENCES",
-    "OIDC_ORG_ID",
-    "OIDC_CLI_CLIENT_ID",
-    "OIDC_CLI_CLIENT_SECRET",
-    "OIDC_MAX_LIFETIME_SECS",
-    "OIDC_ALLOW_ANY_VERIFIED_EMAIL",
-    "ORG_DOMAIN",
-];
-
-impl ProviderConfig {
-    pub fn from_env() -> Result<Self> {
-        Self::from_lookup(|name| std::env::var(name).ok())
-    }
-
-    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let var_nonempty = |name: &str| get(name).filter(|v| !v.is_empty());
-        match get("IDENTITY_PROVIDER").as_deref() {
-            None | Some("oidc") => Ok(ProviderConfig::Oidc(OidcConfig::from_lookup(var_nonempty)?)),
-            Some("dev") => {
-                let set: Vec<&str> = OIDC_VARS
-                    .iter()
-                    .copied()
-                    .filter(|v| var_nonempty(v).is_some())
-                    .collect();
-                if !set.is_empty() {
-                    bail!(
-                        "configuration invalide : variables OIDC_* interdites avec IDENTITY_PROVIDER=dev : {}",
-                        set.join(", ")
-                    );
-                }
-                Ok(ProviderConfig::Dev)
-            }
-            Some(_) => bail!("configuration invalide : IDENTITY_PROVIDER doit valoir oidc ou dev"),
-        }
-    }
-}
+/// Revendication `email` (défaut d'`OIDC_USER_CLAIM`).
+pub const EMAIL_CLAIM: &str = "email";
 
 impl OidcConfig {
+    /// Lecture de l'environnement, fermée par défaut.
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+    }
+
+    /// Binaire SaaS seulement : plusieurs organisations admises, l'appartenance au dépôt est
+    /// vérifiée par le plan de contrôle. Les autres contrôles restent ceux de [`Self::from_env`].
+    pub fn from_env_multi_org() -> Result<Self> {
+        Self::from_lookup_with(
+            |name| std::env::var(name).ok().filter(|v| !v.is_empty()),
+            true,
+        )
+    }
+
     /// Lecture de la configuration ; `var` rend `None` pour une variable absente ou vide.
     pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        Self::from_lookup_with(var, false)
+    }
+
+    /// Comme [`Self::from_lookup`] ; `allow_multi_org` est un choix du programme, jamais une
+    /// variable d'environnement.
+    pub fn from_lookup_with(
+        var: impl Fn(&str) -> Option<String>,
+        allow_multi_org: bool,
+    ) -> Result<Self> {
         let issuer = var("OIDC_ISSUER")
             .context("configuration invalide : OIDC_ISSUER est obligatoire")?
             .trim_end_matches('/')
@@ -148,10 +131,14 @@ impl OidcConfig {
             if issuer == GOOGLE_ISSUER {
                 bail!("configuration invalide : ORG_DOMAIN est obligatoire avec Google");
             }
-            match (&org_id, allow_any) {
+            match (&org_id, allow_any || allow_multi_org) {
                 (None, false) => bail!(
                     "configuration invalide : ORG_DOMAIN ou OIDC_ORG_ID est obligatoire \
                      (OIDC_ALLOW_ANY_VERIFIED_EMAIL=1 pour accepter tout email vérifié)"
+                ),
+                (None, true) if allow_multi_org => tracing::info!(
+                    %issuer,
+                    "plusieurs organisations admises : appartenance vérifiée par le plan de contrôle"
                 ),
                 (None, true) => tracing::warn!(
                     %issuer,
@@ -181,6 +168,20 @@ impl OidcConfig {
                 _ => bail!("configuration invalide : OIDC_MAX_LIFETIME_SECS invalide : {v:?}"),
             },
         };
+        let user_claim = match var("OIDC_USER_CLAIM").map(|c| c.trim().to_string()) {
+            None => None,
+            Some(c) if c == EMAIL_CLAIM => None,
+            Some(c) => {
+                let ok = !c.is_empty()
+                    && c.len() <= 64
+                    && c.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+                if !ok || RESERVED_CLAIMS.contains(&c.as_str()) {
+                    bail!("configuration invalide : OIDC_USER_CLAIM invalide : {c:?}");
+                }
+                Some(c)
+            }
+        };
         Ok(OidcConfig {
             issuer,
             audiences,
@@ -189,10 +190,25 @@ impl OidcConfig {
             cli_client_id,
             cli_client_secret,
             max_lifetime,
-            allow_multi_org: false,
+            allow_multi_org,
+            user_claim,
         })
     }
 }
+
+/// Revendications qui ne peuvent pas donner l'identifiant d'une personne.
+const RESERVED_CLAIMS: &[&str] = &[
+    "iss",
+    "aud",
+    "exp",
+    "iat",
+    "nbf",
+    "jti",
+    "azp",
+    "email_verified",
+    "org_id",
+    "hd",
+];
 
 /// Champs lus dans le jeton. `aud` : chaîne ou tableau ; `email_verified` : booléen ou chaîne.
 #[derive(Debug, Deserialize)]
@@ -202,8 +218,8 @@ pub struct Claims {
     pub exp: i64,
     #[serde(default)]
     pub nbf: Option<i64>,
-    #[serde(default)]
-    pub sub: Option<String>,
+    /// Sujet chez l'émetteur (Clerk : `user_…`) : `external_subject`.
+    pub sub: String,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
@@ -212,17 +228,17 @@ pub struct Claims {
     pub hd: Option<String>,
     #[serde(default)]
     pub org_id: Option<String>,
-}
-
-pub fn is_person_id(s: &str) -> bool {
-    let mut c = s.chars();
-    matches!(c.next(), Some(x) if x.is_ascii_lowercase() || x.is_ascii_digit())
-        && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || matches!(x, '.' | '_' | '-'))
-        && !s.starts_with("agent-")
+    /// Autres revendications (pour `OIDC_USER_CLAIM`).
+    #[serde(flatten)]
+    pub other: HashMap<String, serde_json::Value>,
 }
 
 /// Contrôles sur le contenu d'un jeton dont la signature et `iss` sont déjà vérifiés.
-pub fn check_claims(cfg: &OidcConfig, c: &Claims, now: i64) -> Result<String, String> {
+pub fn check_claims(
+    cfg: &OidcConfig,
+    c: &Claims,
+    now: i64,
+) -> Result<AuthenticatedIdentity, String> {
     // Destinataire unique, parmi ceux attendus (contrôle 7).
     let aud = match &c.aud {
         serde_json::Value::String(s) => s.as_str(),
@@ -232,7 +248,7 @@ pub fn check_claims(cfg: &OidcConfig, c: &Claims, now: i64) -> Result<String, St
     if !cfg.audiences.iter().any(|a| a == aud) {
         return Err(format!(
             "aud : destinataire étranger {}",
-            crate::secret::loggable(aud, 200)
+            loggable(aud, 200)
         ));
     }
     // Dates (contrôles 8 à 10).
@@ -258,8 +274,24 @@ pub fn check_claims(cfg: &OidcConfig, c: &Claims, now: i64) -> Result<String, St
         if c.org_id.as_deref() != Some(want.as_str()) {
             return Err(format!(
                 "org_id : {}, attendu {want}",
-                crate::secret::loggable(c.org_id.as_deref().unwrap_or(""), 64)
+                loggable(c.org_id.as_deref().unwrap_or(""), 64)
             ));
+        }
+    }
+    // Sujet : identifiant brut chez l'émetteur, jamais utilisé dans les droits.
+    if !is_external_subject(&c.sub) {
+        return Err("sub : vide, trop long ou avec un caractère de contrôle".into());
+    }
+    let external_subject = c.sub.clone();
+    // Revendication choisie autre que `email`, sans ORG_DOMAIN : les contrôles d'email ne sont
+    // pas obligatoires (plan §2.5).
+    if let Some(claim) = &cfg.user_claim {
+        if cfg.org_domain.is_none() {
+            let person = claim_person(c, claim)?;
+            return Ok(AuthenticatedIdentity {
+                person,
+                external_subject,
+            });
         }
     }
     // Email présent et vérifié (contrôles 12, 13).
@@ -278,7 +310,7 @@ pub fn check_claims(cfg: &OidcConfig, c: &Claims, now: i64) -> Result<String, St
     // vérifié suffit. S'il est présent, `hd` doit valoir le domaine (contrôle 15).
     match (&c.hd, &cfg.org_domain) {
         (Some(hd), Some(want)) if hd.to_lowercase() != *want => {
-            return Err(format!("hd={}", crate::secret::loggable(hd, 200)))
+            return Err(format!("hd={}", loggable(hd, 200)))
         }
         (None, _) if cfg.issuer == GOOGLE_ISSUER => {
             return Err("hd absent (compte hors Workspace)".into())
@@ -293,17 +325,38 @@ pub fn check_claims(cfg: &OidcConfig, c: &Claims, now: i64) -> Result<String, St
         if domain != want {
             return Err(format!(
                 "email hors du domaine {want} : {}",
-                crate::secret::loggable(domain, 200)
+                loggable(domain, 200)
             ));
         }
     }
-    if !is_person_id(local) {
-        return Err(format!(
-            "identifiant invalide : {}",
-            crate::secret::loggable(local, 200)
-        ));
+    let person = match &cfg.user_claim {
+        Some(claim) => claim_person(c, claim)?,
+        None => {
+            if !is_person_id(local) {
+                return Err(format!("identifiant invalide : {}", loggable(local, 200)));
+            }
+            local.to_string()
+        }
+    };
+    Ok(AuthenticatedIdentity {
+        person,
+        external_subject,
+    })
+}
+
+/// `person` lue dans la revendication `claim` (chaîne), en minuscules, conforme à
+/// `is_person_id`.
+fn claim_person(c: &Claims, claim: &str) -> Result<String, String> {
+    let raw = c
+        .other
+        .get(claim)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("{claim} absent"))?;
+    let person = raw.trim().to_lowercase();
+    if !is_person_id(&person) {
+        return Err(format!("{claim} non conforme : {}", loggable(raw, 200)));
     }
-    Ok(local.to_string())
+    Ok(person)
 }
 
 #[derive(Deserialize)]
@@ -361,68 +414,31 @@ pub struct Oidc {
     refresh: Mutex<()>,
 }
 
-pub enum Provider {
-    Dev,
-    Oidc(Box<Oidc>),
-}
-
-impl Provider {
-    pub async fn new(cfg: ProviderConfig) -> Result<Self> {
-        match cfg {
-            ProviderConfig::Dev => Ok(Provider::Dev),
-            ProviderConfig::Oidc(cfg) => {
-                let oidc = Oidc::new(cfg)?;
-                // Émetteur injoignable au démarrage : on réessaiera à la première requête
-                // (réponse « indisponible » d'ici là). Émetteur incohérent : arrêt.
-                if let Err(e) = oidc.refresh_keys().await {
-                    match e {
-                        Fetch::Network(e) => {
-                            tracing::warn!("émetteur OIDC injoignable au démarrage : {e:#}")
-                        }
-                        Fetch::Config(e) => return Err(e),
-                    }
-                }
-                Ok(Provider::Oidc(Box::new(oidc)))
-            }
-        }
+impl IdentityProvider for Oidc {
+    fn name(&self) -> &'static str {
+        "oidc"
     }
 
-    /// Configuration OIDC, absente avec `dev`.
-    pub fn oidc_config(&self) -> Option<&OidcConfig> {
-        match self {
-            Provider::Dev => None,
-            Provider::Oidc(o) => Some(&o.cfg),
-        }
+    /// Le jeton est le mot de passe de `Authorization: Basic`.
+    async fn identify(&self, _basic_user: &str, secret: &str) -> Verdict {
+        self.verify(secret.trim()).await
     }
 
-    pub fn name(&self) -> &'static str {
-        match self {
-            Provider::Dev => "dev",
-            Provider::Oidc(_) => "oidc",
-        }
+    /// Prêt à trancher (`/ready`) : clés de l'émetteur chargées au moins une fois (nouvel essai
+    /// à chaque appel tant qu'elles ne le sont pas).
+    async fn is_ready(&self) -> bool {
+        self.ready().await
     }
 
-    /// Prêt à trancher (`/ready`) : en `oidc`, clés de l'émetteur chargées au moins une fois
-    /// (nouvel essai à chaque appel tant qu'elles ne le sont pas).
-    pub async fn is_ready(&self) -> bool {
-        match self {
-            Provider::Dev => true,
-            Provider::Oidc(o) => o.ready().await,
-        }
-    }
-
-    /// `user` et `password` viennent de `Authorization: Basic`.
-    pub async fn identify(&self, user: &str, password: &str) -> Verdict {
-        match self {
-            Provider::Dev => {
-                if is_person_id(user) {
-                    Verdict::Person(user.to_string())
-                } else {
-                    Verdict::Refused(format!("identifiant invalide : {user:?}"))
-                }
-            }
-            Provider::Oidc(o) => o.verify(password.trim()).await,
-        }
+    /// Le jeton n'est accepté que comme mot de passe HTTP Basic : aucun
+    /// `bearer_methods_supported` n'est annoncé.
+    fn discovery(&self, public_origin: &str) -> Option<ProtectedResourceMetadata> {
+        Some(ProtectedResourceMetadata {
+            resource: public_origin.to_string(),
+            authorization_servers: vec![self.cfg.issuer.clone()],
+            gitfacet_cli_client_id: self.cfg.cli_client_id.clone(),
+            gitfacet_cli_client_secret: self.cfg.cli_client_secret.clone(),
+        })
     }
 }
 
@@ -432,6 +448,38 @@ enum Fetch {
 }
 
 impl Oidc {
+    /// Configuration lue dans l'environnement (fermée par défaut) ; `PUBLIC_URL` est obligatoire
+    /// (la découverte n'annonce jamais une adresse tirée de l'en-tête `Host`, SEC-13).
+    pub fn from_env() -> Result<Oidc> {
+        let cfg = OidcConfig::from_env()?;
+        require_public_url()?;
+        Oidc::new(cfg)
+    }
+
+    /// Binaire SaaS : comme [`Oidc::from_env`], avec `allow_multi_org`.
+    pub fn from_env_multi_org() -> Result<Oidc> {
+        let cfg = OidcConfig::from_env_multi_org()?;
+        require_public_url()?;
+        Oidc::new(cfg)
+    }
+
+    pub fn config(&self) -> &OidcConfig {
+        &self.cfg
+    }
+
+    /// Premier chargement des clés au démarrage. Émetteur injoignable : nouvel essai à la
+    /// première requête (« indisponible » d'ici là). Émetteur incohérent : erreur (arrêt).
+    pub async fn preload(&self) -> Result<()> {
+        match self.refresh_keys().await {
+            Ok(()) => Ok(()),
+            Err(Fetch::Network(e)) => {
+                tracing::warn!("émetteur OIDC injoignable au démarrage : {e:#}");
+                Ok(())
+            }
+            Err(Fetch::Config(e)) => Err(e),
+        }
+    }
+
     pub fn new(cfg: OidcConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
@@ -449,11 +497,6 @@ impl Oidc {
             }),
             refresh: Mutex::new(()),
         })
-    }
-
-    #[cfg(test)]
-    pub fn cfg_for_tests(&self) -> OidcConfig {
-        self.cfg.clone()
     }
 
     async fn ready(&self) -> bool {
@@ -486,13 +529,13 @@ impl Oidc {
                     return Err(Fetch::Config(anyhow::anyhow!(
                         "configuration invalide : OIDC_ISSUER {} mais la découverte annonce {}",
                         self.cfg.issuer,
-                        crate::secret::loggable(&d.issuer, 200)
+                        loggable(&d.issuer, 200)
                     )));
                 }
                 if !d.jwks_uri.starts_with("https://") {
                     return Err(Fetch::Config(anyhow::anyhow!(
                         "configuration invalide : jwks_uri doit être en https : {}",
-                        crate::secret::loggable(&d.jwks_uri, 200)
+                        loggable(&d.jwks_uri, 200)
                     )));
                 }
                 d.jwks_uri
@@ -555,7 +598,7 @@ impl Oidc {
                 }
                 return Err(format!(
                     "clé {} inconnue, émetteur injoignable il y a moins de {JWKS_COOLDOWN:?}",
-                    crate::secret::loggable(kid, 200)
+                    loggable(kid, 200)
                 ));
             }
         }
@@ -578,16 +621,18 @@ impl Oidc {
         };
         let key = match self.key_for(&kid).await {
             Ok(Some(k)) => k,
-            Ok(None) => {
-                return Verdict::Refused(format!(
-                    "clé inconnue : {}",
-                    crate::secret::loggable(&kid, 200)
-                ))
-            }
+            Ok(None) => return Verdict::Refused(format!("clé inconnue : {}", loggable(&kid, 200))),
             Err(e) => return Verdict::Unavailable(e),
         };
         verify_with_key(&self.cfg, token, &key, now())
     }
+}
+
+fn require_public_url() -> Result<()> {
+    if std::env::var("PUBLIC_URL").map_or(true, |v| v.trim().is_empty()) {
+        bail!("configuration invalide : PUBLIC_URL est obligatoire avec IDENTITY_PROVIDER=oidc");
+    }
+    Ok(())
 }
 
 fn now() -> i64 {
@@ -624,9 +669,9 @@ pub fn verify_with_key(cfg: &OidcConfig, token: &str, key: &DecodingKey, now: i6
                 .map(|(_, d)| d.to_lowercase())
                 .unwrap_or_default();
             tracing::info!(
-                user = %id,
-                sub = %crate::secret::loggable(claims.sub.as_deref().unwrap_or(""), 200),
-                email_domain = %crate::secret::loggable(&email_domain, 200),
+                user = %id.person,
+                sub = %loggable(&id.external_subject, 200),
+                email_domain = %loggable(&email_domain, 200),
                 "identité vérifiée"
             );
             Verdict::Person(id)
@@ -665,6 +710,7 @@ mod tests {
             cli_client_secret: None,
             max_lifetime: DEFAULT_MAX_LIFETIME,
             allow_multi_org: false,
+            user_claim: None,
         }
     }
 
@@ -708,20 +754,26 @@ mod tests {
         c.as_object_mut().unwrap().remove(k);
         c
     }
+    fn alice() -> Verdict {
+        person("alice")
+    }
+    fn person(p: &str) -> Verdict {
+        Verdict::Person(AuthenticatedIdentity {
+            person: p.into(),
+            external_subject: "user_2abc".into(),
+        })
+    }
     fn refused(v: Verdict) -> bool {
         matches!(v, Verdict::Refused(_))
     }
 
     #[test]
     fn clerk_token_accepted() {
-        assert_eq!(check(base()), Verdict::Person("alice".into()));
-        assert_eq!(
-            check(with("email_verified", json!("true"))),
-            Verdict::Person("alice".into())
-        );
+        assert_eq!(check(base()), alice());
+        assert_eq!(check(with("email_verified", json!("true"))), alice());
         assert_eq!(
             check(with("aud", json!(["https://git.acme.test"]))),
-            Verdict::Person("alice".into())
+            alice()
         );
     }
 
@@ -765,7 +817,7 @@ mod tests {
     fn clerk_org_required() {
         let mut c = cfg();
         c.org_id = Some("org_1".into());
-        assert_eq!(check_with(&c, base()), Verdict::Person("alice".into()));
+        assert_eq!(check_with(&c, base()), alice());
         assert!(refused(check_with(&c, with("org_id", json!("org_2")))));
         assert!(refused(check_with(&c, without("org_id"))));
     }
@@ -846,10 +898,7 @@ mod tests {
     #[test]
     fn future_nbf_refused_and_extreme_dates_do_not_panic() {
         assert!(refused(check(with("nbf", json!(T0 + 3600)))));
-        assert_eq!(
-            check(with("nbf", json!(T0 + 60))),
-            Verdict::Person("alice".into())
-        );
+        assert_eq!(check(with("nbf", json!(T0 + 60))), alice());
         assert!(refused(check(with("exp", json!(i64::MAX)))));
         assert!(refused(check(with("iat", json!(i64::MIN)))));
         let mut c = base();
@@ -920,7 +969,7 @@ mod tests {
         c.org_domain = None;
         assert_eq!(
             check_with(&c, with("email", json!("Alice@ailleurs.test"))),
-            Verdict::Person("alice".into())
+            alice()
         );
         assert!(refused(check_with(
             &c,
@@ -943,7 +992,7 @@ mod tests {
         assert!(refused(check_with(&c, g.clone())));
         let mut ok = g;
         ok["hd"] = json!("acme.test");
-        assert_eq!(check_with(&c, ok), Verdict::Person("alice".into()));
+        assert_eq!(check_with(&c, ok), alice());
     }
 
     /// Oidc dont les clés ont été chargées à l'instant (`k1` = clé de test) ; émetteur injoignable.
@@ -999,7 +1048,7 @@ mod tests {
     #[test]
     fn max_lifetime_default_and_override() {
         // Par défaut 3 600 s (SEC-08) : 1 h accepté, au-delà refusé.
-        assert_eq!(check(base()), Verdict::Person("alice".into()));
+        assert_eq!(check(base()), alice());
         assert!(refused(check(with("exp", json!(T0 + 3_601)))));
 
         // Surcharge OIDC_MAX_LIFETIME_SECS=86400 (Clerk OAuth) : 24 h acceptées.
@@ -1011,10 +1060,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(long.max_lifetime, 86_400);
-        assert_eq!(
-            check_with(&long, with("exp", json!(T0 + 86_400))),
-            Verdict::Person("alice".into())
-        );
+        assert_eq!(check_with(&long, with("exp", json!(T0 + 86_400))), alice());
         assert!(refused(check_with(&long, with("exp", json!(T0 + 86_401)))));
 
         for bad in ["0", "-10", "abc"] {
@@ -1029,13 +1075,129 @@ mod tests {
                 "{bad}"
             );
         }
+    }
 
-        let err = ProviderConfig::from_lookup(lookup(&[
-            ("IDENTITY_PROVIDER", "dev"),
-            ("OIDC_MAX_LIFETIME_SECS", "3600"),
+    #[test]
+    fn external_subject_is_sub() {
+        match check(with("sub", json!("user_9xyz"))) {
+            Verdict::Person(id) => {
+                assert_eq!(id.person, "alice");
+                assert_eq!(id.external_subject, "user_9xyz");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn bad_sub_refused() {
+        assert!(refused(check(with("sub", json!("")))));
+        assert!(refused(check(with("sub", json!("user\n1")))));
+        assert!(refused(check(with("sub", json!("u".repeat(256))))));
+        assert!(refused(check(with("sub", json!(42)))));
+    }
+
+    fn claim_cfg(claim: Option<&str>, org_domain: Option<&str>) -> OidcConfig {
+        let mut vars = vec![
+            ("OIDC_ISSUER", ISS),
+            ("OIDC_AUDIENCES", "https://git.acme.test"),
+            ("OIDC_ORG_ID", "org_1"),
+        ];
+        if let Some(c) = claim {
+            vars.push(("OIDC_USER_CLAIM", c));
+        }
+        if let Some(d) = org_domain {
+            vars.push(("ORG_DOMAIN", d));
+        }
+        OidcConfig::from_lookup(lookup(&vars)).unwrap()
+    }
+
+    #[test]
+    fn user_claim_absent_or_email_gives_the_email_local_part() {
+        for claim in [None, Some("email")] {
+            let c = claim_cfg(claim, None);
+            assert_eq!(c.user_claim, None);
+            assert_eq!(check_with(&c, base()), alice());
+        }
+    }
+
+    #[test]
+    fn user_claim_preferred_username() {
+        let c = claim_cfg(Some("preferred_username"), None);
+        assert_eq!(c.user_claim.as_deref(), Some("preferred_username"));
+        let tok = with("preferred_username", json!("Bob.Martin"));
+        assert_eq!(check_with(&c, tok.clone()), person("bob.martin"));
+        // Sans ORG_DOMAIN, l'email n'est plus obligatoire.
+        let mut no_mail = tok.clone();
+        no_mail.as_object_mut().unwrap().remove("email");
+        no_mail.as_object_mut().unwrap().remove("email_verified");
+        assert_eq!(check_with(&c, no_mail.clone()), person("bob.martin"));
+        // Avec ORG_DOMAIN : l'email vérifié du domaine reste exigé.
+        let d = claim_cfg(Some("preferred_username"), Some("acme.test"));
+        assert_eq!(check_with(&d, tok), person("bob.martin"));
+        assert!(refused(check_with(&d, no_mail)));
+        // Revendication absente : refus.
+        assert!(refused(check_with(&c, base())));
+    }
+
+    #[test]
+    fn user_claim_value_must_be_a_person_id() {
+        let c = claim_cfg(Some("preferred_username"), None);
+        for bad in [
+            json!("agent-x"),
+            json!("élodie"),
+            json!(""),
+            json!("a b"),
+            json!(7),
+        ] {
+            assert!(
+                refused(check_with(&c, with("preferred_username", bad.clone()))),
+                "{bad}"
+            );
+        }
+        for bad in ["iss", "email_verified", "a b", ""] {
+            let r = OidcConfig::from_lookup(lookup(&[
+                ("OIDC_ISSUER", ISS),
+                ("OIDC_AUDIENCES", "x"),
+                ("OIDC_ORG_ID", "org_1"),
+                ("OIDC_USER_CLAIM", bad),
+            ]));
+            assert!(bad.is_empty() || r.is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn multi_org_is_programmatic_only() {
+        // Ni domaine ni organisation : refus par l'environnement, accepté par programme.
+        let vars = [("OIDC_ISSUER", ISS), ("OIDC_AUDIENCES", "x")];
+        assert!(OidcConfig::from_lookup(lookup(&vars)).is_err());
+        let c = OidcConfig::from_lookup_with(lookup(&vars), true).unwrap();
+        assert!(c.allow_multi_org);
+        // Une variable d'environnement ne l'active jamais.
+        let c = OidcConfig::from_lookup(lookup(&[
+            ("OIDC_ISSUER", ISS),
+            ("OIDC_AUDIENCES", "x"),
+            ("OIDC_ORG_ID", "org_1"),
+            ("OIDC_ALLOW_MULTI_ORG", "1"),
+            ("ALLOW_MULTI_ORG", "true"),
         ]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("OIDC_MAX_LIFETIME_SECS"), "{err}");
+        .unwrap();
+        assert!(!c.allow_multi_org);
+        // En multi-organisation, `org_id` du jeton n'est plus comparé.
+        let mut m = cfg();
+        m.org_id = Some("org_1".into());
+        m.allow_multi_org = true;
+        assert_eq!(check_with(&m, with("org_id", json!("org_2"))), alice());
+    }
+
+    #[test]
+    fn discovery_announces_issuer_and_cli_client() {
+        let mut c = cfg();
+        c.cli_client_id = Some("gfct-cli".into());
+        let o = Oidc::new(c).unwrap();
+        let d = o.discovery("https://git.acme.test").unwrap();
+        assert_eq!(d.resource, "https://git.acme.test");
+        assert_eq!(d.authorization_servers, vec![ISS.to_string()]);
+        assert_eq!(d.gitfacet_cli_client_id.as_deref(), Some("gfct-cli"));
+        assert_eq!(d.gitfacet_cli_client_secret, None);
     }
 }

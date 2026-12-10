@@ -1,0 +1,19 @@
+[package]
+name = "gitacl-josh-pool"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Réserve de processus josh-proxy, un par espace de travail (lot B)."
+
+[lib]
+name = "gitacl_josh_pool"
+
+[dependencies]
+gitacl-core = { path = "../../crates/core", version = "0.1.0" }
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "time", "fs", "net", "signal"] }
+tracing = "0.1"
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "time", "fs", "net", "signal"] }
