@@ -1,5 +1,7 @@
 # git-acl (GitFacet) documentation
 
+The repository membership model is defined by [ADR-013](adr/ADR-013-strict-member-directory.md).
+
 Documentation entry point. Three sources are authoritative, in this order:
 
 1. **Behavior**: canonical specifications [`openspec/specs/`](../openspec/specs/README.md).
