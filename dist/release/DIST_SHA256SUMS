@@ -1,5 +1,5 @@
 b0f66c69c09b1f771f70bec75427481e97d51346bab2fefaa46ca136b8dba7ec  ./.dockerignore
-965141671f7700d233c218513552b17f7076d67a879a29a553765d29b54c69be  ./DIST_MANIFEST.txt
+b7d09d559fb3c581bbb362e510ec94bb394c90f3d41e393c1a266905c45975f8  ./DIST_MANIFEST.txt
 a55d31209d6e5566aae0a50b8e203c3af4816696180bfac7c387979129342b12  ./Dockerfile
 1773530fb07021f1ca4a78a35c8374f2663578e445352dfcd86c7136b49129ab  ./README.md
 5d3b1caa9a5e807129455a7c250ba8fc3c45c01c7f348cd448540ff5021cd022  ./docker-compose.yml
@@ -72,8 +72,8 @@ d7e2323342f58242c0d76ab14c00736d949d793e5cb0b161799eb61948492765  ./server/modul
 c531db18983944d2f012af7635488e486c0d7b1eea86d49c14f8b7eed8c7eb92  ./server/modules/policy-josh/Cargo.toml
 bcae1fc079a94e6b1c3b984a7c0ed2362cb91fb0485805ffb4d3cbb55537d828  ./server/modules/policy-josh/src/lib.rs
 1a9ee50f2f46752c2fff100d5f9ec5488ca6ca0eabaf62053a9a6b7b968d3738  ./server/modules/tenant-saas/Cargo.toml
-8c27ee9a56d0c607389840eafa902623c5128556097360e3e5c2672e84934652  ./server/modules/tenant-saas/src/lib.rs
-8d822003bcb53f339bb65c7dc9825c40f78e4ad85de7453016828f11cb1a686c  ./server/modules/tenant-saas/src/tests.rs
+6839a39b3b662e210a0c395b8dde667bb35d526f10101de379f120cb3dc77732  ./server/modules/tenant-saas/src/lib.rs
+78f4d2544e2d9c6a7ed8c33e6432ad49039614f30ed0d7595d603f3769e98e7c  ./server/modules/tenant-saas/src/tests.rs
 5908f492165a4cf3bba127edf621d9956d877efa6e5d8651badc5f459946eb2a  ./server/modules/tenant-single/Cargo.toml
 360203233279ff1016280828686a5f9dc54dc090688a47538a57f847798b0b56  ./server/modules/tenant-single/src/lib.rs
 26511c70a505d527f12b3c7a102d5a1ac344ec90639851ec4a456aef7d394f5c  ./server/modules/upstream-github/Cargo.toml

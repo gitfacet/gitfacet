@@ -316,6 +316,52 @@ fn rfc3339_parser() {
     }
 }
 
+#[test]
+fn workspace_targets() {
+    let t = parse_target("Acme/gh/Acme-Inc/Handbook").unwrap();
+    assert_eq!(t.workspace.as_deref(), Some("acme"));
+    assert_eq!(t.repo, "acme-inc/handbook");
+    assert_eq!(t.key(), "acme/gh/acme-inc/handbook");
+    let legacy = parse_target("acme-inc/handbook").unwrap();
+    assert_eq!(legacy.workspace, None);
+    assert_eq!(legacy.key(), "acme-inc/handbook");
+    for bad in [
+        "acme/x/o/r",
+        "a/gh/o/r",
+        "-acme/gh/o/r",
+        "ac_me/gh/o/r",
+        "acme/gh/_o/r",
+        "acme/gh/o",
+        "a/b/c",
+    ] {
+        assert!(parse_target(bad).is_none(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn workspace_url_sends_the_workspace_and_checks_the_answer() {
+    let (fake, url) = start(200, grant_body("acme-inc/handbook", &in_hours(1))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let res = resolve(&r, "acme/gh/acme-inc/handbook", "user_2abc")
+        .await
+        .unwrap();
+    assert_eq!(res.tenant.repo, "acme-inc/handbook");
+    assert_eq!(
+        fake.inner.lock().unwrap().requests[0].1,
+        serde_json::json!({"user_id": "user_2abc", "workspace": "acme", "repo": "acme-inc/handbook", "refresh": false})
+    );
+    // The legacy form is a separate cache entry: it calls web again, without a workspace.
+    resolve(&r, "acme-inc/handbook", "user_2abc").await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        fake.inner.lock().unwrap().requests[1].1,
+        serde_json::json!({"user_id": "user_2abc", "repo": "acme-inc/handbook", "refresh": false})
+    );
+    // web answering for another workspace than the one asked is a fault, never a grant.
+    let other = resolve(&r, "globex/gh/acme-inc/handbook", "user_2abc").await;
+    assert!(matches!(other, Err(TenantError::Unavailable(_))));
+}
+
 // ------------------------------------------------------------------ réponses de web
 
 #[tokio::test]
@@ -477,7 +523,7 @@ async fn unavailable_503_timeout_unreadable_and_network_errors() {
 async fn non_conforming_repo_or_subject_is_unknown_without_network() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
     let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
-    for path in ["acme", "a/b/c", "_x/y", "a/b/c/d"] {
+    for path in ["acme", "a/b/c", "_x/y", "a/b/c/d", "acme/gh/x"] {
         assert!(
             matches!(resolve(&r, path, "user_1").await, Err(TenantError::Unknown)),
             "{path}"
