@@ -69,13 +69,13 @@ variable "oidc_issuer" {
 }
 
 variable "oidc_org_id" {
-  description = "Organisation Clerk autorisée (OIDC_ORG_ID). La passerelle refuse de démarrer sans OIDC_ORG_ID ni ORG_DOMAIN (SEC-02)."
+  description = "Optional Clerk organization identifier used as an identity-provider defense-in-depth filter (OIDC_ORG_ID). Repository membership is controlled by .org/users.yaml."
   type        = string
   default     = ""
 }
 
 variable "org_domain" {
-  description = "Domaine d'adresse électronique autorisé (ORG_DOMAIN), alternative à oidc_org_id (SEC-02)."
+  description = "Optional verified email domain used as an identity-provider defense-in-depth filter (ORG_DOMAIN). Repository membership is controlled by .org/users.yaml."
   type        = string
   default     = ""
 }

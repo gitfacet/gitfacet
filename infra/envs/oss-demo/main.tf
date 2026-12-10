@@ -17,7 +17,8 @@ module "clerk" {
 }
 
 locals {
-  # SEC-02 : la passerelle échoue au démarrage sans ORG_DOMAIN ni OIDC_ORG_ID.
+  # ORG_DOMAIN and OIDC_ORG_ID are optional IdP defense-in-depth filters per ADR-013.
+  # .org/users.yaml remains the strict repository membership allowlist.
   org_variables = merge(
     var.oidc_org_id == "" ? {} : { OIDC_ORG_ID = var.oidc_org_id },
     var.org_domain == "" ? {} : { ORG_DOMAIN = var.org_domain },
@@ -48,13 +49,6 @@ resource "railway_service" "gateway" {
   }, local.org_variables)
   # Posé une fois à la main dans Railway, jamais géré ici.
   preserve_variables = ["GITHUB_TOKEN"]
-}
-
-check "oidc_org_restriction" {
-  assert {
-    condition     = var.oidc_org_id != "" || var.org_domain != ""
-    error_message = "Ni oidc_org_id ni org_domain : la passerelle refusera de démarrer (SEC-02, fermée par défaut)."
-  }
 }
 
 resource "railway_custom_domain" "gateway" {
