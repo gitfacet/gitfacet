@@ -18,7 +18,7 @@ fi
 url=${url%/}
 timeout_s=${SMOKE_TIMEOUT:-600}
 interval=${SMOKE_INTERVAL:-15}
-repo_path=${SMOKE_REPO_PATH:-/}
+repo_path=${SMOKE_REPO_PATH:-/smoke-check/probe.git}
 curl_opts=(-sS --max-time 20 --proto '=https,http')
 
 attempt() {

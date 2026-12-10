@@ -320,7 +320,7 @@ where
         let lease = match self.gw.josh.lease(&resolution.tenant, op).await {
             Ok(l) => l,
             Err(JoshError::Busy) => {
-                tracing::warn!(tenant = %resolution.tenant.id, "josh occupé (entretien des paquets)");
+                tracing::warn!(tenant = %resolution.tenant.id, "josh occupé (réserve saturée ou entretien des paquets)");
                 return busy();
             }
             Err(JoshError::Unavailable(why)) => {
