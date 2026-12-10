@@ -2,10 +2,14 @@
 //! Implémente [`JoshRuntime`] sous le nom `pool`.
 //!
 //! - Lancement : `<JOSH_PROXY_BIN> --local <cache_dir>/<workspace_id> --remote <JOSH_REMOTE>
-//!   --port <base + emplacement> --gc --require-auth`, environnement vidé puis reconstruit
+//!   --port <port> --gc --require-auth`, environnement vidé puis reconstruit
 //!   (`PATH`, `HOME`, `RUST_LOG` et les réglages Git de durcissement), dans son propre groupe de
 //!   processus.
 //! - États d'un processus : `Démarrage → Prêt → Arrêt en cours → (emplacement libre)`.
+//! - Ports : chaque lancement prend le port libre suivant de la plage
+//!   `JOSH_POOL_BASE_PORT .. + PORT_SPAN`, en tournant. josh-proxy écoute sans SO_REUSEADDR :
+//!   le port d'un josh arrêté reste inutilisable une minute (connexions en TIME_WAIT), il ne
+//!   doit donc pas être repris aussitôt.
 //! - Au plus `JOSH_POOL_MAX_WORKERS` processus ; au-delà, le plus anciennement utilisé sans bail
 //!   est arrêté ; tous occupés : attente, puis [`JoshError::Busy`].
 //! - Arrêt sur inactivité (`JOSH_POOL_IDLE_SECS`) : le dossier reste sur disque.
@@ -38,7 +42,9 @@ pub const TRASH_PREFIX: &str = ".trash-";
 pub const IDLE_CHECK: Duration = Duration::from_secs(30);
 /// Intervalle de la tâche de nettoyage du disque.
 pub const DISK_CHECK: Duration = Duration::from_secs(60);
-/// Durée de mise de côté d'un emplacement dont le port est occupé.
+/// Taille de la plage de ports des josh-proxy (à partir de `JOSH_POOL_BASE_PORT`).
+pub const PORT_SPAN: u16 = 64;
+/// Durée de mise de côté d'un emplacement quand aucun port de la plage n'est libre.
 pub const BLOCKED_SLOT: Duration = Duration::from_secs(60);
 /// `PATH` de l'image josh si la passerelle n'en a pas.
 pub const DEFAULT_PATH: &str =
@@ -67,6 +73,8 @@ pub struct PoolConfig {
     pub idle: Duration,
     /// `JOSH_POOL_BASE_PORT` (défaut 18000).
     pub base_port: u16,
+    /// Nombre de ports de la plage, à partir de `base_port` ([`PORT_SPAN`]).
+    pub port_span: u16,
     /// `JOSH_POOL_DISK_HIGH_PCT` (défaut 80).
     pub disk_high_pct: u8,
     /// `JOSH_POOL_DISK_LOW_PCT` (défaut 60).
@@ -98,6 +106,7 @@ impl Default for PoolConfig {
             cache_dir: PathBuf::from("/cache/josh"),
             idle,
             base_port: 18000,
+            port_span: PORT_SPAN,
             disk_high_pct: 80,
             disk_low_pct: 60,
             disk_critical_pct: 95,
@@ -171,6 +180,7 @@ impl PoolConfig {
             cache_dir,
             idle,
             base_port,
+            port_span: PORT_SPAN,
             disk_high_pct: high,
             disk_low_pct: low,
             disk_critical_pct: critical,
@@ -281,7 +291,7 @@ enum Phase {
 enum Slot {
     Free,
     Used,
-    /// Port occupé par un autre programme : mis de côté jusqu'à cette date.
+    /// Aucun port libre dans la plage : mis de côté jusqu'à cette date.
     Blocked(Instant),
 }
 
@@ -301,6 +311,8 @@ struct Worker {
 struct State {
     workers: HashMap<String, Worker>,
     slots: Vec<Slot>,
+    /// Prochain port essayé, en décalage depuis `base_port` (rotation sur la plage).
+    next_port: u16,
     /// Espaces de travail dont le dossier est en cours de suppression.
     deleting: HashSet<String>,
 }
@@ -376,6 +388,7 @@ impl JoshPool {
             state: Mutex::new(State {
                 workers: HashMap::new(),
                 slots: vec![Slot::Free; cfg.max_workers],
+                next_port: 0,
                 deleting: HashSet::new(),
             }),
             cfg,
@@ -448,6 +461,9 @@ fn unix_now() -> u64 {
 }
 
 /// Port libre : personne n'y répond en local, et il peut être pris sur toutes les interfaces.
+/// Port utilisable par un nouveau josh-proxy : personne n'y écoute, et une écoute sans
+/// SO_REUSEADDR (comme celle de josh-proxy) y est possible, donc aucune connexion récente en
+/// TIME_WAIT.
 fn port_free(port: u16) -> bool {
     let local = SocketAddr::from(([127, 0, 0, 1], port));
     if TcpStream::connect_timeout(&local, Duration::from_millis(200)).is_ok() {
@@ -497,6 +513,22 @@ impl Inner {
     }
 
     /// Décision sous verrou, sans attente.
+    /// Port libre suivant de la plage, en tournant à partir du dernier port attribué ; jamais
+    /// celui d'un josh connu de la réserve.
+    fn pick_port(&self, st: &mut State) -> Option<u16> {
+        let span = self.cfg.port_span.max(1);
+        for k in 0..span {
+            let offset = (st.next_port + k) % span;
+            let port = self.cfg.base_port.saturating_add(offset);
+            if st.workers.values().any(|w| w.port == port) || !port_free(port) {
+                continue;
+            }
+            st.next_port = (offset + 1) % span;
+            return Some(port);
+        }
+        None
+    }
+
     fn decide(&self, id: &str, dir: &Path) -> Result<Action, JoshError> {
         let mut st = self.state.lock().unwrap();
         if st.deleting.contains(id) {
@@ -556,16 +588,16 @@ impl Inner {
             if !usable {
                 continue;
             }
-            let port = self.cfg.base_port + i as u16;
-            if !port_free(port) {
+            let Some(port) = self.pick_port(&mut st) else {
                 tracing::error!(
-                    port,
+                    base_port = self.cfg.base_port,
+                    span = self.cfg.port_span,
                     slot = i,
-                    "ALERTE réserve josh : port déjà occupé, emplacement mis de côté"
+                    "ALERTE réserve josh : aucun port libre dans la plage, emplacement mis de côté"
                 );
                 st.slots[i] = Slot::Blocked(now + BLOCKED_SLOT);
                 continue;
-            }
+            };
             let gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
             st.slots[i] = Slot::Used;
             st.workers.insert(

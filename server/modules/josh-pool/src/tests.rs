@@ -90,7 +90,8 @@ fn fixture(max_workers: usize) -> Fixture {
         max_workers,
         cache_dir: cache.clone(),
         idle: Duration::from_secs(600),
-        base_port: free_base(max_workers as u16 + 1),
+        base_port: free_base(8),
+        port_span: 8,
         spawn_timeout: Duration::from_secs(10),
         acquire_timeout: Duration::from_millis(400),
         stop_grace: Duration::from_secs(2),
@@ -607,6 +608,28 @@ async fn write_lease_holds_maintenance_and_triggers_maintain() {
     assert!(
         calls.contains("repack") && calls.contains("--cruft"),
         "{calls}"
+    );
+    pool.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_port_is_not_reused_at_once() {
+    // Un josh arrêté laisse son port en TIME_WAIT une minute : le suivant prend le port
+    // suivant de la plage, en tournant.
+    let f = fixture(1);
+    let pool = f.pool();
+    let mut seen = Vec::new();
+    for id in ["ws-a", "ws-b", "ws-a"] {
+        let l = pool.lease(&tenant(id), JoshOp::Read).await.unwrap();
+        seen.push(l.base_url.clone());
+        drop(l);
+    }
+    let base = f.cfg.base_port;
+    assert_eq!(
+        seen,
+        (0..3)
+            .map(|i| format!("http://127.0.0.1:{}", base + i))
+            .collect::<Vec<_>>()
     );
     pool.shutdown().await;
 }
