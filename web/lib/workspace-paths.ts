@@ -1,6 +1,7 @@
 // URLs and names of a workspace and its repositories.
 //
 //   /<workspace>                          workspace dashboard
+//   /<workspace>/settings[/team]          workspace settings (so "settings" can never be a repo name)
 //   /<workspace>/<repo>                   GitFacet repository (reserved; none exist yet)
 //   /<workspace>/gh/<gh_owner>/<gh_repo>  replica of a GitHub repository, named <workspace>/gh/<gh_owner>/<gh_repo>
 //
@@ -20,9 +21,33 @@ export function isReservedWorkspaceSlug(slug: string): boolean {
   return RESERVED_WORKSPACE_SLUGS.has(slug.toLowerCase());
 }
 
+export const SLUG_MIN = 2;
+export const SLUG_MAX = 39;
+
+export type SlugProblem = "too_short" | "too_long" | "invalid_chars" | "bad_edges" | "reserved";
+
+/**
+ * Why `slug` can't be a workspace URL, or `null` if it can. Lowercase letters, digits and single
+ * hyphens, 2 to 39 characters, starting and ending with a letter or digit. The gateway accepts
+ * the same set (`is_workspace_slug`), so a valid slug is always clonable.
+ */
+export function slugProblem(slug: string): SlugProblem | null {
+  if (slug.length < SLUG_MIN) return "too_short";
+  if (slug.length > SLUG_MAX) return "too_long";
+  if (!/^[a-z0-9-]+$/.test(slug)) return "invalid_chars";
+  if (slug.startsWith("-") || slug.endsWith("-") || slug.includes("--")) return "bad_edges";
+  if (isReservedWorkspaceSlug(slug)) return "reserved";
+  return null;
+}
+
 /** Dashboard of a workspace. */
 export function workspacePath(slug: string): string {
   return `/${encodeURIComponent(slug)}`;
+}
+
+/** Settings of a workspace (`section` is a sub-page, e.g. "team"). */
+export function workspaceSettingsPath(slug: string, section?: "team"): string {
+  return `${workspacePath(slug)}/settings${section ? `/${section}` : ""}`;
 }
 
 /** Display name of the replica of GitHub repository `owner/name` in a workspace. */

@@ -390,16 +390,19 @@ where
                 tracing::warn!(user = %name, %sub, "liaison en attente : ajoutez ce sub à {}", acl::USERS_PATH);
                 Ok(name)
             }
-            Ok(acl::Person::Unlisted(name)) => {
-                tracing::info!(user = %name, %sub, "personne absente de {} : droits de @all", acl::USERS_PATH);
-                Ok(name)
-            }
             Ok(p) => Ok(p.name().to_string()),
-            Err(acl::NameTaken(name)) => {
-                tracing::warn!(user = %name, %sub, "nom déjà attribué à une autre personne dans {}", acl::USERS_PATH);
+            Err(acl::DirectoryError::Unlisted) => {
+                tracing::warn!(user = %identity.person, %sub, path = acl::USERS_PATH, "access denied: account absent from directory");
                 Err(text(
                     StatusCode::FORBIDDEN,
-                    "git-acl : identité non reconnue : ce nom appartient à une autre personne",
+                    "git-acl: access denied: account not authorized for this repository",
+                ))
+            }
+            Err(acl::DirectoryError::NameTaken(name)) => {
+                tracing::warn!(user = %name, %sub, path = acl::USERS_PATH, "access denied: name already bound to another user");
+                Err(text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: access denied: account not authorized for this repository",
                 ))
             }
         }
@@ -1414,14 +1417,14 @@ mod tests {
         // Un autre compte dont le nom calculé est « etienne » : refusé, jamais les droits d'etienne.
         let (status, _, body) = go("etienne", "oidc:user_x:etienne@gmail.com").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(String::from_utf8_lossy(&body).contains("identité non reconnue"));
+        assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
         // Entrée sans sub : l'email vérifié lie claire (@rh), quel que soit son nom calculé.
         let (status, _, _) = go("cl", "oidc:user_c:claire@acme.test").await;
         assert_eq!(status, StatusCode::OK);
         // Inconnu de l'annuaire : seulement @all (rien ici).
         let (status, _, body) = go("zoe", "oidc:user_z:zoe@gmail.com").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(String::from_utf8_lossy(&body).contains("aucun accès"));
+        assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
     }
 
     #[tokio::test]

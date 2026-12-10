@@ -15,9 +15,6 @@ export async function AppHeader() {
         <Link href="/" className="text-muted-foreground hover:text-foreground">
           Repositories
         </Link>
-        <Link href="/team" className="text-muted-foreground hover:text-foreground">
-          Team
-        </Link>
         <Link href="/docs" className="text-muted-foreground hover:text-foreground">
           Docs
         </Link>

@@ -10,7 +10,7 @@ pub mod push_policy;
 mod resolve;
 
 pub use compile::{check as check_filter_path, CompileError, ACL_FILTER, ALL};
-pub use directory::{Claimed, NameTaken, Person};
+pub use directory::{Claimed, DirectoryError, Person};
 pub use model::{Acl, HistoryOnGrant, PermFile, PushMode, Role, Scope, UserEntry, ALL_GROUP};
 pub use parse::{
     is_valid_name, parse_permissions, permissions_dir, AclErrors, USERS_PATH, USERS_VERSION,

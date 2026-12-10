@@ -17,7 +17,8 @@ module "clerk" {
 }
 
 locals {
-  # SEC-02: gateway fails to start without ORG_DOMAIN or OIDC_ORG_ID.
+  # ORG_DOMAIN and OIDC_ORG_ID are optional IdP defense-in-depth filters per ADR-013.
+  # .org/users.yaml remains the strict repository membership allowlist.
   org_variables = merge(
     var.oidc_org_id == "" ? {} : { OIDC_ORG_ID = var.oidc_org_id },
     var.org_domain == "" ? {} : { ORG_DOMAIN = var.org_domain },
@@ -48,13 +49,6 @@ resource "railway_service" "gateway" {
   }, local.org_variables)
   # Set once manually in Railway, never managed here.
   preserve_variables = ["GITHUB_TOKEN"]
-}
-
-check "oidc_org_restriction" {
-  assert {
-    condition     = var.oidc_org_id != "" || var.org_domain != ""
-    error_message = "Neither oidc_org_id nor org_domain is set: the gateway will refuse to start (SEC-02, fail-closed)."
-  }
 }
 
 resource "railway_custom_domain" "gateway" {

@@ -1,6 +1,7 @@
 import "server-only";
 import { auth, clerkClient } from "@clerk/nextjs/server";
 import type { Member, TeamClient } from "@/lib/team";
+import type { OrgNamer } from "@/lib/workspace-settings";
 
 /** Toutes les organisations Clerk de l'utilisateur (pagination complète). */
 export async function listUserOrgIds(userId: string): Promise<string[]> {
@@ -24,6 +25,16 @@ export async function getOrg(orgId: string): Promise<{ slug: string | null; name
   const client = await clerkClient();
   const org = await client.organizations.getOrganization({ organizationId: orgId });
   return { slug: org.slug ?? null, name: org.name };
+}
+
+/** Renames the Clerk organization behind a workspace. */
+export function orgNamer(): OrgNamer {
+  return {
+    async rename(orgId, name) {
+      const client = await clerkClient();
+      await client.organizations.updateOrganization(orgId, { name });
+    },
+  };
 }
 
 /** Session de la requête courante, ou `null` sans utilisateur connecté. */

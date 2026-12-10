@@ -108,14 +108,14 @@ sc_T_JWT_10() {
 }
 sc_T_JWT_11() {
   jwt_up || return
-  local port; port="$(free_port)"
-  env -i PATH="$PATH" HOME="$HOME" IDENTITY_PROVIDER=oidc OIDC_ISSUER="$ISS" \
-    OIDC_CLI_CLIENT_ID=gfct-cli-test PUBLIC_URL=https://p.example.test SSL_CERT_FILE="$IDP_CA" \
-    GITACL_LISTEN="127.0.0.1:$port" GITACL_JOSH_URL="$JOSH" GITACL_REPO=private/depot \
-    GITACL_STATE_DIR="$WORK/state-j11" timeout 20 "$GW_BIN" >"$WORK/gateway-j11.log" 2>&1
-  local rc=$?
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then ok; else ko "started without ORG_DOMAIN or OIDC_ORG_ID (rc=$rc)"; fi
-  if grep -Eq "ORG_DOMAIN (or|ou) OIDC_ORG_ID" "$WORK/gateway-j11.log"; then ok; else ko "missing explicit message" "$(tail -3 "$WORK/gateway-j11.log")"; fi
+  sec_gateway j11 IDENTITY_PROVIDER=oidc OIDC_ISSUER="$ISS" OIDC_CLI_CLIENT_ID=gfct-cli-test \
+    OIDC_CLI_CLIENT_SECRET="$MARK_CLI" PUBLIC_URL=https://gateway.example.test SSL_CERT_FILE="$IDP_CA" || return
+  local base="http://127.0.0.1:$(cat "$WORK/port-j11")"
+  GW_BASE="$base" oidc_code "$(sign "$(claims 'email="alice@external.example"')")" >/dev/null
+  expect_code "declared user remains authorized" 200
+  GW_BASE="$base" oidc_code "$(sign "$(claims 'sub="user_stranger"' 'email="stranger@other.test"')")" >/dev/null
+  expect_code "unlisted user is denied" 403
+  sec_stop j11
 }
 sc_T_JWT_12() {
   jwt_up || return; local before

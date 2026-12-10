@@ -69,13 +69,13 @@ variable "oidc_issuer" {
 }
 
 variable "oidc_org_id" {
-  description = "Allowed Clerk organization (OIDC_ORG_ID). The gateway refuses to start without OIDC_ORG_ID or ORG_DOMAIN (SEC-02)."
+  description = "Optional Clerk organization identifier used as an identity-provider defense-in-depth filter (OIDC_ORG_ID). Repository membership is controlled by .org/users.yaml."
   type        = string
   default     = ""
 }
 
 variable "org_domain" {
-  description = "Allowed email domain (ORG_DOMAIN), alternative to oidc_org_id (SEC-02)."
+  description = "Optional verified email domain used as an identity-provider defense-in-depth filter (ORG_DOMAIN). Repository membership is controlled by .org/users.yaml."
   type        = string
   default     = ""
 }

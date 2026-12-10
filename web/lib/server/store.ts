@@ -73,6 +73,22 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       throw new Error("aucun slug libre pour l'espace de travail");
     },
 
+    async updateWorkspace(id, f) {
+      try {
+        const [r] = await q(
+          `UPDATE workspaces SET slug = COALESCE($2, slug), name = COALESCE($3, name), updated_at = now()
+            WHERE id = $1 RETURNING id, clerk_org_id, slug, name`,
+          [id, f.slug?.toLowerCase() ?? null, f.name ?? null],
+        );
+        if (!r) throw new Error("workspace not found");
+        return { ok: true, workspace: toWs(r) };
+      } catch (err) {
+        // 23505: unique_violation on workspaces.slug
+        if ((err as { code?: string }).code === "23505") return { ok: false, error: "slug_taken" };
+        throw err;
+      }
+    },
+
     async getInstallation(id) {
       const [r] = await q(`SELECT ${instCols} FROM github_installations WHERE installation_id = $1`, [id]);
       return r ? toInst(r) : null;
