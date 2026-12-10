@@ -1,5 +1,5 @@
 import "server-only";
-import { auth, clerkClient } from "@clerk/nextjs/server";
+import { auth, clerkClient, currentUser } from "@clerk/nextjs/server";
 import type { Member, TeamClient } from "@/lib/team";
 import type { OrgNamer } from "@/lib/workspace-settings";
 
@@ -42,6 +42,14 @@ export async function currentSession(): Promise<{ userId: string; orgId: string 
   const { userId, orgId, orgRole } = await auth();
   if (!userId) return null;
   return { userId, orgId: orgId ?? null, orgRole: orgRole ?? null };
+}
+
+/** The signed-in person's Clerk id and verified emails, or `null` without a session. */
+export async function currentIdentity(): Promise<{ sub: string; emails: string[] } | null> {
+  const user = await currentUser();
+  if (!user) return null;
+  const emails = user.emailAddresses.filter((e) => e.verification?.status === "verified").map((e) => e.emailAddress);
+  return { sub: user.id, emails };
 }
 
 // ---------------------------------------------------------------------------

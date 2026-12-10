@@ -13,6 +13,8 @@ import { workspaceAccess } from "@/lib/server/workspace";
 import { replicaName, workspacePath } from "@/lib/workspace-paths";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import Explorer from "@/app/explorer";
+import { directoryName } from "@/lib/acl";
+import { currentIdentity } from "@/lib/server/clerk";
 
 export const dynamic = "force-dynamic";
 
@@ -22,7 +24,7 @@ export default async function ReplicaPage({
   searchParams,
 }: {
   params: Promise<{ workspace: string; owner: string; repo: string }>;
-  searchParams: Promise<{ path?: string; as?: string }>;
+  searchParams: Promise<{ path?: string; as?: string; view?: string }>;
 }) {
   const [{ workspace: slug, owner, repo }, sp] = await Promise.all([params, searchParams]);
   const fullName = `${owner}/${repo}`.toLowerCase();
@@ -45,14 +47,20 @@ export default async function ReplicaPage({
     try {
       const token = await tokens().readToken(record);
       const [o, n] = record.githubRepo.split("/");
-      const data = await loadRepo({ apiUrl: githubApiUrl(), owner: o, name: n, branch: record.defaultBranch, token });
+      const [data, identity] = await Promise.all([
+        loadRepo({ apiUrl: githubApiUrl(), owner: o, name: n, branch: record.defaultBranch, token }),
+        currentIdentity(),
+      ]);
+      const me = identity ? directoryName(data.model.org, identity.sub, identity.emails) : null;
       explorer = (
         <Explorer
           model={data.model}
           sha={data.sha}
-          repo={{ owner: o, name: n, url: `${githubWebUrl()}/${record.githubRepo}`, rawBase: `/api/org/repos/${record.id}/raw` }}
+          repo={{ owner: o, name: n, url: `${githubWebUrl()}/${record.githubRepo}`, rawBase: `/api/org/repos/${record.id}/raw`, permissionsUrl: `/api/org/repos/${record.id}/permissions` }}
           initialPath={sp.path ?? ""}
           initialAs={sp.as ?? ""}
+          initialView={sp.view ?? ""}
+          currentUser={me ?? ""}
         />
       );
     } catch (err) {

@@ -1,6 +1,6 @@
 // Parsing YAML des fichiers .permissions et .org/ (serveur uniquement), avec numéros de ligne.
 import { LineCounter, parseDocument, isMap, isScalar, type YAMLMap } from "yaml";
-import type { GrantRule, PermFile, Role, Scope } from "./acl.ts";
+import type { DirectoryEntry, GrantRule, PermFile, Role, Scope } from "./acl.ts";
 
 const ROLES = new Set(["read", "write", "admin"]);
 
@@ -46,7 +46,7 @@ export function parsePermissions(dir: string, path: string, text: string): PermF
   const errors = doc.errors.map((e) => e.message);
   const root = isMap(doc.contents) ? doc.contents : null;
   const empty: Scope = { inherit: true, grants: [] };
-  if (!root) return { dir, path, version: 0, folder: empty, files: {}, errors: [...errors, "empty or invalid YAML document"] };
+  if (!root) return { dir, path, version: 0, folder: empty, files: {}, errors: [...errors, "empty or invalid YAML document"], text };
 
   const versionPair = findPair(root, "version");
   const version = versionPair && isScalar(versionPair.value) ? Number(versionPair.value.value) : 0;
@@ -68,12 +68,23 @@ export function parsePermissions(dir: string, path: string, text: string): PermF
       }
     }
   }
-  return { dir, path, version, folder, files, errors };
+  return { dir, path, version, folder, files, errors, text };
 }
 
 export function parseList(text: string, key: string): string[] {
   const value = parseDocument(text).toJS()?.[key];
   return Array.isArray(value) ? value.map(String) : [];
+}
+
+/** Entries of `.org/users.yaml` with the fields that bind a name to a signed-in identity. */
+export function parseDirectory(text: string): DirectoryEntry[] {
+  const users = parseDocument(text).toJS()?.users;
+  if (!users || typeof users !== "object") return [];
+  return Object.entries(users as Record<string, { sub?: unknown; email?: unknown } | null>).map(([name, e]) => ({
+    name,
+    sub: typeof e?.sub === "string" ? e.sub : undefined,
+    email: typeof e?.email === "string" ? e.email : undefined,
+  }));
 }
 
 /** Super-admins of `.org/users.yaml`: the entries with `admin: true`. */

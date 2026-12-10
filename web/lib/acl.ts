@@ -31,11 +31,31 @@ export interface PermFile {
   folder: Scope;
   files: Record<string, Scope>;
   errors: string[];
+  text?: string; // raw YAML source, shown as-is in the explorer
 }
 
 export interface Org {
   admins: string[];
   groups: Record<string, string[]>; // nom (sans @) → membres
+  directory?: DirectoryEntry[]; // .org/users.yaml entries, to recognize the signed-in person
+}
+
+export interface DirectoryEntry {
+  name: string;
+  sub?: string;
+  email?: string;
+}
+
+/**
+ * Name of the signed-in person in `.org/users.yaml`, with the gateway's rule: the entry bound to
+ * their `sub`, else an entry without `sub` whose email is one of their verified emails.
+ */
+export function directoryName(org: Org, sub: string, verifiedEmails: string[]): string | null {
+  const dir = org.directory ?? [];
+  const bySub = dir.find((e) => e.sub === sub);
+  if (bySub) return bySub.name;
+  const emails = new Set(verifiedEmails.map((e) => e.toLowerCase()));
+  return dir.find((e) => !e.sub && e.email && emails.has(e.email.toLowerCase()))?.name ?? null;
 }
 
 export type EntryType = "file" | "dir";

@@ -20,7 +20,7 @@ const headers = (token: string, accept = "application/vnd.github+json"): Headers
 const base = (s: RepoSource) =>
   `${s.apiUrl.replace(/\/+$/, "")}/repos/${encodeURIComponent(s.owner)}/${encodeURIComponent(s.name)}`;
 
-async function headSha(s: RepoSource): Promise<string> {
+export async function headSha(s: RepoSource): Promise<string> {
   const res = await fetch(`${base(s)}/commits/${encodeURIComponent(s.branch)}`, {
     headers: headers(s.token, "application/vnd.github.sha"),
     cache: "no-store",
@@ -62,4 +62,87 @@ export async function loadRepo(s: RepoSource): Promise<{ sha: string; model: Rep
     while (models.size > MODEL_CACHE_MAX) models.delete(models.keys().next().value as string);
   }
   return { sha, model };
+}
+
+/** GitHub refused or failed a write; `status` is 0 when GitHub couldn't be reached. */
+export class GitHubWriteError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "GitHubWriteError";
+    this.status = status;
+  }
+}
+
+async function gh<T>(s: RepoSource, path: string, init: { method: string; body?: unknown }): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${base(s)}${path}`, {
+      method: init.method,
+      headers: { ...headers(s.token), "Content-Type": "application/json" },
+      cache: "no-store",
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    });
+  } catch (err) {
+    throw new GitHubWriteError(0, `GitHub unreachable: ${(err as Error).message}`);
+  }
+  const body = (await res.json().catch(() => ({}))) as T & { message?: string };
+  if (!res.ok) throw new GitHubWriteError(res.status, body.message ?? `GitHub answered ${res.status}`);
+  return body;
+}
+
+/** GraphQL endpoint for the REST base: api.github.com/graphql, or <host>/api/graphql on GitHub Enterprise Server. */
+function graphqlUrl(apiUrl: string) {
+  const api = apiUrl.replace(/\/+$/, "");
+  return /\/api\/v3$/.test(api) ? api.replace(/\/v3$/, "/graphql") : `${api}/graphql`;
+}
+
+/**
+ * Creates (without moving any branch) a commit whose only parent is `parent` and which sets `path` to
+ * `text`. The commit is built on the exact state whose rights were checked.
+ */
+export async function createCommit(
+  s: RepoSource,
+  parent: string,
+  file: { path: string; text: string; message: string; author?: { name: string; email: string } },
+): Promise<{ sha: string; nodeId: string }> {
+  const parentCommit = await gh<{ tree: { sha: string } }>(s, `/git/commits/${parent}`, { method: "GET" });
+  const tree = await gh<{ sha: string }>(s, "/git/trees", {
+    method: "POST",
+    body: { base_tree: parentCommit.tree.sha, tree: [{ path: file.path, mode: "100644", type: "blob", content: file.text }] },
+  });
+  const commit = await gh<{ sha: string; node_id: string }>(s, "/git/commits", {
+    method: "POST",
+    body: { message: file.message, tree: tree.sha, parents: [parent], ...(file.author ? { author: file.author } : {}) },
+  });
+  return { sha: commit.sha, nodeId: commit.node_id };
+}
+
+/**
+ * Moves the branch from `before` to `after` only if it still points to `before`: a compare-and-swap,
+ * like `git push --force-with-lease=main:<before>` (GraphQL updateRefs with beforeOid).
+ */
+export async function compareAndSwapBranch(s: RepoSource, before: string, after: string): Promise<void> {
+  const repo = await gh<{ node_id: string }>(s, "", { method: "GET" });
+  let res: Response;
+  try {
+    res = await fetch(graphqlUrl(s.apiUrl), {
+      method: "POST",
+      headers: { ...headers(s.token), "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify({
+        query: "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }",
+        variables: { input: { repositoryId: repo.node_id, refUpdates: [{ name: `refs/heads/${s.branch}`, beforeOid: before, afterOid: after }] } },
+      }),
+    });
+  } catch (err) {
+    throw new GitHubWriteError(0, `GitHub unreachable: ${(err as Error).message}`);
+  }
+  const body = (await res.json().catch(() => ({}))) as { message?: string; errors?: { message?: string; type?: string }[] };
+  if (!res.ok) throw new GitHubWriteError(res.status, body.message ?? `GitHub answered ${res.status}`);
+  if (body.errors?.length) {
+    const msg = body.errors.map((e) => e.message ?? e.type ?? "").join("; ");
+    const status = body.errors.some((e) => e.type === "FORBIDDEN") ? 403 : body.errors.some((e) => e.type === "NOT_FOUND") ? 404 : 422;
+    throw new GitHubWriteError(status, msg || "updateRefs refused");
+  }
 }

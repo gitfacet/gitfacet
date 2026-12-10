@@ -4,7 +4,7 @@ import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { resolve, visibilityMap, knownUsers } from "./acl.ts";
+import { directoryName, resolve, visibilityMap, knownUsers } from "./acl.ts";
 import { buildModel } from "./model.ts";
 
 const ROOT = process.env.DEMO_REPO ?? "";
@@ -60,4 +60,20 @@ test("trace explain avec numéros de ligne", () => {
 });
 test("utilisateurs connus", () => {
   assert.deepEqual(knownUsers(model), ["alice", "bob", "carole", "claire", "etienne", "julien"]);
+});
+
+nodeTest("directoryName: sub binding first, then a pending email binding", () => {
+  const org = {
+    admins: [],
+    groups: {},
+    directory: [
+      { name: "etienne", sub: "user_1" },
+      { name: "alice", email: "Alice@acme.test" },
+      { name: "bob", sub: "user_2", email: "bob@acme.test" },
+    ],
+  };
+  assert.equal(directoryName(org, "user_1", []), "etienne");
+  assert.equal(directoryName(org, "user_9", ["alice@acme.test"]), "alice");
+  // An entry already bound to a sub is never claimed by email.
+  assert.equal(directoryName(org, "user_9", ["bob@acme.test"]), null);
 });

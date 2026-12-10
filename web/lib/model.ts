@@ -2,7 +2,7 @@
 // et d'une fonction de lecture : GitHub en production, le disque dans les tests.
 import type { Entry, PermFile, RepoModel } from "./acl.ts";
 import { parentDir } from "./acl.ts";
-import { parseAdmins, parseList, parsePermissions } from "./parse.ts";
+import { parseAdmins, parseDirectory, parseList, parsePermissions } from "./parse.ts";
 
 export async function buildModel(entries: Entry[], read: (path: string) => Promise<string>): Promise<RepoModel> {
   const all: Entry[] = [{ path: "", type: "dir" }, ...entries.filter((e) => e.path !== "")];
@@ -37,5 +37,5 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
     groups[p.replace(/^\.org\/groups\//, "").replace(/\.ya?ml$/, "")] = parseList(groupTexts[i], "members");
   });
 
-  return { entries: all, perms, org: { admins: parseAdmins(usersText), groups } };
+  return { entries: all, perms, org: { admins: parseAdmins(usersText), groups, directory: parseDirectory(usersText) } };
 }
