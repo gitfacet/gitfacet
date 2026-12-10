@@ -35,5 +35,5 @@ attempt collision rh/confidentiel denied-collision HEAD:main
 attempt branch users/bob/notes.md denied-branch HEAD:refs/heads/hack
 check assert_upstream_head_equals "$BASE_SHA"
 check assert_upstream_only_main
-report_verdict "quatre pushes refusés sans fuite" "HEAD inchangé, seule branche main"
+report_verdict "four pushes denied without leak" "HEAD unchanged, only main branch"
 (( failures == 0 ))

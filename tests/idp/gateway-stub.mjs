@@ -1,6 +1,6 @@
-// Ebauche de passerelle Git : exige un jeton d'identite comme mot de passe HTTP (Basic),
-// le passe au verificateur de reference, puis sert le depot avec `git http-backend`.
-// Elle montre le parcours « git en ligne de commande » de bout en bout ; pas de filtrage.
+// Minimal Git gateway stub: requires an identity token as HTTP Basic password,
+// passes it to the reference verifier, then serves the repo with `git http-backend`.
+// Demonstrates the end-to-end "git CLI" flow; performs no filtering.
 
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -12,17 +12,17 @@ export async function startGatewayStub({ verifier, projectRoot }) {
   const server = http.createServer(async (req, res) => {
     const deny = (why) => {
       res.writeHead(401, { 'www-authenticate': 'Basic realm="git-acl"', 'content-type': 'text/plain' });
-      res.end(`refuse: ${why}\n`);
+      res.end(`denied: ${why}\n`);
     };
     const auth = req.headers.authorization ?? '';
-    if (!auth.startsWith('Basic ')) return deny('identifiants absents');
+    if (!auth.startsWith('Basic ')) return deny('missing credentials');
     const decoded = Buffer.from(auth.slice(6), 'base64').toString();
-    const token = decoded.slice(decoded.indexOf(':') + 1); // le nom d'utilisateur est ignore
+    const token = decoded.slice(decoded.indexOf(':') + 1); // username is ignored
     let who;
     try {
       who = await verifier.verify(token);
     } catch (e) {
-      return deny(e.code ?? 'erreur');
+      return deny(e.code ?? 'error');
     }
 
     const url = new URL(req.url, 'http://stub');

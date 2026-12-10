@@ -1,115 +1,111 @@
-# Banc de test phase 0 — hypothèses josh
+# Phase 0 Test Harness — josh Assumptions
 
-Vérifie, sur un vrai `josh-proxy`, les hypothèses dont dépend git-acl : vue filtrée,
-push à travers une vue, coupure dans le temps (`birth_commit`), révocation, stabilité
-des identifiants, jeton de service, objets cachés demandés par identifiant.
+Verifies, against a real `josh-proxy`, the assumptions git-acl relies on: filtered view,
+pushing through a view, time cutoff (`birth_commit`), revocation, commit ID stability,
+service token, and direct requests for hidden objects by SHA.
 
-## Prérequis
+## Prerequisites
 
-- `bash` (3.2 suffit), `git`, `docker` avec `docker compose`.
-- Aucun port fixe : Docker choisit des ports libres, liés à `127.0.0.1`.
-- Tout tourne dans le projet compose `gitacl-phase0`, détruit à la fin (conteneurs,
-  volumes, réseau). Les dépôts de test sont créés dans un dossier temporaire.
+- `bash` (3.2 is sufficient), `git`, `docker` with `docker compose`.
+- No fixed ports: Docker picks free ports bound to `127.0.0.1`.
+- Everything runs in the `gitacl-phase0` compose project and is torn down on exit
+  (containers, volumes, network). Test repositories are created in a temporary directory.
 
-## Lancer
-
-```bash
-tests/phase0/run.sh            # tous les scénarios, tableau final, code de sortie
-tests/phase0/run.sh 06 07      # seulement les scénarios 06 et 07
-tests/phase0/scenarios/06-octroi-coupure-temps.sh   # un scénario seul (démarre et détruit son environnement)
-```
-
-Code de sortie : `0` si toutes les propriétés DOIT TENIR tiennent, `1` sinon, `3` si
-l'environnement ne démarre pas. Avec `STRICT_OBSERVATIONS=1`, un écart d'observation
-donne `4`.
-
-## DOIT TENIR et OBSERVATION
-
-- **DOIT TENIR** : propriété sans laquelle le produit n'existe pas (aucune fuite de
-  contenu, push au bon endroit, avance rapide après octroi…). Un échec rend le code
-  de sortie non nul.
-- **OBSERVATION** : comportement de josh consigné tel qu'il a été constaté (ex. : un
-  push hors vue est ignoré en silence). Chaque observation compare le constat à la
-  valeur consignée : `conforme` ou `ÉCART`. Un écart ne fait pas échouer l'ensemble,
-  il signale que josh a changé de comportement, typiquement après une montée de version.
-
-## Version de josh
-
-Épinglée dans `versions.env` : `JOSH_TAG` (étiquette de l'image
-`joshproject/josh-proxy`) et `JOSH_DIGEST` (empreinte de l'index multi-architecture).
-Pour changer de version :
+## Running
 
 ```bash
-docker buildx imagetools inspect joshproject/josh-proxy:<tag>   # ligne « Digest: »
+tests/phase0/run.sh            # all scenarios, summary table, exit code
+tests/phase0/run.sh 06 07      # only scenarios 06 and 07
+tests/phase0/scenarios/06-octroi-coupure-temps.sh   # single scenario (starts and tears down its own env)
 ```
 
-puis remplacer les deux valeurs dans `versions.env`. Pour un essai ponctuel sans
-modifier le fichier :
+Exit code: `0` if all MUST HOLD properties pass, `1` otherwise, `3` if the environment
+fails to start. With `STRICT_OBSERVATIONS=1`, an observation mismatch returns `4`.
+
+## MUST HOLD and OBSERVATION
+
+- **MUST HOLD**: property without which the product cannot exist (no content leak, push
+  lands at the right path, fast-forward after grant, etc.). A failure yields a non-zero
+  exit code.
+- **OBSERVATION**: josh behavior recorded as observed (e.g., an out-of-view push is
+  silently ignored). Each observation compares observed vs recorded value: `match` or
+  `DIFF`. A diff does not fail the suite; it flags that josh changed behavior, typically
+  after an upgrade.
+
+## josh Version
+
+Pinned in `versions.env`: `JOSH_TAG` (`joshproject/josh-proxy` image tag) and
+`JOSH_DIGEST` (multi-arch index digest). To upgrade:
 
 ```bash
-JOSH_TAG=<tag> JOSH_DIGEST=sha256:<empreinte> tests/phase0/run.sh
+docker buildx imagetools inspect joshproject/josh-proxy:<tag>   # "Digest:" line
 ```
 
-Les autres images (serveur Git amont construit sur Alpine, passerelle nginx) sont
-épinglées dans le même fichier. Si Alpine retire un jour les versions de paquets
-épinglées (`APK_GIT`, `APK_LIGHTTPD`), la construction du serveur amont échoue :
-mettre à jour ces deux valeurs.
+then update both values in `versions.env`. For a one-off test without modifying the file:
 
-## Ce que contient l'environnement
+```bash
+JOSH_TAG=<tag> JOSH_DIGEST=sha256:<digest> tests/phase0/run.sh
+```
 
-| Service | Rôle |
+Other images (upstream Git server built on Alpine, nginx gateway) are pinned in the same
+file. If Alpine eventually removes the pinned package versions (`APK_GIT`, `APK_LIGHTTPD`),
+building the upstream server fails: update those two values.
+
+## Environment Services
+
+| Service | Role |
 |---|---|
-| `upstream` | Serveur Git amont : `git http-backend` derrière lighttpd. `/git/…` ouvert, `/private/…` protégé par le mot de passe du compte `svc`. |
-| `josh` | `josh-proxy` **durci** : les variables `GIT_CONFIG_*` interdisent de demander un objet qui n'est pas une tête de la vue (voir scénario 12). Utilisé par tous les scénarios. |
-| `josh-vanilla` | `josh-proxy` tel que livré, seulement pour comparaison dans le scénario 12. |
-| `gateway` | Passerelle nginx de démonstration (scénario 10) : authentifie, impose le filtre, remplace l'identifiant par le jeton de service. |
+| `upstream` | Upstream Git server: `git http-backend` behind lighttpd. `/git/...` open, `/private/...` password-protected for service account `svc`. |
+| `josh` | **Hardened** `josh-proxy`: `GIT_CONFIG_*` variables forbid requesting any object that is not a view tip (see scenario 12). Used by all scenarios. |
+| `josh-vanilla` | Stock `josh-proxy`, only for comparison in scenario 12. |
+| `gateway` | Demo nginx gateway (scenario 10): authenticates, enforces the filter, replaces user credentials with the service token. |
 
-## Scénarios
+## Scenarios
 
-| N° | Vérifie |
+| # | Verifies |
 |---|---|
-| 01 | Une vue `::rh/` ne contient aucun objet d'un autre dossier (contenu, nom, message). |
-| 02 | Deux vues composées de plusieurs chemins, avec exclusion d'un sous-chemin. |
-| 03 | Messages de commit : commit entièrement caché, commit mixte. |
-| 04 | Push depuis une vue : bon chemin, reste intact, pas de divergence. |
-| 05 | Push vers un chemin caché : l'amont n'est jamais modifié. |
-| 06 | Droit accordé en cours de route : coupure dans le temps, avance rapide, deux octrois successifs. |
-| 07 | Push à travers une vue coupée dans le temps. |
-| 08 | Révocation : clone neuf propre, comportement d'un clone existant. |
-| 09 | Mêmes identifiants de commit, y compris après redémarrage à vide de josh. |
-| 10 | Passerelle et jeton de service vers un amont protégé. |
-| 11 | Temps du premier clone après démarrage à vide (~50 Mo). Mesure seulement. |
-| 12 | Demande directe d'un objet caché par son identifiant. |
-| 13 | Période sans aucun accès (`:rev(<G:empty,…)`), vue entièrement vide, droit retiré puis redonné. |
-| 14 | « Tout sauf certains dossiers » (`:exclude[…]` seul), aussi combiné à la coupure dans le temps. |
-| 15 | Dossier ouvert dans un dossier fermé, et exclusion puis ré-inclusion imbriquée. |
-| 16 | Branches et étiquettes : toutes servies (filtrées) à travers une vue, fuite par une autre branche avec la coupure dans le temps, URL `@refs/heads/main`, push vers une autre branche. |
-| 17 | Noms piégés poussés : fichier au nom d'un dossier caché (**écrase le dossier** avec `:exclude[::x/]`, pas avec `:exclude[::x]`), casse, lien symbolique, sous-module. |
-| 18 | Vue épinglée sur un commit amont (`…git@<commit><filtre>.git`), push épinglé refusé si l'amont a bougé, amont avancé et conflit, `-o force`. |
-| 19 | Limite des 32 paquets : reproduction, regroupement à chaud, redémarrage du conteneur (~30 s). |
-| 20 | Formes de 14 et 15 avec les chemins cachés sans barre finale (mêmes vues, voisin au nom proche, fichier poussé au nom d'un dossier caché, aussi avec une inclusion sans barre finale) ; adresse épinglée combinée à la coupure dans le temps (clone, avance rapide, push accepté ou refusé, nom de référence annoncé). |
-| 21 | Fichier déplacé d'un dossier ouvert vers un dossier fermé : `:rev(<C:exclude[…,::ancien/chemin],_:exclude[…])` efface ses anciennes versions pour qui ne lit pas la destination, borné dans le temps ; push, ancien clone, combinaison avec un autre octroi (ordre des bornes), deux fichiers à deux commits, dossier masqué fichier par fichier depuis la sortie de la commande de détection (fichier supprimé avant le déplacement resté visible), vue d'agent composée, `git mv` poussé à travers josh (renommage exact seul dans l'amont), réorganisation interne à un dossier caché sans effet sur l'identifiant de tête ; commande de détection des renommages exacts, insensible à `diff.renameLimit`. |
-| 22 | Coût d'une restriction de dossier pour les copies existantes (~47 Mio, soit environ 50 Mo, 250 commits, dossier de ~10 % puis ~90 % du contenu) : temps, octets reçus, identifiants réécrits, réalignement (`pull --rebase`, `git pull` sans option avec et sans `pull.rebase true`, `rebase --onto`, correctif), nettoyage du disque. Mesure seulement. |
+| 01 | A `::rh/` view contains zero objects from any other directory (content, name, commit message). |
+| 02 | Two multi-path views, including excluding a subpath. |
+| 03 | Commit messages: fully hidden commit, mixed commit. |
+| 04 | Push from a view: right path, rest untouched, no divergence. |
+| 05 | Push to a hidden path: upstream is never modified. |
+| 06 | Access granted mid-history: time cutoff, fast-forward, two successive grants. |
+| 07 | Push through a time-cut view. |
+| 08 | Revocation: clean fresh clone, behavior of an existing clone. |
+| 09 | Stable commit IDs, including after a clean josh restart. |
+| 10 | Gateway and service token in front of a protected upstream. |
+| 11 | First-clone latency after cold start (~50 MB). Measurement only. |
+| 12 | Direct request for a hidden object by SHA. |
+| 13 | Zero-access period (`:rev(<G:empty,...)`), completely empty view, access revoked then re-granted. |
+| 14 | "Everything except certain directories" (`:exclude[...]` alone), also combined with time cutoff. |
+| 15 | Open directory inside a closed directory, and nested exclude then re-include. |
+| 16 | Branches and tags: all served (filtered) through a view, leak via another branch with time cutoff, `@refs/heads/main` URL, push to another branch. |
+| 17 | Trap filenames pushed: file named after a hidden directory (**overwrites the directory** with `:exclude[::x/]`, not with `:exclude[::x]`), case, symlink, submodule. |
+| 18 | View pinned to an upstream commit (`...git@<commit><filter>.git`), pinned push denied if upstream moved, advanced upstream and conflict, `-o force`. |
+| 19 | 32-packfile limit: reproduction, live repack, container restart (~30s). |
+| 20 | Forms from 14 and 15 with slashless hidden paths (same views, similarly named sibling, file pushed with hidden directory name, also with slashless include); pinned URL combined with time cutoff (clone, fast-forward, accepted/denied push, advertised ref name). |
+| 21 | File moved from an open directory to a closed directory: `:rev(<C:exclude[...,::old/path],_:exclude[...])` erases its prior versions for users who cannot read the destination, bounded in time; push, existing clone, combined with another grant (boundary order), two files in two commits, directory masked file by file from detection command output (file deleted before move stays visible), composite agent view, `git mv` pushed through josh (exact rename only upstream), reorganization inside a hidden directory with no effect on tip ID; exact rename detection command insensitive to `diff.renameLimit`. |
+| 22 | Cost of restricting a directory for existing clones (~47 MiB / ~50 MB, 250 commits, ~10% then ~90% content folder): latency, bytes received, rewritten IDs, realignment (`pull --rebase`, plain `git pull` with and without `pull.rebase true`, `rebase --onto`, patch), disk cleanup. Measurement only. |
 
-Les scénarios 16 à 22 commencent par un redémarrage à vide de josh, pour garder de la
-marge sous la limite de paquets ci-dessous.
+Scenarios 16 through 22 start with a clean josh restart to stay well below the packfile
+limit described below.
 
-## Limite connue : nombre de paquets dans josh
+## Known Limit: Packfile Count in josh
 
-Chaque clone et chaque push ajoutent un fichier de paquet (`.pack`) dans le dépôt
-interne de josh (`/data/git/overlay`) : un par clone, deux par push. Au-delà de 32
-paquets, **tout push** à travers josh échoue (`remote: … The slotmap turned out to be
-too small with 32 entries`, push refusé « hook declined »), **alors que le commit est
-déjà arrivé dans l'amont** ; les clones continuent de marcher. Scénario 19.
+Every clone and every push adds packfile(s) (`.pack`) to josh's internal repository
+(`/data/git/overlay`): one per clone, two per push. Past 32 packfiles, **every push**
+through josh fails (`remote: ... The slotmap turned out to be too small with 32 entries`,
+push rejected "hook declined"), **even though the commit already reached upstream**;
+clones keep working. Scenario 19.
 
-- `--gc` (déjà passé par l'image) regroupe au démarrage puis toutes les 60 minutes
-  seulement : environ 16 pushs suffisent à dépasser la limite entre deux passages.
-- Remède vérifié, sans arrêt de josh et sans changer les identifiants des vues, lancé
-  en utilisateur `git` dans le conteneur :
+- `--gc` (already passed by the image) repacks at startup and every 60 minutes only:
+  roughly 16 pushes are enough to hit the limit between runs.
+- Verified fix, without stopping josh and without changing view commit IDs, run as user
+  `git` inside the container:
   `GIT_ALTERNATE_OBJECT_DIRECTORIES=/data/git/mirror/objects git -C /data/git/overlay repack -d -n -l --cruft --no-write-bitmap-index`
-  (la commande de `--gc`, plus le miroir déclaré comme réserve d'objets ; sans cette
-  variable, un regroupement pendant une requête échoue parfois, sans dégât). Ne jamais lancer
-  `git repack -a -d` sans `--cruft` : le dépôt interne n'a aucune branche, ses objets
-  sont supprimés et josh ne sert plus rien.
-- Redémarrer le conteneur (sans effacer `/data`) remet aussi à 1 paquet. Redémarrer
-  seulement le processus `josh-proxy` arrête tout le conteneur (superviseur s6).
+  (the `--gc` command, plus the mirror declared as alternate object store; without this
+  variable, repacking during an in-flight request occasionally fails without damage).
+  Never run `git repack -a -d` without `--cruft`: the internal repo has no branches, so
+  its objects get deleted and josh stops serving.
+- Restarting the container (without wiping `/data`) also resets to 1 packfile. Restarting
+  only the `josh-proxy` process stops the whole container (s6 supervisor).

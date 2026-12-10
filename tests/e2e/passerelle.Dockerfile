@@ -1,5 +1,5 @@
-# Image de la passerelle Rust (server/), construite telle quelle pour le banc e2e.
-# Contexte de construction : server/ (voir compose.yaml). Aucun fichier de server/ n'est modifié.
+# Rust gateway image (server/), built as-is for the e2e harness.
+# Build context: server/ (see compose.yaml). No file in server/ is modified.
 ARG RUST_TAG
 ARG RUST_DIGEST
 ARG ALPINE_DIGEST
@@ -10,8 +10,8 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p git-acl-gateway
 
-# Exécution : la passerelle appelle le programme git (chargement des règles), d'où git,
-# à la même version que le serveur amont du banc.
+# Runtime: the gateway invokes git (to load permission rules), hence git is installed
+# at the same version as the harness upstream server.
 FROM alpine@${ALPINE_DIGEST}
 ARG APK_GIT
 RUN apk add --no-cache "git=${APK_GIT}"

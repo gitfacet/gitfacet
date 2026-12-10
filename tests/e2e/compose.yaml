@@ -1,9 +1,9 @@
-# Banc de bout en bout : client git → passerelle Rust (server/) → josh-proxy durci → amont.
-# Lancé par lib/e2e.sh avec :
+# End-to-end harness: git client -> Rust gateway (server/) -> hardened josh-proxy -> upstream.
+# Launched by lib/e2e.sh with:
 #   docker compose -p gitacl-e2e --env-file ../phase0/versions.env --env-file versions.env
-# Identité : fournisseur OpenID Connect simulé (service idp, jetons fabriqués par lib/e2e.sh).
-# Seules les passerelles publient un port (127.0.0.1, numéro choisi par Docker) : josh-proxy
-# et l'amont ne sont joignables que sur le réseau interne du projet.
+# Identity: simulated OpenID Connect provider (idp service, tokens minted by lib/e2e.sh).
+# Only the gateways publish a port (127.0.0.1, Docker-assigned): josh-proxy and upstream
+# are only reachable on the project's internal network.
 name: gitacl-e2e
 
 x-josh-image: &josh-image joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
@@ -17,14 +17,14 @@ x-passerelle: &passerelle
       ALPINE_DIGEST: ${ALPINE_DIGEST}
       APK_GIT: ${APK_GIT}
   image: ${GITACL_E2E_PROJECT:-gitacl-e2e}-passerelle:local
-  # Le fournisseur simulé (certificat et clés) est lu dans IDP_DIR ; la passerelle fait
-  # confiance à son autorité de test par SSL_CERT_FILE.
+  # The simulated provider (cert and keys) is read from IDP_DIR; the gateway trusts
+  # its test CA via SSL_CERT_FILE.
   volumes:
     - ${IDP_DIR:-./.work/idp}:/idp:ro
 
 services:
-  # Même serveur Git amont que tests/phase0 (git http-backend derrière lighttpd).
-  # Dépôt servi : /private/depot.git, protégé par le compte de service svc.
+  # Same upstream Git server as tests/phase0 (git http-backend behind lighttpd).
+  # Repository served: /private/depot.git, protected by the svc service account.
   upstream:
     build:
       context: ../phase0/upstream
@@ -32,11 +32,11 @@ services:
         ALPINE_DIGEST: ${ALPINE_DIGEST}
         APK_GIT: ${APK_GIT}
         APK_LIGHTTPD: ${APK_LIGHTTPD}
-    # Image propre au projet : un autre banc qui la reconstruit ne recrée pas notre amont.
+    # Project-scoped image: another harness rebuilding it won't recreate our upstream.
     image: ${GITACL_E2E_PROJECT:-gitacl-e2e}-upstream:local
 
-  # josh-proxy durci, réglages identiques à tests/phase0 (voir son compose.yaml) et au mode
-  # d'emploi de server/ ; la passerelle vérifie ce durcissement au démarrage.
+  # Hardened josh-proxy, same settings as tests/phase0 (see its compose.yaml) and the
+  # server/ guide; the gateway verifies this hardening on startup.
   josh:
     image: *josh-image
     environment:
@@ -52,8 +52,8 @@ services:
     depends_on:
       - upstream
 
-  # Fournisseur d'identité simulé : lighttpd en https sert le document de découverte et les
-  # clés publiques écrits par idp_files (lib/e2e.sh). Même image que l'amont.
+  # Simulated identity provider: lighttpd over HTTPS serves the discovery document and
+  # public keys written by idp_files (lib/e2e.sh). Same image as upstream.
   idp:
     build:
       context: ../phase0/upstream
@@ -68,8 +68,8 @@ services:
     depends_on:
       - upstream
 
-  # Passerelle de server/, réglages par défaut sauf le dépôt, le jeton de service et
-  # l'émetteur d'identité (fournisseur simulé).
+  # Gateway from server/, default settings except repo, service token, and
+  # identity issuer (simulated provider).
   passerelle:
     <<: *passerelle
     environment:
@@ -83,12 +83,12 @@ services:
       GITACL_JOSH_URL: http://josh:8000
       GITACL_UPSTREAM_USER: svc
       GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
-      # PUBLIC_URL obligatoire en OIDC (SEC-13) ; adresse vue depuis le réseau du banc.
+      # PUBLIC_URL required in OIDC mode (SEC-13); address as seen from the harness network.
       PUBLIC_URL: http://passerelle:8080
-      # Passerelle en conteneur : écoute hors boucle locale admise si un scénario la passe en
+      # Containerized gateway: allow non-loopback bind if a scenario switches it to
       # IDENTITY_PROVIDER=dev (SEC-19).
       GITACL_DEV_ALLOW_REMOTE: "1"
-      # Le filtre n'est journalisé en clair qu'au niveau debug (SEC-25) ; lu par last_filter.
+      # Plain filter is only logged at debug level (SEC-25); read by last_filter.
       RUST_LOG: info,gitacl_gateway=debug
       NO_COLOR: "1"
     ports:
@@ -97,8 +97,8 @@ services:
       - josh
       - idp
 
-  # Comparaison seulement (scénario 09) : la même passerelle devant josh-proxy tel que livré,
-  # sans les trois réglages. Elle doit refuser de démarrer (code 2) dès que le dépôt existe.
+  # Comparison only (scenario 09): same gateway in front of stock josh-proxy without the
+  # three hardening settings. It must refuse to start (exit code 2) once the repo exists.
   josh-vanilla:
     image: *josh-image
     environment:
@@ -119,12 +119,12 @@ services:
       GITACL_JOSH_URL: http://josh-vanilla:8000
       GITACL_UPSTREAM_USER: svc
       GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
-      # PUBLIC_URL obligatoire en OIDC (SEC-13) ; adresse vue depuis le réseau du banc.
+      # PUBLIC_URL required in OIDC mode (SEC-13); address as seen from the harness network.
       PUBLIC_URL: http://passerelle:8080
-      # Passerelle en conteneur : écoute hors boucle locale admise si un scénario la passe en
+      # Containerized gateway: allow non-loopback bind if a scenario switches it to
       # IDENTITY_PROVIDER=dev (SEC-19).
       GITACL_DEV_ALLOW_REMOTE: "1"
-      # Le filtre n'est journalisé en clair qu'au niveau debug (SEC-25) ; lu par last_filter.
+      # Plain filter is only logged at debug level (SEC-25); read by last_filter.
       RUST_LOG: info,gitacl_gateway=debug
       NO_COLOR: "1"
     ports:

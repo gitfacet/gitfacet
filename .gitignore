@@ -1,7 +1,7 @@
-# Fichiers locaux de développement (secrets)
+# Local development files (secrets)
 *.local.env
 
-# OpenTofu (infra/) : dossiers de travail, plans et états locaux
+# OpenTofu (infra/): working directories, plans, and local state
 .terraform/
 *.tfplan
 plan.bin

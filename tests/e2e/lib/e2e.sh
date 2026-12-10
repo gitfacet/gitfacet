@@ -1,10 +1,10 @@
 # shellcheck shell=bash
-# Bibliothèque du banc e2e. Réutilise tests/phase0/lib/common.sh (horloge déterministe,
-# inspection des objets, DOIT TENIR / OBSERVATION) et remplace la partie Docker.
-# Compatible bash 3.2 (macOS).
+# Library for the E2E suite. Reuses tests/phase0/lib/common.sh (deterministic clock,
+# object inspection, MUST HOLD / OBSERVATION) and overrides the Docker layer.
+# Compatible with bash 3.2 (macOS).
 
 E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Dossiers de travail sous le répertoire du banc (donc sous le répertoire personnel), ignorés par Git.
+# Working directories under the suite directory (therefore inside $HOME), ignored by Git.
 mkdir -p "$E2E_DIR/.work"
 export TMPDIR="$E2E_DIR/.work"
 # shellcheck disable=SC1091
@@ -12,11 +12,11 @@ export TMPDIR="$E2E_DIR/.work"
 # shellcheck disable=SC1091
 . "$E2E_DIR/versions.env"
 
-# Nom du projet Docker Compose (et de l'image de la passerelle) : surchargeable pour faire
-# tourner plusieurs bancs en même temps sur la même machine (GITACL_E2E_PROJECT=…).
+# Docker Compose project name (and gateway image tag): overridable so multiple suites can run
+# concurrently on the same host (GITACL_E2E_PROJECT=…).
 PROJECT="${GITACL_E2E_PROJECT:-gitacl-e2e}"
 export GITACL_E2E_PROJECT="$PROJECT"
-# Fichiers du fournisseur d'identité simulé, propres à chaque projet.
+# Mock identity provider files, scoped per project.
 IDP_DIR="$E2E_DIR/.work/idp-$PROJECT"
 export IDP_DIR
 COMPOSE=(docker compose -p "$PROJECT" --env-file "$PHASE0_DIR/versions.env" --env-file "$E2E_DIR/versions.env"
@@ -35,19 +35,18 @@ resolve_ports() {
   export GW_PORT GWV_PORT GATEWAY GATEWAY_VANILLA
 }
 
-# Adresse du dépôt par la passerelle pour une identité (nom d'utilisateur Basic ; mot de passe « x »).
-# Le mot de passe est un jeton du fournisseur simulé (token_for, plus bas) ; le nom
-# d'utilisateur (« x » par défaut, 2e argument) est ignoré par la passerelle.
+# Repository URL through the gateway for an identity (HTTP Basic password is a token from the mock
+# provider via token_for below; username defaults to "x" as 2nd arg and is ignored by the gateway).
 gw_url() { echo "http://${2:-x}:$(token_for "$1")@127.0.0.1:${GW_PORT}/private/depot.git"; }
 gwv_url() { echo "http://x:$(token_for "$1")@127.0.0.1:${GWV_PORT}/private/depot.git"; }
 
 up_exec() { "${COMPOSE[@]}" exec -T upstream "$@"; }
 up_git() { "${COMPOSE[@]}" exec -T -u lighttpd upstream git -C "$REPO_PATH" "$@"; }
 
-# Écrit la branche (main par défaut) d'un dépôt local dans l'amont, directement (sans josh) :
-# c'est « un commit poussé dans l'amont ». Le serveur amont n'est pas publié : paquet Git
-# (bundle) passé par l'entrée standard de docker exec.
-up_push() { # up_push <dossier> [référence locale] [référence amont]
+# Writes a branch (main by default) from a local repo directly into upstream (bypassing josh):
+# simulates "a commit pushed upstream". The upstream server is not exposed on the host: a Git
+# bundle is piped through docker exec stdin.
+up_push() { # up_push <dir> [local-ref] [upstream-ref]
   local d="$1" src="${2:-main}" dst="${3:-refs/heads/main}"
   git -C "$d" bundle create "$WORK/push.bundle" "$src" >/dev/null 2>&1
   "${COMPOSE[@]}" exec -T -u lighttpd upstream sh -c \
@@ -55,24 +54,24 @@ up_push() { # up_push <dossier> [référence locale] [référence amont]
 }
 new_depot() { up_exec new-repo private depot; }
 
-# Attend la passerelle principale (josh vérifié durci, règles de la tête valides). La passerelle
-# de comparaison, devant josh non durci, n'est jamais prête : elle refuse de démarrer (09).
+# Waits for the main gateway (hardened josh verified, HEAD rules valid). The comparison gateway in
+# front of unhardened josh never becomes ready: it refuses to start (scenario 09).
 wait_gateway() {
   local i
   for i in $(seq 1 120); do
     curl -fs -o /dev/null "$GATEWAY/ready" && return 0
     sleep 0.5
   done
-  echo "passerelle pas prête" >&2; "${COMPOSE[@]}" logs --tail 30 passerelle >&2; return 1
+  echo "gateway not ready" >&2; "${COMPOSE[@]}" logs --tail 30 passerelle >&2; return 1
 }
 
 env_up() {
   idp_files || return 1
-  echo "Démarrage de l'environnement ($PROJECT, josh-proxy $JOSH_TAG, passerelle Rust de server/)..."
+  echo "Starting environment ($PROJECT, josh-proxy $JOSH_TAG, Rust gateway from server/)..."
   COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" up -d --build --wait --quiet-pull >"$WORK/compose-up.log" 2>&1 || {
     cat "$WORK/compose-up.log" >&2; return 1; }
   resolve_ports
-  # Jeu de données de référence, puis attente des passerelles (elles chargent les règles).
+  # Seed reference dataset, then wait for gateways (they load the rules).
   setup_e2e
   wait_gateway
 }
@@ -90,8 +89,8 @@ env_ensure() {
   fi
 }
 
-# Recrée la passerelle (conteneur neuf, donc règles en mémoire et dépôt des règles effacés).
-# service_restart <service> : idem pour un autre service.
+# Recreates the gateway (fresh container, clearing in-memory rules and local rules repo).
+# service_restart <service>: same for another service.
 service_restart() {
   "${COMPOSE[@]}" rm -sf "$1" >/dev/null 2>&1
   COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" up -d --wait --no-deps "$1" >/dev/null 2>&1
@@ -99,12 +98,12 @@ service_restart() {
 }
 gateway_restart() { service_restart passerelle; }
 gw_logs() { "${COMPOSE[@]}" logs --no-color --no-log-prefix passerelle 2>/dev/null; }
-# Dernier filtre journalisé par la passerelle pour une identité.
+# Last filter logged by the gateway for an identity.
 last_filter() { gw_logs | grep "user=$1 " | grep -o 'filter=[^ ]*' | tail -1 | cut -d= -f2-; }
 
-# Relais HTTP local qui exécute une commande juste avant de transmettre la première demande
-# d'objets (POST git-upload-pack) d'un clone : fait bouger main au milieu d'une opération.
-# pause_proxy_start <commande> : exporte PAUSE_URL (même chemin que la passerelle) et PAUSE_LOG.
+# Local HTTP relay that runs a command right before forwarding the first object request
+# (POST git-upload-pack) of a clone: moves main mid-operation.
+# pause_proxy_start <command>: exports PAUSE_PORT and PAUSE_LOG.
 pause_proxy_start() {
   PAUSE_LOG="$WORK/pause-$$-$RANDOM.log"; : >"$PAUSE_LOG"
   local pf="$PAUSE_LOG.port"; rm -f "$pf"
@@ -118,8 +117,8 @@ pause_url() { echo "http://x:$(token_for "$1")@127.0.0.1:${PAUSE_PORT}/private/d
 pause_proxy_stop() { kill "$PAUSE_PID" 2>/dev/null; wait "$PAUSE_PID" 2>/dev/null; true; }
 
 # ---------------------------------------------------------------------------
-# Dépôt de démonstration réel. Le bundle est téléchargé une seule fois sur l'hôte,
-# puis réinjecté dans l'amont Docker sans appel réseau lors des réinitialisations.
+# Real demo repository. The bundle is downloaded once on the host and re-injected
+# into Docker upstream without network calls on resets.
 # ---------------------------------------------------------------------------
 DEMO_REPO_URL="${DEMO_REPO_URL:-https://github.com/etdej/git-acl-demo}"
 DEMO_REPO_REF="${DEMO_REPO_REF:-a98ef33}"
@@ -133,7 +132,7 @@ ensure_demo_bundle() {
   fi
   rm -f "$bundle"
   temporary="$(mktemp -d "$cache_dir/.demo-fetch.XXXXXX")"
-  echo "Téléchargement initial du bundle $DEMO_REPO_URL@$DEMO_REPO_REF" >&2
+  echo "Initial download of bundle $DEMO_REPO_URL@$DEMO_REPO_REF" >&2
   if ! git clone --mirror "$DEMO_REPO_URL" "$temporary/mirror" >&2 ||
     ! git -C "$temporary/mirror" rev-parse --verify "${DEMO_REPO_REF}^{commit}" >/dev/null 2>&1 ||
     ! git -C "$temporary/mirror" bundle create "$temporary/demo.bundle" --all >/dev/null 2>&1; then
@@ -162,13 +161,13 @@ reset_demo() {
 }
 
 # ---------------------------------------------------------------------------
-# Jeu de données, au format que la passerelle lit réellement (docs/permissions-spec.md v2).
-# @all est intégré (toute personne authentifiée) : la racine est donc ouverte au groupe déclaré
-# @employes, pour garder une personne hors de la racine. Chaque fichier porte un marqueur unique.
-#   etienne : super-admin            alice : @employes + @dev, lit tout sauf rh/direction/
-#   bob     : @dev seulement (hors @employes) : company-brain/ et dev/
-#   claire  : @employes + @rh        carole : @employes + @rh + @rh-directors (lit rh/direction/)
-#   agent-brain : company-brain/ seulement, nommément
+# Reference dataset, in the exact format read by the gateway (docs/permissions-spec.md v2).
+# @all is built-in (every authenticated user): root is therefore opened to the declared group
+# @employes so one user stays outside root. Every file carries a unique marker.
+#   etienne : super-admin            alice : @employes + @dev, reads all except rh/direction/
+#   bob     : @dev only (not in @employes): company-brain/ and dev/
+#   claire  : @employes + @rh        carole : @employes + @rh + @rh-directors (reads rh/direction/)
+#   agent-brain : company-brain/ only, by explicit name
 # ---------------------------------------------------------------------------
 seed_e2e() {
   local d="$1"
@@ -181,21 +180,21 @@ seed_e2e() {
   write "$d/.permissions" $'version: 2\ngrants:\n  "@employes": read\n# MARQUEUR-PERMS-RACINE'
   write "$d/company-brain/.permissions" $'version: 2\ngrants:\n  "@dev": write\n  "agent-brain": read'
   write "$d/company-brain/SKILL.md" "Skill v1 MARQUEUR-SKILL-V1"
-  echo "C1=$(det_commit "$d" "init: règles et company-brain" "Etienne Durand")"
+  echo "C1=$(det_commit "$d" "init: rules and company-brain" "Etienne Durand")"
   write "$d/rh/.permissions" $'version: 2\ngrants:\n  "@rh": write\n# MARQUEUR-RH-PERMS'
-  write "$d/rh/politique-rh.md" "Politique RH v1 MARQUEUR-POLITIQUE-V1"
+  write "$d/rh/politique-rh.md" "HR Policy v1 MARQUEUR-POLITIQUE-V1"
   write "$d/rh/direction/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@rh-directors": admin\n# MARQUEUR-DIRECTION-PERMS'
-  write "$d/rh/direction/grille.md" "Grille v1 MARQUEUR-SECRET-GRILLE-V1"
-  echo "C2=$(det_commit "$d" "rh: politique et grille MSG-MIXTE-C2" "Carole Petit")"
+  write "$d/rh/direction/grille.md" "Salary grid v1 MARQUEUR-SECRET-GRILLE-V1"
+  echo "C2=$(det_commit "$d" "rh: policy and salary grid MSG-MIXTE-C2" "Carole Petit")"
   write "$d/dev/.permissions" $'version: 2\ngrants:\n  "@dev": write'
   write "$d/dev/choix-tech.md" "ADR v1 MARQUEUR-DEV-V1"
-  echo "C3=$(det_commit "$d" "dev: choix tech v1" "Bob Leroy")"
-  write "$d/rh/direction/grille.md" "Grille v2 MARQUEUR-SECRET-GRILLE-V2"
-  echo "C4=$(det_commit "$d" "direction: grille v2 MSG-CACHE-GRILLE-V2" "Carole Petit")"
+  echo "C3=$(det_commit "$d" "dev: tech choices v1" "Bob Leroy")"
+  write "$d/rh/direction/grille.md" "Salary grid v2 MARQUEUR-SECRET-GRILLE-V2"
+  echo "C4=$(det_commit "$d" "direction: salary grid v2 MSG-CACHE-GRILLE-V2" "Carole Petit")"
   write "$d/company-brain/SKILL.md" "Skill v2 MARQUEUR-SKILL-V2"
   echo "C5=$(det_commit "$d" "skill: v2" "Etienne Durand")"
 }
-# Recrée le dépôt amont avec le jeu de référence ; exporte C1..C5 et SEED_DIR.
+# Recreates upstream repository with reference dataset; exports C1..C5 and SEED_DIR.
 setup_e2e() {
   local src="$WORK/seed" line
   rm -rf "$src"; reset_tick 0
@@ -205,37 +204,37 @@ setup_e2e() {
   up_push "$src"
   SEED_DIR="$src"; export SEED_DIR
 }
-# Début de scénario : jeu de référence dans l'amont, passerelle neuve (aucune règle en mémoire).
+# Scenario start: reference dataset in upstream, fresh gateway (no rules in memory).
 reset_depot() { setup_e2e; gateway_restart; wait_gateway; }
-# Commit dans la copie de référence, écrit aussitôt dans l'amont. Affiche son identifiant.
-advance() { # advance <tick> <message> <auteur> : à appeler après write(s) dans $SEED_DIR
+# Commit in reference clone and push straight to upstream. Prints its commit SHA.
+advance() { # advance <tick> <message> <author>: call after write(s) in $SEED_DIR
   reset_tick "$1"; local c; c="$(det_commit "$SEED_DIR" "$2" "$3")"; up_push "$SEED_DIR"; echo "$c"
 }
 files_of() { git -C "$1" ls-tree -r --name-only HEAD 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
 
 # ---------------------------------------------------------------------------
-# Écart avec la spécification : consigné, compté à part, ne fait jamais échouer.
+# Specification gap: logged and counted separately, never fails a run.
 # ---------------------------------------------------------------------------
 ECART_N=0
-ecart() { # ecart <libellé> <ce que dit la spécification> <constaté>
+ecart() { # ecart <label> <spec says> <observed>
   ECART_N=$((ECART_N + 1))
-  echo "  ${C_W}[ÉCART SPEC]${C_0}         $1"
-  echo "      spécification : $2"
-  echo "      constaté      : $3"
+  echo "  ${C_W}[SPEC GAP]${C_0}           $1"
+  echo "      spec          : $2"
+  echo "      observed      : $3"
 }
 finish() {
   local status kind
-  if [ "$MUST_KO" -gt 0 ]; then status=ECHEC
-  elif [ "$OBS_KO" -gt 0 ]; then status=ECART-OBS
+  if [ "$MUST_KO" -gt 0 ]; then status=FAIL
+  elif [ "$OBS_KO" -gt 0 ]; then status=OBS-GAP
   else status=OK; fi
-  if [ "$MUST_N" -gt 0 ] && [ "$OBS_N" -gt 0 ]; then kind="DOIT TENIR + OBS"
-  elif [ "$MUST_N" -gt 0 ]; then kind="DOIT TENIR"
+  if [ "$MUST_N" -gt 0 ] && [ "$OBS_N" -gt 0 ]; then kind="MUST HOLD + OBS"
+  elif [ "$MUST_N" -gt 0 ]; then kind="MUST HOLD"
   else kind="OBSERVATION"; fi
   if [ -n "${RESULTS_FILE:-}" ]; then
     printf '%s|%s|%s|%s|%s/%s|%s/%s|%s\n' "$SC_ID" "$kind" "$status" "$SC_DESC" \
       $((MUST_N - MUST_KO)) "$MUST_N" $((OBS_N - OBS_KO)) "$OBS_N" "$ECART_N" >>"$RESULTS_FILE"
   fi
-  echo "  → $status (doit tenir : $((MUST_N - MUST_KO))/$MUST_N, observations conformes : $((OBS_N - OBS_KO))/$OBS_N, écarts à la spécification : $ECART_N)"
+  echo "  -> $status (must hold: $((MUST_N - MUST_KO))/$MUST_N, matching observations: $((OBS_N - OBS_KO))/$OBS_N, spec gaps: $ECART_N)"
   [ "$OWN_ENV" = 1 ] && env_down
   cleanup_work
   [ "$MUST_KO" -eq 0 ]
@@ -243,22 +242,22 @@ finish() {
 }
 
 # ---------------------------------------------------------------------------
-# Faux fournisseur d'identité OpenID Connect (service idp, émetteur https://idp:8443).
-# Tout est fabriqué ici avec openssl : autorité de test, certificat du nom « idp », clés de
-# signature RSA A, B (publiables) et C (jamais publiée). Les jetons sont signés sur le poste.
+# Mock OpenID Connect identity provider (idp service, issuer https://idp:8443).
+# Built locally with openssl: test CA, certificate for "idp", RSA signing keys
+# A, B (publishable) and C (never published). Tokens are signed on the host.
 # ---------------------------------------------------------------------------
 IDP_ISSUER="https://idp:8443"
 
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 
-# Écrit la clé publique <nom> au format JWK (identifiant de clé = <nom>).
+# Writes public key <name> in JWK format (key ID = <name>).
 idp_jwk() {
   local n
   n="$(openssl rsa -in "$IDP_DIR/keys/$1.pem" -noout -modulus 2>/dev/null | cut -d= -f2 | tr -d '\n' |
     perl -pe 's/([0-9A-F]{2})/chr hex $1/gie' | b64url)"
   printf '{"kty":"RSA","use":"sig","alg":"RS256","kid":"%s","n":"%s","e":"AQAB"}' "$1" "$n"
 }
-# idp_publish <nom>... : clés publiées à l'adresse jwks_uri.
+# idp_publish <name>... : keys published at jwks_uri.
 idp_publish() {
   local k sep="" out='{"keys":['
   for k in "$@"; do out="$out$sep$(idp_jwk "$k")"; sep=","; done
@@ -268,7 +267,7 @@ idp_publish() {
 idp_files() {
   local d="$IDP_DIR" k
   rm -rf "$d"; mkdir -p "$d/tls" "$d/keys" "$d/www/.well-known"
-  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=autorite de test git-acl" \
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=git-acl test CA" \
     -keyout "$d/tls/ca.key" -out "$d/tls/ca.pem" 2>/dev/null || return 1
   openssl req -newkey rsa:2048 -nodes -subj "/CN=idp" -keyout "$d/tls/idp.key" -out "$d/tls/idp.csr" 2>/dev/null || return 1
   printf 'subjectAltName=DNS:idp\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' >"$d/tls/ext"
@@ -292,25 +291,25 @@ CONF
   chmod -R a+rX "$d"
 }
 
-# jwt_rs256 <clé> <charge JSON> [identifiant de clé annoncé] : jeton signé RS256.
+# jwt_rs256 <key> <JSON payload> [announced kid]: RS256-signed token.
 jwt_rs256() {
   local h p
   h="$(printf '{"alg":"RS256","typ":"JWT","kid":"%s"}' "${3:-$1}" | b64url)"
   p="$(printf '%s' "$2" | b64url)"
   printf '%s.%s.%s' "$h" "$p" "$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -sign "$IDP_DIR/keys/$1.pem" -binary | b64url)"
 }
-# jwt_hs256 <secret (fichier)> <charge JSON> <kid> : jeton HMAC (confusion d'algorithme).
+# jwt_hs256 <secret-file> <JSON payload> <kid>: HMAC token (algorithm confusion test).
 jwt_hs256() {
   local h p
   h="$(printf '{"alg":"HS256","typ":"JWT","kid":"%s"}' "$3" | b64url)"
   p="$(printf '%s' "$2" | b64url)"
   printf '%s.%s.%s' "$h" "$p" "$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -mac HMAC -macopt "key:$(cat "$1")" -binary | b64url)"
 }
-# jwt_none <charge JSON> : jeton sans signature (alg: none).
+# jwt_none <JSON payload>: unsigned token (alg: none).
 jwt_none() {
   printf '%s.%s.' "$(printf '{"alg":"none","typ":"JWT","kid":"A"}' | b64url)" "$(printf '%s' "$1" | b64url)"
 }
-# Charge d'un jeton de personne : claims_person <login> [champs JSON supplémentaires ou remplacés].
+# Human token payload: claims_person <login> [extra or overridden JSON fields].
 claims_person() {
   local now extra="${2:-}"; now="$(date +%s)"; [ -n "$extra" ] || extra='{}'
   jq -cn --arg iss "$IDP_ISSUER" --arg login "$1" --argjson now "$now" --argjson extra "$extra" \
@@ -318,13 +317,13 @@ claims_person() {
       email:($login+"@acme.test"), email_verified:true, hd:"acme.test"} + $extra'
 }
 
-# « git en tant que X » : seul endroit où le banc fabrique l'identité présentée à la passerelle.
-# token_for <identifiant> : jeton valide du fournisseur simulé pour <identifiant>@acme.test
-# (clé A, toujours publiée). gw_url, gwv_url, pause_url et basic_as l'appellent : changer la
-# façon de présenter une identité se fait ici, sans toucher aux scénarios.
+# "git as X": single place where the suite mints the identity presented to the gateway.
+# token_for <login>: valid token from mock provider for <login>@acme.test
+# (key A, always published). gw_url, gwv_url, pause_url, and basic_as call it so changing how
+# identities are presented happens here without touching scenarios.
 token_for() { jwt_rs256 A "$(claims_person "$1")"; }
-# basic_as <identifiant> : « utilisateur:mot de passe » pour curl -u (jeton en mot de passe).
+# basic_as <login>: "user:password" for curl -u (token as password).
 basic_as() { printf 'x:%s' "$(token_for "$1")"; }
-wait_ready() { # wait_ready <adresse> [essais]
+wait_ready() { # wait_ready <url> [attempts]
   local i; for i in $(seq 1 "${2:-120}"); do curl -fs -o /dev/null "$1/ready" && return 0; sleep 0.5; done; return 1
 }

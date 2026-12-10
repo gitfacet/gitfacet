@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Banc E2E du module core : tous les scénarios de tests/e2e/SCENARIOS.md, double oracle (client
-# git et dépôt amont), sans OIDC ni GitHub (IDENTITY_PROVIDER=dev, amont Git local en Docker).
+# Core module E2E suite: all scenarios from tests/e2e/SCENARIOS.md, dual oracle (git client and
+# upstream repo), without OIDC or GitHub (IDENTITY_PROVIDER=dev, local Git upstream in Docker).
 #
-# Usage : tests/e2e/run-core.sh [ID…]      ex. tests/e2e/run-core.sh L05 X04
-#   KEEP=1        garde josh et l'amont démarrés à la fin (projet Docker gitacl-core)
-#   RUST_LOG=…    niveau du journal des passerelles (.work/core/gateway-*.log)
+# Usage: tests/e2e/run-core.sh [ID…]      e.g. tests/e2e/run-core.sh L05 X04
+#   KEEP=1        keep josh and upstream running on exit (Docker project gitacl-core)
+#   RUST_LOG=…    gateway log level (.work/core/gateway-*.log)
 set -u -o pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -15,13 +15,13 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 
 ids="${*:-$SCENARIOS}"
 trap core_down EXIT
-core_up || { echo "banc core : démarrage impossible" >&2; exit 1; }
+core_up || { echo "core suite: startup failed" >&2; exit 1; }
 
 RESULTS=""
 passed=0; failed=0; total=0
 for SC in $ids; do
   if ! declare -F "sc_$SC" >/dev/null; then
-    echo "scénario inconnu : $SC" >&2; failed=$((failed + 1)); total=$((total + 1)); continue
+    echo "unknown scenario: $SC" >&2; failed=$((failed + 1)); total=$((total + 1)); continue
   fi
   total=$((total + 1))
   SC_FAILS=0
@@ -41,5 +41,5 @@ done
 echo
 printf '%s' "$RESULTS" | column -t
 echo
-echo "core : $passed/$total scénarios OK ($CHECKS vérifications, $FAILS en échec)"
+echo "core: $passed/$total scenarios OK ($CHECKS checks, $FAILS failed)"
 [ "$failed" -eq 0 ]

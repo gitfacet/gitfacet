@@ -1,4 +1,4 @@
-# Relecture obligatoire du propriétaire pour les chemins sensibles (remediation-plan.md, A3).
+# Mandatory owner review for sensitive paths (remediation-plan.md, A3).
 /.github/                                @gitfacet/maintainers
 /dist/                                   @gitfacet/maintainers
 /server/crates/gateway/src/identity.rs   @gitfacet/maintainers

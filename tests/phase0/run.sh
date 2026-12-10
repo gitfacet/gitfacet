@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Banc de test phase 0 : vérifie les hypothèses josh dont dépend git-acl.
-# Usage : tests/phase0/run.sh            tous les scénarios
-#         tests/phase0/run.sh 06 07      seulement les scénarios cités (par numéro)
-# Variable : STRICT_OBSERVATIONS=1 → un écart d'observation rend aussi un code non nul.
+# Phase 0 test harness: verifies josh assumptions git-acl depends on.
+# Usage: tests/phase0/run.sh            all scenarios
+#        tests/phase0/run.sh 06 07      only the listed scenarios (by number)
+# Env: STRICT_OBSERVATIONS=1 -> an observation mismatch also returns a non-zero exit code.
 set -u -o pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib/common.sh"
@@ -13,7 +13,7 @@ if [ $# -eq 0 ]; then
 else
   for n in "$@"; do
     f="$(ls "$HERE"/scenarios/"$n"-*.sh 2>/dev/null | head -1)"
-    [ -n "$f" ] || { echo "scénario introuvable : $n" >&2; exit 2; }
+    [ -n "$f" ] || { echo "scenario not found: $n" >&2; exit 2; }
     SCENARIOS+=("$f")
   done
 fi
@@ -28,8 +28,8 @@ trap 'exit 130' INT TERM
 env_down
 TIMEFORMAT='%R'
 start_env=$SECONDS
-env_up || { echo "Impossible de démarrer l'environnement." >&2; exit 3; }
-echo "Environnement prêt en $((SECONDS - start_env)) s (josh-proxy $JOSH_TAG@${JOSH_DIGEST:0:19}…)"
+env_up || { echo "Unable to start environment." >&2; exit 3; }
+echo "Environment ready in $((SECONDS - start_env))s (josh-proxy $JOSH_TAG@${JOSH_DIGEST:0:19}...)"
 
 for s in "${SCENARIOS[@]}"; do
   id="$(basename "$s" | cut -c1-2)"
@@ -37,26 +37,25 @@ for s in "${SCENARIOS[@]}"; do
   rc=$?
   tail -1 "$WORK/time-$id" >"$WORK/dur-$id"
   if ! grep -q "^$id|" "$RESULTS_FILE"; then
-    printf '%s|?|ERREUR|scénario interrompu (code %s)|-|-\n' "$id" "$rc" >>"$RESULTS_FILE"
+    printf '%s|?|ERROR|scenario aborted (code %s)|-|-\n' "$id" "$rc" >>"$RESULTS_FILE"
   fi
 done
 
 echo
-echo "================================ RÉSULTATS ================================"
-# En-tête écrit à la main : printf compte les octets, pas les lettres accentuées.
-echo "N°  CATÉGORIE         RÉSULTAT     DURÉE  DOIT TENIR  OBS.  CE QUI EST VÉRIFIÉ"
+echo "================================ RESULTS ================================"
+echo "NO  CATEGORY          RESULT       TIME   MUST HOLD   OBS.  WHAT IS VERIFIED"
 fail=0; ecart=0
 while IFS='|' read -r id kind status desc must o; do
   d="$(cat "$WORK/dur-$id" 2>/dev/null || echo '?')"
   printf '%-3s %-17s %-8s %8ss  %-10s  %-5s %s\n' "$id" "$kind" "$status" "$d" "$must" "$o" "$desc"
-  case "$status" in ECHEC|ERREUR) fail=1 ;; ECART) ecart=1 ;; esac
+  case "$status" in FAIL|ERROR) fail=1 ;; DIFF) ecart=1 ;; esac
 done <"$RESULTS_FILE"
-echo "==========================================================================="
-echo "OK = tout est conforme ; ECHEC = une propriété DOIT TENIR est fausse ;"
-echo "ECART = une observation diffère de la valeur consignée (comportement de josh changé)."
+echo "========================================================================="
+echo "OK = everything matches; FAIL = a MUST HOLD property failed;"
+echo "DIFF = an observation differs from its recorded value (josh behavior changed)."
 
 code=0
 [ "$fail" = 1 ] && code=1
 [ "$fail" = 0 ] && [ "$ecart" = 1 ] && [ "${STRICT_OBSERVATIONS:-0}" = 1 ] && code=4
-echo "Code de sortie : $code"
+echo "Exit code: $code"
 exit "$code"

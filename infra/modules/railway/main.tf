@@ -1,7 +1,7 @@
-# Projet SaaS : site (web), passerelle (gateway), Postgres géré et cache josh, dans UN
-# environnement Railway. lachieh/railway range chaque réglage par environnement ; les domaines
-# personnalisés passent par terraform-community-providers/railway (railwayc), seul à rendre
-# les enregistrements DNS attendus.
+# SaaS project: web app, gateway, managed Postgres, and josh cache, in ONE Railway environment.
+# lachieh/railway scopes every setting per environment; custom domains go through
+# terraform-community-providers/railway (railwayc), which is the only provider that returns the
+# expected DNS records.
 
 resource "random_password" "internal_api_secret" {
   length  = 64
@@ -30,8 +30,8 @@ resource "railway_service" "web" {
     healthcheck_timeout        = 120
     restart_policy_type        = "ON_FAILURE"
     restart_policy_max_retries = 10
-    # Migrations dans le réseau privé, avant la bascule du trafic : un échec garde
-    # l'ancienne version en service.
+    # Migrations run inside the private network before traffic cutover: a failure keeps the
+    # previous version serving traffic.
     pre_deploy_command = var.web_migrate_command
   }
   variables = merge(var.web_variables, { PORT = "3000", HOSTNAME = "::" })

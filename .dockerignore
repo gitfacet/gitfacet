@@ -1,5 +1,5 @@
-# Contexte de construction de dist/Dockerfile (racine du dépôt) : on n'envoie pas à Docker
-# l'historique Git, les dépendances et produits de compilation locaux, ni les secrets.
+# Build context for dist/Dockerfile (repository root): do not send Git history,
+# local dependencies, build artifacts, or secrets to Docker.
 .git
 dist/release
 web/node_modules
@@ -12,7 +12,7 @@ tests/e2e/.cache
 *.local.env
 **/*.local.env
 .claude
-# Secrets possibles (SEC-28) : fichiers d'environnement, clés, jetons de la CLI.
+# Potential secrets (SEC-28): environment files, keys, CLI tokens.
 **/.env
 **/.env.*
 !**/.env.example

@@ -1,5 +1,5 @@
-# Surcharge réservée aux commandes du harnais proxy local.
-# Le banc standard (tests/e2e/run.sh avec des numéros de scénario) ne charge jamais ce fichier.
+# Override reserved for local proxy harness commands.
+# The standard harness (tests/e2e/run.sh with scenario numbers) never loads this file.
 services:
   upstream:
     ports:

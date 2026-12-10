@@ -1,112 +1,109 @@
-# Image SaaS `gitfacet-saas`
+# SaaS Image `gitfacet-saas`
 
-Passerelle Git multi-locataire du SaaS GitFacet : une seule instance sert les dépôts de
-plusieurs organisations Clerk. Pour chaque demande, elle demande au plan de contrôle `web` à
-quel espace de travail appartient le dépôt, si la personne en est membre, et avec quel jeton
-GitHub lire ce dépôt. Elle lance un `josh-proxy` par espace de travail actif (la « réserve de
-josh »), chacun avec son propre cache sur disque.
+Multi-tenant Git gateway for GitFacet SaaS: a single instance serves repositories across
+multiple Clerk organizations. For each request, it asks the `web` control plane which
+workspace owns the repository, whether the user is a member, and which GitHub token to use.
+It spawns one `josh-proxy` per active workspace (the "josh pool"), each with its own on-disk
+cache.
 
-| Fichier | Rôle |
+| File | Role |
 |---|---|
-| `../Dockerfile.saas` | image (contexte : racine du dépôt) |
-| `entrypoint.sh` | prépare le volume en root, puis lance la passerelle en utilisateur `git` |
-| `railway.toml` | réglages Railway du service `gateway` |
-| `gitfacet-saas.example.env` | modèle des variables, sans aucun secret |
+| `../Dockerfile.saas` | image (build context: repository root) |
+| `entrypoint.sh` | prepares the volume as root, then runs the gateway as user `git` |
+| `railway.toml` | Railway configuration for the `gateway` service |
+| `gitfacet-saas.example.env` | variable template, no secrets |
 
-## 1. Topologie Railway
+## 1. Railway topology
 
-Un projet Railway par environnement (préproduction, production), chacun avec sa propre
-GitHub App et ses propres secrets.
+One Railway project per environment (staging, production), each with its own GitHub App and
+its own secrets.
 
-| Service | Construit depuis | Domaine public | Stockage | Contrôle de santé |
+| Service | Built from | Public domain | Storage | Healthcheck |
 |---|---|---|---|---|
-| `gateway` | `dist/Dockerfile.saas` | `git.gitfacet.com` (préproduction : `git-staging.gitfacet.com`) | volume monté sur `/cache/josh` | `/ready` |
-| `web` | `web/Dockerfile` | `gitfacet.com` (préproduction : `staging.gitfacet.com`) | aucun | `/api/health` |
-| Postgres | géré par Railway | aucun | géré | — |
+| `gateway` | `dist/Dockerfile.saas` | `git.gitfacet.com` (staging: `git-staging.gitfacet.com`) | volume mounted at `/cache/josh` | `/ready` |
+| `web` | `web/Dockerfile` | `gitfacet.com` (staging: `staging.gitfacet.com`) | none | `/api/health` |
+| Postgres | Railway-managed | none | managed | — |
 
-- `gateway` appelle `web` par le réseau privé : `http://web.railway.internal:3000`. `web` doit
-  écouter sur `::` (le réseau privé de Railway est en IPv6).
-- `gateway` reste à **une seule instance** : un volume Railway ne se partage pas.
-- `DATABASE_URL` n'est donné qu'à `web`. `INTERNAL_API_SECRET` est donné aux deux services,
-  avec la même valeur.
-- Réglage du service `gateway` dans Railway : chemin du fichier de configuration
-  `dist/saas/railway.toml`, dossier racine = racine du dépôt.
-- Les fichiers de déploiement continu du SaaS relèvent de l'issue #13.
+- `gateway` calls `web` over private networking: `http://web.railway.internal:3000`. `web` must
+  listen on `::` (Railway private networking uses IPv6).
+- `gateway` stays at **one instance**: a Railway volume cannot be shared.
+- `DATABASE_URL` is given only to `web`. `INTERNAL_API_SECRET` is given to both services with
+  the same value.
+- Railway service config for `gateway`: config file path `dist/saas/railway.toml`, root directory
+  = repository root.
+- SaaS continuous deployment workflows are tracked under issue #13.
 
-## 2. Démarrage et droits
+## 2. Startup and permissions
 
-1. Le conteneur démarre en root.
-2. `entrypoint.sh` crée au besoin `/cache/josh` et `/tmp/git-acl`, et les donne à
-   l'utilisateur `git` (UID/GID 2001) s'ils ne lui appartiennent pas déjà : un volume
-   Railway neuf appartient à root. Seule la racine du volume est reprise.
-3. Il abandonne les droits root par `su-exec` (petit outil installé dans l'image, car l'image
-   de josh n'en a pas qui sache changer d'utilisateur) et se remplace par `tini`, qui lance
-   `gitfacet-saas`. `tini` est un petit programme de démarrage : resté processus n° 1, il
-   ramasse les processus `git` orphelins laissés par un `josh-proxy` arrêté. Aucun processus
-   ne reste en root.
+1. The container starts as root.
+2. `entrypoint.sh` creates `/cache/josh` and `/tmp/git-acl` if needed and chowns them to user
+   `git` (UID/GID 2001) if not already owned by `git`: a fresh Railway volume is owned by root.
+   Only the volume root is chowned.
+3. It drops root via `su-exec` (a small utility installed in the image, since the josh image has
+   no tool that can switch users) and execs `tini`, which runs `gitfacet-saas`. `tini` stays
+   PID 1 and reaps orphaned `git` processes left behind by stopped `josh-proxy` instances. No
+   process remains root.
 
-Démarré directement en `--user 2001:2001`, le script lance la passerelle sans rien préparer.
-Le conteneur fonctionne avec `--cap-drop=ALL` plus les seules capacités `CHOWN`, `SETUID` et
-`SETGID` (nécessaires aux étapes 2 et 3).
+Started directly with `--user 2001:2001`, the script launches the gateway without setup. The
+container runs with `--cap-drop=ALL` plus only `CHOWN`, `SETUID`, and `SETGID` (needed for
+steps 2 and 3).
 
-## 3. Variables
+## 3. Environment variables
 
-Modèle complet : `gitfacet-saas.example.env`. Toute variable obligatoire manquante arrête le
-démarrage avec un message qui la nomme, sans jamais afficher de secret.
+Full template: `gitfacet-saas.example.env`. Any missing required variable stops startup with a
+message naming the variable, never printing any secret.
 
-### Identité (Clerk)
+### Identity (Clerk)
 
-| Variable | Défaut | Rôle |
+| Variable | Default | Role |
 |---|---|---|
-| `IDENTITY_PROVIDER` | `oidc` | seul `oidc` est accepté. `dev` arrête l'image avec « module absent de cette image : identity-dev » |
-| `OIDC_ISSUER` | obligatoire | émetteur Clerk, en https |
-| `OIDC_CLI_CLIENT_ID`, `OIDC_AUDIENCES` | l'un des deux obligatoire | destinataires acceptés des jetons |
-| `OIDC_ORG_ID` | **vide** | doit rester vide en SaaS : la passerelle refuse de démarrer sinon |
-| `OIDC_USER_CLAIM`, `OIDC_MAX_LIFETIME_SECS` | `email`, 3600 | comme l'image OSS (`dist/railway/README.md`) |
-| `PUBLIC_URL` | obligatoire | adresse publique de la passerelle |
+| `IDENTITY_PROVIDER` | `oidc` | only `oidc` is accepted. `dev` exits with "module not included in this image: identity-dev" |
+| `OIDC_ISSUER` | required | Clerk issuer, https |
+| `OIDC_CLI_CLIENT_ID`, `OIDC_AUDIENCES` | at least one required | accepted token audiences |
+| `OIDC_ORG_ID` | **empty** | must stay empty in SaaS: the gateway refuses to start otherwise |
+| `OIDC_USER_CLAIM`, `OIDC_MAX_LIFETIME_SECS` | `email`, 3600 | same as the OSS image (`dist/railway/README.md`) |
+| `PUBLIC_URL` | required | public URL of the gateway |
 
-### Plan de contrôle `web`
+### Control plane `web`
 
-| Variable | Défaut | Règle |
+| Variable | Default | Rule |
 |---|---|---|
-| `GITFACET_CONTROL_URL` | obligatoire | origine seule (sans chemin). https exigé, sauf hôte en `.railway.internal`, hôte local, ou `GITFACET_CONTROL_ALLOW_HTTP=1` |
-| `INTERNAL_API_SECRET` | obligatoire | 32 caractères au moins, sans espace ; même valeur que `web` |
-| `GITFACET_CONTROL_TIMEOUT_MS` | 3000 | 1 à 60 000 ; un seul nouvel essai sur erreur réseau |
-| `GITFACET_MEMBERSHIP_TTL_SECS` | 60 | 1 à 300 : délai maximal de prise en compte d'un retrait de membre |
-| `GITFACET_TOKEN_TTL_SECS` | 2700 | 60 à 2700 : durée maximale d'un jeton GitHub en mémoire (jamais sur disque) |
+| `GITFACET_CONTROL_URL` | required | origin only (no path). https required, except `.railway.internal`, loopback, or `GITFACET_CONTROL_ALLOW_HTTP=1` |
+| `INTERNAL_API_SECRET` | required | at least 32 characters, no whitespace; same value as `web` |
+| `GITFACET_CONTROL_TIMEOUT_MS` | 3000 | 1 to 60,000; single retry on network error |
+| `GITFACET_MEMBERSHIP_TTL_SECS` | 60 | 1 to 300: maximum delay before member removal takes effect |
+| `GITFACET_TOKEN_TTL_SECS` | 2700 | 60 to 2700: maximum lifetime of a GitHub token in memory (never on disk) |
 
-### Réserve de josh
+### Josh pool
 
-| Variable | Défaut de l'image | Rôle |
+| Variable | Image default | Role |
 |---|---|---|
-| `JOSH_POOL_MAX_WORKERS` | 4 | nombre maximal de `josh-proxy` simultanés (1 à 64) |
-| `JOSH_POOL_CACHE_DIR` | `/cache/josh` | un sous-dossier par espace de travail |
-| `JOSH_POOL_IDLE_SECS` | 600 | inactivité avant arrêt d'un `josh-proxy` (le dossier reste) |
-| `JOSH_POOL_BASE_PORT` | 18000 | début de la plage de 64 ports locaux des `josh-proxy` |
-| `JOSH_POOL_DISK_HIGH_PCT`, `_LOW_PCT`, `_CRITICAL_PCT` | 80, 60, 95 | nettoyage du cache du plus ancien au plus récent entre le seuil haut et le seuil bas ; au-delà du seuil critique, refus d'un nouvel espace de travail |
-| `JOSH_POOL_SPAWN_TIMEOUT_SECS`, `_ACQUIRE_TIMEOUT_SECS`, `_STOP_GRACE_SECS` | 30, 20, 10 | délais de démarrage, d'attente d'une place, d'arrêt |
-| `JOSH_REMOTE` | `https://github.com` | amont des `josh-proxy` |
-| `GITACL_REPACK_SOFT_PACKS`, `GITACL_REPACK_HARD_PACKS` | 20, 28 | entretien des paquets de chaque cache de josh |
+| `JOSH_POOL_MAX_WORKERS` | 4 | maximum concurrent `josh-proxy` processes (1 to 64) |
+| `JOSH_POOL_CACHE_DIR` | `/cache/josh` | one subdirectory per workspace |
+| `JOSH_POOL_IDLE_SECS` | 600 | idle time before stopping a `josh-proxy` (directory remains) |
+| `JOSH_POOL_BASE_PORT` | 18000 | start of the 64-port local range for `josh-proxy` |
+| `JOSH_POOL_DISK_HIGH_PCT`, `_LOW_PCT`, `_CRITICAL_PCT` | 80, 60, 95 | evict oldest caches between high and low thresholds; above critical, refuse new workspaces |
+| `JOSH_POOL_SPAWN_TIMEOUT_SECS`, `_ACQUIRE_TIMEOUT_SECS`, `_STOP_GRACE_SECS` | 30, 20, 10 | spawn, slot-wait, and shutdown timeouts |
+| `JOSH_REMOTE` | `https://github.com` | upstream for `josh-proxy` |
+| `GITACL_REPACK_SOFT_PACKS`, `GITACL_REPACK_HARD_PACKS` | 20, 28 | pack maintenance thresholds for each josh cache |
 
-## 4. Exploitation
+## 4. Operations
 
-- **Santé.** `/healthz` : le processus répond. `/ready` : identité prête, `web` répond sur
-  `/api/health`, réserve prête (cache inscriptible, `josh-proxy` exécutable, disque sous le
-  seuil critique). Aucun `josh-proxy` n'a besoin de tourner.
-- **Alertes au journal** (lignes `ALERTE`) : secret partagé refusé par `web` (401), disque au
-  seuil critique, aucun port libre pour un `josh-proxy`.
-- **Révocation.** Retrait d'un membre, dépôt désactivé, installation GitHub suspendue : pris en
-  compte en `GITFACET_MEMBERSHIP_TTL_SECS` au plus (60 s par défaut).
-- **Perte du volume.** Sans conséquence fonctionnelle : le premier clone de chaque espace de
-  travail reconstruit son cache.
-- **Risque connu.** `josh-proxy` écoute sur toutes les interfaces du conteneur : les autres
-  services du même projet Railway peuvent joindre ses ports par le réseau privé (point ouvert
-  O4 du plan directeur).
+- **Health.** `/healthz`: process responds. `/ready`: identity ready, `web` responds on
+  `/api/health`, pool ready (writable cache, executable `josh-proxy`, disk below critical
+  threshold). No `josh-proxy` needs to be running.
+- **Log alerts** (`ALERT` lines): shared secret rejected by `web` (401), disk at critical
+  threshold, no free port for `josh-proxy`.
+- **Revocation.** Member removed, repo disabled, GitHub installation suspended: reflected
+  within `GITFACET_MEMBERSHIP_TTL_SECS` at most (60 s default).
+- **Volume loss.** No functional impact: the first clone of each workspace rebuilds its cache.
+- **Known risk.** `josh-proxy` listens on all container interfaces: other services in the same
+  Railway project can reach its ports over private networking (open point O4 in the master plan).
 
-## 5. Vérification
+## 5. Verification
 
-| Commande | Rôle |
+| Command | Role |
 |---|---|
-| `docker build -f dist/Dockerfile.saas -t gitfacet-saas:test .` | construction |
-| `bash tests/e2e/run-multitenant-e2e.sh` | banc hermétique : isolation entre deux organisations (M01 à M12) |
-| `bash tests/e2e/run-saas-live-smoke.sh` | contrôle d'une instance déployée (`GITFACET_LIVE_URL`, `GITFACET_LIVE_TOKEN_A`, `GITFACET_LIVE_TOKEN_B`) ; sans elles : `SKIP` |
+| `docker build -f dist/Dockerfile.saas -t gitfacet-saas:test .` | build |
+| `bash tests/e2e/run-multitenant-e2e.sh` | hermetic harness: isolation between two orgs (M01 to M12) |
+| `bash tests/e2e/run-saas-live-smoke.sh` | check a deployed instance (`GITFACET_LIVE_URL`, `GITFACET_LIVE_TOKEN_A`, `GITFACET_LIVE_TOKEN_B`); without them: `SKIP` |

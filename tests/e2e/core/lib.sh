@@ -1,9 +1,9 @@
 # shellcheck shell=bash
-# Banc E2E « core » (tests/e2e/SCENARIOS.md) : client git → passerelle Rust (IDENTITY_PROVIDER=dev,
-# lancée sur le poste) → josh-proxy durci (Docker) → dépôt amont local (Docker).
-# Double oracle : côté client (code retour, ligne de refus, fichiers et objets reçus) et côté
-# amont (tête, branches, historique linéaire, contenu, arbres cachés inchangés).
-# Compatible bash 3.2 (macOS).
+# Core E2E suite (tests/e2e/SCENARIOS.md): git client -> Rust gateway (IDENTITY_PROVIDER=dev,
+# run on host) -> hardened josh-proxy (Docker) -> local upstream Git server (Docker).
+# Dual oracle: client side (exit code, refusal line, received files & objects) and upstream side
+# (HEAD, branches, linear history, contents, hidden trees unchanged).
+# Compatible with bash 3.2 (macOS).
 
 CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 E2E_DIR="$(cd "$CORE_DIR/.." && pwd)"
@@ -16,11 +16,11 @@ SVC_AUTH="svc:jeton-de-service-amont"
 mkdir -p "$WORK"
 if [ -d "$HOME/.cargo/bin" ]; then PATH="$HOME/.cargo/bin:$PATH"; export PATH; fi
 
-# Client git isolé : aucune configuration du poste.
+# Isolated git client: no host configuration.
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL="$WORK/gitconfig"
-# Une copie dont le clone a échoué n'est pas un dépôt : git ne doit jamais remonter jusqu'au dépôt
-# du projet (sinon `commit` y enregistrerait les fichiers en cours de travail).
+# A failed clone directory is not a repository: git must never walk up to the project repo
+# (otherwise `commit` would commit working tree files there).
 export GIT_CEILING_DIRECTORIES="$WORK"
 export GIT_TERMINAL_PROMPT=0
 cat >"$GIT_CONFIG_GLOBAL" <<'EOF'
@@ -40,7 +40,7 @@ compose() {
 josh_port() { compose port josh 8000 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
 
 # ---------------------------------------------------------------------------
-# Amont (accès direct, sans josh : c'est « un commit écrit dans l'amont »).
+# Upstream (direct access, bypassing josh: simulates "a commit written upstream").
 # ---------------------------------------------------------------------------
 up_exec() { compose exec -T -u lighttpd upstream "$@"; }
 up_git() { up_exec git -C "$REPO_PATH" "$@"; }
@@ -55,8 +55,7 @@ up_count() { up_git rev-list --count main | tr -d '\r'; }
 up_merges() { up_git rev-list --merges main | tr -d '\r' | sed '/^$/d'; }
 up_parent() { up_git rev-parse "main^" | tr -d '\r'; }
 
-# Écrit un commit directement dans l'amont : up_change <message> <script shell exécuté dans une
-# copie de travail de main>.
+# Writes a commit directly into upstream: up_change <message> <shell script run in a working copy of main>.
 up_change() {
   local msg="$1" script="$2"
   up_exec sh -c "set -e; rm -rf /tmp/w; git clone -q $REPO_PATH /tmp/w; cd /tmp/w;
@@ -65,10 +64,10 @@ up_change() {
     git add -A; git commit -q -m '$msg'; git push -q origin HEAD:main; cd /; rm -rf /tmp/w" >/dev/null
 }
 
-# Jeu de données : construit une fois (dates fixes → identifiants stables), rechargé en
-# recréant le dépôt amont (paquet Git passé par l'entrée standard de docker exec).
+# Reference dataset: built once (fixed timestamps -> stable commit SHAs), reloaded by recreating
+# the upstream repo (Git bundle piped via docker exec stdin).
 write() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" >"$1"; }
-seed_build() { # seed_build <dossier> <.permissions racine> <ligne @all de rh/.permissions>
+seed_build() { # seed_build <dir> <root .permissions> <@all line for rh/.permissions>
   local d="$1" root="$2" rh_all="$3"
   rm -rf "$d"; git init -q "$d"
   write "$d/.org/users.yaml" $'version: 2\nusers:\n  alice:\n    sub: user_alice\n  antoine:\n    admin: true\n    sub: user_antoine\n  bob:\n    sub: user_bob\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    admin: true\n    sub: user_etienne\n  julien:\n    sub: user_julien\n  prestataire:\n    sub: user_prestataire'
@@ -77,44 +76,43 @@ seed_build() { # seed_build <dossier> <.permissions racine> <ligne @all de rh/.p
   write "$d/.org/groups/rh-directors.yaml" $'version: 1\nmembers:\n  - carole'
   write "$d/.org/groups/managers.yaml" $'version: 1\nmembers:\n  - alice\n  - julien'
   write "$d/.permissions" "$root"
-  write "$d/README.md" "Dépôt de référence MARQUEUR-README"
+  write "$d/README.md" "Reference repository MARQUEUR-README"
   write "$d/company-brain/.permissions" $'version: 2\ngrants:\n  "@dev": write'
   write "$d/company-brain/SKILL.md" "Skill MARQUEUR-SKILL"
   write "$d/dev/.permissions" $'version: 2\ngrants:\n  "@dev": write\n  alice: admin'
-  write "$d/dev/choix-tech.md" "Choix tech MARQUEUR-CHOIX"
-  write "$d/dev/notes.md" "Notes dev MARQUEUR-DEV-NOTES"
+  write "$d/dev/choix-tech.md" "Tech choices MARQUEUR-CHOIX"
+  write "$d/dev/notes.md" "Dev notes MARQUEUR-DEV-NOTES"
   write "$d/dev/sous-dossier/guide.md" "Guide MARQUEUR-GUIDE"
   write "$d/dev/archives/.permissions" $'version: 2\ngrants:\n  bob: read'
-  write "$d/dev/archives/2025.md" "Archives dev MARQUEUR-DEV-ARCH"
+  write "$d/dev/archives/2025.md" "Dev archives MARQUEUR-DEV-ARCH"
   write "$d/rh/.permissions" "version: 2"$'\ngrants:'"$rh_all"$'\n  "@rh": write\n  "@rh-directors": admin'
-  write "$d/rh/politique-rh.md" "Politique RH MARQUEUR-POLITIQUE"
-  write "$d/rh/note-interne.md" "Note interne MARQUEUR-NOTE-INTERNE"
+  write "$d/rh/politique-rh.md" "HR policy MARQUEUR-POLITIQUE"
+  write "$d/rh/note-interne.md" "Internal note MARQUEUR-NOTE-INTERNE"
   write "$d/rh/direction/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@rh-directors": admin'
-  write "$d/rh/direction/grille-salaires.md" "Grille MARQUEUR-SECRET-GRILLE"
+  write "$d/rh/direction/grille-salaires.md" "Salary grid MARQUEUR-SECRET-GRILLE"
   write "$d/rh/direction/annonce-publique/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@managers": read\n  "@rh-directors": admin'
-  write "$d/rh/direction/annonce-publique/communique.md" "Communiqué MARQUEUR-COMMUNIQUE"
-  write "$d/rh/archives/2025.md" "Archives RH MARQUEUR-RH-ARCH"
+  write "$d/rh/direction/annonce-publique/communique.md" "Announcement MARQUEUR-COMMUNIQUE"
+  write "$d/rh/archives/2025.md" "HR archives MARQUEUR-RH-ARCH"
   write "$d/rh/archives/confidentiel/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@rh-directors": admin'
   write "$d/rh/archives/confidentiel/audit.md" "Audit MARQUEUR-SECRET-AUDIT"
   write "$d/users/alice/.permissions" $'version: 2\ninherit: false\ngrants:\n  alice: admin'
-  write "$d/users/alice/notes.md" "Notes alice MARQUEUR-ALICE"
+  write "$d/users/alice/notes.md" "Alice notes MARQUEUR-ALICE"
   write "$d/users/bob/.permissions" $'version: 2\ninherit: false\ngrants:\n  bob: admin'
-  write "$d/users/bob/notes.md" "Notes bob MARQUEUR-BOB"
+  write "$d/users/bob/notes.md" "Bob notes MARQUEUR-BOB"
   write "$d/juridique/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@managers": read'
-  write "$d/juridique/statuts.md" "Statuts MARQUEUR-STATUTS"
+  write "$d/juridique/statuts.md" "Bylaws MARQUEUR-STATUTS"
   git -C "$d" add -A
   GIT_AUTHOR_DATE='2026-01-01T09:00:00Z' GIT_COMMITTER_DATE='2026-01-01T09:00:00Z' \
-    git -C "$d" -c user.name=Etienne -c user.email=etienne@example.test commit -q -m "init: jeu de référence"
+    git -C "$d" -c user.name=Etienne -c user.email=etienne@example.test commit -q -m "init: reference dataset"
   git -C "$d" bundle create "$d.bundle" main >/dev/null 2>&1
 }
-# Variante « sans @all » : SCENARIOS.md (§2.3) attend `-` sur `rh/` pour prestataire et une vue
-# vide (403) pour fantome ; le `@all: read` de rh/.permissions est donc retiré lui aussi, en plus
-# de celui de la racine.
+# "without @all" variant: SCENARIOS.md (§2.3) expects `-` on `rh/` for prestataire and an empty
+# view (403) for fantome; `@all: read` is therefore removed from rh/.permissions as well as root.
 seed_all() {
   seed_build "$WORK/seed" $'version: 2\ngrants:\n  "@all": read' $'\n  "@all": read'
   seed_build "$WORK/seed-sans-all" $'version: 2\ngrants: {}' ""
 }
-# reset_depot [sans-all] : amont = jeu de référence (ou sa variante sans @all : racine et rh/).
+# reset_depot [sans-all]: reset upstream to reference dataset (or its no-@all variant).
 reset_depot() {
   local bundle="$WORK/seed.bundle"
   [ "${1:-}" = sans-all ] && bundle="$WORK/seed-sans-all.bundle"
@@ -124,10 +122,10 @@ reset_depot() {
   snap_trees
   josh_repack
 }
-# josh-proxy r26.08.28 ne lit plus son dépôt au-delà de 32 paquets d'objets (« The slotmap turned
-# out to be too small with 32 entries ») ; sa maintenance (--gc) est trop espacée pour un banc qui
-# écrit des dizaines de fois par minute. Entre deux scénarios, ses paquets sont regroupés, objets
-# non référencés compris (-k) : josh garde en cache des arbres filtrés qu'aucune référence ne cite.
+# josh-proxy r26.08.28 stops reading its repo past 32 packfiles ("The slotmap turned out to be
+# too small with 32 entries"); its built-in maintenance (--gc) is too infrequent for a suite that
+# writes dozens of times per minute. Between scenarios we repack its packs, keeping unreferenced
+# objects (-k) because josh caches filtered trees not pointed to by any ref.
 josh_repack() {
   local d n
   for d in overlay mirror; do
@@ -140,11 +138,11 @@ josh_repack() {
 }
 
 # ---------------------------------------------------------------------------
-# Passerelles (sur le poste) : principale, limite de fichier 1 Mio (X12), relais en pause (X15).
+# Gateways (on host): main, 1 MiB file limit (X12), pause relay (X15).
 # ---------------------------------------------------------------------------
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 GW_PIDS=""
-start_gateway() { # start_gateway <nom> <url de josh> [variables supplémentaires...]
+start_gateway() { # start_gateway <name> <josh url> [extra env vars...]
   local name="$1" josh="$2" port state
   shift 2
   port="$(free_port)"; state="$WORK/state-$name"
@@ -162,7 +160,7 @@ start_gateway() { # start_gateway <nom> <url de josh> [variables supplémentaire
     fi
     sleep 0.2
   done
-  echo "passerelle $name pas prête :" >&2; tail -20 "$WORK/gateway-$name.log" >&2
+  echo "gateway $name not ready:" >&2; tail -20 "$WORK/gateway-$name.log" >&2
   return 1
 }
 stop_gateways() {
@@ -173,16 +171,16 @@ stop_gateways() {
 }
 
 core_up() {
-  echo "Compilation de la passerelle…"
+  echo "Building gateway…"
   (cd "$REPO_ROOT/server" && cargo build -q -p git-acl-gateway) || return 1
-  echo "Démarrage de josh-proxy et de l'amont ($PROJECT)…"
+  echo "Starting josh-proxy and upstream ($PROJECT)…"
   compose up -d --build --quiet-pull upstream josh >"$WORK/compose-up.log" 2>&1 || {
     cat "$WORK/compose-up.log" >&2; return 1; }
   JOSH="http://127.0.0.1:$(josh_port)"
   seed_all
   reset_depot
   GW_PORT="$(start_gateway main "$JOSH")" || return 1
-  GW_SMALL_PORT="$(start_gateway petit "$JOSH" GITACL_MAX_FILE_BYTES=1048576)" || return 1
+  GW_SMALL_PORT="$(start_gateway small "$JOSH" GITACL_MAX_FILE_BYTES=1048576)" || return 1
   URL="http://127.0.0.1:$GW_PORT/private/depot.git"
   URL_SMALL="http://127.0.0.1:$GW_SMALL_PORT/private/depot.git"
   GW="http://127.0.0.1:$GW_PORT"
@@ -194,10 +192,10 @@ core_down() {
 }
 
 # ---------------------------------------------------------------------------
-# Client git.
+# Git client helpers.
 # ---------------------------------------------------------------------------
 RC=0; OUT=""
-# g <identité|anon> <arguments git…> : OUT = sorties, RC = code retour.
+# g <identity|anon> <git args…>: OUT = combined output, RC = exit code.
 g() {
   local user="$1"; shift
   local opts=(-c credential.helper=)
@@ -208,55 +206,89 @@ g() {
   return $RC
 }
 D() { echo "$WORK/c/$SC/$1"; }
-clone() { # clone <identité> <nom du dossier> [url]
+clone() { # clone <identity> <dir name> [url]
   local dir; dir="$(D "$2")"; rm -rf "$dir"; mkdir -p "$(dirname "$dir")"
   g "$1" clone -q "${3:-$URL}" "$dir"
   git -C "$dir" config user.name "$1" 2>/dev/null
   git -C "$dir" config user.email "$1@example.test" 2>/dev/null
   return $RC
 }
-# put <dossier> <chemin> <contenu> : écrit un fichier dans une copie.
+# put <dir> <path> <content>: writes a file inside a clone.
 put() { mkdir -p "$(dirname "$(D "$1")/$2")"; printf '%s\n' "$3" >"$(D "$1")/$2"; }
-commit() { # commit <dossier> <message>
+commit() { # commit <dir> <message>
   git -C "$(D "$1")" add -A && git -C "$(D "$1")" commit -q -m "$2" >/dev/null
 }
-push() { # push <identité> <dossier> [arguments de push…]
+push() { # push <identity> <dir> [push args…]
   local user="$1" dir; dir="$(D "$2")"; shift 2
   if [ $# -eq 0 ]; then set -- origin HEAD:main; fi
   g "$user" -C "$dir" push "$@"
 }
-# gi <identité> <dossier> <arguments git…> : commande git authentifiée dans une copie.
+# gi <identity> <dir> <git args…>: authenticated git command inside a clone.
 gi() { local user="$1" dir; dir="$(D "$2")"; shift 2; g "$user" -C "$dir" "$@"; }
 files() { git -C "$(D "$1")" ls-tree -r --name-only HEAD | tr '\n' ' ' | sed 's/ $//'; }
 
 # ---------------------------------------------------------------------------
-# Assertions (double oracle).
+# Assertions (dual oracle).
 # ---------------------------------------------------------------------------
 FAILS=0; CHECKS=0; SC_FAILS=0
 ok() { CHECKS=$((CHECKS + 1)); }
 ko() {
   CHECKS=$((CHECKS + 1)); FAILS=$((FAILS + 1)); SC_FAILS=$((SC_FAILS + 1))
-  echo "    ÉCHEC : $1" >&2
+  echo "    FAIL: $1" >&2
   [ -n "${2:-}" ] && printf '%s\n' "$2" | sed 's/^/      | /' | head -15 >&2
   return 0
 }
-check() { # check <libellé> <commande…>
+check() { # check <label> <command…>
   local label="$1"; shift
   if "$@"; then ok; else ko "$label"; fi
 }
-out_has() { case "$OUT" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
-expect_rc0() { if [ "$RC" -eq 0 ]; then ok; else ko "$1 : succès attendu (rc=$RC)" "$OUT"; fi; }
-expect_rcfail() { if [ "$RC" -ne 0 ]; then ok; else ko "$1 : échec attendu" "$OUT"; fi; }
-expect_out() { if out_has "$2"; then ok; else ko "$1 : sortie sans « $2 »" "$OUT"; fi; }
-expect_no_out() { if out_has "$2"; then ko "$1 : fuite « $2 »" "$OUT"; else ok; fi; }
+# legacy_fr <English expectation>: the same refusal as printed by gateways built before the
+# server/CLI English translation ("refusé : <path> : <code> : <message>"). Lets these assertions
+# pass against both builds; drop it once every supported gateway prints English refusals.
+legacy_fr() {
+  printf '%s' "$1" | sed -E \
+    -e 's/git-acl: denied: /git-acl: refusé : /' \
+    -e 's/^denied: /refusé : /' \
+    -e 's/: unauthorized: write not allowed on this path/ : non-autorise : écriture non autorisée sur ce chemin/' \
+    -e 's/: unauthorized$/ : non-autorise/' \
+    -e 's/: format: reserved name/ : format : nom réservé/' \
+    -e 's/: format: ambiguous name/ : format : nom ambigu/' \
+    -e 's/: format: symlinks and submodules are not allowed/ : format : liens symboliques et sous-modules refusés/' \
+    -e 's/: format:/ : format :/' \
+    -e 's/: format$/ : format/' \
+    -e 's/: different-readers: split this commit by folder/ : lecteurs-differents : séparez ce commit par dossier/' \
+    -e 's/: different-readers$/ : lecteurs-differents/' \
+    -e 's/^different-readers$/lecteurs-differents/' \
+    -e 's/: branch: only the main branch is accepted/ : branche : seule la branche main est acceptée/' \
+    -e 's/: branch$/ : branche/' \
+    -e 's/: fast-forward: run git pull --rebase and push again/ : avance-rapide : faites git pull --rebase puis poussez à nouveau/' \
+    -e 's/: fast-forward$/ : avance-rapide/' \
+    -e 's/^fast-forward$/avance-rapide/' \
+    -e 's/: merge: redo your work with git pull --rebase/ : fusion : refaites votre travail avec git pull --rebase/' \
+    -e 's/: upstream$/ : amont/' \
+    -e 's/: file-too-large$/ : fichier-trop-gros/' \
+    -e 's/^file-too-large$/fichier-trop-gros/' \
+    -e 's/^rate-limit$/trop-de-pushs/' \
+    -e 's/: push-too-large$/ : push-trop-gros/' \
+    -e 's/^push-too-large$/push-trop-gros/'
+}
+# out_has <text>: OUT contains <text>, in English or in its legacy French form.
+out_has() {
+  local fr; fr="$(legacy_fr "$1")"
+  case "$OUT" in *"$1"* | *"$fr"*) return 0 ;; *) return 1 ;; esac
+}
+expect_rc0() { if [ "$RC" -eq 0 ]; then ok; else ko "$1: expected success (rc=$RC)" "$OUT"; fi; }
+expect_rcfail() { if [ "$RC" -ne 0 ]; then ok; else ko "$1: expected failure" "$OUT"; fi; }
+expect_out() { if out_has "$2"; then ok; else ko "$1: output missing '$2'" "$OUT"; fi; }
+expect_no_out() { if out_has "$2"; then ko "$1: leaked '$2'" "$OUT"; else ok; fi; }
 
-# Arbres cachés ou sensibles, relevés après chaque remise à zéro.
+# Hidden or sensitive trees, snapshotted after each reset.
 TREES="rh/direction rh/direction/annonce-publique rh/archives/confidentiel users/alice users/bob juridique .org dev company-brain rh"
 snap_trees() {
   local t; SNAP=""
   for t in $TREES; do SNAP="$SNAP $t=$(up_tree "$t")"; done
 }
-# trees_unchanged [arbres modifiés à ignorer…]
+# trees_unchanged [modified trees to ignore…]
 trees_unchanged() {
   local kv t h skip ok_all=0
   for kv in $SNAP; do
@@ -264,42 +296,42 @@ trees_unchanged() {
     skip=0
     for s in "$@"; do case "$t" in "$s"|"$s"/*) skip=1 ;; esac; case "$s" in "$t"/*) skip=1 ;; esac; done
     [ "$skip" = 1 ] && continue
-    if [ "$(up_tree "$t")" != "$h" ]; then ko "arbre amont $t modifié"; ok_all=1; fi
+    if [ "$(up_tree "$t")" != "$h" ]; then ko "upstream tree $t modified"; ok_all=1; fi
   done
   [ "$ok_all" = 0 ] && ok
 }
 only_main() {
   local refs; refs="$(up_refs)"
-  if [ "$refs" = "refs/heads/main" ]; then ok; else ko "amont : références inattendues" "$refs"; fi
+  if [ "$refs" = "refs/heads/main" ]; then ok; else ko "upstream: unexpected refs" "$refs"; fi
 }
-linear() { if [ -z "$(up_merges)" ]; then ok; else ko "amont : commit de fusion"; fi; }
+linear() { if [ -z "$(up_merges)" ]; then ok; else ko "upstream: merge commit found"; fi; }
 
-# refused <libellé> <motif attendu « chemin : code »> [noms qui ne doivent pas fuir…]
-# Après un push : refus côté client, amont strictement inchangé.
+# refused <label> <expected pattern "<path>: <code>"> [names that must not leak…]
+# After a push: client refusal and upstream strictly untouched.
 refused() {
   local label="$1" want="$2"; shift 2
   expect_rcfail "$label"
-  expect_out "$label" "remote: git-acl: refusé : $want"
+  expect_out "$label" "remote: git-acl: denied: $want"
   local n
   for n in "$@"; do expect_no_out "$label" "$n"; done
-  if [ "$(up_head)" = "$BASE" ]; then ok; else ko "$label : tête amont modifiée"; fi
+  if [ "$(up_head)" = "$BASE" ]; then ok; else ko "$label: upstream HEAD changed"; fi
   only_main
   trees_unchanged
 }
-# accepted <libellé> <identité> <dossier> <nombre de commits> [arbres modifiés…]
+# accepted <label> <identity> <dir> <commit count> [modified trees…]
 accepted() {
   local label="$1" user="$2" dir="$3" n="$4"; shift 4
   expect_rc0 "$label"
   local now; now="$(up_head)"
   if [ "$(up_git rev-list --count "$BASE..$now" | tr -d '\r')" = "$n" ]; then ok
-  else ko "$label : $n commit(s) attendu(s) sur l'amont, $(up_git rev-list --count "$BASE..$now" | tr -d '\r') trouvé(s)"; fi
+  else ko "$label: expected $n commit(s) upstream, found $(up_git rev-list --count "$BASE..$now" | tr -d '\r')"; fi
   only_main; linear
   trees_unchanged "$@"
   (cd "$(D "$dir")" && g "$user" fetch -q origin && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ])
-  if [ $? -eq 0 ]; then ok; else ko "$label : divergence après fetch" "$OUT"; fi
+  if [ $? -eq 0 ]; then ok; else ko "$label: diverged after fetch" "$OUT"; fi
   BASE="$now"; snap_trees
 }
-# sees <dossier> <chemins présents…> -- <chemins absents ou marqueurs interdits…>
+# sees <dir> <present paths…> -- <absent paths or forbidden markers…>
 sees() {
   local dir; dir="$(D "$1")"; shift
   local list objs; list="$(git -C "$dir" ls-tree -r --name-only HEAD 2>/dev/null)"
@@ -308,36 +340,36 @@ sees() {
   for p in "$@"; do
     if [ "$p" = "--" ]; then mode=out; continue; fi
     if [ $mode = in ]; then
-      if printf '%s\n' "$list" | grep -Fxq -- "$p"; then ok; else ko "$1 : $p absent du clone" "$list"; fi
+      if printf '%s\n' "$list" | grep -Fxq -- "$p"; then ok; else ko "$1: $p missing from clone" "$list"; fi
     else
       if printf '%s\n' "$list" | grep -Fq -- "$p" || printf '%s\n' "$objs" | grep -Fq -- "$p" \
         || git -C "$dir" grep -q -F -- "$p" $(git -C "$dir" rev-list --all 2>/dev/null) 2>/dev/null; then
-        ko "$dir : « $p » présent (arbre, objets, historique ou contenu)"
+        ko "$dir: '$p' present (tree, objects, history, or content)"
       else ok; fi
     fi
   done
 }
-http_code() { # http_code <identité|anon> <chemin> : code HTTP d'un GET sur la passerelle
+http_code() { # http_code <identity|anon> <path>: HTTP status of GET on gateway
   local auth=()
   [ "$1" != anon ] && auth=(-H "Authorization: Basic $(printf '%s:%s' "$1" "$1" | base64 | tr -d '\r\n')")
   curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$GW$2"
 }
 
-# Ajoute un fichier par la plomberie de git (variantes de casse sur un disque insensible à la
-# casse, liens, sous-modules) : blob_add <dossier> <chemin> <contenu> [mode] [identifiant].
+# Adds a file via git plumbing (case variants on case-insensitive disks, symlinks, submodules):
+# blob_add <dir> <path> <content> [mode] [sha].
 blob_add() {
   local dir sha; dir="$(D "$1")"
   sha="${5:-$(printf '%s\n' "$3" | git -C "$dir" hash-object -w --stdin)}"
   git -C "$dir" update-index --add --cacheinfo "${4:-100644},$sha,$2"
 }
 commit_index() { git -C "$(D "$1")" commit -q -m "$2" >/dev/null; }
-# fresh <dossier> : copie remise sur origin/main (après un refus).
+# fresh <dir>: reset clone back to origin/main (after a refusal).
 fresh() { git -C "$(D "$1")" reset -q --hard origin/main; git -C "$(D "$1")" clean -qfdx; }
-refusal_lines() { printf '%s\n' "$OUT" | grep -c 'git-acl: refusé :'; }
-# rebase <identité> <dossier> : git pull --rebase (conflits résolus en gardant le travail local).
+refusal_lines() { printf '%s\n' "$OUT" | grep -cE 'git-acl: (denied:|refusé :)'; }
+# rebase <identity> <dir>: git pull --rebase (conflicts resolved keeping local work).
 rebase() { gi "$1" "$2" pull -q --rebase -X theirs origin main; }
 
-# Relais en pause devant josh (X15) et passerelle qui l'utilise.
+# Pause relay in front of josh (X15) and gateway using it.
 start_pause_gateway() {
   : >"$WORK/pause-hook"
   rm -f "$WORK/pause-port"

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage : new-repo <git|private> <nom>   crée (ou recrée à vide) un dépôt nu.
+# Usage: new-repo <git|private> <name>   creates (or recreates empty) a bare repository.
 set -eu
 root="/srv/$1"
 rm -rf "$root/$2.git"

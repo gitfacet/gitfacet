@@ -1,8 +1,8 @@
-"""Relais HTTP du banc e2e : transmet tout à la passerelle, et exécute une commande juste
-avant de transmettre la première demande d'objets (POST …/git-upload-pack).
+"""HTTP relay for the E2E suite: forwards everything to the gateway, and runs a command right
+before forwarding the first object request (POST .../git-upload-pack).
 
-Usage : pause-proxy.py <adresse de la passerelle> <fichier où écrire le port> <commande shell>
-Journal (sortie d'erreur) : une ligne par requête, et « HOOK » quand la commande a tourné.
+Usage: pause-proxy.py <gateway URL> <port output file> <shell command>
+Log (stderr): one line per request, plus "HOOK" when the command ran.
 """
 import http.client
 import subprocess

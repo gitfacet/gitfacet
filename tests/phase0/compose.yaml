@@ -1,5 +1,5 @@
-# Lancé par lib/common.sh avec : docker compose -p gitacl-phase0 --env-file versions.env
-# Ports côté hôte : liés à 127.0.0.1, numéro choisi par Docker (lu ensuite par `docker compose port`).
+# Launched by lib/common.sh with: docker compose -p gitacl-phase0 --env-file versions.env
+# Host ports: bound to 127.0.0.1, Docker-assigned (read afterwards via `docker compose port`).
 name: gitacl-phase0
 
 x-josh-image: &josh-image joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
@@ -16,12 +16,11 @@ services:
     ports:
       - "127.0.0.1::80"
 
-  # josh-proxy durci : configuration utilisée par tous les scénarios.
-  # josh-proxy force dans son code uploadpack.allowAnySHA1InWant=true (et Reachable, Tip)
-  # sur son dépôt interne : n'importe quel objet du dépôt complet peut alors être demandé
-  # par son identifiant à travers n'importe quelle vue. Les variables GIT_CONFIG_* ci-dessous
-  # priment sur la configuration du dépôt et remettent ces trois options à false
-  # (vérifié par le scénario 12).
+  # Hardened josh-proxy: configuration used by all scenarios.
+  # josh-proxy forces uploadpack.allowAnySHA1InWant=true (plus Reachable, Tip) in its
+  # internal repository: any object from the full repo could otherwise be requested by SHA
+  # through any view. The GIT_CONFIG_* variables below override repo config and force all
+  # three options back to false (verified by scenario 12).
   josh:
     image: *josh-image
     environment:
@@ -39,7 +38,7 @@ services:
     depends_on:
       - upstream
 
-  # josh-proxy tel que livré, sans durcissement : sert uniquement de comparaison (scénario 12).
+  # Stock josh-proxy, unhardened: used only for comparison (scenario 12).
   josh-vanilla:
     image: *josh-image
     environment:

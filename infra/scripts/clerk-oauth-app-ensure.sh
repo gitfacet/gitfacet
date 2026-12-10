@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # clerk-oauth-app-ensure.sh
-# Complète le client OAuth de la CLI créé par le fournisseur Clerk, qui n'envoie ni
-# `redirect_uris` ni `pkce_required` : exige pkce_required=true et redirect_uris=[REDIRECT_URI].
-# Code 1 si, après correction, l'un des deux champs diffère ou si le client n'est pas public.
-# Entrées : CLERK_API_KEY, OAUTH_APPLICATION_ID, REDIRECT_URI, CLERK_API_URL (défaut api.clerk.com).
+# Completes the CLI OAuth client created by the Clerk provider, which sets neither `redirect_uris`
+# nor `pkce_required`: enforces pkce_required=true and redirect_uris=[REDIRECT_URI].
+# Exits 1 if either field still differs after patching or if the client is not public.
+# Inputs: CLERK_API_KEY, OAUTH_APPLICATION_ID, REDIRECT_URI, CLERK_API_URL (default api.clerk.com).
 set -euo pipefail
-: "${CLERK_API_KEY:?CLERK_API_KEY est vide}"
-: "${OAUTH_APPLICATION_ID:?OAUTH_APPLICATION_ID est vide}"
-: "${REDIRECT_URI:?REDIRECT_URI est vide}"
+: "${CLERK_API_KEY:?CLERK_API_KEY is empty}"
+: "${OAUTH_APPLICATION_ID:?OAUTH_APPLICATION_ID is empty}"
+: "${REDIRECT_URI:?REDIRECT_URI is empty}"
 api=${CLERK_API_URL:-https://api.clerk.com}
 url="$api/v1/oauth_applications/$OAUTH_APPLICATION_ID"
 
-clerk() { # <méthode> [corps JSON]
+clerk() { # <method> [JSON body]
   local hdr rc=0
   hdr=$(mktemp)
   chmod 600 "$hdr"
@@ -23,22 +23,22 @@ clerk() { # <méthode> [corps JSON]
   return "$rc"
 }
 
-conforme() { # <objet> -> 0 si pkce et adresses conformes
+compliant() { # <object> -> 0 if pkce and redirect_uris match
   jq -e --arg r "$REDIRECT_URI" '.pkce_required == true and .redirect_uris == [$r]' <<<"$1" >/dev/null
 }
 
 app=$(clerk GET)
-if ! conforme "$app"; then
+if ! compliant "$app"; then
   clerk PATCH "$(jq -cn --arg r "$REDIRECT_URI" '{pkce_required: true, redirect_uris: [$r]}')" >/dev/null
-  echo "clerk-oauth-app-ensure : client $OAUTH_APPLICATION_ID corrigé (PKCE, adresse de retour)" >&2
+  echo "clerk-oauth-app-ensure: updated client $OAUTH_APPLICATION_ID (PKCE, redirect URI)" >&2
   app=$(clerk GET)
 fi
-if ! conforme "$app"; then
-  echo "clerk-oauth-app-ensure : pkce_required ou redirect_uris toujours incorrect après correction" >&2
+if ! compliant "$app"; then
+  echo "clerk-oauth-app-ensure: pkce_required or redirect_uris still incorrect after update" >&2
   exit 1
 fi
 if ! jq -e '.public == true' <<<"$app" >/dev/null; then
-  echo "clerk-oauth-app-ensure : le client n'est pas public (non modifiable après création)" >&2
+  echo "clerk-oauth-app-ensure: client is not public (cannot be changed after creation)" >&2
   exit 1
 fi
-echo "clerk-oauth-app-ensure : client $OAUTH_APPLICATION_ID conforme" >&2
+echo "clerk-oauth-app-ensure: client $OAUTH_APPLICATION_ID compliant" >&2

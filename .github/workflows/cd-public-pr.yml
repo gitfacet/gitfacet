@@ -1,23 +1,23 @@
-# CD étape 4 : propose le code libre au dépôt public gitfacet/gitfacet-server, par une pull
-# request qu'un humain relit et fusionne. Se lance après une réussite de `cd-e2e-live` (chaînée
-# sur `cd-dist` sur `main`), ou à la main depuis `main`. Rien n'est jamais poussé sur `main` du
-# dépôt public, ni dans son dossier `.github/`. Réglages : dist/public-repo/README.md.
+# CD step 4: propose open-source code updates to the public repository gitfacet/gitfacet-server
+# via a pull request reviewed and merged by a human. Runs after a successful `cd-e2e-live`
+# (chained from `cd-dist` on `main`), or manually from `main`. Nothing is ever pushed directly to
+# `main` in the public repo, nor into its `.github/` directory. Setup: dist/public-repo/README.md.
 #
-#   prepare      lecture seule : assemble l'export (dist/assemble-public.sh), le contrôle en
-#                entier (tests/ci/verify-public-export.sh) puis le publie en artefact ;
-#   sync-pr      seul job à voir le jeton PUBLIC_SYNC_TOKEN, et il ne lance aucun script du
-#                dépôt : il vérifie l'empreinte de l'artefact, puis pousse la branche
-#                `sync/oss-main` et ouvre ou met à jour la PR ;
-#   verify-sync  état final (tests/ci/verify-public-sync.sh), écrit dans le résumé du run.
+#   prepare      read-only: assembles the export (dist/assemble-public.sh), runs all checks
+#                (tests/ci/verify-public-export.sh), and uploads it as an artifact;
+#   sync-pr      only job with access to PUBLIC_SYNC_TOKEN, and runs no repository scripts:
+#                verifies the artifact checksum, pushes the `sync/oss-main` branch, and opens
+#                or updates the PR;
+#   verify-sync  final state (tests/ci/verify-public-sync.sh), written to the run summary.
 #
-# Sans PUBLIC_SYNC_TOKEN, ou tant que le dépôt public n'existe pas : annonce et succès.
-# Une PR n'est ouverte que si le code libre a changé (empreinte `oss_tree_sha256`) : un commit
-# qui ne touche que le site, l'infrastructure ou la documentation interne n'en ouvre pas.
+# Without PUBLIC_SYNC_TOKEN, or before the public repo exists: posts a notice and succeeds.
+# A PR is opened only when open-source code changed (`oss_tree_sha256` hash): a commit that only
+# touches web, infra, or internal docs does not open one.
 name: cd-public-pr
 
 on:
-  # Déclencheur à privilèges : chaque job vérifie que l'exécution cd-e2e-live vient d'un push ou
-  # d'un chaînage workflow_run sur main de ce dépôt (jamais d'une PR ni d'une copie du dépôt).
+  # Privileged trigger: every job verifies the cd-e2e-live run came from a push or workflow_run
+  # chain on main of this repository (never from a PR or a fork).
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [cd-e2e-live]
     types: [completed]
@@ -33,7 +33,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Même version de Rust que l'image (dist/versions.env, RUST_TAG).
+  # Same Rust version as the image (dist/versions.env, RUST_TAG).
   RUST_TOOLCHAIN: 1.91.1
   TRIVY_VERSION: 0.76.2
   TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
@@ -45,7 +45,7 @@ env:
 
 jobs:
   prepare:
-    name: assembler et contrôler l'export public
+    name: assemble and verify public export
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
@@ -71,7 +71,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
-      - name: Installer trivy, actionlint et zizmor (versions exactes, empreintes vérifiées)
+      - name: Install trivy, actionlint, and zizmor (exact versions, verified checksums)
         run: |
           set -euo pipefail
           curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
@@ -83,25 +83,25 @@ jobs:
           tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
           pipx install "zizmor==${ZIZMOR_VERSION}"
 
-      - name: Assembler l'export public (sans .github)
+      - name: Assemble public export (without .github)
         env:
           SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: ./dist/assemble-public.sh "$RUNNER_TEMP/public-export"
 
-      # Avant tout contact avec le jeton externe : rien de privé, code vert, image saine.
-      # Les outils installés plus haut sont ajoutés au PATH de ce pas seulement (pas d'écriture
-      # dans GITHUB_PATH sous un déclencheur à privilèges).
-      - name: Contrôler l'export (contenu privé, Rust, image, scans, workflows publics)
+      # Before touching the external token: nothing private, green code, healthy image.
+      # Tools installed above are added to this step's PATH only (never written to GITHUB_PATH
+      # under a privileged trigger).
+      - name: Verify export (private content, Rust, image, scans, public workflows)
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
           for tool in trivy actionlint zizmor; do
-            command -v "$tool" >/dev/null || { echo "::error::$tool introuvable"; exit 1; }
+            command -v "$tool" >/dev/null || { echo "::error::$tool not found"; exit 1; }
           done
           bash tests/ci/verify-public-export.sh "$RUNNER_TEMP/public-export"
 
-      # Une archive tar garde le bit exécutable des fichiers (un artefact brut le perd).
-      - name: Empaqueter l'export
+      # A tar archive preserves executable bits (a raw artifact drops them).
+      - name: Package export
         id: pack
         run: |
           set -euo pipefail
@@ -115,9 +115,9 @@ jobs:
             echo "tree=$tree"
             echo "source_commit=$commit"
           } >>"$GITHUB_OUTPUT"
-          echo "::notice::Export public prêt : oss_tree_sha256=$tree"
+          echo "::notice::Public export ready: oss_tree_sha256=$tree"
 
-      - name: Publier l'artefact public-export
+      - name: Upload public-export artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: public-export
@@ -126,7 +126,7 @@ jobs:
           if-no-files-found: error
 
   sync-pr:
-    name: pousser sync/oss-main et ouvrir la PR
+    name: push sync/oss-main and open PR
     needs: [prepare]
     if: >-
       always() && needs.prepare.result == 'success' &&
@@ -137,42 +137,42 @@ jobs:
         github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Environnement dédié : permet de réserver PUBLIC_SYNC_TOKEN à la branche main.
+    # Dedicated environment: restricts PUBLIC_SYNC_TOKEN to branch main.
     environment: public-sync
-    # Aucun droit sur ce dépôt : ce job ne parle qu'au dépôt public, avec PUBLIC_SYNC_TOKEN.
+    # No permissions on this repository: this job only talks to the public repo using PUBLIC_SYNC_TOKEN.
     permissions: {}
     steps:
-      # Ce job ne récupère pas ce dépôt et n'exécute aucun de ses scripts.
-      - name: Jeton et dépôt public disponibles ?
+      # This job does not check out this repository and executes none of its scripts.
+      - name: Token and public repo available?
         id: gate
         env:
           GH_TOKEN: ${{ secrets.PUBLIC_SYNC_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "$GH_TOKEN" ]; then
-            echo "::notice::Synchronisation ignorée : secret PUBLIC_SYNC_TOKEN absent (voir dist/public-repo/README.md)"
+            echo "::notice::Sync skipped: PUBLIC_SYNC_TOKEN secret not set (see dist/public-repo/README.md)"
             echo "enabled=false" >>"$GITHUB_OUTPUT"
             exit 0
           fi
           if gh api "repos/$PUBLIC_REPO" --silent 2>"$RUNNER_TEMP/gate.err"; then
             echo "enabled=true" >>"$GITHUB_OUTPUT"
           elif grep -q 'HTTP 404' "$RUNNER_TEMP/gate.err"; then
-            echo "::notice::Synchronisation ignorée : le dépôt $PUBLIC_REPO n'existe pas encore ou le jeton n'y a pas accès (NOT_BOOTSTRAPPED, voir dist/public-repo/README.md)"
+            echo "::notice::Sync skipped: repository $PUBLIC_REPO does not exist yet or token has no access (NOT_BOOTSTRAPPED, see dist/public-repo/README.md)"
             echo "enabled=false" >>"$GITHUB_OUTPUT"
           else
             cat "$RUNNER_TEMP/gate.err" >&2
-            echo "::error::API GitHub : impossible de lire $PUBLIC_REPO"
+            echo "::error::GitHub API: unable to read $PUBLIC_REPO"
             exit 1
           fi
 
-      - name: Télécharger l'artefact public-export
+      - name: Download public-export artifact
         if: steps.gate.outputs.enabled == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: public-export
           path: ${{ runner.temp }}/public-export-artifact
 
-      - name: Vérifier l'empreinte et extraire
+      - name: Verify checksum and extract
         if: steps.gate.outputs.enabled == 'true'
         env:
           TAR_SHA256: ${{ needs.prepare.outputs.tar_sha256 }}
@@ -181,30 +181,30 @@ jobs:
           set -euo pipefail
           tarball="$RUNNER_TEMP/public-export-artifact/public-export.tar"
           echo "$TAR_SHA256  $tarball" | sha256sum --strict -c -
-          # Aucune entrée hors du dossier d'extraction, ni lien, ni fichier spécial.
+          # No entry outside extraction directory, no symlinks, no special files.
           if tar -tvf "$tarball" | grep -Ev '^[-d]' | grep -q .; then
-            echo "::error::l'archive contient autre chose que des fichiers et des dossiers"
+            echo "::error::archive contains non-regular files or non-directories"
             exit 1
           fi
           if tar -tf "$tarball" | grep -Eq '(^|/)\.\.(/|$)|^/'; then
-            echo "::error::l'archive contient un chemin hors du dossier d'extraction"
+            echo "::error::archive contains a path escaping the extraction directory"
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/public-export"
           tar -xf "$tarball" -C "$RUNNER_TEMP/public-export" --no-same-owner
           for forbidden in .github .git; do
             if [ -e "$RUNNER_TEMP/public-export/$forbidden" ]; then
-              echo "::error::l'export contient $forbidden : refus de synchroniser"
+              echo "::error::export contains $forbidden: refusing to sync"
               exit 1
             fi
           done
           tree=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["oss_tree_sha256"])' "$RUNNER_TEMP/public-export/PUBLIC_MANIFEST.json")
           if [ "$tree" != "$EXPECTED_TREE" ] || ! [[ "$tree" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::empreinte de l'export inattendue"
+            echo "::error::unexpected export tree hash"
             exit 1
           fi
 
-      - name: Pousser sync/oss-main et ouvrir ou mettre à jour la PR
+      - name: Push sync/oss-main and open or update PR
         if: steps.gate.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ secrets.PUBLIC_SYNC_TOKEN }}
@@ -214,7 +214,7 @@ jobs:
           set -euo pipefail
           export_dir="$RUNNER_TEMP/public-export"
           manifest_tree() {
-            # oss_tree_sha256 du manifeste lu sur l'entrée standard, ou rien.
+            # oss_tree_sha256 from manifest read on stdin, or empty.
             python3 -c 'import json,sys
           try:
               print(json.load(sys.stdin).get("oss_tree_sha256", ""))
@@ -222,7 +222,7 @@ jobs:
               pass'
           }
 
-          # Jeton passé à git par l'environnement de ce pas seulement, jamais écrit sur disque.
+          # Token passed to git via this step's environment only, never written to disk.
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
           export GIT_CONFIG_COUNT=1
@@ -235,13 +235,13 @@ jobs:
           cd "$work"
           git remote add origin "https://github.com/$PUBLIC_REPO.git"
           if ! git fetch -q --depth 1 origin "+refs/heads/main:refs/remotes/origin/main"; then
-            echo "::error::branche main absente de $PUBLIC_REPO : amorcer le dépôt public (dist/public-repo/README.md)"
+            echo "::error::branch main missing from $PUBLIC_REPO: bootstrap the public repo (dist/public-repo/README.md)"
             exit 1
           fi
 
           main_tree=$(git show "refs/remotes/origin/main:PUBLIC_MANIFEST.json" 2>/dev/null | manifest_tree || true)
           if [ "$main_tree" = "$TREE" ]; then
-            echo "::notice::main de $PUBLIC_REPO porte déjà le code libre courant (oss_tree_sha256=$TREE) : aucune PR"
+            echo "::notice::main of $PUBLIC_REPO already carries the current OSS code (oss_tree_sha256=$TREE): no PR"
             exit 0
           fi
 
@@ -254,15 +254,15 @@ jobs:
 
           push_needed=true
           if [ -n "$pr_number" ] && [ "$branch_exists" = true ]; then
-            # PR ouverte : on ajoute un commit à sa branche (pas de réécriture d'historique).
+            # Open PR: append a commit to its branch (no history rewrite).
             branch_tree=$(git show "refs/remotes/origin/${SYNC_BRANCH}:PUBLIC_MANIFEST.json" 2>/dev/null | manifest_tree || true)
             if [ "$branch_tree" = "$TREE" ]; then
               push_needed=false
             fi
             git checkout -q -B "$SYNC_BRANCH" "refs/remotes/origin/${SYNC_BRANCH}"
           else
-            # Pas de PR ouverte : la branche repart de main (une branche restée d'une PR déjà
-            # fusionnée ou fermée est d'abord supprimée).
+            # No open PR: branch starts fresh from main (delete any leftover branch from a
+            # previously merged or closed PR first).
             if [ "$branch_exists" = true ]; then
               git push -q origin --delete "$SYNC_BRANCH"
             fi
@@ -270,58 +270,58 @@ jobs:
           fi
 
           if [ "$push_needed" = true ]; then
-            # Tout est remplacé par l'export, sauf .git et .github (jamais touché par ce job).
+            # Replace everything with the export except .git and .github (never touched by this job).
             find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github -exec rm -rf {} +
             cp -R -p "$export_dir"/. .
             git add -A
             if git diff --cached --name-only | grep -q '^\.github/'; then
-              echo "::error::la synchronisation toucherait .github/ : refus"
+              echo "::error::sync would touch .github/: refusing"
               exit 1
             fi
             if git diff --cached --quiet; then
-              echo "::notice::aucune différence de contenu avec la branche : rien à pousser"
+              echo "::notice::no content difference against branch: nothing to push"
             else
               git -c user.name="github-actions[bot]" \
                   -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
                   commit -q --no-verify \
-                  -m "sync: code libre ${TREE:0:12}" \
+                  -m "sync: open-source code ${TREE:0:12}" \
                   -m "oss_tree_sha256: $TREE" \
                   -m "source_commit: $SOURCE_COMMIT"
               git push -q origin "HEAD:refs/heads/${SYNC_BRANCH}"
             fi
           fi
 
-          title="sync: code libre ${TREE:0:12}"
+          title="sync: open-source code ${TREE:0:12}"
           body=$(printf '%s\n\n%s\n%s\n\n%s\n' \
-            "Mise à jour automatique du code libre (serveur, CLI gfct, packaging Docker)." \
-            "- \`oss_tree_sha256\` : \`$TREE\`" \
-            "- \`source_commit\` : \`$SOURCE_COMMIT\`" \
-            "Cette PR ne modifie jamais \`.github/\`. Elle doit être relue et fusionnée par un mainteneur ; l'image n'est publiée qu'après la fusion sur \`main\`.")
+            "Automated open-source code sync (server, gfct CLI, Docker packaging)." \
+            "- \`oss_tree_sha256\`: \`$TREE\`" \
+            "- \`source_commit\`: \`$SOURCE_COMMIT\`" \
+            "This PR never modifies \`.github/\`. It must be reviewed and merged by a maintainer; the image is published only after merging to \`main\`.")
           if [ -z "$pr_number" ]; then
             if [ -z "$(git rev-list -n 1 "refs/remotes/origin/main..HEAD")" ]; then
-              echo "::notice::branche identique à main : aucune PR à ouvrir"
+              echo "::notice::branch identical to main: no PR to open"
               exit 0
             fi
             pr_url=$(gh api -X POST "repos/$PUBLIC_REPO/pulls" \
               -f title="$title" -f head="$SYNC_BRANCH" -f base=main -f body="$body" --jq .html_url)
-            echo "::notice::PR de synchronisation ouverte : $pr_url"
+            echo "::notice::Sync PR opened: $pr_url"
           else
             pr_url=$(gh api -X PATCH "repos/$PUBLIC_REPO/pulls/$pr_number" \
               -f title="$title" -f body="$body" --jq .html_url)
-            echo "::notice::PR de synchronisation à jour : $pr_url"
+            echo "::notice::Sync PR updated: $pr_url"
           fi
-          echo "PR de synchronisation : $pr_url" >>"$GITHUB_STEP_SUMMARY"
+          echo "Sync PR: $pr_url" >>"$GITHUB_STEP_SUMMARY"
 
-          # Dernier garde-fou : la PR, telle que GitHub la calcule, ne touche pas .github/ (une
-          # autre personne aurait pu pousser sur la branche entre deux synchronisations).
+          # Final safeguard: verify via GitHub that the PR does not touch .github/ (someone else
+          # might have pushed to the branch between sync runs).
           pr_number="${pr_url##*/}"
           if gh api --paginate "repos/$PUBLIC_REPO/pulls/$pr_number/files" --jq '.[].filename' | grep -q '^\.github/'; then
-            echo "::error::la PR $pr_url modifie .github/ : ne pas la fusionner, fermer la PR et supprimer la branche $SYNC_BRANCH"
+            echo "::error::PR $pr_url modifies .github/: do not merge, close the PR and delete branch $SYNC_BRANCH"
             exit 1
           fi
 
   verify-sync:
-    name: état de la synchronisation
+    name: sync status
     needs: [prepare, sync-pr]
     if: >-
       always() && needs.prepare.result == 'success' &&
@@ -339,13 +339,13 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
-      # Une PR en attente de relecture est l'état normal juste après sync-pr : tolérée ici,
-      # refusée par le contrôle quotidien strict (cd-public-verify). Le rapport est écrit dans
-      # le résumé du run ; NOT_BOOTSTRAPPED rend une annonce et un succès.
-      - name: Comparer le code libre, le dépôt public et l'image publiée
+      # A pending review PR is the expected state right after sync-pr: allowed here,
+      # rejected by the daily strict check (cd-public-verify). Report is written to the run
+      # summary; NOT_BOOTSTRAPPED prints a notice and succeeds.
+      - name: Compare OSS code, public repo, and published image
         env:
-          # Jeton de ce run, en lecture : sert seulement à ne pas subir le plafond des appels
-          # anonymes à l'API GitHub. Jamais envoyé aux registres d'images.
+          # Read-only token from this run: only used to avoid anonymous GitHub API rate limits.
+          # Never sent to container registries.
           PUBLIC_API_TOKEN: ${{ github.token }}
           DOCKERHUB_REPO: ${{ vars.PUBLIC_DOCKERHUB_REPO }}
           SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}

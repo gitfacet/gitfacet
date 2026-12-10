@@ -1,21 +1,21 @@
-"""Faux plan de contrôle `web` du banc multi-locataire (interface I4 du plan SaaS).
+"""Mock `web` control plane for the multi-tenant harness (SaaS plan interface I4).
 
     POST /api/internal/repo-token   {"user_id", "repo", "refresh"}  (Bearer INTERNAL_API_SECRET)
-    GET  /api/health                200 {"ok":true} ou 503
+    GET  /api/health                200 {"ok":true} or 503
 
-L'état (membres, dépôts, jetons) est relu à chaque requête dans STATE_FILE ; le banc le
-modifie pendant le test. Chaque appel est journalisé dans CALLS_FILE (une ligne JSON, sans
-jeton). Réponses exactement au format I4 :
+State (members, repos, tokens) is reloaded from STATE_FILE on every request; the harness
+mutates it during the test. Every call is logged to CALLS_FILE (one JSON line, no token).
+Responses strictly match interface I4:
 
     200 {"workspace_id","workspace_slug","repo","branch","token","expires_at"}
-    400 {"error":"invalid_request","detail":"…"}
+    400 {"error":"invalid_request","detail":"..."}
     401 {"error":"unauthorized"}
     403 {"error":"forbidden"}
     503 {"error":"unavailable"}
 
-Jetons : `token` est le jeton courant. Si `cached_token` est présent, il est rendu tant que
-`refresh` vaut faux (cache de `web` encore plein) ; `refresh: true` rend `token` et vide ce
-cache.
+Tokens: `token` is the current token. If `cached_token` is present, it is returned while
+`refresh` is false (simulating a warm `web` cache); `refresh: true` returns `token` and
+clears `cached_token`.
 """
 
 import datetime
@@ -97,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             user, repo = req["user_id"], req["repo"]
             refresh = req.get("refresh", False)
         except (ValueError, KeyError, TypeError):
-            return 400, {"error": "invalid_request", "detail": "corps illisible"}
+            return 400, {"error": "invalid_request", "detail": "unreadable body"}
         entry.update({"user_id": user, "repo": repo, "refresh": refresh})
         if not isinstance(user, str) or not USER_RE.match(user):
             return 400, {"error": "invalid_request", "detail": "user_id"}

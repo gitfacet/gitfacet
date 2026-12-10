@@ -1,19 +1,19 @@
-# Service Railway `gateway` du SaaS GitFacet (voir README.md à côté) : passerelle
-# multi-locataire gitfacet-saas, construite depuis la racine du dépôt.
+# Railway `gateway` service for GitFacet SaaS (see README.md alongside this file):
+# multi-tenant gitfacet-saas gateway, built from the repository root.
 #
-# Topologie : `gateway` (ce fichier) + `web` (web/railway.toml) + Postgres géré par Railway.
-# Un volume Railway doit être monté sur /cache/josh ; `gateway` reste à UNE seule instance
-# (un volume Railway ne se partage pas entre instances).
-# Les fichiers de déploiement continu du SaaS relèvent de l'issue #13.
+# Topology: `gateway` (this file) + `web` (web/railway.toml) + Railway-managed Postgres.
+# A Railway volume must be mounted at /cache/josh; `gateway` stays at ONE instance
+# (a Railway volume cannot be shared across instances).
+# SaaS continuous deployment workflows are tracked under issue #13.
 
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "dist/Dockerfile.saas"
 
 [deploy]
-# /ready répond 200 quand l'identité est prête, que `web` répond sur /api/health et que la
-# réserve de josh peut démarrer un processus (cache inscriptible, disque sous le seuil
-# critique) : Railway ne bascule le trafic qu'à ce moment-là.
+# /ready returns 200 when identity is ready, `web` responds on /api/health, and the josh pool
+# can spawn a process (writable cache, disk below critical threshold): Railway switches traffic
+# only once ready.
 healthcheckPath = "/ready"
 healthcheckTimeout = 60
 restartPolicyType = "ON_FAILURE"

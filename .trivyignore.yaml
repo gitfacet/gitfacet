@@ -1,12 +1,12 @@
-# Exceptions ciblées de `trivy config` (job security-config, .github/workflows/ci.yml).
-# Chaque exception doit être limitée par chemin (`paths`) et justifiée.
+# Scoped `trivy config` exceptions (security-config job, .github/workflows/ci.yml).
+# Every exception must be scoped by `paths` and justified.
 misconfigurations:
   - id: DS-0002
     paths:
       - Dockerfile.saas
       - dist/Dockerfile.saas
     statement: >-
-      Image SaaS : le conteneur démarre brièvement en root uniquement pour donner le volume
-      Railway /cache/josh à l'utilisateur git (UID 2001), puis dist/saas/entrypoint.sh
-      abandonne immédiatement root via `exec su-exec 2001:2001 /sbin/tini -- /usr/local/bin/gitfacet-saas`.
-      Aucun processus root ne subsiste (vérifié par le contrôle B-12). Revue : 2027-03-09.
+      SaaS image: the container briefly starts as root only to chown the Railway volume
+      /cache/josh to the git user (UID 2001), then dist/saas/entrypoint.sh immediately
+      drops root via `exec su-exec 2001:2001 /sbin/tini -- /usr/local/bin/gitfacet-saas`.
+      No root process remains (verified by check B-12). Review: 2027-03-09.

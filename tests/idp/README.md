@@ -1,74 +1,72 @@
-# Simulation du fournisseur d'identité
+# Identity Provider Simulation
 
-Fait passer des jetons d'identité (ID tokens OpenID Connect, au format JWT signé) par le
-**même contrôle qu'en production** : découverte de la configuration du fournisseur,
-récupération de ses clés publiques, puis vérification de la signature, de l'émetteur,
-du destinataire, des dates, du domaine Google Workspace (`hd`) et de l'email vérifié.
-Seule l'adresse du fournisseur change ; il n'y a aucun mode test dans le vérificateur.
+Runs identity tokens (OpenID Connect ID tokens, signed JWT format) through the **exact same
+checks as in production**: provider discovery, public key retrieval (JWKS), and verification of
+signature, issuer, audience, timestamps, Google Workspace domain (`hd`), and verified email.
+Only the provider URL changes; there is no test mode in the verifier.
 
-Ce banc est celui du fournisseur d'identité `oidc` de la passerelle. Depuis l'échange
-d'architecture du 9/12/2026, l'identité est une brique interchangeable et le produit a
-aussi un fournisseur `dev` (le mot de passe est pris pour l'identifiant), jamais actif par
-défaut : la règle « aucun mode test dans le produit » est amendée par la décision D32 de
-`openspec/changes/mvp-phase-1/design.md`. Elle reste vraie pour le vérificateur `oidc`.
-Le client OAuth `gitacl-cli` des cas 2 et 26 est une application déclarée chez le
-fournisseur d'identité, pas la CLI de git-acl.
+This suite covers the gateway's `oidc` identity provider. Since the 2026-12-09 architecture
+review, identity is a pluggable component and the product also ships a `dev` provider (the HTTP
+password is treated as the login), never active by default: the "no test mode in the product"
+rule was amended by decision D32 in `openspec/changes/mvp-phase-1/design.md`. It remains true for
+the `oidc` verifier. The `gitacl-cli` OAuth client in cases 2 and 26 is an application registered
+in the identity provider, not the git-acl CLI binary.
 
-## Prérequis
+## Prerequisites
 
-Docker (arm64 ou amd64), Node 22 ou plus et npm, `openssl`, `git`, `curl`. Rien n'est
-installé globalement : la seule dépendance (`jose`) va dans `tests/idp/node_modules`.
+Docker (arm64 or amd64), Node 22+ and npm, `openssl`, `git`, `curl`. Nothing is installed
+globally: the only dependency (`jose`) goes into `tests/idp/node_modules`.
 
-## Commande
+## Command
 
 ```bash
 tests/idp/run.sh
 ```
 
-Code de sortie 0 si les 29 cas donnent le résultat attendu, 1 sinon, 2 si l'environnement
-manque. Le script crée un certificat de test, démarre le faux fournisseur (projet compose
-`gitacl-idp`, port hôte aléatoire, `GITACL_IDP_PORT` pour le fixer), lance les cas, puis
-supprime conteneur, réseau et fichiers temporaires (`.work/`), même en cas d'échec.
+Exits 0 if all 29 cases produce the expected result, 1 otherwise, 2 if prerequisites are missing.
+The script creates a test certificate, starts the mock provider (compose project `gitacl-idp`,
+random host port, set `GITACL_IDP_PORT` to pin it), runs all cases, then deletes containers,
+network, and temporary files (`.work/`), even on failure.
 
-## Composants
+## Components
 
-| Fichier | Rôle |
+| File | Role |
 |---|---|
-| `compose.yaml` | Faux fournisseur `ghcr.io/navikt/mock-oauth2-server:7.0.1@sha256:eb07a0a6…3390`, servi en HTTPS |
-| `verifier.mjs` | Vérificateur de référence : les contrôles que la passerelle doit appliquer |
-| `handmade-idp.mjs` | Fournisseur fait main (clés générées par le test) pour la rotation de clés |
-| `gateway-stub.mjs` | Ébauche de passerelle : jeton en mot de passe HTTP, puis `git http-backend` |
-| `cases.mjs` | Les cas et le tableau final |
+| `compose.yaml` | Mock provider `ghcr.io/navikt/mock-oauth2-server:7.0.1@sha256:eb07a0a6…3390`, served over HTTPS |
+| `verifier.mjs` | Reference verifier: the checks the gateway must enforce |
+| `handmade-idp.mjs` | Handmade provider (test-generated keys) for key rotation |
+| `gateway-stub.mjs` | Minimal gateway stub: token in HTTP Basic password, then `git http-backend` |
+| `cases.mjs` | Test cases and final summary table |
 
-Dépendance épinglée : `jose` 6.2.18 (`package-lock.json`, installée par `npm ci`).
+Pinned dependency: `jose` 6.2.18 (`package-lock.json`, installed via `npm ci`).
 
-## Cas couverts
+## Covered Cases
 
-| # | Cas | Attendu |
+| # | Case | Expected |
 |---|---|---|
-| 1 | Identité valide, connexion navigateur complète (code d'autorisation + PKCE) | acceptée, `alice` |
-| 2 | Deuxième identité, client OAuth de la ligne de commande | acceptée, `bob` |
-| 3 | Domaine `hd` étranger | refusée |
-| 4 | `hd` absent (compte Gmail personnel) | refusée |
-| 5 | Email non vérifié | refusée |
-| 6 | Email absent | refusée |
-| 7 | Email d'un domaine secondaire malgré un `hd` correct | refusée |
-| 8 | Jeton expiré | refusée |
-| 9 | Durée de vie supérieure à une heure | refusée |
-| 10 | Émis dans le futur | refusée |
-| 11 | Destinataire `aud` étranger | refusée |
-| 12 | Plusieurs destinataires | refusée |
-| 13 | Émetteur `iss` étranger | refusée |
-| 14 | `nonce` d'une autre session navigateur | refusée |
-| 15 | Compte de service absent de la liste | refusée |
-| 16 | Signé par une clé inconnue | refusée |
-| 17 | Sans signature (`alg: none`) | refusée |
-| 18 | Signé en HMAC avec la clé publique comme secret | refusée |
-| 19 | Contenu modifié après signature | refusée |
-| 20 | Compte de service listé (agent sans navigateur) | acceptée, `agent-ci` |
-| 21-22 | Avant puis après rotation des clés du fournisseur | acceptées |
-| 23 | Identifiant de clé connu, mais autre clé | refusée |
-| 24 | Document de découverte annonçant un autre émetteur | refus au démarrage |
-| 25 | Émetteur en `http` | refus au démarrage |
-| 26-27 | `git clone` réel avec le jeton (humain, puis agent) en mot de passe | réussi |
-| 28-29 | `git clone` avec jeton expiré, puis sans jeton | échoue |
+| 1 | Valid identity, full browser login flow (authorization code + PKCE) | accepted, `alice` |
+| 2 | Second identity, CLI OAuth client | accepted, `bob` |
+| 3 | Foreign `hd` domain | rejected |
+| 4 | Missing `hd` (personal Gmail account) | rejected |
+| 5 | Unverified email | rejected |
+| 6 | Missing email | rejected |
+| 7 | Email from a secondary domain despite matching `hd` | rejected |
+| 8 | Expired token | rejected |
+| 9 | Token lifetime exceeding one hour | rejected |
+| 10 | Issued in the future | rejected |
+| 11 | Foreign `aud` audience | rejected |
+| 12 | Multiple audiences | rejected |
+| 13 | Foreign `iss` issuer | rejected |
+| 14 | `nonce` from another browser session | rejected |
+| 15 | Unlisted service account | rejected |
+| 16 | Signed by unknown key | rejected |
+| 17 | Unsigned (`alg: none`) | rejected |
+| 18 | Signed with HMAC using the public key as secret | rejected |
+| 19 | Payload modified after signing | rejected |
+| 20 | Listed service account (headless agent) | accepted, `agent-ci` |
+| 21-22 | Before and after provider key rotation | accepted |
+| 23 | Known key ID, different key material | rejected |
+| 24 | Discovery document announcing a different issuer | rejected at startup |
+| 25 | `http` issuer URL | rejected at startup |
+| 26-27 | Real `git clone` with token (human, then agent) as password | succeeds |
+| 28-29 | `git clone` with expired token, then without token | fails |

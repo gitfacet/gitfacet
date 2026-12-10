@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
-# Fonction partagée, à inclure par `source` :
-#   railway_gql '<requête GraphQL>' ['<variables JSON>']
-# Écrit le champ `data` de la réponse (JSON) sur la sortie standard.
-# Échoue si le code HTTP n'est pas 200 ou si la réponse contient `errors` (l'API Railway répond
-# 200 même en erreur). N'écrit jamais la requête ni le jeton ; réessaie trois fois (attente
-# croissante) sur 429 et 5xx.
+# Shared helper to include via `source`:
+#   railway_gql '<GraphQL query>' ['<JSON variables>']
+# Writes the response `data` field (JSON) to stdout.
+# Fails if HTTP status != 200 or if the response contains `errors` (Railway's API returns 200 even
+# on error). Never logs the query or token; retries three times (exponential backoff) on 429 and 5xx.
 #
-# Entrées : RAILWAY_API_TOKEN (obligatoire), RAILWAY_GRAPHQL_ENDPOINT (défaut API Railway).
+# Inputs: RAILWAY_API_TOKEN (required), RAILWAY_GRAPHQL_ENDPOINT (default Railway API).
 set -euo pipefail
 
 railway_gql() {
   local query=$1 variables=${2:-'{}'}
   local endpoint=${RAILWAY_GRAPHQL_ENDPOINT:-https://backboard.railway.com/graphql/v2}
   if [[ -z ${RAILWAY_API_TOKEN:-} ]]; then
-    echo "railway_gql: RAILWAY_API_TOKEN est vide" >&2
+    echo "railway_gql: RAILWAY_API_TOKEN is empty" >&2
     return 1
   fi
   local body response hdr status attempt=0 delay=2
@@ -25,8 +24,8 @@ railway_gql() {
   printf 'Authorization: Bearer %s\n' "$RAILWAY_API_TOKEN" > "$hdr"
   while :; do
     attempt=$((attempt + 1))
-    # Le jeton passe par un fichier d'en-têtes 0600 : il n'apparaît jamais dans la ligne
-    # de commande de curl ni via un descripteur fermé par tableau Bash.
+    # Pass the token via a 0600 header file so it never appears on the curl command line
+    # or through a process substitution descriptor closed by a Bash array.
     status=$(curl -sS -o "$response" -w '%{http_code}' --max-time 60 \
       -H "@$hdr" \
       -H 'Content-Type: application/json' \
@@ -40,12 +39,12 @@ railway_gql() {
   done
   rm -f "$hdr"
   if [[ $status != 200 ]]; then
-    echo "railway_gql: HTTP $status : $(jq -r '[.errors[]?.message] | join("; ")' "$response" 2>/dev/null || true)" >&2
+    echo "railway_gql: HTTP $status: $(jq -r '[.errors[]?.message] | join("; ")' "$response" 2>/dev/null || true)" >&2
     rm -f "$response"
     return 1
   fi
   if jq -e '(.errors // []) | length > 0' "$response" >/dev/null 2>&1; then
-    echo "railway_gql: erreur API : $(jq -r '[.errors[].message] | join("; ")' "$response")" >&2
+    echo "railway_gql: API error: $(jq -r '[.errors[].message] | join("; ")' "$response")" >&2
     rm -f "$response"
     return 1
   fi

@@ -1,4 +1,4 @@
-# Faux plan de contrôle du banc multi-locataire : Python de la même Alpine que l'amont.
+# Mock control plane for the multi-tenant harness: Python on the same Alpine as upstream.
 ARG ALPINE_DIGEST
 FROM alpine@${ALPINE_DIGEST}
 RUN apk add --no-cache python3

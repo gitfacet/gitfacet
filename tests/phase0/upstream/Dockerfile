@@ -1,6 +1,6 @@
-# Serveur Git « amont » minimal : git http-backend (CGI) servi par lighttpd.
-#   /git/<repo>.git      dépôts ouverts (lecture et push sans mot de passe)
-#   /private/<repo>.git  dépôts protégés par mot de passe (compte de service svc)
+# Minimal upstream Git server: git http-backend (CGI) served by lighttpd.
+#   /git/<repo>.git      open repos (read and push without password)
+#   /private/<repo>.git  password-protected repos (service account svc)
 ARG ALPINE_DIGEST
 FROM alpine@${ALPINE_DIGEST}
 ARG APK_GIT

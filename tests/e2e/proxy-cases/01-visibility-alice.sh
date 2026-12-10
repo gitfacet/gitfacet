@@ -21,5 +21,5 @@ for path in users/bob/notes.md rh/confidentiel/enquete-interne.md \
   check assert_client_history_not_contains "$directory" "$path"
 done
 check assert_upstream_head_equals "$BASE_SHA"
-report_verdict "clone et visibilité alice" "HEAD inchangé ($BASE_SHA)"
+report_verdict "alice clone and visibility" "HEAD unchanged ($BASE_SHA)"
 (( failures == 0 ))

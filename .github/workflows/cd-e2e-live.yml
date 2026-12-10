@@ -1,16 +1,16 @@
-# CD étape 2 : test de bout en bout sur le vrai GitHub, entre `cd-dist` et `cd-railway`.
-# L'image construite depuis le dossier distribuable `dist-release` est lancée comme en
-# production devant https://github.com/gitfacet/git-acl-cd-e2e ; `tests/e2e/run-cd-live-github.sh`
-# prouve qu'elle filtre les lectures et n'écrit dans GitHub que ce qui est permis. En cas de
-# succès, `dist-release` est republié pour `cd-railway`.
+# CD step 2: live end-to-end test against real GitHub, between `cd-dist` and `cd-railway`.
+# The image built from the `dist-release` distributable directory is launched as in production in
+# front of https://github.com/gitfacet/git-acl-cd-e2e; `tests/e2e/run-cd-live-github.sh` proves it
+# filters reads and only writes to GitHub what is permitted. On success, `dist-release` is
+# re-uploaded for `cd-railway`.
 #
-# Secret requis : CD_E2E_GITHUB_TOKEN (écriture sur le dépôt de test seulement). Sans lui, le
-# travail échoue : un test sauté laisserait passer le déploiement.
-# Spécification : docs/design/infra-iac-cicd-blueprint.md §5.2, docs/design/opus-infra-package.md §6.5.
+# Required secret: CD_E2E_GITHUB_TOKEN (write access to the test repo only). Without it the job
+# fails: a skipped test would let the deployment through.
+# Specification: docs/design/infra-iac-cicd-blueprint.md §5.2, docs/design/opus-infra-package.md §6.5.
 name: cd-e2e-live
 
 on:
-  # Déclencheur à privilèges : le job vérifie que cd-dist provient bien de main sur ce dépôt.
+  # Privileged trigger: job verifies cd-dist came from main on this repository.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [cd-dist]
     types: [completed]
@@ -30,8 +30,8 @@ env:
 
 jobs:
   live:
-    # `cd-dist` est lui-même lancé par `workflow_run` (après `ci` sur un push de main) : son
-    # événement vaut donc `workflow_run`, ou `push` s'il est un jour lancé directement.
+    # `cd-dist` is itself triggered by `workflow_run` (after `ci` on a push to main): its event
+    # is therefore `workflow_run`, or `push` if ever triggered directly.
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
@@ -46,7 +46,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
-      - name: Télécharger l'artefact dist-release de cd-dist
+      - name: Download dist-release artifact from cd-dist
         if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -55,7 +55,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
 
-      - name: Assembler le dossier distribuable (lancement manuel)
+      - name: Assemble distributable directory (manual dispatch)
         if: github.event_name == 'workflow_dispatch'
         env:
           SOURCE_COMMIT: ${{ github.sha }}
@@ -69,12 +69,12 @@ jobs:
         with:
           workspaces: cli
 
-      - name: Construire gfct
+      - name: Build gfct
         run: cargo build --release --locked --manifest-path cli/Cargo.toml
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Construire l'image depuis le dossier distribuable
+      - name: Build image from distributable directory
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: /tmp/git-acl-dist-live
@@ -84,19 +84,19 @@ jobs:
           tags: git-acl-release:live
           cache-from: type=gha,scope=git-acl-dist
 
-      - name: Banc de bout en bout sur GitHub
+      - name: Live E2E suite against GitHub
         env:
           CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
           GITACL_IMAGE: git-acl-release:live
         run: PATH="$GITHUB_WORKSPACE/cli/target/release:$PATH" bash tests/e2e/run-cd-live-github.sh
 
-      - name: Remise à zéro du dépôt de test et libération du verrou
+      - name: Reset test repository and release lock
         if: always()
         env:
           CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
         run: bash tests/e2e/run-cd-live-github.sh --reset-only
 
-      - name: Publier les journaux du banc
+      - name: Upload test suite logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -105,7 +105,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Republier l'artefact dist-release pour cd-railway
+      - name: Re-upload dist-release artifact for cd-railway
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

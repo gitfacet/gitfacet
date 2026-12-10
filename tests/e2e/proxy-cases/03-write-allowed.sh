@@ -32,5 +32,5 @@ check assert_upstream_file_contains dev/stack.md 'updated stack'
 check assert_upstream_tree_unchanged users/alice "$alice_tree"
 check assert_upstream_tree_unchanged rh/confidentiel "$rh_tree"
 check assert_upstream_tree_unchanged direction "$direction_tree"
-report_verdict "push bob accepté" "main linéaire, deux fichiers modifiés"
+report_verdict "bob push accepted" "linear main, two files modified"
 (( failures == 0 ))

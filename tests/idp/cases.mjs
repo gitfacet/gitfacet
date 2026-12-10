@@ -1,6 +1,6 @@
-// Cas de test du verificateur de reference. Lance par run.sh (ne pas executer seul).
-// Entrees : MOCK_BASE (faux fournisseur en conteneur), WORK (dossier temporaire),
-// NODE_EXTRA_CA_CERTS (certificat de test, fixe par run.sh avant le demarrage de Node).
+// Test cases for the reference verifier. Started by run.sh (do not run standalone).
+// Inputs: MOCK_BASE (containerized mock provider), WORK (temp directory),
+// NODE_EXTRA_CA_CERTS (test CA certificate, set by run.sh before Node starts).
 
 import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
@@ -13,15 +13,15 @@ import { startGatewayStub } from './gateway-stub.mjs';
 
 const MOCK_BASE = process.env.MOCK_BASE;
 const WORK = process.env.WORK;
-if (!MOCK_BASE || !WORK) throw new Error('MOCK_BASE et WORK sont requis (lancer run.sh)');
+if (!MOCK_BASE || !WORK) throw new Error('MOCK_BASE and WORK are required (run run.sh)');
 
-// Configuration de la passerelle simulee : la meme forme qu'en production, autres valeurs.
+// Simulated gateway config: identical shape to production, different values.
 const ORG_DOMAIN = 'acme.test';
-const WEB_CLIENT = 'gitacl-web'; // client OAuth « application web » (connexion navigateur)
-const CLI_CLIENT = 'gitacl-cli'; // client OAuth « application de bureau » (git en ligne de commande)
-const GATEWAY_AUD = 'https://git.acme.test'; // destinataire choisi par les comptes de service
+const WEB_CLIENT = 'gitacl-web'; // "web application" OAuth client (browser login)
+const CLI_CLIENT = 'gitacl-cli'; // "desktop application" OAuth client (git CLI)
+const GATEWAY_AUD = 'https://git.acme.test'; // audience chosen for service accounts
 const SA_EMAIL = 'ci-bot@acme-ci.iam.gserviceaccount.com';
-const GOOGLE_ISSUER_ID = 'google'; // emetteur simule dans le conteneur
+const GOOGLE_ISSUER_ID = 'google'; // simulated issuer in the container
 const env = (issuer, extra = {}) => ({
   OIDC_ISSUER: issuer,
   OIDC_AUDIENCES: `${WEB_CLIENT},${CLI_CLIENT},${GATEWAY_AUD}`,
@@ -42,8 +42,8 @@ const human = (login, sub, extra = {}) => ({
   ...extra,
 });
 
-// Parcours navigateur complet, sans clic : page de connexion, formulaire, redirection
-// avec code, echange du code contre les jetons (code d'autorisation + PKCE, nonce, state).
+// Full headless browser flow: login page, form submission, redirect with code,
+// code exchange for tokens (authorization code + PKCE, nonce, state).
 async function browserLogin({ issuerId = GOOGLE_ISSUER_ID, clientId = WEB_CLIENT, username, claims, nonce }) {
   const verifier = b64u(randomBytes(32));
   const challenge = b64u(createHash('sha256').update(verifier).digest());
@@ -63,12 +63,12 @@ async function browserLogin({ issuerId = GOOGLE_ISSUER_ID, clientId = WEB_CLIENT
   const authorize = `${MOCK_BASE}/${issuerId}/authorize?${q}`;
   const page = await fetch(authorize);
   if (page.status !== 200 || !(await page.text()).includes('name="username"')) {
-    throw new Error(`page de connexion inattendue (${page.status})`);
+    throw new Error(`unexpected login page (${page.status})`);
   }
   const form = new URLSearchParams({ username, claims: JSON.stringify(claims) });
   const login = await fetch(authorize, { method: 'POST', body: form, redirect: 'manual' });
   const location = new URL(login.headers.get('location'));
-  if (location.searchParams.get('state') !== state) throw new Error('state different au retour');
+  if (location.searchParams.get('state') !== state) throw new Error('state mismatch on callback');
   const tokenRes = await fetch(`${MOCK_BASE}/${issuerId}/token`, {
     method: 'POST',
     body: new URLSearchParams({
@@ -80,7 +80,7 @@ async function browserLogin({ issuerId = GOOGLE_ISSUER_ID, clientId = WEB_CLIENT
     }),
   });
   const body = await tokenRes.json();
-  if (!body.id_token) throw new Error(`pas de id_token: ${JSON.stringify(body)}`);
+  if (!body.id_token) throw new Error(`missing id_token: ${JSON.stringify(body)}`);
   return { idToken: body.id_token, nonce };
 }
 
@@ -90,96 +90,96 @@ async function check(name, expected, fn) {
   let detail;
   try {
     const who = await fn();
-    got = 'acceptee';
+    got = 'accepted';
     detail = who ? `${who.kind}:${who.login}` : '';
   } catch (e) {
-    got = 'refusee';
-    detail = e.code ?? `erreur: ${e.message}`;
+    got = 'rejected';
+    detail = e.code ?? `error: ${e.message}`;
   }
   results.push({ name, expected, got, detail, ok: `${got} ${detail}`.trim() === expected });
 }
 
 // ---------------------------------------------------------------------------
-// A. Faux fournisseur en conteneur (navikt/mock-oauth2-server), parcours navigateur
+// A. Containerized mock provider (navikt/mock-oauth2-server), browser flow
 // ---------------------------------------------------------------------------
 const issuer = `${MOCK_BASE}/${GOOGLE_ISSUER_ID}`;
 const v = await createVerifier(env(issuer));
 const t = now();
 
 const alice = await browserLogin({ username: 'alice', claims: human('alice', '100000000000000000001') });
-await check('identite valide (alice, client web, parcours navigateur)', 'acceptee human:alice', () =>
+await check('valid identity (alice, web client, browser flow)', 'accepted human:alice', () =>
   v.verify(alice.idToken, { nonce: alice.nonce }));
 
 const bob = await browserLogin({ clientId: CLI_CLIENT, username: 'bob', claims: human('bob', '100000000000000000002') });
-await check('deuxieme identite (bob, client CLI)', 'acceptee human:bob', () => v.verify(bob.idToken));
+await check('second identity (bob, CLI client)', 'accepted human:bob', () => v.verify(bob.idToken));
 
 const neg = async (name, code, claims, opts = {}) => {
   const { idToken, nonce } = await browserLogin({ username: 'mallory', claims, ...opts });
-  await check(name, `refusee ${code}`, () => v.verify(idToken, { nonce: opts.verifyNonce ?? nonce }));
+  await check(name, `rejected ${code}`, () => v.verify(idToken, { nonce: opts.verifyNonce ?? nonce }));
 };
-await neg('domaine hd etranger', 'hd', human('mallory', '200', { email: 'mallory@evil.test', hd: 'evil.test' }));
-await neg('hd absent (compte Gmail personnel)', 'hd', { sub: '201', email: 'mallory@gmail.com', email_verified: true });
-await neg('email non verifie', 'email_verified', human('alice', '202', { email_verified: false }));
-await neg('email absent (scope email non demande)', 'email', { sub: '203', hd: ORG_DOMAIN });
-await neg('email d\'un domaine secondaire malgre hd correct', 'email_domaine', human('alice', '204', { email: 'alice@acme-labs.test' }));
-await neg('jeton expire', 'exp', human('alice', '205', { iat: t - 7200, exp: t - 3600 }));
-await neg('duree de vie excessive (30 jours)', 'duree', human('alice', '206', { exp: t + 30 * 86400 }));
-await neg('emis dans le futur (iat)', 'iat', human('alice', '207', { iat: t + 3600, exp: t + 7200 }));
-await neg('destinataire aud etranger', 'aud', human('alice', '208', { aud: 'autre-appli' }));
-await neg('aud multiple (bon client + un autre)', 'aud', human('alice', '209', { aud: [WEB_CLIENT, 'autre-appli'] }));
-await neg('emetteur iss etranger', 'iss', human('alice', '210', { iss: 'https://evil.example' }));
-await neg('nonce rejoue (autre session navigateur)', 'nonce', human('alice', '211'), { verifyNonce: 'nonce-d-une-autre-session' });
-await neg('compte de service non liste', 'hd', { sub: '212', email: 'intrus@autre.iam.gserviceaccount.com', email_verified: true, aud: GATEWAY_AUD });
+await neg('foreign hd domain', 'hd', human('mallory', '200', { email: 'mallory@evil.test', hd: 'evil.test' }));
+await neg('missing hd (personal Gmail account)', 'hd', { sub: '201', email: 'mallory@gmail.com', email_verified: true });
+await neg('unverified email', 'email_verified', human('alice', '202', { email_verified: false }));
+await neg('missing email (email scope not requested)', 'email', { sub: '203', hd: ORG_DOMAIN });
+await neg('email from secondary domain despite matching hd', 'email_domain', human('alice', '204', { email: 'alice@acme-labs.test' }));
+await neg('expired token', 'exp', human('alice', '205', { iat: t - 7200, exp: t - 3600 }));
+await neg('excessive lifetime (30 days)', 'lifetime', human('alice', '206', { exp: t + 30 * 86400 }));
+await neg('issued in the future (iat)', 'iat', human('alice', '207', { iat: t + 3600, exp: t + 7200 }));
+await neg('foreign aud audience', 'aud', human('alice', '208', { aud: 'other-app' }));
+await neg('multiple audiences (valid client + another)', 'aud', human('alice', '209', { aud: [WEB_CLIENT, 'other-app'] }));
+await neg('foreign iss issuer', 'iss', human('alice', '210', { iss: 'https://evil.example' }));
+await neg('replayed nonce (other browser session)', 'nonce', human('alice', '211'), { verifyNonce: 'nonce-from-another-session' });
+await neg('unlisted service account', 'hd', { sub: '212', email: 'intruder@other.iam.gserviceaccount.com', email_verified: true, aud: GATEWAY_AUD });
 
-// Signe par une cle inconnue : un autre emetteur du conteneur, qui se fait passer pour le bon.
+// Signed by unknown key: another issuer in the container impersonating the valid issuer.
 const rogue = await browserLogin({ issuerId: 'rogue', username: 'mallory', claims: { ...human('alice', '213'), iss: issuer, aud: WEB_CLIENT } });
-await check('signe par une cle inconnue (kid absent du jeu de cles)', 'refusee cle_inconnue', () => v.verify(rogue.idToken));
+await check('signed by unknown key (kid absent from JWKS)', 'rejected unknown_key', () => v.verify(rogue.idToken));
 
 const [h, p] = alice.idToken.split('.');
 const header = JSON.parse(Buffer.from(h, 'base64url'));
-await check('sans signature (alg none)', 'refusee alg', () =>
+await check('unsigned (alg none)', 'rejected alg', () =>
   v.verify(`${b64u(JSON.stringify({ alg: 'none', typ: 'JWT' }))}.${p}.`));
 
-// Confusion d'algorithme : HMAC avec la cle publique du fournisseur comme secret.
+// Algorithm confusion: HMAC using the provider's public key as the shared secret.
 const pubJwk = (await (await fetch(v.discovery.jwks_uri)).json()).keys.find((k) => k.kid === header.kid);
 const hs = await new SignJWT(JSON.parse(Buffer.from(p, 'base64url')))
   .setProtectedHeader({ alg: 'HS256', kid: header.kid })
   .sign(new TextEncoder().encode(JSON.stringify(pubJwk)));
-await check('confusion d\'algorithme (HS256 avec la cle publique)', 'refusee alg', () => v.verify(hs));
+await check('algorithm confusion (HS256 with public key)', 'rejected alg', () => v.verify(hs));
 
 const forged = JSON.parse(Buffer.from(p, 'base64url'));
 forged.email = `carole@${ORG_DOMAIN}`;
-await check('contenu modifie apres signature', 'refusee signature', () =>
+await check('payload modified after signing', 'rejected signature', () =>
   v.verify(`${h}.${b64u(JSON.stringify(forged))}.${alice.idToken.split('.')[2]}`));
 
 const sa = await browserLogin({ username: 'ci-bot', claims: { sub: '300000000000000000001', azp: '300000000000000000001', email: SA_EMAIL, email_verified: true, aud: GATEWAY_AUD } });
-await check('compte de service liste (agent sans navigateur)', 'acceptee agent:agent-ci', () => v.verify(sa.idToken));
+await check('listed service account (headless agent)', 'accepted agent:agent-ci', () => v.verify(sa.idToken));
 
 // ---------------------------------------------------------------------------
-// B. Fournisseur fait main : rotation de cles et decouverte incoherente
+// B. Handmade provider: key rotation and inconsistent discovery
 // ---------------------------------------------------------------------------
 const tls = join(WORK, 'tls');
 const hm = await startHandmadeIdp({ certFile: join(tls, 'cert.pem'), keyFile: join(tls, 'key.pem') });
 try {
-  const keyA = await newKey('cle-2026-a');
-  const keyB = await newKey('cle-2026-b');
+  const keyA = await newKey('key-2026-a');
+  const keyB = await newKey('key-2026-b');
   hm.publish([keyA]);
   const vh = await createVerifier(env(hm.issuer));
   const claims = { ...human('alice', '100000000000000000001'), aud: WEB_CLIENT };
-  await check('fait main : cle A, avant rotation', 'acceptee human:alice', async () => vh.verify(await hm.sign(keyA, claims)));
-  hm.publish([keyA, keyB]); // le fournisseur publie la nouvelle cle et signe avec elle
-  await check('fait main : cle B, apres rotation (cle publique rechargee)', 'acceptee human:alice', async () =>
+  await check('handmade: key A, before rotation', 'accepted human:alice', async () => vh.verify(await hm.sign(keyA, claims)));
+  hm.publish([keyA, keyB]); // provider publishes the new key and starts signing with it
+  await check('handmade: key B, after rotation (JWKS reloaded)', 'accepted human:alice', async () =>
     vh.verify(await hm.sign(keyB, claims)));
-  const usurper = await newKey('cle-2026-b'); // meme kid, autre cle privee
-  await check('fait main : kid connu mais cle differente', 'refusee signature', async () => vh.verify(await hm.sign(usurper, claims)));
-  await check('config : decouverte annoncant un autre emetteur', 'refusee config', () => createVerifier(env(`${hm.issuer}/menteur`)));
-  await check('config : emetteur en http', 'refusee config', () => createVerifier(env(issuer.replace('https:', 'http:'))));
+  const usurper = await newKey('key-2026-b'); // same kid, different private key
+  await check('handmade: known kid but different key', 'rejected signature', async () => vh.verify(await hm.sign(usurper, claims)));
+  await check('config: discovery announcing a different issuer', 'rejected config', () => createVerifier(env(`${hm.issuer}/liar`)));
+  await check('config: http issuer URL', 'rejected config', () => createVerifier(env(issuer.replace('https:', 'http:'))));
 } finally {
   await hm.close();
 }
 
 // ---------------------------------------------------------------------------
-// C. git en ligne de commande : jeton d'identite presente comme mot de passe HTTP
+// C. git CLI: identity token presented as HTTP Basic password
 // ---------------------------------------------------------------------------
 const gitEnv = {
   ...process.env,
@@ -200,7 +200,7 @@ execFileSync('git', ['clone', '-q', '--bare', seed, join(repos, 'company.git')],
 const gw = await startGatewayStub({ verifier: v, projectRoot: repos });
 const helper = '!f() { test "$1" = get && echo username=id-token && echo "password=$GITACL_ID_TOKEN"; }; f';
 let n = 0;
-// git tourne en asynchrone : la passerelle partage la boucle d'evenements de ce processus.
+// Run git asynchronously: the gateway shares this process's event loop.
 const gitClone = async (token) => {
   const dest = join(WORK, `clone-${++n}`);
   const child = spawn('git', ['-c', 'credential.helper=', '-c', `credential.helper=${helper}`, 'clone', '-q', `${gw.url}/company.git`, dest], {
@@ -213,27 +213,27 @@ const gitClone = async (token) => {
   const status = await new Promise((resolve) => child.on('close', resolve));
   clearTimeout(timer);
   if (status !== 0) throw Object.assign(new Error(stderr), { code: `git_${status}` });
-  if (!existsSync(join(dest, 'README.md'))) throw new Error('clone vide');
+  if (!existsSync(join(dest, 'README.md'))) throw new Error('empty clone');
   return { kind: 'git', login: 'clone-ok' };
 };
 try {
-  await check('git clone, jeton de bob en mot de passe', 'acceptee git:clone-ok', () => gitClone(bob.idToken));
-  await check('git clone, jeton du compte de service', 'acceptee git:clone-ok', () => gitClone(sa.idToken));
+  await check('git clone, bob token as password', 'accepted git:clone-ok', () => gitClone(bob.idToken));
+  await check('git clone, service account token', 'accepted git:clone-ok', () => gitClone(sa.idToken));
   const expired = await browserLogin({ clientId: CLI_CLIENT, username: 'bob', claims: human('bob', '100000000000000000002', { iat: t - 7200, exp: t - 3600 }) });
-  await check('git clone, jeton expire', 'refusee git_128', () => gitClone(expired.idToken));
-  await check('git clone, sans jeton', 'refusee git_128', () => gitClone(''));
+  await check('git clone, expired token', 'rejected git_128', () => gitClone(expired.idToken));
+  await check('git clone, no token', 'rejected git_128', () => gitClone(''));
 } finally {
   await gw.close();
 }
 
 // ---------------------------------------------------------------------------
-const rows = results.map((r, i) => [String(i + 1), r.name, r.expected, `${r.got} ${r.detail}`.trim(), r.ok ? 'OK' : 'ECHEC']);
-const head = ['#', 'cas', 'attendu', 'obtenu', 'verdict'];
+const rows = results.map((r, i) => [String(i + 1), r.name, r.expected, `${r.got} ${r.detail}`.trim(), r.ok ? 'OK' : 'FAIL']);
+const head = ['#', 'case', 'expected', 'got', 'verdict'];
 const w = head.map((_, c) => Math.max(head[c].length, ...rows.map((r) => r[c].length)));
 const line = (r) => `| ${r.map((c, i) => c.padEnd(w[i])).join(' | ')} |`;
 console.log(line(head));
 console.log(`|${w.map((x) => '-'.repeat(x + 2)).join('|')}|`);
 rows.forEach((r) => console.log(line(r)));
 const failed = results.filter((r) => !r.ok).length;
-console.log(`\n${results.length - failed}/${results.length} cas conformes`);
+console.log(`\n${results.length - failed}/${results.length} cases passed`);
 process.exit(failed ? 1 : 0);

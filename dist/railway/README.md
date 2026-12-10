@@ -1,99 +1,97 @@
-# Déployer git-acl sur Railway
+# Deploying git-acl on Railway
 
-Railway construit et exécute le dossier distribuable autonome `dist/release/` en mode
-tout-en-un : un seul conteneur contient josh-proxy durci (écoute locale sur le port 18000) et
-la passerelle, qui écoute sur le port fourni par Railway (`PORT`). Aucune image n'est publiée
-publiquement.
+Railway builds and runs the standalone distributable folder `dist/release/` in all-in-one
+mode: a single container holds hardened josh-proxy (listening locally on port 18000) and the
+gateway, listening on Railway's `PORT`. No public image is published.
 
-Chaîne CI/CD en 3 étapes :
+3-stage CI/CD pipeline:
 
-1. **CI (`.github/workflows/ci.yml`)** : exécute les tests Rust (`server/`, `cli/`), les bancs
-   E2E (`phase0`, `idp`, `e2e-core`), l'assemblage de contrôle via `dist/assemble.sh`, le
-   `docker build` et le smoke test conteneur, sans rien publier ni déployer.
-2. **CD étape 1 (`.github/workflows/cd-dist.yml`)** : après réussite de `ci` sur `main`,
-   assemble le dossier distribuable autonome (`server/` isolé, `Dockerfile`, `entrypoint.sh`,
+1. **CI (`.github/workflows/ci.yml`)**: runs Rust tests (`server/`, `cli/`), E2E harnesses
+   (`phase0`, `idp`, `e2e-core`), verification assembly via `dist/assemble.sh`, `docker build`,
+   and container smoke test, without publishing or deploying anything.
+2. **CD stage 1 (`.github/workflows/cd-dist.yml`)**: after `ci` passes on `main`, assembles the
+   standalone distributable directory (isolated `server/`, `Dockerfile`, `entrypoint.sh`,
    `railway.toml`, `versions.env`, `docker-compose.yml`, `git-acl.example.env`,
-   `DIST_MANIFEST.txt`), vérifie sa construction Docker, publie l'artefact `dist-release` et
-   synchronise `dist/release/` sur `main` (simulant le futur dépôt de publication privé).
-3. **CD étape 2 (`.github/workflows/cd-railway.yml`)** : après réussite de `cd-dist` sur `main`
-   (ou manuellement via `workflow_dispatch`), déploie **uniquement** ce dossier autonome vers
-   Railway via `railway up --ci --path-as-root ... dist/release`.
+   `DIST_MANIFEST.txt`), verifies its Docker build, publishes the `dist-release` artifact, and
+   syncs `dist/release/` on `main` (simulating the private release repository).
+3. **CD stage 2 (`.github/workflows/cd-railway.yml`)**: after `cd-dist` succeeds on `main`
+   (or manually via `workflow_dispatch`), deploys **only** that standalone folder to Railway
+   via `railway up --ci --path-as-root ... dist/release`.
 
-## 1. Créer le service
+## 1. Create the service
 
-1. Nouveau service Railway rattaché au projet, avec `dockerfilePath = "Dockerfile"` (à la racine
-   du dossier autonome `dist/release/`, aucun identifiant de registre externe n'est requis).
-2. **Healthcheck** : `/ready` (délai 60 s, `restartPolicyType = "ON_FAILURE"`), déjà repris dans
-   `dist/release/railway.toml` généré depuis `dist/railway/railway.toml`.
-3. Exposer le service sur un domaine public (Settings → Networking) ; Railway fournit `PORT`.
+1. New Railway service attached to the project, with `dockerfilePath = "Dockerfile"` (at the
+   root of the standalone `dist/release/` folder; no external registry credentials required).
+2. **Healthcheck**: `/ready` (60 s timeout, `restartPolicyType = "ON_FAILURE"`), already set
+   in `dist/release/railway.toml` generated from `dist/railway/railway.toml`.
+3. Expose the service on a public domain (Settings -> Networking); Railway provides `PORT`.
 
-## 2. Variables du service
+## 2. Service variables
 
-| Variable | Obligatoire | Rôle |
+| Variable | Required | Role |
 |---|---|---|
-| `IDENTITY_PROVIDER` | oui | `oidc`. (`dev` accepte n'importe qui sans contrôle : jamais en production.) |
-| `OIDC_ISSUER` | oui | Adresse https du fournisseur d'identité, ex. `https://accounts.google.com`. |
-| `OIDC_AUDIENCES` | oui (ou `OIDC_CLI_CLIENT_ID`) | Destinataires admis des jetons (champ `aud`), séparés par des virgules. |
-| `OIDC_CLI_CLIENT_ID` | non | Identifiant du client OAuth de la CLI `gfct` ; doit figurer dans `OIDC_AUDIENCES`. |
-| `ORG_DOMAIN` | l'un des deux | Domaine des emails acceptés (obligatoire avec Google). |
-| `OIDC_ORG_ID` | l'un des deux | Clerk : n'accepter que les jetons de cette organisation. Sans `ORG_DOMAIN` ni `OIDC_ORG_ID`, la passerelle refuse de démarrer. |
-| `PUBLIC_URL` | oui | Adresse publique de la passerelle (ex. `https://git-acl.up.railway.app`), annoncée à la CLI. |
-| `GITHUB_REPO` ou `GITACL_REPO` | oui | Dépôt protégé, `owner/repo` (une URL GitHub complète est aussi acceptée). |
-| `GITHUB_TOKEN` ou `GITACL_UPSTREAM_TOKEN` | oui si dépôt privé ou push | Jeton de service sur ce dépôt avec accès en lecture (et écriture `contents: write` pour autoriser `git push` vers l'amont). |
-| `JOSH_REMOTE` | non | Amont de josh-proxy, défaut `https://github.com`. |
+| `IDENTITY_PROVIDER` | yes | `oidc`. (`dev` accepts anyone without verification: never use in production.) |
+| `OIDC_ISSUER` | yes | https URL of the identity provider, e.g. `https://accounts.google.com`. |
+| `OIDC_AUDIENCES` | yes (or `OIDC_CLI_CLIENT_ID`) | Comma-separated list of accepted token audiences (`aud` claim). |
+| `OIDC_CLI_CLIENT_ID` | no | OAuth client ID for the `gfct` CLI; automatically added to `OIDC_AUDIENCES`. |
+| `ORG_DOMAIN` | one of the two | Allowed email domain (required with Google). |
+| `OIDC_ORG_ID` | one of the two | Clerk: only accept tokens for this organization. Without `ORG_DOMAIN` or `OIDC_ORG_ID`, the gateway refuses to start. |
+| `PUBLIC_URL` | yes | Public URL of the gateway (e.g. `https://git-acl.up.railway.app`), advertised to the CLI. |
+| `GITHUB_REPO` or `GITACL_REPO` | yes | Protected repository, `owner/repo` (a full GitHub URL is also accepted). |
+| `GITHUB_TOKEN` or `GITACL_UPSTREAM_TOKEN` | yes if private repo or push | Service token on that repository with read access (and `contents: write` to allow `git push` upstream). |
+| `JOSH_REMOTE` | no | josh-proxy upstream, default `https://github.com`. |
 
-Réglages fins, rarement utiles : `GITACL_BRANCH` (branche des règles, défaut `main`),
-`JOSH_INTERNAL_PORT` (port local de josh, défaut 18000, doit différer de `PORT`),
-`RUST_LOG` (verbosité, défaut `info`), limites `GITACL_MAX_PUSH_BYTES`, `GITACL_MAX_CONCURRENT_PUSHES`,
-`GITACL_PUSHES_PER_MINUTE`, `GITACL_GIT_TIMEOUT_SECS`. La liste complète est dans `server/README.md`.
+Fine-tuning (rarely needed): `GITACL_BRANCH` (rules branch, default `main`),
+`JOSH_INTERNAL_PORT` (local josh port, default 18000, must differ from `PORT`),
+`RUST_LOG` (log level, default `info`), limits `GITACL_MAX_PUSH_BYTES`,
+`GITACL_MAX_CONCURRENT_PUSHES`, `GITACL_PUSHES_PER_MINUTE`, `GITACL_GIT_TIMEOUT_SECS`.
+Full list in `server/README.md`.
 
-Disque : le cache de josh-proxy (`/tmp/josh-data`) et l'état de la passerelle
-(`/tmp/git-acl`) sont éphémères ; ils se reconstruisent au démarrage. Si vous montez un volume
-Railway pour garder le cache, il doit être accessible en écriture à l'utilisateur `git`
-(UID 2001).
+Disk: josh-proxy's cache (`/tmp/josh-data`) and gateway state (`/tmp/git-acl`) are ephemeral;
+they rebuild at startup. If you mount a Railway volume to keep the cache, it must be writable
+by user `git` (UID 2001).
 
-## Durcissement de l'image
+## Image hardening
 
-- Compte `git` numérique (UID 2001), aucun programme setuid, paquets Alpine mis à jour à la
-  construction ; `/healthz` et `/ready` répondent sans authentification et sans cache.
-- josh-proxy n'écoute que sur `127.0.0.1` ; seule la passerelle est exposée.
-- Avec `docker compose` (`dist/docker-compose.yml`) : système de fichiers en lecture seule,
-  `/tmp` en mémoire sans droit d'exécution, toutes les capacités Linux retirées,
-  `no-new-privileges`, limites de processus et de mémoire. Pour un gros dépôt, montez un volume
-  nommé sur `/tmp/josh-data`.
-- L'artefact `dist-release` porte `DIST_SHA256SUMS` ; `cd-railway` vérifie chaque empreinte
-  avant de déployer et ne ré-assemble rien.
+- Numeric `git` user (UID 2001), no setuid binaries, Alpine packages upgraded at build time;
+  `/healthz` and `/ready` respond without authentication and with no-store caching.
+- josh-proxy is only contacted over `127.0.0.1`; only the gateway port is exposed.
+- With `docker compose` (`dist/docker-compose.yml`): read-only root filesystem, noexec in-memory
+  `/tmp`, all Linux capabilities dropped, `no-new-privileges`, process and memory limits. For a
+  large repository, mount a named volume on `/tmp/josh-data`.
+- The `dist-release` artifact includes `DIST_SHA256SUMS`; `cd-railway` verifies every checksum
+  before deploying and never re-assembles anything.
 
-## 3. Contrôle de santé : `/ready` et non `/healthz`
+## 3. Healthcheck: `/ready` rather than `/healthz`
 
-- **`/ready`** (choisi dans `railway.toml`) répond 200 seulement quand la passerelle peut
-  réellement servir : josh-proxy joignable et vérifié durci, clés du fournisseur d'identité
-  chargées. Sinon 503. Railway attend ce 200 (60 s au plus) avant d'envoyer le trafic au
-  nouveau déploiement ; l'ancien reste en service tant que le nouveau n'est pas prêt.
-- **`/healthz`** dit seulement « le processus répond », même si josh-proxy ou le fournisseur
-  d'identité sont indisponibles. Il conviendrait à un contrôle de vivacité, que Railway ne
-  fait pas : son contrôle ne sert qu'à valider un déploiement, d'où `/ready`.
+- **`/ready`** (configured in `railway.toml`) returns 200 only when the gateway can actually
+  serve: josh-proxy reachable and verified hardened, identity provider keys loaded. Otherwise
+  503. Railway waits for this 200 (up to 60 s) before routing traffic to the new deployment;
+  the old one stays live until the new one is ready.
+- **`/healthz`** only means "the process is alive", even if josh-proxy or the identity provider
+  is unavailable. It fits a liveness probe, which Railway does not run: its probe only gates
+  rollout readiness, hence `/ready`.
 
-Si la passerelle ou josh-proxy s'arrête, le conteneur sort en erreur et Railway le redémarre
-(`ON_FAILURE`, 10 essais).
+If either the gateway or josh-proxy exits, the container exits with an error and Railway
+restarts it (`ON_FAILURE`, 10 retries).
 
-## 4. Secrets GitHub Actions
+## 4. GitHub Actions secrets
 
-À créer dans le dépôt (Settings → Secrets and variables → Actions) :
+Create in the repository (Settings -> Secrets and variables -> Actions):
 
-| Secret | Utilisé par | Rôle |
+| Secret | Used by | Role |
 |---|---|---|
-| `RAILWAY_API_TOKEN` | `cd-railway.yml` | Jeton d'espace de travail : les identifiants sont retrouvés par nom (variable `RAILWAY_PROJECT_NAME`, défaut `gitfacet-oss-demo`). Prioritaire sur les trois suivants. |
-| `RAILWAY_TOKEN` | `cd-railway.yml` | Jeton de projet Railway (Project Token, utilisé par `railway up --ci`). |
-| `RAILWAY_SERVICE_ID` | `cd-railway.yml` | Identifiant du service (Settings du service, ou `Ctrl/Cmd+K` → « Copy Service ID »). |
-| `RAILWAY_ENVIRONMENT_ID` | `cd-railway.yml` | Identifiant de l'environnement (ex. `production`). |
+| `RAILWAY_API_TOKEN` | `cd-railway.yml` | Workspace token: IDs are resolved by name (`RAILWAY_PROJECT_NAME` variable, default `gitfacet-oss-demo`). Takes precedence over the next three. |
+| `RAILWAY_TOKEN` | `cd-railway.yml` | Railway Project Token (used by `railway up --ci`). |
+| `RAILWAY_SERVICE_ID` | `cd-railway.yml` | Service ID (Service Settings, or `Ctrl/Cmd+K` -> "Copy Service ID"). |
+| `RAILWAY_ENVIRONMENT_ID` | `cd-railway.yml` | Environment ID (e.g. `production`). |
 
-Les secrets se rangent dans l'environnement GitHub `production` (le job `deploy` y est
-rattaché : on peut y exiger une approbation). Sans `RAILWAY_API_TOKEN` ni les trois autres,
-`cd-railway.yml` l'annonce et se termine en succès sans rien déployer.
+Secrets live in the GitHub `production` environment (the `deploy` job targets it, so manual
+approval can be required). Without `RAILWAY_API_TOKEN` or the other three, `cd-railway.yml`
+prints a notice and exits successfully without deploying.
 
-## 5. Déployer manuellement
+## 5. Manual deployment
 
-- **Reconstruire et publier `dist/release/`** : Actions → `cd-dist` → Run workflow (depuis `main` seulement).
-- **Déployer `dist/release/` sur Railway** : Actions → `cd-railway` → Run workflow, depuis `main`
-  seulement (avec un `message` de déploiement facultatif).
+- **Rebuild and publish `dist/release/`**: Actions -> `cd-dist` -> Run workflow (from `main` only).
+- **Deploy `dist/release/` to Railway**: Actions -> `cd-railway` -> Run workflow, from `main`
+  only (with an optional deployment `message`).

@@ -11,7 +11,7 @@ terraform {
   }
 }
 
-# Jeton d'espace de travail Railway (RAILWAY_API_TOKEN), accepté tel quel par les deux fournisseurs.
+# Railway workspace token (RAILWAY_API_TOKEN), accepted as-is by both providers.
 provider "railway" {
   token = var.railway_token
 }
@@ -20,10 +20,10 @@ provider "railwayc" {
   token = var.railway_token
 }
 
-# Clé lue dans CLERK_API_KEY (posée par infra/scripts/tofu-env.sh).
+# Key read from CLERK_API_KEY (set by infra/scripts/tofu-env.sh).
 provider "clerk" {}
 
-# Jeton lu dans GITHUB_TOKEN (INFRA_GITHUB_TOKEN, posé par infra/scripts/tofu-env.sh).
+# Token read from GITHUB_TOKEN (INFRA_GITHUB_TOKEN, set by infra/scripts/tofu-env.sh).
 provider "github" {
   owner = var.github_owner
 }

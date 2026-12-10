@@ -8,7 +8,7 @@ terraform {
   }
 }
 
-# Jeton d'espace de travail Railway (RAILWAY_API_TOKEN), accepté tel quel par les deux fournisseurs.
+# Railway workspace token (RAILWAY_API_TOKEN), accepted as-is by both providers.
 provider "railway" {
   token = var.railway_token
 }

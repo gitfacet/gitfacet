@@ -31,7 +31,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Même version que ci.yml (relevée le 2026-12-09, publiée depuis 2 semaines au moins).
+  # Same version as ci.yml (captured 2026-12-09, published for at least 2 weeks).
   TRIVY_VERSION: 0.76.2
   TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
 
@@ -47,11 +47,11 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "24"
-      - name: Installation figée, astro check, build, contrôle CSP (site/scripts/ci.sh)
+      - name: Locked install, astro check, build, CSP check (site/scripts/ci.sh)
         run: bash site/scripts/ci.sh
-      - name: npm audit (dépendances livrées)
+      - name: npm audit (production dependencies)
         run: (cd site && npm audit --omit=dev --audit-level=high)
-      - name: Installer trivy (version exacte, empreinte vérifiée)
+      - name: Install trivy (exact version, verified checksum)
         run: |
           set -euo pipefail
           curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
@@ -59,7 +59,7 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      - name: trivy config (site/, Dockerfile et nginx)
+      - name: trivy config (site/, Dockerfile and nginx)
         run: trivy config --config site/trivy.yaml --exit-code 1 --severity HIGH,CRITICAL site
 
   deploy:

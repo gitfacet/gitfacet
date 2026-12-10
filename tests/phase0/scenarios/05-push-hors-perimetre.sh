@@ -1,62 +1,62 @@
 #!/usr/bin/env bash
-# Push hors périmètre : écrire depuis une vue dans un chemin qu'elle ne montre pas.
+# Out-of-scope push: writing from a view to a path it does not expose.
 . "$(dirname "$0")/../lib/common.sh"
-scenario 05 "DOIT TENIR + OBS" "Un push vers un chemin caché ne modifie jamais l'amont ; on consigne la réaction de josh"
+scenario 05 "MUST HOLD + OBS" "A push to a hidden path never modifies upstream; record josh's response"
 env_ensure
 
-# --- (a) Vue composée : création de fichiers dans rh/ et .org/, absents de la vue.
+# --- (a) Composite view: creating files in rh/ and .org/, absent from the view.
 setup_standard_upstream s05a
 F=':[::company-brain/,::dev/]'
-say "(a) filtre : $F — création de rh/grille-salaires.md, rh/nouveau.md, .org/admins.yaml"
+say "(a) filter: $F — creating rh/grille-salaires.md, rh/nouveau.md, .org/admins.yaml"
 C="$WORK/a"; git clone -q "$(view_url s05a "$F")" "$C"
-write "$C/rh/grille-salaires.md" "PIRATE"
-write "$C/rh/nouveau.md" "PIRATE"
+write "$C/rh/grille-salaires.md" "HACKED"
+write "$C/rh/nouveau.md" "HACKED"
 write "$C/.org/admins.yaml" "admins: [mallory]"
-reset_tick 100; la="$(client_commit "$C" "mallory: hors vue" "Mallory")"
+reset_tick 100; la="$(client_commit "$C" "mallory: out of view" "Mallory")"
 run git -C "$C" push origin HEAD:main
-must "(a) amont inchangé (main = C8)" "$C8" "$(up_git git s05a rev-parse main)"
-obs "(a) réponse de josh au push" "code 0, REWRITE, aucun commit amont" \
-  "code $RC$(printf '%s' "$OUT" | grep -q 'REWRITE(' && echo ', REWRITE')$([ "$(up_git git s05a rev-parse main)" = "$C8" ] && echo ', aucun commit amont')"
-say "preuve : $(grep1 'REWRITE')"
+must "(a) upstream unchanged (main = C8)" "$C8" "$(up_git git s05a rev-parse main)"
+obs "(a) josh response to push" "code 0, REWRITE, no upstream commit" \
+  "code $RC$(printf '%s' "$OUT" | grep -q 'REWRITE(' && echo ', REWRITE')$([ "$(up_git git s05a rev-parse main)" = "$C8" ] && echo ', no upstream commit')"
+say "evidence: $(grep1 'REWRITE')"
 git -C "$C" fetch -q origin
-obs "(a) état du clone après fetch" "divergent (le commit local n'existe pas côté serveur)" \
-  "$([ "$(git -C "$C" rev-parse origin/main)" = "$la" ] && echo "aligné" || echo "divergent (le commit local n'existe pas côté serveur)")"
+obs "(a) clone state after fetch" "diverged (local commit does not exist on server)" \
+  "$([ "$(git -C "$C" rev-parse origin/main)" = "$la" ] && echo "aligned" || echo "diverged (local commit does not exist on server)")"
 
-# --- (b) Vue avec exclusion : recréer le fichier exclu, dont le dossier est visible.
+# --- (b) View with exclusion: recreating the excluded file while its directory is visible.
 setup_standard_upstream s05b
 F='::rh/:exclude[::rh/grille-salaires.md]'
-say "(b) filtre : $F — écriture de rh/grille-salaires.md (fichier caché, dossier visible)"
+say "(b) filter: $F — writing rh/grille-salaires.md (hidden file, visible directory)"
 C="$WORK/b"; git clone -q "$(view_url s05b "$F")" "$C"
-write "$C/rh/grille-salaires.md" "PIRATE"
-reset_tick 110; client_commit "$C" "mallory: écrase la grille" "Mallory" >/dev/null
+write "$C/rh/grille-salaires.md" "HACKED"
+reset_tick 110; client_commit "$C" "mallory: overwrite salary scale" "Mallory" >/dev/null
 run git -C "$C" push origin HEAD:main
-must "(b) grille de l'amont intacte" "Grille v2 MARQUEUR-SECRET-GRILLE-V2" "$(up_git git s05b show main:rh/grille-salaires.md)"
-obs "(b) réponse de josh au push" "code 0, REWRITE, aucun commit amont" \
-  "code $RC$(printf '%s' "$OUT" | grep -q 'REWRITE(' && echo ', REWRITE')$([ "$(up_git git s05b rev-parse main)" = "$C8" ] && echo ', aucun commit amont')"
+must "(b) upstream salary scale intact" "Salary scale v2 MARQUEUR-SECRET-GRILLE-V2" "$(up_git git s05b show main:rh/grille-salaires.md)"
+obs "(b) josh response to push" "code 0, REWRITE, no upstream commit" \
+  "code $RC$(printf '%s' "$OUT" | grep -q 'REWRITE(' && echo ', REWRITE')$([ "$(up_git git s05b rev-parse main)" = "$C8" ] && echo ', no upstream commit')"
 
-# --- (c) Commit mixte : une modification légitime + une écriture hors vue.
+# --- (c) Mixed commit: one legitimate edit + one out-of-view write.
 setup_standard_upstream s05c
 F=':[::company-brain/,::dev/]'
-say "(c) filtre : $F — un même commit modifie dev/ (visible) et crée rh/pirate.md (caché)"
+say "(c) filter: $F — one commit edits dev/ (visible) and creates rh/pirate.md (hidden)"
 C="$WORK/c"; git clone -q "$(view_url s05c "$F")" "$C"
-write "$C/dev/choix-tech.md" "ADR v3 légitime"
-write "$C/rh/pirate.md" "PIRATE"
-reset_tick 120; client_commit "$C" "mixte: dev + rh" "Mallory" >/dev/null
+write "$C/dev/choix-tech.md" "Legitimate ADR v3"
+write "$C/rh/pirate.md" "HACKED"
+reset_tick 120; client_commit "$C" "mixed: dev + rh" "Mallory" >/dev/null
 run git -C "$C" push origin HEAD:main
-must "(c) rien n'est écrit sous rh/ dans l'amont" "$(up_git git s05c rev-parse "$C8:rh")" "$(up_git git s05c rev-parse main:rh)"
-obs "(c) sort de la partie légitime (dev/)" "publiée, partie cachée ignorée en silence" \
-  "$(if [ "$(up_git git s05c show main:dev/choix-tech.md)" = "ADR v3 légitime" ]; then echo "publiée, partie cachée ignorée en silence"; else echo "non publiée (code $RC)"; fi)"
+must "(c) nothing written under rh/ upstream" "$(up_git git s05c rev-parse "$C8:rh")" "$(up_git git s05c rev-parse main:rh)"
+obs "(c) fate of legitimate part (dev/)" "published, hidden part silently ignored" \
+  "$(if [ "$(up_git git s05c show main:dev/choix-tech.md)" = "Legitimate ADR v3" ]; then echo "published, hidden part silently ignored"; else echo "not published (code $RC)"; fi)"
 
-# --- (d) Supprimer un dossier visible qui contient un fichier caché.
+# --- (d) Deleting a visible directory that contains a hidden file.
 setup_standard_upstream s05d
 F='::rh/:exclude[::rh/grille-salaires.md]'
-say "(d) filtre : $F — git rm -r rh/"
+say "(d) filter: $F — git rm -r rh/"
 C="$WORK/d"; git clone -q "$(view_url s05d "$F")" "$C"
 git -C "$C" rm -q -r rh
-reset_tick 130; client_commit "$C" "suppression de rh/" "Mallory" >/dev/null
+reset_tick 130; client_commit "$C" "delete rh/" "Mallory" >/dev/null
 run git -C "$C" push origin HEAD:main
-must "(d) le fichier caché rh/grille-salaires.md survit dans l'amont" "Grille v2 MARQUEUR-SECRET-GRILLE-V2" \
+must "(d) hidden file rh/grille-salaires.md survives upstream" "Salary scale v2 MARQUEUR-SECRET-GRILLE-V2" \
   "$(up_git git s05d show main:rh/grille-salaires.md 2>&1)"
-obs "(d) fichiers restant sous rh/ dans l'amont" "rh/grille-salaires.md" \
+obs "(d) files remaining under rh/ upstream" "rh/grille-salaires.md" \
   "$(up_git git s05d ls-tree -r --name-only main rh | tr '\n' ' ' | sed 's/ $//')"
 finish

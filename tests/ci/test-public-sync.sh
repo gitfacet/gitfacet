@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# Essais hermétiques de tests/ci/verify-public-sync.sh : un faux serveur HTTP local (Python,
-# stdlib) joue l'API GitHub, le registre GHCR et l'API Docker Hub. Aucun appel réseau extérieur,
-# aucun secret.
+# Hermetic tests for tests/ci/verify-public-sync.sh: a local fake HTTP server (Python stdlib)
+# mocks the GitHub API, GHCR registry, and Docker Hub API. No external network calls, no secrets.
 #
-# Cas prouvés : IN_SYNC, PR_OPEN (strict et toléré), DRIFT (sans PR, PR périmée), IMAGE_STALE
-# (mauvais commit, image absente, Docker Hub différent), NOT_BOOTSTRAPPED (toléré et exigé),
-# erreur technique (code 2), et le jeton GitHub n'est jamais envoyé aux registres.
+# Covered cases: IN_SYNC, PR_OPEN (strict and allowed), DRIFT (no PR, stale PR), IMAGE_STALE
+# (wrong commit, missing image, Docker Hub mismatch), NOT_BOOTSTRAPPED (allowed and required),
+# technical error (exit code 2), and verifying the GitHub token is never sent to registries.
 #
-# Usage : tests/ci/test-public-sync.sh        (compatible bash 3.2, macOS)
+# Usage: tests/ci/test-public-sync.sh         (compatible with bash 3.2, macOS)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -26,12 +25,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# --- Faux serveur : routes décrites par $WORK/scenario.json, relu à chaque requête. ---
+# --- Mock server: routes described by $WORK/scenario.json, re-read on each request. ---
 cat >"$WORK/mock.py" <<'PY'
-"""Faux GitHub / GHCR / Docker Hub pour tests/ci/test-public-sync.sh.
+"""Mock GitHub / GHCR / Docker Hub for tests/ci/test-public-sync.sh.
 
-serve <scenario.json> <ready-file> <requests.log> : sert les routes du scénario.
-scenario <scenario.json> <options…>              : écrit un scénario.
+serve <scenario.json> <ready-file> <requests.log> : serve routes from scenario.
+scenario <scenario.json> <options…>              : write a scenario file.
 """
 import argparse, hashlib, http.server, json, sys, urllib.parse
 
@@ -39,7 +38,7 @@ REPO = "gitfacet/gitfacet-server"
 HUB_REPO = "gitfacet/gitfacet-server"
 MAIN_SHA = "a" * 40
 OTHER_SHA = "b" * 40
-GH_TOKEN = "jeton-github-de-test"
+GH_TOKEN = "test-github-token"
 
 
 def canonical(obj):
@@ -54,7 +53,7 @@ def build(args):
 
     api = "/api/repos/" + REPO
     if args.fail_api:
-        put(api, 500, b'{"message":"panne"}')
+        put(api, 500, b'{"message":"outage"}')
         return routes
     if args.no_repo:
         put(api, 404, b'{"message":"Not Found"}')
@@ -85,7 +84,7 @@ def build(args):
                               "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
                                          "digest": config_digest, "size": len(config)}, "layers": []})
         platform_digest = "sha256:" + hashlib.sha256(platform).hexdigest()
-        # Index multi-architecture, avec une entrée d'attestation (plateforme unknown) en tête.
+        # Multi-architecture index with an attestation entry (platform unknown) first.
         index = canonical({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
                            "manifests": [
                                {"digest": "sha256:" + "e" * 64, "platform": {"os": "unknown", "architecture": "unknown"}},
@@ -94,12 +93,12 @@ def build(args):
                            ]})
         index_digest = "sha256:" + hashlib.sha256(index).hexdigest()
         reg = "/ghcr/v2/" + REPO
-        put("/ghcr/token", 200, canonical({"token": "jeton-anonyme"}))
+        put("/ghcr/token", 200, canonical({"token": "anonymous-token"}))
         put(reg + "/manifests/latest", 200, index, "application/vnd.oci.image.index.v1+json")
         put(reg + "/manifests/" + platform_digest, 200, platform, "application/vnd.oci.image.manifest.v1+json")
-        # Comme GHCR : la configuration est servie par redirection vers un autre chemin.
-        put(reg + "/blobs/" + config_digest, 307, b"", location="/stockage/" + config_digest)
-        put("/stockage/" + config_digest, 200, config, "application/octet-stream")
+        # Like GHCR: config is served via redirect to another path.
+        put(reg + "/blobs/" + config_digest, 307, b"", location="/storage/" + config_digest)
+        put("/storage/" + config_digest, 200, config, "application/octet-stream")
         if not args.no_hub_tag:
             put("/hub/v2/repositories/" + HUB_REPO + "/tags/latest", 200,
                 canonical({"name": "latest", "digest": args.hub_digest or index_digest}))
@@ -123,7 +122,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             f.write(json.dumps({"path": self.path, "authorization": self.headers.get("Authorization")}) + "\n")
         route = routes.get(self.path) or routes.get(parsed.path)
         if "/contents/" in parsed.path:
-            route = routes.get(self.path)  # la référence (?ref=) fait partie de la route
+            route = routes.get(self.path)  # ref (?ref=) is part of the route
         if route is None:
             route = {"status": 404, "body": '{"message":"Not Found"}', "ctype": "application/json", "location": None}
         body = route["body"].encode("utf-8")
@@ -167,19 +166,19 @@ for _ in $(seq 1 50); do
   [ -s "$WORK/ready" ] && break
   sleep 0.1
 done
-[ -s "$WORK/ready" ] || { echo "faux serveur non démarré" >&2; exit 1; }
+[ -s "$WORK/ready" ] || { echo "mock server failed to start" >&2; exit 1; }
 PORT="$(cat "$WORK/ready")"
 BASE="http://127.0.0.1:${PORT}"
 
-# Export réel, assemblé une fois ; son empreinte sert de « code libre courant ».
+# Real export assembled once; its hash serves as "current OSS code".
 "$ASSEMBLE" "$WORK/export" >/dev/null
 TREE="$("$ASSEMBLE" --tree-hash "$WORK/export")"
 OTHER_TREE="$(printf '0%.0s' $(seq 1 64))"
 OTHER_SHA="$(printf 'b%.0s' $(seq 1 40))"
-GH_TOKEN="jeton-github-de-test"
+GH_TOKEN="test-github-token"
 
 pass=0
-# expect <nom> <code attendu> <état attendu> <options du scénario…> -- <options de verify…>
+# expect <name> <expected exit code> <expected status> <scenario options…> -- <verify options…>
 expect() {
   local name="$1" want_rc="$2" want_status="$3"
   shift 3
@@ -193,7 +192,7 @@ expect() {
       flags+=("$a")
     fi
   done
-  # bash 3.2 : un tableau vide ne se développe pas sous `set -u`.
+  # bash 3.2: an empty array does not expand safely under `set -u`.
   python3 "$WORK/mock.py" scenario "$WORK/scenario.json" ${scenario[@]+"${scenario[@]}"}
   local rc=0 out
   out=$(
@@ -212,7 +211,7 @@ expect() {
   got_status=$(printf '%s\n' "$out" | sed -n 's/^PUBLIC_SYNC_STATUS=//p' | tail -1)
   if [ "$rc" != "$want_rc" ] || [ "$got_status" != "$want_status" ]; then
     printf '%s\n' "$out" >&2
-    echo "ÉCHEC : $name — attendu code $want_rc / $want_status, obtenu code $rc / ${got_status:-aucun état}" >&2
+    echo "FAIL: $name — expected code $want_rc / $want_status, got code $rc / ${got_status:-no status}" >&2
     exit 1
   fi
   LAST_OUT="$out"
@@ -220,59 +219,59 @@ expect() {
   printf 'ok  %-58s code %s  %s\n' "$name" "$rc" "$got_status"
 }
 
-echo "=== verify-public-sync.sh contre un faux GitHub / GHCR / Docker Hub ($BASE) ==="
+echo "=== verify-public-sync.sh against mock GitHub / GHCR / Docker Hub ($BASE) ==="
 
 # --- NOT_BOOTSTRAPPED ---
-expect "dépôt absent (toléré par défaut)" 0 NOT_BOOTSTRAPPED --no-repo --
-printf '%s\n' "$LAST_OUT" | grep -q 'AVERTISSEMENT : NOT_BOOTSTRAPPED' || { echo "avertissement absent" >&2; exit 1; }
-expect "dépôt absent, --require-bootstrapped" 1 NOT_BOOTSTRAPPED --no-repo -- --require-bootstrapped
-expect "dépôt encore privé" 0 NOT_BOOTSTRAPPED --private --main-tree "$TREE" --
+expect "missing repo (allowed by default)" 0 NOT_BOOTSTRAPPED --no-repo --
+printf '%s\n' "$LAST_OUT" | grep -q 'WARNING: NOT_BOOTSTRAPPED' || { echo "missing warning" >&2; exit 1; }
+expect "missing repo, --require-bootstrapped" 1 NOT_BOOTSTRAPPED --no-repo -- --require-bootstrapped
+expect "repo still private" 0 NOT_BOOTSTRAPPED --private --main-tree "$TREE" --
 
 # --- IN_SYNC ---
-expect "main et image à jour (strict)" 0 IN_SYNC --main-tree "$TREE" --image-tree "$TREE" -- --strict
-expect "main et image à jour (mode par défaut)" 0 IN_SYNC --main-tree "$TREE" --
-expect "main et image à jour, --allow-pending-pr" 0 IN_SYNC --main-tree "$TREE" -- --allow-pending-pr
-expect "à jour, PR périmée encore ouverte" 0 IN_SYNC --main-tree "$TREE" --pr-tree "$OTHER_TREE" --
-TEST_DOCKERHUB_REPO="" expect "à jour, Docker Hub non configuré" 0 IN_SYNC --main-tree "$TREE" --no-hub-tag --
-# Chemin par défaut : sans PUBLIC_EXPORT_DIR, le script assemble lui-même l'export.
-TEST_EXPORT_DIR="" expect "à jour, export assemblé par le script" 0 IN_SYNC --main-tree "$TREE" --
+expect "main and image up to date (strict)" 0 IN_SYNC --main-tree "$TREE" --image-tree "$TREE" -- --strict
+expect "main and image up to date (default mode)" 0 IN_SYNC --main-tree "$TREE" --
+expect "main and image up to date, --allow-pending-pr" 0 IN_SYNC --main-tree "$TREE" -- --allow-pending-pr
+expect "up to date, stale PR still open" 0 IN_SYNC --main-tree "$TREE" --pr-tree "$OTHER_TREE" --
+TEST_DOCKERHUB_REPO="" expect "up to date, Docker Hub not configured" 0 IN_SYNC --main-tree "$TREE" --no-hub-tag --
+# Default path: without PUBLIC_EXPORT_DIR, the script assembles the export itself.
+TEST_EXPORT_DIR="" expect "up to date, export assembled by script" 0 IN_SYNC --main-tree "$TREE" --
 
 # --- PR_OPEN ---
-expect "PR à jour en attente (strict)" 1 PR_OPEN --main-tree "$OTHER_TREE" --pr-tree "$TREE" -- --strict
-expect "PR à jour en attente (mode par défaut)" 1 PR_OPEN --main-tree "$OTHER_TREE" --pr-tree "$TREE" --
-expect "PR à jour en attente, --allow-pending-pr" 0 PR_OPEN --main-tree "$OTHER_TREE" --pr-tree "$TREE" -- --allow-pending-pr
-printf '%s\n' "$LAST_OUT" | grep -q 'AVERTISSEMENT : PR_OPEN' || { echo "avertissement absent" >&2; exit 1; }
-expect "première PR (main sans manifeste)" 0 PR_OPEN --pr-tree "$TREE" -- --allow-pending-pr
+expect "up-to-date PR pending (strict)" 1 PR_OPEN --main-tree "$OTHER_TREE" --pr-tree "$TREE" -- --strict
+expect "up-to-date PR pending (default mode)" 1 PR_OPEN --main-tree "$OTHER_TREE" --pr-tree "$TREE" --
+expect "up-to-date PR pending, --allow-pending-pr" 0 PR_OPEN --main-tree "$OTHER_TREE" --pr-tree "$TREE" -- --allow-pending-pr
+printf '%s\n' "$LAST_OUT" | grep -q 'WARNING: PR_OPEN' || { echo "missing warning" >&2; exit 1; }
+expect "first PR (main without manifest)" 0 PR_OPEN --pr-tree "$TREE" -- --allow-pending-pr
 
 # --- DRIFT ---
-expect "écart sans PR" 1 DRIFT --main-tree "$OTHER_TREE" --
-expect "écart sans PR, --allow-pending-pr" 1 DRIFT --main-tree "$OTHER_TREE" -- --allow-pending-pr
-expect "écart, PR ouverte mais périmée" 1 DRIFT --main-tree "$OTHER_TREE" --pr-tree "$OTHER_TREE" -- --allow-pending-pr
-expect "main sans manifeste, aucune PR" 1 DRIFT --
+expect "drift without PR" 1 DRIFT --main-tree "$OTHER_TREE" --
+expect "drift without PR, --allow-pending-pr" 1 DRIFT --main-tree "$OTHER_TREE" -- --allow-pending-pr
+expect "drift, open PR is stale" 1 DRIFT --main-tree "$OTHER_TREE" --pr-tree "$OTHER_TREE" -- --allow-pending-pr
+expect "main without manifest, no PR" 1 DRIFT --
 
 # --- IMAGE_STALE ---
-expect "image d'un autre commit" 1 IMAGE_STALE --main-tree "$TREE" --image-revision "$OTHER_SHA" --
-expect "image d'un autre commit, --allow-pending-pr" 1 IMAGE_STALE --main-tree "$TREE" --image-revision "$OTHER_SHA" -- --allow-pending-pr
-expect "image absente ou non publique" 1 IMAGE_STALE --main-tree "$TREE" --no-image --
-expect "libellé d'arbre de l'image différent" 1 IMAGE_STALE --main-tree "$TREE" --image-tree "$OTHER_TREE" --
-expect "Docker Hub : autre empreinte" 1 IMAGE_STALE --main-tree "$TREE" --hub-digest "sha256:$OTHER_TREE" --
-expect "Docker Hub : étiquette absente" 1 IMAGE_STALE --main-tree "$TREE" --no-hub-tag --
+expect "image from another commit" 1 IMAGE_STALE --main-tree "$TREE" --image-revision "$OTHER_SHA" --
+expect "image from another commit, --allow-pending-pr" 1 IMAGE_STALE --main-tree "$TREE" --image-revision "$OTHER_SHA" -- --allow-pending-pr
+expect "image missing or not public" 1 IMAGE_STALE --main-tree "$TREE" --no-image --
+expect "image tree label mismatch" 1 IMAGE_STALE --main-tree "$TREE" --image-tree "$OTHER_TREE" --
+expect "Docker Hub: different digest" 1 IMAGE_STALE --main-tree "$TREE" --hub-digest "sha256:$OTHER_TREE" --
+expect "Docker Hub: missing tag" 1 IMAGE_STALE --main-tree "$TREE" --no-hub-tag --
 
-# --- Erreur technique : ni vert ni « écart », code 2. ---
-expect "API GitHub en panne" 2 ERROR --fail-api --
+# --- Technical error: neither green nor drift, exit code 2. ---
+expect "GitHub API outage" 2 ERROR --fail-api --
 rc=0
 bash "$VERIFY" --strict --allow-pending-pr >/dev/null 2>&1 || rc=$?
-[ "$rc" = 2 ] || { echo "ÉCHEC : --strict et --allow-pending-pr ensemble devraient rendre 2 (obtenu $rc)" >&2; exit 1; }
+[ "$rc" = 2 ] || { echo "FAIL: --strict and --allow-pending-pr together should return 2 (got $rc)" >&2; exit 1; }
 rc=0
-bash "$VERIFY" --inconnu >/dev/null 2>&1 || rc=$?
-[ "$rc" = 2 ] || { echo "ÉCHEC : option inconnue devrait rendre 2 (obtenu $rc)" >&2; exit 1; }
+bash "$VERIFY" --unknown >/dev/null 2>&1 || rc=$?
+[ "$rc" = 2 ] || { echo "FAIL: unknown option should return 2 (got $rc)" >&2; exit 1; }
 
-# --- Le rapport est écrit pour GitHub Actions. ---
+# --- Report is written for GitHub Actions. ---
 for state in IN_SYNC PR_OPEN DRIFT IMAGE_STALE NOT_BOOTSTRAPPED; do
-  grep -q "Synchronisation du dépôt public : .${state}." "$WORK/summary.md" || { echo "ÉCHEC : résumé $state absent" >&2; exit 1; }
+  grep -q "Public repository sync: .${state}." "$WORK/summary.md" || { echo "FAIL: summary $state missing" >&2; exit 1; }
 done
 
-# --- Le jeton GitHub part vers l'API GitHub seulement, jamais vers un registre ni un stockage. ---
+# --- GitHub token goes only to GitHub API, never to a registry or storage. ---
 python3 - "$WORK/requests.log" "$GH_TOKEN" <<'PY'
 import json, sys
 
@@ -283,16 +282,16 @@ for line in open(log, encoding="utf-8"):
     auth = r["authorization"] or ""
     if r["path"].startswith("/api/"):
         api += 1
-        assert auth == f"Bearer {token}", f"jeton absent d'un appel à l'API GitHub : {r['path']}"
+        assert auth == f"Bearer {token}", f"token missing from GitHub API call: {r['path']}"
     else:
         registry += 1
         if token in auth:
             leaked += 1
-        if r["path"].startswith("/stockage/"):
-            assert not auth, f"en-tête d'identification suivi dans une redirection : {r['path']}"
-assert api > 0 and registry > 0, "journal du faux serveur incomplet"
-assert leaked == 0, f"jeton GitHub envoyé {leaked} fois hors de l'API GitHub"
-print(f"ok  jeton GitHub : {api} appels à l'API, 0 fuite sur {registry} appels aux registres")
+        if r["path"].startswith("/storage/"):
+            assert not auth, f"Authorization header forwarded on redirect: {r['path']}"
+assert api > 0 and registry > 0, "mock server log incomplete"
+assert leaked == 0, f"GitHub token sent {leaked} times outside GitHub API"
+print(f"ok  GitHub token: {api} API calls, 0 leaks across {registry} registry calls")
 PY
 
-echo "test-public-sync: OK ($pass cas)"
+echo "test-public-sync: OK ($pass cases)"

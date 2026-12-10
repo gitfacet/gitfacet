@@ -6,7 +6,7 @@ E2E_WORK="${E2E_WORK:-$E2E_ROOT/.work}"
 PROXY_URL="${PROXY_URL:-}"
 mkdir -p "$E2E_WORK"
 
-# Les cas du proxy réutilisent les primitives Git et la configuration isolée du banc Rust.
+# Proxy cases reuse the Git primitives and isolated config from the Rust E2E suite.
 . "$E2E_ROOT/lib/e2e.sh"
 COMPOSE=(docker compose -p "$PROJECT" --env-file "$PHASE0_DIR/versions.env" --env-file "$E2E_ROOT/versions.env"
   -f "$E2E_ROOT/compose.yaml" -f "$E2E_ROOT/compose.dev.yaml")
@@ -21,8 +21,8 @@ CASE_UPSTREAM_SUMMARY=
 run_git() {
   local user="$1"
   shift
-  # mktemp : deux appels parallèles (cas 05) ne partagent jamais leurs fichiers ($BASHPID
-  # n'existe pas dans le bash 3.2 de macOS).
+  # mktemp: two parallel calls (case 05) never share temp files ($BASHPID does not exist
+  # in macOS bash 3.2).
   local output_file error_file
   output_file="$(mktemp "$E2E_WORK/out.XXXXXX")"
   error_file="$(mktemp "$E2E_WORK/err.XXXXXX")"

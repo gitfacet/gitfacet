@@ -1,20 +1,20 @@
-# CD étape 3 : déploiement continu sur Railway uniquement depuis le dossier distribuable autonome
-# `dist/release/`. Se lance après une réussite de `cd-e2e-live` (chaînée sur `cd-dist` sur `main`),
-# ou manuellement via `workflow_dispatch` depuis `main` : un déploiement manuel redéploie le
-# `dist/release` déjà présent sur `main`, sans rien ré-assembler. Aucune image n'est publiée ni
-# tirée depuis un registre public. Réglages et secrets : dist/railway/README.md.
+# CD step 3: continuous deployment to Railway strictly from the standalone distributable directory
+# `dist/release/`. Runs after a successful `cd-e2e-live` (chained from `cd-dist` on `main`), or
+# manually via `workflow_dispatch` from `main`: a manual deploy redeploys the `dist/release`
+# already on `main` without re-assembling anything. No image is published to or pulled from any
+# public registry. Setup and secrets: dist/railway/README.md.
 #
-# Jeton Railway, au choix :
-# - RAILWAY_API_TOKEN (espace de travail « Git Facet ») : identifiants retrouvés par nom avec
-#   infra/scripts/railway-ids.sh s'il existe (projet : variable RAILWAY_PROJECT_NAME, défaut
-#   gitfacet-oss-demo ; environnement production ; service gateway) ;
-# - sinon RAILWAY_TOKEN (jeton de projet) avec RAILWAY_SERVICE_ID et RAILWAY_ENVIRONMENT_ID.
-# Sans aucun des deux : annonce et succès, sans rien déployer.
+# Railway token (either option):
+# - RAILWAY_API_TOKEN ("Git Facet" workspace): IDs looked up by name via
+#   infra/scripts/railway-ids.sh if present (project: variable RAILWAY_PROJECT_NAME, default
+#   gitfacet-oss-demo; environment production; service gateway);
+# - otherwise RAILWAY_TOKEN (project token) with RAILWAY_SERVICE_ID and RAILWAY_ENVIRONMENT_ID.
+# Without either: posts a notice and succeeds without deploying.
 name: cd-railway
 
 on:
-  # Déclencheur à privilèges : le job vérifie que l'exécution cd-e2e-live vient d'un push ou
-  # d'un chaînage workflow_run sur main de ce dépôt (jamais d'une PR ni d'une copie du dépôt).
+  # Privileged trigger: job verifies the cd-e2e-live run came from a push or workflow_run chain
+  # on main of this repository (never from a PR or a fork).
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [cd-e2e-live]
     types: [completed]
@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       message:
-        description: "Message du déploiement Railway"
+        description: "Railway deployment message"
         required: false
         default: ""
 
@@ -49,13 +49,13 @@ jobs:
       actions: read
       contents: read
     steps:
-      - name: Récupérer le dépôt (scripts Railway, dist/release de main)
+      - name: Check out repository (Railway scripts, dist/release from main)
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
-      - name: Télécharger l'artefact dist-release
+      - name: Download dist-release artifact
         if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -64,7 +64,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Choisir et vérifier le dossier à déployer
+      - name: Select and verify directory to deploy
         id: source
         env:
           EVENT: ${{ github.event_name }}
@@ -77,20 +77,20 @@ jobs:
             src="$GITHUB_WORKSPACE/dist/release"
           fi
           if [ ! -f "$src/Dockerfile" ]; then
-            echo "::error::$src/Dockerfile introuvable"
+            echo "::error::$src/Dockerfile not found"
             exit 1
           fi
           if [ -f "$src/DIST_SHA256SUMS" ]; then
             (cd "$src" && sha256sum --strict --quiet -c DIST_SHA256SUMS)
           elif [ "$EVENT" = workflow_run ]; then
-            echo "::error::DIST_SHA256SUMS absent de l'artefact"
+            echo "::error::DIST_SHA256SUMS missing from artifact"
             exit 1
           else
-            echo "::warning::dist/release de main sans DIST_SHA256SUMS (publié avant le lot A)"
+            echo "::warning::dist/release on main is missing DIST_SHA256SUMS (published before batch A)"
           fi
           echo "dir=$src" >>"$GITHUB_OUTPUT"
 
-      - name: Déployer dist/release sur Railway
+      - name: Deploy dist/release to Railway
         env:
           API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
           PROJECT_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
@@ -105,11 +105,11 @@ jobs:
           commit_sha="${RUN_SHA:-$GITHUB_SHA}"
           msg="${INPUT_MESSAGE:-CI deploy ${commit_sha:0:7}}"
           if [ -n "$API_TOKEN" ] && [ -f infra/scripts/railway-ids.sh ]; then
-            # GITHUB_ENV vide : identifiants gardés dans ce seul pas, pas dans l'environnement du job.
+            # Empty GITHUB_ENV: keep IDs scoped to this step, not the whole job environment.
             ids_rc=0
             ids=$(RAILWAY_API_TOKEN="$API_TOKEN" GITHUB_ENV='' bash infra/scripts/railway-ids.sh "$PROJECT_NAME" production gateway) || ids_rc=$?
             if [ "$ids_rc" -eq 4 ]; then
-              echo "::notice::Projet $PROJECT_NAME introuvable dans le workspace Git Facet : lancer infra-ci (apply=oss-demo) pour l'amorcer"
+              echo "::notice::Project $PROJECT_NAME not found in workspace Git Facet: run infra-ci (apply=oss-demo) to bootstrap it"
               exit 0
             elif [ "$ids_rc" -ne 0 ]; then
               exit "$ids_rc"
@@ -124,12 +124,12 @@ jobs:
             set --
             token_name=RAILWAY_TOKEN token="$PROJECT_TOKEN"
           else
-            echo "::notice::Déploiement Railway ignoré : RAILWAY_API_TOKEN (avec infra/scripts/railway-ids.sh) ou RAILWAY_TOKEN + RAILWAY_SERVICE_ID + RAILWAY_ENVIRONMENT_ID requis (voir dist/railway/README.md)."
+            echo "::notice::Railway deployment skipped: RAILWAY_API_TOKEN (with infra/scripts/railway-ids.sh) or RAILWAY_TOKEN + RAILWAY_SERVICE_ID + RAILWAY_ENVIRONMENT_ID required (see dist/railway/README.md)."
             exit 0
           fi
 
-          # CLI Railway en version exacte, binaire officiel vérifié par empreinte (le paquet npm
-          # @railway/cli télécharge ce même binaire dans un script d'installation non vérifié).
+          # Exact Railway CLI version, official binary verified by SHA-256 (the @railway/cli npm
+          # package downloads this same binary via an unverified install script).
           railway_version=5.75.0
           railway_sha256=ba5d9fb5dce1c59789f4216e6b754becd75025ed740388452be55aae83720400
           curl -fsSL -o "$RUNNER_TEMP/railway.tgz" \
@@ -138,7 +138,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/railway.tgz" -C "$RUNNER_TEMP" railway
           railway="$RUNNER_TEMP/railway"
 
-          # Un seul jeton exporté, sous le nom attendu par la CLI.
+          # Export only one token, under the variable name expected by the CLI.
           env "$token_name=$token" "$railway" up --ci \
             --path-as-root \
             "$@" \
@@ -146,4 +146,4 @@ jobs:
             --environment "$environment_id" \
             --message "$msg" \
             "$DEPLOY_DIR"
-          echo "::notice::Déploiement Railway lancé depuis dist/release : $msg"
+          echo "::notice::Railway deployment started from dist/release: $msg"

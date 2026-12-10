@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# clerk-mint-git-token.sh <user_id> <modèle>
-# Fabrique le jeton Git d'un compte de test : création d'une session par l'API Clerk (possible
-# seulement sur une instance de test), puis jeton du modèle demandé. Affiche le jeton sur la
-# sortie standard et rien d'autre. Entrées : CLERK_SECRET_KEY (doit commencer par sk_test_),
-# CLERK_API_URL (défaut api.clerk.com).
+# clerk-mint-git-token.sh <user_id> <template>
+# Mints a Git token for a test account: creates a session via the Clerk API (only supported on a
+# test instance), then requests a token for the given template. Prints only the token to stdout.
+# Inputs: CLERK_SECRET_KEY (must start with sk_test_), CLERK_API_URL (default api.clerk.com).
 set -euo pipefail
 if (($# != 2)); then
-  echo "usage : clerk-mint-git-token.sh <user_id> <modèle>" >&2
+  echo "usage: clerk-mint-git-token.sh <user_id> <template>" >&2
   exit 64
 fi
-: "${CLERK_SECRET_KEY:?CLERK_SECRET_KEY est vide}"
+: "${CLERK_SECRET_KEY:?CLERK_SECRET_KEY is empty}"
 if [[ $CLERK_SECRET_KEY != sk_test_* ]]; then
-  echo "clerk-mint-git-token : refusé, la clé n'est pas celle d'une instance de test (sk_test_…)" >&2
+  echo "clerk-mint-git-token: denied, key is not from a test instance (sk_test_…)" >&2
   exit 2
 fi
 api=${CLERK_API_URL:-https://api.clerk.com}
 
-post() { # <chemin> <corps>
+post() { # <path> <body>
   local hdr rc=0
   hdr=$(mktemp)
   chmod 600 "$hdr"
@@ -31,7 +30,7 @@ post() { # <chemin> <corps>
 session_id=$(post /v1/sessions "$(jq -cn --arg u "$1" '{user_id: $u}')" | jq -r '.id')
 token=$(post "/v1/sessions/$session_id/tokens/$2" '{}' | jq -r '.jwt')
 if [[ -z $token || $token == null ]]; then
-  echo "clerk-mint-git-token : réponse sans jeton" >&2
+  echo "clerk-mint-git-token: response missing token" >&2
   exit 1
 fi
 if [[ -n ${GITHUB_ACTIONS:-} ]]; then echo "::add-mask::$token" >&2; fi
