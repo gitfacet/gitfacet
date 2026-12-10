@@ -53,9 +53,9 @@ variable "oidc_issuer" {
 }
 
 variable "web_domain" {
-  description = "Domaine du site (décision D1 : GoDaddy refuse un CNAME à la racine)."
+  description = "Domaine de l'application web (web/). Décision D1 : app.gitfacet.com, la landing site/ étant sur www.gitfacet.com (infra/envs/site)."
   type        = string
-  default     = "gitfacet.com"
+  default     = "app.gitfacet.com"
 }
 
 variable "gateway_domain" {

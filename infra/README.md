@@ -24,6 +24,7 @@ Vocabulaire : une **racine** est un dossier `envs/<nom>/` appliqué d'un bloc av
 | `modules/clerk` | Client OAuth de la CLI `gfct`, modèle de jeton Git, organisations de test |
 | `modules/github` | Environnement GitHub Actions, ses variables et secrets, règle sur `main` |
 | `envs/oss-demo` | Démo open source `gitfacet-oss-demo` (`demo.gitfacet.com`) |
+| `envs/site` | Landing statique Astro (`site/`), projet `gitfacet-site`, service `landing` (`www.gitfacet.com`) |
 | `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, préproduction et production |
 | `scripts/` | Appels Railway, Clerk et GoDaddy que les fournisseurs ne savent pas faire |
 | `github-app/` | Manifeste de l'App GitHub (verrouillé) et script de création |
@@ -93,8 +94,17 @@ tofu -chdir=infra/envs/<racine> import \
   'module.dns.restapi_object.record["<clé>"]' /zones/gitfacet.com/dns-records/<recordId>
 ```
 
-GoDaddy refuse un CNAME sur `@` : tant que la décision D1 n'est pas prise, le plan de `prod`
-s'arrête sur la validation du module `dns`. C'est voulu.
+GoDaddy refuse un CNAME sur `@` (racine de la zone). Décision D1, découpage des domaines :
+
+| Domaine | Contenu | Racine OpenTofu |
+|---|---|---|
+| `www.gitfacet.com` | Landing statique Astro (`site/`), déployée par `cd-site.yml` | `envs/site` |
+| `gitfacet.com` | Redirection vers `https://www.gitfacet.com`, réglée dans l'interface GoDaddy (le jeton n'a pas le droit `domains.forward:update`) | aucune |
+| `app.gitfacet.com` | Application web Next.js (`web/`), variable `web_domain` | `envs/prod` |
+| `git.gitfacet.com` | Passerelle SaaS, variable `gateway_domain` | `envs/prod` |
+| `demo.gitfacet.com` | Démo open source | `envs/oss-demo` |
+
+La validation « pas de CNAME sur `@` » du module `dns` reste en place comme garde-fou.
 `scripts/railway-domain-status.sh` affiche le type d'enregistrement que Railway attend
 réellement et l'état du certificat.
 
@@ -117,7 +127,7 @@ La démo quitte l'ancien projet personnel `gitfacet-demo` pour `gitfacet-oss-dem
 
 ```bash
 tofu fmt -check -recursive infra
-for r in infra/envs/oss-demo infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
+for r in infra/envs/oss-demo infra/envs/site infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
   tofu -chdir="$r" init -backend=false -input=false && tofu -chdir="$r" validate
 done
 bash infra/tests/dry-run.sh          # faux Railway, GoDaddy et Clerk ; aucun secret

@@ -60,8 +60,9 @@ module "railway" {
   }
 }
 
-# Tant que la décision D1 n'est pas prise, le plan s'arrête ici sur la validation
-# « pas de CNAME sur @ » du module dns : comportement voulu, à ne pas contourner.
+# Décision D1 tranchée : l'application web/ est sur app.gitfacet.com (CNAME possible), la landing
+# site/ sur www.gitfacet.com (racine infra/envs/site). La validation « pas de CNAME sur @ » du
+# module dns reste un garde-fou : ne pas la contourner.
 module "dns" {
   source    = "../../modules/dns"
   providers = { restapi.godaddy = restapi.godaddy }

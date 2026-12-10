@@ -4,6 +4,8 @@
 #
 # Dépendances : python3, jq, curl, tofu (ou TOFU=<chemin>).
 # Étapes 1 à 6 : voir docs/design/opus-infra-package.md §9.
+# Étape 8 : validité des racines (dont envs/site) et domaines par défaut (D1).
+# Étape 9 : tests/e2e/smoke-site.sh contre une fausse landing Python locale (cas passant et refus).
 # Étape 7 (migrations Postgres) : déléguée à web/scripts/test-migrations.sh, propriété du lot
 # web (web/db/migrate.mjs, embarqué dans l'image web/Dockerfile). Lancée si le script existe et
 # que DRY_RUN_SKIP_DOCKER ne vaut pas 1 ; sinon sautée avec une annonce.
@@ -176,6 +178,97 @@ infra_ci_plan_placeholders() {
     grep -Fq 'TF_VAR_ghcr_pull_token=' "$root/.github/workflows/infra-ci.yml"
 }
 check "infra-ci.yml pose des valeurs d'attente plan-only pour ghcr_pull" infra_ci_plan_placeholders
+
+# ---------------------------------------------------------------- 8. racines et domaines
+echo "== 8. validité des racines OpenTofu et découpage des domaines"
+validate_root() { # <racine> : init sans état distant ni écriture dans le dépôt, puis validate
+  local r=$1 data
+  data=$work/tfdata-$(basename "$r")
+  TF_DATA_DIR=$data "$tofu_bin" -chdir="$root/$r" init -backend=false -input=false -lockfile=readonly -no-color >>"$work/tofu.log" 2>&1 &&
+    TF_DATA_DIR=$data "$tofu_bin" -chdir="$root/$r" validate -no-color >>"$work/tofu.log" 2>&1
+}
+for r in infra/envs/oss-demo infra/envs/site infra/envs/staging infra/envs/prod; do
+  check "tofu validate $r" validate_root "$r"
+done
+prod_web_domain_is_app() {
+  python3 - "$root/infra/envs/prod/variables.tf" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'variable "web_domain" \{.*?default\s*=\s*"([^"]*)"', text, re.S)
+sys.exit(0 if m and m.group(1) == "app.gitfacet.com" else 1)
+PY
+}
+check "prod : web_domain par défaut = app.gitfacet.com" prod_web_domain_is_app
+site_domain_is_www() {
+  grep -Eq '^[[:space:]]*default[[:space:]]*=[[:space:]]*"www\.gitfacet\.com"' "$root/infra/envs/site/variables.tf"
+}
+check "site : site_domain par défaut = www.gitfacet.com" site_domain_is_www
+
+# ---------------------------------------------------------------- 9. smoke-site.sh hors ligne
+echo "== 9. tests/e2e/smoke-site.sh contre une fausse landing locale"
+cat >"$work/fake-site.py" <<'PY'
+# Fausse landing : <mode> <fichier de port>. Modes : ok, asset404, nocsp.
+import http.server, os, sys
+
+MODE, PORT_FILE = sys.argv[1], sys.argv[2]
+PAGE = (b'<!DOCTYPE html><html><head><link rel="stylesheet" href="/_astro/index.abc123.css">'
+        b'</head><body><h1>GitFacet</h1><p>Coding agent as company brain</p></body></html>')
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        if MODE != "nocsp":
+            self.send_header("Content-Security-Policy", "default-src 'self'")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/healthz":
+            self.send(200, b"ok\n", "text/plain")
+        elif self.path == "/":
+            self.send(200, PAGE, "text/html")
+        elif self.path == "/_astro/index.abc123.css" and MODE != "asset404":
+            self.send(200, b"body{}", "text/css")
+        else:
+            self.send(404, b"absent", "text/plain")
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+with open(PORT_FILE + ".tmp", "w") as f:
+    f.write(str(srv.server_address[1]))
+os.replace(PORT_FILE + ".tmp", PORT_FILE)
+srv.serve_forever()
+PY
+smoke_site() { # <mode> : lance la fausse landing, puis smoke-site.sh contre elle ; rend son code
+  local mode=$1 port_file=$work/fake-site-$1.port pid port rc=0
+  python3 -I "$work/fake-site.py" "$mode" "$port_file" &
+  pid=$!
+  for _ in $(seq 1 50); do [[ -s $port_file ]] && break; sleep 0.1; done
+  port=$(cat "$port_file" 2>/dev/null || true)
+  if [[ -z $port ]]; then
+    kill "$pid" 2>/dev/null || true
+    return 99
+  fi
+  SMOKE_RETRIES=3 SMOKE_SLEEP=0 bash "$root/tests/e2e/smoke-site.sh" "http://127.0.0.1:$port" \
+    >"$work/smoke-site-$mode.log" 2>&1 || rc=$?
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  return "$rc"
+}
+check "smoke-site.sh : fausse landing conforme acceptée" smoke_site ok
+rc=0
+smoke_site asset404 || rc=$?
+check "smoke-site.sh : asset /_astro/ en 404 refusé, code 1 (rc=$rc)" test "$rc" = 1
+check "smoke-site.sh : l'échec nomme l'asset" grep -q '/_astro/index.abc123.css : code 404' "$work/smoke-site-asset404.log"
+rc=0
+smoke_site nocsp || rc=$?
+check "smoke-site.sh : CSP absente refusée, code 1 (rc=$rc)" test "$rc" = 1
+check "smoke-site.sh : l'échec nomme la CSP" grep -q 'Content-Security-Policy absent' "$work/smoke-site-nocsp.log"
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. migrations Postgres"
