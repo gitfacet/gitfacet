@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-use crate::model::{Acl, HistoryOnGrant, PermFile, PushMode, Role, Scope};
+use crate::model::{Acl, HistoryOnGrant, PermFile, PushMode, Role, Scope, UserEntry};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +54,83 @@ struct RawGroup {
     owners: Vec<String>,
     #[serde(default)]
     members: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUsers {
+    #[allow(dead_code)]
+    version: u8,
+    #[serde(default)]
+    users: BTreeMap<String, RawUser>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUser {
+    iss: Option<String>,
+    sub: Option<String>,
+    email: Option<String>,
+}
+
+/// Chemin de l'annuaire des personnes.
+pub const USERS_PATH: &str = ".org/users.yaml";
+
+/// Annuaire `.org/users.yaml` : noms valides, chaque entrée liée (`sub`) ou en attente
+/// (`email`), couples (`iss`, `sub`) et emails uniques.
+fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, UserEntry>> {
+    let raw = match serde_yaml::from_str::<RawUsers>(text) {
+        Ok(r) => r,
+        Err(e) => {
+            errors.push(format!("{USERS_PATH} : {e}"));
+            return None;
+        }
+    };
+    let clean = |v: Option<String>| v.map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+    let mut users = BTreeMap::new();
+    let mut subjects = BTreeMap::new();
+    let mut emails = BTreeMap::new();
+    for (name, u) in raw.users {
+        if !is_valid_name(&name) || name.starts_with("agent-") || name != name.to_lowercase() {
+            errors.push(format!("{USERS_PATH} : nom invalide \"{name}\""));
+            continue;
+        }
+        let entry = UserEntry {
+            iss: clean(u.iss).map(|i| i.trim_end_matches('/').to_string()),
+            sub: clean(u.sub),
+            email: clean(u.email).map(|e| e.to_lowercase()),
+        };
+        if entry.sub.is_none() && entry.email.is_none() {
+            errors.push(format!("{USERS_PATH} : \"{name}\" sans sub ni email"));
+        }
+        if entry
+            .sub
+            .as_deref()
+            .is_some_and(|s| s.len() > 255 || s.chars().any(char::is_control))
+        {
+            errors.push(format!("{USERS_PATH} : \"{name}\" : sub invalide"));
+        }
+        if entry.email.as_deref().is_some_and(|e| !e.contains('@')) {
+            errors.push(format!("{USERS_PATH} : \"{name}\" : email invalide"));
+        }
+        if let Some(sub) = &entry.sub {
+            let key = (entry.iss.clone(), sub.clone());
+            if let Some(other) = subjects.insert(key, name.clone()) {
+                errors.push(format!(
+                    "{USERS_PATH} : \"{name}\" et \"{other}\" ont le même sub"
+                ));
+            }
+        }
+        if let Some(email) = &entry.email {
+            if let Some(other) = emails.insert(email.clone(), name.clone()) {
+                errors.push(format!(
+                    "{USERS_PATH} : \"{name}\" et \"{other}\" ont le même email"
+                ));
+            }
+        }
+        users.insert(name, entry);
+    }
+    Some(users)
 }
 
 fn yes() -> bool {
@@ -168,6 +245,8 @@ impl Acl {
                     }
                     Err(e) => errors.extend(e.0),
                 }
+            } else if path == USERS_PATH {
+                acl.users = parse_users(text, &mut errors);
             } else if path == ".org/admins.yaml" {
                 match serde_yaml::from_str::<RawAdmins>(text) {
                     Ok(a) => acl.admins = a.admins.into_iter().collect(),
@@ -209,6 +288,33 @@ impl Acl {
                             "/{dir} {label} : groupe inexistant \"{principal}\""
                         ));
                     }
+                }
+            }
+        }
+
+        // Avec un annuaire, toute personne nommée dans les règles doit y être déclarée : une
+        // faute de frappe est refusée au push au lieu d'ouvrir un nom libre.
+        if let Some(users) = &acl.users {
+            let mut named: BTreeSet<(String, String)> = BTreeSet::new();
+            for a in &acl.admins {
+                named.insert((".org/admins.yaml".into(), a.clone()));
+            }
+            for (g, members) in &acl.groups {
+                for m in members {
+                    named.insert((format!(".org/groups/{g}.yaml"), m.clone()));
+                }
+            }
+            for (dir, p) in &acl.perms {
+                let scopes = std::iter::once(&p.folder).chain(p.files.values());
+                for s in scopes {
+                    for principal in s.grants.keys().filter(|k| !k.starts_with('@')) {
+                        named.insert((format!("/{dir}"), principal.clone()));
+                    }
+                }
+            }
+            for (place, name) in named {
+                if !name.starts_with("agent-") && !users.contains_key(&name) {
+                    errors.push(format!("{place} : \"{name}\" absent de {USERS_PATH}"));
                 }
             }
         }

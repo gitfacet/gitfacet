@@ -142,6 +142,8 @@ mod tests {
         AuthenticatedIdentity {
             person: "alice".into(),
             external_subject: "alice".into(),
+            issuer: None,
+            email: None,
         }
     }
 

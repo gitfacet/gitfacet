@@ -72,6 +72,8 @@ impl IdentityProvider for Dev {
             Verdict::Person(AuthenticatedIdentity {
                 person: basic_user.to_string(),
                 external_subject: basic_user.to_string(),
+                issuer: None,
+                email: None,
             })
         } else {
             Verdict::Refused(format!(
@@ -102,6 +104,8 @@ mod tests {
             Verdict::Person(AuthenticatedIdentity {
                 person: "claire".into(),
                 external_subject: "claire".into(),
+                issuer: None,
+                email: None,
             })
         );
         assert!(matches!(

@@ -13,9 +13,9 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use base64::Engine;
 use gitacl_core::{
-    loggable, parse_git_path, Bounded, IdentityProvider, JoshError, JoshOp, JoshRuntime,
-    PolicyStore, RepoKey, RepoSession, RequestTarget, RulesError, TenantError, TenantResolver,
-    Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
+    loggable, parse_git_path, AuthenticatedIdentity, Bounded, IdentityProvider, JoshError, JoshOp,
+    JoshRuntime, PolicyStore, RepoKey, RepoSession, RequestTarget, RulesError, TenantError,
+    TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };
 
 use crate::limits::{Limits, READY_TTL};
@@ -345,13 +345,63 @@ where
             _ => return unavailable(),
         }
 
-        // 5–6. Droits et relais.
+        // 5. Nom dans les règles : annuaire `.org/users.yaml` de la tête (clé `iss` + `sub`).
+        let user = match self.person(&session, &identity).await {
+            Ok(u) => u,
+            Err(r) => return r,
+        };
+
+        // 6–7. Droits et relais.
         match route {
             Route::Advertise => self.advertise(&session, &user).await,
             Route::Upload => self.upload(session, &user, req).await,
             Route::ReceiveAdvertise => self.receive_advertise(&session, &user).await,
             Route::ReceivePack => self.receive(&session, &user, req).await,
             Route::NotFound => text(StatusCode::NOT_FOUND, NOT_FOUND),
+        }
+    }
+
+    /// Nom de `identity` dans les règles, d'après l'annuaire `.org/users.yaml` de la dernière tête
+    /// vue (lue chez josh si aucune ne l'est encore). Un nom déjà attribué à une autre personne
+    /// est refusé (403) : un autre compte n'hérite jamais de ses droits.
+    async fn person(
+        &self,
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+    ) -> Result<String, Response<Body>> {
+        let known = self.last_head.lock().unwrap().get(&s.cache_key());
+        let head = match known {
+            Some(h) => h,
+            None => self.current_head(s).await?,
+        };
+        let acl = match self.gw.policy.rules_at(s, &head).await {
+            Ok(a) => a,
+            Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
+        };
+        let claimed = acl::Claimed {
+            issuer: identity.issuer.as_deref(),
+            subject: &identity.external_subject,
+            email: identity.email.as_deref(),
+            derived: &identity.person,
+        };
+        let sub = loggable(&identity.external_subject, 200);
+        match acl.resolve_person(claimed) {
+            Ok(acl::Person::Pending(name)) => {
+                tracing::warn!(user = %name, %sub, "liaison en attente : ajoutez ce sub à {}", acl::USERS_PATH);
+                Ok(name)
+            }
+            Ok(acl::Person::Unlisted(name)) => {
+                tracing::info!(user = %name, %sub, "personne absente de {} : droits de @all", acl::USERS_PATH);
+                Ok(name)
+            }
+            Ok(p) => Ok(p.name().to_string()),
+            Err(acl::NameTaken(name)) => {
+                tracing::warn!(user = %name, %sub, "nom déjà attribué à une autre personne dans {}", acl::USERS_PATH);
+                Err(text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl : identité non reconnue : ce nom appartient à une autre personne",
+                ))
+            }
         }
     }
 
@@ -879,6 +929,9 @@ mod tests {
     const H1: &str = "1111111111111111111111111111111111111111";
     const H2: &str = "2222222222222222222222222222222222222222";
     const HBAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    /// Tête dont les règles ont un annuaire `.org/users.yaml`.
+    const HDIR: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const TEST_ISS: &str = "https://iss.test";
     const CAPS: &str = "multi_ack thin-pack side-band side-band-64k ofs-delta shallow no-done";
 
     #[test]
@@ -973,6 +1026,16 @@ mod tests {
                     rules("version: 2\ninherit: false\ngrants:\n  etienne: admin\n"),
                 ),
                 HBAD => ("tb".into(), rules("version: 2\nnope: 1\n")),
+                HDIR => {
+                    let mut r = rules("version: 2\ngrants:\n  \"@rh\": write\n");
+                    r.push((
+                        ".org/users.yaml".into(),
+                        format!(
+                            "version: 1\nusers:\n  etienne:\n    iss: {TEST_ISS}\n    sub: user_e\n  claire:\n    email: claire@acme.test\n"
+                        ),
+                    ));
+                    ("td".into(), r)
+                }
                 _ => anyhow::bail!("inconnu"),
             })
         }
@@ -992,9 +1055,23 @@ mod tests {
             match secret {
                 "refuse" => Verdict::Refused("jeton refusé".into()),
                 "panne" => Verdict::Unavailable("émetteur injoignable".into()),
+                // `oidc:<sub>:<email>` : identité avec émetteur, comme un jeton OIDC.
+                s if s.starts_with("oidc:") => {
+                    let mut parts = s.splitn(3, ':').skip(1);
+                    let sub = parts.next().unwrap_or_default();
+                    let email = parts.next().filter(|e| !e.is_empty());
+                    Verdict::Person(AuthenticatedIdentity {
+                        person: user.into(),
+                        external_subject: sub.into(),
+                        issuer: Some(TEST_ISS.into()),
+                        email: email.map(str::to_string),
+                    })
+                }
                 _ => Verdict::Person(AuthenticatedIdentity {
                     person: user.into(),
                     external_subject: format!("sub-{user}"),
+                    issuer: None,
+                    email: None,
                 }),
             }
         }
@@ -1316,6 +1393,34 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "www-authenticate" && v == b"Basic realm=\"git-acl\""));
         assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
+    }
+
+    /// Annuaire : le nom vient du couple (`iss`, `sub`), jamais du seul nom du fournisseur.
+    #[tokio::test]
+    async fn directory_names_people_by_issuer_and_subject() {
+        let (app, _) = gateway(false).await;
+        set_head(&app, HDIR);
+        let path = "/private/depot.git/info/refs?service=git-upload-pack";
+        let go = |user: &'static str, secret: &'static str| {
+            let app = app.clone();
+            async move {
+                snapshot(respond(&app, get(path, Some(&basic_with(user, secret)))).await).await
+            }
+        };
+        // Le bon sujet, quel que soit le nom calculé par le fournisseur : etienne (super-admin).
+        let (status, _, _) = go("et", "oidc:user_e:et@gmail.com").await;
+        assert_eq!(status, StatusCode::OK);
+        // Un autre compte dont le nom calculé est « etienne » : refusé, jamais les droits d'etienne.
+        let (status, _, body) = go("etienne", "oidc:user_x:etienne@gmail.com").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains("identité non reconnue"));
+        // Entrée sans sub : l'email vérifié lie claire (@rh), quel que soit son nom calculé.
+        let (status, _, _) = go("cl", "oidc:user_c:claire@acme.test").await;
+        assert_eq!(status, StatusCode::OK);
+        // Inconnu de l'annuaire : seulement @all (rien ici).
+        let (status, _, body) = go("zoe", "oidc:user_z:zoe@gmail.com").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains("aucun accès"));
     }
 
     #[tokio::test]

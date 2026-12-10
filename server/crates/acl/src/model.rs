@@ -57,4 +57,19 @@ pub struct Acl {
     pub groups: BTreeMap<String, BTreeSet<String>>,
     /// Dossier (`""` = racine, sans `/` final) → règles.
     pub perms: BTreeMap<String, PermFile>,
+    /// Annuaire `.org/users.yaml` : nom → identité chez le fournisseur. `None` si le fichier
+    /// est absent (le nom vient alors de l'email, comportement historique).
+    pub users: Option<BTreeMap<String, UserEntry>>,
+}
+
+/// Une personne de l'annuaire `.org/users.yaml`. La clé d'identité est le couple
+/// (`iss`, `sub`) ; l'email ne sert qu'à la première liaison, tant que `sub` est absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserEntry {
+    /// Émetteur OIDC. Absent : tout émetteur accepté par la passerelle.
+    pub iss: Option<String>,
+    /// Revendication `sub` chez l'émetteur.
+    pub sub: Option<String>,
+    /// Email vérifié (en minuscules), pour la liaison en attente.
+    pub email: Option<String>,
 }

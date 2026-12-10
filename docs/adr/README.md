@@ -18,6 +18,7 @@ Les comportements détaillés sont dans les spécifications canoniques [`openspe
 | [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md) | Infrastructure déclarative : OpenTofu, Railway, DNS GoDaddy et Clerk | Acceptée | 10 décembre 2026 |
 | [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | Sécurité : durcissement issu de l'audit et pool de josh du SaaS | Acceptée (arbitrages restants : #26) | 10 décembre 2026 |
 | [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) | Publication open source dans `gitfacet/gitfacet-server`, protégée contre les demandes de fusion piégées | Acceptée (implémentation prévue) | 10 décembre 2026 |
+| [ADR-011](ADR-011-annuaire-identites-oidc.md) | Annuaire des personnes : noms lisibles dans les règles, identité par (`iss`, `sub`) | Acceptée | 10 décembre 2026 |
 
 ## Questions encore ouvertes
 

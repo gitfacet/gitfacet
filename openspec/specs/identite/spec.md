@@ -30,8 +30,25 @@ La brique SHALL rendre un identifiant de personne conforme à `^[a-z0-9][a-z0-9.
 - **WHEN** un client se présente comme `""`, `Alice`, `élodie`, `../bad` ou `agent-ci`
 - **THEN** la passerelle répond HTTP 401
 
+### Requirement: Nom tiré de l'annuaire
+La brique SHALL rendre, en plus de l'identifiant calculé, l'émetteur du jeton (`iss`), le sujet (`sub`) et l'email s'il est vérifié. Le fournisseur `dev` ne rend pas d'émetteur : son identifiant est pris tel quel. Quand l'état du dépôt à la dernière tête vue contient `.org/users.yaml`, la passerelle SHALL retenir comme nom, dans l'ordre : le nom de l'entrée dont (`iss`, `sub`) correspond ; sinon le nom de l'entrée sans `sub` dont l'email vaut l'email vérifié (liaison en attente, signalée au journal avec le `sub` à ajouter) ; sinon l'identifiant calculé. Si cet identifiant calculé est déclaré dans l'annuaire pour une autre personne, la passerelle MUST répondre HTTP 403 : un autre compte n'hérite jamais des droits d'un nom attribué. Sans annuaire, l'identifiant calculé est le nom.
+
+#### Scenario: même email local, autre compte
+- **GIVEN** l'annuaire lie `etienne` au `sub` `user_1` de l'émetteur de la passerelle
+- **WHEN** un jeton valide de `etienne@gmail.com` avec le `sub` `user_7` clone le dépôt
+- **THEN** la passerelle répond HTTP 403 « identité non reconnue »
+
+#### Scenario: changement d'email
+- **GIVEN** l'annuaire lie `etienne` au `sub` `user_1`
+- **WHEN** la même personne, devenue `e.dejoie@acme.test` chez le fournisseur, clone le dépôt
+- **THEN** elle reçoit la vue d'etienne
+
+#### Scenario: personne absente de l'annuaire
+- **WHEN** zoe, qui n'est pas déclarée, clone le dépôt avec un jeton valide
+- **THEN** elle reçoit la vue de `@all` seulement
+
 ### Requirement: Identifiants invisibles du reste du produit
-La résolution des droits, la vue filtrée et le contrôle du push SHALL dépendre seulement de l'identifiant rendu par la brique. Le mot de passe (jeton) MUST NOT être transmis à josh-proxy ni au dépôt amont, ni écrit dans le journal.
+La résolution des droits, la vue filtrée et le contrôle du push SHALL dépendre seulement du nom retenu (identifiant rendu par la brique, ou nom de l'annuaire). Le mot de passe (jeton) MUST NOT être transmis à josh-proxy ni au dépôt amont, ni écrit dans le journal.
 
 #### Scenario: même identité, même vue, quel que soit le fournisseur
 - **GIVEN** le même dépôt à la même tête

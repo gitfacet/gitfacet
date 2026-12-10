@@ -13,7 +13,7 @@ Les refus au push suivent le format de la capacité `controle-push` (`remote: gi
 ## Requirements
 
 ### Requirement: Fichiers de droits reconnus
-La passerelle SHALL traiter comme fichiers de droits exactement : `.org/admins.yaml`, `.org/groups/<nom>.yaml`, et tout fichier nommé exactement `.permissions` placé dans un dossier hors de `.org/`, y compris la racine. Tout autre fichier sous `.org/` (y compris un `.permissions` et `.org/agents.yaml`, les agents étant hors périmètre) MUST être refusé au push. Un fichier dont le nom vaut `.permissions` aux majuscules près sans être exactement `.permissions` MUST être refusé partout.
+La passerelle SHALL traiter comme fichiers de droits exactement : `.org/admins.yaml`, `.org/groups/<nom>.yaml`, l'annuaire facultatif `.org/users.yaml` (ADR-011), et tout fichier nommé exactement `.permissions` placé dans un dossier hors de `.org/`, y compris la racine. Tout autre fichier sous `.org/` (y compris un `.permissions` et `.org/agents.yaml`, les agents étant hors périmètre) MUST être refusé au push. Un fichier dont le nom vaut `.permissions` aux majuscules près sans être exactement `.permissions` MUST être refusé partout.
 
 #### Scenario: fichier ordinaire sous .org refusé
 - **GIVEN** etienne, super-admin, a un clone de sa vue
@@ -108,6 +108,18 @@ En lecture seulement (clone, fetch), la passerelle SHALL accepter les fichiers d
 - **GIVEN** le même dépôt
 - **WHEN** un admin du dossier pousse une modification de ce `.permissions` qui garde `files:`
 - **THEN** le push est refusé avec le code `format` (exigence « Clés non prises en charge au push »)
+
+### Requirement: Annuaire des personnes (.org/users.yaml)
+L'annuaire est facultatif. Présent, il SHALL avoir la forme `version: 1` puis `users:`, un dictionnaire nom → entrée ; une entrée a les clés `iss` (émetteur OIDC, facultatif : absent, tout émetteur accepté par la passerelle), `sub` (revendication `sub` chez l'émetteur) et `email` (email vérifié, pour une liaison en attente), et au moins `sub` ou `email`. Un nom MUST suivre la règle des identifiants (minuscules, sans `agent-`). Deux entrées MUST NOT partager le même couple (`iss`, `sub`) ni le même email (casse ignorée). Avec un annuaire, toute personne citée par `.org/admins.yaml`, un groupe ou une clé `grants` MUST y être déclarée, les identifiants `agent-…` exceptés. Seul un super-admin écrit l'annuaire, comme tout `.org/`. Une erreur d'annuaire MUST être un refus au push (code `format`), car la tête poussée rendrait sinon le dépôt indisponible.
+
+#### Scenario: nom cité mais non déclaré
+- **GIVEN** `.org/users.yaml` déclare etienne et claire
+- **WHEN** etienne pousse un `dev/.permissions` contenant `alice: write`
+- **THEN** le push est refusé avec le code `format` et un message citant `"alice" absent de .org/users.yaml`
+
+#### Scenario: même sub pour deux noms
+- **WHEN** etienne pousse un annuaire où `a` et `b` ont le même `iss` et le même `sub`
+- **THEN** le push est refusé avec le code `format` ; le même `sub` chez deux émetteurs différents est accepté
 
 ### Requirement: Principaux et rôles
 Dans `grants`, une clé MUST être soit un identifiant, soit `@all`, soit `@` suivi d'un groupe qui existe dans l'état du dépôt produit par ce commit. Un identifiant MUST correspondre à l'expression régulière `^[a-z0-9][a-z0-9._-]*$` (une minuscule ou un chiffre, puis des minuscules, chiffres, points, tirets ou soulignés : `alice` et `jean.dupont` valides, `Bob`, `-alice` et `élodie` invalides) et MUST NOT commencer par `agent-`, préfixe réservé aux futurs comptes d'agents (hors périmètre, ADR-001). Une valeur MUST être `read`, `write` ou `admin`. Aucune interdiction explicite n'existe : retirer un droit hérité passe par `inherit: false`.

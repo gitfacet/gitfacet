@@ -88,6 +88,17 @@ Avec Clerk (OIDC) : voir « Identité » plus bas ; le jeton s'obtient sur la pa
 ## Comportement
 
 - **Identité `oidc` :** le mot de passe de `Authorization: Basic` est un jeton d'identité OpenID Connect (JWT RS256). La passerelle lit `{OIDC_ISSUER}/.well-known/openid-configuration` (l'émetteur annoncé doit être identique, sinon arrêt), garde en mémoire les clés de `jwks_uri` et les recharge si un `kid` inconnu arrive (au plus toutes les 30 s). L'identité a deux champs : le nom utilisé dans les fichiers de droits (`OIDC_USER_CLAIM`) et un identifiant stable, la revendication `sub` (non vide, 255 octets au plus, sans caractère de contrôle). Contrôles : RS256 seulement, signature, `iss`, `aud` unique et attendu, `exp` (± 60 s), `iat` pas dans le futur, `nbf` (pas encore valable), durée de vie ≤ `OIDC_MAX_LIFETIME_SECS` (`3600` s / 1 h par défaut), `email` présent et `email_verified`, `hd` = `ORG_DOMAIN` s'il est présent (obligatoire avec Google), email en `@ORG_DOMAIN` si `ORG_DOMAIN` est défini, identifiant `^[a-z0-9][a-z0-9._-]*$` sans préfixe `agent-`, `org_id` si `OIDC_ORG_ID` est défini. Jeton refusé : `401` ; émetteur injoignable : `503` sans `WWW-Authenticate`, pour que `git` n'efface pas le jeton enregistré.
+- **Annuaire `.org/users.yaml` (facultatif, [ADR-011](../docs/adr/ADR-011-annuaire-identites-oidc.md)) :** relie chaque nom des règles à son identité OIDC (`iss`, `sub`), l'email ne servant qu'à une première liaison. Présent, le nom retenu est celui de l'entrée dont (`iss`, `sub`) correspond ; sinon celui de l'entrée sans `sub` dont l'email vérifié correspond (le journal donne le `sub` à ajouter) ; sinon le nom calculé, refusé en `403` s'il est déclaré pour une autre personne. Tout nom cité par les règles doit y figurer, sinon le push est refusé. Absent : le nom vient de l'email, comme avant.
+
+  ```yaml
+  version: 1
+  users:
+    etienne:
+      iss: https://living-terrapin-9026.clerk.accounts.dev
+      sub: user_3NEw3KXA9sHcDcnpr3aBU6AQy2l
+    claire:
+      email: claire@acme.test   # liaison en attente
+  ```
 - **Clerk :** un JWT template nommé `git-acl` (nom réglable côté front par `CLERK_GIT_JWT_TEMPLATE`), durée de vie 3600 s, avec les claims `{"aud": "<OIDC_AUDIENCES>", "email": "{{user.primary_email_address}}", "email_verified": "{{user.email_verified}}", "org_id": "{{org.id}}"}`. Clerk signe ce jeton en RS256 avec les clés publiées sur sa découverte OIDC.
 - **Découverte CLI (RFC 9728) :** en `oidc`, `GET /.well-known/oauth-protected-resource` rend `resource`, `authorization_servers` (`[OIDC_ISSUER]`) et, si configurés, `gitfacet_cli_client_id` / `gitfacet_cli_client_secret`. `gfct auth login --url <passerelle>` s'en sert (voir [`cli/README.md`](../cli/README.md)). En `dev` : `404`.
 - **Identité `dev` :** le nom d'utilisateur de `Authorization: Basic`, **sans vérification**. Toute variable `OIDC_*`/`ORG_DOMAIN` présente arrête le démarrage, de même qu'une écoute hors boucle locale sans `GITACL_DEV_ALLOW_REMOTE=1`. Jamais en production.
