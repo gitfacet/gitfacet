@@ -1,34 +1,33 @@
-//! Annuaire des personnes (`.org/users.yaml`) : du sujet prouvé par le fournisseur d'identité au
-//! nom utilisé dans les règles.
+//! People directory (`.org/users.yaml`): maps the subject proven by the identity provider
+//! to the name used in permission rules.
 //!
-//! La clé d'identité est le couple (`iss`, `sub`) : unique chez l'émetteur et jamais réattribué,
-//! contrairement à l'email. Les règles gardent des noms lisibles (`etienne`, `@dev`) ;
-//! l'annuaire est le seul endroit qui relie un nom à un sujet.
+//! The identity key is the (`iss`, `sub`) pair: unique at the issuer and never reassigned,
+//! unlike email. Rules keep human-readable names (`etienne`, `@dev`); the directory is the
+//! only place that binds a name to a subject.
 
 use crate::model::{Acl, UserEntry};
 
-/// Ce que le fournisseur d'identité a prouvé.
+/// What the identity provider proved.
 #[derive(Debug, Clone, Copy)]
 pub struct Claimed<'a> {
-    /// Émetteur du jeton. `None` : fournisseur sans émetteur (identité `dev` de test), dont le
-    /// nom est pris tel quel.
+    /// Token issuer. `None`: issuerless provider (`dev` test identity), whose name is kept as-is.
     pub issuer: Option<&'a str>,
-    /// Revendication `sub`.
+    /// `sub` claim.
     pub subject: &'a str,
-    /// Email vérifié, en minuscules.
+    /// Verified email, lowercased.
     pub email: Option<&'a str>,
-    /// Nom calculé par le fournisseur (partie locale de l'email, ou revendication choisie).
+    /// Name derived by the provider (email local part, or configured claim).
     pub derived: &'a str,
 }
 
-/// Nom retenu pour une requête.
+/// Resolved name for a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Person {
     /// Provider without issuer (`dev` test identity): the provider's name.
     Derived(String),
-    /// Couple (`iss`, `sub`) trouvé dans l'annuaire.
+    /// (`iss`, `sub`) pair found in the directory.
     Bound(String),
-    /// Entrée sans `sub` reconnue par son email vérifié : à lier en ajoutant `sub`.
+    /// Entry without `sub` matched by verified email: bind by adding `sub`.
     Pending(String),
 }
 
@@ -40,7 +39,8 @@ impl Person {
     }
 }
 
-/// Refus : le nom calculé appartient à une autre personne de l'annuaire.
+/// Refusal: the person is absent from the directory (`Unlisted`), or the derived name belongs to
+/// another person in the directory (`NameTaken`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectoryError {
     Unlisted,
@@ -55,13 +55,14 @@ fn issuer_matches(entry: &UserEntry, issuer: &str) -> bool {
 }
 
 impl Acl {
-    /// Nom de la personne `who` au regard de l'annuaire.
+    /// Resolved name for `who` according to the directory.
     ///
     /// 1. Without issuer (`dev`): the provider's name.
-    /// 2. (`iss`, `sub`) déclaré : le nom de l'entrée.
-    /// 3. Entrée sans `sub` dont l'email vaut l'email vérifié : le nom de l'entrée (en attente).
-    /// 4. Sinon le nom du fournisseur, s'il n'est pas déclaré ; déclaré pour quelqu'un d'autre :
-    ///    refus, pour qu'un autre compte ne prenne jamais les droits d'un nom déjà attribué.
+    /// 2. Declared (`iss`, `sub`): the entry's name.
+    /// 3. Entry without `sub` whose email matches the verified email: the entry's name (pending).
+    /// 4. Otherwise reject: [`DirectoryError::NameTaken`] if the provider's name is declared for
+    ///    someone else, so another account can never assume the permissions of an already-assigned
+    ///    name; [`DirectoryError::Unlisted`] if the person is not in the directory at all.
     pub fn resolve_person(&self, who: Claimed<'_>) -> Result<Person, DirectoryError> {
         let users = &self.users;
         let Some(issuer) = who.issuer else {
@@ -120,7 +121,7 @@ mod tests {
         let e = Acl::from_files(vec![(".permissions", "version: 2\ngrants:\n  bob: read\n")])
             .unwrap_err()
             .to_string();
-        assert!(e.contains(".org/users.yaml : missing"), "{e}");
+        assert!(e.contains(".org/users.yaml: missing"), "{e}");
         let v1 = "version: 1\nusers:\n  bob:\n    sub: a\n";
         let e = Acl::from_files(vec![(".org/users.yaml", v1)])
             .unwrap_err()
@@ -166,7 +167,7 @@ mod tests {
             a.resolve_person(who("user_9", Some("claire@acme.test"), "claire")),
             Ok(Person::Pending("claire".into()))
         );
-        // etienne a un sub : son email ne suffit plus.
+        // etienne has a sub: email alone is no longer enough.
         assert_eq!(
             a.resolve_person(who("user_9", Some("etienne@acme.test"), "etienne")),
             Err(DirectoryError::NameTaken("etienne".into()))
@@ -211,11 +212,11 @@ mod tests {
             ),
         ];
         let e = Acl::from_files(files).unwrap_err().to_string();
-        assert!(e.contains("\"etiene\" absent"), "{e}");
-        assert!(e.contains("\"bob\" absent"), "{e}");
-        assert!(e.contains("\"alice\" absent"), "{e}");
+        assert!(e.contains("\"etiene\" missing"), "{e}");
+        assert!(e.contains("\"bob\" missing"), "{e}");
+        assert!(e.contains("\"alice\" missing"), "{e}");
         assert!(!e.contains("agent-ci"), "{e}");
-        assert!(!e.contains("\"etienne\" absent"), "{e}");
+        assert!(!e.contains("\"etienne\" missing"), "{e}");
     }
 
     #[test]
@@ -223,23 +224,23 @@ mod tests {
         let bad = [
             (
                 "version: 2\nusers:\n  Etienne:\n    sub: a\n",
-                "nom invalide",
+                "invalid name",
             ),
             (
                 "version: 2\nusers:\n  e:\n    iss: x\n",
-                "sans sub ni email",
+                "missing sub and email",
             ),
             (
                 "version: 2\nusers:\n  a:\n    sub: s\n  b:\n    sub: s\n",
-                "même sub",
+                "share the same sub",
             ),
             (
                 "version: 2\nusers:\n  a:\n    email: X@a.t\n  b:\n    email: x@a.t\n",
-                "même email",
+                "share the same email",
             ),
             (
                 "version: 2\nusers:\n  a:\n    email: nope\n",
-                "email invalide",
+                "invalid email",
             ),
             (
                 "version: 2\nusers:\n  a:\n    sub: s\n    phone: 1\n",
@@ -256,7 +257,7 @@ mod tests {
                 .to_string();
             assert!(e.contains(want), "{text} → {e}");
         }
-        // Même sub chez deux émetteurs : deux personnes distinctes.
+        // Same sub at two different issuers: two distinct people.
         let ok = "version: 2\nusers:\n  a:\n    iss: https://one\n    sub: s\n  b:\n    iss: https://two\n    sub: s\n";
         assert!(Acl::from_files(vec![(".org/users.yaml", ok)]).is_ok());
     }

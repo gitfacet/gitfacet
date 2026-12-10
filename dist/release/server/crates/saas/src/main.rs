@@ -1,7 +1,7 @@
-//! `gitfacet-saas` : binaire de l'image SaaS multi-locataire (plan §3.4). Assemble
-//! `ClerkSaasResolver` (dépôts et jetons par le plan de contrôle `web`), l'identité OIDC
-//! multi-organisation (ou `identity-dev` avec la fonctionnalité du même nom, banc hermétique
-//! seulement), `JoshPolicy` et `JoshPool`, puis appelle [`gitacl_gateway::serve`].
+//! `gitfacet-saas`: multi-tenant SaaS image binary (plan §3.4). Wires
+//! `ClerkSaasResolver` (repositories and tokens from the `web` control plane), multi-org
+//! OIDC identity (or `identity-dev` with the matching Cargo feature, hermetic test suite only),
+//! `JoshPolicy`, and `JoshPool`, then calls [`gitacl_gateway::serve`].
 
 use anyhow::{bail, Result};
 use gitacl_core::{
@@ -13,11 +13,11 @@ use gitacl_josh_pool::JoshPool;
 use gitacl_policy_josh::JoshPolicy;
 use gitacl_tenant_saas::ClerkSaasResolver;
 
-/// Message d'arrêt quand `OIDC_ORG_ID` est posé.
-const ORG_ID_REFUSED: &str = "configuration invalide : OIDC_ORG_ID doit rester vide dans l'image \
-     SaaS (l'appartenance à l'organisation est vérifiée par dépôt, par le plan de contrôle web)";
+/// Startup error when `OIDC_ORG_ID` is set.
+const ORG_ID_REFUSED: &str = "invalid configuration: OIDC_ORG_ID must remain empty in the SaaS \
+     image (organization membership is checked per repository by the web control plane)";
 
-/// Identité choisie par `IDENTITY_PROVIDER` (`oidc` par défaut).
+/// Identity selected by `IDENTITY_PROVIDER` (`oidc` by default).
 enum AnyIdentity {
     #[cfg(feature = "identity-dev")]
     Dev(gitacl_identity_dev::Dev),
@@ -64,23 +64,23 @@ enum Provider {
     Dev,
 }
 
-/// Variable posée et non vide.
+/// Environment variable set and non-empty.
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// Contrôles faits avant toute autre lecture de configuration : module d'identité présent dans
-/// le binaire, `OIDC_ORG_ID` vide.
+/// Checks performed before reading any other config: identity module present in this binary,
+/// `OIDC_ORG_ID` unset.
 fn check_startup(get: impl Fn(&str) -> Option<String>) -> Result<Provider> {
     let provider = match get("IDENTITY_PROVIDER").as_deref().map(str::trim) {
         None | Some("oidc") => Provider::Oidc,
         Some("dev") => {
             if !cfg!(feature = "identity-dev") {
-                bail!("module absent de cette image : identity-dev");
+                bail!("module not included in this image: identity-dev");
             }
             Provider::Dev
         }
-        Some(_) => bail!("configuration invalide : IDENTITY_PROVIDER doit valoir oidc ou dev"),
+        Some(_) => bail!("invalid configuration: IDENTITY_PROVIDER must be oidc or dev"),
     };
     if get("OIDC_ORG_ID").is_some() {
         bail!(ORG_ID_REFUSED);
@@ -99,7 +99,7 @@ async fn identity_from_env(provider: Provider, cfg: &mut GatewayConfig) -> Resul
         Provider::Dev => {
             use gitacl_identity_dev::Dev;
             Dev::check_env(var)?;
-            // SEC-19 : sans vérification d'identité, seule une écoute locale est admise.
+            // SEC-19: without identity verification, only loopback listening is allowed.
             Dev::check_listen(
                 cfg.listen,
                 std::env::var("GITACL_DEV_ALLOW_REMOTE").as_deref() == Ok("1"),
@@ -108,15 +108,15 @@ async fn identity_from_env(provider: Provider, cfg: &mut GatewayConfig) -> Resul
                 cfg.limits.pushes_per_minute = usize::MAX;
             }
             tracing::warn!(
-                "IDENTITY_PROVIDER=dev : l'identité est le nom d'utilisateur HTTP Basic, sans \
-                 vérification. Banc hermétique seulement, jamais en production."
+                "IDENTITY_PROVIDER=dev: identity is the HTTP Basic username, unverified. \
+                 Hermetic test suite only, never use in production."
             );
             Ok(AnyIdentity::Dev(Dev::new()))
         }
         #[cfg(not(feature = "identity-dev"))]
         Provider::Dev => {
             let _ = cfg;
-            bail!("module absent de cette image : identity-dev")
+            bail!("module not included in this image: identity-dev")
         }
     }
 }
@@ -142,7 +142,7 @@ async fn main() -> Result<()> {
         control = %tenants.config().control_url,
         identity = identity.name(),
         max_workers = josh.config().max_workers,
-        "modules SaaS assemblés"
+        "SaaS modules wired"
     );
     serve(Gateway {
         cfg,
@@ -178,7 +178,7 @@ mod tests {
             .unwrap(),
             Provider::Oidc
         );
-        assert!(check_startup(lookup(&[("IDENTITY_PROVIDER", "autre")])).is_err());
+        assert!(check_startup(lookup(&[("IDENTITY_PROVIDER", "other")])).is_err());
     }
 
     #[test]
@@ -186,7 +186,7 @@ mod tests {
         let e = check_startup(lookup(&[("OIDC_ORG_ID", "org_123")]))
             .unwrap_err()
             .to_string();
-        assert!(e.contains("OIDC_ORG_ID") && e.contains("vide"), "{e}");
+        assert!(e.contains("OIDC_ORG_ID") && e.contains("empty"), "{e}");
     }
 
     #[test]
@@ -196,7 +196,7 @@ mod tests {
             assert_eq!(r.unwrap(), Provider::Dev);
         } else {
             let e = r.unwrap_err().to_string();
-            assert_eq!(e, "module absent de cette image : identity-dev");
+            assert_eq!(e, "module not included in this image: identity-dev");
         }
     }
 }

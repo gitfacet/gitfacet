@@ -1,25 +1,25 @@
-//! Module `tenant-saas` : résolution des espaces de travail SaaS par le plan de contrôle `web`
-//! (plan §3.1). Implémente [`TenantResolver`] sous le nom `saas`.
+//! Module `tenant-saas`: SaaS workspace resolution via the `web` control plane (plan §3.1).
+//! Implements [`TenantResolver`] under the name `saas`.
 //!
-//! Pour chaque requête déjà identifiée, la passerelle demande à `web`
-//! (`POST {GITFACET_CONTROL_URL}/api/internal/repo-token`, interface I4) si le sujet Clerk
-//! (`user_…`) a accès au dépôt `owner/repo`, et reçoit l'espace de travail, la branche servie et
-//! un jeton d'installation GitHub limité à ce dépôt.
+//! For each already-authenticated request, the gateway asks `web`
+//! (`POST {GITFACET_CONTROL_URL}/api/internal/repo-token`, interface I4) whether the Clerk
+//! subject (`user_…`) has access to `owner/repo`, and receives the workspace ID, served branch,
+//! and a GitHub installation token scoped to that repository.
 //!
 //! Clone URLs name the workspace: `<workspace>/gh/<owner>/<repo>.git` (see [`parse_target`]).
 //! The legacy `<owner>/<repo>.git` form still resolves, in any of the person's workspaces.
 //!
-//! Deux caches en mémoire vive seulement :
+//! Two in-memory-only caches:
 //!
-//! | Cache        | Clé                        | Durée de vie                                   | Taille |
-//! |--------------|----------------------------|------------------------------------------------|--------|
-//! | Appartenances| `(sujet, chemin)`          | 60 s (positif), 10 s (négatif)                 | 10 000 |
-//! | Jetons amont | `(espace de travail, dépôt)`| min(45 min, `expires_at` − 5 min)             | 2 000  |
+//! | Cache           | Key                       | TTL                                | Capacity |
+//! |-----------------|---------------------------|------------------------------------|----------|
+//! | Memberships     | `(subject, path)`         | 60 s (positive), 10 s (negative)   | 10,000   |
+//! | Upstream tokens | `(workspace, repo)`       | min(45 min, `expires_at` - 5 min)  | 2,000    |
 //!
-//! Le cache des jetons n'est consulté qu'après une appartenance positive fraîche : un jeton en
-//! cache ne donne jamais accès à quelqu'un dont l'appartenance n'a pas été revérifiée.
-//! Aucun jeton n'est écrit sur disque ni au journal ; le type interne du jeton n'implémente ni
-//! `Debug` ni `Display`.
+//! The token cache is only consulted after a fresh positive membership check: a cached token
+//! never grants access to someone whose membership was not re-verified.
+//! No token is ever written to disk or logged; the internal token type implements neither
+//! `Debug` nor `Display`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -33,39 +33,39 @@ use gitacl_core::{
 };
 use tokio::sync::OnceCell;
 
-/// Durée de vie d'une appartenance positive, par défaut (`GITFACET_MEMBERSHIP_TTL_SECS`).
+/// Default TTL of a positive membership (`GITFACET_MEMBERSHIP_TTL_SECS`).
 pub const DEFAULT_MEMBERSHIP_TTL: Duration = Duration::from_secs(60);
-/// Durée de vie maximale d'une appartenance négative.
+/// Maximum TTL of a negative membership.
 pub const NEGATIVE_TTL: Duration = Duration::from_secs(10);
-/// Durée de vie maximale d'un jeton en cache, par défaut (`GITFACET_TOKEN_TTL_SECS`, 45 min).
+/// Default maximum TTL of a cached token (`GITFACET_TOKEN_TTL_SECS`, 45 min).
 pub const DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(2700);
-/// Marge avant l'échéance annoncée par `web` (`expires_at`).
+/// Safety margin before the expiry reported by `web` (`expires_at`).
 pub const TOKEN_MARGIN: Duration = Duration::from_secs(300);
-/// Délai d'un appel à `web`, par défaut (`GITFACET_CONTROL_TIMEOUT_MS`).
+/// Default timeout for a call to `web` (`GITFACET_CONTROL_TIMEOUT_MS`).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(3000);
-/// Taille maximale du cache des appartenances.
+/// Maximum capacity of the membership cache.
 pub const MAX_MEMBERSHIPS: usize = 10_000;
-/// Taille maximale du cache des jetons.
+/// Maximum capacity of the token cache.
 pub const MAX_TOKENS: usize = 2_000;
-/// Longueur minimale du secret partagé avec `web`.
+/// Minimum length of the shared secret with `web`.
 pub const MIN_SECRET_LEN: usize = 32;
-/// Utilisateur Basic des jetons d'installation GitHub.
+/// HTTP Basic username for GitHub installation tokens.
 pub const TOKEN_USER: &str = "x-access-token";
 
 // ------------------------------------------------------------------ configuration
 
-/// Configuration de [`ClerkSaasResolver`]. `Debug` n'affiche jamais le secret.
+/// Configuration for [`ClerkSaasResolver`]. `Debug` never prints the secret.
 #[derive(Clone)]
 pub struct SaasConfig {
-    /// `GITFACET_CONTROL_URL`, sans `/` final.
+    /// `GITFACET_CONTROL_URL`, without trailing `/`.
     pub control_url: String,
     /// `INTERNAL_API_SECRET`.
     pub secret: Secret,
-    /// `GITFACET_MEMBERSHIP_TTL_SECS` (1 à 300, défaut 60).
+    /// `GITFACET_MEMBERSHIP_TTL_SECS` (1 to 300, default 60).
     pub membership_ttl: Duration,
-    /// `GITFACET_TOKEN_TTL_SECS` (60 à 2700, défaut 2700).
+    /// `GITFACET_TOKEN_TTL_SECS` (60 to 2700, default 2700).
     pub token_ttl: Duration,
-    /// `GITFACET_CONTROL_TIMEOUT_MS` (défaut 3000).
+    /// `GITFACET_CONTROL_TIMEOUT_MS` (default 3000).
     pub timeout: Duration,
 }
 
@@ -86,8 +86,8 @@ impl SaasConfig {
         Self::from_lookup(|n| std::env::var(n).ok())
     }
 
-    /// Lecture de la configuration ; une variable vide vaut une variable absente. Aucun message
-    /// d'erreur ne cite la valeur du secret.
+    /// Read configuration; an empty variable counts as absent. No error message ever quotes the
+    /// secret value.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let var = |n: &str| {
             get(n)
@@ -97,21 +97,21 @@ impl SaasConfig {
         let url = match var("GITFACET_CONTROL_URL") {
             Some(u) => u,
             None => bail!(
-                "configuration invalide : GITFACET_CONTROL_URL est obligatoire \
-                 (origine du plan de contrôle web, ex. http://web.railway.internal:3000)"
+                "invalid configuration: GITFACET_CONTROL_URL is required \
+                 (origin of the web control plane, e.g., http://web.railway.internal:3000)"
             ),
         };
         let allow_http = var("GITFACET_CONTROL_ALLOW_HTTP").as_deref() == Some("1");
         let control_url = check_control_url(&url, allow_http)?;
         let secret = match get("INTERNAL_API_SECRET").filter(|v| !v.is_empty()) {
-            None => bail!("configuration invalide : INTERNAL_API_SECRET est obligatoire"),
+            None => bail!("invalid configuration: INTERNAL_API_SECRET is required"),
             Some(s) if s.chars().count() < MIN_SECRET_LEN => bail!(
-                "configuration invalide : INTERNAL_API_SECRET doit compter au moins \
-                 {MIN_SECRET_LEN} caractères"
+                "invalid configuration: INTERNAL_API_SECRET must be at least \
+                 {MIN_SECRET_LEN} characters long"
             ),
             Some(s) if s.chars().any(|c| c.is_control() || c.is_whitespace()) => bail!(
-                "configuration invalide : INTERNAL_API_SECRET ne doit contenir ni espace ni \
-                 caractère de contrôle"
+                "invalid configuration: INTERNAL_API_SECRET must not contain whitespace or \
+                 control characters"
             ),
             Some(s) => Secret::new(s),
         };
@@ -121,7 +121,7 @@ impl SaasConfig {
                 Some(v) => match v.parse::<u64>() {
                     Ok(n) if (min..=max).contains(&n) => Ok(n),
                     _ => bail!(
-                        "configuration invalide : {name} doit valoir de {min} à {max} : {v:?}"
+                        "invalid configuration: {name} must be between {min} and {max}: {v:?}"
                     ),
                 },
             }
@@ -150,36 +150,35 @@ impl SaasConfig {
         })
     }
 
-    /// Durée de vie d'une appartenance négative : 10 s, ou moins si la durée positive est plus
-    /// courte.
+    /// Negative membership TTL: 10 s, or less if the positive TTL is shorter.
     pub fn negative_ttl(&self) -> Duration {
         NEGATIVE_TTL.min(self.membership_ttl)
     }
 }
 
-/// Origine du plan de contrôle : `https://hôte[:port]`, ou `http://` pour un hôte en
-/// `.railway.internal`, un hôte local, ou avec `GITFACET_CONTROL_ALLOW_HTTP=1`. Ni identifiants,
-/// ni chemin, ni paramètres. Rend l'origine sans `/` final.
+/// Control-plane origin: `https://host[:port]`, or `http://` for a `.railway.internal` host, a
+/// loopback host, or when `GITFACET_CONTROL_ALLOW_HTTP=1`. No credentials, path, or query
+/// parameters. Returns the origin without trailing `/`.
 pub fn check_control_url(url: &str, allow_http: bool) -> Result<String> {
     let url = url.trim_end_matches('/');
     let (scheme, rest) = match url.split_once("://") {
         Some((s, r)) => (s.to_ascii_lowercase(), r),
-        None => bail!(
-            "configuration invalide : GITFACET_CONTROL_URL doit être une adresse http(s) : {url:?}"
-        ),
+        None => {
+            bail!("invalid configuration: GITFACET_CONTROL_URL must be an http(s) URL: {url:?}")
+        }
     };
     if rest.is_empty()
         || rest.contains(['/', '?', '#', '@', ' ', '\\'])
         || rest.chars().any(|c| c.is_control() || !c.is_ascii())
     {
         bail!(
-            "configuration invalide : GITFACET_CONTROL_URL doit être une origine (schéma, hôte, \
-             port), sans identifiants ni chemin : {url:?}"
+            "invalid configuration: GITFACET_CONTROL_URL must be an origin (scheme, host, \
+             port) with no credentials or path: {url:?}"
         );
     }
     let host = host_of(rest).to_ascii_lowercase();
     if host.is_empty() {
-        bail!("configuration invalide : GITFACET_CONTROL_URL sans hôte : {url:?}");
+        bail!("invalid configuration: GITFACET_CONTROL_URL has no host: {url:?}");
     }
     match scheme.as_str() {
         "https" => {}
@@ -188,20 +187,18 @@ pub fn check_control_url(url: &str, allow_http: bool) -> Result<String> {
             let local = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
             if !(internal || local || allow_http) {
                 bail!(
-                    "configuration invalide : GITFACET_CONTROL_URL doit être en https, sauf pour un \
-                     hôte en .railway.internal, un hôte local, ou avec \
-                     GITFACET_CONTROL_ALLOW_HTTP=1 : {url:?}"
+                    "invalid configuration: GITFACET_CONTROL_URL must use https, except for a \
+                     .railway.internal host, a local host, or with \
+                     GITFACET_CONTROL_ALLOW_HTTP=1: {url:?}"
                 );
             }
         }
-        _ => bail!(
-            "configuration invalide : GITFACET_CONTROL_URL doit être une adresse http(s) : {url:?}"
-        ),
+        _ => bail!("invalid configuration: GITFACET_CONTROL_URL must be an http(s) URL: {url:?}"),
     }
     Ok(format!("{scheme}://{rest}"))
 }
 
-/// Hôte d'une autorité `hôte[:port]` ou `[ipv6][:port]`.
+/// Host of an authority `host[:port]` or `[ipv6][:port]`.
 fn host_of(authority: &str) -> &str {
     if let Some(r) = authority.strip_prefix('[') {
         return r.split(']').next().unwrap_or("");
@@ -211,9 +208,9 @@ fn host_of(authority: &str) -> &str {
 
 // ------------------------------------------------------------------ validation
 
-/// Dépôt SaaS : exactement deux segments, `owner` conforme à `^[a-z0-9][a-z0-9_-]{0,38}$`, le
-/// tout en minuscules et conforme à `^[a-z0-9_.-]+/[a-z0-9_.-]+$` (interface I4). Le chemin a
-/// déjà passé `RepoPath::parse`.
+/// SaaS repository: exactly two segments, `owner` matching `^[a-z0-9][a-z0-9_-]{0,38}$`, all
+/// lowercase and matching `^[a-z0-9_.-]+/[a-z0-9_.-]+$` (interface I4). The path has already
+/// passed `RepoPath::parse`.
 pub fn normalize_repo(raw: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
     let (owner, name) = lower.split_once('/')?;
@@ -283,20 +280,20 @@ pub fn is_workspace_slug(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// Sujet Clerk : `^user_[A-Za-z0-9]+$`.
+/// Clerk subject: `^user_[A-Za-z0-9]+$`.
 pub fn is_clerk_user(s: &str) -> bool {
     s.len() <= 255
         && s.strip_prefix("user_")
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_alphanumeric()))
 }
 
-/// Jeton reçu de `web` : ASCII imprimable sans espace, 4096 octets au plus.
+/// Token received from `web`: printable ASCII without whitespace, at most 4096 bytes.
 fn valid_token(t: &str) -> bool {
     !t.is_empty() && t.len() <= 4096 && t.bytes().all(|c| c.is_ascii_graphic())
 }
 
-/// Date RFC 3339 (`2026-12-09T15:04:05Z`, fraction de seconde et décalage `±HH:MM` admis) en
-/// secondes depuis l'époque Unix. Analyse minimale, sans dépendance.
+/// RFC 3339 timestamp (`2026-12-09T15:04:05Z`, fractional seconds and `±HH:MM` offset supported)
+/// in seconds since the Unix epoch. Minimal zero-dependency parser.
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 20 {
@@ -372,7 +369,7 @@ fn days_in_month(y: i64, m: i64) -> i64 {
     }
 }
 
-/// Jours depuis le 1970-01-01 (algorithme « days from civil » de Howard Hinnant).
+/// Days since 1970-01-01 (Howard Hinnant's "days from civil" algorithm).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -392,16 +389,16 @@ fn unix_now() -> i64 {
 
 // ------------------------------------------------------------------ caches
 
-/// Jeton amont en cache. Volontairement sans `Debug` ni `Display`.
+/// Cached upstream token. Deliberately without `Debug` or `Display`.
 #[derive(Clone)]
 struct UpstreamToken {
-    /// Valeur complète de l'en-tête `Authorization` (`Basic …`).
+    /// Complete value of the `Authorization` header (`Basic …`).
     authorization: Option<String>,
 }
 
 #[derive(Clone)]
 struct Membership {
-    /// `None` : refusé.
+    /// `None`: denied.
     grant: Option<(String, String)>,
     until: Instant,
     at: Instant,
@@ -417,11 +414,11 @@ struct TokenEntry {
 struct Caches {
     memberships: HashMap<(String, String), Membership>,
     tokens: HashMap<(String, String), TokenEntry>,
-    /// Dépôts dont le prochain appel portera `"refresh": true` (après `upstream_denied`).
+    /// Repositories whose next call will send `"refresh": true` (after `upstream_denied`).
     refresh: HashSet<String>,
 }
 
-/// Résultat partagé d'un appel à `web` (déduplication des appels simultanés).
+/// Shared result of a call to `web` (deduplication of concurrent calls).
 #[derive(Clone)]
 enum Outcome {
     Granted {
@@ -435,7 +432,7 @@ enum Outcome {
 
 type Flight = Arc<OnceCell<Outcome>>;
 
-/// Résolveur des locataires SaaS : une requête par `(sujet, dépôt)` vers `web`, mise en cache.
+/// SaaS tenant resolver: one request per `(subject, repo)` to `web`, cached.
 pub struct ClerkSaasResolver {
     cfg: SaasConfig,
     http: reqwest::Client,
@@ -497,8 +494,8 @@ impl ClerkSaasResolver {
         &self.cfg
     }
 
-    /// Réponse depuis les caches : `Some(Ok)` accès, `Some(Err(Unknown))` refus frais, `None`
-    /// appel nécessaire.
+    /// Answer from caches: `Some(Ok)` access, `Some(Err(Unknown))` fresh denial, `None` call
+    /// required.
     fn cached(&self, subject: &str, t: &SaasTarget) -> Option<Result<Resolution, TenantError>> {
         let now = Instant::now();
         let repo = t.repo.as_str();
@@ -522,8 +519,7 @@ impl ClerkSaasResolver {
         Some(Ok(resolution(ws, repo, branch, &t.token)))
     }
 
-    /// Un seul appel réseau à la fois pour une même clé ; les appels simultanés partagent son
-    /// résultat.
+    /// Single network call at a time for the same key; concurrent callers share its result.
     async fn shared_call(&self, subject: &str, t: &SaasTarget) -> Outcome {
         let key = (subject.to_string(), t.key());
         let cell = self
@@ -535,7 +531,7 @@ impl ClerkSaasResolver {
             .clone();
         let out = cell
             .get_or_init(|| async {
-                // Un appel concurrent a peut-être rempli les caches entre-temps.
+                // A concurrent call may have populated the caches in the meantime.
                 match self.cached(subject, t) {
                     Some(Ok(r)) => Outcome::Granted {
                         workspace_id: r.tenant.id,
@@ -557,7 +553,7 @@ impl ClerkSaasResolver {
         out
     }
 
-    /// `POST /api/internal/repo-token`, puis mise à jour des caches.
+    /// `POST /api/internal/repo-token`, then update caches.
     async fn call(&self, subject: &str, t: &SaasTarget) -> Outcome {
         let repo = t.repo.as_str();
         let key = t.key();
@@ -585,11 +581,11 @@ impl ClerkSaasResolver {
             match r {
                 Ok(resp) => break resp,
                 Err(e) if attempt < 2 => {
-                    tracing::warn!(%repo, "plan de contrôle injoignable, nouvel essai : {}", describe(&e));
+                    tracing::warn!(%repo, "control plane unreachable, retrying: {}", describe(&e));
                 }
                 Err(e) => {
                     return Outcome::Unavailable(format!(
-                        "plan de contrôle injoignable : {}",
+                        "control plane unreachable: {}",
                         describe(&e)
                     ))
                 }
@@ -603,65 +599,61 @@ impl ClerkSaasResolver {
                 return Outcome::Unknown;
             }
             400 => {
-                tracing::error!(%repo, "le plan de contrôle a refusé la demande comme mal formée (400) : défaut de la passerelle");
+                tracing::error!(%repo, "control plane rejected request as malformed (400): gateway bug");
                 return Outcome::Unknown;
             }
             401 => {
                 tracing::error!(
-                    "ALERTE configuration : le plan de contrôle refuse le secret partagé (401) ; \
-                     INTERNAL_API_SECRET diffère entre gateway et web"
+                    "ALERT configuration: control plane rejected the shared secret (401); \
+                     INTERNAL_API_SECRET differs between gateway and web"
                 );
-                return Outcome::Unavailable(
-                    "plan de contrôle : secret partagé refusé (401)".into(),
-                );
+                return Outcome::Unavailable("control plane: shared secret rejected (401)".into());
             }
             other => {
-                return Outcome::Unavailable(format!("plan de contrôle : réponse {other}"));
+                return Outcome::Unavailable(format!("control plane: response {other}"));
             }
         }
         let parsed: RepoTokenResponse = match resp.bytes().await {
             Ok(b) if b.len() <= 64 * 1024 => match serde_json::from_slice(&b) {
                 Ok(p) => p,
                 Err(_) => {
-                    return Outcome::Unavailable("plan de contrôle : réponse 200 illisible".into())
+                    return Outcome::Unavailable("control plane: unreadable 200 response".into())
                 }
             },
-            Ok(_) => {
-                return Outcome::Unavailable("plan de contrôle : réponse 200 trop longue".into())
-            }
+            Ok(_) => return Outcome::Unavailable("control plane: 200 response too large".into()),
             Err(e) => {
                 return Outcome::Unavailable(format!(
-                    "plan de contrôle : lecture de la réponse : {}",
+                    "control plane: reading response: {}",
                     describe(&e)
                 ))
             }
         };
         if !valid_tenant_id(&parsed.workspace_id) {
-            return Outcome::Unavailable("plan de contrôle : workspace_id non conforme".into());
+            return Outcome::Unavailable("control plane: invalid workspace_id".into());
         }
         if parsed.repo != repo {
             return Outcome::Unavailable(
-                "plan de contrôle : dépôt rendu différent du dépôt demandé".into(),
+                "control plane: returned repository differs from requested repository".into(),
             );
         }
         if let Some(ws) = &t.workspace {
             if parsed.workspace_slug.as_deref() != Some(ws.as_str()) {
                 return Outcome::Unavailable(
-                    "plan de contrôle : espace de travail rendu différent de celui demandé".into(),
+                    "control plane: returned workspace differs from the requested one".into(),
                 );
             }
         }
         if !valid_branch(&parsed.branch) {
-            return Outcome::Unavailable("plan de contrôle : branche non conforme".into());
+            return Outcome::Unavailable("control plane: invalid branch".into());
         }
         let now_unix = unix_now();
         let (token, token_life) = match (&parsed.token, &parsed.expires_at) {
             (Some(t), Some(exp)) => {
                 if !valid_token(t) {
-                    return Outcome::Unavailable("plan de contrôle : jeton non conforme".into());
+                    return Outcome::Unavailable("control plane: invalid token".into());
                 }
                 let Some(exp) = parse_rfc3339(exp) else {
-                    return Outcome::Unavailable("plan de contrôle : expires_at illisible".into());
+                    return Outcome::Unavailable("control plane: unreadable expires_at".into());
                 };
                 let left = exp - TOKEN_MARGIN.as_secs() as i64 - now_unix;
                 let life = if left <= 0 {
@@ -673,7 +665,7 @@ impl ClerkSaasResolver {
             }
             (Some(t), None) => {
                 if !valid_token(t) {
-                    return Outcome::Unavailable("plan de contrôle : jeton non conforme".into());
+                    return Outcome::Unavailable("control plane: invalid token".into());
                 }
                 (Some(basic_token(t)), Duration::ZERO)
             }
@@ -789,16 +781,16 @@ fn resolution(ws: &str, repo: &str, branch: &str, token: &UpstreamToken) -> Reso
     }
 }
 
-/// Erreur réseau sans l'adresse complète ni aucun en-tête.
+/// Network error without the full URL or any headers.
 fn describe(e: &reqwest::Error) -> String {
     if e.is_timeout() {
-        "délai dépassé".into()
+        "timeout".into()
     } else if e.is_connect() {
-        "connexion impossible".into()
+        "connection failed".into()
     } else if e.is_decode() || e.is_body() {
-        "réponse illisible".into()
+        "unreadable response".into()
     } else {
-        "erreur de transport".into()
+        "transport error".into()
     }
 }
 
@@ -842,7 +834,7 @@ impl TenantResolver for ClerkSaasResolver {
         tracing::warn!(
             tenant = %tenant.id,
             repo = %tenant.repo,
-            "jeton amont refusé : oublié, le prochain appel demandera un jeton neuf"
+            "upstream token denied: evicted, next call will request a fresh token"
         );
     }
 
@@ -851,11 +843,11 @@ impl TenantResolver for ClerkSaasResolver {
         match self.http.get(&url).send().await {
             Ok(r) if r.status().as_u16() == 200 => Ok(None),
             Ok(r) => Err(TenantError::Unavailable(format!(
-                "plan de contrôle : /api/health a répondu {}",
+                "control plane: /api/health returned {}",
                 r.status().as_u16()
             ))),
             Err(e) => Err(TenantError::Unavailable(format!(
-                "plan de contrôle : /api/health : {}",
+                "control plane: /api/health: {}",
                 describe(&e)
             ))),
         }
