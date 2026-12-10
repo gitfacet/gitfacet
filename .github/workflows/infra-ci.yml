@@ -274,6 +274,8 @@ jobs:
           tofu_wrapper: false
       - name: Base d'état (création si absente)
         run: bash infra/bootstrap/create-tfstate-db.sh
+      - name: Supprimer un CNAME par défaut GoDaddy sur www (si présent)
+        run: bash infra/scripts/godaddy-clear-default-www.sh gitfacet.com
       - name: tofu apply site
         run: |
           set -euo pipefail
