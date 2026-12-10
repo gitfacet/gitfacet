@@ -178,6 +178,21 @@ infra_ci_plan_placeholders() {
     grep -Fq 'TF_VAR_ghcr_pull_token=' "$root/.github/workflows/infra-ci.yml"
 }
 check "infra-ci.yml pose des valeurs d'attente plan-only pour ghcr_pull" infra_ci_plan_placeholders
+cd_site_waits_for_domain() {
+  python3 - "$root/.github/workflows/cd-site.yml" <<'PY'
+import sys
+lines = [l for l in open(sys.argv[1], encoding="utf-8") if not l.lstrip().startswith("#")]
+text = "".join(lines)
+parts = text.split("\n  deploy:", 1)
+if len(parts) != 2:
+    sys.exit(1)
+deploy = parts[1]
+w = deploy.find("infra/scripts/railway-domain-status.sh")
+s = deploy.find("tests/e2e/smoke-site.sh")
+sys.exit(0 if 0 <= w < s and "--wait" in deploy[w:s] else 1)
+PY
+}
+check "cd-site.yml attend railway-domain-status.sh --wait avant smoke-site.sh" cd_site_waits_for_domain
 
 # ---------------------------------------------------------------- 8. racines et domaines
 echo "== 8. validité des racines OpenTofu et découpage des domaines"
