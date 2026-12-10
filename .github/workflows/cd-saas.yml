@@ -37,15 +37,15 @@ on:
         options: [staging, production]
         required: true
       gateway_image:
-        description: "ghcr.io/eltonio450/gitfacet-gateway-saas@sha256:…"
+        description: "ghcr.io/gitfacet/gitfacet-gateway-saas@sha256:…"
         type: string
         required: true
       web_image_staging:
-        description: "ghcr.io/eltonio450/gitfacet-web@sha256:… (si target = staging)"
+        description: "ghcr.io/gitfacet/gitfacet-web@sha256:… (si target = staging)"
         type: string
         required: false
       web_image_production:
-        description: "ghcr.io/eltonio450/gitfacet-web@sha256:… (si target = production)"
+        description: "ghcr.io/gitfacet/gitfacet-web@sha256:… (si target = production)"
         type: string
         required: false
 
@@ -58,9 +58,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE_OWNER: eltonio450
-  GATEWAY_REPO: eltonio450/gitfacet-gateway-saas
-  WEB_REPO: eltonio450/gitfacet-web
+  IMAGE_OWNER: gitfacet
+  GATEWAY_REPO: gitfacet/gitfacet-gateway-saas
+  WEB_REPO: gitfacet/gitfacet-web
 
 jobs:
   gate:
@@ -215,8 +215,8 @@ jobs:
         run: |
           set -euo pipefail
           gw=${BUILT_GW:-$IN_GW} web=${BUILT_WEB:-$IN_WEB}
-          [[ "$gw" =~ ^ghcr\.io/eltonio450/gitfacet-gateway-saas(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image de passerelle invalide"; exit 1; }
-          [[ "$web" =~ ^ghcr\.io/eltonio450/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image du site invalide"; exit 1; }
+          [[ "$gw" =~ ^ghcr\.io/gitfacet/gitfacet-gateway-saas(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image de passerelle invalide"; exit 1; }
+          [[ "$web" =~ ^ghcr\.io/gitfacet/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image du site invalide"; exit 1; }
           echo "gateway_image=$gw" >> "$GITHUB_OUTPUT"
           echo "web_image=$web" >> "$GITHUB_OUTPUT"
       - name: Versions des outils
@@ -416,8 +416,8 @@ jobs:
         run: |
           set -euo pipefail
           gw=${STAGED_GW:-$IN_GW} web=${BUILT_WEB:-$IN_WEB}
-          [[ "$gw" =~ ^ghcr\.io/eltonio450/gitfacet-gateway-saas(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image de passerelle invalide"; exit 1; }
-          [[ "$web" =~ ^ghcr\.io/eltonio450/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image du site invalide"; exit 1; }
+          [[ "$gw" =~ ^ghcr\.io/gitfacet/gitfacet-gateway-saas(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image de passerelle invalide"; exit 1; }
+          [[ "$web" =~ ^ghcr\.io/gitfacet/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image du site invalide"; exit 1; }
           echo "gateway_image=$gw" >> "$GITHUB_OUTPUT"
           echo "web_image=$web" >> "$GITHUB_OUTPUT"
       - name: Versions des outils

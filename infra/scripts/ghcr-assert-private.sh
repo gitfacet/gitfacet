@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ghcr-assert-private.sh <dépôt d'image> <empreinte>
-#   ex. ghcr-assert-private.sh eltonio450/gitfacet-web sha256:…
+#   ex. ghcr-assert-private.sh gitfacet/gitfacet-web sha256:…
 # Prouve qu'une image du registre GitHub est privée : un tirage anonyme de son manifeste doit
 # être refusé. Code 1 si le manifeste est lisible sans identité.
 set -euo pipefail

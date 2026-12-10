@@ -1,0 +1,127 @@
+# Déploiement continu de la landing statique Astro (site/) sur Railway : projet gitfacet-site
+# (infra/envs/site), environnement production, service landing, domaine www.gitfacet.com.
+#
+# - verify : sans aucun secret, installation figée, astro check, build, contrôle CSP,
+#   npm audit et analyse de configuration Trivy (binaire en version exacte, empreinte vérifiée).
+# - deploy : `railway up` du dossier site/ (CLI Railway vérifiée par empreinte), puis test de
+#   santé tests/e2e/smoke-site.sh. Jeton RAILWAY_API_TOKEN (espace de travail « Git Facet »),
+#   identifiants retrouvés par nom avec infra/scripts/railway-ids.sh. Sans jeton ou tant que le
+#   projet n'existe pas (lancer infra-ci avec apply = site) : annonce et succès, sans déployer.
+#
+# Chaque `uses:` est épinglé sur l'empreinte de commit exacte (40 caractères) de l'étiquette
+# indiquée en commentaire.
+name: cd-site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/cd-site.yml"
+      - "tests/e2e/smoke-site.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-site
+  cancel-in-progress: false
+
+env:
+  # Même version que ci.yml (relevée le 2026-12-09, publiée depuis 2 semaines au moins).
+  TRIVY_VERSION: 0.76.2
+  TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24"
+      - name: Installation figée, astro check, build, contrôle CSP (site/scripts/ci.sh)
+        run: bash site/scripts/ci.sh
+      - name: npm audit (dépendances livrées)
+        run: (cd site && npm audit --omit=dev --audit-level=high)
+      - name: Installer trivy (version exacte, empreinte vérifiée)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - name: trivy config (site/, Dockerfile et nginx)
+        run: trivy config --config site/trivy.yaml --exit-code 1 --severity HIGH,CRITICAL site
+
+  deploy:
+    needs: [verify]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Déployer site/ sur Railway
+        id: deploy
+        env:
+          API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+          PROJECT_NAME: ${{ vars.SITE_RAILWAY_PROJECT_NAME || 'gitfacet-site' }}
+        run: |
+          set -euo pipefail
+          msg="CI deploy site ${GITHUB_SHA:0:7}"
+          if [ -z "$API_TOKEN" ]; then
+            echo "::notice::Déploiement de la landing ignoré : secret RAILWAY_API_TOKEN absent."
+            echo "deployed=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # GITHUB_ENV vide : identifiants gardés dans ce seul pas, pas dans l'environnement du job.
+          ids_rc=0
+          ids=$(RAILWAY_API_TOKEN="$API_TOKEN" GITHUB_ENV='' bash infra/scripts/railway-ids.sh "$PROJECT_NAME" production landing) || ids_rc=$?
+          if [ "$ids_rc" -eq 4 ]; then
+            echo "::notice::Projet $PROJECT_NAME (service landing) introuvable dans le workspace Git Facet : lancer infra-ci (apply=site) pour l'amorcer"
+            echo "deployed=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$ids_rc" -ne 0 ]; then
+            exit "$ids_rc"
+          fi
+          project_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_PROJECT_ID=//p')
+          environment_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_ENVIRONMENT_ID=//p')
+          service_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_SERVICE_ID=//p')
+
+          # CLI Railway en version exacte, binaire officiel vérifié par empreinte (le paquet npm
+          # @railway/cli télécharge ce même binaire dans un script d'installation non vérifié).
+          railway_version=5.75.0
+          railway_sha256=ba5d9fb5dce1c59789f4216e6b754becd75025ed740388452be55aae83720400
+          curl -fsSL -o "$RUNNER_TEMP/railway.tgz" \
+            "https://github.com/railwayapp/cli/releases/download/v${railway_version}/railway-v${railway_version}-x86_64-unknown-linux-musl.tar.gz"
+          echo "$railway_sha256  $RUNNER_TEMP/railway.tgz" | sha256sum --strict -c -
+          tar -xzf "$RUNNER_TEMP/railway.tgz" -C "$RUNNER_TEMP" railway
+          railway="$RUNNER_TEMP/railway"
+
+          RAILWAY_API_TOKEN="$API_TOKEN" "$railway" up --ci \
+            --path-as-root \
+            --project "$project_id" \
+            --service "$service_id" \
+            --environment "$environment_id" \
+            --message "$msg" \
+            site
+          echo "deployed=true" >>"$GITHUB_OUTPUT"
+          echo "::notice::Déploiement Railway de la landing lancé : $msg"
+
+      - name: Test de santé de la landing déployée
+        if: steps.deploy.outputs.deployed == 'true'
+        env:
+          SITE_PUBLIC_URL: ${{ vars.SITE_PUBLIC_URL }}
+        run: bash tests/e2e/smoke-site.sh "${SITE_PUBLIC_URL:-https://www.gitfacet.com}"

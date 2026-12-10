@@ -1,5 +1,5 @@
 # Relecture obligatoire du propriétaire pour les chemins sensibles (remediation-plan.md, A3).
-/.github/                                @eltonio450
-/dist/                                   @eltonio450
-/server/crates/gateway/src/identity.rs   @eltonio450
-/docs/security/                          @eltonio450
+/.github/                                @gitfacet/maintainers
+/dist/                                   @gitfacet/maintainers
+/server/crates/gateway/src/identity.rs   @gitfacet/maintainers
+/docs/security/                          @gitfacet/maintainers

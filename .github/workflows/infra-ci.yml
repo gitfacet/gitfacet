@@ -1,10 +1,11 @@
 # Contrôles de l'infrastructure déclarative (infra/). Plan directeur §7.1, cahier des charges §8.1.
 #
-# - static, security, dry-run : sans aucun secret, sur chaque demande de fusion.
-# - plan (oss-demo, staging, prod) : avec les secrets ; jamais pour une demande venant d'une
+# - verify (statique, Trivy, essai à blanc) : sans aucun secret, une seule machine, sur chaque
+#   demande de fusion.
+# - plan (oss-demo, site, staging, prod) : avec les secrets ; jamais pour une demande venant d'une
 #   copie externe du dépôt. Résumé du plan en commentaire (un par racine, mis à jour).
-# - apply-oss-demo : seulement par lancement manuel sur main avec l'entrée apply = oss-demo.
-#   staging et prod s'appliquent par cd-saas.yml.
+# - apply-oss-demo, apply-site : seulement par lancement manuel sur main avec l'entrée
+#   apply = oss-demo ou apply = site. staging et prod s'appliquent par cd-saas.yml.
 #
 # Chaque `uses:` est épinglé sur l'empreinte de commit exacte (40 caractères) de l'étiquette
 # indiquée en commentaire.
@@ -15,17 +16,19 @@ on:
     paths:
       - "infra/**"
       - ".github/workflows/infra-ci.yml"
+      - "tests/e2e/smoke-site.sh"
   push:
     branches: [main]
     paths:
       - "infra/**"
       - ".github/workflows/infra-ci.yml"
+      - "tests/e2e/smoke-site.sh"
   workflow_dispatch:
     inputs:
       apply:
         description: "Racine à appliquer après les contrôles (none = aucune)"
         type: choice
-        options: [none, oss-demo]
+        options: [none, oss-demo, site]
         default: none
 
 permissions:
@@ -36,9 +39,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  static:
+  # Contrôles sans aucun secret, sur une seule machine : statique, analyse Trivy, essai à blanc.
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -54,7 +58,7 @@ jobs:
       - name: Validité de chaque racine (sans état distant, sans secret)
         run: |
           set -euo pipefail
-          for r in infra/envs/oss-demo infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
+          for r in infra/envs/oss-demo infra/envs/site infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
             echo "::group::$r"
             tofu -chdir="$r" init -backend=false -input=false >/dev/null
             tofu -chdir="$r" validate
@@ -64,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t scripts < <(find infra -name '*.sh' -type f | sort)
-          scripts+=(tests/e2e/smoke-deployed.sh tests/e2e/run-saas-tenants.sh)
+          scripts+=(tests/e2e/smoke-deployed.sh tests/e2e/run-saas-tenants.sh tests/e2e/smoke-site.sh)
           for s in "${scripts[@]}"; do bash -n "$s"; done
           shellcheck "${scripts[@]}"
       - name: Faux services (Python)
@@ -77,39 +81,15 @@ jobs:
             infra/github-app/manifest.json
           bash infra/github-app/create-app.sh staging --dry-run \
             | jq -e '.name == "GitFacet Staging" and .public == false and .request_oauth_on_install == true'
-
-  security:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Versions des outils
-        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
       - name: Analyse de configuration (Trivy)
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src "aquasec/trivy:${TRIVY_VERSION}" \
             config --exit-code 1 --severity HIGH,CRITICAL infra
-
-  dry-run:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Versions des outils
-        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
-        with:
-          tofu_version: ${{ env.OPENTOFU_VERSION }}
-          tofu_wrapper: false
       - name: Essai à blanc contre les faux services
         run: bash infra/tests/dry-run.sh
 
   plan:
-    needs: [static]
+    needs: [verify]
     # Les secrets ne sont pas disponibles pour une copie externe du dépôt.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -120,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        root: [oss-demo, staging, prod]
+        root: [oss-demo, site, staging, prod]
     # prod lit les clés Clerk de production dans un environnement sans validation humaine.
     environment: ${{ matrix.root == 'prod' && 'production-plan' || '' }}
     concurrency:
@@ -182,13 +162,13 @@ jobs:
           dir="infra/envs/$ROOT"
           tofu -chdir="$dir" init -input=false
           args=(-lock-timeout=5m -out=plan.bin -no-color)
-          if [[ "$ROOT" != oss-demo ]]; then
+          if [[ "$ROOT" == staging || "$ROOT" == prod ]]; then
             # Images déjà déployées, ou valeur d'attente au tout premier plan.
             images=$(tofu -chdir="$dir" output -json deployed_images 2>/dev/null || echo '{}')
             gw=$(jq -r '.gateway // empty' <<<"$images" 2>/dev/null || true)
             web=$(jq -r '.web // empty' <<<"$images" 2>/dev/null || true)
-            args+=(-var "gateway_image=${gw:-ghcr.io/eltonio450/gitfacet-gateway-saas:bootstrap}")
-            args+=(-var "web_image=${web:-ghcr.io/eltonio450/gitfacet-web:bootstrap}")
+            args+=(-var "gateway_image=${gw:-ghcr.io/gitfacet/gitfacet-gateway-saas:bootstrap}")
+            args+=(-var "web_image=${web:-ghcr.io/gitfacet/gitfacet-web:bootstrap}")
             # Les secrets de l'App GitHub sont rangés dans les environnements staging et
             # production, inaccessibles à une branche : valeurs d'attente pour le plan seulement.
             # Railway ne reçoit des variables secrètes qu'à l'application (jamais dans le plan).
@@ -237,7 +217,7 @@ jobs:
             }
 
   apply-oss-demo:
-    needs: [static, security, dry-run]
+    needs: [verify]
     if: github.event_name == 'workflow_dispatch' && inputs.apply == 'oss-demo' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -270,3 +250,33 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/oss-demo init -input=false
           tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color
+
+  apply-site:
+    needs: [verify]
+    if: github.event_name == 'workflow_dispatch' && inputs.apply == 'site' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: tofu-apply-site
+      cancel-in-progress: false
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      GODADDY_API_TOKEN: ${{ secrets.GODADDY_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Versions des outils
+        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
+      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        with:
+          tofu_version: ${{ env.OPENTOFU_VERSION }}
+          tofu_wrapper: false
+      - name: Base d'état (création si absente)
+        run: bash infra/bootstrap/create-tfstate-db.sh
+      - name: tofu apply site
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          tofu -chdir=infra/envs/site init -input=false
+          tofu -chdir=infra/envs/site apply -auto-approve -lock-timeout=10m -no-color

@@ -10,8 +10,9 @@
 #    - cd-dist et cd-railway : lancement par workflow_run seulement après un push sur main de ce
 #      dépôt ; cd-railway en environnement production, empreintes vérifiées (sha256sum -c)
 #    - aucune construction Docker ne pousse vers un registre public (push: true interdit)
-#    - ci.yml : rust-toolchain dans e2e-core, e2e-oidc-cli et e2e-security ; portes de sécurité
-#      security-rust, security-npm, security-config, e2e-security, web, sans continue-on-error
+#    - ci.yml : un seul job `ci` (une machine) avec rust-toolchain, portes de sécurité (cargo
+#      audit/deny, npm audit, trivy, actionlint, zizmor), bancs sur l'image construite une fois,
+#      SBOM et export public ; aucun continue-on-error
 # 3. Si VERIFY_DOCKER_IMAGE est défini : smoke tests conteneur (sans GITACL_REPO, GITHUB_REPO
 #    en URL sans .git, et profil Clerk Railway avec OIDC_ORG_ID sans ORG_DOMAIN ni OIDC_AUDIENCES).
 set -euo pipefail
@@ -123,25 +124,32 @@ deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
 assert "sha256sum" in deploy_runs and "-c DIST_SHA256SUMS" in deploy_runs, "cd-railway : sha256sum -c"
 assert "assemble.sh" not in deploy_runs, "cd-railway : aucun ré-assemblage"
 
-# ci.yml : chaîne Rust des bancs, portes de sécurité bloquantes.
+# ci.yml : un seul job `ci` sur une machine, chaîne Rust des bancs, portes de sécurité bloquantes.
 ci_jobs = workflows["ci.yml"]["jobs"]
-for job_id in ("e2e-core", "e2e-oidc-cli", "e2e-security"):
-    assert job_id in ci_jobs, f"job {job_id} absent de ci.yml"
-    uses_list = [str(s.get("uses") or "") for s in ci_jobs[job_id]["steps"]]
-    assert any(u.startswith("dtolnay/rust-toolchain") for u in uses_list), (
-        f"ci.yml:{job_id} doit installer dtolnay/rust-toolchain"
-    )
-for job_id in ("security-rust", "security-npm", "security-config", "e2e-security", "web", "dist-docker-build"):
-    assert job_id in ci_jobs, f"job {job_id} absent de ci.yml"
-    job = ci_jobs[job_id]
+assert "ci" in ci_jobs, "job ci absent de ci.yml"
+for job_id, job in ci_jobs.items():
     assert job.get("continue-on-error") in (None, False), f"ci.yml:{job_id} continue-on-error"
     for step in job.get("steps") or []:
         assert step.get("continue-on-error") in (None, False), (
             f"ci.yml:{job_id}: étape en continue-on-error : {step.get('name') or step.get('run')}"
         )
-dist_runs = " ".join(str(s.get("run") or "") for s in ci_jobs["dist-docker-build"]["steps"])
-for needle in ("trivy image --exit-code 1", "--scanners secret", "cyclonedx"):
-    assert needle in dist_runs, f"ci.yml:dist-docker-build : « {needle} » absent (security-image / sbom)"
+ci_steps = ci_jobs["ci"].get("steps") or []
+ci_uses = [str(s.get("uses") or "") for s in ci_steps]
+ci_runs = " ".join(str(s.get("run") or "") for s in ci_steps)
+assert any(u.startswith("dtolnay/rust-toolchain") for u in ci_uses), "ci.yml:ci doit installer dtolnay/rust-toolchain"
+for s in ci_steps:
+    if str(s.get("uses") or "").startswith("actions/checkout"):
+        assert (s.get("with") or {}).get("persist-credentials") is False, "ci.yml:ci persist-credentials"
+for needle in (
+    "cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor",
+    "run-security.sh", "site/scripts/ci.sh", "trivy image --exit-code 1", "--scanners secret",
+    "cyclonedx", "SECURITY_IMAGE=git-acl-dist:ci", "ENDURANCE_IMAGE=git-acl-dist:ci",
+    "verify-public-export.sh",
+):
+    assert needle in ci_runs, f"ci.yml:ci : « {needle} » absent"
+# Toute interpolation ${{ … }} dans la détection passe par env:, jamais dans run:.
+changes = [s for s in ci_steps if s.get("id") == "changes"]
+assert changes and "${{" not in str(changes[0].get("run") or ""), "ci.yml:ci : étape changes sans interpolation directe"
 
 print("Workflow invariants OK:", sorted(workflows.keys()))
 PY

@@ -31,13 +31,13 @@ variable "zone" {
 variable "github_owner" {
   description = "Propriétaire du dépôt GitHub."
   type        = string
-  default     = "eltonio450"
+  default     = "gitfacet"
 }
 
 variable "github_repository" {
   description = "Dépôt GitHub dont on gère environnements et règles."
   type        = string
-  default     = "git-acl"
+  default     = "gitfacet"
 }
 
 variable "manage_github" {
@@ -53,9 +53,9 @@ variable "oidc_issuer" {
 }
 
 variable "web_domain" {
-  description = "Domaine du site (décision D1 : GoDaddy refuse un CNAME à la racine)."
+  description = "Domaine de l'application web (web/). Décision D1 : app.gitfacet.com, la landing site/ étant sur www.gitfacet.com (infra/envs/site)."
   type        = string
-  default     = "gitfacet.com"
+  default     = "app.gitfacet.com"
 }
 
 variable "gateway_domain" {

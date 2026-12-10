@@ -4,12 +4,12 @@ variable "environment_id" {
 }
 
 variable "gateway_image" {
-  description = "Image de la passerelle, de préférence par empreinte (ghcr.io/eltonio450/gitfacet-gateway-saas@sha256:…)."
+  description = "Image de la passerelle, de préférence par empreinte (ghcr.io/gitfacet/gitfacet-gateway-saas@sha256:…)."
   type        = string
 }
 
 variable "web_image" {
-  description = "Image du site, construite depuis web/Dockerfile (ghcr.io/eltonio450/gitfacet-web@sha256:…)."
+  description = "Image du site, construite depuis web/Dockerfile (ghcr.io/gitfacet/gitfacet-web@sha256:…)."
   type        = string
 }
 
