@@ -3,10 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useSignIn, useSignUp } from "@clerk/nextjs";
+import { useSession, useSignIn, useSignUp } from "@clerk/nextjs";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AuthShell, Divider, Field, FormError, GoogleIcon } from "@/components/auth/ui";
+import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { clerkMessage, safeRedirect } from "@/lib/auth-redirect";
 
 type Step = "details" | "code";
@@ -18,6 +19,7 @@ type Step = "details" | "code";
 export function SignUpForm() {
   const { signUp } = useSignUp();
   const { signIn } = useSignIn();
+  const { session } = useSession();
   const router = useRouter();
   const params = useSearchParams();
   const origin = typeof window === "undefined" ? "http://localhost" : window.location.origin;
@@ -41,9 +43,17 @@ export function SignUpForm() {
     else router.push(url);
   };
 
+  // Set once our own sign-in activates the session, so the "already signed in" screen below
+  // doesn't flash while we navigate away.
+  const finishing = useRef(false);
+
   async function finish() {
+    finishing.current = true;
     const { error } = await signUp.finalize({ navigate });
-    if (error) setError(clerkMessage(error));
+    if (error) {
+      finishing.current = false;
+      setError(clerkMessage(error));
+    }
   }
 
   // An invitation for someone who already has an account: accept it by signing in with the ticket.
@@ -134,6 +144,9 @@ export function SignUpForm() {
       </AuthShell>
     );
   }
+
+  // Already signed in and not accepting an invitation: continue or sign out, not a new account.
+  if (session && !ticket && !finishing.current) return <SignedInNotice target={target} />;
 
   if (step === "code") {
     return (

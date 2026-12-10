@@ -1,18 +1,20 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useSignIn } from "@clerk/nextjs";
+import { useSession, useSignIn } from "@clerk/nextjs";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AuthShell, Divider, Field, FormError, GoogleIcon } from "@/components/auth/ui";
+import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { clerkMessage, safeRedirect } from "@/lib/auth-redirect";
 
 type Step = "credentials" | "code";
 
 export function SignInForm() {
   const { signIn } = useSignIn();
+  const { session } = useSession();
   const router = useRouter();
   const params = useSearchParams();
   const origin = typeof window === "undefined" ? "http://localhost" : window.location.origin;
@@ -25,7 +27,12 @@ export function SignInForm() {
   const [busy, setBusy] = useState<null | "password" | "google" | "code">(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Set once our own sign-in activates the session, so the "already signed in" screen below
+  // doesn't flash while we navigate away.
+  const finishing = useRef(false);
+
   async function finish() {
+    finishing.current = true;
     const { error } = await signIn.finalize({
       navigate: async ({ decorateUrl }) => {
         const url = decorateUrl(target);
@@ -33,7 +40,10 @@ export function SignInForm() {
         else router.push(url);
       },
     });
-    if (error) setError(clerkMessage(error));
+    if (error) {
+      finishing.current = false;
+      setError(clerkMessage(error));
+    }
   }
 
   // After the first factor, either we're done or Clerk wants a one-time code
@@ -85,6 +95,10 @@ export function SignInForm() {
   }
 
   const signUpHref = params.get("redirect_url") ? `/sign-up?redirect_url=${encodeURIComponent(params.get("redirect_url")!)}` : "/sign-up";
+
+  // A session is already in this browser (possibly another account, or one Clerk still holds as
+  // pending): offer to continue or sign out instead of a form Clerk would reject.
+  if (session && !finishing.current) return <SignedInNotice target={target} />;
 
   if (step === "code") {
     return (
