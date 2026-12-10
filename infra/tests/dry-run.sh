@@ -4,8 +4,14 @@
 #
 # Dépendances : python3, jq, curl, tofu (ou TOFU=<chemin>).
 # Étapes 1 à 6 : voir docs/design/opus-infra-package.md §9.
-# Étape 8 : validité des racines (dont envs/site) et domaines par défaut (D1).
-# Étape 9 : tests/e2e/smoke-site.sh contre une fausse landing Python locale (cas passant et refus).
+# Étape 6 : modules dns et site-edge contre le faux Cloudflare (création, plan vide, mise à jour,
+# suppression, refus avant tout appel).
+# Étape 8 : validité des racines (dont envs/site) et domaines par défaut.
+# Étape 9 : tests/e2e/smoke-site.sh contre une fausse landing Python locale (cas passant et refus,
+# redirection www).
+# Step 10: Cloudflare invariants of the workflows and scripts (no GoDaddy left).
+# Step 11: migration of the envs/site state from GoDaddy (Mastercard/restapi) to Cloudflare:
+# removed { destroy = false } forgets the two GoDaddy records without any outgoing request.
 # Étape 7 (migrations Postgres) : déléguée à web/scripts/test-migrations.sh, propriété du lot
 # web (web/db/migrate.mjs, embarqué dans l'image web/Dockerfile). Lancée si le script existe et
 # que DRY_RUN_SKIP_DOCKER ne vaut pas 1 ; sinon sautée avec une annonce.
@@ -29,6 +35,12 @@ done
 # Les scripts ne doivent ni masquer ni écrire dans $GITHUB_ENV pendant l'essai.
 unset GITHUB_ACTIONS GITHUB_ENV
 export TF_IN_AUTOMATION=1 TF_INPUT=0
+# One provider download per run (cloudflare/cloudflare weighs ~100 MB), shared by every init.
+export TF_PLUGIN_CACHE_DIR=${TF_PLUGIN_CACHE_DIR:-$work/plugin-cache}
+mkdir -p "$TF_PLUGIN_CACHE_DIR"
+# Never let a real GoDaddy or Cloudflare credential reach the dry run.
+unset GODADDY_API_TOKEN TF_VAR_godaddy_api_token CLOUDFLARE_API_TOKEN TF_VAR_cloudflare_api_token \
+  CLOUDFLARE_ZONE_ID TF_VAR_cloudflare_zone_id
 
 python3 "$root/infra/tests/mock-apis.py" serve "$work/mock" "$work/ready.json" &
 mock_pid=$!
@@ -38,9 +50,13 @@ calls=$work/mock/calls.jsonl
 
 export RAILWAY_API_TOKEN=dry-run RAILWAY_WORKSPACE_ID=ws-dry-run
 RAILWAY_GRAPHQL_ENDPOINT=$(jq -r .railway "$work/ready.json")
-GODADDY_API_URL=$(jq -r .godaddy "$work/ready.json")
+CLOUDFLARE_API_URL=$(jq -r .cloudflare "$work/ready.json")
 CLERK_API_URL=$(jq -r .clerk "$work/ready.json")
-export RAILWAY_GRAPHQL_ENDPOINT GODADDY_API_URL CLERK_API_URL
+EGRESS_PROXY=$(jq -r .egress "$work/ready.json")
+export RAILWAY_GRAPHQL_ENDPOINT CLERK_API_URL
+# Dummy Cloudflare token: the provider only accepts [A-Za-z0-9_-] (40 characters for a real one).
+cf_token=dry-run-token-0000000000000000000000000000
+cf_zone_id=0123456789abcdef0123456789abcdef
 
 passed=0 failed=0
 ok() { echo "OK     $*"; passed=$((passed + 1)); }
@@ -113,53 +129,82 @@ OAUTH_APPLICATION_ID=oa_dryrun_private "$ensure" 2>/dev/null || rc=$?
 check "client non public détecté : code 1 (rc=$rc)" test "$rc" = 1
 
 # ---------------------------------------------------------------- 6. module dns
-echo "== 6. module dns contre le faux GoDaddy"
+echo "== 6. modules dns et site-edge contre le faux Cloudflare"
 fx=$work/dns-fixture
 mkdir -p "$fx"
-sed "s#\"../../modules/dns\"#\"$root/infra/modules/dns\"#" "$root/infra/tests/dns-fixture/main.tf" >"$fx/main.tf"
+sed "s#\"../../modules/#\"$root/infra/modules/#" "$root/infra/tests/dns-fixture/main.tf" >"$fx/main.tf"
 cp "$root/infra/tests/dns-fixture/.terraform.lock.hcl" "$fx/"
-export TF_VAR_godaddy_uri=$GODADDY_API_URL
+export TF_VAR_cloudflare_api_url=$CLOUDFLARE_API_URL
 tf() { "$tofu_bin" -chdir="$fx" "$@" -no-color >>"$work/tofu.log" 2>&1; }
+cf_count() { # <n> <méthode> <suffixe de chemin, regex> : appels Cloudflare notés après la ligne <n>
+  count_since "$1" ".service == \"cloudflare\" and .method == \"$2\" and (.path | test(\"$3\")) and ((.query // \"\") | test(\"dry_run=true\") | not)"
+}
 records() { # <valeur TXT> -> fichier de variables
-  jq -n --arg txt "$1" '{records: {
-    "app-route":  {name: "app", type: "CNAME", data: "abc123.up.railway.app"},
-    "app-verify": {name: "_railway-verify.app", type: "TXT", data: $txt}
+  jq -n --arg txt "$1" '{manage_edge: true, records: {
+    "apex-route":  {name: "@", type: "CNAME", data: "abc123.up.railway.app"},
+    "apex-verify": {name: "_railway-verify", type: "TXT", data: $txt},
+    "www":         {name: "www", type: "AAAA", data: "100::", proxied: true},
+    "app-route":   {name: "app", type: "CNAME", data: "def456.up.railway.app", ttl: 300}
   }}' >"$fx/records.tfvars.json"
 }
 records "railway-verify=v1"
 check "tofu init" tf init -input=false
 n=$(ncalls)
 check "tofu apply" tf apply -auto-approve -var-file=records.tfvars.json
-check "deux enregistrements créés (POST)" test "$(count_since "$n" '.service == "godaddy" and .method == "POST"')" = 2
+check "quatre enregistrements créés (POST dns_records)" test "$(cf_count "$n" POST '/dns_records$')" = 4
+check "CNAME sur @ accepté, envoyé sous le nom de la zone" test "$(since "$n" | jq -s '[.[] | select(.service == "cloudflare" and .method == "POST" and .body.type == "CNAME" and .body.name == "dryrun.test")] | length')" = 1
+check "TXT non proxifié, sans guillemets" test "$(since "$n" | jq -s '[.[] | select(.body.type == "TXT" and .body.proxied == false and .body.content == "railway-verify=v1" and .body.name == "_railway-verify.dryrun.test")] | length')" = 1
+check "www : AAAA 100:: proxifié, ttl automatique" test "$(since "$n" | jq -s '[.[] | select(.body.type == "AAAA" and .body.content == "100::" and .body.proxied == true and .body.ttl == 1 and .body.name == "www.dryrun.test")] | length')" = 1
+check "app : DNS seul, ttl 300 conservé" test "$(since "$n" | jq -s '[.[] | select(.body.name == "app.dryrun.test" and .body.proxied == false and .body.ttl == 300)] | length')" = 1
+check "règle de redirection créée (POST rulesets)" test "$(cf_count "$n" POST '/rulesets$')" = 1
+redirect_rule_ok() {
+  since "$n" | jq -se '[.[] | select(.service == "cloudflare" and .method == "POST" and (.path | endswith("/rulesets")) and .query == "")][0].body
+    | .kind == "zone" and .phase == "http_request_dynamic_redirect"
+      and (.rules | length) == 1
+      and .rules[0].action == "redirect"
+      and .rules[0].expression == "(http.host eq \"www.dryrun.test\")"
+      and .rules[0].action_parameters.from_value.status_code == 301
+      and .rules[0].action_parameters.from_value.preserve_query_string == true
+      and .rules[0].action_parameters.from_value.target_url.expression == "concat(\"https://dryrun.test\", http.request.uri.path)"' >/dev/null
+}
+check "règle : www -> https://<zone> en 301, chemin et paramètres conservés" redirect_rule_ok
+zone_settings_ok() {
+  since "$n" | jq -se '[.[] | select(.service == "cloudflare" and .method == "PATCH" and (.path | test("/settings/")))]
+    | map({key: (.path | split("/") | last), value: .body.value}) | from_entries
+    == {"ssl": "strict", "always_use_https": "on", "min_tls_version": "1.2"}' >/dev/null
+}
+check "réglages de zone : ssl strict, HTTPS forcé, TLS 1.2 minimum" zone_settings_ok
 rc=0
 tf plan -detailed-exitcode -var-file=records.tfvars.json || rc=$?
 check "plan sans changement : code 0 (rc=$rc)" test "$rc" = 0
-records "railway-verify=v2"
+records '"railway-verify=v2"'
 n=$(ncalls)
-check "tofu apply après changement de valeur" tf apply -auto-approve -var-file=records.tfvars.json
-check "changement de valeur : un PUT" test "$(count_since "$n" '.service == "godaddy" and .method == "PUT"')" = 1
+check "tofu apply après changement de valeur (TXT entre guillemets)" tf apply -auto-approve -var-file=records.tfvars.json
+check "changement de valeur : une seule mise à jour" test "$(($(cf_count "$n" PUT '/dns_records/') + $(cf_count "$n" PATCH '/dns_records/')))" = 1
+check "changement de valeur : aucune création ni suppression" test "$(($(cf_count "$n" POST '/dns_records') + $(cf_count "$n" DELETE '/dns_records/')))" = 0
+check "guillemets du TXT retirés" test "$(since "$n" | jq -s '[.[] | select(.body.type == "TXT" and .body.content == "railway-verify=v2")] | length')" = 1
+rc=0
+tf plan -detailed-exitcode -var-file=records.tfvars.json || rc=$?
+check "plan sans changement après mise à jour : code 0 (rc=$rc)" test "$rc" = 0
 n=$(ncalls)
 check "tofu destroy" tf destroy -auto-approve -var-file=records.tfvars.json
-check "destruction : deux DELETE" test "$(count_since "$n" '.service == "godaddy" and .method == "DELETE"')" = 2
+check "destruction : quatre DELETE dns_records" test "$(cf_count "$n" DELETE '/dns_records/')" = 4
+check "destruction : un DELETE rulesets" test "$(cf_count "$n" DELETE '/rulesets/')" = 1
 
 check "espace de travail vide pour les refus" tf workspace new refus
-jq -n '{records: {root: {name: "@", type: "CNAME", data: "abc.up.railway.app"}}}' >"$fx/cname-root.tfvars.json"
-jq -n '{records: {short: {name: "x", type: "TXT", data: "y", ttl: 300}}}' >"$fx/ttl-300.tfvars.json"
-for bad in cname-root ttl-300; do
+jq -n '{records: {verify: {name: "_railway-verify", type: "TXT", data: "x", proxied: true}}}' >"$fx/txt-proxied.tfvars.json"
+jq -n '{records: {short: {name: "x", type: "TXT", data: "y", ttl: 30}}}' >"$fx/ttl-30.tfvars.json"
+jq -n '{zone_id: "not-a-zone-id", records: {a: {name: "a", type: "A", data: "192.0.2.1"}}}' >"$fx/bad-zone-id.tfvars.json"
+for bad in txt-proxied ttl-30 bad-zone-id; do
   n=$(ncalls)
   rc=0
   tf plan -var-file="$bad.tfvars.json" || rc=$?
   check "$bad : plan refusé (rc=$rc)" test "$rc" != 0
-  check "$bad : aucun appel à GoDaddy" test "$(ncalls)" = "$n"
+  check "$bad : aucun appel à Cloudflare" test "$(ncalls)" = "$n"
 done
-check "message D1 affiché" grep -q 'GoDaddy v3 refuse un CNAME à la racine' "$work/tofu.log"
-
-curl -fsS -o /dev/null -X POST -H 'Authorization: Bearer dry-run' -H 'Content-Type: application/json' \
-  --data '{"name":"@","type":"A","data":"203.0.113.10","ttl":600}' "$GODADDY_API_URL/zones/dryrun.test/dns-records"
-rc=0
-GODADDY_API_TOKEN=dry-run "$root/infra/scripts/godaddy-dns-audit.sh" dryrun.test >"$work/audit.log" 2>&1 || rc=$?
-check "audit : A préexistant sur @ signalé, code 2 (rc=$rc)" test "$rc" = 2
-check "audit : commande tofu import proposée" grep -q 'tofu import' "$work/audit.log"
+check "message « TXT non proxifiable » affiché" grep -q 'Cloudflare only proxies A, AAAA and CNAME records' "$work/tofu.log"
+check "message ttl affiché" grep -q 'Cloudflare requires ttl = 1 (automatic) or 60 <= ttl <= 86400' "$work/tofu.log"
+unset TF_VAR_cloudflare_api_url
 
 # ---------------------------------------------------------------- 0. portabilité curl
 echo "== 0. portabilité des scripts curl (pas de -H @<(...))"
@@ -214,18 +259,46 @@ sys.exit(0 if m and m.group(1) == "app.gitfacet.com" else 1)
 PY
 }
 check "prod : web_domain par défaut = app.gitfacet.com" prod_web_domain_is_app
-site_domain_is_www() {
-  grep -Eq '^[[:space:]]*default[[:space:]]*=[[:space:]]*"www\.gitfacet\.com"' "$root/infra/envs/site/variables.tf"
+site_domain_is_apex() {
+  python3 - "$root/infra/envs/site/variables.tf" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'variable "site_domain" \{.*?default\s*=\s*"([^"]*)"', text, re.S)
+sys.exit(0 if m and m.group(1) == "gitfacet.com" else 1)
+PY
 }
-check "site : site_domain par défaut = www.gitfacet.com" site_domain_is_www
+check "site : site_domain par défaut = gitfacet.com (apex)" site_domain_is_apex
+site_records_ok() {
+  python3 - "$root/infra/envs/site/main.tf" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+def block(key):
+    m = re.search(key + r' = \{(.*?)\n    \}', text, re.S)
+    return m.group(1) if m else ""
+www, route, verify = block("landing-www"), block("landing-route"), block("landing-verify")
+ok = ('data    = "100::"' in www and 'proxied = true' in www and 'type    = "AAAA"' in www
+      and '"CNAME"' in route and 'proxied' not in route and '"TXT"' in verify and 'proxied' not in verify
+      and 'module "edge"' in text and 'canonical_host = var.site_domain' in text)
+sys.exit(0 if ok else 1)
+PY
+}
+check "site : apex CNAME et TXT en DNS seul, www AAAA 100:: proxifié, module edge appelé" site_records_ok
+no_proxied_outside_site() {
+  ! grep -rn 'proxied[[:space:]]*=[[:space:]]*true' "$root/infra/envs/oss-demo" "$root/infra/envs/staging" \
+    "$root/infra/envs/prod" "$root/infra/modules/railway"
+}
+check "oss-demo, staging, prod : aucun enregistrement proxifié (git push/clone > 100 Mo)" no_proxied_outside_site
 
 # ---------------------------------------------------------------- 9. smoke-site.sh hors ligne
 echo "== 9. tests/e2e/smoke-site.sh contre une fausse landing locale"
 cat >"$work/fake-site.py" <<'PY'
-# Fausse landing : <mode> <fichier de port>. Modes : ok, asset404, nocsp.
+# Fausse landing : <mode> <fichier de port> [cible]. Modes : ok, asset404, nocsp ; redirect
+# modes (what Cloudflare answers on www), towards <cible>: redirect (301, path and query kept),
+# redirect302 (302), redirect-dropquery (301, query string lost).
 import http.server, os, sys
 
 MODE, PORT_FILE = sys.argv[1], sys.argv[2]
+TARGET = sys.argv[3] if len(sys.argv) > 3 else ""
 PAGE = (b'<!DOCTYPE html><html><head><link rel="stylesheet" href="/_astro/index.abc123.css">'
         b'</head><body><h1>GitFacet</h1><p>Coding agent as company brain</p></body></html>')
 
@@ -243,8 +316,20 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def redirect(self, code, location):
+        self.send_response(code)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
-        if self.path == "/healthz":
+        if MODE == "redirect":
+            self.redirect(301, TARGET + self.path)
+        elif MODE == "redirect302":
+            self.redirect(302, TARGET + self.path)
+        elif MODE == "redirect-dropquery":
+            self.redirect(301, TARGET + self.path.split("?", 1)[0])
+        elif self.path == "/healthz":
             self.send(200, b"ok\n", "text/plain")
         elif self.path == "/":
             self.send(200, PAGE, "text/html")
@@ -259,23 +344,41 @@ with open(PORT_FILE + ".tmp", "w") as f:
 os.replace(PORT_FILE + ".tmp", PORT_FILE)
 srv.serve_forever()
 PY
-smoke_site() { # <mode> : lance la fausse landing, puis smoke-site.sh contre elle ; rend son code
-  local mode=$1 port_file=$work/fake-site-$1.port pid port rc=0
-  python3 -I "$work/fake-site.py" "$mode" "$port_file" &
-  pid=$!
-  for _ in $(seq 1 50); do [[ -s $port_file ]] && break; sleep 0.1; done
-  port=$(cat "$port_file" 2>/dev/null || true)
-  if [[ -z $port ]]; then
-    kill "$pid" 2>/dev/null || true
-    return 99
+start_fake() { # <mode> <fichier de port> [cible] : lance un faux serveur ; pid dans fake_pid, port dans fake_port
+  python3 -I "$work/fake-site.py" "$@" &
+  fake_pid=$!
+  fake_port=''
+  for _ in $(seq 1 50); do [[ -s $2 ]] && break; sleep 0.1; done
+  fake_port=$(cat "$2" 2>/dev/null || true)
+  [[ -n $fake_port ]]
+}
+stop_fake() { # <pid>
+  kill "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+}
+smoke_site() { # <mode> [mode de redirection] : fausse landing (+ faux www), puis smoke-site.sh ; rend son code
+  local mode=$1 redirect=${2:-} log site_pid www_pid='' site_port rc=0
+  log=$work/smoke-site-$mode${redirect:+-$redirect}.log
+  start_fake "$mode" "$work/fake-$mode-${redirect:-none}.port" || return 99
+  site_pid=$fake_pid site_port=$fake_port
+  if [[ -n $redirect ]]; then
+    if ! start_fake "$redirect" "$work/fake-www-$redirect.port" "http://127.0.0.1:$site_port"; then
+      stop_fake "$site_pid"
+      return 99
+    fi
+    www_pid=$fake_pid
+    SITE_REDIRECT_FROM=http://127.0.0.1:$fake_port SMOKE_RETRIES=3 SMOKE_SLEEP=0 \
+      bash "$root/tests/e2e/smoke-site.sh" "http://127.0.0.1:$site_port" >"$log" 2>&1 || rc=$?
+  else
+    env -u SITE_REDIRECT_FROM SMOKE_RETRIES=3 SMOKE_SLEEP=0 \
+      bash "$root/tests/e2e/smoke-site.sh" "http://127.0.0.1:$site_port" >"$log" 2>&1 || rc=$?
   fi
-  SMOKE_RETRIES=3 SMOKE_SLEEP=0 bash "$root/tests/e2e/smoke-site.sh" "http://127.0.0.1:$port" \
-    >"$work/smoke-site-$mode.log" 2>&1 || rc=$?
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  [[ -z $www_pid ]] || stop_fake "$www_pid"
+  stop_fake "$site_pid"
   return "$rc"
 }
 check "smoke-site.sh : fausse landing conforme acceptée" smoke_site ok
+check "smoke-site.sh : URL locale, redirection www sautée" grep -q 'SAUTÉ  redirection www' "$work/smoke-site-ok.log"
 rc=0
 smoke_site asset404 || rc=$?
 check "smoke-site.sh : asset /_astro/ en 404 refusé, code 1 (rc=$rc)" test "$rc" = 1
@@ -284,50 +387,190 @@ rc=0
 smoke_site nocsp || rc=$?
 check "smoke-site.sh : CSP absente refusée, code 1 (rc=$rc)" test "$rc" = 1
 check "smoke-site.sh : l'échec nomme la CSP" grep -q 'Content-Security-Policy absent' "$work/smoke-site-nocsp.log"
-
-# ---------------------------------------------------------------- 10. CNAME parking GoDaddy sur www
-echo "== 10. godaddy-clear-default-www.sh (CNAME par défaut GoDaddy sur www)"
-gd_clear=$root/infra/scripts/godaddy-clear-default-www.sh
-printf 'Authorization: Bearer dry-run\n' >"$work/gd-hdr"
-chmod 600 "$work/gd-hdr"
-gd_post_www() { # <zone> <data>
-  curl -fsS -o /dev/null -X POST -H "@$work/gd-hdr" -H 'Content-Type: application/json' \
-    --data "{\"name\":\"www\",\"type\":\"CNAME\",\"data\":\"$2\",\"ttl\":3600}" \
-    "$GODADDY_API_URL/zones/$1/dns-records"
+check "smoke-site.sh : redirection www 301 (chemin et paramètres conservés) acceptée" smoke_site ok redirect
+check "smoke-site.sh : redirection vérifiée sur / et /healthz?smoke=1" \
+  test "$(grep -c ' : 301 -> http://127.0.0.1:' "$work/smoke-site-ok-redirect.log")" = 2
+rc=0
+smoke_site ok redirect302 || rc=$?
+check "smoke-site.sh : redirection 302 refusée, code 1 (rc=$rc)" test "$rc" = 1
+rc=0
+smoke_site ok redirect-dropquery || rc=$?
+check "smoke-site.sh : paramètres perdus par la redirection refusés, code 1 (rc=$rc)" test "$rc" = 1
+# shellcheck disable=SC2016 # literal ${…} searched or evaluated in a child shell
+smoke_site_defaults() {
+  grep -Fxq 'base=${1:-https://gitfacet.com}' "$root/tests/e2e/smoke-site.sh" &&
+    grep -Fq 'redirect_from=${SITE_REDIRECT_FROM-https://www.gitfacet.com}' "$root/tests/e2e/smoke-site.sh"
 }
-gd_www_count() { # <zone>
-  curl -fsS -H "@$work/gd-hdr" -H 'Accept: application/json' \
-    "$GODADDY_API_URL/zones/$1/dns-records?type=CNAME&name=www&pageSize=100" | jq '.items | length'
+check "smoke-site.sh : défaut https://gitfacet.com, redirection depuis https://www.gitfacet.com" smoke_site_defaults
+
+# ---------------------------------------------------------------- 10. Cloudflare invariants
+echo "== 10. workflows and scripts: Cloudflare only, no GoDaddy left"
+wf=$root/.github/workflows
+no_godaddy_left() {
+  [[ ! -e $root/infra/scripts/godaddy-clear-default-www.sh && ! -e $root/infra/scripts/godaddy-dns-audit.sh ]] &&
+    ! grep -rniE 'godaddy' "$wf" "$root/infra/scripts" "$root/infra/modules" "$root/infra/tests/dns-fixture"
 }
-gd_post_www exemple.test '@'
-n=$(ncalls)
-rc=0
-GODADDY_API_TOKEN=dry-run "$gd_clear" exemple.test >"$work/gd-clear-at.log" 2>&1 || rc=$?
-check "www -> @ : code 0 (rc=$rc)" test "$rc" = 0
-check "www -> @ : un DELETE envoyé" test "$(count_since "$n" '.service == "godaddy" and .method == "DELETE"')" = 1
-check "www -> @ : zone vidée" test "$(gd_www_count exemple.test)" = 0
+check "aucune référence GoDaddy dans les workflows, scripts, modules et la racine de test" no_godaddy_left
+# shellcheck disable=SC2016 # literal ${…} searched or evaluated in a child shell
+cloudflare_env_ok() { # <workflow> : secret et variable Cloudflare tirés de secrets.* et vars.*, autant de l'un que de l'autre
+  local f=$1 tok zone any_tok any_zone
+  tok=$(grep -c '^ *CLOUDFLARE_API_TOKEN: \${{ secrets\.CLOUDFLARE_API_TOKEN }}$' "$f" || true)
+  zone=$(grep -c '^ *CLOUDFLARE_ZONE_ID: \${{ vars\.CLOUDFLARE_ZONE_ID }}$' "$f" || true)
+  any_tok=$(grep -c 'CLOUDFLARE_API_TOKEN:' "$f" || true)
+  any_zone=$(grep -c 'CLOUDFLARE_ZONE_ID:' "$f" || true)
+  [[ $tok -ge 1 && $tok == "$zone" && $tok == "$any_tok" && $zone == "$any_zone" ]]
+}
+check "infra-ci.yml : CLOUDFLARE_API_TOKEN (secret) et CLOUDFLARE_ZONE_ID (variable) à chaque job tofu" cloudflare_env_ok "$wf/infra-ci.yml"
+check "cd-saas.yml : CLOUDFLARE_API_TOKEN (secret) et CLOUDFLARE_ZONE_ID (variable) à chaque job tofu" cloudflare_env_ok "$wf/cd-saas.yml"
+# shellcheck disable=SC2016 # literal ${…} searched or evaluated in a child shell
+tofu_env_maps_cloudflare() {
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" CLOUDFLARE_API_TOKEN=tok-dry-run CLOUDFLARE_ZONE_ID=zone-dry-run \
+    GODADDY_API_TOKEN=must-not-be-used bash -c '
+      source "$1"
+      [[ $TF_VAR_cloudflare_api_token == tok-dry-run && $TF_VAR_cloudflare_zone_id == zone-dry-run && -z ${TF_VAR_godaddy_api_token:-} ]]
+    ' _ "$root/infra/scripts/tofu-env.sh"
+}
+check "tofu-env.sh : CLOUDFLARE_API_TOKEN et CLOUDFLARE_ZONE_ID traduits, GODADDY_API_TOKEN ignoré" tofu_env_maps_cloudflare
+cd_site_apex_default() {
+  [[ $(grep -c 'SITE_PUBLIC_URL:-https://gitfacet.com}' "$wf/cd-site.yml") == 2 ]] &&
+    ! grep -q 'SITE_PUBLIC_URL:-https://www\.' "$wf/cd-site.yml" &&
+    grep -q 'railway-domain-status.sh .*--wait 1800' "$wf/cd-site.yml"
+}
+check "cd-site.yml : SITE_PUBLIC_URL par défaut https://gitfacet.com, attente du domaine conservée" cd_site_apex_default
+workflows_pinned() {
+  local f
+  for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml" "$wf/cd-site.yml"; do
+    ! grep -E '^\s*-?\s*uses:' "$f" | grep -vE 'uses: [^@]+@[0-9a-f]{40}( |$)' || return 1
+    [[ $(grep -c 'uses: actions/checkout@' "$f") == $(grep -c 'persist-credentials: false' "$f") ]] || return 1
+  done
+}
+check "infra-ci, cd-saas, cd-site : actions épinglées sur 40 caractères, persist-credentials: false" workflows_pinned
+check "verify-public-export.sh : CLOUDFLARE_API_TOKEN interdit dans l'export public" \
+  grep -q 'CLOUDFLARE_API_TOKEN' "$root/tests/ci/verify-public-export.sh"
 
-gd_post_www exemple.test 'exemple.test.'
-n=$(ncalls)
-rc=0
-GODADDY_API_TOKEN=dry-run "$gd_clear" exemple.test >"$work/gd-clear-dot.log" 2>&1 || rc=$?
-check "www -> <zone>. : code 0 (rc=$rc)" test "$rc" = 0
-check "www -> <zone>. : un DELETE envoyé" test "$(count_since "$n" '.service == "godaddy" and .method == "DELETE"')" = 1
-check "www -> <zone>. : zone vidée" test "$(gd_www_count exemple.test)" = 0
+# ---------------------------------------------------------------- 11. GoDaddy -> Cloudflare state migration
+# The real envs/site root (only its pg backend is replaced by a local one) is planned against a
+# synthetic state holding exactly the two records created by Mastercard/restapi. Every request
+# for a non-local host goes through the egress sink of mock-apis.py (HTTPS_PROXY), which records
+# and refuses it: the checks below prove that no request left for GoDaddy (or anyone else).
+# The full apply would create the Railway project for real, so the apply is targeted at the
+# forgotten records: it is the step that rewrites the state.
+echo "== 11. migration de l'état envs/site : GoDaddy (restapi) -> Cloudflare, sans secret GoDaddy"
+mig=$work/site-migration
+mkdir -p "$mig"
+for f in "$root"/infra/envs/site/*.tf; do
+  [[ $(basename "$f") == backend.tf ]] && continue
+  sed "s#\"../../modules/#\"$root/infra/modules/#" "$f" >"$mig/$(basename "$f")"
+done
+cp "$root/infra/envs/site/.terraform.lock.hcl" "$mig/"
+printf 'terraform {\n  backend "local" {}\n}\n' >"$mig/backend_override.tf"
+python3 - "$mig/terraform.tfstate" <<'PY'
+# Synthetic envs/site state: module.dns.restapi_object.record["landing-route"] and
+# ["landing-verify"], as written by Mastercard/restapi 3.0.0 against the GoDaddy v3 API.
+import json, sys, uuid
 
-gd_post_www exemple.test 'landing.up.railway.app'
-n=$(ncalls)
-rc=0
-GODADDY_API_TOKEN=dry-run "$gd_clear" exemple.test >"$work/gd-clear-keep.log" 2>&1 || rc=$?
-check "www -> Railway : code 0 (rc=$rc)" test "$rc" = 0
-check "www -> Railway : aucun DELETE" test "$(count_since "$n" '.service == "godaddy" and .method == "DELETE"')" = 0
-check "www -> Railway : toujours présent" test "$(gd_www_count exemple.test)" = 1
+def inst(key, name, typ, data, rid):
+    zone = "/zones/gitfacet.com/dns-records"
+    return {"index_key": key, "schema_version": 0, "sensitive_attributes": [], "attributes": {
+        "api_data": {"data": data, "name": name, "recordId": rid, "ttl": "600", "type": typ},
+        "api_response": json.dumps({"recordId": rid, "name": name, "type": typ, "data": data, "ttl": 600}),
+        "create_method": None, "create_path": None, "create_response": None,
+        "data": json.dumps({"data": data, "name": name, "ttl": 600, "type": typ}, separators=(",", ":")),
+        "debug": None, "destroy_data": None, "destroy_method": "DELETE", "destroy_path": zone + "/{id}",
+        "force_new": None, "id": rid, "id_attribute": "recordId", "ignore_all_server_changes": None,
+        "ignore_changes_to": None, "ignore_server_additions": True, "object_id": None, "path": zone,
+        "query_string": None, "read_data": None, "read_method": None, "read_path": zone,
+        "read_search": {"query_string": f"type={typ}&name={name}&pageSize=100", "results_key": "items",
+                        "search_key": "recordId", "search_value": "{id}"},
+        "update_data": None, "update_method": "PUT", "update_path": zone + "/{id}"}}
+
+state = {"version": 4, "terraform_version": "1.13.11", "serial": 12, "lineage": str(uuid.uuid4()),
+         "outputs": {}, "check_results": None, "resources": [{
+             "module": "module.dns", "mode": "managed", "type": "restapi_object", "name": "record",
+             "provider": 'provider["registry.opentofu.org/mastercard/restapi"].godaddy',
+             "instances": [
+                 inst("landing-route", "www", "CNAME", "ab12cd34.up.railway.app", str(uuid.uuid4())),
+                 inst("landing-verify", "_railway-verify.www", "TXT", "railway-verify=0123abcd", str(uuid.uuid4())),
+             ]}]}
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(state, f, indent=2)
+PY
+cp "$mig/terraform.tfstate" "$work/site-migration.tfstate.orig"
+mtf() { # tofu in the migration copy: no GoDaddy secret, fake Cloudflare, egress sink as proxy
+  env -u GODADDY_API_TOKEN -u TF_VAR_godaddy_api_token \
+    TF_VAR_railway_token=dry-run TF_VAR_cloudflare_api_token=$cf_token TF_VAR_cloudflare_zone_id=$cf_zone_id \
+    TF_VAR_cloudflare_api_url="$CLOUDFLARE_API_URL" \
+    HTTPS_PROXY="$EGRESS_PROXY" HTTP_PROXY="$EGRESS_PROXY" https_proxy="$EGRESS_PROXY" http_proxy="$EGRESS_PROXY" \
+    NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
+    "$tofu_bin" -chdir="$mig" "$@" -no-color
+}
+egress_since() { count_since "$1" '.service == "egress"'; }
+# Providers are downloaded before the egress sink is in place.
+check "init de la copie de envs/site (backend local)" \
+  "$tofu_bin" -chdir="$mig" init -input=false -lockfile=readonly -no-color >>"$work/tofu.log" 2>&1
 
 n=$(ncalls)
 rc=0
-GODADDY_API_TOKEN=dry-run "$gd_clear" vide.test >"$work/gd-clear-empty.log" 2>&1 || rc=$?
-check "zone sans www : code 0 (rc=$rc)" test "$rc" = 0
-check "zone sans www : aucun DELETE" test "$(count_since "$n" '.service == "godaddy" and .method == "DELETE"')" = 0
+mtf plan -out=migration.plan >"$work/migration-plan.log" 2>&1 || rc=$?
+check "plan complet de envs/site sur l'état GoDaddy : code 0 (rc=$rc)" test "$rc" = 0
+mtf show -json migration.plan >"$work/migration-plan.json" 2>>"$work/tofu.log" || true
+forgets_ok() {
+  jq -e '[.resource_changes[] | select(.change.actions == ["forget"]) | .address] | sort
+    == ["module.dns.restapi_object.record[\"landing-route\"]", "module.dns.restapi_object.record[\"landing-verify\"]"]' \
+    "$work/migration-plan.json" >/dev/null
+}
+check "plan : exactement les deux enregistrements GoDaddy oubliés (forget)" forgets_ok
+check "plan : aucune destruction" jq -e '[.resource_changes[] | select(.change.actions | index("delete"))] | length == 0' "$work/migration-plan.json"
+check "plan : landing-route, landing-verify et landing-www créés chez Cloudflare" jq -e \
+  '[.resource_changes[] | select(.type == "cloudflare_dns_record" and .change.actions == ["create"]) | .index] | sort == ["landing-route", "landing-verify", "landing-www"]' \
+  "$work/migration-plan.json"
+check "plan : landing-www proxifié, les deux autres en DNS seul" jq -e \
+  '[.resource_changes[] | select(.type == "cloudflare_dns_record") | {key: .index, value: .change.after.proxied}] | from_entries
+   == {"landing-route": false, "landing-verify": false, "landing-www": true}' "$work/migration-plan.json"
+# Name and target of the apex CNAME come from Railway, unknown until apply.
+check "plan : apex en CNAME (cible Railway), www en AAAA 100::" jq -e \
+  '[.resource_changes[] | select(.type == "cloudflare_dns_record") | {key: .index, value: [.change.after.name, .change.after.type, .change.after.content]}] | from_entries
+   | .["landing-route"][1] == "CNAME" and .["landing-www"] == ["www.gitfacet.com", "AAAA", "100::"]' \
+  "$work/migration-plan.json"
+check "plan : domaine Railway de la landing = gitfacet.com" jq -e \
+  '[.resource_changes[] | select(.address == "railway_custom_domain.landing")][0].change.after.domain == "gitfacet.com"' \
+  "$work/migration-plan.json"
+check "plan : « 2 to forget » annoncé" grep -q '0 to destroy, 2 to forget' "$work/migration-plan.log"
+check "plan : aucune requête sortante (ni GoDaddy ni Railway)" test "$(egress_since "$n")" = 0
+check "plan : aucune requête vers api.godaddy.com" test "$(count_since "$n" '(.host // "") | test("godaddy")')" = 0
+
+n=$(ncalls)
+rc=0
+mtf apply -auto-approve -target=module.dns.restapi_object.record >"$work/migration-apply.log" 2>&1 || rc=$?
+check "apply ciblé sur les enregistrements GoDaddy : code 0 (rc=$rc)" test "$rc" = 0
+check "apply : « 2 forgotten »" grep -q '0 destroyed, 2 forgotten' "$work/migration-apply.log"
+check "apply : plus aucun restapi_object dans l'état" test "$(jq '[.resources[] | select(.type == "restapi_object")] | length' "$mig/terraform.tfstate")" = 0
+check "apply : aucune requête sortante" test "$(egress_since "$n")" = 0
+check "apply : aucun appel à un faux service non plus" test "$(ncalls)" = "$n"
+
+n=$(ncalls)
+rc=0
+mtf plan -out=after.plan >"$work/migration-after.log" 2>&1 || rc=$?
+check "plan après migration : code 0, plus rien à oublier (rc=$rc)" test "$rc" = 0
+no_forget_after() { ! grep -q 'to forget' "$work/migration-after.log"; }
+check "plan après migration : aucun forget" no_forget_after
+check "plan après migration : aucune requête sortante" test "$(egress_since "$n")" = 0
+
+# Negative control: without the restapi stub, OpenTofu refuses to plan the GoDaddy state. This is
+# why the stub stays until every state is migrated.
+cp "$work/site-migration.tfstate.orig" "$mig/terraform.tfstate"
+python3 - "$mig/providers.tf" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+s = re.sub(r'\n# Stub kept only.*\Z', '\n', s, flags=re.S)
+s = re.sub(r'\n *# Migration only.*\n *restapi *= *\{[^}]*\}\n', '\n', s)
+open(p, "w", encoding="utf-8").write(s)
+PY
+rc=0
+mtf plan >"$work/migration-nostub.log" 2>&1 || rc=$?
+check "témoin : sans le bouchon restapi, plan refusé (rc=$rc)" test "$rc" != 0
+check "témoin : « Provider configuration not present »" grep -q 'Provider configuration not present' "$work/migration-nostub.log"
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. migrations Postgres"

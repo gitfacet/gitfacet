@@ -3,17 +3,21 @@
 
     mock-apis.py serve <dossier> <fichier prêt>
 
-Démarre trois serveurs HTTP sur des ports libres de 127.0.0.1 :
+Démarre quatre serveurs HTTP sur des ports libres de 127.0.0.1 :
 
 - Railway (POST /graphql/v2) : projets, environnements, services, variables, volumes, accès
   réseau et domaines, en mémoire. Répond aux opérations nommées utilisées par
   create-tfstate-db.sh, railway-ids.sh et railway-domain-status.sh ; toute autre : `errors`.
-- GoDaddy v3 (/v3/domains/zones/{zone}/dns-records[/{recordId}]) : règles réelles (filtres,
-  pagination, ttl 600–86 400, pas de CNAME sur @, CNAME en double → 409, pas de lecture par
-  identifiant).
+- Cloudflare v4 (/client/v4/zones/{zone_id}…), the routes used by the cloudflare/cloudflare v5
+  provider: zone, dns_records (CRUD, names returned fully qualified, CNAME allowed on "@",
+  ttl 1 or 60–86 400, no proxied TXT, CNAME conflicts), settings/{ssl,always_use_https,
+  min_tls_version} and rulesets (create, read, update, delete, phase entrypoint). The zone
+  name is MOCK_CLOUDFLARE_ZONE (default dryrun.test).
 - Clerk (/v1/oauth_applications/{id}, /v1/sessions…) : PATCH de pkce_required et
   redirect_uris ; MOCK_CLERK_IGNORE_PKCE=1 (ou le fichier <dossier>/clerk_ignore_pkce)
   fait ignorer pkce_required.
+- Egress sink: a proxy for HTTPS_PROXY/HTTP_PROXY that records and refuses every request, so a
+  test can prove that no call left for a real service (GoDaddy, Railway…).
 
 Chaque appel est noté dans <dossier>/calls.jsonl (jamais l'en-tête Authorization). Les
 adresses sont écrites dans le fichier prêt (JSON). Bibliothèque standard seulement.
@@ -182,84 +186,217 @@ class Railway(Base):
             return self.reply(200, {"data": None, "errors": [{"message": str(e)}]})
 
 
-# --------------------------------------------------------------------------- GoDaddy v3
+# --------------------------------------------------------------------------- Cloudflare v4
 
-GODADDY = {}  # zone -> liste d'enregistrements
-GD_RE = re.compile(r"^/v3/domains/zones/([^/]+)/dns-records(?:/([^/]+))?$")
-GD_TYPES = {"A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "SOA", "CAA"}
+# Behaviour of the Cloudflare v4 API as used by the cloudflare/cloudflare v5 provider:
+# every answer is wrapped in {success, errors, messages, result}; DNS record names are
+# returned fully qualified; "@" means the zone apex (CNAME flattening is allowed there).
+CF_ZONE_ID_DEFAULT = "0123456789abcdef0123456789abcdef"
+CF_ZONES = {}  # zone id -> {"id", "name", "records": {id: rec}, "settings": {}, "rulesets": {}}
+CF_TYPES = {"A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"}
+CF_PROXIABLE = {"A", "AAAA", "CNAME"}
+CF_SETTINGS = {
+    "ssl": ("flexible", {"off", "flexible", "full", "strict"}),
+    "always_use_https": ("off", {"on", "off"}),
+    "min_tls_version": ("1.0", {"1.0", "1.1", "1.2", "1.3"}),
+}
+CF_RE = re.compile(r"^/client/v4/zones/([0-9a-f]{32})(/.*)?$")
+CF_TS = "2026-12-10T00:00:00.000000Z"
 
 
-def gd_validate(rec, zone_records, exclude_id=None):
-    for k in ("name", "type", "data", "ttl"):
-        if k not in rec:
-            return 422, {"code": "INVALID_BODY", "message": f"champ {k} obligatoire"}
-    if rec["type"] not in GD_TYPES:
-        return 422, {"code": "INVALID_BODY", "message": "type inconnu"}
-    if not isinstance(rec["ttl"], int) or not 600 <= rec["ttl"] <= 86400:
-        return 422, {"code": "INVALID_BODY", "message": "ttl doit être entre 600 et 86400"}
-    if rec["type"] == "CNAME" and rec["name"] == "@":
-        return 422, {"code": "INVALID_BODY", "message": "CNAME interdit à la racine"}
-    if rec["type"] == "CNAME":
-        for r in zone_records:
-            if r["recordId"] != exclude_id and r["name"] == rec["name"] and r["type"] == "CNAME":
-                return 409, {"code": "DUPLICATE_RECORD", "message": "CNAME déjà présent"}
+def cf_zone(zone_id):
+    """Zones are created on first use; their name comes from MOCK_CLOUDFLARE_ZONE or dryrun.test."""
+    z = CF_ZONES.get(zone_id)
+    if z is None:
+        z = {"id": zone_id, "name": os.environ.get("MOCK_CLOUDFLARE_ZONE", "dryrun.test"),
+             "records": {}, "settings": {k: v[0] for k, v in CF_SETTINGS.items()}, "rulesets": {}}
+        CF_ZONES[zone_id] = z
+    return z
+
+
+def cf_ok(result, status=200):
+    return status, {"success": True, "errors": [], "messages": [], "result": result}
+
+
+def cf_err(status, code, message):
+    return status, {"success": False, "errors": [{"code": code, "message": message}], "messages": [], "result": None}
+
+
+def cf_fqdn(name, zone):
+    name = name.rstrip(".").lower()
+    if name in ("@", zone):
+        return zone
+    return name if name.endswith("." + zone) else f"{name}.{zone}"
+
+
+def cf_record_check(z, body, exclude_id=None):
+    for k in ("name", "type", "content"):
+        if not body.get(k):
+            return cf_err(400, 9005, f"{k} is required")
+    if body["type"] not in CF_TYPES:
+        return cf_err(400, 1004, "DNS Validation Error: unsupported type")
+    ttl = body.get("ttl", 1)
+    if not isinstance(ttl, int) or not (ttl == 1 or 60 <= ttl <= 86400):
+        return cf_err(400, 9021, "Invalid TTL. Must be between 60 and 86400 seconds, or 1 for Automatic.")
+    if body.get("proxied") and body["type"] not in CF_PROXIABLE:
+        return cf_err(400, 9004, "This record type cannot be proxied.")
+    fqdn = cf_fqdn(body["name"], z["name"])
+    for r in z["records"].values():
+        if r["id"] == exclude_id or r["name"] != fqdn:
+            continue
+        if body["type"] == "CNAME" or r["type"] == "CNAME":
+            return cf_err(400, 81053, "An A, AAAA, or CNAME record with that host already exists.")
+        if r["type"] == body["type"] and r["content"] == body["content"]:
+            return cf_err(400, 81058, "An identical record already exists.")
     return None
 
 
-class GoDaddy(Base):
-    service = "godaddy"
+def cf_record_store(z, body, rid=None, old=None):
+    proxied = bool(body.get("proxied", False))
+    rec = {
+        "id": rid or uuid.uuid4().hex,
+        "name": cf_fqdn(body["name"], z["name"]),
+        "type": body["type"],
+        "content": body["content"],
+        "proxiable": body["type"] in CF_PROXIABLE,
+        "proxied": proxied,
+        # A proxied record always has an automatic TTL.
+        "ttl": 1 if proxied else body.get("ttl", 1),
+        "settings": body.get("settings") or {},
+        "meta": {},
+        "comment": body.get("comment"),
+        "tags": body.get("tags") or [],
+        "created_on": (old or {}).get("created_on", CF_TS),
+        "modified_on": CF_TS,
+    }
+    z["records"][rec["id"]] = rec
+    return rec
+
+
+def cf_ruleset_store(z, body, rid=None, old=None):
+    rules = []
+    for r in body.get("rules") or []:
+        r = dict(r)
+        r.setdefault("id", uuid.uuid4().hex)
+        r.setdefault("ref", r["id"])
+        r.setdefault("enabled", True)
+        r["version"] = "1"
+        r["last_updated"] = CF_TS
+        rules.append(r)
+    rs = {
+        "id": rid or uuid.uuid4().hex,
+        "name": body.get("name", (old or {}).get("name", "default")),
+        "description": body.get("description", (old or {}).get("description", "")),
+        "kind": body.get("kind", (old or {}).get("kind", "zone")),
+        "phase": body.get("phase", (old or {}).get("phase")),
+        "rules": rules,
+        "version": str(int((old or {}).get("version", "0")) + 1),
+        "last_updated": CF_TS,
+    }
+    z["rulesets"][rs["id"]] = rs
+    return rs
+
+
+def cloudflare_route(method, zone_id, sub, query, body):
+    z = cf_zone(zone_id)
+    parts = [p for p in (sub or "").split("/") if p]
+    if not parts:
+        if method == "GET":
+            return cf_ok({"id": z["id"], "name": z["name"], "status": "active", "paused": False,
+                          "type": "full", "plan": {"id": "free", "name": "Free Website"}})
+        return cf_err(405, 10000, "method not allowed")
+    if parts[0] == "dns_records":
+        if len(parts) == 1:
+            if method == "GET":
+                q = parse_qs(query)
+                items = [r for r in z["records"].values()
+                         if ("type" not in q or r["type"] == q["type"][0])
+                         and ("name" not in q or r["name"] == cf_fqdn(q["name"][0], z["name"]))]
+                return 200, {"success": True, "errors": [], "messages": [], "result": items,
+                             "result_info": {"page": 1, "per_page": 100, "count": len(items), "total_count": len(items)}}
+            if method == "POST":
+                err = cf_record_check(z, body or {})
+                return err or cf_ok(cf_record_store(z, body), 200)
+            return cf_err(405, 10000, "method not allowed")
+        cur = z["records"].get(parts[1])
+        if cur is None:
+            return cf_err(404, 81044, "Record does not exist.")
+        if method == "GET":
+            return cf_ok(cur)
+        if method in ("PUT", "PATCH"):
+            merged = body or {}
+            if method == "PATCH":
+                merged = {**cur, **merged}
+            err = cf_record_check(z, merged, exclude_id=cur["id"])
+            return err or cf_ok(cf_record_store(z, merged, rid=cur["id"], old=cur))
+        if method == "DELETE":
+            del z["records"][cur["id"]]
+            return cf_ok({"id": cur["id"]})
+        return cf_err(405, 10000, "method not allowed")
+    if parts[0] == "settings" and len(parts) == 2:
+        sid = parts[1]
+        if sid not in CF_SETTINGS:
+            return cf_err(404, 1003, f"Invalid setting {sid}")
+        if method == "PATCH":
+            value = (body or {}).get("value")
+            if value not in CF_SETTINGS[sid][1]:
+                return cf_err(400, 1007, f"Invalid value for zone setting {sid}")
+            z["settings"][sid] = value
+        elif method != "GET":
+            return cf_err(405, 10000, "method not allowed")
+        return cf_ok({"id": sid, "value": z["settings"][sid], "editable": True, "modified_on": CF_TS})
+    if parts[0] == "rulesets":
+        if len(parts) == 1:
+            if method == "GET":
+                return cf_ok([{k: v for k, v in rs.items() if k != "rules"} for rs in z["rulesets"].values()])
+            if method == "POST":
+                b = body or {}
+                if b.get("kind") == "zone" and any(
+                        rs["kind"] == "zone" and rs["phase"] == b.get("phase") for rs in z["rulesets"].values()):
+                    return cf_err(400, 20217, "A similar configuration with rules already exists and overwriting will have unintended consequences.")
+                if parse_qs(query).get("dry_run") == ["true"]:
+                    # The provider validates a new ruleset at plan time: answer without storing.
+                    return cf_ok(cf_ruleset_store({"rulesets": {}}, b))
+                return cf_ok(cf_ruleset_store(z, b))
+            return cf_err(405, 10000, "method not allowed")
+        if parts[1] == "phases" and len(parts) == 4 and parts[3] == "entrypoint":
+            cur = next((rs for rs in z["rulesets"].values() if rs["kind"] == "zone" and rs["phase"] == parts[2]), None)
+            if method == "GET":
+                return cf_ok(cur) if cur else cf_err(404, 10003, "Could not find entrypoint ruleset in the zone")
+            if method == "PUT":
+                return cf_ok(cf_ruleset_store(z, {**(body or {}), "kind": "zone", "phase": parts[2]},
+                                              rid=cur["id"] if cur else None, old=cur))
+            return cf_err(405, 10000, "method not allowed")
+        cur = z["rulesets"].get(parts[1])
+        if cur is None or len(parts) != 2:
+            return cf_err(404, 10003, "Could not find ruleset")
+        if method == "GET":
+            return cf_ok(cur)
+        if method == "PUT":
+            return cf_ok(cf_ruleset_store(z, {**(body or {}), "kind": cur["kind"], "phase": cur["phase"]},
+                                          rid=cur["id"], old=cur))
+        if method == "DELETE":
+            del z["rulesets"][cur["id"]]
+            return 204, None
+        return cf_err(405, 10000, "method not allowed")
+    return cf_err(404, 7003, "No route for that URI")
+
+
+class Cloudflare(Base):
+    service = "cloudflare"
 
     def route(self, method):
         u = urlsplit(self.path)
-        log_call({"service": "godaddy", "method": method, "path": u.path, "query": u.query})
+        body = self.body() if method in ("POST", "PUT", "PATCH") else None
+        log_call({"service": "cloudflare", "method": method, "path": u.path, "query": u.query, "body": body})
         if not self.authorized():
             return None
-        m = GD_RE.match(u.path)
+        m = CF_RE.match(u.path)
         if not m:
-            return self.reply(404, {"code": "NOT_FOUND"})
-        zone, rid = m.group(1), m.group(2)
+            return self.reply(*cf_err(404, 7003, "No route for that URI"))
         with LOCK:
-            recs = GODADDY.setdefault(zone, [])
-            if method == "GET":
-                if rid:  # pas de lecture par identifiant dans l'API réelle
-                    return self.reply(404, {"code": "NOT_FOUND"})
-                q = parse_qs(u.query)
-                items = [r for r in recs
-                         if ("type" not in q or r["type"] == q["type"][0])
-                         and ("name" not in q or r["name"] == q["name"][0])]
-                size = min(int(q.get("pageSize", ["20"])[0]), 100)
-                page = int(q.get("page", ["1"])[0])
-                chunk = items[(page - 1) * size: page * size]
-                links = [{"rel": "self", "href": u.path}]
-                if page * size < len(items):
-                    links.append({"rel": "next", "href": f"{u.path}?page={page + 1}&pageSize={size}"})
-                return self.reply(200, {"items": chunk, "links": links})
-            if method == "POST" and not rid:
-                rec = self.body() or {}
-                err = gd_validate(rec, recs)
-                if err:
-                    return self.reply(*err)
-                rec = {k: rec[k] for k in ("name", "type", "data", "ttl")}
-                rec["recordId"] = new_id()
-                recs.append(rec)
-                return self.reply(201, rec)
-            if method == "PUT" and rid:
-                cur = next((r for r in recs if r["recordId"] == rid), None)
-                if not cur:
-                    return self.reply(404, {"code": "NOT_FOUND"})
-                rec = self.body() or {}
-                err = gd_validate(rec, recs, exclude_id=rid)
-                if err:
-                    return self.reply(*err)
-                cur.update({k: rec[k] for k in ("name", "type", "data", "ttl")})
-                return self.reply(200, cur)
-            if method == "DELETE" and rid:
-                cur = next((r for r in recs if r["recordId"] == rid), None)
-                if not cur:
-                    return self.reply(404, {"code": "NOT_FOUND"})
-                recs.remove(cur)
-                return self.reply(204)
-        return self.reply(405, {"code": "METHOD_NOT_ALLOWED"})
+            status, payload = cloudflare_route(method, m.group(1), m.group(2), u.query, body)
+        return self.reply(status, payload)
 
     def do_GET(self):
         self.route("GET")
@@ -269,6 +406,9 @@ class GoDaddy(Base):
 
     def do_PUT(self):
         self.route("PUT")
+
+    def do_PATCH(self):
+        self.route("PATCH")
 
     def do_DELETE(self):
         self.route("DELETE")
@@ -333,6 +473,38 @@ class Clerk(Base):
         self.route("POST")
 
 
+# --------------------------------------------------------------------------- egress sink
+
+class Egress(Base):
+    """HTTP(S) proxy that refuses everything: set as HTTPS_PROXY/HTTP_PROXY, it records (and
+    blocks) any attempt to reach a real service, e.g. api.godaddy.com or backboard.railway.app."""
+    service = "egress"
+
+    def refuse(self, method):
+        target = self.path if method == "CONNECT" else (urlsplit(self.path).netloc or self.headers.get("Host", ""))
+        log_call({"service": "egress", "method": method, "host": target.split(":")[0], "target": target})
+        self.reply(403, {"message": "egress blocked by the dry run"})
+        self.close_connection = True
+
+    def do_CONNECT(self):
+        self.refuse("CONNECT")
+
+    def do_GET(self):
+        self.refuse("GET")
+
+    def do_POST(self):
+        self.refuse("POST")
+
+    def do_PUT(self):
+        self.refuse("PUT")
+
+    def do_PATCH(self):
+        self.refuse("PATCH")
+
+    def do_DELETE(self):
+        self.refuse("DELETE")
+
+
 # --------------------------------------------------------------------------- démarrage
 
 def serve(state_dir, ready_file):
@@ -341,14 +513,15 @@ def serve(state_dir, ready_file):
     os.makedirs(state_dir, exist_ok=True)
     open(os.path.join(state_dir, "calls.jsonl"), "a", encoding="utf-8").close()
     servers = {name: ThreadingHTTPServer(("127.0.0.1", 0), handler)
-               for name, handler in (("railway", Railway), ("godaddy", GoDaddy), ("clerk", Clerk))}
+               for name, handler in (("railway", Railway), ("cloudflare", Cloudflare), ("clerk", Clerk), ("egress", Egress))}
     for s in servers.values():
         threading.Thread(target=s.serve_forever, daemon=True).start()
     port = {k: s.server_address[1] for k, s in servers.items()}
     urls = {
         "railway": f"http://127.0.0.1:{port['railway']}/graphql/v2",
-        "godaddy": f"http://127.0.0.1:{port['godaddy']}/v3/domains",
+        "cloudflare": f"http://127.0.0.1:{port['cloudflare']}/client/v4",
         "clerk": f"http://127.0.0.1:{port['clerk']}",
+        "egress": f"http://127.0.0.1:{port['egress']}",
     }
     tmp = ready_file + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

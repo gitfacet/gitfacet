@@ -1,27 +1,28 @@
-# Enregistrements DNS par l'API GoDaddy v3 (jeton Bearer), au moyen du fournisseur REST
-# générique : l'API ne permet pas de lire un enregistrement par identifiant, la lecture passe
-# donc par la liste filtrée (read_search). Le bloc provider est dans la racine.
-resource "restapi_object" "record" {
-  provider     = restapi.godaddy
-  for_each     = var.records
-  path         = "/zones/${var.zone}/dns-records"
-  id_attribute = "recordId"
-  data = jsonencode({
-    name = each.value.name
-    type = each.value.type
-    data = each.value.data
-    ttl  = each.value.ttl
-  })
-  read_path = "/zones/${var.zone}/dns-records"
-  read_search = {
-    search_key   = "recordId"
-    search_value = "{id}"
-    results_key  = "items"
-    query_string = "type=${each.value.type}&name=${urlencode(each.value.name)}&pageSize=100"
+# DNS records in a Cloudflare zone (cloudflare/cloudflare v5). The provider block lives in the
+# calling root. CNAME flattening lets a CNAME sit on the zone apex ("@").
+locals {
+  records = {
+    for k, r in var.records : k => {
+      # The API returns fully qualified names: send them that way so that plans stay empty.
+      name = r.name == "@" || r.name == var.zone ? var.zone : (
+        endswith(r.name, ".${var.zone}") ? r.name : "${r.name}.${var.zone}"
+      )
+      type = r.type
+      # TXT values are sent without surrounding quotes, whether or not the caller added them.
+      content = r.type == "TXT" ? trimsuffix(trimprefix(r.data, "\""), "\"") : r.data
+      # A proxied record always has an automatic TTL on Cloudflare.
+      ttl     = r.proxied ? 1 : r.ttl
+      proxied = r.proxied
+    }
   }
-  update_method           = "PUT"
-  update_path             = "/zones/${var.zone}/dns-records/{id}"
-  destroy_method          = "DELETE"
-  destroy_path            = "/zones/${var.zone}/dns-records/{id}"
-  ignore_server_additions = true
+}
+
+resource "cloudflare_dns_record" "record" {
+  for_each = local.records
+  zone_id  = var.zone_id
+  name     = each.value.name
+  type     = each.value.type
+  content  = each.value.content
+  ttl      = each.value.ttl
+  proxied  = each.value.proxied
 }

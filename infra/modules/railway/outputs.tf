@@ -3,19 +3,17 @@ locals {
 }
 
 output "dns_records" {
-  description = "Enregistrements prêts pour le module dns : un CNAME (routage) et un TXT (preuve de propriété) par domaine."
+  description = "Records ready for the dns module: one CNAME (routing) and one TXT (ownership proof) per domain, DNS only with an automatic TTL."
   value = merge(
     { for k, d in local.domains : "${k}-route" => {
       name = d.host_label == "" ? "@" : d.host_label
       type = "CNAME"
       data = d.dns_record_value
-      ttl  = 600
     } },
     { for k, d in local.domains : "${k}-verify" => {
       name = d.verification_host_label
       type = "TXT"
       data = d.verification_record_value
-      ttl  = 600
     } },
   )
 }

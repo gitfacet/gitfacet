@@ -17,3 +17,7 @@ output "public_url" {
 output "dns_records" {
   value = module.dns.record_ids
 }
+
+output "redirect_ruleset_id" {
+  value = module.edge.ruleset_id
+}

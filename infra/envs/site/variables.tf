@@ -4,16 +4,21 @@ variable "railway_token" {
   sensitive   = true
 }
 
-variable "godaddy_api_token" {
-  description = "Jeton GoDaddy API v3 (secret GODADDY_API_TOKEN)."
+variable "cloudflare_api_token" {
+  description = "Cloudflare API token scoped to the zone (secret CLOUDFLARE_API_TOKEN)."
   type        = string
   sensitive   = true
 }
 
-variable "godaddy_api_url" {
-  description = "Base de l'API DNS GoDaddy v3."
+variable "cloudflare_api_url" {
+  description = "Base URL of the Cloudflare v4 API."
   type        = string
-  default     = "https://api.godaddy.com/v3/domains"
+  default     = "https://api.cloudflare.com/client/v4"
+}
+
+variable "cloudflare_zone_id" {
+  description = "Cloudflare zone identifier of gitfacet.com (repository variable CLOUDFLARE_ZONE_ID)."
+  type        = string
 }
 
 variable "workspace_id" {
@@ -29,7 +34,7 @@ variable "zone" {
 }
 
 variable "site_domain" {
-  description = "Domaine public de la landing (site/). La racine gitfacet.com y est redirigée côté GoDaddy, hors IaC."
+  description = "Canonical public domain of the landing page (site/), the zone apex. www.<site_domain> is redirected to it with a 301 (modules/site-edge)."
   type        = string
-  default     = "www.gitfacet.com"
+  default     = "gitfacet.com"
 }

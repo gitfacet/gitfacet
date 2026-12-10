@@ -55,10 +55,21 @@ module "railway" {
 }
 
 module "dns" {
-  source    = "../../modules/dns"
-  providers = { restapi.godaddy = restapi.godaddy }
-  zone      = var.zone
-  records   = module.railway.dns_records
+  source  = "../../modules/dns"
+  zone_id = var.cloudflare_zone_id
+  zone    = var.zone
+  records = module.railway.dns_records
+}
+
+# Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy
+# v3 API are dropped from the state without any call to GoDaddy (no token needed); the
+# cloudflare_dns_record resources above recreate them in the Cloudflare zone. No-op when the
+# state holds none.
+removed {
+  from = module.dns.restapi_object.record
+  lifecycle {
+    destroy = false
+  }
 }
 
 module "github" {

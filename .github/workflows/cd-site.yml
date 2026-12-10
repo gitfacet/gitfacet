@@ -1,5 +1,6 @@
 # Déploiement continu de la landing statique Astro (site/) sur Railway : projet gitfacet-site
-# (infra/envs/site), environnement production, service landing, domaine www.gitfacet.com.
+# (infra/envs/site), environnement production, service landing, domaine gitfacet.com (apex;
+# www.gitfacet.com answers a 301 to it from Cloudflare, checked by smoke-site.sh).
 #
 # - verify : sans aucun secret, installation figée, astro check, build, contrôle CSP,
 #   npm audit et analyse de configuration Trivy (binaire en version exacte, empreinte vérifiée).
@@ -128,7 +129,7 @@ jobs:
           SITE_PUBLIC_URL: ${{ vars.SITE_PUBLIC_URL }}
         run: |
           set -euo pipefail
-          url="${SITE_PUBLIC_URL:-https://www.gitfacet.com}"
+          url="${SITE_PUBLIC_URL:-https://gitfacet.com}"
           domain="${url#https://}"
           domain="${domain#http://}"
           domain="${domain%%/*}"
@@ -138,4 +139,4 @@ jobs:
         if: steps.deploy.outputs.deployed == 'true'
         env:
           SITE_PUBLIC_URL: ${{ vars.SITE_PUBLIC_URL }}
-        run: bash tests/e2e/smoke-site.sh "${SITE_PUBLIC_URL:-https://www.gitfacet.com}"
+        run: bash tests/e2e/smoke-site.sh "${SITE_PUBLIC_URL:-https://gitfacet.com}"
