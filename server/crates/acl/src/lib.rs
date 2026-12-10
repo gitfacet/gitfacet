@@ -1,5 +1,5 @@
-//! Règles d'accès git-acl : parsing des `.permissions` / `.org/`, résolution des rôles
-//! et compilation en filtre Josh. Pur, sans I/O : la passerelle fournit les fichiers.
+//! git-acl access rules: `.permissions` / `.org/` parsing, role resolution,
+//! and compilation into a Josh filter. Pure, no I/O: the gateway supplies the files.
 
 mod compile;
 mod directory;

@@ -62,7 +62,7 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 
-// `rawBase` : route serveur qui lit un fichier avec le jeton d'installation (dépôts privés).
+// `rawBase`: server route that reads a file with the installation token (private repos).
 // `permissionsUrl`: server route that saves a folder's access as a commit (absent: read-only).
 type RepoInfo = { owner: string; name: string; url: string; rawBase?: string; permissionsUrl?: string };
 type VisMap = ReturnType<typeof visibilityMap> | null;
@@ -135,8 +135,8 @@ function Marker({ kind }: { kind: "private" | "restricted" | "widened" | "files"
   );
 }
 
-// Les marqueurs révèlent le contenu d'un .permissions : dans la vue d'un utilisateur,
-// on ne les affiche que s'il peut lire ce fichier.
+// Markers reveal the contents of a .permissions file: in a user view,
+// only show them if the user can read that file.
 function NodeMarkers({ model, path, type, vis }: { model: RepoModel; path: string; type: EntryType; vis: VisMap }) {
   const canSee = (permPath: string) => !vis || vis.get(permPath)?.vis === "full";
   if (type === "dir") {
@@ -215,7 +215,7 @@ export default function Explorer({
 
   const vis = useMemo(() => (viewAs ? visibilityMap(model, viewAs) : null), [model, viewAs]);
 
-  // Si l'utilisateur choisi ne voit pas le chemin sélectionné, on remonte au premier ancêtre visible.
+  // If the selected user cannot see the chosen path, walk up to the first visible ancestor.
   useEffect(() => {
     if (!vis) return;
     let p = selected;
@@ -461,7 +461,7 @@ function Legend({ viewAs }: { viewAs: string }) {
   );
 }
 
-/* ──────────────────────────────── détails ──────────────────────────────── */
+/* ──────────────────────────────── details ──────────────────────────────── */
 
 function SourceLink({ href, children }: { href: string; children: React.ReactNode }) {
   return (

@@ -1,4 +1,4 @@
-// POST /api/github/claim — rattache une installation choisie dans la liste signée du cookie gf_claim (§4.3.5).
+// POST /api/github/claim — attaches an installation chosen from the signed gf_claim cookie list (§4.3.5).
 import { CLAIM_COOKIE, NEXT_COOKIE, claimCandidates, handleClaim, parseNext, retarget } from "@/lib/github-install";
 import { checkOrigin } from "@/lib/org";
 import { currentSession } from "@/lib/server/clerk";
@@ -27,7 +27,7 @@ export async function POST(req: Request) {
   return res;
 }
 
-// GET /api/github/claim — comptes GitHub proposés au choix (aucun jeton GitHub, seulement des noms).
+// GET /api/github/claim — GitHub accounts offered to choose from (no GitHub token, only names).
 export async function GET(req: Request) {
   let deps;
   try {

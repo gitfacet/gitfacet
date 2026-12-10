@@ -6,7 +6,7 @@ import { syncInstallation as syncLogic } from "@/lib/github-sync";
 import { githubApiUrl, githubWebUrl, requireEnv } from "./env";
 import { store } from "./store";
 
-// Client GitHub et fournisseur de jetons : un par processus, cache en mémoire vive seulement.
+// GitHub client and token provider: one per process, in-memory cache only.
 let provider: TokenProvider | null = null;
 let client: ReturnType<typeof createGitHubClient> | null = null;
 
@@ -48,7 +48,7 @@ export async function syncInstallation(installationId: number) {
   });
 }
 
-/** Jeton du dépôt pour la route interne, avec les réactions de la table des erreurs du §4.4. */
+/** Repository token for the internal route, with error handling per the §4.4 table. */
 export async function getRepoToken(row: RepoRow, opts: { refresh: boolean }): Promise<RepoToken> {
   try {
     return await tokens().repoToken(
@@ -58,8 +58,8 @@ export async function getRepoToken(row: RepoRow, opts: { refresh: boolean }): Pr
   } catch (err) {
     if (err instanceof InstallationTokenError) {
       if (err.failure === "gone") {
-        // Installation disparue ou dépôt retiré : on relit l'état complet, sans attendre.
-        void syncInstallation(row.installationId).catch((e) => console.error("sync après 404/422 en échec", (e as Error).message));
+        // Installation deleted or repo removed: re-sync full state in the background.
+        void syncInstallation(row.installationId).catch((e) => console.error("sync after 404/422 failed", (e as Error).message));
         throw new ForbiddenError();
       }
       if (err.failure === "suspended") {

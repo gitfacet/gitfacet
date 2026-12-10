@@ -1,5 +1,5 @@
-// syncInstallation(installation_id) (§4.3.6) : GitHub est la source de vérité, interrogé avec
-// l'identité de l'application, jamais celle d'un utilisateur.
+// syncInstallation(installation_id) (§4.3.6): GitHub is the source of truth, queried with
+// the app's identity, never a user's.
 import type { GhRepo, GitHubClient } from "./github-app.ts";
 import type { InstallationRow, Store } from "./store.ts";
 import { isValidRepo } from "./repo-token.ts";

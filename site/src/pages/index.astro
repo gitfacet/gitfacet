@@ -12,23 +12,23 @@ const REPO_URL = 'https://github.com/gitfacet/gitfacet-server';
 
 const guarantees = [
   {
-    title: 'Zéro fuite, historique compris',
-    text: 'Un dossier interdit n’apparaît ni dans l’arborescence, ni dans l’historique, ni dans les messages de commit. Ce qu’une identité ne peut pas lire ne lui est jamais envoyé.',
+    title: 'Zero leaks, history included',
+    text: 'A forbidden folder appears neither in the file tree, nor in the commit history, nor in commit messages. Anything an identity cannot read is never sent to it.',
   },
   {
-    title: 'Push contrôlé à chaque fois',
-    text: 'Les droits d’écriture sont vérifiés à chaque push, dossier par dossier. Modifier un fichier .permissions demande le rôle admin sur son dossier.',
+    title: 'Every push checked',
+    text: 'Write permissions are verified on every push, folder by folder. Editing a .permissions file requires the admin role on that folder.',
   },
   {
-    title: 'Open-source ou hébergé',
-    text: 'Installez le serveur sur votre infrastructure, ou utilisez la version hébergée. Dans les deux cas, vos outils restent les mêmes : git et gfct.',
+    title: 'Open-source or hosted',
+    text: 'Deploy the server on your own infrastructure, or use the hosted version. Either way, your tools stay the same: git and gfct.',
   },
 ];
 ---
 
 <Base
-  title="GitFacet — un seul dépôt Git, une facette par personne et par agent IA"
-  description="Git-based, Skills, With authorizations : GitFacet réunit les trois. Un seul dépôt Git, des fichiers .permissions par dossier, et une facette filtrée pour chaque humain et chaque agent IA, historique compris."
+  title="GitFacet — one Git repository, one facet per person and AI agent"
+  description="Git-based, Skills, With authorizations: GitFacet brings all three together. One Git repository, per-folder .permissions files, and a filtered facet for every human and AI agent, history included."
 >
   <header class="site-header">
     <div class="container">
@@ -36,40 +36,40 @@ const guarantees = [
         <BrandMark />
         GitFacet
       </a>
-      <nav class="nav" aria-label="Navigation principale">
-        <a class="nav-section" href="#equation">Le diagramme</a>
-        <a class="nav-section" href="#facettes">Les facettes</a>
-        <a class="nav-section" href="#permissions">Les droits</a>
+      <nav class="nav" aria-label="Main navigation">
+        <a class="nav-section" href="#equation">Diagram</a>
+        <a class="nav-section" href="#facets">Facets</a>
+        <a class="nav-section" href="#permissions">Permissions</a>
         <a href={REPO_URL} rel="noopener">GitHub</a>
-        <a href={APP_URL}>Se connecter</a>
+        <a href={APP_URL}>Sign in</a>
       </nav>
     </div>
   </header>
 
-  <main id="contenu">
+  <main id="content">
     <section class="hero">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <ul class="equation" aria-label="Les trois exigences réunies par GitFacet">
+          <ul class="equation" aria-label="The three requirements united by GitFacet">
             {circles.map((circle) => <li class:list={['term', `term-${circle.id}`]}>{circle.label}</li>)}
           </ul>
           <h1>
-            <span>Un seul dépôt Git.</span>
-            <span class="dim">Une facette par personne et par agent IA.</span>
+            <span>One Git repository.</span>
+            <span class="dim">One facet per person and AI agent.</span>
           </h1>
           <p class="lead">
-            GitFacet ajoute des droits d’accès par dossier à un dépôt Git ordinaire. Chaque humain et chaque agent IA
-            clone uniquement ce qu’il a le droit de voir — arborescence et historique compris — avec les commandes
-            <code>git</code> habituelles.
+            GitFacet adds folder-level access control to an ordinary Git repository. Every human and every AI agent
+            clones only what they are allowed to see — tree and history included — using standard <code>git</code>
+            commands.
           </p>
           <div class="actions">
-            <a class="button button-primary" href={APP_URL}>Ouvrir l’application</a>
-            <a class="button" href={REPO_URL} rel="noopener">Code source sur GitHub</a>
+            <a class="button button-primary" href={APP_URL}>Open the app</a>
+            <a class="button" href={REPO_URL} rel="noopener">Source on GitHub</a>
           </div>
           <ul class="hero-facts">
-            <li><strong>1</strong> <span class="label">dépôt</span></li>
-            <li><strong>N</strong> <span class="label">facettes filtrées</span></li>
-            <li><strong>0</strong> <span class="label">fuite</span></li>
+            <li><strong>1</strong> <span class="label">repo</span></li>
+            <li><strong>N</strong> <span class="label">filtered facets</span></li>
+            <li><strong>0</strong> <span class="label">leaks</span></li>
           </ul>
         </div>
         <HeroPrism />
@@ -80,29 +80,29 @@ const guarantees = [
       <div class="container">
         <div class="section-head">
           <div>
-            <p class="label">01 · L’équation</p>
-            <h2 id="equation-title">Trois exigences. Aujourd’hui, on n’en obtient que deux à la fois.</h2>
+            <p class="label">01 · The equation</p>
+            <h2 id="equation-title">Three requirements. Today, you only get two at a time.</h2>
           </div>
           <p class="section-intro">
-            Chaque cercle est une qualité que l’on attend de la mémoire d’une entreprise. Chaque intersection de deux
-            cercles existe déjà, et bute sur ce que le troisième apporterait. Choisissez une zone du schéma, ou suivez
-            la visite guidée.
+            Each circle is a quality you want from your company’s knowledge base. Every pair of circles already
+            exists, and hits the wall that the third one would solve. Select a region on the diagram, or follow the
+            guided tour.
           </p>
         </div>
         <Venn />
       </div>
     </section>
 
-    <section class="section section-alt" id="facettes" aria-labelledby="facettes-title">
+    <section class="section section-alt" id="facets" aria-labelledby="facets-title">
       <div class="container">
         <div class="section-head">
           <div>
-            <p class="label">02 · Les facettes</p>
-            <h2 id="facettes-title">Un dépôt entre. Une facette par identité en sort.</h2>
+            <p class="label">02 · Facets</p>
+            <h2 id="facets-title">One repo goes in. One facet per identity comes out.</h2>
           </div>
           <p class="section-intro">
-            Choisissez qui clone. L’arborescence et le journal des commits se filtrent ensemble : ce qu’une identité n’a
-            pas le droit de lire disparaît entièrement de son clone.
+            Choose who clones. The file tree and commit log filter together: anything an identity is not allowed to
+            read disappears completely from its clone.
           </p>
         </div>
         <FacetViewer />
@@ -113,32 +113,32 @@ const guarantees = [
       <div class="container">
         <div class="section-head">
           <div>
-            <p class="label">03 · Les droits</p>
-            <h2 id="permissions-title">Les droits vivent dans le dépôt, dossier par dossier.</h2>
+            <p class="label">03 · Permissions</p>
+            <h2 id="permissions-title">Permissions live in the repo, folder by folder.</h2>
           </div>
           <p class="section-intro">
-            Un fichier <code>.permissions</code> posé dans un dossier dit qui peut le lire, y écrire ou l’administrer.
-            Trois clés suffisent : <code>version</code>, <code>inherit</code> et <code>grants</code>. Voici les quatre
-            fichiers de l’exemple ci-dessus.
+            A <code>.permissions</code> file placed in a folder states who can read, write, or administer it. Three
+            keys are all it takes: <code>version</code>, <code>inherit</code>, and <code>grants</code>. Here are the
+            four files from the example above.
           </p>
         </div>
         <PermissionsExample />
       </div>
     </section>
 
-    <section class="section section-alt" id="garanties" aria-labelledby="garanties-title">
+    <section class="section section-alt" id="guarantees" aria-labelledby="guarantees-title">
       <div class="container">
         <div class="section-head">
           <div>
-            <p class="label">04 · Les garanties</p>
-            <h2 id="garanties-title">Ce que GitFacet garantit.</h2>
+            <p class="label">04 · Guarantees</p>
+            <h2 id="guarantees-title">What GitFacet guarantees.</h2>
           </div>
         </div>
         <ul class="pillars">
           {
             guarantees.map((guarantee, index) => (
               <li class="pillar">
-                <p class="label">Garantie {index + 1}</p>
+                <p class="label">Guarantee {index + 1}</p>
                 <h3>{guarantee.title}</h3>
                 <p>{guarantee.text}</p>
               </li>
@@ -148,15 +148,15 @@ const guarantees = [
 
         <div class="closing">
           <div>
-            <h2>Donnez à chacun sa facette.</h2>
+            <h2>Give everyone their own facet.</h2>
             <p>
-              Un seul dépôt pour toute l’entreprise, lisible par chaque équipe et chaque agent IA dans la limite exacte
-              de ses droits.
+              One repository for the entire company, readable by every team and every AI agent within the exact bounds
+              of their permissions.
             </p>
           </div>
           <div class="actions">
-            <a class="button button-primary" href={APP_URL}>Ouvrir l’application</a>
-            <a class="button" href={REPO_URL} rel="noopener">Code source sur GitHub</a>
+            <a class="button button-primary" href={APP_URL}>Open the app</a>
+            <a class="button" href={REPO_URL} rel="noopener">Source on GitHub</a>
           </div>
         </div>
       </div>
@@ -168,7 +168,7 @@ const guarantees = [
       <p>© {new Date().getFullYear()} GitFacet</p>
       <p>
         <a href={REPO_URL} rel="noopener">Open-source</a> ·
-        <a href={APP_URL}>Application</a> ·
+        <a href={APP_URL}>App</a> ·
         <a href="/brand">Brand</a>
       </p>
     </div>

@@ -1,7 +1,7 @@
 import "server-only";
 import { UnavailableError } from "@/lib/errors";
 
-/** Variable obligatoire : absente → 503 et une ligne d'erreur qui nomme la variable, jamais sa valeur. */
+/** Required variable: if missing, 503 and an error line naming the variable, never its value. */
 export function requireEnv(name: string): string {
   const v = process.env[name];
   if (!v) {

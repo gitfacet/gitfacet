@@ -3,7 +3,7 @@ import { auth, clerkClient, currentUser } from "@clerk/nextjs/server";
 import type { Member, TeamClient } from "@/lib/team";
 import type { OrgNamer } from "@/lib/workspace-settings";
 
-/** Toutes les organisations Clerk de l'utilisateur (pagination complète). */
+/** All Clerk organizations the user belongs to (full pagination). */
 export async function listUserOrgIds(userId: string): Promise<string[]> {
   const client = await clerkClient();
   const out: string[] = [];
@@ -37,7 +37,7 @@ export function orgNamer(): OrgNamer {
   };
 }
 
-/** Session de la requête courante, ou `null` sans utilisateur connecté. */
+/** Current request session, or `null` if no user is signed in. */
 export async function currentSession(): Promise<{ userId: string; orgId: string | null; orgRole: string | null } | null> {
   const { userId, orgId, orgRole } = await auth();
   if (!userId) return null;

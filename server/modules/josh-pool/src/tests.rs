@@ -1,5 +1,5 @@
-//! Tests de `JoshPool` avec un faux `josh-proxy` (script Python qui note ses arguments et son
-//! environnement, puis écoute sur son port) et un faux disque.
+//! Tests for `JoshPool` using a fake `josh-proxy` (a Python script that records its arguments
+//! and environment, then listens on its port) and a fake disk probe.
 
 use super::*;
 use std::sync::atomic::AtomicUsize;
@@ -28,7 +28,7 @@ while True:
     c.close()
 "#;
 
-/// Faux disque : occupation = base + pas × nombre de dossiers d'espaces de travail.
+/// Fake disk: usage = base + step * number of workspace directories.
 struct FakeDisk {
     root: PathBuf,
     fixed: Mutex<Option<u8>>,
@@ -61,7 +61,7 @@ impl Drop for Fixture {
     }
 }
 
-/// Bloc de ports libres (premier port libre trouvé par le système, puis les suivants).
+/// Block of free ports (first free port found on the system, plus the following ones).
 fn free_base(n: u16) -> u16 {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let start = 20_000 + (std::process::id() as usize * 37) % 15_000;
@@ -71,7 +71,7 @@ fn free_base(n: u16) -> u16 {
             return base;
         }
     }
-    panic!("aucun bloc de ports libres");
+    panic!("no free port block found");
 }
 
 fn fixture(max_workers: usize) -> Fixture {
@@ -96,7 +96,7 @@ fn fixture(max_workers: usize) -> Fixture {
         acquire_timeout: Duration::from_millis(400),
         stop_grace: Duration::from_secs(2),
         proxy_bin: bin,
-        remote: "http://amont.test".into(),
+        remote: "http://upstream.test".into(),
         idle_check: Duration::from_secs(3600),
         disk_check: Duration::from_secs(3600),
         ..PoolConfig::default()
@@ -129,7 +129,7 @@ impl Fixture {
     }
 }
 
-/// Lecture minimale du fichier JSON écrit par le faux josh (sans dépendance JSON).
+/// Minimal reader for the JSON file written by fake josh (without a JSON dependency).
 mod serde_like {
     use std::path::Path;
 
@@ -151,7 +151,7 @@ mod serde_like {
 }
 
 fn alive(pid: i32) -> bool {
-    // SAFETY : signal 0, simple test d'existence.
+    // SAFETY: signal 0, simple existence check.
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
@@ -194,7 +194,7 @@ fn configuration_defaults_and_errors() {
         4
     );
     assert!(PoolConfig::from_lookup(get("JOSH_POOL_DISK_LOW_PCT", "90")).is_err());
-    assert!(PoolConfig::from_lookup(get("JOSH_POOL_CACHE_DIR", "relatif")).is_err());
+    assert!(PoolConfig::from_lookup(get("JOSH_POOL_CACHE_DIR", "relative")).is_err());
     assert!(PoolConfig::from_lookup(get("JOSH_REMOTE", "file:///x")).is_err());
     let c = PoolConfig::from_lookup(get("JOSH_POOL_IDLE_SECS", "3")).unwrap();
     assert_eq!(c.idle, Duration::from_secs(3));
@@ -244,7 +244,7 @@ fn command_is_exact_and_environment_has_no_secret() {
                 "PATH" | "HOME" | "RUST_LOG" | "GIT_CONFIG_COUNT"
             ) || k.starts_with("GIT_CONFIG_KEY_")
                 || k.starts_with("GIT_CONFIG_VALUE_"),
-            "variable inattendue : {k}"
+            "unexpected variable: {k}"
         );
     }
     let get = |k: &str| envs.get(k).cloned().flatten().unwrap_or_default();
@@ -269,14 +269,14 @@ fn command_is_exact_and_environment_has_no_secret() {
     }
 }
 
-// ------------------------------------------------------------------ cycle de vie
+// ------------------------------------------------------------------ lifecycle
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spawned_on_first_lease_only_with_clean_environment() {
     let f = fixture(1);
     let pool = f.pool();
     assert_eq!(pool.running(), 0);
-    assert!(pool.is_ready().await, "prêt sans aucun processus");
+    assert!(pool.is_ready().await, "ready with no running process");
     assert_eq!(f.starts("ws-a"), 0);
     let l = pool.lease(&tenant("ws-a"), JoshOp::Read).await.unwrap();
     assert_eq!(l.base_url, format!("http://127.0.0.1:{}", f.cfg.base_port));
@@ -287,7 +287,7 @@ async fn spawned_on_first_lease_only_with_clean_environment() {
     assert_eq!(f.starts("ws-a"), 1);
     assert!(f.cfg.cache_dir.join("ws-a").join(LAST_USED_FILE).exists());
 
-    // Environnement réel du processus lancé.
+    // Actual environment of the spawned process.
     let info = f.info("ws-a");
     assert!(info
         .raw
@@ -302,7 +302,7 @@ async fn spawned_on_first_lease_only_with_clean_environment() {
     ] {
         assert!(!info.raw.contains(secret), "{secret}");
     }
-    // Propre groupe de processus.
+    // Own process group.
     assert!(
         info.raw.contains(&format!("\"pgid\": {}", info.pid)),
         "{}",
@@ -342,12 +342,12 @@ async fn least_recently_used_idle_worker_is_evicted() {
     drop(pool.lease(&tenant("ws-b"), JoshOp::Read).await.unwrap());
     let pid_a = f.info("ws-a").pid;
     let pid_b = f.info("ws-b").pid;
-    // Troisième espace de travail : le plus ancien (A) est arrêté, B reste.
+    // Third workspace: the oldest (A) is stopped, B stays running.
     let l = pool.lease(&tenant("ws-c"), JoshOp::Read).await.unwrap();
     assert!(wait_dead(pid_a).await);
     assert!(alive(pid_b));
     assert_eq!(pool.running(), 2);
-    // Dossier de A conservé.
+    // Directory for A is preserved.
     assert!(f.cfg.cache_dir.join("ws-a").is_dir());
     drop(l);
     pool.shutdown().await;
@@ -362,9 +362,9 @@ async fn all_busy_gives_busy_after_timeout() {
     let r = pool.lease(&tenant("ws-b"), JoshOp::Read).await;
     assert!(matches!(r, Err(JoshError::Busy)), "{r:?}");
     assert!(t0.elapsed() >= f.cfg.acquire_timeout);
-    // Le processus qui a un bail n'est pas arrêté.
+    // The process holding a lease is not stopped.
     assert!(alive(f.info("ws-a").pid));
-    // Libéré pendant l'attente : la demande aboutit.
+    // Released while waiting: the request succeeds.
     let p = Arc::new(pool);
     let p2 = p.clone();
     let waiter = tokio::spawn(async move { p2.lease(&tenant("ws-b"), JoshOp::Read).await.is_ok() });
@@ -385,14 +385,17 @@ async fn idle_workers_stop_but_not_leased_ones_and_directory_stays() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(pool.stop_idle().await, 1);
     assert!(wait_dead(pid_a).await);
-    assert!(alive(pid_b), "processus avec bail arrêté");
-    assert!(f.cfg.cache_dir.join("ws-a").is_dir(), "dossier supprimé");
+    assert!(alive(pid_b), "leased process was stopped");
+    assert!(
+        f.cfg.cache_dir.join("ws-a").is_dir(),
+        "directory was deleted"
+    );
     assert_eq!(pool.running(), 1);
     drop(held);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(pool.stop_idle().await, 1);
     assert_eq!(pool.running(), 0);
-    // Redémarrage depuis le dossier conservé.
+    // Restart from the preserved directory.
     drop(pool.lease(&tenant("ws-a"), JoshOp::Read).await.unwrap());
     assert_eq!(f.starts("ws-a"), 2);
     pool.shutdown().await;
@@ -465,7 +468,7 @@ async fn invalid_workspace_id_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn missing_binary_is_not_ready_and_lease_fails() {
     let mut f = fixture(1);
-    f.cfg.proxy_bin = f.root.join("absent");
+    f.cfg.proxy_bin = f.root.join("missing");
     let pool = f.pool();
     assert!(!pool.is_ready().await);
     assert!(matches!(
@@ -475,7 +478,7 @@ async fn missing_binary_is_not_ready_and_lease_fails() {
     assert_eq!(pool.running(), 0);
 }
 
-// ------------------------------------------------------------------ disque
+// ------------------------------------------------------------------ disk
 
 fn make_ws(f: &Fixture, id: &str, age_secs: u64) {
     let d = f.cfg.cache_dir.join(id);
@@ -498,14 +501,14 @@ async fn disk_cleanup_oldest_first_until_low_threshold_never_in_use() {
     f.cfg.disk_low_pct = 75;
     f.cfg.disk_critical_pct = 99;
     let pool = f.pool();
-    // ws-old (le plus ancien) est en cours d'utilisation : jamais supprimé.
+    // ws-old (oldest) is currently in use: never deleted.
     make_ws(&f, "ws-old", 5000);
     make_ws(&f, "ws-1", 4000);
     make_ws(&f, "ws-2", 3000);
     make_ws(&f, "ws-3", 2000);
     make_ws(&f, "ws-4", 1000);
     let held = pool.lease(&tenant("ws-old"), JoshOp::Read).await.unwrap();
-    // 5 dossiers → 100 % ; sous 75 % il en faut 2 au plus.
+    // 5 directories → 100%; under 75% at most 2 may remain.
     *f.disk.fixed.lock().unwrap() = None;
     assert_eq!(f.disk.used_pct(&f.cfg.cache_dir).unwrap(), 100);
     let removed = pool.cleanup_disk().await;
@@ -517,9 +520,9 @@ async fn disk_cleanup_oldest_first_until_low_threshold_never_in_use() {
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with(TRASH_PREFIX))
         .collect();
-    assert!(trash.is_empty(), "corbeille non vidée");
+    assert!(trash.is_empty(), "trash was not emptied");
     drop(held);
-    // Sous le seuil haut : rien.
+    // Below high threshold: nothing to do.
     assert!(pool.cleanup_disk().await.is_empty());
     pool.shutdown().await;
 }
@@ -560,18 +563,18 @@ async fn critical_disk_refuses_new_workspace_only() {
 async fn startup_removes_trash_and_keeps_invalid_names() {
     let f = fixture(1);
     std::fs::create_dir_all(f.cfg.cache_dir.join(".trash-ws-a-123/overlay")).unwrap();
-    std::fs::create_dir_all(f.cfg.cache_dir.join("Nom Invalide")).unwrap();
+    std::fs::create_dir_all(f.cfg.cache_dir.join("Invalid Name")).unwrap();
     std::fs::create_dir_all(f.cfg.cache_dir.join("ws-ok")).unwrap();
     let pool = f.pool();
     assert!(!f.cfg.cache_dir.join(".trash-ws-a-123").exists());
-    assert!(f.cfg.cache_dir.join("Nom Invalide").exists());
+    assert!(f.cfg.cache_dir.join("Invalid Name").exists());
     assert!(f.cfg.cache_dir.join("ws-ok").exists());
     assert_eq!(pool.name(), "pool");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn write_lease_holds_maintenance_and_triggers_maintain() {
-    // Faux git : note chaque regroupement.
+    // Fake git: records each repack invocation.
     let f = fixture(1);
     let git = f.root.join("fake-git");
     let log = f.root.join("git.log");
@@ -594,7 +597,7 @@ async fn write_lease_holds_maintenance_and_triggers_maintain() {
     for i in 0..3 {
         std::fs::write(packs.join(format!("p{i}.pack")), b"").unwrap();
     }
-    // Un push en cours (bail Write) bloque l'exclusivité.
+    // An active push (Write lease) blocks exclusivity.
     let blocked = tokio::time::timeout(Duration::from_millis(200), m.exclusive("ws-a")).await;
     assert!(blocked.is_err());
     drop(l);
@@ -614,8 +617,8 @@ async fn write_lease_holds_maintenance_and_triggers_maintain() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn evicted_port_is_not_reused_at_once() {
-    // Un josh arrêté laisse son port en TIME_WAIT une minute : le suivant prend le port
-    // suivant de la plage, en tournant.
+    // A stopped josh leaves its port in TIME_WAIT for a minute: the next one takes the
+    // following port in the range, rotating.
     let f = fixture(1);
     let pool = f.pool();
     let mut seen = Vec::new();

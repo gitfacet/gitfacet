@@ -1,21 +1,20 @@
-//! Module `josh-pool` : un processus `josh-proxy` par espace de travail actif (plan §3.2).
-//! Implémente [`JoshRuntime`] sous le nom `pool`.
+//! Module `josh-pool`: one `josh-proxy` process per active workspace (plan §3.2).
+//! Implements [`JoshRuntime`] under the name `pool`.
 //!
-//! - Lancement : `<JOSH_PROXY_BIN> --local <cache_dir>/<workspace_id> --remote <JOSH_REMOTE>
-//!   --port <port> --gc --require-auth`, environnement vidé puis reconstruit
-//!   (`PATH`, `HOME`, `RUST_LOG` et les réglages Git de durcissement), dans son propre groupe de
-//!   processus.
-//! - États d'un processus : `Démarrage → Prêt → Arrêt en cours → (emplacement libre)`.
-//! - Ports : chaque lancement prend le port libre suivant de la plage
-//!   `JOSH_POOL_BASE_PORT .. + PORT_SPAN`, en tournant. josh-proxy écoute sans SO_REUSEADDR :
-//!   le port d'un josh arrêté reste inutilisable une minute (connexions en TIME_WAIT), il ne
-//!   doit donc pas être repris aussitôt.
-//! - Au plus `JOSH_POOL_MAX_WORKERS` processus ; au-delà, le plus anciennement utilisé sans bail
-//!   est arrêté ; tous occupés : attente, puis [`JoshError::Busy`].
-//! - Arrêt sur inactivité (`JOSH_POOL_IDLE_SECS`) : le dossier reste sur disque.
-//! - Nettoyage du disque (seuils `JOSH_POOL_DISK_*_PCT`), mesure par [`DiskProbe`].
-//! - Entretien des paquets par [`PackMaintenance`] : chaque bail prend une garde
-//!   ([`PackMaintenance::enter`]) dont la destruction déclenche [`PackMaintenance::maintain`].
+//! - Spawn: `<JOSH_PROXY_BIN> --local <cache_dir>/<workspace_id> --remote <JOSH_REMOTE>
+//!   --port <port> --gc --require-auth`, with environment cleared and rebuilt
+//!   (`PATH`, `HOME`, `RUST_LOG`, and Git hardening settings), in its own process group.
+//! - Process phases: `Starting → Ready → Stopping → (free slot)`.
+//! - Ports: each spawn takes the next free port in `JOSH_POOL_BASE_PORT .. + PORT_SPAN`,
+//!   rotating around the range. `josh-proxy` listens without `SO_REUSEADDR`: a stopped josh's
+//!   port stays unusable for a minute (connections in `TIME_WAIT`), so it must not be reused
+//!   immediately.
+//! - At most `JOSH_POOL_MAX_WORKERS` processes; beyond that, the least recently used idle worker
+//!   is stopped; if all are busy, waits and then returns [`JoshError::Busy`].
+//! - Idle shutdown (`JOSH_POOL_IDLE_SECS`): the directory remains on disk.
+//! - Disk cleanup (`JOSH_POOL_DISK_*_PCT` thresholds), measured via [`DiskProbe`].
+//! - Pack maintenance via [`PackMaintenance`]: each lease takes a guard
+//!   ([`PackMaintenance::enter`]) whose drop triggers [`PackMaintenance::maintain`].
 
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpStream};
@@ -34,24 +33,24 @@ use gitacl_core::{
 use tokio::process::Command;
 use tokio::sync::watch;
 
-/// Fichier de date de dernier usage, dans le dossier de chaque espace de travail.
+/// Last-used timestamp file inside each workspace directory.
 pub const LAST_USED_FILE: &str = ".gitfacet-last-used";
-/// Préfixe des dossiers en cours de suppression.
+/// Prefix for directories currently being deleted.
 pub const TRASH_PREFIX: &str = ".trash-";
-/// Intervalle maximal de la tâche d'arrêt sur inactivité.
+/// Maximum interval for the idle-shutdown task.
 pub const IDLE_CHECK: Duration = Duration::from_secs(30);
-/// Intervalle de la tâche de nettoyage du disque.
+/// Interval for the disk cleanup task.
 pub const DISK_CHECK: Duration = Duration::from_secs(60);
-/// Taille de la plage de ports des josh-proxy (à partir de `JOSH_POOL_BASE_PORT`).
+/// Port range size for josh-proxy instances (starting at `JOSH_POOL_BASE_PORT`).
 pub const PORT_SPAN: u16 = 64;
-/// Durée de mise de côté d'un emplacement quand aucun port de la plage n'est libre.
+/// Cooldown duration for a slot when no port in the range is free.
 pub const BLOCKED_SLOT: Duration = Duration::from_secs(60);
-/// `PATH` de l'image josh si la passerelle n'en a pas.
+/// Fallback `PATH` of the josh image if the gateway has none.
 pub const DEFAULT_PATH: &str =
     "/opt/git-install/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Réglages Git de durcissement passés à chaque josh-proxy (mêmes valeurs que
-/// `dist/entrypoint.sh`). Les trois premiers sont ceux que la passerelle vérifie.
+/// Git hardening settings passed to each josh-proxy (same values as `dist/entrypoint.sh`).
+/// The first three are checked by the gateway.
 pub const GIT_HARDENING: &[(&str, &str)] = &[
     ("uploadpack.allowAnySHA1InWant", "false"),
     ("uploadpack.allowReachableSHA1InWant", "false"),
@@ -65,36 +64,36 @@ pub const GIT_HARDENING: &[(&str, &str)] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolConfig {
-    /// `JOSH_POOL_MAX_WORKERS` (1 à 64, défaut 1).
+    /// `JOSH_POOL_MAX_WORKERS` (1 to 64, default 1).
     pub max_workers: usize,
-    /// `JOSH_POOL_CACHE_DIR` (défaut `/cache/josh`).
+    /// `JOSH_POOL_CACHE_DIR` (default `/cache/josh`).
     pub cache_dir: PathBuf,
-    /// `JOSH_POOL_IDLE_SECS` (défaut 600).
+    /// `JOSH_POOL_IDLE_SECS` (default 600).
     pub idle: Duration,
-    /// `JOSH_POOL_BASE_PORT` (défaut 18000).
+    /// `JOSH_POOL_BASE_PORT` (default 18000).
     pub base_port: u16,
-    /// Nombre de ports de la plage, à partir de `base_port` ([`PORT_SPAN`]).
+    /// Number of ports in the range starting at `base_port` ([`PORT_SPAN`]).
     pub port_span: u16,
-    /// `JOSH_POOL_DISK_HIGH_PCT` (défaut 80).
+    /// `JOSH_POOL_DISK_HIGH_PCT` (default 80).
     pub disk_high_pct: u8,
-    /// `JOSH_POOL_DISK_LOW_PCT` (défaut 60).
+    /// `JOSH_POOL_DISK_LOW_PCT` (default 60).
     pub disk_low_pct: u8,
-    /// `JOSH_POOL_DISK_CRITICAL_PCT` (défaut 95).
+    /// `JOSH_POOL_DISK_CRITICAL_PCT` (default 95).
     pub disk_critical_pct: u8,
-    /// `JOSH_POOL_SPAWN_TIMEOUT_SECS` (défaut 30).
+    /// `JOSH_POOL_SPAWN_TIMEOUT_SECS` (default 30).
     pub spawn_timeout: Duration,
-    /// `JOSH_POOL_ACQUIRE_TIMEOUT_SECS` (défaut 20).
+    /// `JOSH_POOL_ACQUIRE_TIMEOUT_SECS` (default 20).
     pub acquire_timeout: Duration,
-    /// `JOSH_POOL_STOP_GRACE_SECS` (défaut 10).
+    /// `JOSH_POOL_STOP_GRACE_SECS` (default 10).
     pub stop_grace: Duration,
-    /// `JOSH_PROXY_BIN` (défaut `/usr/bin/josh-proxy`).
+    /// `JOSH_PROXY_BIN` (default `/usr/bin/josh-proxy`).
     pub proxy_bin: PathBuf,
-    /// `JOSH_REMOTE` (défaut `https://github.com`).
+    /// `JOSH_REMOTE` (default `https://github.com`).
     pub remote: String,
-    /// Intervalle de la tâche d'arrêt sur inactivité : 30 s, ou moins si `idle` est court
-    /// (la moitié de `idle`, 1 s au moins).
+    /// Interval for the idle-shutdown task: 30 s, or less if `idle` is short
+    /// (half of `idle`, at least 1 s).
     pub idle_check: Duration,
-    /// Intervalle de la tâche de nettoyage du disque (60 s).
+    /// Interval for the disk cleanup task (60 s).
     pub disk_check: Duration,
 }
 
@@ -143,7 +142,7 @@ impl PoolConfig {
                 Some(v) => match v.parse::<u64>() {
                     Ok(n) if (min..=max).contains(&n) => Ok(n),
                     _ => bail!(
-                        "configuration invalide : {name} doit valoir de {min} à {max} : {v:?}"
+                        "invalid configuration: {name} must be between {min} and {max}: {v:?}"
                     ),
                 },
             }
@@ -155,8 +154,8 @@ impl PoolConfig {
         let critical = num("JOSH_POOL_DISK_CRITICAL_PCT", 95, 1, 100)? as u8;
         if !(low < high && high <= critical) {
             bail!(
-                "configuration invalide : seuils du disque incohérents (bas {low} < haut {high} ≤ \
-                 critique {critical} attendu)"
+                "invalid configuration: inconsistent disk thresholds (expected low {low} < high \
+                 {high} <= critical {critical})"
             );
         }
         let idle = Duration::from_secs(num("JOSH_POOL_IDLE_SECS", 600, 1, 86_400 * 7)?);
@@ -165,15 +164,13 @@ impl PoolConfig {
         if !(remote.starts_with("https://") || remote.starts_with("http://"))
             || remote.chars().any(|c| c.is_whitespace() || c.is_control())
         {
-            bail!(
-                "configuration invalide : JOSH_REMOTE doit être une adresse http(s) : {remote:?}"
-            );
+            bail!("invalid configuration: JOSH_REMOTE must be an http(s) URL: {remote:?}");
         }
         let cache_dir = var("JOSH_POOL_CACHE_DIR")
             .map(PathBuf::from)
             .unwrap_or(d.cache_dir);
         if !cache_dir.is_absolute() {
-            bail!("configuration invalide : JOSH_POOL_CACHE_DIR doit être un chemin absolu");
+            bail!("invalid configuration: JOSH_POOL_CACHE_DIR must be an absolute path");
         }
         Ok(PoolConfig {
             max_workers,
@@ -202,8 +199,8 @@ impl PoolConfig {
     }
 }
 
-/// Commande exacte d'un josh-proxy : arguments, environnement vidé puis reconstruit (aucun
-/// secret), propre groupe de processus.
+/// Exact command for a `josh-proxy`: arguments, cleared and rebuilt environment (no secrets),
+/// and its own process group.
 pub fn josh_command(cfg: &PoolConfig, dir: &Path, port: u16) -> Command {
     let mut c = Command::new(&cfg.proxy_bin);
     c.arg("--local")
@@ -213,8 +210,8 @@ pub fn josh_command(cfg: &PoolConfig, dir: &Path, port: u16) -> Command {
         .arg("--port")
         .arg(port.to_string())
         .arg("--gc")
-        // La passerelle envoie toujours l'accès amont : toute requête sans identifiants est
-        // refusée par josh (SEC-16), comme dans l'image OSS.
+        // The gateway always sends upstream credentials: any unauthenticated request is refused
+        // by josh (SEC-16), just like in the OSS image.
         .arg("--require-auth");
     c.env_clear();
     c.env(
@@ -225,7 +222,7 @@ pub fn josh_command(cfg: &PoolConfig, dir: &Path, port: u16) -> Command {
         "HOME",
         std::env::var_os("HOME").unwrap_or_else(|| "/home/git".into()),
     );
-    // Sans RUST_LOG, josh-proxy journalise tout en TRACE.
+    // Without RUST_LOG, josh-proxy logs everything at TRACE level.
     c.env(
         "RUST_LOG",
         std::env::var_os("RUST_LOG").unwrap_or_else(|| "info".into()),
@@ -244,15 +241,15 @@ pub fn josh_command(cfg: &PoolConfig, dir: &Path, port: u16) -> Command {
     c
 }
 
-// ------------------------------------------------------------------ disque
+// ------------------------------------------------------------------ disk
 
-/// Mesure de l'occupation du volume qui porte le cache (interface interne, simulable).
+/// Disk usage probe for the cache volume (internal trait, mockable).
 pub trait DiskProbe: Send + Sync {
-    /// Occupation en pourcentage (0 à 100) du volume qui porte `path`.
+    /// Usage percentage (0 to 100) of the volume containing `path`.
     fn used_pct(&self, path: &Path) -> std::io::Result<u8>;
 }
 
-/// Mesure réelle par `statvfs` (même calcul que `df`).
+/// Real measurement via `statvfs` (same calculation as `df`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StatvfsDisk;
 
@@ -261,7 +258,7 @@ impl DiskProbe for StatvfsDisk {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        // SAFETY : `c` est une chaîne C valide, `st` une structure de sortie initialisée à zéro.
+        // SAFETY: `c` is a valid C string, `st` is a zero-initialized output struct.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
             return Err(std::io::Error::last_os_error());
@@ -278,7 +275,7 @@ impl DiskProbe for StatvfsDisk {
     }
 }
 
-// ------------------------------------------------------------------ état
+// ------------------------------------------------------------------ state
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -291,7 +288,7 @@ enum Phase {
 enum Slot {
     Free,
     Used,
-    /// Aucun port libre dans la plage : mis de côté jusqu'à cette date.
+    /// No free port in the range: sidelined until this instant.
     Blocked(Instant),
 }
 
@@ -303,7 +300,7 @@ struct Worker {
     in_use: usize,
     last_used: Instant,
     hardening: Arc<AtomicU8>,
-    /// Groupe de processus (= pid du josh-proxy).
+    /// Process group (= pid of josh-proxy).
     pgid: Option<i32>,
     exited: Option<watch::Receiver<bool>>,
 }
@@ -311,9 +308,9 @@ struct Worker {
 struct State {
     workers: HashMap<String, Worker>,
     slots: Vec<Slot>,
-    /// Prochain port essayé, en décalage depuis `base_port` (rotation sur la plage).
+    /// Next port to try, as an offset from `base_port` (rotates across the range).
     next_port: u16,
-    /// Espaces de travail dont le dossier est en cours de suppression.
+    /// Workspaces whose cache directory is currently being deleted.
     deleting: HashSet<String>,
 }
 
@@ -322,7 +319,7 @@ struct Inner {
     maintenance: Arc<PackMaintenance>,
     disk: Arc<dyn DiskProbe>,
     state: Mutex<State>,
-    /// Incrémenté à chaque changement d'état (libération, démarrage, arrêt).
+    /// Incremented on every state transition (release, start, stop).
     version: watch::Sender<u64>,
     closing: AtomicBool,
     next_gen: AtomicU64,
@@ -344,7 +341,7 @@ enum Action {
     Retry,
 }
 
-/// Réserve de processus josh-proxy, un par espace de travail.
+/// Pool of `josh-proxy` processes, one per workspace.
 pub struct JoshPool {
     inner: Arc<Inner>,
 }
@@ -359,8 +356,8 @@ impl std::fmt::Debug for JoshPool {
 }
 
 impl JoshPool {
-    /// Configuration par l'environnement, disque réel. À appeler dans le moteur tokio (tâches
-    /// de fond).
+    /// Configured from the environment, using the real disk probe. Must be called inside a
+    /// tokio runtime (spawns background tasks).
     pub fn from_env(maintenance: Arc<PackMaintenance>) -> Result<Self> {
         let cfg = PoolConfig::from_env()?;
         tracing::info!(
@@ -369,7 +366,7 @@ impl JoshPool {
             idle_secs = cfg.idle.as_secs(),
             base_port = cfg.base_port,
             remote = %cfg.remote,
-            "réserve de josh-proxy configurée"
+            "josh-proxy pool configured"
         );
         Self::new(cfg, maintenance, Arc::new(StatvfsDisk))
     }
@@ -380,7 +377,7 @@ impl JoshPool {
         disk: Arc<dyn DiskProbe>,
     ) -> Result<Self> {
         std::fs::create_dir_all(&cfg.cache_dir)
-            .with_context(|| format!("création de {}", cfg.cache_dir.display()))?;
+            .with_context(|| format!("creating {}", cfg.cache_dir.display()))?;
         let _ = std::fs::set_permissions(&cfg.cache_dir, std::fs::Permissions::from_mode(0o700));
         startup_scan(&cfg.cache_dir);
         let (version, _) = watch::channel(0);
@@ -409,24 +406,24 @@ impl JoshPool {
         &self.inner.cfg
     }
 
-    /// Nombre de processus josh-proxy vivants (tous états).
+    /// Number of live `josh-proxy` processes (all phases).
     pub fn running(&self) -> usize {
         self.inner.state.lock().unwrap().workers.len()
     }
 
-    /// Un passage de la tâche d'arrêt sur inactivité.
+    /// One pass of the idle-shutdown task.
     pub async fn stop_idle(&self) -> usize {
         self.inner.stop_idle().await
     }
 
-    /// Un passage de la tâche de nettoyage du disque. Rend les espaces de travail supprimés.
+    /// One pass of the disk cleanup task. Returns the deleted workspace IDs.
     pub async fn cleanup_disk(&self) -> Vec<String> {
         self.inner.cleanup_disk().await
     }
 }
 
-/// Au démarrage : suppression des restes `.trash-*`, avertissement sur tout dossier dont le nom
-/// n'est pas un identifiant d'espace de travail.
+/// On startup: remove leftover `.trash-*` directories, warn on any directory whose name is not a
+/// valid workspace identifier.
 fn startup_scan(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -436,10 +433,10 @@ fn startup_scan(root: &Path) {
         let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if name.starts_with(TRASH_PREFIX) {
             if let Err(err) = remove_any(&e.path()) {
-                tracing::warn!(%name, "suppression d'un reste de nettoyage impossible : {err}");
+                tracing::warn!(%name, "failed to remove leftover cleanup directory: {err}");
             }
         } else if is_dir && !valid_tenant_id(&name) {
-            tracing::warn!(%name, "dossier ignoré dans le cache de josh : nom non conforme");
+            tracing::warn!(%name, "ignoring directory in josh cache: invalid workspace name");
         }
     }
 }
@@ -460,10 +457,9 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Port libre : personne n'y répond en local, et il peut être pris sur toutes les interfaces.
-/// Port utilisable par un nouveau josh-proxy : personne n'y écoute, et une écoute sans
-/// SO_REUSEADDR (comme celle de josh-proxy) y est possible, donc aucune connexion récente en
-/// TIME_WAIT.
+/// Port usable by a new `josh-proxy`: nothing listens on it locally, and binding without
+/// `SO_REUSEADDR` (like `josh-proxy`) succeeds on all interfaces, so no recent connections are in
+/// `TIME_WAIT`.
 fn port_free(port: u16) -> bool {
     let local = SocketAddr::from(([127, 0, 0, 1], port));
     if TcpStream::connect_timeout(&local, Duration::from_millis(200)).is_ok() {
@@ -474,14 +470,14 @@ fn port_free(port: u16) -> bool {
 
 fn signal_group(pgid: i32, sig: i32) {
     if pgid > 1 {
-        // SAFETY : envoi d'un signal à un groupe de processus que la réserve a créé.
+        // SAFETY: sending a signal to a process group created by this pool.
         unsafe {
             libc::killpg(pgid, sig);
         }
     }
 }
 
-/// Arrêt d'un groupe : SIGTERM, attente de `grace`, puis SIGKILL.
+/// Stop a process group: SIGTERM, wait for `grace`, then SIGKILL.
 async fn terminate(pgid: Option<i32>, exited: Option<watch::Receiver<bool>>, grace: Duration) {
     let Some(pgid) = pgid else { return };
     signal_group(pgid, libc::SIGTERM);
@@ -498,7 +494,7 @@ async fn terminate(pgid: Option<i32>, exited: Option<watch::Receiver<bool>>, gra
             wait(rx, Duration::from_secs(5)).await;
         }
     } else {
-        // Le chef du groupe est sorti : ses enfants éventuels (git) aussi arrêtés.
+        // The group leader exited: stop any remaining children (git) as well.
         signal_group(pgid, libc::SIGKILL);
     }
 }
@@ -512,9 +508,9 @@ impl Inner {
         self.cfg.cache_dir.join(id)
     }
 
-    /// Décision sous verrou, sans attente.
-    /// Port libre suivant de la plage, en tournant à partir du dernier port attribué ; jamais
-    /// celui d'un josh connu de la réserve.
+    /// Decision under lock, non-blocking.
+    /// Next free port in the range, rotating from the last assigned port; never one used by a
+    /// worker currently tracked by the pool.
     fn pick_port(&self, st: &mut State) -> Option<u16> {
         let span = self.cfg.port_span.max(1);
         for k in 0..span {
@@ -547,7 +543,7 @@ impl Inner {
                         return Ok(Action::Retry);
                     }
                     if w.hardening.load(Ordering::SeqCst) == JOSH_UNSAFE {
-                        return Err(JoshError::Unavailable("josh-proxy non durci".into()));
+                        return Err(JoshError::Unavailable("unhardened josh-proxy".into()));
                     }
                     w.in_use += 1;
                     w.last_used = Instant::now();
@@ -561,21 +557,21 @@ impl Inner {
                 Phase::Stopping => Action::Wait,
             });
         }
-        // Nouvel espace de travail sans dossier : refusé au-dessus du seuil critique.
+        // New workspace with no directory yet: refused above the critical threshold.
         if !dir.exists() {
             match self.disk.used_pct(&self.cfg.cache_dir) {
                 Ok(p) if p >= self.cfg.disk_critical_pct => {
                     tracing::error!(
                         workspace = %id,
                         used_pct = p,
-                        "ALERTE disque : seuil critique atteint, nouvel espace de travail refusé"
+                        "ALERT disk: critical threshold reached, refusing new workspace"
                     );
                     return Err(JoshError::Unavailable(format!(
-                        "disque du cache de josh plein ({p} %)"
+                        "josh cache disk full ({p}%)"
                     )));
                 }
                 Ok(_) => {}
-                Err(e) => tracing::warn!("mesure du disque impossible : {e}"),
+                Err(e) => tracing::warn!("unable to measure disk usage: {e}"),
             }
         }
         let now = Instant::now();
@@ -593,7 +589,7 @@ impl Inner {
                     base_port = self.cfg.base_port,
                     span = self.cfg.port_span,
                     slot = i,
-                    "ALERTE réserve josh : aucun port libre dans la plage, emplacement mis de côté"
+                    "ALERT josh pool: no free port in range, sidelining slot"
                 );
                 st.slots[i] = Slot::Blocked(now + BLOCKED_SLOT);
                 continue;
@@ -616,7 +612,7 @@ impl Inner {
             );
             return Ok(Action::Spawn { gen, port });
         }
-        // Aucun emplacement : reprise du plus anciennement utilisé sans bail.
+        // No free slot: evict the least recently used idle worker.
         let victim = st
             .workers
             .iter()
@@ -643,8 +639,8 @@ impl Inner {
         self.bump();
     }
 
-    /// Démarrage d'un processus (hors de tout verrou global). En cas de succès, le processus
-    /// est `Prêt` avec un bail compté.
+    /// Spawn a process (outside any global lock). On success, the process is `Ready` with one
+    /// counted lease.
     async fn spawn(
         self: &Arc<Self>,
         id: &str,
@@ -663,14 +659,14 @@ impl Inner {
         })();
         if let Err(e) = prepared {
             self.fail_start(id, gen);
-            return Err(format!("dossier {} : {e}", dir.display()));
+            return Err(format!("directory {}: {e}", dir.display()));
         }
         let mut child = match josh_command(&self.cfg, dir, port).spawn() {
             Ok(c) => c,
             Err(e) => {
                 self.fail_start(id, gen);
-                tracing::error!(workspace = %id, "lancement de josh-proxy impossible : {e}");
-                return Err(format!("lancement de josh-proxy impossible : {e}"));
+                tracing::error!(workspace = %id, "failed to spawn josh-proxy: {e}");
+                return Err(format!("failed to spawn josh-proxy: {e}"));
             }
         };
         let pgid = child.id().map(|p| p as i32);
@@ -682,7 +678,7 @@ impl Inner {
                 w.exited = Some(rx.clone());
             }
         }
-        // Surveillance du processus : sortie notée, emplacement rendu s'il s'arrête de lui-même.
+        // Process watcher: record exit and free the slot if it stops on its own.
         let weak = Arc::downgrade(self);
         let wid = id.to_string();
         tokio::spawn(async move {
@@ -697,7 +693,7 @@ impl Inner {
         loop {
             if *rx.borrow() {
                 self.fail_start(id, gen);
-                return Err("josh-proxy s'est arrêté pendant son démarrage".into());
+                return Err("josh-proxy exited during startup".into());
             }
             let ok = tokio::net::TcpStream::connect(addr).await.is_ok();
             if ok {
@@ -706,8 +702,8 @@ impl Inner {
             if Instant::now() >= deadline {
                 terminate(pgid, Some(rx), Duration::from_secs(1)).await;
                 self.fail_start(id, gen);
-                tracing::error!(workspace = %id, port, "josh-proxy pas prêt dans le délai");
-                return Err("josh-proxy pas prêt dans le délai".into());
+                tracing::error!(workspace = %id, port, "josh-proxy did not become ready in time");
+                return Err("josh-proxy did not become ready in time".into());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -726,10 +722,10 @@ impl Inner {
         self.bump();
         match hardening {
             Some(h) => {
-                tracing::info!(workspace = %id, port, pid = pgid.unwrap_or(0), "josh-proxy démarré");
+                tracing::info!(workspace = %id, port, pid = pgid.unwrap_or(0), "josh-proxy started");
                 Ok(h)
             }
-            None => Err("josh-proxy arrêté pendant son démarrage".into()),
+            None => Err("josh-proxy stopped during startup".into()),
         }
     }
 
@@ -747,12 +743,12 @@ impl Inner {
         st.slots[slot] = Slot::Free;
         drop(st);
         if phase == Phase::Ready && !self.closing.load(Ordering::SeqCst) {
-            tracing::warn!(workspace = %id, ?status, "josh-proxy s'est arrêté de lui-même");
+            tracing::warn!(workspace = %id, ?status, "josh-proxy exited unexpectedly");
         }
         self.bump();
     }
 
-    /// Fin d'un bail : compteur décrémenté, date de dernier usage notée (mémoire et disque).
+    /// End of a lease: decrement counter, record last-used timestamp (in memory and on disk).
     fn release(&self, id: &str, gen: u64) {
         {
             let mut st = self.state.lock().unwrap();
@@ -768,8 +764,8 @@ impl Inner {
         self.bump();
     }
 
-    /// Arrêt d'un processus déjà passé en `Arrêt en cours` (sans bail) : exclusivité de
-    /// l'entretien, signal au groupe, attente, arrêt forcé. Le dossier reste sur disque.
+    /// Stop a process already in `Stopping` phase (no leases): acquire maintenance exclusivity,
+    /// signal the group, wait, force kill. The directory remains on disk.
     async fn stop(self: &Arc<Self>, id: &str, reason: &str) {
         let _ex = self.maintenance.exclusive(id).await;
         let (pgid, exited, gen) = {
@@ -789,10 +785,10 @@ impl Inner {
             }
         }
         self.bump();
-        tracing::info!(workspace = %id, reason, "josh-proxy arrêté");
+        tracing::info!(workspace = %id, reason, "josh-proxy stopped");
     }
 
-    /// Passe en `Arrêt en cours` un processus prêt sans bail. Rend vrai s'il faut l'arrêter.
+    /// Transition an idle ready process to `Stopping`. Returns true if it must be stopped.
     fn mark_stopping(&self, id: &str, only_idle_for: Option<Duration>) -> bool {
         let mut st = self.state.lock().unwrap();
         match st.workers.get_mut(id) {
@@ -816,22 +812,22 @@ impl Inner {
         let mut n = 0;
         for id in ids {
             if self.mark_stopping(&id, Some(self.cfg.idle)) {
-                self.stop(&id, "inactivité").await;
+                self.stop(&id, "idle").await;
                 n += 1;
             }
         }
         n
     }
 
-    /// Nettoyage du disque : au-dessus du seuil haut, suppression des dossiers du plus
-    /// anciennement utilisé au plus récent, jusqu'au seuil bas. Jamais un dossier en usage.
+    /// Disk cleanup: above the high threshold, delete directories from least recently used to
+    /// most recently used down to the low threshold. Never deletes a directory in use.
     async fn cleanup_disk(self: &Arc<Self>) -> Vec<String> {
         let root = self.cfg.cache_dir.clone();
         let mut removed = vec![];
         let mut pct = match self.disk.used_pct(&root) {
             Ok(p) => p,
             Err(e) => {
-                tracing::warn!("mesure du disque impossible : {e}");
+                tracing::warn!("unable to measure disk usage: {e}");
                 return removed;
             }
         };
@@ -840,7 +836,7 @@ impl Inner {
         }
         tracing::warn!(
             used_pct = pct,
-            "disque du cache de josh au-dessus du seuil haut : nettoyage"
+            "josh cache disk above high threshold: cleaning up"
         );
         let mut dirs: Vec<(SystemTime, String)> = std::fs::read_dir(&root)
             .map(|d| {
@@ -866,7 +862,7 @@ impl Inner {
             if pct < self.cfg.disk_low_pct {
                 break;
             }
-            // Réservation : aucun bail, aucun démarrage en cours.
+            // Reservation: no active lease, no startup in progress.
             let had_worker = {
                 let mut st = self.state.lock().unwrap();
                 let busy = st.workers.get(&id).map(|w| (w.phase, w.in_use));
@@ -884,7 +880,7 @@ impl Inner {
                 }
             };
             if had_worker {
-                self.stop(&id, "nettoyage du disque").await;
+                self.stop(&id, "disk cleanup").await;
             }
             let trash = root.join(format!("{TRASH_PREFIX}{id}-{}", unix_now()));
             let renamed = {
@@ -899,12 +895,12 @@ impl Inner {
                     let t = trash.clone();
                     let r = tokio::task::spawn_blocking(move || remove_any(&t)).await;
                     if !matches!(r, Ok(Ok(()))) {
-                        tracing::warn!(trash = %trash.display(), "suppression incomplète, reprise au prochain démarrage");
+                        tracing::warn!(trash = %trash.display(), "incomplete deletion, will resume on next startup");
                     }
-                    tracing::info!(workspace = %id, "cache de josh supprimé (nettoyage du disque)");
+                    tracing::info!(workspace = %id, "josh cache deleted (disk cleanup)");
                     removed.push(id);
                 }
-                Err(e) => tracing::warn!(workspace = %id, "renommage impossible : {e}"),
+                Err(e) => tracing::warn!(workspace = %id, "rename failed: {e}"),
             }
             pct = match self.disk.used_pct(&root) {
                 Ok(p) => p,
@@ -941,7 +937,7 @@ impl Inner {
         }
         self.bump();
         if !victims.is_empty() {
-            tracing::info!(count = victims.len(), "réserve de josh-proxy arrêtée");
+            tracing::info!(count = victims.len(), "josh-proxy pool stopped");
         }
     }
 }
@@ -976,7 +972,7 @@ async fn disk_loop(weak: Weak<Inner>) {
     }
 }
 
-/// Bail compté tant qu'il vit ; rendu à sa destruction (aussi en cas d'échec avant la fin).
+/// Counted lease while alive; released on drop (including on early failure).
 struct Held {
     inner: Arc<Inner>,
     id: String,
@@ -999,11 +995,11 @@ impl JoshRuntime for JoshPool {
         let id = tenant.id.as_str();
         if !valid_tenant_id(id) {
             return Err(JoshError::Unavailable(
-                "identifiant d'espace de travail non conforme".into(),
+                "invalid workspace identifier".into(),
             ));
         }
         if inner.closing.load(Ordering::SeqCst) {
-            return Err(JoshError::Unavailable("arrêt en cours".into()));
+            return Err(JoshError::Unavailable("shutting down".into()));
         }
         let dir = inner.dir(id);
         let deadline = tokio::time::Instant::now() + inner.cfg.acquire_timeout;
@@ -1020,14 +1016,14 @@ impl JoshRuntime for JoshPool {
                     Err(e) => return Err(JoshError::Unavailable(e)),
                 },
                 Action::Evict(victim) => {
-                    inner.stop(&victim, "emplacement repris").await;
+                    inner.stop(&victim, "slot evicted").await;
                 }
                 Action::Retry => {}
                 Action::WaitStart => {
-                    // Un seul démarrage par espace de travail : attendre sa fin.
+                    // Single startup per workspace: wait for it to finish.
                     let limit = inner.cfg.spawn_timeout + Duration::from_secs(5);
                     if tokio::time::timeout(limit, rx.changed()).await.is_err() {
-                        return Err(JoshError::Unavailable("démarrage de josh trop long".into()));
+                        return Err(JoshError::Unavailable("josh startup timed out".into()));
                     }
                 }
                 Action::Wait => {
@@ -1035,7 +1031,7 @@ impl JoshRuntime for JoshPool {
                         .await
                         .is_err()
                     {
-                        tracing::warn!(workspace = %id, "réserve de josh saturée");
+                        tracing::warn!(workspace = %id, "josh pool saturated");
                         return Err(JoshError::Busy);
                     }
                 }
@@ -1057,27 +1053,27 @@ impl JoshRuntime for JoshPool {
         )
     }
 
-    /// Prêt : dossier racine accessible en écriture, binaire exécutable, disque sous le seuil
-    /// critique. Aucun processus n'a besoin de tourner.
+    /// Ready: root directory writable, binary executable, disk below critical threshold.
+    /// No process needs to be running.
     async fn is_ready(&self) -> bool {
         let cfg = &self.inner.cfg;
         if self.inner.closing.load(Ordering::SeqCst) {
             return false;
         }
         if !writable(&cfg.cache_dir) {
-            tracing::warn!(cache_dir = %cfg.cache_dir.display(), "cache de josh non accessible en écriture");
+            tracing::warn!(cache_dir = %cfg.cache_dir.display(), "josh cache directory is not writable");
             return false;
         }
         let exec = std::fs::metadata(&cfg.proxy_bin)
             .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
             .unwrap_or(false);
         if !exec {
-            tracing::warn!(bin = %cfg.proxy_bin.display(), "JOSH_PROXY_BIN n'est pas exécutable");
+            tracing::warn!(bin = %cfg.proxy_bin.display(), "JOSH_PROXY_BIN is not executable");
             return false;
         }
         match self.inner.disk.used_pct(&cfg.cache_dir) {
             Ok(p) if p >= cfg.disk_critical_pct => {
-                tracing::warn!(used_pct = p, "disque du cache de josh au seuil critique");
+                tracing::warn!(used_pct = p, "josh cache disk at critical threshold");
                 false
             }
             Ok(_) => true,
@@ -1095,7 +1091,7 @@ fn writable(dir: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
         return false;
     };
-    // SAFETY : `c` est une chaîne C valide.
+    // SAFETY: `c` is a valid C string.
     unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 

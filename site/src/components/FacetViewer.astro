@@ -1,10 +1,10 @@
 ---
 /*
- * Visualiseur « 1 dépôt → N facettes filtrées ».
- * Entièrement piloté en CSS : quatre boutons radio choisissent l'identité, et le sélecteur
- * :has() masque les lignes que cette identité ne peut pas lire. Aucun script n'est nécessaire,
- * le visualiseur fonctionne donc aussi sans JavaScript.
- * Les rôles et la visibilité viennent de src/data/facets.ts (même algorithme que le serveur).
+ * "1 repo -> N filtered facets" viewer.
+ * Driven entirely by CSS: four radio buttons choose the identity, and the :has() selector
+ * hides rows that identity cannot read. Zero scripts required, so the viewer also works
+ * without JavaScript.
+ * Roles and visibility come from src/data/facets.ts (same algorithm as the server).
  */
 import '../styles/facets.css';
 import {
@@ -21,7 +21,7 @@ import {
   upstreamHash,
 } from '../data/facets';
 
-/** Identité sélectionnée à l'arrivée. */
+/** Default identity selected on load. */
 const DEFAULT_IDENTITY = 'finance';
 
 const hideClasses = (scope: string): string[] => hiddenFor(scope).map((id) => `hide-${id}`);
@@ -34,7 +34,7 @@ const commitHideClasses = (index: number): string[] => {
 
 <div class="fv">
   <fieldset class="fv-ids">
-    <legend class="label">Qui clone le dépôt ?</legend>
+    <legend class="label">Who is cloning the repository?</legend>
     <div class="fv-id-list">
       {
         identities.map((identity) => (
@@ -60,11 +60,11 @@ const commitHideClasses = (index: number): string[] => {
   <div class="fv-stage">
     <section class="fv-col fv-source" aria-labelledby="fv-source-title">
       <header class="fv-col-head">
-        <p class="label">Dépôt amont · complet</p>
+        <p class="label">Upstream repo · full</p>
         <h3 id="fv-source-title" class="fv-col-title">acme/company.git</h3>
       </header>
 
-      <ul class="fv-tree" aria-label="Arborescence complète du dépôt">
+      <ul class="fv-tree" aria-label="Full repository tree">
         {
           tree.map((row) => (
             <li class:list={['fv-row', `fv-row--${row.kind}`, hideClasses(row.scope)]} data-depth={row.depth}>
@@ -72,7 +72,7 @@ const commitHideClasses = (index: number): string[] => {
               <span class="fv-row-inner">
                 <span class="fv-name">{row.name}</span>
                 {row.note && <span class="fv-note">{row.note}</span>}
-                <span class="fv-flag">filtré</span>
+                <span class="fv-flag">filtered</span>
               </span>
               </span>
             </li>
@@ -81,7 +81,7 @@ const commitHideClasses = (index: number): string[] => {
       </ul>
 
       <p class="label fv-log-title">git log · {commits.length} commits</p>
-      <ol class="fv-log" aria-label="Journal complet des commits">
+      <ol class="fv-log" aria-label="Full commit log">
         {
           commits.map((commit, index) => (
             <li class:list={['fv-commit', commitHideClasses(index)]}>
@@ -108,17 +108,17 @@ const commitHideClasses = (index: number): string[] => {
 
     <section class="fv-col fv-facet" aria-labelledby="fv-facet-title">
       <header class="fv-col-head">
-        <p class="label">Facette clonée · git clone</p>
+        <p class="label">Cloned facet · git clone</p>
         <h3 id="fv-facet-title" class="fv-col-title">
           {
             identities.map((identity) => (
-              <span class:list={['fv-for', `for-${identity.id}`]}>Ce que reçoit {identity.principal}</span>
+              <span class:list={['fv-for', `for-${identity.id}`]}>What {identity.principal} receives</span>
             ))
           }
         </h3>
       </header>
 
-      <ul class="fv-tree" aria-label="Arborescence de la facette">
+      <ul class="fv-tree" aria-label="Facet file tree">
         {
           tree.map((row) => (
             <li class:list={['fv-row', `fv-row--${row.kind}`, hideClasses(row.scope)]} data-depth={row.depth}>
@@ -144,12 +144,12 @@ const commitHideClasses = (index: number): string[] => {
         {
           identities.map((identity) => (
             <span class:list={['fv-for', `for-${identity.id}`]}>
-              {summary(identity).commits} commits sur {commits.length}
+              {summary(identity).commits} of {commits.length} commits
             </span>
           ))
         }
       </p>
-      <ol class="fv-log" aria-label="Journal des commits de la facette">
+      <ol class="fv-log" aria-label="Facet commit log">
         {
           commits.map((commit, index) => (
             <li class:list={['fv-commit', commitHideClasses(index)]}>
@@ -183,12 +183,12 @@ const commitHideClasses = (index: number): string[] => {
             return (
               <span class:list={['fv-for', `for-${identity.id}`]}>
                 <strong>
-                  {count.folders} dossier{count.folders > 1 ? 's' : ''} sur {folders.length}
+                  {count.folders} of {folders.length} folder{count.folders > 1 ? 's' : ''}
                 </strong>
                 {' '}
                 {count.folders === folders.length
-                  ? 'tout le dépôt est visible.'
-                  : 'le reste n’existe pas dans ce clone : ni fichiers, ni noms, ni commits.'}
+                  ? 'the entire repository is visible.'
+                  : 'the rest does not exist in this clone: no files, no names, no commits.'}
               </span>
             );
           })
@@ -198,12 +198,12 @@ const commitHideClasses = (index: number): string[] => {
   </div>
 
   <div class="fv-matrix">
-    <p class="label">Vue d’ensemble · rôle effectif de chaque identité</p>
+    <p class="label">Overview · effective role per identity</p>
     <div class="fv-matrix-scroll">
       <table>
         <thead>
           <tr>
-            <th scope="col">Dossier</th>
+            <th scope="col">Folder</th>
             {identities.map((identity) => <th scope="col">{identity.principal}</th>)}
           </tr>
         </thead>
@@ -224,7 +224,7 @@ const commitHideClasses = (index: number): string[] => {
                         ) : (
                           <span class="fv-none">
                             <span aria-hidden="true">—</span>
-                            <span class="visually-hidden">invisible</span>
+                            <span class="visually-hidden">hidden</span>
                           </span>
                         )}
                       </td>
@@ -238,10 +238,10 @@ const commitHideClasses = (index: number): string[] => {
       </table>
     </div>
     <p class="fv-footnote">
-      <code>read</code> : lire. <code>write</code> : lire et modifier. <code>admin</code> : lire, modifier et changer les
-      droits. Un tiret : le dossier est absent du clone. <code>.org/</code> (groupes et super-admins) est lisible par qui
-      lit la racine du dépôt. Chaque facette a ses propres identifiants de commit, car son historique ne contient que ce
-      que l’identité peut lire.
+      <code>read</code>: read. <code>write</code>: read and edit. <code>admin</code>: read, edit, and change
+      permissions. A dash: the folder is absent from the clone. <code>.org/</code> (groups and super-admins) is
+      readable by anyone who can read the repository root. Each facet gets its own commit hashes because its history
+      only contains what that identity can read.
     </p>
   </div>
 </div>

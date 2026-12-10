@@ -1,7 +1,7 @@
 /*
- * Chargée seulement quand JavaScript est désactivé (balise <noscript> de Base.astro).
- * Le diagramme de Venn reste un schéma statique, et ses 7 panneaux explicatifs sont tous
- * affichés à la suite : rien n'est caché derrière une interaction.
+ * Loaded only when JavaScript is disabled (<noscript> tag in Base.astro).
+ * The Venn diagram stays a static figure, and all 7 explanatory panels are displayed
+ * in sequence so nothing is hidden behind interactivity.
  */
 .venn { grid-template-columns: minmax(0, 1fr); }
 .venn-controls { display: none; }

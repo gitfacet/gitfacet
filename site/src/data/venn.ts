@@ -1,7 +1,7 @@
 /*
- * Diagramme de Venn de la landing : géométrie exacte des 7 zones et contenu éditorial.
- * Tout est calculé à la construction du site ; le navigateur ne reçoit que des tracés SVG.
- * Voir DESIGN.md, section « Géométrie du Venn ».
+ * Landing page Venn diagram: exact geometry of the 7 regions and editorial copy.
+ * Everything is computed at build time; the browser only receives SVG paths.
+ * See DESIGN.md, section "Venn Geometry".
  */
 
 export type CircleId = 'git' | 'skills' | 'auth';
@@ -12,13 +12,13 @@ interface Point {
   y: number;
 }
 
-/* --- Géométrie ----------------------------------------------------------- */
+/* --- Geometry ------------------------------------------------------------ */
 
-/** Rayon commun des trois cercles (unités du viewBox). */
+/** Shared radius of the three circles (viewBox units). */
 export const RADIUS = 190;
-/** Distance entre deux centres : les centres forment un triangle équilatéral. */
+/** Distance between any two centers: the centers form an equilateral triangle. */
 const SPACING = 210;
-/** Dimensions du viewBox et barycentre du triangle des centres. */
+/** viewBox dimensions and centroid of the triangle of centers. */
 export const VIEWBOX = { width: 640, height: 600 } as const;
 const CENTER: Point = { x: 320, y: 330 };
 
@@ -28,7 +28,7 @@ const fmt = (p: Point): string => `${round(p.x)} ${round(p.y)}`;
 const circumradius = SPACING / Math.sqrt(3);
 const inradius = SPACING / (2 * Math.sqrt(3));
 
-/** Centres : Git en haut, Skills en bas à gauche, With authorizations en bas à droite. */
+/** Centers: Git at top, Skills at bottom-left, With authorizations at bottom-right. */
 export const centers: Record<CircleId, Point> = {
   git: { x: CENTER.x, y: CENTER.y - circumradius },
   skills: { x: CENTER.x - SPACING / 2, y: CENTER.y + inradius },
@@ -38,8 +38,8 @@ export const centers: Record<CircleId, Point> = {
 const distance = (a: Point, b: Point): number => Math.hypot(a.x - b.x, a.y - b.y);
 
 /**
- * Les deux points où se croisent les cercles `a` et `b`.
- * `inner` est celui qui tombe dans le troisième cercle `other`, `outer` l'autre.
+ * The two intersection points of circles `a` and `b`.
+ * `inner` lies inside the third circle `other`, `outer` lies outside.
  */
 function crossings(a: CircleId, b: CircleId, other: CircleId): { inner: Point; outer: Point } {
   const ca = centers[a];
@@ -61,7 +61,7 @@ const X = {
   skillsAuth: crossings('skills', 'auth', 'git'),
 };
 
-/** Commande d'arc SVG de `from` à `to` sur le cercle `on` (petit arc, ou grand arc si `major`). */
+/** SVG arc command from `from` to `to` on circle `on` (minor arc, or major arc if `major`). */
 function arc(on: CircleId, from: Point, to: Point, major = false): string {
   const c = centers[on];
   const cross = (from.x - c.x) * (to.y - c.y) - (from.y - c.y) * (to.x - c.x);
@@ -70,7 +70,7 @@ function arc(on: CircleId, from: Point, to: Point, major = false): string {
   return `A ${RADIUS} ${RADIUS} 0 ${major ? 1 : 0} ${sweep} ${fmt(to)}`;
 }
 
-/** Zone « un seul cercle » : le cercle `self` privé des deux autres. */
+/** Single-circle region: circle `self` minus the other two. */
 function soloPath(self: CircleId, outA: Point, sideA: CircleId, outB: Point, sideB: CircleId, innerAB: Point): string {
   return [
     `M ${fmt(outA)}`,
@@ -81,12 +81,12 @@ function soloPath(self: CircleId, outA: Point, sideA: CircleId, outB: Point, sid
   ].join(' ');
 }
 
-/** Zone « deux cercles sur trois » : l'intersection de `a` et `b` privée de `c`. */
+/** Two-of-three region: intersection of `a` and `b` minus `c`. */
 function pairPath(a: CircleId, b: CircleId, c: CircleId, outerAB: Point, innerAC: Point, innerBC: Point): string {
   return [`M ${fmt(outerAB)}`, arc(a, outerAB, innerAC), arc(c, innerAC, innerBC), arc(b, innerBC, outerAB), 'Z'].join(' ');
 }
 
-/** Tracé du cœur (triangle aux côtés courbes), réutilisé comme emblème de la marque. */
+/** Core path (curved triangle), reused as the brand emblem. */
 export const corePath = [
   `M ${fmt(X.skillsAuth.inner)}`,
   arc('auth', X.skillsAuth.inner, X.gitAuth.inner),
@@ -95,7 +95,7 @@ export const corePath = [
   'Z',
 ].join(' ');
 
-/** Cadre serré autour du cœur, pour l'afficher seul (emblème, icône). */
+/** Tight frame around the core, for standalone rendering (emblem, favicon). */
 export const coreViewBox = [
   Math.floor(X.gitSkills.inner.x < X.gitAuth.inner.x ? X.gitSkills.inner.x : X.gitAuth.inner.x) - 6,
   Math.floor(X.skillsAuth.inner.y) - 6,
@@ -103,7 +103,7 @@ export const coreViewBox = [
   Math.ceil(centers.git.y + RADIUS - X.skillsAuth.inner.y) + 12,
 ].join(' ');
 
-/** Les trois « facettes » du cœur : un secteur par sommet, pour l'effet de pierre taillée. */
+/** The three "facets" of the core: one wedge per vertex, for a cut-gem look. */
 export const coreFacets: { id: CircleId; d: string }[] = [
   {
     id: 'git',
@@ -119,7 +119,7 @@ export const coreFacets: { id: CircleId; d: string }[] = [
   },
 ];
 
-/** Arêtes du cœur (du centre vers chaque sommet), tracées pendant l'animation d'entrée. */
+/** Core edges (from center to each vertex), drawn during the entrance animation. */
 export const coreEdges: string[] = [X.gitAuth.inner, X.gitSkills.inner, X.skillsAuth.inner].map(
   (p) => `M ${fmt(CENTER)} L ${fmt(p)}`,
 );
@@ -134,13 +134,13 @@ const paths: Record<ZoneId, string> = {
   gitfacet: corePath,
 };
 
-/** Point d'ancrage d'un libellé, à `reach` unités du barycentre dans la direction `angle` (degrés, 0 = droite, sens horaire). */
+/** Anchor point for a label, `reach` units from the centroid along `angle` (degrees, 0 = right, clockwise). */
 function anchor(angle: number, reach: number): Point {
   const rad = (angle * Math.PI) / 180;
   return { x: round(CENTER.x + Math.cos(rad) * reach), y: round(CENTER.y + Math.sin(rad) * reach) };
 }
 
-/* --- Contenu ------------------------------------------------------------- */
+/* --- Content ------------------------------------------------------------- */
 
 export const circles: { id: CircleId; label: string; reference: string; center: Point }[] = [
   { id: 'git', label: 'Git-based', reference: 'Git', center: centers.git },
@@ -150,18 +150,18 @@ export const circles: { id: CircleId; label: string; reference: string; center: 
 
 export interface Zone {
   id: ZoneId;
-  /** Numéro affiché (01 à 07), aussi l'ordre de la visite guidée. */
+  /** Displayed number (01 to 07), also the guided-tour order. */
   index: string;
   kind: 'circle' | 'pair' | 'core';
-  /** Cercles qui couvrent la zone. */
+  /** Circles covering this region. */
   circles: CircleId[];
-  /** Libellé conceptuel, gardé tel quel. */
+  /** Conceptual label, preserved as-is. */
   label: string;
-  /** Libellé court de l'onglet. */
+  /** Short tab label. */
   tab: string;
-  /** Sous-titre du panneau. */
+  /** Panel kicker. */
   kicker: string;
-  /** Lignes du libellé dans le SVG. */
+  /** Label lines inside the SVG. */
   svgLines: string[];
   svgNote?: string;
   anchor: Point;
@@ -178,25 +178,25 @@ export const zones: Zone[] = [
     circles: ['git'],
     label: 'Git-based',
     tab: 'Git-based',
-    kicker: 'Cercle · référence : Git',
+    kicker: 'Circle · reference: Git',
     svgLines: ['Git-based'],
     svgNote: 'Git',
     anchor: anchor(-90, 208),
     d: paths.git,
     gain: {
-      title: 'Ce que ça apporte',
-      text: 'Chaque modification est tracée, relue et réversible, et les fichiers restent de simples fichiers sur votre machine.',
+      title: 'What it brings',
+      text: 'Every change is tracked, reviewed, and reversible, and files remain plain files on your machine.',
       points: [
-        'Historique infalsifiable',
-        'Branches et pull requests (demandes de relecture avant fusion)',
-        'Local-first : on travaille sur sa copie, même hors ligne',
-        'Diff, ligne de commande (CLI), éditeurs habituels',
-        'Zéro lock-in : rien n’est enfermé chez un fournisseur',
+        'Tamper-evident history',
+        'Branches and pull requests (review before merge)',
+        'Local-first: work on your copy, even offline',
+        'Diff, CLI, and your everyday editors',
+        'Zero lock-in: nothing is trapped inside a vendor',
       ],
     },
     gap: {
-      title: 'Ce qui manque, seul',
-      text: 'Git ne connaît pas de droits à l’intérieur d’un dépôt : qui peut le cloner lit tout. Et rien n’y est prévu pour des agents IA.',
+      title: 'What is missing on its own',
+      text: 'Git has no permissions inside a repository: anyone who can clone reads everything. And nothing in it is designed for AI agents.',
     },
   },
   {
@@ -206,23 +206,23 @@ export const zones: Zone[] = [
     circles: ['skills'],
     label: 'Skills',
     tab: 'Skills',
-    kicker: 'Cercle · référence : Claude Cowork',
+    kicker: 'Circle · reference: Claude Cowork',
     svgLines: ['Skills'],
     svgNote: 'Claude Cowork',
     anchor: anchor(150, 214),
     d: paths.skills,
     gain: {
-      title: 'Ce que ça apporte',
-      text: 'Des agents IA de code qui travaillent directement sur la base de connaissance de l’entreprise.',
+      title: 'What it brings',
+      text: 'Coding AI agents working directly on the company’s knowledge base.',
       points: [
-        'Agents IA de code, capables de lire, écrire et exécuter',
-        'Skills réutilisables : une procédure écrite une fois, rejouée à la demande',
-        'Automatisation au plus près des documents, sans copier-coller',
+        'Coding AI agents able to read, write, and execute',
+        'Reusable skills: write a procedure once, replay it on demand',
+        'Automation right next to the documents, without copy-pasting',
       ],
     },
     gap: {
-      title: 'Ce qui manque, seul',
-      text: 'Un agent lit tout ce que contient son dossier de travail. Sans cloisonnement ni historique fiable, il faut choisir entre le brider et tout lui montrer.',
+      title: 'What is missing on its own',
+      text: 'An agent reads everything in its working directory. Without isolation or trustworthy history, you must choose between crippling it and showing it everything.',
     },
   },
   {
@@ -232,23 +232,23 @@ export const zones: Zone[] = [
     circles: ['auth'],
     label: 'With authorizations',
     tab: 'With authorizations',
-    kicker: 'Cercle · référence : Notion',
+    kicker: 'Circle · reference: Notion',
     svgLines: ['With', 'authorizations'],
     svgNote: 'Notion',
     anchor: anchor(30, 214),
     d: paths.auth,
     gain: {
-      title: 'Ce que ça apporte',
-      text: 'Chacun ne voit que ce qui le concerne, et l’entreprise peut tout ranger au même endroit sans crainte.',
+      title: 'What it brings',
+      text: 'Everyone sees only what concerns them, so the company can keep everything in one place without fear.',
       points: [
-        'Droits d’accès granulaires, dossier par dossier',
-        'Confidentialité des sujets sensibles (salaires, RH, juridique)',
-        'Séparation étanche entre équipes et entre agents',
+        'Granular folder-by-folder access control',
+        'Confidentiality for sensitive topics (salaries, HR, legal)',
+        'Airtight separation between teams and between agents',
       ],
     },
     gap: {
-      title: 'Ce qui manque, seul',
-      text: 'Dans un outil hébergé classique, ces droits s’arrêtent à la porte de l’outil : pas de dépôt Git, pas d’agents de code qui travaillent sur les fichiers.',
+      title: 'What is missing on its own',
+      text: 'In a traditional hosted tool, those permissions stop at the app’s walls: no Git repository, no coding agents working directly on files.',
     },
   },
   {
@@ -263,12 +263,12 @@ export const zones: Zone[] = [
     anchor: anchor(210, 126),
     d: paths['git-skills'],
     gain: {
-      title: 'Ce que ça donne',
-      text: 'Des agents IA puissants branchés sur un dépôt Git unifié : toute la connaissance de l’entreprise, versionnée, à portée d’agent.',
+      title: 'What you get',
+      text: 'Powerful AI agents connected to a unified Git repository: all company knowledge, versioned and within an agent’s reach.',
     },
     gap: {
-      title: 'Ce qui manque',
-      text: 'Aucune isolation granulaire. Chaque humain et chaque agent voit tout le dépôt : salaires, RH, juridique, secrets.',
+      title: 'What is missing',
+      text: 'Zero granular isolation. Every human and every agent sees the entire repository: salaries, HR, legal, secrets.',
     },
   },
   {
@@ -283,12 +283,12 @@ export const zones: Zone[] = [
     anchor: anchor(90, 126),
     d: paths['auth-skills'],
     gain: {
-      title: 'Ce que ça donne',
-      text: 'Des permissions et des assistants IA réunis dans une interface hébergée, prête à l’emploi.',
+      title: 'What you get',
+      text: 'Permissions and AI assistants bundled inside a turnkey hosted interface.',
     },
     gap: {
-      title: 'Ce qui manque',
-      text: 'Un silo SaaS propriétaire : pas de Git, pas de branches ni de pull requests, pas de clone local, pas d’outillage standard en ligne de commande ou dans l’éditeur.',
+      title: 'What is missing',
+      text: 'A proprietary SaaS silo: no Git, no branches or pull requests, no local clone, no standard CLI or editor tooling.',
     },
   },
   {
@@ -303,12 +303,12 @@ export const zones: Zone[] = [
     anchor: anchor(-30, 126),
     d: paths['git-auth'],
     gain: {
-      title: 'Ce que ça donne',
-      text: 'On bricole des droits en découpant l’entreprise en dizaines de dépôts séparés : un dépôt par équipe, par sujet, par niveau de confidentialité.',
+      title: 'What you get',
+      text: 'You hack permissions by splitting the company into dozens of separate repositories: one per team, topic, or confidentiality tier.',
     },
     gap: {
-      title: 'Ce qui manque',
-      text: 'Le contexte est éclaté, les liens et les réorganisations cassent d’un dépôt à l’autre, et brancher des skills ou des agents IA sur l’ensemble devient un enfer d’orchestration.',
+      title: 'What is missing',
+      text: 'Context is fragmented, links and reorganizations break across repositories, and wiring skills or AI agents across all of them becomes an orchestration nightmare.',
     },
   },
   {
@@ -318,25 +318,25 @@ export const zones: Zone[] = [
     circles: ['git', 'skills', 'auth'],
     label: 'GitFacet',
     tab: 'GitFacet',
-    kicker: 'Centre · les trois à la fois',
+    kicker: 'Center · all three at once',
     svgLines: ['GitFacet'],
     anchor: { x: CENTER.x, y: CENTER.y },
     d: paths.gitfacet,
     gain: {
-      title: 'Ce que c’est',
-      text: 'Un seul dépôt Git. Des fichiers .permissions par dossier. Chaque humain et chaque agent IA reçoit sa propre facette filtrée — arborescence et historique compris, sans aucune fuite.',
+      title: 'What it is',
+      text: 'One Git repository. Per-folder .permissions files. Every human and every AI agent gets their own filtered facet — tree and history included, with zero leaks.',
     },
     gap: {
-      title: 'Pourquoi l’équation est résolue',
-      text: 'Les trois exigences tiennent ensemble, sans compromis sur aucune.',
+      title: 'Why the equation is solved',
+      text: 'All three requirements hold together, with no compromise on any of them.',
       points: [
-        'Git-based : un vrai dépôt, cloné et poussé avec les commandes git habituelles',
-        'Skills : chaque agent travaille dans sa facette comme dans n’importe quel dépôt',
-        'With authorizations : les droits par dossier sont appliqués à chaque clone et vérifiés à chaque push',
+        'Git-based: a real repository, cloned and pushed with standard git commands',
+        'Skills: every agent works in its facet just like any other repository',
+        'With authorizations: per-folder permissions are enforced on every clone and verified on every push',
       ],
     },
   },
 ];
 
-/** Zone affichée à l'arrivée sur la page. */
+/** Default region shown on page load. */
 export const DEFAULT_ZONE: ZoneId = 'gitfacet';

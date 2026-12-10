@@ -1,4 +1,4 @@
-// Jeton d'application (JWT RS256) et jetons d'installation (§4.4), sans réseau.
+// App token (RS256 JWT) and installation tokens (§4.4), offline.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createVerify, generateKeyPairSync } from "node:crypto";
@@ -28,7 +28,7 @@ function decode(jwt: string) {
   };
 }
 
-test("jeton d'application : RS256, vérifiable, iss = GITHUB_APP_ID, 10 minutes au plus", () => {
+test("app token: RS256, verifiable, iss = GITHUB_APP_ID, at most 10 minutes", () => {
   const now = 1_800_000_000;
   const { jwt } = createAppJwt("123456", privateKey, now);
   const d = decode(jwt);
@@ -40,13 +40,13 @@ test("jeton d'application : RS256, vérifiable, iss = GITHUB_APP_ID, 10 minutes 
   assert.ok(d.payload.exp > now);
 });
 
-test("clé acceptée en PEM, en PEM à \\n littéraux et en base64", () => {
+test("key accepted as PEM, single-line PEM with \\n, and base64", () => {
   const forms = [PEM, RSA_PEM, PEM.replace(/\n/g, "\\n"), RSA_PEM.trim().replace(/\n/g, "\\n"), Buffer.from(PEM).toString("base64")];
   for (const raw of forms) {
     const key = parsePrivateKey(raw);
     assert.equal(decode(createAppJwt("1", key, 1_800_000_000).jwt).valid, true);
   }
-  assert.throws(() => parsePrivateKey("pas une clé"));
+  assert.throws(() => parsePrivateKey("not a key"));
 });
 
 function provider(opts: { status?: number; expiresInMs?: number; delayMs?: number } = {}) {
@@ -63,7 +63,7 @@ function provider(opts: { status?: number; expiresInMs?: number; delayMs?: numbe
         bodies.push(body);
         n++;
         if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
-        if (opts.status !== undefined) throw new GitHubHttpError(opts.status, "jeton");
+        if (opts.status !== undefined) throw new GitHubHttpError(opts.status, "token");
         return { token: `ghs_T${n}`, expires_at: new Date(clock + (opts.expiresInMs ?? 3600_000)).toISOString() };
       },
       getInstallation: async () => null,
@@ -75,13 +75,13 @@ function provider(opts: { status?: number; expiresInMs?: number; delayMs?: numbe
 
 const TARGET = { installationId: 7, githubRepoId: 42, githubRepo: "acme/company-brain" };
 
-test("corps de la demande exactement limité à un dépôt", async () => {
+test("request body scoped to exactly one repository", async () => {
   const t = provider();
   await t.p.repoToken(TARGET);
   assert.equal(JSON.stringify(t.bodies[0]), '{"repositories":["company-brain"],"permissions":{"contents":"write","metadata":"read"}}');
 });
 
-test("deux demandes rapprochées → un seul appel", async () => {
+test("two close requests -> single call", async () => {
   const t = provider();
   const a = await t.p.repoToken(TARGET);
   t.tick(60_000);
@@ -90,17 +90,17 @@ test("deux demandes rapprochées → un seul appel", async () => {
   assert.equal(a.token, b.token);
 });
 
-test("deux demandes simultanées → un seul appel", async () => {
+test("two concurrent requests -> single call", async () => {
   const t = provider({ delayMs: 20 });
   const [a, b] = await Promise.all([t.p.repoToken(TARGET), t.p.repoToken(TARGET)]);
   assert.equal(t.calls(), 1);
   assert.equal(a.token, b.token);
 });
 
-test("entrée ignorée à moins de 10 minutes de l'échéance ; jamais plus de 50 minutes", async () => {
+test("entry ignored with under 10 minutes left; never cached beyond 50 minutes", async () => {
   const t = provider({ expiresInMs: 3600_000 });
   await t.p.repoToken(TARGET);
-  t.tick(3600_000 - TOKEN_MIN_REMAINING_MS + 1000); // il reste < 10 min
+  t.tick(3600_000 - TOKEN_MIN_REMAINING_MS + 1000); // < 10 min remaining
   await t.p.repoToken(TARGET);
   assert.equal(t.calls(), 2);
 
@@ -111,7 +111,7 @@ test("entrée ignorée à moins de 10 minutes de l'échéance ; jamais plus de 5
   assert.equal(u.calls(), 2);
 });
 
-test("refresh ignore et remplace l'entrée ; oubli par installation", async () => {
+test("refresh ignores and replaces entry; evict by installation", async () => {
   const t = provider();
   await t.p.repoToken(TARGET);
   const r = await t.p.repoToken(TARGET, { refresh: true });
@@ -121,7 +121,7 @@ test("refresh ignore et remplace l'entrée ; oubli par installation", async () =
   assert.equal((await t.p.repoToken(TARGET)).token, "ghs_T3");
 });
 
-test("table des erreurs du §4.4", async () => {
+test("error table from §4.4", async () => {
   const cases: [number, string, string][] = [
     [404, "gone", "ForbiddenError"],
     [422, "gone", "ForbiddenError"],
@@ -129,7 +129,7 @@ test("table des erreurs du §4.4", async () => {
     [401, "app_rejected", "UnavailableError"],
     [500, "unavailable", "UnavailableError"],
     [502, "unavailable", "UnavailableError"],
-    [0, "unavailable", "UnavailableError"], // délai dépassé / réseau
+    [0, "unavailable", "UnavailableError"], // timeout / network
   ];
   for (const [status, failure, name] of cases) {
     const t = provider({ status });
@@ -144,7 +144,7 @@ test("table des erreurs du §4.4", async () => {
   }
 });
 
-test("jeton de synchronisation : metadata seulement, jamais en cache", async () => {
+test("sync token: metadata only, never cached", async () => {
   const t = provider();
   await t.p.metadataToken(7);
   await t.p.metadataToken(7);
@@ -153,7 +153,7 @@ test("jeton de synchronisation : metadata seulement, jamais en cache", async () 
   assert.deepEqual(t.bodies[0], { permissions: { metadata: "read" } });
 });
 
-test("client REST : pagination par Link, en-têtes, délai", async () => {
+test("REST client: Link pagination, headers, timeout", async () => {
   const f = fakeFetch({
     "GET /installation/repositories?per_page=100": () => ({
       status: 200,

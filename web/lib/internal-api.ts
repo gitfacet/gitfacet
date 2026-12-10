@@ -1,4 +1,4 @@
-// Protection de POST /api/internal/repo-token (SEC-07, lots E1 et E2).
+// Protection for POST /api/internal/repo-token (SEC-07, batches E1 and E2).
 import { createHash, timingSafeEqual } from "node:crypto";
 import { resolveRepoToken, type RepoTokenDeps } from "./repo-token.ts";
 
@@ -10,10 +10,10 @@ const sha = (s: string) => createHash("sha256").update(s, "utf8").digest();
 let warned = false;
 
 /**
- * Vérifie `Authorization: Bearer <secret>` contre le secret courant et le précédent (rotation).
- * Les deux côtés sont réduits à leur empreinte SHA-256 : longueurs toujours égales, aucune fuite
- * de longueur. Les deux comparaisons sont toujours faites. Un secret de moins de 32 caractères
- * désactive la route (401 + une ligne d'erreur, une seule fois).
+ * Verifies `Authorization: Bearer <secret>` against the current and previous secret (rotation).
+ * Both sides are hashed with SHA-256: always equal length, no length leak. Both comparisons are
+ * always performed. A secret shorter than 32 characters disables the route (401 + a single error
+ * log line).
  */
 export function checkInternalSecret(
   authorization: string | null,
@@ -24,7 +24,7 @@ export function checkInternalSecret(
   if (current.length < MIN_SECRET_LENGTH) {
     if (!warned) {
       warned = true;
-      log("repo-token: INTERNAL_API_SECRET absent ou trop court (32 caractères au moins) : route désactivée");
+      log("repo-token: INTERNAL_API_SECRET missing or too short (at least 32 characters): route disabled");
     }
     return false;
   }
@@ -35,7 +35,7 @@ export function checkInternalSecret(
   return okCurrent || okPrevious;
 }
 
-/** Pour les tests : réarme l'avertissement « secret trop court ». */
+/** For tests: re-arms the "secret too short" warning. */
 export function resetInternalWarning(): void {
   warned = false;
 }
@@ -43,7 +43,7 @@ export function resetInternalWarning(): void {
 const NO_STORE = { "Cache-Control": "no-store" };
 const json = (body: unknown, status: number) => Response.json(body, { status, headers: NO_STORE });
 
-/** Lit au plus `limit` octets ; `null` si le corps dépasse. */
+/** Reads at most `limit` bytes; returns `null` if the body exceeds the limit. */
 export async function readLimited(req: Request, limit: number): Promise<Uint8Array | null> {
   const declared = Number(req.headers.get("content-length") ?? "0");
   if (Number.isFinite(declared) && declared > limit) return null;
@@ -70,7 +70,7 @@ export async function readLimited(req: Request, limit: number): Promise<Uint8Arr
   return out;
 }
 
-/** Traitement complet de la route, dépendances injectées. */
+/** Full route handler, with injected dependencies. */
 export async function handleRepoTokenRequest(
   req: Request,
   deps: RepoTokenDeps,

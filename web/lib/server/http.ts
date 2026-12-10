@@ -2,7 +2,7 @@ import "server-only";
 import { NextResponse } from "next/server";
 import type { CookieOp } from "@/lib/github-install";
 
-/** Origine publique du site : APP_URL, sinon celle de la requête (développement). */
+/** Public origin of the site: APP_URL, otherwise the request origin (development). */
 export function appOrigin(req: Request): string {
   return process.env.APP_URL ? new URL(process.env.APP_URL).origin : new URL(req.url).origin;
 }

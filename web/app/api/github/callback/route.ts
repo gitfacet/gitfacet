@@ -1,4 +1,4 @@
-// GET /api/github/callback — retour de GitHub après l'installation (§4.3.4).
+// GET /api/github/callback — GitHub redirect after installation (§4.3.4).
 import { handleCallback, INSTALL_COOKIE, NEXT_COOKIE, parseNext, retarget } from "@/lib/github-install";
 import { currentSession } from "@/lib/server/clerk";
 import { installDeps } from "@/lib/server/install-deps";

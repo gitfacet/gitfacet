@@ -1,35 +1,30 @@
-# site/ — landing publique GitFacet
+# site/ — GitFacet public landing page
 
-Page de présentation publique de GitFacet, construite avec [Astro](https://astro.build)
-en **site 100 % statique**. Elle s'articule autour d'un diagramme de Venn interactif
-(`Git-based`, `Skills`, `With authorizations`) et d'un visualiseur « 1 dépôt → N facettes ».
-Un seul petit script est livré au navigateur (les interactions du diagramme), dans un fichier
-`/_astro/*.js` ; la page reste lisible en entier sans JavaScript.
+Public landing page for GitFacet, built with [Astro](https://astro.build) as a **100% static site**. It centers on an interactive Venn diagram (`Git-based`, `Skills`, `With authorizations`) and a "1 repo -> N facets" viewer. Only one small script is shipped to the browser (diagram interactions), in `/_astro/*.js`; the entire page remains readable without JavaScript.
 
-Elle est indépendante de l'application web (`web/`, Next.js), servie ailleurs
-(`https://app.gitfacet.com`). Les choix visuels sont décrits dans [`DESIGN.md`](DESIGN.md). The brand and design system (logo, colors, type, components, voice, tokens) are in [`brand/README.md`](brand/README.md) and on the `/brand` page.
+It is independent from the web application (`web/`, Next.js), served separately (`https://app.gitfacet.com`). Visual choices are documented in [`DESIGN.md`](DESIGN.md). The brand and design system (logo, colors, type, components, voice, tokens) are in [`brand/README.md`](brand/README.md) and on the `/brand` page.
 
-## Prérequis
+## Prerequisites
 
-Node.js 22.23.4 ou plus récent (Node 24 recommandé, comme l'image Docker).
+Node.js 22.23.4 or newer (Node 24 recommended, matching the Docker image).
 
-## Développement local
+## Local development
 
 ```sh
 cd site
 npm ci
-npm run dev        # http://localhost:4321, rechargement automatique
+npm run dev        # http://localhost:4321, hot reload
 ```
 
-## Construction statique
+## Static build
 
 ```sh
-npm run check      # vérification des types et des composants Astro
-npm run build      # produit le site dans dist/
-npm run preview    # sert dist/ localement pour vérification
+npm run check      # TypeScript and Astro component checks
+npm run build      # outputs the site to dist/
+npm run preview    # serves dist/ locally for verification
 ```
 
-Vérification complète (celle à lancer avant un commit) :
+Full check (run before committing):
 
 ```sh
 bash site/scripts/ci.sh

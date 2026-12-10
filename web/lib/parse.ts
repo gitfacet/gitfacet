@@ -1,4 +1,4 @@
-// Parsing YAML des fichiers .permissions et .org/ (serveur uniquement), avec numéros de ligne.
+// YAML parsing for .permissions and .org/ files (server only), with line numbers.
 import { LineCounter, parseDocument, isMap, isScalar, type YAMLMap } from "yaml";
 import type { DirectoryEntry, GrantRule, PermFile, Role, Scope } from "./acl.ts";
 

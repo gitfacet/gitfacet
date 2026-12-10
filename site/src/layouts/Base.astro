@@ -1,6 +1,6 @@
 ---
 import '../styles/global.css';
-// Adresses finales (avec empreinte) des deux polices, pour les précharger.
+// Final fingerprinted URLs of both fonts, for preloading.
 import sansFont from '@fontsource-variable/archivo/files/archivo-latin-wdth-normal.woff2?url';
 import monoFont from '@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2?url';
 
@@ -8,10 +8,10 @@ interface Props {
   title: string;
   description: string;
   /** Page language; new pages are written in English. */
-  lang?: 'fr' | 'en';
+  lang?: 'en' | 'fr';
 }
 
-const { title, description, lang = 'fr' } = Astro.props;
+const { title, description, lang = 'en' } = Astro.props;
 const canonical = new URL(Astro.url.pathname, Astro.site);
 ---
 
@@ -35,10 +35,10 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
     <meta name="generator" content={Astro.generator} />
   </head>
   <body>
-    <!-- Sans JavaScript : feuille de style qui déplie tout le contenu interactif. Placée dans
-         le corps pour être chargée après les feuilles principales et l'emporter sur elles. -->
+    <!-- Without JavaScript: stylesheet that expands all interactive content. Placed in the
+         body so it loads after the main stylesheets and overrides them. -->
     <noscript><link rel="stylesheet" href="/noscript.css" /></noscript>
-    <a class="skip-link" href="#contenu">{lang === 'en' ? 'Skip to content' : 'Aller au contenu'}</a>
+    <a class="skip-link" href="#content">Skip to content</a>
     <slot />
   </body>
 </html>

@@ -1,5 +1,5 @@
-// GET /api/org/repos/[id]/raw?sha=<commit>&path=<fichier> — membre : contenu d'un fichier pour l'explorateur.
-// Le jeton d'installation reste côté serveur ; le navigateur ne reçoit que le texte.
+// GET /api/org/repos/[id]/raw?sha=<commit>&path=<file> — member: file content for the explorer.
+// The installation token stays server-side; the browser only receives the text.
 import { rawText } from "@/lib/github";
 import { currentSession } from "@/lib/server/clerk";
 import { githubApiUrl } from "@/lib/server/env";

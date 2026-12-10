@@ -1,5 +1,5 @@
-// `state` signé de l'installation (§4.3.3) et cookie de choix `gf_claim` (§4.3.5).
-// Format : v1.<charge base64url>.<HMAC-SHA256 base64url de "v1.<charge>">.
+// Signed installation `state` (§4.3.3) and chooser cookie `gf_claim` (§4.3.5).
+// Format: v1.<base64url payload>.<base64url HMAC-SHA256 of "v1.<payload>">.
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const STATE_TTL_SEC = 600;
@@ -36,7 +36,7 @@ function open<T>(prefix: string, value: string | null | undefined, secret: strin
 
 export function checkStateSecret(secret: string | undefined): string {
   if (!secret || Buffer.byteLength(secret) < MIN_STATE_SECRET_BYTES) {
-    throw new Error("GITHUB_STATE_SECRET absent ou trop court (32 octets au moins)");
+    throw new Error("GITHUB_STATE_SECRET missing or too short (at least 32 bytes)");
   }
   return secret;
 }
@@ -51,7 +51,7 @@ export function createInstallState(
   return { state: seal("v1", { u: userId, o: orgId, n: nonce, e: nowSec + STATE_TTL_SEC } satisfies StatePayload, secret), nonce };
 }
 
-/** Vérifie signature, échéance, nonce du cookie `gf_install` et utilisateur de la session. */
+/** Verifies signature, expiry, `gf_install` cookie nonce, and session user. */
 export function verifyInstallState(
   state: string | null | undefined,
   opts: { secret: string; nowSec: number; cookieNonce: string | null | undefined; sessionUserId: string },

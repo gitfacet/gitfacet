@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Banc des migrations Postgres de web/ (critère C-4) :
-# 1. démarre un Postgres jetable dans Docker ;
-# 2. lance node db/migrate.mjs deux fois : la seconde n'applique rien ;
-# 3. vérifie les tables github_installations, github_webhook_deliveries et les colonnes ajoutées ;
-# 4. vérifie les contraintes E6 (slug réservé, segment « .. ») ;
-# 5. vérifie qu'un fichier de migration modifié après coup fait échouer le lanceur.
+# Postgres migration harness for web/ (criterion C-4):
+# 1. starts a disposable Postgres container in Docker;
+# 2. runs node db/migrate.mjs twice: the second pass applies nothing;
+# 3. verifies github_installations, github_webhook_deliveries, and added columns;
+# 4. verifies E6 constraints (reserved slug, ".." segment);
+# 5. verifies that modifying an applied migration file fails the runner.
 set -euo pipefail
 
 WEB="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,7 +20,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-fail() { echo "ÉCHEC : $*" >&2; exit 1; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
 
 [ -d node_modules/pg ] || npm ci --no-audit --no-fund >/dev/null
 
@@ -30,8 +30,8 @@ for _ in $(seq 1 60); do
   docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null 2>&1 && break
   sleep 1
 done
-docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null || fail "Postgres ne démarre pas"
-# pg_isready répond parfois avant la fin de l'initialisation : on attend une vraie requête.
+docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null || fail "Postgres did not start"
+# pg_isready sometimes responds before initialization completes: wait for an actual query.
 for _ in $(seq 1 30); do
   docker exec "$NAME" psql -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1 && break
   sleep 1
@@ -40,52 +40,52 @@ export DATABASE_URL="postgresql://postgres:${PASS}@127.0.0.1:${PORT}/gitfacet"
 
 psql_q() { docker exec "$NAME" psql -U postgres -d gitfacet -tAc "$1"; }
 
-echo "== 1er passage"
+echo "== 1st pass"
 node db/migrate.mjs | tee "$TMP/run1.log"
-grep -q "migration appliquée : 0001_workspaces" "$TMP/run1.log" || fail "0001 non appliquée"
-grep -q "migration appliquée : 0002_github_installations" "$TMP/run1.log" || fail "0002 non appliquée"
+grep -q "migration applied: 0001_workspaces" "$TMP/run1.log" || fail "0001 not applied"
+grep -q "migration applied: 0002_github_installations" "$TMP/run1.log" || fail "0002 not applied"
 
-echo "== 2e passage (rien à appliquer)"
+echo "== 2nd pass (nothing to apply)"
 node db/migrate.mjs | tee "$TMP/run2.log"
-grep -q "migration appliquée" "$TMP/run2.log" && fail "le second passage a appliqué quelque chose"
-grep -q "base à jour" "$TMP/run2.log" || fail "le second passage n'annonce pas une base à jour"
-[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "2" ] || fail "schema_migrations doit contenir 2 lignes"
+grep -q "migration applied" "$TMP/run2.log" && fail "second pass applied something"
+grep -q "database up to date" "$TMP/run2.log" || fail "second pass did not report database up to date"
+[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "2" ] || fail "schema_migrations must contain 2 rows"
 
-echo "== Schéma"
+echo "== Schema"
 for t in github_installations github_webhook_deliveries schema_migrations; do
-  [ "$(psql_q "SELECT to_regclass('public.$t') IS NOT NULL")" = "t" ] || fail "table $t absente"
+  [ "$(psql_q "SELECT to_regclass('public.$t') IS NOT NULL")" = "t" ] || fail "table $t missing"
 done
 for c in github_repo_id default_branch private enabled updated_at; do
   [ "$(psql_q "SELECT count(*) FROM information_schema.columns WHERE table_name='workspace_repos' AND column_name='$c'")" = "1" ] \
-    || fail "colonne workspace_repos.$c absente"
+    || fail "column workspace_repos.$c missing"
 done
 [ "$(psql_q "SELECT count(*) FROM information_schema.columns WHERE table_name='workspaces' AND column_name='updated_at'")" = "1" ] \
-  || fail "colonne workspaces.updated_at absente"
+  || fail "column workspaces.updated_at missing"
 
-echo "== Contraintes E6"
+echo "== E6 constraints"
 psql_q "INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ('org_ok', 'acme', 'Acme')" >/dev/null
 if psql_q "INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ('org_bad', 'api', 'Api')" >/dev/null 2>&1; then
-  fail "slug réservé accepté"
+  fail "reserved slug was accepted"
 fi
 WS="$(psql_q "SELECT id FROM workspaces WHERE slug='acme'")"
 for bad in 'acme/..' 'acme/.hidden' 'acme/docs.git'; do
   if psql_q "INSERT INTO workspace_repos (workspace_id, github_repo) VALUES ('$WS', '$bad')" >/dev/null 2>&1; then
-    fail "nom de dépôt $bad accepté"
+    fail "repository name $bad was accepted"
   fi
 done
 psql_q "INSERT INTO workspace_repos (workspace_id, github_repo) VALUES ('$WS', 'acme/docs')" >/dev/null
 
-echo "== Migration modifiée après coup"
+echo "== Migration modified after apply"
 cp db/migrations/*.sql "$TMP/"
-printf '\n-- modification après application\n' >> "$TMP/0002_github_installations.sql"
+printf '\n-- modified after apply\n' >> "$TMP/0002_github_installations.sql"
 if GITFACET_MIGRATIONS_DIR="$TMP" node db/migrate.mjs >"$TMP/run3.log" 2>&1; then
   cat "$TMP/run3.log"
-  fail "le lanceur aurait dû échouer"
+  fail "runner should have failed"
 fi
-grep -q "modifiée après application" "$TMP/run3.log" || { cat "$TMP/run3.log"; fail "message d'erreur inattendu"; }
-grep -q "$PASS" "$TMP/run3.log" && fail "le mot de passe apparaît dans la sortie"
+grep -q "modified after being applied" "$TMP/run3.log" || { cat "$TMP/run3.log"; fail "unexpected error message"; }
+grep -q "$PASS" "$TMP/run3.log" && fail "password appears in output"
 
-echo "== Démarrage sauté"
-GITFACET_MIGRATE_ON_START=0 DATABASE_URL= node db/migrate.mjs --on-start | grep -q "sautées" || fail "GITFACET_MIGRATE_ON_START=0 ignoré"
+echo "== Startup skip"
+GITFACET_MIGRATE_ON_START=0 DATABASE_URL= node db/migrate.mjs --on-start | grep -q "skipped" || fail "GITFACET_MIGRATE_ON_START=0 ignored"
 
-echo "OK : migrations idempotentes, schéma complet, contraintes E6 actives, empreinte vérifiée"
+echo "OK: idempotent migrations, complete schema, E6 constraints active, checksum verified"

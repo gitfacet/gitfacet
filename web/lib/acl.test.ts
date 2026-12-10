@@ -1,5 +1,5 @@
-// DEMO_REPO=<copie locale du dépôt de démonstration> node --test lib/acl.test.ts
-// Sans DEMO_REPO (CI de web/, aucun accès réseau), ces tests sont sautés.
+// DEMO_REPO=<local checkout of demo repo> node --test lib/acl.test.ts
+// Without DEMO_REPO (web/ CI, no network access), these tests are skipped.
 import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -8,7 +8,7 @@ import { directoryName, resolve, visibilityMap, knownUsers } from "./acl.ts";
 import { buildModel } from "./model.ts";
 
 const ROOT = process.env.DEMO_REPO ?? "";
-const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { skip: ROOT ? false : "DEMO_REPO absent" }, fn);
+const test = (name: string, fn: () => void | Promise<void>) => nodeTest(name, { skip: ROOT ? false : "DEMO_REPO not set" }, fn);
 function walk(dir: string, rel = ""): { path: string; type: "file" | "dir" }[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
     if (e.name === ".git") return [];
@@ -21,25 +21,25 @@ const model = ROOT
   : await buildModel([], async () => "");
 const role = (u: string, p: string, t: "file" | "dir" = "file") => resolve(model, u, p, t).role;
 
-test("aucune erreur de parsing", () => {
+test("no parse errors", () => {
   for (const p of Object.values(model.perms)) assert.deepEqual(p.errors, [], p.path);
 });
-test("héritage simple : @all lit dev/", () => {
+test("simple inheritance: @all reads dev/", () => {
   assert.equal(role("julien", "dev/stack.md"), "read");
   assert.equal(role("bob", "dev/stack.md"), "write");
   assert.equal(role("alice", "dev", "dir"), "admin");
 });
-test("files: inherit false restreint la grille", () => {
+test("files: inherit false restricts salary grid", () => {
   assert.equal(role("claire", "rh/politique-rh.md"), "write");
   assert.equal(role("claire", "rh/grille-salaires.md"), "none");
   assert.equal(role("carole", "rh/grille-salaires.md"), "admin");
 });
-test("files: inherit true élargit (managers en write via PR)", () => {
+test("files: inherit true widens (managers write via PR)", () => {
   const r = resolve(model, "julien", "rh/politique-rh.md", "file");
   assert.equal(r.role, "write");
   assert.equal(r.pushMode, "pr");
 });
-test("sous-dossier caché et fichier partagé seul", () => {
+test("hidden subfolder and single shared file", () => {
   const v = visibilityMap(model, "claire");
   assert.equal(v.get("rh/confidentiel")!.vis, "hidden");
   const j = visibilityMap(model, "julien");
@@ -48,17 +48,17 @@ test("sous-dossier caché et fichier partagé seul", () => {
   assert.equal(j.get("direction/strategie-2027.md")!.vis, "hidden");
   assert.equal(j.get("direction/.permissions")!.vis, "hidden");
 });
-test("super-admin voit tout", () => {
+test("super-admin sees everything", () => {
   assert.equal(role("etienne", "users/alice/notes.md"), "admin");
   assert.equal(role("bob", "users/alice/notes.md"), "none");
 });
-test("trace explain avec numéros de ligne", () => {
+test("explain trace with line numbers", () => {
   const r = resolve(model, "claire", "rh/grille-salaires.md", "file");
   const reset = r.steps.find((s) => s.kind === "reset")!;
   assert.equal(reset.source, "rh/.permissions");
   assert.equal(reset.line, 11);
 });
-test("utilisateurs connus", () => {
+test("known users", () => {
   assert.deepEqual(knownUsers(model), ["alice", "bob", "carole", "claire", "etienne", "julien"]);
 });
 

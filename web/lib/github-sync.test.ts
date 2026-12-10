@@ -1,4 +1,4 @@
-// syncInstallation (§4.3.6) : ajout, retrait, renommage, installation disparue, pagination, `enabled`.
+// syncInstallation (§4.3.6): add, remove, rename, missing installation, pagination, `enabled`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createGitHubClient, type GhInstallation, type GhRepo } from "./github-app.ts";
@@ -41,7 +41,7 @@ async function setup(opts: { selection?: "all" | "selected"; pages: GhRepo[][]; 
   return { store, deps, forgotten, f };
 }
 
-test("ajout sur plusieurs pages ; enabled = true quand l'installation porte sur des dépôts choisis", async () => {
+test("adds across multiple pages; enabled = true for selected repositories", async () => {
   const s = await setup({ pages: [[repo(1, "Acme/One")], [repo(2, "acme/two", { private: false, default_branch: "trunk" })]] });
   assert.equal(await syncInstallation(7, s.deps), "synced");
   const repos = s.store.state.repos.sort((a, b) => a.githubRepoId - b.githubRepoId);
@@ -52,17 +52,17 @@ test("ajout sur plusieurs pages ; enabled = true quand l'installation porte sur 
   assert.ok(s.store.state.installations[0].lastSyncedAt);
   assert.equal(s.store.state.installations[0].lastSyncError, null);
   assert.deepEqual(s.forgotten, [7]);
-  assert.ok(s.f.log.every((l) => !l.path.startsWith("/user")), "jamais l'identité d'un utilisateur");
+  assert.ok(s.f.log.every((l) => !l.path.startsWith("/user")), "never uses a user identity");
 });
 
-test("repository_selection = all → nouveaux dépôts désactivés", async () => {
+test("repository_selection = all -> new repositories disabled", async () => {
   const s = await setup({ selection: "all", pages: [[repo(1, "acme/one")]] });
   await syncInstallation(7, s.deps);
   assert.equal(s.store.state.repos[0].enabled, false);
   assert.equal(s.store.state.installations[0].repositorySelection, "all");
 });
 
-test("retrait et renommage (reconnu par github_repo_id, enabled conservé)", async () => {
+test("removal and rename (matched by github_repo_id, enabled preserved)", async () => {
   const s = await setup({ pages: [[repo(1, "acme/one"), repo(2, "acme/two")]] });
   await syncInstallation(7, s.deps);
   const one = s.store.state.repos.find((r) => r.githubRepoId === 1)!;
@@ -79,7 +79,7 @@ test("retrait et renommage (reconnu par github_repo_id, enabled conservé)", asy
   assert.equal(s2.store.state.repos[0].enabled, false);
 });
 
-test("installation disparue (404) → deleted, dépôts supprimés, jetons oubliés", async () => {
+test("missing installation (404) -> deleted, repos removed, tokens evicted", async () => {
   const s = await setup({ pages: [[repo(1, "acme/one")]] });
   await syncInstallation(7, s.deps);
   const s2 = await setup({ pages: [], gone: true });
@@ -91,14 +91,14 @@ test("installation disparue (404) → deleted, dépôts supprimés, jetons oubli
   assert.deepEqual(s2.forgotten, [7]);
 });
 
-test("installation suspendue → statut mis à jour, jetons oubliés", async () => {
+test("suspended installation -> status updated, tokens evicted", async () => {
   const s = await setup({ pages: [], suspended: true });
   await syncInstallation(7, s.deps);
   assert.equal(s.store.state.installations[0].status, "suspended");
   assert.deepEqual(s.forgotten, [7]);
 });
 
-test("conflit de nom avec une autre installation : dépôt sauté, incident noté", async () => {
+test("name conflict with another installation: repo skipped, error recorded", async () => {
   const s = await setup({ pages: [[repo(1, "acme/one"), repo(3, "acme/taken")]] });
   const other = await s.store.upsertWorkspace("org_b", "bbb", "B");
   await s.store.linkInstallation(other, {
@@ -111,7 +111,7 @@ test("conflit de nom avec une autre installation : dépôt sauté, incident not�
   assert.match(s.store.state.installations.find((i) => i.installationId === 7)!.lastSyncError ?? "", /acme\/taken/);
 });
 
-test("installation inconnue en base → rien", async () => {
+test("unknown installation in database -> no-op", async () => {
   const s = await setup({ pages: [] });
   assert.equal(await syncInstallation(12345, s.deps), "unknown");
   assert.equal(s.f.log.length, 0);

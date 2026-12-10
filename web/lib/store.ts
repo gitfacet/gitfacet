@@ -1,5 +1,5 @@
-// Interface d'accès aux données du plan de contrôle. Implémentée en SQL par lib/server/store.ts,
-// et en mémoire par les tests.
+// Control plane data access interface. Implemented in SQL by lib/server/store.ts,
+// and in memory for tests.
 
 export type InstallationStatus = "active" | "suspended" | "deleted";
 
@@ -41,10 +41,11 @@ export type RepoUpsert = { githubRepoId: number; githubRepo: string; defaultBran
 export interface Store {
   withTransaction<T>(fn: (tx: Store) => Promise<T>): Promise<T>;
 
-  // Espaces de travail
+  // Workspaces
   getWorkspaceByOrg(clerkOrgId: string): Promise<WorkspaceRow | null>;
-  /** Crée ou met à jour l'espace de travail de l'organisation Clerk. */
+  /** Looks up a workspace by its URL slug. */
   getWorkspaceBySlug(slug: string): Promise<WorkspaceRow | null>;
+  /** Creates or updates the workspace for the Clerk organization. */
   upsertWorkspace(clerkOrgId: string, slug: string, name: string): Promise<WorkspaceRow>;
   /** Renames the workspace and/or changes its URL. `slug_taken` if another workspace has the slug. */
   updateWorkspace(id: string, fields: { slug?: string; name?: string }): Promise<{ ok: true; workspace: WorkspaceRow } | { ok: false; error: "slug_taken" }>;
@@ -52,28 +53,28 @@ export interface Store {
   // Installations
   getInstallation(installationId: number): Promise<InstallationRow | null>;
   listInstallations(workspaceId: string): Promise<InstallationRow[]>;
-  /** Insère, ou met à jour si elle appartient déjà au même espace de travail. */
+  /** Inserts, or updates if it already belongs to the same workspace. */
   linkInstallation(ws: WorkspaceRow, inst: NewInstallation): Promise<"ok" | "already_linked">;
   updateInstallation(
     installationId: number,
     fields: Partial<Pick<InstallationRow, "accountLogin" | "repositorySelection" | "htmlUrl" | "status">>,
   ): Promise<void>;
   setSyncResult(installationId: number, error: string | null): Promise<void>;
-  /** `status = 'deleted'` et suppression de ses dépôts (le nom redevient libre). */
+  /** `status = 'deleted'` and deletes its repositories (freeing the names). */
   markInstallationDeleted(installationId: number): Promise<void>;
-  /** Détache l'installation de l'organisation (ligne et dépôts supprimés). */
+  /** Detaches the installation from the organization (deletes row and repositories). */
   detachInstallation(installationId: number): Promise<void>;
 
-  // Dépôts
+  // Repositories
   listRepos(installationId: number): Promise<RepoRecord[]>;
   listWorkspaceRepos(workspaceId: string): Promise<RepoRecord[]>;
   getRepo(id: string): Promise<RepoRecord | null>;
-  /** Crée ou met à jour par `github_repo_id`. `conflict` si le nom appartient à une autre installation. */
+  /** Creates or updates by `github_repo_id`. `conflict` if the name belongs to another installation. */
   upsertRepo(inst: InstallationRow, repo: RepoUpsert, enabledIfNew: boolean): Promise<"ok" | "conflict">;
   deleteRepos(ids: string[]): Promise<void>;
   setRepoEnabled(id: string, enabled: boolean): Promise<void>;
 
   // Webhooks
-  /** `true` si la livraison est nouvelle. Supprime au passage celles de plus de 7 jours. */
+  /** `true` if the delivery is new. Also purges deliveries older than 7 days. */
   recordDelivery(id: string, event: string, action: string | null, installationId: number | null): Promise<boolean>;
 }

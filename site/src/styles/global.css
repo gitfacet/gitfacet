@@ -1,4 +1,4 @@
-/* Styles de base et mise en page. Aucune valeur brute de couleur : tout vient de tokens.css. */
+/* Base styles and layout. No raw color values: everything comes from tokens.css. */
 @import "./fonts.css";
 @import "./tokens.css";
 @import "./components.css";
@@ -93,7 +93,7 @@ kbd {
 }
 .skip-link:focus { transform: none; }
 
-/* --- Mise en page ---------------------------------------------------------------------- */
+/* --- Layout ----------------------------------------------------------------------------- */
 
 .container {
   width: 100%;
@@ -102,7 +102,7 @@ kbd {
   padding-inline: var(--gutter);
 }
 
-/* Étiquette technique en petites capitales : repères de section, légendes, compteurs. */
+/* Small-caps technical label: section markers, legends, counters. */
 .label {
   margin: 0;
   font-family: var(--font-mono);
@@ -113,7 +113,7 @@ kbd {
   color: var(--color-muted);
 }
 
-/* --- En-tête ---------------------------------------------------------------------------- */
+/* --- Header ----------------------------------------------------------------------------- */
 
 .site-header {
   position: sticky;
@@ -161,7 +161,7 @@ kbd {
   .nav .nav-section { display: inline; }
 }
 
-/* --- Boutons ---------------------------------------------------------------------------- */
+/* --- Buttons ---------------------------------------------------------------------------- */
 
 .button {
   display: inline-flex;
@@ -214,7 +214,7 @@ kbd {
   overflow: hidden;
   border-bottom: var(--border-width) solid var(--color-line);
 }
-/* Grille de précision en filigrane, estompée vers le bas. */
+/* Watermark precision grid, fading out toward the bottom. */
 .hero::before {
   content: "";
   position: absolute;
@@ -339,7 +339,7 @@ kbd {
   color: var(--color-muted);
 }
 
-/* --- Piliers et appel final ------------------------------------------------------------- */
+/* --- Pillars and closing call to action ------------------------------------------------- */
 
 .pillars {
   display: grid;
@@ -399,7 +399,7 @@ kbd {
   color: var(--color-text);
 }
 
-/* --- Pied de page ----------------------------------------------------------------------- */
+/* --- Footer ----------------------------------------------------------------------------- */
 
 .site-footer {
   padding-block: var(--space-8);
@@ -421,7 +421,7 @@ kbd {
 }
 .notfound h1 { margin-top: var(--space-4); }
 
-/* --- Mouvement réduit : aucune animation ni transition, état final affiché d'emblée ------ */
+/* --- Reduced motion: no animations or transitions, final state shown immediately -------- */
 
 @media (prefers-reduced-motion: reduce) {
   *,

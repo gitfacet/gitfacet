@@ -1,4 +1,4 @@
-// POST /api/github/webhook — événements de la GitHub App, authentifiés par signature HMAC (§4.3.7).
+// POST /api/github/webhook — GitHub App events, authenticated via HMAC signature (§4.3.7).
 import { handleWebhook, MAX_WEBHOOK_BYTES } from "@/lib/github-webhook";
 import { readLimited } from "@/lib/internal-api";
 import { syncInstallation, tokens } from "@/lib/server/github-token";
@@ -25,14 +25,14 @@ export async function POST(req: Request) {
           try {
             tokens().forgetInstallation(id);
           } catch {
-            /* fournisseur non configuré : aucun jeton en cache */
+            /* provider not configured: no cached tokens */
           }
         },
       },
     );
     return new Response(null, { status });
   } catch (err) {
-    console.error("webhook: traitement en échec", (err as Error).message);
+    console.error("webhook: processing failed", (err as Error).message);
     return new Response(null, { status: 503 });
   }
 }

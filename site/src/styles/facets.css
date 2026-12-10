@@ -1,7 +1,7 @@
 /*
- * Visualiseur de facettes. L'identité choisie est un bouton radio coché ; le sélecteur :has()
- * en déduit quelles lignes replier (classes hide-<identité>) et quels éléments propres à une
- * identité afficher (classes for-<identité>). Aucun script.
+ * Facet viewer. The selected identity is a checked radio button; the :has() selector
+ * determines which rows to collapse (hide-<identity> classes) and which identity-specific
+ * elements to show (for-<identity> classes). Zero JavaScript.
  */
 
 .fv {
@@ -10,7 +10,7 @@
   gap: var(--space-8);
 }
 
-/* --- Choix de l'identité ---------------------------------------------------------------- */
+/* --- Identity selector ------------------------------------------------------------------ */
 
 .fv-ids {
   min-width: 0;
@@ -74,7 +74,7 @@
   outline-offset: 4px;
 }
 
-/* --- Scène : dépôt complet → filtre → facette ------------------------------------------- */
+/* --- Stage: full repo -> filter -> facet ------------------------------------------------ */
 
 .fv-stage {
   display: grid;
@@ -112,7 +112,7 @@
   letter-spacing: 0;
 }
 
-/* Le filtre entre les deux colonnes : un trait, le nom du fichier qui décide, un trait. */
+/* Filter divider between the two columns: a line, the file name that decides, a line. */
 .fv-filter {
   display: flex;
   align-items: center;
@@ -137,7 +137,7 @@
   }
 }
 
-/* --- Arborescence et journal ------------------------------------------------------------ */
+/* --- Tree and commit log ---------------------------------------------------------------- */
 
 .fv-tree,
 .fv-log {
@@ -149,7 +149,7 @@
 }
 .fv-log-title { margin: var(--space-5) 0 var(--space-2); }
 
-/* Chaque ligne est une grille à une rangée : passer de 1fr à 0fr la replie en douceur. */
+/* Each row is a single-row grid: transitioning 1fr to 0fr collapses it smoothly. */
 .fv-row,
 .fv-commit {
   display: grid;
@@ -232,7 +232,7 @@
   color: var(--color-muted);
 }
 
-/* Marque « filtré » dans la colonne du dépôt complet. */
+/* "filtered" badge in the full repository column. */
 .fv-flag {
   display: none;
   padding: 0 var(--space-1);
@@ -241,7 +241,7 @@
   color: var(--color-git-text);
 }
 
-/* Rôles effectifs : trois poids visuels, du plus fort au plus léger. */
+/* Effective roles: three visual weights, strongest to lightest. */
 .fv-role {
   display: inline-block;
   padding: 0 var(--space-2);
@@ -272,19 +272,19 @@
 }
 .fv-summary strong { display: block; font-size: var(--text-base); }
 
-/* --- Effet de l'identité choisie -------------------------------------------------------- */
+/* --- Selected identity effects ---------------------------------------------------------- */
 
-/* Éléments propres à une identité : un seul visible à la fois. */
+/* Identity-specific elements: only one visible at a time. */
 .fv-for { display: none; }
-.fv:has(#fv-id-direction:checked) .for-direction,
+.fv:has(#fv-id-leadership:checked) .for-leadership,
 .fv:has(#fv-id-finance:checked) .for-finance,
-.fv:has(#fv-id-produit:checked) .for-produit,
+.fv:has(#fv-id-product:checked) .for-product,
 .fv:has(#fv-id-bot:checked) .for-bot {
   display: inline;
 }
-.fv:has(#fv-id-direction:checked) .fv-role.for-direction,
+.fv:has(#fv-id-leadership:checked) .fv-role.for-leadership,
 .fv:has(#fv-id-finance:checked) .fv-role.for-finance,
-.fv:has(#fv-id-produit:checked) .fv-role.for-produit,
+.fv:has(#fv-id-product:checked) .fv-role.for-product,
 .fv:has(#fv-id-bot:checked) .fv-role.for-bot {
   display: inline-block;
   animation: fv-pop var(--duration) var(--ease-out) backwards;
@@ -296,10 +296,10 @@
   }
 }
 
-/* Dans la facette : les lignes interdites se replient et sortent de l'arbre d'accessibilité. */
-.fv:has(#fv-id-direction:checked) .fv-facet :is(.fv-row, .fv-commit).hide-direction,
+/* In the facet column: forbidden rows collapse and drop out of the accessibility tree. */
+.fv:has(#fv-id-leadership:checked) .fv-facet :is(.fv-row, .fv-commit).hide-leadership,
 .fv:has(#fv-id-finance:checked) .fv-facet :is(.fv-row, .fv-commit).hide-finance,
-.fv:has(#fv-id-produit:checked) .fv-facet :is(.fv-row, .fv-commit).hide-produit,
+.fv:has(#fv-id-product:checked) .fv-facet :is(.fv-row, .fv-commit).hide-product,
 .fv:has(#fv-id-bot:checked) .fv-facet :is(.fv-row, .fv-commit).hide-bot {
   grid-template-rows: 0fr;
   opacity: 0;
@@ -309,48 +309,48 @@
     opacity var(--duration-fast) var(--ease-out),
     visibility 0s linear var(--duration);
 }
-.fv:has(#fv-id-direction:checked) .fv-facet .fv-tag.hide-direction,
+.fv:has(#fv-id-leadership:checked) .fv-facet .fv-tag.hide-leadership,
 .fv:has(#fv-id-finance:checked) .fv-facet .fv-tag.hide-finance,
-.fv:has(#fv-id-produit:checked) .fv-facet .fv-tag.hide-produit,
+.fv:has(#fv-id-product:checked) .fv-facet .fv-tag.hide-product,
 .fv:has(#fv-id-bot:checked) .fv-facet .fv-tag.hide-bot {
   display: none;
 }
 
-/* Dans le dépôt complet : les mêmes lignes restent, mais barrées et marquées « filtré ». */
-.fv:has(#fv-id-direction:checked) .fv-source :is(.fv-row, .fv-commit).hide-direction :is(.fv-name, .fv-message, .fv-hash),
+/* In the full repository column: the same rows stay, struck through and marked "filtered". */
+.fv:has(#fv-id-leadership:checked) .fv-source :is(.fv-row, .fv-commit).hide-leadership :is(.fv-name, .fv-message, .fv-hash),
 .fv:has(#fv-id-finance:checked) .fv-source :is(.fv-row, .fv-commit).hide-finance :is(.fv-name, .fv-message, .fv-hash),
-.fv:has(#fv-id-produit:checked) .fv-source :is(.fv-row, .fv-commit).hide-produit :is(.fv-name, .fv-message, .fv-hash),
+.fv:has(#fv-id-product:checked) .fv-source :is(.fv-row, .fv-commit).hide-product :is(.fv-name, .fv-message, .fv-hash),
 .fv:has(#fv-id-bot:checked) .fv-source :is(.fv-row, .fv-commit).hide-bot :is(.fv-name, .fv-message, .fv-hash) {
   color: var(--color-muted);
   text-decoration: line-through;
 }
-.fv:has(#fv-id-direction:checked) .fv-source .fv-row.hide-direction .fv-flag,
+.fv:has(#fv-id-leadership:checked) .fv-source .fv-row.hide-leadership .fv-flag,
 .fv:has(#fv-id-finance:checked) .fv-source .fv-row.hide-finance .fv-flag,
-.fv:has(#fv-id-produit:checked) .fv-source .fv-row.hide-produit .fv-flag,
+.fv:has(#fv-id-product:checked) .fv-source .fv-row.hide-product .fv-flag,
 .fv:has(#fv-id-bot:checked) .fv-source .fv-row.hide-bot .fv-flag {
   display: inline-block;
 }
-.fv:has(#fv-id-direction:checked) .fv-source .fv-tag.hide-direction,
+.fv:has(#fv-id-leadership:checked) .fv-source .fv-tag.hide-leadership,
 .fv:has(#fv-id-finance:checked) .fv-source .fv-tag.hide-finance,
-.fv:has(#fv-id-produit:checked) .fv-source .fv-tag.hide-produit,
+.fv:has(#fv-id-product:checked) .fv-source .fv-tag.hide-product,
 .fv:has(#fv-id-bot:checked) .fv-source .fv-tag.hide-bot {
   border-style: dashed;
   border-color: currentColor;
   color: var(--color-git-text);
 }
 
-/* Navigateur sans :has() : on retire la partie interactive, le tableau ci-dessous dit tout. */
+/* Browsers without :has(): hide the interactive viewer; the summary table below tells the whole story. */
 @supports not selector(:has(*)) {
   .fv-ids,
   .fv-filter,
   .fv-facet { display: none; }
 }
 
-/* --- Tableau de synthèse ---------------------------------------------------------------- */
+/* --- Summary matrix --------------------------------------------------------------------- */
 
 .fv-matrix-scroll {
-  /* Positionné : les textes réservés aux lecteurs d'écran (position absolue) restent rognés ici
-     au lieu d'élargir la page quand le tableau défile. */
+  /* Positioned so screen-reader-only text (position: absolute) clips here instead of widening
+     the page when the table scrolls. */
   position: relative;
   margin-top: var(--space-3);
   overflow-x: auto;

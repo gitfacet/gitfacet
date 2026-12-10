@@ -1,8 +1,8 @@
 /*
- * Polices auto-hébergées (aucune requête externe : la politique de sécurité n'autorise que
- * le même domaine). Les fichiers viennent des paquets npm @fontsource-variable/* ; Vite les
- * copie dans /_astro/ avec un nom à empreinte. Seul le jeu de caractères latin est livré.
- * Licence des deux polices : SIL Open Font License 1.1.
+ * Self-hosted fonts (no external requests: CSP only allows same-origin resources).
+ * Files come from @fontsource-variable/* npm packages; Vite copies them into /_astro/
+ * with fingerprinted filenames. Only the Latin subset is shipped.
+ * License for both fonts: SIL Open Font License 1.1.
  */
 @font-face {
   font-family: "Archivo Variable";

@@ -1,4 +1,4 @@
-// Route interne POST /api/internal/repo-token : secret (E1), corps (E2), interface I4.
+// Internal route POST /api/internal/repo-token: secret (E1), body (E2), interface I4.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { checkInternalSecret, handleRepoTokenRequest, resetInternalWarning } from "./internal-api.ts";
@@ -25,7 +25,7 @@ function req(body: unknown, headers: Record<string, string> = {}): Request {
   });
 }
 
-test("secret : absent, faux, préfixe, trop court → refus ; courant et précédent acceptés", () => {
+test("secret: missing, wrong, prefix, too short -> refused; current and previous accepted", () => {
   const quiet = () => {};
   assert.equal(checkInternalSecret(null, ENV, quiet), false);
   assert.equal(checkInternalSecret("Bearer nope", ENV, quiet), false);
@@ -36,7 +36,7 @@ test("secret : absent, faux, préfixe, trop court → refus ; courant et précé
   assert.equal(checkInternalSecret(`Bearer short`, { current: SECRET, previous: "short" }, quiet), false);
 });
 
-test("secret de moins de 32 caractères : route désactivée, une seule ligne d'erreur", () => {
+test("secret shorter than 32 characters: route disabled, single error line", () => {
   resetInternalWarning();
   const lines: string[] = [];
   const short = "x".repeat(31);
@@ -46,7 +46,7 @@ test("secret de moins de 32 caractères : route désactivée, une seule ligne d'
   assert.ok(!lines[0].includes(short));
 });
 
-test("401 sans secret ou secret faux, corps exact", async () => {
+test("401 without secret or wrong secret, exact body", async () => {
   for (const auth of [undefined, "Bearer wrong", `Basic ${SECRET}`]) {
     const r = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }, auth ? { authorization: auth } : { authorization: "" }), deps, ENV);
     assert.equal(r.status, 401);
@@ -55,7 +55,7 @@ test("401 sans secret ou secret faux, corps exact", async () => {
   }
 });
 
-test("200 : champs exacts et Cache-Control: no-store", async () => {
+test("200: exact fields and Cache-Control: no-store", async () => {
   const r = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs", refresh: false }), deps, ENV);
   assert.equal(r.status, 200);
   assert.equal(r.headers.get("cache-control"), "no-store");
@@ -69,7 +69,7 @@ test("200 : champs exacts et Cache-Control: no-store", async () => {
   });
 });
 
-test("400 : Content-Type autre que JSON, corps > 4 Kio, JSON invalide, entrées mal formées", async () => {
+test("400: non-JSON Content-Type, body > 4 KiB, invalid JSON, malformed inputs", async () => {
   const bad = [
     req({ user_id: "user_alice", repo: "acme/docs" }, { "content-type": "text/plain" }),
     req({ user_id: "user_alice", repo: "acme/docs", pad: "x".repeat(5000) }),
@@ -87,7 +87,7 @@ test("400 : Content-Type autre que JSON, corps > 4 Kio, JSON invalide, entrées 
   assert.equal(ok.status, 200);
 });
 
-test("403 identique pour les quatre refus ; 503 si une dépendance échoue", async () => {
+test("identical 403 for all denials; 503 if a dependency fails", async () => {
   const bodies = new Set<string>();
   for (const [user, repo] of [
     ["user_alice", "acme/other"],
@@ -107,7 +107,7 @@ test("403 identique pour les quatre refus ; 503 si une dépendance échoue", asy
   assert.deepEqual(await down.json(), { error: "unavailable" });
 });
 
-test("refresh: true contourne le cache des jetons d'installation", async () => {
+test("refresh: true bypasses installation token cache", async () => {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   let n = 0;
   const provider = createTokenProvider({

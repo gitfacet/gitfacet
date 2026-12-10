@@ -1,7 +1,7 @@
 // Editing a folder's .permissions from the web app: validation of the requested access, rewrite of
 // the YAML (comments kept), and classification of GitHub's answer when the commit is pushed.
 // Follows openspec/specs/format-permissions (fields, principals, size) and resolution-droits
-// ("Droits sur les fichiers .permissions": admin on the folder is required).
+// ("Rights on .permissions files": admin on the folder is required).
 import { isMap, isScalar, parseDocument, type Document, type YAMLMap } from "yaml";
 import type { Org, Role } from "./acl.ts";
 

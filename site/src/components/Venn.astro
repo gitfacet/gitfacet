@@ -1,8 +1,8 @@
 ---
 /*
- * Diagramme de Venn interactif à 3 cercles et 7 zones.
- * Sans JavaScript : le schéma est statique et les 7 panneaux sont tous affichés (noscript.css).
- * Avec JavaScript : onglets accessibles, zones cliquables, survol, visite guidée.
+ * Interactive 3-circle, 7-region Venn diagram.
+ * Without JavaScript: static diagram with all 7 panels expanded (noscript.css).
+ * With JavaScript: accessible tabs, clickable regions, hover preview, guided tour.
  */
 import '../styles/venn.css';
 import { circles, coreEdges, coreFacets, DEFAULT_ZONE, RADIUS, VIEWBOX, zones } from '../data/venn';
@@ -12,7 +12,7 @@ const LINE_HEIGHT = { circle: 25, pair: 15.5, core: 34 } as const;
 const INDEX_HEIGHT = 17;
 const NOTE_HEIGHT = 19;
 
-/** Position verticale de chaque ligne du libellé d'une zone, centré sur son point d'ancrage. */
+/** Vertical position of each line of a region label, centered on its anchor point. */
 function layout(zone: Zone) {
   const lineHeight = LINE_HEIGHT[zone.kind];
   const total = INDEX_HEIGHT + zone.svgLines.length * lineHeight + (zone.svgNote ? NOTE_HEIGHT : 0);
@@ -28,7 +28,7 @@ function layout(zone: Zone) {
   return { index, lines, note };
 }
 
-/** Angle des hachures de chaque intersection : elles rayonnent depuis le centre du schéma. */
+/** Hatch angle for each pairwise intersection: lines radiate from the diagram center. */
 const HATCH_ANGLE: Partial<Record<Zone['id'], number>> = { 'git-skills': 30, 'auth-skills': 90, 'git-auth': -30 };
 
 const pairs = zones.filter((zone) => zone.kind === 'pair');
@@ -44,10 +44,10 @@ const defaultZone = zones.find((zone) => zone.id === DEFAULT_ZONE);
       role="img"
       aria-labelledby="venn-title venn-desc"
     >
-      <title id="venn-title">Diagramme de Venn : Git-based, Skills, With authorizations</title>
+      <title id="venn-title">Venn diagram: Git-based, Skills, With authorizations</title>
       <desc id="venn-desc">
-        Trois cercles qui se recouvrent. Chaque intersection de deux cercles est une impasse actuelle : Coding agent
-        as company brain, Classic company brain, Multiple Git repos. Le centre, commun aux trois, est GitFacet.
+        Three overlapping circles. Each pairwise intersection is a dead end today: Coding agent
+        as company brain, Classic company brain, Multiple Git repos. The center, shared by all three, is GitFacet.
       </desc>
 
       <defs>
@@ -159,7 +159,7 @@ const defaultZone = zones.find((zone) => zone.id === DEFAULT_ZONE);
   </div>
 
   <div class="venn-side">
-    <nav class="venn-tabs" data-venn-tabs aria-label="Les 7 zones du diagramme">
+    <nav class="venn-tabs" data-venn-tabs aria-label="The 7 diagram regions">
       {
         zones.map((zone) => (
           <a
@@ -177,15 +177,15 @@ const defaultZone = zones.find((zone) => zone.id === DEFAULT_ZONE);
     </nav>
 
     <div class="venn-controls" data-venn-controls hidden>
-      <button type="button" class="button button-small" data-venn-prev aria-label="Zone précédente">
+      <button type="button" class="button button-small" data-venn-prev aria-label="Previous region">
         <span aria-hidden="true">←</span>
       </button>
-      <button type="button" class="button button-small" data-venn-next aria-label="Zone suivante">
+      <button type="button" class="button button-small" data-venn-next aria-label="Next region">
         <span aria-hidden="true">→</span>
       </button>
       <button type="button" class="button button-small venn-tour" data-venn-tour aria-pressed="false">
-        <span class="venn-tour-idle">Visite guidée</span>
-        <span class="venn-tour-busy">Arrêter la visite</span>
+        <span class="venn-tour-idle">Guided tour</span>
+        <span class="venn-tour-busy">Stop tour</span>
       </button>
       <p class="label venn-step" aria-hidden="true">
         <span data-venn-step>{defaultZone?.index}</span> / {String(total).padStart(2, '0')}
@@ -204,7 +204,7 @@ const defaultZone = zones.find((zone) => zone.id === DEFAULT_ZONE);
               <span class="venn-panel-index">{zone.index}</span> {zone.kicker}
             </p>
             <h3 class="venn-panel-title">{zone.label}</h3>
-            <ul class="venn-terms" aria-label="Exigences couvertes">
+            <ul class="venn-terms" aria-label="Requirements covered">
               {
                 circles.map((circle) => {
                   const covered = zone.circles.includes(circle.id);
@@ -212,7 +212,7 @@ const defaultZone = zones.find((zone) => zone.id === DEFAULT_ZONE);
                     <li class:list={['venn-term', `venn-term--${circle.id}`, { 'is-missing': !covered }]}>
                       <span class="venn-term-mark" aria-hidden="true" />
                       {circle.label}
-                      <span class="visually-hidden">{covered ? ' : oui' : ' : non'}</span>
+                      <span class="visually-hidden">{covered ? ': yes' : ': no'}</span>
                     </li>
                   );
                 })
@@ -238,9 +238,9 @@ const defaultZone = zones.find((zone) => zone.id === DEFAULT_ZONE);
 </div>
 
 <script>
-  /* Durée d'une étape de la visite guidée : doit rester égale à --tour-step dans tokens.css. */
+  /* Duration of one guided-tour step: must match --tour-step in tokens.css. */
   const TOUR_STEP_MS = 5200;
-  /* Délai avant qu'un survol ne change le panneau, pour ignorer les passages rapides. */
+  /* Delay before hover switches the panel, to ignore quick pass-throughs. */
   const HOVER_DELAY_MS = 70;
 
   function initVenn(root: HTMLElement): void {
@@ -262,7 +262,7 @@ const defaultZone = zones.find((zone) => zone.id === DEFAULT_ZONE);
     let hoverTimer = 0;
     let tourTimer = 0;
 
-    /* Rôles d'onglets posés ici seulement : sans script, ce sont de simples liens d'ancre. */
+    /* Tab roles added here only: without script, these are plain anchor links. */
     tablist.setAttribute('role', 'tablist');
     for (const tab of tabs) {
       tab.setAttribute('role', 'tab');
@@ -390,7 +390,7 @@ const defaultZone = zones.find((zone) => zone.id === DEFAULT_ZONE);
 
     paint();
 
-    /* L'animation d'entrée attend que le schéma soit à l'écran. */
+    /* Entrance animation waits until the diagram enters the viewport. */
     if ('IntersectionObserver' in window) {
       root.classList.add('is-waiting');
       const observer = new IntersectionObserver(
