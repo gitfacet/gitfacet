@@ -1,86 +1,86 @@
-# Vague 2 : trois lots de travail disjoints
+# Wave 2: three disjoint work packages
 
-**Statut :** prêt à distribuer, 9 décembre 2026. Référence technique : [`saas-multitenant-blueprint.md`](saas-multitenant-blueprint.md), noté « le plan » ci-dessous. Chaque lot est confié à un ouvrier `Opus 5.5 Medium`.
+**Status:** ready to distribute, December 9, 2026. Technical reference: [`saas-multitenant-blueprint.md`](saas-multitenant-blueprint.md), called "the plan" below. Each package is entrusted to an `Opus 5.5 Medium` worker.
 
-| Lot | Nom | Objet | Issues |
+| Package | Name | Purpose | Issues |
 |---|---|---|---|
-| A | `Opus-Core` | Cœur modulaire de l'image mono-locataire, entretien des paquets, refus de l'amont, catalogue de scénarios | #22, #16, #23, #17 |
-| B | `Opus-Pool` | Pool de josh, résolution du locataire SaaS, binaire et image SaaS, banc multi-locataire | #15 |
-| C | `Opus-Web` | Application `web/` : Postgres, GitHub App, jetons, interface, image de production | — |
+| A | `Opus-Core` | Modular core of the single-tenant image, pack maintenance, upstream refusal, scenario catalog | #22, #16, #23, #17 |
+| B | `Opus-Pool` | josh pool, SaaS tenant resolution, SaaS binary and image, multi-tenant suite | #15 |
+| C | `Opus-Web` | `web/` application: Postgres, GitHub App, tokens, interface, production image | — |
 
-## 1. Règles communes
+## 1. Common rules
 
-1. **Un fichier n'a qu'un propriétaire.** Chaque lot ne crée, ne modifie et ne supprime que les fichiers de sa liste (§3, §4, §5). La liste se lit par chemins : tout fichier sous un dossier listé appartient au lot.
-2. **Besoin d'un fichier d'un autre lot :** l'ouvrier s'arrête sur ce point, le décrit dans son rapport (fichier, changement voulu, raison) et continue le reste. Il ne le modifie pas.
-3. **Fichiers gelés pour tous :** `docs/design/**`, `cli/**`, `site/**`, `dist/release/**` (produit par la chaîne de publication), `openspec/specs/**` (mis à jour à l'archivage, voir le §5 du plan).
-4. **Le plan fait foi.** Noms de paquets, signatures, variables d'environnement, format JSON et messages cités dans le plan sont repris tels quels. Un écart jugé nécessaire est signalé dans le rapport avec sa raison, pas décidé en silence.
-5. **Aucun secret** dans le code, les tests, les journaux ni les messages de commit.
-6. **Rapport de fin de lot :** la sortie des commandes d'acceptation, la liste des fichiers modifiés (`git diff --name-only`), les écarts au plan, les points à vérifier du §6 du plan qui concernent le lot.
+1. **A file has only one owner.** Each package only creates, modifies and deletes the files of its list (§3, §4, §5). The list reads by paths: any file under a listed folder belongs to the package.
+2. **Need for a file of another package:** the worker stops on that point, describes it in their report (file, desired change, reason) and continues the rest. They do not modify it.
+3. **Files frozen for everyone:** `docs/design/**`, `cli/**`, `site/**`, `dist/release/**` (produced by the release chain), `openspec/specs/**` (updated at archiving, see §5 of the plan).
+4. **The plan is authoritative.** Package names, signatures, environment variables, JSON format and messages cited in the plan are taken over as they are. A deviation deemed necessary is reported in the report with its reason, not decided silently.
+5. **No secret** in the code, the tests, the logs or the commit messages.
+6. **End-of-package report:** the output of the acceptance commands, the list of modified files (`git diff --name-only`), the deviations from the plan, the points to check of §6 of the plan that concern the package.
 
-## 2. Ordre, branches et interfaces
+## 2. Order, branches and interfaces
 
-### 2.1 Ordre de travail
+### 2.1 Work order
 
 ```text
-A1 ──▶ A2 ──▶ A3 ──▶ A4 ──▶ A5          lot A (jalons du §2.10 du plan)
+A1 ──▶ A2 ──▶ A3 ──▶ A4 ──▶ A5          package A (milestones of §2.10 of the plan)
  │      │
- │      └──▶ B2 (binaire, image, banc)   lot B
- └──▶ B1 (les deux modules)
+ │      └──▶ B2 (binary, image, suite)   package B
+ └──▶ B1 (the two modules)
 
-C : indépendant de A et de B, démarre tout de suite
+C: independent of A and B, starts right away
 ```
 
-| Lot | Branche de départ | Fusion |
+| Package | Starting branch | Merge |
 |---|---|---|
-| A | `main` | en premier |
-| B | le commit A1 du lot A ; rebasé sur A2, puis sur la fin de A | après A |
-| C | `main` | à tout moment |
+| A | `main` | first |
+| B | commit A1 of package A; rebased on A2, then on the end of A | after A |
+| C | `main` | at any time |
 
-Les lots A et B ne touchent aucun fichier commun : les rebasages de B sont sans conflit.
+Packages A and B touch no common file: the rebases of B are conflict-free.
 
-### 2.2 Passage de témoin A → B au jalon A1
+### 2.2 Handover A → B at milestone A1
 
-Seule exception datée à la règle de propriété. Dans le commit A1, le lot A crée trois squelettes, puis n'y touche plus jamais :
+Only dated exception to the ownership rule. In commit A1, package A creates three skeletons, then never touches them again:
 
-| Squelette | Contenu créé par A |
+| Skeleton | Content created by A |
 |---|---|
-| `server/modules/josh-pool/` | `Cargo.toml` (paquet `gitacl-josh-pool`) et `src/lib.rs` vide |
-| `server/modules/tenant-saas/` | `Cargo.toml` (paquet `gitacl-tenant-saas`) et `src/lib.rs` vide |
-| `server/crates/saas/` | `Cargo.toml` (paquet `gitfacet-saas`, §2.1 du plan) et `src/main.rs` réduit à `fn main() {}` |
+| `server/modules/josh-pool/` | `Cargo.toml` (package `gitacl-josh-pool`) and empty `src/lib.rs` |
+| `server/modules/tenant-saas/` | `Cargo.toml` (package `gitacl-tenant-saas`) and empty `src/lib.rs` |
+| `server/crates/saas/` | `Cargo.toml` (package `gitfacet-saas`, §2.1 of the plan) and `src/main.rs` reduced to `fn main() {}` |
 
-Dépendances externes que A inscrit dans ces trois `Cargo.toml`, pour que `server/Cargo.lock` soit complet dès A1 :
+External dependencies that A writes into these three `Cargo.toml`, so that `server/Cargo.lock` is complete from A1:
 
-| Paquet | Dépendances | Dépendances de test |
+| Package | Dependencies | Test dependencies |
 |---|---|---|
 | `gitacl-josh-pool` | `gitacl-core`, `anyhow`, `tokio` (macros, rt-multi-thread, process, sync, time, fs, net, signal), `tracing`, `libc` | `tokio` |
-| `gitacl-tenant-saas` | `gitacl-core`, `anyhow`, `reqwest` (mêmes options que `git-acl-gateway`), `serde`, `serde_json`, `base64`, `tokio` (macros, rt, sync, time), `tracing` | `axum`, `tokio` |
-| `gitfacet-saas` | liste du §2.1 du plan, plus `anyhow`, `reqwest`, `tokio`, `tracing`, `tracing-subscriber` | — |
+| `gitacl-tenant-saas` | `gitacl-core`, `anyhow`, `reqwest` (same options as `git-acl-gateway`), `serde`, `serde_json`, `base64`, `tokio` (macros, rt, sync, time), `tracing` | `axum`, `tokio` |
+| `gitfacet-saas` | list of §2.1 of the plan, plus `anyhow`, `reqwest`, `tokio`, `tracing`, `tracing-subscriber` | — |
 
-Après A1, ces trois dossiers appartiennent au lot B, `Cargo.toml` compris. **`server/Cargo.lock` reste au lot A** : le lot B n'ajoute aucune dépendance externe absente de ce fichier. S'il lui en faut une, il la demande (règle 2 du §1).
+After A1, these three folders belong to package B, `Cargo.toml` included. **`server/Cargo.lock` stays with package A**: package B adds no external dependency absent from this file. If it needs one, it asks for it (rule 2 of §1).
 
-### 2.3 Interfaces entre lots
+### 2.3 Interfaces between packages
 
-| N° | Interface | Fournie par | Utilisée par | Définition |
+| No. | Interface | Provided by | Used by | Definition |
 |---|---|---|---|---|
-| I1 | Types et interfaces Rust de `gitacl-core`, dont `PackMaintenance` | A (jalon A1) | B | plan §2.2 et §2.7 |
-| I2 | Bibliothèque `gitacl_gateway` : `Gateway`, `GatewayConfig`, `serve` | A (jalon A2) | B | plan §2.2 |
-| I3 | Constructeurs `Oidc::from_env`, `Dev::new`, `JoshPolicy::new` | A (jalon A3) | B | plan §2.2 |
-| I4 | `POST /api/internal/repo-token` et `GET /api/health` | C | B | plan §4.5 et ci-dessous |
-| I5 | Contenu du jeton d'identité Clerk | réglage Clerk existant | A (`identity-oidc`), C (identifiant `user_…`) | plan §2.5 |
-| I6 | Points d'entrée appelés par l'intégration continue | B et C | A (`ci.yml`) | §2.4 |
-| I7 | Variables d'environnement | chaque lot pour les siennes | tous | §2.5 |
+| I1 | Rust types and interfaces of `gitacl-core`, including `PackMaintenance` | A (milestone A1) | B | plan §2.2 and §2.7 |
+| I2 | `gitacl_gateway` library: `Gateway`, `GatewayConfig`, `serve` | A (milestone A2) | B | plan §2.2 |
+| I3 | Constructors `Oidc::from_env`, `Dev::new`, `JoshPolicy::new` | A (milestone A3) | B | plan §2.2 |
+| I4 | `POST /api/internal/repo-token` and `GET /api/health` | C | B | plan §4.5 and below |
+| I5 | Content of the Clerk identity token | existing Clerk setting | A (`identity-oidc`), C (`user_…` identifier) | plan §2.5 |
+| I6 | Entry points called by continuous integration | B and C | A (`ci.yml`) | §2.4 |
+| I7 | Environment variables | each package for its own | all | §2.5 |
 
-**I4, rappel du format exact.** Demande :
+**I4, reminder of the exact format.** Request:
 
 ```json
 {"user_id": "user_2abcDEF", "repo": "acme/company-brain", "refresh": false}
 ```
 
-avec les en-têtes `Authorization: Bearer <INTERNAL_API_SECRET>` et `Content-Type: application/json`.
+with the headers `Authorization: Bearer <INTERNAL_API_SECRET>` and `Content-Type: application/json`.
 
-Réponses :
+Responses:
 
-| Code | Corps |
+| Code | Body |
 |---|---|
 | 200 | `{"workspace_id":"<uuid>","workspace_slug":"acme","repo":"acme/company-brain","branch":"main","token":"ghs_…","expires_at":"2026-12-09T15:04:05Z"}` |
 | 400 | `{"error":"invalid_request","detail":"…"}` |
@@ -88,25 +88,25 @@ Réponses :
 | 403 | `{"error":"forbidden"}` |
 | 503 | `{"error":"unavailable"}` |
 
-`GET /api/health` : 200 `{"ok":true}` ou 503. Le lot B teste contre un faux plan de contrôle qui respecte ce format ; le lot C teste que ses réponses ont exactement ces champs.
+`GET /api/health`: 200 `{"ok":true}` or 503. Package B tests against a fake control plane that respects this format; package C tests that its responses have exactly these fields.
 
-**I5, contenu attendu du jeton d'identité :** `iss` = `OIDC_ISSUER`, `aud` = identifiant client de `gfct`, `sub` = `user_…`, `email`, `email_verified`, `exp`, `iat`. Signature RS256.
+**I5, expected content of the identity token:** `iss` = `OIDC_ISSUER`, `aud` = client identifier of `gfct`, `sub` = `user_…`, `email`, `email_verified`, `exp`, `iat`. RS256 signature.
 
-### 2.4 Points d'entrée pour l'intégration continue (I6)
+### 2.4 Entry points for continuous integration (I6)
 
-Le lot A ajoute à `.github/workflows/ci.yml` trois tâches. Les deux dernières sont sautées tant que le script n'existe pas (condition d'étape `hashFiles(...) != ''`).
+Package A adds three jobs to `.github/workflows/ci.yml`. The last two are skipped as long as the script does not exist (step condition `hashFiles(...) != ''`).
 
-| Tâche | Commande | Script fourni par |
+| Job | Command | Script provided by |
 |---|---|---|
 | `e2e-endurance` | `bash tests/e2e/run-endurance.sh` | A |
 | `e2e-multitenant` | `bash tests/e2e/run-multitenant-e2e.sh` | B |
 | `web` | `bash web/scripts/ci.sh` | C |
 
-### 2.5 Variables d'environnement (I7)
+### 2.5 Environment variables (I7)
 
-| Variable | Lue par | Lot | Référence |
+| Variable | Read by | Package | Reference |
 |---|---|---|---|
-| `GITACL_LISTEN`, `PORT`, `GITACL_STATE_DIR`, `PUBLIC_URL`, `GITACL_MAX_FILE_BYTES`, `GITACL_MAX_PUSH_BYTES` | bibliothèque `gitacl_gateway` | A | plan §2.2 |
+| `GITACL_LISTEN`, `PORT`, `GITACL_STATE_DIR`, `PUBLIC_URL`, `GITACL_MAX_FILE_BYTES`, `GITACL_MAX_PUSH_BYTES` | `gitacl_gateway` library | A | plan §2.2 |
 | `GITACL_REPO`, `GITHUB_REPO`, `GITACL_BRANCH` | `tenant-single` | A | plan §2.6 |
 | `UPSTREAM_BACKEND`, `GITACL_UPSTREAM_TOKEN`, `GITHUB_TOKEN`, `GITACL_UPSTREAM_USER` | `upstream-*` | A | plan §2.6 |
 | `IDENTITY_PROVIDER`, `OIDC_ISSUER`, `OIDC_AUDIENCES`, `OIDC_ORG_ID`, `OIDC_CLI_CLIENT_ID`, `OIDC_CLI_CLIENT_SECRET`, `OIDC_MAX_LIFETIME_SECS`, `ORG_DOMAIN`, `OIDC_USER_CLAIM` | `identity-*` | A | plan §2.5 |
@@ -114,302 +114,302 @@ Le lot A ajoute à `.github/workflows/ci.yml` trois tâches. Les deux dernières
 | `GITACL_REPACK_SOFT_PACKS`, `GITACL_REPACK_HARD_PACKS`, `GITACL_REPACK_TIMEOUT_SECS`, `GITACL_GIT_BIN` | `PackMaintenance` | A | plan §2.7 |
 | `JOSH_POOL_*`, `JOSH_PROXY_BIN`, `JOSH_REMOTE` | `JoshPool` | B | plan §3.2 |
 | `GITFACET_CONTROL_URL`, `GITFACET_CONTROL_ALLOW_HTTP`, `GITFACET_CONTROL_TIMEOUT_MS`, `GITFACET_MEMBERSHIP_TTL_SECS`, `GITFACET_TOKEN_TTL_SECS` | `tenant-saas` | B | plan §3.1 |
-| `INTERNAL_API_SECRET` | `tenant-saas` et `web` | B et C | plan §3.1, §4.5 |
-| toutes les variables du §4.8 du plan | `web` | C | plan §4.8 |
+| `INTERNAL_API_SECRET` | `tenant-saas` and `web` | B and C | plan §3.1, §4.5 |
+| all the variables of §4.8 of the plan | `web` | C | plan §4.8 |
 
 ---
 
-## 3. Lot A — `Opus-Core`
+## 3. Package A — `Opus-Core`
 
-### 3.1 Objectif
+### 3.1 Objective
 
-Découper la passerelle mono-locataire en cœur et modules (#22) sans changer son comportement, sauf trois changements voulus : nouvel ordre de la chaîne HTTP (plan §2.4), entretien automatique des paquets (#16), messages de refus de l'amont (#23). Corriger le catalogue de scénarios (#17).
+Split the single-tenant gateway into core and modules (#22) without changing its behavior, except three intended changes: new order of the HTTP chain (plan §2.4), automatic pack maintenance (#16), upstream refusal messages (#23). Fix the scenario catalog (#17).
 
-### 3.2 Fichiers possédés
+### 3.2 Owned files
 
-| Chemin | Remarque |
+| Path | Remark |
 |---|---|
 | `server/Cargo.toml`, `server/Cargo.lock`, `server/README.md` | |
-| `server/crates/acl/**` | dont la nouvelle fixture `tests/fixtures/company-repo/` |
-| `server/crates/core/**` | nouveau |
+| `server/crates/acl/**` | including the new fixture `tests/fixtures/company-repo/` |
+| `server/crates/core/**` | new |
 | `server/crates/gateway/**` | |
-| `server/modules/identity-dev/**`, `identity-oidc/**`, `tenant-single/**`, `upstream-github/**`, `upstream-local-git/**`, `policy-josh/**` | nouveaux |
-| `dist/Dockerfile`, `dist/entrypoint.sh`, `dist/assemble.sh`, `dist/docker-compose.yml`, `dist/railway/**`, et tout autre fichier existant directement sous `dist/` | sauf `dist/Dockerfile.saas`, `dist/saas/**` (lot B) et `dist/release/**` (gelé) |
-| `tests/**` | sauf `tests/e2e/run-multitenant-e2e.sh`, `tests/e2e/run-saas-live-smoke.sh`, `tests/e2e/multitenant/**` (lot B) |
+| `server/modules/identity-dev/**`, `identity-oidc/**`, `tenant-single/**`, `upstream-github/**`, `upstream-local-git/**`, `policy-josh/**` | new |
+| `dist/Dockerfile`, `dist/entrypoint.sh`, `dist/assemble.sh`, `dist/docker-compose.yml`, `dist/railway/**`, and any other existing file directly under `dist/` | except `dist/Dockerfile.saas`, `dist/saas/**` (package B) and `dist/release/**` (frozen) |
+| `tests/**` | except `tests/e2e/run-multitenant-e2e.sh`, `tests/e2e/run-saas-live-smoke.sh`, `tests/e2e/multitenant/**` (package B) |
 | `.github/workflows/**`, `.dockerignore` | |
-| `examples/**`, `README.md` (racine) | `examples/company-repo/` est déplacé |
-| `docs/**` | sauf `docs/design/**` (gelé) |
-| `openspec/changes/passe2-coeur-modulaire/**` | nouveau |
+| `examples/**`, `README.md` (root) | `examples/company-repo/` is moved |
+| `docs/**` | except `docs/design/**` (frozen) |
+| `openspec/changes/passe2-coeur-modulaire/**` | new |
 
-Exception datée : les trois squelettes du §2.2, créés dans le commit A1 puis cédés au lot B.
+Dated exception: the three skeletons of §2.2, created in commit A1 then handed over to package B.
 
-### 3.3 Travail
+### 3.3 Work
 
-Suivre les jalons A1 à A5 du §2.10 du plan. Détail par issue :
+Follow milestones A1 to A5 of §2.10 of the plan. Detail per issue:
 
-**#22 — découpage**
+**#22 — split**
 
-1. Créer `gitacl-core` : types, interfaces, `AclStore`, `Bounded`, `RepoPath`, `PackMaintenance` (plan §2.2, §2.3, §2.7).
-2. Transformer `gateway` en bibliothèque générique plus binaire d'assemblage ; appliquer l'ordre chemin → identité → locataire → josh → droits et la table des réponses (plan §2.4).
-3. Créer les six modules et leurs constructeurs (plan §2.2, §2.6). Ajouter `sub` et `OIDC_USER_CLAIM` (plan §2.5).
-4. Déclarer les fonctionnalités Cargo (plan §2.1).
-5. Adapter `dist/Dockerfile`, `dist/assemble.sh` (copier aussi `server/modules`), `tests/e2e/passerelle.Dockerfile`, les bancs (`UPSTREAM_BACKEND=local-git`).
-6. Déplacer `examples/company-repo/` vers `server/crates/acl/tests/fixtures/company-repo/` et mettre à jour `server/crates/acl/tests/compile.rs`, `README.md` et les documents qui le citent, dans le même commit.
-7. Mettre à jour `docs/architecture-modules.md`, écrire `docs/adr/ADR-007-pipeline-multi-locataire.md`, mettre à jour `server/README.md` (variables, entretien, messages).
+1. Create `gitacl-core`: types, interfaces, `AclStore`, `Bounded`, `RepoPath`, `PackMaintenance` (plan §2.2, §2.3, §2.7).
+2. Turn `gateway` into a generic library plus an assembly binary; apply the order path → identity → tenant → josh → permissions and the table of responses (plan §2.4).
+3. Create the six modules and their constructors (plan §2.2, §2.6). Add `sub` and `OIDC_USER_CLAIM` (plan §2.5).
+4. Declare the Cargo features (plan §2.1).
+5. Adapt `dist/Dockerfile`, `dist/assemble.sh` (also copy `server/modules`), `tests/e2e/passerelle.Dockerfile`, the suites (`UPSTREAM_BACKEND=local-git`).
+6. Move `examples/company-repo/` to `server/crates/acl/tests/fixtures/company-repo/` and update `server/crates/acl/tests/compile.rs`, `README.md` and the documents that cite it, in the same commit.
+7. Update `docs/architecture-modules.md`, write `docs/adr/ADR-007-pipeline-multi-locataire.md`, update `server/README.md` (variables, maintenance, messages).
 
-**#16 — entretien des paquets** : plan §2.7. `StaticJosh` appelle `PackMaintenance` quand `GITACL_JOSH_DIR` est défini ; `dist/entrypoint.sh` l'exporte en mode tout-en-un ; écrire `tests/e2e/run-endurance.sh`.
+**#16 — pack maintenance**: plan §2.7. `StaticJosh` calls `PackMaintenance` when `GITACL_JOSH_DIR` is defined; `dist/entrypoint.sh` exports it in all-in-one mode; write `tests/e2e/run-endurance.sh`.
 
-**#23 — refus de l'amont** : plan §2.8. Classement dans `acl::push_policy`, branchement dans `push.rs`, journal par cause, ajout à R5 de l'absence de `pull --rebase`.
+**#23 — upstream refusal**: plan §2.8. Classification in `acl::push_policy`, wiring in `push.rs`, log per cause, addition to R5 of the absence of `pull --rebase`.
 
-**#17 — catalogue** : plan §2.9.
+**#17 — catalog**: plan §2.9.
 
-**Écarts de spécification** : rédiger dans `openspec/changes/passe2-coeur-modulaire/` les trois écarts du lot A (plan §5).
+**Specification deviations**: write in `openspec/changes/passe2-coeur-modulaire/` the three deviations of package A (plan §5).
 
-### 3.4 Hors périmètre
+### 3.4 Out of scope
 
-- Aucun code dans `server/modules/josh-pool`, `server/modules/tenant-saas`, `server/crates/saas` au-delà des squelettes.
-- Aucun changement dans `web/` ni `cli/`.
-- L'image OSS garde son josh lancé par `entrypoint.sh` (décision D9 du plan).
+- No code in `server/modules/josh-pool`, `server/modules/tenant-saas`, `server/crates/saas` beyond the skeletons.
+- No change in `web/` or `cli/`.
+- The OSS image keeps its josh launched by `entrypoint.sh` (decision D9 of the plan).
 
-### 3.5 Critères d'acceptation
+### 3.5 Acceptance criteria
 
-Chaque ligne est une commande et son résultat attendu, lancée depuis la racine du dépôt.
+Each line is a command and its expected result, run from the root of the repository.
 
-| N° | Commande | Attendu |
+| No. | Command | Expected |
 |---|---|---|
 | A-1 | `(cd server && cargo fmt --check)` | code 0 |
 | A-2 | `(cd server && cargo clippy --all-targets --locked -- -D warnings)` | code 0 |
-| A-3 | `(cd server && cargo test --locked)` | code 0, aucun test ignoré ajouté |
+| A-3 | `(cd server && cargo test --locked)` | code 0, no ignored test added |
 | A-4 | `(cd server && cargo build --locked -p git-acl-gateway --no-default-features --features tenant-single,policy-josh,identity-oidc,upstream-github)` | code 0 |
 | A-5 | `(cd server && cargo tree --locked -p gitacl-core -e normal \| grep -cE 'gitacl-(identity\|tenant\|upstream\|policy\|josh)\|axum\|jsonwebtoken')` | `0` |
 | A-6 | `(cd server && cargo tree --locked -p git-acl-gateway -e normal \| grep -cE 'gitacl-(tenant-saas\|josh-pool)')` | `0` |
-| A-7 | `bash tests/e2e/run-core.sh` | code 0, tous les scénarios réussis, aucun retiré ni désactivé par rapport à `main` |
-| A-8 | `bash tests/e2e/run-oidc-e2e.sh` | code 0, R1 à R5 réussis |
-| A-9 | `bash tests/e2e/run-endurance.sh` | code 0 : 45 pushs et 45 clones réussis, jamais plus de 28 paquets, au moins une ligne de regroupement au journal, aucune occurrence de `slotmap` |
+| A-7 | `bash tests/e2e/run-core.sh` | code 0, all scenarios successful, none removed or disabled compared with `main` |
+| A-8 | `bash tests/e2e/run-oidc-e2e.sh` | code 0, R1 to R5 successful |
+| A-9 | `bash tests/e2e/run-endurance.sh` | code 0: 45 pushes and 45 clones successful, never more than 28 packs, at least one repack line in the log, no occurrence of `slotmap` |
 | A-10 | `./dist/assemble.sh /tmp/gitacl-dist && docker build -t git-acl-dist:ci /tmp/gitacl-dist && VERIFY_DOCKER_IMAGE=git-acl-dist:ci bash tests/ci/verify-dist-and-workflows.sh` | code 0 |
-| A-11 | `grep -c 'à la racine\*\*' tests/e2e/SCENARIOS.md` puis `grep -c 'sans .@all. à la racine' tests/e2e/SCENARIOS.md tests/e2e/core/lib.sh` | `0` partout |
+| A-11 | `grep -c 'à la racine\*\*' tests/e2e/SCENARIOS.md` then `grep -c 'sans .@all. à la racine' tests/e2e/SCENARIOS.md tests/e2e/core/lib.sh` | `0` everywhere |
 | A-12 | `test ! -e examples/company-repo && test -d server/crates/acl/tests/fixtures/company-repo` | code 0 |
-| A-13 | `grep -rn 'réessayez après git pull --rebase' server tests` | aucune ligne |
+| A-13 | `grep -rn 'réessayez après git pull --rebase' server tests` | no line |
 
-**Tests unitaires exigés** (vérifiés par A-3) :
+**Required unit tests** (checked by A-3):
 
-| Sujet | Cas |
+| Subject | Cases |
 |---|---|
-| `RepoPath::parse` | chaque interdit du §2.3 du plan refusé (`@`, `:`, `~`, `%`, `..`, `//`, segment vide, segment finissant par `.git`, plus de 4 segments, plus de 255 octets) ; cas valides acceptés |
-| Chaîne HTTP | sans identifiants sur un chemin bien formé : 401 quel que soit le dépôt ; avec identifiants sur un dépôt inconnu : 404 ; les deux 401 (sans jeton, jeton refusé) sont identiques ; `resolve` n'est jamais appelée avant une identité valide |
-| `identity-oidc` | `external_subject` = `sub` ; `sub` vide refusé ; `OIDC_USER_CLAIM` absent, `email`, `preferred_username` ; valeur non conforme refusée |
-| `AclStore` | deux locataires au même commit ont deux entrées de cache distinctes |
-| `PackMaintenance` | commande construite contient `--cruft` et pas `-a` ; un push en cours retarde le regroupement ; un regroupement en cours retarde un push ; une lecture n'est pas retardée sous le seuil dur ; au seuil dur une lecture attend ; deux espaces de travail ne se bloquent pas ; échec de `git` → verrou rendu |
-| `classify_upstream_failure` | une entrée au moins par ligne de la table du §2.8 du plan, dont la sortie du scénario R5 → `Denied` et `head_moved` prioritaire |
-| Refus de l'amont | la ligne envoyée au client commence toujours par `git-acl: refusé : refs/heads/main : amont : ` ; aucune sortie de `git` n'y figure |
+| `RepoPath::parse` | each forbidden item of §2.3 of the plan refused (`@`, `:`, `~`, `%`, `..`, `//`, empty segment, segment ending in `.git`, more than 4 segments, more than 255 bytes); valid cases accepted |
+| HTTP chain | without credentials on a well-formed path: 401 whatever the repository; with credentials on an unknown repository: 404; the two 401s (no token, refused token) are identical; `resolve` is never called before a valid identity |
+| `identity-oidc` | `external_subject` = `sub`; empty `sub` refused; `OIDC_USER_CLAIM` absent, `email`, `preferred_username`; non-conforming value refused |
+| `AclStore` | two tenants at the same commit have two distinct cache entries |
+| `PackMaintenance` | built command contains `--cruft` and not `-a`; a push in progress delays the repack; a repack in progress delays a push; a read is not delayed below the hard threshold; at the hard threshold a read waits; two workspaces do not block each other; failure of `git` → lock released |
+| `classify_upstream_failure` | at least one entry per line of the table of §2.8 of the plan, including the output of scenario R5 → `Denied` and `head_moved` taking priority |
+| Upstream refusal | the line sent to the client always starts with `git-acl: refusé : refs/heads/main : amont : ` ("refused: … upstream:"); no output of `git` appears in it |
 
 ---
 
-## 4. Lot B — `Opus-Pool`
+## 4. Package B — `Opus-Pool`
 
-### 4.1 Objectif
+### 4.1 Objective
 
-Livrer l'image SaaS multi-locataire : `ClerkSaasResolver`, `JoshPool`, le binaire `gitfacet-saas`, son image, et un banc hermétique qui prouve l'isolation entre deux organisations.
+Deliver the multi-tenant SaaS image: `ClerkSaasResolver`, `JoshPool`, the `gitfacet-saas` binary, its image, and a hermetic suite that proves isolation between two organizations.
 
-### 4.2 Fichiers possédés
+### 4.2 Owned files
 
-| Chemin | Remarque |
+| Path | Remark |
 |---|---|
-| `server/modules/josh-pool/**` | à partir du squelette A1 |
-| `server/modules/tenant-saas/**` | à partir du squelette A1 |
-| `server/crates/saas/**` | à partir du squelette A1 |
-| `dist/Dockerfile.saas` | nouveau |
-| `dist/saas/**` | nouveau : `entrypoint.sh`, `railway.toml`, `README.md`, exemple de variables |
-| `tests/e2e/run-multitenant-e2e.sh` | nouveau |
-| `tests/e2e/run-saas-live-smoke.sh` | nouveau |
-| `tests/e2e/multitenant/**` | nouveau : fichier Compose, amont à deux dépôts, faux plan de contrôle |
-| `openspec/changes/saas-josh-pool/**` | nouveau |
+| `server/modules/josh-pool/**` | starting from the A1 skeleton |
+| `server/modules/tenant-saas/**` | starting from the A1 skeleton |
+| `server/crates/saas/**` | starting from the A1 skeleton |
+| `dist/Dockerfile.saas` | new |
+| `dist/saas/**` | new: `entrypoint.sh`, `railway.toml`, `README.md`, example of variables |
+| `tests/e2e/run-multitenant-e2e.sh` | new |
+| `tests/e2e/run-saas-live-smoke.sh` | new |
+| `tests/e2e/multitenant/**` | new: Compose file, upstream with two repositories, fake control plane |
+| `openspec/changes/saas-josh-pool/**` | new |
 
-Le lot B **lit** sans les modifier les fichiers du banc existant (`tests/e2e/versions.env`, `tests/e2e/oidc/mock-idp.py`, images de base de `dist/Dockerfile`).
+Package B **reads** the files of the existing suite without modifying them (`tests/e2e/versions.env`, `tests/e2e/oidc/mock-idp.py`, base images of `dist/Dockerfile`).
 
-### 4.3 Travail
+### 4.3 Work
 
-| Jalon | Contenu | Dépend de |
+| Milestone | Content | Depends on |
 |---|---|---|
-| B1 | `gitacl-tenant-saas` (plan §3.1) et `gitacl-josh-pool` (plan §3.2), avec leurs tests unitaires. Le pool se teste avec un faux `josh-proxy` désigné par `JOSH_PROXY_BIN` et un faux disque | A1 |
+| B1 | `gitacl-tenant-saas` (plan §3.1) and `gitacl-josh-pool` (plan §3.2), with their unit tests. The pool is tested with a fake `josh-proxy` designated by `JOSH_PROXY_BIN` and a fake disk | A1 |
 | B2 | `server/crates/saas/src/main.rs` (plan §3.4), `dist/Dockerfile.saas`, `dist/saas/entrypoint.sh` | A2, A3 |
-| B3 | Banc hermétique `tests/e2e/run-multitenant-e2e.sh` et script de contrôle en réel | B2 |
-| B4 | Écarts de spécification du lot B (plan §5), `dist/saas/README.md` (variables, topologie Railway du §3.6 du plan) | B3 |
+| B3 | Hermetic suite `tests/e2e/run-multitenant-e2e.sh` and live check script | B2 |
+| B4 | Specification deviations of package B (plan §5), `dist/saas/README.md` (variables, Railway topology of §3.6 of the plan) | B3 |
 
-**Banc hermétique.** Tout tourne dans Docker, sans Internet :
+**Hermetic suite.** Everything runs in Docker, without Internet:
 
-- un amont local avec deux dépôts, `gitfacet/e2e-tenant-a` et `gitfacet/e2e-tenant-b`, chacun protégé par ses propres identifiants (le jeton de A ne lit pas B) ;
-- un faux plan de contrôle qui respecte l'interface I4, dont l'état (membres, dépôts, jetons) se modifie pendant le test, et qui journalise chaque appel ;
-- l'image SaaS construite avec `--build-arg CARGO_FEATURES=identity-dev`, `IDENTITY_PROVIDER=dev`, `JOSH_REMOTE` pointé sur l'amont local ;
-- deux personnes : `alice` (organisation A) et `bob` (organisation B).
+- a local upstream with two repositories, `gitfacet/e2e-tenant-a` and `gitfacet/e2e-tenant-b`, each protected by its own credentials (A's token does not read B);
+- a fake control plane that respects interface I4, whose state (members, repositories, tokens) is modified during the test, and that logs each call;
+- the SaaS image built with `--build-arg CARGO_FEATURES=identity-dev`, `IDENTITY_PROVIDER=dev`, `JOSH_REMOTE` pointed at the local upstream;
+- two people: `alice` (organization A) and `bob` (organization B).
 
-Scénarios obligatoires :
+Mandatory scenarios:
 
-| N° | Scénario | Attendu |
+| No. | Scenario | Expected |
 |---|---|---|
-| M01 | `alice` clone le dépôt A ; `bob` clone le dépôt B | deux succès, contenus corrects |
-| M02 | `alice` demande le dépôt B, puis un dépôt qui n'existe pas | 404 dans les deux cas ; code, en-têtes et corps identiques |
-| M03 | Sans identifiants : dépôt A, puis dépôt inexistant | 401 identiques ; aucun appel reçu par le plan de contrôle |
-| M04 | Chemins piégés (`@`, `:`, `~`, `%2e%2e`, `..`, trois segments) avec les identifiants d'`alice` | 404 ; aucun appel au plan de contrôle ; aucun processus josh démarré |
-| M05 | `bob` demande sur le dépôt B le commit de tête du dépôt A | refusé ; aucun objet de A n'est servi |
-| M06 | Après M01 | le journal de l'amont montre que chaque dépôt n'a été lu qu'avec ses propres identifiants |
-| M07 | `JOSH_POOL_IDLE_SECS=3` : attendre 6 s, puis re-cloner A | zéro processus `josh-proxy` après l'attente ; le dossier de A existe toujours ; le second clone réussit |
-| M08 | `JOSH_POOL_MAX_WORKERS=1` : opérations A, B, A en séquence | trois succès ; jamais plus d'un processus `josh-proxy` |
-| M09 | `JOSH_POOL_MAX_WORKERS=2`, `GITACL_REPACK_SOFT_PACKS=6` : remplir A jusqu'au seuil pendant que `bob` clone B en boucle | regroupement journalisé pour A seulement ; le nombre de paquets de A baisse ; aucune opération de B n'échoue ni n'attend ; les fichiers de paquet de B ne sont pas touchés |
-| M10 | Retirer `alice` de l'organisation A dans le plan de contrôle (`GITFACET_MEMBERSHIP_TTL_SECS=2`) | 404 pour `alice` en 3 s au plus |
-| M11 | Changer les identifiants amont du dépôt A, puis fournir les nouveaux au plan de contrôle | première opération : 502 ; le plan de contrôle reçoit ensuite une demande avec `"refresh": true` ; l'opération suivante réussit |
-| M12 | Arrêter le plan de contrôle | `/ready` rend 503 ; une demande de dépôt non encore en cache rend 503, ni 401 ni 404 |
+| M01 | `alice` clones repository A; `bob` clones repository B | two successes, correct contents |
+| M02 | `alice` requests repository B, then a repository that does not exist | 404 in both cases; identical code, headers and body |
+| M03 | Without credentials: repository A, then nonexistent repository | identical 401s; no call received by the control plane |
+| M04 | Trap paths (`@`, `:`, `~`, `%2e%2e`, `..`, three segments) with `alice`'s credentials | 404; no call to the control plane; no josh process started |
+| M05 | `bob` requests on repository B the head commit of repository A | refused; no object of A is served |
+| M06 | After M01 | the upstream log shows that each repository was read only with its own credentials |
+| M07 | `JOSH_POOL_IDLE_SECS=3`: wait 6 s, then re-clone A | zero `josh-proxy` processes after the wait; A's folder still exists; the second clone succeeds |
+| M08 | `JOSH_POOL_MAX_WORKERS=1`: operations A, B, A in sequence | three successes; never more than one `josh-proxy` process |
+| M09 | `JOSH_POOL_MAX_WORKERS=2`, `GITACL_REPACK_SOFT_PACKS=6`: fill A up to the threshold while `bob` clones B in a loop | repack logged for A only; the number of packs of A goes down; no operation of B fails or waits; the pack files of B are not touched |
+| M10 | Remove `alice` from organization A in the control plane (`GITFACET_MEMBERSHIP_TTL_SECS=2`) | 404 for `alice` within 3 s at most |
+| M11 | Change the upstream credentials of repository A, then provide the new ones to the control plane | first operation: 502; the control plane then receives a request with `"refresh": true`; the next operation succeeds |
+| M12 | Stop the control plane | `/ready` returns 503; a request for a repository not yet in cache returns 503, neither 401 nor 404 |
 
-**Contrôle en réel** (`tests/e2e/run-saas-live-smoke.sh`), sur la préproduction et les dépôts privés `gitfacet/e2e-tenant-a` et `gitfacet/e2e-tenant-b` : reprend M01, M02, M03 avec de vrais jetons d'identité. Variables : `GITFACET_LIVE_URL`, `GITFACET_LIVE_TOKEN_A`, `GITFACET_LIVE_TOKEN_B`. Sans ces variables, le script affiche `SKIP` et sort en code 0.
+**Live check** (`tests/e2e/run-saas-live-smoke.sh`), on preproduction and the private repositories `gitfacet/e2e-tenant-a` and `gitfacet/e2e-tenant-b`: repeats M01, M02, M03 with real identity tokens. Variables: `GITFACET_LIVE_URL`, `GITFACET_LIVE_TOKEN_A`, `GITFACET_LIVE_TOKEN_B`. Without these variables, the script displays `SKIP` and exits with code 0.
 
-### 4.4 Hors périmètre
+### 4.4 Out of scope
 
-- Aucun changement dans `gitacl-core`, `gateway`, les modules OSS, `server/Cargo.toml`, `server/Cargo.lock`.
-- Aucun changement dans `web/`.
-- Pas de fichiers de déploiement continu (issue #13).
-- Pas de bascule de l'image OSS sur le pool (plan §3.7).
+- No change in `gitacl-core`, `gateway`, the OSS modules, `server/Cargo.toml`, `server/Cargo.lock`.
+- No change in `web/`.
+- No continuous deployment files (issue #13).
+- No switch of the OSS image to the pool (plan §3.7).
 
-### 4.5 Critères d'acceptation
+### 4.5 Acceptance criteria
 
-| N° | Commande | Attendu |
+| No. | Command | Expected |
 |---|---|---|
 | B-1 | `(cd server && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings)` | code 0 |
 | B-2 | `(cd server && cargo test --locked -p gitacl-josh-pool -p gitacl-tenant-saas -p gitfacet-saas)` | code 0 |
-| B-3 | `git diff --exit-code <branche du lot A> -- server/Cargo.lock server/Cargo.toml` | code 0 (aucune différence) |
+| B-3 | `git diff --exit-code <package A branch> -- server/Cargo.lock server/Cargo.toml` | code 0 (no difference) |
 | B-4 | `(cd server && cargo tree --locked -p gitfacet-saas -e normal \| grep -cE 'gitacl-(identity-dev\|tenant-single\|upstream-)')` | `0` |
 | B-5 | `docker build -f dist/Dockerfile.saas -t gitfacet-saas:test .` | code 0 |
-| B-6 | `docker run --rm -e IDENTITY_PROVIDER=dev gitfacet-saas:test` | code non nul ; la sortie contient `module absent de cette image : identity-dev` |
-| B-7 | `docker run --rm gitfacet-saas:test` (sans variables) | code non nul ; la sortie nomme la première variable obligatoire manquante ; aucun secret affiché |
-| B-8 | `bash tests/e2e/run-multitenant-e2e.sh` | code 0 ; M01 à M12 réussis |
-| B-9 | `bash tests/e2e/run-saas-live-smoke.sh` (sans variables) | code 0 ; la sortie contient `SKIP` |
-| B-10 | `grep -rnE 'ghs_\|Bearer [A-Za-z0-9]' <journal de la passerelle produit par B-8>` | aucune ligne |
+| B-6 | `docker run --rm -e IDENTITY_PROVIDER=dev gitfacet-saas:test` | non-zero code; the output contains `module absent de cette image : identity-dev` ("module absent from this image") |
+| B-7 | `docker run --rm gitfacet-saas:test` (without variables) | non-zero code; the output names the first missing mandatory variable; no secret displayed |
+| B-8 | `bash tests/e2e/run-multitenant-e2e.sh` | code 0; M01 to M12 successful |
+| B-9 | `bash tests/e2e/run-saas-live-smoke.sh` (without variables) | code 0; the output contains `SKIP` |
+| B-10 | `grep -rnE 'ghs_\|Bearer [A-Za-z0-9]' <gateway log produced by B-8>` | no line |
 
-**Tests unitaires exigés** (vérifiés par B-2) :
+**Required unit tests** (checked by B-2):
 
-| Sujet | Cas |
+| Subject | Cases |
 |---|---|
-| `ClerkSaasResolver` | chaque ligne de la table « réponses de `web` » du §3.1 du plan ; dépôt ou sujet non conforme → `Unknown` sans appel réseau ; second appel dans la durée de vie → aucun appel réseau ; appartenance expirée → nouvel appel ; `upstream_denied` → l'appel suivant porte `"refresh": true` ; deux appels simultanés → un seul appel réseau ; jeton jamais plus de 45 min en cache ; la représentation de débogage ne contient pas le jeton ; adresse `http` refusée hors des cas permis |
-| `JoshPool` | démarrage au premier bail seulement ; deux baux simultanés → un seul démarrage ; au-delà de `JOSH_POOL_MAX_WORKERS`, le plus ancien inactif est arrêté ; tous occupés → `Busy` après le délai ; arrêt sur inactivité ; pas d'arrêt d'un processus qui a un bail ; dossier conservé après arrêt ; nettoyage du disque du plus ancien au plus récent jusqu'au seuil bas, avec un faux disque ; un dossier en cours d'utilisation n'est jamais supprimé ; seuil critique → refus d'un nouvel espace de travail ; identifiant d'espace de travail non conforme refusé ; environnement du processus lancé : trois réglages de durcissement présents, aucune variable secrète |
+| `ClerkSaasResolver` | each line of the table "responses of `web`" of §3.1 of the plan; non-conforming repository or subject → `Unknown` without network call; second call within the lifetime → no network call; expired membership → new call; `upstream_denied` → the next call carries `"refresh": true`; two simultaneous calls → a single network call; token never more than 45 min in cache; the debug representation does not contain the token; `http` address refused outside the permitted cases |
+| `JoshPool` | startup at the first lease only; two simultaneous leases → a single startup; beyond `JOSH_POOL_MAX_WORKERS`, the oldest idle one is stopped; all busy → `Busy` after the delay; stop on inactivity; no stop of a process that has a lease; folder kept after stop; disk cleanup from the oldest to the most recent down to the low threshold, with a fake disk; a folder in use is never deleted; critical threshold → refusal of a new workspace; non-conforming workspace identifier refused; environment of the launched process: three hardening settings present, no secret variable |
 
 ---
 
-## 5. Lot C — `Opus-Web`
+## 5. Package C — `Opus-Web`
 
-### 5.1 Objectif
+### 5.1 Objective
 
-Faire de `web/` le plan de contrôle du SaaS : base Postgres Railway, installation de la GitHub App `GitFacet`, jetons d'installation limités à un dépôt, interface de gestion des dépôts par organisation Clerk, image de production.
+Make `web/` the control plane of the SaaS: Railway Postgres database, installation of the `GitFacet` GitHub App, installation tokens limited to one repository, repository management interface per Clerk organization, production image.
 
-### 5.2 Fichiers possédés
+### 5.2 Owned files
 
-| Chemin | Remarque |
+| Path | Remark |
 |---|---|
-| `web/**` | tout le dossier, dont `web/Dockerfile`, `web/.dockerignore`, `web/railway.toml`, `web/scripts/**`, `web/db/**` |
-| `openspec/changes/saas-web-github-app/**` | nouveau |
+| `web/**` | the whole folder, including `web/Dockerfile`, `web/.dockerignore`, `web/railway.toml`, `web/scripts/**`, `web/db/**` |
+| `openspec/changes/saas-web-github-app/**` | new |
 
-À supprimer dans ce périmètre : `web/vercel.json`, `web/app/git-token/`, la dépendance `@neondatabase/serverless`.
+To delete within this scope: `web/vercel.json`, `web/app/git-token/`, the `@neondatabase/serverless` dependency.
 
-### 5.3 Travail
+### 5.3 Work
 
-| Jalon | Contenu | Plan |
+| Milestone | Content | Plan |
 |---|---|---|
-| C1 | `pg`, `lib/server/db.ts`, `db/migrate.mjs`, `db/migrations/0002_github_installations.sql`, scripts `npm test` et `npm run migrate`, `web/scripts/ci.sh` | §4.1, §4.2, §4.9 |
-| C2 | `lib/server/github-token.ts` réel (jeton d'application, jeton d'installation, cache) ; nouvelle version de `lib/repo-token.ts` et de la route interne ; `/api/health` | §4.4, §4.5 |
-| C3 | Installation : `/api/github/install`, `/api/github/callback`, `/api/github/claim`, `syncInstallation`, `/api/github/webhook` ; exclusions de `proxy.ts` | §4.3 |
-| C4 | Routes d'organisation et interface : tableau de bord, page de dépôt, `/connect/choose`, suppression de `/git-token`, explorateur des droits paramétré | §4.3.2, §4.6 |
-| C5 | `web/Dockerfile`, `output: "standalone"`, `web/railway.toml`, `.env.example` à jour, `web/README.md` (réglages de la GitHub App et de Clerk), écarts de spécification | §4.7, §4.8, §5 |
+| C1 | `pg`, `lib/server/db.ts`, `db/migrate.mjs`, `db/migrations/0002_github_installations.sql`, scripts `npm test` and `npm run migrate`, `web/scripts/ci.sh` | §4.1, §4.2, §4.9 |
+| C2 | real `lib/server/github-token.ts` (application token, installation token, cache); new version of `lib/repo-token.ts` and of the internal route; `/api/health` | §4.4, §4.5 |
+| C3 | Installation: `/api/github/install`, `/api/github/callback`, `/api/github/claim`, `syncInstallation`, `/api/github/webhook`; exclusions of `proxy.ts` | §4.3 |
+| C4 | Organization routes and interface: dashboard, repository page, `/connect/choose`, removal of `/git-token`, parameterized permissions explorer | §4.3.2, §4.6 |
+| C5 | `web/Dockerfile`, `output: "standalone"`, `web/railway.toml`, up-to-date `.env.example`, `web/README.md` (settings of the GitHub App and of Clerk), specification deviations | §4.7, §4.8, §5 |
 
-Rappels :
+Reminders:
 
-- Lire `web/AGENTS.md` et la documentation embarquée de Next.js avant d'écrire.
-- La logique va dans `web/lib/` en fonctions à dépendances injectées ; les routes ne font que brancher. C'est ce qui rend les tests possibles sans réseau.
-- Mettre à jour les commentaires de `web/lib/acl.ts` qui citent d'anciens documents de `docs/`.
+- Read `web/AGENTS.md` and the embedded Next.js documentation before writing.
+- The logic goes into `web/lib/` as functions with injected dependencies; the routes only wire. This is what makes tests possible without network.
+- Update the comments of `web/lib/acl.ts` that cite old documents of `docs/`.
 
-### 5.4 Hors périmètre
+### 5.4 Out of scope
 
-- Aucun changement dans `server/`, `dist/`, `tests/`, `cli/`, `.github/`.
-- Pas de facturation, pas de gestion des membres (elle reste dans Clerk).
-- Pas de création réelle de la GitHub App ni de réglage Clerk : le lot documente les réglages dans `web/README.md` et signale les points V1, V2, V3 du §6 du plan.
+- No change in `server/`, `dist/`, `tests/`, `cli/`, `.github/`.
+- No billing, no member management (it stays in Clerk).
+- No real creation of the GitHub App nor Clerk setting: the package documents the settings in `web/README.md` and flags points V1, V2, V3 of §6 of the plan.
 
-### 5.5 Critères d'acceptation
+### 5.5 Acceptance criteria
 
-| N° | Commande | Attendu |
+| No. | Command | Expected |
 |---|---|---|
 | C-1 | `(cd web && npm ci && npm test)` | code 0 |
 | C-2 | `(cd web && npx tsc --noEmit)` | code 0 |
-| C-3 | `bash web/scripts/ci.sh` | code 0 ; enchaîne installation, tests, vérification des types et `npm run build` avec des valeurs factices |
-| C-4 | `bash web/scripts/test-migrations.sh` | code 0 : démarre un Postgres jetable dans Docker, lance `node db/migrate.mjs` deux fois (la seconde n'applique rien), vérifie la présence des tables `github_installations`, `github_webhook_deliveries` et des colonnes ajoutées, puis vérifie qu'un fichier de migration modifié après coup fait échouer le lanceur |
+| C-3 | `bash web/scripts/ci.sh` | code 0; chains installation, tests, type checking and `npm run build` with dummy values |
+| C-4 | `bash web/scripts/test-migrations.sh` | code 0: starts a disposable Postgres in Docker, runs `node db/migrate.mjs` twice (the second applies nothing), checks the presence of the tables `github_installations`, `github_webhook_deliveries` and of the added columns, then checks that a migration file modified afterwards makes the runner fail |
 | C-5 | `docker build -t gitfacet-web:test web` | code 0 |
-| C-6 | `docker run --rm --entrypoint id gitfacet-web:test -u` | une valeur différente de `0` |
-| C-7 | `grep -rn '@neondatabase' web --include='*.ts' --include='*.tsx' --include='*.json' --include='*.mjs' --exclude-dir=node_modules` | aucune ligne |
+| C-6 | `docker run --rm --entrypoint id gitfacet-web:test -u` | a value different from `0` |
+| C-7 | `grep -rn '@neondatabase' web --include='*.ts' --include='*.tsx' --include='*.json' --include='*.mjs' --exclude-dir=node_modules` | no line |
 | C-8 | `test ! -e web/vercel.json && test ! -d web/app/git-token` | code 0 |
-| C-9 | `grep -rnE 'etdej/git-acl-demo\|CLERK_GIT_JWT_TEMPLATE' web --exclude-dir=node_modules --exclude-dir=.next` | aucune ligne |
-| C-10 | `grep -c 'standalone' web/next.config.ts` | `1` ou plus |
+| C-9 | `grep -rnE 'etdej/git-acl-demo\|CLERK_GIT_JWT_TEMPLATE' web --exclude-dir=node_modules --exclude-dir=.next` | no line |
+| C-10 | `grep -c 'standalone' web/next.config.ts` | `1` or more |
 
-**Tests exigés** (vérifiés par C-1), sans aucun appel réseau réel :
+**Required tests** (checked by C-1), without any real network call:
 
-| Sujet | Cas |
+| Subject | Cases |
 |---|---|
-| Route interne | champs exacts de la réponse 200 (`workspace_id`, `workspace_slug`, `repo`, `branch`, `token`, `expires_at`) ; 401 sans secret ou secret faux ; 400 sur `user_id` ou `repo` mal formés ; 403 identique pour dépôt inconnu, dépôt désactivé, installation suspendue, utilisateur non membre ; dans ces quatre cas, Clerk et Postgres sont appelés le même nombre de fois ; `refresh: true` contourne le cache ; 503 si une dépendance échoue |
-| Jeton d'application | vérifiable avec la clé publique correspondante ; algorithme RS256 ; `iss` = `GITHUB_APP_ID` ; durée de 10 minutes au plus ; clé acceptée en PEM, en PEM à `\n` littéraux et en base64 |
-| Jeton d'installation | corps de la demande exactement `{"repositories":["<repo_name>"],"permissions":{"contents":"write","metadata":"read"}}` ; deux demandes rapprochées → un seul appel ; deux demandes simultanées → un seul appel ; entrée ignorée à moins de 10 minutes de l'échéance ; table des erreurs du §4.4 du plan |
-| `state` | signature fausse, échéance dépassée, utilisateur différent, cookie absent ou différent → refus |
-| Retour d'installation | `installation_id` absent de la liste de l'utilisateur → refus et aucune écriture ; membre non administrateur de l'organisation GitHub → refus ; non administrateur de l'organisation Clerk → refus ; installation déjà rattachée à une autre organisation → refus ; `setup_action=request` → aucune écriture ; cas nominal → espace de travail, installation et dépôts écrits |
-| Webhook | signature valide acceptée ; absente, mal formée, fausse, ou corps modifié d'un octet → 401 ; même livraison reçue deux fois → traitée une fois ; chaque ligne de la table du §4.3.7 du plan ; installation inconnue → 200 sans écriture |
-| Synchronisation | ajout, retrait, renommage (reconnu par `github_repo_id`), installation disparue (404), plusieurs pages de résultats ; `enabled` selon `repository_selection` |
-| Routes d'organisation | un membre lit mais ne modifie pas ; un administrateur d'une autre organisation ne voit ni ne modifie rien ; en-tête `Origin` étranger refusé |
-| Migrations | fichiers appliqués dans l'ordre ; empreinte modifiée → échec |
+| Internal route | exact fields of the 200 response (`workspace_id`, `workspace_slug`, `repo`, `branch`, `token`, `expires_at`); 401 without a secret or with a wrong secret; 400 on malformed `user_id` or `repo`; identical 403 for unknown repository, disabled repository, suspended installation, non-member user; in these four cases, Clerk and Postgres are called the same number of times; `refresh: true` bypasses the cache; 503 if a dependency fails |
+| Application token | verifiable with the corresponding public key; RS256 algorithm; `iss` = `GITHUB_APP_ID`; lifetime of 10 minutes at most; key accepted as PEM, as PEM with literal `\n`, and as base64 |
+| Installation token | request body exactly `{"repositories":["<repo_name>"],"permissions":{"contents":"write","metadata":"read"}}`; two close requests → a single call; two simultaneous requests → a single call; entry ignored less than 10 minutes before expiry; error table of §4.4 of the plan |
+| `state` | wrong signature, expiry exceeded, different user, absent or different cookie → refusal |
+| Installation callback | `installation_id` absent from the user's list → refusal and no write; non-administrator member of the GitHub organization → refusal; non-administrator of the Clerk organization → refusal; installation already attached to another organization → refusal; `setup_action=request` → no write; nominal case → workspace, installation and repositories written |
+| Webhook | valid signature accepted; absent, malformed, wrong, or body modified by one byte → 401; same delivery received twice → processed once; each line of the table of §4.3.7 of the plan; unknown installation → 200 without write |
+| Synchronization | addition, removal, renaming (recognized by `github_repo_id`), installation gone (404), several pages of results; `enabled` according to `repository_selection` |
+| Organization routes | a member reads but does not modify; an administrator of another organization neither sees nor modifies anything; foreign `Origin` header refused |
+| Migrations | files applied in order; modified checksum → failure |
 
-**Contrôle visuel** (à joindre au rapport) : captures du tableau de bord vide, du tableau de bord avec une installation et deux dépôts, de la page d'un dépôt avec ses deux commandes, en largeur d'ordinateur et de téléphone.
+**Visual check** (to attach to the report): screenshots of the empty dashboard, of the dashboard with one installation and two repositories, of the page of a repository with its two commands, at desktop and phone width.
 
 ---
 
-## 6. Vérification de la disjonction
+## 6. Disjointness check
 
-À lancer par l'orchestrateur sur chaque branche de lot, depuis la racine. Chaque commande ne doit rien afficher.
+To be run by the orchestrator on each package branch, from the root. Each command must display nothing.
 
-**Lot C :**
+**Package C:**
 
 ```bash
-git diff --name-only main...<branche-C> | grep -vE '^(web/|openspec/changes/saas-web-github-app/)'
+git diff --name-only main...<branch-C> | grep -vE '^(web/|openspec/changes/saas-web-github-app/)'
 ```
 
-**Lot B** (comparé au commit A1 dont il part) :
+**Package B** (compared with the A1 commit it starts from):
 
 ```bash
-git diff --name-only <commit-A1>...<branche-B> \
+git diff --name-only <commit-A1>...<branch-B> \
   | grep -vE '^(server/modules/(josh-pool|tenant-saas)/|server/crates/saas/|dist/Dockerfile\.saas$|dist/saas/|tests/e2e/(run-multitenant-e2e\.sh|run-saas-live-smoke\.sh)$|tests/e2e/multitenant/|openspec/changes/saas-josh-pool/)'
 ```
 
-**Lot A**, en deux temps. Rien hors de son périmètre :
+**Package A**, in two steps. Nothing outside its scope:
 
 ```bash
-git diff --name-only main...<branche-A> \
+git diff --name-only main...<branch-A> \
   | grep -vE '^(server/|dist/|tests/|\.github/|\.dockerignore$|examples/|README\.md$|docs/|openspec/changes/passe2-coeur-modulaire/)'
 ```
 
-Rien dans les zones réservées (les squelettes de A1 sont la seule sortie admise de la seconde commande, et seulement pour les fichiers `Cargo.toml`, `src/lib.rs`, `src/main.rs`) :
+Nothing in the reserved areas (the A1 skeletons are the only admitted output of the second command, and only for the files `Cargo.toml`, `src/lib.rs`, `src/main.rs`):
 
 ```bash
-git diff --name-only main...<branche-A> \
+git diff --name-only main...<branch-A> \
   | grep -E '^(docs/design/|dist/release/|dist/Dockerfile\.saas$|dist/saas/|tests/e2e/(run-multitenant-e2e\.sh|run-saas-live-smoke\.sh)$|tests/e2e/multitenant/)'
-git diff --name-only main...<branche-A> \
+git diff --name-only main...<branch-A> \
   | grep -E '^(server/modules/(josh-pool|tenant-saas)/|server/crates/saas/)'
 ```
 
-**Fichiers gelés**, pour les trois branches :
+**Frozen files**, for the three branches:
 
 ```bash
-git diff --name-only main...<branche> | grep -E '^(docs/design/|cli/|site/|dist/release/|openspec/specs/)'
+git diff --name-only main...<branch> | grep -E '^(docs/design/|cli/|site/|dist/release/|openspec/specs/)'
 ```
 
-## 7. Vérification finale après fusion des trois lots
+## 7. Final check after merging the three packages
 
-| N° | Commande | Attendu |
+| No. | Command | Expected |
 |---|---|---|
 | F-1 | `(cd server && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)` | code 0 |
 | F-2 | `bash tests/e2e/run-core.sh && bash tests/e2e/run-oidc-e2e.sh && bash tests/e2e/run-endurance.sh && bash tests/e2e/run-multitenant-e2e.sh` | code 0 |
 | F-3 | `bash web/scripts/ci.sh` | code 0 |
-| F-4 | Démarrer l'image `web` et l'image SaaS ensemble, la seconde pointée sur la première par `GITFACET_CONTROL_URL` ; appeler `/ready` sur la passerelle | 200 : la passerelle joint le vrai `/api/health` |
-| F-5 | Même montage : une demande de dépôt inconnu avec une identité valide | 404, et `web` a reçu un `POST /api/internal/repo-token` au format I4 |
+| F-4 | Start the `web` image and the SaaS image together, the second pointed at the first through `GITFACET_CONTROL_URL`; call `/ready` on the gateway | 200: the gateway reaches the real `/api/health` |
+| F-5 | Same setup: a request for an unknown repository with a valid identity | 404, and `web` received a `POST /api/internal/repo-token` in the I4 format |
 
-F-4 et F-5 sont le seul contrôle qui fait parler le vrai lot B au vrai lot C. Ils reviennent à l'orchestrateur, avant l'étape d'intégration du §3.7 du plan.
+F-4 and F-5 are the only check that makes the real package B talk to the real package C. They fall to the orchestrator, before the integration step of §3.7 of the plan.

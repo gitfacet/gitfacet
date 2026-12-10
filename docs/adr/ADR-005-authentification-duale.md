@@ -1,31 +1,31 @@
-# ADR-005 — Authentification : fournisseurs `dev` et `oidc`, connexion par la CLI `gfct`
+# ADR-005 — Authentication: `dev` and `oidc` providers, sign-in through the `gfct` CLI
 
-**Statut :** acceptée, 9 décembre 2026. Remplace la « page de connexion web » et le fournisseur Google seul de la proposition `mvp-phase-1`.
+**Status:** accepted, December 9, 2026. Replaces the "web sign-in page" and the Google-only provider of the `mvp-phase-1` proposal.
 
-## Contexte
+## Context
 
-`git` sait seulement envoyer un nom d'utilisateur et un mot de passe (HTTP Basic). La passerelle doit savoir qui fait la requête, sans garder d'état ni posséder de clé de signature. Il faut aussi un mode sans aucune dépendance extérieure pour le banc E2E et le développement local.
+`git` can only send a user name and a password (HTTP Basic). The gateway must know who makes the request, without keeping state or owning a signing key. We also need a mode with no external dependency for the E2E suite and local development.
 
-## Décision
+## Decision
 
-1. **Une brique d'identité, deux fournisseurs**, choisis par `IDENTITY_PROVIDER` (défaut `oidc`) :
-   - `oidc` : le mot de passe est un jeton d'identité signé par l'émetteur de l'entreprise (Clerk, Google ou autre). Contrôles : algorithme RS256, signature, émetteur, destinataire (`OIDC_AUDIENCES`), expiration, durée de vie d'au plus 1 h, email vérifié du domaine `ORG_DOMAIN`, organisation `OIDC_ORG_ID` si définie. L'identité est la partie de l'email avant `@`.
-   - `dev` : l'identité est le nom d'utilisateur HTTP Basic, sans vérification. Réservé au banc E2E et au développement local.
-2. **Trois réponses seulement** : personne, refus (401), indisponible (503, sans repli). `git` n'efface le jeton enregistré qu'après un 401.
-3. **`dev` jamais implicite** : jamais par défaut ni par repli ; avec `dev`, toute variable `OIDC_*` ou `ORG_DOMAIN` arrête le démarrage ; avertissement au démarrage et nom du fournisseur dans chaque ligne de journal.
-4. **Connexion par la CLI `gfct`**, à la manière de `gh auth login` : `gfct auth login --url <passerelle>` lit la découverte `/.well-known/oauth-protected-resource` (norme RFC 9728 : document public qui indique l'émetteur et le client OAuth de la CLI, champ `gitfacet_cli_client_id`), ouvre la connexion dans le navigateur avec PKCE S256 (protection contre le vol du code de connexion), retour sur `127.0.0.1`, puis configure `git` pour utiliser `gfct` comme assistant d'identifiants de cette seule adresse. Renouvellement automatique du jeton.
-5. **Pas de page de connexion web** sur la passerelle ; la découverte répond 404 en `dev`.
+1. **One identity building block, two providers**, chosen by `IDENTITY_PROVIDER` (default `oidc`):
+   - `oidc`: the password is an identity token signed by the company issuer (Clerk, Google or other). Checks: RS256 algorithm, signature, issuer, audience (`OIDC_AUDIENCES`), expiry, lifetime of at most 1 h, verified email of the `ORG_DOMAIN` domain, organization `OIDC_ORG_ID` if defined. The identity is the part of the email before `@`.
+   - `dev`: the identity is the HTTP Basic user name, without verification. Reserved for the E2E suite and local development.
+2. **Only three answers**: person, refusal (401), unavailable (503, without fallback). `git` only erases the stored token after a 401.
+3. **`dev` never implicit**: never by default nor as a fallback; with `dev`, any `OIDC_*` or `ORG_DOMAIN` variable stops the startup; warning at startup and provider name in every log line.
+4. **Sign-in through the `gfct` CLI**, in the manner of `gh auth login`: `gfct auth login --url <gateway>` reads the `/.well-known/oauth-protected-resource` discovery (RFC 9728 standard: public document that gives the issuer and the CLI's OAuth client, field `gitfacet_cli_client_id`), opens the sign-in in the browser with PKCE S256 (protection against theft of the sign-in code), callback on `127.0.0.1`, then configures `git` to use `gfct` as the credential helper for that address only. Automatic token renewal.
+5. **No web sign-in page** on the gateway; the discovery answers 404 in `dev`.
 
-## Conséquences
+## Consequences
 
-- Le reste de la passerelle ne voit qu'un identifiant ; changer de fournisseur ne change pas les droits.
-- Un jeton reste valide jusqu'à son expiration (au plus 1 h) même après un départ : les droits, eux, sont recalculés à chaque requête.
-- `logout` et `whoami` restent à écrire dans la CLI.
-- Spécifications : [`identite`](../../openspec/specs/identite/spec.md), [`cli`](../../openspec/specs/cli/spec.md).
+- The rest of the gateway only sees an identifier; changing provider does not change permissions.
+- A token stays valid until it expires (at most 1 h) even after someone leaves: permissions, on the other hand, are recomputed on every request.
+- `logout` and `whoami` remain to be written in the CLI.
+- Specifications: [`identite`](../../openspec/specs/identite/spec.md), [`cli`](../../openspec/specs/cli/spec.md).
 
-## Alternatives écartées
+## Rejected alternatives
 
-- **Page web qui affiche un jeton à copier** : manipulation manuelle, jeton exposé dans le presse-papiers.
-- **Clés SSH ou jetons GitHub** : la passerelle devrait gérer un annuaire de clés, contraire à « aucun état ».
-- **Jetons signés par la passerelle** : une clé de signature à protéger et à faire tourner.
-- **Repli automatique sur `dev` si l'émetteur est injoignable** : n'importe qui deviendrait super-admin pendant une panne.
+- **Web page that displays a token to copy**: manual handling, token exposed in the clipboard.
+- **SSH keys or GitHub tokens**: the gateway would have to manage a key directory, contrary to "no state".
+- **Tokens signed by the gateway**: a signing key to protect and rotate.
+- **Automatic fallback to `dev` if the issuer is unreachable**: anyone would become super-admin during an outage.

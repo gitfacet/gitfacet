@@ -1,35 +1,35 @@
 ## MODIFIED Requirements
 
-### Requirement: Aucun état durable
-L'image OSS (`dist/Dockerfile`) MUST NOT utiliser de base de données, de volume persistant ni de cache extérieur. Elle SHALL n'écrire que dans le dossier temporaire, dont la perte au redémarrage n'a aucune conséquence fonctionnelle, et plusieurs instances SHALL pouvoir servir en même temps. Sans volume (Railway par défaut), ce dossier est perdu à chaque redémarrage : le premier clone suivant reconstruit le cache de josh.
+### Requirement: No durable state
+The OSS image (`dist/Dockerfile`) MUST NOT use a database, a persistent volume or an external cache. It SHALL only write to the temporary folder, whose loss on restart has no functional consequence, and several instances SHALL be able to serve at the same time. Without a volume (Railway by default), this folder is lost on every restart: the next first clone rebuilds the josh cache.
 
-L'image SaaS (`dist/Dockerfile.saas`) fait exception : elle garde le cache de josh de chaque espace de travail sur un volume monté sur `/cache/josh`, et le plan de contrôle `web` garde ses données dans Postgres. Le volume MUST rester un cache : sa perte SHALL n'avoir aucune conséquence fonctionnelle (le premier clone de chaque espace de travail le reconstruit), et aucun jeton ni secret MUST NOT y être écrit. Comme un volume ne se partage pas, le service `gateway` SHALL tourner à une seule instance.
+The SaaS image (`dist/Dockerfile.saas`) is an exception: it keeps the josh cache of each workspace on a volume mounted on `/cache/josh`, and the `web` control plane keeps its data in Postgres. The volume MUST remain a cache: its loss SHALL have no functional consequence (the first clone of each workspace rebuilds it), and no token or secret MUST NOT be written to it. As a volume cannot be shared, the `gateway` service SHALL run as a single instance.
 
-#### Scenario: opérations réparties sur deux instances
-- **GIVEN** deux instances neuves de l'image OSS derrière la même adresse
-- **WHEN** bob clone sur la première puis lance `git fetch` sur la seconde
-- **THEN** le fetch ne reçoit aucun commit et `origin/main` garde le même identifiant
+#### Scenario: operations spread over two instances
+- **GIVEN** two fresh instances of the OSS image behind the same address
+- **WHEN** bob clones on the first one then runs `git fetch` on the second one
+- **THEN** the fetch receives no commit and `origin/main` keeps the same identifier
 
-#### Scenario: premier clone après démarrage à vide (11)
-- **GIVEN** une instance qui vient de démarrer avec un dossier temporaire vide
-- **WHEN** alice clone
-- **THEN** le clone réussit sans autre action
+#### Scenario: first clone after an empty start (11)
+- **GIVEN** an instance that has just started with an empty temporary folder
+- **WHEN** alice clones
+- **THEN** the clone succeeds without any other action
 
-#### Scenario: image SaaS après perte du volume
-- **GIVEN** une instance de l'image SaaS dont le volume `/cache/josh` est neuf et appartient à root
-- **WHEN** alice clone le dépôt de son organisation
-- **THEN** le clone réussit sans autre action, et le volume ne contient que des caches de josh (aucun fichier de jeton)
+#### Scenario: SaaS image after loss of the volume
+- **GIVEN** an instance of the SaaS image whose `/cache/josh` volume is new and belongs to root
+- **WHEN** alice clones her organization's repository
+- **THEN** the clone succeeds without any other action, and the volume only contains josh caches (no token file)
 
-### Requirement: Processus non privilégié
-Tous les processus de l'image OSS MUST tourner sous un utilisateur non administrateur, sans capacité système supplémentaire, et l'image MUST fonctionner avec un système de fichiers en lecture seule hormis le dossier temporaire `/tmp`.
+### Requirement: Unprivileged process
+All the processes of the OSS image MUST run under a non-administrator user, without any additional system capability, and the image MUST work with a read-only file system except for the temporary folder `/tmp`.
 
-L'image SaaS démarre en root le temps de préparer son volume (les volumes Railway sont montés en root) : `entrypoint.sh` MUST seulement créer `/cache/josh` et le dossier d'état, les donner à l'utilisateur `git` (UID 2001) s'ils ne lui appartiennent pas déjà, puis abandonner ses droits avant de lancer quoi que ce soit d'autre. Une fois démarrée, aucun processus de l'image SaaS MUST NOT tourner en root ; elle MUST fonctionner avec `--cap-drop=ALL` plus les seules capacités `CHOWN`, `SETUID` et `SETGID`, et aucun binaire de l'image ne SHALL garder de bit setuid ou setgid.
+The SaaS image starts as root just long enough to prepare its volume (Railway volumes are mounted as root): `entrypoint.sh` MUST only create `/cache/josh` and the state folder, give them to the `git` user (UID 2001) if they do not already belong to it, then drop its privileges before launching anything else. Once started, no process of the SaaS image MUST NOT run as root; it MUST work with `--cap-drop=ALL` plus only the `CHOWN`, `SETUID` and `SETGID` capabilities, and no binary of the image SHALL keep a setuid or setgid bit.
 
-#### Scenario: utilisateur du conteneur
-- **WHEN** on lance l'image OSS avec `docker run --read-only --tmpfs /tmp …` (système de fichiers en lecture seule, avec un dossier `/tmp` en mémoire seul accessible en écriture) puis on liste les processus
-- **THEN** aucun processus ne tourne sous l'utilisateur `root` et l'instance devient prête
+#### Scenario: container user
+- **WHEN** the OSS image is run with `docker run --read-only --tmpfs /tmp …` (read-only file system, with an in-memory `/tmp` folder as the only writable location) then the processes are listed
+- **THEN** no process runs under the `root` user and the instance becomes ready
 
-#### Scenario: image SaaS après l'abandon des droits
-- **GIVEN** l'image SaaS lancée avec `--cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --security-opt=no-new-privileges:true`
-- **WHEN** l'instance est prête et on liste les processus
-- **THEN** le processus n° 1 est `tini` et tous les processus, dont `gitfacet-saas`, tournent en UID 2001
+#### Scenario: SaaS image after dropping privileges
+- **GIVEN** the SaaS image run with `--cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --security-opt=no-new-privileges:true`
+- **WHEN** the instance is ready and the processes are listed
+- **THEN** process no. 1 is `tini` and all processes, including `gitfacet-saas`, run as UID 2001

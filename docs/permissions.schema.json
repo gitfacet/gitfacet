@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://git-acl.dev/schemas/permissions.schema.json",
   "title": "git-acl .permissions",
-  "description": "Format strict d'un fichier .permissions accepté au push : granularité dossier seule (ADR-001). Voir openspec/specs/format-permissions/spec.md. L'ancien format (files:, push_mode, history_on_grant) est dans docs/archive/permissions-v2.schema.json.",
+  "description": "Strict format of a .permissions file accepted at push time: folder granularity only (ADR-001). See openspec/specs/format-permissions/spec.md. The old format (files:, push_mode, history_on_grant) is in docs/archive/permissions-v2.schema.json.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -11,12 +11,12 @@
   "properties": {
     "version": {
       "const": 2,
-      "description": "Seule valeur acceptée au push."
+      "description": "Only value accepted at push time."
     },
     "inherit": {
       "type": "boolean",
       "default": true,
-      "description": "false : le dossier n'hérite d'aucun droit de son parent (seuls ses grants et les super-admins s'appliquent)."
+      "description": "false: the folder inherits no permission from its parent (only its grants and the super-admins apply)."
     },
     "grants": {
       "$ref": "#/$defs/grants"
@@ -32,7 +32,7 @@
     },
     "grants": {
       "type": "object",
-      "description": "principal → rôle. Principal = identifiant (alice), @all (toute personne authentifiée) ou @groupe (.org/groups/<groupe>.yaml). Le préfixe agent- est réservé.",
+      "description": "principal → role. Principal = identifier (alice), @all (any authenticated person) or @group (.org/groups/<group>.yaml). The agent- prefix is reserved.",
       "propertyNames": {
         "pattern": "^(@all|@[a-z0-9][a-z0-9-]*|(?!agent-)[a-z0-9][a-z0-9._-]*)$"
       },

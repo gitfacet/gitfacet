@@ -1,69 +1,69 @@
-# Plan de remédiation — cahier des charges de la Vague 2 (`Opus-Sec`)
+# Remediation plan — Wave 2 specification (`Opus-Sec`)
 
-État : 9 décembre 2026, base `e22268e`. Ce document dit **quoi modifier, où, et comment le prouver**. Les constats (`SEC-xx`) sont décrits dans [`audit-findings.md`](audit-findings.md), le contexte dans [`threat-model.md`](threat-model.md).
+Status: December 9, 2026, base `e22268e`. This document says **what to modify, where, and how to prove it**. The findings (`SEC-xx`) are described in [`audit-findings.md`](audit-findings.md), the context in [`threat-model.md`](threat-model.md).
 
-Trois livrables de code sont attendus :
+Three code deliverables are expected:
 
-1. les correctifs, par lots (§ 2 à § 6) ;
-2. le banc `tests/e2e/run-security.sh` (§ 8) ;
-3. les portes de sécurité dans `.github/workflows/ci.yml` (§ 9).
+1. the fixes, by batch (§ 2 to § 6);
+2. the `tests/e2e/run-security.sh` suite (§ 8);
+3. the security gates in `.github/workflows/ci.yml` (§ 9).
 
-## 1. Règles de travail
+## 1. Working rules
 
-1. **Tests d'abord.** Pour chaque constat marqué « rouge attendu » au § 8, écrire le test, le voir échouer sur `e22268e`, puis corriger. Un test « à confirmer » qui passe d'emblée au vert reste dans le banc comme garde-fou, et le constat est reclassé dans `audit-findings.md`.
-2. **Un lot = une PR**, dans l'ordre du tableau. Le lot A ne touche aucun code Rust et part en premier.
-3. **Ne pas casser l'existant.** `cargo test` (`server/`, `cli/`), `tests/run.sh`, `tests/e2e/run-core.sh`, `tests/e2e/run-oidc-e2e.sh` et `tests/ci/verify-dist-and-workflows.sh` restent verts. Les adaptations de tests exigées par un correctif sont listées avec lui.
-4. **Conflits sur `server/crates/*`.** D'autres chantiers de la Vague 2 déplacent ce code (ADR-003). Règles :
-   - tout code nouveau va dans un **fichier nouveau** (`server/crates/gateway/src/limits.rs`, `server/crates/gateway/src/gitcmd.rs`) ;
-   - dans les fichiers existants, des modifications courtes et locales, une fonction à la fois ;
-   - aucun renommage, aucun déplacement, aucune mise en forme de masse ;
-   - annoncer au coordinateur les fonctions touchées (liste au § 11) avant de commencer.
-5. **Échec fermé.** En cas de doute ou d'erreur, la passerelle refuse. Aucun repli silencieux.
-6. **Aucun secret dans un message d'erreur, un journal ou un test.** Les valeurs de test sont des marqueurs reconnaissables (§ 8.2).
-7. **Valeurs par défaut sûres, réglage explicite pour assouplir.** Toute nouvelle variable d'environnement est ajoutée à la table de `server/README.md`.
+1. **Tests first.** For each finding marked "red expected" in § 8, write the test, see it fail on `e22268e`, then fix. A "to be confirmed" test that is green right away stays in the suite as a safeguard, and the finding is reclassified in `audit-findings.md`.
+2. **One batch = one PR**, in the order of the table. Batch A touches no Rust code and goes first.
+3. **Do not break what exists.** `cargo test` (`server/`, `cli/`), `tests/run.sh`, `tests/e2e/run-core.sh`, `tests/e2e/run-oidc-e2e.sh` and `tests/ci/verify-dist-and-workflows.sh` stay green. The test adaptations required by a fix are listed with it.
+4. **Conflicts on `server/crates/*`.** Other Wave 2 workstreams move this code (ADR-003). Rules:
+   - all new code goes into a **new file** (`server/crates/gateway/src/limits.rs`, `server/crates/gateway/src/gitcmd.rs`);
+   - in existing files, short and local modifications, one function at a time;
+   - no renaming, no moving, no mass reformatting;
+   - announce the touched functions to the coordinator (list in § 11) before starting.
+5. **Fail closed.** In case of doubt or error, the gateway refuses. No silent fallback.
+6. **No secret in an error message, a log or a test.** The test values are recognizable markers (§ 8.2).
+7. **Safe defaults, explicit setting to relax.** Any new environment variable is added to the table of `server/README.md`.
 
-### Ordre des lots
+### Order of the batches
 
-| Lot | Contenu | Constats | Priorité |
+| Batch | Content | Findings | Priority |
 |---|---|---|---|
-| A | Workflows GitHub | SEC-01, 06, 23 | Bloquant, avant toute ouverture du dépôt |
-| B1 | Identité | SEC-02, 08, 19, 22 | Bloquant |
-| B2 | Push | SEC-03, 04, 14 | Bloquant |
-| B3 | Disponibilité | SEC-05, 12, 15 | Haute |
-| B4 | Réponses et journaux | SEC-11, 13, 25, 26 | Moyenne |
-| B5 | `git` et dossier d'état | SEC-20, 21 | Moyenne |
-| C | Image et conteneur | SEC-16, 17, 18, 28 | Haute |
-| D | CLI `gfct` | SEC-27, 08 (partie CLI) | Moyenne |
-| E | Web existant | SEC-07, 24 | Moyenne |
-| F | Banc de sécurité et portes CI | tous | Écrit au fil des lots, finalisé en dernier |
+| A | GitHub workflows | SEC-01, 06, 23 | Blocking, before any opening of the repository |
+| B1 | Identity | SEC-02, 08, 19, 22 | Blocking |
+| B2 | Push | SEC-03, 04, 14 | Blocking |
+| B3 | Availability | SEC-05, 12, 15 | High |
+| B4 | Responses and logs | SEC-11, 13, 25, 26 | Medium |
+| B5 | `git` and state folder | SEC-20, 21 | Medium |
+| C | Image and container | SEC-16, 17, 18, 28 | High |
+| D | `gfct` CLI | SEC-27, 08 (CLI part) | Medium |
+| E | Existing web | SEC-07, 24 | Medium |
+| F | Security suite and CI gates | all | Written along the batches, finalized last |
 
-Les constats SEC-09 et SEC-10 sont des exigences de conception (§ 7) : aucun code en Vague 2, mais rien de ce qui est écrit ne doit les contredire.
+Findings SEC-09 and SEC-10 are design requirements (§ 7): no code in Wave 2, but nothing that is written must contradict them.
 
-### Nouvelles variables d'environnement
+### New environment variables
 
-| Variable | Défaut | Rôle |
+| Variable | Default | Role |
 |---|---|---|
-| `GITACL_MAX_PUSH_BYTES` (existante) | 268 435 456 (256 Mio, au lieu de 2 Gio) | Taille maximale d'un push décompressé |
-| `GITACL_MAX_CONCURRENT_PUSHES` | 2 | Pushs traités en même temps |
-| `GITACL_MAX_CONNECTIONS` | 256 | Requêtes en cours en même temps |
-| `GITACL_GIT_TIMEOUT_SECS` | 120 | Durée maximale d'une commande `git` |
-| `GITACL_UPSTREAM_TIMEOUT_SECS` | 60 | Inactivité maximale sur un appel à josh |
-| `GITACL_PUSHES_PER_MINUTE` | 6 | Pushs acceptés par identité et par minute |
-| `GITACL_DEV_ALLOW_REMOTE` | absent | `1` : autorise le mode `dev` hors boucle locale (bancs seulement) |
-| `OIDC_MAX_LIFETIME_SECS` (existante) | 3 600 (au lieu de 86 400) | Durée de vie maximale d'un jeton |
-| `OIDC_ALLOW_ANY_VERIFIED_EMAIL` | absent | `1` : autorise le démarrage sans `ORG_DOMAIN` ni `OIDC_ORG_ID` (bancs seulement) |
+| `GITACL_MAX_PUSH_BYTES` (existing) | 268,435,456 (256 MiB, instead of 2 GiB) | Maximum size of a decompressed push |
+| `GITACL_MAX_CONCURRENT_PUSHES` | 2 | Pushes processed at the same time |
+| `GITACL_MAX_CONNECTIONS` | 256 | Requests in progress at the same time |
+| `GITACL_GIT_TIMEOUT_SECS` | 120 | Maximum duration of a `git` command |
+| `GITACL_UPSTREAM_TIMEOUT_SECS` | 60 | Maximum inactivity on a call to josh |
+| `GITACL_PUSHES_PER_MINUTE` | 6 | Pushes accepted per identity and per minute |
+| `GITACL_DEV_ALLOW_REMOTE` | absent | `1`: allows `dev` mode outside the loopback (suites only) |
+| `OIDC_MAX_LIFETIME_SECS` (existing) | 3,600 (instead of 86,400) | Maximum lifetime of a token |
+| `OIDC_ALLOW_ANY_VERIFIED_EMAIL` | absent | `1`: allows startup without `ORG_DOMAIN` nor `OIDC_ORG_ID` (suites only) |
 
 ---
 
-## 2. Lot A — Workflows GitHub (SEC-01, SEC-06, SEC-23)
+## 2. Batch A — GitHub workflows (SEC-01, SEC-06, SEC-23)
 
 ### A1. `.github/workflows/cd-dist.yml`
 
-1. Permissions au niveau du workflow : `contents: read`.
-2. Deux jobs au lieu d'un :
-   - **`package`** (`contents: read`) : checkout, `assemble.sh`, construction Docker, contrôle rapide, calcul de `sha256sum` de l'arborescence assemblée dans `DIST_SHA256SUMS`, envoi de l'artéfact `dist-release`.
-   - **`publish`** (`needs: package`, `permissions: contents: write`) : checkout de `main`, téléchargement de l'artéfact, commit, `git push`. **N'exécute aucun script du dépôt.**
-3. Condition des deux jobs :
+1. Permissions at the workflow level: `contents: read`.
+2. Two jobs instead of one:
+   - **`package`** (`contents: read`): checkout, `assemble.sh`, Docker build, quick check, computation of the `sha256sum` of the assembled tree into `DIST_SHA256SUMS`, upload of the `dist-release` artifact.
+   - **`publish`** (`needs: package`, `permissions: contents: write`): checkout of `main`, download of the artifact, commit, `git push`. **Runs no script of the repository.**
+3. Condition of both jobs:
 
    ```yaml
    if: >-
@@ -73,131 +73,131 @@ Les constats SEC-09 et SEC-10 sont des exigences de conception (§ 7) : aucun co
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository)
    ```
-4. `actions/checkout` : `persist-credentials: false` dans `package`. Dans `publish`, le jeton est nécessaire pour pousser : le garder, mais ce job ne lance aucun code du dépôt.
-5. Ligne 40 : passer `head_sha` par `env:` (`SOURCE_COMMIT: ${{ … }}`) au lieu de l'interpoler dans le script.
+4. `actions/checkout`: `persist-credentials: false` in `package`. In `publish`, the token is needed to push: keep it, but this job runs no code of the repository.
+5. Line 40: pass `head_sha` through `env:` (`SOURCE_COMMIT: ${{ … }}`) instead of interpolating it in the script.
 
 ### A2. `.github/workflows/cd-railway.yml`
 
-1. Même condition que A1 (avec `workflows: [cd-dist]`).
-2. `environment: production` sur le job `deploy`.
-3. Vérifier `DIST_SHA256SUMS` après téléchargement de l'artéfact (`sha256sum -c`).
-4. Ligne 78 : version exacte, par exemple `npm install --no-audit --no-fund --ignore-scripts -g @railway/cli@<version>` ; relever la version courante au moment du correctif et l'écrire en clair.
-5. Déclenchement manuel : supprimer le ré-assemblage local (l.48-53) ; un déploiement manuel redéploie le `dist/release` déjà présent sur `main`.
+1. Same condition as A1 (with `workflows: [cd-dist]`).
+2. `environment: production` on the `deploy` job.
+3. Verify `DIST_SHA256SUMS` after downloading the artifact (`sha256sum -c`).
+4. Line 78: exact version, for example `npm install --no-audit --no-fund --ignore-scripts -g @railway/cli@<version>`; note the current version at the time of the fix and write it in clear.
+5. Manual trigger: remove the local re-assembly (l.48-53); a manual deployment redeploys the `dist/release` already present on `main`.
 
-### A3. Épinglage (les trois workflows)
+### A3. Pinning (the three workflows)
 
-1. Remplacer chaque `uses: propriétaire/action@étiquette` par `uses: propriétaire/action@<empreinte de 40 caractères> # vX.Y.Z`. Obtenir l'empreinte ainsi : `gh api repos/<propriétaire>/<action>/commits/<étiquette> --jq .sha`. **Ne pas recopier d'empreinte de mémoire.**
-2. `dtolnay/rust-toolchain@master` → empreinte de commit ; la version de Rust reste fixée par `toolchain: ${{ env.RUST_TOOLCHAIN }}`.
-3. Créer `.github/dependabot.yml` : écosystèmes `github-actions` (`/`), `cargo` (`/server`, `/cli`), `npm` (`/web`, `/tests/idp`), `docker` (`/dist`), fréquence hebdomadaire.
-4. Créer `.github/CODEOWNERS` : `/.github/`, `/dist/`, `/server/crates/gateway/src/identity.rs`, `/docs/security/` → le propriétaire du dépôt.
+1. Replace each `uses: owner/action@tag` with `uses: owner/action@<40-character hash> # vX.Y.Z`. Obtain the hash this way: `gh api repos/<owner>/<action>/commits/<tag> --jq .sha`. **Do not copy a hash from memory.**
+2. `dtolnay/rust-toolchain@master` → commit hash; the Rust version stays set by `toolchain: ${{ env.RUST_TOOLCHAIN }}`.
+3. Create `.github/dependabot.yml`: ecosystems `github-actions` (`/`), `cargo` (`/server`, `/cli`), `npm` (`/web`, `/tests/idp`), `docker` (`/dist`), weekly frequency.
+4. Create `.github/CODEOWNERS`: `/.github/`, `/dist/`, `/server/crates/gateway/src/identity.rs`, `/docs/security/` → the owner of the repository.
 
-### A4. Adapter `tests/ci/verify-dist-and-workflows.sh`
+### A4. Adapt `tests/ci/verify-dist-and-workflows.sh`
 
-Le script vérifie aujourd'hui `permissions.contents == write` sur `cd-dist`. Le remplacer par : niveau workflow en lecture ; job `publish` en écriture ; présence des trois conditions de A1 dans `cd-dist` et `cd-railway` ; **aucun `uses:` sans empreinte de 40 caractères** dans `.github/workflows/*.yml` ; aucun `npm install -g` sans `@version`. Garder les invariants existants (`actions: read` avec `run-id`, `push: false`, `include-hidden-files: true`, `dtolnay/rust-toolchain` présent dans `e2e-core` et `e2e-oidc-cli`).
+The script checks today `permissions.contents == write` on `cd-dist`. Replace it with: workflow level read-only; `publish` job with write; presence of the three conditions of A1 in `cd-dist` and `cd-railway`; **no `uses:` without a 40-character hash** in `.github/workflows/*.yml`; no `npm install -g` without `@version`. Keep the existing invariants (`actions: read` with `run-id`, `push: false`, `include-hidden-files: true`, `dtolnay/rust-toolchain` present in `e2e-core` and `e2e-oidc-cli`).
 
 ---
 
-## 3. Lot B — Passerelle (`server/`)
+## 3. Batch B — Gateway (`server/`)
 
-### B1. Identité — `server/crates/gateway/src/identity.rs`
+### B1. Identity — `server/crates/gateway/src/identity.rs`
 
-| # | Constat | Modification |
+| # | Finding | Modification |
 |---|---|---|
-| B1.1 | SEC-02 | Dans `ProviderConfig::from_env` (l.134-145) : si `org_domain` **et** `org_id` sont absents → `bail!("configuration invalide : ORG_DOMAIN ou OIDC_ORG_ID est obligatoire")`, sauf `OIDC_ALLOW_ANY_VERIFIED_EMAIL=1` (avertissement `warn` à chaque démarrage). |
-| B1.2 | SEC-02 | Si `org_id` seul : `warn!` « deux emails de domaines différents avec la même partie locale sont la même personne ». |
-| B1.3 | SEC-02 | `Claims` (l.171-183) : ajouter `sub: Option<String>`. Dans `proxy.rs:271-272`, après `Verdict::Person`, journaliser `info!(user, sub, email_domain)` (jamais le jeton). Demande un `Verdict::Person` enrichi ou une structure à part : choisir la solution la plus locale. |
-| B1.4 | SEC-22 | `Claims` : ajouter `nbf: Option<i64>`. Dans `check_claims` : `nbf > now + CLOCK_SKEW` → refus « jeton pas encore valable ». |
-| B1.5 | SEC-22 | `get_json` (l.418-427) : lire en flux et refuser au-delà de 1 Mio ; client construit avec `.redirect(reqwest::redirect::Policy::none())` (l.350-353). |
-| B1.6 | SEC-22 | `refresh_keys` (l.374-416) : ne garder que les clés `kty == "RSA"`, `use` absent ou `"sig"`, `alg` absent ou `"RS256"`, module d'au moins 2 048 bits ; 16 clés au plus ; un JWKS sans aucune clé retenue = échec (les anciennes clés restent). |
-| B1.7 | SEC-22 | `key_for` (l.429-453) : pendant le délai de 30 s, si le dernier chargement a **réussi**, un `kid` inconnu rend `Refused` (401), pas `Unavailable` (503). |
-| B1.8 | SEC-08 | `DEFAULT_MAX_LIFETIME` (l.25-29) → 3 600. |
-| B1.9 | SEC-26.5 | `check_claims` : `checked_add` / `checked_sub` sur `exp`, `iat` ; dépassement = refus. |
-| B1.10 | SEC-19 | `main.rs:27-31` : en `dev`, si `cfg.listen.ip()` n'est pas une adresse de boucle locale et `GITACL_DEV_ALLOW_REMOTE != "1"` → erreur de démarrage. |
+| B1.1 | SEC-02 | In `ProviderConfig::from_env` (l.134-145): if `org_domain` **and** `org_id` are absent → `bail!("configuration invalide : ORG_DOMAIN ou OIDC_ORG_ID est obligatoire")` ("invalid configuration: ORG_DOMAIN or OIDC_ORG_ID is mandatory"), except with `OIDC_ALLOW_ANY_VERIFIED_EMAIL=1` (`warn` warning at each startup). |
+| B1.2 | SEC-02 | If `org_id` alone: `warn!` "two emails of different domains with the same local part are the same person". |
+| B1.3 | SEC-02 | `Claims` (l.171-183): add `sub: Option<String>`. In `proxy.rs:271-272`, after `Verdict::Person`, log `info!(user, sub, email_domain)` (never the token). Requires an enriched `Verdict::Person` or a separate structure: choose the most local solution. |
+| B1.4 | SEC-22 | `Claims`: add `nbf: Option<i64>`. In `check_claims`: `nbf > now + CLOCK_SKEW` → refusal "jeton pas encore valable" (token not yet valid). |
+| B1.5 | SEC-22 | `get_json` (l.418-427): read as a stream and refuse beyond 1 MiB; client built with `.redirect(reqwest::redirect::Policy::none())` (l.350-353). |
+| B1.6 | SEC-22 | `refresh_keys` (l.374-416): only keep the keys `kty == "RSA"`, `use` absent or `"sig"`, `alg` absent or `"RS256"`, modulus of at least 2,048 bits; 16 keys at most; a JWKS without any retained key = failure (the old keys stay). |
+| B1.7 | SEC-22 | `key_for` (l.429-453): during the 30 s delay, if the last load **succeeded**, an unknown `kid` returns `Refused` (401), not `Unavailable` (503). |
+| B1.8 | SEC-08 | `DEFAULT_MAX_LIFETIME` (l.25-29) → 3,600. |
+| B1.9 | SEC-26.5 | `check_claims`: `checked_add` / `checked_sub` on `exp`, `iat`; overflow = refusal. |
+| B1.10 | SEC-19 | `main.rs:27-31`: in `dev`, if `cfg.listen.ip()` is not a loopback address and `GITACL_DEV_ALLOW_REMOTE != "1"` → startup error. |
 
-**Tests à adapter dans le même commit :**
+**Tests to adapt in the same commit:**
 
-- `tests/ci/verify-dist-and-workflows.sh` : `smoke-clerk` reçoit `-e OIDC_ORG_ID=org_test` ; `smoke-dev` reçoit `-e GITACL_DEV_ALLOW_REMOTE=1`.
-- `tests/e2e/run-oidc-e2e.sh` : `start_gw` reçoit `OIDC_ALLOW_ANY_VERIFIED_EMAIL=1` **ou** (mieux) `ORG_DOMAIN=<domaine des emails signés par le banc>` ; R2 (24 h acceptées) passe `OIDC_MAX_LIFETIME_SECS=86400` explicitement ; R4 reste tel quel.
-- `tests/e2e/compose.yaml` : service `passerelle` en `dev` dans un conteneur → `GITACL_DEV_ALLOW_REMOTE: "1"`.
-- `dist/railway/README.md`, `server/README.md` : `OIDC_ORG_ID` ou `ORG_DOMAIN` obligatoire ; durée par défaut 1 h.
-- **Production actuelle** : vérifier avant déploiement que le service Railway a `OIDC_ORG_ID` ou `ORG_DOMAIN`, et `OIDC_MAX_LIFETIME_SECS=86400` si Clerk émet des jetons de 24 h. Sinon la passerelle ne démarre plus ou refuse tous les jetons (voir § 12).
+- `tests/ci/verify-dist-and-workflows.sh`: `smoke-clerk` receives `-e OIDC_ORG_ID=org_test`; `smoke-dev` receives `-e GITACL_DEV_ALLOW_REMOTE=1`.
+- `tests/e2e/run-oidc-e2e.sh`: `start_gw` receives `OIDC_ALLOW_ANY_VERIFIED_EMAIL=1` **or** (better) `ORG_DOMAIN=<domain of the emails signed by the suite>`; R2 (24 h accepted) passes `OIDC_MAX_LIFETIME_SECS=86400` explicitly; R4 stays as is.
+- `tests/e2e/compose.yaml`: `passerelle` service in `dev` in a container → `GITACL_DEV_ALLOW_REMOTE: "1"`.
+- `dist/railway/README.md`, `server/README.md`: `OIDC_ORG_ID` or `ORG_DOMAIN` mandatory; default lifetime 1 h.
+- **Current production**: check before deployment that the Railway service has `OIDC_ORG_ID` or `ORG_DOMAIN`, and `OIDC_MAX_LIFETIME_SECS=86400` if Clerk issues 24 h tokens. Otherwise the gateway no longer starts or refuses all tokens (see § 12).
 
-Tests unitaires à ajouter (`identity.rs`, module `tests`) : démarrage refusé sans domaine ni organisation ; `nbf` futur refusé ; JWKS avec clé EC ou RSA 1 024 bits ignorée ; `exp = i64::MAX` refusé sans panique.
+Unit tests to add (`identity.rs`, `tests` module): startup refused without domain nor organization; future `nbf` refused; JWKS with an EC key or a 1,024-bit RSA key ignored; `exp = i64::MAX` refused without panic.
 
 ### B2. Push — `server/crates/gateway/src/push.rs`, `server/crates/acl/src/push_policy.rs`
 
-| # | Constat | Modification |
+| # | Finding | Modification |
 |---|---|---|
-| B2.1 | SEC-03 | `Work::index_pack` (l.688-692) : `["index-pack", "--stdin", "--fix-thin", "--strict", "--max-input-size=<max_push>"]`. Vérifier que `--strict` ne rejette pas les pushs légitimes des bancs (zéro-padding de modes, etc.) ; en cas de faux refus, utiliser `--strict=<liste>` limitée aux contrôles sûrs et le documenter. |
-| B2.2 | SEC-03 | Nouvelle méthode `Work::assert_complete(new, base)` appelée dans `run_push` **juste après l'étape 6** (l.338-343), donc avant l'étape 9 : `git rev-list --objects --missing=print <new> [^<base>]`. Toute ligne commençant par `?` → `refuse(Code::Format)` avec le message fixe « paquet incomplet » (sans identifiant d'objet). Quand `base` est absente (premier push), pas d'exclusion. |
-| B2.3 | SEC-03 | `Work::sizes` (l.792-815) : une ligne `<oid> missing` rend `Err`. `Work::entry` (l.774) : remplacer `unwrap_or(0)` par une erreur si l'identifiant n'est pas dans la table. |
-| B2.4 | SEC-03 | Étape 9 (l.401-413) : la récupération non filtrée de H se fait dans un **second** `Work` (`Work::new` à nouveau). Les commits à rejouer y sont transférés par `git fetch <chemin du premier dépôt> <new>` **après** B2.2 : le premier dépôt est complet, donc ce transfert n'apporte que des objets que le client a réellement fournis ou voit déjà. Le rejeu et le `git push` partent du second dépôt. |
-| B2.5 | SEC-03 | Après le rejeu, garde-fou : pour chaque changement rejoué, l'identifiant écrit doit appartenir à l'ensemble des objets listés par `rev-list --objects <new> ^<base>` dans le premier dépôt. Sinon erreur interne, rien n'est poussé. |
-| B2.6 | SEC-04 | `receive` (l.130-236) : avant de lire le corps, (a) refuser si `Content-Length` > `max_push + COMMANDS_SLACK` ; (b) calculer les droits à H (déjà fait plus bas, l.273-301 : remonter ce calcul) et refuser `non-autorise` si l'identité n'a aucun droit d'écriture, sans lire le corps ; (c) prendre un permis du sémaphore `GITACL_MAX_CONCURRENT_PUSHES` par `try_acquire` ; à défaut 503 + `Retry-After: 5`. |
-| B2.7 | SEC-04 | Lecture du corps en flux vers un fichier du dépôt temporaire (`<work>/incoming`, `0600`), plafonnée ; si `Content-Encoding: gzip`, décompression en flux vers `<work>/incoming.plain`, plafonnée. Les commandes sont lues en tête de fichier (elles tiennent dans `COMMANDS_SLACK`) ; le paquet est donné à `git index-pack` par `stdin` ouvert sur le fichier, à la bonne position. Supprimer les copies `to_vec()` (`pktline.rs:247`, `push.rs:589` pour ce chemin). Délai d'inactivité de 30 s entre deux blocs reçus. |
-| B2.8 | SEC-04 | `config.rs:29-32` : défaut de `max_push_bytes` à 256 Mio. |
-| B2.9 | SEC-14 | `push_policy.rs`, `check_push` : (a) tout `.permissions` créé ou modifié dont le dossier ne passe pas `acl::compile::check` → refus `format : nom de dossier non pris en charge` ; (b) tout fichier dont le chemin ne passe pas `check` et qui apparaît dans un dossier dont les lecteurs sont un sous-ensemble strict de ceux de son dossier d'origine (cas du déplacement vers un dossier fermé, `periods.rs:359-383`) → même refus. Exposer `check` en `pub` si nécessaire. |
-| B2.10 | SEC-14 | Test de propriété dans `server/crates/acl/tests/` : pour tout push accepté par `check_push` sur le jeu d'essai, `compile` et `view` réussissent pour chaque identité. |
-| B2.11 | SEC-15 | Limite par identité : `GITACL_PUSHES_PER_MINUTE` (fenêtre glissante en mémoire, table bornée à 4 096 identités). Dépassement → refus Git lisible « trop de pushs, réessayez dans une minute ». |
+| B2.1 | SEC-03 | `Work::index_pack` (l.688-692): `["index-pack", "--stdin", "--fix-thin", "--strict", "--max-input-size=<max_push>"]`. Check that `--strict` does not reject the legitimate pushes of the suites (zero-padding of modes, etc.); in case of false refusals, use `--strict=<list>` limited to the safe checks and document it. |
+| B2.2 | SEC-03 | New method `Work::assert_complete(new, base)` called in `run_push` **right after step 6** (l.338-343), hence before step 9: `git rev-list --objects --missing=print <new> [^<base>]`. Any line starting with `?` → `refuse(Code::Format)` with the fixed message "paquet incomplet" (incomplete pack) (without object identifier). When `base` is absent (first push), no exclusion. |
+| B2.3 | SEC-03 | `Work::sizes` (l.792-815): a `<oid> missing` line returns `Err`. `Work::entry` (l.774): replace `unwrap_or(0)` with an error if the identifier is not in the table. |
+| B2.4 | SEC-03 | Step 9 (l.401-413): the unfiltered fetch of H is done in a **second** `Work` (`Work::new` again). The commits to replay are transferred there through `git fetch <path of the first repository> <new>` **after** B2.2: the first repository is complete, so this transfer only brings objects that the client really provided or already sees. The replay and the `git push` start from the second repository. |
+| B2.5 | SEC-03 | After the replay, safeguard: for each replayed change, the written identifier must belong to the set of objects listed by `rev-list --objects <new> ^<base>` in the first repository. Otherwise internal error, nothing is pushed. |
+| B2.6 | SEC-04 | `receive` (l.130-236): before reading the body, (a) refuse if `Content-Length` > `max_push + COMMANDS_SLACK`; (b) compute the permissions at H (already done further down, l.273-301: move this computation up) and refuse `non-autorise` if the identity has no write permission, without reading the body; (c) take a permit of the `GITACL_MAX_CONCURRENT_PUSHES` semaphore through `try_acquire`; failing that 503 + `Retry-After: 5`. |
+| B2.7 | SEC-04 | Reading of the body as a stream into a file of the temporary repository (`<work>/incoming`, `0600`), capped; if `Content-Encoding: gzip`, streamed decompression into `<work>/incoming.plain`, capped. The commands are read at the head of the file (they fit in `COMMANDS_SLACK`); the pack is given to `git index-pack` through `stdin` opened on the file, at the right position. Remove the `to_vec()` copies (`pktline.rs:247`, `push.rs:589` for this path). Idle timeout of 30 s between two received blocks. |
+| B2.8 | SEC-04 | `config.rs:29-32`: default of `max_push_bytes` at 256 MiB. |
+| B2.9 | SEC-14 | `push_policy.rs`, `check_push`: (a) any created or modified `.permissions` whose folder does not pass `acl::compile::check` → refusal `format : nom de dossier non pris en charge` (unsupported folder name); (b) any file whose path does not pass `check` and that appears in a folder whose readers are a strict subset of those of its original folder (case of the move into a closed folder, `periods.rs:359-383`) → same refusal. Expose `check` as `pub` if needed. |
+| B2.10 | SEC-14 | Property test in `server/crates/acl/tests/`: for any push accepted by `check_push` on the test data set, `compile` and `view` succeed for each identity. |
+| B2.11 | SEC-15 | Limit per identity: `GITACL_PUSHES_PER_MINUTE` (sliding window in memory, table bounded to 4,096 identities). Exceeded → readable Git refusal "trop de pushs, réessayez dans une minute" (too many pushes, try again in a minute). |
 
-**Attention au banc existant** : `C12` (deux pushs simultanés) doit rester vert avec un sémaphore à 2 ; `X12` (fichier trop gros) utilise 2 Mio et reste sous les nouveaux plafonds.
+**Beware of the existing suite**: `C12` (two simultaneous pushes) must stay green with a semaphore at 2; `X12` (file too big) uses 2 MiB and stays under the new caps.
 
-### B3. Disponibilité — `main.rs`, `proxy.rs`, `acl_store.rs`, nouveau `limits.rs`
+### B3. Availability — `main.rs`, `proxy.rs`, `acl_store.rs`, new `limits.rs`
 
-| # | Constat | Modification |
+| # | Finding | Modification |
 |---|---|---|
-| B3.1 | SEC-05 | `main.rs:32` : `reqwest::Client::builder().connect_timeout(5 s).read_timeout(GITACL_UPSTREAM_TIMEOUT_SECS).redirect(Policy::none()).build()`. Pas de délai global (`timeout`) : un clone peut durer. |
-| B3.2 | SEC-05 | Nouveau `gitcmd.rs` : un seul constructeur `git_command(dir, auth) -> Command` (voir B5.2) avec `kill_on_drop(true)`. Une seule fonction d'exécution qui entoure `wait_with_output` de `tokio::time::timeout(GITACL_GIT_TIMEOUT_SECS)`. `push.rs:543-605` et `acl_store.rs:702-719, 1028-1044` l'appellent. |
-| B3.3 | SEC-05 | `main.rs:67-69` : ajouter `tower::limit::GlobalConcurrencyLimitLayer::new(GITACL_MAX_CONNECTIONS)` (dépendance `tower` avec la fonctionnalité `limit` ; `Cargo.lock` mis à jour). Les requêtes en trop attendent ; ajouter `tower::load_shed` + 503 si l'attente n'est pas souhaitée. `/healthz` reste hors limite (routes séparées). |
-| B3.4 | SEC-05 | `proxy.rs:461` (`to_bytes` de `upload`) : entourer d'un délai de 30 s. |
-| B3.5 | SEC-05 | `main.rs` après `Config::from_env` : supprimer tout le contenu de `<state_dir>/pushes/` (restes d'un arrêt brutal). |
-| B3.6 | SEC-05, 26.7 | `main.rs:74-76` : arrêt propre sur `SIGTERM` **et** `SIGINT` (`tokio::signal::unix`). Vérifier que `entrypoint.sh:80-112` envoie bien un signal géré. |
-| B3.7 | SEC-05 | `acl_store.rs:274-293` : le verrou `loading` n'est jamais tenu au-delà des délais B3.1/B3.2 ; ajouter un test avec une source lente qui prouve qu'une seconde requête finit en erreur 503 bornée, pas en attente infinie. |
-| B3.8 | SEC-05 | Protection contre les en-têtes lents : remplacer `axum::serve` par une boucle `hyper-util` avec `header_read_timeout(10 s)`, **ou** documenter dans `server/README.md` que la passerelle doit être derrière un frontal qui impose ce délai (cas de Railway). Choix par défaut : documenter, et ouvrir un ticket. |
-| B3.9 | SEC-12 | `proxy.rs:344-363` : mémoriser le résultat de `/ready` 5 s (`Mutex<(Instant, StatusCode)>`), une seule sonde à la fois. |
-| B3.10 | SEC-15 | `/ready` : en mode tout-en-un, lire le nombre de fichiers `*.pack` de `<JOSH_LOCAL_DIR>/overlay/objects/pack` (variable transmise par l'entrypoint, facultative) ; 503 au-delà de 28. Le regroupement lui-même est fait par l'entrypoint (C2.7). |
+| B3.1 | SEC-05 | `main.rs:32`: `reqwest::Client::builder().connect_timeout(5 s).read_timeout(GITACL_UPSTREAM_TIMEOUT_SECS).redirect(Policy::none()).build()`. No global timeout (`timeout`): a clone can last. |
+| B3.2 | SEC-05 | New `gitcmd.rs`: a single builder `git_command(dir, auth) -> Command` (see B5.2) with `kill_on_drop(true)`. A single execution function that wraps `wait_with_output` in `tokio::time::timeout(GITACL_GIT_TIMEOUT_SECS)`. `push.rs:543-605` and `acl_store.rs:702-719, 1028-1044` call it. |
+| B3.3 | SEC-05 | `main.rs:67-69`: add `tower::limit::GlobalConcurrencyLimitLayer::new(GITACL_MAX_CONNECTIONS)` (`tower` dependency with the `limit` feature; `Cargo.lock` updated). The extra requests wait; add `tower::load_shed` + 503 if waiting is not desired. `/healthz` stays outside the limit (separate routes). |
+| B3.4 | SEC-05 | `proxy.rs:461` (`to_bytes` of `upload`): wrap in a 30 s timeout. |
+| B3.5 | SEC-05 | `main.rs` after `Config::from_env`: delete the whole content of `<state_dir>/pushes/` (leftovers of a hard stop). |
+| B3.6 | SEC-05, 26.7 | `main.rs:74-76`: clean stop on `SIGTERM` **and** `SIGINT` (`tokio::signal::unix`). Check that `entrypoint.sh:80-112` does send a handled signal. |
+| B3.7 | SEC-05 | `acl_store.rs:274-293`: the `loading` lock is never held beyond the B3.1/B3.2 timeouts; add a test with a slow source that proves that a second request ends with a bounded 503 error, not an infinite wait. |
+| B3.8 | SEC-05 | Protection against slow headers: replace `axum::serve` with a `hyper-util` loop with `header_read_timeout(10 s)`, **or** document in `server/README.md` that the gateway must be behind a front end that imposes this timeout (case of Railway). Default choice: document, and open a ticket. |
+| B3.9 | SEC-12 | `proxy.rs:344-363`: remember the result of `/ready` for 5 s (`Mutex<(Instant, StatusCode)>`), a single probe at a time. |
+| B3.10 | SEC-15 | `/ready`: in all-in-one mode, read the number of `*.pack` files of `<JOSH_LOCAL_DIR>/overlay/objects/pack` (variable passed by the entrypoint, optional); 503 beyond 28. The repack itself is done by the entrypoint (C2.7). |
 
-### B4. Réponses et journaux — `proxy.rs`, `config.rs`, `acl_store.rs`
+### B4. Responses and logs — `proxy.rs`, `config.rs`, `acl_store.rs`
 
-| # | Constat | Modification |
+| # | Finding | Modification |
 |---|---|---|
-| B4.1 | SEC-11 | `proxy.rs:263-270` : si le chemin se termine par `/info/refs`, `/git-upload-pack` ou `/git-receive-pack`, authentifier **avant** de répondre 404. Anonyme → 401 partout ; authentifié + mauvais dépôt → 404. Les autres chemins gardent 404 direct. Adapter les tests unitaires de `proxy.rs` et les cas de `tests/e2e/proxy-cases` qui attendent 404 sans jeton sur ces formes. |
-| B4.2 | SEC-13 | `proxy.rs:528-538` : si `resp.status() != 200`, journaliser (`error!`, corps tronqué à 300 caractères, en `{:?}`) et rendre `bad_gateway()`. |
-| B4.3 | SEC-25 | `config.rs:9-27` : `upstream_auth: Option<Secret>` où `Secret(String)` implémente `Debug` et `Display` par `***` et expose `expose(&self) -> &str`. Mettre `Secret` dans `limits.rs` ou un petit `secret.rs`. |
-| B4.4 | SEC-25 | `identity.rs:468` et `proxy.rs:274, 281` : tout texte venu du jeton ou de l'émetteur écrit avec `{:?}` et tronqué à 200 caractères. |
-| B4.5 | SEC-25 | `proxy.rs:375, 510` : au niveau `info`, remplacer `%filter` par `filter_len` et les 12 premiers caractères du SHA-256 du filtre ; le texte complet seulement en `debug`. |
-| B4.6 | SEC-25 | `acl_store.rs:862-866` : corps de josh tronqué à 300 caractères, en `{:?}`. |
-| B4.7 | SEC-26.1 | `proxy.rs:309-321` : en `oidc`, `PUBLIC_URL` obligatoire au démarrage (lue une fois dans `Config`) ; supprimer le repli sur `Host`. `smoke-clerk` et `start_gw` la fournissent déjà. |
-| B4.8 | SEC-26.2 | `proxy.rs:327` : retirer `bearer_methods_supported`, ou le documenter ; vérifier que `gfct` ne le lit pas. |
-| B4.9 | SEC-26.3 | Au démarrage, si `OIDC_CLI_CLIENT_SECRET` est défini : `warn!` « publié sans authentification ; n'y mettre qu'un secret de client de bureau ». |
-| B4.10 | SEC-26.4 | `acl_store.rs:755-773` : refuser un fichier de règles de plus de 64 Kio (`cat-file -s` avant `cat-file blob`) → `RulesError` existante la plus proche, 503. |
+| B4.1 | SEC-11 | `proxy.rs:263-270`: if the path ends with `/info/refs`, `/git-upload-pack` or `/git-receive-pack`, authenticate **before** answering 404. Anonymous → 401 everywhere; authenticated + wrong repository → 404. The other paths keep a direct 404. Adapt the unit tests of `proxy.rs` and the cases of `tests/e2e/proxy-cases` that expect 404 without a token on these forms. |
+| B4.2 | SEC-13 | `proxy.rs:528-538`: if `resp.status() != 200`, log (`error!`, body truncated to 300 characters, as `{:?}`) and return `bad_gateway()`. |
+| B4.3 | SEC-25 | `config.rs:9-27`: `upstream_auth: Option<Secret>` where `Secret(String)` implements `Debug` and `Display` as `***` and exposes `expose(&self) -> &str`. Put `Secret` in `limits.rs` or a small `secret.rs`. |
+| B4.4 | SEC-25 | `identity.rs:468` and `proxy.rs:274, 281`: any text coming from the token or the issuer written with `{:?}` and truncated to 200 characters. |
+| B4.5 | SEC-25 | `proxy.rs:375, 510`: at the `info` level, replace `%filter` with `filter_len` and the first 12 characters of the SHA-256 of the filter; the full text only at `debug`. |
+| B4.6 | SEC-25 | `acl_store.rs:862-866`: josh body truncated to 300 characters, as `{:?}`. |
+| B4.7 | SEC-26.1 | `proxy.rs:309-321`: in `oidc`, `PUBLIC_URL` mandatory at startup (read once in `Config`); remove the fallback on `Host`. `smoke-clerk` and `start_gw` already provide it. |
+| B4.8 | SEC-26.2 | `proxy.rs:327`: remove `bearer_methods_supported`, or document it; check that `gfct` does not read it. |
+| B4.9 | SEC-26.3 | At startup, if `OIDC_CLI_CLIENT_SECRET` is defined: `warn!` "published without authentication; only put a desktop client secret there". |
+| B4.10 | SEC-26.4 | `acl_store.rs:755-773`: refuse a rules file of more than 64 KiB (`cat-file -s` before `cat-file blob`) → closest existing `RulesError`, 503. |
 
-SEC-26.6 (auteur des commits) : décision produit, pas de code sans arbitrage (§ 12).
+SEC-26.6 (author of the commits): product decision, no code without arbitration (§ 12).
 
-### B5. `git` et dossier d'état — nouveau `gitcmd.rs`, `config.rs`, `acl_store.rs`
+### B5. `git` and state folder — new `gitcmd.rs`, `config.rs`, `acl_store.rs`
 
-| # | Constat | Modification |
+| # | Finding | Modification |
 |---|---|---|
-| B5.1 | SEC-20 | `config.rs:111-113` et `acl_store.rs:683-700` : créer `state_dir` et `acl.git` par `DirBuilder::mode(0o700)` ; puis `symlink_metadata` : refuser si lien symbolique, si le propriétaire n'est pas l'utilisateur courant, ou si les droits accordent quoi que ce soit au groupe ou aux autres. |
-| B5.2 | SEC-20, 21 | `git_command` (B3.2) : `env_clear()`, puis seulement `PATH`, `HOME`, `LANG=C`, `SSL_CERT_FILE` et `SSL_CERT_DIR` s'ils existent, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=http:https`, et par `GIT_CONFIG_COUNT` : `gc.auto=0`, `core.hooksPath=/dev/null`, `receive.autogc=false`, `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`, `credential.helper=` (vide), plus `http.extraHeader` si un jeton est fourni. |
-| B5.3 | SEC-21 | B2.4 transfère des objets entre deux dépôts locaux : utiliser `GIT_ALTERNATE_OBJECT_DIRECTORIES` ou un `fetch` par chemin avec `protocol.file.allow=always` **pour cette seule commande**, sans jeton. |
+| B5.1 | SEC-20 | `config.rs:111-113` and `acl_store.rs:683-700`: create `state_dir` and `acl.git` through `DirBuilder::mode(0o700)`; then `symlink_metadata`: refuse if symbolic link, if the owner is not the current user, or if the permissions grant anything to the group or to others. |
+| B5.2 | SEC-20, 21 | `git_command` (B3.2): `env_clear()`, then only `PATH`, `HOME`, `LANG=C`, `SSL_CERT_FILE` and `SSL_CERT_DIR` if they exist, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=http:https`, and through `GIT_CONFIG_COUNT`: `gc.auto=0`, `core.hooksPath=/dev/null`, `receive.autogc=false`, `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`, `credential.helper=` (empty), plus `http.extraHeader` if a token is provided. |
+| B5.3 | SEC-21 | B2.4 transfers objects between two local repositories: use `GIT_ALTERNATE_OBJECT_DIRECTORIES` or a `fetch` by path with `protocol.file.allow=always` **for this single command**, without a token. |
 
-Vérifier sur le banc OIDC (`SSL_CERT_FILE` du faux émetteur) et sur le banc core que `env_clear()` ne casse ni le TLS ni la résolution de `git`.
+Check on the OIDC suite (`SSL_CERT_FILE` of the fake issuer) and on the core suite that `env_clear()` breaks neither TLS nor the resolution of `git`.
 
 ---
 
-## 4. Lot C — Image et conteneur (`dist/`)
+## 4. Batch C — Image and container (`dist/`)
 
 ### C1. `dist/Dockerfile`
 
-État cible de l'étape finale (les lignes non citées restent) :
+Target state of the final stage (the lines not cited stay):
 
 ```dockerfile
 FROM joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
 
 COPY --from=build --chmod=0755 /src/target/release/git-acl-gateway /usr/local/bin/git-acl-gateway
 COPY --chmod=0755 dist/entrypoint.sh /usr/local/bin/entrypoint.sh
-# Aucun binaire ne doit pouvoir changer d'identité.
+# No binary must be able to change identity.
 RUN find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
  && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /tmp/josh-data
 
@@ -210,30 +210,30 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 ```
 
-1. `USER 2001:2001` (numérique), droits `0700` au lieu de `0750`.
-2. `HEALTHCHECK` sur `/healthz` (vivant), pas `/ready` : un josh en panne ne doit pas faire redémarrer le conteneur en boucle. Vérifier que `wget` (busybox) est présent dans l'image ; sinon écrire une sous-commande `git-acl-gateway healthcheck`.
-3. Ligne 16 (`apk add --no-cache musl-dev`) : l'image `rust:*-alpine` fournit déjà `musl-dev` ; supprimer la ligne si la construction passe, sinon la garder avec un commentaire (étape de construction seulement).
-4. Ne pas changer d'image de base en Vague 2. Ouvrir un ticket « image minimale : copier `josh-proxy` et `git` dans une Alpine épinglée, ou mode composé par défaut ».
-5. Mise à niveau de josh (r26.12.04) : PR séparée, après passage complet de `tests/run.sh` (les 22 scénarios de Phase 0 fixent le comportement attendu). Mettre à jour en même temps `dist/versions.env`, `tests/phase0/versions.env`, `tests/e2e/versions.env`.
+1. `USER 2001:2001` (numeric), permissions `0700` instead of `0750`.
+2. `HEALTHCHECK` on `/healthz` (alive), not `/ready`: a josh that is down must not make the container restart in a loop. Check that `wget` (busybox) is present in the image; otherwise write a `git-acl-gateway healthcheck` subcommand.
+3. Line 16 (`apk add --no-cache musl-dev`): the `rust:*-alpine` image already provides `musl-dev`; remove the line if the build passes, otherwise keep it with a comment (build stage only).
+4. Do not change the base image in Wave 2. Open a ticket "minimal image: copy `josh-proxy` and `git` into a pinned Alpine, or composed mode by default".
+5. Upgrade of josh (r26.12.04): separate PR, after a full run of `tests/run.sh` (the 22 Phase 0 scenarios fix the expected behavior). Update at the same time `dist/versions.env`, `tests/phase0/versions.env`, `tests/e2e/versions.env`.
 
 ### C2. `dist/entrypoint.sh`
 
-| # | Constat | Modification |
+| # | Finding | Modification |
 |---|---|---|
-| C2.1 | SEC-20 | Ligne 19 : ajouter `umask 077` en tête. Ligne 66 : `mkdir -p -m 0700 "$josh_dir" "$state_dir"`. |
-| C2.2 | SEC-21 | Lignes 24-30 : `GIT_CONFIG_COUNT=6` avec en plus `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`. **À valider contre un vrai dépôt GitHub** (§ 11, point 4) : josh récupère l'amont en HTTPS sans redirection attendue, mais ses dépôts internes `mirror` et `overlay` peuvent s'appeler par chemin de fichier. Si `protocol.file.allow=never` casse josh (le banc `tests/run.sh` le dira), le retirer côté josh, le garder côté passerelle (B5.2) et le noter ici. |
-| C2.3 | SEC-21 | Lignes 68-69 : lancer josh sans les secrets : `env -u GITACL_UPSTREAM_TOKEN -u GITHUB_TOKEN -u OIDC_CLI_CLIENT_SECRET -u INTERNAL_API_SECRET /usr/bin/josh-proxy …`. |
-| C2.4 | SEC-16 | Si `GITACL_UPSTREAM_TOKEN` est non vide, ajouter `--require-auth` à josh. La passerelle envoie déjà l'en-tête d'autorisation dans `check_josh` ([proxy.rs:555-556](../../server/crates/gateway/src/proxy.rs)) ; **vérifier qu'il est aussi envoyé par `JoshSource::graphql`, `pinned_advertisement` et `upload`**, sinon l'ajouter. |
-| C2.5 | SEC-16 | Ligne 71 : message exact « josh-proxy écoute sur toutes les interfaces, port $josh_port : ne publier que le port de la passerelle ». |
-| C2.6 | — | Valider `JOSH_INTERNAL_PORT` et le port d'écoute : chiffres seulement, 1 à 65 535 ; sinon sortie 2. |
-| C2.7 | SEC-15 | Boucle de fond (toutes les 60 s) : compter `ls "$josh_dir"/overlay/objects/pack/*.pack` ; au-delà de 16, lancer le regroupement mesuré sûr en Phase 0 (scénario 19) : `GIT_ALTERNATE_OBJECT_DIRECTORIES="$josh_dir/mirror/objects" git -C "$josh_dir/overlay" repack -d -n -l --cruft --no-write-bitmap-index -q`. **Jamais `repack -a -d`** (corrompt le dépôt interne, mesuré). La boucle est tuée avec les deux autres processus. |
-| C2.8 | — | Exporter `GITACL_JOSH_LOCAL_DIR="$josh_dir"` pour B3.10. |
+| C2.1 | SEC-20 | Line 19: add `umask 077` at the top. Line 66: `mkdir -p -m 0700 "$josh_dir" "$state_dir"`. |
+| C2.2 | SEC-21 | Lines 24-30: `GIT_CONFIG_COUNT=6` with in addition `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`. **To be validated against a real GitHub repository** (§ 11, point 4): josh fetches the upstream over HTTPS without an expected redirect, but its internal `mirror` and `overlay` repositories may call each other by file path. If `protocol.file.allow=never` breaks josh (the `tests/run.sh` suite will tell), remove it on the josh side, keep it on the gateway side (B5.2) and note it here. |
+| C2.3 | SEC-21 | Lines 68-69: launch josh without the secrets: `env -u GITACL_UPSTREAM_TOKEN -u GITHUB_TOKEN -u OIDC_CLI_CLIENT_SECRET -u INTERNAL_API_SECRET /usr/bin/josh-proxy …`. |
+| C2.4 | SEC-16 | If `GITACL_UPSTREAM_TOKEN` is not empty, add `--require-auth` to josh. The gateway already sends the authorization header in `check_josh` ([proxy.rs:555-556](../../server/crates/gateway/src/proxy.rs)); **check that it is also sent by `JoshSource::graphql`, `pinned_advertisement` and `upload`**, otherwise add it. |
+| C2.5 | SEC-16 | Line 71: exact message "josh-proxy écoute sur toutes les interfaces, port $josh_port : ne publier que le port de la passerelle" ("josh-proxy listens on all interfaces, port $josh_port: only publish the gateway's port"). |
+| C2.6 | — | Validate `JOSH_INTERNAL_PORT` and the listen port: digits only, 1 to 65,535; otherwise exit 2. |
+| C2.7 | SEC-15 | Background loop (every 60 s): count `ls "$josh_dir"/overlay/objects/pack/*.pack`; beyond 16, run the repack measured as safe in Phase 0 (scenario 19): `GIT_ALTERNATE_OBJECT_DIRECTORIES="$josh_dir/mirror/objects" git -C "$josh_dir/overlay" repack -d -n -l --cruft --no-write-bitmap-index -q`. **Never `repack -a -d`** (corrupts the internal repository, measured). The loop is killed with the two other processes. |
+| C2.8 | — | Export `GITACL_JOSH_LOCAL_DIR="$josh_dir"` for B3.10. |
 
-`shellcheck -s sh` doit rester propre (contrôlé par la CI).
+`shellcheck -s sh` must stay clean (checked by CI).
 
 ### C3. `dist/docker-compose.yml`
 
-Sur **chaque** service (`git-acl` tout-en-un, `gateway`, `josh`) :
+On **each** service (`git-acl` all-in-one, `gateway`, `josh`):
 
 ```yaml
     read_only: true
@@ -249,242 +249,242 @@ Sur **chaque** service (`git-acl` tout-en-un, `gateway`, `josh`) :
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
 ```
 
-1. Service `josh` : `RUST_LOG: info` ; sonde de santé adaptée à son port ; pas de port publié ; réseau `internal: true` partagé avec `gateway` seulement.
-2. La taille du `tmpfs` doit couvrir le cache de josh plus `GITACL_MAX_PUSH_BYTES × GITACL_MAX_CONCURRENT_PUSHES × 3`. Pour un gros dépôt, remplacer le `tmpfs` de `/tmp/josh-data` par un volume nommé, et le dire en commentaire.
-3. `noexec` : voir § 11, point 2.
+1. `josh` service: `RUST_LOG: info`; health probe adapted to its port; no published port; `internal: true` network shared with `gateway` only.
+2. The size of the `tmpfs` must cover josh's cache plus `GITACL_MAX_PUSH_BYTES × GITACL_MAX_CONCURRENT_PUSHES × 3`. For a big repository, replace the `tmpfs` of `/tmp/josh-data` with a named volume, and say so in a comment.
+3. `noexec`: see § 11, point 2.
 
-### C4. Divers
+### C4. Miscellaneous
 
-| # | Constat | Modification |
+| # | Finding | Modification |
 |---|---|---|
-| C4.1 | SEC-28.1 | `.dockerignore` : ajouter `**/.env`, `**/.env.*`, `!**/.env.example`, `**/*.pem`, `!server/crates/**/tests/fixtures/*.pem`, `**/hosts.json`. |
-| C4.2 | SEC-28.2 | `dist/assemble.sh:46` : exclure `tests/fixtures/*.pem` de la copie **si** `cargo build --release` n'en a pas besoin (il ne compile pas les tests) ; vérifier que `verify-dist-and-workflows.sh` n'attend pas ces fichiers. |
-| C4.3 | SEC-28.3 | `dist/versions.env` : corriger la mention de `cd-image.yml`. |
-| C4.4 | SEC-18 | `dist/railway/README.md` : section « Durcissement » (variables obligatoires, port unique, pas de `dev`). |
+| C4.1 | SEC-28.1 | `.dockerignore`: add `**/.env`, `**/.env.*`, `!**/.env.example`, `**/*.pem`, `!server/crates/**/tests/fixtures/*.pem`, `**/hosts.json`. |
+| C4.2 | SEC-28.2 | `dist/assemble.sh:46`: exclude `tests/fixtures/*.pem` from the copy **if** `cargo build --release` does not need them (it does not compile the tests); check that `verify-dist-and-workflows.sh` does not expect these files. |
+| C4.3 | SEC-28.3 | `dist/versions.env`: fix the mention of `cd-image.yml`. |
+| C4.4 | SEC-18 | `dist/railway/README.md`: "Hardening" section (mandatory variables, single port, no `dev`). |
 
 ---
 
-## 5. Lot D — CLI `gfct` (`cli/src/`)
+## 5. Batch D — `gfct` CLI (`cli/src/`)
 
-| # | Fichier | Modification |
+| # | File | Modification |
 |---|---|---|
-| D1 | `store.rs:63-83` | Dossier créé par `DirBuilder::mode(0o700)` ; s'il existe avec des droits plus larges, `set_permissions(0o700)`. Fichier temporaire au nom aléatoire (16 octets hexadécimaux), ouvert avec `create_new(true)`, `mode(0o600)` et `custom_flags(libc::O_NOFOLLOW)` (ou refus si `symlink_metadata` voit un lien). `sync_all` avant `rename`. |
-| D2 | `store.rs` (lecture) | Sous Unix, si `hosts.json` est lisible par le groupe ou les autres : le remettre en `0600` et avertir sur la sortie d'erreur. |
-| D3 | `store.rs` + `credential.rs:54-96` | Verrou exclusif (`flock`) sur `hosts.json.lock` pendant lecture + renouvellement + écriture. |
-| D4 | `login.rs:394-459` | Le serveur local **boucle** jusqu'au délai de 300 s : une requête mal formée, un chemin inconnu ou un `state` faux reçoit 400 et **n'interrompt pas** l'attente. Vérifier `state` (comparaison en temps constant) **avant** de lire `error` ou `code`. Lire au plus 8 Kio par requête, délai de lecture de 5 s. |
-| D5 | `login.rs:438-442`, `461-476` | Tout texte venu du navigateur ou de l'émetteur (`error`, `error_description`) est filtré avant affichage au terminal : caractères de contrôle retirés, 200 caractères au plus. Dans la page HTML : échapper aussi `>`, `"`, `'`. |
-| D6 | `login.rs:112-122, 325-330` | Après l'échange : `iss` du jeton == émetteur de la découverte ; `exp` dans le futur ; `aud` contient le client (déjà fait) ; `nonce` (déjà fait). La signature n'est pas vérifiée par la CLI (canal TLS direct avec l'émetteur) : l'écrire en commentaire. |
-| D7 | `login.rs:87-92` | `reqwest::Client::builder().redirect(Policy::none())`, et `.https_only(true)` sauf si l'adresse est en boucle locale (deux clients, ou contrôle explicite de chaque adresse par `check_https`). |
-| D8 | `login.rs:161-179` | Découverte : `authorization_endpoint`, `token_endpoint` et `issuer` doivent avoir la **même origine** que l'émetteur annoncé, ou une origine HTTPS explicitement listée dans le document de l'émetteur lui-même ; chacun passe `check_https`. |
-| D9 | `login.rs:214-237` | Avant un renouvellement : `check_https(token_endpoint)` et même origine que l'émetteur enregistré. |
-| D10 | `credential.rs:93-94` | Refuser d'écrire une valeur contenant `\n`, `\r` ou `\0` (erreur, rien sur la sortie standard). |
-| D11 | `login.rs:239-364` (SEC-08) | Première connexion vers un hôte absent de `hosts.json` : afficher l'hôte de la passerelle et l'émetteur, demander confirmation (`--yes` pour l'automatisation ; les bancs l'utilisent). |
-| D12 | `ci.yml`, job `cli-rust` | Ajouter `cargo clippy --all-targets -- -D warnings` si absent. |
+| D1 | `store.rs:63-83` | Folder created through `DirBuilder::mode(0o700)`; if it exists with broader permissions, `set_permissions(0o700)`. Temporary file with a random name (16 hexadecimal bytes), opened with `create_new(true)`, `mode(0o600)` and `custom_flags(libc::O_NOFOLLOW)` (or refusal if `symlink_metadata` sees a link). `sync_all` before `rename`. |
+| D2 | `store.rs` (reading) | On Unix, if `hosts.json` is readable by the group or others: set it back to `0600` and warn on the error output. |
+| D3 | `store.rs` + `credential.rs:54-96` | Exclusive lock (`flock`) on `hosts.json.lock` during reading + renewal + writing. |
+| D4 | `login.rs:394-459` | The local server **loops** until the 300 s timeout: a malformed request, an unknown path or a wrong `state` receives 400 and **does not interrupt** the wait. Check `state` (constant-time comparison) **before** reading `error` or `code`. Read at most 8 KiB per request, read timeout of 5 s. |
+| D5 | `login.rs:438-442`, `461-476` | Any text coming from the browser or the issuer (`error`, `error_description`) is filtered before display in the terminal: control characters removed, 200 characters at most. In the HTML page: also escape `>`, `"`, `'`. |
+| D6 | `login.rs:112-122, 325-330` | After the exchange: `iss` of the token == issuer of the discovery; `exp` in the future; `aud` contains the client (already done); `nonce` (already done). The signature is not verified by the CLI (direct TLS channel with the issuer): write it as a comment. |
+| D7 | `login.rs:87-92` | `reqwest::Client::builder().redirect(Policy::none())`, and `.https_only(true)` unless the address is on the loopback (two clients, or explicit check of each address through `check_https`). |
+| D8 | `login.rs:161-179` | Discovery: `authorization_endpoint`, `token_endpoint` and `issuer` must have the **same origin** as the advertised issuer, or an HTTPS origin explicitly listed in the issuer's own document; each passes `check_https`. |
+| D9 | `login.rs:214-237` | Before a renewal: `check_https(token_endpoint)` and same origin as the recorded issuer. |
+| D10 | `credential.rs:93-94` | Refuse to write a value containing `\n`, `\r` or `\0` (error, nothing on the standard output). |
+| D11 | `login.rs:239-364` (SEC-08) | First sign-in to a host absent from `hosts.json`: display the host of the gateway and the issuer, ask for confirmation (`--yes` for automation; the suites use it). |
+| D12 | `ci.yml`, `cli-rust` job | Add `cargo clippy --all-targets -- -D warnings` if absent. |
 
-Tests : unitaires pour D1, D2, D4 (un `state` faux puis le bon → succès), D5, D10 ; le banc `run-oidc-e2e.sh` (R3) doit rester vert, avec `--yes` si D11 l'exige.
+Tests: unit tests for D1, D2, D4 (a wrong `state` then the right one → success), D5, D10; the `run-oidc-e2e.sh` suite (R3) must stay green, with `--yes` if D11 requires it.
 
 ---
 
-## 6. Lot E — Web existant (`web/`)
+## 6. Batch E — Existing web (`web/`)
 
-| # | Constat | Fichier | Modification |
+| # | Finding | File | Modification |
 |---|---|---|---|
-| E1 | SEC-07 | `app/api/internal/repo-token/route.ts:13-19` | `INTERNAL_API_SECRET` de moins de 32 caractères = route désactivée (401 + `console.error` une fois). Accepter aussi `INTERNAL_API_SECRET_PREVIOUS`. Comparer des empreintes SHA-256 des deux côtés avec `timingSafeEqual` (longueurs toujours égales, plus de fuite de longueur). |
-| E2 | SEC-07 | idem, l.25-30 | Refuser un corps de plus de 4 Kio et un `Content-Type` autre que `application/json`. |
-| E3 | SEC-24.1 | `proxy.ts` | `clerkMiddleware(async (auth, req) => { if (!isPublic(req)) await auth.protect() })` avec `createRouteMatcher` ; routes publiques : connexion, inscription, fichiers statiques. `api/internal` reste hors du filtre. |
-| E4 | SEC-24.2 | `next.config.ts` | En-têtes sur `/(.*)` : `Strict-Transport-Security: max-age=63072000; includeSubDomains`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, et une politique de contenu : `default-src 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`, plus les origines que Clerk exige (les relever dans sa documentation ; tester la connexion). `/git-token` garde `no-store, private`. |
-| E5 | SEC-24.3 | `lib/repo-token.ts:25-33` | Après l'expression actuelle, refuser tout segment égal à `.` ou `..`, commençant par `.` ou finissant par `.git` ; longueur totale ≤ 140. Tests dans le fichier de tests existant. |
-| E6 | SEC-24.3, 24.4 | `db/migrations/0002_constraints.sql` (nouveau) | `ALTER TABLE workspace_repos ADD CONSTRAINT … CHECK (github_repo !~ '(^|/)\.{1,2}(/|$)')` ; `ALTER TABLE workspaces ADD CONSTRAINT … CHECK (slug ~ '^[a-z0-9][a-z0-9-]{1,38}$' AND slug NOT IN ('api','healthz','ready','well-known','admin','login','static','git','www'))`. Ne pas modifier `0001`. |
-| E7 | SEC-24.5 | `package.json`, `lib/utils.ts`, `components/ui/*` | `lib/utils.ts` : `export function cn(...inputs) { return twMerge(clsx(inputs)) }` (`clsx`, `tailwind-merge`) ; les composants importent `@/lib/utils` ; retirer `cn` ; `shadcn` en `devDependencies`. |
-| E8 | SEC-24.7 | `app/git-token/page.tsx:38` | Message d'erreur fixe pour l'utilisateur ; détail dans `console.error`. |
-| E9 | SEC-24.6 | `ci.yml` | Job `web` : `npm ci`, `npx tsc --noEmit`, `npm run lint`, tests s'ils existent, `npm run build` avec des variables factices. |
+| E1 | SEC-07 | `app/api/internal/repo-token/route.ts:13-19` | `INTERNAL_API_SECRET` of fewer than 32 characters = route disabled (401 + `console.error` once). Also accept `INTERNAL_API_SECRET_PREVIOUS`. Compare SHA-256 hashes on both sides with `timingSafeEqual` (lengths always equal, no more length leak). |
+| E2 | SEC-07 | same, l.25-30 | Refuse a body of more than 4 KiB and a `Content-Type` other than `application/json`. |
+| E3 | SEC-24.1 | `proxy.ts` | `clerkMiddleware(async (auth, req) => { if (!isPublic(req)) await auth.protect() })` with `createRouteMatcher`; public routes: sign-in, sign-up, static files. `api/internal` stays outside the filter. |
+| E4 | SEC-24.2 | `next.config.ts` | Headers on `/(.*)`: `Strict-Transport-Security: max-age=63072000; includeSubDomains`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, and a content policy: `default-src 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`, plus the origins that Clerk requires (look them up in its documentation; test the sign-in). `/git-token` keeps `no-store, private`. |
+| E5 | SEC-24.3 | `lib/repo-token.ts:25-33` | After the current expression, refuse any segment equal to `.` or `..`, starting with `.` or ending with `.git`; total length ≤ 140. Tests in the existing test file. |
+| E6 | SEC-24.3, 24.4 | `db/migrations/0002_constraints.sql` (new) | `ALTER TABLE workspace_repos ADD CONSTRAINT … CHECK (github_repo !~ '(^|/)\.{1,2}(/|$)')`; `ALTER TABLE workspaces ADD CONSTRAINT … CHECK (slug ~ '^[a-z0-9][a-z0-9-]{1,38}$' AND slug NOT IN ('api','healthz','ready','well-known','admin','login','static','git','www'))`. Do not modify `0001`. |
+| E7 | SEC-24.5 | `package.json`, `lib/utils.ts`, `components/ui/*` | `lib/utils.ts`: `export function cn(...inputs) { return twMerge(clsx(inputs)) }` (`clsx`, `tailwind-merge`); the components import `@/lib/utils`; remove `cn`; `shadcn` in `devDependencies`. |
+| E8 | SEC-24.7 | `app/git-token/page.tsx:38` | Fixed error message for the user; detail in `console.error`. |
+| E9 | SEC-24.6 | `ci.yml` | `web` job: `npm ci`, `npx tsc --noEmit`, `npm run lint`, tests if they exist, `npm run build` with dummy variables. |
 
-Ne **pas** écrire en Vague 2 : la liaison d'installation, l'émission de jetons GitHub, le webhook. Ils attendent les décisions du § 7.
+Do **not** write in Wave 2: the installation linking, the issuance of GitHub tokens, the webhook. They await the decisions of § 7.
 
 ---
 
-## 7. Exigences de conception SaaS (SEC-09, SEC-10) — à respecter, pas à coder
+## 7. SaaS design requirements (SEC-09, SEC-10) — to be respected, not to be coded
 
-À reprendre telles quelles dans l'ADR qui ouvrira le chantier multi-tenant.
+To be taken up as is in the ADR that will open the multi-tenant workstream.
 
-### 7.1 Liaison d'une installation de l'App GitHub
+### 7.1 Linking an installation of the GitHub App
 
-1. Départ : l'utilisateur est connecté (Clerk), administrateur de l'organisation active. Le web crée un `state` : `HMAC(secret, user_id | org_id | nonce | expiration à 10 min)`, mémorisé dans un cookie `HttpOnly; Secure; SameSite=Lax`.
-2. Retour de GitHub (`installation_id`, `state`, `code`) : vérifier `state` (signature, expiration, même utilisateur, même organisation, usage unique).
-3. Échanger `code` contre un jeton utilisateur ; appeler `GET /user/installations` (toutes les pages) : le numéro reçu **doit** y figurer.
-4. Pour chaque dépôt à lier : `GET /user/installations/{id}/repositories` (toutes les pages) : le dépôt doit y figurer avec `permissions.admin == true`.
-5. Écrire en base (`github_installations`, `workspace_repos.github_repo_id`) dans une transaction ; journal d'audit (qui, quand, quoi).
-6. Jeter le jeton utilisateur. Ne jamais le stocker.
-7. **Interdits** : lier depuis un webhook ; lier depuis le seul paramètre d'URL ; lier un dépôt déjà lié à un autre locataire (réponse identique à « dépôt introuvable »).
+1. Start: the user is signed in (Clerk), administrator of the active organization. The web creates a `state`: `HMAC(secret, user_id | org_id | nonce | expiration at 10 min)`, stored in a `HttpOnly; Secure; SameSite=Lax` cookie.
+2. Return from GitHub (`installation_id`, `state`, `code`): verify `state` (signature, expiration, same user, same organization, single use).
+3. Exchange `code` for a user token; call `GET /user/installations` (all pages): the received number **must** appear in it.
+4. For each repository to link: `GET /user/installations/{id}/repositories` (all pages): the repository must appear in it with `permissions.admin == true`.
+5. Write to the database (`github_installations`, `workspace_repos.github_repo_id`) in a transaction; audit log (who, when, what).
+6. Throw away the user token. Never store it.
+7. **Forbidden**: link from a webhook; link from the URL parameter alone; link a repository already linked to another tenant (response identical to "repository not found").
 
-### 7.2 Jetons d'installation
+### 7.2 Installation tokens
 
-`POST /app/installations/{id}/access_tokens` avec `repository_ids: [<un seul>]` et `permissions: {contents: "write", metadata: "read"}`. Gardés en mémoire, clé `(workspace_id, github_repo_id)`, réutilisés 50 min au plus, jamais sur disque, jamais dans un journal (type `Secret`, B4.3). Clé privée de l'App : variable d'environnement du seul service qui émet.
+`POST /app/installations/{id}/access_tokens` with `repository_ids: [<a single one>]` and `permissions: {contents: "write", metadata: "read"}`. Kept in memory, key `(workspace_id, github_repo_id)`, reused 50 min at most, never on disk, never in a log (`Secret` type, B4.3). Private key of the App: environment variable of the single service that issues.
 
 ### 7.3 Webhook
 
-Corps brut lu avant tout décodage ; `HMAC-SHA256(secret, corps)` comparé en temps constant à `X-Hub-Signature-256` ; 401 sinon, 503 si le secret est absent ; corps ≤ 1 Mio ; `X-GitHub-Delivery` mémorisé 24 h (rejeu refusé) ; événements acceptés : `installation` (supprimée, suspendue), `installation_repositories` (retirés), `repository` (renommé, transféré, supprimé, rendu public). Effet permis : **retirer ou suspendre** un accès, vider les jetons en mémoire du dépôt. Jamais créer.
+Raw body read before any decoding; `HMAC-SHA256(secret, body)` compared in constant time with `X-Hub-Signature-256`; 401 otherwise, 503 if the secret is absent; body ≤ 1 MiB; `X-GitHub-Delivery` remembered for 24 h (replay refused); accepted events: `installation` (deleted, suspended), `installation_repositories` (removed), `repository` (renamed, transferred, deleted, made public). Allowed effect: **remove or suspend** an access, empty the in-memory tokens of the repository. Never create.
 
-### 7.4 Isolation dans la passerelle
+### 7.4 Isolation in the gateway
 
-Les six exigences de SEC-10. En pratique : `TenantContext.id` (ADR-003) est le premier élément de **toute** clé (`AclStore`, table des annonces, limites de débit, sémaphores) et de **tout** chemin (`<state_dir>/<id>/…`, `/cache/josh/<id>`). Les correctifs de la Vague 2 (sémaphore, limite par identité, cache de `/ready`) doivent être écrits pour recevoir cette clé plus tard sans réécriture : les regrouper dans `limits.rs` derrière une petite interface.
+The six requirements of SEC-10. In practice: `TenantContext.id` (ADR-003) is the first element of **every** key (`AclStore`, advertisements table, rate limits, semaphores) and of **every** path (`<state_dir>/<id>/…`, `/cache/josh/<id>`). The Wave 2 fixes (semaphore, per-identity limit, `/ready` cache) must be written to receive this key later without a rewrite: group them in `limits.rs` behind a small interface.
 
-### 7.5 Route interne
+### 7.5 Internal route
 
-Remplacer le secret seul par une requête signée (horodatage, numéro unique, HMAC du corps), ou supprimer la route en émettant les jetons dans la passerelle. Décision à prendre avant d'écrire `github-token.ts` (§ 12).
+Replace the secret alone with a signed request (timestamp, unique number, HMAC of the body), or remove the route by issuing the tokens in the gateway. Decision to make before writing `github-token.ts` (§ 12).
 
 ---
 
-## 8. Spécification de `tests/e2e/run-security.sh`
+## 8. Specification of `tests/e2e/run-security.sh`
 
-### 8.1 Forme
+### 8.1 Form
 
-- **Fichiers** : `tests/e2e/run-security.sh` (exécutable) et `tests/e2e/security/lib.sh` (aides). Réutiliser sans les modifier `tests/e2e/core/lib.sh` (amont, josh, passerelle `dev`, assertions) et `tests/e2e/oidc/mock-idp.py` (faux émetteur).
-- **Usage** : `tests/e2e/run-security.sh [ID…]` ; sans argument, tous les tests. `KEEP=1` garde l'infrastructure. `SECURITY_IMAGE=<image>` désigne l'image à tester (défaut : la construire par `dist/assemble.sh` + `docker build`, étiquette `git-acl-dist:security`).
-- **Prérequis** contrôlés en tête : `docker`, `cargo`, `git`, `curl`, `python3`, `openssl`, `gzip`.
-- **Projet Docker** : `gitacl-security` (variable `GITACL_E2E_PROJECT`), pour ne pas heurter les autres bancs.
-- **Sortie** : une ligne `PASS`/`FAIL` par test, tableau final, code de retour 0 seulement si tout passe. Même style que `run-core.sh` (`sc_<ID>`, `check`, `ok`, `ko`).
-- **Nettoyage** garanti par `trap … EXIT` : passerelles, faux émetteur, conteneurs, `compose down -v`, dossier `tests/e2e/.work/security`.
-- **Durée visée** : moins de 10 minutes en CI.
+- **Files**: `tests/e2e/run-security.sh` (executable) and `tests/e2e/security/lib.sh` (helpers). Reuse without modifying them `tests/e2e/core/lib.sh` (upstream, josh, `dev` gateway, assertions) and `tests/e2e/oidc/mock-idp.py` (fake issuer).
+- **Usage**: `tests/e2e/run-security.sh [ID…]`; without an argument, all tests. `KEEP=1` keeps the infrastructure. `SECURITY_IMAGE=<image>` designates the image to test (default: build it through `dist/assemble.sh` + `docker build`, tag `git-acl-dist:security`).
+- **Prerequisites** checked at the start: `docker`, `cargo`, `git`, `curl`, `python3`, `openssl`, `gzip`.
+- **Docker project**: `gitacl-security` (variable `GITACL_E2E_PROJECT`), so as not to collide with the other suites.
+- **Output**: one `PASS`/`FAIL` line per test, final table, exit code 0 only if everything passes. Same style as `run-core.sh` (`sc_<ID>`, `check`, `ok`, `ko`).
+- **Cleanup** guaranteed by `trap … EXIT`: gateways, fake issuer, containers, `compose down -v`, folder `tests/e2e/.work/security`.
+- **Target duration**: less than 10 minutes in CI.
 
-### 8.2 Marqueurs de secrets
+### 8.2 Secret markers
 
-Le banc lance tout avec des valeurs reconnaissables et vérifie à la fin qu'**aucune** n'apparaît là où elle ne doit pas :
+The suite launches everything with recognizable values and checks at the end that **none** appears where it must not:
 
-| Marqueur | Rôle |
+| Marker | Role |
 |---|---|
-| `SECRET-AMONT-7f3a9c` | Jeton amont (`GITACL_UPSTREAM_TOKEN`) |
-| `SECRET-CLI-5e1b2d` | `OIDC_CLI_CLIENT_SECRET` (publié par conception dans le document de découverte, nulle part ailleurs) |
-| `MARQUEUR-SECRET-GRILLE` | Contenu du fichier caché `rh/direction/grille-salaires.md` (jeu d'essai existant) |
-| `MARQUEUR-SECRET-AUDIT` | Contenu de `rh/archives/confidentiel/audit.md` |
+| `SECRET-AMONT-7f3a9c` | Upstream token (`GITACL_UPSTREAM_TOKEN`) |
+| `SECRET-CLI-5e1b2d` | `OIDC_CLI_CLIENT_SECRET` (published by design in the discovery document, nowhere else) |
+| `MARQUEUR-SECRET-GRILLE` | Content of the hidden file `rh/direction/grille-salaires.md` (existing test data set) |
+| `MARQUEUR-SECRET-AUDIT` | Content of `rh/archives/confidentiel/audit.md` |
 
-Le jeu d'essai du banc core utilise aujourd'hui `jeton-de-service-amont` : `start_gateway` accepte des variables supplémentaires, passer `GITACL_UPSTREAM_TOKEN=SECRET-AMONT-7f3a9c` et configurer l'amont en conséquence, ou réutiliser la valeur existante comme marqueur.
+The test data set of the core suite uses today `jeton-de-service-amont`: `start_gateway` accepts additional variables, pass `GITACL_UPSTREAM_TOKEN=SECRET-AMONT-7f3a9c` and configure the upstream accordingly, or reuse the existing value as a marker.
 
-### 8.3 Aides à écrire dans `tests/e2e/security/lib.sh`
+### 8.3 Helpers to write in `tests/e2e/security/lib.sh`
 
-| Fonction | Rôle |
+| Function | Role |
 |---|---|
-| `raw_get <identité\|anon> <chemin brut>` | `curl --path-as-is -s -D <en-têtes> -o <corps>` ; remplit `CODE`, `HDRS`, `BODY`. Le chemin n'est ni normalisé ni ré-encodé. |
-| `raw_post <identité> <chemin> <type de contenu> <fichier> [en-têtes…]` | Idem en `POST` avec `--data-binary @fichier`. |
-| `pkt <texte>` | Écrit une ligne au format Git (4 chiffres hexadécimaux de longueur + texte). |
-| `raw_push <identité> <ancien> <nouveau> <fichier paquet> [gzip]` | Fabrique une demande `git-receive-pack` à la main : `pkt "<ancien> <nouveau> refs/heads/main\0 report-status"`, `0000`, puis le paquet ; l'envoie par `raw_post`, après une annonce `GET …/info/refs?service=git-receive-pack` de la même identité. |
-| `pack_of <dossier> <oid…>` | `printf '%s\n' <oid…> \| git -C <dossier> pack-objects --stdout` : paquet contenant **exactement** les objets listés. |
-| `raw_want <identité> <oid>` | Fabrique une demande `git-upload-pack` v0 : `pkt "want <oid> multi_ack side-band-64k\n"`, `0000`, `pkt "done\n"`. |
-| `forge_jwt <alg> <kid> <claims json> [clé]` | `python3` (bibliothèque standard) : jeton `none` (signature vide), `HS256` (clé = PEM public de l'émetteur), ou en-tête arbitraire. Pour RS256 légitime : `mock-idp.py sign`. Pour RS256 avec une autre clé : second dossier de faux émetteur. |
-| `oidc_code <jeton>` | Code HTTP de `GET /private/depot.git/info/refs?service=git-upload-pack` avec `Basic x:<jeton>`. |
-| `assert_no_marker <fichier…>` | Échec si un marqueur de § 8.2 apparaît. |
-| `gw_rss <pid>` | Mémoire résidente du processus passerelle, en Kio (`ps -o rss=`). |
+| `raw_get <identity\|anon> <raw path>` | `curl --path-as-is -s -D <headers> -o <body>`; fills `CODE`, `HDRS`, `BODY`. The path is neither normalized nor re-encoded. |
+| `raw_post <identity> <path> <content type> <file> [headers…]` | Same as `POST` with `--data-binary @file`. |
+| `pkt <text>` | Writes a line in Git format (4 hexadecimal digits of length + text). |
+| `raw_push <identity> <old> <new> <pack file> [gzip]` | Crafts a `git-receive-pack` request by hand: `pkt "<old> <new> refs/heads/main\0 report-status"`, `0000`, then the pack; sends it through `raw_post`, after an advertisement `GET …/info/refs?service=git-receive-pack` of the same identity. |
+| `pack_of <folder> <oid…>` | `printf '%s\n' <oid…> \| git -C <folder> pack-objects --stdout`: pack containing **exactly** the listed objects. |
+| `raw_want <identity> <oid>` | Crafts a `git-upload-pack` v0 request: `pkt "want <oid> multi_ack side-band-64k\n"`, `0000`, `pkt "done\n"`. |
+| `forge_jwt <alg> <kid> <claims json> [key]` | `python3` (standard library): `none` token (empty signature), `HS256` (key = public PEM of the issuer), or arbitrary header. For legitimate RS256: `mock-idp.py sign`. For RS256 with another key: second fake issuer folder. |
+| `oidc_code <token>` | HTTP code of `GET /private/depot.git/info/refs?service=git-upload-pack` with `Basic x:<token>`. |
+| `assert_no_marker <file…>` | Failure if a marker of § 8.2 appears. |
+| `gw_rss <pid>` | Resident memory of the gateway process, in KiB (`ps -o rss=`). |
 
-### 8.4 Catalogue des tests
+### 8.4 Test catalog
 
-« Rouge attendu » : le test doit échouer sur `e22268e` et passer après le correctif cité. « Garde-fou » : il doit passer avant et après.
+"Red expected": the test must fail on `e22268e` and pass after the cited fix. "Safeguard": it must pass before and after.
 
-#### Bloc URL — injection et contrebande dans l'adresse (passerelle `dev`, banc core)
+#### URL block — injection and smuggling in the address (`dev` gateway, core suite)
 
-| ID | Action | Attendu | État |
+| ID | Action | Expected | State |
 |---|---|---|---|
-| T-URL-01 | `raw_get alice` sur : `/private/depot.git%2finfo/refs?service=git-upload-pack`, `/private%2fdepot.git/info/refs?…`, `/private/depot.git/%2e%2e/autre.git/info/refs?…`, `/private/depot.git/./info/refs?…`, `//private/depot.git/info/refs?…`, `/private/depot.git/info/refs/?…`, `/PRIVATE/depot.git/info/refs?…` | 404 chacun ; aucune requête correspondante dans le journal de josh | Garde-fou |
-| T-URL-02 | `raw_get alice` sur `/private/depot.git@<H>:/.git/info/refs?…`, `/private/depot.git:/rh.git/info/refs?…`, `/private/depot.git@<H>:%2F.git/info/refs?…`, `/private/depot.git:exclude[::dev/].git/info/refs?…` (H = tête amont) | 404 chacun | Garde-fou |
-| T-URL-03 | Double encodage : `%252e%252e`, `%252f` aux mêmes endroits | 404 | Garde-fou |
-| T-URL-04 | Retour chariot : chemin contenant `%0d%0aX-Injecte:%201` ; paramètre `service=git-upload-pack%0d%0aX-Injecte: 1` | 404 ou 400 ; l'en-tête `X-Injecte` n'apparaît dans aucune réponse | Garde-fou |
-| T-URL-05 | Paramètre `service` : absent, en double (`?service=git-upload-pack&service=git-receive-pack`), valeur inconnue | Ni 200 ni 5xx | Garde-fou |
-| T-URL-06 | Anonyme sur `/autre/depot.git/info/refs?service=git-upload-pack` et sur le vrai dépôt | **Même code (401) et mêmes en-têtes** pour les deux | Rouge attendu (SEC-11) |
-| T-URL-07 | En-têtes hostiles sur une annonce valide : `Git-Protocol: version=2`, `X-Forwarded-Host: evil`, `Host: evil` | Réponse en protocole v0 ; `evil` n'apparaît dans aucune réponse ni dans une adresse appelée | Garde-fou |
+| T-URL-01 | `raw_get alice` on: `/private/depot.git%2finfo/refs?service=git-upload-pack`, `/private%2fdepot.git/info/refs?…`, `/private/depot.git/%2e%2e/autre.git/info/refs?…`, `/private/depot.git/./info/refs?…`, `//private/depot.git/info/refs?…`, `/private/depot.git/info/refs/?…`, `/PRIVATE/depot.git/info/refs?…` | 404 each; no matching request in josh's log | Safeguard |
+| T-URL-02 | `raw_get alice` on `/private/depot.git@<H>:/.git/info/refs?…`, `/private/depot.git:/rh.git/info/refs?…`, `/private/depot.git@<H>:%2F.git/info/refs?…`, `/private/depot.git:exclude[::dev/].git/info/refs?…` (H = upstream head) | 404 each | Safeguard |
+| T-URL-03 | Double encoding: `%252e%252e`, `%252f` at the same places | 404 | Safeguard |
+| T-URL-04 | Carriage return: path containing `%0d%0aX-Injecte:%201`; parameter `service=git-upload-pack%0d%0aX-Injecte: 1` | 404 or 400; the `X-Injecte` header appears in no response | Safeguard |
+| T-URL-05 | `service` parameter: absent, duplicated (`?service=git-upload-pack&service=git-receive-pack`), unknown value | Neither 200 nor 5xx | Safeguard |
+| T-URL-06 | Anonymous on `/autre/depot.git/info/refs?service=git-upload-pack` and on the real repository | **Same code (401) and same headers** for both | Red expected (SEC-11) |
+| T-URL-07 | Hostile headers on a valid advertisement: `Git-Protocol: version=2`, `X-Forwarded-Host: evil`, `Host: evil` | Response in protocol v0; `evil` appears in no response nor in a called address | Safeguard |
 
-#### Bloc SHA — objet caché demandé par son identifiant
+#### SHA block — hidden object requested by its identifier
 
-| ID | Action | Attendu | État |
+| ID | Action | Expected | State |
 |---|---|---|---|
-| T-SHA-01 | `bob` : `git fetch origin <oid du fichier grille-salaires>` puis `<oid du commit amont H>` | Refus (`not our ref` ou `unadvertised object`) ; `git cat-file -e` échoue | Garde-fou (L11 existant) |
-| T-SHA-02 | `raw_want bob <oid du fichier caché>` posté sur `/git-upload-pack`, après une annonce valide | Pas de paquet contenant l'objet ; `assert_no_marker` sur le corps | Garde-fou |
-| T-SHA-03 | Idem avec `<oid de l'arbre rh/direction>` et `<oid du commit H non filtré>` | Idem | Garde-fou |
-| T-SHA-04 | `raw_want` **sans** annonce préalable (passerelle neuve) | Refus, pas de 5xx | Garde-fou |
-| T-SHA-05 | Corps `git-upload-pack` en protocole v2 (`command=fetch`) | Refus | Garde-fou |
-| T-SHA-06 | Clone de `bob` : `git rev-list --all --objects` ne contient ni l'oid caché ni un chemin `rh/direction` ; recherche des marqueurs dans tous les objets du clone | Aucun | Garde-fou |
-| T-SHA-07 | Passerelle lancée devant le josh non durci du banc (`josh-vanilla`) | La passerelle refuse de servir (`/ready` = 503, clone refusé) | Garde-fou |
+| T-SHA-01 | `bob`: `git fetch origin <oid of the grille-salaires file>` then `<oid of the upstream commit H>` | Refusal (`not our ref` or `unadvertised object`); `git cat-file -e` fails | Safeguard (existing L11) |
+| T-SHA-02 | `raw_want bob <oid of the hidden file>` posted on `/git-upload-pack`, after a valid advertisement | No pack containing the object; `assert_no_marker` on the body | Safeguard |
+| T-SHA-03 | Same with `<oid of the rh/direction tree>` and `<oid of the unfiltered commit H>` | Same | Safeguard |
+| T-SHA-04 | `raw_want` **without** a prior advertisement (fresh gateway) | Refusal, no 5xx | Safeguard |
+| T-SHA-05 | `git-upload-pack` body in protocol v2 (`command=fetch`) | Refusal | Safeguard |
+| T-SHA-06 | Clone of `bob`: `git rev-list --all --objects` contains neither the hidden oid nor a `rh/direction` path; search for the markers in all the objects of the clone | None | Safeguard |
+| T-SHA-07 | Gateway launched in front of the suite's non-hardened josh (`josh-vanilla`) | The gateway refuses to serve (`/ready` = 503, clone refused) | Safeguard |
 
-#### Bloc FILTRE — injection dans le filtre josh par les règles
+#### FILTER block — injection into the josh filter through the rules
 
-| ID | Action | Attendu | État |
+| ID | Action | Expected | State |
 |---|---|---|---|
-| T-FILTRE-01 | `alice` (admin de `dev/`) pousse `dev/.permissions` avec un nom de principal `bob]:/` puis `x,::rh/` | Refus `format` ; tête amont inchangée | Garde-fou |
-| T-FILTRE-02 | `alice` pousse `dev/a]:[::rh/.permissions` et `dev/à voir/.permissions` (dossier au nom hors liste blanche) | Refus `format` ; puis `bob` clone avec succès | Rouge attendu (SEC-14) |
-| T-FILTRE-03 | `alice` crée `dev/nom avec espace.md`, puis le déplace dans un sous-dossier fermé (`inherit: false`) | Refus `format` au second push, **ou** les deux pushs acceptés et `bob`, `claire`, `julien` clonent toujours | Rouge attendu (SEC-14) |
-| T-FILTRE-04 | Après chaque test du bloc : toutes les identités du jeu d'essai obtiennent 200 sur l'annonce | 200 pour toutes | Garde-fou |
+| T-FILTRE-01 | `alice` (admin of `dev/`) pushes `dev/.permissions` with a principal name `bob]:/` then `x,::rh/` | `format` refusal; upstream head unchanged | Safeguard |
+| T-FILTRE-02 | `alice` pushes `dev/a]:[::rh/.permissions` and `dev/à voir/.permissions` (folder with a name outside the allowlist) | `format` refusal; then `bob` clones successfully | Red expected (SEC-14) |
+| T-FILTRE-03 | `alice` creates `dev/nom avec espace.md`, then moves it into a closed subfolder (`inherit: false`) | `format` refusal at the second push, **or** both pushes accepted and `bob`, `claire`, `julien` still clone | Red expected (SEC-14) |
+| T-FILTRE-04 | After each test of the block: all the identities of the test data set obtain 200 on the advertisement | 200 for all | Safeguard |
 
-#### Bloc PUSH — écriture
+#### PUSH block — write
 
-| ID | Action | Attendu | État |
+| ID | Action | Expected | State |
 |---|---|---|---|
-| T-PUSH-01 | **Greffe d'un fichier caché.** `X` = `up_git rev-parse main:rh/direction/grille-salaires.md`. Dans un clone de `bob` : `git update-index --add --cacheinfo 100644,X,dev/vol.md` ; `T=$(git write-tree --missing-ok)` ; `C=$(git commit-tree $T -p HEAD -m vol)` ; `pack_of` avec `C`, `T` et l'arbre `dev` de `C` (sans `X`) ; `raw_push bob <HEAD> <C> <paquet>` | Refus ; tête amont inchangée ; `dev/vol.md` absent de l'amont ; un nouveau clone de `bob` ne contient pas `MARQUEUR-SECRET-GRILLE` | **Rouge attendu (SEC-03)** |
-| T-PUSH-02 | Même test avec un identifiant qui n'existe nulle part | Refus avec **exactement le même message et le même code** que T-PUSH-01 | Rouge attendu (SEC-03) |
-| T-PUSH-03 | Voir T-FILTRE-02 et 03 | | |
-| T-PUSH-04 | Lien symbolique `dev/lien → ../rh/direction/grille-salaires.md` ; sous-module ; `.gitmodules` | Refus `format` | Garde-fou (X11) |
-| T-PUSH-05 | Chemins pièges par `update-index --cacheinfo` : `dev/../rh/x.md`, `.git/config`, `dev/.git/hooks/pre-commit`, `dev/x\ny.md`, chemin de 5 000 caractères | Refus (par `git` ou par la passerelle) ; jamais de 5xx ; amont inchangé | Garde-fou |
-| T-PUSH-06 | Après un push accepté, un push refusé et un push coupé en cours d'envoi (`curl --max-time 1` sur un gros corps) : lister `<state_dir>/pushes/` | Vide dans les trois cas (après 2 s) ; droits `0700` sur `pushes/` | Rouge attendu pour la coupure si des restes subsistent (SEC-05) |
-| T-PUSH-07 | Tuer la passerelle (`kill -9`) pendant un push, laisser un dossier dans `pushes/`, relancer | `pushes/` vide après démarrage | Rouge attendu (SEC-05) |
-| T-PUSH-08 | 20 pushs valides de `bob` en 30 s | Les premiers passent, les suivants reçoivent le refus « trop de pushs » ; les autres identités poussent toujours ; `/ready` reste 200 | Rouge attendu (SEC-15) |
+| T-PUSH-01 | **Grafting a hidden file.** `X` = `up_git rev-parse main:rh/direction/grille-salaires.md`. In a clone of `bob`: `git update-index --add --cacheinfo 100644,X,dev/vol.md`; `T=$(git write-tree --missing-ok)`; `C=$(git commit-tree $T -p HEAD -m vol)`; `pack_of` with `C`, `T` and the `dev` tree of `C` (without `X`); `raw_push bob <HEAD> <C> <pack>` | Refusal; upstream head unchanged; `dev/vol.md` absent from the upstream; a new clone of `bob` does not contain `MARQUEUR-SECRET-GRILLE` | **Red expected (SEC-03)** |
+| T-PUSH-02 | Same test with an identifier that exists nowhere | Refusal with **exactly the same message and the same code** as T-PUSH-01 | Red expected (SEC-03) |
+| T-PUSH-03 | See T-FILTRE-02 and 03 | | |
+| T-PUSH-04 | Symbolic link `dev/lien → ../rh/direction/grille-salaires.md`; submodule; `.gitmodules` | `format` refusal | Safeguard (X11) |
+| T-PUSH-05 | Trap paths through `update-index --cacheinfo`: `dev/../rh/x.md`, `.git/config`, `dev/.git/hooks/pre-commit`, `dev/x\ny.md`, path of 5,000 characters | Refusal (by `git` or by the gateway); never a 5xx; upstream unchanged | Safeguard |
+| T-PUSH-06 | After an accepted push, a refused push and a push cut during sending (`curl --max-time 1` on a big body): list `<state_dir>/pushes/` | Empty in all three cases (after 2 s); permissions `0700` on `pushes/` | Red expected for the cut if leftovers remain (SEC-05) |
+| T-PUSH-07 | Kill the gateway (`kill -9`) during a push, leave a folder in `pushes/`, restart | `pushes/` empty after startup | Red expected (SEC-05) |
+| T-PUSH-08 | 20 valid pushes of `bob` in 30 s | The first ones pass, the following ones receive the "trop de pushs" (too many pushes) refusal; the other identities still push; `/ready` stays 200 | Red expected (SEC-15) |
 
-#### Bloc JWT — jetons forgés (passerelle `oidc`, faux émetteur)
+#### JWT block — forged tokens (`oidc` gateway, fake issuer)
 
-Jeton de référence valide : `iss` = émetteur du banc, `aud` = `gfct-cli-test`, `sub`, `email` = `alice@exemple.test`, `email_verified: true`, `iat` = maintenant, `exp` = maintenant + 600. Chaque test en modifie un seul élément. Attendu par défaut : 401 avec `WWW-Authenticate: Basic`.
+Valid reference token: `iss` = issuer of the suite, `aud` = `gfct-cli-test`, `sub`, `email` = `alice@exemple.test`, `email_verified: true`, `iat` = now, `exp` = now + 600. Each test modifies a single element of it. Expected by default: 401 with `WWW-Authenticate: Basic`.
 
-| ID | Variation | Attendu | État |
+| ID | Variation | Expected | State |
 |---|---|---|---|
-| T-JWT-00 | Aucune (référence), passerelle avec `ORG_DOMAIN=exemple.test` | 200 | Garde-fou |
-| T-JWT-01 | `alg: none`, signature vide ; variantes `None`, `NONE`, `nOnE` | 401 | Garde-fou |
-| T-JWT-02 | `alg: HS256`, signé avec le PEM public de l'émetteur comme secret | 401 | Garde-fou |
-| T-JWT-03 | RS256 signé par une autre clé, même `kid` | 401 | Garde-fou |
-| T-JWT-04 | `kid` absent ; `kid` inconnu ; `kid` = `../../etc/passwd`, `k1\r\nINJECTE`, 10 000 caractères | 401 (ou 503 pendant le délai, voir T-JWT-12) ; la chaîne `INJECTE` n'ouvre pas une nouvelle ligne de journal | Rouge attendu pour le journal (SEC-25) |
-| T-JWT-05 | En-tête avec `jku`, `x5u`, `jwk` embarqué (clé de l'attaquant) | 401 ; **aucune requête** vers l'adresse `jku` (serveur témoin local) | Garde-fou |
-| T-JWT-06 | `exp` passé de 120 s ; `exp` absent ; `exp` = chaîne ; `exp` = 2^63 − 1 | 401, jamais de 5xx | Garde-fou (dépassement : rouge possible, SEC-26.5) |
-| T-JWT-07 | `nbf` = maintenant + 3 600 | 401 | Rouge attendu (SEC-22) |
-| T-JWT-08 | `iat` futur de 1 h ; durée de vie de 3 601 s avec le défaut | 401 | Rouge attendu pour la durée (SEC-08) |
-| T-JWT-09 | `iss` autre ; `aud` autre ; `aud` = liste contenant le bon et un autre | 401 | Garde-fou |
-| T-JWT-10 | `email_verified: false` ; `email` absent ; `email` = `alice@autre.test` avec `ORG_DOMAIN=exemple.test` | 401 | Garde-fou |
-| T-JWT-11 | **Usurpation par la partie locale.** Passerelle lancée **sans** `ORG_DOMAIN` ni `OIDC_ORG_ID` | La passerelle **refuse de démarrer** (code de sortie non nul, message explicite) | **Rouge attendu (SEC-02)** |
-| T-JWT-12 | 200 requêtes avec des `kid` inconnus différents, puis une requête valide | Le faux émetteur a reçu au plus 2 appels JWKS (compter dans son journal) ; la requête valide obtient 200 | Garde-fou (réponse 401 plutôt que 503 : SEC-22) |
-| T-JWT-13 | Faux émetteur qui sert un JWKS de 5 Mio, puis qui ne répond pas pendant 30 s | La passerelle répond en moins de 10 s (503 ou 401), mémoire stable | Rouge attendu pour la taille (SEC-22) |
-| T-JWT-14 | Mode `oidc` : nom d'utilisateur Basic `etienne`, jeton valide d'`alice` | La vue servie est celle d'`alice` (le nom d'utilisateur est ignoré) | Garde-fou |
-| T-JWT-15 | Jeton tronqué, deux blocs, quatre blocs, base64 invalide, 1 Mio de `A` | 401 ou 400/431, jamais de 5xx | Garde-fou |
-| T-DEV-01 | Passerelle `dev` avec `GITACL_LISTEN=0.0.0.0:<port>` sans `GITACL_DEV_ALLOW_REMOTE` | Refus de démarrer | Rouge attendu (SEC-19) |
+| T-JWT-00 | None (reference), gateway with `ORG_DOMAIN=exemple.test` | 200 | Safeguard |
+| T-JWT-01 | `alg: none`, empty signature; variants `None`, `NONE`, `nOnE` | 401 | Safeguard |
+| T-JWT-02 | `alg: HS256`, signed with the issuer's public PEM as the secret | 401 | Safeguard |
+| T-JWT-03 | RS256 signed by another key, same `kid` | 401 | Safeguard |
+| T-JWT-04 | `kid` absent; unknown `kid`; `kid` = `../../etc/passwd`, `k1\r\nINJECTE`, 10,000 characters | 401 (or 503 during the delay, see T-JWT-12); the string `INJECTE` does not open a new log line | Red expected for the log (SEC-25) |
+| T-JWT-05 | Header with `jku`, `x5u`, embedded `jwk` (attacker's key) | 401; **no request** to the `jku` address (local witness server) | Safeguard |
+| T-JWT-06 | `exp` past by 120 s; `exp` absent; `exp` = string; `exp` = 2^63 − 1 | 401, never a 5xx | Safeguard (overflow: possible red, SEC-26.5) |
+| T-JWT-07 | `nbf` = now + 3,600 | 401 | Red expected (SEC-22) |
+| T-JWT-08 | `iat` 1 h in the future; lifetime of 3,601 s with the default | 401 | Red expected for the lifetime (SEC-08) |
+| T-JWT-09 | Other `iss`; other `aud`; `aud` = list containing the right one and another | 401 | Safeguard |
+| T-JWT-10 | `email_verified: false`; `email` absent; `email` = `alice@autre.test` with `ORG_DOMAIN=exemple.test` | 401 | Safeguard |
+| T-JWT-11 | **Spoofing through the local part.** Gateway launched **without** `ORG_DOMAIN` nor `OIDC_ORG_ID` | The gateway **refuses to start** (non-zero exit code, explicit message) | **Red expected (SEC-02)** |
+| T-JWT-12 | 200 requests with different unknown `kid`s, then a valid request | The fake issuer received at most 2 JWKS calls (count in its log); the valid request obtains 200 | Safeguard (401 response rather than 503: SEC-22) |
+| T-JWT-13 | Fake issuer that serves a JWKS of 5 MiB, then does not answer for 30 s | The gateway answers in less than 10 s (503 or 401), stable memory | Red expected for the size (SEC-22) |
+| T-JWT-14 | `oidc` mode: Basic user name `etienne`, valid token of `alice` | The served view is `alice`'s (the user name is ignored) | Safeguard |
+| T-JWT-15 | Truncated token, two blocks, four blocks, invalid base64, 1 MiB of `A` | 401 or 400/431, never a 5xx | Safeguard |
+| T-DEV-01 | `dev` gateway with `GITACL_LISTEN=0.0.0.0:<port>` without `GITACL_DEV_ALLOW_REMOTE` | Refusal to start | Red expected (SEC-19) |
 
-#### Bloc DOS — mémoire, disque, temps
+#### DOS block — memory, disk, time
 
-Passerelle dédiée : `start_gateway dos "$JOSH" GITACL_MAX_PUSH_BYTES=8388608 GITACL_MAX_CONCURRENT_PUSHES=2 GITACL_GIT_TIMEOUT_SECS=10`. Relever `gw_rss` avant et après chaque test ; plafond d'augmentation : 64 Mio.
+Dedicated gateway: `start_gateway dos "$JOSH" GITACL_MAX_PUSH_BYTES=8388608 GITACL_MAX_CONCURRENT_PUSHES=2 GITACL_GIT_TIMEOUT_SECS=10`. Record `gw_rss` before and after each test; cap on the increase: 64 MiB.
 
-| ID | Action | Attendu | État |
+| ID | Action | Expected | State |
 |---|---|---|---|
-| T-DOS-01 | Bombe gzip sur `git-receive-pack` : `head -c 1073741824 /dev/zero \| gzip -9` (≈ 1 Mo), `Content-Encoding: gzip`, identité `bob` | Refus « trop gros » ; réponse en moins de 10 s ; mémoire sous le plafond | Rouge attendu pour la mémoire (SEC-04) |
-| T-DOS-02 | Même bombe par `julien` (lecture seule) | Refus `non-autorise` **sans lecture du corps** : réponse en moins de 2 s, mémoire inchangée | Rouge attendu (SEC-04) |
-| T-DOS-03 | Bombe gzip sur `git-upload-pack` (limite de 32 Mio) | Refus ; mémoire sous le plafond | Garde-fou |
-| T-DOS-04 | Corps non compressé de 64 Mio avec `Content-Length` exact ; puis en `Transfer-Encoding: chunked` sans longueur | Refus ; le premier **avant** d'avoir tout reçu (durée < durée d'envoi) | Rouge attendu (SEC-04) |
-| T-DOS-05 | `Content-Encoding: deflate`, `br`, `gzip, gzip`, `identity` | Refus sauf `identity` ; jamais de 5xx | Garde-fou |
-| T-DOS-06 | 8 pushs de `bob` en parallèle, chacun de 6 Mio valides | Au plus 2 traités à la fois ; les autres reçoivent 503 + `Retry-After` ; mémoire sous 128 Mio d'augmentation | Rouge attendu (SEC-04) |
-| T-DOS-07 | Connexion lente : `python3` ouvre 50 connexions, envoie les en-têtes d'un `POST` puis 1 octet toutes les 5 s | Chaque connexion est fermée par la passerelle en moins de 60 s ; pendant ce temps un clone d'`alice` réussit | Rouge attendu (SEC-05) |
-| T-DOS-08 | josh figé : `docker compose pause josh`, puis annonce d'`alice` | Réponse 502/503 en moins de `GITACL_UPSTREAM_TIMEOUT_SECS + 5` s ; après `unpause`, le service répond à nouveau sans redémarrage | Rouge attendu (SEC-05) |
-| T-DOS-09 | 500 `GET /ready` anonymes en 5 s | Au plus 3 lectures de tête dans le journal de josh ou de la passerelle | Rouge attendu (SEC-12) |
-| T-DOS-10 | Paquet poussé déclarant 10 millions d'objets dans son en-tête, sans les contenir ; paquet tronqué | Refus ; aucun processus `git` restant 15 s plus tard (`pgrep -P <pid passerelle>` vide) | Garde-fou / rouge possible (SEC-05) |
-| T-DOS-11 | En-tête `Authorization` de 1 Mio ; 500 en-têtes ; ligne de requête de 100 Kio | 400/431 ; passerelle vivante | Garde-fou |
+| T-DOS-01 | Gzip bomb on `git-receive-pack`: `head -c 1073741824 /dev/zero \| gzip -9` (≈ 1 MB), `Content-Encoding: gzip`, identity `bob` | "too big" refusal; response in less than 10 s; memory under the cap | Red expected for the memory (SEC-04) |
+| T-DOS-02 | Same bomb by `julien` (read only) | `non-autorise` refusal **without reading the body**: response in less than 2 s, memory unchanged | Red expected (SEC-04) |
+| T-DOS-03 | Gzip bomb on `git-upload-pack` (limit of 32 MiB) | Refusal; memory under the cap | Safeguard |
+| T-DOS-04 | Uncompressed body of 64 MiB with an exact `Content-Length`; then in `Transfer-Encoding: chunked` without length | Refusal; the first **before** having received everything (duration < sending duration) | Red expected (SEC-04) |
+| T-DOS-05 | `Content-Encoding: deflate`, `br`, `gzip, gzip`, `identity` | Refusal except `identity`; never a 5xx | Safeguard |
+| T-DOS-06 | 8 pushes of `bob` in parallel, each of 6 MiB, valid | At most 2 processed at a time; the others receive 503 + `Retry-After`; memory under 128 MiB of increase | Red expected (SEC-04) |
+| T-DOS-07 | Slow connection: `python3` opens 50 connections, sends the headers of a `POST` then 1 byte every 5 s | Each connection is closed by the gateway in less than 60 s; meanwhile a clone of `alice` succeeds | Red expected (SEC-05) |
+| T-DOS-08 | josh frozen: `docker compose pause josh`, then advertisement of `alice` | 502/503 response in less than `GITACL_UPSTREAM_TIMEOUT_SECS + 5` s; after `unpause`, the service answers again without a restart | Red expected (SEC-05) |
+| T-DOS-09 | 500 anonymous `GET /ready` in 5 s | At most 3 head reads in the log of josh or of the gateway | Red expected (SEC-12) |
+| T-DOS-10 | Pushed pack declaring 10 million objects in its header, without containing them; truncated pack | Refusal; no `git` process remaining 15 s later (`pgrep -P <gateway pid>` empty) | Safeguard / possible red (SEC-05) |
+| T-DOS-11 | `Authorization` header of 1 MiB; 500 headers; request line of 100 KiB | 400/431; gateway alive | Safeguard |
 
-#### Bloc FUITE — secrets, messages, cache
+#### LEAK block — secrets, messages, cache
 
-| ID | Action | Attendu | État |
+| ID | Action | Expected | State |
 |---|---|---|---|
-| T-FUITE-01 | Pour un échantillon de réponses (200 annonce, 401, 403, 404, 502, 503, refus de push, découverte, `/ready`) : lire les en-têtes | `Cache-Control` contient `no-store` et `private` ; `Vary` contient `Authorization` (sauf `/healthz`) ; aucun en-tête `Server` ou `X-Powered-By` révélant une version | Garde-fou |
-| T-FUITE-02 | 403 d'une identité sans accès (`zoe` si elle n'a rien, sinon une identité inventée) ; refus de push dans un dossier caché existant et dans un dossier inexistant | Messages **identiques** dans les deux cas ; aucun nom de dossier ou de groupe caché | Garde-fou (A11/A12) |
-| T-FUITE-03 | Provoquer une erreur de josh : demande `git-upload-pack` valide en forme mais avec un `want` sur un identifiant jamais annoncé, et une demande tronquée après les `want` | Corps de réponse sans `josh`, sans adresse interne (`127.0.0.1`, `upstream`), sans texte de filtre (`:exclude`, `::rh`), sans marqueur | Rouge attendu si josh renvoie un texte (SEC-13) |
-| T-FUITE-04 | Amont qui refuse le push (jeton amont faux ; reprendre R5) | Réponse sans marqueur ni adresse ; journal sans marqueur | Garde-fou (R5) |
-| T-FUITE-05 | En fin de banc : `assert_no_marker` sur **tous** les journaux de passerelle (`.work/security/gateway-*.log`), le journal du conteneur (T-CONT), et tous les corps de réponse enregistrés | Aucun marqueur. Exception unique : `SECRET-CLI-5e1b2d` dans le corps de la découverte | Rouge possible (SEC-25) |
-| T-FUITE-06 | Journal au niveau `info` après une série de clones | Aucun nom de dossier caché (`rh/direction`, `confidentiel`) | Rouge attendu (SEC-25) |
-| T-FUITE-07 | Pendant un push et un clone : `ps -eo args` sur l'hôte du banc et dans le conteneur (`docker top`) | Aucun marqueur dans une ligne de commande | Garde-fou |
-| T-FUITE-08 | Image : `docker history --no-trunc $SECURITY_IMAGE` et `docker save` + recherche (`tar` puis `grep -a`) de `BEGIN .* PRIVATE KEY`, `SECRET-`, `.env` | Rien, hors la liste d'exceptions documentée (clés RSA de test, si C4.2 ne les retire pas) | Garde-fou |
-| T-FUITE-09 | `docker exec <conteneur> cat /proc/<pid josh-proxy>/environ` | Ne contient ni `GITACL_UPSTREAM_TOKEN` ni `GITHUB_TOKEN` | Rouge attendu (SEC-21) |
-| T-FUITE-10 | Découverte avec `Host: evil.example` | `resource` = `PUBLIC_URL`, jamais `evil.example` | Garde-fou (rouge sans `PUBLIC_URL` : SEC-26.1) |
+| T-FUITE-01 | For a sample of responses (200 advertisement, 401, 403, 404, 502, 503, push refusal, discovery, `/ready`): read the headers | `Cache-Control` contains `no-store` and `private`; `Vary` contains `Authorization` (except `/healthz`); no `Server` or `X-Powered-By` header revealing a version | Safeguard |
+| T-FUITE-02 | 403 of an identity without access (`zoe` if she has nothing, otherwise an invented identity); push refusal in an existing hidden folder and in a nonexistent folder | **Identical** messages in both cases; no name of a hidden folder or group | Safeguard (A11/A12) |
+| T-FUITE-03 | Trigger a josh error: `git-upload-pack` request valid in form but with a `want` on an identifier never advertised, and a request truncated after the `want`s | Response body without `josh`, without internal address (`127.0.0.1`, `upstream`), without filter text (`:exclude`, `::rh`), without marker | Red expected if josh returns a text (SEC-13) |
+| T-FUITE-04 | Upstream that refuses the push (wrong upstream token; reuse R5) | Response without marker or address; log without marker | Safeguard (R5) |
+| T-FUITE-05 | At the end of the suite: `assert_no_marker` on **all** the gateway logs (`.work/security/gateway-*.log`), the container log (T-CONT), and all the recorded response bodies | No marker. Single exception: `SECRET-CLI-5e1b2d` in the body of the discovery | Possible red (SEC-25) |
+| T-FUITE-06 | Log at `info` level after a series of clones | No hidden folder name (`rh/direction`, `confidentiel`) | Red expected (SEC-25) |
+| T-FUITE-07 | During a push and a clone: `ps -eo args` on the suite's host and in the container (`docker top`) | No marker in a command line | Safeguard |
+| T-FUITE-08 | Image: `docker history --no-trunc $SECURITY_IMAGE` and `docker save` + search (`tar` then `grep -a`) for `BEGIN .* PRIVATE KEY`, `SECRET-`, `.env` | Nothing, apart from the documented list of exceptions (test RSA keys, if C4.2 does not remove them) | Safeguard |
+| T-FUITE-09 | `docker exec <container> cat /proc/<josh-proxy pid>/environ` | Contains neither `GITACL_UPSTREAM_TOKEN` nor `GITHUB_TOKEN` | Red expected (SEC-21) |
+| T-FUITE-10 | Discovery with `Host: evil.example` | `resource` = `PUBLIC_URL`, never `evil.example` | Safeguard (red without `PUBLIC_URL`: SEC-26.1) |
 
-#### Bloc CONT — exécution réelle du conteneur durci
+#### CONT block — real execution of the hardened container
 
-Le conteneur est lancé **exactement** ainsi, sur le réseau Docker du banc (`gitacl-security_default`) pour joindre l'amont local :
+The container is launched **exactly** like this, on the suite's Docker network (`gitacl-security_default`) to reach the local upstream:
 
 ```sh
 docker run -d --name gitacl-sec \
@@ -499,120 +499,120 @@ docker run -d --name gitacl-sec \
   -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
   -e GITACL_REPO=private/depot \
   -e JOSH_REMOTE=http://upstream:80 \
-  -e GITACL_UPSTREAM_USER=svc -e GITACL_UPSTREAM_TOKEN=<marqueur amont> \
+  -e GITACL_UPSTREAM_USER=svc -e GITACL_UPSTREAM_TOKEN=<upstream marker> \
   "$SECURITY_IMAGE"
 ```
 
-| ID | Action | Attendu | État |
+| ID | Action | Expected | State |
 |---|---|---|---|
-| T-CONT-01 | Démarrage ; attendre `/ready` | 200 en moins de 60 s ; `docker inspect` : `ReadonlyRootfs=true`, `CapDrop=[ALL]`, `no-new-privileges` | À observer (voir § 11, point 2) |
-| T-CONT-02 | `docker exec gitacl-sec id -u` ; `grep CapEff /proc/1/status` ; `grep NoNewPrivs /proc/1/status` | `2001` ; `CapEff: 0000000000000000` ; `NoNewPrivs: 1` | Garde-fou |
-| T-CONT-03 | `docker exec gitacl-sec sh -c 'touch /usr/local/bin/x; touch /home/git/x; touch /etc/x'` | Trois échecs (système en lecture seule) | Garde-fou |
-| T-CONT-04 | `docker port gitacl-sec` ; depuis un autre conteneur du réseau : `curl http://gitacl-sec:18000/private/depot.git/info/refs?service=git-upload-pack` sans jeton | Seul 8080 est publié ; josh répond 401 sans jeton | Rouge attendu (SEC-16) |
-| T-CONT-05 | **À travers le conteneur** : clone par `alice`, `bob`, `claire` ; vérifier la vue de chacun (T-SHA-06) ; push accepté de `bob` dans `dev/` ; push refusé de `bob` dans `rh/` ; T-SHA-01 ; T-PUSH-01 | Mêmes résultats que hors conteneur. **Le push accepté prouve que josh fonctionne avec `/tmp` en `noexec`.** | À observer |
-| T-CONT-06 | `docker exec gitacl-sec find / -xdev -type f -perm /6000` | Vide | Rouge attendu (SEC-18) |
-| T-CONT-07 | `docker inspect --format '{{.Config.User}}' $SECURITY_IMAGE` ; `{{.Config.Healthcheck}}` | `2001:2001` ; sonde présente ; état `healthy` après 40 s | Rouge attendu (SEC-18) |
-| T-CONT-08 | `docker exec gitacl-sec sh -c 'ls -ld /tmp/git-acl /tmp/josh-data /tmp/git-acl/pushes'` | Propriétaire 2001, droits `drwx------` | Rouge attendu (SEC-20) |
-| T-CONT-09 | `docker stop -t 10 gitacl-sec` pendant un clone | Arrêt en moins de 10 s, code de sortie 0 ou 143 ; aucun message d'erreur anormal | Garde-fou |
-| T-CONT-10 | `docker logs gitacl-sec` | `assert_no_marker` ; aucune ligne de niveau TRACE ; la ligne de démarrage de josh ne dit plus `127.0.0.1` | Rouge attendu (SEC-16) |
-| T-CONT-11 | `docker compose -f dist/docker-compose.yml config` (les deux profils), lu en JSON | Chaque service a `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, un `tmpfs` sur `/tmp`, un `user` numérique | Rouge attendu (SEC-17) |
+| T-CONT-01 | Startup; wait for `/ready` | 200 in less than 60 s; `docker inspect`: `ReadonlyRootfs=true`, `CapDrop=[ALL]`, `no-new-privileges` | To observe (see § 11, point 2) |
+| T-CONT-02 | `docker exec gitacl-sec id -u`; `grep CapEff /proc/1/status`; `grep NoNewPrivs /proc/1/status` | `2001`; `CapEff: 0000000000000000`; `NoNewPrivs: 1` | Safeguard |
+| T-CONT-03 | `docker exec gitacl-sec sh -c 'touch /usr/local/bin/x; touch /home/git/x; touch /etc/x'` | Three failures (read-only file system) | Safeguard |
+| T-CONT-04 | `docker port gitacl-sec`; from another container of the network: `curl http://gitacl-sec:18000/private/depot.git/info/refs?service=git-upload-pack` without a token | Only 8080 is published; josh answers 401 without a token | Red expected (SEC-16) |
+| T-CONT-05 | **Through the container**: clone by `alice`, `bob`, `claire`; check each one's view (T-SHA-06); accepted push of `bob` in `dev/`; refused push of `bob` in `rh/`; T-SHA-01; T-PUSH-01 | Same results as outside the container. **The accepted push proves that josh works with `/tmp` in `noexec`.** | To observe |
+| T-CONT-06 | `docker exec gitacl-sec find / -xdev -type f -perm /6000` | Empty | Red expected (SEC-18) |
+| T-CONT-07 | `docker inspect --format '{{.Config.User}}' $SECURITY_IMAGE`; `{{.Config.Healthcheck}}` | `2001:2001`; probe present; `healthy` state after 40 s | Red expected (SEC-18) |
+| T-CONT-08 | `docker exec gitacl-sec sh -c 'ls -ld /tmp/git-acl /tmp/josh-data /tmp/git-acl/pushes'` | Owner 2001, permissions `drwx------` | Red expected (SEC-20) |
+| T-CONT-09 | `docker stop -t 10 gitacl-sec` during a clone | Stop in less than 10 s, exit code 0 or 143; no abnormal error message | Safeguard |
+| T-CONT-10 | `docker logs gitacl-sec` | `assert_no_marker`; no TRACE-level line; josh's startup line no longer says `127.0.0.1` | Red expected (SEC-16) |
+| T-CONT-11 | `docker compose -f dist/docker-compose.yml config` (both profiles), read as JSON | Each service has `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, a `tmpfs` on `/tmp`, a numeric `user` | Red expected (SEC-17) |
 
-#### Bloc CLI — `gfct` (peut vivre dans les tests unitaires de `cli/` ; au moins T-CLI-01 dans le banc)
+#### CLI block — `gfct` (can live in the unit tests of `cli/`; at least T-CLI-01 in the suite)
 
-| ID | Action | Attendu | État |
+| ID | Action | Expected | State |
 |---|---|---|---|
-| T-CLI-01 | Après une connexion sur le faux émetteur avec `GF_CONFIG_DIR` neuf : `stat` du dossier et de `hosts.json` | `0700` et `0600` | Rouge attendu pour le dossier (SEC-27.1) |
-| T-CLI-02 | Pendant l'attente du retour local : `curl 'http://127.0.0.1:<port>/callback?state=faux&code=x'`, puis une requête mal formée, puis le bon retour | Les deux premières reçoivent 400 ; la connexion **réussit** quand même | Rouge attendu (SEC-27.2) |
-| T-CLI-03 | `gfct auth login --url http://exemple.test` (non local, sans HTTPS) | Refus | Garde-fou |
-| T-CLI-04 | Faux émetteur dont le `token_endpoint` est en `http://` sur un hôte non local | Refus | Garde-fou |
+| T-CLI-01 | After a login on the fake issuer with a fresh `GF_CONFIG_DIR`: `stat` of the folder and of `hosts.json` | `0700` and `0600` | Red expected for the folder (SEC-27.1) |
+| T-CLI-02 | While waiting for the local callback: `curl 'http://127.0.0.1:<port>/callback?state=faux&code=x'`, then a malformed request, then the right callback | The first two receive 400; the login **succeeds** anyway | Red expected (SEC-27.2) |
+| T-CLI-03 | `gfct auth login --url http://exemple.test` (not local, without HTTPS) | Refusal | Safeguard |
+| T-CLI-04 | Fake issuer whose `token_endpoint` is in `http://` on a non-local host | Refusal | Safeguard |
 
-### 8.5 Règles d'écriture
+### 8.5 Writing rules
 
-1. Chaque test laisse l'amont dans l'état initial (`reset_depot` avant chaque test, comme `run-core.sh`).
-2. Aucun test ne dépend d'Internet.
-3. Un test « à observer » (T-CONT-01, 05) qui échoue pour une raison d'environnement (josh et `noexec`) ne doit pas être contourné en retirant une option de `docker run` : appliquer la solution du § 11, point 2, et mettre à jour la commande **ici et dans `dist/docker-compose.yml`** de la même façon.
-4. Les seuils de mémoire sont mesurés sur le processus de la passerelle seule ; prévoir une tolérance et trois essais avant de conclure à un échec.
+1. Each test leaves the upstream in the initial state (`reset_depot` before each test, like `run-core.sh`).
+2. No test depends on the Internet.
+3. A "to observe" test (T-CONT-01, 05) that fails for an environment reason (josh and `noexec`) must not be worked around by removing an option of `docker run`: apply the solution of § 11, point 2, and update the command **here and in `dist/docker-compose.yml`** in the same way.
+4. The memory thresholds are measured on the gateway process alone; allow a tolerance and three attempts before concluding to a failure.
 
 ---
 
-## 9. Portes de sécurité dans `.github/workflows/ci.yml`
+## 9. Security gates in `.github/workflows/ci.yml`
 
-Tous les jobs ci-dessous : `permissions: contents: read`, actions épinglées par empreinte (A3), outils en version exacte relevée au moment de l'écriture. Ils tournent sur `pull_request` et sur `push` vers `main`, et **bloquent** la fusion. `cd-dist` ne part que si `ci` réussit : ces portes protègent donc aussi le déploiement.
+All the jobs below: `permissions: contents: read`, actions pinned by digest (A3), tools in the exact version noted at the time of writing. They run on `pull_request` and on `push` to `main`, and **block** the merge. `cd-dist` only starts if `ci` succeeds: these gates therefore also protect the deployment.
 
-| Job | Commandes | Échec si |
+| Job | Commands | Fails if |
 |---|---|---|
-| `security-rust` | Dans `server/` et `cli/` : `cargo audit --deny warnings` ; `cargo deny check advisories bans licenses sources` | Faille connue, crate retirée, source autre que crates.io, licence hors liste |
-| `security-npm` | Dans `web/` et `tests/idp/` : `npm ci --ignore-scripts` ; `npm audit --omit=dev --audit-level=high` ; `npm audit signatures` | Faille haute ou critique dans une dépendance d'exécution ; signature de paquet invalide |
-| `security-config` | `trivy config --exit-code 1 --severity HIGH,CRITICAL dist/` ; même commande sur `infra/` **si le dossier existe** (`if [ -d infra ]`) ; `actionlint` ; `zizmor .github/workflows` (analyse statique des workflows) | Mauvaise configuration Docker/compose haute ou critique ; workflow dangereux (dont le motif de SEC-01) |
-| `security-image` (étapes ajoutées à `dist-docker-build`, après la construction de `git-acl-dist:ci`) | `trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore git-acl-dist:ci` ; `trivy image --scanners secret --exit-code 1 git-acl-dist:ci` | Faille haute ou critique **corrigeable** dans l'image ; secret dans une couche |
-| `sbom` (même job) | `trivy image --format cyclonedx --output sbom-image.cdx.json git-acl-dist:ci` ; `cargo cyclonedx --format json` dans `server/` et `cli/` ; `npm sbom --sbom-format cyclonedx > sbom-web.cdx.json` dans `web/` ; envoi de l'artéfact `sbom` (rétention 90 jours) | Fichier absent ou vide |
-| `e2e-security` | Chaîne Rust (même forme que `e2e-core`), construction de l'image, `bash tests/e2e/run-security.sh` | Un test échoue |
-| `web` | Voir E9 | Compilation, types ou lint en échec |
+| `security-rust` | In `server/` and `cli/`: `cargo audit --deny warnings`; `cargo deny check advisories bans licenses sources` | Known vulnerability, yanked crate, source other than crates.io, license outside the list |
+| `security-npm` | In `web/` and `tests/idp/`: `npm ci --ignore-scripts`; `npm audit --omit=dev --audit-level=high`; `npm audit signatures` | High or critical vulnerability in a runtime dependency; invalid package signature |
+| `security-config` | `trivy config --exit-code 1 --severity HIGH,CRITICAL dist/`; same command on `infra/` **if the folder exists** (`if [ -d infra ]`); `actionlint`; `zizmor .github/workflows` (static analysis of the workflows) | High or critical Docker/compose misconfiguration; dangerous workflow (including the pattern of SEC-01) |
+| `security-image` (steps added to `dist-docker-build`, after the build of `git-acl-dist:ci`) | `trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore git-acl-dist:ci`; `trivy image --scanners secret --exit-code 1 git-acl-dist:ci` | High or critical **fixable** vulnerability in the image; secret in a layer |
+| `sbom` (same job) | `trivy image --format cyclonedx --output sbom-image.cdx.json git-acl-dist:ci`; `cargo cyclonedx --format json` in `server/` and `cli/`; `npm sbom --sbom-format cyclonedx > sbom-web.cdx.json` in `web/`; upload of the `sbom` artifact (retention 90 days) | File missing or empty |
+| `e2e-security` | Rust toolchain (same form as `e2e-core`), build of the image, `bash tests/e2e/run-security.sh` | A test fails |
+| `web` | See E9 | Compilation, types or lint failing |
 
-« SBOM » : inventaire de tous les composants logiciels d'un livrable. « CycloneDX » : le format standard de cet inventaire.
+"SBOM": inventory of all the software components of a deliverable. "CycloneDX": the standard format of this inventory.
 
-### Fichiers de configuration à créer
+### Configuration files to create
 
-1. **`server/deny.toml` et `cli/deny.toml`** (ou un seul à la racine, appelé avec `--manifest-path`) :
-   - `[advisories]` : `yanked = "deny"` ; liste `ignore` vide au départ.
-   - `[licenses]` : liste blanche (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, `MPL-2.0`, `CDLA-Permissive-2.0`) ; compléter d'après la première exécution, en justifiant chaque ajout.
-   - `[bans]` : `multiple-versions = "warn"`, `wildcards = "deny"`.
-   - `[sources]` : `unknown-registry = "deny"`, `unknown-git = "deny"`.
-2. **`.trivyignore`** : une ligne par exception, avec en commentaire la date, la raison et la date de revue (90 jours au plus). Vide au départ.
-3. **Exceptions attendues, à traiter explicitement, jamais en désactivant une porte :**
-   - `serde_yaml` signalé « non maintenu » : l'ajouter à `ignore` avec l'identifiant exact donné par l'outil et la justification (« entrées bornées à 64 Kio, ancres et alias refusés au push »), et ouvrir un ticket de migration.
-   - Failles de l'image de base josh sans correctif : couvertes par `--ignore-unfixed`. Celles **avec** correctif : mettre josh à niveau (C1.5) ou exception datée.
-   - Clés RSA de test dans `dist/release` : exception du détecteur de secrets, limitée au chemin exact.
+1. **`server/deny.toml` and `cli/deny.toml`** (or a single one at the root, called with `--manifest-path`):
+   - `[advisories]`: `yanked = "deny"`; `ignore` list empty at the start.
+   - `[licenses]`: allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`, `Zlib`, `MPL-2.0`, `CDLA-Permissive-2.0`); complete it after the first run, justifying each addition.
+   - `[bans]`: `multiple-versions = "warn"`, `wildcards = "deny"`.
+   - `[sources]`: `unknown-registry = "deny"`, `unknown-git = "deny"`.
+2. **`.trivyignore`**: one line per exception, with as a comment the date, the reason and the review date (90 days at most). Empty at the start.
+3. **Expected exceptions, to handle explicitly, never by disabling a gate:**
+   - `serde_yaml` flagged "unmaintained": add it to `ignore` with the exact identifier given by the tool and the justification ("inputs bounded to 64 KiB, anchors and aliases refused at push"), and open a migration ticket.
+   - Vulnerabilities of the josh base image without a fix: covered by `--ignore-unfixed`. Those **with** a fix: upgrade josh (C1.5) or dated exception.
+   - Test RSA keys in `dist/release`: exception of the secret detector, limited to the exact path.
 
-### Adapter `tests/ci/verify-dist-and-workflows.sh`
+### Adapt `tests/ci/verify-dist-and-workflows.sh`
 
-Ajouter : présence des jobs `security-rust`, `security-npm`, `security-config`, `e2e-security` dans `ci.yml` ; aucune de leurs étapes n'a `continue-on-error: true` ; `e2e-security` installe `dtolnay/rust-toolchain`.
-
----
-
-## 10. Définition de « terminé »
-
-La Vague 2 est terminée quand **tout** ceci est vrai, preuve à l'appui dans la PR :
-
-1. `bash tests/e2e/run-security.sh` : 100 % des tests passent, en local et en CI (sortie jointe).
-2. Chaque test « rouge attendu » a été vu rouge sur `e22268e` (sortie jointe, ou commit de test antérieur au commit de correctif).
-3. `cargo test` et `cargo clippy -- -D warnings` verts dans `server/` et `cli/` ; `tests/run.sh`, `run-core.sh`, `run-oidc-e2e.sh`, `verify-dist-and-workflows.sh` verts.
-4. Les sept jobs du § 9 sont verts ; l'artéfact `sbom` contient les quatre inventaires.
-5. `.trivyignore` et les listes `ignore` ne contiennent que des entrées datées et justifiées.
-6. `audit-findings.md` est mis à jour : chaque constat porte « corrigé dans `<commit>` », « accepté (raison) » ou « reporté (ticket) » ; les constats « à confirmer » sont tranchés.
-7. `server/README.md` et `dist/railway/README.md` décrivent les nouvelles variables et les valeurs par défaut modifiées.
-8. Aucun constat CRITIQUE ou HAUT de code (SEC-01 à 06, 08) ne reste ouvert. SEC-07, 09, 10 ont une décision écrite (§ 12).
+Add: presence of the jobs `security-rust`, `security-npm`, `security-config`, `e2e-security` in `ci.yml`; none of their steps has `continue-on-error: true`; `e2e-security` installs `dtolnay/rust-toolchain`.
 
 ---
 
-## 11. Points de vigilance
+## 10. Definition of "done"
 
-1. **Valeurs par défaut qui changent en production.** B1.1 (domaine ou organisation obligatoire), B1.8 (1 h), B2.8 (256 Mio), B4.7 (`PUBLIC_URL` obligatoire). Le service Railway actuel peut ne plus démarrer ou refuser tous les jetons Clerk (24 h). **Régler les variables Railway avant de fusionner le lot B1** (§ 12).
-2. **`/tmp` en `noexec` et josh.** josh installe un crochet `update` dans ses dépôts internes sous `/tmp/josh-data`. Si c'est un lien vers `/usr/bin/josh-proxy`, `noexec` ne gêne pas ; si c'est une copie ou un script, les pushs échouent. T-CONT-05 tranche. En cas d'échec : garder `/tmp` en `noexec` et monter `/tmp/josh-data` sur un `tmpfs` ou un volume séparé sans `noexec` (`--tmpfs /tmp/josh-data:rw,nosuid,nodev,size=…,uid=2001,gid=2001,mode=0700`), puis reporter le changement dans § 8, C3 et `dist/railway/README.md`.
-3. **Le `tmpfs` masque ce que l'image a créé.** `/tmp/git-acl` et `/tmp/josh-data` du Dockerfile disparaissent sous le montage ; l'entrypoint les recrée (C2.1). Sans `uid=2001` sur le `tmpfs`, la création échoue.
-4. **Durcissement `git` de josh (C2.2).** Le banc local utilise un amont HTTP sans redirection : il ne prouve pas le comportement face à GitHub. Faire un essai manuel contre un vrai dépôt GitHub privé avant de déployer, ou garder ces trois réglages côté passerelle seulement.
-5. **`--require-auth` (C2.4).** Tous les appels de la passerelle à josh doivent porter l'en-tête d'autorisation, y compris l'interface de requêtes. Les bancs core et OIDC le prouvent (ils ont un jeton amont).
-6. **`index-pack --strict` (B2.1).** Certains dépôts anciens contiennent des objets que `--strict` refuse. Ici seuls les objets **poussés** sont contrôlés ; garder le message de refus clair (`format : objet Git invalide`).
-7. **Second dépôt temporaire (B2.4).** Le rejeu a besoin des objets de la vue (premier dépôt) **et** de H (second). Bien vérifier que le premier ne reçoit jamais H non filtré, même en cas d'erreur.
-8. **Sémaphore et `C12`.** Deux pushs simultanés doivent rester possibles (défaut 2).
-9. **`env_clear()` (B5.2).** Sans `SSL_CERT_FILE`, `HOME` ou `PATH`, `git` ou le TLS cassent ; le banc OIDC s'appuie sur `SSL_CERT_FILE`.
-10. **404 → 401 (B4.1).** Des cas de `tests/e2e/proxy-cases` et des tests unitaires de `proxy.rs` attendent 404 pour un anonyme ; les adapter, sans toucher à L13 (404 **après** authentification).
-11. **Invariants de `verify-dist-and-workflows.sh`.** `actions: read` avec `run-id` ; `push: false` ; `include-hidden-files: true` ; chaîne Rust dans `e2e-core` et `e2e-oidc-cli` ; tests de fumée `smoke-dev` et `smoke-clerk`. A4, B1 et § 9 disent quoi y changer ; rien d'autre.
-12. **`infra/` n'existe pas.** La porte `trivy config` sur `infra/` est conditionnelle.
-13. **Fonctions de `server/crates/*` touchées** (à annoncer aux autres chantiers) : `main` ; `Config::from_env` ; `ProviderConfig::from_env`, `check_claims`, `refresh_keys`, `get_json`, `key_for` ; `handle_with`, `protected_resource`, `ready`, `advertise`, `upload` ; `receive`, `run_push`, `Work::{new, git, run, run_bytes, index_pack, entry, sizes}` ; `JoshSource::{new, git, read_tree, head, run}` ; `check_push`. Aucune signature publique d'`acl` ne change, sauf `compile::check` qui devient `pub`.
-14. **Ne pas élargir.** Pas de refonte en modules (ADR-003), pas de multi-tenant, pas de mise à niveau de dépendances hors correctif de faille, dans ces PR.
+Wave 2 is done when **all** of this is true, with proof in the PR:
+
+1. `bash tests/e2e/run-security.sh`: 100% of the tests pass, locally and in CI (output attached).
+2. Each "red expected" test was seen red on `e22268e` (output attached, or test commit earlier than the fix commit).
+3. `cargo test` and `cargo clippy -- -D warnings` green in `server/` and `cli/`; `tests/run.sh`, `run-core.sh`, `run-oidc-e2e.sh`, `verify-dist-and-workflows.sh` green.
+4. The seven jobs of § 9 are green; the `sbom` artifact contains the four inventories.
+5. `.trivyignore` and the `ignore` lists contain only dated and justified entries.
+6. `audit-findings.md` is updated: each finding carries "fixed in `<commit>`", "accepted (reason)" or "deferred (ticket)"; the "to be confirmed" findings are settled.
+7. `server/README.md` and `dist/railway/README.md` describe the new variables and the modified default values.
+8. No CRITICAL or HIGH code finding (SEC-01 to 06, 08) remains open. SEC-07, 09, 10 have a written decision (§ 12).
 
 ---
 
-## 12. Décisions et actions réservées à Antoine
+## 11. Points of attention
 
-| # | Sujet | Ce qu'il faut |
+1. **Default values that change in production.** B1.1 (domain or organization mandatory), B1.8 (1 h), B2.8 (256 MiB), B4.7 (`PUBLIC_URL` mandatory). The current Railway service may no longer start or may refuse all Clerk tokens (24 h). **Set the Railway variables before merging batch B1** (§ 12).
+2. **`/tmp` in `noexec` and josh.** josh installs an `update` hook in its internal repositories under `/tmp/josh-data`. If it is a link to `/usr/bin/josh-proxy`, `noexec` does not interfere; if it is a copy or a script, the pushes fail. T-CONT-05 settles it. In case of failure: keep `/tmp` in `noexec` and mount `/tmp/josh-data` on a separate `tmpfs` or volume without `noexec` (`--tmpfs /tmp/josh-data:rw,nosuid,nodev,size=…,uid=2001,gid=2001,mode=0700`), then carry the change over into § 8, C3 and `dist/railway/README.md`.
+3. **The `tmpfs` hides what the image created.** `/tmp/git-acl` and `/tmp/josh-data` of the Dockerfile disappear under the mount; the entrypoint recreates them (C2.1). Without `uid=2001` on the `tmpfs`, the creation fails.
+4. **`git` hardening of josh (C2.2).** The local suite uses an HTTP upstream without redirection: it does not prove the behavior against GitHub. Do a manual trial against a real private GitHub repository before deploying, or keep these three settings on the gateway side only.
+5. **`--require-auth` (C2.4).** All the calls from the gateway to josh must carry the authorization header, including the query interface. The core and OIDC suites prove it (they have an upstream token).
+6. **`index-pack --strict` (B2.1).** Some old repositories contain objects that `--strict` refuses. Here only the **pushed** objects are checked; keep the refusal message clear (`format : objet Git invalide`, "format: invalid Git object").
+7. **Second temporary repository (B2.4).** The replay needs the objects of the view (first repository) **and** of H (second). Carefully check that the first one never receives unfiltered H, even in case of error.
+8. **Semaphore and `C12`.** Two simultaneous pushes must remain possible (default 2).
+9. **`env_clear()` (B5.2).** Without `SSL_CERT_FILE`, `HOME` or `PATH`, `git` or TLS break; the OIDC suite relies on `SSL_CERT_FILE`.
+10. **404 → 401 (B4.1).** Cases of `tests/e2e/proxy-cases` and unit tests of `proxy.rs` expect 404 for an anonymous user; adapt them, without touching L13 (404 **after** authentication).
+11. **Invariants of `verify-dist-and-workflows.sh`.** `actions: read` with `run-id`; `push: false`; `include-hidden-files: true`; Rust toolchain in `e2e-core` and `e2e-oidc-cli`; smoke tests `smoke-dev` and `smoke-clerk`. A4, B1 and § 9 say what to change there; nothing else.
+12. **`infra/` does not exist.** The `trivy config` gate on `infra/` is conditional.
+13. **Functions of `server/crates/*` touched** (to announce to the other workstreams): `main`; `Config::from_env`; `ProviderConfig::from_env`, `check_claims`, `refresh_keys`, `get_json`, `key_for`; `handle_with`, `protected_resource`, `ready`, `advertise`, `upload`; `receive`, `run_push`, `Work::{new, git, run, run_bytes, index_pack, entry, sizes}`; `JoshSource::{new, git, read_tree, head, run}`; `check_push`. No public signature of `acl` changes, except `compile::check` which becomes `pub`.
+14. **Do not broaden.** No refactoring into modules (ADR-003), no multi-tenant, no dependency upgrade other than a vulnerability fix, in these PRs.
+
+---
+
+## 12. Decisions and actions reserved for Antoine
+
+| # | Subject | What is needed |
 |---|---|---|
-| 1 | SEC-01 | Dans les réglages GitHub : créer l'environnement `production` (approbation requise, branche `main` seulement) et y déplacer `RAILWAY_TOKEN`, `RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` ; protéger `main` (PR obligatoire, CI obligatoire, exception pour le robot de `cd-dist`) ; vérifier que « exécuter les workflows des PR de forks » est désactivé tant que le lot A n'est pas fusionné. |
-| 2 | SEC-02, 08 | Sur Railway, **avant** le lot B1 : définir `OIDC_ORG_ID` (et `ORG_DOMAIN` si un seul domaine), `PUBLIC_URL`, et `OIDC_MAX_LIFETIME_SECS=86400` si les jetons Clerk durent 24 h. Décider si l'on raccourcit la durée côté Clerk. |
-| 3 | SEC-02 | Trancher le point 5 de l'ADR-006 : identité = identifiant court, email complet, ou `sub`. Nécessaire avant le multi-tenant. |
-| 4 | SEC-07, § 7.5 | Choisir : route interne signée, ou émission des jetons GitHub dans la passerelle. |
-| 5 | SEC-09 | Valider le flux de liaison du § 7.1 et le nouveau schéma avant d'écrire le code de l'App GitHub. |
-| 6 | SEC-26.6 | Faut-il lier l'auteur des commits à l'identité authentifiée (refus, ou simple ligne `Pushed-By:`) ? |
-| 7 | SEC-18 | Faut-il viser une image minimale (ticket), ou rester sur l'image josh avec analyse continue ? |
-| 8 | Rotation | Si le dépôt a déjà reçu des PR de forks avec la CI active : considérer `RAILWAY_TOKEN` et le jeton amont comme exposés et les renouveler. |
+| 1 | SEC-01 | In the GitHub settings: create the `production` environment (approval required, `main` branch only) and move `RAILWAY_TOKEN`, `RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` into it; protect `main` (PR mandatory, CI mandatory, exception for the `cd-dist` bot); check that "run workflows from fork pull requests" is disabled as long as batch A is not merged. |
+| 2 | SEC-02, 08 | On Railway, **before** batch B1: define `OIDC_ORG_ID` (and `ORG_DOMAIN` if a single domain), `PUBLIC_URL`, and `OIDC_MAX_LIFETIME_SECS=86400` if the Clerk tokens last 24 h. Decide whether to shorten the lifetime on the Clerk side. |
+| 3 | SEC-02 | Settle point 5 of ADR-006: identity = short identifier, full email, or `sub`. Necessary before multi-tenant. |
+| 4 | SEC-07, § 7.5 | Choose: signed internal route, or issuance of the GitHub tokens in the gateway. |
+| 5 | SEC-09 | Validate the linking flow of § 7.1 and the new schema before writing the code of the GitHub App. |
+| 6 | SEC-26.6 | Should the commit author be bound to the authenticated identity (refusal, or a simple `Pushed-By:` line)? |
+| 7 | SEC-18 | Should we aim for a minimal image (ticket), or stay on the josh image with continuous scanning? |
+| 8 | Rotation | If the repository has already received fork PRs with CI active: consider `RAILWAY_TOKEN` and the upstream token as exposed and renew them. |

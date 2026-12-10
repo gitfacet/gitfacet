@@ -1,29 +1,29 @@
 ## Why
 
-La passe 2 découpe la passerelle en un cœur et des modules injectables ([ADR-003](../../../docs/adr/ADR-003-architecture-modulaire.md), [ADR-007](../../../docs/adr/ADR-007-pipeline-multi-locataire.md)) pour préparer le SaaS multi-locataire, et corrige trois défauts observés : le dépôt interne de josh-proxy sature au-delà de 32 paquets sous charge d'écriture (#16), tout refus d'écriture de l'amont conseille à tort `git pull --rebase` (#23), et le catalogue de scénarios décrit mal la variante « sans `@all` » (#17). Plan de référence : `docs/design/saas-multitenant-blueprint.md`, partie 1 (lot A).
+Pass 2 splits the gateway into a core and pluggable modules ([ADR-003](../../../docs/adr/ADR-003-architecture-modulaire.md), [ADR-007](../../../docs/adr/ADR-007-pipeline-multi-locataire.md)) to prepare the multi-tenant SaaS, and fixes three observed defects: josh-proxy's internal repository saturates beyond 32 packs under write load (#16), every write refusal from the upstream wrongly advises `git pull --rebase` (#23), and the scenario catalog poorly describes the "without `@all`" variant (#17). Reference plan: `docs/design/saas-multitenant-blueprint.md`, part 1 (batch A).
 
 ## What Changes
 
-- **Découpage (#22)** : `gitacl-core` (types, interfaces, cache des règles, entretien des paquets, lancement sûr de `git`), bibliothèque `gitacl_gateway` et binaire `git-acl-gateway`, six modules (`tenant-single`, `identity-dev`, `identity-oidc`, `upstream-github`, `upstream-local-git`, `policy-josh`). Nouvelle variable `UPSTREAM_BACKEND`.
-- **Identité à deux champs** : `person` (nom des fichiers de droits) et `external_subject` (`sub` en OIDC) ; nouvelle variable `OIDC_USER_CLAIM` ; l'identité est vérifiée avant la recherche du dépôt.
-- **Entretien des paquets (#16)** : la passerelle regroupe elle-même les paquets du dépôt interne de josh (seuils 20 et 28) ; la boucle shell de `dist/entrypoint.sh` disparaît ; `GITACL_JOSH_DIR` remplace `GITACL_JOSH_LOCAL_DIR` (encore lu).
-- **Refus de l'amont (#23)** : quatre explications fixes selon la cause, toujours sous le code `amont`.
-- **Catalogue (#17)** : formulation de la variante « sans `@all` » corrigée ; la fixture `examples/company-repo/` passe dans `server/crates/acl/tests/fixtures/`.
+- **Split (#22)**: `gitacl-core` (types, interfaces, rules cache, pack maintenance, safe launching of `git`), `gitacl_gateway` library and `git-acl-gateway` binary, six modules (`tenant-single`, `identity-dev`, `identity-oidc`, `upstream-github`, `upstream-local-git`, `policy-josh`). New variable `UPSTREAM_BACKEND`.
+- **Two-field identity**: `person` (name in the permission files) and `external_subject` (`sub` in OIDC); new variable `OIDC_USER_CLAIM`; the identity is checked before looking up the repository.
+- **Pack maintenance (#16)**: the gateway itself repacks the packs of josh's internal repository (thresholds 20 and 28); the shell loop in `dist/entrypoint.sh` goes away; `GITACL_JOSH_DIR` replaces `GITACL_JOSH_LOCAL_DIR` (still read).
+- **Upstream refusal (#23)**: four fixed explanations depending on the cause, always under the `amont` code.
+- **Catalog (#17)**: wording of the "without `@all`" variant fixed; the `examples/company-repo/` fixture moves to `server/crates/acl/tests/fixtures/`.
 
 ## Capabilities
 
 ### New Capabilities
 
-Aucune.
+None.
 
 ### Modified Capabilities
 
-- `controle-push` : refus du dépôt amont classé par cause.
-- `identite` : interface à deux champs, `OIDC_USER_CLAIM`, ordre identification puis dépôt, origine de la découverte.
-- `image-deployable` : entretien des paquets par la passerelle (seuils, exclusion des pushs seulement, josh externe), variables facultatives.
+- `controle-push`: upstream repository refusal classified by cause.
+- `identite`: two-field interface, `OIDC_USER_CLAIM`, identification-then-repository order, origin of the discovery.
+- `image-deployable`: pack maintenance by the gateway (thresholds, exclusion of pushes only, external josh), optional variables.
 
 ## Impact
 
-- Code : `server/` (nouveaux crates), `dist/entrypoint.sh`, `dist/assemble.sh`, bancs `tests/e2e/` (`UPSTREAM_BACKEND=local-git`, nouveau `run-endurance.sh`), `.github/workflows/ci.yml` (jobs `e2e-endurance` et `e2e-multitenant`).
-- Aucun changement pour `cli/` ni `web/`.
-- Durcissement de sécurité (PR #32) inchangé.
+- Code: `server/` (new crates), `dist/entrypoint.sh`, `dist/assemble.sh`, `tests/e2e/` suites (`UPSTREAM_BACKEND=local-git`, new `run-endurance.sh`), `.github/workflows/ci.yml` (`e2e-endurance` and `e2e-multitenant` jobs).
+- No change for `cli/` or `web/`.
+- Security hardening (PR #32) unchanged.

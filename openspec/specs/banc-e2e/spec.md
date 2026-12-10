@@ -1,72 +1,72 @@
-# banc-e2e — spécification
+# banc-e2e — specification
 
-> **Spécification canonique** (source de vérité). Nouvelle capacité, écrite le 9 décembre 2026 d'après [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md) (catalogue des 72 scénarios du module `core`) et [`tests/e2e/README.md`](../../../tests/e2e/README.md) (banc existant). Décisions : [ADR-004](../../../docs/adr/ADR-004-packaging-docker-railway.md) (séparation banc / Railway) et [ADR-005](../../../docs/adr/ADR-005-authentification-duale.md) (fournisseur `dev`). État : le banc existant (`tests/e2e/scenarios/`, scénarios 01 à 20) couvre la lecture et le refus global du push ; les 72 scénarios du catalogue sont à brancher, push compris.
+> **Canonical specification** (source of truth). New capability, written on December 9, 2026 from [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md) (catalog of the 72 scenarios of the `core` module) and [`tests/e2e/README.md`](../../../tests/e2e/README.md) (existing suite). Decisions: [ADR-004](../../../docs/adr/ADR-004-packaging-docker-railway.md) (separation of test suite / Railway) and [ADR-005](../../../docs/adr/ADR-005-authentification-duale.md) (`dev` provider). Status: the existing suite (`tests/e2e/scenarios/`, scenarios 01 to 20) covers reading and the global push refusal; the 72 scenarios of the catalog are to be wired up, push included.
 
 ## Purpose
 
-Vérifier la passerelle complète en boîte noire, avec de vrais clients `git`, sans aucune dépendance extérieure : ni fournisseur d'identité réel, ni GitHub, ni réseau. Le banc est la preuve qu'une identité ne voit et ne modifie que ce que ses droits permettent, sans fuite.
+Check the complete gateway as a black box, with real `git` clients, without any external dependency: no real identity provider, no GitHub, no network. The suite is the proof that an identity only sees and modifies what its permissions allow, without leaks.
 
-Termes : le **banc** est l'ensemble de conteneurs lancé par `tests/e2e/run.sh`. **Hermétique** veut dire que tout ce dont il a besoin tourne dans ses propres conteneurs, détruits à la fin. L'**amont** est le dépôt Git complet que la passerelle protège ; dans le banc, c'est un serveur Git local en conteneur. Le **double oracle** est le fait de vérifier chaque scénario des deux côtés, chez le client et dans l'amont. **Railway** est l'hébergeur du déploiement réel.
+Terms: the **suite** is the set of containers launched by `tests/e2e/run.sh`. **Hermetic** means that everything it needs runs in its own containers, destroyed at the end. The **upstream** is the complete Git repository that the gateway protects; in the suite, it is a local Git server in a container. The **double oracle** is the fact of checking each scenario on both sides, on the client and in the upstream. **Railway** is the host of the real deployment.
 
 ## Requirements
 
-### Requirement: Banc hermétique
-Le banc SHALL faire tourner, dans un projet Docker isolé : un dépôt amont local (serveur Git en conteneur, compte de service), josh-proxy durci, et la passerelle compilée depuis `server/`. Seule la passerelle MUST être joignable depuis le poste, sur `127.0.0.1`. Le banc MUST NOT dépendre d'un service extérieur (fournisseur d'identité, GitHub, registre privé) pour s'exécuter, hors téléchargement des images de base épinglées. Tout ce qu'il démarre MUST être détruit à la fin.
+### Requirement: Hermetic suite
+The suite SHALL run, in an isolated Docker project: a local upstream repository (Git server in a container, service account), hardened josh-proxy, and the gateway built from `server/`. Only the gateway MUST be reachable from the workstation, on `127.0.0.1`. The suite MUST NOT depend on an external service (identity provider, GitHub, private registry) to run, apart from downloading the pinned base images. Everything it starts MUST be destroyed at the end.
 
-#### Scenario: banc sans réseau extérieur
-- **GIVEN** un poste avec Docker et les images de base déjà présentes, sans accès à GitHub ni au fournisseur d'identité
-- **WHEN** on lance `tests/e2e/run.sh`
-- **THEN** les scénarios s'exécutent et leur résultat ne dépend pas de ces services
+#### Scenario: suite without external network
+- **GIVEN** a workstation with Docker and the base images already present, without access to GitHub or to the identity provider
+- **WHEN** `tests/e2e/run.sh` is launched
+- **THEN** the scenarios run and their result does not depend on these services
 
-### Requirement: Identité du banc par le fournisseur dev
-Les scénarios du module `core` SHALL tourner avec `IDENTITY_PROVIDER=dev` : chaque requête porte `Authorization: Basic <user>:<user>`, et l'identité est le nom d'utilisateur (capacité `identite`). La vérification des jetons OIDC MUST être testée à part, devant un fournisseur d'identité simulé (`tests/idp/`), pour que le banc `core` reste indépendant de toute configuration OIDC.
+### Requirement: Suite identity through the dev provider
+The scenarios of the `core` module SHALL run with `IDENTITY_PROVIDER=dev`: each request carries `Authorization: Basic <user>:<user>`, and the identity is the user name (`identite` capability). OIDC token verification MUST be tested separately, in front of a mock identity provider (`tests/idp/`), so that the `core` suite stays independent of any OIDC configuration.
 
-#### Scenario: identité choisie par le scénario
-- **WHEN** un scénario lance `git clone http://bob:bob@127.0.0.1:<port>/private/depot.git`
-- **THEN** la passerelle traite la requête avec l'identité `bob`
+#### Scenario: identity chosen by the scenario
+- **WHEN** a scenario runs `git clone http://bob:bob@127.0.0.1:<port>/private/depot.git`
+- **THEN** the gateway processes the request with the identity `bob`
 
-### Requirement: Séparation du banc et du déploiement Railway
-Le banc et le déploiement Railway SHALL utiliser le même code de passerelle, mais jamais la même configuration : le banc tourne en `dev` devant un amont local ; Railway tourne en `oidc` devant le vrai dépôt GitHub, avec l'image privée construite depuis `dist/Dockerfile` (capacité `image-deployable`). Aucune variable `OIDC_*`, aucun jeton GitHub et aucun secret de Railway MUST NOT figurer dans `tests/`.
+### Requirement: Separation of the suite and the Railway deployment
+The suite and the Railway deployment SHALL use the same gateway code, but never the same configuration: the suite runs in `dev` in front of a local upstream; Railway runs in `oidc` in front of the real GitHub repository, with the private image built from `dist/Dockerfile` (`image-deployable` capability). No `OIDC_*` variable, no GitHub token and no Railway secret MUST NOT appear in `tests/`.
 
-#### Scenario: aucun secret réel dans le banc
-- **WHEN** on cherche dans `tests/` un jeton GitHub, un secret de client OAuth ou une variable de Railway
-- **THEN** on n'en trouve aucun
+#### Scenario: no real secret in the suite
+- **WHEN** one searches `tests/` for a GitHub token, an OAuth client secret or a Railway variable
+- **THEN** none is found
 
-### Requirement: Jeu de données de référence
-Les scénarios du catalogue SHALL partir d'un même dépôt initial, décrit dans `tests/e2e/SCENARIOS.md` §2 (super-admins `antoine` et `etienne`, groupes `@dev`, `@rh`, `@rh-directors`, `@managers`, `@all` intégré ; arborescence `/`, `company-brain/`, `dev/`, `dev/archives/`, `rh/`, `rh/direction/`, `rh/archives/confidentiel/`, `users/alice/`, `users/bob/`, `juridique/` ; variante sans `@all` à la racine pour L03, L08 et A05), au format décrit par la capacité `format-permissions` (granularité dossier, pas d'agent). L'amont SHALL être remis à cet état entre deux scénarios qui écrivent.
+### Requirement: Reference data set
+The catalog scenarios SHALL start from the same initial repository, described in `tests/e2e/SCENARIOS.md` §2 (super-admins `antoine` and `etienne`, groups `@dev`, `@rh`, `@rh-directors`, `@managers`, built-in `@all`; tree `/`, `company-brain/`, `dev/`, `dev/archives/`, `rh/`, `rh/direction/`, `rh/archives/confidentiel/`, `users/alice/`, `users/bob/`, `juridique/`; variant without `@all` at the root for L03, L08 and A05), in the format described by the `format-permissions` capability (folder granularity, no agent). The upstream SHALL be reset to this state between two scenarios that write.
 
-#### Scenario: remise à zéro entre deux scénarios d'écriture
-- **GIVEN** le scénario A04 vient d'ajouter un fichier dans `dev/`
-- **WHEN** le scénario A05 démarre
-- **THEN** l'amont est à nouveau à l'état initial du jeu de données
+#### Scenario: reset between two write scenarios
+- **GIVEN** scenario A04 has just added a file in `dev/`
+- **WHEN** scenario A05 starts
+- **THEN** the upstream is back to the initial state of the data set
 
 ### Requirement: Double oracle
-Chaque scénario SHALL vérifier le résultat des deux côtés. Côté client : code de retour de `git` ; en cas de refus, le code HTTP (401, 403, 404, 503) ou la ligne `remote: git-acl: refusé : <chemin> : <code> : <explication>` ; après un clone ou un fetch, la liste exacte des fichiers, et l'absence de tout objet, nom ou contenu interdit dans `git rev-list --all --objects` et `git log --all` ; après un push accepté, aucune divergence au fetch suivant. Côté amont : en cas de refus, tête strictement inchangée et aucune branche créée ; en cas d'acceptation, tête avancée des seuls commits attendus, seule la branche `main`, historique linéaire ; dans tous les cas, identifiants d'arbre (`git rev-parse main:<dossier>`) des dossiers cachés ou non concernés strictement inchangés.
+Each scenario SHALL check the result on both sides. Client side: `git` exit code; on refusal, the HTTP code (401, 403, 404, 503) or the line `remote: git-acl: refusé : <path> : <code> : <explanation>`; after a clone or a fetch, the exact list of files, and the absence of any forbidden object, name or content in `git rev-list --all --objects` and `git log --all`; after an accepted push, no divergence on the next fetch. Upstream side: on refusal, head strictly unchanged and no branch created; on acceptance, head advanced by the expected commits only, only the `main` branch, linear history; in all cases, tree identifiers (`git rev-parse main:<folder>`) of hidden or unaffected folders strictly unchanged.
 
-#### Scenario: refus sans fuite
-- **GIVEN** bob n'a aucun droit sur `rh/`
-- **WHEN** bob pousse un fichier dans `rh/`
-- **THEN** le client voit un refus de code `non-autorise` qui ne cite que le chemin poussé, et la tête de l'amont n'a pas bougé
+#### Scenario: refusal without leak
+- **GIVEN** bob has no right on `rh/`
+- **WHEN** bob pushes a file into `rh/`
+- **THEN** the client sees a refusal with code `non-autorise` that only quotes the pushed path, and the upstream head has not moved
 
-### Requirement: Catalogue des 72 scénarios
-Le banc SHALL couvrir le catalogue de `tests/e2e/SCENARIOS.md` §3, du plus simple au plus complexe : lecture et visibilité (L01–L14), ajout (A01–A16), suppression (S01–S11), modification (M01–M14), collisions et chemins cachés (C01–C12), déplacements, protocole Git et dynamique des droits (X01–X15). Chaque scénario SHALL porter un statut de suivi (à faire, partiellement couvert, couvert) et MUST être relié à l'exigence qu'il vérifie dans les spécifications canoniques.
+### Requirement: Catalog of the 72 scenarios
+The suite SHALL cover the catalog of `tests/e2e/SCENARIOS.md` §3, from the simplest to the most complex: reading and visibility (L01–L14), addition (A01–A16), deletion (S01–S11), modification (M01–M14), collisions and hidden paths (C01–C12), moves, Git protocol and permission dynamics (X01–X15). Each scenario SHALL carry a tracking status (to do, partially covered, covered) and MUST be linked to the requirement it checks in the canonical specifications.
 
-#### Scenario: suivi d'un scénario
-- **WHEN** on ouvre l'entrée S07 du catalogue
-- **THEN** elle indique son statut et l'exigence vérifiée (suppression d'un dossier visible qui contient un sous-dossier caché, capacité `controle-push`)
+#### Scenario: tracking of a scenario
+- **WHEN** one opens the S07 entry of the catalog
+- **THEN** it indicates its status and the checked requirement (deletion of a visible folder that contains a hidden subfolder, `controle-push` capability)
 
-### Requirement: Classes de résultats et code de sortie
-Chaque vérification SHALL être classée **DOIT TENIR** (une promesse de la spécification : un échec fait échouer le banc), **OBSERVATION** (comportement constaté, consigné avec sa valeur) ou **ÉCART SPEC** (différence connue avec la spécification, consignée telle quelle, jamais masquée, sans faire échouer le banc). Le banc MUST sortir avec 0 si tout ce qui doit tenir tient, 1 sinon, 3 si l'environnement ne démarre pas.
+### Requirement: Result classes and exit code
+Each check SHALL be classified **DOIT TENIR** (MUST HOLD: a promise of the specification; a failure makes the suite fail), **OBSERVATION** (observed behavior, recorded with its value) or **ÉCART SPEC** (SPEC GAP: known difference with the specification, recorded as is, never hidden, without making the suite fail). The suite MUST exit with 0 if everything that must hold holds, 1 otherwise, 3 if the environment does not start.
 
-#### Scenario: écart connu
-- **GIVEN** le push n'est pas encore construit et répond 403
-- **WHEN** le banc lance un scénario d'ajout accepté par la spécification
-- **THEN** le résultat est consigné en ÉCART SPEC tant que la fonction n'est pas livrée, puis en DOIT TENIR une fois livrée
+#### Scenario: known gap
+- **GIVEN** the push is not built yet and answers 403
+- **WHEN** the suite runs an addition scenario accepted by the specification
+- **THEN** the result is recorded as ÉCART SPEC as long as the feature is not delivered, then as DOIT TENIR once delivered
 
-### Requirement: Exécution en intégration continue
-Le banc SHALL être lancé en intégration continue (GitHub Actions, `.github/workflows/`) à chaque demande de fusion qui touche `server/` ou `tests/`, sans secret. Deux bancs MUST pouvoir tourner en même temps sur la même machine (`GITACL_E2E_PROJECT=<nom>`).
+### Requirement: Running in continuous integration
+The suite SHALL be run in continuous integration (GitHub Actions, `.github/workflows/`) on every pull request that touches `server/` or `tests/`, without secrets. Two suites MUST be able to run at the same time on the same machine (`GITACL_E2E_PROJECT=<name>`).
 
-#### Scenario: demande de fusion qui casse une règle
-- **GIVEN** une modification de `server/` qui sert un fichier caché à `bob`
-- **WHEN** l'intégration continue lance le banc
-- **THEN** le banc sort avec 1 et la demande de fusion est marquée en échec
+#### Scenario: pull request that breaks a rule
+- **GIVEN** a modification of `server/` that serves a hidden file to `bob`
+- **WHEN** continuous integration runs the suite
+- **THEN** the suite exits with 1 and the pull request is marked as failed

@@ -1,90 +1,90 @@
-# Plan directeur : cœur modulaire, multi-locataire et plateforme SaaS GitFacet
+# Master plan: modular core, multi-tenant and GitFacet SaaS platform
 
-**Statut :** conception validée pour la vague 2, 9 décembre 2026. Ce document ne change aucun code. Il fige les interfaces que les trois lots de [`opus-work-packages.md`](opus-work-packages.md) mettent en œuvre.
+**Status:** design validated for wave 2, December 9, 2026. This document changes no code. It freezes the interfaces that the three packages of [`opus-work-packages.md`](opus-work-packages.md) implement.
 
-**Issues couvertes :** #15 (pool de josh et résolution du locataire), #16 (entretien des fichiers de paquet), #17 (catalogue de scénarios), #22 (découpage en modules), #23 (refus de l'amont). L'issue #13 (déploiement continu du SaaS) n'est couverte que pour la topologie Railway (§3.6).
+**Issues covered:** #15 (josh pool and tenant resolution), #16 (maintenance of the pack files), #17 (scenario catalog), #22 (split into modules), #23 (upstream refusal). Issue #13 (continuous deployment of the SaaS) is covered only for the Railway topology (§3.6).
 
-**Il révise** [`docs/architecture-modules.md`](../architecture-modules.md) et [ADR-003](../adr/ADR-003-architecture-modulaire.md) sur quatre points, listés au §1.
+**It revises** [`docs/architecture-modules.md`](../architecture-modules.md) and [ADR-003](../adr/ADR-003-architecture-modulaire.md) on four points, listed in §1.
 
-## 0. Vocabulaire
+## 0. Vocabulary
 
-| Terme | Sens |
+| Term | Meaning |
 |---|---|
-| Passerelle | Le serveur Rust qui reçoit `git clone` / `git push`, applique les droits et relaie vers josh |
-| josh | `josh-proxy`, le serveur qui calcule une vue filtrée d'un dépôt Git et la sert |
-| Amont | Le dépôt Git complet (GitHub en production, serveur local dans les bancs) |
-| Locataire | Le couple « espace de travail + dépôt » servi par une requête |
-| Espace de travail (`workspace`) | Une organisation Clerk cliente. Identifiant : `default` en mono-locataire, un UUID en SaaS |
-| Plan de contrôle | L'application web `web/` : base Postgres, GitHub App, interface |
-| Fournisseur d'identité | Le service qui prouve qui est l'utilisateur (Clerk, via le protocole OIDC) |
-| Jeton d'identité | Le jeton signé émis par le fournisseur d'identité, que `gfct` passe à `git` comme mot de passe |
-| Jeton d'installation | Jeton GitHub d'une heure, limité à un dépôt, que la GitHub App obtient pour écrire dans l'amont |
-| Fichier de paquet | Fichier `.pack` de Git. Le dépôt interne de josh en gagne un par clone et deux par push, et casse au-delà de 32 |
-| Regroupement | `git repack` : fusionner les fichiers de paquet |
-| Image OSS | Image Docker mono-locataire (`dist/Dockerfile`), binaire `git-acl-gateway` |
-| Image SaaS | Image Docker multi-locataire (`dist/Dockerfile.saas`), binaire `gitfacet-saas` |
+| Gateway | The Rust server that receives `git clone` / `git push`, applies the permissions and relays to josh |
+| josh | `josh-proxy`, the server that computes a filtered view of a Git repository and serves it |
+| Upstream | The complete Git repository (GitHub in production, local server in the suites) |
+| Tenant | The pair "workspace + repository" served by a request |
+| Workspace (`workspace`) | A customer Clerk organization. Identifier: `default` in single-tenant, a UUID in SaaS |
+| Control plane | The `web/` web application: Postgres database, GitHub App, interface |
+| Identity provider | The service that proves who the user is (Clerk, through the OIDC protocol) |
+| Identity token | The signed token issued by the identity provider, which `gfct` passes to `git` as a password |
+| Installation token | One-hour GitHub token, limited to one repository, that the GitHub App obtains to write into the upstream |
+| Pack file | Git `.pack` file. josh's internal repository gains one per clone and two per push, and breaks beyond 32 |
+| Repack | `git repack`: merge the pack files |
+| OSS image | Single-tenant Docker image (`dist/Dockerfile`), binary `git-acl-gateway` |
+| SaaS image | Multi-tenant Docker image (`dist/Dockerfile.saas`), binary `gitfacet-saas` |
 
-## 1. Décisions structurantes
+## 1. Structuring decisions
 
-| N° | Décision | Raison |
+| No. | Decision | Reason |
 |---|---|---|
-| D1 | **L'identité passe avant le locataire.** Ordre : validation du chemin → identité → locataire → josh → droits. `IdentityProvider::identify` ne reçoit plus le locataire. | `POST /api/internal/repo-token` exige l'identifiant Clerk de l'utilisateur. Une requête sans jeton valide ne doit rien apprendre sur l'existence d'un dépôt. |
-| D2 | **`TenantResolver::resolve(target, identity)` rend le locataire et l'accès amont ensemble** (`Resolution`). `UpstreamBackend` n'est plus un paramètre du cœur : il est composé à l'intérieur de `tenant-single`. | En SaaS, le locataire et le jeton viennent du même appel HTTP. Deux interfaces séparées obligeraient à partager un cache caché entre elles. |
-| D3 | **Nouvelle interface `JoshRuntime`** : « donne-moi un josh prêt pour ce locataire ». Deux implémentations : `StaticJosh` (un josh fixe, image OSS et bancs) et `JoshPool` (un josh par espace de travail, image SaaS). | Le cœur ne doit pas savoir si josh est unique ou multiple. |
-| D4 | **`PolicyStore` reçoit une session de dépôt** (`RepoSession` : locataire + accès amont + josh) et gagne `exact_renames_at` et `all_paths_at`, oubliés dans `architecture-modules.md`. | Sans session, `JoshSource` ne peut pas savoir quel josh ni quel jeton utiliser. |
-| D5 | **Deux binaires, un seul cœur.** `git-acl-gateway` (OSS) et `gitfacet-saas` (SaaS) appellent la même fonction `gitacl_gateway::serve`. Les fonctionnalités Cargo retirent les modules inutiles de chaque image. | Aucun `#[cfg]` dans le relais. Le lot B possède son propre fichier d'assemblage. |
-| D6 | **Le SaaS a deux services Railway** (`gateway` et `web`) plus Postgres. La passerelle n'accède ni à Postgres ni à la clé privée de la GitHub App : elle demande un jeton à `web` par le réseau privé. | Écart assumé avec #13 (« un seul service »). La clé la plus sensible reste dans un seul service. |
-| D7 | **L'adresse publique est le nom GitHub** : `https://git.gitfacet.com/<owner>/<repo>.git`. La clé de recherche est `workspace_repos.github_repo` (unique, en minuscules). `workspaces.slug` ne sert plus dans les adresses. | Contexte validé. Le commentaire de `0001_workspaces.sql` sur le `slug` est caduc. |
-| D8 | **Réponse `404` unique** pour « dépôt inconnu », « dépôt d'une autre organisation » et « dépôt désactivé », après authentification. | Même comportement que GitHub pour un dépôt privé. `git` affiche « repository not found ». |
-| D9 | **L'image OSS garde en vague 2 son josh unique lancé par `entrypoint.sh`**. La passerelle l'entretient par `GITACL_JOSH_DIR`. `JoshPool` (défaut `JOSH_POOL_MAX_WORKERS=1`) équipe l'image SaaS. La bascule de l'image OSS sur `JoshPool` est une étape d'intégration après fusion des lots A et B (§3.7). | Les lots A et B restent indépendants : aucun fichier partagé, aucun test de A ne dépend du code de B. |
-| D10 | **Lier une installation GitHub exige deux preuves** : l'utilisateur est administrateur de l'organisation Clerk, et il est propriétaire du compte GitHub (compte personnel) ou administrateur de l'organisation GitHub. | Sans la seconde preuve, un simple administrateur d'un dépôt pourrait capter les dépôts ajoutés plus tard à l'installation (§4.3.4). |
-| D11 | **Le refus de l'amont garde le code client `amont`** mais prend quatre explications fixes selon la cause. La cause exacte va au journal. | #23, sans casser les scénarios R5, C12, X15 qui cherchent `refusé : refs/heads/main : amont`. |
-| D12 | **Les migrations SQL tournent au démarrage du conteneur `web`**, sous verrou Postgres, et restent lançables à la main. | Aucune dépendance à une fonction propre à Railway. |
+| D1 | **Identity comes before the tenant.** Order: path validation → identity → tenant → josh → permissions. `IdentityProvider::identify` no longer receives the tenant. | `POST /api/internal/repo-token` requires the user's Clerk identifier. A request without a valid token must learn nothing about the existence of a repository. |
+| D2 | **`TenantResolver::resolve(target, identity)` returns the tenant and the upstream access together** (`Resolution`). `UpstreamBackend` is no longer a parameter of the core: it is composed inside `tenant-single`. | In SaaS, the tenant and the token come from the same HTTP call. Two separate interfaces would force sharing a hidden cache between them. |
+| D3 | **New `JoshRuntime` interface**: "give me a josh ready for this tenant". Two implementations: `StaticJosh` (a fixed josh, OSS image and suites) and `JoshPool` (one josh per workspace, SaaS image). | The core must not know whether josh is single or multiple. |
+| D4 | **`PolicyStore` receives a repository session** (`RepoSession`: tenant + upstream access + josh) and gains `exact_renames_at` and `all_paths_at`, forgotten in `architecture-modules.md`. | Without a session, `JoshSource` cannot know which josh nor which token to use. |
+| D5 | **Two binaries, a single core.** `git-acl-gateway` (OSS) and `gitfacet-saas` (SaaS) call the same function `gitacl_gateway::serve`. The Cargo features remove the unneeded modules from each image. | No `#[cfg]` in the relay. Package B owns its own assembly file. |
+| D6 | **The SaaS has two Railway services** (`gateway` and `web`) plus Postgres. The gateway accesses neither Postgres nor the private key of the GitHub App: it requests a token from `web` over the private network. | Accepted deviation from #13 ("a single service"). The most sensitive key stays in a single service. |
+| D7 | **The public address is the GitHub name**: `https://git.gitfacet.com/<owner>/<repo>.git`. The lookup key is `workspace_repos.github_repo` (unique, lowercase). `workspaces.slug` is no longer used in the addresses. | Validated context. The comment of `0001_workspaces.sql` on the `slug` is obsolete. |
+| D8 | **Single `404` response** for "unknown repository", "repository of another organization" and "disabled repository", after authentication. | Same behavior as GitHub for a private repository. `git` displays "repository not found". |
+| D9 | **The OSS image keeps in wave 2 its single josh launched by `entrypoint.sh`**. The gateway maintains it through `GITACL_JOSH_DIR`. `JoshPool` (default `JOSH_POOL_MAX_WORKERS=1`) equips the SaaS image. Switching the OSS image to `JoshPool` is an integration step after merging packages A and B (§3.7). | Packages A and B stay independent: no shared file, no test of A depends on the code of B. |
+| D10 | **Linking a GitHub installation requires two proofs**: the user is an administrator of the Clerk organization, and they own the GitHub account (personal account) or are an administrator of the GitHub organization. | Without the second proof, a mere administrator of a repository could capture the repositories added later to the installation (§4.3.4). |
+| D11 | **The upstream refusal keeps the client code `amont`** but takes four fixed explanations depending on the cause. The exact cause goes to the log. | #23, without breaking scenarios R5, C12, X15 which look for `refusé : refs/heads/main : amont`. |
+| D12 | **The SQL migrations run at the startup of the `web` container**, under a Postgres lock, and can still be launched by hand. | No dependency on a Railway-specific feature. |
 
-Révisions d'ADR-003 : D1, D2, D3, D4. Le lot A les consigne dans une nouvelle `docs/adr/ADR-007-pipeline-multi-locataire.md`.
+Revisions of ADR-003: D1, D2, D3, D4. Package A records them in a new `docs/adr/ADR-007-pipeline-multi-locataire.md`.
 
 ---
 
-## 2. Partie 1 — Cœur : durcissement et découpage (#16, #17, #22, #23)
+## 2. Part 1 — Core: hardening and split (#16, #17, #22, #23)
 
-### 2.1 Espace de travail Cargo
+### 2.1 Cargo workspace
 
 ```text
 server/
   Cargo.toml                    members = ["crates/*", "modules/*"]
   Cargo.lock
   crates/
-    acl/                        paquet `acl`               (inchangé, plus le classement du §2.8)
-    core/                       paquet `gitacl-core`       (bibliothèque `gitacl_core`)
-    gateway/                    paquet `git-acl-gateway`   (bibliothèque `gitacl_gateway` + binaire `git-acl-gateway`)
-    saas/                       paquet `gitfacet-saas`     (binaire `gitfacet-saas`)            ← lot B
+    acl/                        package `acl`               (unchanged, plus the classification of §2.8)
+    core/                       package `gitacl-core`       (library `gitacl_core`)
+    gateway/                    package `git-acl-gateway`   (library `gitacl_gateway` + binary `git-acl-gateway`)
+    saas/                       package `gitfacet-saas`     (binary `gitfacet-saas`)            ← package B
   modules/
-    identity-dev/               paquet `gitacl-identity-dev`
-    identity-oidc/              paquet `gitacl-identity-oidc`
-    tenant-single/              paquet `gitacl-tenant-single`
-    upstream-github/            paquet `gitacl-upstream-github`
-    upstream-local-git/         paquet `gitacl-upstream-local-git`
-    policy-josh/                paquet `gitacl-policy-josh`
-    tenant-saas/                paquet `gitacl-tenant-saas`                                     ← lot B
-    josh-pool/                  paquet `gitacl-josh-pool`                                       ← lot B
+    identity-dev/               package `gitacl-identity-dev`
+    identity-oidc/              package `gitacl-identity-oidc`
+    tenant-single/              package `gitacl-tenant-single`
+    upstream-github/            package `gitacl-upstream-github`
+    upstream-local-git/         package `gitacl-upstream-local-git`
+    policy-josh/                package `gitacl-policy-josh`
+    tenant-saas/                package `gitacl-tenant-saas`                                     ← package B
+    josh-pool/                  package `gitacl-josh-pool`                                       ← package B
 ```
 
-Le paquet du cœur ne peut pas s'appeler `core` : ce nom est celui de la bibliothèque de base de Rust.
+The core package cannot be called `core`: that name is the one of Rust's base library.
 
-**Règles de dépendance** (vérifiées par `cargo tree`, voir les critères du lot A) :
+**Dependency rules** (checked by `cargo tree`, see the criteria of package A):
 
-| Paquet | Dépend de | Ne dépend jamais de |
+| Package | Depends on | Never depends on |
 |---|---|---|
-| `acl` | rien du dépôt | tout le reste |
-| `gitacl-core` | `acl` | tout module, `axum`, `jsonwebtoken` |
-| chaque module | `gitacl-core` (et `acl` si besoin) | un autre module, `git-acl-gateway` |
-| `git-acl-gateway` (bibliothèque) | `gitacl-core`, `acl` | tout module |
-| `git-acl-gateway` (binaire) | la bibliothèque + modules OSS | `gitacl-tenant-saas`, `gitacl-josh-pool` |
-| `gitfacet-saas` | bibliothèque `gitacl_gateway`, `gitacl-identity-oidc`, `gitacl-policy-josh`, `gitacl-tenant-saas`, `gitacl-josh-pool` | `gitacl-tenant-single`, `gitacl-upstream-*` |
+| `acl` | nothing from the repository | everything else |
+| `gitacl-core` | `acl` | any module, `axum`, `jsonwebtoken` |
+| each module | `gitacl-core` (and `acl` if needed) | another module, `git-acl-gateway` |
+| `git-acl-gateway` (library) | `gitacl-core`, `acl` | any module |
+| `git-acl-gateway` (binary) | the library + OSS modules | `gitacl-tenant-saas`, `gitacl-josh-pool` |
+| `gitfacet-saas` | library `gitacl_gateway`, `gitacl-identity-oidc`, `gitacl-policy-josh`, `gitacl-tenant-saas`, `gitacl-josh-pool` | `gitacl-tenant-single`, `gitacl-upstream-*` |
 
-Seule exception à « un module ne dépend pas d'un autre » : aucune. `tenant-single` reçoit son `UpstreamBackend` en paramètre générique.
+Only exception to "a module does not depend on another": none. `tenant-single` receives its `UpstreamBackend` as a generic parameter.
 
-**Fonctionnalités Cargo de `git-acl-gateway`** (`server/crates/gateway/Cargo.toml`) :
+**Cargo features of `git-acl-gateway`** (`server/crates/gateway/Cargo.toml`):
 
 ```toml
 [features]
@@ -103,15 +103,15 @@ path = "src/main.rs"
 required-features = ["tenant-single", "policy-josh"]
 ```
 
-- `main.rs` porte `compile_error!` si aucune fonctionnalité `identity-*` ou aucune `upstream-*` n'est active.
-- Image OSS de production possible sans le module de test : `--no-default-features --features tenant-single,policy-josh,identity-oidc,upstream-github`. `dist/Dockerfile` garde les fonctionnalités par défaut en vague 2 (les contrôles de `tests/ci/verify-dist-and-workflows.sh` lancent l'image en `IDENTITY_PROVIDER=dev`).
-- Demander au démarrage un module absent du binaire arrête le processus avec `module absent de cette image : <nom>`.
+- `main.rs` carries `compile_error!` if no `identity-*` feature or no `upstream-*` feature is active.
+- Production OSS image possible without the test module: `--no-default-features --features tenant-single,policy-josh,identity-oidc,upstream-github`. `dist/Dockerfile` keeps the default features in wave 2 (the checks of `tests/ci/verify-dist-and-workflows.sh` launch the image with `IDENTITY_PROVIDER=dev`).
+- Requesting at startup a module absent from the binary stops the process with `module absent de cette image : <nom>` ("module absent from this image: <name>").
 
-**Fonctionnalités Cargo de `gitfacet-saas`** (`server/crates/saas/Cargo.toml`) :
+**Cargo features of `gitfacet-saas`** (`server/crates/saas/Cargo.toml`):
 
 ```toml
 [dependencies]
-git-acl-gateway = { path = "../gateway", default-features = false }   # bibliothèque seule
+git-acl-gateway = { path = "../gateway", default-features = false }   # library only
 gitacl-core = { path = "../core" }
 gitacl-identity-oidc = { path = "../../modules/identity-oidc" }
 gitacl-policy-josh   = { path = "../../modules/policy-josh" }
@@ -121,93 +121,93 @@ gitacl-identity-dev  = { path = "../../modules/identity-dev", optional = true }
 
 [features]
 default = []
-identity-dev = ["dep:gitacl-identity-dev"]   # banc hermétique seulement, jamais en production
+identity-dev = ["dep:gitacl-identity-dev"]   # hermetic suite only, never in production
 ```
 
-**Commandes de construction :**
+**Build commands:**
 
-| Image | Commande |
+| Image | Command |
 |---|---|
 | OSS | `cargo build --release --locked -p git-acl-gateway` |
 | SaaS | `cargo build --release --locked -p gitfacet-saas` |
-| SaaS de banc | `cargo build --release --locked -p gitfacet-saas --features identity-dev` |
+| Suite SaaS | `cargo build --release --locked -p gitfacet-saas --features identity-dev` |
 
-### 2.2 Types et interfaces de `gitacl-core`
+### 2.2 Types and interfaces of `gitacl-core`
 
-Style inchangé : méthodes qui rendent `impl Future + Send`, pas d'objet dynamique pour les interfaces, assemblage par types génériques.
+Unchanged style: methods that return `impl Future + Send`, no dynamic object for the interfaces, assembly through generic types.
 
 ```rust
 use std::{future::Future, path::Path, sync::{atomic::AtomicU8, Arc}};
 
 // ---------------------------------------------------------------- types
 
-/// Chemin de dépôt déjà validé (§2.3). Seul constructeur : `RepoPath::parse`.
+/// Already validated repository path (§2.3). Only constructor: `RepoPath::parse`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RepoPath(String);
 impl RepoPath {
-    /// `raw` = partie du chemin HTTP entre le premier `/` et `.git`, non décodée.
+    /// `raw` = part of the HTTP path between the first `/` and `.git`, not decoded.
     pub fn parse(raw: &str) -> Option<RepoPath>;
     pub fn as_str(&self) -> &str;
     pub fn segments(&self) -> impl Iterator<Item = &str>;
 }
 
-/// Ce que la passerelle sait de la requête avant toute décision.
+/// What the gateway knows about the request before any decision.
 pub struct RequestTarget<'a> {
-    pub host: &'a str,            // en-tête Host, pour le journal seulement
-    pub repo_path: &'a RepoPath,  // ex. "acme/company-brain"
+    pub host: &'a str,            // Host header, for the log only
+    pub repo_path: &'a RepoPath,  // e.g. "acme/company-brain"
 }
 
-/// Identité prouvée par le fournisseur d'identité.
+/// Identity proven by the identity provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedIdentity {
-    /// Identifiant utilisé dans les fichiers de droits. `^[a-z0-9][a-z0-9._-]*$`, sans préfixe `agent-`.
+    /// Identifier used in the permission files. `^[a-z0-9][a-z0-9._-]*$`, without the `agent-` prefix.
     pub person: String,
-    /// Identifiant brut du sujet chez le fournisseur (revendication `sub`). Clerk : `user_…`.
-    /// Non vide, 255 octets au plus, sans caractère de contrôle. Jamais utilisé dans les droits.
+    /// Raw identifier of the subject at the provider (`sub` claim). Clerk: `user_…`.
+    /// Non-empty, 255 bytes at most, without control characters. Never used in the permissions.
     pub external_subject: String,
 }
 
 pub enum Verdict {
     Person(AuthenticatedIdentity),
-    Refused(String),      // → 401 + WWW-Authenticate ; motif au journal seulement
-    Unavailable(String),  // → 503 sans WWW-Authenticate
+    Refused(String),      // → 401 + WWW-Authenticate; reason in the log only
+    Unavailable(String),  // → 503 without WWW-Authenticate
 }
 
-/// Le dépôt servi.
+/// The served repository.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TenantContext {
-    /// Identifiant de l'espace de travail. `^[a-z0-9][a-z0-9-]{0,63}$`.
-    /// "default" en mono-locataire, UUID en SaaS. Clé de cache et nom de dossier.
+    /// Identifier of the workspace. `^[a-z0-9][a-z0-9-]{0,63}$`.
+    /// "default" in single-tenant, UUID in SaaS. Cache key and folder name.
     pub id: String,
-    /// Chemin du dépôt chez josh et dans l'amont, sans ".git". En SaaS : "owner/repo" en minuscules.
+    /// Path of the repository at josh and in the upstream, without ".git". In SaaS: "owner/repo" in lowercase.
     pub repo: String,
-    /// Seule branche servie. Validée par `valid_branch`.
+    /// Only branch served. Validated by `valid_branch`.
     pub branch: String,
 }
 impl TenantContext {
-    /// Clé de tous les caches du cœur : "<id>\u{0}<repo>".
+    /// Key of all the core's caches: "<id>\u{0}<repo>".
     pub fn cache_key(&self) -> RepoKey;
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RepoKey(Arc<str>);
 
-/// Accès préparé à l'amont, opaque pour le cœur.
+/// Prepared access to the upstream, opaque to the core.
 #[derive(Clone)]
 pub struct UpstreamAccess {
-    /// Valeur complète de l'en-tête `Authorization` que josh enverra à l'amont. `None` = sans authentification.
+    /// Full value of the `Authorization` header that josh will send to the upstream. `None` = without authentication.
     pub authorization: Option<String>,
 }
-// `Debug` écrit à la main : n'affiche jamais la valeur, seulement `authorization: <présent|absent>`.
+// `Debug` written by hand: never displays the value, only `authorization: <present|absent>`.
 
 pub struct Resolution { pub tenant: TenantContext, pub upstream: UpstreamAccess }
 
 pub enum TenantError {
-    Unknown,              // → 404 uniforme (§2.4)
-    Unavailable(String),  // → 503 ; motif au journal seulement
+    Unknown,              // → uniform 404 (§2.4)
+    Unavailable(String),  // → 503; reason in the log only
 }
 
-/// Document de découverte RFC 9728 (/.well-known/oauth-protected-resource) :
-/// il dit au client `gfct` où se connecter.
+/// RFC 9728 discovery document (/.well-known/oauth-protected-resource):
+/// it tells the `gfct` client where to log in.
 pub struct ProtectedResourceMetadata {
     pub resource: String,
     pub authorization_servers: Vec<String>,
@@ -216,20 +216,20 @@ pub struct ProtectedResourceMetadata {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JoshOp { Read /* clone, fetch, lecture des règles */, Write /* push */ }
+pub enum JoshOp { Read /* clone, fetch, reading the rules */, Write /* push */ }
 
 pub enum JoshError {
     Busy,                 // → 503 + Retry-After: 5
     Unavailable(String),  // → 503
 }
 
-/// Bail sur un josh prêt. Tant qu'il vit : pas d'arrêt du processus, pas de suppression
-/// de son dossier, et (pour `Write`) pas de regroupement des paquets.
+/// Lease on a ready josh. As long as it lives: no stop of the process, no deletion
+/// of its folder, and (for `Write`) no repack of the packs.
 pub struct JoshLease {
-    pub base_url: String,             // ex. "http://127.0.0.1:18003", sans "/" final
-    /// État du durcissement de CE processus josh (inconnu, vérifié, dangereux). Ancien `App.josh`.
+    pub base_url: String,             // e.g. "http://127.0.0.1:18003", without trailing "/"
+    /// Hardening state of THIS josh process (unknown, verified, dangerous). Former `App.josh`.
     pub hardening: Arc<AtomicU8>,
-    // privé : garde d'opération (§2.7) et fonction de libération appelée à la destruction.
+    // private: operation guard (§2.7) and release function called on drop.
 }
 impl JoshLease {
     pub fn new(base_url: String, hardening: Arc<AtomicU8>) -> Self;
@@ -237,7 +237,7 @@ impl JoshLease {
     pub fn on_release(self, f: Box<dyn FnOnce() + Send + Sync>) -> Self;
 }
 
-/// Tout ce qu'il faut pour parler d'un dépôt à josh pendant une requête.
+/// Everything needed to talk to josh about a repository during a request.
 pub struct RepoSession {
     pub tenant: TenantContext,
     pub upstream: UpstreamAccess,
@@ -250,33 +250,33 @@ impl RepoSession {
 }
 
 pub struct RightsLogEntry { pub filtered: String, pub original: String, pub parents: Vec<String> }
-pub struct CommitRenames { /* déplacé tel quel depuis acl_store.rs */ }
+pub struct CommitRenames { /* moved as is from acl_store.rs */ }
 
 // ----------------------------------------------------------- interfaces
 
 pub trait IdentityProvider: Send + Sync {
-    /// Nom écrit dans le journal ("dev", "oidc").
+    /// Name written in the log ("dev", "oidc").
     fn name(&self) -> &'static str;
-    /// Seule question posée : qui a fait cette requête ?
+    /// Only question asked: who made this request?
     fn identify(&self, basic_user: &str, secret: &str) -> impl Future<Output = Verdict> + Send;
-    /// Utilisé par /ready (clés publiques chargées, etc.).
+    /// Used by /ready (public keys loaded, etc.).
     fn is_ready(&self) -> impl Future<Output = bool> + Send;
-    /// `public_origin` = origine publique de la passerelle ("https://git.gitfacet.com").
-    /// `None` → 404 (cas de "dev").
+    /// `public_origin` = public origin of the gateway ("https://git.gitfacet.com").
+    /// `None` → 404 (case of "dev").
     fn discovery(&self, public_origin: &str) -> Option<ProtectedResourceMetadata>;
 }
 
 pub trait TenantResolver: Send + Sync {
-    /// Nom écrit dans le journal ("single", "saas").
+    /// Name written in the log ("single", "saas").
     fn name(&self) -> &'static str;
-    /// Appelée APRÈS l'identification. Rend le dépôt et l'accès amont, ou `Unknown`
-    /// si le dépôt n'existe pas ou si cette identité n'y a pas droit (indistinguables).
+    /// Called AFTER identification. Returns the repository and the upstream access, or `Unknown`
+    /// if the repository does not exist or if this identity has no right to it (indistinguishable).
     fn resolve(&self, target: &RequestTarget<'_>, identity: &AuthenticatedIdentity)
         -> impl Future<Output = Result<Resolution, TenantError>> + Send;
-    /// L'amont a refusé l'accès (401 ou 403) avec l'accès fourni : oublier tout jeton en cache.
+    /// The upstream refused access (401 or 403) with the provided access: forget any cached token.
     fn upstream_denied(&self, tenant: &TenantContext) -> impl Future<Output = ()> + Send;
-    /// Pour /ready. `Ok(Some(r))` : un dépôt fixe à sonder (mono-locataire).
-    /// `Ok(None)` : pas de dépôt fixe, la source des locataires répond (SaaS).
+    /// For /ready. `Ok(Some(r))`: a fixed repository to probe (single-tenant).
+    /// `Ok(None)`: no fixed repository, the tenant source answers (SaaS).
     fn probe(&self) -> impl Future<Output = Result<Option<Resolution>, TenantError>> + Send;
 }
 
@@ -290,14 +290,14 @@ pub trait JoshRuntime: Send + Sync {
     fn name(&self) -> &'static str;  // "static", "pool"
     fn lease(&self, tenant: &TenantContext, op: JoshOp)
         -> impl Future<Output = Result<JoshLease, JoshError>> + Send;
-    /// Pour /ready, sans démarrer de processus.
+    /// For /ready, without starting a process.
     fn is_ready(&self) -> impl Future<Output = bool> + Send;
-    /// Arrêt propre de tout ce que l'implémentation a lancé.
+    /// Clean stop of everything the implementation launched.
     fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
 
-/// Ancien `RulesSource`, avec la session de dépôt en premier paramètre.
-/// Les cinq dernières méthodes gardent leurs implémentations par défaut actuelles.
+/// Former `RulesSource`, with the repository session as first parameter.
+/// The last five methods keep their current default implementations.
 pub trait PolicyStore: Send + Sync {
     fn head(&self, s: &RepoSession)
         -> impl Future<Output = anyhow::Result<String>> + Send;
@@ -316,19 +316,19 @@ pub trait PolicyStore: Send + Sync {
 }
 ```
 
-**`AclStore<P: PolicyStore>`** déménage dans `gitacl-core` avec `Bounded`, `RulesError`, `ViewError`. Trois changements :
+**`AclStore<P: PolicyStore>`** moves into `gitacl-core` with `Bounded`, `RulesError`, `ViewError`. Three changes:
 
-1. Chaque méthode publique (`head`, `rules_at`, `view_at`, `rights_files_at`, `all_paths_at`) prend `&RepoSession` en premier paramètre.
-2. Chaque cache (`by_head`, `by_tree`, `views`, `histories`, `states`, `chains`) reçoit `RepoKey` en tête de clé. Les tailles maximales restent globales.
-3. Le verrou de chargement unique (`loading`) devient un verrou par `RepoKey` (table bornée à 1024 entrées) : un dépôt lent ne bloque plus les autres.
+1. Each public method (`head`, `rules_at`, `view_at`, `rights_files_at`, `all_paths_at`) takes `&RepoSession` as first parameter.
+2. Each cache (`by_head`, `by_tree`, `views`, `histories`, `states`, `chains`) receives `RepoKey` at the head of the key. The maximum sizes stay global.
+3. The single loading lock (`loading`) becomes a lock per `RepoKey` (table bounded to 1024 entries): a slow repository no longer blocks the others.
 
-**Bibliothèque `gitacl_gateway`** (`server/crates/gateway/src/lib.rs`) :
+**`gitacl_gateway` library** (`server/crates/gateway/src/lib.rs`):
 
 ```rust
 pub struct GatewayConfig {
-    pub listen: std::net::SocketAddr,     // GITACL_LISTEN, sinon PORT, sinon 0.0.0.0:8080
+    pub listen: std::net::SocketAddr,     // GITACL_LISTEN, otherwise PORT, otherwise 0.0.0.0:8080
     pub state_dir: std::path::PathBuf,    // GITACL_STATE_DIR
-    pub public_url: Option<String>,       // PUBLIC_URL (origine publique, sans "/" final)
+    pub public_url: Option<String>,       // PUBLIC_URL (public origin, without trailing "/")
     pub max_file_bytes: u64,              // GITACL_MAX_FILE_BYTES
     pub max_push_bytes: u64,              // GITACL_MAX_PUSH_BYTES
 }
@@ -343,22 +343,22 @@ pub struct Gateway<T, I, P, J> {
     pub http: reqwest::Client,
 }
 
-/// Écoute, sert, s'arrête proprement sur SIGINT et SIGTERM, puis appelle `josh.shutdown()`.
+/// Listens, serves, stops cleanly on SIGINT and SIGTERM, then calls `josh.shutdown()`.
 pub async fn serve<T, I, P, J>(gw: Gateway<T, I, P, J>) -> anyhow::Result<()>
 where T: TenantResolver + 'static, I: IdentityProvider + 'static,
       P: PolicyStore + 'static, J: JoshRuntime + 'static;
 
-/// Un josh fixe, joint par GITACL_JOSH_URL. Entretien des paquets si GITACL_JOSH_DIR est défini (§2.7).
+/// A fixed josh, reached through GITACL_JOSH_URL. Pack maintenance if GITACL_JOSH_DIR is defined (§2.7).
 pub struct StaticJosh { /* … */ }
 impl StaticJosh { pub fn from_env(maintenance: Arc<PackMaintenance>) -> anyhow::Result<Self>; }
 impl JoshRuntime for StaticJosh { /* … */ }
 ```
 
-`proxy.rs`, `push.rs`, `pktline.rs` restent dans `gateway`. `App<S>` devient `Gateway<T, I, P, J>`. Le cache `announced` reçoit `RepoKey` en tête de clé.
+`proxy.rs`, `push.rs`, `pktline.rs` stay in `gateway`. `App<S>` becomes `Gateway<T, I, P, J>`. The `announced` cache receives `RepoKey` at the head of the key.
 
-**Constructeurs des modules** (contrat du lot A, consommé par le lot B) :
+**Module constructors** (contract of package A, consumed by package B):
 
-| Module | Type public | Constructeur |
+| Module | Public type | Constructor |
 |---|---|---|
 | `gitacl-identity-dev` | `Dev` | `Dev::new() -> Dev` |
 | `gitacl-identity-oidc` | `Oidc`, `OidcConfig` | `Oidc::from_env() -> anyhow::Result<Oidc>` |
@@ -367,450 +367,450 @@ impl JoshRuntime for StaticJosh { /* … */ }
 | `gitacl-upstream-local-git` | `LocalGit` | `LocalGit::from_env() -> anyhow::Result<Self>` |
 | `gitacl-policy-josh` | `JoshPolicy` | `JoshPolicy::new(state_dir: PathBuf, http: reqwest::Client) -> Self` |
 
-`main.rs` de `git-acl-gateway` reste le seul endroit qui choisit les modules de l'image OSS, avec deux `enum` de délégation : `AnyIdentity { Dev, Oidc }` et `AnyUpstream { Github, LocalGit }`.
+`main.rs` of `git-acl-gateway` stays the only place that chooses the modules of the OSS image, with two delegation `enum`s: `AnyIdentity { Dev, Oidc }` and `AnyUpstream { Github, LocalGit }`.
 
-### 2.3 Validation du chemin (première étape, avant tout appel)
+### 2.3 Path validation (first step, before any call)
 
-Le chemin HTTP brut, **non décodé**, doit avoir la forme `/<repo_path>.git<suffixe>`.
+The raw HTTP path, **not decoded**, must have the form `/<repo_path>.git<suffix>`.
 
-| Élément | Règle |
+| Element | Rule |
 |---|---|
-| Suffixe | exactement `/info/refs`, `/git-upload-pack` ou `/git-receive-pack` |
-| `repo_path` | 1 à 4 segments séparés par `/`, 255 octets au plus |
-| Segment | `^[A-Za-z0-9._-]{1,100}$`, différent de `.` et `..`, ne commence pas par `-`, ne finit pas par `.git` |
-| Interdits partout | `%`, `@`, `:`, `~`, `\`, espace, `//`, tout octet hors ASCII imprimable |
+| Suffix | exactly `/info/refs`, `/git-upload-pack` or `/git-receive-pack` |
+| `repo_path` | 1 to 4 segments separated by `/`, 255 bytes at most |
+| Segment | `^[A-Za-z0-9._-]{1,100}$`, different from `.` and `..`, does not start with `-`, does not end with `.git` |
+| Forbidden everywhere | `%`, `@`, `:`, `~`, `\`, space, `//`, any byte outside printable ASCII |
 
-- `@`, `:` et `~` sont les caractères de la syntaxe de josh (`dépôt.git@<commit>:<filtre>.git`, `/~/graphql/`). Les refuser ici empêche toute injection de filtre.
-- Un chemin non conforme reçoit `404` tout de suite, avant l'identification. Cette réponse ne dépend d'aucun état, donc ne révèle rien.
-- La casse est conservée. `tenant-single` compare tel quel avec `GITACL_REPO`. `tenant-saas` exige en plus exactement deux segments, `owner` conforme à `^[a-z0-9][a-z0-9_-]{0,38}$` après passage en minuscules, et met tout en minuscules.
-- `JoshPolicy` range sa copie locale des règles dans `<state_dir>/acl/<tenant.id>/<repo>.git`. La validation ci-dessus rend ce chemin sûr.
+- `@`, `:` and `~` are the characters of josh's syntax (`repo.git@<commit>:<filter>.git`, `/~/graphql/`). Refusing them here prevents any filter injection.
+- A non-conforming path receives `404` right away, before identification. This response depends on no state, so it reveals nothing.
+- Case is preserved. `tenant-single` compares as is with `GITACL_REPO`. `tenant-saas` additionally requires exactly two segments, `owner` matching `^[a-z0-9][a-z0-9_-]{0,38}$` after lowercasing, and lowercases everything.
+- `JoshPolicy` stores its local copy of the rules in `<state_dir>/acl/<tenant.id>/<repo>.git`. The validation above makes this path safe.
 
-### 2.4 Chaîne de traitement HTTP
+### 2.4 HTTP processing chain
 
 ```text
-0. Routes fixes        GET /healthz, GET /ready, GET /.well-known/oauth-protected-resource
-1. Chemin              RepoPath::parse + route (méthode, suffixe, paramètre service)   → 404 si invalide
-2. Identité            en-tête Basic absent → 401 ; IdentityProvider::identify         → 401 / 503
-3. Locataire           TenantResolver::resolve(target, &identity)                      → 404 / 503
-4. josh                JoshRuntime::lease(&tenant, op) ; durcissement vérifié          → 503
-5. Droits              AclStore : tête H, règles à H, vue de la personne               → 403 / 503
-6. Relais              lecture : @H<filtre>.git ; push : contrôles puis écriture       → 200
+0. Fixed routes        GET /healthz, GET /ready, GET /.well-known/oauth-protected-resource
+1. Path                RepoPath::parse + route (method, suffix, service parameter)     → 404 if invalid
+2. Identity            Basic header absent → 401; IdentityProvider::identify           → 401 / 503
+3. Tenant              TenantResolver::resolve(target, &identity)                      → 404 / 503
+4. josh                JoshRuntime::lease(&tenant, op); hardening checked              → 503
+5. Permissions         AclStore: head H, rules at H, view of the person                → 403 / 503
+6. Relay               read: @H<filter>.git; push: checks then write                   → 200
 ```
 
-**Table des réponses.** Toutes portent `Cache-Control: no-store, private` et `Vary: Authorization`.
+**Table of responses.** All carry `Cache-Control: no-store, private` and `Vary: Authorization`.
 
-| Cas | Code | En-têtes et corps |
+| Case | Code | Headers and body |
 |---|---|---|
-| Chemin invalide ou route inconnue | 404 | `git-acl: introuvable` |
-| Pas d'en-tête `Authorization: Basic` | 401 | `WWW-Authenticate: Basic realm="git-acl"` |
-| Jeton refusé | 401 | identique au cas précédent, octet pour octet |
-| Fournisseur d'identité injoignable | 503 | sans `WWW-Authenticate` |
-| Dépôt inconnu, d'une autre organisation, désactivé, ou installation suspendue | 404 | `git-acl: dépôt introuvable ou accès refusé`, identique dans les quatre cas |
-| Plan de contrôle injoignable | 503 | `git-acl: service indisponible` |
-| Pool saturé | 503 | `Retry-After: 5` |
-| josh non durci | 503 | puis arrêt du processus (code 2), comme aujourd'hui |
-| Amont refuse la lecture (401 ou 403 reçus de josh) | 502 | jamais relayé en 401 : `git` effacerait le jeton de l'utilisateur |
-| Personne sans aucun droit dans ce dépôt | 403 | inchangé |
+| Invalid path or unknown route | 404 | `git-acl: introuvable` ("not found") |
+| No `Authorization: Basic` header | 401 | `WWW-Authenticate: Basic realm="git-acl"` |
+| Token refused | 401 | identical to the previous case, byte for byte |
+| Identity provider unreachable | 503 | without `WWW-Authenticate` |
+| Unknown repository, of another organization, disabled, or suspended installation | 404 | `git-acl: dépôt introuvable ou accès refusé` ("repository not found or access denied"), identical in all four cases |
+| Control plane unreachable | 503 | `git-acl: service indisponible` ("service unavailable") |
+| Pool saturated | 503 | `Retry-After: 5` |
+| josh not hardened | 503 | then stop of the process (code 2), as today |
+| Upstream refuses the read (401 or 403 received from josh) | 502 | never relayed as 401: `git` would erase the user's token |
+| Person without any right in this repository | 403 | unchanged |
 
-**Changement visible en mono-locataire :** une requête **sans identifiants** vers un chemin bien formé mais qui n'est pas le dépôt servi reçoit `401` au lieu de `404`. Avec identifiants valides, elle reçoit toujours `404` (scénario L13 inchangé).
+**Visible change in single-tenant:** a request **without credentials** to a well-formed path that is not the served repository receives `401` instead of `404`. With valid credentials, it still receives `404` (scenario L13 unchanged).
 
-**Durée de vie du bail.** Pour un clone, le corps de la réponse est transmis après le retour du gestionnaire. Le `RepoSession` est donc déplacé dans le flux du corps et détruit à la fin de la transmission. Pour un push, il vit jusqu'à la réponse finale.
+**Lifetime of the lease.** For a clone, the response body is transmitted after the handler returns. The `RepoSession` is therefore moved into the body stream and dropped at the end of the transmission. For a push, it lives until the final response.
 
-**Durcissement.** `check_josh` prend un `&RepoSession` et écrit dans `session.josh.hardening`. Avec `StaticJosh`, la tâche de fond actuelle (une sonde par seconde jusqu'à vérification) utilise `tenants.probe()`. Avec `JoshPool`, la sonde tourne à la première utilisation de chaque processus, avant de servir.
+**Hardening.** `check_josh` takes a `&RepoSession` and writes into `session.josh.hardening`. With `StaticJosh`, the current background task (one probe per second until verification) uses `tenants.probe()`. With `JoshPool`, the probe runs at the first use of each process, before serving.
 
-**`/ready`** répond 200 si : `identity.is_ready()`, `josh.is_ready()`, et `tenants.probe()` réussit. Si `probe()` rend un dépôt fixe, la passerelle vérifie en plus, comme aujourd'hui, le durcissement et la lecture des règles à la tête.
+**`/ready`** answers 200 if: `identity.is_ready()`, `josh.is_ready()`, and `tenants.probe()` succeeds. If `probe()` returns a fixed repository, the gateway additionally checks, as today, the hardening and the reading of the rules at the head.
 
-**Découverte.** `GET /.well-known/oauth-protected-resource` appelle `identity.discovery(origine)`. L'origine vaut `PUBLIC_URL`, sinon elle est déduite de `Host` et `X-Forwarded-Proto`. Le code correspondant quitte `proxy.rs` pour `identity-oidc`.
+**Discovery.** `GET /.well-known/oauth-protected-resource` calls `identity.discovery(origin)`. The origin is `PUBLIC_URL`, otherwise it is deduced from `Host` and `X-Forwarded-Proto`. The corresponding code leaves `proxy.rs` for `identity-oidc`.
 
-### 2.5 Contrat d'identité étendu
+### 2.5 Extended identity contract
 
-**`identity-dev`** : `person` = nom d'utilisateur Basic (mêmes contrôles qu'aujourd'hui), `external_subject` = la même chaîne.
+**`identity-dev`**: `person` = Basic user name (same checks as today), `external_subject` = the same string.
 
-**`identity-oidc`** : mêmes contrôles qu'aujourd'hui, plus deux changements.
+**`identity-oidc`**: same checks as today, plus two changes.
 
-1. `struct Claims` gagne `sub: String`. `external_subject` = `sub`. Un `sub` vide, de plus de 255 octets ou avec un caractère de contrôle donne `Refused`.
-2. Nouvelle variable `OIDC_USER_CLAIM` :
+1. `struct Claims` gains `sub: String`. `external_subject` = `sub`. An empty `sub`, one of more than 255 bytes or with a control character gives `Refused`.
+2. New variable `OIDC_USER_CLAIM`:
 
-| Valeur | `person` |
+| Value | `person` |
 |---|---|
-| absente ou `email` (défaut) | partie avant `@` de l'adresse vérifiée, en minuscules (comportement actuel) |
-| tout autre nom, par exemple `preferred_username` | valeur de cette revendication, en minuscules |
+| absent or `email` (default) | part before `@` of the verified address, in lowercase (current behavior) |
+| any other name, for example `preferred_username` | value of this claim, in lowercase |
 
-Dans les deux cas le résultat doit passer `is_person_id`, sinon `Refused`. Les contrôles sur `email`, `email_verified`, `hd` et `ORG_DOMAIN` ne restent obligatoires que si la revendication choisie est `email` ou si `ORG_DOMAIN` est défini.
+In both cases the result must pass `is_person_id`, otherwise `Refused`. The checks on `email`, `email_verified`, `hd` and `ORG_DOMAIN` remain mandatory only if the chosen claim is `email` or if `ORG_DOMAIN` is defined.
 
-**Compatibilité vérifiée avec le client `gfct`** (`cli/`) et l'instance Clerk `https://glorious-leech-9328.clerk.accounts.dev` :
+**Verified compatibility with the `gfct` client** (`cli/`) and the Clerk instance `https://glorious-leech-9328.clerk.accounts.dev`:
 
-| Point | Constat |
+| Point | Finding |
 |---|---|
-| Jeton envoyé | le jeton d'identité OAuth de Clerk, obtenu par `gfct auth login`, sans gabarit de jeton |
-| `aud` (destinataire) | l'identifiant client de `gfct`, déjà ajouté d'office aux destinataires acceptés par `OIDC_CLI_CLIENT_ID` |
-| `sub` | l'identifiant Clerk `user_…`, exactement ce qu'attend `USER_RE` dans `web/lib/repo-token.ts` |
-| `email`, `email_verified` | présents avec les portées `openid email profile` que `gfct` demande déjà |
-| Revendications annoncées par Clerk | `aud`, `email`, `email_verified`, `exp`, `iat`, `iss`, `sub`, `preferred_username`, `org_id` |
-| `cli/` | aucun changement nécessaire. `--url` accepte l'adresse d'un dépôt et n'en garde que l'origine |
+| Token sent | Clerk's OAuth identity token, obtained by `gfct auth login`, without token template |
+| `aud` (audience) | the client identifier of `gfct`, already added automatically to the accepted audiences by `OIDC_CLI_CLIENT_ID` |
+| `sub` | the Clerk identifier `user_…`, exactly what `USER_RE` expects in `web/lib/repo-token.ts` |
+| `email`, `email_verified` | present with the scopes `openid email profile` that `gfct` already requests |
+| Claims advertised by Clerk | `aud`, `email`, `email_verified`, `exp`, `iat`, `iss`, `sub`, `preferred_username`, `org_id` |
+| `cli/` | no change needed. `--url` accepts the address of a repository and keeps only its origin |
 
-**Réglages de la passerelle SaaS :**
+**SaaS gateway settings:**
 
-| Variable | Valeur |
+| Variable | Value |
 |---|---|
 | `IDENTITY_PROVIDER` | `oidc` |
-| `OIDC_ISSUER` | `https://glorious-leech-9328.clerk.accounts.dev` (instance de développement) ; l'instance de production aura sa propre adresse |
-| `OIDC_CLI_CLIENT_ID` | identifiant de l'application OAuth Clerk utilisée par `gfct` |
-| `OIDC_ORG_ID` | **non défini**. L'appartenance à l'organisation est vérifiée par dépôt, par `web` |
-| `ORG_DOMAIN`, `OIDC_AUDIENCES` | non définis |
-| `PUBLIC_URL` | `https://git.gitfacet.com` (`https://git-staging.gitfacet.com` en préproduction) |
+| `OIDC_ISSUER` | `https://glorious-leech-9328.clerk.accounts.dev` (development instance); the production instance will have its own address |
+| `OIDC_CLI_CLIENT_ID` | identifier of the Clerk OAuth application used by `gfct` |
+| `OIDC_ORG_ID` | **not defined**. Organization membership is checked per repository, by `web` |
+| `ORG_DOMAIN`, `OIDC_AUDIENCES` | not defined |
+| `PUBLIC_URL` | `https://git.gitfacet.com` (`https://git-staging.gitfacet.com` in preproduction) |
 
-**Risque connu.** Avec `OIDC_USER_CLAIM=email`, deux membres d'une même organisation dont les adresses ont la même partie avant `@` (`alice@a.com` et `alice@b.com`) sont la même `person` dans les fichiers de droits. Le risque est limité à l'intérieur d'une organisation, dont l'administrateur invite lui-même les membres. `OIDC_USER_CLAIM=preferred_username` le supprime si les noms d'utilisateur sont activés dans Clerk. Voir le point ouvert O1 (§6).
+**Known risk.** With `OIDC_USER_CLAIM=email`, two members of the same organization whose addresses have the same part before `@` (`alice@a.com` and `alice@b.com`) are the same `person` in the permission files. The risk is limited to the inside of an organization, whose administrator invites the members themselves. `OIDC_USER_CLAIM=preferred_username` removes it if user names are enabled in Clerk. See open point O1 (§6).
 
-**Gabarit de jeton Clerk `git-acl`.** Il ne sert plus : il n'alimentait que la page `/git-token`, supprimée (§4.6). S'il est conservé pour un autre usage, il doit porter `aud`, `email`, `email_verified` ; `sub` est ajouté d'office par Clerk.
+**Clerk token template `git-acl`.** It is no longer used: it only fed the `/git-token` page, removed (§4.6). If it is kept for another use, it must carry `aud`, `email`, `email_verified`; `sub` is added automatically by Clerk.
 
-### 2.6 Modules de l'image OSS
+### 2.6 Modules of the OSS image
 
-| Module | Rôle | Variables lues |
+| Module | Role | Variables read |
 |---|---|---|
-| `tenant-single` | un seul dépôt, espace de travail `default`. `resolve` rend `Unknown` si le chemin diffère du dépôt configuré, sinon appelle `upstream.access()` | `GITACL_REPO` (repli `GITHUB_REPO`), `GITACL_BRANCH` |
-| `upstream-github` | jeton de service fixe, en-tête `Basic` avec l'utilisateur `x-access-token` par défaut | `GITACL_UPSTREAM_TOKEN` (repli `GITHUB_TOKEN`), `GITACL_UPSTREAM_USER` |
-| `upstream-local-git` | serveur Git local des bancs : identifiants facultatifs, aucun défaut GitHub | `GITACL_UPSTREAM_USER`, `GITACL_UPSTREAM_TOKEN` |
+| `tenant-single` | a single repository, workspace `default`. `resolve` returns `Unknown` if the path differs from the configured repository, otherwise calls `upstream.access()` | `GITACL_REPO` (fallback `GITHUB_REPO`), `GITACL_BRANCH` |
+| `upstream-github` | fixed service token, `Basic` header with the user `x-access-token` by default | `GITACL_UPSTREAM_TOKEN` (fallback `GITHUB_TOKEN`), `GITACL_UPSTREAM_USER` |
+| `upstream-local-git` | local Git server of the suites: optional credentials, no GitHub default | `GITACL_UPSTREAM_USER`, `GITACL_UPSTREAM_TOKEN` |
 | `identity-dev`, `identity-oidc` | §2.5 | `IDENTITY_PROVIDER`, `OIDC_*`, `ORG_DOMAIN` |
-| `policy-josh` | `JoshPolicy` (ancien `JoshSource`) : tête par l'API GraphQL de josh, règles par `git fetch` de la vue des droits | aucune (tout vient de `RepoSession`) |
-| `StaticJosh` (dans `gateway`) | un josh fixe | `GITACL_JOSH_URL` (défaut `http://127.0.0.1:8000`), `GITACL_JOSH_DIR` |
+| `policy-josh` | `JoshPolicy` (former `JoshSource`): head through josh's GraphQL API, rules through `git fetch` of the permissions view | none (everything comes from `RepoSession`) |
+| `StaticJosh` (in `gateway`) | a fixed josh | `GITACL_JOSH_URL` (default `http://127.0.0.1:8000`), `GITACL_JOSH_DIR` |
 
-Nouvelle variable `UPSTREAM_BACKEND` : `github` (défaut) ou `local-git`. Les bancs (`tests/e2e/core/lib.sh`, `run-oidc-e2e.sh`) passent à `local-git`. Les messages d'erreur de démarrage actuels sont conservés mot pour mot, en particulier `GITACL_REPO (ou GITHUB_REPO) est obligatoire`, que `tests/ci/verify-dist-and-workflows.sh` recherche.
+New variable `UPSTREAM_BACKEND`: `github` (default) or `local-git`. The suites (`tests/e2e/core/lib.sh`, `run-oidc-e2e.sh`) switch to `local-git`. The current startup error messages are kept word for word, in particular `GITACL_REPO (ou GITHUB_REPO) est obligatoire` ("GITACL_REPO (or GITHUB_REPO) is mandatory"), which `tests/ci/verify-dist-and-workflows.sh` looks for.
 
-### 2.7 #16 — Entretien automatique des fichiers de paquet
+### 2.7 #16 — Automatic maintenance of the pack files
 
-**Composant :** `gitacl_core::maintenance::PackMaintenance`, écrit par le lot A, utilisé par `StaticJosh` (lot A) et par `JoshPool` (lot B).
+**Component:** `gitacl_core::maintenance::PackMaintenance`, written by package A, used by `StaticJosh` (package A) and by `JoshPool` (package B).
 
 ```rust
 pub struct MaintenanceConfig {
-    pub soft_packs: usize,                    // GITACL_REPACK_SOFT_PACKS, défaut 20
-    pub hard_packs: usize,                    // GITACL_REPACK_HARD_PACKS, défaut 28
-    pub repack_timeout: std::time::Duration,  // GITACL_REPACK_TIMEOUT_SECS, défaut 120
-    pub gate_timeout: std::time::Duration,    // attente maximale d'une opération, 30 s
-    pub git_bin: std::path::PathBuf,          // GITACL_GIT_BIN, défaut "git"
+    pub soft_packs: usize,                    // GITACL_REPACK_SOFT_PACKS, default 20
+    pub hard_packs: usize,                    // GITACL_REPACK_HARD_PACKS, default 28
+    pub repack_timeout: std::time::Duration,  // GITACL_REPACK_TIMEOUT_SECS, default 120
+    pub gate_timeout: std::time::Duration,    // maximum wait of an operation, 30 s
+    pub git_bin: std::path::PathBuf,          // GITACL_GIT_BIN, default "git"
 }
 impl MaintenanceConfig { pub fn from_env() -> anyhow::Result<Self>; }
 
-pub struct PackMaintenance { /* un verrou lecteurs/écrivain par espace de travail */ }
-pub struct OpGuard { /* partagé pour Write, simple compteur pour Read */ }
-pub struct ExclusiveGuard { /* côté écrivain du verrou */ }
+pub struct PackMaintenance { /* one readers/writer lock per workspace */ }
+pub struct OpGuard { /* shared for Write, simple counter for Read */ }
+pub struct ExclusiveGuard { /* writer side of the lock */ }
 pub struct Busy;
 pub struct RepackReport { pub packs_before: usize, pub packs_after: usize, pub duration: std::time::Duration }
 
 impl PackMaintenance {
     pub fn new(cfg: MaintenanceConfig) -> Arc<Self>;
-    /// Début d'une opération sur le josh de `workspace_id`, dont le dossier local est `josh_dir`.
+    /// Start of an operation on the josh of `workspace_id`, whose local folder is `josh_dir`.
     pub async fn enter(self: &Arc<Self>, workspace_id: &str, josh_dir: &Path, op: JoshOp)
         -> Result<OpGuard, Busy>;
-    /// Exclusivité sur l'espace de travail, pour arrêter son josh ou supprimer son dossier.
+    /// Exclusivity on the workspace, to stop its josh or delete its folder.
     pub async fn exclusive(self: &Arc<Self>, workspace_id: &str) -> ExclusiveGuard;
-    /// Compte les paquets et regroupe si le seuil est atteint. Appelée à la fin de chaque opération.
+    /// Counts the packs and repacks if the threshold is reached. Called at the end of each operation.
     pub async fn maintain(self: &Arc<Self>, workspace_id: &str, josh_dir: &Path)
         -> anyhow::Result<Option<RepackReport>>;
     pub fn forget(&self, workspace_id: &str);
 }
 ```
 
-**Commande exacte**, celle vérifiée dans [`tests/phase0/README.md`](../../tests/phase0/README.md) (scénarios 19 et 20), lancée avec le même utilisateur que josh :
+**Exact command**, the one verified in [`tests/phase0/README.md`](../../tests/phase0/README.md) (scenarios 19 and 20), run with the same user as josh:
 
 ```text
 GIT_ALTERNATE_OBJECT_DIRECTORIES=<josh_dir>/mirror/objects \
   git -C <josh_dir>/overlay repack -d -n -l --cruft --no-write-bitmap-index -q
 ```
 
-- `<josh_dir>` est le dossier passé à `josh-proxy --local`.
-- La variable d'environnement déclare le dépôt miroir de josh comme réserve d'objets ; sans elle, un regroupement pendant une requête échoue parfois.
-- `git repack -a -d` sans `--cruft` est interdit : le dépôt interne n'a aucune branche, ses objets seraient supprimés. Un test unitaire vérifie que la ligne de commande construite contient `--cruft` et ne contient pas `-a`.
-- josh garde son option `--gc` (regroupement au démarrage puis toutes les 60 minutes). Elle ne suffit pas seule : environ 16 pushs dépassent la limite entre deux passages.
+- `<josh_dir>` is the folder passed to `josh-proxy --local`.
+- The environment variable declares josh's mirror repository as an object store; without it, a repack during a request sometimes fails.
+- `git repack -a -d` without `--cruft` is forbidden: the internal repository has no branch, its objects would be deleted. A unit test checks that the built command line contains `--cruft` and does not contain `-a`.
+- josh keeps its `--gc` option (repack at startup then every 60 minutes). It is not enough on its own: about 16 pushes exceed the limit between two passes.
 
-**Stratégie quand un josh est actif.** Le regroupement se fait à chaud, sans arrêter josh. Règles :
+**Strategy when a josh is active.** The repack is done hot, without stopping josh. Rules:
 
-| N° | Règle |
+| No. | Rule |
 |---|---|
-| 1 | **Comptage.** À la fin de chaque opération (destruction du bail), `maintain` compte les `.pack` de `<josh_dir>/overlay/objects/pack`. Le client n'attend pas ce comptage. |
-| 2 | **Seuil souple (20).** Un regroupement est planifié. Un seul à la fois par espace de travail. |
-| 3 | **Exclusion des pushs.** Chaque push tient le verrou en mode partagé pendant tout son traitement. Le regroupement prend le mode exclusif : il attend la fin des pushs en cours, et les pushs suivants attendent la fin du regroupement. |
-| 4 | **Lectures non bloquées.** Clones, fetchs et lectures de règles ne prennent pas le verrou. C'est le cas vérifié en phase 0. |
-| 5 | **Seuil dur (28).** Toute nouvelle opération sur cet espace de travail, lecture comprise, attend la fin du regroupement, 30 s au plus, puis reçoit `503` avec `Retry-After: 5`. La marge entre 28 et 32 couvre les opérations déjà en cours. |
-| 6 | **Échec ou dépassement de 120 s.** Le processus `git` est tué, le verrou rendu, une ligne `ALERTE entretien` écrite. Nouvel essai au plus tôt 30 s après. Aucun repli sur une autre commande. |
-| 7 | **Cycle de vie.** Arrêter un josh ou supprimer son dossier exige `exclusive()` et aucun bail en cours. Un regroupement ne tourne donc jamais sur un dossier en cours de suppression. |
-| 8 | **Autres espaces de travail.** Un verrou par espace de travail : le regroupement de A ne retarde aucune opération de B. |
-| 9 | **Journal.** Une ligne par regroupement : espace de travail, paquets avant, paquets après, durée. |
+| 1 | **Counting.** At the end of each operation (drop of the lease), `maintain` counts the `.pack` files of `<josh_dir>/overlay/objects/pack`. The client does not wait for this count. |
+| 2 | **Soft threshold (20).** A repack is scheduled. Only one at a time per workspace. |
+| 3 | **Exclusion of pushes.** Each push holds the lock in shared mode during all its processing. The repack takes the exclusive mode: it waits for the end of the pushes in progress, and the following pushes wait for the end of the repack. |
+| 4 | **Reads not blocked.** Clones, fetches and rule reads do not take the lock. This is the case verified in phase 0. |
+| 5 | **Hard threshold (28).** Any new operation on this workspace, reads included, waits for the end of the repack, 30 s at most, then receives `503` with `Retry-After: 5`. The margin between 28 and 32 covers the operations already in progress. |
+| 6 | **Failure or overrun of 120 s.** The `git` process is killed, the lock released, an `ALERTE entretien` ("maintenance ALERT") line written. New attempt at the earliest 30 s later. No fallback to another command. |
+| 7 | **Life cycle.** Stopping a josh or deleting its folder requires `exclusive()` and no lease in progress. A repack therefore never runs on a folder being deleted. |
+| 8 | **Other workspaces.** One lock per workspace: the repack of A delays no operation of B. |
+| 9 | **Log.** One line per repack: workspace, packs before, packs after, duration. |
 
-**Où c'est actif :**
+**Where it is active:**
 
-| Assemblage | Dossier | Entretien |
+| Assembly | Folder | Maintenance |
 |---|---|---|
-| Image OSS tout-en-un | `entrypoint.sh` exporte `GITACL_JOSH_DIR="$josh_dir"` | oui |
-| Image OSS « composée » ou bancs (josh dans un autre conteneur) | `GITACL_JOSH_DIR` absent | non ; avertissement au démarrage ; `josh_repack` de `tests/e2e/core/lib.sh` reste |
-| Image SaaS | `<JOSH_POOL_CACHE_DIR>/<workspace_id>` | oui, par espace de travail |
+| All-in-one OSS image | `entrypoint.sh` exports `GITACL_JOSH_DIR="$josh_dir"` | yes |
+| "Composed" OSS image or suites (josh in another container) | `GITACL_JOSH_DIR` absent | no; warning at startup; `josh_repack` of `tests/e2e/core/lib.sh` stays |
+| SaaS image | `<JOSH_POOL_CACHE_DIR>/<workspace_id>` | yes, per workspace |
 
-**Dépôt miroir.** Seul `overlay` est concerné par la limite des 32 paquets selon la phase 0. Le lot A mesure pendant le test d'endurance le nombre de paquets de `<josh_dir>/mirror` ; s'il dépasse 20, il le signale dans son rapport sans inventer de commande non vérifiée.
+**Mirror repository.** Only `overlay` is concerned by the 32-pack limit according to phase 0. Package A measures during the endurance test the number of packs of `<josh_dir>/mirror`; if it exceeds 20, it reports it without inventing an unverified command.
 
-**Test d'endurance** (`tests/e2e/run-endurance.sh`, lot A) : image OSS tout-en-un devant l'amont local des bancs, 45 pushs et 45 clones enchaînés. Attendus : tous réussissent, jamais plus de 28 paquets, au moins un regroupement au journal, aucune occurrence de `slotmap`.
+**Endurance test** (`tests/e2e/run-endurance.sh`, package A): all-in-one OSS image in front of the local upstream of the suites, 45 pushes and 45 clones in a row. Expected: all succeed, never more than 28 packs, at least one repack in the log, no occurrence of `slotmap`.
 
-### 2.8 #23 — Refus de l'amont : droits ou conflit
+### 2.8 #23 — Upstream refusal: permissions or conflict
 
-**Constat.** Aujourd'hui tout échec de l'écriture vers l'amont donne au client `amont : le dépôt amont a refusé l'écriture : réessayez après git pull --rebase`, même quand le jeton de service est en lecture seule.
+**Finding.** Today any failure of the write to the upstream gives the client `amont : le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("upstream: the upstream repository refused the write: retry after git pull --rebase"), even when the service token is read-only.
 
-**Classement**, fonction pure dans `acl::push_policy` :
+**Classification**, pure function in `acl::push_policy`:
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpstreamFailure { Conflict, Denied, Rejected, Unknown }
 
-/// `stderr` : sortie d'erreur du `git push` vers josh. `head_moved` : la tête a changé pendant le push.
+/// `stderr`: error output of the `git push` to josh. `head_moved`: the head changed during the push.
 pub fn classify_upstream_failure(stderr: &str, head_moved: bool) -> UpstreamFailure;
 
-pub const UPSTREAM_DENIED: &str =
+pub const UPSTREAM_DENIED: &str = // "the gateway is not allowed to write to the upstream repository: notify the administrator, retrying will not change anything"
     "la passerelle n'a pas le droit d'écrire dans le dépôt amont : prévenez l'administrateur, réessayer n'y changera rien";
-pub const UPSTREAM_REJECTED: &str =
+pub const UPSTREAM_REJECTED: &str = // "the upstream repository rejected this push by one of its rules (protected branch, required check): notify the administrator"
     "le dépôt amont a rejeté ce push par une de ses règles (branche protégée, contrôle obligatoire) : prévenez l'administrateur";
-// Code::Amont.explanation() devient :
+// Code::Amont.explanation() becomes ("the upstream repository did not record the write: retry, then notify the administrator if the failure persists"):
 //   "le dépôt amont n'a pas enregistré l'écriture : réessayez, puis prévenez l'administrateur si l'échec persiste"
-// MAIN_MOVED est inchangé.
+// MAIN_MOVED is unchanged.
 ```
 
-Règles, dans cet ordre, sur `stderr` passé en minuscules :
+Rules, in this order, on `stderr` converted to lowercase:
 
-| Ordre | Condition | Résultat | Explication envoyée au client |
+| Order | Condition | Result | Explanation sent to the client |
 |---|---|---|---|
-| 1 | `head_moved` | `Conflict` | `MAIN_MOVED` (`… faites git pull --rebase puis poussez à nouveau`) |
-| 2 | contient `write access to repository not granted`, `permission denied`, `permission to … denied`, `authentication failed`, `invalid username or password`, `bad credentials`, `resource not accessible by integration`, `returned error: 401`, `returned error: 403` | `Denied` | `UPSTREAM_DENIED` |
-| 3 | contient `non-fast-forward`, `fetch first`, `stale info`, `cannot lock ref` | `Conflict` | `MAIN_MOVED` |
-| 4 | contient `protected branch`, `gh006`, `gh013`, `repository rule violations`, `refusing to allow`, `hook declined`, `push declined` | `Rejected` | `UPSTREAM_REJECTED` |
-| 5 | sinon | `Unknown` | explication par défaut de `Code::Amont` |
+| 1 | `head_moved` | `Conflict` | `MAIN_MOVED` (`… faites git pull --rebase puis poussez à nouveau`, "do git pull --rebase then push again") |
+| 2 | contains `write access to repository not granted`, `permission denied`, `permission to … denied`, `authentication failed`, `invalid username or password`, `bad credentials`, `resource not accessible by integration`, `returned error: 401`, `returned error: 403` | `Denied` | `UPSTREAM_DENIED` |
+| 3 | contains `non-fast-forward`, `fetch first`, `stale info`, `cannot lock ref` | `Conflict` | `MAIN_MOVED` |
+| 4 | contains `protected branch`, `gh006`, `gh013`, `repository rule violations`, `refusing to allow`, `hook declined`, `push declined` | `Rejected` | `UPSTREAM_REJECTED` |
+| 5 | otherwise | `Unknown` | default explanation of `Code::Amont` |
 
-**Ce que voit le client.** Toujours une seule ligne `git-acl: refusé : refs/heads/main : amont : <explication>`. Le code reste `amont` dans les quatre cas. Le texte de l'amont n'est jamais relayé.
+**What the client sees.** Always a single line `git-acl: refusé : refs/heads/main : amont : <explanation>`. The code stays `amont` in all four cases. The upstream's text is never relayed.
 
-**Ce que voit l'opérateur.** Une ligne de journal avec l'espace de travail, le dépôt et `cause=conflit|droits|rejet|inconnu`. Pour `droits`, le niveau est `error` et le message commence par `ALERTE configuration amont`. La sortie brute de `git` n'apparaît qu'au niveau `debug`, après masquage des identifiants dans les adresses (`://…@`) et de tout en-tête `Authorization`.
+**What the operator sees.** A log line with the workspace, the repository and `cause=conflit|droits|rejet|inconnu` (conflict, permissions, rejection, unknown). For `droits`, the level is `error` and the message starts with `ALERTE configuration amont` ("upstream configuration ALERT"). The raw output of `git` only appears at `debug` level, after masking the credentials in the addresses (`://…@`) and any `Authorization` header.
 
-**Effet en SaaS.** Sur `Denied`, et sur tout `401`/`403` reçu de josh pendant une lecture, la passerelle appelle `tenants.upstream_denied(&tenant)` : le jeton en cache est oublié et la requête suivante en demande un neuf.
+**Effect in SaaS.** On `Denied`, and on any `401`/`403` received from josh during a read, the gateway calls `tenants.upstream_denied(&tenant)`: the cached token is forgotten and the next request asks for a new one.
 
-**Compatibilité des bancs.** R5 (le crochet de l'amont écrit `Write access to repository not granted: …`) tombe en `Denied` : la sortie contient toujours `git-acl: refusé : refs/heads/main : amont :` et aucune fuite. C12 et X15 cherchent `refusé : refs/heads/main : amont` et restent verts. Le lot A ajoute à R5 la vérification que la sortie ne contient pas `pull --rebase`.
+**Compatibility of the suites.** R5 (the upstream hook writes `Write access to repository not granted: …`) falls into `Denied`: the output still contains `git-acl: refusé : refs/heads/main : amont :` and no leak. C12 and X15 look for `refusé : refs/heads/main : amont` and stay green. Package A adds to R5 the check that the output does not contain `pull --rebase`.
 
-### 2.9 #17 — Catalogue de scénarios
+### 2.9 #17 — Scenario catalog
 
-**Vérité de référence :** `tests/e2e/core/lib.sh::seed_all` construit la variante par `seed_build "$WORK/seed-sans-all" $'version: 2\ngrants: {}' ""`. Le troisième argument vide retire aussi la ligne `"@all": read` de `rh/.permissions`.
+**Reference truth:** `tests/e2e/core/lib.sh::seed_all` builds the variant through `seed_build "$WORK/seed-sans-all" $'version: 2\ngrants: {}' ""`. The empty third argument also removes the line `"@all": read` from `rh/.permissions`.
 
-**Correction de `tests/e2e/SCENARIOS.md`**, sans toucher à `run-core.sh` :
+**Fix of `tests/e2e/SCENARIOS.md`**, without touching `run-core.sh`:
 
-| Ligne actuelle | Correction |
+| Current line | Fix |
 |---|---|
-| §2.1, lignes `prestataire` et `fantome` : « variante sans `@all` à la racine » | « variante sans `@all` » |
-| §2.3, encadré « Variante sans `@all` à la racine (`/.permissions` avec `grants: {}` …) » | « Variante sans `@all` : `/.permissions` avec `grants: {}` **et** `rh/.permissions` sans la ligne `"@all": read`, utilisée uniquement par L03, L08, A05 (`reset_depot sans-all`) » ; le tableau des droits attendus de la variante est recalculé avec ces deux fichiers |
-| L03, L08, A05 | la mention « (variante sans @all) » reste ; les résultats attendus ne changent pas |
+| §2.1, lines `prestataire` and `fantome`: "variante sans `@all` à la racine" (variant without `@all` at the root) | "variante sans `@all`" (variant without `@all`) |
+| §2.3, box "Variante sans `@all` à la racine (`/.permissions` avec `grants: {}` …)" | "Variante sans `@all` : `/.permissions` avec `grants: {}` **et** `rh/.permissions` sans la ligne `"@all": read`, utilisée uniquement par L03, L08, A05 (`reset_depot sans-all`)" (variant without `@all`: `/.permissions` with `grants: {}` **and** `rh/.permissions` without the line `"@all": read`, used only by L03, L08, A05); the table of expected permissions of the variant is recomputed with these two files |
+| L03, L08, A05 | the mention "(variante sans @all)" stays; the expected results do not change |
 
-Critère : `grep -c 'sans `@all` à la racine' tests/e2e/SCENARIOS.md` rend 0, et le commentaire de `lib.sh` (ligne 110) est aligné sur la même formulation.
+Criterion: `grep -c 'sans `@all` à la racine' tests/e2e/SCENARIOS.md` returns 0, and the comment of `lib.sh` (line 110) is aligned on the same wording.
 
-### 2.10 Ordre de migration du lot A
+### 2.10 Migration order of package A
 
-| Jalon | Contenu | Vérification |
+| Milestone | Content | Verification |
 |---|---|---|
-| A1 | `server/Cargo.toml` avec les motifs `crates/*` et `modules/*` ; `gitacl-core` complet (§2.2, §2.7) ; squelettes vides de `modules/josh-pool`, `modules/tenant-saas`, `crates/saas` ; `Cargo.lock` | `cargo build --locked --workspace` |
-| A2 | Bibliothèque `gitacl_gateway` générique (`Gateway`, `serve`, `StaticJosh`), nouvel ordre de la chaîne (§2.4) | `cargo test --locked` |
-| A3 | Modules `identity-*`, `policy-josh`, `tenant-single`, `upstream-*` ; `main.rs` d'assemblage ; fonctionnalités Cargo | bancs `run-core.sh` et `run-oidc-e2e.sh` |
-| A4 | #16 (branchement dans `StaticJosh`, `entrypoint.sh`, test d'endurance), #23, #17 | §2.7, §2.8, §2.9 |
-| A5 | `dist/assemble.sh` copie `server/modules` ; déplacement de `examples/company-repo/` vers `server/crates/acl/tests/fixtures/company-repo/` ; documentation, ADR-007, `ci.yml` | job `dist-docker-build` |
+| A1 | `server/Cargo.toml` with the patterns `crates/*` and `modules/*`; complete `gitacl-core` (§2.2, §2.7); empty skeletons of `modules/josh-pool`, `modules/tenant-saas`, `crates/saas`; `Cargo.lock` | `cargo build --locked --workspace` |
+| A2 | Generic `gitacl_gateway` library (`Gateway`, `serve`, `StaticJosh`), new order of the chain (§2.4) | `cargo test --locked` |
+| A3 | Modules `identity-*`, `policy-josh`, `tenant-single`, `upstream-*`; assembly `main.rs`; Cargo features | suites `run-core.sh` and `run-oidc-e2e.sh` |
+| A4 | #16 (wiring in `StaticJosh`, `entrypoint.sh`, endurance test), #23, #17 | §2.7, §2.8, §2.9 |
+| A5 | `dist/assemble.sh` copies `server/modules`; move of `examples/company-repo/` to `server/crates/acl/tests/fixtures/company-repo/`; documentation, ADR-007, `ci.yml` | `dist-docker-build` job |
 
-Le lot B démarre sur A1 pour ses deux modules, et sur A2 pour son binaire.
+Package B starts on A1 for its two modules, and on A2 for its binary.
 
 ---
 
-## 3. Partie 2 — `tenant-saas` et `JoshPool` (#15)
+## 3. Part 2 — `tenant-saas` and `JoshPool` (#15)
 
 ### 3.1 `ClerkSaasResolver` (`gitacl-tenant-saas`)
 
-Implémente `TenantResolver`. Nom : `saas`.
+Implements `TenantResolver`. Name: `saas`.
 
-**Configuration :**
+**Configuration:**
 
-| Variable | Défaut | Règle |
+| Variable | Default | Rule |
 |---|---|---|
-| `GITFACET_CONTROL_URL` | obligatoire | origine de `web`, ex. `http://web.railway.internal:3000`. `https` exigé, sauf hôte en `.railway.internal`, hôte local, ou `GITFACET_CONTROL_ALLOW_HTTP=1` |
-| `INTERNAL_API_SECRET` | obligatoire | 32 caractères au moins, sinon refus de démarrer |
-| `GITFACET_MEMBERSHIP_TTL_SECS` | 60 | 1 à 300 |
-| `GITFACET_TOKEN_TTL_SECS` | 2700 (45 min) | 60 à 2700 |
-| `GITFACET_CONTROL_TIMEOUT_MS` | 3000 | un seul nouvel essai sur erreur réseau |
+| `GITFACET_CONTROL_URL` | mandatory | origin of `web`, e.g. `http://web.railway.internal:3000`. `https` required, except a host in `.railway.internal`, a local host, or `GITFACET_CONTROL_ALLOW_HTTP=1` |
+| `INTERNAL_API_SECRET` | mandatory | 32 characters at least, otherwise refusal to start |
+| `GITFACET_MEMBERSHIP_TTL_SECS` | 60 | 1 to 300 |
+| `GITFACET_TOKEN_TTL_SECS` | 2700 (45 min) | 60 to 2700 |
+| `GITFACET_CONTROL_TIMEOUT_MS` | 3000 | a single retry on network error |
 
-**Algorithme de `resolve(target, identity)` :**
+**Algorithm of `resolve(target, identity)`:**
 
-1. Normaliser le dépôt (§2.3 : deux segments, minuscules). Échec → `Unknown`, sans appel réseau.
-2. `identity.external_subject` doit valider `^user_[A-Za-z0-9]+$`. Sinon → `Unknown`, sans appel réseau.
-3. Chercher `(external_subject, repo)` dans le cache des appartenances. Entrée négative fraîche → `Unknown`.
-4. Entrée positive fraîche : chercher `(workspace_id, repo)` dans le cache des jetons. Jeton frais → `Resolution`, sans appel réseau.
-5. Sinon, `POST /api/internal/repo-token` (§4.5), puis mise à jour des deux caches.
+1. Normalize the repository (§2.3: two segments, lowercase). Failure → `Unknown`, without network call.
+2. `identity.external_subject` must match `^user_[A-Za-z0-9]+$`. Otherwise → `Unknown`, without network call.
+3. Look up `(external_subject, repo)` in the membership cache. Fresh negative entry → `Unknown`.
+4. Fresh positive entry: look up `(workspace_id, repo)` in the token cache. Fresh token → `Resolution`, without network call.
+5. Otherwise, `POST /api/internal/repo-token` (§4.5), then update of both caches.
 
-**Les deux caches, en mémoire vive seulement :**
+**The two caches, in memory only:**
 
-| Cache | Clé | Valeur | Durée de vie | Taille maximale |
+| Cache | Key | Value | Lifetime | Maximum size |
 |---|---|---|---|---|
-| Appartenances | `(external_subject, repo)` | `workspace_id`, branche, ou « refusé » | 60 s (positif), 10 s (négatif) | 10 000 |
-| Jetons amont | `(workspace_id, repo)` | en-tête `Authorization` prêt, échéance | le plus court entre 45 min et `expires_at` moins 5 min | 2 000 |
+| Memberships | `(external_subject, repo)` | `workspace_id`, branch, or "refused" | 60 s (positive), 10 s (negative) | 10,000 |
+| Upstream tokens | `(workspace_id, repo)` | ready `Authorization` header, expiry | the shorter of 45 min and `expires_at` minus 5 min | 2,000 |
 
-- Le cache des jetons n'est consulté qu'après une appartenance positive fraîche. Un jeton en cache ne donne donc jamais accès à quelqu'un dont l'appartenance n'a pas été revérifiée depuis plus de 60 s.
-- **Délai de révocation : 60 s au plus** (retrait d'un membre, dépôt désactivé, installation suspendue ou supprimée).
-- `upstream_denied(tenant)` retire l'entrée `(workspace_id, repo)` du cache des jetons et marque que le prochain appel portera `"refresh": true`.
-- Aucun jeton n'est écrit sur disque ni au journal. Le type interne du jeton n'implémente ni `Debug` ni `Display`.
-- Deux requêtes simultanées pour la même clé partagent un seul appel réseau.
+- The token cache is only consulted after a fresh positive membership. A cached token therefore never gives access to someone whose membership has not been rechecked for more than 60 s.
+- **Revocation delay: 60 s at most** (removal of a member, disabled repository, suspended or deleted installation).
+- `upstream_denied(tenant)` removes the entry `(workspace_id, repo)` from the token cache and marks that the next call will carry `"refresh": true`.
+- No token is written on disk nor in the log. The internal type of the token implements neither `Debug` nor `Display`.
+- Two simultaneous requests for the same key share a single network call.
 
-**`probe()`** : `GET {GITFACET_CONTROL_URL}/api/health`. 200 → `Ok(None)`. Sinon `Err(Unavailable)`.
+**`probe()`**: `GET {GITFACET_CONTROL_URL}/api/health`. 200 → `Ok(None)`. Otherwise `Err(Unavailable)`.
 
-**Correspondance des réponses de `web` :**
+**Mapping of the responses of `web`:**
 
-| Réponse de `web` | Résultat |
+| Response of `web` | Result |
 |---|---|
-| 200 | `Resolution` (après validation de `workspace_id`, `repo` identique à la demande, `branch` valide) |
-| 403 | `Unknown` + entrée négative |
-| 400 | `Unknown` + ligne `error` au journal (défaut de la passerelle) |
-| 401 | `Unavailable` + `ALERTE` (secret partagé incohérent) |
-| 503, délai dépassé, erreur réseau, réponse illisible | `Unavailable` |
+| 200 | `Resolution` (after validation of `workspace_id`, `repo` identical to the request, valid `branch`) |
+| 403 | `Unknown` + negative entry |
+| 400 | `Unknown` + `error` line in the log (gateway defect) |
+| 401 | `Unavailable` + `ALERTE` (inconsistent shared secret) |
+| 503, timeout exceeded, network error, unreadable response | `Unavailable` |
 
 ### 3.2 `JoshPool` (`gitacl-josh-pool`)
 
-Implémente `JoshRuntime`. Nom : `pool`. Un processus `josh-proxy` par espace de travail actif.
+Implements `JoshRuntime`. Name: `pool`. One `josh-proxy` process per active workspace.
 
-**Configuration :**
+**Configuration:**
 
-| Variable | Défaut | Rôle |
+| Variable | Default | Role |
 |---|---|---|
-| `JOSH_POOL_MAX_WORKERS` | 1 | nombre maximal de processus josh simultanés (1 à 64). L'image SaaS fixe 4 |
-| `JOSH_POOL_CACHE_DIR` | `/cache/josh` | racine ; un sous-dossier `<workspace_id>` par espace de travail |
-| `JOSH_POOL_IDLE_SECS` | 600 | durée d'inactivité avant arrêt d'un processus |
-| `JOSH_POOL_BASE_PORT` | 18000 | l'emplacement `i` écoute sur `127.0.0.1:<base + i>` |
-| `JOSH_POOL_DISK_HIGH_PCT` | 80 | seuil de déclenchement du nettoyage du disque |
-| `JOSH_POOL_DISK_LOW_PCT` | 60 | seuil d'arrêt du nettoyage |
-| `JOSH_POOL_DISK_CRITICAL_PCT` | 95 | au-delà, refus de créer un nouveau dossier |
-| `JOSH_POOL_SPAWN_TIMEOUT_SECS` | 30 | délai de démarrage d'un processus |
-| `JOSH_POOL_ACQUIRE_TIMEOUT_SECS` | 20 | attente maximale d'un emplacement libre |
-| `JOSH_POOL_STOP_GRACE_SECS` | 10 | délai entre l'arrêt demandé et l'arrêt forcé |
-| `JOSH_PROXY_BIN` | `/usr/bin/josh-proxy` | binaire lancé |
-| `JOSH_REMOTE` | `https://github.com` | amont passé à `--remote` |
+| `JOSH_POOL_MAX_WORKERS` | 1 | maximum number of simultaneous josh processes (1 to 64). The SaaS image sets 4 |
+| `JOSH_POOL_CACHE_DIR` | `/cache/josh` | root; one `<workspace_id>` subfolder per workspace |
+| `JOSH_POOL_IDLE_SECS` | 600 | idle duration before stopping a process |
+| `JOSH_POOL_BASE_PORT` | 18000 | slot `i` listens on `127.0.0.1:<base + i>` |
+| `JOSH_POOL_DISK_HIGH_PCT` | 80 | threshold that triggers the disk cleanup |
+| `JOSH_POOL_DISK_LOW_PCT` | 60 | threshold that stops the cleanup |
+| `JOSH_POOL_DISK_CRITICAL_PCT` | 95 | beyond it, refusal to create a new folder |
+| `JOSH_POOL_SPAWN_TIMEOUT_SECS` | 30 | startup delay of a process |
+| `JOSH_POOL_ACQUIRE_TIMEOUT_SECS` | 20 | maximum wait for a free slot |
+| `JOSH_POOL_STOP_GRACE_SECS` | 10 | delay between the requested stop and the forced stop |
+| `JOSH_PROXY_BIN` | `/usr/bin/josh-proxy` | launched binary |
+| `JOSH_REMOTE` | `https://github.com` | upstream passed to `--remote` |
 
-**Lancement d'un processus :**
+**Launching a process:**
 
 ```text
-<JOSH_PROXY_BIN> --local <cache_dir>/<workspace_id> --remote <JOSH_REMOTE> --port <base + emplacement> --gc
+<JOSH_PROXY_BIN> --local <cache_dir>/<workspace_id> --remote <JOSH_REMOTE> --port <base + slot> --gc
 ```
 
-- Environnement vidé puis reconstruit : `PATH`, `HOME`, `RUST_LOG`, et les trois réglages de durcissement actuels d'`entrypoint.sh` (`GIT_CONFIG_COUNT=3`, `uploadpack.allowAnySHA1InWant`, `allowReachableSHA1InWant`, `allowTipSHA1InWant` à `false`). Aucun secret.
-- Le processus est lancé dans son propre groupe, pour que l'arrêt atteigne aussi les `git` qu'il a lancés.
-- Avant le lancement, le pool vérifie que le port de l'emplacement est libre. Port occupé → `ALERTE`, emplacement mis de côté, emplacement suivant.
-- Prêt = le port accepte une connexion. Le durcissement est vérifié par la passerelle à la première utilisation (§2.4).
+- Environment cleared then rebuilt: `PATH`, `HOME`, `RUST_LOG`, and the three current hardening settings of `entrypoint.sh` (`GIT_CONFIG_COUNT=3`, `uploadpack.allowAnySHA1InWant`, `allowReachableSHA1InWant`, `allowTipSHA1InWant` set to `false`). No secret.
+- The process is launched in its own group, so that the stop also reaches the `git` processes it launched.
+- Before the launch, the pool checks that the slot's port is free. Port in use → `ALERTE`, slot set aside, next slot.
+- Ready = the port accepts a connection. The hardening is checked by the gateway at the first use (§2.4).
 
-**États d'un processus :** `Démarrage → Prêt → Arrêt en cours → (emplacement libre)`.
+**States of a process:** `Starting → Ready → Stopping → (free slot)`.
 
-**Algorithme de `lease(tenant, op)` :**
+**Algorithm of `lease(tenant, op)`:**
 
-1. Valider `tenant.id` (`^[a-z0-9][a-z0-9-]{0,63}$`). Sinon `Unavailable`.
-2. Processus `Prêt` pour cet espace de travail : compteur d'utilisations +1, date de dernier usage mise à jour.
-3. Processus en `Démarrage` : attendre la fin de ce démarrage, puis étape 2. Un seul démarrage par espace de travail.
-4. Aucun processus : prendre un emplacement libre et démarrer, hors de tout verrou global.
-5. Aucun emplacement libre : choisir le processus `Prêt` sans utilisation en cours le plus anciennement utilisé, l'arrêter, reprendre son emplacement.
-6. Tous occupés : attendre une libération pendant `JOSH_POOL_ACQUIRE_TIMEOUT_SECS`, puis `Busy`.
-7. Appeler `maintenance.enter(id, dossier, op)` (§2.7). `Busy` se propage.
-8. Rendre un `JoshLease` dont la destruction décrémente le compteur, met à jour la date de dernier usage sur disque (fichier `<dossier>/.gitfacet-last-used`) et déclenche `maintenance.maintain`.
+1. Validate `tenant.id` (`^[a-z0-9][a-z0-9-]{0,63}$`). Otherwise `Unavailable`.
+2. `Ready` process for this workspace: usage counter +1, last-use date updated.
+3. Process `Starting`: wait for the end of this startup, then step 2. A single startup per workspace.
+4. No process: take a free slot and start, outside any global lock.
+5. No free slot: choose the `Ready` process without usage in progress that was least recently used, stop it, take back its slot.
+6. All busy: wait for a release during `JOSH_POOL_ACQUIRE_TIMEOUT_SECS`, then `Busy`.
+7. Call `maintenance.enter(id, folder, op)` (§2.7). `Busy` propagates.
+8. Return a `JoshLease` whose drop decrements the counter, updates the last-use date on disk (file `<folder>/.gitfacet-last-used`) and triggers `maintenance.maintain`.
 
-**Arrêt d'un processus** (inactivité, reprise d'emplacement, nettoyage du disque, arrêt du service) : exclusivité `maintenance.exclusive(id)`, compteur d'utilisations à zéro, signal d'arrêt au groupe, attente de `JOSH_POOL_STOP_GRACE_SECS`, arrêt forcé si besoin. Le dossier reste sur disque : le prochain démarrage repart du cache.
+**Stopping a process** (inactivity, slot takeover, disk cleanup, service stop): exclusivity `maintenance.exclusive(id)`, usage counter at zero, stop signal to the group, wait of `JOSH_POOL_STOP_GRACE_SECS`, forced stop if needed. The folder stays on disk: the next startup restarts from the cache.
 
-**Arrêt sur inactivité.** Une tâche passe toutes les 30 s et arrête tout processus sans utilisation depuis `JOSH_POOL_IDLE_SECS`. Un espace de travail inactif ne consomme alors plus de mémoire vive.
+**Stop on inactivity.** A task runs every 30 s and stops any process without usage for `JOSH_POOL_IDLE_SECS`. An idle workspace then no longer consumes memory.
 
-**Nettoyage du disque.** Une tâche mesure toutes les 60 s l'occupation du volume qui porte `JOSH_POOL_CACHE_DIR`.
+**Disk cleanup.** A task measures every 60 s the usage of the volume that carries `JOSH_POOL_CACHE_DIR`.
 
-1. Occupation au-dessus du seuil haut : lister les dossiers d'espaces de travail, du plus anciennement utilisé au plus récent (date du fichier `.gitfacet-last-used`).
-2. Ignorer ceux qui ont une utilisation en cours.
-3. Pour chacun : arrêter son processus s'il existe, sous exclusivité renommer le dossier en `.trash-<id>-<horodatage>`, puis le supprimer en tâche de fond.
-4. S'arrêter dès que l'occupation passe sous le seuil bas.
-5. Au-dessus du seuil critique, toute demande pour un espace de travail **sans dossier existant** reçoit `Unavailable` et une `ALERTE` est écrite.
+1. Usage above the high threshold: list the workspace folders, from the least recently used to the most recent (date of the `.gitfacet-last-used` file).
+2. Ignore those that have a usage in progress.
+3. For each one: stop its process if it exists, under exclusivity rename the folder to `.trash-<id>-<timestamp>`, then delete it in the background.
+4. Stop as soon as the usage goes below the low threshold.
+5. Above the critical threshold, any request for a workspace **without an existing folder** receives `Unavailable` and an `ALERTE` is written.
 
-La mesure du disque passe par une petite interface interne (`DiskProbe`) pour pouvoir simuler un disque plein dans les tests unitaires.
+The disk measurement goes through a small internal interface (`DiskProbe`) in order to simulate a full disk in the unit tests.
 
-**Au démarrage du service :** supprimer les dossiers `.trash-*`, ignorer avec un avertissement tout dossier dont le nom n'est pas un identifiant valide.
+**At service startup:** delete the `.trash-*` folders, ignore with a warning any folder whose name is not a valid identifier.
 
-**`is_ready()`** : le dossier racine est accessible en écriture, `JOSH_PROXY_BIN` est exécutable, l'occupation du disque est sous le seuil critique. Aucun processus n'a besoin de tourner.
+**`is_ready()`**: the root folder is writable, `JOSH_PROXY_BIN` is executable, the disk usage is below the critical threshold. No process needs to be running.
 
-**Risque résiduel.** `josh-proxy` n'a pas d'option pour choisir son adresse d'écoute : il écoute sur toutes les interfaces du conteneur. Sur Railway, seul le port de la passerelle est publié sur Internet, mais les autres services du même projet peuvent joindre les ports de josh par le réseau privé. Voir le point ouvert O4.
+**Residual risk.** `josh-proxy` has no option to choose its listening address: it listens on all the interfaces of the container. On Railway, only the gateway's port is published on the Internet, but the other services of the same project can reach josh's ports over the private network. See open point O4.
 
-### 3.3 Isolation des caches
+### 3.3 Isolation of the caches
 
-| Cache | Clé | Borne | Durée de vie | Sur disque |
+| Cache | Key | Bound | Lifetime | On disk |
 |---|---|---|---|---|
-| Règles et vues (`AclStore`) | `(espace de travail, dépôt, commit)` | tailles actuelles, globales | aucune (un commit ne change pas) | non |
-| Annonces (`announced`) | `(espace de travail, dépôt, personne, …)` | 4096 | 300 s | non |
-| Copie locale des règles (`JoshPolicy`) | dossier `<state_dir>/acl/<espace de travail>/<dépôt>.git` | — | durée du conteneur | oui, dossier temporaire |
-| Appartenances | `(sujet, dépôt)` | 10 000 | 60 s / 10 s | non |
-| Jetons amont | `(espace de travail, dépôt)` | 2 000 | 45 min au plus | **jamais** |
-| Clés publiques du fournisseur d'identité | émetteur | une par émetteur | rechargement sur clé inconnue | non |
-| Cache de josh | dossier `<cache_dir>/<espace de travail>` | seuils du disque | jusqu'au nettoyage | oui, volume |
-| Réponses HTTP | — | — | `no-store, private` + `Vary: Authorization` | — |
+| Rules and views (`AclStore`) | `(workspace, repository, commit)` | current sizes, global | none (a commit does not change) | no |
+| Advertisements (`announced`) | `(workspace, repository, person, …)` | 4096 | 300 s | no |
+| Local copy of the rules (`JoshPolicy`) | folder `<state_dir>/acl/<workspace>/<repository>.git` | — | lifetime of the container | yes, temporary folder |
+| Memberships | `(subject, repository)` | 10,000 | 60 s / 10 s | no |
+| Upstream tokens | `(workspace, repository)` | 2,000 | 45 min at most | **never** |
+| Public keys of the identity provider | issuer | one per issuer | reload on unknown key | no |
+| josh cache | folder `<cache_dir>/<workspace>` | disk thresholds | until cleanup | yes, volume |
+| HTTP responses | — | — | `no-store, private` + `Vary: Authorization` | — |
 
-Deux espaces de travail ne peuvent pas partager un dépôt : `workspace_repos.github_repo` est unique.
+Two workspaces cannot share a repository: `workspace_repos.github_repo` is unique.
 
-### 3.4 Binaire et image SaaS
+### 3.4 SaaS binary and image
 
-**`server/crates/saas/src/main.rs`** assemble : `ClerkSaasResolver` + `Oidc` (ou `Dev` avec la fonctionnalité `identity-dev`) + `JoshPolicy` + `JoshPool`, puis appelle `gitacl_gateway::serve`.
+**`server/crates/saas/src/main.rs`** assembles: `ClerkSaasResolver` + `Oidc` (or `Dev` with the `identity-dev` feature) + `JoshPolicy` + `JoshPool`, then calls `gitacl_gateway::serve`.
 
-- `IDENTITY_PROVIDER=dev` sans la fonctionnalité `identity-dev` → arrêt avec `module absent de cette image : identity-dev`.
-- `OIDC_ORG_ID` défini → arrêt avec un message expliquant qu'il doit rester vide en SaaS.
+- `IDENTITY_PROVIDER=dev` without the `identity-dev` feature → stop with `module absent de cette image : identity-dev` ("module absent from this image").
+- `OIDC_ORG_ID` defined → stop with a message explaining that it must stay empty in SaaS.
 
-**`dist/Dockerfile.saas`** (contexte : racine du dépôt) : mêmes images de base épinglées que `dist/Dockerfile` (Rust pour la construction, `joshproject/josh-proxy` pour l'exécution), argument `CARGO_FEATURES` vide par défaut, point d'entrée `dist/saas/entrypoint.sh`.
+**`dist/Dockerfile.saas`** (context: root of the repository): same pinned base images as `dist/Dockerfile` (Rust for the build, `joshproject/josh-proxy` for runtime), `CARGO_FEATURES` argument empty by default, entry point `dist/saas/entrypoint.sh`.
 
-**`dist/saas/entrypoint.sh`** : ne lance pas josh. Il prépare le volume puis lance `gitfacet-saas`. Les volumes Railway sont montés avec le compte `root` : le script démarre en `root`, donne `/cache/josh` à l'utilisateur `git`, puis abandonne ses droits avant de lancer le binaire. Si l'image de josh n'offre pas d'outil pour abandonner les droits, le lot B en installe un dans l'image et le signale dans son rapport.
+**`dist/saas/entrypoint.sh`**: does not launch josh. It prepares the volume then launches `gitfacet-saas`. Railway volumes are mounted with the `root` account: the script starts as `root`, gives `/cache/josh` to the `git` user, then drops its privileges before launching the binary. If josh's image offers no tool to drop privileges, package B installs one in the image and reports it.
 
-### 3.5 Santé
+### 3.5 Health
 
-| Route | Image OSS | Image SaaS |
+| Route | OSS image | SaaS image |
 |---|---|---|
-| `/healthz` | 200 si le processus répond | idem |
-| `/ready` | josh durci + identité prête + règles lisibles à la tête | identité prête + `web` répond sur `/api/health` + pool prêt (§3.2) |
+| `/healthz` | 200 if the process answers | same |
+| `/ready` | josh hardened + identity ready + rules readable at the head | identity ready + `web` answers on `/api/health` + pool ready (§3.2) |
 
-### 3.6 Topologie Railway
+### 3.6 Railway topology
 
-| Service | Image | Domaine public | Stockage | Contrôle de santé |
+| Service | Image | Public domain | Storage | Health check |
 |---|---|---|---|---|
-| `gateway` | `dist/Dockerfile.saas` | `git.gitfacet.com` (préproduction : `git-staging.gitfacet.com`) | volume monté sur `/cache/josh` | `/ready` |
-| `web` | `web/Dockerfile` | `gitfacet.com` (préproduction : `staging.gitfacet.com`) | aucun | `/api/health` |
-| Postgres | géré par Railway | aucun | géré | — |
+| `gateway` | `dist/Dockerfile.saas` | `git.gitfacet.com` (preproduction: `git-staging.gitfacet.com`) | volume mounted on `/cache/josh` | `/ready` |
+| `web` | `web/Dockerfile` | `gitfacet.com` (preproduction: `staging.gitfacet.com`) | none | `/api/health` |
+| Postgres | managed by Railway | none | managed | — |
 
-- `gateway` appelle `web` par `http://web.railway.internal:3000`. `web` doit écouter sur `::` (le réseau privé de Railway est en IPv6).
-- `gateway` reste à une seule instance : un volume Railway ne se partage pas.
-- `DATABASE_URL` n'est donné qu'à `web`. `INTERNAL_API_SECRET` est donné aux deux, avec la même valeur.
-- Préproduction et production sont deux environnements Railway distincts, chacun avec sa propre GitHub App (§4.3.1) et ses propres secrets.
-- Les fichiers de déploiement continu du SaaS relèvent de #13, hors des trois lots.
+- `gateway` calls `web` through `http://web.railway.internal:3000`. `web` must listen on `::` (Railway's private network is IPv6).
+- `gateway` stays at a single instance: a Railway volume cannot be shared.
+- `DATABASE_URL` is given only to `web`. `INTERNAL_API_SECRET` is given to both, with the same value.
+- Preproduction and production are two distinct Railway environments, each with its own GitHub App (§4.3.1) and its own secrets.
+- The continuous deployment files of the SaaS fall under #13, outside the three packages.
 
-### 3.7 Étape d'intégration après fusion des lots A et B
+### 3.7 Integration step after merging packages A and B
 
-Hors lots, à faire par l'orchestrateur une fois A et B fusionnés : brancher `JoshPool` (un seul processus) dans `git-acl-gateway` quand `GITACL_JOSH_URL` est absent, et retirer le lancement de josh d'`entrypoint.sh`. Fichiers touchés : `server/crates/gateway/Cargo.toml`, `server/crates/gateway/src/main.rs`, `dist/entrypoint.sh`, `dist/Dockerfile`. Critère : `tests/ci/verify-dist-and-workflows.sh` et `tests/e2e/run-endurance.sh` verts.
+Outside the packages, to be done by the orchestrator once A and B are merged: wire `JoshPool` (a single process) into `git-acl-gateway` when `GITACL_JOSH_URL` is absent, and remove the launch of josh from `entrypoint.sh`. Files touched: `server/crates/gateway/Cargo.toml`, `server/crates/gateway/src/main.rs`, `dist/entrypoint.sh`, `dist/Dockerfile`. Criterion: `tests/ci/verify-dist-and-workflows.sh` and `tests/e2e/run-endurance.sh` green.
 
 ---
 
-## 4. Partie 3 — Plan de contrôle `web/`, Postgres et GitHub App
+## 4. Part 3 — `web/` control plane, Postgres and GitHub App
 
-### 4.1 Postgres : de Neon à `pg`
+### 4.1 Postgres: from Neon to `pg`
 
-- Retirer `@neondatabase/serverless`, ajouter `pg` (et `@types/pg` en développement).
-- `web/lib/server/db.ts` expose un seul groupe de connexions par processus (`max: 5`, délai de connexion 5 s, fermeture des connexions inactives après 30 s) et deux fonctions : `query(text, params)` et `withTransaction(fn)`.
-- Le chiffrement de la connexion se règle dans `DATABASE_URL` (`?sslmode=require` pour une adresse publique, rien pour l'adresse privée `postgres.railway.internal`).
-- Toute requête utilise des paramètres (`$1`, `$2`…), jamais de concaténation.
+- Remove `@neondatabase/serverless`, add `pg` (and `@types/pg` in development).
+- `web/lib/server/db.ts` exposes a single connection pool per process (`max: 5`, connection timeout 5 s, idle connections closed after 30 s) and two functions: `query(text, params)` and `withTransaction(fn)`.
+- Encryption of the connection is set in `DATABASE_URL` (`?sslmode=require` for a public address, nothing for the private address `postgres.railway.internal`).
+- Every query uses parameters (`$1`, `$2`…), never concatenation.
 
-**Lanceur de migrations `web/db/migrate.mjs`** (JavaScript simple, seule dépendance : `pg`) :
+**Migration runner `web/db/migrate.mjs`** (plain JavaScript, only dependency: `pg`):
 
-1. Prend un verrou Postgres de session (`pg_advisory_lock`) pour que deux conteneurs ne migrent pas en même temps.
-2. Crée si besoin la table `schema_migrations (version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`.
-3. Lit `web/db/migrations/*.sql` par ordre de nom.
-4. Fichier déjà appliqué : compare l'empreinte SHA-256. Différente → arrêt en erreur, rien n'est modifié.
-5. Fichier nouveau : l'exécute dans une transaction avec l'insertion dans `schema_migrations`.
-6. Code de sortie 0 si tout est à jour, non nul sinon.
+1. Takes a Postgres session lock (`pg_advisory_lock`) so that two containers do not migrate at the same time.
+2. Creates if needed the table `schema_migrations (version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`.
+3. Reads `web/db/migrations/*.sql` in name order.
+4. File already applied: compares the SHA-256 checksum. Different → stop with an error, nothing is modified.
+5. New file: runs it in a transaction with the insertion into `schema_migrations`.
+6. Exit code 0 if everything is up to date, non-zero otherwise.
 
-Lancement : au démarrage du conteneur (`node db/migrate.mjs && node server.js`), désactivable par `GITFACET_MIGRATE_ON_START=0`, et à la main par `npm run migrate`. `0001_workspaces.sql` n'est pas modifié (il est déjà rejouable).
+Launch: at container startup (`node db/migrate.mjs && node server.js`), can be disabled through `GITFACET_MIGRATE_ON_START=0`, and by hand through `npm run migrate`. `0001_workspaces.sql` is not modified (it is already replayable).
 
-### 4.2 Schéma : `web/db/migrations/0002_github_installations.sql`
+### 4.2 Schema: `web/db/migrations/0002_github_installations.sql`
 
 ```sql
--- 0002 : installations de la GitHub App et rattachement des dépôts.
--- Rejouable. Le lanceur l'exécute dans une transaction.
+-- 0002: installations of the GitHub App and attachment of the repositories.
+-- Replayable. The runner executes it in a transaction.
 
--- 1. workspaces : une ligne par organisation Clerk (table créée en 0001).
+-- 1. workspaces: one row per Clerk organization (table created in 0001).
 ALTER TABLE workspaces
   ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 
@@ -820,8 +820,8 @@ DO $$ BEGIN
   END IF;
 END $$;
 
--- 2. github_installations : une installation de la GitHub App sur un compte GitHub,
---    rattachée à une seule organisation Clerk.
+-- 2. github_installations: an installation of the GitHub App on a GitHub account,
+--    attached to a single Clerk organization.
 CREATE TABLE IF NOT EXISTS github_installations (
   installation_id           bigint PRIMARY KEY CHECK (installation_id > 0),
   workspace_id              uuid   NOT NULL,
@@ -850,11 +850,11 @@ CREATE TABLE IF NOT EXISTS github_installations (
 CREATE INDEX IF NOT EXISTS github_installations_workspace_idx
   ON github_installations (workspace_id);
 
--- Un compte GitHub n'a qu'une installation vivante de l'application.
+-- A GitHub account has only one live installation of the application.
 CREATE UNIQUE INDEX IF NOT EXISTS github_installations_account_live_key
   ON github_installations (account_id) WHERE status <> 'deleted';
 
--- 3. workspace_repos : un dépôt GitHub exposé par GitFacet (table créée en 0001).
+-- 3. workspace_repos: a GitHub repository exposed by GitFacet (table created in 0001).
 ALTER TABLE workspace_repos
   ADD COLUMN IF NOT EXISTS github_repo_id bigint,
   ADD COLUMN IF NOT EXISTS default_branch text    NOT NULL DEFAULT 'main',
@@ -862,7 +862,7 @@ ALTER TABLE workspace_repos
   ADD COLUMN IF NOT EXISTS enabled        boolean NOT NULL DEFAULT true,
   ADD COLUMN IF NOT EXISTS updated_at     timestamptz NOT NULL DEFAULT now();
 
--- Les lignes d'avant la GitHub App n'ont aucune installation connue : on les désactive, sans les supprimer.
+-- Rows from before the GitHub App have no known installation: they are disabled, without being deleted.
 UPDATE workspace_repos r
    SET enabled = false, github_app_installation_id = NULL
  WHERE NOT EXISTS (SELECT 1 FROM github_installations i
@@ -885,7 +885,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS workspace_repos_github_repo_id_key
 CREATE INDEX IF NOT EXISTS workspace_repos_installation_idx
   ON workspace_repos (github_app_installation_id);
 
--- 4. Livraisons de webhook déjà traitées (GitHub peut renvoyer la même).
+-- 4. Webhook deliveries already processed (GitHub may resend the same one).
 CREATE TABLE IF NOT EXISTS github_webhook_deliveries (
   delivery_id     text PRIMARY KEY,
   event           text NOT NULL,
@@ -897,180 +897,180 @@ CREATE INDEX IF NOT EXISTS github_webhook_deliveries_received_idx
   ON github_webhook_deliveries (received_at);
 ```
 
-**Garanties portées par le schéma :**
+**Guarantees carried by the schema:**
 
-| Garantie | Contrainte |
+| Guarantee | Constraint |
 |---|---|
-| Une organisation Clerk = un espace de travail | `workspaces.clerk_org_id UNIQUE` (0001) |
-| Un dépôt GitHub n'appartient qu'à un espace de travail | `workspace_repos.github_repo UNIQUE` (0001) |
-| Une installation n'appartient qu'à une organisation Clerk | clé primaire `installation_id` |
-| `clerk_org_id` de l'installation = celui de son espace de travail | clé étrangère à deux colonnes |
-| Un dépôt et son installation sont dans le même espace de travail | clé étrangère à deux colonnes |
-| Un dépôt renommé est reconnu | `github_repo_id` unique |
+| One Clerk organization = one workspace | `workspaces.clerk_org_id UNIQUE` (0001) |
+| A GitHub repository belongs to only one workspace | `workspace_repos.github_repo UNIQUE` (0001) |
+| An installation belongs to only one Clerk organization | primary key `installation_id` |
+| `clerk_org_id` of the installation = that of its workspace | two-column foreign key |
+| A repository and its installation are in the same workspace | two-column foreign key |
+| A renamed repository is recognized | unique `github_repo_id` |
 
-**Règles d'écriture :**
+**Write rules:**
 
-- Installation supprimée sur GitHub : `status = 'deleted'`, la ligne est gardée pour l'historique, ses lignes de `workspace_repos` sont supprimées (le nom du dépôt redevient libre).
-- Dépôt retiré de l'installation : sa ligne est supprimée.
-- `enabled` vaut `true` à la création si l'installation porte sur des dépôts choisis (`selected`), `false` si elle porte sur tous les dépôts du compte (`all`). Un administrateur l'active alors dépôt par dépôt.
+- Installation deleted on GitHub: `status = 'deleted'`, the row is kept for history, its `workspace_repos` rows are deleted (the repository name becomes free again).
+- Repository removed from the installation: its row is deleted.
+- `enabled` is `true` at creation if the installation covers chosen repositories (`selected`), `false` if it covers all the repositories of the account (`all`). An administrator then enables it repository by repository.
 
-### 4.3 GitHub App publique `GitFacet`
+### 4.3 Public GitHub App `GitFacet`
 
-#### 4.3.1 Réglages de l'application sur GitHub
+#### 4.3.1 Settings of the application on GitHub
 
-| Réglage | Valeur |
+| Setting | Value |
 |---|---|
-| Propriétaire | organisation GitHub `gitfacet` |
-| Visibilité | publique (installable par tout compte) |
-| Permissions de dépôt | `Contents` : lecture et écriture ; `Metadata` : lecture |
-| Permission d'organisation | `Members` : lecture, seulement si la preuve du §4.3.4 l'exige (point à vérifier V1, §6) |
-| Événements | `Installation target`, `Repository` (les événements `installation` et `installation_repositories` sont toujours envoyés) |
-| « Demander l'autorisation de l'utilisateur pendant l'installation » | activé |
-| Adresse de retour | `https://gitfacet.com/api/github/callback` |
-| Adresse de webhook | `https://gitfacet.com/api/github/webhook`, avec un secret |
-| Expiration des jetons utilisateur | activée |
+| Owner | GitHub organization `gitfacet` |
+| Visibility | public (installable by any account) |
+| Repository permissions | `Contents`: read and write; `Metadata`: read |
+| Organization permission | `Members`: read, only if the proof of §4.3.4 requires it (point to check V1, §6) |
+| Events | `Installation target`, `Repository` (the `installation` and `installation_repositories` events are always sent) |
+| "Request user authorization (OAuth) during installation" | enabled |
+| Callback address | `https://gitfacet.com/api/github/callback` |
+| Webhook address | `https://gitfacet.com/api/github/webhook`, with a secret |
+| Expiration of user tokens | enabled |
 
-Une GitHub App n'a qu'une adresse de webhook. La préproduction utilise donc une seconde application, `GitFacet Staging`, avec `https://staging.gitfacet.com/…`.
+A GitHub App has only one webhook address. Preproduction therefore uses a second application, `GitFacet Staging`, with `https://staging.gitfacet.com/…`.
 
-Limite connue : sans la permission `Workflows`, GitHub refuse un push qui modifie `.github/workflows/`. Ce refus est classé `Rejected` (§2.8).
+Known limit: without the `Workflows` permission, GitHub refuses a push that modifies `.github/workflows/`. This refusal is classified `Rejected` (§2.8).
 
 #### 4.3.2 Routes
 
-| Route | Méthode | Accès | Rôle |
+| Route | Method | Access | Role |
 |---|---|---|---|
-| `/api/github/install` | GET | session Clerk, administrateur de l'organisation active | démarre l'installation |
-| `/api/github/callback` | GET | session Clerk | termine l'installation |
-| `/api/github/claim` | POST | session Clerk, administrateur | rattache une installation choisie dans une liste (§4.3.5) |
-| `/api/github/webhook` | POST | signature GitHub | reçoit les événements |
-| `/api/org/repos` | GET | membre de l'organisation active | liste des installations et des dépôts |
-| `/api/org/repos/[id]` | PATCH | administrateur | `{ "enabled": true|false }` |
-| `/api/org/installations/[installationId]/sync` | POST | administrateur | resynchronise depuis GitHub |
-| `/api/org/installations/[installationId]` | DELETE | administrateur | détache l'installation de l'organisation Clerk |
-| `/api/internal/repo-token` | POST | secret partagé | §4.5 |
-| `/api/health` | GET | public | `SELECT 1` → 200 `{ "ok": true }`, sinon 503 |
+| `/api/github/install` | GET | Clerk session, administrator of the active organization | starts the installation |
+| `/api/github/callback` | GET | Clerk session | finishes the installation |
+| `/api/github/claim` | POST | Clerk session, administrator | attaches an installation chosen from a list (§4.3.5) |
+| `/api/github/webhook` | POST | GitHub signature | receives the events |
+| `/api/org/repos` | GET | member of the active organization | list of installations and repositories |
+| `/api/org/repos/[id]` | PATCH | administrator | `{ "enabled": true|false }` |
+| `/api/org/installations/[installationId]/sync` | POST | administrator | resynchronizes from GitHub |
+| `/api/org/installations/[installationId]` | DELETE | administrator | detaches the installation from the Clerk organization |
+| `/api/internal/repo-token` | POST | shared secret | §4.5 |
+| `/api/health` | GET | public | `SELECT 1` → 200 `{ "ok": true }`, otherwise 503 |
 
-- « Administrateur » = rôle Clerk `org:admin` dans l'organisation active. « Membre » = tout rôle.
-- Toute route qui modifie (`POST`, `PATCH`, `DELETE`, hors webhook et route interne) vérifie que l'en-tête `Origin` vaut `APP_URL`.
-- `web/proxy.ts` exclut de Clerk `api/internal`, `api/github/webhook` et `api/health`.
-- La logique vit dans `web/lib/` sous forme de fonctions à dépendances injectées, comme `lib/repo-token.ts` aujourd'hui. Les fichiers `route.ts` ne font que brancher.
+- "Administrator" = Clerk role `org:admin` in the active organization. "Member" = any role.
+- Any route that modifies (`POST`, `PATCH`, `DELETE`, except the webhook and the internal route) checks that the `Origin` header equals `APP_URL`.
+- `web/proxy.ts` excludes `api/internal`, `api/github/webhook` and `api/health` from Clerk.
+- The logic lives in `web/lib/` as functions with injected dependencies, like `lib/repo-token.ts` today. The `route.ts` files only wire.
 
-#### 4.3.3 Démarrage : `GET /api/github/install`
+#### 4.3.3 Start: `GET /api/github/install`
 
-1. Exiger une session Clerk avec une organisation active et le rôle `org:admin`. Sinon 403.
-2. Tirer un nombre aléatoire de 16 octets (`nonce`). Le poser dans un cookie `gf_install` (`HttpOnly`, `Secure`, `SameSite=Lax`, 10 minutes, chemin `/api/github`).
-3. Construire le `state` : `v1.<charge>.<signature>`, où la charge est le JSON `{ "u": <id utilisateur Clerk>, "o": <id organisation Clerk>, "n": <nonce>, "e": <échéance, 10 minutes> }` encodé en base64url, et la signature un HMAC-SHA256 de `v1.<charge>` avec `GITHUB_STATE_SECRET`.
-4. Rediriger vers `https://github.com/apps/<GITHUB_APP_SLUG>/installations/new?state=<state>`.
+1. Require a Clerk session with an active organization and the `org:admin` role. Otherwise 403.
+2. Draw a random number of 16 bytes (`nonce`). Set it in a cookie `gf_install` (`HttpOnly`, `Secure`, `SameSite=Lax`, 10 minutes, path `/api/github`).
+3. Build the `state`: `v1.<payload>.<signature>`, where the payload is the JSON `{ "u": <Clerk user id>, "o": <Clerk organization id>, "n": <nonce>, "e": <expiry, 10 minutes> }` encoded in base64url, and the signature an HMAC-SHA256 of `v1.<payload>` with `GITHUB_STATE_SECRET`.
+4. Redirect to `https://github.com/apps/<GITHUB_APP_SLUG>/installations/new?state=<state>`.
 
-#### 4.3.4 Retour : `GET /api/github/callback`
+#### 4.3.4 Callback: `GET /api/github/callback`
 
-Paramètres reçus de GitHub : `code`, `state`, `installation_id` (absent dans certains cas), `setup_action` (`install`, `update` ou `request`).
+Parameters received from GitHub: `code`, `state`, `installation_id` (absent in some cases), `setup_action` (`install`, `update` or `request`).
 
-1. **Session.** Exiger une session Clerk. Sinon rediriger vers la connexion.
-2. **`state`.** Vérifier le format, la signature (comparaison en temps constant), l'échéance, l'égalité entre `n` et le cookie `gf_install`, l'égalité entre `u` et l'utilisateur de la session. Supprimer le cookie. Tout échec → `/?github_error=state`.
-3. **Rôle Clerk.** Revérifier par l'API Clerk que `u` est `org:admin` de l'organisation `o`. L'organisation active de la session n'est pas utilisée. Échec → `/?github_error=not_admin`.
-4. **Demande en attente.** `setup_action=request` : l'utilisateur n'avait pas le droit d'installer et GitHub a transmis une demande au propriétaire. Rediriger vers `/?github=requested`. Rien n'est écrit.
-5. **Échange du code.** `POST https://github.com/login/oauth/access_token` avec `client_id`, `client_secret`, `code`, en-tête `Accept: application/json`. Le jeton utilisateur obtenu reste en mémoire le temps de cette requête.
-6. **Preuve d'accès.** `GET https://api.github.com/user` (identifiant et nom GitHub), puis `GET /user/installations` paginé. L'`installation_id` reçu doit figurer dans la liste. Sinon → `/?github_error=not_admin`. C'est ce qui empêche de présenter l'identifiant d'installation de quelqu'un d'autre.
-7. **Preuve d'administration du compte GitHub.**
-   - Compte de type `User` : `account.id` doit être l'identifiant de l'utilisateur.
-   - Compte de type `Organization` : `GET /user/memberships/orgs/<login>` doit rendre `state = active` et `role = admin`.
-   - Sinon → `/?github_error=not_admin`.
-8. **Écriture**, dans une transaction :
-   - créer ou mettre à jour le `workspace` de l'organisation Clerk (`slug` et `name` lus dans Clerk) ;
-   - insérer l'installation. Si `installation_id` existe déjà pour un autre espace de travail → annuler, `/?github_error=already_linked`. S'il existe pour le même → mise à jour.
-9. **Synchronisation.** Appeler `syncInstallation(installation_id)` (§4.3.6).
-10. **Nettoyage.** Révoquer le jeton utilisateur (`DELETE /applications/<client_id>/token`), au mieux. Rediriger vers `/?connected=<account_login>`.
+1. **Session.** Require a Clerk session. Otherwise redirect to the login.
+2. **`state`.** Check the format, the signature (constant-time comparison), the expiry, the equality between `n` and the `gf_install` cookie, the equality between `u` and the user of the session. Delete the cookie. Any failure → `/?github_error=state`.
+3. **Clerk role.** Recheck through the Clerk API that `u` is `org:admin` of organization `o`. The active organization of the session is not used. Failure → `/?github_error=not_admin`.
+4. **Pending request.** `setup_action=request`: the user was not allowed to install and GitHub forwarded a request to the owner. Redirect to `/?github=requested`. Nothing is written.
+5. **Code exchange.** `POST https://github.com/login/oauth/access_token` with `client_id`, `client_secret`, `code`, header `Accept: application/json`. The obtained user token stays in memory for the duration of this request.
+6. **Proof of access.** `GET https://api.github.com/user` (GitHub identifier and name), then paginated `GET /user/installations`. The received `installation_id` must appear in the list. Otherwise → `/?github_error=not_admin`. This is what prevents presenting someone else's installation identifier.
+7. **Proof of administration of the GitHub account.**
+   - Account of type `User`: `account.id` must be the identifier of the user.
+   - Account of type `Organization`: `GET /user/memberships/orgs/<login>` must return `state = active` and `role = admin`.
+   - Otherwise → `/?github_error=not_admin`.
+8. **Write**, in a transaction:
+   - create or update the `workspace` of the Clerk organization (`slug` and `name` read from Clerk);
+   - insert the installation. If `installation_id` already exists for another workspace → cancel, `/?github_error=already_linked`. If it exists for the same one → update.
+9. **Synchronization.** Call `syncInstallation(installation_id)` (§4.3.6).
+10. **Cleanup.** Revoke the user token (`DELETE /applications/<client_id>/token`), best effort. Redirect to `/?connected=<account_login>`.
 
-Erreur de GitHub à n'importe quelle étape → `/?github_error=github_unavailable`, rien n'est écrit.
+GitHub error at any step → `/?github_error=github_unavailable`, nothing is written.
 
-**Pourquoi la preuve de l'étape 7.** Sans elle, une personne qui n'administre qu'un dépôt du compte pourrait rattacher l'installation à sa propre organisation Clerk. Chaque dépôt ajouté ensuite à l'installation par le vrai propriétaire tomberait dans cette organisation.
+**Why the proof of step 7.** Without it, a person who administers only one repository of the account could attach the installation to their own Clerk organization. Each repository later added to the installation by the real owner would fall into that organization.
 
-#### 4.3.5 Installation déjà présente : rattachement par choix
+#### 4.3.5 Installation already present: attachment by choice
 
-Cas : l'application est déjà installée sur le compte (par exemple après une demande approuvée plus tard par le propriétaire), donc GitHub ne renvoie pas d'`installation_id`.
+Case: the application is already installed on the account (for example after a request approved later by the owner), so GitHub does not send back an `installation_id`.
 
-1. Le retour (étapes 1 à 6) obtient la liste des installations de l'utilisateur.
-2. Il garde celles qui passent la preuve de l'étape 7 et qui ne sont pas déjà rattachées.
-3. Aucune → `/?github_error=none_found`.
-4. Sinon, il pose un cookie `gf_claim` signé (HMAC, 10 minutes) contenant l'utilisateur, l'organisation et les identifiants d'installation autorisés, sans aucun jeton GitHub, puis redirige vers `/connect/choose`.
-5. La page liste les comptes. Le choix appelle `POST /api/github/claim { "installation_id": … }`, qui vérifie le cookie, l'appartenance de l'identifiant à la liste signée, puis exécute les étapes 8 et 9.
+1. The callback (steps 1 to 6) obtains the list of the user's installations.
+2. It keeps those that pass the proof of step 7 and that are not already attached.
+3. None → `/?github_error=none_found`.
+4. Otherwise, it sets a signed `gf_claim` cookie (HMAC, 10 minutes) containing the user, the organization and the allowed installation identifiers, without any GitHub token, then redirects to `/connect/choose`.
+5. The page lists the accounts. The choice calls `POST /api/github/claim { "installation_id": … }`, which checks the cookie, the membership of the identifier in the signed list, then runs steps 8 and 9.
 
-#### 4.3.6 Synchronisation : `syncInstallation(installation_id)`
+#### 4.3.6 Synchronization: `syncInstallation(installation_id)`
 
-Source de vérité : GitHub, interrogé avec l'identité de l'application (jamais celle d'un utilisateur).
+Source of truth: GitHub, queried with the identity of the application (never that of a user).
 
-1. `GET /app/installations/<id>` avec le jeton d'application (§4.4). 404 → installation marquée `deleted`, ses dépôts supprimés, fin.
-2. Mettre à jour `account_login`, `repository_selection`, `html_url`, `status` (`suspended` si `suspended_at` est renseigné).
-3. Obtenir un jeton d'installation limité à `metadata: read`, puis `GET /installation/repositories?per_page=100` jusqu'à la dernière page.
-4. Dans une transaction : créer ou mettre à jour chaque dépôt par `github_repo_id` (nom en minuscules, branche par défaut, caractère privé) ; supprimer les lignes de cette installation absentes de la liste.
-5. Conflit sur le nom avec un dépôt d'une autre installation : ce dépôt est sauté et l'incident noté dans `last_sync_error`.
-6. Renseigner `last_synced_at`, vider ou remplir `last_sync_error`, puis oublier les jetons en cache de cette installation.
+1. `GET /app/installations/<id>` with the application token (§4.4). 404 → installation marked `deleted`, its repositories deleted, end.
+2. Update `account_login`, `repository_selection`, `html_url`, `status` (`suspended` if `suspended_at` is set).
+3. Obtain an installation token limited to `metadata: read`, then `GET /installation/repositories?per_page=100` until the last page.
+4. In a transaction: create or update each repository by `github_repo_id` (name in lowercase, default branch, private flag); delete the rows of this installation absent from the list.
+5. Name conflict with a repository of another installation: this repository is skipped and the incident noted in `last_sync_error`.
+6. Set `last_synced_at`, clear or fill `last_sync_error`, then forget the cached tokens of this installation.
 
-#### 4.3.7 Webhook : `POST /api/github/webhook`
+#### 4.3.7 Webhook: `POST /api/github/webhook`
 
-**Vérification, dans cet ordre :**
+**Verification, in this order:**
 
-1. Lire le corps **brut** (`await request.arrayBuffer()`), 5 Mio au plus (413 au-delà). Ne rien analyser avant la vérification.
-2. Lire `X-Hub-Signature-256`, de la forme `sha256=<64 caractères hexadécimaux>`. Absent ou mal formé → 401.
-3. Calculer le HMAC-SHA256 du corps brut avec `GITHUB_WEBHOOK_SECRET`. Comparer avec `crypto.timingSafeEqual` sur deux tampons de même longueur. Différent → 401, corps vide.
-4. Lire `X-GitHub-Delivery`. L'insérer dans `github_webhook_deliveries`. Déjà présent → 200 sans rien refaire.
-5. Traiter selon `X-GitHub-Event` et `action`. Répondre 200 en moins de 10 secondes.
+1. Read the **raw** body (`await request.arrayBuffer()`), 5 MiB at most (413 beyond). Parse nothing before verification.
+2. Read `X-Hub-Signature-256`, of the form `sha256=<64 hexadecimal characters>`. Absent or malformed → 401.
+3. Compute the HMAC-SHA256 of the raw body with `GITHUB_WEBHOOK_SECRET`. Compare with `crypto.timingSafeEqual` on two buffers of the same length. Different → 401, empty body.
+4. Read `X-GitHub-Delivery`. Insert it into `github_webhook_deliveries`. Already present → 200 without redoing anything.
+5. Process according to `X-GitHub-Event` and `action`. Answer 200 in less than 10 seconds.
 
-**Traitement :**
+**Processing:**
 
-| Événement | Action | Effet |
+| Event | Action | Effect |
 |---|---|---|
-| `installation` | `created` | installation inconnue : rien (elle sera rattachée par le retour). Connue : `syncInstallation` |
-| `installation` | `deleted` | `status = 'deleted'`, suppression de ses dépôts, oubli des jetons |
-| `installation` | `suspend` | `status = 'suspended'`, oubli des jetons |
+| `installation` | `created` | unknown installation: nothing (it will be attached by the callback). Known: `syncInstallation` |
+| `installation` | `deleted` | `status = 'deleted'`, deletion of its repositories, tokens forgotten |
+| `installation` | `suspend` | `status = 'suspended'`, tokens forgotten |
 | `installation` | `unsuspend` | `status = 'active'`, `syncInstallation` |
-| `installation_repositories` | `added`, `removed` | `syncInstallation` (l'état complet est relu ; l'ordre d'arrivée des événements n'a donc pas d'importance) |
-| `repository` | `renamed`, `transferred`, `deleted`, `edited` (branche par défaut) | `syncInstallation` de l'installation concernée |
+| `installation_repositories` | `added`, `removed` | `syncInstallation` (the complete state is read again; the order of arrival of the events therefore does not matter) |
+| `repository` | `renamed`, `transferred`, `deleted`, `edited` (default branch) | `syncInstallation` of the installation concerned |
 | `installation_target` | `renamed` | `syncInstallation` |
-| tout autre | — | 200, ignoré |
+| any other | — | 200, ignored |
 
-Un événement pour une installation inconnue est ignoré avec 200. Les livraisons de plus de 7 jours sont supprimées à chaque réception.
+An event for an unknown installation is ignored with 200. Deliveries older than 7 days are deleted at each reception.
 
-### 4.4 Jetons GitHub : `web/lib/server/github-token.ts`
+### 4.4 GitHub tokens: `web/lib/server/github-token.ts`
 
-**Jeton d'application** (preuve d'identité de la GitHub App, valable 10 minutes au plus) :
+**Application token** (proof of identity of the GitHub App, valid 10 minutes at most):
 
-- Format JWT signé en RS256 avec `GITHUB_APP_PRIVATE_KEY`, par `node:crypto` (aucune bibliothèque ajoutée).
-- En-tête `{ "alg": "RS256", "typ": "JWT" }`. Charge `{ "iat": maintenant − 60 s, "exp": maintenant + 540 s, "iss": "<GITHUB_APP_ID>" }`.
-- `GITHUB_APP_PRIVATE_KEY` accepte la clé au format PEM, avec de vrais retours à la ligne ou des `\n` littéraux, ou la même clé encodée en base64.
-- Gardé en mémoire et réutilisé jusqu'à 60 s avant son échéance.
+- JWT format signed in RS256 with `GITHUB_APP_PRIVATE_KEY`, through `node:crypto` (no library added).
+- Header `{ "alg": "RS256", "typ": "JWT" }`. Payload `{ "iat": now − 60 s, "exp": now + 540 s, "iss": "<GITHUB_APP_ID>" }`.
+- `GITHUB_APP_PRIVATE_KEY` accepts the key in PEM format, with real line breaks or literal `\n`, or the same key encoded in base64.
+- Kept in memory and reused until 60 s before its expiry.
 
-**Jeton d'installation limité à un dépôt** :
+**Installation token limited to one repository**:
 
 ```text
 POST https://api.github.com/app/installations/<installation_id>/access_tokens
-Authorization: Bearer <jeton d'application>
+Authorization: Bearer <application token>
 Accept: application/vnd.github+json
 X-GitHub-Api-Version: 2022-11-28
 
 {"repositories": ["<repo_name>"], "permissions": {"contents": "write", "metadata": "read"}}
 ```
 
-- `<repo_name>` est la partie après `/` de `github_repo`.
-- Réponse 201 : `{ "token": "ghs_…", "expires_at": "…" }`.
-- **Cache en mémoire vive** : clé `(installation_id, github_repo_id)`, réutilisé jusqu'à 10 minutes avant `expires_at` (environ 50 minutes), 1 000 entrées au plus. Deux demandes simultanées pour la même clé partagent un seul appel.
-- Jamais écrit en base, sur disque ni au journal.
-- `refresh: true` dans la demande interne (§4.5) ignore et remplace l'entrée.
+- `<repo_name>` is the part after `/` of `github_repo`.
+- 201 response: `{ "token": "ghs_…", "expires_at": "…" }`.
+- **In-memory cache**: key `(installation_id, github_repo_id)`, reused until 10 minutes before `expires_at` (about 50 minutes), 1,000 entries at most. Two simultaneous requests for the same key share a single call.
+- Never written in the database, on disk nor in the log.
+- `refresh: true` in the internal request (§4.5) ignores and replaces the entry.
 
-**Erreurs :**
+**Errors:**
 
-| Réponse de GitHub | Effet |
+| GitHub response | Effect |
 |---|---|
-| 404 (installation disparue), 422 (dépôt hors de l'installation) | la demande interne répond 403 `forbidden` ; `syncInstallation` est lancé |
-| 401 (jeton d'application refusé : clé ou horloge) | 503 `unavailable` + ligne d'erreur |
-| 403 (installation suspendue) | 403 `forbidden`, `status = 'suspended'` |
-| 5xx, délai dépassé (5 s) | 503 `unavailable` |
+| 404 (installation gone), 422 (repository outside the installation) | the internal request answers 403 `forbidden`; `syncInstallation` is launched |
+| 401 (application token refused: key or clock) | 503 `unavailable` + error line |
+| 403 (suspended installation) | 403 `forbidden`, `status = 'suspended'` |
+| 5xx, timeout exceeded (5 s) | 503 `unavailable` |
 
-### 4.5 Interface interne `POST /api/internal/repo-token`
+### 4.5 Internal interface `POST /api/internal/repo-token`
 
-Appelée par la passerelle après l'identification. Interface commune aux lots B et C.
+Called by the gateway after identification. Interface shared by packages B and C.
 
-**Demande :**
+**Request:**
 
 ```text
 POST <GITFACET_CONTROL_URL>/api/internal/repo-token
@@ -1080,147 +1080,147 @@ Content-Type: application/json
 {"user_id": "user_2abcDEF", "repo": "acme/company-brain", "refresh": false}
 ```
 
-| Champ | Règle |
+| Field | Rule |
 |---|---|
-| `user_id` | `external_subject` de l'identité ; `^user_[A-Za-z0-9]+$` |
-| `repo` | `owner/repo` en minuscules ; `^[a-z0-9_.-]+/[a-z0-9_.-]+$` |
-| `refresh` | facultatif, défaut `false` ; `true` force un jeton neuf |
+| `user_id` | `external_subject` of the identity; `^user_[A-Za-z0-9]+$` |
+| `repo` | `owner/repo` in lowercase; `^[a-z0-9_.-]+/[a-z0-9_.-]+$` |
+| `refresh` | optional, default `false`; `true` forces a new token |
 
-**Réponses**, toutes avec `Cache-Control: no-store` :
+**Responses**, all with `Cache-Control: no-store`:
 
-| Code | Corps | Sens |
+| Code | Body | Meaning |
 |---|---|---|
-| 200 | `{"workspace_id":"<uuid>","workspace_slug":"acme","repo":"acme/company-brain","branch":"main","token":"ghs_…","expires_at":"2026-12-09T15:04:05Z"}` | accès accordé |
-| 400 | `{"error":"invalid_request","detail":"…"}` | demande mal formée |
-| 401 | `{"error":"unauthorized"}` | secret absent ou faux |
-| 403 | `{"error":"forbidden"}` | dépôt inconnu, désactivé, installation suspendue, ou utilisateur non membre : **même réponse** |
-| 503 | `{"error":"unavailable"}` | Postgres, Clerk ou GitHub injoignable |
+| 200 | `{"workspace_id":"<uuid>","workspace_slug":"acme","repo":"acme/company-brain","branch":"main","token":"ghs_…","expires_at":"2026-12-09T15:04:05Z"}` | access granted |
+| 400 | `{"error":"invalid_request","detail":"…"}` | malformed request |
+| 401 | `{"error":"unauthorized"}` | secret absent or wrong |
+| 403 | `{"error":"forbidden"}` | unknown repository, disabled, suspended installation, or non-member user: **same response** |
+| 503 | `{"error":"unavailable"}` | Postgres, Clerk or GitHub unreachable |
 
-- `branch` et `expires_at` sont deux champs nouveaux. `token` et `expires_at` peuvent valoir `null` (dépôt sans installation), cas que la version 1 ne produit pas.
-- La passerelle transforme `token` en en-tête `Basic` avec l'utilisateur `x-access-token`.
+- `branch` and `expires_at` are two new fields. `token` and `expires_at` can be `null` (repository without installation), a case that version 1 does not produce.
+- The gateway turns `token` into a `Basic` header with the user `x-access-token`.
 
-**Traitement côté `web`, à coût constant** (pour qu'on ne puisse pas distinguer « inconnu » de « non membre » par le temps de réponse) :
+**Processing on the `web` side, at constant cost** (so that "unknown" cannot be distinguished from "non-member" by the response time):
 
-1. Vérifier le secret en temps constant. Refuser aussi toute requête qui porte `X-Forwarded-For` : les appels par le réseau privé n'en ont pas, ceux qui passent par l'entrée publique de Railway en ont un. Cette seconde vérification est une protection supplémentaire, le secret reste le contrôle principal (point à vérifier V3).
-2. Valider `user_id` et `repo`.
-3. **Toujours** demander à Clerk la liste des organisations de l'utilisateur (`users.getOrganizationMembershipList`).
-4. **Toujours** exécuter une seule requête SQL : le dépôt `enabled`, d'une installation `active`, dont l'espace de travail appartient à l'une de ces organisations.
-5. Aucune ligne → 403. Une ligne → jeton (§4.4) → 200.
+1. Check the secret in constant time. Also refuse any request that carries `X-Forwarded-For`: calls over the private network do not have one, those that go through Railway's public entry do. This second check is an additional protection, the secret stays the main control (point to check V3).
+2. Validate `user_id` and `repo`.
+3. **Always** ask Clerk for the list of the user's organizations (`users.getOrganizationMembershipList`).
+4. **Always** run a single SQL query: the `enabled` repository, of an `active` installation, whose workspace belongs to one of these organizations.
+5. No row → 403. One row → token (§4.4) → 200.
 
-`RepoTokenDeps` devient `{ listUserOrgIds(userId), findRepoForOrgs(repo, orgIds), getRepoToken(row, { refresh }) }`. Les tests de `lib/repo-token.test.ts` sont adaptés.
+`RepoTokenDeps` becomes `{ listUserOrgIds(userId), findRepoForOrgs(repo, orgIds), getRepoToken(row, { refresh }) }`. The tests of `lib/repo-token.test.ts` are adapted.
 
-### 4.6 Interface web
+### 4.6 Web interface
 
-**Pages :**
+**Pages:**
 
-| Page | Contenu |
+| Page | Content |
 |---|---|
-| `/` sans organisation active | sélecteur d'organisation Clerk (inchangé) |
-| `/` avec organisation | tableau de bord des dépôts (ci-dessous) |
-| `/repos/[owner]/[repo]` | commandes à copier, puis explorateur des droits du dépôt |
-| `/connect/choose` | choix du compte GitHub à rattacher (§4.3.5) |
-| `/git-token` | **supprimée**, avec son lien d'en-tête, son en-tête dans `next.config.ts` et la variable `CLERK_GIT_JWT_TEMPLATE`. `gfct` la remplace |
+| `/` without active organization | Clerk organization selector (unchanged) |
+| `/` with organization | repositories dashboard (below) |
+| `/repos/[owner]/[repo]` | commands to copy, then permissions explorer of the repository |
+| `/connect/choose` | choice of the GitHub account to attach (§4.3.5) |
+| `/git-token` | **removed**, with its header link, its header in `next.config.ts` and the variable `CLERK_GIT_JWT_TEMPLATE`. `gfct` replaces it |
 
-**Tableau de bord `/` :**
+**Dashboard `/`:**
 
-1. Titre : nom de l'organisation Clerk.
-2. Bouton principal **« Connecter des dépôts GitHub »**, visible par les administrateurs, vers `/api/github/install`.
-3. Un bloc par installation : nom et type du compte GitHub, état (`Active`, `Suspendue`), « Synchronisé il y a … » ou l'erreur de synchronisation, bouton « Synchroniser », lien « Gérer sur GitHub » (`html_url`), action « Détacher » avec confirmation.
-4. Sous chaque installation, ses dépôts : nom, privé ou public, branche servie, interrupteur « Exposé par GitFacet » (administrateurs), lien vers la page du dépôt.
-5. État vide : une phrase d'explication et le bouton principal.
-6. Bandeau de retour selon `?connected=`, `?github=requested` ou `?github_error=` : un message en français par code (`state`, `not_admin`, `already_linked`, `none_found`, `github_unavailable`).
-7. Un membre non administrateur voit la liste et les commandes, sans aucune action de modification.
+1. Title: name of the Clerk organization.
+2. Main button **"Connect GitHub repositories"**, visible to administrators, pointing to `/api/github/install`.
+3. One block per installation: name and type of the GitHub account, state (`Active`, `Suspended`), "Synced … ago" or the synchronization error, "Synchronize" button, "Manage on GitHub" link (`html_url`), "Detach" action with confirmation.
+4. Under each installation, its repositories: name, private or public, served branch, "Exposed by GitFacet" switch (administrators), link to the repository page.
+5. Empty state: one sentence of explanation and the main button.
+6. Feedback banner according to `?connected=`, `?github=requested` or `?github_error=`: one message in French per code (`state`, `not_admin`, `already_linked`, `none_found`, `github_unavailable`).
+7. A non-administrator member sees the list and the commands, without any modification action.
 
-**Commandes à copier**, sur chaque dépôt exposé, avec un bouton de copie par ligne :
+**Commands to copy**, on each exposed repository, with one copy button per line:
 
 ```text
 gfct auth login --url https://git.gitfacet.com/<owner>/<repo>.git
 git clone https://git.gitfacet.com/<owner>/<repo>.git
 ```
 
-L'origine vient de `GITACL_PUBLIC_URL`.
+The origin comes from `GITACL_PUBLIC_URL`.
 
-**Explorateur des droits.** `web/lib/github.ts` ne vise plus le dépôt de démonstration en dur ni `GITHUB_TOKEN` : il reçoit le dépôt, la branche et un jeton d'installation en lecture seule (`contents: read`). `app/explorer.tsx` est réutilisé tel quel sur `/repos/[owner]/[repo]`.
+**Permissions explorer.** `web/lib/github.ts` no longer targets the hard-coded demo repository nor `GITHUB_TOKEN`: it receives the repository, the branch and a read-only installation token (`contents: read`). `app/explorer.tsx` is reused as is on `/repos/[owner]/[repo]`.
 
-**Qualité attendue :** composants existants (shadcn, Tailwind 4), textes en français, mise en page lisible sur téléphone, états de chargement et d'erreur pour chaque action, aucun secret envoyé au navigateur.
+**Expected quality:** existing components (shadcn, Tailwind 4), texts in French, layout readable on a phone, loading and error states for each action, no secret sent to the browser.
 
-`web/AGENTS.md` s'applique : cette version de Next.js diffère des habitudes, lire `node_modules/next/dist/docs/` avant d'écrire.
+`web/AGENTS.md` applies: this version of Next.js differs from habits, read `node_modules/next/dist/docs/` before writing.
 
-### 4.7 `web/Dockerfile` de production
+### 4.7 Production `web/Dockerfile`
 
-| Étape | Contenu |
+| Stage | Content |
 |---|---|
-| Dépendances | image Node 24 Alpine épinglée par empreinte, `npm ci` |
-| Construction | `next build` avec `output: "standalone"` dans `next.config.ts` ; `ARG NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` (cette valeur est figée dans le code envoyé au navigateur) |
-| Exécution | même image de base ; copie de `.next/standalone`, `.next/static`, `public/` et `db/` ; `USER node` ; `ENV NODE_ENV=production HOSTNAME=:: PORT=3000` |
-| Commande | `node db/migrate.mjs && exec node server.js` (la migration est sautée si `GITFACET_MIGRATE_ON_START=0`) |
+| Dependencies | Node 24 Alpine image pinned by digest, `npm ci` |
+| Build | `next build` with `output: "standalone"` in `next.config.ts`; `ARG NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` (this value is frozen into the code sent to the browser) |
+| Runtime | same base image; copy of `.next/standalone`, `.next/static`, `public/` and `db/`; `USER node`; `ENV NODE_ENV=production HOSTNAME=:: PORT=3000` |
+| Command | `node db/migrate.mjs && exec node server.js` (the migration is skipped if `GITFACET_MIGRATE_ON_START=0`) |
 
-- Contexte de construction : `web/`, avec son propre `.dockerignore`.
-- `web/vercel.json` est supprimé. `web/railway.toml` déclare le Dockerfile et le contrôle de santé `/api/health`.
-- Les pages authentifiées sont rendues à la demande : la construction n'a besoin d'aucun secret.
+- Build context: `web/`, with its own `.dockerignore`.
+- `web/vercel.json` is deleted. `web/railway.toml` declares the Dockerfile and the health check `/api/health`.
+- The authenticated pages are rendered on demand: the build needs no secret.
 
-### 4.8 Variables d'environnement de `web`
+### 4.8 Environment variables of `web`
 
-| Variable | Rôle |
+| Variable | Role |
 |---|---|
-| `DATABASE_URL` | Postgres Railway |
+| `DATABASE_URL` | Railway Postgres |
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY` | Clerk |
-| `NEXT_PUBLIC_CLERK_SIGN_IN_URL`, `NEXT_PUBLIC_CLERK_SIGN_UP_URL` | pages de connexion (inchangées) |
-| `INTERNAL_API_SECRET` | secret partagé avec la passerelle, 32 caractères au moins |
-| `APP_URL` | origine publique de `web` (`https://gitfacet.com`) |
-| `GITACL_PUBLIC_URL` | origine publique de la passerelle (`https://git.gitfacet.com`) |
-| `GITHUB_APP_ID`, `GITHUB_APP_SLUG` | identifiant et nom court de la GitHub App |
-| `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` | échange du code d'autorisation |
-| `GITHUB_APP_PRIVATE_KEY` | clé privée de l'application |
-| `GITHUB_WEBHOOK_SECRET` | signature des webhooks |
-| `GITHUB_STATE_SECRET` | signature du `state` et du cookie de choix, 32 octets au moins |
-| `GITHUB_API_URL`, `GITHUB_WEB_URL` | défauts `https://api.github.com` et `https://github.com` ; changés dans les tests |
-| `GITFACET_MIGRATE_ON_START` | défaut `1` |
+| `NEXT_PUBLIC_CLERK_SIGN_IN_URL`, `NEXT_PUBLIC_CLERK_SIGN_UP_URL` | login pages (unchanged) |
+| `INTERNAL_API_SECRET` | secret shared with the gateway, 32 characters at least |
+| `APP_URL` | public origin of `web` (`https://gitfacet.com`) |
+| `GITACL_PUBLIC_URL` | public origin of the gateway (`https://git.gitfacet.com`) |
+| `GITHUB_APP_ID`, `GITHUB_APP_SLUG` | identifier and short name of the GitHub App |
+| `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` | exchange of the authorization code |
+| `GITHUB_APP_PRIVATE_KEY` | private key of the application |
+| `GITHUB_WEBHOOK_SECRET` | signature of the webhooks |
+| `GITHUB_STATE_SECRET` | signature of the `state` and of the choice cookie, 32 bytes at least |
+| `GITHUB_API_URL`, `GITHUB_WEB_URL` | defaults `https://api.github.com` and `https://github.com`; changed in the tests |
+| `GITFACET_MIGRATE_ON_START` | default `1` |
 
-Supprimées : `CLERK_GIT_JWT_TEMPLATE`, `GITHUB_TOKEN`. Une variable obligatoire absente arrête la route concernée avec 503 et une ligne d'erreur, jamais avec un secret dans le message.
+Removed: `CLERK_GIT_JWT_TEMPLATE`, `GITHUB_TOKEN`. A missing mandatory variable stops the route concerned with 503 and an error line, never with a secret in the message.
 
-### 4.9 Tests de `web`
+### 4.9 Tests of `web`
 
-- Lanceur : `node --test` sur les fichiers `*.test.ts` (Node 24 lit TypeScript directement). Script `npm test` ajouté à `package.json`.
-- Aucun appel réseau réel : GitHub, Clerk et Postgres sont remplacés par des dépendances injectées.
-- Cas obligatoires : listés dans les critères du lot C.
+- Runner: `node --test` on the `*.test.ts` files (Node 24 reads TypeScript directly). `npm test` script added to `package.json`.
+- No real network call: GitHub, Clerk and Postgres are replaced by injected dependencies.
+- Mandatory cases: listed in the criteria of package C.
 
 ---
 
-## 5. Écarts de spécification à écrire
+## 5. Specification deviations to write
 
-Chaque lot rédige ses écarts dans son propre dossier `openspec/changes/…` ; la fusion dans `openspec/specs/` se fait à l'archivage.
+Each package writes its deviations in its own `openspec/changes/…` folder; the merge into `openspec/specs/` is done at archiving.
 
-| Spécification | Exigence | Écart | Lot |
+| Specification | Requirement | Deviation | Package |
 |---|---|---|---|
-| `controle-push` | « Refus du dépôt amont » : explication fixe unique | quatre explications fixes selon la cause (§2.8) | A |
-| `identite` | interface de la brique | identité à deux champs, `OIDC_USER_CLAIM`, identification avant résolution du dépôt | A |
-| `image-deployable` | entretien du dépôt interne de josh | seuils 20 et 28, exclusion des pushs seulement, cas du josh externe (§2.7) | A |
-| `image-deployable` | « Aucun état durable » | reste vraie pour l'image OSS ; l'image SaaS a un volume et `web` a Postgres | B |
-| nouvelle : `pool-josh` | — | §3.2 | B |
-| nouvelle : `locataires-saas` | — | §3.1, §3.3, table des réponses du §2.4 | B |
-| nouvelle : `plan-de-controle-web` | — | §4 | C |
+| `controle-push` | "Upstream repository refusal": single fixed explanation | four fixed explanations depending on the cause (§2.8) | A |
+| `identite` | interface of the building block | two-field identity, `OIDC_USER_CLAIM`, identification before repository resolution | A |
+| `image-deployable` | maintenance of josh's internal repository | thresholds 20 and 28, exclusion of pushes only, case of the external josh (§2.7) | A |
+| `image-deployable` | "No durable state" | stays true for the OSS image; the SaaS image has a volume and `web` has Postgres | B |
+| new: `pool-josh` | — | §3.2 | B |
+| new: `locataires-saas` | — | §3.1, §3.3, table of responses of §2.4 | B |
+| new: `plan-de-controle-web` | — | §4 | C |
 
 ---
 
-## 6. Points ouverts et vérifications sur pièces
+## 6. Open points and evidence-based verifications
 
-**Décisions qui reviennent à Antoine** (un choix par défaut est retenu pour ne pas bloquer) :
+**Decisions that fall to Antoine** (a default choice is retained so as not to block):
 
-| N° | Question | Choix par défaut |
+| No. | Question | Default choice |
 |---|---|---|
-| O1 | Identifiant des personnes en SaaS : partie avant `@` de l'adresse, ou nom d'utilisateur Clerk ? | Adresse (`OIDC_USER_CLAIM=email`), compatible avec les fichiers de droits actuels |
-| O2 | Qui peut connecter des dépôts : administrateurs de l'organisation Clerk seulement, ou tout membre ? | Administrateurs seulement |
-| O3 | Les modules SaaS (`tenant-saas`, `josh-pool`, `crates/saas`) sont-ils livrés dans le dossier distribuable `dist/release/` ? | Oui : le fichier de verrouillage des dépendances est commun |
-| O4 | Faut-il isoler les ports de josh des autres services du projet Railway ? | Non en version 1 ; risque noté au §3.2 |
-| O5 | Après désinstallation de la GitHub App, faut-il effacer tout de suite le cache de josh de ces dépôts ? | Non : il n'est plus atteignable et disparaît au nettoyage du disque |
+| O1 | Identifier of people in SaaS: part before `@` of the address, or Clerk user name? | Address (`OIDC_USER_CLAIM=email`), compatible with the current permission files |
+| O2 | Who can connect repositories: administrators of the Clerk organization only, or any member? | Administrators only |
+| O3 | Are the SaaS modules (`tenant-saas`, `josh-pool`, `crates/saas`) delivered in the distributable folder `dist/release/`? | Yes: the dependency lock file is shared |
+| O4 | Should josh's ports be isolated from the other services of the Railway project? | Not in version 1; risk noted in §3.2 |
+| O5 | After uninstalling the GitHub App, should josh's cache of these repositories be erased right away? | No: it is no longer reachable and disappears at the disk cleanup |
 
-**Faits à vérifier avec la vraie GitHub App de préproduction et Railway** (lots B et C) :
+**Facts to verify with the real preproduction GitHub App and Railway** (packages B and C):
 
-| N° | Fait supposé | Si faux |
+| No. | Assumed fact | If false |
 |---|---|---|
-| V1 | `GET /user/memberships/orgs/<login>` répond avec le jeton utilisateur de l'application | ajouter la permission d'organisation `Members : lecture` à la GitHub App, sans changer le code |
-| V2 | Avec l'autorisation pendant l'installation, GitHub renvoie bien `code`, `state` et `installation_id` vers l'adresse de retour | le parcours du §4.3.5 (rattachement par choix) couvre le cas |
-| V3 | L'entrée publique de Railway ajoute toujours `X-Forwarded-For`, et les appels du réseau privé jamais | retirer cette vérification secondaire ; le secret partagé suffit |
-| V4 | L'image `joshproject/josh-proxy` contient un outil pour abandonner les droits `root` | l'installer dans `dist/Dockerfile.saas` |
-| V5 | Le dépôt miroir de josh ne dépasse pas 20 paquets pendant le test d'endurance | le signaler ; ne pas inventer de commande de regroupement non vérifiée |
+| V1 | `GET /user/memberships/orgs/<login>` answers with the application's user token | add the organization permission `Members: read` to the GitHub App, without changing the code |
+| V2 | With authorization during installation, GitHub does send `code`, `state` and `installation_id` to the callback address | the flow of §4.3.5 (attachment by choice) covers the case |
+| V3 | Railway's public entry always adds `X-Forwarded-For`, and calls over the private network never do | remove this secondary check; the shared secret is enough |
+| V4 | The `joshproject/josh-proxy` image contains a tool to drop `root` privileges | install it in `dist/Dockerfile.saas` |
+| V5 | josh's mirror repository does not exceed 20 packs during the endurance test | report it; do not invent an unverified repack command |

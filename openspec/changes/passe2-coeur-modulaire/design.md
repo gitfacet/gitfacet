@@ -1,17 +1,17 @@
 ## Context
 
-Plan : `docs/design/saas-multitenant-blueprint.md` §2. Ce document ne reprend que les choix faits pendant la mise en œuvre et les écarts au plan.
+Plan: `docs/design/saas-multitenant-blueprint.md` §2. This document only records the choices made during implementation and the deviations from the plan.
 
 ## Decisions
 
-1. **Origine de la découverte.** Le plan (§2.4) prévoyait une origine déduite de la requête quand `PUBLIC_URL` manque. Elle reste `PUBLIC_URL` seule (SEC-13 : jamais l'en-tête `Host`). Sans `PUBLIC_URL` alors que le fournisseur publie une découverte : `503` ; fournisseur sans découverte (`dev`) : `404`.
-2. **Limites dans la configuration commune.** `GatewayConfig` porte un champ `limits` (débit, connexions, délais) en plus des champs du plan : les limites de SEC-05 restent réglables par variable comme avant.
-3. **Refus de l'amont pendant la lecture des règles.** `RulesError` gagne la variante `UpstreamDenied(code)`, jamais gardée en cache. Elle donne `502` au client, la ligne `ALERTE configuration amont` au journal et un appel à `tenants.upstream_denied`. Un `401`/`403` de josh pendant un relais de lecture suit le même chemin.
-4. **`upstream-local-git`.** Un jeton sans utilisateur est refusé au démarrage (josh ne saurait pas l'utiliser) ; un utilisateur seul est admis.
-5. **Durcissement vérifié au premier bail.** Tant que la vérification de fond n'a pas abouti, le premier bail la fait lui-même avant tout relais ; un josh non durci donne `503`, puis l'arrêt du processus (code 2) comme avant.
-6. **Écoute anonyme.** L'identification avant la résolution du dépôt fait répondre `401` (au lieu de `404`) à un client anonyme sur un dépôt qui n'est pas servi. Aucun scénario du banc de sécurité ne dépendait de l'ancien `404`.
+1. **Origin of the discovery.** The plan (§2.4) planned an origin derived from the request when `PUBLIC_URL` is missing. It remains `PUBLIC_URL` only (SEC-13: never the `Host` header). Without `PUBLIC_URL` while the provider publishes a discovery: `503`; provider without discovery (`dev`): `404`.
+2. **Limits in the common configuration.** `GatewayConfig` carries a `limits` field (rate, connections, timeouts) in addition to the plan's fields: the SEC-05 limits stay adjustable by variable as before.
+3. **Upstream refusal while reading the rules.** `RulesError` gains the `UpstreamDenied(code)` variant, never cached. It gives `502` to the client, the `ALERTE configuration amont` line in the log and a call to `tenants.upstream_denied`. A `401`/`403` from josh during a read relay follows the same path.
+4. **`upstream-local-git`.** A token without a user is refused at startup (josh would not know how to use it); a user alone is allowed.
+5. **Hardening checked on the first lease.** As long as the background check has not completed, the first lease performs it itself before any relay; a non-hardened josh gives `503`, then the process stops (code 2) as before.
+6. **Anonymous listening.** Identification before repository resolution makes an anonymous client receive `401` (instead of `404`) on a repository that is not served. No scenario of the security suite depended on the old `404`.
 
 ## Risks / Trade-offs
 
-- Le miroir de josh (`mirror`) n'est pas regroupé par la passerelle : la phase 0 n'a vérifié aucune commande pour lui. Le banc d'endurance relève son nombre de paquets pour information.
-- En mode composé (josh dans un autre conteneur), aucun entretien automatique : `--gc` de josh seul, avertissement au démarrage.
+- The josh mirror (`mirror`) is not repacked by the gateway: phase 0 verified no command for it. The endurance suite records its number of packs for information.
+- In composed mode (josh in another container), no automatic maintenance: josh's `--gc` only, warning at startup.

@@ -1,47 +1,47 @@
-# Naming & positionnement — GitFacet (`gitfacet.com`)
+# Naming & positioning — GitFacet (`gitfacet.com`)
 
-Décision arrêtée le **9 décembre 2026** pour le projet jusqu'ici nommé `git-acl`.
+Decision made on **December 9, 2026** for the project so far named `git-acl`.
 
-## Décision retenue
+## Decision adopted
 
-- **Nom produit :** **GitFacet** (nom de travail du dépôt conservé pour l'instant : `git-acl`).
-- **Domaine principal :** `gitfacet.com` (vérifié disponible via WHOIS le 9 décembre 2026).
-- **Handles / domaines connexes vérifiés libres le 9 décembre 2026 :** `gitfacet.io`, organisation/compte GitHub `github.com/gitfacet`.
+- **Product name:** **GitFacet** (repository working name kept for now: `git-acl`).
+- **Main domain:** `gitfacet.com` (checked available via WHOIS on December 9, 2026).
+- **Related handles / domains checked free on December 9, 2026:** `gitfacet.io`, GitHub organization/account `github.com/gitfacet`.
 
-## Justification & sens technique
+## Rationale & technical meaning
 
-- **Pattern *Facet* en sécurité par capacités (*Object-Capability Security*, Mark Miller / langage E) :** une *facette* est une projection restreinte d'un objet plus riche qui n'expose à un appelant que le sous-ensemble d'autorité autorisé. Cela décrit exactement la passerelle : un dépôt Git maître unique, projeté en vues filtrées et réversibles par humain ou agent IA.
-- **Terrain libre :** aucune collision active sur le créneau Git / ACL / permissions (seule trace mineure : un ancien module Java `GitFacet` dans JBoss Forge).
-- **Aucun jeu de mots gênant** en français ni en anglais.
+- ***Facet* pattern in capability-based security (*Object-Capability Security*, Mark Miller / E language):** a *facet* is a restricted projection of a richer object that only exposes to a caller the subset of authority it is allowed. This describes the gateway exactly: a single master Git repository, projected into filtered and reversible views per human or AI agent.
+- **Open ground:** no active collision in the Git / ACL / permissions niche (only minor trace: an old Java module `GitFacet` in JBoss Forge).
+- **No awkward pun** in French or in English.
 
-## Points d'attention à compenser dans le messaging
+## Points of attention to compensate for in the messaging
 
-1. **Premier réflexe « recherche à facettes » :** la majorité des développeurs associent spontanément *facet* aux filtres de recherche (Algolia, Elasticsearch) plutôt qu'au pattern de sécurité *Facet*. La tagline doit donc poser immédiatement le contrôle d'accès (ex. *« Per-folder access control for Git — every human and AI agent clones their own filtered facet of the repo »*).
-2. **Test oral (*radio test*) :** en anglais, *Git Facet* peut se confondre à l'oral avec *Git Faucet* ; en français, veiller à l'orthographe sans `-te` (`GitFacet`, pas `GitFacette`).
-3. **Préfixe `Git*` :** très clair pour la passerelle technique (développeurs et agents IA). À réévaluer pour la couche grand public si une interface « Notion dans Git » est exposée séparément à des équipes non techniques (RH, finance, ops).
+1. **First reflex "faceted search":** most developers spontaneously associate *facet* with search filters (Algolia, Elasticsearch) rather than with the *Facet* security pattern. The tagline must therefore immediately establish access control (e.g. *"Per-folder access control for Git — every human and AI agent clones their own filtered facet of the repo"*).
+2. **Oral test (*radio test*):** in English, *Git Facet* can be confused orally with *Git Faucet*; in French, watch the spelling without `-te` (`GitFacet`, not `GitFacette`).
+3. **`Git*` prefix:** very clear for the technical gateway (developers and AI agents). To be reassessed for the consumer layer if a "Notion in Git" interface is exposed separately to non-technical teams (HR, finance, ops).
 
-## Collisions vérifiées (pistes écartées + veille)
+## Checked collisions (rejected options + watch list)
 
-Le préfixe `Git*` est très encombré sur ce créneau ; les noms ci-dessous ont été écartés après vérification le 9 décembre 2026 :
+The `Git*` prefix is very crowded in this niche; the names below were rejected after checking on December 9, 2026:
 
-| Nom écarté | Raison / collision vérifiée |
+| Rejected name | Reason / checked collision |
 |---|---|
-| `GitScope` | Nom très clair sur le sens, mais pris partout : `gitscope.app` (plateforme active sécurité/conformité GitHub), `gitscope.com` (2017), `gitscope.io` (2016), `github.com/gitscope`, plus plusieurs CLI `git-scope`. |
-| `GitFence` | `gitfence.dev` — contrôle d'accès par dossier/fichier et vues filtrées pour GitHub (prestataires / agents IA). **Concurrent direct à suivre.** |
-| `GitSlice` | `gitslice.io` — tranches de dépôt filtrées par chemin pour agents IA. **Adjacent direct à suivre.** |
-| `GitVeil` | Outil Rust de chiffrement transparent dans Git (compatible `git-crypt`). |
-| `GitWard` | Outil CLI de chiffrement/sync de fichiers `.env` dans Git. |
-| `Airlock` | `airlock.bot` — passerelle de sécurité / permissions pour agents IA devant Git et le filesystem. |
+| `GitScope` | Very clear name in meaning, but taken everywhere: `gitscope.app` (active GitHub security/compliance platform), `gitscope.com` (2017), `gitscope.io` (2016), `github.com/gitscope`, plus several `git-scope` CLIs. |
+| `GitFence` | `gitfence.dev` — per-folder/file access control and filtered views for GitHub (contractors / AI agents). **Direct competitor to watch.** |
+| `GitSlice` | `gitslice.io` — path-filtered repository slices for AI agents. **Direct neighbor to watch.** |
+| `GitVeil` | Rust tool for transparent encryption in Git (`git-crypt` compatible). |
+| `GitWard` | CLI tool for encrypting/syncing `.env` files in Git. |
+| `Airlock` | `airlock.bot` — security / permissions gateway for AI agents in front of Git and the filesystem. |
 
-## Pistes alternatives restées propres (réserve)
+## Alternative options still clean (reserve)
 
-En cas de besoin pour une sous-brique ou une interface non technique :
-- **Filesystem filtré (`*FS`) :** `ScopeFS` (`scopefs.io` et `github.com/scopefs` libres ; `.com` pris), `VeilFS`, `PrismFS`, `FacetFS`, `BoundFS`, `PermFS`.
-- **Arbre / Git :** `GitPrism` (`.io` libre ; `.com` et `gh/GitPRism` pris), `GitBound`, `GitChroot`, `TreeVeil`, `TreeSlice`, `FolioFS`, `GroveFS`.
-- **Marque courte sans `Git*` :** `Lintel`, `Sluice`, `Rootward`, `Cloister`.
+If needed for a sub-component or a non-technical interface:
+- **Filtered filesystem (`*FS`):** `ScopeFS` (`scopefs.io` and `github.com/scopefs` free; `.com` taken), `VeilFS`, `PrismFS`, `FacetFS`, `BoundFS`, `PermFS`.
+- **Tree / Git:** `GitPrism` (`.io` free; `.com` and `gh/GitPRism` taken), `GitBound`, `GitChroot`, `TreeVeil`, `TreeSlice`, `FolioFS`, `GroveFS`.
+- **Short brand without `Git*`:** `Lintel`, `Sluice`, `Rootward`, `Cloister`.
 
-## Prochaines actions
+## Next actions
 
-- [ ] Acheter `gitfacet.com` (et éventuellement `gitfacet.dev` / `gitfacet.io` en protection).
-- [ ] Réserver l'organisation GitHub `github.com/gitfacet`.
-- [ ] Aligner le `README.md` (tagline + référence au pattern *Facet*) une fois le domaine acheté et la PR #2 fusionnée.
+- [ ] Buy `gitfacet.com` (and possibly `gitfacet.dev` / `gitfacet.io` as protection).
+- [ ] Reserve the GitHub organization `github.com/gitfacet`.
+- [ ] Align `README.md` (tagline + reference to the *Facet* pattern) once the domain is bought and PR #2 is merged.

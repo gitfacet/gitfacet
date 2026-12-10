@@ -1,32 +1,32 @@
-# Spécifications canoniques
+# Canonical specifications
 
-Ces fichiers sont la **source de vérité** du comportement de git-acl (GitFacet). Ils ont été consolidés le 9 décembre 2026 à partir de la proposition [`openspec/changes/mvp-phase-1/`](../changes/mvp-phase-1/README.md), du catalogue E2E [`tests/e2e/SCENARIOS.md`](../../tests/e2e/SCENARIOS.md), du code de `server/` et `cli/`, et des décisions de [`docs/adr/`](../../docs/adr/README.md). En cas de désaccord avec un document de [`docs/archive/`](../../docs/archive/README.md), ce sont ces spécifications qui comptent.
+These files are the **source of truth** for the behavior of git-acl (GitFacet). They were consolidated on December 9, 2026 from the proposal [`openspec/changes/mvp-phase-1/`](../changes/mvp-phase-1/README.md), the E2E catalog [`tests/e2e/SCENARIOS.md`](../../tests/e2e/SCENARIOS.md), the code of `server/` and `cli/`, and the decisions in [`docs/adr/`](../../docs/adr/README.md). In case of disagreement with a document in [`docs/archive/`](../../docs/archive/README.md), these specifications prevail.
 
-Format : chaque capacité a un `spec.md` avec `## Purpose` (objet), puis des `### Requirement:` (exigences, avec les mots SHALL / MUST de la norme : « doit ») et des `#### Scenario:` (exemples GIVEN / WHEN / THEN : « étant donné / quand / alors »).
+Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement:` entries (requirements, with the SHALL / MUST keywords of the standard) and `#### Scenario:` entries (GIVEN / WHEN / THEN examples).
 
-## Capacités
+## Capabilities
 
-| Capacité | Objet | État dans le code |
+| Capability | Purpose | Status in the code |
 |---|---|---|
-| [`format-permissions`](format-permissions/spec.md) | Fichiers `.permissions` et `.org/` : syntaxe, rôles, groupes, `@all` intégré, granularité dossier | Lecture en place ; refus au push à construire avec le push |
-| [`resolution-droits`](resolution-droits/spec.md) | Calcul du rôle effectif d'une identité sur chaque dossier | En place (`server/crates/acl`), sauf `@all` intégré |
-| [`vue-filtree`](vue-filtree/spec.md) | Ce qu'une identité reçoit au clone et au fetch | En place (`server/crates/gateway`) |
-| [`controle-push`](controle-push/spec.md) | Acceptation ou refus d'un push, format des refus | À construire : tout push répond 403 aujourd'hui |
-| [`identite`](identite/spec.md) | Qui fait la requête : fournisseurs `dev` et `oidc`, découverte pour la CLI | En place |
-| [`cli`](cli/spec.md) | `gfct auth login` et assistant d'identifiants de `git` | En place, sauf `logout` et `whoami` |
-| [`image-deployable`](image-deployable/spec.md) | Image Docker, configuration, journal, déploiement Railway | Image du banc en place ; image privée `dist/` et Railway en cours |
-| [`banc-e2e`](banc-e2e/spec.md) | Banc de bout en bout hermétique et ses 72 scénarios | Banc en place (lecture) ; catalogue à brancher |
+| [`format-permissions`](format-permissions/spec.md) | `.permissions` and `.org/` files: syntax, roles, groups, built-in `@all`, folder granularity | Reading in place; push refusals to build with the push |
+| [`resolution-droits`](resolution-droits/spec.md) | Computing an identity's effective role on each folder | In place (`server/crates/acl`), except built-in `@all` |
+| [`vue-filtree`](vue-filtree/spec.md) | What an identity receives on clone and fetch | In place (`server/crates/gateway`) |
+| [`controle-push`](controle-push/spec.md) | Accepting or refusing a push, refusal format | To build: every push answers 403 today |
+| [`identite`](identite/spec.md) | Who makes the request: `dev` and `oidc` providers, discovery for the CLI | In place |
+| [`cli`](cli/spec.md) | `gfct auth login` and `git` credential helper | In place, except `logout` and `whoami` |
+| [`image-deployable`](image-deployable/spec.md) | Docker image, configuration, log, Railway deployment | Test suite image in place; private `dist/` image and Railway in progress |
+| [`banc-e2e`](banc-e2e/spec.md) | Hermetic end-to-end suite and its 72 scenarios | Suite in place (read); catalog to wire up |
 
-## Décisions reflétées partout
+## Decisions reflected everywhere
 
-1. Granularité dossier uniquement : la clé `files:` est refusée au push (code `format`), lue pour compatibilité ([ADR-001](../../docs/adr/ADR-001-modele-acl.md)).
-2. `git rm -r` d'un dossier visible qui contient un sous-dossier caché : le contenu visible est supprimé, le sous-dossier caché est gardé tel quel (S07, [ADR-002](../../docs/adr/ADR-002-controle-push.md)).
-3. `@all` intégré = toute personne authentifiée ; `.org/groups/all.yaml` refusé au push ; `.org/` modifiable par les seuls super-admins ([ADR-001](../../docs/adr/ADR-001-modele-acl.md)).
-4. Agents (`agent-*`, `.org/agents.yaml`) hors périmètre.
-5. Refus : `remote: git-acl: refusé : <chemin> : <code> : <explication>`, priorité `non-autorise` > `format` > `lecteurs-differents`, aucune fuite ([ADR-002](../../docs/adr/ADR-002-controle-push.md)).
-6. Connexion par la CLI `gfct` et la découverte `/.well-known/oauth-protected-resource` ([ADR-005](../../docs/adr/ADR-005-authentification-duale.md)).
-7. Banc E2E en `dev` devant un dépôt local, séparé du déploiement Railway en `oidc` avec une image privée ([ADR-004](../../docs/adr/ADR-004-packaging-docker-railway.md)).
+1. Folder granularity only: the `files:` key is refused at push time (`format` code), read for compatibility ([ADR-001](../../docs/adr/ADR-001-modele-acl.md)).
+2. `git rm -r` of a visible folder that contains a hidden subfolder: the visible content is deleted, the hidden subfolder is kept as is (S07, [ADR-002](../../docs/adr/ADR-002-controle-push.md)).
+3. Built-in `@all` = any authenticated person; `.org/groups/all.yaml` refused at push time; `.org/` modifiable by super-admins only ([ADR-001](../../docs/adr/ADR-001-modele-acl.md)).
+4. Agents (`agent-*`, `.org/agents.yaml`) out of scope.
+5. Refusals: `remote: git-acl: refusé : <path> : <code> : <explanation>`, priority `non-autorise` > `format` > `lecteurs-differents`, no leak ([ADR-002](../../docs/adr/ADR-002-controle-push.md)).
+6. Sign-in through the `gfct` CLI and the `/.well-known/oauth-protected-resource` discovery ([ADR-005](../../docs/adr/ADR-005-authentification-duale.md)).
+7. E2E suite in `dev` in front of a local repository, separate from the Railway deployment in `oidc` with a private image ([ADR-004](../../docs/adr/ADR-004-packaging-docker-railway.md)).
 
-## Changer une spécification
+## Changing a specification
 
-Une évolution passe par une nouvelle proposition dans `openspec/changes/<nom>/`, puis par la mise à jour de ces fichiers. Une décision structurante est d'abord écrite en ADR dans [`docs/adr/`](../../docs/adr/README.md).
+A change goes through a new proposal in `openspec/changes/<name>/`, then through the update of these files. A structuring decision is first written as an ADR in [`docs/adr/`](../../docs/adr/README.md).

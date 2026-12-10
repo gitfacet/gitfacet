@@ -1,236 +1,236 @@
 ## Purpose
 
-Définir l'image de conteneur unique qui livre le MVP de git-acl : ce qu'elle contient, comment on la configure (selon le fournisseur d'identité choisi, `oidc` ou `dev`, capacité `identite`), quand elle s'arrête et quand elle attend, comment une plateforme (Cloud Run, Fly, Docker) sait qu'elle est vivante et prête, ce qu'elle garde, comment elle entretient josh-proxy et ce qu'elle journalise ; et ce que le déploiement doit poser sur le dépôt amont pour que ses garanties tiennent.
+Define the single container image that delivers the git-acl MVP: what it contains, how it is configured (according to the chosen identity provider, `oidc` or `dev`, `identite` capability), when it stops and when it waits, how a platform (Cloud Run, Fly, Docker) knows it is alive and ready, what it keeps, how it maintains josh-proxy and what it logs; and what the deployment must set on the upstream repository for its guarantees to hold.
 
-Une « règle de branche » (*ruleset* chez GitHub) est un réglage du dépôt GitHub qui restreint qui peut écrire sur une branche ; sa « liste d'exemption » (*bypass list*) nomme les seuls acteurs qui y échappent. Un « administrateur du dépôt GitHub » est un compte qui a le rôle d'administration du dépôt (ou de propriétaire de l'organisation) chez GitHub ; il peut modifier ou désactiver la règle.
+A "branch rule" (*ruleset* at GitHub) is a setting of the GitHub repository that restricts who can write on a branch; its "bypass list" names the only actors that escape it. An "administrator of the GitHub repository" is an account that has the administration role on the repository (or the owner role of the organization) at GitHub; they can modify or disable the rule.
 
-Termes : une « image » est le paquet qu'on déploie ; une « instance » est une copie qui tourne. Le « digest » d'une image est son empreinte, qui désigne une version exacte et immuable. amd64 et arm64 sont les deux familles de processeurs visées (serveurs Intel/AMD, et puces ARM comme les Mac récents). Un « processus non privilégié » tourne sans les droits d'administrateur du système. Le « point de contrôle de vie » dit si le processus répond ; le « point de contrôle de disponibilité » dit s'il peut servir des opérations Git. josh-proxy est le logiciel placé derrière la passerelle qui calcule les vues filtrées. Le « jeton amont » est le jeton de service qui donne accès au dépôt GitHub. Un « fichier de paquet » est un fichier où Git range des objets compressés. Codes HTTP cités : 200 succès, 503 service indisponible.
+Terms: an "image" is the package that is deployed; an "instance" is a running copy. The "digest" of an image is its fingerprint, which designates an exact and immutable version. amd64 and arm64 are the two targeted processor families (Intel/AMD servers, and ARM chips such as recent Macs). An "unprivileged process" runs without the system's administrator rights. The "liveness check endpoint" says whether the process answers; the "readiness check endpoint" says whether it can serve Git operations. josh-proxy is the software placed behind the gateway that computes the filtered views. The "upstream token" is the service token that gives access to the GitHub repository. A "pack file" is a file in which Git stores compressed objects. HTTP codes cited: 200 success, 503 service unavailable.
 
 ## ADDED Requirements
 
-### Requirement: Contenu de l'image
-L'image SHALL contenir la passerelle git-acl, josh-proxy à la version `r26.08.28` désignée par son digest, non modifié, et git à une version épinglée, écrite dans le journal de démarrage (la détection des déplacements en dépend). Elle MUST être publiée pour amd64 et arm64 sous un même nom ; toutes les images de base MUST être désignées par leur digest. Une montée de version de git SHALL être testée avant mise en service.
+### Requirement: Content of the image
+The image SHALL contain the git-acl gateway, josh-proxy at version `r26.08.28` designated by its digest, unmodified, and git at a pinned version, written in the startup log (move detection depends on it). It MUST be published for amd64 and arm64 under the same name; all the base images MUST be designated by their digest. An upgrade of git SHALL be tested before being put into service.
 
-#### Scenario: même image sur deux architectures
-- **WHEN** on lance l'image sur un serveur amd64 puis sur un Mac arm64
-- **THEN** les deux instances démarrent, et la version de josh-proxy écrite dans le journal de démarrage est `r26.08.28` dans les deux cas
-- **AND** la version de git écrite dans le journal de démarrage est la même dans les deux cas, celle épinglée dans l'image
+#### Scenario: same image on two architectures
+- **WHEN** the image is run on an amd64 server then on an arm64 Mac
+- **THEN** both instances start, and the josh-proxy version written in the startup log is `r26.08.28` in both cases
+- **AND** the git version written in the startup log is the same in both cases, the one pinned in the image
 
-### Requirement: Processus non privilégié
-Tous les processus de l'image MUST tourner sous un utilisateur non administrateur, sans capacité système supplémentaire, et l'image MUST fonctionner avec un système de fichiers en lecture seule hormis le dossier temporaire `/tmp`.
+### Requirement: Unprivileged process
+All the processes of the image MUST run under a non-administrator user, without any additional system capability, and the image MUST work with a read-only file system except for the temporary folder `/tmp`.
 
-#### Scenario: utilisateur du conteneur
-- **WHEN** on lance `docker run --read-only --tmpfs /tmp …` (système de fichiers en lecture seule, avec un dossier `/tmp` en mémoire seul accessible en écriture) puis on liste les processus
-- **THEN** aucun processus ne tourne sous l'utilisateur `root` et l'instance devient prête
+#### Scenario: container user
+- **WHEN** one runs `docker run --read-only --tmpfs /tmp …` (read-only file system, with an in-memory `/tmp` folder as the only writable one) then lists the processes
+- **THEN** no process runs under the `root` user and the instance becomes ready
 
-### Requirement: Un seul port exposé
-La passerelle SHALL écouter sur le port donné par `PORT` (défaut 8080), sur toutes les interfaces. josh-proxy MUST écouter seulement sur l'interface locale du conteneur (`127.0.0.1`) et ne jamais être joignable depuis l'extérieur.
+### Requirement: A single exposed port
+The gateway SHALL listen on the port given by `PORT` (default 8080), on all interfaces. josh-proxy MUST listen only on the container's local interface (`127.0.0.1`) and never be reachable from outside.
 
-#### Scenario: josh injoignable de l'extérieur
-- **GIVEN** une instance lancée avec `PORT=8080`
-- **WHEN** on liste depuis l'extérieur du conteneur les ports ouverts sur son adresse
-- **THEN** seul le port 8080 répond
+#### Scenario: josh unreachable from outside
+- **GIVEN** an instance started with `PORT=8080`
+- **WHEN** one lists from outside the container the ports open on its address
+- **THEN** only port 8080 answers
 
-### Requirement: josh-proxy durci
-josh-proxy MUST être lancé avec `uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant` et `uploadpack.allowTipSHA1InWant` à `false`, imposés par les variables d'environnement `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` et `GIT_CONFIG_VALUE_<n>` (variables que Git lit comme des réglages, avant tout fichier de configuration). Ces trois réglages permettent sinon d'obtenir un objet caché par son identifiant.
+### Requirement: Hardened josh-proxy
+josh-proxy MUST be started with `uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant` and `uploadpack.allowTipSHA1InWant` set to `false`, imposed through the environment variables `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` (variables that Git reads as settings, before any configuration file). Otherwise these three settings allow obtaining a hidden object by its identifier.
 
-#### Scenario: réglage durci vérifié (12)
-- **WHEN** le banc `tests/phase0/` lance le scénario 12 contre josh-proxy tel que l'image le démarre
-- **THEN** la demande d'un objet caché par son identifiant est refusée
+#### Scenario: hardened setting checked (12)
+- **WHEN** the `tests/phase0/` suite runs scenario 12 against josh-proxy as the image starts it
+- **THEN** the request for a hidden object by its identifier is refused
 
-### Requirement: Entretien du dépôt interne de josh
-La passerelle MUST regrouper à chaud les fichiers de paquet du dépôt interne de josh-proxy (dans `/tmp`) dès qu'ils atteignent 20, avec une marge sous la limite de 32 au-delà de laquelle tout push échoue (scénario 19), sans arrêter josh ni changer les identifiants des vues, par la commande vérifiée citée dans `design.md`. `git repack -a -d` sans `--cruft`, qui supprime les objets sans référence, MUST NOT être lancé : il corrompt ce dépôt.
+### Requirement: Maintenance of josh's internal repository
+The gateway MUST repack live the pack files of josh-proxy's internal repository (in `/tmp`) as soon as they reach 20, with a margin below the limit of 32 beyond which every push fails (scenario 19), without stopping josh or changing the view identifiers, using the verified command cited in `design.md`. `git repack -a -d` without `--cruft`, which deletes unreferenced objects, MUST NOT be run: it corrupts this repository.
 
-#### Scenario: seuil de regroupement
-- **GIVEN** le dépôt interne de josh compte 19 fichiers de paquet
-- **WHEN** un clone en ajoute un vingtième
-- **THEN** la passerelle lance le regroupement, et il reste ensuite un seul fichier de paquet
+#### Scenario: repack threshold
+- **GIVEN** josh's internal repository has 19 pack files
+- **WHEN** a clone adds a twentieth one
+- **THEN** the gateway starts the repack, and only one pack file remains afterwards
 
-#### Scenario: longue série de pushs sur une instance
-- **GIVEN** une instance neuve
-- **WHEN** on enchaîne 45 pushs acceptables et 45 clones à travers la passerelle sur cette même instance
-- **THEN** tous les pushs réussissent, sans l'erreur de josh-proxy `The slotmap turned out to be too small with 32 entries`
+#### Scenario: long series of pushes on one instance
+- **GIVEN** a new instance
+- **WHEN** 45 acceptable pushes and 45 clones are chained through the gateway on this same instance
+- **THEN** all the pushes succeed, without the josh-proxy error `The slotmap turned out to be too small with 32 entries`
 
-#### Scenario: regroupement sans effet sur les vues (19)
-- **GIVEN** le dépôt interne de josh compte 34 fichiers de paquet et des clones sont en cours
-- **WHEN** la passerelle lance le regroupement
-- **THEN** il reste un seul fichier de paquet, les clones en cours réussissent, les têtes des vues gardent leurs identifiants et le push suivant réussit
+#### Scenario: repack without effect on the views (19)
+- **GIVEN** josh's internal repository has 34 pack files and clones are in progress
+- **WHEN** the gateway starts the repack
+- **THEN** a single pack file remains, the clones in progress succeed, the view heads keep their identifiers and the next push succeeds
 
-### Requirement: Regroupement jamais simultané d'un push
-Le regroupement du dépôt interne de josh-proxy et la transmission d'un push à josh-proxy MUST s'exclure mutuellement sur une instance, par un verrou : un regroupement attend la fin des pushs en cours de transmission, et un push attend la fin du regroupement en cours. Le regroupement à chaud n'est vérifié que pendant des clones (scénario 19), pas pendant des pushs.
+### Requirement: Repacking never concurrent with a push
+The repack of josh-proxy's internal repository and the forwarding of a push to josh-proxy MUST exclude each other on an instance, through a lock: a repack waits for the end of the pushes being forwarded, and a push waits for the end of the repack in progress. Live repacking is only verified during clones (scenario 19), not during pushes.
 
-#### Scenario: push arrivé pendant un regroupement
-- **GIVEN** la passerelle a lancé un regroupement
-- **WHEN** le push autorisé de bob est prêt à être transmis à josh-proxy
-- **THEN** la transmission attend la fin du regroupement, puis le push réussit
+#### Scenario: push arrived during a repack
+- **GIVEN** the gateway has started a repack
+- **WHEN** bob's authorized push is ready to be forwarded to josh-proxy
+- **THEN** the forwarding waits for the end of the repack, then the push succeeds
 
-#### Scenario: pushs simultanés autour d'un regroupement
-- **GIVEN** une instance dont le dépôt interne de josh compte 19 fichiers de paquet
-- **WHEN** dix personnes poussent en même temps des changements autorisés sur des dossiers différents
-- **THEN** aucun push n'échoue à cause du regroupement : chacun est accepté ou refusé avec le code `amont` parce que `main` a changé
+#### Scenario: simultaneous pushes around a repack
+- **GIVEN** an instance whose josh internal repository has 19 pack files
+- **WHEN** ten people push authorized changes on different folders at the same time
+- **THEN** no push fails because of the repack: each one is accepted, or refused with the code `amont` because `main` has changed
 
-### Requirement: Variables obligatoires
-L'instance MUST toujours exiger `UPSTREAM_REPO_URL` (adresse https du dépôt amont) et `UPSTREAM_TOKEN` (jeton amont). Avec le fournisseur d'identité `oidc` (capacité `identite`), elle MUST exiger aussi `OIDC_CLIENT_ID` et `OIDC_CLIENT_SECRET` (client web déclaré chez le fournisseur d'identité), `PUBLIC_URL` (adresse https publique de la passerelle, sans chemin, aussi destinataire des jetons d'agents) et `ORG_DOMAIN` (domaine de l'organisation, en minuscules).
+### Requirement: Mandatory variables
+The instance MUST always require `UPSTREAM_REPO_URL` (https address of the upstream repository) and `UPSTREAM_TOKEN` (upstream token). With the `oidc` identity provider (`identite` capability), it MUST also require `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` (web client declared at the identity provider), `PUBLIC_URL` (public https address of the gateway, without a path, also the recipient of agent tokens) and `ORG_DOMAIN` (domain of the organization, in lowercase).
 
-#### Scenario: variable obligatoire absente
-- **GIVEN** `IDENTITY_PROVIDER` n'est pas défini et `ORG_DOMAIN` n'est pas défini
-- **WHEN** le conteneur démarre
-- **THEN** le processus s'arrête avec un code non nul et le message `configuration invalide : ORG_DOMAIN est obligatoire`
+#### Scenario: mandatory variable missing
+- **GIVEN** `IDENTITY_PROVIDER` is not defined and `ORG_DOMAIN` is not defined
+- **WHEN** the container starts
+- **THEN** the process stops with a non-zero code and the message `configuration invalide : ORG_DOMAIN est obligatoire` ("invalid configuration: ORG_DOMAIN is mandatory")
 
-#### Scenario: instance en dev avec deux variables
-- **GIVEN** `IDENTITY_PROVIDER=dev`, `UPSTREAM_REPO_URL` et `UPSTREAM_TOKEN` définis, aucune autre variable
-- **WHEN** le conteneur démarre
-- **THEN** l'instance démarre, avec l'avertissement du fournisseur `dev` (capacité `identite`)
+#### Scenario: instance in dev with two variables
+- **GIVEN** `IDENTITY_PROVIDER=dev`, `UPSTREAM_REPO_URL` and `UPSTREAM_TOKEN` defined, no other variable
+- **WHEN** the container starts
+- **THEN** the instance starts, with the warning of the `dev` provider (`identite` capability)
 
-### Requirement: Variables facultatives
-L'instance SHALL accepter `PORT` (défaut 8080), `IDENTITY_PROVIDER` (`oidc` ou `dev`, défaut `oidc`, capacité `identite`) et, avec `oidc` seulement, `OIDC_ISSUER` (défaut `https://accounts.google.com`). Avec `dev`, toute variable `OIDC_*` MUST arrêter le démarrage (capacité `identite`) ; `PUBLIC_URL` et `ORG_DOMAIN` MUST être ignorées et leurs noms écrits au démarrage dans un avertissement. Aucune autre variable ne change le comportement.
+### Requirement: Optional variables
+The instance SHALL accept `PORT` (default 8080), `IDENTITY_PROVIDER` (`oidc` or `dev`, default `oidc`, `identite` capability) and, with `oidc` only, `OIDC_ISSUER` (default `https://accounts.google.com`). With `dev`, any `OIDC_*` variable MUST stop the startup (`identite` capability); `PUBLIC_URL` and `ORG_DOMAIN` MUST be ignored and their names written at startup in a warning. No other variable changes the behavior.
 
-#### Scenario: émetteur non Google signalé
+#### Scenario: non-Google issuer flagged
 - **GIVEN** `OIDC_ISSUER=https://idp.acme.test`
-- **WHEN** le conteneur démarre
-- **THEN** l'émetteur est journalisé au démarrage, avec un avertissement qui le cite ; `/ready` ne l'affiche pas
+- **WHEN** the container starts
+- **THEN** the issuer is logged at startup, with a warning that cites it; `/ready` does not display it
 
-#### Scenario: variables de production ignorées en dev
-- **GIVEN** `IDENTITY_PROVIDER=dev` et `ORG_DOMAIN=acme.test` défini, sans variable `OIDC_*`
-- **WHEN** le conteneur démarre
-- **THEN** le journal de démarrage contient un avertissement qui cite `ORG_DOMAIN` comme ignorée
+#### Scenario: production variables ignored in dev
+- **GIVEN** `IDENTITY_PROVIDER=dev` and `ORG_DOMAIN=acme.test` defined, without any `OIDC_*` variable
+- **WHEN** the container starts
+- **THEN** the startup log contains a warning that cites `ORG_DOMAIN` as ignored
 
-#### Scenario: variable OIDC_* refusée en dev
-- **GIVEN** `IDENTITY_PROVIDER=dev` et `OIDC_ISSUER=https://accounts.google.com` défini
-- **WHEN** le conteneur démarre
-- **THEN** le processus s'arrête avec un code non nul et un message `configuration invalide : …` qui cite `OIDC_ISSUER`
+#### Scenario: OIDC_* variable refused in dev
+- **GIVEN** `IDENTITY_PROVIDER=dev` and `OIDC_ISSUER=https://accounts.google.com` defined
+- **WHEN** the container starts
+- **THEN** the process stops with a non-zero code and a message `configuration invalide : …` that cites `OIDC_ISSUER`
 
-### Requirement: Erreur de configuration contre panne de réseau
-Une erreur de configuration (variable absente ou mal formée, adresse non https, émetteur annoncé différent de l'émetteur configuré) MUST arrêter le processus avec un code non nul et un message `configuration invalide : …` qui liste toutes les erreurs, sans valeur de secret. Une panne de réseau (fournisseur d'identité ou dépôt amont injoignable) MUST NOT arrêter le processus : `/ready` et les requêtes Git qui en dépendent répondent HTTP 503, et la passerelle réessaie.
+### Requirement: Configuration error versus network outage
+A configuration error (missing or malformed variable, non-https address, advertised issuer different from the configured issuer) MUST stop the process with a non-zero code and a message `configuration invalide : …` ("invalid configuration: …") that lists all the errors, without any secret value. A network outage (identity provider or upstream repository unreachable) MUST NOT stop the process: `/ready` and the Git requests that depend on it answer HTTP 503, and the gateway retries.
 
-#### Scenario: adresse non https
-- **GIVEN** le fournisseur `oidc` est actif et `PUBLIC_URL=http://git.acme.test`
-- **WHEN** le conteneur démarre
-- **THEN** il s'arrête avec `configuration invalide : PUBLIC_URL doit être en https`
+#### Scenario: non-https address
+- **GIVEN** the `oidc` provider is active and `PUBLIC_URL=http://git.acme.test`
+- **WHEN** the container starts
+- **THEN** it stops with `configuration invalide : PUBLIC_URL doit être en https` ("invalid configuration: PUBLIC_URL must be in https")
 
-#### Scenario: plusieurs erreurs sans secret
-- **GIVEN** le fournisseur `oidc` est actif, `UPSTREAM_TOKEN` vaut `ghp_secret123` et `ORG_DOMAIN` et `PUBLIC_URL` sont absents
-- **WHEN** le conteneur démarre
-- **THEN** le message cite `ORG_DOMAIN est obligatoire` et `PUBLIC_URL est obligatoire`, et `ghp_secret123` n'apparaît pas dans la sortie
+#### Scenario: several errors without a secret
+- **GIVEN** the `oidc` provider is active, `UPSTREAM_TOKEN` is `ghp_secret123` and `ORG_DOMAIN` and `PUBLIC_URL` are missing
+- **WHEN** the container starts
+- **THEN** the message cites `ORG_DOMAIN est obligatoire` and `PUBLIC_URL est obligatoire` ("… is mandatory"), and `ghp_secret123` does not appear in the output
 
-#### Scenario: dépôt amont injoignable au démarrage
-- **GIVEN** GitHub ne répond pas
-- **WHEN** le conteneur démarre
-- **THEN** le processus reste en vie, `/healthz` répond HTTP 200 et `/ready` HTTP 503, puis `/ready` passe à HTTP 200 sans redémarrage quand GitHub répond
+#### Scenario: upstream repository unreachable at startup
+- **GIVEN** GitHub does not answer
+- **WHEN** the container starts
+- **THEN** the process stays alive, `/healthz` answers HTTP 200 and `/ready` HTTP 503, then `/ready` switches to HTTP 200 without a restart when GitHub answers
 
-### Requirement: Point de contrôle de vie
-`GET /healthz` SHALL répondre HTTP 200 dès que le processus de la passerelle répond, sans authentification, sans corps et sans dépendre d'aucun service extérieur.
+### Requirement: Liveness check endpoint
+`GET /healthz` SHALL answer HTTP 200 as soon as the gateway process answers, without authentication, without a body and without depending on any external service.
 
-#### Scenario: fournisseur d'identité indisponible
-- **GIVEN** une instance démarrée, puis le fournisseur d'identité devient injoignable
-- **WHEN** la plateforme appelle `/healthz`
-- **THEN** la réponse est HTTP 200
+#### Scenario: identity provider unavailable
+- **GIVEN** a started instance, then the identity provider becomes unreachable
+- **WHEN** the platform calls `/healthz`
+- **THEN** the response is HTTP 200
 
-### Requirement: Point de contrôle de disponibilité
-`GET /ready` SHALL répondre HTTP 200 seulement si : josh-proxy répond en local avec les trois réglages durcis, avec `oidc`, la découverte et les clés de l'émetteur sont chargées, et le dépôt amont répond avec le jeton amont et contient `main`. Sinon HTTP 503. Les sondes de l'hébergeur n'envoient pas d'identifiants : `/ready` et `/healthz` sont donc publics et MUST ne renvoyer que le code de réponse, sans version, émetteur ni état du dépôt amont. Le détail va dans le journal, sans secret.
+### Requirement: Readiness check endpoint
+`GET /ready` SHALL answer HTTP 200 only if: josh-proxy answers locally with the three hardened settings, with `oidc`, the issuer's discovery and keys are loaded, and the upstream repository answers with the upstream token and contains `main`. Otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets.
 
-#### Scenario: jeton amont révoqué
-- **GIVEN** le jeton amont a été révoqué sur GitHub
-- **WHEN** la plateforme appelle `/ready`
-- **THEN** la réponse est HTTP 503 avec un corps vide, et le journal indique `dépôt amont : refusé (401)`
+#### Scenario: upstream token revoked
+- **GIVEN** the upstream token has been revoked on GitHub
+- **WHEN** the platform calls `/ready`
+- **THEN** the response is HTTP 503 with an empty body, and the log says `dépôt amont : refusé (401)` ("upstream repository: refused (401)")
 
-#### Scenario: instance prête
-- **WHEN** toutes les vérifications réussissent
-- **THEN** `/ready` répond HTTP 200 sans détail, et le journal indique `josh-proxy r26.08.28`, avec `oidc` l'émetteur, et `dépôt amont : ok`
-- **AND** avec `dev`, le journal de démarrage contient en plus une ligne JSON qui porte `fournisseur` à `dev` et l'avertissement du fournisseur `dev` en entier (capacité `identite`)
+#### Scenario: instance ready
+- **WHEN** all the checks succeed
+- **THEN** `/ready` answers HTTP 200 without details, and the log says `josh-proxy r26.08.28`, with `oidc` the issuer, and `dépôt amont : ok` ("upstream repository: ok")
+- **AND** with `dev`, the startup log also contains a JSON line that carries `fournisseur` set to `dev` and the full warning of the `dev` provider (`identite` capability)
 
-### Requirement: Adresses servies
-Avec tout fournisseur, la passerelle SHALL servir `GET /healthz`, `GET /ready` et, pour le dépôt, `GET /<nom>.git/info/refs?service=git-upload-pack` ou `?service=git-receive-pack`, `POST /<nom>.git/git-upload-pack` et `POST /<nom>.git/git-receive-pack`. Avec `oidc` seulement, elle SHALL servir aussi `GET /` (page de connexion) et `GET /auth/callback` (retour de connexion). Toute autre adresse MUST recevoir HTTP 404 (sous `/<nom>.git`, après authentification).
+### Requirement: Served addresses
+With any provider, the gateway SHALL serve `GET /healthz`, `GET /ready` and, for the repository, `GET /<name>.git/info/refs?service=git-upload-pack` or `?service=git-receive-pack`, `POST /<name>.git/git-upload-pack` and `POST /<name>.git/git-receive-pack`. With `oidc` only, it SHALL also serve `GET /` (sign-in page) and `GET /auth/callback` (sign-in return). Any other address MUST receive HTTP 404 (under `/<name>.git`, after authentication).
 
-#### Scenario: adresse inconnue
-- **WHEN** on appelle `GET /admin` sans identifiants
-- **THEN** la réponse est HTTP 404
+#### Scenario: unknown address
+- **WHEN** one calls `GET /admin` without credentials
+- **THEN** the response is HTTP 404
 
-#### Scenario: pas de page de connexion avec dev
-- **GIVEN** le fournisseur `dev` est actif
-- **WHEN** on appelle `GET /`, puis `GET /auth/callback`
-- **THEN** les deux réponses sont HTTP 404
-- **AND** `GET /healthz` répond HTTP 200, comme avec `oidc`
+#### Scenario: no sign-in page with dev
+- **GIVEN** the `dev` provider is active
+- **WHEN** one calls `GET /`, then `GET /auth/callback`
+- **THEN** both responses are HTTP 404
+- **AND** `GET /healthz` answers HTTP 200, as with `oidc`
 
-### Requirement: Aucune mise en cache des réponses
-Toute réponse de la passerelle MUST porter `Cache-Control: no-store, private` et `Vary: Authorization`. Le premier en-tête interdit à tout navigateur, proxy ou cache intermédiaire de garder la réponse ; le second dit que la réponse dépend des identifiants envoyés, donc qu'une réponse faite pour une personne ne vaut pas pour une autre. La même adresse renvoie en effet un contenu différent selon la personne.
+### Requirement: No caching of responses
+Every response of the gateway MUST carry `Cache-Control: no-store, private` and `Vary: Authorization`. The first header forbids any browser, proxy or intermediate cache from keeping the response; the second says that the response depends on the credentials sent, so that a response made for one person is not valid for another. The same address indeed returns a different content depending on the person.
 
-#### Scenario: en-têtes d'une lecture
-- **WHEN** bob lance `git fetch`
-- **THEN** chaque réponse HTTP de la passerelle porte `Cache-Control: no-store, private` et `Vary: Authorization`
+#### Scenario: headers of a read
+- **WHEN** bob runs `git fetch`
+- **THEN** each HTTP response of the gateway carries `Cache-Control: no-store, private` and `Vary: Authorization`
 
-### Requirement: Aucun état durable
-L'instance MUST NOT utiliser de base de données, de volume persistant ni de cache extérieur. Elle SHALL n'écrire que dans le dossier temporaire, dont la perte au redémarrage n'a aucune conséquence fonctionnelle, et plusieurs instances SHALL pouvoir servir en même temps. Sur Cloud Run, ce dossier est en mémoire : le cache de josh et chaque dépôt temporaire de push consomment la mémoire de l'instance.
+### Requirement: No durable state
+The instance MUST NOT use a database, a persistent volume or an external cache. It SHALL only write into the temporary folder, whose loss at restart has no functional consequence, and several instances SHALL be able to serve at the same time. On Cloud Run, this folder is in memory: josh's cache and each temporary push repository consume the instance's memory.
 
-#### Scenario: opérations réparties sur deux instances
-- **GIVEN** deux instances neuves derrière la même adresse
-- **WHEN** bob clone sur la première puis lance `git fetch` sur la seconde
-- **THEN** le fetch ne reçoit aucun commit et `origin/main` garde le même identifiant
+#### Scenario: operations spread over two instances
+- **GIVEN** two new instances behind the same address
+- **WHEN** bob clones on the first one then runs `git fetch` on the second one
+- **THEN** the fetch receives no commit and `origin/main` keeps the same identifier
 
-#### Scenario: premier clone après démarrage à vide (11)
-- **GIVEN** une instance qui vient de démarrer avec un dossier temporaire vide
-- **WHEN** alice clone
-- **THEN** le clone réussit sans autre action
+#### Scenario: first clone after starting from scratch (11)
+- **GIVEN** an instance that has just started with an empty temporary folder
+- **WHEN** alice clones
+- **THEN** the clone succeeds without any other action
 
-### Requirement: Jeton amont confiné
-Le jeton amont MUST être utilisé seulement entre l'instance et le dépôt amont : jamais renvoyé à un client, jamais écrit dans le journal, un message d'erreur ou une réponse de `/ready`. Les identifiants envoyés par un client MUST NOT être transmis au dépôt amont.
+### Requirement: Confined upstream token
+The upstream token MUST only be used between the instance and the upstream repository: never returned to a client, never written in the log, an error message or a `/ready` response. The credentials sent by a client MUST NOT be forwarded to the upstream repository.
 
-#### Scenario: erreur du dépôt amont
-- **GIVEN** le dépôt amont refuse un push de bob
-- **WHEN** la passerelle relaie le refus
-- **THEN** ni la réponse à bob ni le journal ne contiennent le jeton amont, et le dépôt amont n'a vu que le jeton amont
+#### Scenario: upstream repository error
+- **GIVEN** the upstream repository refuses a push by bob
+- **WHEN** the gateway relays the refusal
+- **THEN** neither the response to bob nor the log contain the upstream token, and the upstream repository only saw the upstream token
 
-### Requirement: Écriture sur main réservée à la passerelle
-Le dépôt amont MUST porter une règle de branche active sur `main` qui en bloque la mise à jour, la suppression et l'écriture forcée, exige un historique linéaire, et n'exempte que l'identité avec laquelle la passerelle écrit dans l'amont. Sans elle, les garanties du contrôle du push ne tiennent pas. L'accès en lecture au dépôt GitHub MUST être réservé séparément aux super-admins et à cette identité : la règle ne limite pas la lecture.
+### Requirement: Write on main reserved to the gateway
+The upstream repository MUST carry an active branch rule on `main` that blocks its update, deletion and forced write, requires a linear history, and only exempts the identity with which the gateway writes to the upstream. Without it, the guarantees of push control do not hold. Read access to the GitHub repository MUST be restricted separately to the super-admins and to this identity: the rule does not limit reading.
 
-#### Scenario: push direct d'un super-admin
-- **GIVEN** la règle de branche est active sur `main`
-- **WHEN** etienne, administrateur du dépôt GitHub, pousse un commit sur `main` avec son propre compte GitHub, sans passer par la passerelle
-- **THEN** GitHub refuse le push et `main` est inchangé
+#### Scenario: direct push by a super-admin
+- **GIVEN** the branch rule is active on `main`
+- **WHEN** etienne, administrator of the GitHub repository, pushes a commit on `main` with his own GitHub account, without going through the gateway
+- **THEN** GitHub refuses the push and `main` is unchanged
 
-#### Scenario: push à travers la passerelle
-- **GIVEN** la règle de branche est active sur `main`
-- **WHEN** bob pousse un changement autorisé de `dev/choix-tech.md` à travers la passerelle
-- **THEN** le push est accepté, car la passerelle écrit avec l'identité exemptée
+#### Scenario: push through the gateway
+- **GIVEN** the branch rule is active on `main`
+- **WHEN** bob pushes an authorized change of `dev/choix-tech.md` through the gateway
+- **THEN** the push is accepted, since the gateway writes with the exempted identity
 
-#### Scenario: modification par l'interface web ou fusion d'une demande de fusion
-- **GIVEN** la règle de branche est active sur `main`
-- **WHEN** un administrateur du dépôt modifie un fichier de `main` dans l'interface web de GitHub, ou fusionne une demande de fusion vers `main`
-- **THEN** GitHub refuse l'écriture (à confirmer par un essai réel sur GitHub.com, que la documentation de GitHub ne tranche pas)
+#### Scenario: modification through the web interface or merge of a pull request
+- **GIVEN** the branch rule is active on `main`
+- **WHEN** an administrator of the repository modifies a file of `main` in GitHub's web interface, or merges a pull request into `main`
+- **THEN** GitHub refuses the write (to be confirmed by a real test on GitHub.com, which GitHub's documentation does not settle)
 
-### Requirement: Ordre de mise en service
-La mise en service d'un dépôt SHALL suivre cet ordre : (1) un super-admin fait directement sur GitHub le commit de migration qui ajoute `.org/` et les `.permissions` ; (2) un administrateur du dépôt active la règle de branche de `main` ; (3) la passerelle démarre. Après l'étape 2, toute écriture sur `main` MUST passer par la passerelle : aucune demande de fusion fusionnée sur GitHub, aucun robot ni intégration continue qui écrit directement.
+### Requirement: Order of putting into service
+Putting a repository into service SHALL follow this order: (1) a super-admin makes directly on GitHub the migration commit that adds `.org/` and the `.permissions`; (2) an administrator of the repository enables the branch rule of `main`; (3) the gateway starts. After step 2, every write on `main` MUST go through the gateway: no pull request merged on GitHub, no robot or continuous integration that writes directly.
 
-#### Scenario: robot qui écrivait directement
-- **GIVEN** une intégration continue poussait chaque nuit un fichier généré sur `main` avec un jeton GitHub
-- **WHEN** elle pousse après l'étape 2
-- **THEN** GitHub refuse son push ; pour continuer, elle doit pousser à travers la passerelle, comme un agent déclaré dans `.org/agents.yaml`
+#### Scenario: robot that wrote directly
+- **GIVEN** a continuous integration pushed every night a generated file on `main` with a GitHub token
+- **WHEN** it pushes after step 2
+- **THEN** GitHub refuses its push; to continue, it must push through the gateway, as an agent declared in `.org/agents.yaml`
 
-#### Scenario: dépôt déjà utilisé
-- **GIVEN** un dépôt utilisé depuis des mois, sans fichier de droits
-- **WHEN** il est mis en service dans cet ordre
-- **THEN** son historique antérieur au commit de migration est invisible à travers la passerelle (capacité `vue-filtree`, exigence « États des droits invalides dans l'historique »)
+#### Scenario: already used repository
+- **GIVEN** a repository used for months, without any permission file
+- **WHEN** it is put into service in this order
+- **THEN** its history prior to the migration commit is invisible through the gateway (`vue-filtree` capability, requirement "Invalid permissions states in the history")
 
-### Requirement: Procédure de secours sur le dépôt amont
-Après la mise en service, une écriture directe sur GitHub SHALL rester exceptionnelle et suivre cette procédure : un administrateur du dépôt GitHub désactive volontairement la règle de branche, fait la correction directement sur GitHub, puis réactive la règle. Ce qui est écrit pendant ce temps échappe à tous les contrôles du push ; la documentation MUST le dire, avec les moyens de GitHub pour le constater après coup (historique des versions de la règle, journal d'audit).
+### Requirement: Emergency procedure on the upstream repository
+After putting into service, a direct write on GitHub SHALL remain exceptional and follow this procedure: an administrator of the GitHub repository deliberately disables the branch rule, makes the fix directly on GitHub, then re-enables the rule. What is written in the meantime escapes all the push checks; the documentation MUST say so, with GitHub's means to notice it afterwards (version history of the rule, audit log).
 
-#### Scenario: plus aucun super-admin réel
-- **GIVEN** `.org/admins.yaml` ne contient plus que `etiene`, identifiant qui n'existe pas
-- **WHEN** un administrateur du dépôt GitHub lève la règle, corrige `.org/admins.yaml` sur GitHub, puis réactive la règle
-- **THEN** etienne redevient super-admin à l'opération suivante, et toute écriture repasse par la passerelle
+#### Scenario: no real super-admin left
+- **GIVEN** `.org/admins.yaml` only contains `etiene`, an identifier that does not exist
+- **WHEN** an administrator of the GitHub repository lifts the rule, fixes `.org/admins.yaml` on GitHub, then re-enables the rule
+- **THEN** etienne becomes super-admin again at the next operation, and every write goes through the gateway again
 
-#### Scenario: fichier de droits invalide à la tête
-- **GIVEN** la passerelle répond HTTP 503 à tous parce qu'un fichier de droits invalide est à la tête de `main`, donc refuse aussi tout push
-- **WHEN** un administrateur du dépôt applique la procédure pour corriger ce fichier
-- **THEN** la passerelle sert de nouveau les vues dès l'opération suivante
+#### Scenario: invalid permission file at the head
+- **GIVEN** the gateway answers HTTP 503 to everyone because an invalid permission file is at the head of `main`, and therefore also refuses every push
+- **WHEN** an administrator of the repository applies the procedure to fix this file
+- **THEN** the gateway serves the views again from the next operation
 
-### Requirement: Journal minimal
-L'instance SHALL écrire une ligne JSON (format texte structuré) par opération sur la sortie standard : date, fournisseur d'identité actif (`oidc` ou `dev`), identifiant et type (humain ou agent) ou `anonyme`, opération (`connexion`, `lecture`, `push`, `contrôle`), résultat, code HTTP, durée, et pour un push les têtes amont avant et après et les codes de refus. Elle MUST NOT y écrire de jeton, de contenu de fichier, de chemin ni de message de commit.
+### Requirement: Minimal log
+The instance SHALL write one JSON line (structured text format) per operation on the standard output: date, active identity provider (`oidc` or `dev`), identifier and type (human or agent) or `anonyme` (anonymous), operation (`connexion` (sign-in), `lecture` (read), `push`, `contrôle` (check)), result, HTTP code, duration, and for a push the upstream heads before and after and the refusal codes. It MUST NOT write any token, file content, path or commit message in it.
 
-#### Scenario: push refusé journalisé
-- **WHEN** bob pousse `rh/direction/notes.md` et reçoit un refus `non-autorise`
-- **THEN** le journal contient une ligne avec `bob`, `humain`, `push`, `refusé`, le code `non-autorise`, et ne contient pas `rh/direction/notes.md`
+#### Scenario: refused push logged
+- **WHEN** bob pushes `rh/direction/notes.md` and receives a `non-autorise` refusal
+- **THEN** the log contains a line with `bob`, `humain` (human), `push`, `refusé` (refused), the code `non-autorise`, and does not contain `rh/direction/notes.md`
 
-#### Scenario: page de connexion journalisée
-- **WHEN** alice se connecte sur la page web
-- **THEN** le journal contient une ligne `connexion` avec `alice` et ne contient pas son jeton
+#### Scenario: sign-in page logged
+- **WHEN** alice signs in on the web page
+- **THEN** the log contains a `connexion` line with `alice` and does not contain her token

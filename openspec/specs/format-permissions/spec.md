@@ -1,116 +1,116 @@
-# format-permissions — spécification
+# format-permissions — specification
 
-> **Spécification canonique** (source de vérité). Issue de `openspec/changes/mvp-phase-1/specs/format-permissions/spec.md`, consolidée le 9 décembre 2026 avec les décisions de [`docs/adr/`](../../../docs/adr/README.md) (ADR-001 : granularité dossier, `@all` intégré, agents hors périmètre) et les scénarios de [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md) (`M12`, `A15`, `S09`, `S10`, `M14`, `C08`). État d'implémentation : le parseur de `server/crates/acl` lit déjà les fichiers de droits ; la validation au push décrite ici est à construire avec le contrôle du push. `@all` intégré et le refus de `.org/groups/all.yaml` restent à brancher dans le code.
+> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/format-permissions/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) (ADR-001: folder granularity, built-in `@all`, agents out of scope) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md) (`M12`, `A15`, `S09`, `S10`, `M14`, `C08`). Implementation status: the parser in `server/crates/acl` already reads the permission files; the push-time validation described here is to be built with push control. Built-in `@all` and the refusal of `.org/groups/all.yaml` remain to be wired into the code.
 
 ## Purpose
 
-Définir la syntaxe exacte des fichiers de droits que la passerelle git-acl accepte : `.org/users.yaml`, `.org/groups/<nom>.yaml` et les fichiers `.permissions` de chaque dossier. Principe : tout ce que le MVP n'applique pas est refusé à la validation du push, jamais accepté puis ignoré. Seule exception, bornée : la compatibilité en lecture avec le format historique v2, pour le dépôt de démonstration existant `etdej/git-acl-demo`.
+Define the exact syntax of the permission files that the git-acl gateway accepts: `.org/users.yaml`, `.org/groups/<name>.yaml` and the `.permissions` files of each folder. Principle: everything the MVP does not enforce is refused at push validation, never accepted then ignored. Single, bounded exception: read compatibility with the historical v2 format, for the existing demo repository `etdej/git-acl-demo`.
 
-Termes : YAML est le format texte de ces fichiers (clés et valeurs, indentation) ; le MVP suit sa version 1.2. Un « identifiant » est le nom court d'une personne (`alice`). Un « principal » est ce à quoi on donne un droit : un identifiant, ou un groupe écrit `@nom`. Le « dépôt amont » est le dépôt Git qui fait foi (GitHub en production, dépôt local en conteneur dans le banc E2E) ; « la tête de `main` » est son dernier commit sur la branche `main`. A "super-admin" is a name whose entry in `.org/users.yaml` has `admin: true`. Une « expression régulière » est un motif qui décrit les textes acceptés ; chacune est accompagnée d'une phrase et d'exemples.
+Terms: YAML is the text format of these files (keys and values, indentation); the MVP follows its version 1.2. An "identifier" is the short name of a person (`alice`). A "principal" is what a right is given to: an identifier, or a group written `@name`. The "upstream repository" is the authoritative Git repository (GitHub in production, local repository in a container in the E2E suite); "the head of `main`" is its latest commit on the `main` branch. A "super-admin" is a name whose entry in `.org/users.yaml` has `admin: true`. A "regular expression" is a pattern that describes the accepted texts; each one comes with a sentence and examples.
 
-Les refus au push suivent le format de la capacité `controle-push` (`remote: git-acl: refusé : <chemin> : <code> : <explication>`). Une erreur de format n'est signalée que sur un chemin que la personne a le droit d'écrire : sinon le refus est celui, unique, des écritures non autorisées (priorité `non-autorise` > `format` > `lecteurs-differents`, capacité `controle-push`).
+Push refusals follow the format of the `controle-push` capability (`remote: git-acl: refusé : <path> : <code> : <explanation>`). A format error is only reported on a path the person is allowed to write: otherwise the refusal is the single one for unauthorized writes (priority `non-autorise` > `format` > `lecteurs-differents`, `controle-push` capability). The explanations quoted below are the gateway's literal output.
 
 ## Requirements
 
-### Requirement: Fichiers de droits reconnus
-La passerelle SHALL traiter comme fichiers de droits exactement : l'annuaire obligatoire `.org/users.yaml` (ADR-011, ADR-012), `.org/groups/<nom>.yaml`, et tout fichier nommé exactement `.permissions` placé dans un dossier hors de `.org/`, y compris la racine. Tout autre fichier sous `.org/` (y compris un `.permissions`, `.org/agents.yaml`, les agents étant hors périmètre, et l'ancien `.org/admins.yaml`) MUST être refusé au push ; supprimer un ancien `.org/admins.yaml` est accepté. Un fichier dont le nom vaut `.permissions` aux majuscules près sans être exactement `.permissions` MUST être refusé partout.
+### Requirement: Recognized permission files
+The gateway SHALL treat as permission files exactly: the required directory `.org/users.yaml` (ADR-011, ADR-012), `.org/groups/<name>.yaml`, and any file named exactly `.permissions` placed in a folder outside `.org/`, including the root. Any other file under `.org/` (including a `.permissions`, `.org/agents.yaml`, agents being out of scope, and the former `.org/admins.yaml`) MUST be refused at push time; deleting a former `.org/admins.yaml` is accepted. A file whose name equals `.permissions` up to case without being exactly `.permissions` MUST be refused everywhere.
 
-#### Scenario: fichier ordinaire sous .org refusé
-- **GIVEN** etienne, super-admin, a un clone de sa vue
-- **WHEN** il pousse un commit qui crée `.org/notes.md` ou `.org/agents.yaml`
-- **THEN** le push est refusé avec `remote: git-acl: refusé : <chemin> : format : fichier non autorisé dans .org/`
-- **AND** le dépôt amont n'est pas modifié
+#### Scenario: ordinary file under .org refused
+- **GIVEN** etienne, super-admin, has a clone of his view
+- **WHEN** he pushes a commit that creates `.org/notes.md` or `.org/agents.yaml`
+- **THEN** the push is refused with `remote: git-acl: refusé : <path> : format : fichier non autorisé dans .org/` ("file not allowed in .org/")
+- **AND** the upstream repository is not modified
 
-#### Scenario: variante de casse de .permissions refusée (C08)
-- **WHEN** alice, admin de `dev/`, pousse un fichier `dev/.Permissions`
-- **THEN** le push est refusé avec `remote: git-acl: refusé : dev/.Permissions : format : nom réservé, seul .permissions (en minuscules) est accepté`
-- **AND** dans un dossier où la personne ne peut pas écrire (`rh/direction/.Permissions` poussé par claire), le seul motif est `non-autorise`
+#### Scenario: case variant of .permissions refused (C08)
+- **WHEN** alice, admin of `dev/`, pushes a file `dev/.Permissions`
+- **THEN** the push is refused with `remote: git-acl: refusé : dev/.Permissions : format : nom réservé, seul .permissions (en minuscules) est accepté` ("reserved name, only .permissions (lowercase) is accepted")
+- **AND** in a folder where the person cannot write (`rh/direction/.Permissions` pushed by claire), the only reason is `non-autorise`
 
-#### Scenario: .permissions à la racine reconnu
-- **GIVEN** le fichier `/.permissions` du jeu de référence (`@all: read`)
-- **WHEN** la passerelle lit les droits à la tête de `main`
-- **THEN** ce fichier est validé et ses `grants` s'appliquent à tout le dépôt hors `.org/`
+#### Scenario: .permissions at the root recognized
+- **GIVEN** the `/.permissions` file of the reference set (`@all: read`)
+- **WHEN** the gateway reads the permissions at the head of `main`
+- **THEN** this file is validated and its `grants` apply to the whole repository outside `.org/`
 
-### Requirement: Règles YAML communes
-Chaque fichier de droits MUST être un document YAML 1.2 unique, encodé en UTF-8, de taille limitée (exigence « Taille d'un fichier de droits limitée »), dont la racine est un dictionnaire (clés → valeurs). Les ancres, alias et étiquettes YAML (mécanismes de renvoi et de typage) MUST être refusés, ainsi que les clés en double et toute clé non listée par ce format. Les commentaires `#` sont permis et sans effet.
+### Requirement: Common YAML rules
+Each permission file MUST be a single YAML 1.2 document, encoded in UTF-8, of limited size (requirement "Limited size of a permission file"), whose root is a map (keys → values). YAML anchors, aliases and tags (reference and typing mechanisms) MUST be refused, as well as duplicate keys and any key not listed by this format. `#` comments are allowed and have no effect.
 
-#### Scenario: clé inconnue refusée (M12b)
-- **WHEN** alice, admin de `dev/`, pousse un `dev/.permissions` qui contient `foo: bar`
-- **THEN** le push est refusé avec `remote: git-acl: refusé : dev/.permissions : format : clé inconnue « foo »`
+#### Scenario: unknown key refused (M12b)
+- **WHEN** alice, admin of `dev/`, pushes a `dev/.permissions` that contains `foo: bar`
+- **THEN** the push is refused with `remote: git-acl: refusé : dev/.permissions : format : clé inconnue « foo »` ("unknown key "foo"")
 
-#### Scenario: YAML illisible refusé (M12a)
-- **WHEN** alice pousse un `dev/.permissions` dont l'indentation est cassée
-- **THEN** le push est refusé avec le code `format`, le chemin `dev/.permissions` et le numéro de ligne de l'erreur
-- **AND** le service reste sain (`/ready` = 200)
+#### Scenario: unreadable YAML refused (M12a)
+- **WHEN** alice pushes a `dev/.permissions` whose indentation is broken
+- **THEN** the push is refused with the `format` code, the path `dev/.permissions` and the line number of the error
+- **AND** the service stays healthy (`/ready` = 200)
 
-### Requirement: Taille d'un fichier de droits limitée
-Un fichier de droits MUST mesurer au plus 64 Kio (65 536 octets ; 1 Kio = 1 024 octets), mesurés sur son contenu tel qu'il est stocké dans Git. Au push, un fichier plus gros MUST être refusé avec le code `format` et l'explication `fichier de droits de <taille> octets, limite 65536 octets`. À la tête de `main`, c'est un fichier de droits invalide comme un autre.
+### Requirement: Limited size of a permission file
+A permission file MUST measure at most 64 KiB (65,536 bytes; 1 KiB = 1,024 bytes), measured on its content as stored in Git. At push time, a bigger file MUST be refused with the `format` code and the explanation `fichier de droits de <taille> octets, limite 65536 octets` ("permission file of <size> bytes, limit 65536 bytes"). At the head of `main`, it is an invalid permission file like any other.
 
-#### Scenario: fichier de 65 537 octets refusé (M12f)
-- **WHEN** alice, admin de `dev/`, pousse un `dev/.permissions` de 65 537 octets, par ailleurs valide
-- **THEN** le push est refusé avec une seule ligne : `remote: git-acl: refusé : dev/.permissions : format : fichier de droits de 65537 octets, limite 65536 octets`
+#### Scenario: file of 65,537 bytes refused (M12f)
+- **WHEN** alice, admin of `dev/`, pushes a `dev/.permissions` of 65,537 bytes, otherwise valid
+- **THEN** the push is refused with a single line: `remote: git-acl: refusé : dev/.permissions : format : fichier de droits de 65537 octets, limite 65536 octets`
 
-#### Scenario: fichier trop gros dans un dossier non inscriptible
-- **WHEN** claire, qui ne voit pas `rh/direction/`, pousse un `rh/direction/.permissions` de 70 000 octets
-- **THEN** le push est refusé avec une seule ligne, de code `non-autorise`, sans la taille ni la limite
+#### Scenario: file too big in a non-writable folder
+- **WHEN** claire, who does not see `rh/direction/`, pushes a `rh/direction/.permissions` of 70,000 bytes
+- **THEN** the push is refused with a single line, with the `non-autorise` code, without the size or the limit
 
-### Requirement: Types stricts
-Une clé présente MUST avoir une valeur du type attendu. Seuls `true` et `false` SHALL être des booléens : `yes`, `no`, `on`, `off` et leurs variantes MUST être refusés là où un booléen est attendu. Une clé suivie de rien (valeur nulle) MUST être refusée.
+### Requirement: Strict types
+A present key MUST have a value of the expected type. Only `true` and `false` SHALL be booleans: `yes`, `no`, `on`, `off` and their variants MUST be refused where a boolean is expected. A key followed by nothing (null value) MUST be refused.
 
-#### Scenario: booléen à l'ancienne refusé
-- **WHEN** carole pousse un `rh/direction/.permissions` contenant `inherit: no`
-- **THEN** le push est refusé avec le code `format` et le message `inherit doit être true ou false`
+#### Scenario: old-style boolean refused
+- **WHEN** carole pushes a `rh/direction/.permissions` containing `inherit: no`
+- **THEN** the push is refused with the `format` code and the message `inherit doit être true ou false` ("inherit must be true or false")
 
-#### Scenario: clé sans valeur refusée
-- **WHEN** alice pousse un `dev/.permissions` qui contient la ligne `grants:` suivie d'aucune entrée
-- **THEN** le push est refusé avec le code `format` et le message `grants doit être un dictionnaire (écrire grants: {} pour n'en donner aucun)`
+#### Scenario: key without value refused
+- **WHEN** alice pushes a `dev/.permissions` that contains the line `grants:` followed by no entry
+- **THEN** the push is refused with the `format` code and the message `grants doit être un dictionnaire (écrire grants: {} pour n'en donner aucun)` ("grants must be a map (write grants: {} to give none)")
 
-### Requirement: Champs d'un fichier .permissions
-Un `.permissions` SHALL accepter exactement ces clés : `version` (entier, obligatoire, seule valeur `2`), `inherit` (booléen, facultatif, défaut `true`) et `grants` (dictionnaire principal → rôle, facultatif). `grants` absent ou égal à `{}` SHALL signifier que le dossier ne donne aucun droit propre : seuls l'héritage (si `inherit` vaut `true`) et les super-admins s'y appliquent. Les droits portent sur un dossier entier (granularité dossier, ADR-001) ; pour restreindre un fichier, on le place dans un sous-dossier dont le `.permissions` contient `inherit: false`.
+### Requirement: Fields of a .permissions file
+A `.permissions` SHALL accept exactly these keys: `version` (integer, mandatory, only value `2`), `inherit` (boolean, optional, default `true`) and `grants` (map principal → role, optional). `grants` absent or equal to `{}` SHALL mean that the folder gives no right of its own: only inheritance (if `inherit` is `true`) and the super-admins apply. Rights apply to a whole folder (folder granularity, ADR-001); to restrict a file, it is placed in a subfolder whose `.permissions` contains `inherit: false`.
 
-#### Scenario: fichier minimal valide
-- **GIVEN** le fichier `dev/.permissions` contenant `version: 2` et `grants: {"@dev": write, "alice": admin}`
-- **WHEN** alice le pousse
-- **THEN** la validation de format réussit, et `inherit` vaut `true` puisqu'il est absent
+#### Scenario: valid minimal file
+- **GIVEN** the file `dev/.permissions` containing `version: 2` and `grants: {"@dev": write, "alice": admin}`
+- **WHEN** alice pushes it
+- **THEN** the format validation succeeds, and `inherit` is `true` since it is absent
 
-#### Scenario: version absente ou différente de 2
-- **WHEN** carole pousse un `rh/.permissions` sans clé `version`, puis un autre avec `version: 1`
-- **THEN** les deux pushs sont refusés avec le code `format` et le message `version doit valoir 2`
+#### Scenario: version absent or different from 2
+- **WHEN** carole pushes a `rh/.permissions` without a `version` key, then another one with `version: 1`
+- **THEN** both pushes are refused with the `format` code and the message `version doit valoir 2` ("version must be 2")
 
-#### Scenario: dossier fermé sans droit propre
-- **WHEN** etienne pousse un `archives/.permissions` contenant `version: 2`, `inherit: false` et `grants: {}`
-- **THEN** la validation de format réussit, et seuls les super-admins ont ensuite accès à `archives/`
+#### Scenario: closed folder without own rights
+- **WHEN** etienne pushes an `archives/.permissions` containing `version: 2`, `inherit: false` and `grants: {}`
+- **THEN** the format validation succeeds, and only the super-admins then have access to `archives/`
 
-### Requirement: Clés non prises en charge au push
-Les clés `files` (droits par fichier), `push_mode` (passage obligé par une demande de fusion), `history_on_grant` (historique complet à l'octroi) et `owners` (propriétaires de groupe) MUST être refusées au push dans tout fichier de droits, quelle que soit leur valeur, y compris `push_mode: direct` et `history_on_grant: none`. Le message SHALL dire pourquoi et, pour `files`, qu'un fichier à restreindre se place dans un sous-dossier dont le `.permissions` contient `inherit: false`.
+### Requirement: Keys not supported at push time
+The keys `files` (per-file rights), `push_mode` (mandatory routing through a pull request), `history_on_grant` (full history on grant) and `owners` (group owners) MUST be refused at push time in any permission file, whatever their value, including `push_mode: direct` and `history_on_grant: none`. The message SHALL say why and, for `files`, that a file to restrict is placed in a subfolder whose `.permissions` contains `inherit: false`.
 
-#### Scenario: files refusé (M12c)
-- **WHEN** alice, admin de `dev/`, pousse un `dev/.permissions` qui contient `files: {"choix-tech.md": {grants: {"@managers": read}}}`
-- **THEN** le push est refusé avec `remote: git-acl: refusé : dev/.permissions : format : clé « files » non prise en charge, placez le fichier dans un sous-dossier avec inherit: false`
+#### Scenario: files refused (M12c)
+- **WHEN** alice, admin of `dev/`, pushes a `dev/.permissions` that contains `files: {"choix-tech.md": {grants: {"@managers": read}}}`
+- **THEN** the push is refused with `remote: git-acl: refusé : dev/.permissions : format : clé « files » non prise en charge, placez le fichier dans un sous-dossier avec inherit: false` ("key "files" not supported, put the file in a subfolder with inherit: false")
 
-#### Scenario: push_mode refusé quelle que soit sa valeur
-- **WHEN** alice pousse un `dev/.permissions` qui contient `push_mode: direct`, puis etienne un `.org/groups/dev.yaml` qui contient `push_mode: pr`
-- **THEN** les deux pushs sont refusés avec le code `format` et le message `clé « push_mode » non prise en charge (tout push va directement sur main)`
+#### Scenario: push_mode refused whatever its value
+- **WHEN** alice pushes a `dev/.permissions` that contains `push_mode: direct`, then etienne a `.org/groups/dev.yaml` that contains `push_mode: pr`
+- **THEN** both pushes are refused with the `format` code and the message `clé « push_mode » non prise en charge (tout push va directement sur main)` ("key "push_mode" not supported (every push goes directly to main)")
 
-#### Scenario: history_on_grant refusé quelle que soit sa valeur
-- **WHEN** alice pousse un `dev/.permissions` qui contient `history_on_grant: none`
-- **THEN** le push est refusé avec le code `format` et le message `clé « history_on_grant » non prise en charge (rien d'antérieur à l'octroi n'est montré)`
+#### Scenario: history_on_grant refused whatever its value
+- **WHEN** alice pushes a `dev/.permissions` that contains `history_on_grant: none`
+- **THEN** the push is refused with the `format` code and the message `clé « history_on_grant » non prise en charge (rien d'antérieur à l'octroi n'est montré)` ("key "history_on_grant" not supported (nothing prior to the grant is shown)")
 
-### Requirement: Compatibilité en lecture avec le format v2 historique
-En lecture seulement (clone, fetch), la passerelle SHALL accepter les fichiers de droits au format v2 historique (`docs/archive/permissions-spec.md`) tels qu'ils existent dans le dépôt de démonstration `etdej/git-acl-demo` : entrées `files:` appliquées selon leur sémantique historique (restriction ou élargissement d'un fichier enfant direct), clés `push_mode`, `history_on_grant` et `owners` lues sans effet, `version: 1` accepté. Un tel état n'est donc pas un « fichier de droits invalide » en lecture. Cette tolérance MUST NOT s'étendre au push : tout commit poussé qui ajoute ou modifie un fichier de droits est validé au format de cette capacité. Elle SHALL être retirée quand le dépôt de démonstration aura été migré.
+### Requirement: Read compatibility with the historical v2 format
+On read only (clone, fetch), the gateway SHALL accept permission files in the historical v2 format (`docs/archive/permissions-spec.md`) as they exist in the demo repository `etdej/git-acl-demo`: `files:` entries applied according to their historical semantics (restriction or widening of a direct child file), keys `push_mode`, `history_on_grant` and `owners` read without effect, `version: 1` accepted. Such a state is therefore not an "invalid permission file" on read. This tolerance MUST NOT extend to the push: any pushed commit that adds or modifies a permission file is validated against the format of this capability. It SHALL be removed once the demo repository has been migrated.
 
-#### Scenario: dépôt de démonstration servi
-- **GIVEN** `etdej/git-acl-demo`, dont un `.permissions` contient `files:`
-- **WHEN** claire clone à travers la passerelle (banc `tests/e2e/`, scénario 13)
-- **THEN** sa vue est servie selon la sémantique historique, sans réponse 503
+#### Scenario: demo repository served
+- **GIVEN** `etdej/git-acl-demo`, one `.permissions` of which contains `files:`
+- **WHEN** claire clones through the gateway (`tests/e2e/` suite, scenario 13)
+- **THEN** her view is served according to the historical semantics, without a 503 answer
 
-#### Scenario: modification d'un fichier historique au push
-- **GIVEN** le même dépôt
-- **WHEN** un admin du dossier pousse une modification de ce `.permissions` qui garde `files:`
-- **THEN** le push est refusé avec le code `format` (exigence « Clés non prises en charge au push »)
+#### Scenario: modification of a historical file at push time
+- **GIVEN** the same repository
+- **WHEN** an admin of the folder pushes a modification of this `.permissions` that keeps `files:`
+- **THEN** the push is refused with the `format` code (requirement "Keys not supported at push time")
 
 ### Requirement: Directory of people (.org/users.yaml)
-The directory is required: it MUST exist at the head of `main`, and a state of the rules without it is invalid (requirement "Fichiers de droits invalides à la tête de main"). It SHALL have the form `version: 2` then `users:`, a map name → entry. An entry has the keys `admin` (boolean, optional, default `false`: `true` makes the name a super-admin), `iss` (OIDC issuer, optional: absent, any issuer accepted by the gateway), `sub` (`sub` claim at the issuer) and `email` (verified email, for a pending link), and at least `sub` or `email`. Any other key MUST be refused. At least one entry MUST have `admin: true`. A name MUST follow the rule for names (lowercase, no `agent-` prefix). Two entries MUST NOT share the same (`iss`, `sub`) pair or the same email (case ignored). Every person cited by a group or a `grants` key MUST be declared, `agent-…` names excepted. Only a super-admin writes the directory, like all of `.org/`. A directory error MUST be a push refusal (code `format`), since the pushed head would otherwise make the repository unavailable. There is no `.org/admins.yaml` any more (ADR-012): a leftover one grants nothing.
+The directory is required: it MUST exist at the head of `main`, and a state of the rules without it is invalid (requirement "Invalid permission files at the head of main"). It SHALL have the form `version: 2` then `users:`, a map name → entry. An entry has the keys `admin` (boolean, optional, default `false`: `true` makes the name a super-admin), `iss` (OIDC issuer, optional: absent, any issuer accepted by the gateway), `sub` (`sub` claim at the issuer) and `email` (verified email, for a pending link), and at least `sub` or `email`. Any other key MUST be refused. At least one entry MUST have `admin: true`. A name MUST follow the rule for names (lowercase, no `agent-` prefix). Two entries MUST NOT share the same (`iss`, `sub`) pair or the same email (case ignored). Every person cited by a group or a `grants` key MUST be declared, `agent-…` names excepted. Only a super-admin writes the directory, like all of `.org/`. A directory error MUST be a push refusal (code `format`), since the pushed head would otherwise make the repository unavailable. There is no `.org/admins.yaml` any more (ADR-012): a leftover one grants nothing.
 
 #### Scenario: deletion refused (S09)
 - **WHEN** antoine pushes `git rm .org/users.yaml`
@@ -138,29 +138,29 @@ The directory is required: it MUST exist at the head of `main`, and a state of t
 - **WHEN** etienne pushes a directory where `a` and `b` have the same `iss` and the same `sub`
 - **THEN** the push is refused with the code `format`; the same `sub` at two different issuers is accepted
 
-### Requirement: Principaux et rôles
-Dans `grants`, une clé MUST être soit un identifiant, soit `@all`, soit `@` suivi d'un groupe qui existe dans l'état du dépôt produit par ce commit. Un identifiant MUST correspondre à l'expression régulière `^[a-z0-9][a-z0-9._-]*$` (une minuscule ou un chiffre, puis des minuscules, chiffres, points, tirets ou soulignés : `alice` et `jean.dupont` valides, `Bob`, `-alice` et `élodie` invalides) et MUST NOT commencer par `agent-`, préfixe réservé aux futurs comptes d'agents (hors périmètre, ADR-001). Une valeur MUST être `read`, `write` ou `admin`. Aucune interdiction explicite n'existe : retirer un droit hérité passe par `inherit: false`.
+### Requirement: Principals and roles
+In `grants`, a key MUST be either an identifier, or `@all`, or `@` followed by a group that exists in the repository state produced by this commit. An identifier MUST match the regular expression `^[a-z0-9][a-z0-9._-]*$` (a lowercase letter or a digit, then lowercase letters, digits, dots, hyphens or underscores: `alice` and `jean.dupont` valid, `Bob`, `-alice` and `élodie` invalid) and MUST NOT start with `agent-`, a prefix reserved for future agent accounts (out of scope, ADR-001). A value MUST be `read`, `write` or `admin`. No explicit deny exists: removing an inherited right goes through `inherit: false`.
 
-#### Scenario: groupe inexistant refusé (M12e)
-- **WHEN** alice pousse un `dev/.permissions` contenant `"@fantome": read`
-- **THEN** le push est refusé avec le code `format` et le message `groupe inconnu « fantome »`
+#### Scenario: non-existent group refused (M12e)
+- **WHEN** alice pushes a `dev/.permissions` containing `"@fantome": read`
+- **THEN** the push is refused with the `format` code and the message `groupe inconnu « fantome »` ("unknown group "fantome"")
 
-#### Scenario: groupe créé dans un commit antérieur du même push
-- **GIVEN** etienne crée `.org/groups/marketing.yaml` dans un premier commit, puis ajoute `"@marketing": read` dans `dev/.permissions` dans un second
-- **WHEN** il pousse les deux commits ensemble
-- **THEN** la validation de format réussit ; dans l'ordre inverse, le push est refusé avec `groupe inconnu « marketing »`
+#### Scenario: group created in an earlier commit of the same push
+- **GIVEN** etienne creates `.org/groups/marketing.yaml` in a first commit, then adds `"@marketing": read` in `dev/.permissions` in a second one
+- **WHEN** he pushes both commits together
+- **THEN** the format validation succeeds; in the reverse order, the push is refused with `groupe inconnu « marketing »`
 
-#### Scenario: suppression d'un groupe encore utilisé (S10)
-- **WHEN** etienne, super-admin, pousse la suppression de `.org/groups/dev.yaml`, encore cité par `dev/.permissions`
-- **THEN** le push est refusé avec le code `format` et le message `groupe « dev » encore utilisé par dev/.permissions`
+#### Scenario: deletion of a group still in use (S10)
+- **WHEN** etienne, super-admin, pushes the deletion of `.org/groups/dev.yaml`, still cited by `dev/.permissions`
+- **THEN** the push is refused with the `format` code and the message `groupe « dev » encore utilisé par dev/.permissions` ("group "dev" still used by dev/.permissions")
 
-#### Scenario: identifiants invalides
-- **WHEN** alice pousse un `dev/.permissions` dont `grants` cite `"Bob": write`, puis un autre qui cite `"agent-ci": read`
-- **THEN** les deux pushs sont refusés avec le code `format` et un message `principal invalide « … »`
+#### Scenario: invalid identifiers
+- **WHEN** alice pushes a `dev/.permissions` whose `grants` cites `"Bob": write`, then another one that cites `"agent-ci": read`
+- **THEN** both pushes are refused with the `format` code and a message `principal invalide « … »` ("invalid principal "…"")
 
-#### Scenario: rôle inconnu refusé (M12d)
-- **WHEN** alice pousse un `dev/.permissions` contenant `"@dev": owner`
-- **THEN** le push est refusé avec le code `format` et le message `rôle inconnu « owner » (read, write ou admin)`
+#### Scenario: unknown role refused (M12d)
+- **WHEN** alice pushes a `dev/.permissions` containing `"@dev": owner`
+- **THEN** the push is refused with the `format` code and the message `rôle inconnu « owner » (read, write ou admin)` ("unknown role "owner" (read, write or admin)")
 
 ### Requirement: Role keywords and user-facing labels
 The role keywords in `.permissions` files SHALL stay `read`, `write` and `admin`. They match the names of GitHub's repository roles (Read, Write, Admin), which the target audience already knows, and renaming them would break existing files. Interfaces (web app, CLI output meant for people) SHALL show a role with the label and description below, never the raw keyword alone:
@@ -185,42 +185,42 @@ Background (GitHub, for reference): repository roles are Read (`pull` in the API
 - **WHEN** his access to `rh/direction/` is explained
 - **THEN** the role is shown as "Full access" and its source as "via super-admin"
 
-### Requirement: Groupe intégré @all
-`@all` SHALL désigner toute identité authentifiée par la brique d'identité (capacité `identite`), sans fichier et sans liste à tenir à jour. Le fichier `.org/groups/all.yaml` MUST être refusé au push, puisque ce nom est réservé. En lecture (compatibilité, exigence ci-dessus), un `.org/groups/all.yaml` historique SHALL être ignoré : `@all` reste intégré.
+### Requirement: Built-in @all group
+`@all` SHALL designate any identity authenticated by the identity building block (`identite` capability), without a file and without a list to keep up to date. The file `.org/groups/all.yaml` MUST be refused at push time, since this name is reserved. On read (compatibility, requirement above), a historical `.org/groups/all.yaml` SHALL be ignored: `@all` stays built in.
 
-#### Scenario: all.yaml refusé (A15c)
-- **WHEN** antoine, super-admin, pousse un commit qui crée `.org/groups/all.yaml`
-- **THEN** le push est refusé avec le code `format` et le message `le groupe « all » est intégré, supprimez .org/groups/all.yaml`
+#### Scenario: all.yaml refused (A15c)
+- **WHEN** antoine, super-admin, pushes a commit that creates `.org/groups/all.yaml`
+- **THEN** the push is refused with the `format` code and the message `le groupe « all » est intégré, supprimez .org/groups/all.yaml` ("the "all" group is built in, delete .org/groups/all.yaml")
 
-#### Scenario: nouvel employé couvert sans modification (L09)
-- **GIVEN** zoe, authentifiée, absente de tous les fichiers de `.org/`
-- **WHEN** elle clone
-- **THEN** elle reçoit les droits accordés à `@all`
+#### Scenario: new employee covered without modification (L09)
+- **GIVEN** zoe, authenticated, absent from all the files of `.org/`
+- **WHEN** she clones
+- **THEN** she receives the rights granted to `@all`
 
-### Requirement: Fichiers de groupe
-Un fichier `.org/groups/<nom>.yaml` SHALL avoir un `<nom>` conforme à `^[a-z0-9][a-z0-9-]*$` (minuscules, chiffres, tirets, pas de tiret au début), autre que `all`, et accepter exactement `version` (entier, obligatoire, seule valeur `1`) et `members` (liste d'identifiants, facultative, défaut vide). La clé `owners` MUST être refusée : seuls les super-admins modifient `.org/`. Doublons et groupes imbriqués (`@x`) MUST être refusés dans `members`.
+### Requirement: Group files
+A `.org/groups/<name>.yaml` file SHALL have a `<name>` matching `^[a-z0-9][a-z0-9-]*$` (lowercase letters, digits, hyphens, no hyphen at the start), other than `all`, and accept exactly `version` (integer, mandatory, only value `1`) and `members` (list of identifiers, optional, default empty). The `owners` key MUST be refused: only super-admins modify `.org/`. Duplicates and nested groups (`@x`) MUST be refused in `members`.
 
-#### Scenario: groupe valide
-- **WHEN** etienne pousse `.org/groups/rh.yaml` contenant `version: 1` et `members: [carole, claire]`
-- **THEN** la validation de format réussit
+#### Scenario: valid group
+- **WHEN** etienne pushes `.org/groups/rh.yaml` containing `version: 1` and `members: [carole, claire]`
+- **THEN** the format validation succeeds
 
-#### Scenario: propriétaires refusés
-- **WHEN** etienne pousse un `.org/groups/rh.yaml` qui contient `owners: [carole]`
-- **THEN** le push est refusé avec le code `format` et le message `clé « owners » non prise en charge (seuls les super-admins modifient .org/)`
+#### Scenario: owners refused
+- **WHEN** etienne pushes a `.org/groups/rh.yaml` that contains `owners: [carole]`
+- **THEN** the push is refused with the `format` code and the message `clé « owners » non prise en charge (seuls les super-admins modifient .org/)` ("key "owners" not supported (only super-admins modify .org/)")
 
-#### Scenario: groupe imbriqué refusé
-- **WHEN** etienne pousse un `.org/groups/rh.yaml` dont `members` contient `@rh-directors`
-- **THEN** le push est refusé avec le code `format` et le message `groupe imbriqué interdit « @rh-directors »`
+#### Scenario: nested group refused
+- **WHEN** etienne pushes a `.org/groups/rh.yaml` whose `members` contains `@rh-directors`
+- **THEN** the push is refused with the `format` code and the message `groupe imbriqué interdit « @rh-directors »` ("nested group forbidden "@rh-directors"")
 
-#### Scenario: nom de fichier invalide refusé
-- **WHEN** etienne pousse `.org/groups/Direction RH.yaml` ou `.org/groups/-rh.yaml`
-- **THEN** le push est refusé avec le code `format` et le message `nom de groupe invalide`, alors que `.org/groups/rh-directors.yaml` est accepté
+#### Scenario: invalid file name refused
+- **WHEN** etienne pushes `.org/groups/Direction RH.yaml` or `.org/groups/-rh.yaml`
+- **THEN** the push is refused with the `format` code and the message `nom de groupe invalide` ("invalid group name"), whereas `.org/groups/rh-directors.yaml` is accepted
 
-### Requirement: Fichiers de droits invalides à la tête de main
-Si un fichier de droits invalide (hors compatibilité en lecture), y compris de plus de 64 Kio, se trouve à la tête de `main` (seulement possible hors passerelle, pendant une levée de la règle de branche ou par injection directe dans l'amont du banc), la passerelle MUST refuser toute opération Git avec le code HTTP 503, sans rien servir, et `GET /ready` MUST répondre 503. Le message MUST être générique sauf pour les super-admins du dernier état valide des droits, qui reçoivent le nom du fichier et la raison. Le service SHALL reprendre seul, sans redémarrage, dès qu'un commit corrige le fichier.
+### Requirement: Invalid permission files at the head of main
+If an invalid permission file (outside read compatibility), including one of more than 64 KiB, is at the head of `main` (only possible outside the gateway, while the branch rule is lifted or by direct injection into the test suite's upstream), the gateway MUST refuse every Git operation with HTTP code 503, without serving anything, and `GET /ready` MUST answer 503. The message MUST be generic except for the super-admins of the last valid permissions state, who receive the file name and the reason. The service SHALL resume by itself, without a restart, as soon as a commit fixes the file.
 
-#### Scenario: fichier cassé injecté dans l'amont (L14)
-- **GIVEN** un `dev/.permissions` au YAML cassé est écrit directement dans l'amont
-- **WHEN** bob, puis antoine, lancent `git fetch`
-- **THEN** les deux reçoivent HTTP 503 ; bob reçoit `dépôt indisponible : droits en cours de correction, réessayez plus tard`, sans nom de fichier
-- **AND** après la correction dans l'amont, le `git fetch` suivant réussit sans redémarrage de la passerelle
+#### Scenario: broken file injected into the upstream (L14)
+- **GIVEN** a `dev/.permissions` with broken YAML is written directly into the upstream
+- **WHEN** bob, then antoine, run `git fetch`
+- **THEN** both receive HTTP 503; bob receives `dépôt indisponible : droits en cours de correction, réessayez plus tard` ("repository unavailable: permissions being fixed, try again later"), without a file name
+- **AND** after the fix in the upstream, the next `git fetch` succeeds without restarting the gateway

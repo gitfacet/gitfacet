@@ -1,51 +1,51 @@
 ## MODIFIED Requirements
 
-### Requirement: Interface de la brique d'identité
-Pour chaque requête Git, la passerelle SHALL poser une seule question à la brique d'identité, avec pour seules entrées le nom d'utilisateur et le mot de passe HTTP Basic, **avant** de chercher le dépôt servi. La brique MUST rendre une seule de trois réponses : une personne, un refus (HTTP 401 avec `WWW-Authenticate: Basic`), ou « indisponible » (HTTP 503 **sans** `WWW-Authenticate`, sans repli vers un autre fournisseur). Une personne SHALL avoir deux champs : `person`, le nom utilisé dans les fichiers de droits (exigence « Forme de l'identité rendue »), et `external_subject`, un identifiant stable chez le fournisseur (`sub` en `oidc`, le nom lui-même en `dev`). La brique MUST NOT décider d'aucun droit ni lire le dépôt : groupes, `@all` et super-admins restent dans le cœur. Le motif d'un refus va au journal, jamais au client.
+### Requirement: Identity building block interface
+For each Git request, the gateway SHALL ask the identity building block a single question, with the HTTP Basic user name and password as its only inputs, **before** looking up the served repository. The building block MUST return exactly one of three answers: a person, a refusal (HTTP 401 with `WWW-Authenticate: Basic`), or "unavailable" (HTTP 503 **without** `WWW-Authenticate`, without falling back to another provider). A person SHALL have two fields: `person`, the name used in the permission files (requirement "Shape of the returned identity"), and `external_subject`, a stable identifier at the provider (`sub` in `oidc`, the name itself in `dev`). The building block MUST NOT decide any permission nor read the repository: groups, `@all` and super-admins stay in the core. The reason for a refusal goes to the log, never to the client.
 
-#### Scenario: refus de la brique (L01, L02)
-- **WHEN** une requête arrive sans en-tête `Authorization`, ou avec un identifiant invalide
-- **THEN** la passerelle répond HTTP 401 avec `WWW-Authenticate: Basic`, et le cœur ne lit ni les droits ni la vue
+#### Scenario: refusal by the building block (L01, L02)
+- **WHEN** a request arrives without an `Authorization` header, or with invalid credentials
+- **THEN** the gateway answers HTTP 401 with `WWW-Authenticate: Basic`, and the core reads neither the permissions nor the view
 
-#### Scenario: anonyme sur un dépôt non servi
-- **WHEN** une requête sans `Authorization` vise un dépôt que la passerelle ne sert pas
-- **THEN** la réponse est HTTP 401, octet pour octet la même que pour le dépôt servi, et le dépôt n'est pas recherché
+#### Scenario: anonymous on a repository that is not served
+- **WHEN** a request without `Authorization` targets a repository the gateway does not serve
+- **THEN** the answer is HTTP 401, byte for byte the same as for the served repository, and the repository is not looked up
 
-#### Scenario: fournisseur d'identité en panne, jeton gardé
-- **GIVEN** le fournisseur `oidc` est actif et l'adresse des clés publiques de l'émetteur ne répond plus au moment où la brique doit les recharger
-- **WHEN** alice lance `git fetch` avec un jeton bien formé
-- **THEN** la passerelle répond HTTP 503 sans `WWW-Authenticate` ; `git` n'efface pas le jeton enregistré (il ne le fait qu'après un 401)
+#### Scenario: identity provider down, token kept
+- **GIVEN** the `oidc` provider is active and the address of the issuer's public keys no longer answers when the building block must reload them
+- **WHEN** alice runs `git fetch` with a well-formed token
+- **THEN** the gateway answers HTTP 503 without `WWW-Authenticate`; `git` does not erase the stored token (it only does so after a 401)
 
-### Requirement: Contrôles du jeton (fournisseur oidc)
-Un jeton MUST être refusé (HTTP 401) sauf si tous ces contrôles réussissent : algorithme RS256 seul (`none` et HMAC refusés) ; signature valide pour la clé désignée ; `iss` égal à l'émetteur ; `aud` unique et présent dans `OIDC_AUDIENCES` ; `exp` non dépassé de plus de 60 s ; `iat` pas dans le futur de plus de 60 s ; durée de vie `exp - iat` d'au plus `OIDC_MAX_LIFETIME_SECS` (défaut `3600` s / 1 h) ; `sub` non vide, de 255 octets au plus, sans caractère de contrôle ; si `OIDC_ORG_ID` est défini, `org_id` égal à cette valeur. `OIDC_USER_CLAIM` (défaut `email`) SHALL choisir la revendication qui donne `person` : avec `email`, la partie avant `@` de l'adresse, en minuscules ; avec un autre nom (par exemple `preferred_username`), la valeur de cette revendication, en minuscules. Le résultat est soumis à l'exigence « Forme de l'identité rendue ». Les contrôles `email` présent, `email_verified` vrai, `hd` égal à `ORG_DOMAIN` s'il est présent et email du domaine `ORG_DOMAIN` MUST s'appliquer quand la revendication choisie est `email` ou quand `ORG_DOMAIN` est défini. `external_subject` SHALL valoir `sub`.
+### Requirement: Token checks (oidc provider)
+A token MUST be refused (HTTP 401) unless all these checks succeed: RS256 algorithm only (`none` and HMAC refused); valid signature for the designated key; `iss` equal to the issuer; `aud` single and present in `OIDC_AUDIENCES`; `exp` not exceeded by more than 60 s; `iat` not in the future by more than 60 s; lifetime `exp - iat` of at most `OIDC_MAX_LIFETIME_SECS` (default `3600` s / 1 h); `sub` non-empty, of at most 255 bytes, without control characters; if `OIDC_ORG_ID` is defined, `org_id` equal to that value. `OIDC_USER_CLAIM` (default `email`) SHALL choose the claim that gives `person`: with `email`, the part of the address before `@`, lowercased; with another name (for example `preferred_username`), the value of that claim, lowercased. The result is subject to the "Shape of the returned identity" requirement. The checks `email` present, `email_verified` true, `hd` equal to `ORG_DOMAIN` if present and email of the `ORG_DOMAIN` domain MUST apply when the chosen claim is `email` or when `ORG_DOMAIN` is defined. `external_subject` SHALL equal `sub`.
 
-#### Scenario: identité valide
-- **WHEN** alice présente un jeton dont `email` vaut `Alice@acme.test`, `email_verified` vrai, avec `ORG_DOMAIN=acme.test`
-- **THEN** son identité est `alice`, d'identifiant stable la valeur de `sub`
+#### Scenario: valid identity
+- **WHEN** alice presents a token whose `email` is `Alice@acme.test`, `email_verified` true, with `ORG_DOMAIN=acme.test`
+- **THEN** her identity is `alice`, with the value of `sub` as stable identifier
 
-#### Scenario: nom d'utilisateur Clerk
-- **GIVEN** `OIDC_USER_CLAIM=preferred_username` et `OIDC_ORG_ID=org_acme`, sans `ORG_DOMAIN`
-- **WHEN** un jeton valide d'`org_acme` porte `preferred_username` = `Alice.M`
-- **THEN** son identité est `alice.m`
+#### Scenario: Clerk user name
+- **GIVEN** `OIDC_USER_CLAIM=preferred_username` and `OIDC_ORG_ID=org_acme`, without `ORG_DOMAIN`
+- **WHEN** a valid token of `org_acme` carries `preferred_username` = `Alice.M`
+- **THEN** her identity is `alice.m`
 
-#### Scenario: jetons refusés
-- **WHEN** un jeton signé `alg: none`, un jeton expiré depuis 5 minutes, un jeton dont `aud` vaut `[client-cli, autre-appli]`, un jeton sans `sub`, ou un jeton d'un email `alice@acme-labs.test` est présenté
-- **THEN** chacun est refusé avec HTTP 401
+#### Scenario: refused tokens
+- **WHEN** a token signed `alg: none`, a token expired 5 minutes ago, a token whose `aud` is `[client-cli, autre-appli]`, a token without `sub`, or a token of an email `alice@acme-labs.test` is presented
+- **THEN** each one is refused with HTTP 401
 
-#### Scenario: organisation Clerk étrangère
+#### Scenario: foreign Clerk organization
 - **GIVEN** `OIDC_ORG_ID=org_acme`
-- **WHEN** un jeton valide dont `org_id` vaut `org_autre` est présenté
-- **THEN** il est refusé avec HTTP 401
+- **WHEN** a valid token whose `org_id` is `org_autre` is presented
+- **THEN** it is refused with HTTP 401
 
-### Requirement: Découverte pour la CLI (RFC 9728)
-Avec le fournisseur `oidc`, `GET /.well-known/oauth-protected-resource` SHALL répondre sans authentification un document JSON qui contient `resource` (l'adresse publique de la passerelle, `PUBLIC_URL`, jamais déduite de la requête), `authorization_servers` (`[OIDC_ISSUER]`) et, s'ils sont configurés, `gitfacet_cli_client_id` (`OIDC_CLI_CLIENT_ID`, client OAuth public de la CLI) et `gitfacet_cli_client_secret` (`OIDC_CLI_CLIENT_SECRET`, seulement pour un client « application de bureau » dont le secret n'est pas confidentiel). Le client de la CLI MUST figurer parmi les destinataires acceptés, puisque le jeton qu'il obtient porte `aud` = son identifiant. Avec `dev`, cette adresse MUST répondre HTTP 404.
+### Requirement: Discovery for the CLI (RFC 9728)
+With the `oidc` provider, `GET /.well-known/oauth-protected-resource` SHALL answer without authentication a JSON document that contains `resource` (the public address of the gateway, `PUBLIC_URL`, never derived from the request), `authorization_servers` (`[OIDC_ISSUER]`) and, if configured, `gitfacet_cli_client_id` (`OIDC_CLI_CLIENT_ID`, public OAuth client of the CLI) and `gitfacet_cli_client_secret` (`OIDC_CLI_CLIENT_SECRET`, only for a "desktop application" client whose secret is not confidential). The CLI client MUST be among the accepted audiences, since the token it obtains carries `aud` = its identifier. With `dev`, this address MUST answer HTTP 404.
 
-#### Scenario: découverte en oidc
+#### Scenario: discovery in oidc
 - **GIVEN** `OIDC_ISSUER=https://clerk.acme.test`, `OIDC_CLI_CLIENT_ID=gfct-cli`, `PUBLIC_URL=https://git.acme.test`
-- **WHEN** la CLI appelle `GET https://git.acme.test/.well-known/oauth-protected-resource`
-- **THEN** la réponse contient `resource` = `https://git.acme.test`, `authorization_servers` = `["https://clerk.acme.test"]` et `gitfacet_cli_client_id` = `gfct-cli`
+- **WHEN** the CLI calls `GET https://git.acme.test/.well-known/oauth-protected-resource`
+- **THEN** the answer contains `resource` = `https://git.acme.test`, `authorization_servers` = `["https://clerk.acme.test"]` and `gitfacet_cli_client_id` = `gfct-cli`
 
-#### Scenario: pas de découverte en dev
+#### Scenario: no discovery in dev
 - **GIVEN** `IDENTITY_PROVIDER=dev`
-- **WHEN** on appelle `GET /.well-known/oauth-protected-resource`
-- **THEN** la réponse est HTTP 404
+- **WHEN** one calls `GET /.well-known/oauth-protected-resource`
+- **THEN** the answer is HTTP 404

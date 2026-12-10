@@ -1,330 +1,330 @@
 ## Purpose
 
-Définir comment la passerelle git-acl établit qui fait une opération Git, sans secret de signature propre ni état. L'identité est une **brique interchangeable** derrière une interface unique (échange d'architecture du 9/12/2026) : la passerelle remet à la brique le jeton reçu de `git` et lui pose une seule question, « qui a fait cette requête ? ». Cette capacité définit cette interface, ce que la brique rend, la frontière avec le reste de la passerelle, puis les deux fournisseurs du MVP : `dev` (le jeton est l'identifiant) et `oidc` (jeton d'identité Google Workspace, 18 contrôles).
+Define how the git-acl gateway establishes who performs a Git operation, without a signing secret of its own and without state. Identity is an **interchangeable building block** behind a single interface (architecture discussion of 12/9/2026): the gateway hands the building block the token received from `git` and asks it a single question, "who made this request?". This capability defines this interface, what the building block returns, the boundary with the rest of the gateway, then the two providers of the MVP: `dev` (the token is the identifier) and `oidc` (Google Workspace identity token, 18 checks).
 
-Ce qui est acté et ce qui est proposé : le principe d'une brique interchangeable, son interface « prends ce jeton et dis-moi qui a fait la requête » et l'existence d'un fournisseur trivial où le jeton est l'identifiant sont actés par l'échange du 9/12/2026. Les noms `IDENTITY_PROVIDER`, `dev` et `oidc`, le texte exact de l'avertissement du fournisseur `dev`, la réponse typée et la troisième réponse « indisponible » sont **proposés, à confirmer** ; les exigences ci-dessous sont écrites avec ces noms pour rester vérifiables.
+What is agreed and what is proposed: the principle of an interchangeable building block, its interface "take this token and tell me who made the request" and the existence of a trivial provider where the token is the identifier are agreed by the discussion of 12/9/2026. The names `IDENTITY_PROVIDER`, `dev` and `oidc`, the exact text of the `dev` provider's warning, the typed answer and the third answer "unavailable" are **proposed, to be confirmed**; the requirements below are written with these names to stay verifiable.
 
-Termes généraux : la **brique d'identité** est la partie de la passerelle qui reconnaît le porteur d'un jeton ; un **fournisseur** (`oidc` ou `dev`, en police de code) est une implémentation de cette brique, choisie par configuration. La réponse **« indisponible »** veut dire que la brique ne peut pas trancher parce qu'un service dont elle dépend ne répond pas (par exemple les clés publiques de Google) ; ce n'est ni une identité ni un refus. Le **cœur** est tout le reste de la passerelle : lecture du dépôt, résolution des droits, vue filtrée, contrôle du push. Le **jeton** est ce que `git` présente comme mot de passe. HTTP Basic est la façon standard dont `git` envoie un nom d'utilisateur et un mot de passe. Un **relais** (répartiteur de charge, proxy inverse) est un serveur placé devant la passerelle qui lui transmet les requêtes. Codes HTTP cités : 400 requête invalide, 401 non authentifié, 404 introuvable, 503 service indisponible.
+General terms: the **identity building block** is the part of the gateway that recognizes the bearer of a token; a **provider** (`oidc` or `dev`, in code font) is an implementation of this building block, chosen by configuration. The answer **"unavailable"** means that the building block cannot decide because a service it depends on does not answer (for example Google's public keys); it is neither an identity nor a refusal. The **core** is all the rest of the gateway: reading the repository, resolving permissions, filtered view, push control. The **token** is what `git` presents as a password. HTTP Basic is the standard way in which `git` sends a user name and a password. A **relay** (load balancer, reverse proxy) is a server placed in front of the gateway that forwards requests to it. HTTP codes cited: 400 bad request, 401 unauthenticated, 404 not found, 503 service unavailable.
 
-Termes du fournisseur `oidc` : OIDC (OpenID Connect) est le protocole standard « Se connecter avec Google ». Le « fournisseur d'identité » est le service externe qui authentifie les personnes (Google Workspace en production) ; son « émetteur » est son adresse officielle. Un « jeton d'identité » (ID token) est un petit texte signé par ce service, au format JWT (JSON Web Token : trois parties encodées séparées par des points), qui contient des champs : `iss` (émetteur), `aud` (destinataire prévu), `exp` (expiration), `iat` (date d'émission), `email`, `email_verified` (le fournisseur a vérifié l'adresse), `hd` (domaine Google Workspace de la personne, absent pour un compte personnel ou un compte de service), `nonce` (valeur aléatoire liant le jeton à une connexion navigateur). Un « compte de service » est un compte Google destiné à un programme. Le parcours « code d'autorisation avec PKCE » est la connexion standard d'un site : le fournisseur renvoie un code à usage unique, que seule la passerelle peut échanger contre le jeton grâce à une valeur secrète tirée au départ, le « vérificateur PKCE ». `state` est une valeur aléatoire qui protège le retour contre une connexion lancée par un tiers. Attributs de cookie : le préfixe `__Host-` fait que le navigateur ne l'envoie qu'à cette adresse exacte, en https ; `HttpOnly` le rend illisible par les scripts de la page ; `Secure` le réserve au https ; `SameSite=Lax` l'envoie au retour depuis Google mais pas sur les requêtes lancées par d'autres sites.
+Terms of the `oidc` provider: OIDC (OpenID Connect) is the standard "Sign in with Google" protocol. The "identity provider" is the external service that authenticates people (Google Workspace in production); its "issuer" is its official address. An "identity token" (ID token) is a small text signed by this service, in the JWT format (JSON Web Token: three encoded parts separated by dots), which contains fields: `iss` (issuer), `aud` (intended recipient), `exp` (expiry), `iat` (issue date), `email`, `email_verified` (the provider has verified the address), `hd` (Google Workspace domain of the person, absent for a personal account or a service account), `nonce` (random value tying the token to a browser sign-in). A "service account" is a Google account intended for a program. The "authorization code with PKCE" flow is the standard sign-in of a website: the provider returns a one-time code, which only the gateway can exchange for the token thanks to a secret value drawn at the start, the "PKCE verifier". `state` is a random value that protects the return against a sign-in started by a third party. Cookie attributes: the `__Host-` prefix makes the browser only send it to this exact address, in https; `HttpOnly` makes it unreadable by the page's scripts; `Secure` reserves it to https; `SameSite=Lax` sends it on the return from Google but not on requests started by other sites.
 
-Les 18 contrôles : le contrôle 18 (lecture du jeton dans le mot de passe) est fait par le cœur pour tout fournisseur ; les contrôles 1 à 17 sont ceux du fournisseur `oidc`, sauf la seconde moitié du contrôle 14 (le compte doit être déclaré dans `.org/agents.yaml`), faite par le cœur. Les numéros entre parenthèses renvoient aux cas de `tests/idp/cases.mjs`, banc du fournisseur `oidc`. Domaine de l'organisation dans les exemples : `acme.test` ; adresse publique de la passerelle : `https://git.acme.test`.
+The 18 checks: check 18 (reading the token in the password) is done by the core for any provider; checks 1 to 17 are those of the `oidc` provider, except the second half of check 14 (the account must be declared in `.org/agents.yaml`), done by the core. The numbers in parentheses refer to the cases of `tests/idp/cases.mjs`, the test suite of the `oidc` provider. Domain of the organization in the examples: `acme.test`; public address of the gateway: `https://git.acme.test`.
 
 ## ADDED Requirements
 
-### Requirement: Interface de la brique d'identité
-Pour chaque requête Git, la passerelle SHALL poser une seule question à la brique d'identité, « qui a fait cette requête ? », avec pour seule entrée le jeton reçu de `git`. La brique MUST rendre une seule de trois réponses : une identité ; un refus, qui donne HTTP 401 ; « indisponible », qui donne HTTP 503 sans repli vers un autre fournisseur. La brique MUST NOT décider d'aucun droit ni lire le dépôt : agents déclarés, groupes, `@all` et super-admins restent dans le cœur.
+### Requirement: Identity building block interface
+For each Git request, the gateway SHALL ask the identity building block a single question, "who made this request?", with the token received from `git` as its only input. The building block MUST return a single one of three answers: an identity; a refusal, which gives HTTP 401; "unavailable", which gives HTTP 503 without falling back to another provider. The building block MUST NOT decide any permission nor read the repository: declared agents, groups, `@all` and super-admins stay in the core.
 
-#### Scenario: identité rendue puis droits calculés par le cœur
-- **GIVEN** le fournisseur `dev` est actif
-- **WHEN** bob lance `git clone` avec `bob` comme mot de passe
-- **THEN** la brique rend la personne `bob`, sans rien savoir de ses droits
-- **AND** le cœur calcule sa vue d'après `.org/` et les `.permissions` du dépôt
+#### Scenario: identity returned then permissions computed by the core
+- **GIVEN** the `dev` provider is active
+- **WHEN** bob runs `git clone` with `bob` as the password
+- **THEN** the building block returns the person `bob`, without knowing anything about his permissions
+- **AND** the core computes his view from `.org/` and the `.permissions` of the repository
 
-#### Scenario: refus de la brique
-- **WHEN** la brique refuse le jeton présenté
-- **THEN** la passerelle répond HTTP 401 et le cœur ne lit ni les droits ni la vue
+#### Scenario: refusal by the building block
+- **WHEN** the building block refuses the presented token
+- **THEN** the gateway answers HTTP 401 and the core reads neither the permissions nor the view
 
-#### Scenario: fournisseur d'identité en panne, jeton gardé
-- **GIVEN** le fournisseur `oidc` est actif, alice a enregistré un jeton valide dans l'assistant d'identifiants de git, et l'adresse des clés publiques de Google ne répond plus au moment où la brique doit les recharger
-- **WHEN** alice lance `git fetch`
-- **THEN** la brique rend « indisponible » et la passerelle répond HTTP 503, sans en-tête `WWW-Authenticate`
-- **AND** `git` affiche une erreur du serveur, pas `Authentication failed`, et ne demande pas d'effacer le jeton enregistré (il ne le fait qu'après un HTTP 401)
-- **AND** aucun autre fournisseur n'est essayé
+#### Scenario: identity provider down, token kept
+- **GIVEN** the `oidc` provider is active, alice has recorded a valid token in git's credential helper, and the address of Google's public keys no longer answers at the moment the building block must reload them
+- **WHEN** alice runs `git fetch`
+- **THEN** the building block returns "unavailable" and the gateway answers HTTP 503, without a `WWW-Authenticate` header
+- **AND** `git` displays a server error, not `Authentication failed`, and does not request the erasure of the recorded token (it only does so after an HTTP 401)
+- **AND** no other provider is tried
 
-### Requirement: Forme de l'identité rendue
-La brique SHALL rendre une identité typée : « personne » avec un identifiant conforme à `^[a-z0-9][a-z0-9._-]*$` sans préfixe `agent-` ; « agent désigné par son email », en minuscules, avec exactement un `@` ; « agent désigné par son identifiant », conforme à `^agent-[a-z0-9][a-z0-9._-]*$`. Toute réponse sans type, ou dont la valeur ne respecte pas la forme de son type, MUST être traitée comme un refus. Une personne SHALL compter comme humain de l'organisation, couvert par `@all`.
+### Requirement: Shape of the returned identity
+The building block SHALL return a typed identity: "person" with an identifier matching `^[a-z0-9][a-z0-9._-]*$` without the `agent-` prefix; "agent designated by its email", in lowercase, with exactly one `@`; "agent designated by its identifier", matching `^agent-[a-z0-9][a-z0-9._-]*$`. Any answer without a type, or whose value does not respect the shape of its type, MUST be treated as a refusal. A person SHALL count as a human of the organization, covered by `@all`.
 
-#### Scenario: personne couverte par @all
-- **GIVEN** `/.permissions` donne `@all: read` et la brique rend la personne `zoe`, absente de tous les fichiers de `.org/`
-- **WHEN** zoé clone
-- **THEN** elle reçoit les droits accordés à `@all`
+#### Scenario: person covered by @all
+- **GIVEN** `/.permissions` gives `@all: read` and the building block returns the person `zoe`, absent from all the files of `.org/`
+- **WHEN** zoé clones
+- **THEN** she receives the rights granted to `@all`
 
-#### Scenario: réponse mal formée traitée comme un refus
-- **WHEN** la brique rend la personne `Alice`, la personne `agent-brain`, l'agent désigné par son email `agent-brain` (aucun `@`) ou `a@b@acme.test` (deux `@`), ou l'agent désigné par son identifiant `brain`
-- **THEN** la passerelle répond HTTP 401
+#### Scenario: malformed answer treated as a refusal
+- **WHEN** the building block returns the person `Alice`, the person `agent-brain`, the agent designated by its email `agent-brain` (no `@`) or `a@b@acme.test` (two `@`), or the agent designated by its identifier `brain`
+- **THEN** the gateway answers HTTP 401
 
-### Requirement: Agents reconnus par le cœur
-Quand la brique rend un agent, la passerelle SHALL le chercher dans `.org/agents.yaml` à la tête de `main` lue par la requête, selon le type reçu seulement : un agent désigné par son email parmi les clés de la table, jamais parmi ses valeurs ; un agent désigné par son identifiant parmi les valeurs, jamais parmi ses clés. Trouvé, l'identité est l'identifiant de la table, de type agent. Absent, la passerelle MUST répondre HTTP 401, comme pour un jeton refusé.
+### Requirement: Agents recognized by the core
+When the building block returns an agent, the gateway SHALL look it up in `.org/agents.yaml` at the head of `main` read by the request, according to the received type only: an agent designated by its email among the keys of the table, never among its values; an agent designated by its identifier among the values, never among its keys. If found, the identity is the identifier of the table, of type agent. If absent, the gateway MUST answer HTTP 401, as for a refused token.
 
-#### Scenario: agent déclaré
-- **GIVEN** `.org/agents.yaml` associe `brain-reader@acme-ci.iam.gserviceaccount.com` à `agent-brain`
-- **WHEN** la brique rend l'agent désigné par son email `brain-reader@acme-ci.iam.gserviceaccount.com`, ou l'agent désigné par son identifiant `agent-brain`
-- **THEN** l'identité est l'agent `agent-brain`
+#### Scenario: declared agent
+- **GIVEN** `.org/agents.yaml` maps `brain-reader@acme-ci.iam.gserviceaccount.com` to `agent-brain`
+- **WHEN** the building block returns the agent designated by its email `brain-reader@acme-ci.iam.gserviceaccount.com`, or the agent designated by its identifier `agent-brain`
+- **THEN** the identity is the agent `agent-brain`
 
-#### Scenario: email qui imite un identifiant d'agent
-- **GIVEN** le fournisseur `oidc` est actif avec un émetteur autre que Google, et `.org/agents.yaml` associe `brain-reader@acme-ci.iam.gserviceaccount.com` à `agent-brain`
-- **WHEN** un jeton valide sans `hd` dont le champ `email` vaut `agent-brain` est présenté
-- **THEN** le fournisseur `oidc` refuse le jeton, car cet email n'a pas exactement un `@`, et la passerelle répond HTTP 401
-- **AND** si une brique rendait malgré tout l'agent désigné par son email `agent-brain`, le cœur ne le chercherait que parmi les clés de la table, ne le trouverait pas, et répondrait HTTP 401 : le porteur ne devient pas `agent-brain`
+#### Scenario: email that imitates an agent identifier
+- **GIVEN** the `oidc` provider is active with an issuer other than Google, and `.org/agents.yaml` maps `brain-reader@acme-ci.iam.gserviceaccount.com` to `agent-brain`
+- **WHEN** a valid token without `hd` whose `email` field is `agent-brain` is presented
+- **THEN** the `oidc` provider refuses the token, since this email does not have exactly one `@`, and the gateway answers HTTP 401
+- **AND** if a building block nevertheless returned the agent designated by its email `agent-brain`, the core would only look it up among the keys of the table, would not find it, and would answer HTTP 401: the bearer does not become `agent-brain`
 
-#### Scenario: agent retiré de la table
-- **GIVEN** un super-admin retire `agent-brain` de `.org/agents.yaml`
-- **WHEN** l'agent lance `git fetch` avec un jeton accepté par la brique
-- **THEN** la passerelle répond HTTP 401
+#### Scenario: agent removed from the table
+- **GIVEN** a super-admin removes `agent-brain` from `.org/agents.yaml`
+- **WHEN** the agent runs `git fetch` with a token accepted by the building block
+- **THEN** the gateway answers HTTP 401
 
-### Requirement: Jeton invisible du reste du produit
-La résolution des droits, la vue filtrée et le contrôle du push SHALL dépendre seulement de l'identité rendue par la brique. Ils MUST NOT lire le jeton. Le jeton MUST NOT être transmis à josh-proxy ni au dépôt amont, ni écrit dans le journal.
+### Requirement: Token invisible to the rest of the product
+Permission resolution, the filtered view and push control SHALL only depend on the identity returned by the building block. They MUST NOT read the token. The token MUST NOT be forwarded to josh-proxy or to the upstream repository, nor written in the log.
 
-#### Scenario: même identité, même vue, quel que soit le fournisseur
-- **GIVEN** le même dépôt à la même tête
-- **WHEN** alice clone une fois à travers une instance en `dev` avec le jeton `alice`, et une fois à travers une instance en `oidc` avec un jeton valide de `alice@acme.test`
-- **THEN** les deux clones ont les mêmes fichiers et les mêmes identifiants de commit
+#### Scenario: same identity, same view, whatever the provider
+- **GIVEN** the same repository at the same head
+- **WHEN** alice clones once through an instance in `dev` with the token `alice`, and once through an instance in `oidc` with a valid token of `alice@acme.test`
+- **THEN** both clones have the same files and the same commit identifiers
 
-### Requirement: Choix du fournisseur d'identité
-Une instance SHALL utiliser un seul fournisseur, choisi par `IDENTITY_PROVIDER` : `oidc` si la variable est absente, sinon sa valeur, qui MUST être exactement `oidc` ou `dev`. Toute autre valeur, variante de casse ou espace compris, MUST arrêter le processus avec `configuration invalide : IDENTITY_PROVIDER doit valoir oidc ou dev`.
+### Requirement: Choice of the identity provider
+An instance SHALL use a single provider, chosen by `IDENTITY_PROVIDER`: `oidc` if the variable is absent, otherwise its value, which MUST be exactly `oidc` or `dev`. Any other value, including case variants or spaces, MUST stop the process with `configuration invalide : IDENTITY_PROVIDER doit valoir oidc ou dev` ("invalid configuration: IDENTITY_PROVIDER must be oidc or dev").
 
-#### Scenario: variable absente
-- **GIVEN** `IDENTITY_PROVIDER` n'est pas défini
-- **WHEN** le conteneur démarre
-- **THEN** le fournisseur actif est `oidc`
+#### Scenario: variable absent
+- **GIVEN** `IDENTITY_PROVIDER` is not defined
+- **WHEN** the container starts
+- **THEN** the active provider is `oidc`
 
-#### Scenario: valeur approchante refusée
-- **GIVEN** `IDENTITY_PROVIDER=Dev`, ou `IDENTITY_PROVIDER=test`
-- **WHEN** le conteneur démarre
-- **THEN** le processus s'arrête avec un code non nul et le message `configuration invalide : IDENTITY_PROVIDER doit valoir oidc ou dev`
+#### Scenario: approximate value refused
+- **GIVEN** `IDENTITY_PROVIDER=Dev`, or `IDENTITY_PROVIDER=test`
+- **WHEN** the container starts
+- **THEN** the process stops with a non-zero code and the message `configuration invalide : IDENTITY_PROVIDER doit valoir oidc ou dev`
 
-### Requirement: Fournisseur dev, le jeton est l'identifiant
-Avec le fournisseur `dev`, le jeton SHALL être l'identifiant lui-même, pris tel quel, sans mise en minuscules ni retrait d'espaces. S'il est conforme à `^[a-z0-9][a-z0-9._-]*$`, le fournisseur rend un agent désigné par son identifiant quand il commence par `agent-`, une personne sinon ; tout autre jeton, vide compris, MUST être refusé. Il ne rend jamais d'agent désigné par son email, ni « indisponible ». Il ne fait aucun autre contrôle.
+### Requirement: dev provider, the token is the identifier
+With the `dev` provider, the token SHALL be the identifier itself, taken as is, without lowercasing or trimming spaces. If it matches `^[a-z0-9][a-z0-9._-]*$`, the provider returns an agent designated by its identifier when it starts with `agent-`, a person otherwise; any other token, empty included, MUST be refused. It never returns an agent designated by its email, nor "unavailable". It performs no other check.
 
-#### Scenario: personne
-- **GIVEN** le fournisseur `dev` est actif
-- **WHEN** alice lance `git clone` avec n'importe quel nom d'utilisateur et `alice` comme mot de passe
-- **THEN** le clone réussit avec l'identité humaine `alice` et ses droits
+#### Scenario: person
+- **GIVEN** the `dev` provider is active
+- **WHEN** alice runs `git clone` with any user name and `alice` as the password
+- **THEN** the clone succeeds with the human identity `alice` and her rights
 
-#### Scenario: identifiant non conforme
-- **GIVEN** le fournisseur `dev` est actif
-- **WHEN** un client présente `Alice`, `élodie`, ` alice` ou un jeton d'identité Google comme mot de passe
-- **THEN** la passerelle répond HTTP 401
+#### Scenario: non-conforming identifier
+- **GIVEN** the `dev` provider is active
+- **WHEN** a client presents `Alice`, `élodie`, ` alice` or a Google identity token as the password
+- **THEN** the gateway answers HTTP 401
 
-#### Scenario: agent soumis à sa déclaration
-- **GIVEN** le fournisseur `dev` est actif et `.org/agents.yaml` associe un compte à `agent-brain` seulement
-- **WHEN** un client présente `agent-brain`, puis `agent-inconnu`
-- **THEN** le premier obtient l'identité `agent-brain`, le second reçoit HTTP 401
+#### Scenario: agent subject to its declaration
+- **GIVEN** the `dev` provider is active and `.org/agents.yaml` maps an account to `agent-brain` only
+- **WHEN** a client presents `agent-brain`, then `agent-inconnu`
+- **THEN** the first one obtains the identity `agent-brain`, the second one receives HTTP 401
 
-#### Scenario: n'importe qui peut prendre n'importe quelle identité
-- **GIVEN** le fournisseur `dev` est actif et `etienne` est super-admin
-- **WHEN** n'importe quel client qui joint l'instance présente `etienne`
-- **THEN** il obtient les droits de super-admin d'etienne ; c'est la raison des garde-fous du fournisseur `dev`
+#### Scenario: anyone can take any identity
+- **GIVEN** the `dev` provider is active and `etienne` is a super-admin
+- **WHEN** any client that reaches the instance presents `etienne`
+- **THEN** it obtains etienne's super-admin rights; this is the reason for the safeguards of the `dev` provider
 
-### Requirement: Fournisseur dev jamais implicite
-Le fournisseur `dev` MUST NOT être choisi par défaut, ni par repli quand le fournisseur `oidc` est mal configuré ou que le fournisseur d'identité est injoignable. Il SHALL être actif seulement si `IDENTITY_PROVIDER` vaut exactement `dev`. Avec `dev`, la présence d'une variable `OIDC_*` MUST arrêter le démarrage avec `configuration invalide : variables OIDC_* interdites avec IDENTITY_PROVIDER=dev : <noms>`, pour qu'une configuration de production basculée par erreur ne démarre pas.
+### Requirement: dev provider never implicit
+The `dev` provider MUST NOT be chosen by default, nor as a fallback when the `oidc` provider is misconfigured or the identity provider is unreachable. It SHALL only be active if `IDENTITY_PROVIDER` is exactly `dev`. With `dev`, the presence of an `OIDC_*` variable MUST stop the startup with `configuration invalide : variables OIDC_* interdites avec IDENTITY_PROVIDER=dev : <noms>` ("invalid configuration: OIDC_* variables forbidden with IDENTITY_PROVIDER=dev: <names>"), so that a production configuration switched by mistake does not start.
 
-#### Scenario: configuration oidc incomplète
-- **GIVEN** `IDENTITY_PROVIDER` n'est pas défini et `OIDC_CLIENT_ID` est absent
-- **WHEN** le conteneur démarre
-- **THEN** le processus s'arrête avec `configuration invalide : OIDC_CLIENT_ID est obligatoire`, sans basculer vers `dev`
+#### Scenario: incomplete oidc configuration
+- **GIVEN** `IDENTITY_PROVIDER` is not defined and `OIDC_CLIENT_ID` is missing
+- **WHEN** the container starts
+- **THEN** the process stops with `configuration invalide : OIDC_CLIENT_ID est obligatoire` ("invalid configuration: OIDC_CLIENT_ID is mandatory"), without switching to `dev`
 
-#### Scenario: fournisseur d'identité injoignable
-- **GIVEN** le fournisseur `oidc` est actif et Google ne répond pas
-- **WHEN** alice présente `alice` comme mot de passe
-- **THEN** `/ready` répond HTTP 503 et la requête d'alice reçoit HTTP 401, car `alice` n'a pas la forme d'un jeton d'identité et se refuse sans joindre Google ; aucun repli vers `dev` n'a lieu
-- **AND** un jeton d'identité bien formé présenté au même moment reçoit HTTP 503 (réponse « indisponible »), jamais l'identité que `dev` lui donnerait
+#### Scenario: identity provider unreachable
+- **GIVEN** the `oidc` provider is active and Google does not answer
+- **WHEN** alice presents `alice` as the password
+- **THEN** `/ready` answers HTTP 503 and alice's request receives HTTP 401, since `alice` does not have the shape of an identity token and is refused without reaching Google; no fallback to `dev` takes place
+- **AND** a well-formed identity token presented at the same moment receives HTTP 503 ("unavailable" answer), never the identity that `dev` would give it
 
-#### Scenario: configuration de production basculée sur dev par erreur
-- **GIVEN** une configuration `oidc` complète, avec `OIDC_CLIENT_ID` et `OIDC_CLIENT_SECRET`, dans laquelle `IDENTITY_PROVIDER` a été changé en `dev`
-- **WHEN** le conteneur démarre
-- **THEN** le processus s'arrête avec un code non nul et `configuration invalide : variables OIDC_* interdites avec IDENTITY_PROVIDER=dev : OIDC_CLIENT_ID, OIDC_CLIENT_SECRET`, sans servir aucune requête
+#### Scenario: production configuration switched to dev by mistake
+- **GIVEN** a complete `oidc` configuration, with `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET`, in which `IDENTITY_PROVIDER` was changed to `dev`
+- **WHEN** the container starts
+- **THEN** the process stops with a non-zero code and `configuration invalide : variables OIDC_* interdites avec IDENTITY_PROVIDER=dev : OIDC_CLIENT_ID, OIDC_CLIENT_SECRET`, without serving any request
 
-### Requirement: Fournisseur dev signalé
-Avec le fournisseur `dev`, la passerelle MUST écrire au démarrage, sur la sortie d'erreur et dans le journal (une ligne JSON de démarrage), l'avertissement `ATTENTION : fournisseur d'identité dev actif : le mot de passe est pris pour l'identité, n'importe qui peut se faire passer pour n'importe qui ; ne jamais exposer cette instance à un réseau non maîtrisé`. Chaque ligne de journal d'opération MUST porter `fournisseur` à `dev`.
+### Requirement: dev provider flagged
+With the `dev` provider, the gateway MUST write at startup, on the error output and in the log (a JSON startup line), the warning `ATTENTION : fournisseur d'identité dev actif : le mot de passe est pris pour l'identité, n'importe qui peut se faire passer pour n'importe qui ; ne jamais exposer cette instance à un réseau non maîtrisé` ("WARNING: dev identity provider active: the password is taken as the identity, anyone can impersonate anyone; never expose this instance to an uncontrolled network"). Each operation log line MUST carry `fournisseur` set to `dev`.
 
-#### Scenario: démarrage en dev
+#### Scenario: startup in dev
 - **GIVEN** `IDENTITY_PROVIDER=dev`
-- **WHEN** le conteneur démarre
-- **THEN** la sortie d'erreur contient l'avertissement en entier
-- **AND** le journal (sortie standard) contient une ligne JSON de démarrage qui porte `fournisseur` à `dev` et l'avertissement en entier
+- **WHEN** the container starts
+- **THEN** the error output contains the full warning
+- **AND** the log (standard output) contains a JSON startup line that carries `fournisseur` set to `dev` and the full warning
 
-#### Scenario: rappel à chaque opération
-- **GIVEN** le fournisseur `dev` est actif
-- **WHEN** bob lance `git fetch`
-- **THEN** la ligne de journal de l'opération porte `fournisseur` à `dev`
+#### Scenario: reminder on each operation
+- **GIVEN** the `dev` provider is active
+- **WHEN** bob runs `git fetch`
+- **THEN** the log line of the operation carries `fournisseur` set to `dev`
 
-### Requirement: Fournisseur dev documenté comme dangereux
-La documentation du fournisseur `dev` MUST dire : qu'il sert seulement au développement, aux démonstrations locales et à la construction de la CLI ; que quiconque joint l'instance peut y prendre n'importe quelle identité, super-admin compris, sans expiration ; qu'une instance en `dev` ne doit jamais être exposée à un réseau que l'on ne maîtrise pas ; et qu'elle ne doit jamais pointer vers un dépôt qui contient des données réelles ou sensibles.
+### Requirement: dev provider documented as dangerous
+The documentation of the `dev` provider MUST say: that it only serves for development, local demos and building the CLI; that anyone who reaches the instance can take any identity there, super-admin included, without expiry; that an instance in `dev` must never be exposed to a network one does not control; and that it must never point to a repository that contains real or sensitive data.
 
-#### Scenario: documentation de déploiement
-- **WHEN** on lit la section de la documentation qui présente `IDENTITY_PROVIDER=dev`
-- **THEN** elle contient ces quatre avertissements avant tout exemple de commande
+#### Scenario: deployment documentation
+- **WHEN** one reads the section of the documentation that presents `IDENTITY_PROVIDER=dev`
+- **THEN** it contains these four warnings before any command example
 
-### Requirement: Jeton présenté par git
-Pour toute opération Git, quel que soit le fournisseur, la passerelle SHALL lire le jeton dans le mot de passe de l'authentification HTTP Basic, ignorer le nom d'utilisateur (contrôle 18) et remettre le jeton à la brique. Sans identifiants, ou sur un refus de la brique ou du cœur, elle MUST répondre HTTP 401 avec `WWW-Authenticate: Basic realm="git-acl"` (qui demande à `git` un nom et un mot de passe), sans dire quel contrôle a échoué ; sur « indisponible », HTTP 503 sans cet en-tête.
+### Requirement: Token presented by git
+For any Git operation, whatever the provider, the gateway SHALL read the token in the password of the HTTP Basic authentication, ignore the user name (check 18) and hand the token to the building block. Without credentials, or on a refusal by the building block or the core, it MUST answer HTTP 401 with `WWW-Authenticate: Basic realm="git-acl"` (which asks `git` for a name and a password), without saying which check failed; on "unavailable", HTTP 503 without this header.
 
-#### Scenario: clone sans jeton (29)
-- **WHEN** zoé lance `git clone https://git.acme.test/company-brain.git` sans identifiants enregistrés
-- **THEN** la passerelle répond HTTP 401 et `git` demande un nom d'utilisateur et un mot de passe
+#### Scenario: clone without a token (29)
+- **WHEN** zoé runs `git clone https://git.acme.test/company-brain.git` without recorded credentials
+- **THEN** the gateway answers HTTP 401 and `git` asks for a user name and a password
 
-#### Scenario: clone avec jeton en mot de passe (26)
-- **WHEN** bob saisit n'importe quel nom d'utilisateur et colle son jeton comme mot de passe
-- **THEN** le clone réussit avec l'identité `bob`
+#### Scenario: clone with the token as password (26)
+- **WHEN** bob types any user name and pastes his token as the password
+- **THEN** the clone succeeds with the identity `bob`
 
-### Requirement: Seule preuve d'identité acceptée (fournisseur oidc)
-Avec le fournisseur `oidc`, la passerelle SHALL accepter comme seule preuve d'identité un jeton d'identité signé par l'émetteur configuré (`OIDC_ISSUER`). Elle MUST NOT accepter de mot de passe, de clé SSH, de jeton GitHub ni de jeton d'accès OAuth (jeton qui donne accès à des services Google, distinct du jeton d'identité). Quel que soit le fournisseur, elle MUST NOT posséder de clé de signature propre.
+### Requirement: Only accepted proof of identity (oidc provider)
+With the `oidc` provider, the gateway SHALL accept as the only proof of identity an identity token signed by the configured issuer (`OIDC_ISSUER`). It MUST NOT accept a password, an SSH key, a GitHub token or an OAuth access token (token that gives access to Google services, distinct from the identity token). Whatever the provider, it MUST NOT own a signing key of its own.
 
-#### Scenario: jeton d'accès Google refusé
-- **GIVEN** le fournisseur `oidc` est actif
-- **WHEN** bob présente comme mot de passe un jeton d'accès Google (`ya29.…`) et non un jeton d'identité, puis lance `git clone https://git.acme.test/company-brain.git`
-- **THEN** la passerelle répond HTTP 401 et `git` affiche `Authentication failed`
+#### Scenario: Google access token refused
+- **GIVEN** the `oidc` provider is active
+- **WHEN** bob presents as the password a Google access token (`ya29.…`) and not an identity token, then runs `git clone https://git.acme.test/company-brain.git`
+- **THEN** the gateway answers HTTP 401 and `git` displays `Authentication failed`
 
-### Requirement: Contrôle de l'émetteur (fournisseur oidc)
-Avec le fournisseur `oidc`, le processus MUST s'arrêter avec un code non nul et un message `configuration invalide : …` qui nomme la variable et la valeur en cause si l'émetteur n'est pas une adresse https (contrôle 1) ou si le champ `issuer` de son document de découverte (`/.well-known/openid-configuration`) diffère de l'émetteur configuré (contrôle 2). Émetteur injoignable : panne de réseau ; jeton bien formé alors « indisponible » (503).
+### Requirement: Issuer check (oidc provider)
+With the `oidc` provider, the process MUST stop with a non-zero code and a message `configuration invalide : …` that names the variable and the value at fault if the issuer is not an https address (check 1) or if the `issuer` field of its discovery document (`/.well-known/openid-configuration`) differs from the configured issuer (check 2). Issuer unreachable: network outage; a well-formed token is then "unavailable" (503).
 
-#### Scenario: émetteur en http (25)
+#### Scenario: issuer in http (25)
 - **GIVEN** `OIDC_ISSUER=http://idp.acme.test`
-- **WHEN** le conteneur démarre
-- **THEN** le processus s'arrête avec un code non nul et le message `configuration invalide : OIDC_ISSUER doit être en https : http://idp.acme.test`
+- **WHEN** the container starts
+- **THEN** the process stops with a non-zero code and the message `configuration invalide : OIDC_ISSUER doit être en https : http://idp.acme.test` ("invalid configuration: OIDC_ISSUER must be in https: …")
 
-#### Scenario: découverte incohérente (24)
-- **GIVEN** le document de découverte de l'émetteur configuré annonce un autre `issuer`
-- **WHEN** le conteneur démarre
-- **THEN** le processus s'arrête avec un message `configuration invalide : …` qui cite l'émetteur annoncé et l'émetteur attendu
+#### Scenario: inconsistent discovery (24)
+- **GIVEN** the discovery document of the configured issuer advertises another `issuer`
+- **WHEN** the container starts
+- **THEN** the process stops with a message `configuration invalide : …` that cites the advertised issuer and the expected issuer
 
-#### Scenario: émetteur injoignable au démarrage
-- **GIVEN** le fournisseur d'identité ne répond pas
-- **WHEN** le conteneur démarre
-- **THEN** le processus reste en vie, `/ready` répond HTTP 503, et l'instance devient prête sans redémarrage dès que le fournisseur répond
-- **AND** d'ici là, un `git clone` avec un jeton d'identité bien formé reçoit HTTP 503, pas HTTP 401
+#### Scenario: issuer unreachable at startup
+- **GIVEN** the identity provider does not answer
+- **WHEN** the container starts
+- **THEN** the process stays alive, `/ready` answers HTTP 503, and the instance becomes ready without a restart as soon as the provider answers
+- **AND** until then, a `git clone` with a well-formed identity token receives HTTP 503, not HTTP 401
 
-### Requirement: Clés publiques du fournisseur (fournisseur oidc)
-Le fournisseur `oidc` SHALL lire les clés publiques du fournisseur d'identité à l'adresse `jwks_uri` du document de découverte, qui MUST être en https, les garder en mémoire, et les recharger quand un jeton désigne un identifiant de clé (`kid`) inconnu (contrôle 3). Un jeton dont la clé reste introuvable après un rechargement réussi MUST être refusé. Si le rechargement échoue parce que l'adresse des clés ne répond pas, le fournisseur MUST rendre « indisponible » (HTTP 503), jamais un refus.
+### Requirement: Public keys of the provider (oidc provider)
+The `oidc` provider SHALL read the public keys of the identity provider at the `jwks_uri` address of the discovery document, which MUST be in https, keep them in memory, and reload them when a token designates an unknown key identifier (`kid`) (check 3). A token whose key remains not found after a successful reload MUST be refused. If the reload fails because the key address does not answer, the provider MUST return "unavailable" (HTTP 503), never a refusal.
 
-#### Scenario: rotation des clés (21, 22)
-- **GIVEN** la passerelle a en mémoire la clé A du fournisseur
-- **WHEN** le fournisseur publie une clé B et signe le jeton d'alice avec B
-- **THEN** la passerelle recharge les clés et accepte le jeton
+#### Scenario: key rotation (21, 22)
+- **GIVEN** the gateway has the provider's key A in memory
+- **WHEN** the provider publishes a key B and signs alice's token with B
+- **THEN** the gateway reloads the keys and accepts the token
 
-#### Scenario: clé inconnue (16)
-- **WHEN** un jeton signé par une clé que le fournisseur ne publie pas est présenté
-- **THEN** il est refusé avec HTTP 401
+#### Scenario: unknown key (16)
+- **WHEN** a token signed by a key that the provider does not publish is presented
+- **THEN** it is refused with HTTP 401
 
-#### Scenario: rotation pendant une panne de l'adresse des clés
-- **GIVEN** la passerelle a en mémoire la clé A, le fournisseur signe désormais avec une clé B, et l'adresse des clés ne répond pas
-- **WHEN** alice présente un jeton signé avec B, puis bob un jeton valide signé avec A
-- **THEN** alice reçoit HTTP 503 et son jeton reste enregistré chez elle ; bob est accepté, sa clé étant déjà en mémoire
+#### Scenario: rotation during an outage of the key address
+- **GIVEN** the gateway has key A in memory, the provider now signs with a key B, and the key address does not answer
+- **WHEN** alice presents a token signed with B, then bob a valid token signed with A
+- **THEN** alice receives HTTP 503 and her token stays recorded on her side; bob is accepted, his key being already in memory
 
-### Requirement: Algorithme et signature (fournisseur oidc)
-Seul l'algorithme de signature RS256 (signature RSA avec empreinte SHA-256, celui de Google) SHALL être accepté ; `none` et les signatures HMAC (à clé partagée) MUST être refusés (contrôle 4). La signature MUST être valide pour la clé que désigne le jeton (contrôle 5).
+### Requirement: Algorithm and signature (oidc provider)
+Only the RS256 signing algorithm (RSA signature with a SHA-256 fingerprint, Google's) SHALL be accepted; `none` and HMAC signatures (shared key) MUST be refused (check 4). The signature MUST be valid for the key that the token designates (check 5).
 
-#### Scenario: jeton sans signature (17)
-- **WHEN** un jeton d'en-tête `alg: none` est présenté
-- **THEN** il est refusé avec HTTP 401
+#### Scenario: token without signature (17)
+- **WHEN** a token with the header `alg: none` is presented
+- **THEN** it is refused with HTTP 401
 
-#### Scenario: confusion d'algorithme (18)
-- **WHEN** un jeton signé en HMAC avec la clé publique du fournisseur comme secret est présenté
-- **THEN** il est refusé avec HTTP 401
+#### Scenario: algorithm confusion (18)
+- **WHEN** a token signed in HMAC with the provider's public key as the secret is presented
+- **THEN** it is refused with HTTP 401
 
-#### Scenario: contenu modifié après signature (19, 23)
-- **WHEN** un jeton d'alice dont l'email a été remplacé par `carole@acme.test` est présenté, ou un jeton signé par une autre clé portant un `kid` connu
-- **THEN** il est refusé avec HTTP 401
+#### Scenario: content modified after signature (19, 23)
+- **WHEN** a token of alice whose email was replaced with `carole@acme.test` is presented, or a token signed by another key carrying a known `kid`
+- **THEN** it is refused with HTTP 401
 
-### Requirement: Émetteur et destinataire du jeton (fournisseur oidc)
-Le champ `iss` MUST être égal à l'émetteur configuré ; la valeur `accounts.google.com` (sans https) SHALL aussi être acceptée si et seulement si l'émetteur configuré est Google (contrôle 6). Le champ `aud` MUST contenir une valeur unique, égale à `OIDC_CLIENT_ID` (jeton obtenu par la page de connexion) ou à `PUBLIC_URL` (jeton d'agent) (contrôle 7).
+### Requirement: Issuer and recipient of the token (oidc provider)
+The `iss` field MUST be equal to the configured issuer; the value `accounts.google.com` (without https) SHALL also be accepted if and only if the configured issuer is Google (check 6). The `aud` field MUST contain a single value, equal to `OIDC_CLIENT_ID` (token obtained through the sign-in page) or to `PUBLIC_URL` (agent token) (check 7).
 
-#### Scenario: émetteur étranger (13)
-- **WHEN** un jeton dont `iss` vaut `https://evil.example` est présenté
-- **THEN** il est refusé avec HTTP 401
+#### Scenario: foreign issuer (13)
+- **WHEN** a token whose `iss` is `https://evil.example` is presented
+- **THEN** it is refused with HTTP 401
 
-#### Scenario: destinataire étranger ou multiple (11, 12)
-- **WHEN** un jeton dont `aud` vaut `autre-appli`, ou `[OIDC_CLIENT_ID, "autre-appli"]`, est présenté
-- **THEN** il est refusé avec HTTP 401
+#### Scenario: foreign or multiple recipient (11, 12)
+- **WHEN** a token whose `aud` is `autre-appli`, or `[OIDC_CLIENT_ID, "autre-appli"]`, is presented
+- **THEN** it is refused with HTTP 401
 
-### Requirement: Dates du jeton (fournisseur oidc)
-Le jeton MUST être refusé si `exp` est dépassé de plus de 60 secondes (tolérance pour les horloges décalées) (contrôle 8), si `iat` est dans le futur de plus de 60 secondes (contrôle 9), ou si `exp - iat` dépasse 3600 secondes (contrôle 10). Ces trois valeurs sont fixes.
+### Requirement: Token dates (oidc provider)
+The token MUST be refused if `exp` is exceeded by more than 60 seconds (tolerance for skewed clocks) (check 8), if `iat` is in the future by more than 60 seconds (check 9), or if `exp - iat` exceeds 3600 seconds (check 10). These three values are fixed.
 
-#### Scenario: jeton expiré (8, 28)
-- **GIVEN** alice a obtenu son jeton il y a 1 h 05
-- **WHEN** elle lance `git pull`
-- **THEN** la passerelle répond HTTP 401 et `git` affiche `Authentication failed`
+#### Scenario: expired token (8, 28)
+- **GIVEN** alice obtained her token 1 h 05 min ago
+- **WHEN** she runs `git pull`
+- **THEN** the gateway answers HTTP 401 and `git` displays `Authentication failed`
 
-#### Scenario: durée de vie excessive ou émission future (9, 10)
-- **WHEN** un jeton valable 30 jours, ou émis dans une heure, est présenté
-- **THEN** il est refusé avec HTTP 401
+#### Scenario: excessive lifetime or future issue (9, 10)
+- **WHEN** a token valid for 30 days, or issued in an hour, is presented
+- **THEN** it is refused with HTTP 401
 
-### Requirement: Nonce de la connexion navigateur (fournisseur oidc)
-Pour un jeton reçu au retour de la connexion navigateur, le champ `nonce` MUST être égal à celui que la passerelle a placé dans le cookie de cette connexion (contrôle 11). Un jeton présenté à `git` n'est pas soumis à ce contrôle.
+### Requirement: Nonce of the browser sign-in (oidc provider)
+For a token received on the return of the browser sign-in, the `nonce` field MUST be equal to the one that the gateway placed in the cookie of this sign-in (check 11). A token presented to `git` is not subject to this check.
 
-#### Scenario: nonce d'une autre session (14)
-- **WHEN** le retour de connexion apporte un jeton dont le `nonce` diffère de celui du cookie
-- **THEN** la page affiche `connexion refusée : nonce différent` avec HTTP 401 et aucun jeton n'est affiché
+#### Scenario: nonce of another session (14)
+- **WHEN** the sign-in return brings a token whose `nonce` differs from the one in the cookie
+- **THEN** the page displays `connexion refusée : nonce différent` ("sign-in refused: different nonce") with HTTP 401 and no token is displayed
 
-### Requirement: Email présent et vérifié (fournisseur oidc)
-Le champ `email` MUST être présent (contrôle 12) et `email_verified` MUST valoir vrai, sous forme de booléen `true` ou de chaîne `"true"` (contrôle 13). L'email SHALL être mis en minuscules avant tout autre usage.
+### Requirement: Email present and verified (oidc provider)
+The `email` field MUST be present (check 12) and `email_verified` MUST be true, as the boolean `true` or the string `"true"` (check 13). The email SHALL be lowercased before any other use.
 
-#### Scenario: email absent ou non vérifié (5, 6)
-- **WHEN** un jeton sans `email`, ou avec `email_verified: false`, est présenté
-- **THEN** il est refusé avec HTTP 401
+#### Scenario: email absent or not verified (5, 6)
+- **WHEN** a token without `email`, or with `email_verified: false`, is presented
+- **THEN** it is refused with HTTP 401
 
-### Requirement: Reconnaissance d'un agent (fournisseur oidc)
-Si `hd` est absent, le fournisseur `oidc` SHALL rendre l'agent désigné par l'email du jeton, à condition que cet email ait exactement un `@` et, quand l'émetteur configuré est Google, finisse par `.gserviceaccount.com` ; sinon il MUST refuser le jeton. Il MUST NOT rendre un agent désigné par son identifiant. Le cœur vérifie ensuite la déclaration dans `.org/agents.yaml` (« Agents reconnus par le cœur ») : les deux moitiés forment le contrôle 14.
+### Requirement: Recognition of an agent (oidc provider)
+If `hd` is absent, the `oidc` provider SHALL return the agent designated by the email of the token, provided that this email has exactly one `@` and, when the configured issuer is Google, ends with `.gserviceaccount.com`; otherwise it MUST refuse the token. It MUST NOT return an agent designated by its identifier. The core then checks the declaration in `.org/agents.yaml` ("Agents recognized by the core"): the two halves form check 14.
 
-#### Scenario: agent déclaré (20, 27)
-- **GIVEN** `.org/agents.yaml` associe `brain-reader@acme-ci.iam.gserviceaccount.com` à `agent-brain`
-- **WHEN** l'agent présente un jeton de ce compte de service, de destinataire `https://git.acme.test`, à `git clone`
-- **THEN** le clone réussit avec l'identité `agent-brain`
+#### Scenario: declared agent (20, 27)
+- **GIVEN** `.org/agents.yaml` maps `brain-reader@acme-ci.iam.gserviceaccount.com` to `agent-brain`
+- **WHEN** the agent presents a token of this service account, with recipient `https://git.acme.test`, to `git clone`
+- **THEN** the clone succeeds with the identity `agent-brain`
 
-#### Scenario: compte de service non déclaré ou compte Gmail (4, 15)
-- **GIVEN** l'émetteur configuré est Google
-- **WHEN** un jeton sans `hd` est présenté pour `intrus@autre.iam.gserviceaccount.com` ou pour `mallory@gmail.com`
-- **THEN** il est refusé avec HTTP 401 : le premier par le cœur (compte non déclaré), le second par le fournisseur `oidc`
+#### Scenario: undeclared service account or Gmail account (4, 15)
+- **GIVEN** the configured issuer is Google
+- **WHEN** a token without `hd` is presented for `intrus@autre.iam.gserviceaccount.com` or for `mallory@gmail.com`
+- **THEN** it is refused with HTTP 401: the first by the core (undeclared account), the second by the `oidc` provider
 
-#### Scenario: compte personnel déclaré par erreur comme agent
-- **GIVEN** l'émetteur configuré est Google et `.org/agents.yaml` associe `robot@gmail.com` à `agent-robot` (le fichier est valide)
-- **WHEN** un jeton de `robot@gmail.com` est présenté
-- **THEN** il est refusé avec HTTP 401, car un agent doit être un compte de service
+#### Scenario: personal account declared as an agent by mistake
+- **GIVEN** the configured issuer is Google and `.org/agents.yaml` maps `robot@gmail.com` to `agent-robot` (the file is valid)
+- **WHEN** a token of `robot@gmail.com` is presented
+- **THEN** it is refused with HTTP 401, since an agent must be a service account
 
-### Requirement: Jeton d'un agent (fournisseur oidc)
-La documentation SHALL dire comment un agent obtient un jeton accepté : un jeton d'identité de son compte de service, de destinataire `PUBLIC_URL`, qui contient l'email (chez Google, l'email n'est inclus que sur demande). Limite : les moyens documentés ne sont vérifiés qu'avec le faux fournisseur du banc `tests/idp/`, pas avec le vrai Google.
+### Requirement: Token of an agent (oidc provider)
+The documentation SHALL say how an agent obtains an accepted token: an identity token of its service account, with recipient `PUBLIC_URL`, which contains the email (at Google, the email is only included on request). Limit: the documented means are only verified with the fake provider of the `tests/idp/` suite, not with the real Google.
 
-#### Scenario: moyens documentés
-- **WHEN** on lit la documentation destinée aux agents
-- **THEN** elle donne `gcloud auth print-identity-token --audiences=https://git.acme.test --include-email` (outil en ligne de commande de Google)
-- **AND** pour un programme qui tourne sur une machine Google, l'appel au serveur de métadonnées (service local qui délivre les jetons de la machine) avec `audience=https://git.acme.test&format=full`
+#### Scenario: documented means
+- **WHEN** one reads the documentation intended for agents
+- **THEN** it gives `gcloud auth print-identity-token --audiences=https://git.acme.test --include-email` (Google's command-line tool)
+- **AND** for a program that runs on a Google machine, the call to the metadata server (local service that issues the machine's tokens) with `audience=https://git.acme.test&format=full`
 
-#### Scenario: jeton sans email refusé
-- **GIVEN** un agent déclaré demande son jeton sans `--include-email`
-- **WHEN** il le présente à `git clone`
-- **THEN** il est refusé avec HTTP 401 (contrôle 12), et la documentation indique l'option manquante
+#### Scenario: token without email refused
+- **GIVEN** a declared agent requests its token without `--include-email`
+- **WHEN** it presents it to `git clone`
+- **THEN** it is refused with HTTP 401 (check 12), and the documentation indicates the missing option
 
-### Requirement: Reconnaissance d'une personne (fournisseur oidc)
-Si `hd` est présent, `hd` en minuscules MUST être égal à `ORG_DOMAIN` (contrôle 15) et le domaine de l'email MUST être égal à `ORG_DOMAIN` (contrôle 16). L'identifiant rendu SHALL être la partie de l'email avant `@`, en minuscules ; il MUST correspondre à l'expression régulière `^[a-z0-9][a-z0-9._-]*$` (minuscule ou chiffre au début, puis minuscules, chiffres, points, tirets ou soulignés : `alice` valide, `élodie` invalide) et MUST NOT commencer par `agent-` (contrôle 17).
+### Requirement: Recognition of a person (oidc provider)
+If `hd` is present, `hd` in lowercase MUST be equal to `ORG_DOMAIN` (check 15) and the domain of the email MUST be equal to `ORG_DOMAIN` (check 16). The returned identifier SHALL be the part of the email before `@`, in lowercase; it MUST match the regular expression `^[a-z0-9][a-z0-9._-]*$` (lowercase letter or digit at the start, then lowercase letters, digits, dots, hyphens or underscores: `alice` valid, `élodie` invalid) and MUST NOT start with `agent-` (check 17).
 
-#### Scenario: identité valide (1, 2)
-- **WHEN** alice présente un jeton dont `email` vaut `Alice@acme.test` et `hd` vaut `acme.test`
-- **THEN** son identité est l'humain `alice`
+#### Scenario: valid identity (1, 2)
+- **WHEN** alice presents a token whose `email` is `Alice@acme.test` and `hd` is `acme.test`
+- **THEN** her identity is the human `alice`
 
-#### Scenario: domaine étranger ou secondaire (3, 7)
-- **WHEN** un jeton dont `hd` vaut `evil.test`, ou dont `hd` vaut `acme.test` mais l'email `alice@acme-labs.test`, est présenté
-- **THEN** il est refusé avec HTTP 401
+#### Scenario: foreign or secondary domain (3, 7)
+- **WHEN** a token whose `hd` is `evil.test`, or whose `hd` is `acme.test` but the email `alice@acme-labs.test`, is presented
+- **THEN** it is refused with HTTP 401
 
-#### Scenario: humain au nom réservé aux agents
-- **WHEN** `agent-brain@acme.test`, compte Workspace humain, présente un jeton valide
-- **THEN** il est refusé avec HTTP 401, pour qu'aucun humain ne puisse prendre l'identité d'un agent
+#### Scenario: human with a name reserved to agents
+- **WHEN** `agent-brain@acme.test`, a human Workspace account, presents a valid token
+- **THEN** it is refused with HTTP 401, so that no human can take the identity of an agent
 
-### Requirement: Page de connexion (fournisseur oidc)
-Avec le fournisseur `oidc`, `GET /` SHALL envoyer une personne non connectée vers le fournisseur par le parcours « code d'autorisation avec PKCE ». Au retour, la passerelle MUST vérifier `state`, échanger le code avec le vérificateur PKCE, vérifier le jeton, puis afficher l'identifiant, l'heure d'expiration, le jeton et la commande de clone, avec `Cache-Control: no-store, private` (ni le navigateur ni un intermédiaire ne garde la page ; capacité `image-deployable`).
+### Requirement: Sign-in page (oidc provider)
+With the `oidc` provider, `GET /` SHALL send a person who is not signed in to the provider through the "authorization code with PKCE" flow. On the return, the gateway MUST check `state`, exchange the code with the PKCE verifier, check the token, then display the identifier, the expiry time, the token and the clone command, with `Cache-Control: no-store, private` (neither the browser nor an intermediary keeps the page; `image-deployable` capability).
 
-#### Scenario: connexion réussie (1)
-- **GIVEN** alice ouvre `https://git.acme.test/` et se connecte avec son compte `alice@acme.test`
-- **WHEN** Google la renvoie sur `https://git.acme.test/auth/callback`
-- **THEN** la page affiche `alice`, l'heure d'expiration, son jeton et `git clone https://git.acme.test/company-brain.git`, avec la consigne de coller le jeton comme mot de passe
-- **AND** le cookie de connexion est supprimé
+#### Scenario: successful sign-in (1)
+- **GIVEN** alice opens `https://git.acme.test/` and signs in with her account `alice@acme.test`
+- **WHEN** Google sends her back to `https://git.acme.test/auth/callback`
+- **THEN** the page displays `alice`, the expiry time, her token and `git clone https://git.acme.test/company-brain.git`, with the instruction to paste the token as the password
+- **AND** the sign-in cookie is deleted
 
-#### Scenario: state différent
-- **WHEN** le retour de connexion porte un `state` différent de celui du cookie, ou arrive sans cookie
-- **THEN** la page répond HTTP 400 `connexion refusée : state différent` et n'échange pas le code
+#### Scenario: different state
+- **WHEN** the sign-in return carries a `state` different from the one in the cookie, or arrives without a cookie
+- **THEN** the page answers HTTP 400 `connexion refusée : state différent` ("sign-in refused: different state") and does not exchange the code
 
-### Requirement: Cookie de connexion (fournisseur oidc)
-Les trois valeurs aléatoires d'une connexion MUST être gardées dans un seul cookie : `state`, `nonce` et le vérificateur PKCE. Ce cookie MUST porter le préfixe `__Host-`, les attributs `HttpOnly`, `Secure` et `SameSite=Lax`, et une durée de 10 min. Il MUST être supprimé au retour de connexion, réussi ou non. La passerelle ne garde aucune autre trace de la connexion.
+### Requirement: Sign-in cookie (oidc provider)
+The three random values of a sign-in MUST be kept in a single cookie: `state`, `nonce` and the PKCE verifier. This cookie MUST carry the `__Host-` prefix, the attributes `HttpOnly`, `Secure` and `SameSite=Lax`, and a lifetime of 10 min. It MUST be deleted on the sign-in return, successful or not. The gateway keeps no other trace of the sign-in.
 
-#### Scenario: cookie posé au départ vers Google
-- **WHEN** alice ouvre `https://git.acme.test/`
-- **THEN** la réponse pose un cookie `__Host-…` `HttpOnly`, `Secure`, `SameSite=Lax`, de 10 min, qui contient `state`, `nonce` et le vérificateur, puis la renvoie vers Google
+#### Scenario: cookie set on departure to Google
+- **WHEN** alice opens `https://git.acme.test/`
+- **THEN** the response sets a cookie `__Host-…` `HttpOnly`, `Secure`, `SameSite=Lax`, of 10 min, which contains `state`, `nonce` and the verifier, then sends her to Google
 
-### Requirement: Jeton non révocable et renouvellement manuel (fournisseur oidc)
-Un jeton accepté SHALL rester accepté jusqu'à son expiration (au plus 1 h), même si la personne quitte l'organisation entre-temps, puisque la passerelle ne garde aucun état. Après expiration, la personne MUST repasser par la page de connexion ; les droits, eux, sont recalculés à chaque opération Git. Hypothèse, hors du contrôle du produit : un compte suspendu chez Google ne peut plus obtenir de nouveau jeton.
+### Requirement: Non-revocable token and manual renewal (oidc provider)
+An accepted token SHALL remain accepted until its expiry (at most 1 h), even if the person leaves the organization in the meantime, since the gateway keeps no state. After expiry, the person MUST go through the sign-in page again; the permissions, for their part, are recomputed at each Git operation. Assumption, outside the product's control: an account suspended at Google can no longer obtain a new token.
 
-#### Scenario: départ pendant la validité du jeton
-- **GIVEN** le compte Google de julien est suspendu à 10 h 00, alors que son jeton expire à 10 h 40
-- **WHEN** julien lance `git pull` à 10 h 20
-- **THEN** l'opération est acceptée avec ses droits actuels
-- **AND** à 10 h 42 ce même jeton est refusé avec HTTP 401
+#### Scenario: departure during the validity of the token
+- **GIVEN** julien's Google account is suspended at 10:00, while his token expires at 10:40
+- **WHEN** julien runs `git pull` at 10:20
+- **THEN** the operation is accepted with his current permissions
+- **AND** at 10:42 this same token is refused with HTTP 401

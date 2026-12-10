@@ -1,37 +1,37 @@
-# ADR-002 — Contrôle du push : refus sans fuite, priorité des codes, sous-dossier caché préservé
+# ADR-002 — Push control: refusals without leaks, code priority, hidden subfolder preserved
 
-**Statut :** acceptée, 9 décembre 2026. Le push n'est pas encore construit : aujourd'hui, tout `git push` répond 403.
+**Status:** accepted, December 9, 2026. The push is not built yet: today, every `git push` answers 403.
 
-## Contexte
+## Context
 
-Un push arrive par une vue filtrée : la personne ne voit pas les dossiers cachés, mais son commit doit être rejoué dans l'amont complet. Deux risques :
+A push arrives through a filtered view: the person does not see the hidden folders, but their commit must be replayed into the complete upstream. Two risks:
 
-1. Révéler, par un message de refus, l'existence d'un chemin caché.
-2. Effacer, par un `git rm -r` d'un dossier visible, un sous-dossier caché que la personne ne voyait pas (scénario S07).
+1. Revealing, through a refusal message, the existence of a hidden path.
+2. Erasing, through a `git rm -r` of a visible folder, a hidden subfolder the person could not see (scenario S07).
 
-## Décision
+## Decision
 
-1. **Format unique des refus.** Une ligne par motif (au plus 20, puis `… et N autres`) :
-   `remote: git-acl: refusé : <chemin> : <code> : <explication>`.
-   Le chemin cité est toujours un chemin que la personne voit ou vient de pousser, jamais un chemin caché.
-2. **Priorité stricte entre les trois codes principaux.** Pour un même chemin, seul le premier motif qui s'applique est rendu :
-   1. `non-autorise` : la personne n'a pas le droit d'écrire à cet endroit. Explication toujours identique (`écriture non autorisée sur ce chemin`), que le chemin existe ou non, qu'il soit caché ou seulement en lecture ;
-   2. `format` : fichier de droits invalide ou nom réservé (`files:`, `push_mode`, `history_on_grant`, `owners`, `.org/groups/all.yaml`, `.org/agents.yaml`) ;
-   3. `lecteurs-differents` : un même commit touche des dossiers qui n'ont pas les mêmes lecteurs ; il faut le séparer, sinon son message serait montré à des personnes qui ne voient qu'une partie du changement. Ce contrôle n'a lieu que si le push n'a aucun refus `non-autorise`.
-   Les autres codes (`branche`, `avance-rapide`, `fusion`, `fichier-trop-gros`, `push-trop-gros`, `amont`) portent sur le push entier, pas sur un chemin.
-3. **Tout ou rien.** Un seul refus rejette tout le push ; l'amont reste strictement inchangé.
-4. **Sous-dossier caché préservé (S07, option A).** `git rm -r <dossier visible>` est accepté si la personne a le droit d'écrire dans ce dossier : le contenu visible est supprimé et tout sous-dossier caché est gardé tel quel dans l'amont (même identifiant d'arbre).
-5. **Historique linéaire, une seule branche.** Seul `main` est accepté ; pas de commit de fusion.
+1. **Single refusal format.** One line per reason (at most 20, then `… et N autres`, "… and N others"):
+   `remote: git-acl: refusé : <path> : <code> : <explanation>`.
+   The quoted path is always a path the person sees or has just pushed, never a hidden path.
+2. **Strict priority between the three main codes.** For a given path, only the first applicable reason is returned:
+   1. `non-autorise`: the person is not allowed to write at this location. The explanation is always identical (`écriture non autorisée sur ce chemin`, "write not authorized on this path"), whether the path exists or not, whether it is hidden or only read-only;
+   2. `format`: invalid permission file or reserved name (`files:`, `push_mode`, `history_on_grant`, `owners`, `.org/groups/all.yaml`, `.org/agents.yaml`);
+   3. `lecteurs-differents`: a single commit touches folders that do not have the same readers; it must be split, otherwise its message would be shown to people who only see part of the change. This check only runs if the push has no `non-autorise` refusal.
+   The other codes (`branche`, `avance-rapide`, `fusion`, `fichier-trop-gros`, `push-trop-gros`, `amont`) apply to the whole push, not to a path.
+3. **All or nothing.** A single refusal rejects the whole push; the upstream stays strictly unchanged.
+4. **Hidden subfolder preserved (S07, option A).** `git rm -r <visible folder>` is accepted if the person is allowed to write in that folder: the visible content is deleted and any hidden subfolder is kept as is in the upstream (same tree identifier).
+5. **Linear history, a single branch.** Only `main` is accepted; no merge commit.
 
-## Conséquences
+## Consequences
 
-- Limite assumée : une personne qui peut écrire dans un dossier peut deviner si un nom caché y existe (pousser à un nom libre est accepté, à un nom caché refusé). C'est inhérent au contrôle des écritures et documenté dans la spécification.
-- Le rejeu du push dans l'amont passe par josh (opération inverse du filtre), vérifiée en Phase 0 ([`tests/phase0/`](../../tests/phase0/README.md)).
-- Le banc E2E vérifie chaque refus des deux côtés (client et amont) : [`banc-e2e`](../../openspec/specs/banc-e2e/spec.md).
-- Spécification : [`controle-push`](../../openspec/specs/controle-push/spec.md).
+- Accepted limitation: a person who can write in a folder can guess whether a hidden name exists there (pushing to a free name is accepted, to a hidden name refused). This is inherent to write control and documented in the specification.
+- Replaying the push into the upstream goes through josh (inverse operation of the filter), verified in Phase 0 ([`tests/phase0/`](../../tests/phase0/README.md)).
+- The E2E suite checks each refusal on both sides (client and upstream): [`banc-e2e`](../../openspec/specs/banc-e2e/spec.md).
+- Specification: [`controle-push`](../../openspec/specs/controle-push/spec.md).
 
-## Alternatives écartées
+## Rejected alternatives
 
-- **Refuser S07** (interdire la suppression d'un dossier qui contient un sous-dossier caché) : le refus révélerait l'existence du sous-dossier.
-- **Supprimer aussi le sous-dossier caché** : perte de données que la personne ne pouvait pas voir.
-- **Messages de refus détaillés** (citer le dossier caché ou le groupe manquant) : fuite d'information.
+- **Refuse S07** (forbid deleting a folder that contains a hidden subfolder): the refusal would reveal the existence of the subfolder.
+- **Also delete the hidden subfolder**: loss of data the person could not see.
+- **Detailed refusal messages** (quoting the hidden folder or the missing group): information leak.
