@@ -41,8 +41,9 @@ LABEL org.opencontainers.image.title="gitfacet-saas" \
       org.opencontainers.image.description="Passerelle GitFacet multi-locataire + réserve de josh-proxy"
 
 WORKDIR /home/git
-# Le conteneur démarre en root (tini puis entrypoint.sh) : entrypoint.sh donne le volume /cache/josh (monté en root par
-# Railway) à l'utilisateur git, puis abandonne ses droits avant de lancer la passerelle.
+# Le conteneur démarre en root : entrypoint.sh donne le volume /cache/josh (monté en root par
+# Railway) à l'utilisateur git, puis abandonne ses droits et remplace son propre processus
+# (n° 1) par tini, qui lance la passerelle : aucun processus ne reste en root.
 ENV HOME=/home/git \
     GITACL_STATE_DIR=/tmp/git-acl \
     JOSH_POOL_CACHE_DIR=/cache/josh \
@@ -54,4 +55,4 @@ VOLUME ["/cache/josh"]
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \
   CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
-ENTRYPOINT ["/sbin/tini", "-g", "--", "/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

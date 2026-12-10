@@ -251,7 +251,7 @@ zombies() {
 }
 # « nom uid » de chaque processus du conteneur (preuve de l'abandon des droits root).
 proc_uids() {
-  docker exec "$GW" sh -c 'for d in /proc/[0-9]*; do printf "%s %s\n" "$(cat "$d/comm" 2>/dev/null)" "$(awk "/^Uid:/ {print \$2}" "$d/status" 2>/dev/null)"; done' \
+  docker exec -u 2001:2001 "$GW" sh -c 'for d in /proc/[0-9]*; do printf "%s %s\n" "$(cat "$d/comm" 2>/dev/null)" "$(awk "/^Uid:/ {print \$2}" "$d/status" 2>/dev/null)"; done' \
     | tr -d '\r'
 }
 packs() { # packs <espace de travail> : liste des paquets du dépôt interne de josh
@@ -289,6 +289,9 @@ P="$WORK/client"
 proc_uids >"$WORK/proc-uids.txt"
 echo "Processus de la passerelle (nom uid) : $(grep -E '^(tini|gitfacet-saas) ' "$WORK/proc-uids.txt" | tr '\n' ' ')"
 grep -qx 'gitfacet-saas 2001' "$WORK/proc-uids.txt" || die "gitfacet-saas ne tourne pas en UID 2001"
+grep -qx 'tini 2001' "$WORK/proc-uids.txt" || die "tini ne tourne pas en UID 2001"
+[ "$(docker exec -u 2001:2001 "$GW" cat /proc/1/comm | tr -d '\r')" = tini ] || die "tini n'est pas le processus n° 1"
+if grep -q ' 0$' "$WORK/proc-uids.txt"; then die "processus root dans la passerelle : $(grep ' 0$' "$WORK/proc-uids.txt" | tr '\n' ' ')"; fi
 
 # M03 — sans identifiants : 401 identiques, aucun appel au plan de contrôle.
 before="$(calls_count)"

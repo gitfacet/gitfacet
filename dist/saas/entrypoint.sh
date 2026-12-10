@@ -7,6 +7,9 @@
 #      josh ($JOSH_POOL_CACHE_DIR, défaut /cache/josh) et le dossier d'état pour l'utilisateur
 #      git (UID/GID 2001), puis abandonne ses droits par su-exec ;
 #   2. démarré directement en git (--user 2001:2001) : lance la passerelle telle quelle.
+# Dans les deux cas, tini (déjà en UID 2001) remplace ce script comme processus n° 1 et lance
+# la passerelle : il ramasse les processus git orphelins laissés par chaque josh-proxy arrêté,
+# que la passerelle ne ramasse pas (ils resteraient zombies jusqu'à la limite de processus).
 set -eu
 umask 077
 
@@ -42,10 +45,10 @@ if [ "$(id -u)" = 0 ]; then
     fi
   done
   export HOME=/home/git
-  exec su-exec "$GIT_UID:$GIT_GID" /usr/local/bin/gitfacet-saas "$@"
+  exec su-exec "$GIT_UID:$GIT_GID" /sbin/tini -g -- /usr/local/bin/gitfacet-saas "$@"
 fi
 
 if [ "$(id -u)" != "$GIT_UID" ]; then
   log "utilisateur $(id -u) inattendu : la passerelle tourne en root (puis git) ou en git ($GIT_UID)"
 fi
-exec /usr/local/bin/gitfacet-saas "$@"
+exec /sbin/tini -g -- /usr/local/bin/gitfacet-saas "$@"
