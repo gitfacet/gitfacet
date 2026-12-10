@@ -428,9 +428,24 @@ redact() {
   mv "$1.tmp" "$1"
   rm -f "$stage.sed"
 }
+redact "$stage/server/crates/gateway/src/lib.rs" <<'SED'
+s#^//! `gitfacet-saas`) choisissent#//! ou tout autre assemblage) choisissent#
+SED
+redact "$stage/server/crates/acl/tests/compile.rs" <<'SED'
+s# Les cas de rôle reprennent web/lib/acl\.test\.ts\.$##
+SED
+redact "$stage/server/crates/acl/src/push_policy.rs" <<'SED'
+s#(openspec/changes/mvp-phase-1/specs/controle-push et$#(spécifications controle-push et#
+SED
+redact "$stage/server/crates/acl/src/periods.rs" <<'SED'
+s# (openspec/changes/mvp-phase-1/design\.md, section 7)\.$#.#
+SED
 redact "$stage/server/README.md" <<'SED'
+s#du front `web/` et se colle#de l'interface web de votre fournisseur et se colle#
+s# Le banc complet, avec un amont local qui bouge, est `tests/e2e/run\.sh` à la racine du dépôt\.$##
 s#of the `web/` frontend and pasted#of your provider's web UI and pasted#
 s# The full harness, with a live local upstream, is `tests/e2e/run\.sh` at the repository root\.$##
+s# The full test suite, with a live local upstream, is `tests/e2e/run\.sh` at the repository root\.$##
 SED
 
 # --- 6. Normalized permissions (Git only tracks the executable bit). ---
