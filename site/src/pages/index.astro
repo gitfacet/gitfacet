@@ -76,21 +76,19 @@ const pillars = [
         </p>
         <div class="example">
           <figure>
-            <figcaption><code>finance/.permissions</code></figcaption>
-            <pre><code>version: 2
-<span class="comment"># Toute l’équipe finance lit et écrit, la direction lit.</span>
+            <figcaption><code>finance/.permissions</code> et <code>finance/salaires/.permissions</code></figcaption>
+            <pre><code><span class="comment"># finance/.permissions — équipe finance en écriture, direction et bot en lecture</span>
+version: 2
 grants:
   "@finance": write
   "@direction": read
-  <span class="comment"># Un agent IA, en lecture seule</span>
   "compta-bot": read
 
-files:
-  <span class="comment"># Fichier restreint : invisible pour les autres, historique compris</span>
-  "salaires.md":
-    inherit: false
-    grants:
-      "@direction": admin</code></pre>
+<span class="comment"># finance/salaires/.permissions — sous-dossier isolé, invisible aux autres</span>
+version: 2
+inherit: false
+grants:
+  "@direction": admin</code></pre>
           </figure>
           <figure>
             <figcaption>Dans le terminal</figcaption>
