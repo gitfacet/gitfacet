@@ -1,5 +1,7 @@
 # ADR-012: One required directory, `.org/users.yaml`, also names the super-admins
 
+See [ADR-013](ADR-013-strict-member-directory.md) for the strict closed member allowlist and optional OIDC organization filters.
+
 - **Status:** Accepted
 - **Date:** December 10, 2026
 - **Replaces:** points 2, 4 and 5 of [ADR-011](ADR-011-annuaire-identites-oidc.md) (optional directory), and the
