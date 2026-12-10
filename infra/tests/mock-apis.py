@@ -12,7 +12,12 @@ Démarre quatre serveurs HTTP sur des ports libres de 127.0.0.1 :
   provider: zone, dns_records (CRUD, names returned fully qualified, CNAME allowed on "@",
   ttl 1 or 60–86 400, no proxied TXT, CNAME conflicts), settings/{ssl,always_use_https,
   min_tls_version} and rulesets (create, read, update, delete, phase entrypoint). The zone
-  name is MOCK_CLOUDFLARE_ZONE (default dryrun.test).
+  name is MOCK_CLOUDFLARE_ZONE (default dryrun.test); MOCK_CLOUDFLARE_ZONES ("<id>=<name>,…")
+  names given zones otherwise. Cloudflare Pages (/client/v4/accounts/{account_id}/pages/
+  projects…): projects (create, read, update, delete; subdomain <name>.pages.dev) and their
+  custom domains (create, read, retry validation, delete; status "active").
+- Railway destructions (dry-run step 11) are only planned: the terraform-community-providers
+  provider always calls https://backboard.railway.app, which the egress sink refuses.
 - Clerk (/v1/oauth_applications/{id}, /v1/sessions…) : PATCH de pkce_required et
   redirect_uris ; MOCK_CLERK_IGNORE_PKCE=1 (ou le fichier <dossier>/clerk_ignore_pkce)
   fait ignorer pkce_required.
@@ -201,6 +206,7 @@ CF_SETTINGS = {
     "min_tls_version": ("1.0", {"1.0", "1.1", "1.2", "1.3"}),
 }
 CF_RE = re.compile(r"^/client/v4/zones/([0-9a-f]{32})(/.*)?$")
+CF_PAGES_RE = re.compile(r"^/client/v4/accounts/([0-9a-f]{32})/pages/projects(/.*)?$")
 CF_TS = "2026-12-10T00:00:00.000000Z"
 
 
@@ -208,7 +214,8 @@ def cf_zone(zone_id):
     """Zones are created on first use; their name comes from MOCK_CLOUDFLARE_ZONE or dryrun.test."""
     z = CF_ZONES.get(zone_id)
     if z is None:
-        z = {"id": zone_id, "name": os.environ.get("MOCK_CLOUDFLARE_ZONE", "dryrun.test"),
+        names = dict(kv.split("=", 1) for kv in os.environ.get("MOCK_CLOUDFLARE_ZONES", "").split(",") if "=" in kv)
+        z = {"id": zone_id, "name": names.get(zone_id, os.environ.get("MOCK_CLOUDFLARE_ZONE", "dryrun.test")),
              "records": {}, "settings": {k: v[0] for k, v in CF_SETTINGS.items()}, "rulesets": {}}
         CF_ZONES[zone_id] = z
     return z
@@ -382,6 +389,136 @@ def cloudflare_route(method, zone_id, sub, query, body):
     return cf_err(404, 7003, "No route for that URI")
 
 
+# Cloudflare Pages: projects by account, then by name; a project's custom domains by name.
+CF_PAGES = {}  # account id -> {project name: project}
+CF_PAGES_DOMAINS = {}  # (account id, project name) -> {domain name: domain}
+CF_PAGES_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,57}$")
+
+
+def cf_pages_deployment_config(old=None):
+    """Defaults the API fills in for an environment (preview or production) of a project."""
+    return {
+        "always_use_latest_compatibility_date": False,
+        "build_image_major_version": 3,
+        "compatibility_date": "2026-12-10",
+        "compatibility_flags": [],
+        "fail_open": True,
+        "usage_model": "standard",
+        **(old or {}),
+    }
+
+
+def cf_pages_project_store(account, body, old=None):
+    old = old or {}
+    name = old.get("name") or body["name"]
+    build = {"build_caching": False, "build_command": "", "destination_dir": "", "root_dir": "",
+             "web_analytics_tag": None, "web_analytics_token": None}
+    build.update(old.get("build_config") or {})
+    build.update(body.get("build_config") or {})
+    dcs = old.get("deployment_configs") or {}
+    new_dcs = body.get("deployment_configs") or {}
+    p = {
+        "id": old.get("id") or new_id(),
+        "name": name,
+        "subdomain": f"{name}.pages.dev",
+        "domains": old.get("domains") or [f"{name}.pages.dev"],
+        "production_branch": body.get("production_branch", old.get("production_branch")),
+        "created_on": old.get("created_on", CF_TS),
+        "build_config": build,
+        "deployment_configs": {env: cf_pages_deployment_config({**(dcs.get(env) or {}), **(new_dcs.get(env) or {})})
+                               for env in ("preview", "production")},
+        "source": body.get("source", old.get("source")),
+        "build_image_auto_upgrade": True,
+        "framework": "",
+        "framework_version": "",
+        "uses_functions": False,
+        "preview_script_name": "",
+        "production_script_name": "",
+        "latest_deployment": None,
+        "canonical_deployment": None,
+    }
+    CF_PAGES.setdefault(account, {})[name] = p
+    return p
+
+
+def cf_pages_domain_view(account, project, d):
+    return {**d, "project_name": project}
+
+
+def cloudflare_pages_route(method, account, sub, body):
+    projects = CF_PAGES.setdefault(account, {})
+    parts = [p for p in (sub or "").split("/") if p]
+    if not parts:
+        if method == "GET":
+            items = list(projects.values())
+            return 200, {"success": True, "errors": [], "messages": [], "result": items,
+                         "result_info": {"page": 1, "per_page": 100, "count": len(items), "total_count": len(items)}}
+        if method == "POST":
+            b = body or {}
+            if not CF_PAGES_NAME_RE.match(b.get("name") or ""):
+                return cf_err(400, 8000003, "A project name must be lowercase letters, digits and dashes.")
+            if not b.get("production_branch"):
+                return cf_err(400, 8000013, "production_branch is required")
+            if b["name"] in projects:
+                return cf_err(409, 8000002, "A project with this name already exists.")
+            return cf_ok(cf_pages_project_store(account, b))
+        return cf_err(405, 10000, "method not allowed")
+    cur = projects.get(parts[0])
+    if cur is None:
+        return cf_err(404, 8000007, "Project not found. The specified project name does not match any of your existing projects.")
+    domains = CF_PAGES_DOMAINS.setdefault((account, cur["name"]), {})
+    if len(parts) == 1:
+        if method == "GET":
+            return cf_ok(cur)
+        if method == "PATCH":
+            b = {k: v for k, v in (body or {}).items() if k != "name"}
+            return cf_ok(cf_pages_project_store(account, b, old=cur))
+        if method == "DELETE":
+            del projects[cur["name"]]
+            CF_PAGES_DOMAINS.pop((account, cur["name"]), None)
+            return cf_ok(None)
+        return cf_err(405, 10000, "method not allowed")
+    if parts[1] != "domains" or len(parts) > 3:
+        return cf_err(404, 7003, "No route for that URI")
+    if len(parts) == 2:
+        if method == "GET":
+            items = [cf_pages_domain_view(account, cur["name"], d) for d in domains.values()]
+            return 200, {"success": True, "errors": [], "messages": [], "result": items,
+                         "result_info": {"page": 1, "per_page": 100, "count": len(items), "total_count": len(items)}}
+        if method == "POST":
+            name = ((body or {}).get("name") or "").rstrip(".").lower()
+            if not name:
+                return cf_err(400, 8000039, "name is required")
+            if name in domains:
+                return cf_err(409, 8000018, "You have already added this custom domain.")
+            d = {
+                "id": new_id(),
+                "domain_id": new_id(),
+                "name": name,
+                "status": "active",
+                "certificate_authority": "google",
+                "created_on": CF_TS,
+                "zone_tag": next((z["id"] for z in CF_ZONES.values() if name == z["name"] or name.endswith("." + z["name"])), ""),
+                "validation_data": {"method": "http", "status": "active", "error_message": None, "txt_name": None, "txt_value": None},
+                "verification_data": {"status": "active", "error_message": None},
+            }
+            domains[name] = d
+            if name not in cur["domains"]:
+                cur["domains"].append(name)
+            return cf_ok(cf_pages_domain_view(account, cur["name"], d))
+        return cf_err(405, 10000, "method not allowed")
+    d = domains.get(parts[2].lower())
+    if d is None:
+        return cf_err(404, 8000034, "Domain not found.")
+    if method in ("GET", "PATCH"):  # PATCH retries the validation of the domain.
+        return cf_ok(cf_pages_domain_view(account, cur["name"], d))
+    if method == "DELETE":
+        del domains[d["name"]]
+        cur["domains"] = [x for x in cur["domains"] if x != d["name"]]
+        return cf_ok(None)
+    return cf_err(405, 10000, "method not allowed")
+
+
 class Cloudflare(Base):
     service = "cloudflare"
 
@@ -392,10 +529,14 @@ class Cloudflare(Base):
         if not self.authorized():
             return None
         m = CF_RE.match(u.path)
-        if not m:
+        pm = CF_PAGES_RE.match(u.path)
+        if not m and not pm:
             return self.reply(*cf_err(404, 7003, "No route for that URI"))
         with LOCK:
-            status, payload = cloudflare_route(method, m.group(1), m.group(2), u.query, body)
+            if pm:
+                status, payload = cloudflare_pages_route(method, pm.group(1), pm.group(2), body)
+            else:
+                status, payload = cloudflare_route(method, m.group(1), m.group(2), u.query, body)
         return self.reply(status, payload)
 
     def do_GET(self):

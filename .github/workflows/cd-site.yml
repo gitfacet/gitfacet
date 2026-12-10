@@ -1,16 +1,17 @@
-# Déploiement continu de la landing statique Astro (site/) sur Railway : projet gitfacet-site
-# (infra/envs/site), environnement production, service landing, domaine gitfacet.com (apex;
+# Continuous deployment of the static Astro landing page (site/) on Cloudflare Pages: project
+# gitfacet-site (infra/envs/site), production branch main, custom domain gitfacet.com (apex;
 # www.gitfacet.com answers a 301 to it from Cloudflare, checked by smoke-site.sh).
 #
-# - verify : sans aucun secret, installation figée, astro check, build, contrôle CSP,
-#   npm audit et analyse de configuration Trivy (binaire en version exacte, empreinte vérifiée).
-# - deploy : `railway up` du dossier site/ (CLI Railway vérifiée par empreinte), puis test de
-#   santé tests/e2e/smoke-site.sh. Jeton RAILWAY_API_TOKEN (espace de travail « Git Facet »),
-#   identifiants retrouvés par nom avec infra/scripts/railway-ids.sh. Sans jeton ou tant que le
-#   projet n'existe pas (lancer infra-ci avec apply = site) : annonce et succès, sans déployer.
+# - verify: no secret; frozen install, astro check, build, CSP check, npm audit and Trivy
+#   configuration scan (exact binary version, checksum verified).
+# - deploy: build site/dist again (site/scripts/ci.sh), upload it with `wrangler pages deploy`
+#   (cloudflare/wrangler-action, exact Wrangler version), then health check
+#   tests/e2e/smoke-site.sh. Secret CLOUDFLARE_API_TOKEN (Cloudflare Pages: Edit on the account)
+#   and repository variable CLOUDFLARE_ACCOUNT_ID. Without either: notice and success, without
+#   deploying. The Pages project must exist first (infra-ci, apply = site).
 #
-# Chaque `uses:` est épinglé sur l'empreinte de commit exacte (40 caractères) de l'étiquette
-# indiquée en commentaire.
+# Every `uses:` is pinned on the exact commit (40 characters) of the tag given in the comment.
+# The deploy job never restores a cache: what it uploads is built from this commit only.
 name: cd-site
 
 on:
@@ -65,78 +66,52 @@ jobs:
     needs: [verify]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     environment: production
     permissions:
       contents: read
+    env:
+      PAGES_PROJECT_NAME: ${{ vars.SITE_PAGES_PROJECT_NAME || 'gitfacet-site' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Build site/dist (site/scripts/ci.sh)
+        run: bash site/scripts/ci.sh
 
-      - name: Déployer site/ sur Railway
+      - name: Cloudflare credentials present?
+        id: gate
+        env:
+          API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$API_TOKEN" ] || [ -z "$ACCOUNT_ID" ]; then
+            echo "::notice::Landing deployment skipped: secret CLOUDFLARE_API_TOKEN or variable CLOUDFLARE_ACCOUNT_ID missing."
+            echo "deploy=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy site/dist to Cloudflare Pages
         id: deploy
-        env:
-          API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
-          PROJECT_NAME: ${{ vars.SITE_RAILWAY_PROJECT_NAME || 'gitfacet-site' }}
-        run: |
-          set -euo pipefail
-          msg="CI deploy site ${GITHUB_SHA:0:7}"
-          if [ -z "$API_TOKEN" ]; then
-            echo "::notice::Déploiement de la landing ignoré : secret RAILWAY_API_TOKEN absent."
-            echo "deployed=false" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # GITHUB_ENV vide : identifiants gardés dans ce seul pas, pas dans l'environnement du job.
-          ids_rc=0
-          ids=$(RAILWAY_API_TOKEN="$API_TOKEN" GITHUB_ENV='' bash infra/scripts/railway-ids.sh "$PROJECT_NAME" production landing) || ids_rc=$?
-          if [ "$ids_rc" -eq 4 ]; then
-            echo "::notice::Projet $PROJECT_NAME (service landing) introuvable dans le workspace Git Facet : lancer infra-ci (apply=site) pour l'amorcer"
-            echo "deployed=false" >>"$GITHUB_OUTPUT"
-            exit 0
-          elif [ "$ids_rc" -ne 0 ]; then
-            exit "$ids_rc"
-          fi
-          project_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_PROJECT_ID=//p')
-          environment_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_ENVIRONMENT_ID=//p')
-          service_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_SERVICE_ID=//p')
+        if: steps.gate.outputs.deploy == 'true'
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          # Exact Wrangler version (published 2026-11-24).
+          wranglerVersion: "4.168.0"
+          command: pages deploy site/dist --project-name=${{ env.PAGES_PROJECT_NAME }} --branch=main --commit-dirty=true
 
-          # CLI Railway en version exacte, binaire officiel vérifié par empreinte (le paquet npm
-          # @railway/cli télécharge ce même binaire dans un script d'installation non vérifié).
-          railway_version=5.75.0
-          railway_sha256=ba5d9fb5dce1c59789f4216e6b754becd75025ed740388452be55aae83720400
-          curl -fsSL -o "$RUNNER_TEMP/railway.tgz" \
-            "https://github.com/railwayapp/cli/releases/download/v${railway_version}/railway-v${railway_version}-x86_64-unknown-linux-musl.tar.gz"
-          echo "$railway_sha256  $RUNNER_TEMP/railway.tgz" | sha256sum --strict -c -
-          tar -xzf "$RUNNER_TEMP/railway.tgz" -C "$RUNNER_TEMP" railway
-          railway="$RUNNER_TEMP/railway"
-
-          RAILWAY_API_TOKEN="$API_TOKEN" "$railway" up --ci \
-            --path-as-root \
-            --project "$project_id" \
-            --service "$service_id" \
-            --environment "$environment_id" \
-            --message "$msg" \
-            site
-          echo "deployed=true" >>"$GITHUB_OUTPUT"
-          echo "::notice::Déploiement Railway de la landing lancé : $msg"
-
-      - name: Domaine vérifié et certificat TLS valide (30 minutes au plus)
-        if: steps.deploy.outputs.deployed == 'true'
-        env:
-          RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
-          PROJECT_NAME: ${{ vars.SITE_RAILWAY_PROJECT_NAME || 'gitfacet-site' }}
-          SITE_PUBLIC_URL: ${{ vars.SITE_PUBLIC_URL }}
-        run: |
-          set -euo pipefail
-          url="${SITE_PUBLIC_URL:-https://gitfacet.com}"
-          domain="${url#https://}"
-          domain="${domain#http://}"
-          domain="${domain%%/*}"
-          bash infra/scripts/railway-domain-status.sh "$PROJECT_NAME" production landing "$domain" --wait 1800
-
-      - name: Test de santé de la landing déployée
-        if: steps.deploy.outputs.deployed == 'true'
+      - name: Health check of the deployed landing page
+        if: steps.gate.outputs.deploy == 'true'
         env:
           SITE_PUBLIC_URL: ${{ vars.SITE_PUBLIC_URL }}
-        run: bash tests/e2e/smoke-site.sh "${SITE_PUBLIC_URL:-https://gitfacet.com}"
+          DEPLOYMENT_URL: ${{ steps.deploy.outputs.deployment-url }}
+        run: |
+          echo "::notice::Cloudflare Pages deployment: ${DEPLOYMENT_URL:-(no URL returned)}"
+          SMOKE_RETRIES=24 SMOKE_SLEEP=5 bash tests/e2e/smoke-site.sh "${SITE_PUBLIC_URL:-https://gitfacet.com}"

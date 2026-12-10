@@ -1,38 +1,26 @@
-# Landing statique Astro (site/) : projet gitfacet-site, service landing alimenté par `railway up`
-# (cd-site.yml). Canonical address: https://gitfacet.com (zone apex, CNAME flattening, DNS only so
-# that Railway issues the TLS certificate itself). https://www.gitfacet.com answers a 301 to it from
-# the Cloudflare edge (proxied placeholder record + Single Redirect rule, modules/site-edge).
+# Static Astro landing page (site/) on Cloudflare Pages: project gitfacet-site, filled by
+# `wrangler pages deploy site/dist` (cd-site.yml). Canonical address: https://gitfacet.com, the
+# zone apex, a proxied CNAME to <project>.pages.dev covered by the Cloudflare edge certificate of
+# gitfacet.com and *.gitfacet.com. https://www.gitfacet.com answers a 301 to it from the
+# Cloudflare edge (proxied placeholder record + Single Redirect rule, modules/site-edge).
+#
+# The landing page used to run on Railway (project gitfacet-site, service landing, custom domain
+# gitfacet.com). Its service and custom domain are no longer declared: the next apply destroys
+# them on Railway. The project itself is only forgotten (removed block below) and stays in the
+# Railway workspace until it is deleted by hand.
 
-resource "railway_project" "this" {
-  name                     = "gitfacet-site"
-  workspace_id             = var.workspace_id
-  default_environment_name = "production"
-  lifecycle {
-    prevent_destroy = true
-  }
+resource "cloudflare_pages_project" "landing" {
+  account_id        = var.cloudflare_account_id
+  name              = var.pages_project_name
+  production_branch = "main"
 }
 
-resource "railway_service" "landing" {
-  environment_id = railway_project.this.default_environment_id
-  name           = "landing"
-  source         = { empty = {} }
-  # Mêmes réglages que site/railway.toml : sans cette copie, chaque application remettrait les
-  # valeurs par défaut que railway.toml corrige au déploiement suivant.
-  build = { builder = "DOCKERFILE", dockerfile_path = "Dockerfile" }
-  deploy = {
-    healthcheck_path           = "/healthz"
-    healthcheck_timeout        = 30
-    restart_policy_type        = "ON_FAILURE"
-    restart_policy_max_retries = 10
-  }
-}
-
-resource "railway_custom_domain" "landing" {
-  provider       = railwayc
-  domain         = var.site_domain
-  environment_id = railway_project.this.default_environment_id
-  service_id     = railway_service.landing.railway_id
-  target_port    = 8080
+# Custom domain of the Pages project: Cloudflare serves the project on the apex once the proxied
+# CNAME below points at <project>.pages.dev.
+resource "cloudflare_pages_domain" "landing" {
+  account_id   = var.cloudflare_account_id
+  project_name = cloudflare_pages_project.landing.name
+  name         = var.site_domain
 }
 
 module "dns" {
@@ -40,15 +28,15 @@ module "dns" {
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
   records = {
+    # Apex CNAME (CNAME flattening), proxied: the Cloudflare edge terminates TLS and forwards the
+    # requests to Pages. The subdomain is <project>.pages.dev, or a suffixed variant if that name
+    # was already taken: it is read from the project rather than rebuilt here.
     landing-route = {
-      name = railway_custom_domain.landing.host_label == "" ? "@" : railway_custom_domain.landing.host_label
-      type = "CNAME"
-      data = railway_custom_domain.landing.dns_record_value
-    }
-    landing-verify = {
-      name = railway_custom_domain.landing.verification_host_label == "" ? "_railway-verify" : railway_custom_domain.landing.verification_host_label
-      type = "TXT"
-      data = railway_custom_domain.landing.verification_record_value
+      name    = "@"
+      type    = "CNAME"
+      data    = cloudflare_pages_project.landing.subdomain
+      ttl     = 1
+      proxied = true
     }
     # Placeholder address (RFC 6666 discard prefix): www only exists so that the Cloudflare proxy
     # receives its requests and answers the redirect; nothing is ever sent to 100::.
@@ -68,11 +56,13 @@ module "edge" {
   canonical_host = var.site_domain
 }
 
-# Migration from GoDaddy (Mastercard/restapi) to Cloudflare: the two records created through the
-# GoDaddy v3 API are dropped from the state without any call to GoDaddy (no token needed). The
-# GoDaddy zone stops being authoritative once the name servers point to Cloudflare.
+# Migration from Railway to Cloudflare Pages: the Railway project is dropped from the state
+# without being destroyed (it was created with prevent_destroy). Its service and custom domain are
+# destroyed by the same apply, which is why the railway and railwayc providers stay configured
+# (providers.tf). Delete this block, both Railway providers and their lock file entries once the
+# state no longer holds any railway_* resource.
 removed {
-  from = module.dns.restapi_object.record
+  from = railway_project.this
   lifecycle {
     destroy = false
   }

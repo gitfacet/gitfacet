@@ -1,9 +1,0 @@
-# Service Railway de la landing publique (racine du service : site/).
-[build]
-builder = "DOCKERFILE"
-dockerfilePath = "Dockerfile"
-
-[deploy]
-healthcheckPath = "/healthz"
-healthcheckTimeout = 30
-restartPolicyType = "ON_FAILURE"
