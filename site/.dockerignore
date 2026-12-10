@@ -7,5 +7,4 @@ Dockerfile
 .dockerignore
 README.md
 DESIGN.md
-railway.toml
 trivy.yaml

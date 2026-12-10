@@ -10,8 +10,9 @@
 # Étape 9 : tests/e2e/smoke-site.sh contre une fausse landing Python locale (cas passant et refus,
 # redirection www).
 # Step 10: Cloudflare invariants of the workflows and scripts (no GoDaddy left).
-# Step 11: migration of the envs/site state from GoDaddy (Mastercard/restapi) to Cloudflare:
-# removed { destroy = false } forgets the two GoDaddy records without any outgoing request.
+# Step 11: migration of the envs/site state from Railway to Cloudflare Pages: the Railway project
+# is forgotten (removed { destroy = false }), the landing service and custom domain are destroyed,
+# the Pages project and domain are created and the apex CNAME moves to <project>.pages.dev.
 # Étape 7 (migrations Postgres) : déléguée à web/scripts/test-migrations.sh, propriété du lot
 # web (web/db/migrate.mjs, embarqué dans l'image web/Dockerfile). Lancée si le script existe et
 # que DRY_RUN_SKIP_DOCKER ne vaut pas 1 ; sinon sautée avec une annonce.
@@ -40,9 +41,13 @@ export TF_PLUGIN_CACHE_DIR=${TF_PLUGIN_CACHE_DIR:-$work/plugin-cache}
 mkdir -p "$TF_PLUGIN_CACHE_DIR"
 # Never let a real GoDaddy or Cloudflare credential reach the dry run.
 unset GODADDY_API_TOKEN TF_VAR_godaddy_api_token CLOUDFLARE_API_TOKEN TF_VAR_cloudflare_api_token \
-  CLOUDFLARE_ZONE_ID TF_VAR_cloudflare_zone_id
+  CLOUDFLARE_ZONE_ID TF_VAR_cloudflare_zone_id CLOUDFLARE_ACCOUNT_ID TF_VAR_cloudflare_account_id
 
-python3 "$root/infra/tests/mock-apis.py" serve "$work/mock" "$work/ready.json" &
+# Fake identifiers of step 11: zone gitfacet.com and Pages account. Step 6 uses the default zone
+# of the dns-fixture root (dryrun.test).
+site_zone_id=fedcba9876543210fedcba9876543210
+cf_account_id=00112233445566778899aabbccddeeff
+MOCK_CLOUDFLARE_ZONES=$site_zone_id=gitfacet.com python3 "$root/infra/tests/mock-apis.py" serve "$work/mock" "$work/ready.json" &
 mock_pid=$!
 for _ in $(seq 1 50); do [[ -s $work/ready.json ]] && break; sleep 0.1; done
 [[ -s $work/ready.json ]] || { echo "dry-run : les faux services n'ont pas démarré" >&2; exit 2; }
@@ -56,7 +61,6 @@ EGRESS_PROXY=$(jq -r .egress "$work/ready.json")
 export RAILWAY_GRAPHQL_ENDPOINT CLERK_API_URL
 # Dummy Cloudflare token: the provider only accepts [A-Za-z0-9_-] (40 characters for a real one).
 cf_token=dry-run-token-0000000000000000000000000000
-cf_zone_id=0123456789abcdef0123456789abcdef
 
 passed=0 failed=0
 ok() { echo "OK     $*"; passed=$((passed + 1)); }
@@ -223,21 +227,30 @@ infra_ci_plan_placeholders() {
     grep -Fq 'TF_VAR_ghcr_pull_token=' "$root/.github/workflows/infra-ci.yml"
 }
 check "infra-ci.yml pose des valeurs d'attente plan-only pour ghcr_pull" infra_ci_plan_placeholders
-cd_site_waits_for_domain() {
+cd_site_deploys_pages() {
   python3 - "$root/.github/workflows/cd-site.yml" <<'PY'
-import sys
+import re, sys
 lines = [l for l in open(sys.argv[1], encoding="utf-8") if not l.lstrip().startswith("#")]
 text = "".join(lines)
 parts = text.split("\n  deploy:", 1)
 if len(parts) != 2:
     sys.exit(1)
 deploy = parts[1]
-w = deploy.find("infra/scripts/railway-domain-status.sh")
+b = deploy.find("bash site/scripts/ci.sh")
+w = deploy.find("uses: cloudflare/wrangler-action@")
 s = deploy.find("tests/e2e/smoke-site.sh")
-sys.exit(0 if 0 <= w < s and "--wait" in deploy[w:s] else 1)
+ok = (0 <= b < w < s
+      and re.search(r"uses: cloudflare/wrangler-action@[0-9a-f]{40} # v4\.", deploy)
+      and re.search(r"command: pages deploy site/dist --project-name=\$\{\{ env\.PAGES_PROJECT_NAME \}\} --branch=main", deploy[w:s])
+      and re.search(r'wranglerVersion: "\d+\.\d+\.\d+"', deploy[w:s])
+      and "apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}" in deploy[w:s]
+      and "accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}" in deploy[w:s]
+      and "SMOKE_RETRIES=" in deploy[w:s + 40]
+      and not re.search(r"railway|RAILWAY", deploy))
+sys.exit(0 if ok else 1)
 PY
 }
-check "cd-site.yml attend railway-domain-status.sh --wait avant smoke-site.sh" cd_site_waits_for_domain
+check "cd-site.yml : build, wrangler-action (pages deploy site/dist) puis smoke-site.sh, plus rien de Railway" cd_site_deploys_pages
 
 # ---------------------------------------------------------------- 8. racines et domaines
 echo "== 8. validité des racines OpenTofu et découpage des domaines"
@@ -275,14 +288,25 @@ text = open(sys.argv[1], encoding="utf-8").read()
 def block(key):
     m = re.search(key + r' = \{(.*?)\n    \}', text, re.S)
     return m.group(1) if m else ""
-www, route, verify = block("landing-www"), block("landing-route"), block("landing-verify")
+www, route = block("landing-www"), block("landing-route")
 ok = ('data    = "100::"' in www and 'proxied = true' in www and 'type    = "AAAA"' in www
-      and '"CNAME"' in route and 'proxied' not in route and '"TXT"' in verify and 'proxied' not in verify
+      and 'name    = "@"' in route and '"CNAME"' in route and 'proxied = true' in route
+      and 'data    = cloudflare_pages_project.landing.subdomain' in route
+      and 'landing-verify' not in text and '_railway-verify' not in text
+      and 'resource "cloudflare_pages_project" "landing"' in text
+      and 'resource "cloudflare_pages_domain" "landing"' in text
+      and 'production_branch = "main"' in text
+      and not re.search(r'^resource "railway_', text, re.M)
+      and re.search(r'removed \{\s*from = railway_project\.this\s*lifecycle \{\s*destroy = false', text)
       and 'module "edge"' in text and 'canonical_host = var.site_domain' in text)
 sys.exit(0 if ok else 1)
 PY
 }
-check "site : apex CNAME et TXT en DNS seul, www AAAA 100:: proxifié, module edge appelé" site_records_ok
+check "site : Pages (projet + domaine), apex CNAME proxifié vers .pages.dev, www AAAA 100::, plus de TXT Railway" site_records_ok
+site_no_restapi() {
+  ! grep -rn 'restapi' "$root/infra/envs/site"
+}
+check "site : plus aucun bouchon ni bloc restapi (état GoDaddy déjà oublié)" site_no_restapi
 no_proxied_outside_site() {
   ! grep -rn 'proxied[[:space:]]*=[[:space:]]*true' "$root/infra/envs/oss-demo" "$root/infra/envs/staging" \
     "$root/infra/envs/prod" "$root/infra/modules/railway"
@@ -425,18 +449,31 @@ check "cd-saas.yml : CLOUDFLARE_API_TOKEN (secret) et CLOUDFLARE_ZONE_ID (variab
 # shellcheck disable=SC2016 # literal ${…} searched or evaluated in a child shell
 tofu_env_maps_cloudflare() {
   env -i PATH="$PATH" HOME="${HOME:-/tmp}" CLOUDFLARE_API_TOKEN=tok-dry-run CLOUDFLARE_ZONE_ID=zone-dry-run \
-    GODADDY_API_TOKEN=must-not-be-used bash -c '
+    CLOUDFLARE_ACCOUNT_ID=account-dry-run GODADDY_API_TOKEN=must-not-be-used bash -c '
       source "$1"
-      [[ $TF_VAR_cloudflare_api_token == tok-dry-run && $TF_VAR_cloudflare_zone_id == zone-dry-run && -z ${TF_VAR_godaddy_api_token:-} ]]
+      [[ $TF_VAR_cloudflare_api_token == tok-dry-run && $TF_VAR_cloudflare_zone_id == zone-dry-run &&
+        $TF_VAR_cloudflare_account_id == account-dry-run && -z ${TF_VAR_godaddy_api_token:-} ]]
     ' _ "$root/infra/scripts/tofu-env.sh"
 }
-check "tofu-env.sh : CLOUDFLARE_API_TOKEN et CLOUDFLARE_ZONE_ID traduits, GODADDY_API_TOKEN ignoré" tofu_env_maps_cloudflare
-cd_site_apex_default() {
-  [[ $(grep -c 'SITE_PUBLIC_URL:-https://gitfacet.com}' "$wf/cd-site.yml") == 2 ]] &&
-    ! grep -q 'SITE_PUBLIC_URL:-https://www\.' "$wf/cd-site.yml" &&
-    grep -q 'railway-domain-status.sh .*--wait 1800' "$wf/cd-site.yml"
+check "tofu-env.sh : CLOUDFLARE_API_TOKEN, CLOUDFLARE_ZONE_ID et CLOUDFLARE_ACCOUNT_ID traduits, GODADDY_API_TOKEN ignoré" tofu_env_maps_cloudflare
+infra_ci_account_id() { # plan and apply-site jobs, from the repository variable
+  python3 - "$wf/infra-ci.yml" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+jobs = dict(re.findall(r"\n  ([a-z-]+):\n(.*?)(?=\n  [a-z-]+:\n|\Z)", text, re.S))
+line = "CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}"
+ok = all(line in jobs.get(j, "") for j in ("plan", "apply-site")) and text.count("CLOUDFLARE_ACCOUNT_ID:") == 2
+sys.exit(0 if ok else 1)
+PY
 }
-check "cd-site.yml : SITE_PUBLIC_URL par défaut https://gitfacet.com, attente du domaine conservée" cd_site_apex_default
+check "infra-ci.yml : CLOUDFLARE_ACCOUNT_ID (variable) aux jobs plan et apply-site" infra_ci_account_id
+cd_site_apex_default() {
+  [[ $(grep -c 'SITE_PUBLIC_URL:-https://gitfacet.com}' "$wf/cd-site.yml") == 1 ]] &&
+    ! grep -q 'SITE_PUBLIC_URL:-https://www\.' "$wf/cd-site.yml" &&
+    ! grep -q 'railway-domain-status.sh\|SITE_RAILWAY_PROJECT_NAME' "$wf/cd-site.yml" &&
+    grep -Fq "vars.SITE_PAGES_PROJECT_NAME || 'gitfacet-site'" "$wf/cd-site.yml"
+}
+check "cd-site.yml : SITE_PUBLIC_URL par défaut https://gitfacet.com, projet Pages gitfacet-site par défaut" cd_site_apex_default
 workflows_pinned() {
   local f
   for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml" "$wf/cd-site.yml"; do
@@ -448,129 +485,187 @@ check "infra-ci, cd-saas, cd-site : actions épinglées sur 40 caractères, pers
 check "verify-public-export.sh : CLOUDFLARE_API_TOKEN interdit dans l'export public" \
   grep -q 'CLOUDFLARE_API_TOKEN' "$root/tests/ci/verify-public-export.sh"
 
-# ---------------------------------------------------------------- 11. GoDaddy -> Cloudflare state migration
-# The real envs/site root (only its pg backend is replaced by a local one) is planned against a
-# synthetic state holding exactly the two records created by Mastercard/restapi. Every request
-# for a non-local host goes through the egress sink of mock-apis.py (HTTPS_PROXY), which records
-# and refuses it: the checks below prove that no request left for GoDaddy (or anyone else).
-# The full apply would create the Railway project for real, so the apply is targeted at the
-# forgotten records: it is the step that rewrites the state.
-echo "== 11. migration de l'état envs/site : GoDaddy (restapi) -> Cloudflare, sans secret GoDaddy"
+# ---------------------------------------------------------------- 11. Railway -> Cloudflare Pages state migration
+# The real envs/site root (only its pg backend is replaced by a local one) is planned against the
+# state it holds today: the Cloudflare records and edge of the Railway era, written here by a real
+# apply of modules/dns and modules/site-edge against the fake Cloudflare (zone gitfacet.com), plus
+# the three Railway resources (synthetic: the fake Railway does not speak the IaC API of the
+# lachieh/railway provider). Plans run with -refresh=false: refreshing a Railway resource would
+# call Railway, and terraform-community-providers/railway always calls backboard.railway.app.
+# Every request for a non-local host goes through the egress sink of mock-apis.py (HTTPS_PROXY),
+# which records and refuses it. The apply is targeted at what does not touch Railway: the Pages
+# project and domain, the DNS records and the forgotten Railway project. The two Railway
+# destructions stay for the real apply (infra-ci, apply = site).
+echo "== 11. migration de l'état envs/site : Railway -> Cloudflare Pages"
 mig=$work/site-migration
-mkdir -p "$mig"
+before=$work/site-before
+mkdir -p "$mig" "$before"
 for f in "$root"/infra/envs/site/*.tf; do
   [[ $(basename "$f") == backend.tf ]] && continue
   sed "s#\"../../modules/#\"$root/infra/modules/#" "$f" >"$mig/$(basename "$f")"
 done
 cp "$root/infra/envs/site/.terraform.lock.hcl" "$mig/"
 printf 'terraform {\n  backend "local" {}\n}\n' >"$mig/backend_override.tf"
-python3 - "$mig/terraform.tfstate" <<'PY'
-# Synthetic envs/site state: module.dns.restapi_object.record["landing-route"] and
-# ["landing-verify"], as written by Mastercard/restapi 3.0.0 against the GoDaddy v3 API.
+# Railway-era DNS and edge of envs/site (same module addresses), applied for real.
+cat >"$before/main.tf" <<EOF
+terraform {
+  required_providers {
+    cloudflare = { source = "cloudflare/cloudflare", version = "~> 5.0" }
+  }
+}
+variable "cloudflare_api_token" {
+  type      = string
+  sensitive = true
+}
+variable "cloudflare_api_url" { type = string }
+variable "cloudflare_zone_id" { type = string }
+provider "cloudflare" {
+  api_token = var.cloudflare_api_token
+  base_url  = var.cloudflare_api_url
+}
+module "dns" {
+  source  = "$root/infra/modules/dns"
+  zone_id = var.cloudflare_zone_id
+  zone    = "gitfacet.com"
+  records = {
+    landing-route  = { name = "@", type = "CNAME", data = "ab12cd34.up.railway.app" }
+    landing-verify = { name = "_railway-verify", type = "TXT", data = "railway-verify=0123abcd" }
+    landing-www    = { name = "www", type = "AAAA", data = "100::", ttl = 1, proxied = true }
+  }
+}
+module "edge" {
+  source         = "$root/infra/modules/site-edge"
+  zone_id        = var.cloudflare_zone_id
+  canonical_host = "gitfacet.com"
+}
+EOF
+cp "$root/infra/tests/dns-fixture/.terraform.lock.hcl" "$before/"
+cf_vars=("TF_VAR_cloudflare_api_token=$cf_token" "TF_VAR_cloudflare_zone_id=$site_zone_id"
+  "TF_VAR_cloudflare_account_id=$cf_account_id" "TF_VAR_cloudflare_api_url=$CLOUDFLARE_API_URL")
+apply_before() {
+  {
+    env "${cf_vars[@]}" "$tofu_bin" -chdir="$before" init -input=false -no-color &&
+      env "${cf_vars[@]}" "$tofu_bin" -chdir="$before" apply -auto-approve -no-color
+  } >>"$work/tofu.log" 2>&1
+}
+check "état d'avant : enregistrements et bord Cloudflare de l'ère Railway appliqués (faux Cloudflare)" apply_before
+python3 - "$before/terraform.tfstate" "$mig/terraform.tfstate" <<'PY'
+# Adds the three Railway resources of envs/site to the Railway-era Cloudflare state.
 import json, sys, uuid
 
-def inst(key, name, typ, data, rid):
-    zone = "/zones/gitfacet.com/dns-records"
-    return {"index_key": key, "schema_version": 0, "sensitive_attributes": [], "attributes": {
-        "api_data": {"data": data, "name": name, "recordId": rid, "ttl": "600", "type": typ},
-        "api_response": json.dumps({"recordId": rid, "name": name, "type": typ, "data": data, "ttl": 600}),
-        "create_method": None, "create_path": None, "create_response": None,
-        "data": json.dumps({"data": data, "name": name, "ttl": 600, "type": typ}, separators=(",", ":")),
-        "debug": None, "destroy_data": None, "destroy_method": "DELETE", "destroy_path": zone + "/{id}",
-        "force_new": None, "id": rid, "id_attribute": "recordId", "ignore_all_server_changes": None,
-        "ignore_changes_to": None, "ignore_server_additions": True, "object_id": None, "path": zone,
-        "query_string": None, "read_data": None, "read_method": None, "read_path": zone,
-        "read_search": {"query_string": f"type={typ}&name={name}&pageSize=100", "results_key": "items",
-                        "search_key": "recordId", "search_value": "{id}"},
-        "update_data": None, "update_method": "PUT", "update_path": zone + "/{id}"}}
-
-state = {"version": 4, "terraform_version": "1.13.11", "serial": 12, "lineage": str(uuid.uuid4()),
-         "outputs": {}, "check_results": None, "resources": [{
-             "module": "module.dns", "mode": "managed", "type": "restapi_object", "name": "record",
-             "provider": 'provider["registry.opentofu.org/mastercard/restapi"].godaddy',
-             "instances": [
-                 inst("landing-route", "www", "CNAME", "ab12cd34.up.railway.app", str(uuid.uuid4())),
-                 inst("landing-verify", "_railway-verify.www", "TXT", "railway-verify=0123abcd", str(uuid.uuid4())),
-             ]}]}
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    json.dump(state, f, indent=2)
+state = json.load(open(sys.argv[1], encoding="utf-8"))
+project, env, service = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+lachieh = 'provider["registry.opentofu.org/lachieh/railway"]'
+community = 'provider["registry.opentofu.org/terraform-community-providers/railway"]'
+state["resources"] += [
+    {"mode": "managed", "type": "railway_project", "name": "this", "provider": lachieh, "instances": [{
+        "schema_version": 0, "sensitive_attributes": [], "attributes": {
+            "id": project, "name": "gitfacet-site", "workspace_id": "0bd3c23c-5f19-401e-9671-801c378e8e30",
+            "default_environment_id": env, "default_environment_name": "production"}}]},
+    {"mode": "managed", "type": "railway_service", "name": "landing", "provider": lachieh, "instances": [{
+        "schema_version": 0, "sensitive_attributes": [], "dependencies": ["railway_project.this"], "attributes": {
+            "id": f"{env}/landing", "railway_id": service, "name": "landing", "environment_id": env,
+            "project_id": project}}]},
+    {"mode": "managed", "type": "railway_custom_domain", "name": "landing", "provider": community, "instances": [{
+        "schema_version": 0, "sensitive_attributes": [],
+        "dependencies": ["railway_project.this", "railway_service.landing"], "attributes": {
+            "id": str(uuid.uuid4()), "domain": "gitfacet.com", "environment_id": env, "service_id": service,
+            "project_id": project, "target_port": 8080, "host_label": "", "zone": "gitfacet.com",
+            "dns_record_value": "ab12cd34.up.railway.app", "verification_host_label": "_railway-verify",
+            "verification_record_value": "railway-verify=0123abcd"}}]},
+]
+state["serial"] += 1
+json.dump(state, open(sys.argv[2], "w", encoding="utf-8"), indent=2)
 PY
-cp "$mig/terraform.tfstate" "$work/site-migration.tfstate.orig"
-mtf() { # tofu in the migration copy: no GoDaddy secret, fake Cloudflare, egress sink as proxy
-  env -u GODADDY_API_TOKEN -u TF_VAR_godaddy_api_token \
-    TF_VAR_railway_token=dry-run TF_VAR_cloudflare_api_token=$cf_token TF_VAR_cloudflare_zone_id=$cf_zone_id \
-    TF_VAR_cloudflare_api_url="$CLOUDFLARE_API_URL" \
+mtf() { # tofu in the migration copy: fake Cloudflare, egress sink as proxy, no real secret
+  env TF_VAR_railway_token=dry-run "${cf_vars[@]}" \
     HTTPS_PROXY="$EGRESS_PROXY" HTTP_PROXY="$EGRESS_PROXY" https_proxy="$EGRESS_PROXY" http_proxy="$EGRESS_PROXY" \
     NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
     "$tofu_bin" -chdir="$mig" "$@" -no-color
 }
 egress_since() { count_since "$1" '.service == "egress"'; }
+railway_since() { count_since "$1" '.service == "railway"'; }
 # Providers are downloaded before the egress sink is in place.
-check "init de la copie de envs/site (backend local)" \
-  "$tofu_bin" -chdir="$mig" init -input=false -lockfile=readonly -no-color >>"$work/tofu.log" 2>&1
+init_mig() { "$tofu_bin" -chdir="$mig" init -input=false -lockfile=readonly -no-color >>"$work/tofu.log" 2>&1; }
+check "init de la copie de envs/site (backend local)" init_mig
 
 n=$(ncalls)
 rc=0
-mtf plan -out=migration.plan >"$work/migration-plan.log" 2>&1 || rc=$?
-check "plan complet de envs/site sur l'état GoDaddy : code 0 (rc=$rc)" test "$rc" = 0
+mtf plan -refresh=false -out=migration.plan >"$work/migration-plan.log" 2>&1 || rc=$?
+check "plan complet de envs/site sur l'état Railway : code 0 (rc=$rc)" test "$rc" = 0
 mtf show -json migration.plan >"$work/migration-plan.json" 2>>"$work/tofu.log" || true
-forgets_ok() {
-  jq -e '[.resource_changes[] | select(.change.actions == ["forget"]) | .address] | sort
-    == ["module.dns.restapi_object.record[\"landing-route\"]", "module.dns.restapi_object.record[\"landing-verify\"]"]' \
-    "$work/migration-plan.json" >/dev/null
+plan_actions() { # -> {address: actions joined by "+"}, every change except no-op
+  jq -c '[.resource_changes[] | select(.change.actions != ["no-op"]) | {key: .address, value: (.change.actions | join("+"))}] | from_entries' \
+    "$work/migration-plan.json"
 }
-check "plan : exactement les deux enregistrements GoDaddy oubliés (forget)" forgets_ok
-check "plan : aucune destruction" jq -e '[.resource_changes[] | select(.change.actions | index("delete"))] | length == 0' "$work/migration-plan.json"
-check "plan : landing-route, landing-verify et landing-www créés chez Cloudflare" jq -e \
-  '[.resource_changes[] | select(.type == "cloudflare_dns_record" and .change.actions == ["create"]) | .index] | sort == ["landing-route", "landing-verify", "landing-www"]' \
+check "plan : railway_project.this oublié (forget), jamais détruit" \
+  test "$(plan_actions | jq -r '.["railway_project.this"]')" = forget
+check "plan : service et domaine Railway de la landing détruits" \
+  test "$(plan_actions | jq -c '[.["railway_service.landing"], .["railway_custom_domain.landing"]]')" = '["delete","delete"]'
+check "plan : TXT _railway-verify détruit" \
+  test "$(plan_actions | jq -r '.["module.dns.cloudflare_dns_record.record[\"landing-verify\"]"]')" = delete
+check "plan : projet et domaine Cloudflare Pages créés" \
+  test "$(plan_actions | jq -c '[.["cloudflare_pages_project.landing"], .["cloudflare_pages_domain.landing"]]')" = '["create","create"]'
+check "plan : CNAME de l'apex modifié sur place (ni recréé ni détruit)" \
+  test "$(plan_actions | jq -r '.["module.dns.cloudflare_dns_record.record[\"landing-route\"]"]')" = update
+check "plan : rien d'autre ne change (www et bord Cloudflare intacts)" \
+  test "$(plan_actions | jq 'length')" = 7
+check "plan : projet Pages gitfacet-site, branche de production main" jq -e \
+  '[.resource_changes[] | select(.address == "cloudflare_pages_project.landing")][0].change.after
+   | .name == "gitfacet-site" and .production_branch == "main" and .account_id == "'"$cf_account_id"'"' \
   "$work/migration-plan.json"
-check "plan : landing-www proxifié, les deux autres en DNS seul" jq -e \
-  '[.resource_changes[] | select(.type == "cloudflare_dns_record") | {key: .index, value: .change.after.proxied}] | from_entries
-   == {"landing-route": false, "landing-verify": false, "landing-www": true}' "$work/migration-plan.json"
-# Name and target of the apex CNAME come from Railway, unknown until apply.
-check "plan : apex en CNAME (cible Railway), www en AAAA 100::" jq -e \
-  '[.resource_changes[] | select(.type == "cloudflare_dns_record") | {key: .index, value: [.change.after.name, .change.after.type, .change.after.content]}] | from_entries
-   | .["landing-route"][1] == "CNAME" and .["landing-www"] == ["www.gitfacet.com", "AAAA", "100::"]' \
+check "plan : domaine Pages = gitfacet.com sur le projet gitfacet-site" jq -e \
+  '[.resource_changes[] | select(.address == "cloudflare_pages_domain.landing")][0].change.after
+   | .name == "gitfacet.com" and .project_name == "gitfacet-site"' "$work/migration-plan.json"
+check "plan : apex CNAME proxifié vers le sous-domaine Pages (connu à l'application)" jq -e \
+  '[.resource_changes[] | select(.address == "module.dns.cloudflare_dns_record.record[\"landing-route\"]")][0]
+   | .change.after.name == "gitfacet.com" and .change.after.type == "CNAME" and .change.after.proxied == true
+     and .change.after.ttl == 1 and .change.after_unknown.content == true
+     and .change.before.content == "ab12cd34.up.railway.app" and .change.before.proxied == false' \
   "$work/migration-plan.json"
-check "plan : domaine Railway de la landing = gitfacet.com" jq -e \
-  '[.resource_changes[] | select(.address == "railway_custom_domain.landing")][0].change.after.domain == "gitfacet.com"' \
-  "$work/migration-plan.json"
-check "plan : « 2 to forget » annoncé" grep -q '0 to destroy, 2 to forget' "$work/migration-plan.log"
-check "plan : aucune requête sortante (ni GoDaddy ni Railway)" test "$(egress_since "$n")" = 0
-check "plan : aucune requête vers api.godaddy.com" test "$(count_since "$n" '(.host // "") | test("godaddy")')" = 0
+check "plan : « 3 to destroy, 1 to forget » annoncé" grep -q '3 to destroy, 1 to forget' "$work/migration-plan.log"
+check "plan : aucune requête sortante (ni Railway ni Cloudflare réels)" test "$(egress_since "$n")" = 0
+check "plan : aucun appel au faux Railway" test "$(railway_since "$n")" = 0
 
 n=$(ncalls)
 rc=0
-mtf apply -auto-approve -target=module.dns.restapi_object.record >"$work/migration-apply.log" 2>&1 || rc=$?
-check "apply ciblé sur les enregistrements GoDaddy : code 0 (rc=$rc)" test "$rc" = 0
-check "apply : « 2 forgotten »" grep -q '0 destroyed, 2 forgotten' "$work/migration-apply.log"
-check "apply : plus aucun restapi_object dans l'état" test "$(jq '[.resources[] | select(.type == "restapi_object")] | length' "$mig/terraform.tfstate")" = 0
-check "apply : aucune requête sortante" test "$(egress_since "$n")" = 0
-check "apply : aucun appel à un faux service non plus" test "$(ncalls)" = "$n"
+mtf apply -auto-approve -refresh=false -target=railway_project.this -target=cloudflare_pages_project.landing \
+  -target=cloudflare_pages_domain.landing -target=module.dns -target=module.edge \
+  >"$work/migration-apply.log" 2>&1 || rc=$?
+check "apply ciblé (tout sauf les destructions Railway) : code 0 (rc=$rc)" test "$rc" = 0
+check "apply : « 1 forgotten »" grep -q '1 destroyed, 1 forgotten' "$work/migration-apply.log"
+check "apply : projet Pages créé (POST pages/projects)" jq -se \
+  '[.[] | select(.service == "cloudflare" and .method == "POST" and (.path | endswith("/accounts/'"$cf_account_id"'/pages/projects")))]
+   | length == 1 and .[0].body.name == "gitfacet-site" and .[0].body.production_branch == "main"' \
+  < <(since "$n")
+check "apply : domaine gitfacet.com ajouté au projet" test "$(count_since "$n" \
+  '.service == "cloudflare" and .method == "POST" and (.path | endswith("/pages/projects/gitfacet-site/domains")) and .body.name == "gitfacet.com"')" = 1
+check "apply : apex CNAME -> gitfacet-site.pages.dev, proxifié" test "$(count_since "$n" \
+  '.service == "cloudflare" and (.method == "PUT" or .method == "PATCH") and (.path | test("/zones/'"$site_zone_id"'/dns_records/"))
+   and .body.content == "gitfacet-site.pages.dev" and .body.proxied == true')" = 1
+check "apply : TXT _railway-verify supprimé chez Cloudflare" test "$(count_since "$n" \
+  '.service == "cloudflare" and .method == "DELETE" and (.path | test("/zones/'"$site_zone_id"'/dns_records/"))')" = 1
+check "apply : railway_project.this absent de l'état" \
+  test "$(jq '[.resources[] | select(.type == "railway_project")] | length' "$mig/terraform.tfstate")" = 0
+check "apply : aucune requête sortante, aucun appel au faux Railway" \
+  test "$(egress_since "$n")/$(railway_since "$n")" = 0/0
+check "apply : sorties pages_project_name et pages_subdomain" \
+  test "$(mtf output -json | jq -r '[.pages_project_name.value, .pages_subdomain.value] | join(" ")')" \
+  = 'gitfacet-site gitfacet-site.pages.dev'
 
 n=$(ncalls)
 rc=0
-mtf plan -out=after.plan >"$work/migration-after.log" 2>&1 || rc=$?
-check "plan après migration : code 0, plus rien à oublier (rc=$rc)" test "$rc" = 0
-no_forget_after() { ! grep -q 'to forget' "$work/migration-after.log"; }
-check "plan après migration : aucun forget" no_forget_after
-check "plan après migration : aucune requête sortante" test "$(egress_since "$n")" = 0
-
-# Negative control: without the restapi stub, OpenTofu refuses to plan the GoDaddy state. This is
-# why the stub stays until every state is migrated.
-cp "$work/site-migration.tfstate.orig" "$mig/terraform.tfstate"
-python3 - "$mig/providers.tf" <<'PY'
-import re, sys
-p = sys.argv[1]
-s = open(p, encoding="utf-8").read()
-s = re.sub(r'\n# Stub kept only.*\Z', '\n', s, flags=re.S)
-s = re.sub(r'\n *# Migration only.*\n *restapi *= *\{[^}]*\}\n', '\n', s)
-open(p, "w", encoding="utf-8").write(s)
-PY
+mtf plan -refresh=false -out=after.plan >"$work/migration-after.log" 2>&1 || rc=$?
+mtf show -json after.plan >"$work/migration-after.json" 2>>"$work/tofu.log" || true
+check "plan suivant : code 0 (rc=$rc)" test "$rc" = 0
+check "plan suivant : seules restent les deux destructions Railway" jq -e \
+  '[.resource_changes[] | select(.change.actions != ["no-op"]) | {key: .address, value: (.change.actions | join("+"))}] | from_entries
+   == {"railway_service.landing": "delete", "railway_custom_domain.landing": "delete"}' "$work/migration-after.json"
 rc=0
-mtf plan >"$work/migration-nostub.log" 2>&1 || rc=$?
-check "témoin : sans le bouchon restapi, plan refusé (rc=$rc)" test "$rc" != 0
-check "témoin : « Provider configuration not present »" grep -q 'Provider configuration not present' "$work/migration-nostub.log"
+mtf plan -detailed-exitcode -target=cloudflare_pages_project.landing -target=cloudflare_pages_domain.landing \
+  -target=module.dns -target=module.edge >"$work/migration-refresh.log" 2>&1 || rc=$?
+check "plan avec relecture du faux Cloudflare (Pages, DNS, bord) : aucun changement, code 0 (rc=$rc)" test "$rc" = 0
+check "plans suivants : aucune requête sortante" test "$(egress_since "$n")" = 0
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. migrations Postgres"

@@ -1,13 +1,11 @@
-output "project_id" {
-  value = railway_project.this.id
+output "pages_project_name" {
+  description = "Cloudflare Pages project of the landing page (target of wrangler pages deploy)."
+  value       = cloudflare_pages_project.landing.name
 }
 
-output "environment_id" {
-  value = railway_project.this.default_environment_id
-}
-
-output "service_id" {
-  value = railway_service.landing.railway_id
+output "pages_subdomain" {
+  description = "Default *.pages.dev address of the project, target of the apex CNAME."
+  value       = cloudflare_pages_project.landing.subdomain
 }
 
 output "public_url" {

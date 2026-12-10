@@ -16,6 +16,7 @@ if [[ -n ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-} ]]; then
 fi
 if [[ -n ${CLOUDFLARE_API_TOKEN:-} ]]; then export TF_VAR_cloudflare_api_token=$CLOUDFLARE_API_TOKEN; fi
 if [[ -n ${CLOUDFLARE_ZONE_ID:-} ]]; then export TF_VAR_cloudflare_zone_id=$CLOUDFLARE_ZONE_ID; fi
+if [[ -n ${CLOUDFLARE_ACCOUNT_ID:-} ]]; then export TF_VAR_cloudflare_account_id=$CLOUDFLARE_ACCOUNT_ID; fi
 if [[ -n ${GHCR_PULL_TOKEN:-} ]]; then export TF_VAR_ghcr_pull_token=$GHCR_PULL_TOKEN; fi
 if [[ -n ${GHCR_PULL_USERNAME:-} ]]; then export TF_VAR_ghcr_pull_username=$GHCR_PULL_USERNAME; fi
 

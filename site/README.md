@@ -35,24 +35,32 @@ Vérification complète (celle à lancer avant un commit) :
 bash site/scripts/ci.sh
 ```
 
-## Déploiement
+## Deployment
 
-Le résultat est un simple dossier `dist/` : n'importe quel hébergeur statique convient.
+The result is a plain `dist/` folder, served by **Cloudflare Pages** (project `gitfacet-site`,
+declared in `infra/envs/site`) on `https://gitfacet.com`; `https://www.gitfacet.com` answers a
+301 to it from the Cloudflare edge.
 
-### Railway (image Docker)
+- `.github/workflows/cd-site.yml` rebuilds the site on every push to `main` that touches `site/`,
+  uploads `dist/` with `wrangler pages deploy`, then runs `tests/e2e/smoke-site.sh`.
+- `public/_headers` gives Cloudflare Pages the same security and cache headers as `nginx.conf`
+  (strict content security policy, no framing, long immutable cache on `/_astro/`).
+- `public/healthz` is the health check (`/healthz` answers `ok`).
 
-Créer un service dont le dossier racine est `site/`. Railway lit `railway.toml`,
-construit `Dockerfile` et vérifie la santé du service sur `/healthz`.
+`site/scripts/ci.sh` checks that both files land in `dist/`.
 
-L'image :
+### Docker image (local tests and CI scans)
 
-- construit le site avec Node 24 Alpine (même image épinglée que `web/Dockerfile`) ;
-- le sert avec nginx sans privilèges (utilisateur non-root, UID 101) sur le port **8080** ;
-- fonctionne en système de fichiers en lecture seule (seul `/tmp` doit être inscriptible) ;
-- ajoute les en-têtes de sécurité (politique de sécurité du contenu stricte, interdiction
-  d'affichage dans un cadre, etc.) et un cache long sur `/_astro/` (fichiers à nom unique).
+The Docker image is no longer deployed, but it is kept for local tests and for the Trivy scans
+of `ci.yml`. It:
 
-Test local de l'image, avec les mêmes restrictions qu'en production :
+- builds the site with Node 24 Alpine (same pinned image as `web/Dockerfile`);
+- serves it with unprivileged nginx (non-root user, UID 101) on port **8080**;
+- runs on a read-only file system (only `/tmp` must be writable);
+- adds the same security headers as `public/_headers` and a long cache on `/_astro/` (files
+  with unique names).
+
+Local test of the image, read-only and without capabilities:
 
 ```sh
 docker build -t gitfacet-site site
@@ -60,12 +68,3 @@ docker run --rm --read-only --tmpfs /tmp --cap-drop=ALL \
   --security-opt=no-new-privileges:true -p 8080:8080 gitfacet-site
 curl -i http://localhost:8080/healthz
 ```
-
-### Cloudflare Pages (ou équivalent)
-
-- Dossier racine : `site`
-- Commande de build : `npm run build`
-- Dossier publié : `dist`
-
-Penser à reproduire les en-têtes de sécurité de `nginx.conf` (fichier `public/_headers`
-pour Cloudflare Pages) si ce mode est retenu.

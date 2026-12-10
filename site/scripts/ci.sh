@@ -36,4 +36,25 @@ if grep -qiE '<script[^>]*>[^<]+</script>|style="' "$INDEX"; then
   exit 1
 fi
 
+# Files served by Cloudflare Pages: response headers (public/_headers) and health check.
+echo "==> checking dist/_headers and dist/healthz (Cloudflare Pages)"
+for f in dist/_headers dist/healthz; do
+  if [[ ! -s "$f" ]]; then
+    echo "ERROR: $f missing or empty" >&2
+    exit 1
+  fi
+done
+if ! grep -q 'Content-Security-Policy: ' dist/_headers; then
+  echo "ERROR: dist/_headers does not set Content-Security-Policy" >&2
+  exit 1
+fi
+if ! grep -q 'X-Frame-Options: DENY' dist/_headers; then
+  echo "ERROR: dist/_headers does not set X-Frame-Options: DENY" >&2
+  exit 1
+fi
+if [[ "$(cat dist/healthz)" != ok ]]; then
+  echo "ERROR: dist/healthz must contain ok" >&2
+  exit 1
+fi
+
 echo "OK : site construit dans $SITE_DIR/dist"
