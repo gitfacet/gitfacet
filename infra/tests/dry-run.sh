@@ -165,6 +165,17 @@ no_proc_sub_headers() {
   ! grep -rn '@<(' "$root/infra/scripts" "$root/infra/bootstrap" "$root/tests/e2e/run-saas-tenants.sh"
 }
 check "aucun -H @<( dans infra/ et run-saas-tenants.sh" no_proc_sub_headers
+smoke_repo_path_valid() {
+  ! grep -Fq 'SMOKE_REPO_PATH:-/}' "$root/tests/e2e/smoke-deployed.sh" &&
+    python3 -c 'import re, sys; sys.exit(0 if re.search(r"^repo_path=\$\{SMOKE_REPO_PATH:-/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.git\}$", open(sys.argv[1]).read(), re.M) else 1)' \
+      "$root/tests/e2e/smoke-deployed.sh"
+}
+check "smoke-deployed.sh cible un chemin <org>/<repo>.git par défaut" smoke_repo_path_valid
+infra_ci_plan_placeholders() {
+  grep -Fq 'TF_VAR_ghcr_pull_username=' "$root/.github/workflows/infra-ci.yml" &&
+    grep -Fq 'TF_VAR_ghcr_pull_token=' "$root/.github/workflows/infra-ci.yml"
+}
+check "infra-ci.yml pose des valeurs d'attente plan-only pour ghcr_pull" infra_ci_plan_placeholders
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. migrations Postgres"
