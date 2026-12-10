@@ -4,16 +4,16 @@
 
 ## Purpose
 
-Définir la syntaxe exacte des fichiers de droits que la passerelle git-acl accepte : `.org/admins.yaml`, `.org/groups/<nom>.yaml` et les fichiers `.permissions` de chaque dossier. Principe : tout ce que le MVP n'applique pas est refusé à la validation du push, jamais accepté puis ignoré. Seule exception, bornée : la compatibilité en lecture avec le format historique v2, pour le dépôt de démonstration existant `etdej/git-acl-demo`.
+Définir la syntaxe exacte des fichiers de droits que la passerelle git-acl accepte : `.org/users.yaml`, `.org/groups/<nom>.yaml` et les fichiers `.permissions` de chaque dossier. Principe : tout ce que le MVP n'applique pas est refusé à la validation du push, jamais accepté puis ignoré. Seule exception, bornée : la compatibilité en lecture avec le format historique v2, pour le dépôt de démonstration existant `etdej/git-acl-demo`.
 
-Termes : YAML est le format texte de ces fichiers (clés et valeurs, indentation) ; le MVP suit sa version 1.2. Un « identifiant » est le nom court d'une personne (`alice`). Un « principal » est ce à quoi on donne un droit : un identifiant, ou un groupe écrit `@nom`. Le « dépôt amont » est le dépôt Git qui fait foi (GitHub en production, dépôt local en conteneur dans le banc E2E) ; « la tête de `main` » est son dernier commit sur la branche `main`. Un « super-admin » est un identifiant listé dans `.org/admins.yaml`. Une « expression régulière » est un motif qui décrit les textes acceptés ; chacune est accompagnée d'une phrase et d'exemples.
+Termes : YAML est le format texte de ces fichiers (clés et valeurs, indentation) ; le MVP suit sa version 1.2. Un « identifiant » est le nom court d'une personne (`alice`). Un « principal » est ce à quoi on donne un droit : un identifiant, ou un groupe écrit `@nom`. Le « dépôt amont » est le dépôt Git qui fait foi (GitHub en production, dépôt local en conteneur dans le banc E2E) ; « la tête de `main` » est son dernier commit sur la branche `main`. A "super-admin" is a name whose entry in `.org/users.yaml` has `admin: true`. Une « expression régulière » est un motif qui décrit les textes acceptés ; chacune est accompagnée d'une phrase et d'exemples.
 
 Les refus au push suivent le format de la capacité `controle-push` (`remote: git-acl: refusé : <chemin> : <code> : <explication>`). Une erreur de format n'est signalée que sur un chemin que la personne a le droit d'écrire : sinon le refus est celui, unique, des écritures non autorisées (priorité `non-autorise` > `format` > `lecteurs-differents`, capacité `controle-push`).
 
 ## Requirements
 
 ### Requirement: Fichiers de droits reconnus
-La passerelle SHALL traiter comme fichiers de droits exactement : `.org/admins.yaml`, `.org/groups/<nom>.yaml`, l'annuaire facultatif `.org/users.yaml` (ADR-011), et tout fichier nommé exactement `.permissions` placé dans un dossier hors de `.org/`, y compris la racine. Tout autre fichier sous `.org/` (y compris un `.permissions` et `.org/agents.yaml`, les agents étant hors périmètre) MUST être refusé au push. Un fichier dont le nom vaut `.permissions` aux majuscules près sans être exactement `.permissions` MUST être refusé partout.
+La passerelle SHALL traiter comme fichiers de droits exactement : l'annuaire obligatoire `.org/users.yaml` (ADR-011, ADR-012), `.org/groups/<nom>.yaml`, et tout fichier nommé exactement `.permissions` placé dans un dossier hors de `.org/`, y compris la racine. Tout autre fichier sous `.org/` (y compris un `.permissions`, `.org/agents.yaml`, les agents étant hors périmètre, et l'ancien `.org/admins.yaml`) MUST être refusé au push ; supprimer un ancien `.org/admins.yaml` est accepté. Un fichier dont le nom vaut `.permissions` aux majuscules près sans être exactement `.permissions` MUST être refusé partout.
 
 #### Scenario: fichier ordinaire sous .org refusé
 - **GIVEN** etienne, super-admin, a un clone de sa vue
@@ -89,7 +89,7 @@ Les clés `files` (droits par fichier), `push_mode` (passage obligé par une dem
 - **THEN** le push est refusé avec `remote: git-acl: refusé : dev/.permissions : format : clé « files » non prise en charge, placez le fichier dans un sous-dossier avec inherit: false`
 
 #### Scenario: push_mode refusé quelle que soit sa valeur
-- **WHEN** alice pousse un `dev/.permissions` qui contient `push_mode: direct`, puis etienne un `.org/admins.yaml` qui contient `push_mode: pr`
+- **WHEN** alice pousse un `dev/.permissions` qui contient `push_mode: direct`, puis etienne un `.org/groups/dev.yaml` qui contient `push_mode: pr`
 - **THEN** les deux pushs sont refusés avec le code `format` et le message `clé « push_mode » non prise en charge (tout push va directement sur main)`
 
 #### Scenario: history_on_grant refusé quelle que soit sa valeur
@@ -109,17 +109,34 @@ En lecture seulement (clone, fetch), la passerelle SHALL accepter les fichiers d
 - **WHEN** un admin du dossier pousse une modification de ce `.permissions` qui garde `files:`
 - **THEN** le push est refusé avec le code `format` (exigence « Clés non prises en charge au push »)
 
-### Requirement: Annuaire des personnes (.org/users.yaml)
-L'annuaire est facultatif. Présent, il SHALL avoir la forme `version: 1` puis `users:`, un dictionnaire nom → entrée ; une entrée a les clés `iss` (émetteur OIDC, facultatif : absent, tout émetteur accepté par la passerelle), `sub` (revendication `sub` chez l'émetteur) et `email` (email vérifié, pour une liaison en attente), et au moins `sub` ou `email`. Un nom MUST suivre la règle des identifiants (minuscules, sans `agent-`). Deux entrées MUST NOT partager le même couple (`iss`, `sub`) ni le même email (casse ignorée). Avec un annuaire, toute personne citée par `.org/admins.yaml`, un groupe ou une clé `grants` MUST y être déclarée, les identifiants `agent-…` exceptés. Seul un super-admin écrit l'annuaire, comme tout `.org/`. Une erreur d'annuaire MUST être un refus au push (code `format`), car la tête poussée rendrait sinon le dépôt indisponible.
+### Requirement: Directory of people (.org/users.yaml)
+The directory is required: it MUST exist at the head of `main`, and a state of the rules without it is invalid (requirement "Fichiers de droits invalides à la tête de main"). It SHALL have the form `version: 2` then `users:`, a map name → entry. An entry has the keys `admin` (boolean, optional, default `false`: `true` makes the name a super-admin), `iss` (OIDC issuer, optional: absent, any issuer accepted by the gateway), `sub` (`sub` claim at the issuer) and `email` (verified email, for a pending link), and at least `sub` or `email`. Any other key MUST be refused. At least one entry MUST have `admin: true`. A name MUST follow the rule for names (lowercase, no `agent-` prefix). Two entries MUST NOT share the same (`iss`, `sub`) pair or the same email (case ignored). Every person cited by a group or a `grants` key MUST be declared, `agent-…` names excepted. Only a super-admin writes the directory, like all of `.org/`. A directory error MUST be a push refusal (code `format`), since the pushed head would otherwise make the repository unavailable. There is no `.org/admins.yaml` any more (ADR-012): a leftover one grants nothing.
 
-#### Scenario: nom cité mais non déclaré
-- **GIVEN** `.org/users.yaml` déclare etienne et claire
-- **WHEN** etienne pousse un `dev/.permissions` contenant `alice: write`
-- **THEN** le push est refusé avec le code `format` et un message citant `"alice" absent de .org/users.yaml`
+#### Scenario: deletion refused (S09)
+- **WHEN** antoine pushes `git rm .org/users.yaml`
+- **THEN** the push is refused with `remote: git-acl: refusé : .org/users.yaml : format : .org/users.yaml is required`
 
-#### Scenario: même sub pour deux noms
-- **WHEN** etienne pousse un annuaire où `a` et `b` ont le même `iss` et le même `sub`
-- **THEN** le push est refusé avec le code `format` ; le même `sub` chez deux émetteurs différents est accepté
+#### Scenario: no super-admin left (M14c)
+- **WHEN** antoine pushes a `.org/users.yaml` where no entry has `admin: true`
+- **THEN** the push is refused with the code `format` and the message `users must contain at least one entry with admin: true`
+
+#### Scenario: former format refused
+- **WHEN** etienne pushes a `.org/users.yaml` with `version: 1`, or adds a `.org/admins.yaml`
+- **THEN** the push is refused with the code `format` (`version doit valoir 2`, or `fichier non autorisé dans .org/`)
+
+#### Scenario: typo in a super-admin's name
+- **GIVEN** etienne renames his own entry `etiene` by mistake
+- **WHEN** he pushes this `.org/users.yaml` while `users/etienne/.permissions` still grants `etienne: admin`
+- **THEN** the push is refused with the code `format` and a message citing `"etienne" absent de .org/users.yaml`
+
+#### Scenario: name cited but not declared
+- **GIVEN** `.org/users.yaml` declares etienne and claire
+- **WHEN** etienne pushes a `dev/.permissions` containing `alice: write`
+- **THEN** the push is refused with the code `format` and a message citing `"alice" absent de .org/users.yaml`
+
+#### Scenario: same sub for two names
+- **WHEN** etienne pushes a directory where `a` and `b` have the same `iss` and the same `sub`
+- **THEN** the push is refused with the code `format`; the same `sub` at two different issuers is accepted
 
 ### Requirement: Principaux et rôles
 Dans `grants`, une clé MUST être soit un identifiant, soit `@all`, soit `@` suivi d'un groupe qui existe dans l'état du dépôt produit par ce commit. Un identifiant MUST correspondre à l'expression régulière `^[a-z0-9][a-z0-9._-]*$` (une minuscule ou un chiffre, puis des minuscules, chiffres, points, tirets ou soulignés : `alice` et `jean.dupont` valides, `Bob`, `-alice` et `élodie` invalides) et MUST NOT commencer par `agent-`, préfixe réservé aux futurs comptes d'agents (hors périmètre, ADR-001). Une valeur MUST être `read`, `write` ou `admin`. Aucune interdiction explicite n'existe : retirer un droit hérité passe par `inherit: false`.
@@ -156,23 +173,6 @@ Dans `grants`, une clé MUST être soit un identifiant, soit `@all`, soit `@` su
 - **GIVEN** zoe, authentifiée, absente de tous les fichiers de `.org/`
 - **WHEN** elle clone
 - **THEN** elle reçoit les droits accordés à `@all`
-
-### Requirement: Fichier .org/admins.yaml
-`.org/admins.yaml` SHALL accepter exactement : `version` (entier, obligatoire, seule valeur `1`) et `admins` (liste d'identifiants, obligatoire, au moins un, sans doublon). Le fichier MUST exister à la tête de `main`.
-
-#### Scenario: suppression refusée (S09)
-- **WHEN** antoine pousse `git rm .org/admins.yaml`
-- **THEN** le push est refusé avec `remote: git-acl: refusé : .org/admins.yaml : format : .org/admins.yaml est obligatoire`
-
-#### Scenario: liste vide refusée (M14c)
-- **WHEN** antoine pousse un `.org/admins.yaml` contenant `admins: []`
-- **THEN** le push est refusé avec le code `format` et le message `admins doit contenir au moins un identifiant`
-
-#### Scenario: faute de frappe non détectable
-- **GIVEN** etienne remplace par erreur `etienne` par `etiene`, et antoine n'est plus dans la liste
-- **WHEN** il pousse ce `.org/admins.yaml`
-- **THEN** la validation de format réussit, car `etiene` est un identifiant valide
-- **AND** la correction suit la procédure de secours (capacité `image-deployable`, « Procédure de secours sur le dépôt amont »)
 
 ### Requirement: Fichiers de groupe
 Un fichier `.org/groups/<nom>.yaml` SHALL avoir un `<nom>` conforme à `^[a-z0-9][a-z0-9-]*$` (minuscules, chiffres, tirets, pas de tiret au début), autre que `all`, et accepter exactement `version` (entier, obligatoire, seule valeur `1`) et `members` (liste d'identifiants, facultative, défaut vide). La clé `owners` MUST être refusée : seuls les super-admins modifient `.org/`. Doublons et groupes imbriqués (`@x`) MUST être refusés dans `members`.

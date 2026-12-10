@@ -1,6 +1,6 @@
 # ADR-011 — Annuaire des personnes : noms lisibles dans les règles, identité par (`iss`, `sub`)
 
-**Statut :** acceptée, 10 décembre 2026.
+**Statut :** acceptée, 10 décembre 2026 ; points 2, 4 et 5 remplacés par [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md).
 
 ## Contexte
 
@@ -12,6 +12,8 @@ Jusqu'ici, le nom d'une personne dans les règles venait de son email : `etienne
 OpenID Connect garantit au contraire une revendication `sub` dans chaque jeton d'identité : unique chez l'émetteur et jamais réattribuée. La vraie clé est le couple (`iss`, `sub`) : le même compte a un autre `sub` chez un autre émetteur (instance Clerk de développement ou de production, Google…). Certains fournisseurs rendent même un `sub` différent par client OAuth (« identifiants par paire ») ; Clerk et Google non.
 
 Mettre des `sub` bruts dans les `.permissions` (`"user_3NEw…": admin`) les rendrait illisibles et impossibles à relire dans une demande de fusion, et une faute de frappe y passerait inaperçue.
+
+> **Update (ADR-012):** the directory is now required, in `version: 2`, and also names the super-admins (`admin: true`); `.org/admins.yaml` is gone. Points 2, 4 and 5 below are replaced.
 
 ## Décision
 

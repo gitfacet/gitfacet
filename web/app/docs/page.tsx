@@ -82,7 +82,8 @@ export default function DocsPage() {
           <p>Three kinds of files carry the rules:</p>
           <ul className="list-disc space-y-1 pl-6">
             <li>
-              <Code>.org/admins.yaml</Code>: the super-admins, who can see and change everything.
+              <Code>.org/users.yaml</Code> (required): every person, linked to a sign-in identity; entries with{" "}
+              <Code>admin: true</Code> are the super-admins, who can see and change everything.
             </li>
             <li>
               <Code>.org/groups/&lt;name&gt;.yaml</Code>: named groups of people, used as <Code>@name</Code>.
@@ -106,7 +107,7 @@ export default function DocsPage() {
           <p>A company repository where everyone reads the docs, developers write code, and HR is private:</p>
           <Pre title="repository layout">{`.
 ├── .org/
-│   ├── admins.yaml
+│   ├── users.yaml
 │   └── groups/
 │       ├── dev.yaml
 │       └── rh.yaml
@@ -234,7 +235,7 @@ grants:
           </p>
           <ol className="list-decimal space-y-2 pl-6">
             <li>
-              If <em>U</em> is listed in <Code>.org/admins.yaml</Code>, <em>U</em> is <Code>admin</Code> everywhere, including inside
+              If <em>U</em> has <Code>admin: true</Code> in <Code>.org/users.yaml</Code>, <em>U</em> is <Code>admin</Code> everywhere, including inside
               folders with <Code>inherit: false</Code>.
             </li>
             <li>
@@ -263,8 +264,6 @@ grants:
             Everything under <Code>.org/</Code> is changed by super-admins only. It is readable by whoever can read the root folder.
           </p>
           <div className="grid gap-3 md:grid-cols-2">
-            <Pre title=".org/admins.yaml">{`version: 1
-admins: [etienne, antoine]   # at least one`}</Pre>
             <Pre title=".org/groups/rh.yaml">{`version: 1
 members: [carole, claire]`}</Pre>
           </div>
@@ -276,11 +275,15 @@ members: [carole, claire]`}</Pre>
             <li>A group must exist before a folder grants it, and can&apos;t be deleted while a folder still uses it.</li>
           </ul>
           <p>
-            Optionally, <Code>.org/users.yaml</Code> links each username to a sign-in identity. When it exists, every username used in the
-            rules must be declared there:
+            <Code>.org/users.yaml</Code> is required. It declares every person, links each username to a sign-in identity and marks the
+            super-admins. Every username used in groups or grants must be declared there, and at least one entry must have{" "}
+            <Code>admin: true</Code>:
           </p>
-          <Pre title=".org/users.yaml">{`version: 1
+          <Pre title=".org/users.yaml">{`version: 2
 users:
+  etienne:
+    admin: true               # super-admin; default false
+    sub: user_1xyz
   alice:
     sub: user_2abc            # identity provider subject
     email: alice@acme.io      # verified email, for a pending link`}</Pre>

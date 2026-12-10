@@ -93,7 +93,7 @@ JOSH_URL="http://127.0.0.1:$JOSH_PORT"
 up_exec new-repo private depot >/dev/null 2>&1 || compose exec -T upstream new-repo private depot
 seed="$WORK/seed"
 mkdir -p "$seed/.org/groups" "$seed/dev" "$seed/rh/direction"
-printf 'version: 1\nadmins:\n  - etienne\n' >"$seed/.org/admins.yaml"
+printf 'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  etienne:\n    admin: true\n    email: etienne@externe.example\n' >"$seed/.org/users.yaml"
 printf 'version: 1\nmembers:\n  - alice\n' >"$seed/.org/groups/dev.yaml"
 printf 'version: 2\ngrants:\n  "@all": read\n' >"$seed/.permissions"
 printf 'README OK\n' >"$seed/README.md"

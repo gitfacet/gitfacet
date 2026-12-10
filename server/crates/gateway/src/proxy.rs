@@ -993,8 +993,8 @@ mod tests {
     fn rules(rh: &str) -> Vec<(String, String)> {
         vec![
             (
-                ".org/admins.yaml".into(),
-                "version: 1\nadmins:\n  - etienne\n".into(),
+                ".org/users.yaml".into(),
+                "version: 2\nusers:\n  etienne:\n    admin: true\n    email: etienne@acme.test\n  claire:\n    email: claire@acme.test\n".into(),
             ),
             (
                 ".org/groups/rh.yaml".into(),
@@ -1028,10 +1028,11 @@ mod tests {
                 HBAD => ("tb".into(), rules("version: 2\nnope: 1\n")),
                 HDIR => {
                     let mut r = rules("version: 2\ngrants:\n  \"@rh\": write\n");
+                    r.retain(|(p, _)| p != ".org/users.yaml");
                     r.push((
                         ".org/users.yaml".into(),
                         format!(
-                            "version: 1\nusers:\n  etienne:\n    iss: {TEST_ISS}\n    sub: user_e\n  claire:\n    email: claire@acme.test\n"
+                            "version: 2\nusers:\n  etienne:\n    admin: true\n    iss: {TEST_ISS}\n    sub: user_e\n  claire:\n    email: claire@acme.test\n"
                         ),
                     ));
                     ("td".into(), r)

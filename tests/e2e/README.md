@@ -62,7 +62,7 @@ La passerelle tourne avec ses réglages par défaut (branche `main`), sauf
 
 | Identité | Droits | Vue attendue |
 |---|---|---|
-| `etienne` | super-admin (`.org/admins.yaml`) | tout, mêmes identifiants que l'amont |
+| `etienne` | super-admin (`admin: true` in `.org/users.yaml`) | tout, mêmes identifiants que l'amont |
 | `alice` | `@all` + `@dev` | tout sauf `rh/direction/` |
 | `carole` | `@all` + `@rh` + `@rh-directors` | tout |
 | `claire` | `@all` + `@rh` | tout sauf `rh/direction/` |

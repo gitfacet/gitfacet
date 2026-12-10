@@ -57,7 +57,7 @@ Tous les scénarios partent de ce dépôt initial unique, réinitialisé proprem
 
 ### 2.1 Utilisateurs et groupes
 
-**Super-admins (`.org/admins.yaml`) :** `antoine`, `etienne`
+**Super-admins (`admin: true` in `.org/users.yaml`) :** `antoine`, `etienne`. Every name below is declared in `.org/users.yaml` (email `<name>@externe.example`); `zoe` is not.
 
 **`@all` (intégré) :** désigne automatiquement **tout utilisateur authentifié** (aucun fichier `.org/groups/all.yaml` ; ce nom de fichier est réservé et refusé).
 
@@ -89,7 +89,7 @@ Tous les scénarios partent de ce dépôt initial unique, réinitialisé proprem
 | Chemin | `inherit` | `grants` | Fichiers initiaux | Rôle dans la matrice |
 |---|---|---|---|---|
 | `/` (`.permissions`) | `true` | `@all: read` | `README.md` | Racine lisible par tout utilisateur authentifié (`@all`), écriture super-admin seule |
-| `.org/` | *(règle fixe)* | *(hors `.permissions`)* | `admins.yaml`, `groups/*.yaml` | Lecture si l'utilisateur a accès à `/` (ou au dépôt), écriture super-admins uniquement |
+| `.org/` | *(règle fixe)* | *(hors `.permissions`)* | `users.yaml`, `groups/*.yaml` | Lecture si l'utilisateur a accès à `/` (ou au dépôt), écriture super-admins uniquement |
 | `company-brain/` | `true` | `@dev: write` | `SKILL.md` | Hérite `@all: read`, ajoute `@dev: write` |
 | `dev/` | `true` | `@dev: write`, `alice: admin` | `choix-tech.md`, `notes.md` | Dossier équipe avec `admin` local + `write` groupe |
 | `dev/sous-dossier/` | *(absent)* | *(hérite de `dev/`)* | `guide.md` | Héritage simple sans `.permissions` |
@@ -193,7 +193,7 @@ Chaque utilisateur clone, supprime un fichier (`git rm`) ou un dossier, commit e
 | **S06** | `[ ]` | `alice` | `read` sur sous-dossier ré-ouvert `rh/direction/annonce-publique/` | `git rm rh/direction/annonce-publique/communique.md` + push | **Refusé** : `non-autorise` | `HEAD` inchangé |
 | **S07** | `[ ]` | `claire` | `write` sur `rh/archives/`, **`aucun`** sur le sous-dossier caché `rh/archives/confidentiel/` | `git rm -r rh/archives` + push *(supprime tout ce qu'elle voit sous `rh/archives/`)* | **Accepté** | `HEAD` +1 ; `rh/archives/2025.md` supprimé ; **`rh/archives/confidentiel/audit.md` et `rh/archives/confidentiel/.permissions` strictement intacts** |
 | **S08** | `[ ]` | `bob` vs `carole` | `bob` = `write` sur `dev/` ; `carole` = `admin` sur `rh/direction/` | `bob` : `git rm dev/.permissions` ; `carole` : `git rm rh/direction/.permissions` | `bob` : **Refusé (`non-autorise`)** ; `carole` : **Accepté** | Avec `carole` : `rh/direction/.permissions` supprimé ; `claire` voit `rh/direction/` **à partir de ce commit seulement** (aucune version antérieure) |
-| **S09** | `[ ]` | `antoine` | Super-admin | `git rm .org/admins.yaml` + push | **Refusé** : `.org/admins.yaml : format : .org/admins.yaml est obligatoire` | `HEAD` inchangé ; `.org/admins.yaml` intact |
+| **S09** | `[ ]` | `antoine` | Super-admin | `git rm .org/users.yaml` + push | **Refusé** : `.org/users.yaml : format : .org/users.yaml is required` | `HEAD` inchangé ; `.org/users.yaml` intact |
 | **S10** | `[ ]` | `antoine` | Super-admin | `git rm .org/groups/dev.yaml` (encore référencé par `dev/.permissions`) + push | **Refusé** : `format` (groupe encore utilisé) | `HEAD` inchangé |
 | **S11** | `[ ]` | `carole` vs `antoine` | Groupe non référencé `.org/groups/inutile.yaml` (préalablement créé) | `git rm .org/groups/inutile.yaml` + push | `carole` : **Refusé (`non-autorise`)** ; `antoine` : **Accepté** | Supprimé uniquement pour `antoine` |
 
@@ -218,7 +218,7 @@ Modification de fichiers existants, commits multi-fichiers, tout-ou-rien, modifi
 | **M11** | `[ ]` | `claire` | **Auto-élévation dans le même push** (`write` sur `rh/` au commit de base) | Commit 1 : ajoute `claire: admin` dans `rh/.permissions` ; Commit 2 : crée `rh/prive/.permissions` + push | **Refusé** : `rh/.permissions : non-autorise` (rôles toujours calculés sur le commit de base H) | `HEAD` inchangé |
 | **M12** | `[ ]` | `alice` | `admin` sur `dev/`, mais contenu de `.permissions` invalide ou hors format dossier | Modifie `dev/.permissions` avec : (a) YAML cassé, (b) clé inconnue `foo: bar`, (c) clé `files:` non supportée (dossiers uniquement), (d) rôle inconnu `owner`, (e) groupe inexistant `@fantome`, (f) fichier > 64 Kio | **Refusés** : `dev/.permissions : format : …` | `HEAD` inchangé ; le service reste sain (`/ready` = `200`) |
 | **M13** | `[ ]` | `bob` | Non-admin poussant un `.permissions` invalide (ordre de priorité des motifs) | Modifie `rh/.permissions` (ou crée `rh/direction/.permissions`) avec du YAML cassé + push | **Refusé** avec **`non-autorise` seul** (pas `format`, aucune fuite) | `HEAD` inchangé |
-| **M14** | `[ ]` | `carole` vs `antoine` | Modification de `.org/groups/rh.yaml` et `.org/admins.yaml` | (a) `carole` ajoute `julien` dans `.org/groups/rh.yaml` ; (b) `antoine` ajoute `julien` dans `.org/groups/rh.yaml` ; (c) `antoine` vide la liste `admins` dans `.org/admins.yaml` | (a) **Refusé (`non-autorise`)** ; (b) **Accepté** ; (c) **Refusé (`format`, au moins 1 super-admin requis)** | Seul (b) modifie l'amont |
+| **M14** | `[ ]` | `carole` vs `antoine` | Modification de `.org/groups/rh.yaml` et `.org/users.yaml` | (a) `carole` ajoute `julien` dans `.org/groups/rh.yaml` ; (b) `antoine` ajoute `julien` dans `.org/groups/rh.yaml` ; (c) `antoine` pushes a `.org/users.yaml` with no `admin: true` entry | (a) **Refusé (`non-autorise`)** ; (b) **Accepté** ; (c) **Refusé (`format`, au moins 1 super-admin requis)** | Seul (b) modifie l'amont |
 
 ---
 

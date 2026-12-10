@@ -6,7 +6,7 @@
 
 Définir l'algorithme unique qui donne le rôle effectif d'une identité sur un chemin du dépôt, dans un état des droits donné, ainsi que les règles propres au dossier `.org/`, aux fichiers `.permissions` et à l'ensemble des lecteurs d'un chemin. Lecture (capacité `vue-filtree`) et écriture (capacité `controle-push`) utilisent toutes deux cet algorithme.
 
-Termes : un « rôle » vaut `aucun`, `read` (lire), `write` (lire et modifier) ou `admin` (lire, modifier et changer les droits). Un « super-admin » est un identifiant listé dans `.org/admins.yaml`. « Hériter » veut dire qu'un dossier reçoit les droits de ses dossiers parents. L'« état des droits » d'un commit est le contenu de tous ses fichiers de droits (`.org/` et les `.permissions`). Une « opération Git » est un `git clone`, `git fetch` (ou `git pull`) ou `git push` complet, que `git` réalise en plusieurs requêtes HTTP. Le « commit de base » d'un push est la tête de `main` du dépôt amont lue au début de la requête qui reçoit les commits poussés.
+Termes : un « rôle » vaut `aucun`, `read` (lire), `write` (lire et modifier) ou `admin` (lire, modifier et changer les droits). A "super-admin" is a name whose entry in `.org/users.yaml` has `admin: true`. « Hériter » veut dire qu'un dossier reçoit les droits de ses dossiers parents. L'« état des droits » d'un commit est le contenu de tous ses fichiers de droits (`.org/` et les `.permissions`). Une « opération Git » est un `git clone`, `git fetch` (ou `git pull`) ou `git push` complet, que `git` réalise en plusieurs requêtes HTTP. Le « commit de base » d'un push est la tête de `main` du dépôt amont lue au début de la requête qui reçoit les commits poussés.
 
 Jeu de référence : celui de `tests/e2e/SCENARIOS.md`, section 2. En résumé : super-admins `antoine` et `etienne` ; `@all` intégré ; groupes `dev` = {alice, bob, prestataire}, `rh` = {carole, claire}, `rh-directors` = {carole}, `managers` = {alice, julien} ; `/.permissions` donne `@all: read` ; `company-brain/` donne `@dev: write` ; `dev/` donne `@dev: write` et `alice: admin` ; `dev/archives/` donne `bob: read` ; `rh/` donne `@all: read`, `@rh: write`, `@rh-directors: admin` ; `rh/direction/` a `inherit: false` et donne `@rh-directors: admin` ; `rh/direction/annonce-publique/` a `inherit: false` et donne `@managers: read`, `@rh-directors: admin` ; `rh/archives/confidentiel/` a `inherit: false` et donne `@rh-directors: admin` ; `users/<nom>/` a `inherit: false` et donne `<nom>: admin` ; `juridique/` a `inherit: false` et donne `@managers: read`. `zoe` est authentifiée et ne figure dans aucun fichier.
 
@@ -67,7 +67,7 @@ Une entrée `@g` SHALL désigner exactement les identifiants listés dans `membe
 - **THEN** elle obtient `read`, accordé par `@all` dans `rh/.permissions`
 
 ### Requirement: Super-admins
-Un identifiant listé dans `.org/admins.yaml` SHALL avoir le rôle `admin` sur tout chemin hors `.org/`, y compris sous un dossier en `inherit: false`, et tous les droits sur `.org/`.
+A name with `admin: true` in `.org/users.yaml` SHALL avoir le rôle `admin` sur tout chemin hors `.org/`, y compris sous un dossier en `inherit: false`, et tous les droits sur `.org/`.
 
 #### Scenario: super-admin dans un dossier coupé (A08)
 - **GIVEN** antoine n'est cité dans aucun `.permissions`
@@ -99,10 +99,10 @@ Les `grants` des `.permissions` MUST NOT s'appliquer à `.org/`. `.org/` SHALL �
 
 #### Scenario: identité sans groupe (L09)
 - **WHEN** zoe clone le jeu principal
-- **THEN** sa vue contient `.org/admins.yaml` et tous les fichiers `.org/groups/*.yaml`
+- **THEN** sa vue contient `.org/users.yaml` et tous les fichiers `.org/groups/*.yaml`
 
 ### Requirement: Dossier sans admin local
-Un dossier dont aucun `.permissions` ne donne `admin` à quiconque SHALL être accepté, y compris en `inherit: false` : les super-admins l'administrent. La présence d'au moins un super-admin MUST rester garantie par le format de `.org/admins.yaml`.
+Un dossier dont aucun `.permissions` ne donne `admin` à quiconque SHALL être accepté, y compris en `inherit: false` : les super-admins l'administrent. La présence d'au moins un super-admin MUST rester garantie par le format de `.org/users.yaml` (at least one `admin: true` entry).
 
 #### Scenario: dossier administré par les seuls super-admins
 - **GIVEN** `juridique/.permissions` contient `inherit: false` et `"@managers": read`, sans aucun `admin`

@@ -34,13 +34,13 @@ sc_L03() {
 }
 sc_L04() {
   clone antoine a; expect_rc0 "clone antoine"
-  sees a README.md .org/admins.yaml rh/direction/grille-salaires.md rh/archives/confidentiel/audit.md \
+  sees a README.md .org/users.yaml rh/direction/grille-salaires.md rh/archives/confidentiel/audit.md \
     users/alice/notes.md users/bob/notes.md juridique/statuts.md rh/direction/annonce-publique/communique.md
   check "HEAD = tête amont" test "$(git -C "$(D a)" rev-parse HEAD)" = "$BASE"
 }
 sc_L05() {
   clone alice a; expect_rc0 "clone alice"
-  sees a README.md .org/admins.yaml company-brain/SKILL.md dev/notes.md dev/choix-tech.md \
+  sees a README.md .org/users.yaml company-brain/SKILL.md dev/notes.md dev/choix-tech.md \
     dev/sous-dossier/guide.md dev/archives/2025.md rh/politique-rh.md rh/archives/2025.md \
     rh/direction/annonce-publique/communique.md users/alice/notes.md juridique/statuts.md \
     -- grille-salaires MARQUEUR-SECRET-GRILLE rh/direction/.permissions confidentiel MARQUEUR-SECRET-AUDIT \
@@ -66,7 +66,7 @@ sc_L08() {
 }
 sc_L09() {
   clone zoe z; expect_rc0 "clone zoe"
-  sees z README.md .org/admins.yaml company-brain/SKILL.md dev/notes.md rh/politique-rh.md rh/archives/2025.md \
+  sees z README.md .org/users.yaml company-brain/SKILL.md dev/notes.md rh/politique-rh.md rh/archives/2025.md \
     -- rh/direction confidentiel MARQUEUR-SECRET-GRILLE MARQUEUR-SECRET-AUDIT users/ juridique MARQUEUR-COMMUNIQUE
 }
 sc_L10() {
@@ -237,7 +237,7 @@ sc_S08() {
   local n; n="$(git -C "$(D cl)" log --format=%s -- rh/direction | tr '\n' '|')"
   if [ "$n" = "suppression rh/direction/.permissions|" ]; then ok; else ko "claire voit rh/direction avant le commit" "$n"; fi
 }
-sc_S09() { rm_push antoine a .org/admins.yaml; refused S09 ".org/admins.yaml : format : .org/admins.yaml est obligatoire"; }
+sc_S09() { rm_push antoine a .org/users.yaml; refused S09 ".org/users.yaml : format : .org/users.yaml is required"; }
 sc_S10() { rm_push antoine a .org/groups/dev.yaml; refused S10 ".org/groups/dev.yaml : format"; }
 sc_S11() {
   up_change "org: groupe inutile" "printf 'version: 1\nmembers:\n  - julien\n' > .org/groups/inutile.yaml"
@@ -358,8 +358,8 @@ sc_M14() {
   local rh=$'version: 1\nmembers:\n  - carole\n  - claire\n  - julien'
   clone carole c; put c .org/groups/rh.yaml "$rh"; commit c "M14 a"; push carole c
   refused "M14 (a) carole" ".org/groups/rh.yaml : non-autorise"
-  clone antoine a; put a .org/admins.yaml $'version: 1\nadmins: []'; commit a "M14 c"; push antoine a
-  refused "M14 (c) admins vide" ".org/admins.yaml : format"
+  clone antoine a; put a .org/users.yaml $'version: 2\nusers:\n  antoine:\n    email: antoine@externe.example'; commit a "M14 c"; push antoine a
+  refused "M14 (c) no super-admin left" ".org/users.yaml : format"
   fresh a; put a .org/groups/rh.yaml "$rh"; commit a "M14 b"; push antoine a
   accepted "M14 (b) antoine" antoine a 1 .org/groups/rh.yaml
   check "julien dans rh" up_contains .org/groups/rh.yaml julien

@@ -16,12 +16,12 @@ vue() {
   say "$who : filtre calculé par la passerelle = $(last_filter "$who")"
 }
 CACHE_DIRECTION='MARQUEUR-SECRET-GRILLE|MARQUEUR-DIRECTION-PERMS|MSG-CACHE-GRILLE|grille\.md'
-vue etienne ".org/admins.yaml .org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
+vue etienne ".org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .org/users.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
 must "etienne (super-admin) : même tête que l'amont (vue non filtrée)" "$(up_git rev-parse main)" "$(git -C "$WORK/v-etienne" rev-parse HEAD)"
-vue alice ".org/admins.yaml .org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/politique-rh.md" "$CACHE_DIRECTION"
-vue carole ".org/admins.yaml .org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
+vue alice ".org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .org/users.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/politique-rh.md" "$CACHE_DIRECTION"
+vue carole ".org/groups/dev.yaml .org/groups/employes.yaml .org/groups/rh-directors.yaml .org/groups/rh.yaml .org/users.yaml .permissions company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md rh/.permissions rh/direction/.permissions rh/direction/grille.md rh/politique-rh.md" ""
 vue bob "company-brain/.permissions company-brain/SKILL.md dev/.permissions dev/choix-tech.md" \
-  "$CACHE_DIRECTION|MARQUEUR-POLITIQUE|MARQUEUR-RH-PERMS|MARQUEUR-PERMS-RACINE|admins\.yaml"
+  "$CACHE_DIRECTION|MARQUEUR-POLITIQUE|MARQUEUR-RH-PERMS|MARQUEUR-PERMS-RACINE|users\.yaml"
 # agent-brain : la brique d'identité oidc ne rend que des personnes (identifiant sans préfixe
 # agent-) ; un agent n'obtient aucune identité. Format des agents à trancher : consigné en écart.
 ecart "agent désigné dans les droits : lit son dossier (identite, agents)" "agent-brain lit company-brain/" \

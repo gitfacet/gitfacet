@@ -214,8 +214,8 @@ La mise en service d'un dépôt SHALL suivre cet ordre : (1) un super-admin fait
 Après la mise en service, une écriture directe sur GitHub SHALL rester exceptionnelle et suivre cette procédure : un administrateur du dépôt GitHub désactive volontairement la règle de branche, fait la correction directement sur GitHub, puis réactive la règle. Ce qui est écrit pendant ce temps échappe à tous les contrôles du push ; la documentation MUST le dire, avec les moyens de GitHub pour le constater après coup (historique des versions de la règle, journal d'audit).
 
 #### Scenario: plus aucun super-admin réel
-- **GIVEN** `.org/admins.yaml` ne contient plus que `etiene`, identifiant qui n'existe pas
-- **WHEN** un administrateur du dépôt GitHub lève la règle, corrige `.org/admins.yaml` sur GitHub, puis réactive la règle
+- **GIVEN** `.org/users.yaml` no longer has any entry that a real person can sign in with as a super-admin (`admin: true` on a wrong `sub` or email)
+- **WHEN** un administrateur du dépôt GitHub lève la règle, corrige `.org/users.yaml` sur GitHub, puis réactive la règle
 - **THEN** etienne redevient super-admin à l'opération suivante, et toute écriture repasse par la passerelle
 
 #### Scenario: fichier de droits invalide à la tête

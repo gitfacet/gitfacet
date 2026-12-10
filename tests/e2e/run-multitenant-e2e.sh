@@ -178,7 +178,7 @@ seed() { # seed <dossier> <nom du dépôt> <personne> <marqueur>
   mkdir -p "$d/.org" "$d/docs" "$d/prive"
   # Administrateur distinct et dossier caché : la vue de la personne est filtrée, donc josh
   # écrit des objets à chaque clone et à chaque push (nécessaire au seuil de paquets de M09).
-  printf 'version: 1\nadmins:\n  - user_root\n' >"$d/.org/admins.yaml"
+  printf 'version: 2\nusers:\n  user_root:\n    admin: true\n    email: root@example.test\n  %s:\n    email: %s@example.test\n' "$who" "$who" >"$d/.org/users.yaml"
   printf 'version: 2\ngrants:\n  %s: write\n' "$who" >"$d/.permissions"
   printf 'version: 2\ninherit: false\ngrants:\n  user_root: admin\n' >"$d/prive/.permissions"
   printf 'Caché %s\n' "$mark" >"$d/prive/cache.md"

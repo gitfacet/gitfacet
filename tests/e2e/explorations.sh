@@ -115,7 +115,7 @@ restart_josh() { "${COMPOSE[@]}" rm -sfv josh >/dev/null 2>&1; "${COMPOSE[@]}" u
 restart_josh; mesure "petit dépôt, josh à froid :"; mesure "petit dépôt, à chaud :"
 echo "construction du dépôt gonflé (seed_bulk, ~47 Mio, 250 commits) + règles..."
 new_depot; rm -rf "$WORK/bulk"; seed_bulk "$WORK/bulk"
-write "$WORK/bulk/.org/admins.yaml" $'version: 1\nadmins:\n  - etienne'
+write "$WORK/bulk/.org/users.yaml" $'version: 2\nusers:\n  etienne:\n    admin: true\n    email: etienne@externe.example'
 write "$WORK/bulk/.permissions" $'version: 2\ngrants:\n  "etienne": admin'
 reset_tick 900; det_commit "$WORK/bulk" "règles" >/dev/null
 up_push "$WORK/bulk"

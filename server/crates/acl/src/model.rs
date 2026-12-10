@@ -52,20 +52,22 @@ pub struct PermFile {
 /// Toutes les règles d'un commit : `.org/` + chaque `**/.permissions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Acl {
+    /// Super-admins: the `.org/users.yaml` entries with `admin: true`.
     pub admins: BTreeSet<String>,
     /// Nom du groupe (sans `@`) → membres.
     pub groups: BTreeMap<String, BTreeSet<String>>,
     /// Dossier (`""` = racine, sans `/` final) → règles.
     pub perms: BTreeMap<String, PermFile>,
-    /// Annuaire `.org/users.yaml` : nom → identité chez le fournisseur. `None` si le fichier
-    /// est absent (le nom vient alors de l'email, comportement historique).
-    pub users: Option<BTreeMap<String, UserEntry>>,
+    /// Directory `.org/users.yaml` (required): name → identity at the provider.
+    pub users: BTreeMap<String, UserEntry>,
 }
 
 /// Une personne de l'annuaire `.org/users.yaml`. La clé d'identité est le couple
 /// (`iss`, `sub`) ; l'email ne sert qu'à la première liaison, tant que `sub` est absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserEntry {
+    /// Super-admin: every right everywhere, and the only one who writes `.org/`.
+    pub admin: bool,
     /// Émetteur OIDC. Absent : tout émetteur accepté par la passerelle.
     pub iss: Option<String>,
     /// Revendication `sub` chez l'émetteur.

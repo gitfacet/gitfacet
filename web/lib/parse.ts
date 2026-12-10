@@ -75,3 +75,12 @@ export function parseList(text: string, key: string): string[] {
   const value = parseDocument(text).toJS()?.[key];
   return Array.isArray(value) ? value.map(String) : [];
 }
+
+/** Super-admins of `.org/users.yaml`: the entries with `admin: true`. */
+export function parseAdmins(text: string): string[] {
+  const users = parseDocument(text).toJS()?.users;
+  if (!users || typeof users !== "object") return [];
+  return Object.entries(users as Record<string, { admin?: unknown } | null>)
+    .filter(([, e]) => e?.admin === true)
+    .map(([name]) => name);
+}

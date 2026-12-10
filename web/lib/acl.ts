@@ -131,7 +131,7 @@ export function resolve(repo: RepoModel, user: string, path: string, type: Entry
   if (repo.org.admins.includes(user)) {
     return {
       role: "admin",
-      steps: [{ kind: "superadmin", source: ".org/admins.yaml", text: `${user} is a super-admin (.org/admins.yaml)` }, ...acc.steps],
+      steps: [{ kind: "superadmin", source: ".org/users.yaml", text: `${user} is a super-admin (admin: true in .org/users.yaml)` }, ...acc.steps],
       pushMode,
       historyOnGrant,
     };

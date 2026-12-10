@@ -16,7 +16,7 @@ git (alice) ──HTTPS──▶ passerelle git-acl ──adresse épinglée @H 
                          └─ vue      : filtre josh propre à alice, historique coupé à ses octrois
 ```
 
-1. **Les droits vivent dans le dépôt.** `.org/admins.yaml` (super-admins), `.org/groups/<nom>.yaml` (groupes) et un `.permissions` par dossier (`read`, `write`, `admin` ; `inherit: false` pour fermer un dossier). `@all` désigne toute personne connectée. Format : [`format-permissions`](openspec/specs/format-permissions/spec.md).
+1. **Les droits vivent dans le dépôt.** `.org/users.yaml` (required directory of people; `admin: true` marks the super-admins), `.org/groups/<nom>.yaml` (groupes) et un `.permissions` par dossier (`read`, `write`, `admin` ; `inherit: false` pour fermer un dossier). `@all` désigne toute personne connectée. Format : [`format-permissions`](openspec/specs/format-permissions/spec.md).
 2. **Une vue par personne.** [josh-proxy](https://github.com/josh-project/josh) calcule une chaîne de commits Git valides qui ne contient que ce que la personne peut lire. La passerelle lit la tête `H` et les règles à ce même commit, puis sert la vue épinglée sur `H` : un commit qui ferme un dossier n'est jamais servi avec les anciennes règles.
 3. **Historique coupé dans le temps.** Un dossier partagé à une date n'apparaît qu'à partir de cette date ; un dossier retiré disparaît aussi de l'historique.
 4. **Une seule branche, `main`.** Pas d'autre branche ni d'étiquette servie.

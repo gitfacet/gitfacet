@@ -311,7 +311,6 @@ pub fn needs_text(path: &str) -> bool {
 fn rights_kind(path: &str) -> Option<RightsKind> {
     if let Some(rest) = path.strip_prefix(".org/") {
         return match rest {
-            "admins.yaml" => Some(RightsKind::Admins),
             "agents.yaml" => Some(RightsKind::Agents),
             "users.yaml" => Some(RightsKind::Users),
             _ => {
@@ -334,7 +333,6 @@ fn rights_kind(path: &str) -> Option<RightsKind> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RightsKind {
-    Admins,
     Agents,
     Users,
     Group(String),
@@ -752,7 +750,7 @@ fn validate_change(
     let kind = rights_kind(path);
     if !present {
         return match kind {
-            Some(RightsKind::Admins) => Err(".org/admins.yaml est obligatoire".into()),
+            Some(RightsKind::Users) => Err(format!("{USERS_PATH} is required")),
             Some(RightsKind::Group(name)) => {
                 let needle = format!("@{name}");
                 for (p, t) in rights {
@@ -797,14 +795,11 @@ fn validate_change(
     let map = yaml_map(text)?;
     match kind {
         RightsKind::Permissions => validate_permissions(&map, &groups),
-        RightsKind::Admins => validate_admins(&map),
         RightsKind::Group(name) => validate_group(&name, &map),
         RightsKind::Agents => validate_agents(&map),
-        // Contenu vérifié avec l'état complet (noms déclarés) : voir `directory_refusals`.
-        RightsKind::Users => {
-            check_keys(&map, &["version", "users"])?;
-            check_version(&map, 1)
-        }
+        // Names, subjects and emails are checked with the whole state (declared names) by
+        // `Acl::from_files`; here the shape and the super-admins.
+        RightsKind::Users => validate_users(&map),
     }
 }
 
@@ -1014,26 +1009,28 @@ fn id_list(map: &Map, key: &str, required: bool) -> Result<Vec<String>, String> 
     }
 }
 
-fn validate_admins(map: &Map) -> Result<(), String> {
-    check_keys(map, &["version", "admins"])?;
-    check_version(map, 1)?;
-    let admins = id_list(map, "admins", true)?;
-    if admins.is_empty() {
-        return Err("admins doit contenir au moins un identifiant".into());
+fn validate_users(map: &Map) -> Result<(), String> {
+    check_keys(map, &["version", "users"])?;
+    check_version(map, u64::from(crate::parse::USERS_VERSION))?;
+    let users = match get(map, "users") {
+        Some(Value::Mapping(u)) => u,
+        _ => return Err("users must be a map of name → entry".into()),
+    };
+    let mut admins = 0;
+    for (name, entry) in users {
+        let name = name.as_str().unwrap_or_default();
+        let Value::Mapping(entry) = entry else {
+            return Err(format!("entry « {name} » must be a map"));
+        };
+        // Unknown keys, names, subjects and emails: refused by `Acl::from_files`.
+        match entry.get("admin") {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => admins += 1,
+            Some(_) => return Err(format!("« {name} » : admin must be true or false")),
+        }
     }
-    let mut seen = BTreeSet::new();
-    for a in &admins {
-        if a.starts_with("agent-") {
-            return Err("un agent ne peut pas être super-admin".into());
-        }
-        if !is_person_id(a) {
-            return Err(format!(
-                "principal invalide « {a} » (minuscules uniquement)"
-            ));
-        }
-        if !seen.insert(a) {
-            return Err(format!("identifiant en double « {a} »"));
-        }
+    if admins == 0 {
+        return Err("users must contain at least one entry with admin: true".into());
     }
     Ok(())
 }
@@ -1103,7 +1100,27 @@ fn validate_agents(map: &Map) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const ADMINS: &str = "version: 1\nadmins:\n  - antoine\n  - etienne\n";
+    /// Directory of the fixture: antoine and etienne are super-admins.
+    fn users_yaml(names: &[&str]) -> String {
+        let mut out = String::from("version: 2\nusers:\n");
+        for (i, n) in names.iter().enumerate() {
+            out.push_str(&format!("  {n}:\n    sub: user_{i}\n"));
+            if matches!(*n, "antoine" | "etienne") {
+                out.push_str("    admin: true\n");
+            }
+        }
+        out
+    }
+    const NAMES: &[&str] = &[
+        "alice",
+        "antoine",
+        "bob",
+        "carole",
+        "claire",
+        "etienne",
+        "julien",
+        "prestataire",
+    ];
 
     /// Jeu de référence de tests/e2e/SCENARIOS.md (règles seules).
     fn rights() -> BTreeMap<String, String> {
@@ -1114,7 +1131,7 @@ mod tests {
             )
         };
         [
-            (".org/admins.yaml", ADMINS.to_string()),
+            (".org/users.yaml", users_yaml(NAMES)),
             (
                 ".org/groups/dev.yaml",
                 "version: 1\nmembers:\n  - alice\n  - bob\n  - prestataire\n".into(),
@@ -1292,59 +1309,81 @@ mod tests {
     }
     use Code::*;
 
-    /// Tous les noms cités par les règles du fixture (super-admins, groupes, grants).
-    fn every_name(acl: &Acl) -> BTreeSet<String> {
-        let mut n: BTreeSet<String> = acl.admins.clone();
-        n.extend(acl.groups.values().flatten().cloned());
-        for p in acl.perms.values() {
-            for s in std::iter::once(&p.folder).chain(p.files.values()) {
-                n.extend(s.grants.keys().filter(|k| !k.starts_with('@')).cloned());
-            }
-        }
-        n.retain(|x| !x.starts_with("agent-"));
-        n
-    }
-
     #[test]
     fn users_directory_is_pushable_only_when_complete() {
         let f = fx();
-        let admin = f.acl.admins.iter().next().unwrap().clone();
-        let names = every_name(&f.acl);
-        let full: String = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| format!("  {n}:\n    sub: user_{i}\n"))
-            .collect();
-        let ok = format!("version: 1\nusers:\n{full}");
+        let admin = "antoine";
+        let mut more = NAMES.to_vec();
+        more.push("zoe");
+        let ok = users_yaml(&more);
         assert_eq!(
             check(
                 &f,
-                &admin,
-                vec![commit(vec![add_text(".org/users.yaml", &ok)])]
+                admin,
+                vec![commit(vec![modify_text(".org/users.yaml", &ok)])]
             ),
             vec![]
         );
-        // Un nom cité par les règles manque : refus, la tête resterait sinon illisible (503).
-        let missing = names.iter().next().unwrap();
-        let partial = ok.replace(&format!("  {missing}:\n"), "  zz-inconnu:\n");
+        // A name cited by the rules is missing: refused, the head would be unreadable (503).
+        let partial = users_yaml(
+            &NAMES
+                .iter()
+                .copied()
+                .filter(|n| *n != "bob")
+                .collect::<Vec<_>>(),
+        );
         let r = lines(
             &f,
-            &admin,
-            vec![commit(vec![add_text(".org/users.yaml", &partial)])],
+            admin,
+            vec![commit(vec![modify_text(".org/users.yaml", &partial)])],
+        );
+        assert!(r.iter().any(|l| l.contains("\"bob\" absent")), "{r:?}");
+        // No super-admin left: refused.
+        let r = lines(
+            &f,
+            admin,
+            vec![commit(vec![modify_text(
+                ".org/users.yaml",
+                &ok.replace("    admin: true\n", ""),
+            )])],
         );
         assert!(
             r.iter()
-                .any(|l| l.contains(&format!("\"{missing}\" absent"))),
+                .any(|l| l.contains("at least one entry with admin: true")),
             "{r:?}"
         );
-        // Seul un super-admin écrit l'annuaire.
-        let other = names.iter().find(|n| !f.acl.admins.contains(*n)).unwrap();
+        // Old format: refused.
+        let r = lines(
+            &f,
+            admin,
+            vec![commit(vec![modify_text(
+                ".org/users.yaml",
+                &ok.replace("version: 2", "version: 1"),
+            )])],
+        );
+        assert!(
+            r.iter().any(|l| l.contains("version doit valoir 2")),
+            "{r:?}"
+        );
+        // Only a super-admin writes the directory.
         assert!(!check(
             &f,
-            other,
-            vec![commit(vec![add_text(".org/users.yaml", &ok)])]
+            "bob",
+            vec![commit(vec![modify_text(".org/users.yaml", &ok)])]
         )
         .is_empty());
+        // The legacy .org/admins.yaml is no longer a rights file.
+        assert_eq!(
+            lines(
+                &f,
+                admin,
+                vec![commit(vec![add_text(
+                    ".org/admins.yaml",
+                    "version: 1\nadmins:\n  - bob\n"
+                )])]
+            ),
+            vec!["git-acl: refusé : .org/admins.yaml : format : fichier non autorisé dans .org/"]
+        );
     }
 
     #[test]
@@ -1485,9 +1524,9 @@ mod tests {
             lines(
                 &f,
                 "antoine",
-                vec![commit(vec![del(".org/admins.yaml", "a")])]
+                vec![commit(vec![del(".org/users.yaml", "a")])]
             ),
-            vec!["git-acl: refusé : .org/admins.yaml : format : .org/admins.yaml est obligatoire"]
+            vec!["git-acl: refusé : .org/users.yaml : format : .org/users.yaml is required"]
         );
         assert_eq!(
             lines(&f, "antoine", vec![commit(vec![del(".org/groups/dev.yaml", "a")])]),
@@ -1564,7 +1603,11 @@ mod tests {
             check_push(&ctx, &[commit(vec![modify_text("dev/.permissions", text)])])
         };
         let msg = |text: &str| {
-            let r = push(text);
+            // An undeclared name is also refused on .org/users.yaml: only the file's own refusal.
+            let r: Vec<_> = push(text)
+                .into_iter()
+                .filter(|r| r.path == "dev/.permissions")
+                .collect();
             assert_eq!(r.len(), 1, "{text}: {r:?}");
             assert_eq!(r[0].code, Format, "{text}");
             r[0].explanation.clone()
@@ -1669,8 +1712,8 @@ mod tests {
             one(".org/groups/rh.yaml", NonAutorise)
         );
         assert_eq!(
-            lines(&f, "antoine", vec![commit(vec![modify_text(".org/admins.yaml", "version: 1\nadmins: []\n")])]),
-            vec!["git-acl: refusé : .org/admins.yaml : format : admins doit contenir au moins un identifiant"]
+            lines(&f, "antoine", vec![commit(vec![modify_text(".org/users.yaml", "version: 2\nusers: {}\n")])]),
+            vec!["git-acl: refusé : .org/users.yaml : format : users must contain at least one entry with admin: true"]
         );
         assert_eq!(
             lines(

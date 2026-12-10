@@ -2,7 +2,7 @@
 // et d'une fonction de lecture : GitHub en production, le disque dans les tests.
 import type { Entry, PermFile, RepoModel } from "./acl.ts";
 import { parentDir } from "./acl.ts";
-import { parseList, parsePermissions } from "./parse.ts";
+import { parseAdmins, parseList, parsePermissions } from "./parse.ts";
 
 export async function buildModel(entries: Entry[], read: (path: string) => Promise<string>): Promise<RepoModel> {
   const all: Entry[] = [{ path: "", type: "dir" }, ...entries.filter((e) => e.path !== "")];
@@ -10,12 +10,12 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
 
   const permPaths = files.filter((p) => p === ".permissions" || p.endsWith("/.permissions"));
   const groupPaths = files.filter((p) => /^\.org\/groups\/[^/]+\.ya?ml$/.test(p));
-  const hasAdmins = files.includes(".org/admins.yaml");
+  const hasUsers = files.includes(".org/users.yaml");
 
-  const [permTexts, groupTexts, adminsText] = await Promise.all([
+  const [permTexts, groupTexts, usersText] = await Promise.all([
     Promise.all(permPaths.map(read)),
     Promise.all(groupPaths.map(read)),
-    hasAdmins ? read(".org/admins.yaml") : Promise.resolve(""),
+    hasUsers ? read(".org/users.yaml") : Promise.resolve(""),
   ]);
 
   const perms: Record<string, PermFile> = {};
@@ -37,5 +37,5 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
     groups[p.replace(/^\.org\/groups\//, "").replace(/\.ya?ml$/, "")] = parseList(groupTexts[i], "members");
   });
 
-  return { entries: all, perms, org: { admins: parseList(adminsText, "admins"), groups } };
+  return { entries: all, perms, org: { admins: parseAdmins(usersText), groups } };
 }

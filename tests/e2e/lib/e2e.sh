@@ -173,7 +173,7 @@ reset_demo() {
 seed_e2e() {
   local d="$1"
   git init -q "$d"
-  write "$d/.org/admins.yaml" $'version: 1\nadmins:\n  - etienne'
+  write "$d/.org/users.yaml" $'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  bob:\n    email: bob@externe.example\n  carole:\n    email: carole@externe.example\n  claire:\n    email: claire@externe.example\n  etienne:\n    admin: true\n    email: etienne@externe.example'
   write "$d/.org/groups/employes.yaml" $'version: 1\nmembers:\n  - alice\n  - carole\n  - claire'
   write "$d/.org/groups/dev.yaml" $'version: 1\nmembers:\n  - alice\n  - bob'
   write "$d/.org/groups/rh.yaml" $'version: 1\nmembers:\n  - carole\n  - claire'

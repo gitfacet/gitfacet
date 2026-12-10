@@ -88,12 +88,13 @@ Avec Clerk (OIDC) : voir « Identité » plus bas ; le jeton s'obtient sur la pa
 ## Comportement
 
 - **Identité `oidc` :** le mot de passe de `Authorization: Basic` est un jeton d'identité OpenID Connect (JWT RS256). La passerelle lit `{OIDC_ISSUER}/.well-known/openid-configuration` (l'émetteur annoncé doit être identique, sinon arrêt), garde en mémoire les clés de `jwks_uri` et les recharge si un `kid` inconnu arrive (au plus toutes les 30 s). L'identité a deux champs : le nom utilisé dans les fichiers de droits (`OIDC_USER_CLAIM`) et un identifiant stable, la revendication `sub` (non vide, 255 octets au plus, sans caractère de contrôle). Contrôles : RS256 seulement, signature, `iss`, `aud` unique et attendu, `exp` (± 60 s), `iat` pas dans le futur, `nbf` (pas encore valable), durée de vie ≤ `OIDC_MAX_LIFETIME_SECS` (`3600` s / 1 h par défaut), `email` présent et `email_verified`, `hd` = `ORG_DOMAIN` s'il est présent (obligatoire avec Google), email en `@ORG_DOMAIN` si `ORG_DOMAIN` est défini, identifiant `^[a-z0-9][a-z0-9._-]*$` sans préfixe `agent-`, `org_id` si `OIDC_ORG_ID` est défini. Jeton refusé : `401` ; émetteur injoignable : `503` sans `WWW-Authenticate`, pour que `git` n'efface pas le jeton enregistré.
-- **Annuaire `.org/users.yaml` (facultatif, [ADR-011](../docs/adr/ADR-011-annuaire-identites-oidc.md)) :** relie chaque nom des règles à son identité OIDC (`iss`, `sub`), l'email ne servant qu'à une première liaison. Présent, le nom retenu est celui de l'entrée dont (`iss`, `sub`) correspond ; sinon celui de l'entrée sans `sub` dont l'email vérifié correspond (le journal donne le `sub` à ajouter) ; sinon le nom calculé, refusé en `403` s'il est déclaré pour une autre personne. Tout nom cité par les règles doit y figurer, sinon le push est refusé. Absent : le nom vient de l'email, comme avant.
+- **Directory `.org/users.yaml` (required, [ADR-011](../docs/adr/ADR-011-annuaire-identites-oidc.md), [ADR-012](../docs/adr/ADR-012-annuaire-obligatoire-super-admins.md)):** binds each name of the rules to its OIDC identity (`iss`, `sub`), the email only serving for a first link, and marks the super-admins with `admin: true` (there is no `.org/admins.yaml` any more). The name kept is the one of the entry whose (`iss`, `sub`) matches; otherwise the one of the entry without `sub` whose verified email matches (the log gives the `sub` to add); otherwise the derived name, refused with `403` if it is declared for another person. Every name cited by the rules must be declared and at least one entry must be `admin: true`, otherwise the push is refused. Without the file (or with `version: 1`), the rules are invalid and the gateway answers `503`.
 
   ```yaml
-  version: 1
+  version: 2
   users:
     etienne:
+      admin: true
       iss: https://living-terrapin-9026.clerk.accounts.dev
       sub: user_3NEw3KXA9sHcDcnpr3aBU6AQy2l
     claire:

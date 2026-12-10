@@ -177,7 +177,7 @@ Toute écriture non autorisée MUST être refusée avec le code `non-autorise` e
 
 #### Scenario: modification d'un fichier lisible et d'un fichier invisible
 - **GIVEN** la variante sans `@all` à la racine : `prestataire` écrit `company-brain/` et ne voit pas `.org/`
-- **WHEN** il pousse un commit qui modifie `company-brain/SKILL.md` et `.org/admins.yaml` (fichier existant, absent de sa vue)
+- **WHEN** il pousse un commit qui modifie `company-brain/SKILL.md` et `.org/users.yaml` (fichier existant, absent de sa vue)
 - **THEN** le push entier est refusé, avec une ligne `non-autorise` pour chacun des deux chemins
 - **AND** rien n'est écrit dans le dépôt amont
 
@@ -232,15 +232,15 @@ Deux chemins d'un même push qui ne diffèrent que par la casse ou la forme Unic
 - **THEN** le push est refusé avec le code `format` pour chacun des deux chemins, et rien n'est écrit
 
 ### Requirement: Validation des fichiers de droits modifiés
-Tout fichier de droits créé ou modifié MUST respecter la capacité `format-permissions` dans l'état produit par son commit ; sinon refus avec le code `format`. `.org/admins.yaml` MUST NOT être supprimé.
+Tout fichier de droits créé ou modifié MUST respecter la capacité `format-permissions` dans l'état produit par son commit ; sinon refus avec le code `format`. `.org/users.yaml` MUST NOT be deleted.
 
 #### Scenario: fichier au format v2 complet refusé
 - **WHEN** carole pousse un `rh/.permissions` qui contient `files:`
 - **THEN** le push est refusé avec le code `format` (capacité `format-permissions`)
 
-#### Scenario: suppression des super-admins refusée
-- **WHEN** etienne pousse la suppression de `.org/admins.yaml`
-- **THEN** le push est refusé avec le code `format` et l'explication `.org/admins.yaml est obligatoire`
+#### Scenario: deleting the directory is refused
+- **WHEN** etienne pushes the deletion of `.org/users.yaml`
+- **THEN** the push is refused with the code `format` and the explanation `.org/users.yaml is required`
 
 ### Requirement: Mêmes lecteurs pour tous les chemins d'un commit
 Les chemins modifiés par un même commit MUST avoir les mêmes lecteurs au sens de la capacité `resolution-droits`, calculés dans l'état des droits produit par ce commit ; sinon refus avec le code `lecteurs-differents` et l'explication `séparez ce commit par dossier ; pour déplacer un fichier, renommez-le seul (git mv) puis modifiez-le dans un commit suivant`. Seule exception : l'exigence « Commit fait uniquement de déplacements ». Ce contrôle protège le message de commit.

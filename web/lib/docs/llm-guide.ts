@@ -11,9 +11,9 @@ itself, in YAML files. Follow these rules exactly; anything not listed here is r
 
 ## Files that carry rules
 
-- \`.org/admins.yaml\`: super-admins (required, exactly one file).
+- \`.org/users.yaml\`: the directory of people (required): links names to login identities and
+  marks the super-admins (\`admin: true\`).
 - \`.org/groups/<name>.yaml\`: one file per group.
-- \`.org/users.yaml\`: optional directory linking names to login identities.
 - \`<folder>/.permissions\`: rules for a folder and everything below it. Any folder outside
   \`.org/\` may have one, including the repository root (\`/.permissions\`).
 - Nothing else may live under \`.org/\`. The file name must be exactly \`.permissions\` (lowercase).
@@ -31,13 +31,6 @@ grants:               # optional map of principal -> role; use {} for none
 
 Allowed keys: \`version\`, \`inherit\`, \`grants\`. Nothing else.
 
-## .org/admins.yaml
-
-\`\`\`yaml
-version: 1
-admins: [etienne, antoine]   # at least one, no duplicates
-\`\`\`
-
 ## .org/groups/<name>.yaml
 
 \`\`\`yaml
@@ -47,18 +40,23 @@ members: [carole, claire]    # optional, default empty; usernames only, no neste
 
 Group file names match \`^[a-z0-9][a-z0-9-]*$\` and must not be \`all\`.
 
-## .org/users.yaml (optional)
+## .org/users.yaml (required)
 
 \`\`\`yaml
-version: 1
+version: 2
 users:
+  etienne:
+    admin: true                       # super-admin; optional, default false
+    sub: user_1xyz
   alice:
     iss: https://issuer.example.com   # optional
     sub: user_2abc                    # sub and/or email required
     email: alice@acme.io
 \`\`\`
 
-When this file exists, every username used anywhere in \`.org/\` or in \`grants\` must be declared in it.
+Allowed entry keys: \`admin\`, \`iss\`, \`sub\`, \`email\`. At least one entry has \`admin: true\`.
+Every username used anywhere in \`.org/\` or in \`grants\` must be declared in it. The file can't be
+deleted. There is no \`.org/admins.yaml\` any more: super-admins are the \`admin: true\` entries.
 
 ## Principals (keys of grants)
 
@@ -77,7 +75,7 @@ There is no "deny" role. To take away an inherited right, use \`inherit: false\`
 
 ## How access is computed (for user U on path P)
 
-1. If U is listed in \`.org/admins.yaml\`, U is admin everywhere (even under \`inherit: false\`).
+1. If U has \`admin: true\` in \`.org/users.yaml\`, U is admin everywhere (even under \`inherit: false\`).
 2. Otherwise start at "none" and walk every folder from the root down to P's folder.
 3. At each folder that has a \`.permissions\`: if \`inherit: false\`, reset to "none"; then keep the
    strongest role among the \`grants\` entries that match U (directly, through a group, or \`@all\`).
@@ -105,6 +103,8 @@ Rights apply to whole folders. To protect a single file, move it into a subfolde
 - Prefer the smallest change. Reuse existing groups instead of listing many usernames.
 - To give a team access, prefer a group: create \`.org/groups/<team>.yaml\` (needs a super-admin)
   and grant \`"@<team>"\` in the folder.
+- A username that is not yet in \`.org/users.yaml\` must be added there in the same change
+  (needs a super-admin).
 - To make a folder private, set \`inherit: false\` and list who keeps access.
 - Explain in one or two sentences who gains or loses access, folder by folder.
 - If a request needs per-file rules, deny rules, nested groups or push approval rules, say it is

@@ -413,11 +413,23 @@ fn render_rev(items: &[Item]) -> String {
 mod tests {
     use super::*;
 
-    const ADMINS: &str = "version: 1\nadmins:\n  - etienne\n";
+    /// Directory: every name the tests cite, etienne super-admin.
+    fn users_with(admins: &[&str]) -> String {
+        let mut out = String::from("version: 2\nusers:\n");
+        for n in ["alice", "bob", "carl", "carole", "claire", "etienne"] {
+            out.push_str(&format!("  {n}:\n    email: {n}@example.test\n"));
+            if admins.contains(&n) {
+                out.push_str("    admin: true\n");
+            }
+        }
+        out
+    }
+    static USERS: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| users_with(&["etienne"]));
 
     /// État des droits à partir de (chemin, contenu) ; groupes `rh` et `dev` en texte libre.
     fn state(commit: &str, files: &[(&str, &str)]) -> RightsState {
-        let mut all: Vec<(&str, &str)> = vec![(".org/admins.yaml", ADMINS)];
+        let mut all: Vec<(&str, &str)> = vec![(".org/users.yaml", USERS.as_str())];
         all.extend_from_slice(files);
         RightsState {
             commit: commit.to_string(),
@@ -758,11 +770,11 @@ mod tests {
 
     #[test]
     fn admin_since_later_commit() {
-        let s = |n, admins: &str| RightsState {
+        let s = |n, admins: &[&str]| RightsState {
             commit: c(n),
             acl: Some(Arc::new(
                 Acl::from_files([
-                    (".org/admins.yaml", admins),
+                    (".org/users.yaml", users_with(admins).as_str()),
                     (".permissions", ROOT_ALL),
                     ("rh/direction/.permissions", DIR_CLOSED),
                     (".org/groups/rh-directors.yaml", RHD),
@@ -770,10 +782,7 @@ mod tests {
                 .unwrap(),
             )),
         };
-        let h = hist(vec![
-            s(1, "version: 1\nadmins:\n  - etienne\n"),
-            s(2, "version: 1\nadmins:\n  - etienne\n  - alice\n"),
-        ]);
+        let h = hist(vec![s(1, &["etienne"]), s(2, &["etienne", "alice"])]);
         assert_eq!(
             filter(&h, "alice"),
             nsp(&format!("<{}:exclude[::rh/direction],_:nop", c(2)))
@@ -786,7 +795,7 @@ mod tests {
         let n = 400u16;
         let mut states = Vec::new();
         let mut files: Vec<(String, String)> = vec![
-            (".org/admins.yaml".into(), ADMINS.into()),
+            (".org/users.yaml".into(), USERS.clone()),
             (
                 ".permissions".into(),
                 "version: 2\ngrants:\n  alice: read\n".into(),

@@ -19,7 +19,7 @@ git (alice) ──HTTPS──▶ passerelle ──adresse épinglée @H + filtre
                          └─ vue      : filtre propre à alice, historique coupé à ses octrois
 ```
 
-1. **Les droits vivent dans le dépôt.** `.org/admins.yaml` (super-admins),
+1. **Les droits vivent dans le dépôt.** `.org/users.yaml` (required directory of people; `admin: true` marks the super-admins),
    `.org/groups/<nom>.yaml` (groupes) et un `.permissions` par dossier (`read`, `write`,
    `admin`).
 2. **Une vue par personne.** [josh-proxy](https://github.com/josh-project/josh) calcule une
