@@ -1,25 +1,25 @@
-# ADR-006 — Suite de la revue de la PR #1 : les 8 points de « décisions à trancher »
+# ADR-006 — Follow-up of the PR #1 review: the 8 points of "open decisions"
 
-**Statut :** acceptée, 9 décembre 2026 ; points 5 et 6 encore ouverts. Clôt [`docs/archive/decisions-a-trancher.md`](../archive/decisions-a-trancher.md).
+**Status:** accepted, December 9, 2026; points 5 and 6 still open. Closes [`docs/archive/decisions-a-trancher.md`](../archive/decisions-a-trancher.md).
 
-## Contexte
+## Context
 
-La revue de la PR #1 (`d4a3976`) avait listé 8 décisions à prendre avant l'implémentation. Cette fiche donne, pour chacune, ce qui a été décidé et où c'est écrit.
+The PR #1 review (`d4a3976`) had listed 8 decisions to make before implementation. This record gives, for each one, what was decided and where it is written.
 
-## Décision, point par point
+## Decision, point by point
 
-| N° | Sujet | Décision | Où |
+| No. | Topic | Decision | Where |
 |---|---|---|---|
-| 1 | Garder `files:` dès le MVP | **Option A** : granularité dossier seule ; `files:` refusé au push (code `format`), lu pour compatibilité | [ADR-001](ADR-001-modele-acl.md), [`format-permissions`](../../openspec/specs/format-permissions/spec.md) |
-| 2 | `push_mode: pr` en Phase 1 | **Refusé** au push (code `format`), plus jamais ignoré en silence | [ADR-001](ADR-001-modele-acl.md) |
-| 3 | `inherit: false` et `history_on_grant` | **`history_on_grant` retiré** : l'historique est toujours coupé à la date de l'octroi ; la clé est refusée au push | [ADR-001](ADR-001-modele-acl.md), [`vue-filtree`](../../openspec/specs/vue-filtree/spec.md) |
-| 4 | Dossier « super-admins seulement » | **Option A** : un dossier en `inherit: false` sans admin local est accepté tant que `.org/admins.yaml` n'est pas vide (exemple `juridique/`) | [ADR-001](ADR-001-modele-acl.md), [`format-permissions`](../../openspec/specs/format-permissions/spec.md) |
-| 5 | Format des identités (identifiant ou email) | **Ouvert.** En attendant : identifiant mono-domaine `^[a-z0-9][a-z0-9._-]*$`, partie de l'email avant `@` du domaine `ORG_DOMAIN`. Les externes et le multi-domaine demanderont une nouvelle version du format | [ADR-005](ADR-005-authentification-duale.md), [`identite`](../../openspec/specs/identite/spec.md) |
-| 6 | Interface web : un conteneur ou deux services | **Ouvert**, suivi dans le ticket #11. Aucune interface web n'est dans le MVP ; la connexion passe par la CLI `gfct` | [ADR-005](ADR-005-authentification-duale.md) |
-| 7 | Doublons d'exemples et de sites | **Reporté en passe 2** : `brain/` n'existe plus ; `examples/company-repo/` reste la fixture lue par les tests de `server/crates/acl` ; le sort de `site/` et `web/` dépend du point 6 | [`architecture-modules.md`](../architecture-modules.md) |
-| 8 | Preuve technique Phase 0 | **Fait** : banc `tests/phase0/` (rejeu du push à travers `:rev`, volume d'un fetch après retrait) ; banc `tests/e2e/` sur la vraie passerelle | [`tests/phase0/`](../../tests/phase0/README.md), [`tests/e2e/`](../../tests/e2e/README.md) |
+| 1 | Keep `files:` from the MVP on | **Option A**: folder granularity only; `files:` refused at push time (`format` code), read for compatibility | [ADR-001](ADR-001-modele-acl.md), [`format-permissions`](../../openspec/specs/format-permissions/spec.md) |
+| 2 | `push_mode: pr` in Phase 1 | **Refused** at push time (`format` code), never silently ignored again | [ADR-001](ADR-001-modele-acl.md) |
+| 3 | `inherit: false` and `history_on_grant` | **`history_on_grant` removed**: history is always cut at the date of the grant; the key is refused at push time | [ADR-001](ADR-001-modele-acl.md), [`vue-filtree`](../../openspec/specs/vue-filtree/spec.md) |
+| 4 | "Super-admins only" folder | **Option A**: a folder with `inherit: false` and no local admin is accepted as long as `.org/admins.yaml` is not empty (example `juridique/`) | [ADR-001](ADR-001-modele-acl.md), [`format-permissions`](../../openspec/specs/format-permissions/spec.md) |
+| 5 | Identity format (identifier or email) | **Open.** In the meantime: single-domain identifier `^[a-z0-9][a-z0-9._-]*$`, part of the email before `@` of the `ORG_DOMAIN` domain. External people and multi-domain will require a new version of the format | [ADR-005](ADR-005-authentification-duale.md), [`identite`](../../openspec/specs/identite/spec.md) |
+| 6 | Web interface: one container or two services | **Open**, tracked in issue #11. No web interface is in the MVP; sign-in goes through the `gfct` CLI | [ADR-005](ADR-005-authentification-duale.md) |
+| 7 | Duplicate examples and sites | **Postponed to pass 2**: `brain/` no longer exists; `examples/company-repo/` remains the fixture read by the `server/crates/acl` tests; the fate of `site/` and `web/` depends on point 6 | [`architecture-modules.md`](../architecture-modules.md) |
+| 8 | Phase 0 technical proof | **Done**: `tests/phase0/` suite (push replay through `:rev`, volume of a fetch after revocation); `tests/e2e/` suite on the real gateway | [`tests/phase0/`](../../tests/phase0/README.md), [`tests/e2e/`](../../tests/e2e/README.md) |
 
-## Conséquences
+## Consequences
 
-- `docs/decisions-a-trancher.md` devient une page de renvoi vers `docs/adr/`.
-- Les points 5 et 6 gardent leur ligne dans « Questions encore ouvertes » de [`docs/adr/README.md`](README.md) jusqu'à leur propre fiche.
+- `docs/decisions-a-trancher.md` becomes a redirect page to `docs/adr/`.
+- Points 5 and 6 keep their row in "Questions still open" of [`docs/adr/README.md`](README.md) until they get their own record.

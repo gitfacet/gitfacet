@@ -1,29 +1,29 @@
-# ADR-004 — Image Docker privée, déploiement Railway, banc E2E séparé
+# ADR-004 — Private Docker image, Railway deployment, separate E2E suite
 
-**Statut :** acceptée, 9 décembre 2026. Remplace l'hypothèse « un conteneur sans serveur sur Cloud Run ou Fly » de [`docs/archive/architecture.md`](../archive/architecture.md). Point 2 remplacé pour l'image open source par [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) ; projet Railway et chaîne de la démo précisés par [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md).
+**Status:** accepted, December 9, 2026. Replaces the "a serverless container on Cloud Run or Fly" assumption of [`docs/archive/architecture.md`](../archive/architecture.md). Point 2 superseded for the open source image by [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md); Railway project and demo pipeline detailed by [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md).
 
-## Contexte
+## Context
 
-La passerelle doit tourner à côté de josh-proxy durci, devant le dépôt GitHub de l'entreprise, avec une vraie connexion d'entreprise (OIDC). Le banc E2E, lui, doit rester hermétique : pas d'OIDC réel, pas de GitHub, pas de secret. Le projet est privé : aucune image ne doit être publiée publiquement.
+The gateway must run next to hardened josh-proxy, in front of the company's GitHub repository, with a real company sign-in (OIDC). The E2E suite, on the other hand, must stay hermetic: no real OIDC, no GitHub, no secret. The project is private: no image must be published publicly.
 
-## Décision
+## Decision
 
-1. **Une image générique, assemblée depuis `dist/Dockerfile` via `dist/assemble.sh`** : passerelle compilée en mode release et josh-proxy épinglé et durci (`uploadpack.allow*SHA1InWant=false`). La même image sert partout ; seule la configuration change.
-2. **Image privée uniquement (aucun registre public).** Le workflow CD prépare un dossier distribuable autonome (`dist/release/`, contenant uniquement le code source isolé `server/` et les fichiers Docker/Railway, simulant le futur dépôt de publication privé) puis Railway construit directement cette image privée.
-3. **Railway pour le déploiement réel** : `IDENTITY_PROVIDER=oidc` avec l'application OIDC réelle (`OIDC_ISSUER`, `OIDC_AUDIENCES`, `OIDC_CLI_CLIENT_ID`… et `ORG_DOMAIN` selon le fournisseur), devant le vrai dépôt GitHub (`GITACL_REPO`, `GITACL_UPSTREAM_TOKEN`). Les secrets sont des variables de l'hôte, jamais dans le dépôt. Le déploiement attend que `/ready` réponde 200.
-4. **Banc E2E séparé** : `IDENTITY_PROVIDER=dev` devant un dépôt Git local en conteneur, construit depuis `tests/e2e/passerelle.Dockerfile` ; aucun secret, aucun accès à Railway ni à GitHub.
-5. **Chaîne CI/CD en 3 étapes** (`.github/workflows/`) :
-   - **`ci.yml`** : vérifie les tests Rust (`server/`, `cli/`), les bancs E2E (`phase0`, `idp`, `e2e-core`), l'assemblage `dist/assemble.sh` et la construction + smoke test Docker sur chaque PR et push sur `main`, sans publication ;
-   - **`cd-dist.yml`** : après réussite de `ci` sur `main`, assemble et publie le dossier autonome `dist/release/` (et l'artefact `dist-release`) après validation du build Docker ;
-   - **`cd-railway.yml`** : après réussite de `cd-dist` sur `main`, déploie uniquement `dist/release/` sur Railway (`railway up --ci --path-as-root ... dist/release`).
+1. **A generic image, assembled from `dist/Dockerfile` via `dist/assemble.sh`**: gateway built in release mode and pinned, hardened josh-proxy (`uploadpack.allow*SHA1InWant=false`). The same image is used everywhere; only the configuration changes.
+2. **Private image only (no public registry).** The CD workflow prepares a self-contained distributable folder (`dist/release/`, containing only the isolated `server/` source code and the Docker/Railway files, simulating the future private publishing repository), then Railway builds this private image directly.
+3. **Railway for the real deployment**: `IDENTITY_PROVIDER=oidc` with the real OIDC application (`OIDC_ISSUER`, `OIDC_AUDIENCES`, `OIDC_CLI_CLIENT_ID`… and `ORG_DOMAIN` depending on the provider), in front of the real GitHub repository (`GITACL_REPO`, `GITACL_UPSTREAM_TOKEN`). Secrets are host variables, never in the repository. The deployment waits for `/ready` to answer 200.
+4. **Separate E2E suite**: `IDENTITY_PROVIDER=dev` in front of a local Git repository in a container, built from `tests/e2e/passerelle.Dockerfile`; no secret, no access to Railway or GitHub.
+5. **3-stage CI/CD pipeline** (`.github/workflows/`):
+   - **`ci.yml`**: checks the Rust tests (`server/`, `cli/`), the E2E suites (`phase0`, `idp`, `e2e-core`), the `dist/assemble.sh` assembly and the Docker build + smoke test on every PR and push to `main`, without publishing;
+   - **`cd-dist.yml`**: after `ci` succeeds on `main`, assembles and publishes the self-contained `dist/release/` folder (and the `dist-release` artifact) after the Docker build is validated;
+   - **`cd-railway.yml`**: after `cd-dist` succeeds on `main`, deploys only `dist/release/` to Railway (`railway up --ci --path-as-root ... dist/release`).
 
-## Conséquences
+## Consequences
 
-- Une instance Railway ne doit jamais tourner en `dev` : la passerelle refuse déjà de démarrer en `dev` si une variable `OIDC_*` ou `ORG_DOMAIN` est présente ([ADR-005](ADR-005-authentification-duale.md)).
-- Le contenu de `dist/` et de `.github/` est maintenu à part de la documentation ; leur comportement attendu est dans [`image-deployable`](../../openspec/specs/image-deployable/spec.md) et [`banc-e2e`](../../openspec/specs/banc-e2e/spec.md).
+- A Railway instance must never run in `dev`: the gateway already refuses to start in `dev` if an `OIDC_*` or `ORG_DOMAIN` variable is present ([ADR-005](ADR-005-authentification-duale.md)).
+- The contents of `dist/` and `.github/` are maintained separately from the documentation; their expected behavior is in [`image-deployable`](../../openspec/specs/image-deployable/spec.md) and [`banc-e2e`](../../openspec/specs/banc-e2e/spec.md).
 
-## Alternatives écartées
+## Rejected alternatives
 
-- **Image publique** (Docker Hub, registre GitHub public) : exposerait un projet privé.
-- **Banc E2E sur l'instance Railway** : dépendrait du réseau et de secrets, non reproductible.
-- **Cloud Run ou Fly sans disque** : démarrage à froid coûteux pour josh (cache des dépôts), non mesuré hors poste local.
+- **Public image** (Docker Hub, public GitHub registry): would expose a private project.
+- **E2E suite on the Railway instance**: would depend on the network and on secrets, not reproducible.
+- **Cloud Run or Fly without disk**: costly cold start for josh (repository cache), not measured outside a local workstation.

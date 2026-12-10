@@ -1,40 +1,40 @@
-# Documentation de git-acl (GitFacet)
+# git-acl (GitFacet) documentation
 
 The repository membership model is defined by [ADR-013](adr/ADR-013-strict-member-directory.md).
 
-Point d'entrée de la documentation. Trois sources font foi, dans cet ordre :
+Documentation entry point. Three sources are authoritative, in this order:
 
-1. **Comportement** : spécifications canoniques [`openspec/specs/`](../openspec/specs/README.md).
-2. **Décisions et leurs raisons** : fiches [`docs/adr/`](adr/README.md).
-3. **Architecture du code** : [`architecture-modules.md`](architecture-modules.md).
+1. **Behavior**: canonical specifications [`openspec/specs/`](../openspec/specs/README.md).
+2. **Decisions and their rationale**: records in [`docs/adr/`](adr/README.md).
+3. **Code architecture**: [`architecture-modules.md`](architecture-modules.md).
 
-Tout ce qui est dans [`docs/archive/`](archive/README.md) est historique et ne fait plus foi.
+Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim in its original French) and is no longer authoritative.
 
 ## Index
 
-| Document | Contenu |
+| Document | Contents |
 |---|---|
-| [`openspec/specs/`](../openspec/specs/README.md) | 8 capacités : format des droits, calcul des droits, vue filtrée, contrôle du push, identité, CLI, image déployable, banc E2E |
-| [`adr/`](adr/README.md) | ADR-001 à ADR-006 : modèle de droits, push, modules, image et Railway, authentification, suite de la revue de la PR #1 |
-| [`architecture-modules.md`](architecture-modules.md) | Composants du dépôt, interfaces Rust des modules injectables, assemblage, plan de la passe 2 |
-| [`permissions.schema.json`](permissions.schema.json) | Schéma JSON d'un `.permissions` au format strict (pour l'aide à la saisie dans un éditeur) |
-| [`josh-filtres.html`](josh-filtres.html) | Fonctionnement des filtres josh et lecture en deux passes, en schémas |
-| [`naming.md`](naming.md) | Nom du produit (GitFacet) et concurrence |
-| [`archive/`](archive/README.md) | Anciens documents de conception, avec ce qui les remplace |
-| [`server/README.md`](../server/README.md) | Mode d'emploi de la passerelle : variables, lancement, durcissement de josh |
-| [`cli/README.md`](../cli/README.md) | Mode d'emploi de `gfct` |
-| [`tests/README.md`](../tests/README.md) | Bancs de test : Phase 0, fournisseur d'identité simulé, E2E |
-| [`tests/e2e/SCENARIOS.md`](../tests/e2e/SCENARIOS.md) | Catalogue des 72 scénarios du banc E2E |
+| [`openspec/specs/`](../openspec/specs/README.md) | 8 capabilities: permission format, permission resolution, filtered view, push control, identity, CLI, deployable image, E2E suite |
+| [`adr/`](adr/README.md) | ADR-001 to ADR-006: permission model, push, modules, image and Railway, authentication, follow-up of the PR #1 review |
+| [`architecture-modules.md`](architecture-modules.md) | Repository components, Rust interfaces of the pluggable modules, wiring, pass 2 plan |
+| [`permissions.schema.json`](permissions.schema.json) | JSON Schema of a strict-format `.permissions` (for input assistance in an editor) |
+| [`josh-filtres.html`](josh-filtres.html) | How josh filters and two-pass reading work, in diagrams |
+| [`naming.md`](naming.md) | Product name (GitFacet) and competition |
+| [`archive/`](archive/README.md) | Former design documents, with what replaces them |
+| [`server/README.md`](../server/README.md) | Gateway manual: variables, startup, josh hardening |
+| [`cli/README.md`](../cli/README.md) | `gfct` manual |
+| [`tests/README.md`](../tests/README.md) | Test suites: Phase 0, mock identity provider, E2E |
+| [`tests/e2e/SCENARIOS.md`](../tests/e2e/SCENARIOS.md) | Catalog of the 72 scenarios of the E2E suite |
 
-## État au 9 décembre 2026
+## Status as of December 9, 2026
 
-| Sujet | État |
+| Topic | Status |
 |---|---|
-| Lecture filtrée (clone, fetch, pull) | En place : deux passes sur la même tête, coupure dans le temps, seule `main` annoncée |
-| Identité | En place : `dev` (banc E2E) et `oidc` (Clerk, Google…), découverte pour la CLI |
-| CLI `gfct` | `auth login` et assistant d'identifiants en place ; `logout`, `whoami` à faire |
-| Format strict des droits | Spécifié (ADR-001) ; le parseur accepte encore l'ancien format, `@all` intégré à faire |
-| Push | Spécifié (ADR-002) ; tout push répond 403 aujourd'hui |
-| Image privée et Railway | Spécifiés (ADR-004) ; `dist/` et l'intégration continue en cours |
-| Modules injectables | Spécifiés (ADR-003) ; déplacements de code en passe 2 |
-| Interface web | Ouvert (ticket #11) |
+| Filtered read (clone, fetch, pull) | In place: two passes on the same head, cut in time, only `main` advertised |
+| Identity | In place: `dev` (E2E suite) and `oidc` (Clerk, Google…), discovery for the CLI |
+| `gfct` CLI | `auth login` and credential helper in place; `logout`, `whoami` to do |
+| Strict permission format | Specified (ADR-001); the parser still accepts the old format, built-in `@all` to do |
+| Push | Specified (ADR-002); every push answers 403 today |
+| Private image and Railway | Specified (ADR-004); `dist/` and continuous integration in progress |
+| Pluggable modules | Specified (ADR-003); code moves in pass 2 |
+| Web interface | Open (issue #11) |

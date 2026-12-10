@@ -1,54 +1,54 @@
-# ADR-011 — Annuaire des personnes : noms lisibles dans les règles, identité par (`iss`, `sub`)
+# ADR-011 — Directory of people: readable names in the rules, identity by (`iss`, `sub`)
 
-**Statut :** acceptée, 10 décembre 2026 ; points 2, 4 et 5 remplacés par [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md).
+**Status:** accepted, December 10, 2026; points 2, 4 and 5 replaced by [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md).
 
-## Contexte
+## Context
 
-Jusqu'ici, le nom d'une personne dans les règles venait de son email : `etienne@acme.test` devenait `etienne`. L'email n'est pas une clé d'identité sûre :
+Until now, a person's name in the rules came from their email: `etienne@acme.test` became `etienne`. The email is not a safe identity key:
 
-- il change (changement de nom, de domaine) et une adresse quittée peut être réattribuée à quelqu'un d'autre, qui hériterait alors des droits ;
-- sans `ORG_DOMAIN`, `etienne@acme.test` et `etienne@gmail.com` donnent le même nom.
+- it changes (change of name, of domain) and an abandoned address can be reassigned to someone else, who would then inherit the permissions;
+- without `ORG_DOMAIN`, `etienne@acme.test` and `etienne@gmail.com` give the same name.
 
-OpenID Connect garantit au contraire une revendication `sub` dans chaque jeton d'identité : unique chez l'émetteur et jamais réattribuée. La vraie clé est le couple (`iss`, `sub`) : le même compte a un autre `sub` chez un autre émetteur (instance Clerk de développement ou de production, Google…). Certains fournisseurs rendent même un `sub` différent par client OAuth (« identifiants par paire ») ; Clerk et Google non.
+OpenID Connect, on the contrary, guarantees a `sub` claim in every identity token: unique at the issuer and never reassigned. The real key is the (`iss`, `sub`) pair: the same account has another `sub` at another issuer (Clerk development or production instance, Google…). Some providers even return a different `sub` per OAuth client ("pairwise identifiers"); Clerk and Google do not.
 
-Mettre des `sub` bruts dans les `.permissions` (`"user_3NEw…": admin`) les rendrait illisibles et impossibles à relire dans une demande de fusion, et une faute de frappe y passerait inaperçue.
+Putting raw `sub` values in the `.permissions` (`"user_3NEw…": admin`) would make them unreadable and impossible to review in a pull request, and a typo there would go unnoticed.
 
 > **Update (ADR-012):** the directory is now required, in `version: 2`, and also names the super-admins (`admin: true`); `.org/admins.yaml` is gone. Points 2, 4 and 5 below are replaced.
 
-## Décision
+## Decision
 
-1. **Les règles gardent des noms lisibles** (`etienne`, `@dev`).
-2. **Un annuaire facultatif, `.org/users.yaml`, relie chaque nom à son identité** :
+1. **Rules keep readable names** (`etienne`, `@dev`).
+2. **An optional directory, `.org/users.yaml`, links each name to its identity**:
 
    ```yaml
    version: 1
    users:
      etienne:
-       iss: https://clerk.gitfacet.com     # facultatif : absent, tout émetteur de la passerelle
+       iss: https://clerk.gitfacet.com     # optional: absent, any issuer of the gateway
        sub: user_3NEw3KXA9sHcDcnpr3aBU6AQy2l
-       email: etienne@acme.test            # sert seulement tant que sub est absent
+       email: etienne@acme.test            # only used as long as sub is absent
    ```
 
-3. **La passerelle retient le nom ainsi** (annuaire de la dernière tête vue) : (`iss`, `sub`) déclaré → ce nom ; sinon entrée sans `sub` dont l'email vaut l'email vérifié → ce nom, avec une ligne de journal donnant le `sub` à ajouter (liaison en attente) ; sinon le nom calculé par le fournisseur. Si ce nom calculé est déclaré pour une autre personne : **403**, jamais ses droits.
-4. **Avec un annuaire, tout nom cité par les règles doit y figurer** (super-admins, groupes, `grants`), les `agent-…` exceptés. L'erreur est refusée au push : une faute de frappe ne crée jamais un nom libre que n'importe quel compte pourrait prendre.
-5. **Sans annuaire, rien ne change** : le nom vient de l'email comme avant. Le fournisseur `dev` (banc E2E) n'a pas d'émetteur : son nom est pris tel quel.
+3. **The gateway picks the name as follows** (directory of the latest head seen): declared (`iss`, `sub`) → that name; otherwise an entry without `sub` whose email equals the verified email → that name, with a log line giving the `sub` to add (pending link); otherwise the name computed by the provider. If that computed name is declared for another person: **403**, never their permissions.
+4. **With a directory, every name cited by the rules must be in it** (super-admins, groups, `grants`), except `agent-…`. The error is refused at push time: a typo never creates a free name that any account could take.
+5. **Without a directory, nothing changes**: the name comes from the email as before. The `dev` provider (E2E suite) has no issuer: its name is taken as is.
 
-## Conséquences
+## Consequences
 
-- La brique d'identité rend désormais `issuer` et l'email vérifié en plus de `person` et `external_subject`.
-- Changer de fournisseur d'identité (Clerk de développement vers production, ou vers Google) revient à mettre à jour `iss` et `sub` dans l'annuaire ; les règles ne bougent pas.
-- La première liaison se fait par l'email vérifié (entrée sans `sub`) ou à la main ; ensuite seul le `sub` compte. Le journal de la passerelle donne le `sub` à recopier.
-- Le nom est lu une fois par requête, sur la dernière tête vue (ou lue chez josh si aucune ne l'est encore) : une modification de l'annuaire s'applique dès la requête suivante.
-- Côté SaaS, l'appartenance aux espaces de travail utilise déjà le `sub` Clerk (`ClerkSaasResolver`) : l'annuaire aligne les règles des dépôts sur la même clé.
+- The identity building block now returns `issuer` and the verified email in addition to `person` and `external_subject`.
+- Changing identity provider (Clerk development to production, or to Google) amounts to updating `iss` and `sub` in the directory; the rules do not move.
+- The first link is made through the verified email (entry without `sub`) or by hand; afterwards only the `sub` counts. The gateway log gives the `sub` to copy.
+- The name is read once per request, on the latest head seen (or read from josh if none is yet): a change to the directory applies from the next request.
+- On the SaaS side, workspace membership already uses the Clerk `sub` (`ClerkSaasResolver`): the directory aligns the repository rules on the same key.
 
-## Alternatives écartées
+## Rejected alternatives
 
-- **`sub` bruts dans les `.permissions`** : illisibles, impossibles à relire, faute de frappe silencieuse.
-- **Email complet comme nom** : lisible mais réattribuable, et faux dès qu'une personne change d'adresse.
-- **Liaison automatique écrite par la passerelle** : la passerelle n'écrit jamais dans le dépôt des règles ; la liaison reste une modification relue par un super-admin.
+- **Raw `sub` values in the `.permissions`**: unreadable, impossible to review, silent typo.
+- **Full email as the name**: readable but reassignable, and wrong as soon as a person changes address.
+- **Automatic link written by the gateway**: the gateway never writes into the rules repository; the link remains a change reviewed by a super-admin.
 
-## Références
+## References
 
-- OpenID Connect Core 1.0, §2 (revendication `sub`) et §8 (identifiants par paire)
+- OpenID Connect Core 1.0, §2 (`sub` claim) and §8 (pairwise identifiers)
 - [`format-permissions`](../../openspec/specs/format-permissions/spec.md), [`identite`](../../openspec/specs/identite/spec.md)
-- [ADR-001](ADR-001-modele-acl.md), [ADR-005](ADR-005-authentification-duale.md), [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) (O1 : format des identités en SaaS)
+- [ADR-001](ADR-001-modele-acl.md), [ADR-005](ADR-005-authentification-duale.md), [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) (O1: format of identities in SaaS)

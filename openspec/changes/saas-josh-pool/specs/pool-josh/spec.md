@@ -1,71 +1,71 @@
 ## ADDED Requirements
 
-Termes : un « espace de travail » est l'unité de facturation du SaaS, qui regroupe les dépôts d'une organisation Clerk ; son identifiant est donné par le plan de contrôle `web`. La « réserve de josh » est l'ensemble des processus josh-proxy que la passerelle SaaS lance elle-même, un par espace de travail actif. Un « bail » est l'autorisation, tenue pendant une opération Git, d'utiliser le josh-proxy d'un espace de travail.
+Terms: a "workspace" is the SaaS billing unit, which groups the repositories of a Clerk organization; its identifier is given by the `web` control plane. The "josh pool" is the set of josh-proxy processes that the SaaS gateway launches itself, one per active workspace. A "lease" is the authorization, held during a Git operation, to use the josh-proxy of a workspace.
 
-### Requirement: Un josh-proxy par espace de travail actif
-La passerelle SaaS MUST lancer elle-même un josh-proxy par espace de travail actif, au premier bail seulement, avec son propre dossier `<JOSH_POOL_CACHE_DIR>/<identifiant>` (mode 0700). Deux baux simultanés pour un même espace de travail SHALL ne provoquer qu'un seul lancement. Un identifiant d'espace de travail non conforme à `^[a-z0-9][a-z0-9-]{0,63}$` MUST être refusé sans rien lancer.
+### Requirement: One josh-proxy per active workspace
+The SaaS gateway MUST itself launch one josh-proxy per active workspace, on the first lease only, with its own folder `<JOSH_POOL_CACHE_DIR>/<identifier>` (mode 0700). Two simultaneous leases for the same workspace SHALL cause only one launch. A workspace identifier not matching `^[a-z0-9][a-z0-9-]{0,63}$` MUST be refused without launching anything.
 
-#### Scenario: premier bail
-- **GIVEN** aucun josh-proxy ne tourne
-- **WHEN** alice clone le dépôt de l'espace de travail A
-- **THEN** un seul josh-proxy démarre, avec le dossier de A, et le clone réussit
+#### Scenario: first lease
+- **GIVEN** no josh-proxy is running
+- **WHEN** alice clones the repository of workspace A
+- **THEN** a single josh-proxy starts, with A's folder, and the clone succeeds
 
-#### Scenario: chemins piégés (M04)
-- **WHEN** alice demande des chemins contenant `@`, `:`, `~`, `%2e%2e`, `..` ou trois segments
-- **THEN** chaque réponse est 404, le plan de contrôle ne reçoit aucun appel et aucun josh-proxy ne démarre
+#### Scenario: booby-trapped paths (M04)
+- **WHEN** alice requests paths containing `@`, `:`, `~`, `%2e%2e`, `..` or three segments
+- **THEN** each answer is 404, the control plane receives no call and no josh-proxy starts
 
-### Requirement: Lancement durci
-Chaque josh-proxy MUST être lancé par `<JOSH_PROXY_BIN> --local <dossier> --remote <JOSH_REMOTE> --port <port> --gc --require-auth`, dans son propre groupe de processus, avec un environnement vidé puis reconstruit : `PATH`, `HOME`, `RUST_LOG`, et les réglages Git `uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant`, `uploadpack.allowTipSHA1InWant` à `false`, `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`. Aucune variable secrète MUST NOT lui être transmise. Le durcissement SHALL être vérifié par la passerelle à la première utilisation de chaque processus.
+### Requirement: Hardened launch
+Each josh-proxy MUST be launched with `<JOSH_PROXY_BIN> --local <folder> --remote <JOSH_REMOTE> --port <port> --gc --require-auth`, in its own process group, with an environment cleared then rebuilt: `PATH`, `HOME`, `RUST_LOG`, and the Git settings `uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant`, `uploadpack.allowTipSHA1InWant` set to `false`, `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`. No secret variable MUST NOT be passed to it. The hardening SHALL be checked by the gateway on the first use of each process.
 
-#### Scenario: environnement d'un josh-proxy
-- **GIVEN** la passerelle a reçu `INTERNAL_API_SECRET` et des variables OIDC
-- **WHEN** elle lance un josh-proxy
-- **THEN** l'environnement du processus ne contient que `PATH`, `HOME`, `RUST_LOG` et les réglages `GIT_CONFIG_*`, et aucun secret
+#### Scenario: environment of a josh-proxy
+- **GIVEN** the gateway has received `INTERNAL_API_SECRET` and OIDC variables
+- **WHEN** it launches a josh-proxy
+- **THEN** the process environment only contains `PATH`, `HOME`, `RUST_LOG` and the `GIT_CONFIG_*` settings, and no secret
 
-### Requirement: Ports en rotation
-Chaque lancement MUST prendre le port libre suivant de la plage de 64 ports qui commence à `JOSH_POOL_BASE_PORT`, en tournant, et jamais le port d'un josh-proxy connu de la réserve. Un port est libre si personne n'y écoute et si une écoute sans réutilisation d'adresse y est possible (le port d'un josh arrêté reste pris une minute environ). Si aucun port de la plage n'est libre, la passerelle MUST écrire une `ALERTE` et mettre l'emplacement de côté 60 s.
+### Requirement: Rotating ports
+Each launch MUST take the next free port of the range of 64 ports starting at `JOSH_POOL_BASE_PORT`, in rotation, and never the port of a josh-proxy known to the pool. A port is free if nobody listens on it and if listening without address reuse is possible there (the port of a stopped josh stays taken for about a minute). If no port of the range is free, the gateway MUST write an `ALERTE` and set the slot aside for 60 s.
 
-#### Scenario: reprise immédiate d'un emplacement
-- **GIVEN** `JOSH_POOL_MAX_WORKERS=1` et le josh-proxy de A vient de servir un clone
-- **WHEN** bob clone B, puis alice clone A
-- **THEN** les trois clones réussissent, chacun sur un port différent du précédent
+#### Scenario: immediate takeover of a slot
+- **GIVEN** `JOSH_POOL_MAX_WORKERS=1` and A's josh-proxy has just served a clone
+- **WHEN** bob clones B, then alice clones A
+- **THEN** the three clones succeed, each on a port different from the previous one
 
-### Requirement: Nombre maximal de processus
-Au plus `JOSH_POOL_MAX_WORKERS` josh-proxy MUST tourner en même temps (1 à 64, défaut 1, 4 dans l'image SaaS). Sans emplacement libre, la passerelle SHALL arrêter le josh-proxy sans bail en cours le plus anciennement utilisé et reprendre son emplacement. Si tous ont un bail, elle SHALL attendre une libération pendant `JOSH_POOL_ACQUIRE_TIMEOUT_SECS` (défaut 20), puis répondre 503 avec `Retry-After: 5`.
+### Requirement: Maximum number of processes
+At most `JOSH_POOL_MAX_WORKERS` josh-proxy MUST run at the same time (1 to 64, default 1, 4 in the SaaS image). Without a free slot, the gateway SHALL stop the least recently used josh-proxy without an ongoing lease and take its slot. If all have a lease, it SHALL wait for one to be released for `JOSH_POOL_ACQUIRE_TIMEOUT_SECS` (default 20), then answer 503 with `Retry-After: 5`.
 
-#### Scenario: un seul emplacement (M08)
+#### Scenario: a single slot (M08)
 - **GIVEN** `JOSH_POOL_MAX_WORKERS=1`
-- **WHEN** on enchaîne des opérations sur A, puis B, puis A
-- **THEN** les trois réussissent et jamais plus d'un josh-proxy ne tourne
+- **WHEN** operations are chained on A, then B, then A
+- **THEN** all three succeed and never more than one josh-proxy runs
 
-### Requirement: Arrêt sur inactivité
-Un josh-proxy sans bail depuis `JOSH_POOL_IDLE_SECS` (défaut 600) MUST être arrêté : signal d'arrêt à son groupe, puis arrêt forcé après `JOSH_POOL_STOP_GRACE_SECS`. Un josh-proxy qui a un bail MUST NOT être arrêté. Son dossier SHALL rester sur disque, et ses processus fils SHALL être ramassés (aucun processus zombie).
+### Requirement: Stop on inactivity
+A josh-proxy without a lease for `JOSH_POOL_IDLE_SECS` (default 600) MUST be stopped: stop signal to its group, then forced stop after `JOSH_POOL_STOP_GRACE_SECS`. A josh-proxy that has a lease MUST NOT be stopped. Its folder SHALL stay on disk, and its child processes SHALL be reaped (no zombie process).
 
-#### Scenario: inactivité (M07)
+#### Scenario: inactivity (M07)
 - **GIVEN** `JOSH_POOL_IDLE_SECS=3`
-- **WHEN** alice clone A, puis on attend 6 s, puis elle clone A de nouveau
-- **THEN** aucun josh-proxy ni processus zombie ne reste après l'attente, le dossier de A existe toujours et le second clone réussit
+- **WHEN** alice clones A, then 6 s pass, then she clones A again
+- **THEN** no josh-proxy or zombie process remains after the wait, A's folder still exists and the second clone succeeds
 
-### Requirement: Nettoyage du disque
-Toutes les 60 s, la passerelle MUST mesurer l'occupation du volume qui porte `JOSH_POOL_CACHE_DIR`. Au-dessus de `JOSH_POOL_DISK_HIGH_PCT` (défaut 80), elle SHALL supprimer les dossiers d'espaces de travail du plus anciennement utilisé au plus récent (date de `.gitfacet-last-used`), en ignorant ceux qui ont un bail, jusqu'à repasser sous `JOSH_POOL_DISK_LOW_PCT` (défaut 60). Chaque dossier est d'abord renommé en `.trash-<id>-<horodatage>` sous exclusivité, puis supprimé en tâche de fond. Au-dessus de `JOSH_POOL_DISK_CRITICAL_PCT` (défaut 95), toute demande pour un espace de travail sans dossier MUST recevoir 503 et une `ALERTE` SHALL être écrite. Au démarrage, les dossiers `.trash-*` MUST être supprimés.
+### Requirement: Disk cleanup
+Every 60 s, the gateway MUST measure the usage of the volume that holds `JOSH_POOL_CACHE_DIR`. Above `JOSH_POOL_DISK_HIGH_PCT` (default 80), it SHALL delete workspace folders from the least recently used to the most recent (date of `.gitfacet-last-used`), skipping those that have a lease, until it goes back below `JOSH_POOL_DISK_LOW_PCT` (default 60). Each folder is first renamed to `.trash-<id>-<timestamp>` under exclusivity, then deleted in the background. Above `JOSH_POOL_DISK_CRITICAL_PCT` (default 95), any request for a workspace without a folder MUST receive 503 and an `ALERTE` SHALL be written. At startup, the `.trash-*` folders MUST be deleted.
 
-#### Scenario: disque au seuil critique
-- **GIVEN** le volume est occupé à 96 % et l'espace de travail C n'a pas de dossier
-- **WHEN** une personne de C clone
-- **THEN** la réponse est 503, une ligne `ALERTE` est écrite, et les espaces de travail qui ont déjà un dossier restent servis
+#### Scenario: disk at the critical threshold
+- **GIVEN** the volume is 96% full and workspace C has no folder
+- **WHEN** a person from C clones
+- **THEN** the answer is 503, an `ALERTE` line is written, and the workspaces that already have a folder stay served
 
-### Requirement: Entretien des paquets par espace de travail
-Chaque bail MUST passer par `PackMaintenance` pour son espace de travail : le regroupement des paquets d'un espace de travail SHALL ne bloquer ni ne toucher aucun autre espace de travail.
+### Requirement: Pack maintenance per workspace
+Each lease MUST go through `PackMaintenance` for its workspace: repacking one workspace SHALL neither block nor touch any other workspace.
 
-#### Scenario: regroupement isolé (M09)
-- **GIVEN** `JOSH_POOL_MAX_WORKERS=2` et `GITACL_REPACK_SOFT_PACKS=6`
-- **WHEN** alice remplit A jusqu'au seuil pendant que bob clone B en boucle
-- **THEN** un regroupement est journalisé pour A seulement, le nombre de paquets de A baisse, aucune opération de B n'échoue ni n'attend, et les fichiers de paquet de B ne sont pas touchés
+#### Scenario: isolated repack (M09)
+- **GIVEN** `JOSH_POOL_MAX_WORKERS=2` and `GITACL_REPACK_SOFT_PACKS=6`
+- **WHEN** alice fills A up to the threshold while bob clones B in a loop
+- **THEN** a repack is logged for A only, the number of packs of A goes down, no operation on B fails or waits, and B's pack files are not touched
 
-### Requirement: Disponibilité de la réserve
-La réserve SHALL être prête si son dossier racine est accessible en écriture, si `JOSH_PROXY_BIN` est exécutable et si l'occupation du disque est sous le seuil critique. Aucun josh-proxy n'a besoin de tourner pour que `/ready` réponde 200.
+### Requirement: Pool availability
+The pool SHALL be ready if its root folder is writable, if `JOSH_PROXY_BIN` is executable and if disk usage is below the critical threshold. No josh-proxy needs to be running for `/ready` to answer 200.
 
-#### Scenario: binaire absent
-- **GIVEN** `JOSH_PROXY_BIN` désigne un fichier absent
-- **WHEN** on appelle `/ready`
-- **THEN** la réponse est 503
+#### Scenario: absent binary
+- **GIVEN** `JOSH_PROXY_BIN` designates an absent file
+- **WHEN** `/ready` is called
+- **THEN** the answer is 503

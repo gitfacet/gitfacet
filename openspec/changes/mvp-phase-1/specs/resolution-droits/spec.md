@@ -1,154 +1,154 @@
 ## Purpose
 
-Définir l'algorithme unique qui donne le rôle effectif d'une identité (personne ou agent) sur un chemin du dépôt, dans un état des droits donné, ainsi que les règles propres au dossier `.org/`, aux fichiers `.permissions` et à l'ensemble des lecteurs d'un chemin. Lecture (capacité `vue-filtree`) et écriture (capacité `controle-push`) utilisent toutes deux cet algorithme.
+Define the single algorithm that gives the effective role of an identity (person or agent) on a path of the repository, in a given permissions state, as well as the rules specific to the `.org/` folder, to the `.permissions` files and to the set of readers of a path. Reading (`vue-filtree` capability) and writing (`controle-push` capability) both use this algorithm.
 
-Termes : un « rôle » vaut `aucun`, `read` (lire), `write` (lire et modifier) ou `admin` (lire, modifier et changer les droits). Un « super-admin » est un identifiant listé dans `.org/admins.yaml`. « Hériter » veut dire qu'un dossier reçoit les droits de ses dossiers parents. L'« état des droits » d'un commit est le contenu de tous ses fichiers de droits (`.org/` et les `.permissions`). Une « opération Git » est un `git clone`, `git fetch` (ou `git pull`) ou `git push` complet, que `git` réalise en plusieurs requêtes HTTP (par exemple l'annonce des références, puis la demande ou l'envoi des objets). Le « commit de base » d'un push est la tête de `main` du dépôt amont (le dépôt GitHub qui fait foi) lue au début de la requête qui reçoit les commits poussés.
+Terms: a "role" is `none`, `read` (read), `write` (read and modify) or `admin` (read, modify and change permissions). A "super-admin" is an identifier listed in `.org/admins.yaml`. "Inherit" means that a folder receives the permissions of its parent folders. The "permissions state" of a commit is the content of all its permission files (`.org/` and the `.permissions`). A "Git operation" is a complete `git clone`, `git fetch` (or `git pull`) or `git push`, which `git` performs in several HTTP requests (for example the reference advertisement, then the request or the sending of the objects). The "base commit" of a push is the head of `main` of the upstream repository (the GitHub repository that is authoritative) read at the start of the request that receives the pushed commits.
 
-Jeu de référence des scénarios : `brain/` migré au format MVP, décrit en entier dans `design.md` (section « Format des fichiers : exemples complets »). En résumé : super-admins `antoine` et `etienne` ; groupes `dev` = {alice, bob}, `rh` = {carole, claire}, `rh-directors` = {carole}, `managers` = {alice, julien} ; agent `agent-brain` ; `/.permissions` donne `@all: read` ; `company-brain/` donne `@dev: write` et `agent-brain: read` ; `dev/` donne `@dev: write` et `alice: admin` ; `rh/` donne `@all: read`, `@rh: write`, `@rh-directors: admin` ; `rh/direction/` (qui contient `grille-salaires.md`) a `inherit: false` et donne `@rh-directors: admin`. Zoé (`zoe`) est une employée du domaine qui ne figure dans aucun fichier.
+Reference set of the scenarios: `brain/` migrated to the MVP format, fully described in `design.md` (section "File format: complete examples"). In short: super-admins `antoine` and `etienne`; groups `dev` = {alice, bob}, `rh` = {carole, claire}, `rh-directors` = {carole}, `managers` = {alice, julien}; agent `agent-brain`; `/.permissions` gives `@all: read`; `company-brain/` gives `@dev: write` and `agent-brain: read`; `dev/` gives `@dev: write` and `alice: admin`; `rh/` gives `@all: read`, `@rh: write`, `@rh-directors: admin`; `rh/direction/` (which contains `grille-salaires.md`) has `inherit: false` and gives `@rh-directors: admin`. Zoé (`zoe`) is an employee of the domain who appears in no file.
 
 ## ADDED Requirements
 
-### Requirement: Algorithme de résolution
-Le rôle de l'identité U sur le chemin P dans un état des droits SHALL être calculé ainsi : si U est super-admin, `admin` ; sinon, avec D = P si P est un dossier, ou le dossier qui contient P, partir de `aucun` et parcourir chaque dossier de la racine jusqu'à D : s'il contient un `.permissions`, remettre à `aucun` quand `inherit` vaut `false`, puis garder le maximum avec les entrées de `grants` qui désignent U.
+### Requirement: Resolution algorithm
+The role of identity U on path P in a permissions state SHALL be computed as follows: if U is a super-admin, `admin`; otherwise, with D = P if P is a folder, or the folder that contains P, start from `none` and walk each folder from the root down to D: if it contains a `.permissions`, reset to `none` when `inherit` is `false`, then keep the maximum with the `grants` entries that designate U.
 
-#### Scenario: rôles des personnes de brain sur les dossiers
-- **GIVEN** `brain/` migré, à la tête de `main`
-- **WHEN** la passerelle calcule les rôles
-- **THEN** elle obtient : bob → `read` sur `rh/politique-rh.md`, `write` sur `dev/choix-tech.md`, `aucun` sur `rh/direction/grille-salaires.md`
-- **AND** claire → `write` sur `rh/`, `aucun` sur `rh/direction/` ; carole → `admin` sur `rh/` et sur `rh/direction/`
-- **AND** alice → `admin` sur `dev/`, `write` sur `company-brain/`, `read` sur `rh/` ; julien et zoé → `read` partout sauf `aucun` sur `rh/direction/`
+#### Scenario: roles of the brain people on the folders
+- **GIVEN** `brain/` migrated, at the head of `main`
+- **WHEN** the gateway computes the roles
+- **THEN** it obtains: bob → `read` on `rh/politique-rh.md`, `write` on `dev/choix-tech.md`, `none` on `rh/direction/grille-salaires.md`
+- **AND** claire → `write` on `rh/`, `none` on `rh/direction/`; carole → `admin` on `rh/` and on `rh/direction/`
+- **AND** alice → `admin` on `dev/`, `write` on `company-brain/`, `read` on `rh/`; julien and zoé → `read` everywhere except `none` on `rh/direction/`
 
-#### Scenario: chemin d'un dossier qui n'existe pas encore
-- **GIVEN** le dossier `dev/notes/` n'existe pas
-- **WHEN** la passerelle calcule le rôle de bob sur `dev/notes/idee.md`
-- **THEN** elle obtient `write`, hérité de `dev/.permissions`
+#### Scenario: path of a folder that does not exist yet
+- **GIVEN** the folder `dev/notes/` does not exist
+- **WHEN** the gateway computes bob's role on `dev/notes/idee.md`
+- **THEN** it obtains `write`, inherited from `dev/.permissions`
 
-### Requirement: Ordre des rôles et rôle le plus fort
-Les rôles SHALL être ordonnés `aucun` < `read` < `write` < `admin`, chaque rôle comprenant les droits des rôles inférieurs. Quand plusieurs entrées désignent la même identité, au même niveau ou à des niveaux différents, le rôle le plus fort MUST l'emporter. Un niveau plus profond ne peut jamais réduire un rôle, sauf par `inherit: false`.
+### Requirement: Role order and strongest role
+Roles SHALL be ordered `none` < `read` < `write` < `admin`, each role including the rights of the lower roles. When several entries designate the same identity, at the same level or at different levels, the strongest role MUST win. A deeper level can never reduce a role, except through `inherit: false`.
 
-#### Scenario: plusieurs entrées au même niveau
-- **GIVEN** `rh/.permissions` donne `@all: read` et `@rh: write`
-- **WHEN** la passerelle calcule le rôle de claire, membre de `rh`, sur `rh/politique-rh.md`
-- **THEN** elle obtient `write`
+#### Scenario: several entries at the same level
+- **GIVEN** `rh/.permissions` gives `@all: read` and `@rh: write`
+- **WHEN** the gateway computes the role of claire, member of `rh`, on `rh/politique-rh.md`
+- **THEN** it obtains `write`
 
-#### Scenario: un read plus profond ne retire pas un write
-- **GIVEN** un fichier `dev/archives/.permissions` qui donne `bob: read`, sans `inherit: false`
-- **WHEN** la passerelle calcule le rôle de bob sur `dev/archives/2025.md`
-- **THEN** elle obtient `write`, hérité de `dev/.permissions`
+#### Scenario: a deeper read does not remove a write
+- **GIVEN** a file `dev/archives/.permissions` that gives `bob: read`, without `inherit: false`
+- **WHEN** the gateway computes bob's role on `dev/archives/2025.md`
+- **THEN** it obtains `write`, inherited from `dev/.permissions`
 
-### Requirement: Aucun accès par défaut
-Une identité qu'aucune entrée de `grants` ne désigne et qui n'est pas super-admin MUST avoir le rôle `aucun`. Un dépôt sans aucun `.permissions` ne donne donc accès qu'aux super-admins et, pour les humains, à `.org/`.
+### Requirement: No access by default
+An identity that no `grants` entry designates and that is not a super-admin MUST have the role `none`. A repository without any `.permissions` therefore only gives access to the super-admins and, for humans, to `.org/`.
 
-#### Scenario: agent sans droit
-- **GIVEN** un agent `agent-ci` déclaré dans `.org/agents.yaml` et cité dans aucun `grants`
-- **WHEN** la passerelle calcule son rôle sur `company-brain/SKILL.md`
-- **THEN** elle obtient `aucun`
+#### Scenario: agent without rights
+- **GIVEN** an agent `agent-ci` declared in `.org/agents.yaml` and cited in no `grants`
+- **WHEN** the gateway computes its role on `company-brain/SKILL.md`
+- **THEN** it obtains `none`
 
-### Requirement: Coupure de l'héritage
-Quand un `.permissions` contient `inherit: false`, les rôles hérités des dossiers parents MUST être ignorés pour ce dossier et ses sous-dossiers ; seuls ses propres `grants`, ceux de ses sous-dossiers et les super-admins s'appliquent. Modifier le `.permissions` d'un parent ne lève jamais cette coupure.
+### Requirement: Inheritance cut
+When a `.permissions` contains `inherit: false`, the roles inherited from parent folders MUST be ignored for that folder and its subfolders; only its own `grants`, those of its subfolders and the super-admins apply. Modifying a parent's `.permissions` never lifts this cut.
 
-#### Scenario: dossier de la direction RH
-- **GIVEN** `rh/direction/.permissions` contient `inherit: false` et `"@rh-directors": admin`
-- **WHEN** la passerelle calcule le rôle de claire, membre de `rh` (`write` sur `rh/`), sur `rh/direction/grille-salaires.md`
-- **THEN** elle obtient `aucun`
+#### Scenario: HR management folder
+- **GIVEN** `rh/direction/.permissions` contains `inherit: false` and `"@rh-directors": admin`
+- **WHEN** the gateway computes the role of claire, member of `rh` (`write` on `rh/`), on `rh/direction/grille-salaires.md`
+- **THEN** it obtains `none`
 
-#### Scenario: élargissement du parent sans effet
-- **GIVEN** Carole ajoute `"@managers": write` dans `rh/.permissions`
-- **WHEN** la passerelle calcule ensuite le rôle de julien sur `rh/direction/grille-salaires.md`
-- **THEN** elle obtient toujours `aucun`
+#### Scenario: widening the parent has no effect
+- **GIVEN** Carole adds `"@managers": write` in `rh/.permissions`
+- **WHEN** the gateway then computes julien's role on `rh/direction/grille-salaires.md`
+- **THEN** it still obtains `none`
 
-### Requirement: Appartenance aux groupes
-Une entrée `@g` SHALL désigner exactement les identifiants listés dans `members` de `.org/groups/g.yaml`. `@all` SHALL désigner toute personne humaine authentifiée (capacité `identite`), jamais un agent. Un agent n'est membre d'aucun groupe et reçoit ses droits par son identifiant. La comparaison des identifiants MUST être exacte.
+### Requirement: Group membership
+An `@g` entry SHALL designate exactly the identifiers listed in `members` of `.org/groups/g.yaml`. `@all` SHALL designate any authenticated human person (`identite` capability), never an agent. An agent is a member of no group and receives its rights through its identifier. The comparison of identifiers MUST be exact.
 
-#### Scenario: agent jamais couvert par @all
-- **GIVEN** `/.permissions` donne `@all: read`
-- **WHEN** la passerelle calcule le rôle de `agent-brain` sur `dev/choix-tech.md`
-- **THEN** elle obtient `aucun`
-- **AND** sur `company-brain/SKILL.md` elle obtient `read`, accordé nommément
+#### Scenario: agent never covered by @all
+- **GIVEN** `/.permissions` gives `@all: read`
+- **WHEN** the gateway computes the role of `agent-brain` on `dev/choix-tech.md`
+- **THEN** it obtains `none`
+- **AND** on `company-brain/SKILL.md` it obtains `read`, granted by name
 
 ### Requirement: Super-admins
-Un identifiant listé dans `.org/admins.yaml` SHALL avoir le rôle `admin` sur tout chemin hors `.org/`, y compris sous un dossier en `inherit: false`, et tous les droits sur `.org/`. Seule une personne humaine peut être super-admin.
+An identifier listed in `.org/admins.yaml` SHALL have the role `admin` on any path outside `.org/`, including under a folder with `inherit: false`, and all rights on `.org/`. Only a human person can be a super-admin.
 
-#### Scenario: super-admin dans un dossier coupé
-- **GIVEN** antoine est dans `.org/admins.yaml` et n'est cité dans aucun `.permissions`
-- **WHEN** la passerelle calcule son rôle sur `rh/direction/grille-salaires.md`
-- **THEN** elle obtient `admin`
+#### Scenario: super-admin in a cut folder
+- **GIVEN** antoine is in `.org/admins.yaml` and is cited in no `.permissions`
+- **WHEN** the gateway computes his role on `rh/direction/grille-salaires.md`
+- **THEN** it obtains `admin`
 
-### Requirement: Droits sur les fichiers .permissions
-Un fichier `D/.permissions` SHALL être lisible par toute identité qui a au moins `read` sur D, et par elle seule. Le créer, le modifier ou le supprimer MUST exiger le rôle `admin` sur D, calculé dans l'état des droits du commit de base.
+### Requirement: Rights on .permissions files
+A `D/.permissions` file SHALL be readable by any identity that has at least `read` on D, and by it alone. Creating, modifying or deleting it MUST require the `admin` role on D, computed in the permissions state of the base commit.
 
-#### Scenario: qui voit quel .permissions
-- **GIVEN** `brain/` migré
-- **WHEN** bob et claire clonent
-- **THEN** leurs vues contiennent `/.permissions`, `rh/.permissions` et `dev/.permissions`
-- **AND** aucune ne contient `rh/direction/.permissions`, que carole, antoine et etienne voient
+#### Scenario: who sees which .permissions
+- **GIVEN** `brain/` migrated
+- **WHEN** bob and claire clone
+- **THEN** their views contain `/.permissions`, `rh/.permissions` and `dev/.permissions`
+- **AND** neither contains `rh/direction/.permissions`, which carole, antoine and etienne see
 
-### Requirement: Droits sur .org
-Les `grants` des `.permissions` MUST NOT s'appliquer à `.org/`. Dans tout état des droits valide, `.org/` SHALL être lisible par toute personne humaine authentifiée, et jamais par un agent ; dans la vue, il apparaît donc à partir du premier état des droits valide de l'historique, pas avant (capacité `vue-filtree`). Seuls les super-admins MUST pouvoir créer, modifier ou supprimer un fichier sous `.org/`.
+### Requirement: Rights on .org
+The `grants` of the `.permissions` MUST NOT apply to `.org/`. In any valid permissions state, `.org/` SHALL be readable by any authenticated human person, and never by an agent; in the view, it therefore appears from the first valid permissions state of the history, not before (`vue-filtree` capability). Only super-admins MUST be able to create, modify or delete a file under `.org/`.
 
-#### Scenario: membre qui modifie son propre groupe
-- **WHEN** la passerelle calcule les droits de carole sur `.org/groups/rh.yaml`
-- **THEN** elle peut le lire mais pas le modifier, bien qu'elle en soit membre
+#### Scenario: member who modifies their own group
+- **WHEN** the gateway computes carole's rights on `.org/groups/rh.yaml`
+- **THEN** she can read it but not modify it, although she is a member
 
-#### Scenario: agent sans accès à .org
-- **WHEN** `agent-brain` clone
-- **THEN** sa vue ne contient pas `.org/`
+#### Scenario: agent without access to .org
+- **WHEN** `agent-brain` clones
+- **THEN** its view does not contain `.org/`
 
-#### Scenario: employé sans groupe
-- **WHEN** zoé clone
-- **THEN** sa vue contient `.org/admins.yaml`, `.org/agents.yaml` et tous les fichiers `.org/groups/*.yaml`
+#### Scenario: employee without a group
+- **WHEN** zoé clones
+- **THEN** her view contains `.org/admins.yaml`, `.org/agents.yaml` and all the `.org/groups/*.yaml` files
 
-### Requirement: Dossier sans admin local
-Un dossier dont aucun `.permissions` ne donne `admin` à quiconque SHALL être accepté, y compris en `inherit: false` : les super-admins l'administrent. La présence d'au moins un super-admin MUST rester garantie par le format de `.org/admins.yaml`.
+### Requirement: Folder without a local admin
+A folder for which no `.permissions` gives `admin` to anyone SHALL be accepted, including with `inherit: false`: the super-admins administer it. The presence of at least one super-admin MUST remain guaranteed by the format of `.org/admins.yaml`.
 
-#### Scenario: document administré par les seuls super-admins
-- **GIVEN** un `juridique/.permissions` contenant `inherit: false` et `"@managers": read`, sans aucun `admin`
-- **WHEN** Étienne le pousse
-- **THEN** le push est accepté
-- **AND** seuls antoine et etienne peuvent ensuite modifier `juridique/.permissions`
+#### Scenario: document administered by the super-admins only
+- **GIVEN** a `juridique/.permissions` containing `inherit: false` and `"@managers": read`, without any `admin`
+- **WHEN** Étienne pushes it
+- **THEN** the push is accepted
+- **AND** only antoine and etienne can then modify `juridique/.permissions`
 
-### Requirement: Ensemble des lecteurs d'un chemin
-L'ensemble des lecteurs d'un chemin P dans un état des droits SHALL être le couple (A, S) : A est vrai si `@all` donne au moins `read` sur P par la chaîne d'héritage effective ; S est l'ensemble des identifiants qui ont au moins `read` sur P (membres des groupes cités, identifiants cités, super-admins), réduit aux seuls agents quand A est vrai. Deux chemins MUST avoir les mêmes lecteurs si et seulement si leurs couples sont égaux. Pour `.org/`, A est vrai et S est vide.
+### Requirement: Set of readers of a path
+The set of readers of a path P in a permissions state SHALL be the pair (A, S): A is true if `@all` gives at least `read` on P through the effective inheritance chain; S is the set of identifiers that have at least `read` on P (members of the cited groups, cited identifiers, super-admins), reduced to the agents only when A is true. Two paths MUST have the same readers if and only if their pairs are equal. For `.org/`, A is true and S is empty.
 
-#### Scenario: lecteurs des dossiers de brain
-- **GIVEN** `brain/` migré
-- **WHEN** la passerelle calcule l'ensemble des lecteurs
-- **THEN** `dev/choix-tech.md`, `rh/politique-rh.md` et `.org/groups/rh.yaml` ont tous (vrai, {})
-- **AND** `company-brain/SKILL.md` a (vrai, {agent-brain}) et `rh/direction/grille-salaires.md` a (faux, {antoine, carole, etienne})
+#### Scenario: readers of the brain folders
+- **GIVEN** `brain/` migrated
+- **WHEN** the gateway computes the set of readers
+- **THEN** `dev/choix-tech.md`, `rh/politique-rh.md` and `.org/groups/rh.yaml` all have (true, {})
+- **AND** `company-brain/SKILL.md` has (true, {agent-brain}) and `rh/direction/grille-salaires.md` has (false, {antoine, carole, etienne})
 
-### Requirement: Lecteurs inclus dans ceux d'un autre chemin
-Avec (A_P, S_P) et (A_Q, S_Q) les ensembles des lecteurs des chemins P et Q dans un même état des droits, les lecteurs de Q SHALL être inclus dans ceux de P si et seulement si : A_Q vrai implique A_P vrai, et chaque identifiant de S_Q est dans S_P ou, quand A_P est vrai, est une personne humaine (identifiant sans préfixe `agent-`). Ainsi toute identité qui lit Q lit aussi P. Deux chemins aux mêmes lecteurs ont chacun des lecteurs inclus dans ceux de l'autre.
+### Requirement: Readers included in those of another path
+With (A_P, S_P) and (A_Q, S_Q) the sets of readers of paths P and Q in the same permissions state, the readers of Q SHALL be included in those of P if and only if: A_Q true implies A_P true, and each identifier of S_Q is in S_P or, when A_P is true, is a human person (identifier without the `agent-` prefix). Thus any identity that reads Q also reads P. Two paths with the same readers each have readers included in those of the other.
 
-#### Scenario: inclusions dans brain
-- **GIVEN** `brain/` migré
-- **WHEN** la passerelle compare les lecteurs
-- **THEN** ceux de `rh/direction/grille-salaires.md` (faux, {antoine, carole, etienne}) sont inclus dans ceux de `rh/politique-rh.md` (vrai, {})
-- **AND** ceux de `rh/politique-rh.md` (vrai, {}) sont inclus dans ceux de `company-brain/SKILL.md` (vrai, {agent-brain}), mais pas l'inverse, car `agent-brain` ne lit pas `rh/`
+#### Scenario: inclusions in brain
+- **GIVEN** `brain/` migrated
+- **WHEN** the gateway compares the readers
+- **THEN** those of `rh/direction/grille-salaires.md` (false, {antoine, carole, etienne}) are included in those of `rh/politique-rh.md` (true, {})
+- **AND** those of `rh/politique-rh.md` (true, {}) are included in those of `company-brain/SKILL.md` (true, {agent-brain}), but not the reverse, since `agent-brain` does not read `rh/`
 
-### Requirement: Un seul état de référence par requête
-Chaque requête HTTP d'une opération Git MUST lire la tête de `main` du dépôt amont et prendre toutes ses décisions de droits sur cet état : en lecture, elle clôt l'historique des états des droits ; pour la requête qui reçoit un push, c'est le commit de base, valable pour tous les commits poussés. La passerelle ne garde rien entre deux requêtes : si la tête a changé entre deux requêtes d'une même opération, la requête qui ne correspond plus MUST être refusée, et le client recommence.
+### Requirement: A single reference state per request
+Each HTTP request of a Git operation MUST read the head of `main` of the upstream repository and make all its permission decisions on that state: on read, it closes the history of permission states; for the request that receives a push, it is the base commit, valid for all the pushed commits. The gateway keeps nothing between two requests: if the head changed between two requests of the same operation, the request that no longer matches MUST be refused, and the client starts again.
 
-#### Scenario: tête changée entre deux requêtes d'un clone
-- **GIVEN** la première requête du clone de bob (annonce des références) a lu la tête H1 et annoncé la tête de sa vue de H1
-- **WHEN** un commit H2 qui modifie `dev/` arrive sur `main`, puis la requête suivante (demande des objets) lit H2 et reçoit une demande de la tête de vue de H1
-- **THEN** cette requête est refusée et le clone échoue sans rien écrire chez bob
-- **AND** un nouveau `git clone` de bob réussit sur H2
+#### Scenario: head changed between two requests of a clone
+- **GIVEN** the first request of bob's clone (reference advertisement) read the head H1 and advertised the head of his view of H1
+- **WHEN** a commit H2 that modifies `dev/` arrives on `main`, then the next request (object request) reads H2 and receives a request for the view head of H1
+- **THEN** this request is refused and the clone fails without writing anything on bob's side
+- **AND** a new `git clone` by bob succeeds on H2
 
-#### Scenario: révocation effective à l'opération suivante
-- **GIVEN** un super-admin retire carole de `.org/groups/rh-directors.yaml` par un push à travers la passerelle
-- **WHEN** carole lance `git fetch` une seconde plus tard
-- **THEN** la passerelle lit la nouvelle tête, calcule les droits sur cet état, et `rh/direction/` n'est plus dans sa vue
+#### Scenario: revocation effective at the next operation
+- **GIVEN** a super-admin removes carole from `.org/groups/rh-directors.yaml` through a push via the gateway
+- **WHEN** carole runs `git fetch` one second later
+- **THEN** the gateway reads the new head, computes the permissions on that state, and `rh/direction/` is no longer in her view
 
-#### Scenario: on ne s'accorde pas un droit pour l'utiliser dans le même push
-- **GIVEN** claire a `write` sur `rh/` au commit de base
-- **WHEN** elle pousse un premier commit qui ajoute `"claire": admin` dans `rh/.permissions` et un second qui crée `rh/notes.md`
-- **THEN** le push entier est refusé, car son rôle est calculé sur le commit de base pour tous les commits du push
-- **AND** `git push` affiche `remote: git-acl: refusé : rh/.permissions : non-autorise : écriture non autorisée sur ce chemin`
+#### Scenario: one cannot grant oneself a right to use it in the same push
+- **GIVEN** claire has `write` on `rh/` at the base commit
+- **WHEN** she pushes a first commit that adds `"claire": admin` in `rh/.permissions` and a second that creates `rh/notes.md`
+- **THEN** the whole push is refused, since her role is computed on the base commit for all the commits of the push
+- **AND** `git push` displays `remote: git-acl: refusé : rh/.permissions : non-autorise : écriture non autorisée sur ce chemin`
 
-### Requirement: Cache de droits indexé par la tête
-Un cache de droits indexé par l'identifiant du commit de tête lu par la requête SHALL être permis, car il ne peut pas être périmé ; aucun autre cache de droits MUST exister. Sur un dépôt très actif, un clone peut échouer ponctuellement quand la tête change entre ses requêtes ; la fréquence de ces échecs est à mesurer.
+### Requirement: Permissions cache indexed by the head
+A permissions cache indexed by the identifier of the head commit read by the request SHALL be allowed, because it cannot be stale; no other permissions cache MUST exist. On a very active repository, a clone can occasionally fail when the head changes between its requests; the frequency of these failures is to be measured.
 
-#### Scenario: cache réutilisé pour la même tête
-- **GIVEN** la passerelle a calculé les droits de bob sur la tête H1
-- **WHEN** une nouvelle requête de bob lit encore H1
-- **THEN** elle peut réutiliser ce calcul ; si elle lit H2, elle recalcule sur H2
+#### Scenario: cache reused for the same head
+- **GIVEN** the gateway has computed bob's permissions on head H1
+- **WHEN** a new request from bob still reads H1
+- **THEN** it can reuse that computation; if it reads H2, it recomputes on H2

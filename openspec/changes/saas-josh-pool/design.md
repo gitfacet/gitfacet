@@ -1,23 +1,23 @@
 ## Context
 
-Plan : `docs/design/saas-multitenant-blueprint.md` §3 ; lot B de `docs/design/opus-work-packages.md` §4. Ce document ne reprend que les choix faits pendant la mise en œuvre et les écarts au plan.
+Plan: `docs/design/saas-multitenant-blueprint.md` §3; batch B of `docs/design/opus-work-packages.md` §4. This document only records the choices made during implementation and the deviations from the plan.
 
 ## Decisions
 
-1. **Rotation des ports.** Le plan (§3.2) attache un port fixe à chaque emplacement (`base + i`). josh-proxy écoute sans réutilisation d'adresse (`SO_REUSEADDR`) : après l'arrêt d'un josh, son port reste inutilisable environ une minute (connexions en attente de fermeture, état TIME_WAIT). Avec un seul emplacement, la reprise de l'emplacement trouvait donc le port occupé et rendait `Busy` pendant une minute. Chaque lancement prend désormais le port libre suivant d'une plage de 64 ports à partir de `JOSH_POOL_BASE_PORT`, en tournant ; l'`ALERTE` « port occupé » n'est écrite que si toute la plage est prise.
-2. **`--require-auth` ajouté à la commande de josh.** Sans lui, josh-proxy accepte une requête sans identifiants et la passe à l'amont avec les siens : la passerelle envoie toujours le jeton de l'espace de travail, mais un service voisin du réseau privé (risque O4) ne doit pas pouvoir lire le cache sans jeton.
-3. **Six réglages Git au lieu de trois.** L'environnement de chaque josh porte les trois réglages `uploadpack.*` du plan, plus `http.followRedirects=false`, `protocol.file.allow=never` et `protocol.ext.allow=never` : le même jeu que `dist/entrypoint.sh` depuis le lot A.
-4. **Intervalle de la tâche d'inactivité.** 30 s comme au plan, mais au plus la moitié de `JOSH_POOL_IDLE_SECS` (1 s au moins) : avec `JOSH_POOL_IDLE_SECS=3` (scénario M07), un passage toutes les 30 s ne tiendrait pas l'attente de 6 s.
-5. **Entretien déclenché par la garde.** `maintenance.maintain` n'est pas appelé par le bail lui-même : la destruction de la garde rendue par `PackMaintenance::enter` le déclenche déjà (lot A). Le bail ajoute seulement la mise à jour de `.gitfacet-last-used`.
-6. **Outil d'abandon des droits (V4).** L'image `joshproject/josh-proxy:r26.08.28` (Alpine 3.22) n'a que le `setpriv` de busybox, qui ne change pas d'utilisateur. L'image SaaS installe `su-exec` (paquet Alpine).
-7. **`tini` en UID 2001.** La passerelle, processus n° 1, ne ramasse pas les processus `git` orphelins laissés par un josh arrêté : ils restaient zombies (vu au banc). `entrypoint.sh` se remplace par `su-exec 2001:2001 tini -g -- gitfacet-saas` : `tini` est le processus n° 1, déjà sans droits, et aucun processus ne reste en root.
-8. **Préparation du volume.** `entrypoint.sh` ne reprend la racine du volume que si elle n'appartient pas déjà à git, et fait `chmod` avant `chown` : l'image démarre avec `--cap-drop=ALL` plus `CHOWN`, `SETUID` et `SETGID` seulement. `/cache` appartient à root (0755), `/cache/josh` à git (0700).
-9. **Personnes du banc.** `tenant-saas` n'accepte que des sujets `^user_[A-Za-z0-9]+$` (identifiants Clerk). En `identity-dev`, le sujet est le nom d'utilisateur Basic : le banc emploie `user_alice` et `user_bob` au lieu de `alice` et `bob`.
-10. **Délai réseau.** `GITFACET_CONTROL_TIMEOUT_MS` est borné de 1 à 60 000 ms ; le plan ne donnait que le défaut.
+1. **Port rotation.** The plan (§3.2) attaches a fixed port to each slot (`base + i`). josh-proxy listens without address reuse (`SO_REUSEADDR`): after a josh stops, its port stays unusable for about a minute (connections waiting to close, TIME_WAIT state). With a single slot, taking the slot back therefore found the port busy and returned `Busy` for a minute. Each launch now takes the next free port in a range of 64 ports starting at `JOSH_POOL_BASE_PORT`, in rotation; the "port busy" `ALERTE` is only written if the whole range is taken.
+2. **`--require-auth` added to the josh command.** Without it, josh-proxy accepts a request without credentials and passes it to the upstream with its own: the gateway always sends the workspace token, but a neighboring service on the private network (risk O4) must not be able to read the cache without a token.
+3. **Six Git settings instead of three.** The environment of each josh carries the plan's three `uploadpack.*` settings, plus `http.followRedirects=false`, `protocol.file.allow=never` and `protocol.ext.allow=never`: the same set as `dist/entrypoint.sh` since batch A.
+4. **Interval of the idle task.** 30 s as in the plan, but at most half of `JOSH_POOL_IDLE_SECS` (1 s at least): with `JOSH_POOL_IDLE_SECS=3` (scenario M07), a pass every 30 s would not meet the 6 s wait.
+5. **Maintenance triggered by the guard.** `maintenance.maintain` is not called by the lease itself: dropping the guard returned by `PackMaintenance::enter` already triggers it (batch A). The lease only adds the update of `.gitfacet-last-used`.
+6. **Privilege-dropping tool (V4).** The `joshproject/josh-proxy:r26.08.28` image (Alpine 3.22) only has busybox's `setpriv`, which does not change user. The SaaS image installs `su-exec` (Alpine package).
+7. **`tini` as UID 2001.** The gateway, process no. 1, does not reap the orphan `git` processes left by a stopped josh: they stayed zombies (seen in the test suite). `entrypoint.sh` replaces itself with `su-exec 2001:2001 tini -g -- gitfacet-saas`: `tini` is process no. 1, already without privileges, and no process stays as root.
+8. **Volume preparation.** `entrypoint.sh` only takes back the volume root if it does not already belong to git, and runs `chmod` before `chown`: the image starts with `--cap-drop=ALL` plus `CHOWN`, `SETUID` and `SETGID` only. `/cache` belongs to root (0755), `/cache/josh` to git (0700).
+9. **Test suite people.** `tenant-saas` only accepts subjects `^user_[A-Za-z0-9]+$` (Clerk identifiers). In `identity-dev`, the subject is the Basic user name: the test suite uses `user_alice` and `user_bob` instead of `alice` and `bob`.
+10. **Network timeout.** `GITFACET_CONTROL_TIMEOUT_MS` is bounded from 1 to 60,000 ms; the plan only gave the default.
 
 ## Risks / Trade-offs
 
-- **Ports de josh joignables par le réseau privé** (O4) : josh-proxy écoute sur toutes les interfaces du conteneur. `--require-auth` (décision 2) réduit l'exposition sans la supprimer : un service voisin qui détiendrait un jeton GitHub valide pourrait passer par josh.
-- **Miroir de josh non regroupé** : comme pour l'image OSS, seule la copie de travail (`overlay`) de chaque cache est entretenue.
-- **Une seule instance** : le volume Railway ne se partage pas ; un redémarrage interrompt les opérations en cours.
-- **Délai de révocation** : un retrait de membre prend effet en `GITFACET_MEMBERSHIP_TTL_SECS` au plus (60 s par défaut).
+- **Josh ports reachable from the private network** (O4): josh-proxy listens on all the container's interfaces. `--require-auth` (decision 2) reduces the exposure without removing it: a neighboring service holding a valid GitHub token could go through josh.
+- **Josh mirror not repacked**: as for the OSS image, only the working copy (`overlay`) of each cache is maintained.
+- **A single instance**: the Railway volume cannot be shared; a restart interrupts the in-progress operations.
+- **Revocation delay**: removing a member takes effect within `GITFACET_MEMBERSHIP_TTL_SECS` at most (60 s by default).

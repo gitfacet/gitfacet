@@ -1,38 +1,38 @@
-# ADR-010 — Publication open source dans `gitfacet/gitfacet-server`, protégée contre les demandes de fusion piégées
+# ADR-010 — Open source publishing in `gitfacet/gitfacet-server`, protected against booby-trapped pull requests
 
-**Statut :** acceptée, 10 décembre 2026. **Implémentation prévue : pipeline de publication `gitfacet/gitfacet-server`.** Rien n'est encore construit : ni le dépôt public, ni `cd-public-pr.yml`, ni `verify-public-sync.sh`. Remplace le point 2 d'[ADR-004](ADR-004-packaging-docker-railway.md) (« image privée uniquement, aucun registre public ») pour l'image open source ; les images SaaS restent privées.
+**Status:** accepted, December 10, 2026. **Implementation planned: `gitfacet/gitfacet-server` publishing pipeline.** Nothing is built yet: neither the public repository, nor `cd-public-pr.yml`, nor `verify-public-sync.sh`. Replaces point 2 of [ADR-004](ADR-004-packaging-docker-railway.md) ("private image only, no public registry") for the open source image; the SaaS images stay private.
 
-## Contexte
+## Context
 
-Le cœur de la passerelle et la CLI `gfct` doivent devenir open source (ticket #12), alors que le dépôt `eltonio450/git-acl` contient aussi le SaaS, l'infrastructure et l'audit de sécurité. Ouvrir ce dépôt tel quel publierait le code SaaS et les constats d'audit.
+The gateway core and the `gfct` CLI must become open source (issue #12), while the `eltonio450/git-acl` repository also contains the SaaS, the infrastructure and the security audit. Opening this repository as is would publish the SaaS code and the audit findings.
 
-Un dépôt public reçoit des demandes de fusion de n'importe qui. Le constat `SEC-01` ([`audit-findings.md`](../security/audit-findings.md)) a montré comment une demande venant d'une copie du dépôt peut faire exécuter son code avec des droits d'écriture puis déployer en production : c'est une attaque dite *pwn request* (demande de fusion piégée). Les déclencheurs `pull_request_target` et `workflow_run` en sont la cause habituelle, car ils tournent avec les secrets et les droits du dépôt cible.
+A public repository receives pull requests from anyone. Finding `SEC-01` ([`audit-findings.md`](../security/audit-findings.md)) showed how a request coming from a fork of the repository can get its code executed with write rights and then deploy to production: this is a so-called *pwn request* attack (booby-trapped pull request). The `pull_request_target` and `workflow_run` triggers are the usual cause, because they run with the secrets and rights of the target repository.
 
-## Décision
+## Decision
 
-1. **Un nouveau dépôt public, `gitfacet/gitfacet-server`, sous licence MIT.** Il reçoit uniquement le cœur open source (passerelle `git-acl-gateway`, ses modules OSS, `dist/Dockerfile` et son assemblage) et la CLI `gfct`. Sont **strictement exclus** : `tenant-saas`, `josh-pool`, `crates/saas`, `dist/Dockerfile.saas`, `dist/saas/`, `web/`, `infra/`, `docs/security/`. Le dépôt `eltonio450/git-acl` reste privé et reste la source.
-2. **Synchronisation par demande de fusion, fusion humaine obligatoire.** Un workflow du dépôt privé, `cd-public-pr.yml`, prépare l'arbre open source et ouvre une demande de fusion sur le dépôt public. Son jeton n'a **aucun** droit d'écriture sur `.github/workflows/**` du dépôt public : les workflows publics ne changent que par une modification humaine. `main` est protégée sur le dépôt public ; une personne relit et fusionne chaque synchronisation.
-3. **Workflow de contrôle public, `ci.yml`.** Déclenché uniquement par `pull_request` et `push`. `permissions: contents: read`. Aucun secret, aucun `environment:`. Jamais `pull_request_target` ni `workflow_run`. Une demande de fusion externe ne peut donc rien lire ni rien écrire d'autre que le résultat de ses propres tests.
-4. **Workflow de publication public, `publish.yml`.** Déclenché uniquement par un `push` sur `main` ou sur une étiquette de version `v*.*.*`, donc jamais par une demande de fusion. Le travail de publication tourne dans l'environnement GitHub protégé `release`, seul à détenir `DOCKERHUB_TOKEN`. Droits : `packages: write` (image `ghcr.io/gitfacet/gitfacet-server` sur le registre de GitHub), `id-token: write` et `attestations: write` (attestations de provenance SLSA : preuve signée de quel commit et quel workflow ont produit l'image). L'image est aussi publiée sur Docker Hub.
-5. **Contrôle d'alignement, côté dépôt privé.** `verify-public-sync.sh` tourne en fin de chaîne de livraison et à intervalle régulier. Il vérifie que le dépôt public et les images publiées sur GHCR et Docker Hub correspondent au dernier code open source du dépôt privé, et échoue sinon.
+1. **A new public repository, `gitfacet/gitfacet-server`, under the MIT license.** It only receives the open source core (the `git-acl-gateway` gateway, its OSS modules, `dist/Dockerfile` and its assembly) and the `gfct` CLI. **Strictly excluded**: `tenant-saas`, `josh-pool`, `crates/saas`, `dist/Dockerfile.saas`, `dist/saas/`, `web/`, `infra/`, `docs/security/`. The `eltonio450/git-acl` repository stays private and remains the source.
+2. **Synchronization through a pull request, human merge required.** A workflow of the private repository, `cd-public-pr.yml`, prepares the open source tree and opens a pull request on the public repository. Its token has **no** write right on `.github/workflows/**` of the public repository: the public workflows only change through a human modification. `main` is protected on the public repository; a person reviews and merges each synchronization.
+3. **Public check workflow, `ci.yml`.** Triggered only by `pull_request` and `push`. `permissions: contents: read`. No secret, no `environment:`. Never `pull_request_target` nor `workflow_run`. An external pull request can therefore neither read nor write anything other than the result of its own tests.
+4. **Public publishing workflow, `publish.yml`.** Triggered only by a `push` on `main` or on a `v*.*.*` version tag, hence never by a pull request. The publishing job runs in the protected GitHub environment `release`, the only one holding `DOCKERHUB_TOKEN`. Rights: `packages: write` (image `ghcr.io/gitfacet/gitfacet-server` on the GitHub registry), `id-token: write` and `attestations: write` (SLSA provenance attestations: signed proof of which commit and which workflow produced the image). The image is also published on Docker Hub.
+5. **Alignment check, on the private repository side.** `verify-public-sync.sh` runs at the end of the delivery pipeline and at regular intervals. It checks that the public repository and the images published on GHCR and Docker Hub match the latest open source code of the private repository, and fails otherwise.
 
-## Conséquences
+## Consequences
 
-- Le découpage en modules ([ADR-003](ADR-003-architecture-modulaire.md), [ADR-007](ADR-007-pipeline-multi-locataire.md)) rend l'extraction possible : le binaire OSS n'embarque déjà ni `tenant-saas` ni `josh-pool` (vérifié en CI). La liste d'exclusion doit rester alignée sur l'arborescence ; une exclusion oubliée publierait du code SaaS, d'où la relecture humaine et le contrôle d'alignement.
-- Le point O3 du plan SaaS (« les modules SaaS sont-ils livrés dans `dist/release/` ? ») reste ouvert pour le dossier distribuable privé, mais il est tranché pour le dépôt public : non.
-- Les fixtures de test (clés RSA de test signalées par `SEC-28`) partent dans le dépôt public : elles doivent rester déclarées comme exceptions des détecteurs de secrets.
-- Restent à faire par Antoine avant la première publication : créer le dépôt public, protéger sa branche `main`, créer l'environnement `release` et le jeton Docker Hub, fournir un jeton de synchronisation sans droit sur les workflows publics.
+- The split into modules ([ADR-003](ADR-003-architecture-modulaire.md), [ADR-007](ADR-007-pipeline-multi-locataire.md)) makes the extraction possible: the OSS binary already embeds neither `tenant-saas` nor `josh-pool` (checked in CI). The exclusion list must stay aligned with the file tree; a forgotten exclusion would publish SaaS code, hence the human review and the alignment check.
+- Point O3 of the SaaS plan ("are the SaaS modules shipped in `dist/release/`?") remains open for the private distributable folder, but it is settled for the public repository: no.
+- The test fixtures (test RSA keys flagged by `SEC-28`) go to the public repository: they must stay declared as exceptions of the secret detectors.
+- Still to do by Antoine before the first publication: create the public repository, protect its `main` branch, create the `release` environment and the Docker Hub token, provide a synchronization token without rights on the public workflows.
 
-## Alternatives écartées
+## Rejected alternatives
 
-- **Rendre public `eltonio450/git-acl`** : publierait le SaaS, l'infrastructure et l'audit, et exposerait `cd-dist`, `cd-railway` et `cd-saas` (déclenchés par `workflow_run`, porteurs de secrets) aux demandes de fusion externes.
-- **Pousser directement sur `main` du dépôt public depuis le dépôt privé** : un jeton capable d'écrire sur `main` pourrait aussi modifier les workflows publics ; aucune relecture humaine avant publication.
-- **`pull_request_target` pour donner un retour aux contributeurs** (commentaires, étiquettes) : il tourne avec les secrets du dépôt cible sur du code fourni par un inconnu.
-- **Secrets de publication au niveau du dépôt** : lisibles par tout workflow ; l'environnement `release` les limite au seul travail de publication sur `main` ou une étiquette.
+- **Make `eltonio450/git-acl` public**: would publish the SaaS, the infrastructure and the audit, and would expose `cd-dist`, `cd-railway` and `cd-saas` (triggered by `workflow_run`, carrying secrets) to external pull requests.
+- **Push directly to `main` of the public repository from the private repository**: a token able to write to `main` could also modify the public workflows; no human review before publication.
+- **`pull_request_target` to give feedback to contributors** (comments, labels): it runs with the target repository's secrets on code provided by a stranger.
+- **Publishing secrets at the repository level**: readable by any workflow; the `release` environment limits them to the sole publishing job on `main` or a tag.
 
-## Références
+## References
 
 - [ADR-004](ADR-004-packaging-docker-railway.md), [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) (`SEC-01`)
-- [`threat-model.md`](../security/threat-model.md) §4.3 (chaîne de fabrication)
+- [`threat-model.md`](../security/threat-model.md) §4.3 (build pipeline)
 - [`saas-multitenant-blueprint.md`](../design/saas-multitenant-blueprint.md) §6 (O3)
-- Ticket #12
+- Issue #12

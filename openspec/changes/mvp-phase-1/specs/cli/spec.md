@@ -1,68 +1,68 @@
 ## Purpose
 
-Définir le minimum que doit faire la CLI de git-acl, l'outil en ligne de commande installé sur le poste d'une personne ou dans le bac à sable d'un agent. La CLI est la troisième brique du produit et le premier livrable, construit avec le fournisseur d'identité `dev` (échange d'architecture du 9/12/2026). **Capacité proposée, à confirmer** : seuls le principe de la CLI, son rôle (se connecter à une passerelle désignée par son adresse, puis fournir le jeton à `git`) et l'ordre de construction sont actés ; le reste est proposé. Elle se limite à ce qui est acté ou nécessaire à la sécurité.
+Define the minimum that the git-acl CLI must do, the command-line tool installed on a person's workstation or in an agent's sandbox. The CLI is the third building block of the product and the first deliverable, built with the `dev` identity provider (architecture discussion of 12/9/2026). **Proposed capability, to be confirmed**: only the principle of the CLI, its role (connect to a gateway designated by its address, then provide the token to `git`) and the build order are agreed; the rest is proposed. It is limited to what is agreed or necessary for security.
 
-Ce qui est proposé : les noms de commandes (`gitacl login`, `gitacl logout`, `gitacl whoami`, `gitacl credential`), à confirmer ; le nom de produit GitFacet, retenu le 9/12/2026 (`docs/naming.md`), pourrait les changer. Ce qui reste ouvert (question T12 de `design.md`) : avec le fournisseur `oidc`, comment la CLI obtient et renouvelle le jeton, et comment elle établit l'identité affichée ; pour tous les fournisseurs, où elle garde le jeton (fichier protégé ou trousseau du système), comment elle sait qu'une passerelle utilise `dev` (option de la commande ou réponse de la passerelle, pour laquelle aucune adresse n'est prévue), et si une adresse en `http` est acceptée pour une instance `dev` locale.
+What is proposed: the command names (`gitacl login`, `gitacl logout`, `gitacl whoami`, `gitacl credential`), to be confirmed; the product name GitFacet, chosen on 12/9/2026 (`docs/naming.md`), could change them. What remains open (question T12 of `design.md`): with the `oidc` provider, how the CLI obtains and renews the token, and how it establishes the displayed identity; for all providers, where it keeps the token (protected file or system keychain), how it knows that a gateway uses `dev` (command option or gateway response, for which no address is planned), and whether an `http` address is accepted for a local `dev` instance.
 
-Termes : la **passerelle** est le serveur git-acl ; son **adresse** est son adresse web de base, par exemple `https://git.acme.test`. Le **jeton** est ce que `git` présente comme mot de passe à la passerelle (capacité `identite`). Un **assistant d'identifiants** (*credential helper*) est un programme que `git` appelle pour obtenir un nom d'utilisateur et un mot de passe au lieu de les demander ; `git` l'appelle avec `get` pour obtenir un identifiant, `store` après un succès, et `erase` pour demander d'effacer un identifiant refusé ; à chaque appel, `git` lui donne le protocole (`https`), l'hôte et le port visés. Codes HTTP cités : 401 non authentifié, 503 service indisponible.
+Terms: the **gateway** is the git-acl server; its **address** is its base web address, for example `https://git.acme.test`. The **token** is what `git` presents as a password to the gateway (`identite` capability). A **credential helper** is a program that `git` calls to obtain a user name and a password instead of asking for them; `git` calls it with `get` to obtain a credential, `store` after a success, and `erase` to request the erasure of a refused credential; on each call, `git` gives it the targeted protocol (`https`), host and port. HTTP codes cited: 401 unauthenticated, 503 service unavailable.
 
 ## ADDED Requirements
 
-### Requirement: Connexion à une passerelle
-La CLI SHALL permettre de se connecter à une passerelle désignée par son adresse (commande proposée : `gitacl login <adresse>`). La connexion MUST enregistrer le jeton à présenter à cette passerelle, rattaché à cette seule adresse, et remplacer le jeton déjà enregistré pour elle s'il y en a un. Elle MUST NOT modifier le jeton enregistré pour une autre passerelle.
+### Requirement: Sign-in to a gateway
+The CLI SHALL allow signing in to a gateway designated by its address (proposed command: `gitacl login <address>`). Signing in MUST record the token to present to this gateway, tied to this address only, and replace the token already recorded for it if there is one. It MUST NOT modify the token recorded for another gateway.
 
-#### Scenario: deux passerelles
-- **GIVEN** alice est connectée à `https://git.acme.test`
-- **WHEN** elle se connecte aussi à `https://git.autre.test`
-- **THEN** la CLI garde un jeton pour chacune des deux adresses
-- **AND** le jeton de `https://git.acme.test` est inchangé
+#### Scenario: two gateways
+- **GIVEN** alice is signed in to `https://git.acme.test`
+- **WHEN** she also signs in to `https://git.autre.test`
+- **THEN** the CLI keeps a token for each of the two addresses
+- **AND** the token of `https://git.acme.test` is unchanged
 
-### Requirement: Connexion en mode dev
-Quand la passerelle utilise le fournisseur `dev` (capacité `identite`), la connexion SHALL demander l'identifiant choisi et l'enregistrer tel quel comme jeton, sans le modifier. Elle MUST NOT contacter de fournisseur d'identité, ni Google ni aucun autre.
+### Requirement: Sign-in in dev mode
+When the gateway uses the `dev` provider (`identite` capability), signing in SHALL ask for the chosen identifier and record it as is as the token, without modifying it. It MUST NOT contact any identity provider, neither Google nor any other.
 
-#### Scenario: connexion de bob en dev
-- **GIVEN** une passerelle en `dev` à l'adresse `https://dev.acme.test`
-- **WHEN** bob se connecte et saisit `bob`
-- **THEN** la CLI enregistre `bob` comme jeton pour cette adresse, sans aucune requête vers un fournisseur d'identité
-- **AND** `git clone https://dev.acme.test/company-brain.git` réussit sans rien demander, avec l'identité `bob`
+#### Scenario: bob's sign-in in dev
+- **GIVEN** a gateway in `dev` at the address `https://dev.acme.test`
+- **WHEN** bob signs in and types `bob`
+- **THEN** the CLI records `bob` as the token for this address, without any request to an identity provider
+- **AND** `git clone https://dev.acme.test/company-brain.git` succeeds without asking anything, with the identity `bob`
 
-### Requirement: Jeton fourni à git pour la seule passerelle enregistrée
-La CLI SHALL fournir le jeton à `git` comme assistant d'identifiants, déclaré pour l'adresse de la passerelle seulement, jamais comme assistant global. Appelée avec `get`, elle MUST rendre le jeton comme mot de passe seulement si le protocole, l'hôte et le port demandés sont exactement ceux d'une passerelle enregistrée ; sinon elle MUST ne rien rendre. Elle MUST NOT écrire le jeton dans la configuration de `git`.
+### Requirement: Token provided to git for the recorded gateway only
+The CLI SHALL provide the token to `git` as a credential helper, declared for the gateway's address only, never as a global helper. Called with `get`, it MUST return the token as the password only if the requested protocol, host and port are exactly those of a recorded gateway; otherwise it MUST return nothing. It MUST NOT write the token into the `git` configuration.
 
-#### Scenario: autre hôte
-- **GIVEN** alice est connectée à `https://git.acme.test`
-- **WHEN** `git` appelle la CLI avec `get` pour l'hôte `github.com`, ou pour `git.acme.test.evil.example`
-- **THEN** la CLI ne rend aucun mot de passe et le jeton d'alice n'est envoyé à aucun de ces hôtes
+#### Scenario: other host
+- **GIVEN** alice is signed in to `https://git.acme.test`
+- **WHEN** `git` calls the CLI with `get` for the host `github.com`, or for `git.acme.test.evil.example`
+- **THEN** the CLI returns no password and alice's token is sent to none of these hosts
 
-#### Scenario: configuration de git
-- **WHEN** alice se connecte à `https://git.acme.test`
-- **THEN** la configuration de `git` déclare la CLI comme assistant pour `https://git.acme.test` seulement, et ne contient pas le jeton
+#### Scenario: git configuration
+- **WHEN** alice signs in to `https://git.acme.test`
+- **THEN** the `git` configuration declares the CLI as helper for `https://git.acme.test` only, and does not contain the token
 
-### Requirement: Déconnexion et effacement du jeton
-La déconnexion (commande proposée : `gitacl logout <adresse>`) SHALL effacer le jeton enregistré pour cette passerelle. Appelée par `git` avec `erase` pour cette passerelle, ce que `git` fait après un refus HTTP 401, la CLI MUST effacer ce jeton. Elle MUST NOT effacer de jeton sur toute autre réponse, en particulier HTTP 503 (passerelle ou fournisseur d'identité indisponible).
+### Requirement: Sign-out and erasure of the token
+Signing out (proposed command: `gitacl logout <address>`) SHALL erase the token recorded for this gateway. Called by `git` with `erase` for this gateway, which `git` does after an HTTP 401 refusal, the CLI MUST erase this token. It MUST NOT erase a token on any other response, in particular HTTP 503 (gateway or identity provider unavailable).
 
-#### Scenario: jeton refusé
-- **GIVEN** alice est connectée à une passerelle en `dev` avec le jeton `alice`
-- **WHEN** la passerelle répond HTTP 401 à `git fetch`
-- **THEN** `git` appelle la CLI avec `erase` et le jeton enregistré est effacé
+#### Scenario: refused token
+- **GIVEN** alice is signed in to a gateway in `dev` with the token `alice`
+- **WHEN** the gateway answers HTTP 401 to `git fetch`
+- **THEN** `git` calls the CLI with `erase` and the recorded token is erased
 
-#### Scenario: passerelle indisponible
-- **GIVEN** alice est connectée à `https://git.acme.test`
-- **WHEN** la passerelle répond HTTP 503 à `git fetch`
-- **THEN** le jeton enregistré est inchangé, et le `git fetch` suivant le présente de nouveau
+#### Scenario: gateway unavailable
+- **GIVEN** alice is signed in to `https://git.acme.test`
+- **WHEN** the gateway answers HTTP 503 to `git fetch`
+- **THEN** the recorded token is unchanged, and the next `git fetch` presents it again
 
-#### Scenario: déconnexion
-- **WHEN** alice lance la déconnexion de `https://git.acme.test`
-- **THEN** aucun jeton n'est plus enregistré pour cette adresse, et le jeton enregistré pour une autre passerelle est inchangé
+#### Scenario: sign-out
+- **WHEN** alice runs the sign-out of `https://git.acme.test`
+- **THEN** no token is recorded any more for this address, and the token recorded for another gateway is unchanged
 
-### Requirement: Qui suis-je
-La commande « qui suis-je » (proposée : `gitacl whoami <adresse>`) SHALL afficher l'adresse de la passerelle et l'identité enregistrée pour elle, ou dire qu'aucune n'est enregistrée. Avec `dev`, l'identité affichée est le jeton enregistré. Avec `oidc`, elle MUST NOT afficher le jeton lui-même ; la façon d'établir l'identité affichée est la question T12.
+### Requirement: Who am I
+The "who am I" command (proposed: `gitacl whoami <address>`) SHALL display the address of the gateway and the identity recorded for it, or say that none is recorded. With `dev`, the displayed identity is the recorded token. With `oidc`, it MUST NOT display the token itself; how to establish the displayed identity is question T12.
 
-#### Scenario: whoami en dev
-- **GIVEN** bob est connecté en `dev` à `https://dev.acme.test` avec `bob`
-- **WHEN** il lance « qui suis-je » pour cette adresse
-- **THEN** la CLI affiche `https://dev.acme.test` et `bob`
+#### Scenario: whoami in dev
+- **GIVEN** bob is signed in in `dev` to `https://dev.acme.test` with `bob`
+- **WHEN** he runs "who am I" for this address
+- **THEN** the CLI displays `https://dev.acme.test` and `bob`
 
-#### Scenario: pas de connexion
-- **WHEN** zoé lance « qui suis-je » pour une adresse où elle n'est pas connectée
-- **THEN** la CLI affiche qu'aucune identité n'est enregistrée pour cette adresse
+#### Scenario: no sign-in
+- **WHEN** zoé runs "who am I" for an address where she is not signed in
+- **THEN** the CLI displays that no identity is recorded for this address

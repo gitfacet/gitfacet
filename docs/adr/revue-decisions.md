@@ -1,84 +1,84 @@
-# Revue des décisions — GitFacet (ADR-001 à ADR-010)
+# Decision review — GitFacet (ADR-001 to ADR-010)
 
-État au 10 décembre 2026. Ce document résume toutes les décisions prises, puis liste ce qui reste à trancher ou à faire par une personne. Il peut être copié tel quel dans une issue GitHub « Revue des décisions ». Le détail et les raisons sont dans chaque fiche de [`docs/adr/`](README.md).
+Status as of December 10, 2026. This document summarizes all the decisions made, then lists what remains to be settled or done by a person. It can be copied as is into a "Decision review" GitHub issue. The details and rationale are in each record of [`docs/adr/`](README.md).
 
-## 1. Décisions prises
+## 1. Decisions made
 
-Dix fiches, regroupées en cinq thèmes.
+Ten records, grouped into five themes.
 
-### 1.1 Droits et contrôle du push
+### 1.1 Permissions and push control
 
-| Fiche | Décision principale |
+| Record | Main decision |
 |---|---|
-| [ADR-001](ADR-001-modele-acl.md) | Droits par dossier seulement ; `files:`, `push_mode`, `history_on_grant`, `owners` refusés au push ; `@all` = toute personne authentifiée ; `.org/` réservé aux super-admins ; pas de comptes `agent-*`. |
-| [ADR-002](ADR-002-controle-push.md) | Refus de push sans fuite (jamais de chemin caché cité), priorité stricte des codes, tout ou rien, sous-dossier caché préservé lors d'une suppression, une seule branche `main`, historique linéaire. |
-| [ADR-006](ADR-006-revue-pr1.md) | Les 8 points de la revue de la PR #1 : 6 tranchés, le point 5 (format des identités) reste ouvert, le point 6 (interface web) est tranché par ADR-008. |
+| [ADR-001](ADR-001-modele-acl.md) | Permissions per folder only; `files:`, `push_mode`, `history_on_grant`, `owners` refused at push time; `@all` = any authenticated person; `.org/` reserved to super-admins; no `agent-*` accounts. |
+| [ADR-002](ADR-002-controle-push.md) | Push refusals without leaks (never a hidden path quoted), strict code priority, all or nothing, hidden subfolder preserved on deletion, a single `main` branch, linear history. |
+| [ADR-006](ADR-006-revue-pr1.md) | The 8 points of the PR #1 review: 6 settled, point 5 (identity format) remains open, point 6 (web interface) is settled by ADR-008. |
 
-### 1.2 Architecture de la passerelle
+### 1.2 Gateway architecture
 
-| Fiche | Décision principale |
+| Record | Main decision |
 |---|---|
-| [ADR-003](ADR-003-architecture-modulaire.md) | Un cœur sans entrée-sortie et des modules injectables, choisis au démarrage ; le cœur ne voit jamais un jeton. |
-| [ADR-007](ADR-007-pipeline-multi-locataire.md) | Ordre fixe d'une requête : chemin → identité → dépôt → josh → droits ; un anonyme reçoit `401` sans que le dépôt soit cherché ; entretien de josh par espace de travail. |
+| [ADR-003](ADR-003-architecture-modulaire.md) | A core without input/output and pluggable modules, chosen at startup; the core never sees a token. |
+| [ADR-007](ADR-007-pipeline-multi-locataire.md) | Fixed order of a request: path → identity → repository → josh → permissions; an anonymous client receives `401` without the repository being looked up; josh maintenance per workspace. |
 
-### 1.3 Identité
+### 1.3 Identity
 
-| Fiche | Décision principale |
+| Record | Main decision |
 |---|---|
-| [ADR-005](ADR-005-authentification-duale.md) | Deux fournisseurs : `oidc` (production) et `dev` (bancs seulement, jamais implicite) ; connexion par `gfct auth login` avec PKCE ; pas de page de connexion sur la passerelle. |
-| [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | OIDC fermé par défaut (`ORG_DOMAIN` ou `OIDC_ORG_ID` obligatoire, sauf SaaS qui délègue l'appartenance à `web`) ; jetons d'1 h par défaut ; CLI `gfct` durcie. |
+| [ADR-005](ADR-005-authentification-duale.md) | Two providers: `oidc` (production) and `dev` (test suites only, never implicit); sign-in through `gfct auth login` with PKCE; no sign-in page on the gateway. |
+| [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | OIDC closed by default (`ORG_DOMAIN` or `OIDC_ORG_ID` mandatory, except SaaS which delegates membership to `web`); 1 h tokens by default; hardened `gfct` CLI. |
 
-### 1.4 Déploiement et infrastructure
+### 1.4 Deployment and infrastructure
 
-| Fiche | Décision principale |
+| Record | Main decision |
 |---|---|
-| [ADR-004](ADR-004-packaging-docker-railway.md) | Une image générique, déployée sur Railway depuis `dist/release/` ; banc E2E hermétique séparé. Le point « aucune image publique » est remplacé par ADR-010 pour l'image open source. |
-| [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md) | OpenTofu `1.13.11`, état dans Postgres (`gitfacet-tfstate`), espace Railway `Git Facet` ; deux fournisseurs Railway ; DNS GoDaddy v3 ; Clerk avec client CLI public et PKCE ; SaaS en deux services (`gateway` sans accès à Postgres ni à la clé de la GitHub App, `web`) ; démo `demo.gitfacet.com` dans `gitfacet-oss-demo` ; chaîne `ci → cd-dist → cd-e2e-live → cd-railway` ; `cd-saas` déploie par empreinte exacte d'image. |
-| [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) | Cœur et CLI publiés sous licence MIT dans `gitfacet/gitfacet-server` par demande de fusion relue par une personne ; workflows publics sans secret sur les demandes de fusion ; publication seulement sur `main` ou étiquette, dans l'environnement protégé `release`. **Implémentation prévue.** |
+| [ADR-004](ADR-004-packaging-docker-railway.md) | A generic image, deployed on Railway from `dist/release/`; separate hermetic E2E suite. The "no public image" point is replaced by ADR-010 for the open source image. |
+| [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md) | OpenTofu `1.13.11`, state in Postgres (`gitfacet-tfstate`), Railway space `Git Facet`; two Railway providers; GoDaddy v3 DNS; Clerk with a public CLI client and PKCE; SaaS as two services (`gateway` without access to Postgres or to the GitHub App key, `web`); demo `demo.gitfacet.com` in `gitfacet-oss-demo`; pipeline `ci → cd-dist → cd-e2e-live → cd-railway`; `cd-saas` deploys by exact image digest. |
+| [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) | Core and CLI published under the MIT license in `gitfacet/gitfacet-server` through a pull request reviewed by a person; public workflows without secrets on pull requests; publishing only on `main` or a tag, in the protected `release` environment. **Implementation planned.** |
 
-### 1.5 Sécurité
+### 1.5 Security
 
-| Fiche | Décision principale |
+| Record | Main decision |
 |---|---|
-| [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | Corrections des 28 constats d'audit : chaîne de livraison protégée contre les copies du dépôt (`SEC-01`), actions épinglées, push sans greffe d'objet caché (`SEC-03`), limites de taille, de débit et de délais, route interne protégée et liaison de la GitHub App à double preuve, portes CI bloquantes (banc de 75 attaques). Pool de josh : 64 ports en rotation, `--require-auth`, aucun processus en root. |
+| [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | Fixes for the 28 audit findings: delivery pipeline protected against forks of the repository (`SEC-01`), pinned actions, push without hidden-object grafting (`SEC-03`), size, rate and timeout limits, protected internal route and double-proof GitHub App linking, blocking CI gates (suite of 75 attacks). Josh pool: 64 rotating ports, `--require-auth`, no process as root. |
 
-## 2. Points ouverts et actions humaines
+## 2. Open points and human actions
 
-Trois issues et dix points du plan SaaS. Pour chaque point, un choix par défaut est appliqué en attendant.
+Three issues and ten points of the SaaS plan. For each point, a default choice is applied in the meantime.
 
 ### 2.1 Issues
 
-| Issue | Sujet | Ce qu'il faut | Bloque |
+| Issue | Topic | What is needed | Blocks |
 |---|---|---|---|
-| #25 | Domaine racine `gitfacet.com` | Choisir : zone DNS chez Cloudflare, ou site sur `www.gitfacet.com` (GoDaddy refuse un alias CNAME sur la racine). | Production du site |
-| #26 | Arbitrages après l'audit | Choisir : format des identités en SaaS (`SEC-02`, O1) ; secret partagé renforcé ou requête signée, ou jetons émis par la passerelle (`SEC-07`) ; lien entre auteur des commits et identité (`SEC-26`) ; qui peut connecter des dépôts (O2) ; image minimale ou image josh sous analyse continue (`SEC-18`). Les choix par défaut sûrs sont déjà en place. | Rien : points non bloquants |
-| #27 | Activation de la production | Créer l'instance Clerk de production et récupérer ses clés et enregistrements DNS ; créer `GHCR_PULL_TOKEN` ; créer la GitHub App (préproduction puis production) par `infra/github-app/create-app.sh`, après #25 ; passer `SAAS_CD_ENABLED` à `true` et protéger l'environnement `production` (validation humaine, selon l'offre GitHub) ; supprimer l'ancien projet `gitfacet-demo` après validation de `demo.gitfacet.com`. | Mise en service du SaaS |
+| #25 | Root domain `gitfacet.com` | Choose: DNS zone at Cloudflare, or site on `www.gitfacet.com` (GoDaddy refuses a CNAME alias on the root). | Production site |
+| #26 | Trade-offs after the audit | Choose: format of identities in SaaS (`SEC-02`, O1); strengthened shared secret or signed request, or tokens issued by the gateway (`SEC-07`); link between commit author and identity (`SEC-26`); who can connect repositories (O2); minimal image or josh image under continuous scanning (`SEC-18`). The safe defaults are already in place. | Nothing: non-blocking points |
+| #27 | Production activation | Create the production Clerk instance and retrieve its keys and DNS records; create `GHCR_PULL_TOKEN`; create the GitHub App (staging then production) with `infra/github-app/create-app.sh`, after #25; set `SAAS_CD_ENABLED` to `true` and protect the `production` environment (human approval, depending on the GitHub plan); delete the old `gitfacet-demo` project after `demo.gitfacet.com` is validated. | SaaS go-live |
 
-### 2.2 Décisions du plan SaaS (choix par défaut appliqué)
+### 2.2 SaaS plan decisions (default choice applied)
 
-| N° | Question | Choix par défaut |
+| No. | Question | Default choice |
 |---|---|---|
-| O1 | Identifiant des personnes en SaaS : partie avant `@` de l'adresse, ou nom d'utilisateur Clerk ? (reprend le point 5 d'ADR-006 ; suivi dans #26) | Adresse électronique |
-| O2 | Qui peut connecter des dépôts : administrateurs de l'organisation Clerk, ou tout membre ? (suivi dans #26) | Administrateurs seulement |
-| O3 | Modules SaaS livrés dans le dossier distribuable privé `dist/release/` ? | Oui (exclus du dépôt public, ADR-010) |
-| O4 | Isoler les ports de josh des autres services Railway ? | Non en version 1 ; atténué par `--require-auth` |
-| O5 | Effacer le cache de josh dès la désinstallation de la GitHub App ? | Non : effacé au nettoyage du disque |
+| O1 | Identifier of people in SaaS: part before `@` of the address, or Clerk user name? (takes over point 5 of ADR-006; tracked in #26) | Email address |
+| O2 | Who can connect repositories: administrators of the Clerk organization, or any member? (tracked in #26) | Administrators only |
+| O3 | SaaS modules shipped in the private distributable folder `dist/release/`? | Yes (excluded from the public repository, ADR-010) |
+| O4 | Isolate josh ports from the other Railway services? | Not in version 1; mitigated by `--require-auth` |
+| O5 | Erase the josh cache as soon as the GitHub App is uninstalled? | No: erased when the disk is cleaned up |
 
-### 2.3 Faits à vérifier en préproduction
+### 2.3 Facts to check in staging
 
-| N° | Fait supposé | État |
+| No. | Assumed fact | Status |
 |---|---|---|
-| V1 | GitHub répond à `GET /user/memberships/orgs/<login>` avec le jeton utilisateur de l'App | À vérifier ; sinon ajouter la permission « Members : lecture » |
-| V2 | À l'installation, GitHub renvoie `code`, `state` et `installation_id` | À vérifier ; le rattachement par choix couvre le cas contraire |
-| V3 | Seule l'entrée publique de Railway ajoute `X-Forwarded-For` | Tranché : vérification retirée (Next.js ajoute cet en-tête lui-même) ; le secret partagé reste le contrôle |
-| V4 | L'image josh contient un outil pour quitter `root` | Tranché : non ; `su-exec` installé dans l'image SaaS |
-| V5 | Le miroir de josh reste sous 20 paquets en endurance | À constater ; relevé par le banc d'endurance |
+| V1 | GitHub answers `GET /user/memberships/orgs/<login>` with the App's user token | To check; otherwise add the "Members: read" permission |
+| V2 | On installation, GitHub returns `code`, `state` and `installation_id` | To check; linking by choice covers the opposite case |
+| V3 | Only Railway's public entry adds `X-Forwarded-For` | Settled: check removed (Next.js adds this header itself); the shared secret remains the control |
+| V4 | The josh image contains a tool to leave `root` | Settled: no; `su-exec` installed in the SaaS image |
+| V5 | The josh mirror stays under 20 packs in endurance | To observe; measured by the endurance suite |
 
-### 2.4 Liste à cocher
+### 2.4 Checklist
 
-- [ ] #25 — domaine racine
-- [ ] #26 — arbitrages après l'audit
-- [ ] #27 — activation de la production
-- [ ] O1 à O5 — confirmer ou changer les choix par défaut
-- [ ] V1, V2, V5 — constater en préproduction
-- [ ] ADR-010 — créer `gitfacet/gitfacet-server`, l'environnement `release` et les jetons de publication
+- [ ] #25 — root domain
+- [ ] #26 — trade-offs after the audit
+- [ ] #27 — production activation
+- [ ] O1 to O5 — confirm or change the default choices
+- [ ] V1, V2, V5 — observe in staging
+- [ ] ADR-010 — create `gitfacet/gitfacet-server`, the `release` environment and the publishing tokens

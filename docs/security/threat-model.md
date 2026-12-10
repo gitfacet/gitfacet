@@ -1,190 +1,190 @@
-# Modèle de menaces — GitFacet / git-acl
+# Threat model — GitFacet / git-acl
 
-État : 9 décembre 2026, commit audité `e22268e` (branche `main`). Vague 1 : audit et spécification, aucun code modifié.
+Status: December 9, 2026, audited commit `e22268e` (`main` branch). Wave 1: audit and specification, no code modified.
 
-Ce document dit ce qu'il faut protéger, contre qui, et où passent les frontières de confiance. Les défauts trouvés sont dans [`audit-findings.md`](audit-findings.md) (références `SEC-xx`), les corrections dans [`remediation-plan.md`](remediation-plan.md).
+This document says what must be protected, against whom, and where the trust boundaries lie. The defects found are in [`audit-findings.md`](audit-findings.md) (`SEC-xx` references), the fixes in [`remediation-plan.md`](remediation-plan.md).
 
-## 1. Vocabulaire
+## 1. Vocabulary
 
-| Terme | Sens |
+| Term | Meaning |
 |---|---|
-| Passerelle | Le binaire `git-acl-gateway` (`server/crates/gateway`). Seul point d'entrée des clients `git`. |
-| josh-proxy (« josh ») | Serveur tiers qui calcule une vue filtrée d'un dépôt Git. Il détient une copie complète du dépôt. |
-| Amont | Le dépôt Git complet (GitHub en production). |
-| Tête H | Le dernier commit de `main` dans l'amont au moment de la requête. |
-| Filtre | L'expression josh qui décrit ce qu'une identité a le droit de voir. Calculée par la passerelle, jamais fournie par le client. |
-| Jeton d'identité | Jeton signé par le fournisseur d'identité de l'entreprise (norme OpenID Connect, « OIDC »). Format JWT : trois blocs en base64, dont une signature. |
-| JWKS | Liste des clés publiques de l'émetteur, servant à vérifier la signature des jetons. |
-| Locataire (tenant) | Une organisation cliente et ses dépôts, dans l'offre hébergée. « Multi-tenant » : plusieurs locataires sur le même service. |
-| OSS mono-tenant | L'image Docker distribuée : une instance sert un seul dépôt d'une seule organisation. |
-| SaaS multi-tenant | L'offre hébergée prévue : `https://git.gitfacet.com/<org>/<repo>.git`, plusieurs organisations sur la même instance. |
-| App GitHub | Application GitHub publique `gitfacet` que chaque client installe sur ses dépôts. Une « installation » est identifiée par un numéro (`installation_id`). |
-| CI/CD | Les automatismes GitHub Actions qui testent (`ci.yml`) puis publient et déploient (`cd-dist.yml`, `cd-railway.yml`). |
-| DoS | Déni de service : rendre le service indisponible. |
+| Gateway | The `git-acl-gateway` binary (`server/crates/gateway`). Sole entry point for `git` clients. |
+| josh-proxy ("josh") | Third-party server that computes a filtered view of a Git repository. It holds a complete copy of the repository. |
+| Upstream | The complete Git repository (GitHub in production). |
+| Head H | The latest commit of `main` in the upstream at the time of the request. |
+| Filter | The josh expression that describes what an identity is allowed to see. Computed by the gateway, never provided by the client. |
+| Identity token | Token signed by the company identity provider (OpenID Connect standard, "OIDC"). JWT format: three base64 blocks, one of which is a signature. |
+| JWKS | List of the issuer's public keys, used to verify the signature of tokens. |
+| Tenant | A customer organization and its repositories, in the hosted offering. "Multi-tenant": several tenants on the same service. |
+| Single-tenant OSS | The distributed Docker image: one instance serves a single repository of a single organization. |
+| Multi-tenant SaaS | The planned hosted offering: `https://git.gitfacet.com/<org>/<repo>.git`, several organizations on the same instance. |
+| GitHub App | Public GitHub application `gitfacet` that each customer installs on their repositories. An "installation" is identified by a number (`installation_id`). |
+| CI/CD | The GitHub Actions automations that test (`ci.yml`) then publish and deploy (`cd-dist.yml`, `cd-railway.yml`). |
+| DoS | Denial of service: making the service unavailable. |
 
-## 2. Actifs sensibles
+## 2. Sensitive assets
 
-| N° | Actif | Où il vit | Conséquence d'une compromission |
+| No. | Asset | Where it lives | Consequence of a compromise |
 |---|---|---|---|
-| A1 | Contenu caché du dépôt (fichiers, noms de dossiers, historique hors période d'accès) | Amont ; cache de josh (`/tmp/josh-data`) ; dépôts temporaires de push (`<state_dir>/pushes/*`) ; dépôt des règles (`<state_dir>/acl.git`) | Fuite de données confidentielles : c'est la promesse du produit. |
-| A2 | Intégrité de `main` et des règles (`.permissions`, `.org/`) | Amont | Escalade de droits, écrasement de dossiers cachés, sabotage. |
-| A3 | Jeton de service amont (`GITACL_UPSTREAM_TOKEN`, demain jetons d'installation de l'App GitHub) | Variables d'environnement de la passerelle et de josh ; mémoire vive | Lecture et écriture de tout le dépôt, hors de tout contrôle. |
-| A4 | Jetons des utilisateurs (jeton d'identité, jeton de rafraîchissement) | `~/.config/gitfacet/hosts.json` côté poste ; en-tête `Authorization` côté passerelle | Usurpation d'une personne jusqu'à expiration (24 h aujourd'hui), plus longtemps avec le jeton de rafraîchissement. |
-| A5 | Secrets de la chaîne de déploiement (`RAILWAY_TOKEN`, jeton `GITHUB_TOKEN` avec écriture sur `main`) | GitHub Actions | Prise de contrôle de la production et de tous les autres actifs. |
-| A6 | Secrets du web (`INTERNAL_API_SECRET`, clé secrète Clerk, URL de base Postgres, demain clé privée et secret de webhook de l'App GitHub) | Variables Vercel et Railway | Émission de jetons GitHub pour tous les locataires. |
-| A7 | Clé de vérification des identités (JWKS de l'émetteur) et configuration d'identité (`OIDC_*`, `ORG_DOMAIN`) | Mémoire de la passerelle ; variables d'environnement | Acceptation de faux jetons. |
-| A8 | Disponibilité de la passerelle et de josh | Conteneur | Plus personne ne peut cloner ni pousser. |
-| A9 | Association locataire ↔ dépôt ↔ installation GitHub | Postgres (`workspaces`, `workspace_repos`) | Un locataire lit ou écrit le dépôt d'un autre. |
-| A10 | Journaux | Sortie standard du conteneur, hébergeur | Fuite de noms de dossiers cachés, d'adresses internes, voire de jetons. |
+| A1 | Hidden content of the repository (files, folder names, history outside the access period) | Upstream; josh cache (`/tmp/josh-data`); temporary push repositories (`<state_dir>/pushes/*`); rules repository (`<state_dir>/acl.git`) | Leak of confidential data: this is the product's promise. |
+| A2 | Integrity of `main` and of the rules (`.permissions`, `.org/`) | Upstream | Privilege escalation, overwriting of hidden folders, sabotage. |
+| A3 | Upstream service token (`GITACL_UPSTREAM_TOKEN`, tomorrow GitHub App installation tokens) | Environment variables of the gateway and of josh; RAM | Read and write of the whole repository, outside any control. |
+| A4 | User tokens (identity token, refresh token) | `~/.config/gitfacet/hosts.json` on the workstation; `Authorization` header on the gateway | Impersonation of a person until expiry (24 h today), longer with the refresh token. |
+| A5 | Deployment pipeline secrets (`RAILWAY_TOKEN`, `GITHUB_TOKEN` token with write access to `main`) | GitHub Actions | Takeover of production and of all the other assets. |
+| A6 | Web secrets (`INTERNAL_API_SECRET`, Clerk secret key, Postgres database URL, tomorrow the GitHub App private key and webhook secret) | Vercel and Railway variables | Issuance of GitHub tokens for all tenants. |
+| A7 | Identity verification key (issuer JWKS) and identity configuration (`OIDC_*`, `ORG_DOMAIN`) | Gateway memory; environment variables | Acceptance of fake tokens. |
+| A8 | Availability of the gateway and of josh | Container | Nobody can clone or push anymore. |
+| A9 | Tenant ↔ repository ↔ GitHub installation association | Postgres (`workspaces`, `workspace_repos`) | One tenant reads or writes another's repository. |
+| A10 | Logs | Container standard output, host | Leak of hidden folder names, internal addresses, or even tokens. |
 
-## 3. Acteurs
+## 3. Actors
 
-| Acteur | Ce qu'il a | Ce qu'il veut |
+| Actor | What they have | What they want |
 |---|---|---|
-| Anonyme sur Internet | L'adresse de la passerelle | Lire un dépôt, faire tomber le service, deviner quels dépôts existent. |
-| Titulaire d'un compte chez l'émetteur, hors de l'organisation | Un jeton d'identité valide, signé par le bon émetteur | Se faire passer pour un membre. |
-| Membre sans droit ou en lecture seule | Une identité valide, zéro ou peu de droits | Lire un dossier caché, écrire hors de ses droits, provoquer une panne. |
-| Membre avec droit d'écriture ou admin d'un dossier | Droit d'écrire quelque part | Obtenir un contenu caché ailleurs, bloquer les autres. |
-| Ancien membre | Un clone ancien, les identifiants (SHA) d'objets qu'il a vus, un jeton pas encore expiré | Continuer à lire. |
-| Locataire malveillant (SaaS) | Un compte légitime dans sa propre organisation | Lire, écrire ou détecter le dépôt d'une autre organisation. |
-| Contributeur externe (dépôt du projet public) | Le droit d'ouvrir une demande de fusion (PR) depuis une copie (fork) | Faire exécuter son code par la chaîne de déploiement. |
-| Voisin réseau | Un autre conteneur ou service sur le même réseau privé | Parler directement à josh ou à la route interne du web. |
-| Utilisateur local du poste ou de la machine hôte | Un compte Unix sur la même machine | Lire `hosts.json`, piéger `/tmp`. |
-| Dépendance compromise | Une action GitHub, un paquet npm, une image de base | Voler les secrets de la CI ou s'installer dans l'image. |
+| Anonymous on the Internet | The gateway address | Read a repository, bring the service down, guess which repositories exist. |
+| Holder of an account at the issuer, outside the organization | A valid identity token, signed by the right issuer | Impersonate a member. |
+| Member without rights or read-only | A valid identity, zero or few rights | Read a hidden folder, write outside their rights, cause an outage. |
+| Member with write right or admin of a folder | Right to write somewhere | Obtain hidden content elsewhere, block others. |
+| Former member | An old clone, the identifiers (SHA) of objects they saw, a token not yet expired | Keep reading. |
+| Malicious tenant (SaaS) | A legitimate account in their own organization | Read, write or detect another organization's repository. |
+| External contributor (public project repository) | The right to open a pull request (PR) from a fork | Get their code executed by the deployment pipeline. |
+| Network neighbor | Another container or service on the same private network | Talk directly to josh or to the web internal route. |
+| Local user of the workstation or of the host machine | A Unix account on the same machine | Read `hosts.json`, booby-trap `/tmp`. |
+| Compromised dependency | A GitHub action, an npm package, a base image | Steal the CI secrets or settle into the image. |
 
-Non retenus comme attaquants : l'opérateur de l'instance (il a déjà tous les secrets), GitHub, le fournisseur d'identité, l'hébergeur.
+Not considered attackers: the instance operator (they already have all the secrets), GitHub, the identity provider, the host.
 
-## 4. Frontières de confiance
+## 4. Trust boundaries
 
-### 4.1 OSS mono-tenant (image distribuée)
+### 4.1 Single-tenant OSS (distributed image)
 
 ```text
-[poste utilisateur]            [conteneur git-acl]                                   [tiers]
- git + gfct  ──F1: HTTPS──▶  passerelle ──F2: HTTP local──▶ josh-proxy ──F3: HTTPS──▶ GitHub
- hosts.json                    │   ▲                          cache complet
-     │                         │   └─F4: git en sous-processus (dépôts temporaires)
-     └────F5: HTTPS───────────────────────────────────────────────────────────────▶ émetteur OIDC
-                               └─F5: HTTPS (découverte, JWKS)──────────────────────▶ émetteur OIDC
+[user workstation]             [git-acl container]                                   [third parties]
+ git + gfct  ──F1: HTTPS──▶  gateway ──F2: local HTTP──▶ josh-proxy ──F3: HTTPS──▶ GitHub
+ hosts.json                    │   ▲                          complete cache
+     │                         │   └─F4: git as a subprocess (temporary repositories)
+     └────F5: HTTPS───────────────────────────────────────────────────────────────▶ OIDC issuer
+                               └─F5: HTTPS (discovery, JWKS)───────────────────────▶ OIDC issuer
 ```
 
-| Frontière | Ce qui la traverse | Règle |
+| Boundary | What crosses it | Rule |
 |---|---|---|
-| F1 client → passerelle | Chemin d'URL, en-têtes, corps Git (annonce, demande d'objets, paquet poussé), jeton | **Tout est hostile.** Rien de ce que le client envoie ne doit entrer dans l'adresse josh, dans un argument de commande ou dans un nom de fichier. |
-| F2 passerelle → josh | Adresse `/<dépôt>.git@<H><filtre>.git`, jeton de service | La passerelle est la seule cliente légitime de josh. josh n'a aucun contrôle d'accès propre : quiconque lui parle avec le jeton de service lit tout. |
-| F3 josh → amont | Jeton de service | Sortie seulement, vers l'hôte configuré, sans redirection. |
-| F4 passerelle → `git` | Objets Git reçus d'un client, arbres, noms de chemins | Les objets poussés sont hostiles : noms de chemins, liens symboliques, identifiants d'objets absents du paquet, tailles. |
-| F5 → émetteur OIDC | Découverte, JWKS | HTTPS exigé ; réponses bornées en taille et en temps ; l'émetteur est de confiance pour dire *qui*, jamais pour dire *quels droits*. |
+| F1 client → gateway | URL path, headers, Git body (advertisement, object request, pushed pack), token | **Everything is hostile.** Nothing the client sends may enter the josh address, a command argument or a file name. |
+| F2 gateway → josh | Address `/<repository>.git@<H><filter>.git`, service token | The gateway is josh's only legitimate client. josh has no access control of its own: anyone who talks to it with the service token reads everything. |
+| F3 josh → upstream | Service token | Outbound only, to the configured host, without redirects. |
+| F4 gateway → `git` | Git objects received from a client, trees, path names | Pushed objects are hostile: path names, symbolic links, identifiers of objects absent from the pack, sizes. |
+| F5 → OIDC issuer | Discovery, JWKS | HTTPS required; responses bounded in size and time; the issuer is trusted to say *who*, never to say *which rights*. |
 
-Point d'attention : dans le mode tout-en-un, josh écoute sur **toutes** les interfaces du conteneur (`[::]:18000`, mesuré), pas seulement en local. F2 n'est donc une frontière interne que si le réseau du conteneur est fermé (SEC-16).
+Point of attention: in all-in-one mode, josh listens on **all** the container's interfaces (`[::]:18000`, measured), not only locally. F2 is therefore an internal boundary only if the container network is closed (SEC-16).
 
-### 4.2 SaaS multi-tenant (cible, en partie non écrite)
+### 4.2 Multi-tenant SaaS (target, partly unwritten)
 
 ```text
-[locataire A] ─┐                       ┌─ josh A (cache A) ─┐
-               ├─F1─▶ passerelle ──F6──┤                    ├─F3─▶ GitHub (installations A, B)
-[locataire B] ─┘        │              └─ josh B (cache B) ─┘
-                        │F7 (secret partagé)
-                        ▼
-                   web Next.js (Vercel) ──F8──▶ Postgres, Clerk
-                        ▲
-                        └──F9── GitHub (webhooks, retour d'installation de l'App)
+[tenant A] ─┐                          ┌─ josh A (cache A) ─┐
+            ├─F1─▶ gateway ──F6────────┤                    ├─F3─▶ GitHub (installations A, B)
+[tenant B] ─┘        │                 └─ josh B (cache B) ─┘
+                     │F7 (shared secret)
+                     ▼
+                web Next.js (Vercel) ──F8──▶ Postgres, Clerk
+                     ▲
+                     └──F9── GitHub (webhooks, App installation callback)
 ```
 
-| Frontière | Ce qui la traverse | Règle |
+| Boundary | What crosses it | Rule |
 |---|---|---|
-| F6 entre locataires, dans la passerelle | Caches de règles et de vues, table des annonces, dépôts temporaires, processus josh, jetons GitHub en mémoire | **Toute clé de cache et tout chemin sur disque commencent par l'identifiant du locataire.** Un josh par locataire, jamais partagé. |
-| F7 passerelle → web (`/api/internal/repo-token`) | Dépôt demandé, identité ; en retour, demain, un jeton GitHub | La route est sur Internet (Vercel). Le secret partagé seul ne suffit pas (SEC-07). |
-| F8 web → Postgres / Clerk | Appartenance à une organisation, association dépôt ↔ installation | La base est la source de vérité de « qui possède quel dépôt ». Une ligne fausse = fuite entre locataires. |
-| F9 GitHub → web | Webhooks, paramètre `installation_id` au retour d'installation | **Un `installation_id` reçu en paramètre d'URL n'est jamais une preuve.** Un webhook n'est cru que si sa signature est valide (SEC-09). |
+| F6 between tenants, inside the gateway | Rules and view caches, advertisement table, temporary repositories, josh processes, GitHub tokens in memory | **Every cache key and every path on disk starts with the tenant identifier.** One josh per tenant, never shared. |
+| F7 gateway → web (`/api/internal/repo-token`) | Requested repository, identity; in return, tomorrow, a GitHub token | The route is on the Internet (Vercel). The shared secret alone is not enough (SEC-07). |
+| F8 web → Postgres / Clerk | Membership of an organization, repository ↔ installation association | The database is the source of truth for "who owns which repository". A wrong row = leak between tenants. |
+| F9 GitHub → web | Webhooks, `installation_id` parameter on the installation callback | **An `installation_id` received as a URL parameter is never a proof.** A webhook is only trusted if its signature is valid (SEC-09). |
 
-### 4.3 Chaîne de fabrication
+### 4.3 Build pipeline
 
 ```text
-PR (fork) ──▶ ci.yml (lecture seule) ──workflow_run──▶ cd-dist.yml (écriture sur main)
-                                                          └─artéfact─▶ cd-railway.yml (RAILWAY_TOKEN) ─▶ production
+PR (fork) ──▶ ci.yml (read-only) ──workflow_run──▶ cd-dist.yml (write to main)
+                                                      └─artifact─▶ cd-railway.yml (RAILWAY_TOKEN) ─▶ production
 ```
 
-Règle : le code d'une PR n'est jamais exécuté par un workflow qui détient un droit d'écriture ou un secret. Elle n'est pas tenue aujourd'hui (SEC-01).
+Rule: the code of a PR is never executed by a workflow that holds a write right or a secret. It is not upheld today (SEC-01).
 
-## 5. Surface d'exposition
+## 5. Exposure surface
 
-| Point d'entrée | Authentification | Exposé à | Constats liés |
+| Entry point | Authentication | Exposed to | Related findings |
 |---|---|---|---|
-| `GET /<dépôt>.git/info/refs?service=git-upload-pack` et `git-receive-pack` | Basic (jeton d'identité en mot de passe) | Internet | SEC-02, 08, 11 |
-| `POST /<dépôt>.git/git-upload-pack` | Basic | Internet | SEC-05, 13 |
-| `POST /<dépôt>.git/git-receive-pack` | Basic | Internet | SEC-03, 04, 14, 15 |
-| `GET /healthz` | Aucune | Internet | — |
-| `GET /ready` | Aucune ; déclenche un appel à josh | Internet | SEC-12 |
-| `GET /.well-known/oauth-protected-resource` | Aucune ; publie l'émetteur et le client de la CLI | Internet | SEC-26 |
-| Tout autre chemin | 404 avant authentification | Internet | SEC-11 |
-| josh-proxy, port 18000 | Celle de l'amont, relayée | Réseau du conteneur | SEC-16 |
-| `POST /api/internal/repo-token` (web) | Secret partagé en en-tête | Internet | SEC-07 |
-| Pages web (`/`, `/git-token`) | Session Clerk, page par page | Internet | SEC-24 |
-| `/api/github/webhook` (à écrire) | Signature HMAC | Internet | SEC-09 |
-| Retour local de `gfct` (`127.0.0.1:<port aléatoire>`) | `state` aléatoire | Processus et pages web du poste | SEC-27 |
-| `~/.config/gitfacet/hosts.json` | Droits du fichier | Comptes locaux du poste | SEC-27 |
-| Workflows GitHub Actions | Droits du dépôt GitHub | Contributeurs, forks | SEC-01, 06, 23 |
+| `GET /<repository>.git/info/refs?service=git-upload-pack` and `git-receive-pack` | Basic (identity token as password) | Internet | SEC-02, 08, 11 |
+| `POST /<repository>.git/git-upload-pack` | Basic | Internet | SEC-05, 13 |
+| `POST /<repository>.git/git-receive-pack` | Basic | Internet | SEC-03, 04, 14, 15 |
+| `GET /healthz` | None | Internet | — |
+| `GET /ready` | None; triggers a call to josh | Internet | SEC-12 |
+| `GET /.well-known/oauth-protected-resource` | None; publishes the issuer and the CLI client | Internet | SEC-26 |
+| Any other path | 404 before authentication | Internet | SEC-11 |
+| josh-proxy, port 18000 | The upstream's, relayed | Container network | SEC-16 |
+| `POST /api/internal/repo-token` (web) | Shared secret in a header | Internet | SEC-07 |
+| Web pages (`/`, `/git-token`) | Clerk session, page by page | Internet | SEC-24 |
+| `/api/github/webhook` (to be written) | HMAC signature | Internet | SEC-09 |
+| Local `gfct` callback (`127.0.0.1:<random port>`) | Random `state` | Processes and web pages of the workstation | SEC-27 |
+| `~/.config/gitfacet/hosts.json` | File permissions | Local accounts of the workstation | SEC-27 |
+| GitHub Actions workflows | GitHub repository rights | Contributors, forks | SEC-01, 06, 23 |
 
-## 6. Propriétés à tenir
+## 6. Properties to uphold
 
-Chaque propriété est testable ; la colonne de droite renvoie au test prévu dans `tests/e2e/run-security.sh` (voir le plan de remédiation).
+Each property is testable; the right-hand column refers to the planned test in `tests/e2e/run-security.sh` (see the remediation plan).
 
-| N° | Propriété | Test |
+| No. | Property | Test |
 |---|---|---|
-| P1 | Une identité ne reçoit **aucun objet** (fichier, arbre, commit) hors de sa vue, ni par clone, ni par demande directe d'un identifiant, ni par un push. | T-SHA-*, T-PUSH-01 |
-| P2 | Une identité n'apprend **ni le nom ni l'existence** d'un chemin, d'un groupe ou d'un dépôt qu'elle ne voit pas : mêmes codes, mêmes messages. | T-URL-*, T-FUITE-* |
-| P3 | Aucune donnée du client n'entre dans l'adresse josh ni dans le filtre. | T-URL-*, T-FILTRE-* |
-| P4 | Un jeton n'est accepté que s'il est signé RS256 par une clé de l'émetteur configuré, destiné à cette passerelle, non expiré, et s'il désigne **sans ambiguïté** une personne de l'organisation. | T-JWT-* |
-| P5 | Un push ne modifie que ce que l'identité a le droit d'écrire ; les arbres cachés restent identiques à l'octet près. | bancs existants + T-PUSH-* |
-| P6 | Aucune requête, même authentifiée, ne peut consommer plus d'une quantité bornée de mémoire, de disque, de temps et de processus. | T-DOS-* |
-| P7 | Aucun secret (A3, A4, A6) n'apparaît dans une réponse HTTP, un journal, une ligne de commande ou une couche de l'image. | T-FUITE-* |
-| P8 | Le conteneur fonctionne en lecture seule, sans privilège, sous un compte non-root. | T-CONT-* |
-| P9 | En mode d'identité `dev`, la passerelle n'est jamais joignable hors de la machine locale. | T-DEV-01 |
-| P10 | (SaaS) Aucun état n'est partagé entre deux locataires ; un locataire ne peut pas lier un dépôt ou une installation qu'il n'administre pas. | exigences de conception |
-| P11 | Le code d'un contributeur externe n'est jamais exécuté avec un secret ou un droit d'écriture. | contrôle statique des workflows |
+| P1 | An identity receives **no object** (file, tree, commit) outside its view, neither through a clone, nor through a direct request for an identifier, nor through a push. | T-SHA-*, T-PUSH-01 |
+| P2 | An identity learns **neither the name nor the existence** of a path, group or repository it does not see: same codes, same messages. | T-URL-*, T-FUITE-* |
+| P3 | No client data enters the josh address or the filter. | T-URL-*, T-FILTRE-* |
+| P4 | A token is accepted only if it is RS256-signed by a key of the configured issuer, intended for this gateway, not expired, and if it designates **unambiguously** a person of the organization. | T-JWT-* |
+| P5 | A push only modifies what the identity is allowed to write; hidden trees stay byte-for-byte identical. | existing suites + T-PUSH-* |
+| P6 | No request, even authenticated, can consume more than a bounded amount of memory, disk, time and processes. | T-DOS-* |
+| P7 | No secret (A3, A4, A6) appears in an HTTP response, a log, a command line or an image layer. | T-FUITE-* |
+| P8 | The container runs read-only, without privileges, under a non-root account. | T-CONT-* |
+| P9 | In `dev` identity mode, the gateway is never reachable from outside the local machine. | T-DEV-01 |
+| P10 | (SaaS) No state is shared between two tenants; a tenant cannot link a repository or an installation it does not administer. | design requirements |
+| P11 | An external contributor's code is never executed with a secret or a write right. | static check of the workflows |
 
-## 7. Menaces principales par frontière
+## 7. Main threats per boundary
 
-| Frontière | Menace | État |
+| Boundary | Threat | Status |
 |---|---|---|
-| F1 | Injection dans l'adresse josh (double encodage, `..`, retour chariot, `@<sha><filtre>.git`) | **Tenu** : route exacte sur le chemin brut, aucune donnée du client reprise. |
-| F1 | Demande d'un objet caché par son identifiant | **Tenu** côté lecture (josh durci, vérifié au démarrage et à chaque annonce). **Non tenu côté push** : SEC-03. |
-| F1 | Faux jeton (`alg: none`, HS256, clé inconnue) | **Tenu.** |
-| F1 | Jeton valide d'une personne hors organisation | **Non tenu** dans le profil Clerk par défaut : SEC-02. |
-| F1 | Jeton volé puis rejoué | Fenêtre de 24 h, jeton non lié à la passerelle : SEC-08. |
-| F1 | Épuisement mémoire, connexions lentes, rafale de pushs | **Non tenu** : SEC-04, 05, 15. |
-| F2 | Accès direct à josh | Dépend du réseau : SEC-16. |
-| F4 | Lien symbolique, sous-module, `.gitmodules` dans un push | **Tenu.** |
-| F4 | Objet référencé mais absent du paquet | **Non tenu** : SEC-03. |
-| F4 | Nom de chemin que le filtre ne sait pas écrire | Panne durable : SEC-14. |
-| F5 | Réponse JWKS géante ou lente, rafale de `kid` inconnus | Délai de 30 s et timeout de 5 s en place ; taille non bornée : SEC-22. |
-| F6 | Cache ou dépôt temporaire partagé entre locataires | **Non conçu** : SEC-10. |
-| F7 | Secret partagé volé ou deviné | SEC-07. |
-| F9 | Liaison d'une installation GitHub appartenant à un autre | **Non conçu** : SEC-09. |
-| Fabrication | Code d'un fork exécuté avec écriture sur `main` | **Non tenu** : SEC-01. |
-| Fabrication | Action ou outil tiers remplacé en amont | SEC-06. |
+| F1 | Injection into the josh address (double encoding, `..`, carriage return, `@<sha><filter>.git`) | **Upheld**: exact route on the raw path, no client data reused. |
+| F1 | Request for a hidden object by its identifier | **Upheld** on the read side (hardened josh, checked at startup and on each advertisement). **Not upheld on the push side**: SEC-03. |
+| F1 | Fake token (`alg: none`, HS256, unknown key) | **Upheld.** |
+| F1 | Valid token of a person outside the organization | **Not upheld** in the default Clerk profile: SEC-02. |
+| F1 | Stolen then replayed token | 24 h window, token not bound to the gateway: SEC-08. |
+| F1 | Memory exhaustion, slow connections, burst of pushes | **Not upheld**: SEC-04, 05, 15. |
+| F2 | Direct access to josh | Depends on the network: SEC-16. |
+| F4 | Symbolic link, submodule, `.gitmodules` in a push | **Upheld.** |
+| F4 | Object referenced but absent from the pack | **Not upheld**: SEC-03. |
+| F4 | Path name the filter cannot write | Lasting outage: SEC-14. |
+| F5 | Huge or slow JWKS response, burst of unknown `kid` | 30 s delay and 5 s timeout in place; size not bounded: SEC-22. |
+| F6 | Cache or temporary repository shared between tenants | **Not designed**: SEC-10. |
+| F7 | Shared secret stolen or guessed | SEC-07. |
+| F9 | Linking a GitHub installation belonging to someone else | **Not designed**: SEC-09. |
+| Build | Code of a fork executed with write access to `main` | **Not upheld**: SEC-01. |
+| Build | Third-party action or tool replaced upstream | SEC-06. |
 
-## 8. Hypothèses
+## 8. Assumptions
 
-Si l'une tombe, le modèle est à revoir.
+If one of them falls, the model must be revisited.
 
-1. **TLS en frontal.** La passerelle écoute en HTTP ; un frontal de confiance (Railway, répartiteur de charge) termine HTTPS. Sans lui, les jetons circulent en clair.
-2. **Émetteur honnête.** Le fournisseur d'identité signe des emails réellement vérifiés et protège ses clés.
-3. **Amont honnête.** GitHub sert le bon dépôt ; le jeton de service n'a accès qu'au dépôt servi (jeton à portée fine ou jeton d'installation limité à un dépôt).
-4. **Hôte honnête.** L'hébergeur et le moteur de conteneurs ne sont pas des attaquants ; les variables d'environnement y sont confidentielles.
-5. **Historique linéaire sur `main`.** La coupure dans le temps n'est sûre que sans fusion (mesuré en Phase 0).
-6. **`main` seule.** Aucune autre branche ni étiquette n'est servie ni acceptée.
-7. **Poste utilisateur mono-utilisateur.** `gfct` protège ses fichiers contre les autres comptes Unix, pas contre un logiciel malveillant lancé par l'utilisateur lui-même.
-8. **Dépôt du projet bientôt public.** L'image générique est annoncée comme open source (ticket #12) : les workflows doivent résister à des PR de forks dès maintenant.
-9. **Identité mono-domaine.** L'identité est la partie de l'email avant `@` (ADR-006, point 5, encore ouvert). Cette hypothèse est la cause directe de SEC-02 ; elle ne survit pas au multi-tenant.
+1. **TLS at the front.** The gateway listens in HTTP; a trusted front end (Railway, load balancer) terminates HTTPS. Without it, tokens travel in clear text.
+2. **Honest issuer.** The identity provider signs truly verified emails and protects its keys.
+3. **Honest upstream.** GitHub serves the right repository; the service token only has access to the served repository (fine-grained token or installation token limited to one repository).
+4. **Honest host.** The host and the container engine are not attackers; environment variables are confidential there.
+5. **Linear history on `main`.** The cut in time is only safe without merges (measured in Phase 0).
+6. **`main` only.** No other branch or tag is served or accepted.
+7. **Single-user workstation.** `gfct` protects its files against other Unix accounts, not against malware launched by the user themselves.
+8. **Project repository soon public.** The generic image is announced as open source (issue #12): the workflows must withstand PRs from forks right now.
+9. **Single-domain identity.** The identity is the part of the email before `@` (ADR-006, point 5, still open). This assumption is the direct cause of SEC-02; it does not survive multi-tenancy.
 
-## 9. Risques acceptés ou hors périmètre
+## 9. Accepted or out-of-scope risks
 
-| Sujet | Position |
+| Topic | Position |
 |---|---|
-| Un membre garde ce qu'il a déjà cloné après un retrait de droits | Accepté : inhérent à Git. Seuls les nouveaux contenus sont protégés. |
-| Un jeton reste valable jusqu'à son expiration après un départ | Accepté si la durée est courte ; aujourd'hui 24 h, à réduire (SEC-08). |
-| Identifiant d'un fichier caché devinable par qui connaît son contenu exact | Accepté en lecture (confirmer un contenu qu'on possède déjà n'apprend rien d'autre) ; **refusé** quand cela permet d'obtenir le fichier (SEC-03). |
-| Canaux auxiliaires fins (taille des réponses, temps de calcul d'une vue) | Hors périmètre de la Vague 2 ; à réévaluer pour le SaaS. |
-| Compromission de GitHub, de Clerk, de Railway ou de Vercel | Hors périmètre. |
-| Défauts internes de josh-proxy | Suivi par veille de versions et analyse d'image (portes CI), pas par audit de son code. |
+| A member keeps what they have already cloned after a revocation | Accepted: inherent to Git. Only new content is protected. |
+| A token stays valid until its expiry after someone leaves | Accepted if the duration is short; 24 h today, to be reduced (SEC-08). |
+| Identifier of a hidden file guessable by whoever knows its exact content | Accepted on read (confirming content one already has teaches nothing else); **refused** when it allows obtaining the file (SEC-03). |
+| Fine side channels (response size, view computation time) | Out of scope for Wave 2; to be reassessed for the SaaS. |
+| Compromise of GitHub, Clerk, Railway or Vercel | Out of scope. |
+| Internal defects of josh-proxy | Tracked through version monitoring and image scanning (CI gates), not by auditing its code. |
