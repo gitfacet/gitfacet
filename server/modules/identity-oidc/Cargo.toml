@@ -12,7 +12,7 @@ name = "gitacl_identity_oidc"
 gitacl-core = { path = "../../crates/core", version = "0.1.0" }
 anyhow = "1"
 base64 = "0.22"
-jsonwebtoken = "9"
+jsonwebtoken = "12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
