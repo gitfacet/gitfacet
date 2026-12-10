@@ -378,3 +378,63 @@ jobs:
           name: sbom
           path: /tmp/sbom
           retention-days: 90
+
+  # Export open source vers le dépôt public gitfacet/gitfacet-server (dist/public-repo/README.md) :
+  # ce que cd-public-pr proposerait est assemblé et contrôlé à chaque PR, sans rien publier.
+  public-export:
+    name: export public (contenu, Rust, image, scans, workflows publics)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - name: Installer trivy, actionlint et zizmor (versions exactes, empreintes vérifiées)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
+          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
+          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
+          pipx install "zizmor==${ZIZMOR_VERSION}"
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - name: Syntaxe et analyse des scripts d'export et de contrôle
+        run: |
+          sh -n dist/assemble-public.sh
+          shellcheck -s sh dist/assemble-public.sh
+          shellcheck tests/ci/verify-public-export.sh tests/ci/verify-public-sync.sh tests/ci/test-public-sync.sh
+      - name: Assembler l'export public
+        run: ./dist/assemble-public.sh /tmp/gitfacet-server-public-ci
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Construction de l'image depuis l'export (sans publication)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: /tmp/gitfacet-server-public-ci
+          file: /tmp/gitfacet-server-public-ci/Dockerfile
+          load: true
+          push: false
+          tags: gitfacet-server-public:ci
+          cache-from: type=gha,scope=gitfacet-server-public
+          cache-to: type=gha,mode=max,scope=gitfacet-server-public
+      - name: Contrôler l'export (contenu privé, Rust, image, scans, workflows publics)
+        run: PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci bash tests/ci/verify-public-export.sh /tmp/gitfacet-server-public-ci
+      - name: Export avec les fichiers de gouvernance (premier commit du dépôt public)
+        run: |
+          set -euo pipefail
+          ./dist/assemble-public.sh --with-governance /tmp/gitfacet-server-public-bootstrap
+          for f in .github/workflows/ci.yml .github/workflows/publish.yml .github/CODEOWNERS .github/dependabot.yml; do
+            test -s "/tmp/gitfacet-server-public-bootstrap/$f" || { echo "::error::$f absent de l'export d'amorçage"; exit 1; }
+          done
+          # Les fichiers de gouvernance ne changent pas l'empreinte du code libre.
+          a=$(./dist/assemble-public.sh --tree-hash /tmp/gitfacet-server-public-ci)
+          b=$(./dist/assemble-public.sh --tree-hash /tmp/gitfacet-server-public-bootstrap)
+          test "$a" = "$b" || { echo "::error::empreintes différentes avec et sans gouvernance"; exit 1; }
+      - name: Contrôle de synchronisation — tests hermétiques (faux serveurs locaux)
+        run: bash tests/ci/test-public-sync.sh
