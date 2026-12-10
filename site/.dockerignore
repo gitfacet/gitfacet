@@ -1,0 +1,11 @@
+node_modules
+dist
+.astro
+.git
+.gitignore
+Dockerfile
+.dockerignore
+README.md
+DESIGN.md
+railway.toml
+trivy.yaml

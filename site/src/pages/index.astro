@@ -1,0 +1,121 @@
+---
+import Base from '../layouts/Base.astro';
+
+const APP_URL = 'https://app.gitfacet.com';
+const REPO_URL = 'https://github.com/gitfacet/gitfacet-server';
+
+const pillars = [
+  {
+    title: 'Un dépôt, des facettes filtrées',
+    text: 'Toute l’entreprise vit dans un seul dépôt Git. Chaque personne et chaque agent IA reçoit une facette : un clone qui ne contient que les dossiers qu’il a le droit de lire.',
+  },
+  {
+    title: 'Push contrôlé sans fuite',
+    text: 'Les droits d’écriture sont vérifiés à chaque push, dossier par dossier. Un fichier interdit n’apparaît ni dans l’arborescence ni dans l’historique des commits.',
+  },
+  {
+    title: 'Open-source ou hébergé',
+    text: 'Installez le serveur sur votre infrastructure, ou utilisez la version hébergée. Dans les deux cas, vos outils restent les mêmes : git et gfct.',
+  },
+];
+---
+
+<Base
+  title="GitFacet — Git × Notion, un dépôt filtré par personne"
+  description="Un seul dépôt Git, des facettes filtrées par personne et par agent IA. Contrôle d’accès par dossier, zéro fuite dans l’historique, 100 % compatible git."
+>
+  <header class="site-header">
+    <div class="container">
+      <a class="brand" href="/">GitFacet</a>
+      <nav class="nav" aria-label="Navigation principale">
+        <a href={REPO_URL} rel="noopener">GitHub</a>
+        <a href={APP_URL}>Se connecter</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <p class="eyebrow">Git × Notion</p>
+        <h1>Un seul dépôt Git, des facettes filtrées par personne et par agent IA.</h1>
+        <p class="lead">
+          GitFacet ajoute un contrôle d’accès par dossier à un dépôt Git ordinaire. Chacun clone
+          uniquement ce qu’il a le droit de voir, sans aucune fuite dans l’historique, avec les
+          commandes <code>git</code> et <code>gfct</code> habituelles.
+        </p>
+        <div class="actions">
+          <a class="button button-primary" href={APP_URL}>Ouvrir l’application</a>
+          <a class="button" href={REPO_URL} rel="noopener">Code source sur GitHub</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="piliers">
+      <div class="container">
+        <h2 id="piliers">Comment ça marche</h2>
+        <ul class="pillars">
+          {
+            pillars.map((pillar) => (
+              <li class="pillar">
+                <h3>{pillar.title}</h3>
+                <p>{pillar.text}</p>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="exemple">
+      <div class="container">
+        <h2 id="exemple">Exemple concret</h2>
+        <p>
+          Un fichier <code>.permissions</code> posé dans un dossier décrit qui peut le lire et
+          qui peut y écrire. Le reste est automatique.
+        </p>
+        <div class="example">
+          <figure>
+            <figcaption><code>finance/.permissions</code></figcaption>
+            <pre><code>version: 2
+<span class="comment"># Toute l’équipe finance lit et écrit, la direction lit.</span>
+grants:
+  "@finance": write
+  "@direction": read
+  <span class="comment"># Un agent IA, en lecture seule</span>
+  "compta-bot": read
+
+files:
+  <span class="comment"># Fichier restreint : invisible pour les autres, historique compris</span>
+  "salaires.md":
+    inherit: false
+    grants:
+      "@direction": admin</code></pre>
+          </figure>
+          <figure>
+            <figcaption>Dans le terminal</figcaption>
+            <pre><code><span class="comment"># Se connecter une fois</span>
+gfct auth login --url https://git.acme.example
+
+<span class="comment"># Cloner sa facette du dépôt</span>
+git clone https://git.acme.example/acme/company.git
+
+<span class="comment"># Travailler comme d’habitude</span>
+git add . &amp;&amp; git commit -m "Budget T3"
+git push</code></pre>
+          </figure>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>© {new Date().getFullYear()} GitFacet</p>
+      <p>
+        <a href={REPO_URL} rel="noopener">Open-source</a> ·
+        <a href={APP_URL}>Application</a>
+      </p>
+    </div>
+  </footer>
+</Base>
