@@ -46,6 +46,8 @@ export interface Store {
   /** Crée ou met à jour l'espace de travail de l'organisation Clerk. */
   getWorkspaceBySlug(slug: string): Promise<WorkspaceRow | null>;
   upsertWorkspace(clerkOrgId: string, slug: string, name: string): Promise<WorkspaceRow>;
+  /** Renames the workspace and/or changes its URL. `slug_taken` if another workspace has the slug. */
+  updateWorkspace(id: string, fields: { slug?: string; name?: string }): Promise<{ ok: true; workspace: WorkspaceRow } | { ok: false; error: "slug_taken" }>;
 
   // Installations
   getInstallation(installationId: number): Promise<InstallationRow | null>;

@@ -43,6 +43,16 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
       s.workspaces.push(row);
       return row;
     },
+    async updateWorkspace(id, f) {
+      const w = s.workspaces.find((x) => x.id === id);
+      if (!w) throw new Error("workspace not found");
+      const slug = f.slug?.toLowerCase();
+      if (slug && s.workspaces.some((x) => x.id !== id && x.slug === slug)) return { ok: false, error: "slug_taken" };
+      write();
+      if (slug) w.slug = slug;
+      if (f.name) w.name = f.name;
+      return { ok: true, workspace: { ...w } };
+    },
     async getInstallation(id) {
       count("getInstallation");
       return s.installations.find((i) => i.installationId === id) ?? null;

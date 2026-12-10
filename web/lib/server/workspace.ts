@@ -6,7 +6,7 @@ import { store } from "./store";
 
 export type WorkspaceAccess =
   /** The workspace of the active Clerk organization: render it. */
-  | { kind: "active"; workspace: WorkspaceRow; orgId: string; orgRole: string | null }
+  | { kind: "active"; workspace: WorkspaceRow; userId: string; orgId: string; orgRole: string | null }
   /** A workspace of another organization the user belongs to: activate it, then render. */
   | { kind: "switch"; workspace: WorkspaceRow }
   /** Unknown slug, or a workspace the user is not a member of (same answer: no existence leak). */
@@ -18,7 +18,7 @@ export async function workspaceAccess(slug: string): Promise<WorkspaceAccess> {
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(slug)) return { kind: "none" };
   const workspace = await store.getWorkspaceBySlug(slug);
   if (!workspace) return { kind: "none" };
-  if (workspace.clerkOrgId === orgId) return { kind: "active", workspace, orgId, orgRole: orgRole ?? null };
+  if (workspace.clerkOrgId === orgId) return { kind: "active", workspace, userId, orgId, orgRole: orgRole ?? null };
   const orgIds = await listUserOrgIds(userId);
   return orgIds.includes(workspace.clerkOrgId) ? { kind: "switch", workspace } : { kind: "none" };
 }
