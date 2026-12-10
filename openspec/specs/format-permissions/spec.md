@@ -162,6 +162,29 @@ Dans `grants`, une clé MUST être soit un identifiant, soit `@all`, soit `@` su
 - **WHEN** alice pousse un `dev/.permissions` contenant `"@dev": owner`
 - **THEN** le push est refusé avec le code `format` et le message `rôle inconnu « owner » (read, write ou admin)`
 
+### Requirement: Role keywords and user-facing labels
+The role keywords in `.permissions` files SHALL stay `read`, `write` and `admin`. They match the names of GitHub's repository roles (Read, Write, Admin), which the target audience already knows, and renaming them would break existing files. Interfaces (web app, CLI output meant for people) SHALL show a role with the label and description below, never the raw keyword alone:
+
+| Keyword | Label | Description |
+|---|---|---|
+| `admin` | Full access | Read, edit, and manage access |
+| `write` | Can edit | Read and edit |
+| `read` | Can view | Read only |
+
+`admin` on a folder means "manage who has access here", as GitHub's Admin does on a repository. It is shown as "Full access" because on a single folder "Admin" reads as control over the whole workspace. The word "Admin" SHALL be kept for the two roles that do not apply to a folder: the super-admin (`admin: true` in `.org/users.yaml`, which overrides every folder) and the workspace administrator role of the web app (`org:admin`). An access explanation SHALL name the source of the role, for example "Full access · via super-admin" or "Full access · via @dev on dev/".
+
+Background (GitHub, for reference): repository roles are Read (`pull` in the API), Triage, Write (`push`), Maintain and Admin; Admin is the only one that can manage access. Organization roles are Owner, Member and specialized roles (Moderator, Billing manager, Security manager), plus outside collaborators who are not members. An organization's base permission gives every member a minimum role on every repository, which teams and individual grants can raise but never lower. If git-acl ever needs a level between `write` and `admin`, GitHub's Maintain ("can change settings, cannot grant access") is the precedent; if the super-admin is renamed, "Owner" is the GitHub equivalent.
+
+#### Scenario: folder role shown with its label
+- **GIVEN** `dev/.permissions` contains `"alice": admin`
+- **WHEN** alice opens `dev/` in the web app
+- **THEN** her access is shown as "Full access" with the description "Read, edit, and manage access", not as "Admin"
+
+#### Scenario: super-admin keeps the word Admin
+- **GIVEN** etienne has `admin: true` in `.org/users.yaml`
+- **WHEN** his access to `rh/direction/` is explained
+- **THEN** the role is shown as "Full access" and its source as "via super-admin"
+
 ### Requirement: Groupe intégré @all
 `@all` SHALL désigner toute identité authentifiée par la brique d'identité (capacité `identite`), sans fichier et sans liste à tenir à jour. Le fichier `.org/groups/all.yaml` MUST être refusé au push, puisque ce nom est réservé. En lecture (compatibilité, exigence ci-dessus), un `.org/groups/all.yaml` historique SHALL être ignoré : `@all` reste intégré.
 
