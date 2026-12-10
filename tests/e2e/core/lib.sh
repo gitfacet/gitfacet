@@ -71,7 +71,7 @@ write() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" >"$1"; }
 seed_build() { # seed_build <dossier> <.permissions racine> <ligne @all de rh/.permissions>
   local d="$1" root="$2" rh_all="$3"
   rm -rf "$d"; git init -q "$d"
-  write "$d/.org/users.yaml" $'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  antoine:\n    admin: true\n    email: antoine@externe.example\n  bob:\n    email: bob@externe.example\n  carole:\n    email: carole@externe.example\n  claire:\n    email: claire@externe.example\n  etienne:\n    admin: true\n    email: etienne@externe.example\n  julien:\n    email: julien@externe.example\n  prestataire:\n    email: prestataire@externe.example'
+  write "$d/.org/users.yaml" $'version: 2\nusers:\n  alice:\n    sub: user_alice\n  antoine:\n    admin: true\n    sub: user_antoine\n  bob:\n    sub: user_bob\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    admin: true\n    sub: user_etienne\n  julien:\n    sub: user_julien\n  prestataire:\n    sub: user_prestataire'
   write "$d/.org/groups/dev.yaml" $'version: 1\nmembers:\n  - alice\n  - bob\n  - prestataire'
   write "$d/.org/groups/rh.yaml" $'version: 1\nmembers:\n  - carole\n  - claire'
   write "$d/.org/groups/rh-directors.yaml" $'version: 1\nmembers:\n  - carole'

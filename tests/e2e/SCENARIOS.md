@@ -57,7 +57,7 @@ Tous les scénarios partent de ce dépôt initial unique, réinitialisé proprem
 
 ### 2.1 Utilisateurs et groupes
 
-**Super-admins (`admin: true` in `.org/users.yaml`) :** `antoine`, `etienne`. Every name below is declared in `.org/users.yaml` (email `<name>@externe.example`); `zoe` is not.
+**Super-admins (`admin: true` in `.org/users.yaml`) :** `antoine`, `etienne`. Every name below is declared in `.org/users.yaml` (`sub: user_<name>`, as issued by the test IdP); `zoe` is not.
 
 **`@all` (intégré) :** désigne automatiquement **tout utilisateur authentifié** (aucun fichier `.org/groups/all.yaml` ; ce nom de fichier est réservé et refusé).
 
