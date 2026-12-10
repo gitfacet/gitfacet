@@ -89,8 +89,13 @@ pub struct AuthenticatedIdentity {
     /// `agent-`.
     pub person: String,
     /// Identifiant brut du sujet chez le fournisseur (revendication `sub`). Non vide, 255 octets
-    /// au plus, sans caractère de contrôle. Jamais utilisé dans les droits.
+    /// au plus, sans caractère de contrôle. Avec `issuer`, clé de l'annuaire `.org/users.yaml`.
     pub external_subject: String,
+    /// Émetteur du jeton (`iss`). `None` : fournisseur sans émetteur (`dev`, tests), dont le nom
+    /// `person` est pris tel quel.
+    pub issuer: Option<String>,
+    /// Email vérifié, en minuscules, s'il y en a un.
+    pub email: Option<String>,
 }
 
 /// Identifiant de personne conforme aux fichiers de droits.

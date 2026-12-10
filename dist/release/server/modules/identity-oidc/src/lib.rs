@@ -291,6 +291,8 @@ pub fn check_claims(
             return Ok(AuthenticatedIdentity {
                 person,
                 external_subject,
+                issuer: Some(cfg.issuer.clone()),
+                email: verified_email(c),
             });
         }
     }
@@ -341,7 +343,19 @@ pub fn check_claims(
     Ok(AuthenticatedIdentity {
         person,
         external_subject,
+        issuer: Some(cfg.issuer.clone()),
+        email: Some(email),
     })
+}
+
+/// Email en minuscules, seulement s'il est vérifié.
+fn verified_email(c: &Claims) -> Option<String> {
+    let verified = matches!(&c.email_verified, Some(serde_json::Value::Bool(true)))
+        || matches!(&c.email_verified, Some(serde_json::Value::String(s)) if s == "true");
+    c.email
+        .as_deref()
+        .map(|e| e.trim().to_lowercase())
+        .filter(|e| verified && e.contains('@'))
 }
 
 /// `person` lue dans la revendication `claim` (chaîne), en minuscules, conforme à
@@ -740,7 +754,20 @@ mod tests {
     fn check(claims: serde_json::Value) -> Verdict {
         check_with(&cfg(), claims)
     }
+    /// Verdict sans émetteur ni email (vérifiés à part par `issuer_and_verified_email`), pour
+    /// comparer les noms.
     fn check_with(cfg: &OidcConfig, claims: serde_json::Value) -> Verdict {
+        match check_full(cfg, claims) {
+            Verdict::Person(mut id) => {
+                assert_eq!(id.issuer.as_deref(), Some(cfg.issuer.as_str()));
+                id.issuer = None;
+                id.email = None;
+                Verdict::Person(id)
+            }
+            v => v,
+        }
+    }
+    fn check_full(cfg: &OidcConfig, claims: serde_json::Value) -> Verdict {
         let t = sign(&claims, PRIV, Algorithm::RS256);
         verify_with_key(cfg, &t, &DecodingKey::from_rsa_pem(PUB).unwrap(), T0 + 10)
     }
@@ -761,7 +788,20 @@ mod tests {
         Verdict::Person(AuthenticatedIdentity {
             person: p.into(),
             external_subject: "user_2abc".into(),
+            issuer: None,
+            email: None,
         })
+    }
+
+    #[test]
+    fn issuer_and_verified_email() {
+        match check_full(&cfg(), base()) {
+            Verdict::Person(id) => {
+                assert_eq!(id.issuer.as_deref(), Some(ISS));
+                assert_eq!(id.email.as_deref(), Some("alice@acme.test"));
+            }
+            v => panic!("{v:?}"),
+        }
     }
     fn refused(v: Verdict) -> bool {
         matches!(v, Verdict::Refused(_))

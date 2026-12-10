@@ -21,7 +21,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::compile::check as filter_path_ok;
 use crate::model::{Acl, Role, ALL_GROUP};
-use crate::parse::{group_name, permissions_dir};
+use crate::parse::{group_name, permissions_dir, USERS_PATH};
 use crate::resolve::{base_name, parent_dir};
 
 /// Taille maximale d'un fichier de droits, en octets (64 Kio).
@@ -313,6 +313,7 @@ fn rights_kind(path: &str) -> Option<RightsKind> {
         return match rest {
             "admins.yaml" => Some(RightsKind::Admins),
             "agents.yaml" => Some(RightsKind::Agents),
+            "users.yaml" => Some(RightsKind::Users),
             _ => {
                 let name = rest.strip_prefix("groups/")?;
                 if name.contains('/') {
@@ -335,6 +336,7 @@ fn rights_kind(path: &str) -> Option<RightsKind> {
 enum RightsKind {
     Admins,
     Agents,
+    Users,
     Group(String),
     Permissions,
 }
@@ -680,7 +682,17 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             .collect();
         let valid = rights.values().all(|t| matches!(t, RightsText::Text(_)));
         states.push(if valid {
-            Acl::from_files(texts).ok()
+            match Acl::from_files(texts) {
+                Ok(acl) => Some(acl),
+                Err(e) => {
+                    // L'annuaire relie des fichiers entre eux (un nom cité doit y figurer) : ses
+                    // erreurs sont des refus, sinon la tête poussée rendrait le dépôt indisponible.
+                    for msg in e.0.iter().filter(|m| m.contains(USERS_PATH)) {
+                        reasons.add(Refusal::with(USERS_PATH, Code::Format, msg.clone()));
+                    }
+                    None
+                }
+            }
         } else {
             None
         });
@@ -788,6 +800,11 @@ fn validate_change(
         RightsKind::Admins => validate_admins(&map),
         RightsKind::Group(name) => validate_group(&name, &map),
         RightsKind::Agents => validate_agents(&map),
+        // Contenu vérifié avec l'état complet (noms déclarés) : voir `directory_refusals`.
+        RightsKind::Users => {
+            check_keys(&map, &["version", "users"])?;
+            check_version(&map, 1)
+        }
     }
 }
 
@@ -1274,6 +1291,61 @@ mod tests {
         vec![(p.to_string(), c)]
     }
     use Code::*;
+
+    /// Tous les noms cités par les règles du fixture (super-admins, groupes, grants).
+    fn every_name(acl: &Acl) -> BTreeSet<String> {
+        let mut n: BTreeSet<String> = acl.admins.clone();
+        n.extend(acl.groups.values().flatten().cloned());
+        for p in acl.perms.values() {
+            for s in std::iter::once(&p.folder).chain(p.files.values()) {
+                n.extend(s.grants.keys().filter(|k| !k.starts_with('@')).cloned());
+            }
+        }
+        n.retain(|x| !x.starts_with("agent-"));
+        n
+    }
+
+    #[test]
+    fn users_directory_is_pushable_only_when_complete() {
+        let f = fx();
+        let admin = f.acl.admins.iter().next().unwrap().clone();
+        let names = every_name(&f.acl);
+        let full: String = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("  {n}:\n    sub: user_{i}\n"))
+            .collect();
+        let ok = format!("version: 1\nusers:\n{full}");
+        assert_eq!(
+            check(
+                &f,
+                &admin,
+                vec![commit(vec![add_text(".org/users.yaml", &ok)])]
+            ),
+            vec![]
+        );
+        // Un nom cité par les règles manque : refus, la tête resterait sinon illisible (503).
+        let missing = names.iter().next().unwrap();
+        let partial = ok.replace(&format!("  {missing}:\n"), "  zz-inconnu:\n");
+        let r = lines(
+            &f,
+            &admin,
+            vec![commit(vec![add_text(".org/users.yaml", &partial)])],
+        );
+        assert!(
+            r.iter()
+                .any(|l| l.contains(&format!("\"{missing}\" absent"))),
+            "{r:?}"
+        );
+        // Seul un super-admin écrit l'annuaire.
+        let other = names.iter().find(|n| !f.acl.admins.contains(*n)).unwrap();
+        assert!(!check(
+            &f,
+            other,
+            vec![commit(vec![add_text(".org/users.yaml", &ok)])]
+        )
+        .is_empty());
+    }
 
     #[test]
     fn additions() {
