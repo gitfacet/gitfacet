@@ -270,6 +270,50 @@ smoke_site nocsp || rc=$?
 check "smoke-site.sh : CSP absente refusée, code 1 (rc=$rc)" test "$rc" = 1
 check "smoke-site.sh : l'échec nomme la CSP" grep -q 'Content-Security-Policy absent' "$work/smoke-site-nocsp.log"
 
+# ---------------------------------------------------------------- 10. CNAME parking GoDaddy sur www
+echo "== 10. godaddy-clear-default-www.sh (CNAME par défaut GoDaddy sur www)"
+gd_clear=$root/infra/scripts/godaddy-clear-default-www.sh
+printf 'Authorization: Bearer dry-run\n' >"$work/gd-hdr"
+chmod 600 "$work/gd-hdr"
+gd_post_www() { # <zone> <data>
+  curl -fsS -o /dev/null -X POST -H "@$work/gd-hdr" -H 'Content-Type: application/json' \
+    --data "{\"name\":\"www\",\"type\":\"CNAME\",\"data\":\"$2\",\"ttl\":3600}" \
+    "$GODADDY_API_URL/zones/$1/dns-records"
+}
+gd_www_count() { # <zone>
+  curl -fsS -H "@$work/gd-hdr" -H 'Accept: application/json' \
+    "$GODADDY_API_URL/zones/$1/dns-records?type=CNAME&name=www&pageSize=100" | jq '.items | length'
+}
+gd_post_www exemple.test '@'
+n=$(ncalls)
+rc=0
+GODADDY_API_TOKEN=dry-run "$gd_clear" exemple.test >"$work/gd-clear-at.log" 2>&1 || rc=$?
+check "www -> @ : code 0 (rc=$rc)" test "$rc" = 0
+check "www -> @ : un DELETE envoyé" test "$(count_since "$n" '.service == "godaddy" and .method == "DELETE"')" = 1
+check "www -> @ : zone vidée" test "$(gd_www_count exemple.test)" = 0
+
+gd_post_www exemple.test 'exemple.test.'
+n=$(ncalls)
+rc=0
+GODADDY_API_TOKEN=dry-run "$gd_clear" exemple.test >"$work/gd-clear-dot.log" 2>&1 || rc=$?
+check "www -> <zone>. : code 0 (rc=$rc)" test "$rc" = 0
+check "www -> <zone>. : un DELETE envoyé" test "$(count_since "$n" '.service == "godaddy" and .method == "DELETE"')" = 1
+check "www -> <zone>. : zone vidée" test "$(gd_www_count exemple.test)" = 0
+
+gd_post_www exemple.test 'landing.up.railway.app'
+n=$(ncalls)
+rc=0
+GODADDY_API_TOKEN=dry-run "$gd_clear" exemple.test >"$work/gd-clear-keep.log" 2>&1 || rc=$?
+check "www -> Railway : code 0 (rc=$rc)" test "$rc" = 0
+check "www -> Railway : aucun DELETE" test "$(count_since "$n" '.service == "godaddy" and .method == "DELETE"')" = 0
+check "www -> Railway : toujours présent" test "$(gd_www_count exemple.test)" = 1
+
+n=$(ncalls)
+rc=0
+GODADDY_API_TOKEN=dry-run "$gd_clear" vide.test >"$work/gd-clear-empty.log" 2>&1 || rc=$?
+check "zone sans www : code 0 (rc=$rc)" test "$rc" = 0
+check "zone sans www : aucun DELETE" test "$(count_since "$n" '.service == "godaddy" and .method == "DELETE"')" = 0
+
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. migrations Postgres"
 mig=$root/web/scripts/test-migrations.sh
