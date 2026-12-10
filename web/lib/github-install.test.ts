@@ -1,4 +1,4 @@
-// Retour d'installation (§4.3.4) et rattachement par choix (§4.3.5).
+// Installation callback (§4.3.4) and claim flow (§4.3.5).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { CLAIM_COOKIE, NEXT_COOKIE, handleCallback, handleClaim, parseNext, retarget, startInstall, type ClaimDeps } from "./github-install.ts";
@@ -57,7 +57,7 @@ const params = (state: string, extra: Partial<Record<string, string | null>> = {
   ...extra,
 });
 
-test("démarrage : administrateur seulement, state et cookie posés", () => {
+test("start: admin only, sets state and cookie", () => {
   const { deps } = setup();
   assert.deepEqual(startInstall({ userId: "user_a", orgId: "org_a", orgRole: "org:member" }, deps), { status: 403 });
   assert.deepEqual(startInstall({ userId: "user_a", orgId: null, orgRole: null }, deps), { status: 403 });
@@ -85,7 +85,7 @@ test("return to onboarding: cookie set or cleared, redirects rewritten", () => {
   assert.equal(retarget("/?github_error=state", null), "/?github_error=state");
 });
 
-test("cas nominal : espace de travail, installation écrits, synchronisation, jeton révoqué", async () => {
+test("happy path: workspace and installation written, synced, token revoked", async () => {
   const s = setup();
   const out = await handleCallback(params(s.state), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?connected=acme");
@@ -98,34 +98,34 @@ test("cas nominal : espace de travail, installation écrits, synchronisation, je
   assert.ok(out.cookies.some((c) => c.name === "gf_install" && c.maxAge === 0));
 });
 
-test("installation_id absent de la liste de l'utilisateur → refus, aucune écriture", async () => {
+test("installation_id absent from user list -> refused, no writes", async () => {
   const s = setup();
   const out = await handleCallback(params(s.state, { installation_id: "999" }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?github_error=not_admin");
   assert.equal(s.store.state.writes, 0);
 });
 
-test("membre non administrateur de l'organisation GitHub → refus", async () => {
+test("non-admin member of GitHub organization -> refused", async () => {
   const s = setup({ role: "member" });
   const out = await handleCallback(params(s.state), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?github_error=not_admin");
   assert.equal(s.store.state.writes, 0);
 });
 
-test("compte personnel d'un autre utilisateur GitHub → refus", async () => {
+test("personal account of another GitHub user -> refused", async () => {
   const s = setup({ ghUserId: 1 });
   const out = await handleCallback(params(s.state, { installation_id: "101" }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?github_error=not_admin");
 });
 
-test("non administrateur de l'organisation Clerk → refus", async () => {
+test("non-admin of Clerk organization -> refused", async () => {
   const s = setup({ clerkAdmin: false });
   const out = await handleCallback(params(s.state), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?github_error=not_admin");
   assert.equal(s.store.state.writes, 0);
 });
 
-test("installation déjà rattachée à une autre organisation → refus", async () => {
+test("installation already linked to another organization -> refused", async () => {
   const s = setup();
   const other = await s.store.upsertWorkspace("org_other", "other", "Other");
   await s.store.linkInstallation(other, {
@@ -138,14 +138,14 @@ test("installation déjà rattachée à une autre organisation → refus", async
   assert.deepEqual(s.synced, []);
 });
 
-test("setup_action=request → aucune écriture", async () => {
+test("setup_action=request -> no writes", async () => {
   const s = setup();
   const out = await handleCallback(params(s.state, { setup_action: "request", installation_id: null, code: null }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?github=requested");
   assert.equal(s.store.state.writes, 0);
 });
 
-test("state invalide, sans session, GitHub en panne", async () => {
+test("invalid state, missing session, GitHub down", async () => {
   const s = setup();
   assert.equal((await handleCallback(params(s.state), { userId: "user_eve" }, { install: s.nonce }, s.deps)).redirect, "/?github_error=state");
   assert.equal((await handleCallback(params(s.state), { userId: "user_alice" }, { install: null }, s.deps)).redirect, "/?github_error=state");
@@ -155,7 +155,7 @@ test("state invalide, sans session, GitHub en panne", async () => {
   assert.equal(down.store.state.writes, 0);
 });
 
-test("sans installation_id : choix signé, puis rattachement par /api/github/claim", async () => {
+test("without installation_id: signed chooser, then link via /api/github/claim", async () => {
   const s = setup();
   const out = await handleCallback(params(s.state, { installation_id: null, setup_action: "update" }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/connect/choose");
@@ -172,7 +172,7 @@ test("sans installation_id : choix signé, puis rattachement par /api/github/cla
   assert.deepEqual(s.synced, [100]);
 });
 
-test("sans installation_id et rien d'administrable → none_found", async () => {
+test("without installation_id and nothing administrable -> none_found", async () => {
   const s = setup({ role: "member", ghUserId: 1 });
   const out = await handleCallback(params(s.state, { installation_id: null }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?github_error=none_found");

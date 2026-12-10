@@ -1,6 +1,6 @@
-# Configuration Trivy lue automatiquement quand Trivy tourne depuis site/.
-# Les dépendances installées localement (node_modules) et le build (dist) ne font pas
-# partie du code livré : on ne scanne que les fichiers du projet.
+# Trivy configuration loaded automatically when Trivy runs from site/.
+# Locally installed dependencies (node_modules) and build output (dist) are not
+# committed source code: only scan project files.
 scan:
   skip-dirs:
     - node_modules

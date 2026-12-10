@@ -1,6 +1,6 @@
-// Erreurs partagées entre la logique (lib/) et les routes.
+// Errors shared between business logic (lib/) and routes.
 
-/** Refus à transformer en 403 `forbidden` (installation disparue, dépôt hors installation, suspendue). */
+/** Denial mapped to 403 `forbidden` (missing installation, repo outside installation, suspended). */
 export class ForbiddenError extends Error {
   constructor(message = "forbidden") {
     super(message);
@@ -8,7 +8,7 @@ export class ForbiddenError extends Error {
   }
 }
 
-/** Dépendance injoignable ou mal configurée : 503 `unavailable`. */
+/** Unreachable or misconfigured dependency: 503 `unavailable`. */
 export class UnavailableError extends Error {
   constructor(message = "unavailable") {
     super(message);

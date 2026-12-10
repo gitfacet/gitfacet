@@ -1,7 +1,7 @@
-// Lecture d'un dépôt GitHub pour l'explorateur des droits (serveur uniquement).
-// Le dépôt, la branche et un jeton d'installation en lecture seule (`contents: read`) sont fournis
-// par l'appelant, après vérification que le dépôt appartient à l'organisation active.
-// Le modèle est gardé en mémoire par (dépôt, commit) : un commit ne change pas.
+// Reading a GitHub repository for the permissions explorer (server only).
+// The repository, branch, and a read-only installation token (`contents: read`) are provided
+// by the caller, after verifying that the repository belongs to the active organization.
+// The model is cached in memory per (repo, commit): a commit is immutable.
 import type { Entry, RepoModel } from "./acl.ts";
 import { buildModel } from "./model.ts";
 
@@ -25,30 +25,30 @@ export async function headSha(s: RepoSource): Promise<string> {
     headers: headers(s.token, "application/vnd.github.sha"),
     cache: "no-store",
   });
-  if (!res.ok) throw new Error(`Impossible de lire la branche ${s.branch} (${res.status})`);
+  if (!res.ok) throw new Error(`Unable to read branch ${s.branch} (${res.status})`);
   const sha = (await res.text()).trim();
-  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Réponse inattendue de GitHub");
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Unexpected response from GitHub");
   return sha;
 }
 
 async function tree(s: RepoSource, sha: string): Promise<Entry[]> {
   const res = await fetch(`${base(s)}/git/trees/${sha}?recursive=1`, { headers: headers(s.token), cache: "no-store" });
-  if (!res.ok) throw new Error(`API GitHub : ${res.status}`);
+  if (!res.ok) throw new Error(`GitHub API error: ${res.status}`);
   const body = (await res.json()) as { truncated: boolean; tree: { path: string; type: string }[] };
-  if (body.truncated) throw new Error("Arbre tronqué par GitHub (> 100 000 entrées) : parcours par sous-arbre non implémenté");
+  if (body.truncated) throw new Error("Tree truncated by GitHub (> 100,000 entries): subtree traversal not implemented");
   return body.tree
     .filter((t) => t.type === "blob" || t.type === "tree")
     .map((t) => ({ path: t.path, type: t.type === "tree" ? "dir" : "file" }));
 }
 
-/** Contenu brut d'un fichier au commit `sha`. */
+/** Raw contents of a file at commit `sha`. */
 export async function rawText(s: RepoSource, sha: string, path: string): Promise<string> {
   const encoded = path.split("/").map(encodeURIComponent).join("/");
   const res = await fetch(`${base(s)}/contents/${encoded}?ref=${sha}`, {
     headers: headers(s.token, "application/vnd.github.raw+json"),
     cache: "no-store",
   });
-  if (!res.ok) throw new Error(`Lecture de ${path} impossible (${res.status})`);
+  if (!res.ok) throw new Error(`Unable to read ${path} (${res.status})`);
   return res.text();
 }
 

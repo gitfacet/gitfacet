@@ -1,23 +1,23 @@
 import "server-only";
 import pg from "pg";
 
-// Un seul groupe de connexions par processus. Le chiffrement se règle dans DATABASE_URL
-// (`?sslmode=require` pour une adresse publique, rien pour postgres.railway.internal).
+// Single connection pool per process. TLS is configured via DATABASE_URL
+// (`?sslmode=require` for a public address, nothing for postgres.railway.internal).
 let pool: pg.Pool | null = null;
 
 function getPool(): pg.Pool {
   if (!pool) {
     const url = process.env.DATABASE_URL;
-    if (!url) throw new Error("DATABASE_URL absente");
+    if (!url) throw new Error("DATABASE_URL is missing");
     pool = new pg.Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 5_000, idleTimeoutMillis: 30_000 });
-    pool.on("error", (err) => console.error("postgres: connexion inactive en erreur", err.message));
+    pool.on("error", (err) => console.error("postgres: idle connection error", err.message));
   }
   return pool;
 }
 
 export type Queryable = { query<R extends pg.QueryResultRow = pg.QueryResultRow>(text: string, params?: unknown[]): Promise<pg.QueryResult<R>> };
 
-/** Requête paramétrée ($1, $2…), jamais de concaténation. */
+/** Parameterized query ($1, $2...), never string concatenation. */
 export function query<R extends pg.QueryResultRow = pg.QueryResultRow>(text: string, params: unknown[] = []) {
   return getPool().query<R>(text, params);
 }

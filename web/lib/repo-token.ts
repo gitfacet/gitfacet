@@ -1,9 +1,9 @@
-// Interface interne I4 : « utilisateur Clerk + dépôt GitHub → jeton d'installation limité au dépôt ».
-// Appelée uniquement par la passerelle SaaS (gitacl-tenant-saas), jamais par un navigateur.
-// Les dépendances sont injectées pour tester la logique sans Clerk, Postgres ni GitHub.
+// Internal interface I4: "Clerk user + GitHub repository -> repo-scoped installation token".
+// Called only by the SaaS gateway (gitacl-tenant-saas), never by a browser.
+// Dependencies are injected so logic can be tested without Clerk, Postgres, or GitHub.
 import { ForbiddenError } from "./errors.ts";
 
-/** Dépôt exposé : `enabled`, d'une installation `active`, dans l'espace de travail d'une des organisations. */
+/** Exposed repository: `enabled`, from an `active` installation, in a workspace of one of the orgs. */
 export type RepoRow = {
   workspaceId: string;
   workspaceSlug: string;
@@ -16,14 +16,14 @@ export type RepoRow = {
 export type RepoToken = { token: string; expiresAt: string };
 
 export type RepoTokenDeps = {
-  /** Organisations Clerk dont l'utilisateur est membre (appelé à chaque demande valide). */
+  /** Clerk organizations the user belongs to (called on every valid request). */
   listUserOrgIds(userId: string): Promise<string[]>;
   /**
-   * Une seule requête SQL, appelée à chaque demande valide, même avec une liste vide.
+   * Single SQL query, called on every valid request, even with an empty list.
    * `workspace` (slug) limits the lookup to that workspace; `null` searches all of them.
    */
   findRepoForOrgs(repo: string, orgIds: string[], workspace: string | null): Promise<RepoRow | null>;
-  /** Jeton d'installation limité au dépôt. Lève `ForbiddenError` (→ 403) ou une autre erreur (→ 503). */
+  /** Repo-scoped installation token. Throws `ForbiddenError` (-> 403) or another error (-> 503). */
   getRepoToken(row: RepoRow, opts: { refresh: boolean }): Promise<RepoToken>;
 };
 
@@ -49,15 +49,15 @@ const WORKSPACE_RE = /^[a-z0-9][a-z0-9-]{1,38}$/;
 export const MAX_REPO_LENGTH = 140;
 
 /**
- * `owner/name` strict (SEC-24.3) : minuscules, deux segments, aucun segment `.`/`..`,
- * aucun segment commençant par `.` ou finissant par `.git`, 140 caractères au plus.
+ * Strict `owner/name` (SEC-24.3): lowercase, two segments, no `.`/`..` segment,
+ * no segment starting with `.` or ending with `.git`, at most 140 characters.
  */
 export function isValidRepo(s: string): boolean {
   if (s.length > MAX_REPO_LENGTH || !REPO_RE.test(s)) return false;
   return s.split("/").every((seg) => seg !== "." && seg !== ".." && !seg.startsWith(".") && !seg.endsWith(".git"));
 }
 
-/** Saisie humaine : "Owner/Name", "owner/name.git", "https://github.com/owner/name" → "owner/name". */
+/** Human input: "Owner/Name", "owner/name.git", "https://github.com/owner/name" -> "owner/name". */
 export function normalizeRepo(input: string): string | null {
   let s = input.trim().toLowerCase();
   s = s.replace(/^https?:\/\/github\.com\//, "").replace(/\/+$/, "").replace(/\.git$/, "");
@@ -92,14 +92,14 @@ export async function resolveRepoToken(
     return { status: 400, body: { error: "invalid_request", detail: "refresh must be a boolean" } };
   }
 
-  // Coût constant : Clerk puis Postgres sont toujours appelés une fois, quel que soit le cas.
-  // Dépôt inconnu, désactivé, installation suspendue ou non-membre donnent la même réponse.
+  // Constant cost: Clerk then Postgres are always called once, regardless of outcome.
+  // Unknown repo, disabled repo, suspended installation, or non-member all return the same response.
   let row: RepoRow | null;
   try {
     const orgIds = await deps.listUserOrgIds(userId);
     row = await deps.findRepoForOrgs(repo, orgIds, workspace);
   } catch (err) {
-    log("repo-token: clerk/postgres indisponible", err);
+    log("repo-token: clerk/postgres unavailable", err);
     return UNAVAILABLE;
   }
   if (!row) return FORBIDDEN;
@@ -119,7 +119,7 @@ export async function resolveRepoToken(
     };
   } catch (err) {
     if (err instanceof ForbiddenError || (err as Error)?.name === "ForbiddenError") return FORBIDDEN;
-    log("repo-token: github indisponible", err);
+    log("repo-token: github unavailable", err);
     return UNAVAILABLE;
   }
 }

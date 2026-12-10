@@ -1,4 +1,4 @@
-// Routes d'organisation : lecture par les membres, modification par les administrateurs, Origin vérifié.
+// Organization routes: read by members, write by admins, Origin verified.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { checkOrigin, detachOrgInstallation, listOrgRepos, patchRepo, syncOrgInstallation, type OrgView } from "./org.ts";
@@ -25,14 +25,14 @@ const member = { userId: "user_m", orgId: "org_a", orgRole: "org:member" };
 const admin = { userId: "user_ad", orgId: "org_a", orgRole: "org:admin" };
 const adminB = { userId: "user_bd", orgId: "org_b", orgRole: "org:admin" };
 
-test("Origin : seule l'origine exacte d'APP_URL est acceptée", () => {
+test("Origin: only exact origin of APP_URL is accepted", () => {
   assert.ok(checkOrigin("https://gitfacet.com", APP));
   assert.ok(checkOrigin("https://gitfacet.com", "https://gitfacet.com/"));
   for (const o of [null, "https://evil.com", "http://gitfacet.com", "https://gitfacet.com.evil.com", "null"]) assert.equal(checkOrigin(o, APP), false, String(o));
   assert.equal(checkOrigin("https://gitfacet.com", undefined), false);
 });
 
-test("un membre lit mais ne modifie pas", async () => {
+test("a member reads but cannot mutate", async () => {
   const { store, repoA } = await setup();
   const r = await listOrgRepos(member, store);
   assert.equal(r.status, 200);
@@ -45,7 +45,7 @@ test("un membre lit mais ne modifie pas", async () => {
   assert.equal(repoA.enabled, true);
 });
 
-test("un administrateur d'une autre organisation ne voit ni ne modifie rien", async () => {
+test("an admin of another organization sees and mutates nothing", async () => {
   const { store, repoA } = await setup();
   const view = (await listOrgRepos(adminB, store)).body as OrgView;
   assert.ok(!JSON.stringify(view).includes("acme/docs"));
@@ -59,7 +59,7 @@ test("un administrateur d'une autre organisation ne voit ni ne modifie rien", as
   assert.equal(store.state.installations.length, 2);
 });
 
-test("en-tête Origin étranger refusé, même pour un administrateur", async () => {
+test("foreign Origin header refused, even for an admin", async () => {
   const { store, repoA } = await setup();
   for (const origin of [null, "https://evil.com"]) {
     const ctx = { session: admin, origin, appUrl: APP, store };
@@ -69,7 +69,7 @@ test("en-tête Origin étranger refusé, même pour un administrateur", async ()
   assert.equal(repoA.enabled, true);
 });
 
-test("administrateur : bascule, synchronisation, détachement", async () => {
+test("admin: toggle, sync, detach", async () => {
   const { store, repoA } = await setup();
   const ctx = { session: admin, origin: APP, appUrl: APP, store };
   assert.equal((await patchRepo(ctx, repoA.id, { enabled: "no" })).status, 400);
@@ -84,13 +84,13 @@ test("administrateur : bascule, synchronisation, détachement", async () => {
   assert.equal(store.state.repos.some((r) => r.installationId === 7), false);
 });
 
-test("sans organisation active → 403", async () => {
+test("without active organization -> 403", async () => {
   const { store } = await setup();
   assert.equal((await listOrgRepos({ userId: "user_x", orgId: null, orgRole: null }, store)).status, 403);
   assert.equal((await listOrgRepos(null, store)).status, 403);
 });
 
-test("commandes à copier", () => {
+test("commands to copy", () => {
   assert.deepEqual(repoCommands("https://git.gitfacet.com/", "acme", "acme-inc/company-brain"), [
     "gfct auth login --url https://git.gitfacet.com/acme/gh/acme-inc/company-brain.git",
     "git clone https://git.gitfacet.com/acme/gh/acme-inc/company-brain.git",

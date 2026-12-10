@@ -1,6 +1,6 @@
-// Résolution des permissions git-acl (format .permissions v2), sans dépendance :
-// importable côté serveur comme côté client. Suit la spécification openspec/specs/format-permissions
-// et openspec/specs/resolution-droits.
+// git-acl permission resolution (.permissions v2 format), zero dependencies:
+// importable on both server and client. Follows openspec/specs/format-permissions
+// and openspec/specs/resolution-droits.
 
 export type Role = "read" | "write" | "admin";
 export type RoleOrNone = Role | "none";
@@ -10,9 +10,9 @@ export type HistoryOnGrant = "none" | "full";
 export const RANK: Record<RoleOrNone, number> = { none: 0, read: 1, write: 2, admin: 3 };
 
 export interface GrantRule {
-  principal: string; // "alice" ou "@groupe"
+  principal: string; // "alice" or "@group"
   role: Role;
-  line: number; // ligne dans le fichier .permissions (1-based)
+  line: number; // line in the .permissions file (1-based)
 }
 
 export interface Scope {
@@ -21,12 +21,12 @@ export interface Scope {
   pushMode?: PushMode;
   historyOnGrant?: HistoryOnGrant;
   grants: GrantRule[];
-  line?: number; // ligne de la clé files["…"] pour une portée fichier
+  line?: number; // line of the files["..."] key for a file scope
 }
 
 export interface PermFile {
-  dir: string; // "" pour la racine
-  path: string; // chemin du fichier .permissions
+  dir: string; // "" for root
+  path: string; // path to the .permissions file
   version: number;
   folder: Scope;
   files: Record<string, Scope>;
@@ -36,7 +36,7 @@ export interface PermFile {
 
 export interface Org {
   admins: string[];
-  groups: Record<string, string[]>; // nom (sans @) → membres
+  groups: Record<string, string[]>; // name (without @) -> members
   directory?: DirectoryEntry[]; // .org/users.yaml entries, to recognize the signed-in person
 }
 
@@ -60,19 +60,19 @@ export function directoryName(org: Org, sub: string, verifiedEmails: string[]): 
 
 export type EntryType = "file" | "dir";
 export interface Entry {
-  path: string; // "" = racine
+  path: string; // "" = root
   type: EntryType;
 }
 
 export interface RepoModel {
   entries: Entry[];
-  perms: Record<string, PermFile>; // clé = dossier
+  perms: Record<string, PermFile>; // key = directory
   org: Org;
 }
 
 export interface Step {
   kind: "superadmin" | "reset" | "grant";
-  source: string; // chemin du .permissions
+  source: string; // path to .permissions
   line?: number;
   text: string;
 }
@@ -89,7 +89,7 @@ export const maxRole = (a: RoleOrNone, b: RoleOrNone): RoleOrNone => (RANK[a] >=
 export const parentDir = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 export const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
-/** Dossiers à parcourir de la racine jusqu'au dossier qui porte les règles de `path`. */
+/** Directories to walk from the root down to the folder holding rules for `path`. */
 export function dirChain(path: string, type: EntryType): string[] {
   const target = type === "dir" ? path : parentDir(path);
   const chain = [""];
@@ -124,7 +124,7 @@ function applyScope(
   }
 }
 
-/** Rôle effectif de `user` sur `path`, avec la trace de chaque règle appliquée (équivalent de `explain`). */
+/** Effective role of `user` on `path`, with a trace of each rule applied (equivalent to `explain`). */
 export function resolve(repo: RepoModel, user: string, path: string, type: EntryType): Resolution {
   const acc: { role: RoleOrNone; steps: Step[] } = { role: "none", steps: [] };
   let pushMode: PushMode = "direct";
@@ -159,7 +159,7 @@ export function resolve(repo: RepoModel, user: string, path: string, type: Entry
   return { role: acc.role, steps: acc.steps, pushMode, historyOnGrant };
 }
 
-/** Tous les utilisateurs connus : membres des groupes, super-admins et principaux nommés dans les grants. */
+/** All known users: group members, super-admins, and principals named in grants. */
 export function knownUsers(repo: RepoModel): string[] {
   const users = new Set<string>(repo.org.admins);
   for (const members of Object.values(repo.org.groups)) members.forEach((m) => users.add(m));
@@ -174,9 +174,9 @@ export function knownUsers(repo: RepoModel): string[] {
 export type Visibility = "full" | "traverse" | "hidden";
 
 /**
- * Vue d'un utilisateur : un chemin est visible s'il a au moins `read`.
- * Un dossier sans droit mais qui contient un chemin visible est affiché « en transit »
- * (cas du fichier partagé seul, comme une page Notion partagée hors de son espace).
+ * A user's view: a path is visible if they have at least `read`.
+ * A folder with no rights that contains a visible path is shown as "traverse"
+ * (e.g. a single shared file, like a Notion page shared outside its workspace).
  */
 export function visibilityMap(repo: RepoModel, user: string): Map<string, { role: RoleOrNone; vis: Visibility }> {
   const out = new Map<string, { role: RoleOrNone; vis: Visibility }>();

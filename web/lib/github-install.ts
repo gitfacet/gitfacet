@@ -1,4 +1,4 @@
-// Installation de la GitHub App : démarrage, retour, rattachement par choix (§4.3.3 à §4.3.5, SEC-09 §7.1).
+// GitHub App installation: start, callback, and claim flow (§4.3.3 to §4.3.5, SEC-09 §7.1).
 import type { GhInstallation, GitHubClient } from "./github-app.ts";
 import { createClaim, createInstallState, verifyClaim, verifyInstallState } from "./github-state.ts";
 import type { Store, WorkspaceRow } from "./store.ts";
@@ -34,7 +34,7 @@ export type CookieOp = { name: string; value: string; maxAge: number; path: stri
 export type InstallDeps = {
   store: Store;
   github: Pick<GitHubClient, "exchangeCode" | "getUser" | "listUserInstallations" | "getOrgMembership" | "revokeUserToken">;
-  /** Revérifie dans Clerk que l'utilisateur est `org:admin` de l'organisation. */
+  /** Re-verifies in Clerk that the user is `org:admin` of the organization. */
   isClerkOrgAdmin(userId: string, orgId: string): Promise<boolean>;
   getClerkOrg(orgId: string): Promise<{ slug: string | null; name: string }>;
   syncInstallation(installationId: number): Promise<unknown>;
@@ -50,7 +50,7 @@ export type Outcome = { redirect: string; cookies: CookieOp[] };
 const clear = (name: string): CookieOp => ({ name, value: "", maxAge: 0, path: "/api/github" });
 
 // ---------------------------------------------------------------------------
-// Démarrage
+// Start
 // ---------------------------------------------------------------------------
 
 export function startInstall(
@@ -72,10 +72,10 @@ export function startInstall(
 }
 
 // ---------------------------------------------------------------------------
-// Preuves
+// Proofs
 // ---------------------------------------------------------------------------
 
-/** Étape 7 : l'utilisateur administre le compte GitHub de l'installation. */
+/** Step 7: the user administers the installation's GitHub account. */
 async function provesAccountAdmin(
   deps: InstallDeps,
   userToken: string,
@@ -101,7 +101,7 @@ export function slugify(raw: string | null, fallback: string): string {
   return s;
 }
 
-/** Étapes 8 et 9 : écriture dans une transaction, puis synchronisation. */
+/** Steps 8 and 9: write in a transaction, then sync. */
 async function link(
   deps: InstallDeps,
   userId: string,
@@ -129,13 +129,13 @@ async function link(
   try {
     await deps.syncInstallation(inst.id);
   } catch (err) {
-    (deps.log ?? console.error)(`callback: synchronisation de ${inst.id} en échec : ${(err as Error).message}`);
+    (deps.log ?? console.error)(`callback: sync of ${inst.id} failed: ${(err as Error).message}`);
   }
   return { redirect: `/?connected=${encodeURIComponent(account.login.toLowerCase())}`, cookies: [] };
 }
 
 // ---------------------------------------------------------------------------
-// Retour de GitHub
+// GitHub callback
 // ---------------------------------------------------------------------------
 
 export type CallbackParams = {
@@ -166,13 +166,13 @@ export async function handleCallback(
 
   let userToken: string | null = null;
   try {
-    // 3. Rôle Clerk, revérifié pour l'organisation du state (pas l'organisation active).
+    // 3. Clerk role, re-verified for the organization in state (not the active org).
     if (!(await deps.isClerkOrgAdmin(st.u, st.o))) return fail("not_admin");
-    // 4. Demande en attente : rien n'est écrit.
+    // 4. Pending approval request: nothing written.
     if (params.setup_action === "request") return { redirect: "/?github=requested", cookies: cleared };
     if (!params.code) return fail("state");
 
-    // 5. et 6. Échange du code et preuve d'accès.
+    // 5. and 6. Code exchange and access proof.
     userToken = await deps.github.exchangeCode(params.code);
     const ghUser = await deps.github.getUser(userToken);
     const mine = await deps.github.listUserInstallations(userToken);
@@ -182,13 +182,13 @@ export async function handleCallback(
       const id = /^[0-9]{1,18}$/.test(rawId) ? Number(rawId) : NaN;
       const inst = mine.find((i) => i.id === id);
       if (!inst) return fail("not_admin");
-      // 7. Administration du compte GitHub.
+      // 7. GitHub account administration check.
       if (!(await provesAccountAdmin(deps, userToken, ghUser, inst))) return fail("not_admin");
       const out = await link(deps, st.u, st.o, ghUser, inst);
       return { ...out, cookies: cleared };
     }
 
-    // §4.3.5 : pas d'installation_id, rattachement par choix.
+    // §4.3.5: no installation_id, attach via chooser.
     const allowed: { id: number; login: string; type: string }[] = [];
     for (const inst of mine) {
       const existing = await deps.store.getInstallation(inst.id);
@@ -201,24 +201,24 @@ export async function handleCallback(
     const claim = createClaim(st.u, st.o, allowed, { id: ghUser.id, login: ghUser.login }, deps.stateSecret, deps.nowSec());
     return { redirect: "/connect/choose", cookies: [...cleared, { name: CLAIM_COOKIE, value: claim, maxAge: 600, path: "/api/github" }] };
   } catch (err) {
-    (deps.log ?? console.error)(`callback: github ou clerk indisponible : ${(err as Error).message}`);
+    (deps.log ?? console.error)(`callback: github or clerk unavailable: ${(err as Error).message}`);
     return fail("github_unavailable");
   } finally {
-    // 10. Révocation au mieux ; le jeton n'est jamais stocké.
+    // 10. Best-effort revocation; the token is never stored.
     if (userToken) await deps.github.revokeUserToken(userToken).catch(() => undefined);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Rattachement par choix
+// Claim via chooser
 // ---------------------------------------------------------------------------
 
 export type ClaimDeps = InstallDeps & {
-  /** Relit l'installation avec l'identité de l'application (le jeton utilisateur a été révoqué). */
+  /** Re-fetches the installation as the app (the user token has been revoked). */
   getAppInstallation(installationId: number): Promise<GhInstallation | null>;
 };
 
-/** Liste des comptes proposés par la page /connect/choose (lue dans le cookie signé). */
+/** List of accounts offered on /connect/choose (read from the signed cookie). */
 export function claimCandidates(
   session: { userId: string } | null,
   claimCookie: string | null,
@@ -244,11 +244,11 @@ export async function handleClaim(
     if (!(await deps.isClerkOrgAdmin(claim.u, claim.o))) return { status: 403, body: { error: "not_admin" }, cookies: [] };
     const inst = await deps.getAppInstallation(id);
     if (!inst || !inst.account) return { status: 403, body: { error: "forbidden" }, cookies: [] };
-    // L'identité GitHub de l'installateur a été prouvée au retour et signée dans le cookie.
+    // The installer's GitHub identity was proven on callback and signed in the cookie.
     const out = await link(deps, claim.u, claim.o, claim.g, inst);
     return { status: 200, body: { redirect: out.redirect }, cookies: [clear(CLAIM_COOKIE)] };
   } catch (err) {
-    (deps.log ?? console.error)(`claim: indisponible : ${(err as Error).message}`);
+    (deps.log ?? console.error)(`claim: unavailable: ${(err as Error).message}`);
     return { status: 503, body: { error: "github_unavailable" }, cookies: [] };
   }
 }

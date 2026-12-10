@@ -22,23 +22,23 @@ function deps(over: Partial<RepoTokenDeps> = {}): RepoTokenDeps {
   };
 }
 
-test("normalizeRepo : saisies humaines", () => {
+test("normalizeRepo: human inputs", () => {
   assert.equal(normalizeRepo("Acme/Docs"), "acme/docs");
   assert.equal(normalizeRepo("https://github.com/acme/docs.git"), "acme/docs");
   assert.equal(normalizeRepo("acme"), null);
   assert.equal(normalizeRepo("../etc/passwd"), null);
 });
 
-test("isValidRepo : SEC-24.3 (E5)", () => {
+test("isValidRepo: SEC-24.3 (E5)", () => {
   assert.ok(isValidRepo("acme/docs"));
   assert.ok(isValidRepo("acme/my.repo_1-x"));
   for (const bad of ["./docs", "../docs", "acme/.", "acme/..", ".acme/docs", "acme/.hidden", "acme/docs.git", "acme.git/docs", "a/b/c", "Acme/Docs", "acme/", `a/${"x".repeat(139)}`]) {
     assert.equal(isValidRepo(bad), false, bad);
   }
-  assert.ok(isValidRepo(`a/${"x".repeat(138)}`)); // 140 caractères
+  assert.ok(isValidRepo(`a/${"x".repeat(138)}`)); // 140 characters
 });
 
-test("200 : champs exacts de l'interface I4", async () => {
+test("200: exact fields of interface I4", async () => {
   const r = await resolveRepoToken({ user_id: "user_alice", repo: "acme/docs" }, deps());
   assert.equal(r.status, 200);
   assert.deepEqual(Object.keys(r.body).sort(), ["branch", "expires_at", "repo", "token", "workspace_id", "workspace_slug"]);
@@ -52,7 +52,7 @@ test("200 : champs exacts de l'interface I4", async () => {
   });
 });
 
-test("400 : user_id, repo ou refresh mal formés", async () => {
+test("400: malformed user_id, repo, or refresh", async () => {
   for (const input of [
     { user_id: "alice", repo: "acme/docs" },
     { user_id: "user_alice" },
@@ -67,8 +67,8 @@ test("400 : user_id, repo ou refresh mal formés", async () => {
   }
 });
 
-test("403 identique et coût constant : inconnu, désactivé, suspendu, non-membre", async () => {
-  // Désactivé et suspendu sont filtrés par la requête SQL unique : le faux Postgres répond null.
+test("identical 403 and constant cost: unknown, disabled, suspended, non-member", async () => {
+  // Disabled and suspended are filtered by the single SQL query: fake Postgres returns null.
   const calls = { clerk: 0, pg: 0 };
   const counting = (rowFor: (repo: string, orgs: string[]) => RepoRow | null): RepoTokenDeps =>
     deps({
@@ -76,24 +76,24 @@ test("403 identique et coût constant : inconnu, désactivé, suspendu, non-memb
       findRepoForOrgs: async (repo, orgs) => (calls.pg++, rowFor(repo, orgs)),
     });
   const cases: [string, RepoTokenDeps, string, string][] = [
-    ["inconnu", counting(() => null), "user_alice", "acme/other"],
-    ["désactivé", counting(() => null), "user_alice", "acme/docs"],
-    ["suspendu", counting(() => null), "user_alice", "acme/docs"],
-    ["non-membre", counting((repo, orgs) => (orgs.includes("org_acme") ? ROW : null)), "user_mallory", "acme/docs"],
+    ["unknown", counting(() => null), "user_alice", "acme/other"],
+    ["disabled", counting(() => null), "user_alice", "acme/docs"],
+    ["suspended", counting(() => null), "user_alice", "acme/docs"],
+    ["non-member", counting((repo, orgs) => (orgs.includes("org_acme") ? ROW : null)), "user_mallory", "acme/docs"],
   ];
   const seen: string[] = [];
   for (const [name, d, user, repo] of cases) {
     const before = { ...calls };
     const r = await resolveRepoToken({ user_id: user, repo }, d);
     assert.deepEqual(r, { status: 403, body: { error: "forbidden" } }, name);
-    assert.equal(calls.clerk - before.clerk, 1, `${name} : un appel Clerk`);
-    assert.equal(calls.pg - before.pg, 1, `${name} : une requête Postgres`);
+    assert.equal(calls.clerk - before.clerk, 1, `${name}: one Clerk call`);
+    assert.equal(calls.pg - before.pg, 1, `${name}: one Postgres query`);
     seen.push(JSON.stringify(r));
   }
   assert.equal(new Set(seen).size, 1);
 });
 
-test("refresh est transmis au fournisseur de jetons", async () => {
+test("refresh is forwarded to the token provider", async () => {
   const seen: boolean[] = [];
   const d = deps({ getRepoToken: async (_r, o) => (seen.push(o.refresh), { token: "ghs_X", expiresAt: "2026-12-09T15:04:05Z" }) });
   await resolveRepoToken({ user_id: "user_alice", repo: "acme/docs" }, d);
@@ -101,7 +101,7 @@ test("refresh est transmis au fournisseur de jetons", async () => {
   assert.deepEqual(seen, [false, true]);
 });
 
-test("503 si Clerk, Postgres ou GitHub échoue ; 403 si GitHub refuse", async () => {
+test("503 if Clerk, Postgres, or GitHub fails; 403 if GitHub forbids", async () => {
   const quiet = () => {};
   const boom = async () => {
     throw new Error("down");

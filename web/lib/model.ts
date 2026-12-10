@@ -1,5 +1,5 @@
-// Construit le modèle (arbre + .permissions + .org/) à partir d'une liste de chemins
-// et d'une fonction de lecture : GitHub en production, le disque dans les tests.
+// Builds the model (tree + .permissions + .org/) from a list of paths
+// and a read function: GitHub in production, disk in tests.
 import type { Entry, PermFile, RepoModel } from "./acl.ts";
 import { parentDir } from "./acl.ts";
 import { parseAdmins, parseDirectory, parseList, parsePermissions } from "./parse.ts";
@@ -23,7 +23,7 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
     const dir = parentDir(p);
     perms[dir] = parsePermissions(dir, p, permTexts[i]);
   });
-  // Contrôle d'entrées orphelines (garde-fou n° 7 de la spec).
+  // Orphan entry check (guardrail #7 in the spec).
   const fileSet = new Set(files);
   for (const p of Object.values(perms)) {
     for (const name of Object.keys(p.files)) {

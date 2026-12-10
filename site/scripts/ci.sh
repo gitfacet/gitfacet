@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Vérification complète de la landing : installation figée, typage Astro, build statique.
-# Usage : bash site/scripts/ci.sh (depuis n'importe quel dossier).
+# Full landing page verification: locked install, Astro typecheck, static build.
+# Usage: bash site/scripts/ci.sh (from any directory).
 set -euo pipefail
 
 SITE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,21 +21,21 @@ echo "==> astro build"
 npm run build
 
 INDEX="dist/index.html"
-echo "==> vérification de $INDEX"
+echo "==> verifying $INDEX"
 if [[ ! -s "$INDEX" ]]; then
-  echo "ERREUR : $INDEX absent ou vide" >&2
+  echo "ERROR: $INDEX is missing or empty" >&2
   exit 1
 fi
 if ! head -c 64 "$INDEX" | grep -qi '^<!doctype html>'; then
-  echo "ERREUR : $INDEX ne commence pas par <!DOCTYPE html>" >&2
+  echo "ERROR: $INDEX does not start with <!DOCTYPE html>" >&2
   exit 1
 fi
 if ! grep -q 'GitFacet' "$INDEX"; then
-  echo "ERREUR : $INDEX ne contient pas « GitFacet »" >&2
+  echo "ERROR: $INDEX does not contain 'GitFacet'" >&2
   exit 1
 fi
 if grep -qiE '<script[^>]*>[^<]+</script>|style="' "$INDEX"; then
-  echo "ERREUR : script ou style en ligne détecté (bloqué par la CSP de nginx.conf)" >&2
+  echo "ERROR: inline script or style detected (blocked by nginx.conf CSP)" >&2
   exit 1
 fi
 
@@ -60,4 +60,4 @@ if [[ "$(cat dist/healthz)" != ok ]]; then
   exit 1
 fi
 
-echo "OK : site construit dans $SITE_DIR/dist"
+echo "OK: site built in $SITE_DIR/dist"

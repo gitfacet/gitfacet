@@ -1,7 +1,7 @@
-//! Parsing strict des fichiers `.permissions` et `.org/`.
+//! Strict parsing of `.permissions` and `.org/` files.
 //!
-//! Toute erreur rend l'ACL entier invalide : on ne doit jamais ouvrir un accès
-//! parce qu'une règle n'a pas pu être lue (garde-fou n° 4).
+//! Any error invalidates the entire ACL: access must never be opened because a rule
+//! could not be parsed (guardrail #4).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,13 +75,13 @@ fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, 
     let raw = match serde_yaml::from_str::<RawUsers>(text) {
         Ok(r) => r,
         Err(e) => {
-            errors.push(format!("{USERS_PATH} : {e}"));
+            errors.push(format!("{USERS_PATH}: {e}"));
             return None;
         }
     };
     if raw.version != USERS_VERSION {
         errors.push(format!(
-            "{USERS_PATH} : version must be {USERS_VERSION} (found {})",
+            "{USERS_PATH}: version must be {USERS_VERSION} (found {})",
             raw.version
         ));
     }
@@ -91,7 +91,7 @@ fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, 
     let mut emails = BTreeMap::new();
     for (name, u) in raw.users {
         if !is_valid_name(&name) || name.starts_with("agent-") || name != name.to_lowercase() {
-            errors.push(format!("{USERS_PATH} : nom invalide \"{name}\""));
+            errors.push(format!("{USERS_PATH}: invalid name \"{name}\""));
             continue;
         }
         let entry = UserEntry {
@@ -101,30 +101,30 @@ fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, 
             email: clean(u.email).map(|e| e.to_lowercase()),
         };
         if entry.sub.is_none() && entry.email.is_none() {
-            errors.push(format!("{USERS_PATH} : \"{name}\" sans sub ni email"));
+            errors.push(format!("{USERS_PATH}: \"{name}\" missing sub and email"));
         }
         if entry
             .sub
             .as_deref()
             .is_some_and(|s| s.len() > 255 || s.chars().any(char::is_control))
         {
-            errors.push(format!("{USERS_PATH} : \"{name}\" : sub invalide"));
+            errors.push(format!("{USERS_PATH}: \"{name}\": invalid sub"));
         }
         if entry.email.as_deref().is_some_and(|e| !e.contains('@')) {
-            errors.push(format!("{USERS_PATH} : \"{name}\" : email invalide"));
+            errors.push(format!("{USERS_PATH}: \"{name}\": invalid email"));
         }
         if let Some(sub) = &entry.sub {
             let key = (entry.iss.clone(), sub.clone());
             if let Some(other) = subjects.insert(key, name.clone()) {
                 errors.push(format!(
-                    "{USERS_PATH} : \"{name}\" et \"{other}\" ont le même sub"
+                    "{USERS_PATH}: \"{name}\" and \"{other}\" share the same sub"
                 ));
             }
         }
         if let Some(email) = &entry.email {
             if let Some(other) = emails.insert(email.clone(), name.clone()) {
                 errors.push(format!(
-                    "{USERS_PATH} : \"{name}\" et \"{other}\" ont le même email"
+                    "{USERS_PATH}: \"{name}\" and \"{other}\" share the same email"
                 ));
             }
         }
@@ -137,7 +137,7 @@ fn yes() -> bool {
     true
 }
 
-/// Erreurs de parsing ou de validation, une par problème trouvé.
+/// Parsing or validation errors, one per problem found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AclErrors(pub Vec<String>);
 
@@ -149,7 +149,7 @@ impl std::fmt::Display for AclErrors {
 
 impl std::error::Error for AclErrors {}
 
-/// Login ou nom de groupe valide (cf. `permissions.schema.json`).
+/// Valid login or group name (see `permissions.schema.json`).
 pub fn is_valid_name(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
@@ -177,22 +177,22 @@ fn scope(
     }
 }
 
-/// Parse un `.permissions` (sans vérifier l'existence des groupes).
+/// Parses a `.permissions` file (without verifying that referenced groups exist).
 pub fn parse_permissions(path: &str, text: &str) -> Result<PermFile, AclErrors> {
     let raw: RawPerm =
-        serde_yaml::from_str(text).map_err(|e| AclErrors(vec![format!("{path} : {e}")]))?;
+        serde_yaml::from_str(text).map_err(|e| AclErrors(vec![format!("{path}: {e}")]))?;
     let mut errors = Vec::new();
     if raw.version != 1 && raw.version != 2 {
-        errors.push(format!("{path} : version invalide ({})", raw.version));
+        errors.push(format!("{path}: invalid version ({})", raw.version));
     }
     let mut files = BTreeMap::new();
     if let Some(raw_files) = raw.files {
         if raw.version != 2 {
-            errors.push(format!("{path} : files: exige version: 2"));
+            errors.push(format!("{path}: files: requires version: 2"));
         }
         for (name, e) in raw_files {
             if !valid_file_key(&name) {
-                errors.push(format!("{path} : clé files invalide \"{name}\""));
+                errors.push(format!("{path}: invalid files key \"{name}\""));
                 continue;
             }
             files.insert(
@@ -211,7 +211,7 @@ pub fn parse_permissions(path: &str, text: &str) -> Result<PermFile, AclErrors> 
     })
 }
 
-/// Dossier qui porte un `.permissions` (`""` pour la racine), ou `None` si ce n'en est pas un.
+/// Folder carrying a `.permissions` file (`""` for root), or `None` if not a `.permissions` file.
 pub fn permissions_dir(path: &str) -> Option<&str> {
     if path == ".permissions" {
         Some("")
@@ -229,8 +229,8 @@ pub(crate) fn group_name(path: &str) -> Option<&str> {
 }
 
 impl Acl {
-    /// Construit l'ACL à partir des fichiers d'un commit (chemin, contenu).
-    /// Les chemins qui ne sont ni `.permissions` ni `.org/` sont ignorés.
+    /// Builds an ACL from a commit's files (`(path, content)`).
+    /// Paths that are neither `.permissions` nor `.org/` are ignored.
     pub fn from_files<'a>(
         files: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Acl, AclErrors> {
@@ -252,7 +252,7 @@ impl Acl {
                 users_seen = true;
             } else if let Some(name) = group_name(path) {
                 if name == crate::model::ALL_GROUP {
-                    // @all est intégré : un ancien all.yaml est ignoré (jamais une restriction).
+                    // @all is built-in: a legacy all.yaml is ignored (never a restriction).
                     continue;
                 }
                 match serde_yaml::from_str::<RawGroup>(text) {
@@ -262,14 +262,14 @@ impl Acl {
                             g.members.into_iter().collect::<BTreeSet<_>>(),
                         );
                     }
-                    Err(e) => errors.push(format!("{path} : {e}")),
+                    Err(e) => errors.push(format!("{path}: {e}")),
                 }
             }
         }
 
         // The directory is required: without it nobody is an admin and no name can be checked.
         if !users_seen {
-            errors.push(format!("{USERS_PATH} : missing (required)"));
+            errors.push(format!("{USERS_PATH}: missing (required)"));
         }
         let directory_read = users.is_some();
         if let Some(users) = users {
@@ -281,23 +281,21 @@ impl Acl {
             acl.users = users;
         }
 
-        // Principaux : syntaxe valide et groupes existants.
+        // Principals: valid syntax and existing groups.
         for (dir, p) in &acl.perms {
-            let scopes = std::iter::once(("dossier".to_string(), &p.folder))
+            let scopes = std::iter::once(("folder".to_string(), &p.folder))
                 .chain(p.files.iter().map(|(n, s)| (format!("files[\"{n}\"]"), s)));
             for (label, s) in scopes {
                 for principal in s.grants.keys() {
                     let name = principal.strip_prefix('@').unwrap_or(principal);
                     if !is_valid_name(name) {
-                        errors.push(format!(
-                            "/{dir} {label} : principal invalide \"{principal}\""
-                        ));
+                        errors.push(format!("/{dir} {label}: invalid principal \"{principal}\""));
                     } else if principal.starts_with('@')
                         && name != crate::model::ALL_GROUP
                         && !acl.groups.contains_key(name)
                     {
                         errors.push(format!(
-                            "/{dir} {label} : groupe inexistant \"{principal}\""
+                            "/{dir} {label}: non-existent group \"{principal}\""
                         ));
                     }
                 }
@@ -323,7 +321,7 @@ impl Acl {
             }
             for (place, name) in named {
                 if !name.starts_with("agent-") && !acl.users.contains_key(&name) {
-                    errors.push(format!("{place} : \"{name}\" absent de {USERS_PATH}"));
+                    errors.push(format!("{place}: \"{name}\" missing from {USERS_PATH}"));
                 }
             }
         }

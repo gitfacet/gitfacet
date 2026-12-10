@@ -60,7 +60,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
         const [r] = await q(`UPDATE workspaces SET name = $2, updated_at = now() WHERE id = $1 RETURNING id, clerk_org_id, slug, name`, [existing.id, name]);
         return toWs(r);
       }
-      // Slug libre : on ajoute un suffixe en cas de collision.
+      // Free slug: append a suffix on collision.
       for (let i = 0; i < 20; i++) {
         const candidate = i === 0 ? slug : `${slug.slice(0, 35)}-${i + 1}`;
         const [r] = await q(
@@ -70,7 +70,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
         );
         if (r) return toWs(r);
       }
-      throw new Error("aucun slug libre pour l'espace de travail");
+      throw new Error("no available slug for workspace");
     },
 
     async updateWorkspace(id, f) {
@@ -101,7 +101,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
     async linkInstallation(ws, inst) {
       const [existing] = await q(`SELECT workspace_id, status FROM github_installations WHERE installation_id = $1 FOR UPDATE`, [inst.installationId]);
       if (existing && String(existing.workspace_id) !== ws.id) return "already_linked";
-      // Une autre installation vivante sur le même compte (index unique partiel).
+      // Another live installation on the same account (partial unique index).
       const [other] = await q(
         `SELECT workspace_id FROM github_installations WHERE account_id = $1 AND status <> 'deleted' AND installation_id <> $2`,
         [inst.accountId, inst.installationId],
@@ -165,7 +165,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
     },
 
     async upsertRepo(inst, repo, enabledIfNew) {
-      // Le nom appartient-il à un autre dépôt (autre installation, ou ligne d'avant la GitHub App) ?
+      // Does the name belong to another repository (another installation, or pre-GitHub-App row)?
       const [clash] = await q(
         `SELECT id FROM workspace_repos WHERE github_repo = $1 AND github_repo_id IS DISTINCT FROM $2`,
         [repo.githubRepo, repo.githubRepoId],
@@ -211,7 +211,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
 
 export const store: Store = makeStore({ query: (t, p) => query(t, p) } as Queryable, false);
 
-/** Requête unique de la route interne (§4.5, étape 4). */
+/** Single query for the internal route (§4.5, step 4). */
 export async function findRepoForOrgs(repo: string, orgIds: string[], workspace: string | null = null): Promise<RepoRow | null> {
   const [r] = (
     await query(

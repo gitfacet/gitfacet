@@ -1,9 +1,9 @@
-// Logique du lanceur de migrations, séparée pour être testée sans Postgres.
+// Postgres migration runner logic, separated so it can be tested without Postgres.
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
-/** Clé du verrou de session Postgres (pg_advisory_lock) : deux conteneurs ne migrent jamais en même temps. */
+/** Postgres session lock key (pg_advisory_lock): two containers never migrate at the same time. */
 export const LOCK_KEY = 7243019011;
 
 export const CREATE_TABLE = `CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -16,7 +16,7 @@ export function sha256(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-/** Fichiers `*.sql` du dossier, triés par nom, avec leur empreinte. */
+/** `*.sql` files in the directory, sorted by name, with their checksum. */
 export async function readMigrations(dir) {
   const names = (await readdir(dir)).filter((n) => n.endsWith(".sql")).sort();
   const out = [];
@@ -28,23 +28,23 @@ export async function readMigrations(dir) {
 }
 
 /**
- * Compare les fichiers aux migrations déjà appliquées.
- * Une empreinte différente arrête tout avant la moindre écriture.
+ * Compares files against already applied migrations.
+ * A mismatched checksum aborts before any write occurs.
  */
 export function plan(files, applied) {
   const known = new Map(applied.map((r) => [r.version, r.checksum]));
   for (const f of files) {
     const sum = known.get(f.version);
     if (sum !== undefined && sum !== f.checksum) {
-      throw new Error(`migration ${f.version} modifiée après application (empreinte différente) : arrêt, rien n'est appliqué`);
+      throw new Error(`migration ${f.version} modified after being applied (checksum mismatch): aborting, nothing applied`);
     }
   }
   return files.filter((f) => !known.has(f.version));
 }
 
 /**
- * Applique les migrations en attente. `client` expose `query(text, params)` (pg.Client).
- * Retourne la liste des versions appliquées.
+ * Applies pending migrations. `client` exposes `query(text, params)` (pg.Client).
+ * Returns the list of applied versions.
  */
 export async function migrate(client, dir, log = console.log) {
   await client.query("SELECT pg_advisory_lock($1)", [LOCK_KEY]);
@@ -60,11 +60,11 @@ export async function migrate(client, dir, log = console.log) {
         await client.query("COMMIT");
       } catch (err) {
         await client.query("ROLLBACK");
-        throw new Error(`migration ${m.version} en échec : ${err.message}`);
+        throw new Error(`migration ${m.version} failed: ${err.message}`);
       }
-      log(`migration appliquée : ${m.version}`);
+      log(`migration applied: ${m.version}`);
     }
-    if (pending.length === 0) log("migrations : base à jour");
+    if (pending.length === 0) log("migrations: database up to date");
     return pending.map((m) => m.version);
   } finally {
     await client.query("SELECT pg_advisory_unlock($1)", [LOCK_KEY]).catch(() => {});

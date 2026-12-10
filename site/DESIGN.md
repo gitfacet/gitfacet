@@ -1,179 +1,179 @@
-# Design de la landing GitFacet
+# GitFacet landing page design
 
-Direction artistique : **« Facette / Prisme architectural »**. La page ressemble à une planche
-d'architecte : papier froid (film de dessin), encre, grille de précision, trois pigments primaires. Elle raconte
-une seule idée, portée par un diagramme de Venn interactif : GitFacet est l'intersection de
-trois exigences que l'on n'obtient aujourd'hui que deux par deux.
+Art direction: **"Facet / architectural prism"**. The page looks like an architect's drawing
+sheet: cool paper (drafting film), ink, a precision grid, three primary pigments. It tells
+a single idea, carried by an interactive Venn diagram: GitFacet is the intersection of
+three requirements that today you can only get two at a time.
 
-## Principes
+## Principles
 
-1. **Contenu d'abord** : tout le texte est dans le HTML rendu. La page reste lisible et complète
-   sans JavaScript (les 7 zones du Venn sont alors toutes dépliées) et sans animation.
-2. **Aucune valeur brute hors des jetons** : couleurs, tailles, espacements, polices, durées
-   passent par les variables de `src/styles/tokens.css`. Seules exceptions : les cotes internes
-   des SVG (unités du dessin) et les durées d'enchaînement des animations.
-3. **Une seule source pour l'exemple** : `src/data/facets.ts` décrit les fichiers `.permissions`
-   et calcule les rôles avec l'algorithme de la spécification. Le prisme du hero, le visualiseur,
-   les fichiers affichés et le terminal en découlent : ils ne peuvent pas se contredire.
-4. **Clair et sombre** : le thème suit la préférence du système (`prefers-color-scheme`). Le
-   sombre ne redéfinit que des couleurs.
-5. **Accessibilité** : contrastes AA au minimum (AAA pour le texte courant), focus visible,
-   titres hiérarchisés, tout est utilisable au clavier, mouvement réduit respecté.
+1. **Content first:** all text is in the rendered HTML. The page stays readable and complete
+   without JavaScript (the 7 Venn zones are then all expanded) and without animation.
+2. **No raw values outside tokens:** colors, sizes, spacing, fonts, durations
+   go through the variables in `src/styles/tokens.css`. Only exceptions: the internal dimensions
+   of the SVGs (drawing units) and the sequencing delays of the animations.
+3. **A single source for the example:** `src/data/facets.ts` describes the `.permissions` files
+   and computes the roles with the specification's algorithm. The hero prism, the viewer,
+   the displayed files and the terminal all derive from it: they cannot contradict each other.
+4. **Light and dark:** the theme follows the system preference (`prefers-color-scheme`). The
+   dark theme only redefines colors.
+5. **Accessibility:** AA contrast at minimum (AAA for body text), visible focus,
+   hierarchical headings, everything usable with the keyboard, reduced motion respected.
 
-## Fichiers
+## Files
 
-| Fichier | Rôle |
+| File | Role |
 | --- | --- |
-| `src/styles/tokens.css` | Jetons de design (variables CSS). Seul fichier à changer pour un nouveau thème. Exported to `brand/tokens.json` by `npm run tokens`. |
+| `src/styles/tokens.css` | Design tokens (CSS variables). The only file to change for a new theme. Exported to `brand/tokens.json` by `npm run tokens`. |
 | `src/styles/components.css` | Reusable components: role badges, status callouts, fields, cards, pigment dots. |
 | `src/styles/brand.css` | Layout of the `/brand` page. |
 | `src/pages/brand.astro` | Living brand and design system page (`/brand`). |
 | `brand/` | Brand guide (`brand/README.md`), generated tokens, logo generator. |
 | `public/brand/` | Logo, mark, app icon and social card (SVG). |
-| `src/styles/fonts.css` | Déclaration des deux polices auto-hébergées. |
-| `src/styles/global.css` | Base, mise en page, en-tête, hero, boutons, sections, pied de page. |
-| `src/styles/venn.css` | Diagramme de Venn : états des zones, onglets, panneau, animation d'entrée. |
-| `src/styles/facets.css` | Visualiseur « 1 dépôt → N facettes ». |
-| `src/styles/prism.css` | Illustration du hero (faisceau → prisme → facettes). |
-| `src/styles/code.css` | Cartes de code (`.permissions`, terminal). |
-| `public/noscript.css` | Chargée seulement sans JavaScript : déplie les 7 panneaux du Venn. |
-| `src/data/venn.ts` | Géométrie exacte des 7 zones et textes du diagramme. |
-| `src/data/facets.ts` | Jeu d'exemple : fichiers `.permissions`, identités, arborescence, commits, calcul des rôles. |
-| `src/components/Venn.astro` | SVG du Venn, onglets, panneaux et script d'interaction. |
-| `src/components/FacetViewer.astro` | Visualiseur de facettes (sans script). |
-| `src/components/HeroPrism.astro` | Illustration du hero, calculée à partir des mêmes droits. |
-| `src/components/PermissionsExample.astro` | Fichiers `.permissions` générés et terminal `gfct`. |
-| `src/components/BrandMark.astro` | Emblème : le cœur du Venn. |
-| `src/layouts/Base.astro` | Squelette HTML (métadonnées, préchargement des polices, lien `noscript`). |
-| `src/pages/index.astro` | Assemblage de la landing. |
-| `public/favicon.svg` | Icône du site (même emblème). |
+| `src/styles/fonts.css` | Declaration of the two self-hosted fonts. |
+| `src/styles/global.css` | Base, layout, header, hero, buttons, sections, footer. |
+| `src/styles/venn.css` | Venn diagram: zone states, tabs, panel, entrance animation. |
+| `src/styles/facets.css` | "1 repository → N facets" viewer. |
+| `src/styles/prism.css` | Hero illustration (beam → prism → facets). |
+| `src/styles/code.css` | Code cards (`.permissions`, terminal). |
+| `public/noscript.css` | Loaded only without JavaScript: expands the 7 Venn panels. |
+| `src/data/venn.ts` | Exact geometry of the 7 zones and the diagram's text. |
+| `src/data/facets.ts` | Example data set: `.permissions` files, identities, tree, commits, role computation. |
+| `src/components/Venn.astro` | Venn SVG, tabs, panels and interaction script. |
+| `src/components/FacetViewer.astro` | Facet viewer (no script). |
+| `src/components/HeroPrism.astro` | Hero illustration, computed from the same permissions. |
+| `src/components/PermissionsExample.astro` | Generated `.permissions` files and `gfct` terminal. |
+| `src/components/BrandMark.astro` | Emblem: the heart of the Venn. |
+| `src/layouts/Base.astro` | HTML skeleton (metadata, font preloading, `noscript` link). |
+| `src/pages/index.astro` | Assembly of the landing page. |
+| `public/favicon.svg` | Site icon (same emblem). |
 
-## Jetons
+## Tokens
 
-- **Papier et encre** : `--color-bg` (papier), `--color-surface` (papier clair), `--color-sunken`,
-  `--color-text` (encre), `--color-muted`, `--color-line`, `--color-line-strong`, `--color-grid`
-  (grille en filigrane), `--color-on-ink` (texte posé sur un aplat d'encre).
-- **Trois pigments**, un par cercle du Venn, chacun en version « trait » et en version « texte »
-  (plus sombre en thème clair, pour le contraste) : `--color-git` (vermillon), `--color-skills`
-  (cobalt), `--color-auth` (ocre). Ils ne servent qu'à désigner ces trois notions ; les rôles
-  `admin`, `write`, `read` se distinguent par le poids visuel (plein, contour, pointillé).
-- **Code** : `--color-code-*`. Les blocs de code sont sombres dans les deux thèmes.
-- **Typographie** : `--font-sans` (Archivo, police à largeur variable), `--font-mono`
-  (JetBrains Mono), `--text-xs` à `--text-3xl`, `--leading-*`, `--weight-*`. La largeur des
-  caractères se règle avec `--stretch-narrow` (étiquettes), `--stretch-normal` (texte) et
-  `--stretch-wide` (titres) : c'est elle qui donne aux titres leur allure d'enseigne.
-- **Espacements** : `--space-1` à `--space-24`.
-- **Mise en page** : `--content-width`, `--gutter`, `--grid-cell` (pas de la grille), `--radius`
-  (2 px : angles presque vifs), `--border-width`, `--border-strong`, `--offset-shadow` (ombre
-  portée dure, décalée, sans flou).
-- **Mouvement** : `--ease-out`, `--ease-in-out`, `--duration-fast`, `--duration`,
-  `--duration-slow`, `--tour-step` (durée d'une étape de la visite guidée ; doit rester égale à
-  `TOUR_STEP_MS` dans `Venn.astro`).
+- **Paper and ink:** `--color-bg` (paper), `--color-surface` (light paper), `--color-sunken`,
+  `--color-text` (ink), `--color-muted`, `--color-line`, `--color-line-strong`, `--color-grid`
+  (watermark grid), `--color-on-ink` (text set on a solid ink fill).
+- **Three pigments**, one per Venn circle, each in a "stroke" version and a "text" version
+  (darker in the light theme, for contrast): `--color-git` (vermilion), `--color-skills`
+  (cobalt), `--color-auth` (ochre). They are used only to designate these three notions; the roles
+  `admin`, `write`, `read` are told apart by visual weight (solid, outline, dotted).
+- **Code:** `--color-code-*`. Code blocks are dark in both themes.
+- **Typography:** `--font-sans` (Archivo, a variable-width font), `--font-mono`
+  (JetBrains Mono), `--text-xs` to `--text-3xl`, `--leading-*`, `--weight-*`. Character
+  width is set with `--stretch-narrow` (labels), `--stretch-normal` (text) and
+  `--stretch-wide` (headings): it is what gives headings their signage look.
+- **Spacing:** `--space-1` to `--space-24`.
+- **Layout:** `--content-width`, `--gutter`, `--grid-cell` (grid pitch), `--radius`
+  (2 px: nearly sharp corners), `--border-width`, `--border-strong`, `--offset-shadow` (hard,
+  offset drop shadow, no blur).
+- **Motion:** `--ease-out`, `--ease-in-out`, `--duration-fast`, `--duration`,
+  `--duration-slow`, `--tour-step` (duration of one guided-tour step; must stay equal to
+  `TOUR_STEP_MS` in `Venn.astro`).
 
-### Contrastes mesurés
+### Measured contrast
 
-Rapport de contraste WCAG du texte sur son fond, pris sur le moins favorable des deux fonds
-(`--color-bg` et `--color-surface`). Seuils : 4,5 pour le niveau AA, 7 pour le niveau AAA.
+WCAG contrast ratio of text on its background, taken on the less favorable of the two backgrounds
+(`--color-bg` and `--color-surface`). Thresholds: 4.5 for level AA, 7 for level AAA.
 
-| Couleur de texte | Clair | Sombre |
+| Text color | Light | Dark |
 | --- | --- | --- |
-| Texte courant (`--color-text`) | 16,3 | 15,4 |
-| Texte secondaire (`--color-muted`) | 7,9 | 7,8 |
-| Vermillon (`--color-git-text`) | 6,8 | 7,3 |
-| Cobalt (`--color-skills-text`) | 9,2 | 9,3 |
-| Ocre (`--color-auth-text`) | 6,9 | 9,5 |
-| Texte sur encre (`--color-on-ink` sur `--color-text`) | 15,8 | 16,5 |
-| Code : texte, commentaire, clé, chaîne (sur `--color-code-bg`) | 7,6 à 15,0 | 8,3 à 16,3 |
+| Body text (`--color-text`) | 16.3 | 15.4 |
+| Secondary text (`--color-muted`) | 7.9 | 7.8 |
+| Vermilion (`--color-git-text`) | 6.8 | 7.3 |
+| Cobalt (`--color-skills-text`) | 9.2 | 9.3 |
+| Ochre (`--color-auth-text`) | 6.9 | 9.5 |
+| Text on ink (`--color-on-ink` on `--color-text`) | 15.8 | 16.5 |
+| Code: text, comment, key, string (on `--color-code-bg`) | 7.6 to 15.0 | 8.3 to 16.3 |
 
-Les pigments « trait » (`--color-git`, `--color-skills`, `--color-auth`) ne colorent que des
-traits et des aplats, jamais du texte ; ils dépassent 3:1 sur les deux fonds (3,6 au minimum).
+The "stroke" pigments (`--color-git`, `--color-skills`, `--color-auth`) only color
+strokes and fills, never text; they exceed 3:1 on both backgrounds (3.6 at minimum).
 
-## Polices
+## Fonts
 
-Archivo (titres et texte) et JetBrains Mono (code, étiquettes), toutes deux sous licence libre
-SIL Open Font License 1.1. Elles viennent des paquets npm `@fontsource-variable/archivo` et
-`@fontsource-variable/jetbrains-mono`, épinglés à une version exacte. `fonts.css` ne référence
-que le jeu de caractères latin ; Vite copie les deux fichiers `.woff2` dans `/_astro/` avec un
-nom à empreinte. Aucune requête ne part vers un autre domaine. Les dessins d'arborescence et les
-flèches sont faits en CSS ou en SVG, pas avec des caractères spéciaux absents de ce jeu.
+Archivo (headings and text) and JetBrains Mono (code, labels), both under the free
+SIL Open Font License 1.1. They come from the npm packages `@fontsource-variable/archivo` and
+`@fontsource-variable/jetbrains-mono`, pinned to an exact version. `fonts.css` references
+only the Latin character set; Vite copies the two `.woff2` files into `/_astro/` with a
+fingerprinted name. No request goes to another domain. Tree drawings and
+arrows are made in CSS or SVG, not with special characters missing from that set.
 
-## Géométrie du Venn
+## Venn geometry
 
-Tout est calculé à la construction du site dans `src/data/venn.ts` ; le navigateur ne reçoit
-que des tracés.
+Everything is computed at site build time in `src/data/venn.ts`; the browser only receives
+paths.
 
-- **Cadre** : `viewBox` de 640 × 600. Trois cercles de rayon 190, dont les centres forment un
-  triangle équilatéral de côté 210 autour du point (320, 330). `Git-based` en haut, `Skills` en
-  bas à gauche, `With authorizations` en bas à droite.
-- **7 zones exactes, sans recouvrement** : chaque zone est un tracé fermé fait d'arcs de cercle,
-  construit à partir des six points où les cercles se croisent (pour chaque paire : un point
-  « intérieur », situé dans le troisième cercle, et un point « extérieur »).
-  - 3 zones « un seul cercle » : un grand arc extérieur et deux petits arcs.
-  - 3 zones « deux cercles sur trois » : trois petits arcs.
-  - 1 cœur : triangle aux côtés courbes entre les trois points intérieurs.
-  Une zone = un élément cliquable. Aucun masque ni `clipPath` n'est nécessaire.
-- **Rendu** : aplat teinté pour les cercles seuls ; hachures bicolores (les deux pigments
-  concernés, orientées vers le centre) pour les intersections, qui sont des impasses ; encre
-  pleine taillée en trois facettes pour le cœur `GitFacet`.
-- **Libellés** : placés par angle et distance depuis le centre. Sur petit écran, les libellés
-  longs des intersections laissent la place à leur numéro (04, 05, 06) ; le libellé complet
-  reste dans les onglets et le panneau. Les repères (numéro, référence) grossissent en deux
-  paliers (40rem puis 26rem) pour rester au-dessus de 8,5 px à l'écran jusqu'à 320 px de large.
-- **Emblème** : `BrandMark.astro` et `favicon.svg` reprennent le tracé du cœur.
+- **Frame:** `viewBox` of 640 × 600. Three circles of radius 190, whose centers form an
+  equilateral triangle with side 210 around the point (320, 330). `Git-based` at the top, `Skills` at
+  the bottom left, `With authorizations` at the bottom right.
+- **7 exact zones, no overlap:** each zone is a closed path made of circular arcs,
+  built from the six points where the circles cross (for each pair: an
+  "inner" point, located inside the third circle, and an "outer" point).
+  - 3 "single circle" zones: one large outer arc and two small arcs.
+  - 3 "two circles out of three" zones: three small arcs.
+  - 1 heart: a triangle with curved sides between the three inner points.
+  One zone = one clickable element. No mask or `clipPath` is needed.
+- **Rendering:** tinted fill for the single circles; two-color hatching (the two pigments
+  involved, oriented toward the center) for the intersections, which are dead ends; solid
+  ink cut into three facets for the `GitFacet` heart.
+- **Labels:** placed by angle and distance from the center. On small screens, the long
+  labels of the intersections give way to their number (04, 05, 06); the full label
+  stays in the tabs and the panel. The markers (number, reference) grow in two
+  steps (40rem then 26rem) to stay above 8.5 px on screen down to 320 px wide.
+- **Emblem:** `BrandMark.astro` and `favicon.svg` reuse the heart's path.
 
-## États et interactions du Venn
+## Venn states and interactions
 
-- **Zone affichée** : classe `is-active` sur la zone, son contour, son libellé, son onglet et
-  son panneau. Les autres zones sont mises en sourdine.
-- **Cercles** : classe `is-on` sur les cercles qui couvrent la zone affichée (trait plein et
-  épais) ; les autres passent en pointillé. On voit ainsi ce qui manque.
-- **Souris** : le survol d'une zone l'affiche provisoirement, le clic la sélectionne.
-- **Clavier** : les 7 onglets forment une liste d'onglets (`tablist`) : `Tab` pour y entrer,
-  flèches, `Début`, `Fin` pour changer de zone, `Entrée` ou `Espace` pour sélectionner. Le
-  panneau est un `tabpanel` relié à son onglet.
-- **Visite guidée** : boutons précédent / suivant, et un bouton à bascule (`aria-pressed`) qui
-  parcourt les zones de 01 à 07, une toutes les `--tour-step`. Toute action l'arrête.
-- **Sans JavaScript** : les onglets sont de simples liens d'ancre et `noscript.css` affiche les
-  7 panneaux à la suite.
+- **Displayed zone:** class `is-active` on the zone, its outline, its label, its tab and
+  its panel. The other zones are muted.
+- **Circles:** class `is-on` on the circles that cover the displayed zone (solid, thick
+  stroke); the others switch to dotted. This shows what is missing.
+- **Mouse:** hovering a zone displays it temporarily, clicking selects it.
+- **Keyboard:** the 7 tabs form a tab list (`tablist`): `Tab` to enter it,
+  arrows, `Home`, `End` to change zone, `Enter` or `Space` to select. The
+  panel is a `tabpanel` linked to its tab.
+- **Guided tour:** previous / next buttons, and a toggle button (`aria-pressed`) that
+  steps through zones 01 to 07, one every `--tour-step`. Any action stops it.
+- **Without JavaScript:** the tabs are plain anchor links and `noscript.css` shows the
+  7 panels one after another.
 
-## Visualiseur de facettes
+## Facet viewer
 
-Quatre boutons radio (`@direction`, `@finance`, `@produit`, `compta-bot`) et le sélecteur CSS
-`:has()` : aucune ligne de script. Chaque ligne porte les classes `hide-<identité>` des
-identités qui ne la voient pas ; quand le bouton correspondant est coché, la ligne se replie
-dans la colonne « facette » et se barre dans la colonne « dépôt complet ». Un tableau de synthèse
-reprend tous les rôles ; il sert aussi de repli pour un navigateur sans `:has()`.
+Four radio buttons (`@direction`, `@finance`, `@produit`, `compta-bot`) and the CSS selector
+`:has()`: not a single line of script. Each row carries the `hide-<identity>` classes of the
+identities that cannot see it; when the matching button is checked, the row collapses
+in the "facet" column and is struck through in the "full repository" column. A summary table
+lists all roles; it also serves as a fallback for a browser without `:has()`.
 
 ## Animations
 
-| Séquence | Déroulé | Déclenchement |
+| Sequence | Flow | Trigger |
 | --- | --- | --- |
-| Prisme du hero | le faisceau se trace, le prisme apparaît, les 4 facettes partent l'une après l'autre | au chargement |
-| Entrée du Venn | 1. les cercles convergent en se traçant ; 2. les zones se remplissent de l'extérieur vers l'intérieur ; 3. le cœur `GitFacet` s'allume en pivotant et ses arêtes se tracent | quand le schéma arrive à l'écran |
-| Changement de zone | fondu des aplats, contour de la zone, montée en cascade du panneau | sélection ou survol |
-| Visite guidée | barre de progression sous l'onglet en cours | bouton « Visite guidée » |
-| Changement d'identité | les lignes interdites se replient, les rôles glissent en place | bouton radio |
+| Hero prism | the beam draws itself, the prism appears, the 4 facets leave one after another | on load |
+| Venn entrance | 1. the circles converge while drawing themselves; 2. the zones fill from the outside in; 3. the `GitFacet` heart lights up while rotating and its edges draw themselves | when the diagram scrolls into view |
+| Zone change | fade of the fills, zone outline, cascading rise of the panel | selection or hover |
+| Guided tour | progress bar under the current tab | "Guided tour" button |
+| Identity change | forbidden rows collapse, roles slide into place | radio button |
 
-Règles :
+Rules:
 
-- Les animations d'entrée n'ont pas d'état caché permanent : si le script ne s'exécute pas, elles
-  se jouent au chargement et la page finit dans son état normal.
-- `@media (prefers-reduced-motion: reduce)` supprime toutes les animations et transitions : la
-  page s'affiche directement dans son état final, et la visite guidée change de zone sans effet.
+- Entrance animations have no permanent hidden state: if the script does not run, they
+  play on load and the page ends in its normal state.
+- `@media (prefers-reduced-motion: reduce)` removes all animations and transitions: the
+  page is displayed directly in its final state, and the guided tour changes zone with no effect.
 
-## Contraintes à respecter pour toute évolution
+## Constraints for any future change
 
-- **Politique de sécurité du contenu (CSP)** : `nginx.conf` interdit les scripts et les styles
-  écrits directement dans le HTML, et toute ressource d'un autre domaine.
-  - Styles : dans un fichier `.css` ou un bloc `<style>` de composant. Jamais d'attribut
-    `style="..."`, jamais de `element.style` dans un script : les états passent par des classes
-    et des attributs `data-*` / `aria-*`.
-  - Scripts : uniquement des balises `<script>` ordinaires dans un composant `.astro`. Pas de
-    `is:inline`. `astro.config.mjs` fixe `vite.build.assetsInlineLimit: 0`, sans quoi Astro
-    recopierait les petits scripts dans la page.
-  - Polices et images : servies par le site lui-même.
-- `scripts/ci.sh` refuse un `index.html` qui contient du style ou du script en ligne.
-- **Exemples `.permissions`** : granularité dossier (ADR-001). Seules les clés `version: 2`,
-  `inherit` et `grants` existent ; pas de `files:`, `push_mode`, `history_on_grant`, ni de
-  principal commençant par `agent-`. `src/data/facets.ts` fait échouer la construction du site
-  si un exemple sort de ce format.
+- **Content Security Policy (CSP, the browser rules on what the page may load):** `nginx.conf`
+  forbids scripts and styles written directly in the HTML, and any resource from another domain.
+  - Styles: in a `.css` file or a component `<style>` block. Never a
+    `style="..."` attribute, never `element.style` in a script: states go through classes
+    and `data-*` / `aria-*` attributes.
+  - Scripts: only ordinary `<script>` tags in an `.astro` component. No
+    `is:inline`. `astro.config.mjs` sets `vite.build.assetsInlineLimit: 0`, otherwise Astro
+    would copy small scripts into the page.
+  - Fonts and images: served by the site itself.
+- `scripts/ci.sh` rejects an `index.html` that contains inline style or script.
+- **`.permissions` examples:** folder granularity (ADR-001). Only the keys `version: 2`,
+  `inherit` and `grants` exist; no `files:`, `push_mode`, `history_on_grant`, nor any
+  principal starting with `agent-`. `src/data/facets.ts` fails the site build
+  if an example leaves this format.

@@ -1,21 +1,21 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
 
-// Landing publique 100 % statique : aucun rendu serveur, aucun adaptateur.
+// 100% static public landing page: no server rendering, no adapter.
 export default defineConfig({
   site: 'https://gitfacet.com',
   output: 'static',
   trailingSlash: 'ignore',
   build: {
-    // Toujours émettre les styles dans des fichiers /_astro/*.css :
-    // la CSP du serveur (nginx.conf) interdit les styles et scripts en ligne.
+    // Always emit styles into /_astro/*.css files:
+    // the server CSP (nginx.conf) forbids inline styles and scripts.
     inlineStylesheets: 'never',
   },
   vite: {
     build: {
-      // Ne jamais recopier un petit fichier dans le HTML ou le CSS : sans ce réglage, Astro
-      // colle les scripts de moins de 4 Ko dans la page (bloqués par la CSP) et Vite encode
-      // les petites polices en « data: » (interdit par font-src 'self').
+      // Never inline small assets into HTML or CSS: without this setting, Astro inlines
+      // scripts under 4 KB into the page (blocked by CSP) and Vite encodes small fonts
+      // as `data:` URIs (forbidden by `font-src 'self'`).
       assetsInlineLimit: 0,
     },
   },

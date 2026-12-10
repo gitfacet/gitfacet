@@ -1,16 +1,16 @@
 ---
 /*
- * Illustration du hero : un faisceau (les 5 dossiers du dépôt) traverse un prisme et ressort
- * en 4 facettes, une par identité. Chaque facette ne garde que les brins que l'identité peut
- * lire : le dessin est calculé à partir des mêmes droits que le visualiseur (src/data/facets.ts).
- * Purement décoratif pour les lecteurs d'écran : le texte du hero dit la même chose.
+ * Hero illustration: a beam (the 5 folders of the repo) passes through a prism and exits
+ * as 4 facets, one per identity. Each facet keeps only the strands that identity can read:
+ * the drawing is computed from the same permissions as the viewer (src/data/facets.ts).
+ * Purely decorative for screen readers: the hero copy conveys the same information.
  */
 import '../styles/prism.css';
 import { folders, identities, roleOn } from '../data/facets';
 
 const VIEW = { top: 60, width: 520, height: 300 };
 const MID_Y = VIEW.top + VIEW.height / 2;
-/* Prisme : triangle isocèle pointe en haut. */
+/* Prism: isosceles triangle pointing up. */
 const APEX = { x: 236, y: 84 };
 const BASE_Y = 320;
 const HALF_BASE = 104;
@@ -23,8 +23,8 @@ const STRAND_GAP_OUT = 7;
 const RAY_END_X = 372;
 const LABEL_X = 384;
 
-/** Dossier le plus sensible de l'exemple : son brin est le seul en couleur. */
-const SECRET = 'finance/salaires';
+/** Most sensitive folder in the example: its strand is the only colored one. */
+const SECRET = 'finance/salaries';
 
 const r = (n: number): string => n.toFixed(1);
 
@@ -56,8 +56,8 @@ const faces = [
 ---
 
 <svg class="prism" viewBox={`0 ${VIEW.top} ${VIEW.width} ${VIEW.height}`} aria-hidden="true" focusable="false">
-  <text class="prism-caption" x="8" y={MID_Y - 34}>1 dépôt Git</text>
-  <text class="prism-caption prism-caption--muted" x="8" y={MID_Y + 48}>{folders.length} dossiers</text>
+  <text class="prism-caption" x="8" y={MID_Y - 34}>1 Git repo</text>
+  <text class="prism-caption prism-caption--muted" x="8" y={MID_Y + 48}>{folders.length} folders</text>
 
   <g class="prism-in">
     {strandsIn.map((strand) => <path class:list={['prism-strand', { 'is-secret': strand.secret }]} d={strand.d} pathLength="1" />)}

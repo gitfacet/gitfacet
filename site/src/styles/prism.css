@@ -1,4 +1,4 @@
-/* Illustration du hero : faisceau → prisme → facettes. Animation d'entrée en CSS seul. */
+/* Hero illustration: beam -> prism -> facets. CSS-only entrance animation. */
 
 .prism {
   display: block;
@@ -64,7 +64,7 @@
   .prism-label { font-size: 19px; }
 }
 
-/* Entrée : le faisceau arrive, le prisme apparaît, les quatre facettes partent l'une après l'autre. */
+/* Entrance: the beam arrives, the prism appears, the four facets fan out one after another. */
 .prism-in .prism-strand {
   animation: prism-draw 620ms var(--ease-in-out) backwards;
 }

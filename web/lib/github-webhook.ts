@@ -1,5 +1,5 @@
 // POST /api/github/webhook (§4.3.7, SEC-09 §7.3).
-// Ordre : corps brut borné → signature HMAC-SHA256 en temps constant → anti-rejeu → traitement.
+// Order: bounded raw body -> constant-time HMAC-SHA256 signature -> anti-replay -> handling.
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Store } from "./store.ts";
 
@@ -34,7 +34,7 @@ const SYNC_EVENTS: Record<string, string[] | "*"> = {
 
 export async function handleWebhook(input: WebhookInput, secret: string | undefined, deps: WebhookDeps): Promise<number> {
   if (!secret) {
-    (deps.log ?? console.error)("webhook: GITHUB_WEBHOOK_SECRET absent");
+    (deps.log ?? console.error)("webhook: GITHUB_WEBHOOK_SECRET missing");
     return 503;
   }
   if (input.raw.byteLength > MAX_WEBHOOK_BYTES) return 413;
@@ -58,14 +58,14 @@ export async function handleWebhook(input: WebhookInput, secret: string | undefi
   if (installationId === null) return 200;
 
   const known = await deps.store.getInstallation(installationId);
-  // Installation inconnue : ignorée. Un webhook ne rattache jamais rien (SEC-09 §7.1).
+  // Unknown installation: ignored. A webhook never links anything (SEC-09 §7.1).
   if (!known || known.status === "deleted") return 200;
 
   const sync = async () => {
     try {
       await deps.syncInstallation(installationId);
     } catch (err) {
-      (deps.log ?? console.error)(`webhook: synchronisation de ${installationId} en échec : ${(err as Error).message}`);
+      (deps.log ?? console.error)(`webhook: sync of ${installationId} failed: ${(err as Error).message}`);
     }
   };
 

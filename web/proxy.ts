@@ -1,7 +1,7 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 
-// Échec fermé (SEC-24.1) : toute page et toute route passe par Clerk et exige une session,
-// sauf les pages de connexion et d'inscription.
+// Fail closed (SEC-24.1): every page and route goes through Clerk and requires a session,
+// except sign-in, sign-up, SSO callback, and public documentation routes.
 // Also public: the home page (/home) and the entry point (/), which sends signed-out visitors to
 // /home and signed-in users to their workspace (app/page.tsx).
 const isPublic = createRouteMatcher(["/", "/home", "/sign-in(.*)", "/sign-up(.*)", "/sso-callback(.*)", "/docs(.*)", "/llms.txt"]);
@@ -10,11 +10,11 @@ export default clerkMiddleware(async (auth, req) => {
   if (!isPublic(req)) await auth.protect();
 });
 
-// Hors du filtre Clerk, chacune avec sa propre authentification :
-// - api/internal : secret partagé avec la passerelle (INTERNAL_API_SECRET) ;
-// - api/github/webhook : signature HMAC de GitHub ;
-// - api/health : public, contrôle de santé de Railway et de la passerelle.
-// Les fichiers statiques et _next sont exclus aussi.
+// Excluded from Clerk middleware, each with its own authentication:
+// - api/internal: shared secret with the gateway (INTERNAL_API_SECRET);
+// - api/github/webhook: GitHub HMAC signature;
+// - api/health: public, Railway and gateway health check.
+// Static assets and _next are excluded as well.
 export const config = {
   matcher: [
     "/((?!_next|api/internal|api/github/webhook|api/health|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",

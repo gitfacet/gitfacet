@@ -1,4 +1,4 @@
-// DELETE /api/org/installations/[installationId] — administrateur : détache l'installation de l'organisation.
+// DELETE /api/org/installations/[installationId] — admin: detach installation from the organization.
 import { detachOrgInstallation } from "@/lib/org";
 import { currentSession } from "@/lib/server/clerk";
 import { tokens } from "@/lib/server/github-token";
@@ -17,7 +17,7 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ installation
         try {
           tokens().forgetInstallation(id);
         } catch {
-          /* fournisseur non configuré */
+          /* provider not configured */
         }
       },
     );

@@ -1,5 +1,5 @@
-// Routes d'organisation (§4.3.2) : lecture par tout membre, modification par `org:admin` seulement,
-// toujours limitées à l'organisation Clerk active.
+// Organization routes (§4.3.2): read by any member, write by `org:admin` only,
+// always scoped to the active Clerk organization.
 import type { InstallationRow, RepoRecord, Store } from "./store.ts";
 
 export type OrgSession = { userId: string; orgId: string | null; orgRole: string | null };
@@ -8,7 +8,7 @@ export type ApiResult = { status: number; body: unknown };
 
 const err = (status: number, error: string): ApiResult => ({ status, body: { error } });
 
-/** Toute route qui modifie vérifie que `Origin` vaut exactement `APP_URL`. */
+/** Every mutating route verifies that `Origin` matches `APP_URL` exactly. */
 export function checkOrigin(origin: string | null, appUrl: string | undefined): boolean {
   if (!origin || !appUrl) return false;
   try {

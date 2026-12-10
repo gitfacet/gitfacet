@@ -1,80 +1,80 @@
-# web/ — plan de contrôle GitFacet
+# web/ — GitFacet control plane
 
-Application Next.js qui relie une **organisation Clerk** à des **dépôts GitHub** par la GitHub App publique `GitFacet`, et fournit à la passerelle SaaS le jeton d'accès limité à un dépôt.
+Next.js application linking a **Clerk organization** to **GitHub repositories** via the public `GitFacet` GitHub App, and issuing repository-scoped access tokens to the SaaS gateway.
 
-## Ce que fait l'application
+## What the application does
 
-1. **Workspace dashboard** (`/<workspace>`): dépôts de l'organisation Clerk active, regroupés par installation GitHub. Un administrateur connecte des dépôts, synchronise, active ou désactive un dépôt, détache une installation. Un membre voit la liste et les commandes.
+1. **Workspace dashboard** (`/<workspace>`): repositories of the active Clerk organization, grouped by GitHub installation. An administrator connects repositories, syncs, enables or disables a repository, or detaches an installation. A member sees the list and commands.
 2. **Replica page** (`/<workspace>/gh/<owner>/<repo>`, named `<workspace>/gh/<owner>/<repo>`; the old `/repos/<owner>/<repo>` redirects there). Signed-out visitors to `/` land on the public home page `/home`; signed-in users go to their workspace at `/<workspace>`. The page shows the two commands to copy (`gfct auth login --url …`, then `git clone …`) and the permissions explorer. The clone URL names the replica too: `<gateway>/<workspace>/gh/<owner>/<repo>.git`; the gateway still accepts the older `<gateway>/<owner>/<repo>.git`.
-3. **Internal API** (`POST /api/internal/repo-token`): the gateway asks "can this user read this repository, and with which token?". It sends `workspace` (the slug from the clone URL) when the URL names one, and the lookup is then limited to that workspace. Réponse à coût constant, même refus pour tous les cas négatifs.
-4. **Santé** (`GET /api/health`) : 200 si Postgres répond, sinon 503.
+3. **Internal API** (`POST /api/internal/repo-token`): the gateway asks "can this user read this repository, and with which token?". It sends `workspace` (the slug from the clone URL) when the URL names one, and the lookup is then limited to that workspace. Constant-time response, identical refusal for all negative cases.
+4. **Health** (`GET /api/health`): 200 if Postgres responds, otherwise 503.
 
-## Commandes
+## Commands
 
-| Commande | Rôle |
+| Command | Role |
 |---|---|
-| `npm test` | tests unitaires et d'interface, sans réseau (Clerk, GitHub, Postgres simulés) |
-| `npm run typecheck` | vérification des types |
-| `npm run migrate` | applique les migrations Postgres (`DATABASE_URL` requise) |
-| `bash scripts/ci.sh` | chaîne complète de la CI : installation, tests, types, construction |
-| `bash scripts/test-migrations.sh` | migrations sur un Postgres jetable dans Docker |
-| `docker build -t gitfacet-web --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_… .` | image de production |
+| `npm test` | unit and API tests, offline (mocked Clerk, GitHub, Postgres) |
+| `npm run typecheck` | TypeScript type checking |
+| `npm run migrate` | apply Postgres migrations (`DATABASE_URL` required) |
+| `bash scripts/ci.sh` | full CI pipeline: install, test, typecheck, build |
+| `bash scripts/test-migrations.sh` | migrations against a disposable Postgres in Docker |
+| `docker build -t gitfacet-web --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_... .` | production image |
 
-## Variables d'environnement
+## Environment variables
 
-| Variable | Obligatoire | Rôle |
+| Variable | Required | Role |
 |---|---|---|
-| `DATABASE_URL` | oui | Postgres. Adresse privée Railway : rien à ajouter ; adresse publique : `?sslmode=require` |
-| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | oui, **à la construction** | clé publique Clerk, figée dans le code du navigateur et dans la politique de contenu |
-| `CLERK_SECRET_KEY` | oui | clé secrète Clerk |
-| `NEXT_PUBLIC_CLERK_SIGN_IN_URL`, `NEXT_PUBLIC_CLERK_SIGN_UP_URL` | non | `/sign-in`, `/sign-up` |
-| `INTERNAL_API_SECRET` | oui | secret partagé avec la passerelle, 32 caractères au moins. Plus court : la route interne répond toujours 401 |
-| `INTERNAL_API_SECRET_PREVIOUS` | non | ancien secret, accepté pendant une rotation |
-| `APP_URL` | oui | origine publique de `web` (`https://gitfacet.com`) ; toute modification doit venir de cette origine |
-| `GITACL_PUBLIC_URL` | oui | origine publique de la passerelle (`https://git.gitfacet.com`), utilisée dans les commandes affichées |
-| `GITHUB_APP_ID`, `GITHUB_APP_SLUG` | oui | identifiant et nom court de la GitHub App |
-| `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` | oui | échange du code OAuth au retour d'installation |
-| `GITHUB_APP_PRIVATE_KEY` | oui | clé privée de l'application : PEM, PEM sur une ligne avec des `\n`, ou base64 du PEM |
-| `GITHUB_WEBHOOK_SECRET` | oui | signature des webhooks (sans elle : 503) |
-| `GITHUB_STATE_SECRET` | oui | signature du `state` d'installation et du cookie de choix, 32 octets au moins |
-| `GITHUB_API_URL`, `GITHUB_WEB_URL` | non | défauts `https://api.github.com`, `https://github.com` |
-| `GITFACET_MIGRATE_ON_START` | non | `1` par défaut ; `0` saute les migrations au démarrage du conteneur |
+| `DATABASE_URL` | yes | Postgres. Railway private address: nothing to add; public address: `?sslmode=require` |
+| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | yes, **at build time** | Clerk publishable key, baked into the browser bundle and Content-Security-Policy |
+| `CLERK_SECRET_KEY` | yes | Clerk secret key |
+| `NEXT_PUBLIC_CLERK_SIGN_IN_URL`, `NEXT_PUBLIC_CLERK_SIGN_UP_URL` | no | `/sign-in`, `/sign-up` |
+| `INTERNAL_API_SECRET` | yes | shared secret with the gateway, at least 32 characters. Shorter: the internal route always returns 401 |
+| `INTERNAL_API_SECRET_PREVIOUS` | no | previous secret, accepted during rotation |
+| `APP_URL` | yes | public origin of `web` (`https://gitfacet.com`); every mutation must come from this origin |
+| `GITACL_PUBLIC_URL` | yes | public origin of the gateway (`https://git.gitfacet.com`), used in displayed commands |
+| `GITHUB_APP_ID`, `GITHUB_APP_SLUG` | yes | ID and slug of the GitHub App |
+| `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` | yes | OAuth code exchange on installation callback |
+| `GITHUB_APP_PRIVATE_KEY` | yes | App private key: PEM, single-line PEM with `\n`, or base64-encoded PEM |
+| `GITHUB_WEBHOOK_SECRET` | yes | webhook signature secret (without it: 503) |
+| `GITHUB_STATE_SECRET` | yes | signing key for installation `state` and chooser cookie, at least 32 bytes |
+| `GITHUB_API_URL`, `GITHUB_WEB_URL` | no | defaults `https://api.github.com`, `https://github.com` |
+| `GITFACET_MIGRATE_ON_START` | no | `1` by default; `0` skips migrations on container startup |
 
-Une variable obligatoire absente arrête la route concernée avec 503 et une ligne d'erreur qui nomme la variable, jamais sa valeur.
+A missing required variable stops the affected route with 503 and an error line naming the variable, never its value.
 
-## Réglages de la GitHub App
+## GitHub App settings
 
-Deux applications : `GitFacet` (production, `https://gitfacet.com`) et `GitFacet Staging` (préproduction, `https://staging.gitfacet.com`), car une application n'a qu'une adresse de webhook.
+Two apps: `GitFacet` (production, `https://gitfacet.com`) and `GitFacet Staging` (staging, `https://staging.gitfacet.com`), because an app only has one webhook URL.
 
-| Réglage | Valeur |
+| Setting | Value |
 |---|---|
-| Visibilité | publique |
-| Permissions de dépôt | `Contents` : lecture et écriture ; `Metadata` : lecture |
-| Événements | `Installation target`, `Repository` (`installation` et `installation_repositories` sont toujours envoyés) |
-| « Request user authorization (OAuth) during installation » | activé |
+| Visibility | public |
+| Repository permissions | `Contents`: read & write; `Metadata`: read |
+| Events | `Installation target`, `Repository` (`installation` and `installation_repositories` are always sent) |
+| "Request user authorization (OAuth) during installation" | enabled |
 | Callback URL | `https://gitfacet.com/api/github/callback` |
-| Webhook URL | `https://gitfacet.com/api/github/webhook`, avec le secret `GITHUB_WEBHOOK_SECRET` |
-| Expiration des jetons utilisateur | activée |
+| Webhook URL | `https://gitfacet.com/api/github/webhook`, with secret `GITHUB_WEBHOOK_SECRET` |
+| User token expiration | enabled |
 
-Le manifeste de référence est `infra/github-app/manifest.json`.
+The reference manifest is `infra/github-app/manifest.json`.
 
-## Réglages Clerk
+## Clerk settings
 
-- Organisations activées ; le rôle `org:admin` connecte des dépôts, tout membre les voit.
-- Le jeton d'identité utilisé par `gfct` porte `sub = user_…` : c'est l'identifiant que la passerelle envoie dans `user_id`.
-- Domaine personnalisé de l'API frontale (production) : construire l'image avec la clé publique de production pour que la politique de contenu l'autorise.
+- Organizations enabled; `org:admin` connects repositories, every member sees them.
+- The ID token used by `gfct` carries `sub = user_...`: this is the identifier the gateway sends in `user_id`.
+- Custom Frontend API domain (production): build the image with the production publishable key so CSP allows it.
 
-## Sécurité
+## Security
 
-- Toutes les pages et routes passent par Clerk et exigent une session, sauf connexion et inscription. Exclues de Clerk, chacune avec sa propre authentification : `/api/internal/*` (secret partagé), `/api/github/webhook` (signature), `/api/health` (public).
-- En-têtes sur toutes les réponses : `Strict-Transport-Security`, politique de contenu compatible Clerk, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`.
-- Installation : `state` signé (HMAC) lié à l'utilisateur et à un cookie, preuve que l'installation figure parmi celles de l'utilisateur sur GitHub, preuve d'administration du compte GitHub, rôle Clerk revérifié. Un webhook ne rattache jamais rien.
-- Jetons d'installation : limités à un seul dépôt, gardés en mémoire vive (50 minutes au plus), jamais en base, sur disque ni au journal.
+- All pages and routes go through Clerk and require a session, except sign-in and sign-up. Excluded from Clerk, each with its own auth: `/api/internal/*` (shared secret), `/api/github/webhook` (signature), `/api/health` (public).
+- Headers on all responses: `Strict-Transport-Security`, Clerk-compatible Content-Security-Policy, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`.
+- Installation: signed `state` (HMAC) bound to the user and a cookie, proof that the installation belongs to the user's GitHub installations, proof of GitHub account admin, Clerk role re-verified. A webhook never binds anything.
+- Installation tokens: scoped to a single repository, kept in RAM only (50 minutes max), never stored in DB, on disk, or in logs.
 
-## Points à vérifier sur la vraie GitHub App (plan §6)
+## Checks to verify on the real GitHub App (plan §6)
 
-| N° | Fait supposé | Si faux |
+| # | Assumed fact | If false |
 |---|---|---|
-| V1 | `GET /user/memberships/orgs/<login>` répond avec le jeton utilisateur de l'application | ajouter la permission d'organisation `Members : lecture`, sans changer le code |
-| V2 | Avec l'autorisation pendant l'installation, GitHub renvoie `code`, `state` et `installation_id` | le rattachement par choix (`/connect/choose`) couvre le cas |
-| V3 | L'entrée publique de Railway ajoute `X-Forwarded-For`, le réseau privé jamais | sans objet ici : Next.js ajoute lui-même cet en-tête à chaque requête, la vérification n'est donc pas faite ; le secret partagé est le contrôle |
+| V1 | `GET /user/memberships/orgs/<login>` responds with the app's user token | add the `Members: read` organization permission, no code change needed |
+| V2 | With OAuth during installation, GitHub returns `code`, `state`, and `installation_id` | the chooser flow (`/connect/choose`) covers the fallback |
+| V3 | Railway's public ingress adds `X-Forwarded-For`, private networking never does | N/A here: Next.js itself adds this header on every request, so the check is omitted; the shared secret is the control |

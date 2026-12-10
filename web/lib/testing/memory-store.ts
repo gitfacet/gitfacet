@@ -1,4 +1,4 @@
-// Store en mémoire pour les tests : mêmes règles d'unicité que le schéma SQL (0001, 0002).
+// In-memory store for tests: same uniqueness rules as the SQL schema (0001, 0002).
 import { randomUUID } from "node:crypto";
 import type { InstallationRow, RepoRecord, Store, WorkspaceRow } from "../store.ts";
 
@@ -150,7 +150,7 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
   return store;
 }
 
-/** Faux `fetch` : routeur par « MÉTHODE chemin » (chemin sans origine, requête comprise). */
+/** Fake `fetch`: routes by "METHOD path" (path without origin, including query string). */
 export type FakeRoute = (req: { method: string; path: string; headers: Record<string, string>; body: string | null }) => {
   status: number;
   body?: unknown;

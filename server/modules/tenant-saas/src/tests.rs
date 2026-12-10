@@ -1,4 +1,4 @@
-//! Tests de `ClerkSaasResolver` contre un faux plan de contrôle (axum, boucle locale).
+//! Tests for `ClerkSaasResolver` against a fake control plane (axum, loopback).
 
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,9 +9,9 @@ use axum::routing::{get, post};
 use axum::Json;
 use gitacl_core::RepoPath;
 
-const SECRET: &str = "secret-de-test-0123456789abcdefghijkl";
+const SECRET: &str = "test-secret-value-0123456789abcdefghijkl";
 const WS: &str = "0b7c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3";
-const TOKEN: &str = "ghs_jetonDeTestTresSecret42";
+const TOKEN: &str = "ghs_verySecretTestToken42";
 
 #[derive(Clone)]
 struct Fake {
@@ -39,7 +39,7 @@ fn grant_body(repo: &str, expires_at: &str) -> serde_json::Value {
 }
 
 fn rfc3339(unix: i64) -> String {
-    // Inverse de days_from_civil (Howard Hinnant), pour fabriquer des échéances.
+    // Inverse of days_from_civil (Howard Hinnant), to build expiry timestamps.
     let days = unix.div_euclid(86_400);
     let secs = unix.rem_euclid(86_400);
     let z = days + 719_468;
@@ -199,7 +199,7 @@ fn missing_variables_are_named_and_secret_never_printed() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("INTERNAL_API_SECRET"), "{e}");
-    let short = "trop-court-mais-secret";
+    let short = "too-short-but-secret";
     let e = SaasConfig::from_lookup(lookup(&[
         ("GITFACET_CONTROL_URL", "https://web.test"),
         ("INTERNAL_API_SECRET", short),
@@ -362,7 +362,7 @@ async fn workspace_url_sends_the_workspace_and_checks_the_answer() {
     assert!(matches!(other, Err(TenantError::Unavailable(_))));
 }
 
-// ------------------------------------------------------------------ réponses de web
+// ------------------------------------------------------------------ web responses
 
 #[tokio::test]
 async fn ok_200_gives_resolution_with_basic_token() {
@@ -400,7 +400,7 @@ async fn ok_200_with_invalid_fields_is_unavailable() {
     b["branch"] = "-x".into();
     cases.push(b);
     let mut b = grant_body("acme/brain", &in_hours(1));
-    b["expires_at"] = "demain".into();
+    b["expires_at"] = "tomorrow".into();
     cases.push(b);
     let mut b = grant_body("acme/brain", &in_hours(1));
     b["token"] = "a b\r\nX: y".into();
@@ -433,7 +433,7 @@ async fn forbidden_403_is_unknown_and_cached_negatively() {
         Err(TenantError::Unknown)
     ));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
-    // Entrée négative : même si web change d'avis, refus pendant sa durée de vie.
+    // Negative entry: even if web changes its mind, refused for the TTL.
     {
         let mut s = fake.inner.lock().unwrap();
         s.status = 200;
@@ -496,18 +496,18 @@ async fn unavailable_503_timeout_unreadable_and_network_errors() {
         resolve(&r, "acme/brain", "user_1").await,
         Err(TenantError::Unavailable(_))
     ));
-    // Un seul nouvel essai sur erreur de transport.
+    // Only one retry on transport error.
     assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
     assert!(t0.elapsed() < Duration::from_millis(1500));
 
-    let (_fake, url) = start(200, serde_json::json!("pas un objet")).await;
+    let (_fake, url) = start(200, serde_json::json!("not an object")).await;
     let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
     assert!(matches!(
         resolve(&r, "acme/brain", "user_1").await,
         Err(TenantError::Unavailable(_))
     ));
 
-    // Port fermé : erreur réseau.
+    // Closed port: network error.
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     drop(l);
@@ -551,7 +551,7 @@ async fn second_call_within_ttl_has_no_network() {
     resolve(&r, "acme/brain", "user_1").await.unwrap();
     resolve(&r, "ACME/brain", "user_1").await.unwrap();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
-    // Autre sujet : sa propre appartenance est vérifiée.
+    // Different subject: its own membership is verified.
     resolve(&r, "acme/brain", "user_2").await.unwrap();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
 }
@@ -565,7 +565,7 @@ async fn expired_membership_calls_again() {
     resolve(&r, "acme/brain", "user_1").await.unwrap();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     tokio::time::sleep(Duration::from_millis(400)).await;
-    // Le jeton est encore en cache, mais l'appartenance doit être revérifiée.
+    // The token is still cached, but membership must be re-verified.
     {
         let mut s = fake.inner.lock().unwrap();
         s.status = 403;
@@ -617,7 +617,7 @@ async fn concurrent_calls_share_one_request() {
 
 #[tokio::test]
 async fn token_never_cached_more_than_45_minutes() {
-    // Échéance lointaine : bornée à 45 min.
+    // Far expiry: capped at 45 min.
     let (_f, url) = start(200, grant_body("acme/brain", &in_hours(10))).await;
     let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
     resolve(&r, "acme/brain", "user_1").await.unwrap();
@@ -627,7 +627,7 @@ async fn token_never_cached_more_than_45_minutes() {
         "{life:?}"
     );
 
-    // Échéance dans 20 min : 15 min (moins 5 min de marge).
+    // Expiry in 20 min: 15 min (minus 5 min margin).
     let (_f, url) = start(200, grant_body("acme/brain", &rfc3339(unix_now() + 1200))).await;
     let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
     resolve(&r, "acme/brain", "user_1").await.unwrap();
@@ -637,7 +637,7 @@ async fn token_never_cached_more_than_45_minutes() {
         "{life:?}"
     );
 
-    // Échéance dans 4 min : accès rendu, jeton pas gardé.
+    // Expiry in 4 min: access returned, token not cached.
     let (fake, url) = start(200, grant_body("acme/brain", &rfc3339(unix_now() + 240))).await;
     let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
     resolve(&r, "acme/brain", "user_1").await.unwrap();

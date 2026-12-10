@@ -1,4 +1,4 @@
-// Webhook GitHub (§4.3.7) : signature, anti-rejeu, table des événements.
+// GitHub webhook (§4.3.7): signature, anti-replay, event table.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
@@ -30,7 +30,7 @@ function delivery(event: string, payload: object, opts: { sig?: string | null; i
   return { raw, signature: opts.sig === undefined ? sign(raw) : opts.sig, delivery: opts.id ?? `d-${++n}`, event };
 }
 
-test("signature : valide acceptée ; absente, mal formée, fausse, corps modifié d'un octet → 401", async () => {
+test("signature: valid accepted; missing, malformed, wrong, or 1-byte tampered body -> 401", async () => {
   const s = await setup();
   const d = delivery("ping", { zen: "x" });
   assert.equal(verifySignature(d.raw, d.signature, SECRET), true);
@@ -43,14 +43,14 @@ test("signature : valide acceptée ; absente, mal formée, fausse, corps modifi�
   assert.equal(await handleWebhook({ ...d, raw: tampered, delivery: "other" }, SECRET, s.deps), 401);
 });
 
-test("secret absent → 503 ; corps trop grand → 413", async () => {
+test("missing secret -> 503; body too large -> 413", async () => {
   const s = await setup();
   assert.equal(await handleWebhook(delivery("ping", {}), undefined, s.deps), 503);
   const big = new Uint8Array(MAX_WEBHOOK_BYTES + 1);
   assert.equal(await handleWebhook({ raw: big, signature: sign(big), delivery: "big", event: "ping" }, SECRET, s.deps), 413);
 });
 
-test("même livraison reçue deux fois → traitée une fois", async () => {
+test("same delivery received twice -> handled once", async () => {
   const s = await setup();
   const d = delivery("installation_repositories", { action: "added", installation: { id: 7 } }, { id: "same-id" });
   assert.equal(await handleWebhook(d, SECRET, s.deps), 200);
@@ -58,7 +58,7 @@ test("même livraison reçue deux fois → traitée une fois", async () => {
   assert.deepEqual(s.synced, [7]);
 });
 
-test("table des événements", async () => {
+test("event table", async () => {
   const cases: [string, string, (s: Awaited<ReturnType<typeof setup>>) => void][] = [
     ["installation", "created", (s) => assert.deepEqual(s.synced, [7])],
     ["installation", "deleted", (s) => {
@@ -94,7 +94,7 @@ test("table des événements", async () => {
   }
 });
 
-test("installation inconnue → 200 sans écriture", async () => {
+test("unknown installation -> 200 with no writes", async () => {
   const s = await setup();
   for (const [event, action] of [["installation", "deleted"], ["installation", "created"], ["installation_repositories", "added"]]) {
     assert.equal(await handleWebhook(delivery(event, { action, installation: { id: 999 } }), SECRET, s.deps), 200);
