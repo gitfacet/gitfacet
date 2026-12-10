@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Faux émetteur OIDC instrumenté du banc de sécurité (remediation-plan.md § 8.4, bloc JWT).
+"""Instrumented mock OIDC issuer for the security suite (remediation-plan.md § 8.4, JWT block).
 
-Reprend l'autorité de test et la clé de signature de tests/e2e/oidc/mock-idp.py (sans le
-modifier), et ajoute :
-- un journal des requêtes reçues (<work>/requests.log, une ligne par chemin) ;
-- un mode lu à chaque requête dans <work>/mode : `normal`, `big` (JWKS de 5 Mio),
-  `hang` (aucune réponse pendant 30 s).
+Reuses the test CA and signing key from tests/e2e/oidc/mock-idp.py (without modifying it),
+and adds:
+- a request log (<work>/requests.log, one line per path);
+- a mode read on every request from <work>/mode: `normal`, `big` (5 MiB JWKS),
+  `hang` (no response for 30s).
 
-Usage :
+Usage:
   idp.py serve <work> <ready.json>
-  idp.py sign <work> <claims json> [kid] [clé PEM]
+  idp.py sign <work> <claims json> [kid] [PEM key]
 """
 import http.server
 import importlib.util
@@ -108,7 +108,7 @@ def main():
         key = pathlib.Path(sys.argv[5]) if len(sys.argv) > 5 else work / "signing.pem"
         print(mock.sign_jwt(key, claims, kid))
     else:
-        raise SystemExit(f"commande inconnue : {cmd}")
+        raise SystemExit(f"unknown command: {cmd}")
 
 
 if __name__ == "__main__":

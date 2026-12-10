@@ -2,7 +2,7 @@
   "name": "git-acl-idp-tests",
   "private": true,
   "type": "module",
-  "description": "Faux fournisseur d'identite et verificateur de reference des jetons pour git-acl",
+  "description": "Fake identity provider and reference token verifier for git-acl",
   "engines": { "node": ">=22" },
   "dependencies": {
     "jose": "6.2.18"

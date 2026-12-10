@@ -1,5 +1,5 @@
-# SaaS, préproduction. Crée le projet gitfacet-saas (environnement par défaut « staging ») ;
-# la racine prod lit son identifiant dans cet état.
+# SaaS staging. Creates the gitfacet-saas project (default environment "staging");
+# the prod root reads its project ID from this state.
 
 resource "railway_project" "saas" {
   name                     = "gitfacet-saas"

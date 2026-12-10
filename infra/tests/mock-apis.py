@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Faux services pour l'essai à blanc de l'infrastructure (infra/tests/dry-run.sh).
+"""Mock services for the infrastructure dry run (infra/tests/dry-run.sh).
 
-    mock-apis.py serve <dossier> <fichier prêt>
+    mock-apis.py serve <dir> <ready-file>
 
-Démarre quatre serveurs HTTP sur des ports libres de 127.0.0.1 :
+Starts four HTTP servers on free ports on 127.0.0.1:
 
-- Railway (POST /graphql/v2) : projets, environnements, services, variables, volumes, accès
-  réseau et domaines, en mémoire. Répond aux opérations nommées utilisées par
-  create-tfstate-db.sh, railway-ids.sh et railway-domain-status.sh ; toute autre : `errors`.
+- Railway (POST /graphql/v2): projects, environments, services, variables, volumes, TCP proxies,
+  and domains in memory. Answers the named operations used by create-tfstate-db.sh,
+  railway-ids.sh, and railway-domain-status.sh; anything else returns `errors`.
 - Cloudflare v4 (/client/v4/zones/{zone_id}…), the routes used by the cloudflare/cloudflare v5
   provider: zone, dns_records (CRUD, names returned fully qualified, CNAME allowed on "@",
   ttl 1 or 60–86 400, no proxied TXT, CNAME conflicts), settings/{ssl,always_use_https,
@@ -18,14 +18,14 @@ Démarre quatre serveurs HTTP sur des ports libres de 127.0.0.1 :
   custom domains (create, read, retry validation, delete; status "active").
 - Railway destructions (dry-run step 11) are only planned: the terraform-community-providers
   provider always calls https://backboard.railway.app, which the egress sink refuses.
-- Clerk (/v1/oauth_applications/{id}, /v1/sessions…) : PATCH de pkce_required et
-  redirect_uris ; MOCK_CLERK_IGNORE_PKCE=1 (ou le fichier <dossier>/clerk_ignore_pkce)
-  fait ignorer pkce_required.
+- Clerk (/v1/oauth_applications/{id}, /v1/sessions…): PATCH for pkce_required and
+  redirect_uris; MOCK_CLERK_IGNORE_PKCE=1 (or the file <dir>/clerk_ignore_pkce)
+  causes pkce_required to be ignored.
 - Egress sink: a proxy for HTTPS_PROXY/HTTP_PROXY that records and refuses every request, so a
   test can prove that no call left for a real service (GoDaddy, Railway…).
 
-Chaque appel est noté dans <dossier>/calls.jsonl (jamais l'en-tête Authorization). Les
-adresses sont écrites dans le fichier prêt (JSON). Bibliothèque standard seulement.
+Every call is logged in <dir>/calls.jsonl (never the Authorization header). The URLs
+are written to the ready file (JSON). Standard library only.
 """
 
 import json
@@ -54,7 +54,7 @@ def new_id():
 class Base(BaseHTTPRequestHandler):
     service = "?"
 
-    def log_message(self, *_):  # silencieux
+    def log_message(self, *_):  # silent
         pass
 
     def body(self):
@@ -78,7 +78,7 @@ class Base(BaseHTTPRequestHandler):
     def authorized(self):
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer ") or len(auth) <= len("Bearer "):
-            self.reply(401, {"message": "Authorization manquant"})
+            self.reply(401, {"message": "missing Authorization"})
             return False
         return True
 
@@ -168,7 +168,7 @@ def railway_op(op, v):
         if not s:
             raise ValueError("Service not found")
         return {"domains": {"customDomains": st["domains"].get((v["e"], v["s"]), [])}}
-    raise ValueError(f"opération non simulée : {op}")
+    raise ValueError(f"unmocked operation: {op}")
 
 
 class Railway(Base):
@@ -646,7 +646,7 @@ class Egress(Base):
         self.refuse("DELETE")
 
 
-# --------------------------------------------------------------------------- démarrage
+# --------------------------------------------------------------------------- startup
 
 def serve(state_dir, ready_file):
     global STATE_DIR
@@ -673,7 +673,7 @@ def serve(state_dir, ready_file):
 
 def main(argv):
     if len(argv) != 4 or argv[1] != "serve":
-        print("usage : mock-apis.py serve <dossier> <fichier prêt>", file=sys.stderr)
+        print("usage: mock-apis.py serve <dir> <ready-file>", file=sys.stderr)
         return 64
     serve(argv[2], argv[3])
     return 0

@@ -31,18 +31,18 @@ josh_port() {
 }
 
 reset_repo() {
-  setup_demo || die "réinitialisation upstream"
+  setup_demo || die "upstream reset failed"
 }
 
 up() {
-  ensure_demo_bundle || die "impossible de préparer le bundle demo"
-  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain compose up -d --build upstream josh || die "démarrage Docker"
+  ensure_demo_bundle || die "unable to prepare demo bundle"
+  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain compose up -d --build upstream josh || die "Docker startup failed"
   reset_repo
   local port jport
   port=$(upstream_port)
   jport=$(josh_port)
-  [[ -n "$port" ]] || die "port upstream introuvable"
-  [[ -n "$jport" ]] || die "port josh introuvable"
+  [[ -n "$port" ]] || die "upstream port not found"
+  [[ -n "$jport" ]] || die "josh port not found"
   echo "UPSTREAM_PROVIDER=http-token"
   echo "UPSTREAM_REPO_URL=http://127.0.0.1:$port/private/depot.git"
   echo "UPSTREAM_TOKEN=jeton-de-service-amont"
@@ -60,9 +60,9 @@ inspect_repo() {
   echo "HEAD: $(upstream_head)"
   echo "Branches:"
   upstream_branches
-  echo "Historique:"
+  echo "History:"
   upstream_exec git -C /srv/private/depot.git log --oneline -n 10
-  echo "Arborescence de main:"
+  echo "Tree of main:"
   upstream_exec git -C /srv/private/depot.git ls-tree -r --name-only main
 }
 
@@ -94,7 +94,7 @@ wait_proxy_ready() {
     fi
     sleep 0.2
   done
-  echo "Proxy non prêt après 15 s. Logs:" >&2
+  echo "Proxy not ready after 15s. Logs:" >&2
   cat "$LOGFILE" >&2 2>/dev/null || true
   return 1
 }
@@ -125,8 +125,8 @@ start_rust_gateway() {
   local port=$1
   local josh_url="http://127.0.0.1:$(josh_port)"
   local state_dir="$E2E_WORK/gateway-state"
-  command -v cargo >/dev/null 2>&1 || die "cargo introuvable (installer Rust ou ajouter ~/.cargo/bin au PATH)"
-  (cd "$REPO_ROOT/server" && cargo build -q -p git-acl-gateway) || die "compilation de server/ (git-acl-gateway)"
+  command -v cargo >/dev/null 2>&1 || die "cargo not found (install Rust or add ~/.cargo/bin to PATH)"
+  (cd "$REPO_ROOT/server" && cargo build -q -p git-acl-gateway) || die "building server/ (git-acl-gateway) failed"
   rm -rf "$state_dir"
   mkdir -p "$E2E_WORK" "$state_dir"
   : >"$LOGFILE"
@@ -173,12 +173,12 @@ test_suite() {
         shift
         ;;
       --proxy-url)
-        [[ $# -ge 2 ]] || die "--proxy-url attend une URL"
+        [[ $# -ge 2 ]] || die "--proxy-url expects a URL"
         proxy_url=$2
         shift 2
         ;;
       --proxy-cmd)
-        [[ $# -ge 2 ]] || die "--proxy-cmd attend une commande"
+        [[ $# -ge 2 ]] || die "--proxy-cmd expects a command"
         proxy_command=$2
         shift 2
         ;;
@@ -200,13 +200,13 @@ test_suite() {
   if (( use_gateway )) || { [[ -z "$proxy_command" && -z "$proxy_url" ]]; }; then
     local port
     port=$(free_port)
-    start_rust_gateway "$port" || die "démarrage de git-acl-gateway"
+    start_rust_gateway "$port" || die "starting git-acl-gateway failed"
     proxy_url="http://127.0.0.1:$port/private/depot.git"
     proxy_started=1
   elif [[ -n "$proxy_command" ]]; then
     local port
     port=$(free_port)
-    start_proxy_command "$proxy_command" "$port" || die "démarrage du proxy"
+    start_proxy_command "$proxy_command" "$port" || die "starting proxy failed"
     proxy_url="http://127.0.0.1:$port/depot.git"
     proxy_started=1
   fi
@@ -220,11 +220,11 @@ test_suite() {
     [[ -n "$case_id" ]] && case_ids+=("$case_id")
   done < <(run_case_list "$requested")
 
-  printf '%-5s | %-7s | %-6s | %-34s | %s\n' "CAS" "STATUT" "DURÉE" "RÉPONSE CLIENT" "ÉTAT FINAL REPO AMONT"
+  printf '%-5s | %-7s | %-6s | %-34s | %s\n' "CASE" "STATUS" "TIME" "CLIENT RESPONSE" "FINAL UPSTREAM REPO STATE"
   printf '%s\n' "----- | ------- | ------ | ---------------------------------- | ------------------------------------"
   for case_id in "${case_ids[@]}"; do
     case_file=$(find "$ROOT/proxy-cases" -maxdepth 1 -type f -name "$case_id-*.sh" -print -quit)
-    [[ -n "$case_file" ]] || { echo "cas introuvable: $case_id" >&2; overall=1; continue; }
+    [[ -n "$case_file" ]] || { echo "case not found: $case_id" >&2; overall=1; continue; }
     reset_repo >/dev/null || { overall=1; continue; }
     BASE_SHA=$(upstream_head)
     export BASE_SHA
@@ -243,8 +243,8 @@ test_suite() {
     if [[ -s "$result_file" ]]; then
       IFS=$'\t' read -r client_summary upstream_summary <"$result_file"
     else
-      client_summary="non vérifiée"
-      upstream_summary="non vérifié"
+      client_summary="not verified"
+      upstream_summary="not verified"
     fi
     printf '%-5s | %-7s | %-6s | %-34s | %s\n' \
       "$case_id" "$status" "$duration" "$client_summary" "$upstream_summary"
@@ -262,16 +262,16 @@ self_test() {
   inspect_repo
   local initial_sha
   initial_sha=$(upstream_exec git -C /srv/private/depot.git rev-parse 'a98ef33^{commit}')
-  [[ "$(upstream_head)" == "$initial_sha" ]] || die "SHA initial inattendu"
+  [[ "$(upstream_head)" == "$initial_sha" ]] || die "unexpected initial SHA"
   local fixture_directory
   for fixture_directory in company-brain dev direction rh users; do
     upstream_exec git -C /srv/private/depot.git ls-tree -d --name-only main \
-      | grep -Fxq "$fixture_directory" || die "fixture absente: $fixture_directory"
+      | grep -Fxq "$fixture_directory" || die "missing fixture: $fixture_directory"
   done
 
   local port
   port=$(free_port)
-  start_proxy_command "python3 '$ROOT/lib/passthrough_stub.py'" "$port" || die "démarrage stub"
+  start_proxy_command "python3 '$ROOT/lib/passthrough_stub.py'" "$port" || die "starting stub failed"
   PROXY_URL="http://127.0.0.1:$port/depot.git"
   export PROXY_URL
   rm -rf "$E2E_WORK/self-alice" "$E2E_WORK/self-bob"
@@ -280,15 +280,15 @@ self_test() {
   client_clone bob "$E2E_WORK/self-bob" || die "clone bob"
   assert_client_ok || die "clone bob"
   run_git anon ls-remote "$PROXY_URL"
-  assert_client_fails || die "anon accepté"
+  assert_client_fails || die "anon accepted"
   [[ "$(curl --silent --output /dev/null --write-out '%{http_code}' "$PROXY_URL/info/refs?service=git-upload-pack")" == 401 ]] \
-    || die "anon non rejeté par HTTP 401"
+    || die "anon not rejected with HTTP 401"
   run_git ../bad ls-remote "$PROXY_URL"
-  assert_client_fails || die "identifiant invalide accepté"
+  assert_client_fails || die "invalid login accepted"
   local invalid_auth
   invalid_auth=$(printf 'x-access-token:../bad' | base64 | tr -d '\r\n')
   [[ "$(curl --silent --output /dev/null --write-out '%{http_code}' -H "Authorization: Basic $invalid_auth" "$PROXY_URL/info/refs?service=git-upload-pack")" == 401 ]] \
-    || die "identifiant invalide non rejeté par HTTP 401"
+    || die "invalid login not rejected with HTTP 401"
 
   local before
   before=$(upstream_head)
@@ -299,8 +299,8 @@ self_test() {
   git -C "$E2E_WORK/self-alice" commit -qm self-test
   client_push alice "$E2E_WORK/self-alice" HEAD:main
   assert_client_ok || die "push alice: $LAST_OUT"
-  assert_upstream_head_changed "$before" || die "HEAD inchangé après push alice"
-  assert_upstream_file_contains users/alice/notes.md self-test || die "fichier alice absent"
+  assert_upstream_head_changed "$before" || die "HEAD unchanged after push alice"
+  assert_upstream_file_contains users/alice/notes.md self-test || die "alice file missing"
 
   reset_repo
   rm -rf "$E2E_WORK/con-alice" "$E2E_WORK/con-bob"
@@ -325,13 +325,13 @@ self_test() {
     client_pull_rebase bob "$E2E_WORK/con-bob" || die "rebase bob: $LAST_OUT"
     client_push bob "$E2E_WORK/con-bob" HEAD:main || die "second push bob: $LAST_OUT"
   fi
-  assert_upstream_only_main || die "branche inattendue après concurrence"
-  assert_upstream_linear_history || die "historique non linéaire après concurrence"
-  assert_upstream_file_contains users/alice/notes.md 'parallel alice' || die "fichier alice concurrent absent"
-  assert_upstream_file_contains users/bob/notes.md 'parallel bob' || die "fichier bob concurrent absent"
+  assert_upstream_only_main || die "unexpected branch after concurrency"
+  assert_upstream_linear_history || die "non-linear history after concurrency"
+  assert_upstream_file_contains users/alice/notes.md 'parallel alice' || die "concurrent alice file missing"
+  assert_upstream_file_contains users/bob/notes.md 'parallel bob' || die "concurrent bob file missing"
 
   reset_repo
-  assert_upstream_head_equals "$initial_sha" || die "reset ne revient pas au SHA initial"
+  assert_upstream_head_equals "$initial_sha" || die "reset did not restore initial SHA"
   echo "SELF-TEST PASS"
 }
 

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Banc E2E de non-régression OIDC + CLI `gfct` + compatibilité Clerk/Railway :
-# - R1 : profil Clerk (OIDC_AUDIENCES absent, OIDC_CLI_CLIENT_ID seul, ORG_DOMAIN obligatoire
-#        depuis SEC-02 : domaine des emails signés par le banc),
-#        GITHUB_REPO en URL sans .git, /healthz, /ready, /.well-known/oauth-protected-resource
-# - R2 : jetons OIDC Clerk 24 h (86 400 s) acceptés avec OIDC_MAX_LIFETIME_SECS=86400 explicite
-#        (défaut 3 600 s depuis SEC-08), 86 401 s refusés en vrai git clone
-# - R3 : gfct auth git-credential réel : 401 → erase (id_token effacé, refresh_token gardé)
-#        → renouvellement automatique → git clone réussi
-# - R4 : surcharge OIDC_MAX_LIFETIME_SECS=3600 refuse 86 400 s et accepte 3 600 s
-# - R5 : refus push par l'amont sans fuite de détail interne, jeton amont ni URL josh
+# OIDC + `gfct` CLI + Clerk/Railway compatibility regression E2E suite:
+# - R1: Clerk profile (OIDC_AUDIENCES absent, OIDC_CLI_CLIENT_ID alone, ORG_DOMAIN required
+#       since SEC-02: domain of emails signed by the test suite),
+#       GITHUB_REPO as URL without .git, /healthz, /ready, /.well-known/oauth-protected-resource
+# - R2: 24h Clerk OIDC tokens (86400s) accepted with explicit OIDC_MAX_LIFETIME_SECS=86400
+#       (default 3600s since SEC-08), 86401s rejected in real git clone
+# - R3: real `gfct auth git-credential`: 401 -> erase (id_token cleared, refresh_token kept)
+#       -> automatic refresh -> git clone succeeds
+# - R4: OIDC_MAX_LIFETIME_SECS=3600 override rejects 86400s and accepts 3600s
+# - R5: upstream push refusal leaks no internal detail, upstream token, or josh URL
 #
-# Usage : tests/e2e/run-oidc-e2e.sh
+# Usage: tests/e2e/run-oidc-e2e.sh
 set -u -o pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -22,7 +22,7 @@ REPO_PATH=/srv/private/depot.git
 if [ -d "$HOME/.cargo/bin" ]; then PATH="$HOME/.cargo/bin:$PATH"; export PATH; fi
 
 for bin in docker cargo git curl python3 openssl; do
-  command -v "$bin" >/dev/null || { echo "prérequis manquant : $bin" >&2; exit 2; }
+  command -v "$bin" >/dev/null || { echo "missing prerequisite: $bin" >&2; exit 2; }
 done
 
 compose() {
@@ -65,20 +65,20 @@ cat >"$GIT_CONFIG_GLOBAL" <<'EOF'
 	hooksPath = /dev/null
 EOF
 
-echo "Compilation passerelle et CLI gfct…"
+echo "Building gateway and gfct CLI…"
 (cd "$REPO_ROOT/server" && cargo build -q --locked -p git-acl-gateway) || exit 1
 (cd "$REPO_ROOT/cli" && cargo build -q --locked) || exit 1
 GW_BIN="$REPO_ROOT/server/target/debug/git-acl-gateway"
 GFCT_BIN="$REPO_ROOT/cli/target/debug/gfct"
 
-echo "Démarrage faux fournisseur OIDC et infrastructure Docker ($PROJECT)…"
+echo "Starting mock OIDC provider and Docker infrastructure ($PROJECT)…"
 python3 "$HERE/oidc/mock-idp.py" serve "$WORK/idp" "$WORK/idp/ready.json" >"$WORK/idp.log" 2>&1 &
 IDP_PID=$!
 for _ in $(seq 1 60); do
   [ -s "$WORK/idp/ready.json" ] && break
   sleep 0.1
 done
-[ -s "$WORK/idp/ready.json" ] || { echo "mock-idp pas prêt" >&2; exit 1; }
+[ -s "$WORK/idp/ready.json" ] || { echo "mock-idp not ready" >&2; exit 1; }
 
 ISSUER=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))['issuer'])")
 TOKEN_ENDPOINT=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))['token_endpoint'])")
@@ -86,10 +86,10 @@ CA_CERT=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))
 
 compose up -d --build --quiet-pull upstream josh >"$WORK/compose.log" 2>&1 || { cat "$WORK/compose.log" >&2; exit 1; }
 JOSH_PORT="$(josh_port)"
-[ -n "$JOSH_PORT" ] || { echo "port josh introuvable" >&2; exit 1; }
+[ -n "$JOSH_PORT" ] || { echo "josh port not found" >&2; exit 1; }
 JOSH_URL="http://127.0.0.1:$JOSH_PORT"
 
-# Initialisation du dépôt de test sur upstream.
+# Seed the test repository on upstream.
 up_exec new-repo private depot >/dev/null 2>&1 || compose exec -T upstream new-repo private depot
 seed="$WORK/seed"
 mkdir -p "$seed/.org/groups" "$seed/dev" "$seed/rh/direction"
@@ -98,7 +98,7 @@ printf 'version: 1\nmembers:\n  - alice\n' >"$seed/.org/groups/dev.yaml"
 printf 'version: 2\ngrants:\n  "@all": read\n' >"$seed/.permissions"
 printf 'README OK\n' >"$seed/README.md"
 printf 'version: 2\ngrants:\n  "@dev": write\n' >"$seed/dev/.permissions"
-printf 'Notes dev\n' >"$seed/dev/notes.md"
+printf 'Dev notes\n' >"$seed/dev/notes.md"
 printf 'version: 2\ninherit: false\ngrants:\n  etienne: admin\n' >"$seed/rh/direction/.permissions"
 printf 'SECRET_SALAIRE_42\n' >"$seed/rh/direction/grille-salaires.md"
 git -C "$seed" init -q -b main
@@ -136,7 +136,7 @@ start_gw() {
     fi
     sleep 0.2
   done
-  echo "passerelle $name pas prête :" >&2
+  echo "gateway $name not ready:" >&2
   cat "$WORK/gw-$name.log" >&2
   return 1
 }
@@ -153,17 +153,17 @@ GW1_PORT="$(free_port)"
 start_gw clerk "$GW1_PORT" OIDC_MAX_LIFETIME_SECS=86400
 GW1="http://127.0.0.1:$GW1_PORT"
 
-# R1 : profil Clerk (sans OIDC_AUDIENCES, ORG_DOMAIN posé), GITHUB_REPO HTTPS sans .git, /healthz, /ready, RFC 9728.
+# R1: Clerk profile (no OIDC_AUDIENCES, ORG_DOMAIN set), HTTPS GITHUB_REPO without .git, /healthz, /ready, RFC 9728.
 hz=$(curl -s -o /dev/null -w '%{http_code}' "$GW1/healthz")
 rd=$(curl -s -o /dev/null -w '%{http_code}' "$GW1/ready")
 wk=$(curl -s "$GW1/.well-known/oauth-protected-resource")
 if [ "$hz" = 200 ] && [ "$rd" = 200 ] && printf '%s' "$wk" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['authorization_servers']==['$ISSUER']; assert d['gitfacet_cli_client_id']=='gfct-cli-test'; assert d['resource']=='$GW1'"; then
-  ok "R1 profil Clerk + GITHUB_REPO URL + /healthz /ready RFC9728"
+  ok "R1 Clerk profile + GITHUB_REPO URL + /healthz /ready RFC9728"
 else
-  ko "R1 profil Clerk" "hz=$hz rd=$rd wk=$wk"
+  ko "R1 Clerk profile" "hz=$hz rd=$rd wk=$wk"
 fi
 
-# R2 : jeton Clerk 24h (86400s) accepté, 86401s refusé en vrai git clone.
+# R2: 24h Clerk token (86400s) accepted, 86401s rejected in real git clone.
 NOW=$(date +%s)
 T_24H=$(sign_claim "{\"iss\":\"$ISSUER\",\"sub\":\"user_alice\",\"aud\":\"gfct-cli-test\",\"email\":\"alice@externe.example\",\"email_verified\":true,\"iat\":$NOW,\"exp\":$((NOW + 86400))}")
 T_OVER=$(sign_claim "{\"iss\":\"$ISSUER\",\"sub\":\"user_alice\",\"aud\":\"gfct-cli-test\",\"email\":\"alice@externe.example\",\"email_verified\":true,\"iat\":$NOW,\"exp\":$((NOW + 86401))}")
@@ -171,19 +171,19 @@ T_OVER=$(sign_claim "{\"iss\":\"$ISSUER\",\"sub\":\"user_alice\",\"aud\":\"gfct-
 if git -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_24H" | base64 | tr -d '\r\n')" \
   clone -q "$GW1/private/depot.git" "$WORK/c-r2-ok" && \
   [ -f "$WORK/c-r2-ok/dev/notes.md" ] && [ ! -e "$WORK/c-r2-ok/rh/direction/grille-salaires.md" ]; then
-  ok "R2a jeton 24h (86400s, OIDC_MAX_LIFETIME_SECS=86400) accepté en git clone filtré"
+  ok "R2a 24h token (86400s, OIDC_MAX_LIFETIME_SECS=86400) accepted in filtered git clone"
 else
-  ko "R2a jeton 24h accepté" "échec clone 24h"
+  ko "R2a 24h token accepted" "24h clone failed"
 fi
 
 if ! git -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_OVER" | base64 | tr -d '\r\n')" \
   clone -q "$GW1/private/depot.git" "$WORK/c-r2-ko" 2>/dev/null; then
-  ok "R2b jeton 86401s (> 24h) refusé"
+  ok "R2b 86401s token (> 24h) rejected"
 else
-  ko "R2b jeton 86401s refusé" "clone accepté à tort"
+  ko "R2b 86401s token rejected" "clone unexpectedly succeeded"
 fi
 
-# R3 : gfct auth git-credential : 401 -> erase -> conservation refresh_token -> refresh auto -> clone OK.
+# R3: gfct auth git-credential: 401 -> erase -> preserve refresh_token -> auto refresh -> clone OK.
 python3 - <<PY
 import json, pathlib
 p = pathlib.Path("$WORK/gf/hosts.json")
@@ -215,12 +215,12 @@ if [ "$erased_ok" = OK ] && \
   [ -f "$WORK/c-r3-2/dev/notes.md" ] && \
   refreshed_ok=$(python3 -c "import json; h=json.load(open('$WORK/gf/hosts.json'))['hosts']['$GW1']; print('OK' if h['id_token'] and h['refresh_token']=='valid-refresh-token-2' else 'NO')") && \
   [ "$refreshed_ok" = OK ]; then
-  ok "R3 gfct erase sur 401 puis renouvellement automatique et git clone OK"
+  ok "R3 gfct erase on 401 then automatic refresh and git clone OK"
 else
   ko "R3 gfct erase + refresh" "erased=$erased_ok"
 fi
 
-# R4 : surcharge OIDC_MAX_LIFETIME_SECS=3600.
+# R4: OIDC_MAX_LIFETIME_SECS=3600 override.
 GW2_PORT="$(free_port)"
 start_gw strict "$GW2_PORT" OIDC_MAX_LIFETIME_SECS=3600
 GW2="http://127.0.0.1:$GW2_PORT"
@@ -230,32 +230,32 @@ if ! git -c credential.helper= -c "http.extraHeader=Authorization: Basic $(print
   clone -q "$GW2/private/depot.git" "$WORK/c-r4-ko" 2>/dev/null && \
   git -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_1H" | base64 | tr -d '\r\n')" \
   clone -q "$GW2/private/depot.git" "$WORK/c-r4-ok"; then
-  ok "R4 OIDC_MAX_LIFETIME_SECS=3600 refuse 24h et accepte 1h"
+  ok "R4 OIDC_MAX_LIFETIME_SECS=3600 rejects 24h and accepts 1h"
 else
-  ko "R4 OIDC_MAX_LIFETIME_SECS=3600" "comportement inattendu"
+  ko "R4 OIDC_MAX_LIFETIME_SECS=3600" "unexpected behavior"
 fi
 
-# R5 : refus d'écriture amont (403/hook) ne fuit ni secret amont, ni erreur brute, ni URL interne josh.
+# R5: upstream write refusal (403/hook) leaks no upstream secret, raw error, or internal josh URL.
 up_exec sh -c "printf '#!/bin/sh\necho Write access to repository not granted: secret-amont-interdit-xyz >&2\nexit 1\n' > $REPO_PATH/hooks/pre-receive && chmod +x $REPO_PATH/hooks/pre-receive"
 HEAD_BEFORE="$(up_git rev-parse refs/heads/main | tr -d '\r')"
-printf 'nouvelle note\n' > "$WORK/c-r2-ok/dev/notes.md"
+printf 'new note\n' > "$WORK/c-r2-ok/dev/notes.md"
 git -C "$WORK/c-r2-ok" -c user.name=alice -c user.email=alice@externe.example commit -qam "r5: upstream fail"
 push_out=$(git -C "$WORK/c-r2-ok" -c credential.helper= -c "http.extraHeader=Authorization: Basic $(printf 'x:%s' "$T_24H" | base64 | tr -d '\r\n')" \
   push origin HEAD:main 2>&1 || true)
 HEAD_AFTER="$(up_git rev-parse refs/heads/main | tr -d '\r')"
 up_exec rm -f "$REPO_PATH/hooks/pre-receive"
 
-# #23 : refus d'écriture de l'amont classé (prévenir l'administrateur, pas de « pull --rebase »).
-if printf '%s' "$push_out" | grep -q 'git-acl: refusé : refs/heads/main : amont :' && \
-  printf '%s' "$push_out" | grep -q "prévenez l'administrateur" && \
+# #23: upstream write denial classified (contact administrator, no "pull --rebase").
+if printf '%s' "$push_out" | grep -Eq 'git-acl: (denied: refs/heads/main: upstream:|refusé : refs/heads/main : amont :)' && \
+  printf '%s' "$push_out" | grep -Eq "contact the administrator|prévenez l'administrateur" && \
   ! printf '%s' "$push_out" | grep -q 'pull --rebase' && \
   ! printf '%s' "$push_out" | grep -qE 'secret-amont-interdit-xyz|jeton-de-service-amont|127\.0\.0\.1:'"$JOSH_PORT" && \
   [ "$HEAD_BEFORE" = "$HEAD_AFTER" ]; then
-  ok "R5 refus push amont : code amont, HEAD intact et zéro fuite de secret/URL"
+  ok "R5 upstream push denial: upstream code, HEAD intact, zero secret/URL leak"
 else
-  ko "R5 refus push amont" "out=$push_out"
+  ko "R5 upstream push denial" "out=$push_out"
 fi
 
 echo
-echo "oidc-e2e : $PASS/$((PASS + FAIL)) scénarios OK"
+echo "oidc-e2e: $PASS/$((PASS + FAIL)) scenarios OK"
 [ "$FAIL" -eq 0 ]

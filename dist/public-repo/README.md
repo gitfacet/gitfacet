@@ -1,200 +1,189 @@
-# Export open source vers `gitfacet/gitfacet-server`
+# Open-Source Export to `gitfacet/gitfacet-server`
 
-Ce dossier contient ce qui ne vit que dans le dépôt public : ses workflows, ses règles de
-relecture, sa licence, son README. Le reste du dépôt public (serveur, CLI `gfct`, image Docker)
-est copié depuis ce dépôt-ci par `dist/assemble-public.sh`.
+This directory holds files that live only in the public repository: its workflows, review
+rules, license, and README. Everything else in the public repository (server, `gfct` CLI,
+Docker image) is copied from this repository by `dist/assemble-public.sh`.
 
-Ce fichier-ci est une notice interne : il n'est pas exporté. Le README du dépôt public est
+This file is an internal note and is not exported. The public repository's README is
 `README.public.md`.
 
-## 1. Vue d'ensemble
+## 1. Overview
 
-1. Une fusion sur `main` ici déclenche la chaîne de livraison habituelle (`cd-dist`, puis
-   `cd-e2e-live`).
-2. Après sa réussite, `cd-public-pr` assemble l'export, le contrôle en entier, puis pousse la
-   branche `sync/oss-main` sur le dépôt public et y ouvre (ou met à jour) une pull request.
-3. **Un humain relit et fusionne** cette pull request sur `main` du dépôt public. Aucun
-   automate ne peut le faire à sa place.
-4. La fusion déclenche `publish.yml` côté public : contrôles, construction de l'image pour
-   processeurs Intel/AMD et ARM, publication sur GHCR (`ghcr.io/gitfacet/gitfacet-server`) et
-   Docker Hub, preuve de provenance signée, puis re-téléchargement anonyme de l'image pour
-   vérifier qu'elle est publique et qu'elle démarre.
-5. Ici, `cd-public-verify` vérifie chaque jour que le dépôt public et l'image publiée
-   correspondent toujours au code libre de `main`.
+1. A merge to `main` here triggers the normal delivery chain (`cd-dist`, then `cd-e2e-live`).
+2. After that succeeds, `cd-public-pr` assembles the export, verifies it completely, pushes
+   the `sync/oss-main` branch to the public repo, and opens (or updates) a pull request.
+3. **A human reviews and merges** that pull request into `main` on the public repo. No
+   automation can do this on their behalf.
+4. Merging triggers `publish.yml` on the public side: checks, multi-arch build (amd64 + arm64),
+   publish to GHCR (`ghcr.io/gitfacet/gitfacet-server`) and Docker Hub, signed provenance
+   attestation, then anonymous pull to verify the image is public and boots cleanly.
+5. Here, `cd-public-verify` checks daily that the public repo and published image still match
+   the open-source code on `main`.
 
-Une pull request n'est ouverte que si le code libre a changé. Un commit qui ne touche que le
-site, l'infrastructure ou la documentation interne n'en ouvre pas.
+A pull request is opened only when the open-source code changed. A commit touching only the
+site, infra, or internal docs does not open one.
 
-## 2. Ce qui est exporté, ce qui ne l'est jamais
+## 2. What is exported, what never is
 
-**Exporté** (liste blanche, fichiers suivis par git seulement) :
+**Exported** (allowlist, Git-tracked files only):
 
-- `server/crates/{acl,core,gateway}` et les six modules libres : `identity-dev`,
-  `identity-oidc`, `tenant-single`, `upstream-github`, `upstream-local-git`, `policy-josh` ;
-- `cli/` et les deux scripts dont ses tests ont besoin ;
-- le packaging : `Dockerfile`, `entrypoint.sh`, `docker-compose.yml`, `railway.toml`,
-  `git-acl.example.env`, `versions.env`, `.dockerignore` ;
+- `server/crates/{acl,core,gateway}` and the six OSS modules: `identity-dev`,
+  `identity-oidc`, `tenant-single`, `upstream-github`, `upstream-local-git`, `policy-josh`;
+- `cli/` and the two helper scripts needed by its tests;
+- packaging: `Dockerfile`, `entrypoint.sh`, `docker-compose.yml`, `railway.toml`,
+  `git-acl.example.env`, `versions.env`, `.dockerignore`;
 - `LICENSE` (MIT), `README.md`, `SECURITY.md`, `deny.toml`, `.trivyignore`,
   `PUBLIC_MANIFEST.json`.
 
-**Jamais exporté** : `server/modules/tenant-saas`, `server/modules/josh-pool`,
+**Never exported**: `server/modules/tenant-saas`, `server/modules/josh-pool`,
 `server/crates/saas`, `dist/Dockerfile.saas`, `dist/saas`, `web/`, `infra/`, `docs/security/`,
 `docs/design/`, `openspec/`, `dist/release/`.
 
-`server/Cargo.toml` et `server/Cargo.lock` sont réécrits pour ne plus citer les trois paquets
-privés. `tests/ci/verify-public-export.sh` refuse l'export s'il y reste un chemin, un nom de
-paquet, un symbole, un nom de secret ou un jeton privé.
+`server/Cargo.toml` and `server/Cargo.lock` are rewritten to drop the three private packages.
+`tests/ci/verify-public-export.sh` rejects the export if any private path, package name,
+symbol, secret name, or token remains.
 
-`PUBLIC_MANIFEST.json` porte `oss_tree_sha256`, l'empreinte de tout l'arbre exporté (contenu
-et bit exécutable de chaque fichier, hors `.github/`). C'est elle qui dit si le code libre a
-changé. Le dépôt public la recalcule à chaque exécution : une pull request qui modifierait le
-code sans passer par la synchronisation échoue au contrôle « manifeste ».
+`PUBLIC_MANIFEST.json` carries `oss_tree_sha256`, the hash of the entire exported tree
+(content and executable bit of every file, excluding `.github/`). This determines whether the
+OSS code changed. The public repo recomputes it on every run: a pull request modifying code
+outside the sync flow fails the `manifest` check.
 
-## 3. Fichiers
+## 3. Files
 
-| Fichier | Rôle |
+| File | Role |
 | --- | --- |
-| `dist/assemble-public.sh [--with-governance] [DOSSIER]` | Assemble l'export. `--with-governance` ajoute `.github/` (premier commit du dépôt public seulement). |
-| `dist/public-repo/.github/workflows/ci.yml` | CI du dépôt public : tourne sur du code non relu, ne détient rien. |
-| `dist/public-repo/.github/workflows/publish.yml` | Publication de l'image : ne tourne que sur `main` et les étiquettes `vX.Y.Z` du dépôt public. |
-| `dist/public-repo/.github/{CODEOWNERS,dependabot.yml}` | Relecteurs obligatoires ; mises à jour automatiques des actions GitHub. |
-| `tests/ci/verify-public-export.sh DOSSIER` | Porte de sortie : audit des deux workflows publics, contenu privé, Rust, image, scans. |
-| `tests/ci/verify-public-sync.sh` | État de la synchronisation (section 7). |
-| `tests/ci/test-public-sync.sh` | Tests du précédent contre de faux serveurs locaux. |
-| `.github/workflows/cd-public-pr.yml` | Ouvre ou met à jour la pull request de synchronisation. |
-| `.github/workflows/cd-public-verify.yml` | Contrôle quotidien. |
-| `.github/workflows/ci.yml`, job `public-export` | Rejoue l'assemblage et tous les contrôles à chaque pull request ici. |
+| `dist/assemble-public.sh [--with-governance] [DIR]` | Assembles the export. `--with-governance` adds `.github/` (initial commit of public repo only). |
+| `dist/public-repo/.github/workflows/ci.yml` | Public repo CI: runs on untrusted PR code, holds no secrets. |
+| `dist/public-repo/.github/workflows/publish.yml` | Image publishing: runs only on `main` and `vX.Y.Z` tags in the public repo. |
+| `dist/public-repo/.github/{CODEOWNERS,dependabot.yml}` | Required reviewers; automated GitHub Actions updates. |
+| `tests/ci/verify-public-export.sh DIR` | Exit gate: audits both public workflows, private content, Rust, image, scans. |
+| `tests/ci/verify-public-sync.sh` | Sync status check (section 7). |
+| `tests/ci/test-public-sync.sh` | Tests for the above against local mock servers. |
+| `.github/workflows/cd-public-pr.yml` | Opens or updates the sync pull request. |
+| `.github/workflows/cd-public-verify.yml` | Daily verification. |
+| `.github/workflows/ci.yml`, `public-export` step | Replays assembly and all checks on every PR here. |
 
-## 4. Menaces et parades
+## 4. Threats and mitigations
 
-Une « pwn request » est une pull request venue d'un inconnu qui parvient à faire exécuter son
-code par un workflow détenant des secrets ou des droits d'écriture. Une attaque latérale part
-d'un élément compromis (une action, un jeton, une copie du dépôt) pour atteindre la publication.
+A "pwn request" is an external pull request that tricks a workflow holding secrets or write
+permissions into executing untrusted code. A lateral attack pivots from a compromised component
+(an action, a token, a fork) toward publishing.
 
-| Menace | Parade |
+| Threat | Mitigation |
 | --- | --- |
-| Une pull request d'un inconnu exécute son code avec des secrets | Le dépôt public n'utilise ni `pull_request_target` ni `workflow_run` (les deux déclencheurs qui donnent des secrets à du code non relu). `ci.yml` n'a que `pull_request` et `push`, aucun secret, aucun environnement, des droits réduits à la lecture du code. |
-| Une pull request modifie un workflow pour voler un secret | Le seul secret (`DOCKERHUB_TOKEN`) est rangé dans l'environnement protégé `release`, que GitHub ne délivre qu'aux exécutions sur `main` et `v*`. `publish.yml` ne se déclenche jamais sur une pull request. |
-| Publication depuis une copie du dépôt ou une autre branche | Chaque job de `publish.yml` exige le dépôt `gitfacet/gitfacet-server` et `main` ou une étiquette `v*`. Le commit d'une étiquette doit déjà appartenir à `main`. |
-| Le jeton de synchronisation est volé | Il ne peut ni modifier un workflow (pas de permission « Workflows » : GitHub refuse le push), ni écrire sur `main` (branche protégée), ni approuver sa propre pull request. Il ne donne accès qu'au dépôt public. |
-| La synchronisation glisse une modification de `.github/` | L'export ne contient pas `.github/` ; `cd-public-pr` refuse de pousser si la différence touche `.github/`, puis revérifie la liste des fichiers de la pull request ; `CODEOWNERS` impose la relecture d'un mainteneur. |
-| Du code privé fuit dans l'export | Liste blanche à l'assemblage, puis `verify-public-export.sh` avant tout contact avec le jeton. Ce contrôle tourne aussi sur chaque pull request ici. |
-| Le code du dépôt privé exécuté pendant la synchronisation vole le jeton | Le job qui détient `PUBLIC_SYNC_TOKEN` ne récupère pas ce dépôt et n'exécute aucun de ses scripts : il reçoit une archive, en vérifie l'empreinte, et pousse. |
-| Une action GitHub tierce est compromise | Toutes les actions sont épinglées par empreinte de commit (40 caractères). Le jeton de `checkout` n'est jamais conservé. Le job de publication n'utilise aucun cache. |
-| Un cache empoisonné par une pull request contamine l'image | `publish.yml` construit sans cache (`no-cache`). |
-| Du code est modifié sur le dépôt public sans passer par ici | Le contrôle « manifeste » échoue ; `main` protégée ; le contrôle quotidien signale l'écart (`DRIFT`). |
-| L'image publiée ne vient pas du code relu | Libellé `org.opencontainers.image.revision` comparé au dernier commit de `main` ; preuve de provenance signée, vérifiable par `gh attestation verify` ; contrôle quotidien (`IMAGE_STALE`). |
-| L'image est publiée mais reste privée | `verify-published` la télécharge sans s'identifier ; un échec fait échouer la publication. |
+| External PR executes code with secrets | Public repo uses neither `pull_request_target` nor `workflow_run`. `ci.yml` only triggers on `pull_request` and `push`, with no secrets, no environment, and `contents: read` at most. |
+| PR edits a workflow to steal a secret | The only secret (`DOCKERHUB_TOKEN`) lives in the protected `release` environment, issued only on `main` and `v*`. `publish.yml` never triggers on pull requests. |
+| Publish from a fork or another branch | Every job in `publish.yml` requires `gitfacet/gitfacet-server` and `main` or a `v*` tag. A tag's commit must already be an ancestor of `main`. |
+| Sync token is stolen | It cannot modify workflows (no `Workflows` permission: GitHub rejects the push), cannot push to `main` (protected branch), and cannot approve its own PR. Scoped solely to the public repo. |
+| Sync slips in a `.github/` change | Export omits `.github/`; `cd-public-pr` refuses to push if the diff touches `.github/`, then rechecks the PR file list; `CODEOWNERS` enforces maintainer review. |
+| Private code leaks into export | Allowlist during assembly, plus `verify-public-export.sh` before touching the sync token. Also runs on every PR here. |
+| Private repo code executed during sync steals the token | The job holding `PUBLIC_SYNC_TOKEN` never checks out this repo and executes none of its scripts: it downloads a tarball, verifies its hash, and pushes. |
+| Third-party GitHub Action is compromised | All actions are pinned by 40-char commit SHA. Checkout never persists credentials. Publish job uses no cache. |
+| Cache poisoned by a PR contaminates the image | `publish.yml` builds with `no-cache: true`. |
+| Code modified directly on the public repo | `manifest` check fails; `main` is protected; daily check reports `DRIFT`. |
+| Published image does not match reviewed code | `org.opencontainers.image.revision` label compared against `main` HEAD; signed provenance attestation verifiable via `gh attestation verify`; daily check reports `IMAGE_STALE`. |
+| Published image remains private | `verify-published` pulls anonymously; failure fails the release. |
 
-## 5. Amorçage, une seule fois
+## 5. One-time bootstrap
 
-À faire par un propriétaire de l'organisation `gitfacet`, dans cet ordre.
+To be run by an owner of the `gitfacet` organization, in this order:
 
-1. **Créer le dépôt** `gitfacet/gitfacet-server`, public, vide (sans README ni licence).
-2. **Créer l'équipe** `@gitfacet/maintainers` et lui donner le droit d'écriture sur le dépôt
-   (`CODEOWNERS` la désigne comme relectrice obligatoire).
-3. **Premier commit**, depuis une copie à jour de `main` de ce dépôt :
+1. **Create the repo** `gitfacet/gitfacet-server`, public, empty (no README or license).
+2. **Create the team** `@gitfacet/maintainers` with write access (`CODEOWNERS` names it as
+   required reviewer).
+3. **Initial commit**, from an up-to-date checkout of `main` in this repository:
    ```sh
    dist/assemble-public.sh --with-governance /tmp/gitfacet-server
    bash tests/ci/verify-public-export.sh /tmp/gitfacet-server
    cd /tmp/gitfacet-server && git init -b main && git add -A
-   git commit -m "Premier export" && git remote add origin git@github.com:gitfacet/gitfacet-server.git
+   git commit -m "Initial export" && git remote add origin git@github.com:gitfacet/gitfacet-server.git
    git push -u origin main
    ```
-   C'est le seul moment où `.github/` est poussé par cette voie. Ensuite, toute évolution des
-   workflows publics se fait par une pull request manuelle sur le dépôt public, à partir de
-   `dist/public-repo/.github/`.
-4. **Environnement `release`** (Settings → Environments) : branches et étiquettes autorisées
-   limitées à `main` et `v*` ; relecteurs obligatoires si l'on veut un second accord avant
-   chaque publication ; interdire aux administrateurs de passer outre.
-5. **Secrets et variables de l'environnement `release`** (pas du dépôt) : section 6.
-6. **Protection de `main`** (Settings → Rules) :
-   - pull request obligatoire, une approbation au moins, relecture des « Code Owners »
-     obligatoire, approbation annulée à chaque nouveau commit ;
-   - contrôles obligatoires : les six jobs de `ci.yml` (`manifest`, `server`, `cli`,
-     `security-rust`, `security-config`, `docker-build-and-scan`) ;
-   - pas de push direct, pas de push forcé, pas de suppression, aucune exception, y compris
-     pour les administrateurs.
-7. **Protection des étiquettes `v*`** : création réservée aux mainteneurs, ni modification ni
-   suppression.
-8. **Réglages Actions** (Settings → Actions → General) : droits du jeton par défaut en lecture
-   seule ; approbation obligatoire avant d'exécuter les workflows de tout contributeur
-   extérieur ; interdire à Actions de créer ou d'approuver des pull requests.
-9. **Première publication** : relancer `publish` à la main sur `main` (ou fusionner une première
-   pull request). Puis, une seule fois, rendre le paquet GHCR public (page du paquet → Package
-   settings → Change visibility) et le rattacher au dépôt. Tant que ce n'est pas fait, le job
-   `verify-published` échoue : c'est voulu.
-10. **Côté privé** : créer `PUBLIC_SYNC_TOKEN` (section 6), puis lancer `cd-public-verify` à la
-    main avec « Échouer si le dépôt public n'existe pas encore » coché.
+   This is the only time `.github/` is pushed this way. Thereafter, any update to public
+   workflows goes through a manual PR on the public repo from `dist/public-repo/.github/`.
+4. **`release` environment** (Settings -> Environments): allowed branches/tags limited to
+   `main` and `v*`; required reviewers if a second approval is desired; do not allow admins to
+   bypass.
+5. **Secrets and variables in `release` environment** (not repo-level): section 6.
+6. **`main` branch protection** (Settings -> Rules):
+   - pull request required, at least one approval, Code Owners review required, dismiss stale
+     approvals on new commits;
+   - required checks: all six jobs of `ci.yml` (`manifest`, `server`, `cli`, `security-rust`,
+     `security-config`, `docker-build-and-scan`);
+   - no direct push, no force push, no deletion, no bypass (including admins).
+7. **`v*` tag protection**: creation restricted to maintainers, no modification or deletion.
+8. **Actions settings** (Settings -> Actions -> General): default token read-only; require
+   approval for all outside collaborators; forbid Actions from creating or approving PRs.
+9. **First publish**: manually trigger `publish` on `main` (or merge a first PR). Then, once,
+   make the GHCR package public (package page -> Package settings -> Change visibility) and
+   link it to the repo. Until then, `verify-published` fails by design.
+10. **Private side**: create `PUBLIC_SYNC_TOKEN` (section 6), then manually run
+    `cd-public-verify` with "Fail if public repo does not exist yet" checked.
 
-## 6. Secrets et variables
+## 6. Secrets and variables
 
-Aucun secret n'est écrit dans le code. Tout se règle dans GitHub.
+No secret is ever written in code. Everything is configured in GitHub.
 
-**Dépôt public, environnement `release` uniquement**
+**Public repo, `release` environment only**
 
-| Nom | Type | Contenu |
+| Name | Type | Contents |
 | --- | --- | --- |
-| `DOCKERHUB_TOKEN` | secret | Jeton d'accès Docker Hub limité à l'écriture sur le dépôt d'images. |
-| `DOCKERHUB_USERNAME` | variable | Compte Docker Hub propriétaire du jeton. |
-| `DOCKERHUB_REPO` | variable | Dépôt d'images, sous la forme `compte/gitfacet-server`. |
+| `DOCKERHUB_TOKEN` | secret | Docker Hub access token scoped to write on the image repository. |
+| `DOCKERHUB_USERNAME` | variable | Docker Hub account owning the token. |
+| `DOCKERHUB_REPO` | variable | Image repository, in `account/gitfacet-server` form. |
 
-Si l'un des trois manque, seule la publication GHCR a lieu. GHCR n'a besoin d'aucun secret :
-le jeton temporaire de l'exécution suffit.
+If any of the three is missing, only GHCR publishing runs. GHCR needs no secret: the
+workflow's ephemeral `GITHUB_TOKEN` suffices.
 
-**Dépôt privé**
+**Private repo**
 
-| Nom | Type | Contenu |
+| Name | Type | Contents |
 | --- | --- | --- |
-| `PUBLIC_SYNC_TOKEN` | secret de l'environnement `public-sync` | Jeton à permissions fines, limité au dépôt `gitfacet/gitfacet-server` : « Contents » en écriture, « Pull requests » en écriture, **pas** « Workflows », rien d'autre. |
-| `PUBLIC_DOCKERHUB_REPO` | variable (facultative) | Même valeur que `DOCKERHUB_REPO` : active le contrôle quotidien de Docker Hub. |
+| `PUBLIC_SYNC_TOKEN` | secret in `public-sync` environment | Fine-grained token scoped solely to `gitfacet/gitfacet-server`: `Contents: write`, `Pull requests: write`, **no** `Workflows`, nothing else. |
+| `PUBLIC_DOCKERHUB_REPO` | variable (optional) | Same value as `DOCKERHUB_REPO`: enables daily Docker Hub verification. |
 
-À propos de `PUBLIC_SYNC_TOKEN` :
+About `PUBLIC_SYNC_TOKEN`:
 
-- il doit appartenir à un compte de service (ou à une application GitHub) distinct des
-  mainteneurs : l'auteur d'une pull request ne peut pas l'approuver lui-même, ce qui garantit
-  la relecture humaine ;
-- l'environnement `public-sync` de ce dépôt doit être limité à la branche `main` ;
-- lui donner une date d'expiration et le renouveler ;
-- sans lui, `cd-public-pr` annonce qu'il ne synchronise pas et réussit.
+- it must belong to a service account (or GitHub App) distinct from maintainers: a PR author
+  cannot approve their own PR, guaranteeing human review;
+- the `public-sync` environment in this repo must be restricted to `main`;
+- set an expiration date and rotate it;
+- without it, `cd-public-pr` logs that sync is skipped and succeeds.
 
-## 7. États du contrôle de synchronisation
+## 7. Sync status states
 
-`tests/ci/verify-public-sync.sh` termine par une ligne `PUBLIC_SYNC_STATUS=<état>`.
+`tests/ci/verify-public-sync.sh` ends with a line `PUBLIC_SYNC_STATUS=<state>`.
 
-| État | Sens | Résultat |
+| State | Meaning | Result |
 | --- | --- | --- |
-| `IN_SYNC` | `main` public et l'image publiée correspondent au code libre courant. | succès |
-| `PR_OPEN` | Une pull request de synchronisation à jour attend sa fusion. | échec ; succès avec `--allow-pending-pr` |
-| `DRIFT` | `main` public diffère du code libre, sans pull request à jour. | échec |
-| `IMAGE_STALE` | `main` public est à jour, mais l'image ne vient pas de son dernier commit, ou n'est pas publique. | échec |
-| `NOT_BOOTSTRAPPED` | Le dépôt public n'existe pas encore, ou n'est pas public. | succès ; échec avec `--require-bootstrapped` |
+| `IN_SYNC` | Public `main` and published image match current OSS code. | pass |
+| `PR_OPEN` | An up-to-date sync PR is awaiting merge. | fail; pass with `--allow-pending-pr` |
+| `DRIFT` | Public `main` differs from OSS code, with no up-to-date sync PR. | fail |
+| `IMAGE_STALE` | Public `main` is up to date, but the image is not from its HEAD or is not public. | fail |
+| `NOT_BOOTSTRAPPED` | Public repo does not exist yet, or is not public. | pass; fail with `--require-bootstrapped` |
 
-`cd-public-pr` tolère `PR_OPEN` (c'est l'état normal juste après l'ouverture de la pull
-request). `cd-public-verify`, quotidien, est strict : une pull request qui attend depuis la
-veille le fait échouer, ce qui sert de rappel.
+`cd-public-pr` tolerates `PR_OPEN` (normal right after opening the PR). Daily `cd-public-verify`
+is strict: a PR left open from the previous day fails it as a reminder.
 
-`IMAGE_STALE` apparaît aussi pendant qu'une publication est en cours (une à deux heures après
-une fusion, la construction ARM étant émulée). Relancer le contrôle une fois la publication
-terminée.
+`IMAGE_STALE` also appears while a release is building (1–2 hours after merge due to emulated
+ARM builds). Re-run the check once publishing finishes.
 
-## 8. Commandes locales
+## 8. Local commands
 
 ```sh
-dist/assemble-public.sh /tmp/export              # assembler
-bash tests/ci/verify-public-export.sh /tmp/export  # tout contrôler (cargo et docker requis)
-bash tests/ci/test-public-sync.sh                # tests du contrôle de synchronisation
-bash tests/ci/verify-public-sync.sh              # état réel, en lecture seule
+dist/assemble-public.sh /tmp/export                # assemble
+bash tests/ci/verify-public-export.sh /tmp/export  # full check (cargo and docker required)
+bash tests/ci/test-public-sync.sh                  # tests for the sync verifier
+bash tests/ci/verify-public-sync.sh                # live read-only status
 ```
 
-## 9. Limites connues
+## 9. Known limitations
 
-- **Contributions externes.** Une pull request ouverte sur le dépôt public et qui modifie le
-  code échoue au contrôle « manifeste ». Le changement doit être reporté ici, puis il revient
-  par la synchronisation. Seules les modifications de `.github/` se fusionnent directement.
-- **Workflows publics.** Ils ne sont pas synchronisés automatiquement (le jeton n'en a pas le
-  droit). Une modification de `dist/public-repo/.github/` doit être reportée à la main sur le
-  dépôt public ; les mises à jour d'actions faites là-bas par Dependabot doivent être reportées
-  ici.
-- **`Cargo.lock`.** Il est filtré sans appeler `cargo`. Si le filtrage devenait faux,
-  `cargo --locked` échouerait dans `verify-public-export.sh`, avant toute publication.
+- **External contributions.** A PR opened on the public repo modifying code fails the
+  `manifest` check. Changes must be ported here and come back via sync. Only `.github/`
+  changes can be merged directly.
+- **Public workflows.** They are not synced automatically (the token lacks permission). Any
+  edit to `dist/public-repo/.github/` must be mirrored manually to the public repo; Dependabot
+  action updates made there should be mirrored back here.
+- **`Cargo.lock`.** Filtered without invoking `cargo`. If filtering ever goes wrong,
+  `cargo --locked` fails in `verify-public-export.sh` before any publication.

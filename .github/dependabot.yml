@@ -1,5 +1,5 @@
-# Mises à jour automatiques des dépendances (docs/security/remediation-plan.md, A3) : chaque
-# semaine, une PR par écosystème ; les actions restent épinglées par empreinte de commit.
+# Automated dependency updates (docs/security/remediation-plan.md, A3): weekly PR per
+# ecosystem; GitHub Actions remain pinned by commit SHA.
 version: 2
 updates:
   - package-ecosystem: github-actions

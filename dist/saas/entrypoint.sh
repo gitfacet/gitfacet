@@ -1,15 +1,15 @@
 #!/bin/sh
-# Point d'entrée de l'image SaaS (dist/Dockerfile.saas).
+# Entrypoint for the SaaS image (dist/Dockerfile.saas).
 #
-# Ne lance pas josh-proxy : la passerelle gitfacet-saas lance elle-même un josh-proxy par
-# espace de travail (JOSH_POOL_*). Ce script :
-#   1. démarré en root (cas de Railway, qui monte les volumes en root) : prépare le cache de
-#      josh ($JOSH_POOL_CACHE_DIR, défaut /cache/josh) et le dossier d'état pour l'utilisateur
-#      git (UID/GID 2001), puis abandonne ses droits par su-exec ;
-#   2. démarré directement en git (--user 2001:2001) : lance la passerelle telle quelle.
-# Dans les deux cas, tini (déjà en UID 2001) remplace ce script comme processus n° 1 et lance
-# la passerelle : il ramasse les processus git orphelins laissés par chaque josh-proxy arrêté,
-# que la passerelle ne ramasse pas (ils resteraient zombies jusqu'à la limite de processus).
+# Does not spawn josh-proxy: the gitfacet-saas gateway spawns one josh-proxy per active
+# workspace itself (JOSH_POOL_*). This script:
+#   1. started as root (Railway mounts volumes as root): prepares the josh cache
+#      ($JOSH_POOL_CACHE_DIR, default /cache/josh) and state directory for user git
+#      (UID/GID 2001), then drops privileges via su-exec;
+#   2. started directly as git (--user 2001:2001): launches the gateway as-is.
+# In both cases, tini (already UID 2001) replaces this script as PID 1 and runs the gateway:
+# it reaps orphaned git processes left behind by stopped josh-proxy instances (otherwise they
+# would remain zombies until the process limit).
 set -eu
 umask 077
 
@@ -20,23 +20,23 @@ GIT_GID=2001
 cache_dir="${JOSH_POOL_CACHE_DIR:-/cache/josh}"
 state_dir="${GITACL_STATE_DIR:-/tmp/git-acl}"
 
-# Chemins absolus seulement, jamais de lien symbolique (le volume est donné à git).
+# Absolute paths only, never symlinks (the volume is handed to user git).
 for d in "$cache_dir" "$state_dir"; do
   case "$d" in
     /*) ;;
-    *) log "chemin non absolu refusé : « $d »"; exit 2 ;;
+    *) log "non-absolute path refused: '$d'"; exit 2 ;;
   esac
   if [ -L "$d" ]; then
-    log "$d est un lien symbolique : refusé"
+    log "$d is a symlink: refused"
     exit 2
   fi
 done
 
 if [ "$(id -u)" = 0 ]; then
-  # Seule la racine est reprise, et seulement si elle n'appartient pas déjà à git : les
-  # sous-dossiers ont été créés par git lors d'un démarrage précédent (un volume neuf de
-  # Railway appartient à root). chmod avant chown, sur un dossier encore à root : seules
-  # CAP_CHOWN, CAP_SETUID et CAP_SETGID sont nécessaires (--cap-drop=ALL accepté).
+  # Only the root directory is chowned, and only if not already owned by git: subdirectories
+  # were created by git on a previous boot (a fresh Railway volume is owned by root). chmod
+  # before chown, while still owned by root: only CAP_CHOWN, CAP_SETUID, and CAP_SETGID are
+  # required (--cap-drop=ALL works).
   for d in "$cache_dir" "$state_dir"; do
     mkdir -p "$d"
     if [ "$(stat -c %u "$d")" != "$GIT_UID" ]; then
@@ -49,6 +49,6 @@ if [ "$(id -u)" = 0 ]; then
 fi
 
 if [ "$(id -u)" != "$GIT_UID" ]; then
-  log "utilisateur $(id -u) inattendu : la passerelle tourne en root (puis git) ou en git ($GIT_UID)"
+  log "unexpected user $(id -u): gateway runs as root (then git) or as git ($GIT_UID)"
 fi
 exec /sbin/tini -g -- /usr/local/bin/gitfacet-saas "$@"

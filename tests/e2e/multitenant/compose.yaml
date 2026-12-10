@@ -1,14 +1,14 @@
-# Banc multi-locataire (tests/e2e/run-multitenant-e2e.sh) : amont local à deux dépôts et faux
-# plan de contrôle. La passerelle SaaS (image gitfacet-saas construite avec identity-dev) est
-# lancée par le script avec `docker run` sur le réseau de ce projet, avec des réglages propres
-# à chaque phase. Rien n'est publié sur l'hôte ici : seul le port de la passerelle l'est.
-# Lancé avec :
-#   docker compose -p <projet> --env-file ../../phase0/versions.env --env-file ../versions.env
+# Multi-tenant harness (tests/e2e/run-multitenant-e2e.sh): local dual-repo upstream and
+# mock control plane. The SaaS gateway (gitfacet-saas image built with identity-dev) is
+# launched by the script with `docker run` on this project's network, with per-phase settings.
+# Nothing is published on the host here: only the gateway port is published.
+# Launched with:
+#   docker compose -p <project> --env-file ../../phase0/versions.env --env-file ../versions.env
 
 services:
-  # Même serveur que tests/phase0/upstream (git http-backend derrière lighttpd), configuration
-  # propre au banc : deux dépôts, deux fichiers d'identifiants (montés depuis le dossier de
-  # travail, modifiés pendant le test).
+  # Same server as tests/phase0/upstream (git http-backend behind lighttpd), with harness-
+  # specific config: two repositories, two credential files (mounted from work dir, mutated
+  # during the test).
   upstream:
     build:
       context: ../../phase0/upstream
@@ -21,7 +21,7 @@ services:
       - ./upstream/lighttpd.conf:/etc/lighttpd/lighttpd.conf:ro
       - ${MT_WORK:?}/auth:/auth:ro
 
-  # Faux plan de contrôle `web` (interface I4).
+  # Mock `web` control plane (interface I4).
   control:
     build:
       context: ./control

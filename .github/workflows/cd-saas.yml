@@ -1,30 +1,29 @@
-# Livraison du SaaS gitfacet-saas. Plan directeur §7.2, cahier des charges §7.5.
+# Continuous delivery for the gitfacet-saas platform. Blueprint §7.2, specification §7.5.
 #
 #   build ──► deploy-staging ──► e2e-staging ──► deploy-production ──► verify-production
-#                                    │ échec                                │ échec
+#                                    │ failure                              │ failure
 #                                    ▼                                      ▼
 #                             rollback-staging                      rollback-production
 #
-# Interrupteur : tant que la variable de dépôt SAAS_CD_ENABLED ne vaut pas « true », le
-# workflow se termine en succès sans rien construire.
+# Feature switch: while repository variable SAAS_CD_ENABLED != "true", the workflow exits cleanly
+# without building anything.
 #
-# Images privées sur ghcr.io : construites par docker/build-push-action (push: false,
-# load: true), poussées par `docker push`, puis prouvées privées (tirage anonyme refusé).
-# Le site est construit depuis web/Dockerfile (contexte web/) une fois par environnement :
-# Next.js fige NEXT_PUBLIC_* à la construction. La passerelle est construite une fois et promue
-# à l'octet près. Les migrations Postgres (web/db/migrate.mjs, dans l'image du site) tournent
-# comme commande avant déploiement du service web, sur le DATABASE_URL Railway, pendant
-# `tofu apply` : un échec garde l'ancienne version en service.
+# Private images on ghcr.io: built via docker/build-push-action (push: false, load: true), pushed
+# via `docker push`, then verified private (anonymous pull rejected).
+# The web app is built from web/Dockerfile (context web/) once per environment: Next.js bakes
+# NEXT_PUBLIC_* at build time. The gateway is built once and promoted byte-for-byte. Postgres
+# migrations (web/db/migrate.mjs, bundled in the web image) run as the web service's pre-deploy
+# command against Railway's DATABASE_URL during `tofu apply`: a failure keeps the previous version
+# serving traffic.
 #
-# Déploiement = `tofu apply` avec les empreintes en variables ; retour arrière = réapplication
-# des empreintes relevées avant (`tofu output -json deployed_images`).
+# Deployment = `tofu apply` with image digests as variables; rollback = re-applying the digests
+# captured before (`tofu output -json deployed_images`).
 #
-# Chaque `uses:` est épinglé sur l'empreinte de commit exacte (40 caractères) de l'étiquette
-# indiquée en commentaire.
+# Every `uses:` is pinned to the exact 40-character commit SHA of the tag noted in comments.
 name: cd-saas
 
 on:
-  # Déclencheur à privilèges : gate vérifie branche main, push et même dépôt avant tout travail.
+  # Privileged trigger: gate verifies branch main, push event, and same repository before any work.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [ci]
     types: [completed]
@@ -32,7 +31,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: "Environnement à redéployer"
+        description: "Environment to redeploy"
         type: choice
         options: [staging, production]
         required: true
@@ -41,11 +40,11 @@ on:
         type: string
         required: true
       web_image_staging:
-        description: "ghcr.io/gitfacet/gitfacet-web@sha256:… (si target = staging)"
+        description: "ghcr.io/gitfacet/gitfacet-web@sha256:… (if target = staging)"
         type: string
         required: false
       web_image_production:
-        description: "ghcr.io/gitfacet/gitfacet-web@sha256:… (si target = production)"
+        description: "ghcr.io/gitfacet/gitfacet-web@sha256:… (if target = production)"
         type: string
         required: false
 
@@ -64,7 +63,7 @@ env:
 
 jobs:
   gate:
-    # workflow_run privilégié : seulement un push sur ce dépôt, jamais une copie externe.
+    # Privileged workflow_run: only a push to this repository, never an external fork.
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
@@ -84,7 +83,7 @@ jobs:
           echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           if [[ "$ENABLED" != true ]]; then
-            echo "::notice::cd-saas désactivé (variable de dépôt SAAS_CD_ENABLED ≠ true) : rien à faire."
+            echo "::notice::cd-saas disabled (repository variable SAAS_CD_ENABLED != true): nothing to do."
           fi
 
   build:
@@ -106,18 +105,18 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      - name: Dockerfile de la passerelle SaaS
+      - name: SaaS gateway Dockerfile
         run: |
           if [[ -z "$GATEWAY_SAAS_DOCKERFILE" || ! -f "$GATEWAY_SAAS_DOCKERFILE" ]]; then
-            echo "::error::Variable de dépôt GATEWAY_SAAS_DOCKERFILE absente ou fichier introuvable : la passerelle à plusieurs dépôts n'est pas encore livrée (plan directeur infra §6.7)."
+            echo "::error::Repository variable GATEWAY_SAAS_DOCKERFILE is unset or file not found: multi-repo gateway is not delivered yet (infra blueprint §6.7)."
             exit 1
           fi
           if [[ ! -f web/Dockerfile ]]; then
-            echo "::error::web/Dockerfile introuvable : image du site non livrée par le lot web (plan directeur infra §6.7)."
+            echo "::error::web/Dockerfile not found: web image not delivered by web package (infra blueprint §6.7)."
             exit 1
           fi
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Construire la passerelle
+      - name: Build gateway
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -128,7 +127,7 @@ jobs:
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha,scope=gitfacet-gateway-saas
           cache-to: type=gha,mode=max,scope=gitfacet-gateway-saas
-      - name: Construire le site (préproduction)
+      - name: Build web app (staging)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: web
@@ -143,7 +142,7 @@ jobs:
             NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
           cache-from: type=gha,scope=gitfacet-web
           cache-to: type=gha,mode=max,scope=gitfacet-web
-      - name: Pousser vers ghcr.io et relever les empreintes
+      - name: Push to ghcr.io and record digests
         id: push
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -158,9 +157,9 @@ jobs:
           web_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$web")
           echo "gateway_image=$gw_ref" >> "$GITHUB_OUTPUT"
           echo "web_image=$web_ref" >> "$GITHUB_OUTPUT"
-          echo "passerelle : $gw_ref"
-          echo "site (préproduction) : $web_ref"
-      - name: Prouver que les images sont privées
+          echo "gateway: $gw_ref"
+          echo "web (staging): $web_ref"
+      - name: Assert images are private
         env:
           GW_REF: ${{ steps.push.outputs.gateway_image }}
           WEB_REF: ${{ steps.push.outputs.web_image }}
@@ -168,7 +167,7 @@ jobs:
           set -euo pipefail
           bash infra/scripts/ghcr-assert-private.sh "$GATEWAY_REPO" "${GW_REF#*@}"
           bash infra/scripts/ghcr-assert-private.sh "$WEB_REPO" "${WEB_REF#*@}"
-      - name: Déconnexion du registre
+      - name: Log out of registry
         if: always()
         run: docker logout ghcr.io || true
 
@@ -206,7 +205,7 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      - name: Images à déployer
+      - name: Images to deploy
         id: images
         env:
           BUILT_GW: ${{ needs.build.outputs.gateway_image }}
@@ -216,20 +215,20 @@ jobs:
         run: |
           set -euo pipefail
           gw=${BUILT_GW:-$IN_GW} web=${BUILT_WEB:-$IN_WEB}
-          [[ "$gw" =~ ^ghcr\.io/gitfacet/gitfacet-gateway-saas(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image de passerelle invalide"; exit 1; }
-          [[ "$web" =~ ^ghcr\.io/gitfacet/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image du site invalide"; exit 1; }
+          [[ "$gw" =~ ^ghcr\.io/gitfacet/gitfacet-gateway-saas(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid gateway image"; exit 1; }
+          [[ "$web" =~ ^ghcr\.io/gitfacet/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid web image"; exit 1; }
           echo "gateway_image=$gw" >> "$GITHUB_OUTPUT"
           echo "web_image=$web" >> "$GITHUB_OUTPUT"
-      - name: Versions des outils
+      - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
-      - name: Base d'état
+      - name: State database
         run: bash infra/bootstrap/create-tfstate-db.sh
-      - name: Empreintes actuelles (pour le retour arrière)
+      - name: Current image digests (for rollback)
         id: previous
         run: |
           set -euo pipefail
@@ -238,7 +237,7 @@ jobs:
           images=$(tofu -chdir=infra/envs/staging output -json deployed_images 2>/dev/null || echo '{}')
           echo "gateway=$(jq -r '.gateway // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
           echo "web=$(jq -r '.web // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
-      - name: tofu apply staging (migrations comprises, avant déploiement du site)
+      - name: tofu apply staging (including web pre-deploy migrations)
         id: apply
         env:
           GW: ${{ steps.images.outputs.gateway_image }}
@@ -271,21 +270,21 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      - name: Domaines vérifiés et certificats valides (30 minutes au plus)
+      - name: Verified domains and valid certificates (up to 30 minutes)
         run: |
           set -euo pipefail
           bash infra/scripts/railway-domain-status.sh gitfacet-saas staging gateway git-staging.gitfacet.com --wait 1800
           bash infra/scripts/railway-domain-status.sh gitfacet-saas staging web staging.gitfacet.com --wait 1800
-      - name: Vérification de la passerelle
+      - name: Gateway smoke check
         run: bash tests/e2e/smoke-deployed.sh "$GATEWAY_URL" https://glorious-leech-9328.clerk.accounts.dev
-      - name: Vérification du site
+      - name: Web app smoke check
         run: |
           set -euo pipefail
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$WEB_URL/sign-in")
-          [[ "$code" == 200 ]] || { echo "::error::$WEB_URL/sign-in : HTTP $code"; exit 1; }
-      - name: Deux locataires
+          [[ "$code" == 200 ]] || { echo "::error::$WEB_URL/sign-in: HTTP $code"; exit 1; }
+      - name: Two-tenant E2E
         run: bash tests/e2e/run-saas-tenants.sh
-      - name: Remise à zéro des dépôts de test
+      - name: Reset test repositories
         if: always()
         run: bash tests/e2e/run-saas-tenants.sh --reset-only
 
@@ -316,30 +315,30 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      - name: Versions des outils
+      - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
-      - name: Base d'état
+      - name: State database
         run: bash infra/bootstrap/create-tfstate-db.sh
-      - name: Réappliquer les empreintes précédentes
+      - name: Re-apply previous image digests
         env:
           GW: ${{ needs.deploy-staging.outputs.previous_gateway }}
           WEB: ${{ needs.deploy-staging.outputs.previous_web }}
         run: |
           set -euo pipefail
           if [[ -z "$GW" || -z "$WEB" ]]; then
-            echo "::notice::Premier déploiement : aucune empreinte précédente, retour arrière sauté."
+            echo "::notice::Initial deployment: no previous digests, skipping rollback."
             exit 0
           fi
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/staging init -input=false
           tofu -chdir=infra/envs/staging apply -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-          echo "::warning::Préproduction ramenée à $GW et $WEB"
+          echo "::warning::Staging rolled back to $GW and $WEB"
 
   deploy-production:
     needs: [gate, deploy-staging, e2e-staging]
@@ -349,7 +348,7 @@ jobs:
        (github.event_name == 'workflow_dispatch' && inputs.target == 'production'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # Validation humaine portée par l'environnement GitHub « production » (décision D2).
+    # Human approval enforced by the GitHub "production" environment (decision D2).
     environment: production
     permissions:
       contents: read
@@ -379,7 +378,7 @@ jobs:
           persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         if: github.event_name == 'workflow_run'
-      - name: Construire le site (production, même commit)
+      - name: Build web app (production, same commit)
         if: github.event_name == 'workflow_run'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -394,7 +393,7 @@ jobs:
             NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in
             NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
           cache-from: type=gha,scope=gitfacet-web
-      - name: Pousser le site de production
+      - name: Push production web app
         id: push
         if: github.event_name == 'workflow_run'
         env:
@@ -408,10 +407,10 @@ jobs:
           docker logout ghcr.io
           bash infra/scripts/ghcr-assert-private.sh "$WEB_REPO" "${ref#*@}"
           echo "web_image=$ref" >> "$GITHUB_OUTPUT"
-      - name: Images à déployer
+      - name: Images to deploy
         id: images
         env:
-          # Passerelle validée en préproduction, à l'octet près.
+          # Gateway validated in staging, byte-for-byte.
           STAGED_GW: ${{ needs.deploy-staging.outputs.gateway_image }}
           BUILT_WEB: ${{ steps.push.outputs.web_image }}
           IN_GW: ${{ inputs.gateway_image }}
@@ -419,20 +418,20 @@ jobs:
         run: |
           set -euo pipefail
           gw=${STAGED_GW:-$IN_GW} web=${BUILT_WEB:-$IN_WEB}
-          [[ "$gw" =~ ^ghcr\.io/gitfacet/gitfacet-gateway-saas(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image de passerelle invalide"; exit 1; }
-          [[ "$web" =~ ^ghcr\.io/gitfacet/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::image du site invalide"; exit 1; }
+          [[ "$gw" =~ ^ghcr\.io/gitfacet/gitfacet-gateway-saas(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid gateway image"; exit 1; }
+          [[ "$web" =~ ^ghcr\.io/gitfacet/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid web image"; exit 1; }
           echo "gateway_image=$gw" >> "$GITHUB_OUTPUT"
           echo "web_image=$web" >> "$GITHUB_OUTPUT"
-      - name: Versions des outils
+      - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
-      - name: Base d'état
+      - name: State database
         run: bash infra/bootstrap/create-tfstate-db.sh
-      - name: Empreintes actuelles (pour le retour arrière)
+      - name: Current image digests (for rollback)
         id: previous
         run: |
           set -euo pipefail
@@ -441,7 +440,7 @@ jobs:
           images=$(tofu -chdir=infra/envs/prod output -json deployed_images 2>/dev/null || echo '{}')
           echo "gateway=$(jq -r '.gateway // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
           echo "web=$(jq -r '.web // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
-      - name: tofu apply prod (migrations comprises, avant déploiement du site)
+      - name: tofu apply prod (including web pre-deploy migrations)
         env:
           GW: ${{ steps.images.outputs.gateway_image }}
           WEB: ${{ steps.images.outputs.web_image }}
@@ -461,13 +460,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - name: Vérification de la passerelle (aucun test qui écrit)
+      - name: Gateway smoke check (read-only)
         run: bash tests/e2e/smoke-deployed.sh https://git.gitfacet.com https://clerk.gitfacet.com
-      - name: Vérification du site
+      - name: Web app smoke check
         run: |
           set -euo pipefail
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 https://gitfacet.com/sign-in)
-          [[ "$code" == 200 ]] || { echo "::error::https://gitfacet.com/sign-in : HTTP $code"; exit 1; }
+          [[ "$code" == 200 ]] || { echo "::error::https://gitfacet.com/sign-in: HTTP $code"; exit 1; }
 
   rollback-production:
     needs: [gate, deploy-production, verify-production]
@@ -496,27 +495,27 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      - name: Versions des outils
+      - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
-      - name: Base d'état
+      - name: State database
         run: bash infra/bootstrap/create-tfstate-db.sh
-      - name: Réappliquer les empreintes précédentes
+      - name: Re-apply previous image digests
         env:
           GW: ${{ needs.deploy-production.outputs.previous_gateway }}
           WEB: ${{ needs.deploy-production.outputs.previous_web }}
         run: |
           set -euo pipefail
           if [[ -z "$GW" || -z "$WEB" ]]; then
-            echo "::notice::Premier déploiement : aucune empreinte précédente, retour arrière sauté."
+            echo "::notice::Initial deployment: no previous digests, skipping rollback."
             exit 0
           fi
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod init -input=false
           tofu -chdir=infra/envs/prod apply -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-          echo "::warning::Production ramenée à $GW et $WEB"
+          echo "::warning::Production rolled back to $GW and $WEB"

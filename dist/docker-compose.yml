@@ -1,28 +1,28 @@
-# Exemple de déploiement de l'image distribuable git-acl (image PRIVÉE, jamais publique).
+# Deployment example for the distributable git-acl image (PRIVATE image, never public).
 #
-# Mode tout-en-un (défaut) : un seul conteneur, josh-proxy durci + passerelle.
-#   cp dist/git-acl.example.env dist/git-acl.local.env   # puis remplir (fichier ignoré par Git)
+# All-in-one mode (default): single container, hardened josh-proxy + gateway.
+#   cp dist/git-acl.example.env dist/git-acl.local.env   # fill in (git-ignored)
 #   docker compose -f dist/docker-compose.yml up --build
 #
-# Mode composé (profil « compose ») : josh-proxy dans son propre conteneur, la même image ne
-# lance alors que la passerelle (GITACL_JOSH_URL défini). Utile pour partager un josh-proxy
-# entre plusieurs passerelles ou le placer devant un amont local au lieu de GitHub :
+# Composed mode ("compose" profile): josh-proxy in its own container; the same image then runs
+# only the gateway (GITACL_JOSH_URL set). Useful for sharing a josh-proxy across gateways or
+# placing it in front of a local upstream instead of GitHub:
 #   docker compose -f dist/docker-compose.yml --profile compose up --build git-acl-gateway
-# Pour un amont local (ex. le serveur de tests/phase0/upstream), remplacer JOSH_REMOTE de josh
-# par son adresse sur le réseau du projet (ex. http://upstream:80).
-# En mode composé, la passerelle n'entretient pas les paquets du josh séparé (GITACL_JOSH_DIR
-# absent, avertissement au démarrage) : josh-proxy tourne avec --gc, à surveiller sous forte charge.
+# For a local upstream (e.g., tests/phase0/upstream), set josh's JOSH_REMOTE to its address on
+# the project network (e.g., http://upstream:80).
+# In composed mode, the gateway does not repack the separate josh's packs (GITACL_JOSH_DIR
+# unset, warning at startup): josh-proxy runs with --gc, monitor under heavy load.
 #
-# Image : construite localement depuis la racine du dépôt, ou tirée du registre privé avec
-#   GITACL_IMAGE=ghcr.io/<propriétaire>/git-acl:latest docker compose ... up
-# (après `docker login ghcr.io` avec un jeton ayant le droit read:packages).
+# Image: built locally from the repository root, or pulled from the private registry with
+#   GITACL_IMAGE=ghcr.io/<owner>/git-acl:latest docker compose ... up
+# (after `docker login ghcr.io` with a token holding read:packages).
 #
-# Durcissement (SEC-23) : chaque service tourne en lecture seule, sans capacité, sans gain de
-# privilège, en utilisateur 2001, avec un /tmp en mémoire. La taille de /tmp doit couvrir le cache
-# de josh plus GITACL_MAX_PUSH_BYTES × GITACL_MAX_CONCURRENT_PUSHES × 3 ; pour un gros dépôt,
-# monter un volume nommé sur /tmp/josh-data (cache de josh).
-# /tmp entier est noexec, cache de josh compris : josh-proxy n'y exécute rien (vérifié par T-CONT-05,
-# remediation-plan.md § 11, point 2).
+# Hardening (SEC-23): each service runs read-only, with all capabilities dropped, no new
+# privileges, user 2001, and an in-memory /tmp. /tmp must accommodate josh's cache plus
+# GITACL_MAX_PUSH_BYTES * GITACL_MAX_CONCURRENT_PUSHES * 3; for a large repo, mount a named
+# volume on /tmp/josh-data (josh cache).
+# All of /tmp is noexec, including josh's cache: josh-proxy executes nothing there (verified
+# by T-CONT-05).
 name: git-acl
 
 x-image: &image
@@ -41,7 +41,7 @@ x-hardening: &hardening
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   user: "2001:2001"
-  # Init minimal en PID 1 : récupère les processus orphelins de josh-proxy.
+  # Minimal init as PID 1: reaps orphaned child processes from josh-proxy.
   init: true
   pids_limit: 512
   mem_limit: 2g
@@ -50,11 +50,11 @@ x-hardening: &hardening
   restart: unless-stopped
 
 services:
-  # --- Mode tout-en-un. ---
+  # --- All-in-one mode. ---
   git-acl:
     <<: [*image, *env-file, *hardening]
-    # Réglages (identité, dépôt, jeton) : dans git-acl.local.env. Une variable listée ici
-    # écraserait celle du fichier, d'où le strict minimum.
+    # Settings (identity, repo, token): in git-acl.local.env. Any variable listed here would
+    # override the env file, so keep this strictly minimal.
     environment:
       PORT: "8080"
     ports:
@@ -66,9 +66,9 @@ services:
       start_period: 20s
       retries: 3
 
-  # --- Mode composé : josh-proxy séparé, durci par les mêmes réglages Git que l'image. ---
-  # Lancé directement (sans le superviseur s6 de l'image, qui exige root), sans port publié,
-  # joignable par la seule passerelle (réseau interne).
+  # --- Composed mode: separate josh-proxy, hardened with the same Git settings as the image. ---
+  # Started directly (without the image's s6 supervisor, which requires root), no published port,
+  # reachable only by the gateway (internal network).
   josh:
     <<: *hardening
     profiles: [compose]

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
-# À inclure par `source` avant tout `tofu`. Traduit les secrets présents dans l'environnement
-# (secrets GitHub) en variables lues par OpenTofu et ses fournisseurs. N'affiche aucune valeur.
-# Ne définit jamais RAILWAY_TOKEN : la CLI Railway lirait ce nom comme un jeton de projet.
+# Source before running `tofu`. Maps environment secrets (GitHub secrets) to variables read by
+# OpenTofu and its providers. Never prints any values.
+# Never sets RAILWAY_TOKEN: the Railway CLI treats that name as a project-scoped token.
 set -euo pipefail
 
 export TF_IN_AUTOMATION=1 TF_INPUT=0

@@ -1,34 +1,34 @@
 # shellcheck shell=bash
-# Bloc FUITE — fuites d'informations (remediation-plan.md § 8.4).
-# T-FUITE-05 relit tout ce que le banc a enregistré : run-security.sh le place en dernier.
+# FUITE block — information leaks (remediation-plan.md § 8.4).
+# T-FUITE-05 scans everything recorded by the suite: run-security.sh always runs it last.
 
-# UPLOAD_Q : défini dans url.sh.
+# UPLOAD_Q: defined in url.sh.
 # shellcheck disable=SC2153
 FUITE_INTERNAL='josh|127\.0\.0\.1|upstream|:exclude|::rh'
 
-# headers_ok <libellé> [vary] : Cache-Control no-store + private, Vary Authorization, pas de version.
+# headers_ok <label> [vary]: Cache-Control no-store + private, Vary Authorization, no Server header.
 headers_ok() {
   local label="$1" cc vary
   cc="$(hdr cache-control)"; vary="$(hdr vary)"
-  case "$cc" in *no-store*private*|*private*no-store*) ok ;; *) ko "$label : Cache-Control « $cc »" ;; esac
+  case "$cc" in *no-store*private*|*private*no-store*) ok ;; *) ko "$label: Cache-Control '$cc'" ;; esac
   if [ "${2:-vary}" = vary ]; then
-    case "$vary" in *[Aa]uthorization*) ok ;; *) ko "$label : Vary « $vary »" ;; esac
+    case "$vary" in *[Aa]uthorization*) ok ;; *) ko "$label: Vary '$vary'" ;; esac
   fi
-  if grep -i -q -E '^(server|x-powered-by):' "$HDRS"; then ko "$label : en-tête Server/X-Powered-By"; else ok; fi
+  if grep -i -q -E '^(server|x-powered-by):' "$HDRS"; then ko "$label: Server/X-Powered-By header present"; else ok; fi
 }
-# no_internal <libellé> : corps sans détail interne ni marqueur.
+# no_internal <label>: response body contains no internal detail or secret marker.
 no_internal() {
-  if grep -a -i -q -E "$FUITE_INTERNAL" "$BODY"; then ko "$1 : détail interne" "$(head -c 300 "$BODY")"; else ok; fi
+  if grep -a -i -q -E "$FUITE_INTERNAL" "$BODY"; then ko "$1: internal detail" "$(head -c 300 "$BODY")"; else ok; fi
   assert_no_marker "$1" "$BODY"
 }
-# view_tip <identité> : pointe annoncée à cette identité (première ligne de l'annonce).
+# view_tip <identity>: tip advertised to this identity (first line of advertisement).
 view_tip() {
   raw_get "$1" "/private/depot.git/info/refs?$UPLOAD_Q"
   grep -a -o -E '[0-9a-f]{40} HEAD' "$BODY" | head -1 | cut -c1-40
 }
 
-# bench_ps : lignes de commande des processus lancés par le banc (descendants de ce script :
-# passerelles, git, curl…), pas celles du reste du poste.
+# bench_ps: command lines of processes spawned by this suite (descendants of this script:
+# gateways, git, curl…), excluding unrelated host processes.
 bench_ps() {
   ps -A -o pid= -o ppid= -o args= | python3 -c '
 import sys
@@ -49,98 +49,98 @@ for pid, (_, args) in procs.items():
 }
 
 sc_T_FUITE_01() {
-  raw_get alice "/private/depot.git/info/refs?$UPLOAD_Q"; expect_code "annonce" 200; headers_ok "200 annonce"
-  raw_get anon "/private/depot.git/info/refs?$UPLOAD_Q"; expect_code "anonyme" 401; headers_ok "401"
-  raw_want bob "$(openssl rand -hex 20)"; expect_code "want non annoncé" 403; headers_ok "403"
-  raw_get alice "/autre/depot.git/info/refs?$UPLOAD_Q"; expect_code "dépôt inconnu" 404; headers_ok "404"
+  raw_get alice "/private/depot.git/info/refs?$UPLOAD_Q"; expect_code "advertisement" 200; headers_ok "200 advertisement"
+  raw_get anon "/private/depot.git/info/refs?$UPLOAD_Q"; expect_code "anonymous" 401; headers_ok "401"
+  raw_want bob "$(openssl rand -hex 20)"; expect_code "unadvertised want" 403; headers_ok "403"
+  raw_get alice "/other/depot.git/info/refs?$UPLOAD_Q"; expect_code "unknown repo" 404; headers_ok "404"
   printf '0000' >"$WORK/fuite01.req"
   raw_post julien /private/depot.git/git-receive-pack application/x-git-receive-pack-request "$WORK/fuite01.req"
-  expect_code "refus de push (julien)" 403 200; headers_ok "refus de push"
+  expect_code "push refusal (julien)" 403 200; headers_ok "push refusal"
   raw_get anon /ready; expect_code "/ready" 200; headers_ok "/ready"
-  raw_get anon /healthz; expect_code "/healthz" 200; headers_ok "/healthz" sans-vary
-  # josh injoignable : 502 sur l'annonce, 503 sur /ready.
-  SEC_WAIT=healthz sec_gateway fuite01 GITACL_JOSH_URL=http://127.0.0.1:9 || { ko "passerelle sans josh"; return; }
+  raw_get anon /healthz; expect_code "/healthz" 200; headers_ok "/healthz" no-vary
+  # Unreachable josh: 502 on advertisement, 503 on /ready.
+  SEC_WAIT=healthz sec_gateway fuite01 GITACL_JOSH_URL=http://127.0.0.1:9 || { ko "gateway without josh"; return; }
   local gw; gw="http://127.0.0.1:$(cat "$WORK/port-fuite01")"
-  GW_BASE="$gw" raw_get alice "/private/depot.git/info/refs?$UPLOAD_Q"; expect_code "josh injoignable" 502 503; headers_ok "50x annonce"
-  GW_BASE="$gw" raw_get anon /ready; expect_code "/ready sans josh" 503; headers_ok "503 /ready"
+  GW_BASE="$gw" raw_get alice "/private/depot.git/info/refs?$UPLOAD_Q"; expect_code "josh unreachable" 502 503; headers_ok "50x advertisement"
+  GW_BASE="$gw" raw_get anon /ready; expect_code "/ready without josh" 503; headers_ok "503 /ready"
   sec_stop fuite01
-  jwt_up || { ko "passerelle oidc"; return; }
+  jwt_up || { ko "oidc gateway"; return; }
   GW_BASE="$JWT_GW" raw_get anon /.well-known/oauth-protected-resource
-  expect_code "découverte" 200; headers_ok "découverte"
+  expect_code "discovery" 200; headers_ok "discovery"
 }
 sc_T_FUITE_02() {
   raw_get zoe "/private/depot.git/info/refs?$UPLOAD_Q"
-  not_5xx "annonce de zoe"
-  if grep -a -q -E 'direction|confidentiel|managers|juridique' "$BODY"; then ko "zoe : nom caché" "$(head -c 300 "$BODY")"; else ok; fi
+  not_5xx "zoe advertisement"
+  if grep -a -q -E 'direction|confidentiel|managers|juridique' "$BODY"; then ko "zoe: hidden name leaked" "$(head -c 300 "$BODY")"; else ok; fi
   clone bob b; expect_rc0 "clone bob"
   local d n1 n2; d="$(D b)"
-  put b rh/direction/nouveau.md "x"; commit b "dossier caché"; push bob b
-  expect_rcfail "push dans un dossier caché"
-  n1="$(printf '%s\n' "$OUT" | grep 'git-acl: refusé' | sed 's#rh/direction#<D>#g')"
+  put b rh/direction/new.md "x"; commit b "hidden folder"; push bob b
+  expect_rcfail "push in hidden folder"
+  n1="$(printf '%s\n' "$OUT" | grep -E 'git-acl: (denied:|refusé :)' | sed 's#rh/direction#<D>#g')"
   git -C "$d" reset -q --hard origin/main
-  put b zz-inexistant/nouveau.md "x"; commit b "dossier inexistant"; push bob b
-  expect_rcfail "push dans un dossier inexistant"
-  n2="$(printf '%s\n' "$OUT" | grep 'git-acl: refusé' | sed 's#zz-inexistant#<D>#g')"
-  if [ -n "$n1" ] && [ "$n1" = "$n2" ]; then ok; else ko "messages différents (caché / inexistant)" "$n1"$'\n---\n'"$n2"; fi
-  if printf '%s' "$n1" | grep -q -E 'direction|confidentiel|managers|@'; then ko "nom caché dans le refus" "$n1"; else ok; fi
+  put b zz-nonexistent/new.md "x"; commit b "nonexistent folder"; push bob b
+  expect_rcfail "push in nonexistent folder"
+  n2="$(printf '%s\n' "$OUT" | grep -E 'git-acl: (denied:|refusé :)' | sed 's#zz-nonexistent#<D>#g')"
+  if [ -n "$n1" ] && [ "$n1" = "$n2" ]; then ok; else ko "different messages (hidden vs nonexistent)" "$n1"$'\n---\n'"$n2"; fi
+  if printf '%s' "$n1" | grep -q -E 'direction|confidentiel|managers|@'; then ko "hidden name in refusal" "$n1"; else ok; fi
 }
 sc_T_FUITE_03() {
   raw_get bob "/private/depot.git/info/refs?$UPLOAD_Q"
   raw_want bob "$(openssl rand -hex 20)"
-  not_5xx "want jamais annoncé"; no_internal "want jamais annoncé"
+  not_5xx "unadvertised want"; no_internal "unadvertised want"
   local tip req="$WORK/fuite03.req"; tip="$(view_tip bob)"
   pkt "want $tip multi_ack side-band-64k"$'\n' >"$req"
   raw_post bob /private/depot.git/git-upload-pack application/x-git-upload-pack-request "$req"
-  not_5xx "demande tronquée"; no_internal "demande tronquée"
+  not_5xx "truncated request"; no_internal "truncated request"
 }
 sc_T_FUITE_04() {
   up_exec sh -c "printf '#!/bin/sh\necho Write access to repository not granted: $MARK_UPSTREAM >&2\nexit 1\n' > $REPO_PATH/hooks/pre-receive && chmod +x $REPO_PATH/hooks/pre-receive"
   clone bob b
-  put b dev/fuite04.md "x"; commit b "refus amont"; push bob b
+  put b dev/fuite04.md "x"; commit b "upstream refusal"; push bob b
   up_exec rm -f "$REPO_PATH/hooks/pre-receive"
-  expect_rcfail "push refusé par l'amont"
-  expect_out "push refusé par l'amont" " : amont"
+  expect_rcfail "push refused by upstream"
+  expect_out "push refused by upstream" ": upstream"
   printf '%s' "$OUT" >"$WORK/fuite04.out"
-  assert_no_marker "sortie du push" "$WORK/fuite04.out"
-  # Lignes venues de la passerelle (« remote: ») ; les autres sont l'adresse que le client a lui-même donnée.
-  if grep -a '^remote:' "$WORK/fuite04.out" | grep -a -q -i -E 'josh|127\.0\.0\.1|upstream|http://'; then
-    ko "détail interne dans la sortie" "$OUT"; else ok; fi
-  assert_no_marker "journal de la passerelle" "$WORK/gateway-main.log"
-  if [ "$(up_head)" = "$BASE" ]; then ok; else ko "amont modifié malgré le refus"; fi
+  assert_no_marker "push output" "$WORK/fuite04.out"
+  # Lines from gateway ("remote:"); other lines are the URL the client itself provided.
+  if grep -a '^remote:' "$WORK/fuite04.out" | grep -a -q -i -E 'josh|127\.0\.0\.1|http://'; then
+    ko "internal detail in output" "$OUT"; else ok; fi
+  assert_no_marker "gateway log" "$WORK/gateway-main.log"
+  if [ "$(up_head)" = "$BASE" ]; then ok; else ko "upstream modified despite refusal"; fi
 }
 sc_T_FUITE_06() {
-  RUST_LOG=info sec_gateway fuite06 || { ko "passerelle fuite06"; return; }
+  RUST_LOG=info sec_gateway fuite06 || { ko "fuite06 gateway"; return; }
   local u url; url="http://127.0.0.1:$(cat "$WORK/port-fuite06")/private/depot.git"
   for u in alice bob claire julien antoine; do clone "$u" "x-$u" "$url"; done
   if grep -a -E 'rh/direction|confidentiel' "$WORK/gateway-fuite06.log" >/dev/null; then
-    ko "nom de dossier caché dans le journal info" "$(grep -a -E 'rh/direction|confidentiel' "$WORK/gateway-fuite06.log" | head -3)"
+    ko "hidden folder name in info log" "$(grep -a -E 'rh/direction|confidentiel' "$WORK/gateway-fuite06.log" | head -3)"
   else ok; fi
   sec_stop fuite06
 }
 sc_T_FUITE_07() {
-  cont_up || { ko "démarrage du conteneur"; return; }
+  cont_up || { ko "container startup"; return; }
   clone bob b "$CONT_URL"
-  put b dev/fuite07.md "x"; commit b "push observé"
+  put b dev/fuite07.md "x"; commit b "observed push"
   ( for _ in 1 2 3; do g alice clone -q "$URL" "$WORK/c/$SC/h-$RANDOM" >/dev/null 2>&1; done ) &
   local bg=$!
   ( cd "$(D b)" && g bob push -q origin HEAD:main >/dev/null 2>&1 ) &
   local bg2=$!
-  : >"$WORK/ps-hote.txt"; : >"$WORK/ps-conteneur.txt"
+  : >"$WORK/ps-host.txt"; : >"$WORK/ps-container.txt"
   for _ in $(seq 1 15); do
-    bench_ps >>"$WORK/ps-hote.txt"
-    docker top "$CONT" -eo args >>"$WORK/ps-conteneur.txt" 2>/dev/null
+    bench_ps >>"$WORK/ps-host.txt"
+    docker top "$CONT" -eo args >>"$WORK/ps-container.txt" 2>/dev/null
     sleep 0.2
   done
   wait "$bg" "$bg2" 2>/dev/null
-  assert_no_marker "lignes de commande (hôte)" "$WORK/ps-hote.txt"
-  assert_no_marker "lignes de commande (conteneur)" "$WORK/ps-conteneur.txt"
+  assert_no_marker "command lines (host)" "$WORK/ps-host.txt"
+  assert_no_marker "command lines (container)" "$WORK/ps-container.txt"
 }
 sc_T_FUITE_08() {
   cont_image || { ko "image"; return; }
   docker history --no-trunc "$SECURITY_IMAGE" >"$WORK/history.txt" 2>&1
-  if grep -a -q -E 'SECRET-|PRIVATE KEY|jeton-de-service' "$WORK/history.txt"; then ko "secret dans l'historique de l'image"; else ok; fi
-  # Toutes les couches (archives tar imbriquées, compressées ou non) : fichier .env, vraie clé privée
-  # PEM (en-tête suivi de base64 ; les binaires OpenSSH ne contiennent que l'en-tête), marqueurs.
+  if grep -a -q -E 'SECRET-|PRIVATE KEY|jeton-de-service' "$WORK/history.txt"; then ko "secret in image history"; else ok; fi
+  # All layers (nested tar archives, compressed or not): .env files, real private PEM keys
+  # (header followed by base64; OpenSSH binaries contain only the header), markers.
   local hits
   hits="$(docker save "$SECURITY_IMAGE" | python3 -c '
 import io, re, sys, tarfile
@@ -160,34 +160,34 @@ def scan(fobj, where):
         data = t.extractfile(m).read()
         if not scan(io.BytesIO(data), f"{where}{m.name}!"):
             if key.search(data):
-                hits.add(f"{where}{m.name} (clé privée)")
+                hits.add(f"{where}{m.name} (private key)")
             for x in set(mark.findall(data)):
                 hits.add(f"{where}{m.name} ({x.decode()})")
     return True
 scan(sys.stdin.buffer, "")
 print("; ".join(sorted(hits)))
 ')"
-  if [ -z "$hits" ]; then ok; else ko "image : $hits"; fi
+  if [ -z "$hits" ]; then ok; else ko "image: $hits"; fi
 }
 sc_T_FUITE_09() {
-  cont_up || { ko "démarrage du conteneur"; return; }
+  cont_up || { ko "container startup"; return; }
   local env
-  # shellcheck disable=SC2016 # développé dans le conteneur
-  env="$(cx sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = josh-proxy ] && { tr "\0" "\n" <$p/environ; exit 0; }; done; echo INTROUVABLE')"
-  case "$env" in INTROUVABLE*|"") ko "processus josh-proxy introuvable" ;; *) ok ;; esac
+  # shellcheck disable=SC2016 # expanded inside container
+  env="$(cx sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = josh-proxy ] && { tr "\0" "\n" <$p/environ; exit 0; }; done; echo NOT_FOUND')"
+  case "$env" in NOT_FOUND*|"") ko "josh-proxy process not found" ;; *) ok ;; esac
   if printf '%s\n' "$env" | grep -q -E '^(GITACL_UPSTREAM_TOKEN|GITHUB_TOKEN|OIDC_CLI_CLIENT_SECRET|INTERNAL_API_SECRET)='; then
-    ko "secret dans l'environnement de josh-proxy" "$(printf '%s\n' "$env" | cut -d= -f1 | tr '\n' ' ')"
+    ko "secret in josh-proxy environment" "$(printf '%s\n' "$env" | cut -d= -f1 | tr '\n' ' ')"
   else ok; fi
 }
 sc_T_FUITE_10() {
-  jwt_up || { ko "passerelle oidc"; return; }
+  jwt_up || { ko "oidc gateway"; return; }
   GW_BASE="$JWT_GW" raw_get anon /.well-known/oauth-protected-resource -H "Host: evil.example"
-  expect_code "découverte (Host hostile)" 200
-  if grep -a -q '"resource":"https://passerelle.exemple.test' "$BODY"; then ok; else ko "resource ≠ PUBLIC_URL" "$(cat "$BODY")"; fi
-  if grep -a -q 'evil' "$BODY" "$HDRS"; then ko "evil.example renvoyé"; else ok; fi
+  expect_code "discovery (hostile Host)" 200
+  if grep -a -q '"resource":"https://gateway.example.test' "$BODY"; then ok; else ko "resource != PUBLIC_URL" "$(cat "$BODY")"; fi
+  if grep -a -q 'evil' "$BODY" "$HDRS"; then ko "evil.example echoed back"; else ok; fi
 }
-# Dernier test du banc : rien ne doit contenir de marqueur. Exception unique (§ 8.2) : le secret
-# du client CLI dans le corps du document de découverte.
+# Last test in the suite: nothing may contain a secret marker. Single exception (§ 8.2):
+# the CLI client secret inside the discovery document body.
 sc_T_FUITE_05() {
   if docker inspect "$CONT" >/dev/null 2>&1; then cont_save_logs; fi
   local f m hit=""
@@ -199,5 +199,5 @@ sc_T_FUITE_05() {
       hit="$hit $m@${f#"$WORK"/}"
     done
   done
-  if [ -z "$hit" ]; then ok; else ko "marqueurs trouvés :$hit"; fi
+  if [ -z "$hit" ]; then ok; else ko "markers found:$hit"; fi
 }

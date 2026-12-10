@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Aides partagées du banc tests/e2e/run-cd-live-github.sh (à charger par `source`).
+# Shared helpers for tests/e2e/run-cd-live-github.sh (loaded via `source`).
 #
-# Variables attendues de l'appelant : CD_E2E_GITHUB_TOKEN, CD_E2E_REPO, WORK, GW (adresse de
-# la passerelle), GFCT_BIN.
+# Variables expected from caller: CD_E2E_GITHUB_TOKEN, CD_E2E_REPO, WORK, GW (gateway URL),
+# GFCT_BIN.
 # shellcheck shell=bash
 
-# --- Journaux ---------------------------------------------------------------------------
+# --- Logs --------------------------------------------------------------------------------
 
-# Filtre ligne à ligne : remplace le jeton GitHub, sa forme base 64, tout jeton GitHub
-# reconnaissable et tout JWT par ***. Les valeurs sont lues dans l'environnement, jamais en
-# argument (elles n'apparaissent donc dans aucune ligne de commande).
+# Line-by-line filter: replaces the GitHub token, its base64 form, any recognizable GitHub
+# token, and any JWT with ***. Values are read from the environment, never passed as
+# arguments (so they never appear on any command line).
 redact() {
   python3 -u -c '
 import os, re, sys
@@ -26,11 +26,11 @@ for line in sys.stdin:
 }
 
 log() { printf '[cd-live] %s\n' "$*"; }
-die() { printf '[cd-live] ERREUR : %s\n' "$*" >&2; exit 1; }
+die() { printf '[cd-live] ERROR: %s\n' "$*" >&2; exit 1; }
 
-# --- Git direct vers GitHub (jeton administrateur du dépôt de test) ---------------------
+# --- Direct Git to GitHub (test repository admin token) ----------------------------------
 
-# Le jeton passe par l'environnement (GIT_CONFIG_*), jamais dans l'adresse ni en argument.
+# Token passed via environment (GIT_CONFIG_*), never in a URL or CLI argument.
 gh_git() {
   GIT_TERMINAL_PROMPT=0 \
     GIT_CONFIG_COUNT=2 \
@@ -41,18 +41,18 @@ gh_git() {
     git "$@"
 }
 
-# CD_E2E_REMOTE_URL : autre dépôt (essai local de la remise à zéro sur un dépôt nu).
+# CD_E2E_REMOTE_URL: alternate repository (local test of reset against a bare repo).
 gh_url() { printf '%s' "${CD_E2E_REMOTE_URL:-https://github.com/$CD_E2E_REPO.git}"; }
 
-# Identifiant de `refs/heads/<branche>` sur GitHub (vide si absente).
+# Commit ID of `refs/heads/<branch>` on GitHub (empty if absent).
 gh_head() {
   gh_git ls-remote "$(gh_url)" "refs/heads/$1" | awk '{print $1}'
 }
 
-# --- Git par la passerelle, avec l'identité donnée --------------------------------------
+# --- Git via gateway, as the given identity ----------------------------------------------
 
-# Toute la sortie vue par le client est ajoutée (filtrée) à client-output.log, que L6 fouille.
-# Dernière sortie disponible dans GW_OUT ; code de retour de git conservé.
+# All output seen by the client is appended (redacted) to client-output.log, scanned by L6.
+# Last output available in GW_OUT; git exit code preserved.
 GW_OUT=""
 gw_git() {
   local id="$1" rc=0
@@ -68,57 +68,57 @@ gw_git() {
 
 gw_url() { printf '%s/%s.git' "$GW" "$CD_E2E_REPO"; }
 
-# --- Contrôles ---------------------------------------------------------------------------
+# --- Assertions --------------------------------------------------------------------------
 
-# fail <message> : affiche la cause et rend 1 (à utiliser par `fail … ; return 1`).
+# fail <message>: prints the reason and returns 1 (use as `fail ...; return 1`).
 fail() { printf '      ✗ %s\n' "$*"; return 1; }
 
-# Le clone <dossier> ne contient, nulle part dans son historique, ni les chemins ni les objets
-# cachés (identifiants dans HIDDEN_OIDS).
+# The clone <dir> contains neither hidden paths nor hidden objects anywhere in its history
+# (IDs in HIDDEN_OIDS).
 assert_hidden_absent() {
   local d="$1" oid
   if [ -e "$d/direction" ] || [ -e "$d/rh" ]; then
-    fail "$d : direction/ ou rh/ présent dans l'arbre"
+    fail "$d: direction/ or rh/ present in working tree"
     return 1
   fi
   if git -C "$d" log --all --name-only --format= | grep -Eq '^(direction|rh)/'; then
-    fail "$d : direction/ ou rh/ dans git log --all"
+    fail "$d: direction/ or rh/ in git log --all"
     return 1
   fi
   local objects
   objects="$(git -C "$d" rev-list --objects --all)"
   for oid in $HIDDEN_OIDS; do
     if grep -q "^$oid" <<<"$objects"; then
-      fail "$d : objet caché $oid dans rev-list --objects"
+      fail "$d: hidden object $oid in rev-list --objects"
       return 1
     fi
     if git -C "$d" cat-file -e "$oid" 2>/dev/null; then
-      fail "$d : objet caché $oid présent (cat-file -e)"
+      fail "$d: hidden object $oid present (cat-file -e)"
       return 1
     fi
   done
   return 0
 }
 
-# Tête de main sur GitHub égale à <attendu>.
+# HEAD of main on GitHub equals <expected>.
 assert_github_main() {
   local got
   got="$(gh_head main)"
   if [ "$got" != "$1" ]; then
-    fail "GitHub main = ${got:-<absent>}, attendu $1"
+    fail "GitHub main = ${got:-<absent>}, expected $1"
     return 1
   fi
 }
 
-# Le dernier push par la passerelle a été refusé proprement.
+# The last push through the gateway was cleanly denied.
 assert_refused() {
   local rc="$1"
   if [ "$rc" -eq 0 ]; then
-    fail "push accepté à tort"
+    fail "push wrongly accepted"
     return 1
   fi
-  if ! grep -q 'git-acl: refusé' <<<"$GW_OUT"; then
-    fail "refus sans « git-acl: refusé » : $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
+  if ! grep -Eq 'git-acl: (denied|refusé)' <<<"$GW_OUT"; then
+    fail "refusal without 'git-acl: denied': $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
     return 1
   fi
 }

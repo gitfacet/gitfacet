@@ -1,20 +1,20 @@
-# CD étape 1 : assemblage et publication du dossier distribuable autonome `dist/release/`.
-# Ce dossier simule le futur dépôt de publication privé (uniquement `server/` + Dockerfile +
-# entrypoint + railway.toml + versions.env), validé par une construction Docker sans publication sur
-# aucun registre public, puis synchronisé dans `dist/release/` sur `main` et uploadé comme artefact
-# pour `.github/workflows/cd-railway.yml`.
+# CD step 1: assemble and publish the standalone distributable directory `dist/release/`.
+# This directory mirrors the private release layout (only `server/` + Dockerfile + entrypoint +
+# railway.toml + versions.env), validated by a Docker build without publishing to any public
+# registry, then synced to `dist/release/` on `main` and uploaded as an artifact for
+# `.github/workflows/cd-railway.yml`.
 #
-# Durcissement (docs/security/remediation-plan.md, lot A) :
-# - `package` lit seulement (jeton en lecture, non conservé par checkout) et lance les scripts du
-#   dépôt ; il calcule l'empreinte de chaque fichier assemblé (DIST_SHA256SUMS) ;
-# - `publish` a seul le droit d'écrire et ne lance aucun script du dépôt : il vérifie les
-#   empreintes, copie l'artefact, commit et pousse ;
-# - lancement automatique seulement après un `ci` réussi sur un push vers `main` de ce dépôt.
+# Hardening (docs/security/remediation-plan.md, batch A):
+# - `package` is read-only (read token, not persisted by checkout) and runs repository scripts;
+#   it computes the checksum of every assembled file (DIST_SHA256SUMS);
+# - `publish` alone holds write permissions and runs no repository scripts: it verifies checksums,
+#   copies the artifact, commits, and pushes;
+# - automatically triggered only after a successful `ci` run on a push to `main` on this repo.
 name: cd-dist
 
 on:
-  # Déclencheur à privilèges : chaque job vérifie que l'exécution ci vient d'un push sur main
-  # de ce dépôt (jamais d'une PR ni d'une copie du dépôt).
+  # Privileged trigger: every job verifies the ci run came from a push to main on this repository
+  # (never from a PR or a fork).
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [ci]
     types: [completed]
@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_to_branch:
-        description: "Synchroniser le dossier dist/release sur main"
+        description: "Sync dist/release directory to main"
         type: boolean
         required: false
         default: true
@@ -52,7 +52,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
-      - name: Assembler le dossier distribuable autonome
+      - name: Assemble standalone distributable directory
         env:
           SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
@@ -62,7 +62,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Construire l'image Docker depuis le dossier distribuable
+      - name: Build Docker image from distributable directory
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: /tmp/git-acl-dist-release
@@ -73,15 +73,15 @@ jobs:
           cache-from: type=gha,scope=git-acl-dist
           cache-to: type=gha,mode=max,scope=git-acl-dist
 
-      - name: Contrôle rapide de l'image assemblée
+      - name: Quick smoke check on assembled image
         run: |
           if out=$(docker run --rm -e IDENTITY_PROVIDER=dev git-acl-release:cd 2>&1); then
-            echo "::error::l'image assemblée a démarré sans GITACL_REPO"
+            echo "::error::assembled image started without GITACL_REPO"
             exit 1
           fi
-          echo "$out" | grep -Eq 'GITACL_REPO.*est obligatoire' || { echo "$out"; exit 1; }
+          echo "$out" | grep -Eq 'GITACL_REPO.*(is required|est obligatoire)' || { echo "$out"; exit 1; }
 
-      - name: Empreintes du dossier assemblé (DIST_SHA256SUMS)
+      - name: Checksums of assembled directory (DIST_SHA256SUMS)
         working-directory: /tmp/git-acl-dist-release
         run: |
           set -euo pipefail
@@ -89,7 +89,7 @@ jobs:
           mv "$RUNNER_TEMP/sums" DIST_SHA256SUMS
           wc -l DIST_SHA256SUMS
 
-      - name: Publier l'artefact dist-release
+      - name: Upload dist-release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-release
@@ -110,25 +110,25 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Ce job n'exécute aucun script du dépôt. Jeton non conservé par checkout : passé au seul
-      # `git push`, par l'environnement de cette commande.
+      # This job runs no repository scripts. Token is not persisted by checkout: passed only to
+      # `git push` via that command's environment.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: main
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Télécharger l'artefact dist-release
+      - name: Download dist-release artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: dist-release
           path: ${{ runner.temp }}/dist-release
 
-      - name: Vérifier les empreintes
+      - name: Verify checksums
         working-directory: ${{ runner.temp }}/dist-release
         run: sha256sum --strict --quiet -c DIST_SHA256SUMS
 
-      - name: Synchroniser dist/release sur main
+      - name: Sync dist/release to main
         env:
           DIST_DIR: ${{ runner.temp }}/dist-release
           PUSH_TOKEN: ${{ github.token }}
@@ -142,7 +142,7 @@ jobs:
           cp -a "$DIST_DIR" dist/release
           git add -A dist/release
           if git diff --cached --quiet; then
-            echo "dist/release est déjà à jour."
+            echo "dist/release is already up to date."
             exit 0
           fi
           git commit --no-verify -m "chore(dist): publish dist/release from ${short_sha:-unknown} [skip ci]"

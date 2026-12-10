@@ -1,84 +1,83 @@
-# `infra/` — infrastructure déclarative de GitFacet
+# `infra/` — Declarative Infrastructure for GitFacet
 
-OpenTofu décrit tout ce qui tourne hors du code : projets Railway, DNS Cloudflare, client OAuth
-Clerk, environnements et règles GitHub. Rien ne s'applique depuis un poste : les créations
-réelles passent par les workflows `infra-ci.yml` (démo) et `cd-saas.yml` (SaaS).
+OpenTofu describes everything running outside application code: Railway projects, Cloudflare DNS,
+Clerk OAuth client, GitHub environments and rulesets. Nothing is applied from a developer laptop:
+real changes go through the `infra-ci.yml` (demo) and `cd-saas.yml` (SaaS) workflows.
 
-Conception : [`docs/design/infra-iac-cicd-blueprint.md`](../docs/design/infra-iac-cicd-blueprint.md)
-(plan directeur), [`docs/design/opus-infra-package.md`](../docs/design/opus-infra-package.md)
-(cahier des charges) et [`docs/design/wave2-reconciliation.md`](../docs/design/wave2-reconciliation.md)
-(arbitrages, fait foi en cas de divergence).
+Design docs: [`docs/design/infra-iac-cicd-blueprint.md`](../docs/design/infra-iac-cicd-blueprint.md)
+(master blueprint), [`docs/design/opus-infra-package.md`](../docs/design/opus-infra-package.md)
+(specification), and [`docs/design/wave2-reconciliation.md`](../docs/design/wave2-reconciliation.md)
+(reconciliation decisions — authoritative in case of discrepancy).
 
-Vocabulaire : une **racine** est un dossier `envs/<nom>/` appliqué d'un bloc avec son propre
-**état** (le registre de ce qu'OpenTofu a créé) ; une **empreinte** est l'identifiant
-`sha256:…` d'une image Docker.
+Vocabulary: a **root** is a directory `envs/<name>/` applied as a unit with its own **state** (the
+registry of what OpenTofu has created); a **digest** is the `sha256:…` identifier of a Docker image.
 
-## 1. Contenu
+## 1. Contents
 
-| Chemin | Rôle |
+| Path | Role |
 |---|---|
-| `versions.tofu.env` | Versions d'OpenTofu et de Trivy (analyse de configuration) lues par les workflows |
-| `bootstrap/create-tfstate-db.sh` | Crée si besoin la base Postgres qui garde l'état, et rend son adresse |
-| `modules/railway` | Site, passerelle, Postgres et cache du SaaS dans un environnement Railway |
+| `versions.tofu.env` | OpenTofu and Trivy (config scan) versions read by workflows |
+| `bootstrap/create-tfstate-db.sh` | Creates the Postgres state database if needed and outputs its connection string |
+| `modules/railway` | SaaS web app, gateway, Postgres, and cache inside a Railway environment |
 | `modules/dns` | DNS records in the Cloudflare zone (`cloudflare/cloudflare` v5), DNS only unless `proxied = true` |
-| `modules/site-edge` | Cloudflare edge of the landing page: 301 from `www` to the apex (Single Redirect rule) and zone TLS settings |
-| `modules/clerk` | Client OAuth de la CLI `gfct`, modèle de jeton Git, organisations de test |
-| `modules/github` | Environnement GitHub Actions, ses variables et secrets, règle sur `main` |
-| `envs/oss-demo` | Démo open source `gitfacet-oss-demo` (`demo.gitfacet.com`) |
+| `modules/site-edge` | Cloudflare edge for the landing page: 301 from `www` to the apex (Single Redirect rule) and zone TLS settings |
+| `modules/clerk` | OAuth client for the `gfct` CLI, Git JWT template, test organizations |
+| `modules/github` | GitHub Actions environment, its variables and secrets, `main` ruleset |
+| `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
 | `envs/site` | Static Astro landing page (`site/`) on Cloudflare Pages, project `gitfacet-site` (`https://gitfacet.com`, `www` redirected) |
-| `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, préproduction et production |
-| `scripts/` | Appels Railway et Clerk que les fournisseurs ne savent pas faire |
-| `github-app/` | Manifeste de l'App GitHub (verrouillé) et script de création |
-| `tests/` | Faux services et essai à blanc (`dry-run.sh`) |
+| `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, staging and production |
+| `scripts/` | Railway and Clerk API calls that providers do not support natively |
+| `github-app/` | GitHub App manifest (locked) and creation script |
+| `tests/` | Mock services and dry run (`dry-run.sh`) |
 
-L'image du site et ses migrations Postgres appartiennent au lot web : `web/Dockerfile` et
-`web/db/migrate.mjs`. Le module `railway` lance ces migrations comme commande avant
-déploiement du service web (variable `web_migrate_command`, défaut `node db/migrate.mjs`).
+The web app image and its Postgres migrations belong to the web package: `web/Dockerfile` and
+`web/db/migrate.mjs`. The `railway` module runs these migrations as a pre-deploy command on the
+web service (`web_migrate_command` variable, default `node db/migrate.mjs`).
 
-## 2. Amorçage de la base d'état `gitfacet-tfstate`
+## 2. Bootstrapping the `gitfacet-tfstate` State Database
 
-L'état de chaque racine est un schéma de la base `tfstate` du projet Railway
-`gitfacet-tfstate` (espace de travail « Git Facet ») : `oss_demo`, `staging`, `prod`. Aucun
-secret supplémentaire : l'adresse se déduit du jeton Railway.
+Each root's state lives in its own schema of the `tfstate` database inside Railway project
+`gitfacet-tfstate` ("Git Facet" workspace): `oss_demo`, `staging`, `prod`. No extra secret is
+needed: the connection string is derived from the Railway API token.
 
 ```bash
-export RAILWAY_API_TOKEN=…            # jeton d'espace de travail
-bash infra/bootstrap/create-tfstate-db.sh            # crée ce qui manque (idempotent)
-bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # adresse, sans rien créer
+export RAILWAY_API_TOKEN=…            # workspace token
+bash infra/bootstrap/create-tfstate-db.sh            # creates whatever is missing (idempotent)
+bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection string, creating nothing
 ```
 
-- Deux exécutions successives donnent la même adresse ; la seconde n'envoie aucune mutation.
-- `--print-only` sort en code 3 si la base n'existe pas encore.
-- Sous GitHub Actions, le script masque le mot de passe et écrit `PG_CONN_STR` dans
-  `$GITHUB_ENV` sans rien afficher ; ailleurs il n'affiche l'adresse qu'avec `--print`.
-- Image Postgres utilisée : `ghcr.io/railwayapp-templates/postgres-ssl:17` (variable
-  `TFSTATE_POSTGRES_IMAGE`). À confirmer à la première exécution ; si elle a changé, prendre
-  celle du modèle Postgres officiel de Railway et corriger cette ligne.
-- Sauvegardes du volume : à activer une fois à la main dans Railway.
+- Two consecutive runs return the same connection string; the second sends zero mutations.
+- `--print-only` exits with code 3 if the database does not exist yet.
+- Under GitHub Actions, the script masks the password and writes `PG_CONN_STR` to `$GITHUB_ENV`
+  without printing anything; elsewhere it prints the connection string only with `--print`.
+- Postgres image used: `ghcr.io/railwayapp-templates/postgres-ssl:17` (`TFSTATE_POSTGRES_IMAGE`
+  variable). Confirm on first run; if it has changed, use Railway's official Postgres template image
+  and update this line.
+- Volume backups: enable once manually in Railway.
 
-## 3. Correspondance des secrets
+## 3. Secret Mapping
 
-`scripts/tofu-env.sh`, inclus par `source` avant chaque `tofu`, traduit les secrets GitHub :
+`scripts/tofu-env.sh`, sourced before each `tofu` run, translates GitHub secrets:
 
-| Secret ou variable GitHub | Devient |
+| GitHub secret or variable | Becomes |
 |---|---|
-| `RAILWAY_API_TOKEN` | `TF_VAR_railway_token` (les deux fournisseurs Railway) ; `PG_CONN_STR` par l'amorçage |
-| `CLERK_SECRET_KEY` | `CLERK_API_KEY` (fournisseur Clerk) et `TF_VAR_clerk_secret_key` |
+| `RAILWAY_API_TOKEN` | `TF_VAR_railway_token` (both Railway providers); `PG_CONN_STR` via bootstrap |
+| `CLERK_SECRET_KEY` | `CLERK_API_KEY` (Clerk provider) and `TF_VAR_clerk_secret_key` |
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `TF_VAR_clerk_publishable_key` |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id` (account that owns the Pages project of `envs/site`) |
-| `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (fournisseur GitHub) ; absent → `TF_VAR_manage_github=false` |
+| `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
-| `GITHUB_APP_ID`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (secrets d'environnement) | `TF_VAR_github_app` (objet JSON) |
+| `GITHUB_APP_ID`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets) | `TF_VAR_github_app` (JSON object) |
 
-Variables de dépôt lues par les workflows : `SAAS_CD_ENABLED` (interrupteur de `cd-saas`),
-`GATEWAY_SAAS_DOCKERFILE` (Dockerfile de la passerelle SaaS), `DEMO_GITHUB_REPO` (dépôt servi
-par la démo, décision D5), `DEMO_OIDC_ORG_ID` ou `DEMO_ORG_DOMAIN` (restriction d'organisation
-de la démo, obligatoire depuis le durcissement SEC-02).
+Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature switch),
+`GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
+demo, decision D5), `DEMO_OIDC_ORG_ID` or `DEMO_ORG_DOMAIN` (demo organization restriction,
+mandatory since SEC-02 hardening).
 
-Le jeton Railway n'est jamais exporté sous le nom `RAILWAY_TOKEN` : la CLI Railway lirait ce
-nom comme un jeton de projet.
+The Railway token is never exported as `RAILWAY_TOKEN`: the Railway CLI would interpret that name
+as a project-scoped token.
 
 ## 4. DNS on Cloudflare
 
@@ -164,22 +163,22 @@ the three Railway resources) is planned and applied without any outgoing request
 destructions are only planned: `terraform-community-providers/railway` always calls the real
 Railway API, which the dry run blocks.
 
-## 5. Migration depuis `gitfacet-demo`
+## 5. Migration from `gitfacet-demo`
 
-La démo quitte l'ancien projet personnel `gitfacet-demo` pour `gitfacet-oss-demo`, décrit par
-`envs/oss-demo` :
+The demo moves from the old personal project `gitfacet-demo` to `gitfacet-oss-demo`, described by
+`envs/oss-demo`:
 
-1. Lancer `infra-ci` à la main sur `main` avec l'entrée `apply: oss-demo` : projet, service
-   vide, client OAuth, domaine et DNS sont créés ; l'ancienne démo n'est pas touchée.
-2. Poser `GITHUB_TOKEN` à la main sur le nouveau service (il est dans `preserve_variables`),
-   et renseigner `DEMO_GITHUB_REPO` et `DEMO_OIDC_ORG_ID` ou `DEMO_ORG_DOMAIN`.
-3. Fusionner le passage de `cd-railway.yml` sur `infra/scripts/railway-ids.sh` (lot sécurité) :
-   le déploiement suivant vise le nouveau projet.
-4. Après recette et deux déploiements réussis, dérouler la liste de suppression du §4.4 du
-   plan directeur (anciens secrets `RAILWAY_TOKEN`, `RAILWAY_SERVICE_ID`,
-   `RAILWAY_ENVIRONMENT_ID`, ancien client Clerk, ancien projet).
+1. Trigger `infra-ci` manually on `main` with input `apply: oss-demo`: project, empty service,
+   OAuth client, domain, and DNS are created; the old demo is untouched.
+2. Set `GITHUB_TOKEN` manually on the new service (it is listed in `preserve_variables`), and set
+   `DEMO_GITHUB_REPO` plus `DEMO_OIDC_ORG_ID` or `DEMO_ORG_DOMAIN`.
+3. Merge the update switching `cd-railway.yml` onto `infra/scripts/railway-ids.sh` (security
+   package): the next deployment targets the new project.
+4. After acceptance testing and two successful deployments, work through the cleanup checklist in
+   §4.4 of the master blueprint (old `RAILWAY_TOKEN`, `RAILWAY_SERVICE_ID`,
+   `RAILWAY_ENVIRONMENT_ID` secrets, old Clerk client, old project).
 
-## 6. Contrôles locaux
+## 6. Local Checks
 
 ```bash
 tofu fmt -check -recursive infra
@@ -191,5 +190,5 @@ trivy config --exit-code 1 --severity HIGH,CRITICAL infra
 bash infra/github-app/create-app.sh staging --dry-run
 ```
 
-Les fichiers de verrouillage `.terraform.lock.hcl` se régénèrent par
-`tofu providers lock -platform=linux_amd64 -platform=darwin_arm64` dans chaque racine.
+Lock files `.terraform.lock.hcl` can be regenerated with
+`tofu providers lock -platform=linux_amd64 -platform=darwin_arm64` in each root.

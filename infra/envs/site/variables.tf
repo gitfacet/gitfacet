@@ -41,7 +41,7 @@ variable "pages_project_name" {
 }
 
 variable "zone" {
-  description = "Zone DNS."
+  description = "DNS zone."
   type        = string
   default     = "gitfacet.com"
 }

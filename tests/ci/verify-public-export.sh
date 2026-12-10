@@ -1,26 +1,25 @@
 #!/usr/bin/env bash
-# Porte de sortie de l'export open source (dist/assemble-public.sh) vers le dépôt public
-# gitfacet/gitfacet-server. Échoue au premier écart.
+# Exit gate for the open-source export (dist/assemble-public.sh) targeting the public repository
+# gitfacet/gitfacet-server. Fails on the first discrepancy.
 #
-# Usage : tests/ci/verify-public-export.sh <EXPORT_DIR>
+# Usage: tests/ci/verify-public-export.sh <EXPORT_DIR>
 #
-# 1. Audit statique des workflows destinés au dépôt public (dist/public-repo/.github/workflows) :
-#    aucun déclencheur privilégié, aucun secret ni environnement dans ci.yml, publication confinée
-#    au job `publish` de publish.yml, actions épinglées, jeton non conservé par checkout.
-# 2. Rien de privé dans l'export : ni chemin, ni nom de paquet, ni symbole, ni nom de secret, ni
-#    jeton.
-# 3. Manifeste PUBLIC_MANIFEST.json cohérent avec l'arbre, espace de travail Cargo réduit aux
-#    neuf paquets libres, politique des dépendances identique à celle de ce dépôt.
-# 4. server/ et cli/ de l'export : cargo fmt, clippy, tests (--locked).
-# 5. Image construite depuis l'export : démarrage, utilisateur 2001, /healthz.
-# 6. trivy : configuration, secrets des sources, failles et secrets de l'image.
+# 1. Static audit of workflows destined for the public repo (dist/public-repo/.github/workflows):
+#    no privileged triggers, no secrets or environments in ci.yml, publishing confined to the
+#    `publish` job of publish.yml, pinned actions, token not persisted by checkout.
+# 2. Nothing private in the export: no paths, package names, symbols, secret names, or tokens.
+# 3. PUBLIC_MANIFEST.json consistent with the tree, Cargo workspace narrowed to the nine open
+#    crates, dependency policy identical to this repository.
+# 4. server/ and cli/ in the export: cargo fmt, clippy, tests (--locked).
+# 5. Image built from the export: startup, user 2001, /healthz.
+# 6. trivy: config, source secrets, image vulnerabilities and secrets.
 #
-# Variables facultatives :
-#   PUBLIC_EXPORT_IMAGE       image déjà construite depuis EXPORT_DIR (sinon `docker build`)
-#   VERIFY_PUBLIC_TARGET_DIR  dossier de compilation cargo, hors de l'export
-#   TRIVY_VERSION             version de l'image aquasec/trivy utilisée si `trivy` n'est pas installé
+# Optional variables:
+#   PUBLIC_EXPORT_IMAGE       image already built from EXPORT_DIR (otherwise `docker build`)
+#   VERIFY_PUBLIC_TARGET_DIR  cargo build target directory outside the export
+#   TRIVY_VERSION             aquasec/trivy image version used if `trivy` is not installed
 #
-# Compatible bash 3.2 (macOS).
+# Compatible with bash 3.2 (macOS).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -35,7 +34,7 @@ PUBLIC_WORKFLOWS="$REPO_ROOT/dist/public-repo/.github/workflows"
 ASSEMBLE="$REPO_ROOT/dist/assemble-public.sh"
 
 fail() {
-  echo "verify-public-export: ÉCHEC : $*" >&2
+  echo "verify-public-export: FAIL: $*" >&2
   exit 1
 }
 
@@ -48,12 +47,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== 1. Workflows du dépôt public (audit statique) ==="
-[ -f "$PUBLIC_WORKFLOWS/ci.yml" ] || fail "dist/public-repo/.github/workflows/ci.yml absent"
-[ -f "$PUBLIC_WORKFLOWS/publish.yml" ] || fail "dist/public-repo/.github/workflows/publish.yml absent"
-# Aucun Dockerfile sous dist/public-repo : celui du dépôt public vient de dist/Dockerfile.
+echo "=== 1. Public repository workflows (static audit) ==="
+[ -f "$PUBLIC_WORKFLOWS/ci.yml" ] || fail "dist/public-repo/.github/workflows/ci.yml missing"
+[ -f "$PUBLIC_WORKFLOWS/publish.yml" ] || fail "dist/public-repo/.github/workflows/publish.yml missing"
+# No Dockerfile under dist/public-repo: the public repo's Dockerfile comes from dist/Dockerfile.
 if [ -n "$(find "$REPO_ROOT/dist/public-repo" -iname 'Dockerfile*' -print)" ]; then
-  fail "Dockerfile interdit sous dist/public-repo (l'image publique vient de dist/Dockerfile)"
+  fail "Dockerfile forbidden under dist/public-repo (the public image comes from dist/Dockerfile)"
 fi
 
 python3 - "$PUBLIC_WORKFLOWS" "$WORK" <<'PY'
@@ -72,14 +71,14 @@ def parse_yaml(path):
             text=True,
         )
         wf = json.loads(out)
-    # YAML 1.1 lit la clé `on` comme le booléen vrai (clé True en Python, "true" via ruby/JSON).
+    # YAML 1.1 parses the `on` key as boolean true (True in Python, "true" via ruby/JSON).
     for alias in (True, "true"):
         if alias in wf:
             wf["on"] = wf.pop(alias)
     return wf
 
 def die(msg):
-    sys.exit(f"verify-public-export: ÉCHEC : {msg}")
+    sys.exit(f"verify-public-export: FAIL: {msg}")
 
 def triggers(wf):
     on = wf.get("on")
@@ -90,7 +89,7 @@ def triggers(wf):
     return dict(on or {})
 
 def dump(obj):
-    # Texte de tout ce que GitHub exécute ou évalue (les commentaires YAML n'y sont pas).
+    # Text of everything GitHub executes or evaluates (YAML comments are excluded).
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str)
 
 def env_name(job):
@@ -103,234 +102,234 @@ FORBIDDEN_TRIGGERS = ("pull_request_target", "workflow_run")
 files = sorted(glob.glob(f"{root}/*.yml") + glob.glob(f"{root}/*.yaml"))
 workflows = {pathlib.Path(p).name: parse_yaml(p) for p in files}
 if set(workflows) != {"ci.yml", "publish.yml"}:
-    die(f"workflows publics attendus : ci.yml et publish.yml, trouvés : {sorted(workflows)}")
+    die(f"expected public workflows: ci.yml and publish.yml, found: {sorted(workflows)}")
 
 for name, wf in workflows.items():
     text = dump(wf)
     trig = triggers(wf)
     for bad in FORBIDDEN_TRIGGERS:
         if bad in trig or bad in text:
-            die(f"{name} : « {bad} » interdit (déclencheur à privilèges)")
+            die(f"{name}: '{bad}' forbidden (privileged trigger)")
     if wf.get("permissions") != {}:
-        die(f"{name} : `permissions: {{}}` exigé au niveau du workflow")
+        die(f"{name}: `permissions: {{}}` required at workflow level")
     for job_id, job in (wf.get("jobs") or {}).items():
         if "permissions" not in job:
-            die(f"{name}:{job_id} : permissions du job à déclarer explicitement")
+            die(f"{name}:{job_id}: job permissions must be explicitly declared")
         if job.get("uses"):
-            die(f"{name}:{job_id} : workflow réutilisable interdit")
+            die(f"{name}:{job_id}: reusable workflow forbidden")
         if job.get("continue-on-error") not in (None, False):
-            die(f"{name}:{job_id} : continue-on-error interdit")
+            die(f"{name}:{job_id}: continue-on-error forbidden")
         if "self-hosted" in dump(job.get("runs-on")):
-            die(f"{name}:{job_id} : machine auto-hébergée interdite")
+            die(f"{name}:{job_id}: self-hosted runner forbidden")
         for step in job.get("steps") or []:
             uses = str(step.get("uses") or "")
             w = step.get("with") or {}
             if step.get("continue-on-error") not in (None, False):
-                die(f"{name}:{job_id} : étape en continue-on-error")
+                die(f"{name}:{job_id}: step has continue-on-error")
             if uses and not SHA.match(uses):
-                die(f"{name}:{job_id} : action non épinglée par empreinte de 40 caractères : {uses}")
+                die(f"{name}:{job_id}: action not pinned by 40-char SHA: {uses}")
             if uses.startswith("actions/checkout@") and w.get("persist-credentials") is not False:
-                die(f"{name}:{job_id} : actions/checkout sans persist-credentials: false")
+                die(f"{name}:{job_id}: actions/checkout missing persist-credentials: false")
 
-# --- ci.yml : tourne sur du code non relu, ne détient rien. ---
+# --- ci.yml: runs on unreviewed code, holds nothing. ---
 ci = workflows["ci.yml"]
 trig = triggers(ci)
 if set(trig) != {"pull_request", "push"}:
-    die(f"ci.yml : déclencheurs attendus pull_request et push, trouvés {sorted(trig)}")
+    die(f"ci.yml: expected triggers pull_request and push, found {sorted(trig)}")
 if (trig.get("push") or {}).get("branches") != ["main"]:
-    die("ci.yml : push limité à la branche main")
+    die("ci.yml: push restricted to branch main")
 ci_text = dump(ci)
 if "secrets." in ci_text or "secrets[" in ci_text:
-    die("ci.yml : aucune référence à `secrets.` n'est permise")
+    die("ci.yml: no reference to `secrets.` is allowed")
 for needle in ("github.token", "GITHUB_TOKEN", "id-token"):
     if needle in ci_text:
-        die(f"ci.yml : « {needle} » interdit")
+        die(f"ci.yml: '{needle}' forbidden")
 for job_id in ("manifest", "server", "cli", "security-rust", "security-config", "docker-build-and-scan"):
     if job_id not in ci["jobs"]:
-        die(f"ci.yml : job {job_id} absent")
+        die(f"ci.yml: job {job_id} missing")
 for job_id, job in ci["jobs"].items():
     if "environment" in job:
-        die(f"ci.yml:{job_id} : `environment:` interdit")
+        die(f"ci.yml:{job_id}: `environment:` forbidden")
     if job.get("permissions") not in ({}, {"contents": "read"}):
-        die(f"ci.yml:{job_id} : permissions limitées à contents: read")
+        die(f"ci.yml:{job_id}: permissions restricted to contents: read")
     for step in job.get("steps") or []:
         if str(step.get("uses") or "").startswith("docker/build-push-action@"):
             if (step.get("with") or {}).get("push") is not False:
-                die(f"ci.yml:{job_id} : la construction Docker doit rester en push: false")
+                die(f"ci.yml:{job_id}: Docker build must keep push: false")
 ci_runs = " ".join(str(s.get("run") or "") for j in ci["jobs"].values() for s in j.get("steps") or [])
 for needle in ("cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings", "cargo test --locked",
                "cargo audit", "cargo deny", "trivy config", "trivy fs --scanners secret",
                "trivy image --exit-code 1", "actionlint", "zizmor --offline"):
     if needle not in ci_runs:
-        die(f"ci.yml : contrôle « {needle} » absent")
+        die(f"ci.yml: check '{needle}' missing")
 
-# --- publish.yml : détient des droits, ne tourne jamais sur une PR. ---
+# --- publish.yml: holds write permissions, never runs on a PR. ---
 pub = workflows["publish.yml"]
 trig = triggers(pub)
 if set(trig) != {"push", "workflow_dispatch"}:
-    die(f"publish.yml : déclencheurs attendus push et workflow_dispatch, trouvés {sorted(trig)}")
+    die(f"publish.yml: expected triggers push and workflow_dispatch, found {sorted(trig)}")
 push = trig.get("push") or {}
 if push.get("branches") != ["main"] or push.get("tags") != ["v*.*.*"]:
-    die("publish.yml : push limité à branches [main] et tags ['v*.*.*']")
+    die("publish.yml: push restricted to branches [main] and tags ['v*.*.*']")
 if set(push) - {"branches", "tags"}:
-    die("publish.yml : filtre de push inattendu")
+    die("publish.yml: unexpected push filter")
 if "pull_request" in dump(pub):
-    die("publish.yml : « pull_request » interdit")
+    die("publish.yml: 'pull_request' forbidden")
 jobs = pub["jobs"]
 if list(jobs) != ["verify", "publish", "verify-published"]:
-    die(f"publish.yml : jobs attendus verify, publish, verify-published ; trouvés {list(jobs)}")
+    die(f"publish.yml: expected jobs verify, publish, verify-published; found {list(jobs)}")
 GUARDS = ("github.repository == 'gitfacet/gitfacet-server' &&", "github.ref == 'refs/heads/main'",
           "startsWith(github.ref, 'refs/tags/v')")
 for job_id, job in jobs.items():
     cond = " ".join(str(job.get("if") or "").split())
     for g in GUARDS:
         if g not in cond:
-            die(f"publish.yml:{job_id} : garde « {g} » absente de la condition du job")
+            die(f"publish.yml:{job_id}: guard '{g}' missing from job condition")
     if "||" in cond.replace("github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')", ""):
-        die(f"publish.yml:{job_id} : la condition du job élargit la garde main / étiquette v")
+        die(f"publish.yml:{job_id}: job condition widens the main / v-tag guard")
     secrets_used = set(re.findall(r"secrets\.([A-Za-z0-9_]+)", dump(job)))
     if "secrets[" in dump(job) or "toJSON(secrets" in dump(job).replace(" ", ""):
-        die(f"publish.yml:{job_id} : accès indirect aux secrets interdit")
+        die(f"publish.yml:{job_id}: indirect access to secrets forbidden")
     if job_id == "publish":
         if secrets_used != {"DOCKERHUB_TOKEN"}:
-            die(f"publish.yml:publish : seul secrets.DOCKERHUB_TOKEN est permis, trouvés {sorted(secrets_used)}")
+            die(f"publish.yml:publish: only secrets.DOCKERHUB_TOKEN is allowed, found {sorted(secrets_used)}")
     else:
         if secrets_used:
-            die(f"publish.yml:{job_id} : aucun secret permis, trouvés {sorted(secrets_used)}")
+            die(f"publish.yml:{job_id}: no secrets allowed, found {sorted(secrets_used)}")
         if "environment" in job:
-            die(f"publish.yml:{job_id} : `environment:` réservé au job publish")
+            die(f"publish.yml:{job_id}: `environment:` reserved for the publish job")
         if "github.token" in dump(job) or "GITHUB_TOKEN" in dump(job):
-            die(f"publish.yml:{job_id} : jeton du workflow interdit hors du job publish")
+            die(f"publish.yml:{job_id}: workflow token forbidden outside the publish job")
 
 verify, publish, published = jobs["verify"], jobs["publish"], jobs["verify-published"]
 if verify.get("permissions") != {"contents": "read"}:
-    die("publish.yml:verify : permissions attendues contents: read")
+    die("publish.yml:verify: expected permissions contents: read")
 if "needs" in verify:
-    die("publish.yml:verify : ne dépend d'aucun job")
+    die("publish.yml:verify: must not depend on any job")
 verify_runs = " ".join(str(s.get("run") or "") for s in verify.get("steps") or [])
 for needle in ("cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings", "cargo test --locked",
                "trivy config", "trivy fs --scanners secret", "zizmor --offline", "merge-base --is-ancestor"):
     if needle not in verify_runs:
-        die(f"publish.yml:verify : contrôle « {needle} » absent")
+        die(f"publish.yml:verify: check '{needle}' missing")
 
 if publish.get("needs") not in ("verify", ["verify"]):
-    die("publish.yml:publish : needs: [verify] exigé")
+    die("publish.yml:publish: needs: [verify] required")
 if env_name(publish) != "release":
-    die("publish.yml:publish : environment: release exigé")
+    die("publish.yml:publish: environment: release required")
 if publish.get("permissions") != {"contents": "read", "packages": "write", "id-token": "write", "attestations": "write"}:
-    die("publish.yml:publish : permissions attendues contents: read, packages: write, id-token: write, attestations: write")
+    die("publish.yml:publish: expected permissions contents: read, packages: write, id-token: write, attestations: write")
 pub_uses = [str(s.get("uses") or "") for s in publish.get("steps") or []]
 if not any(u.startswith("actions/attest-build-provenance@") for u in pub_uses):
-    die("publish.yml:publish : actions/attest-build-provenance absent")
+    die("publish.yml:publish: actions/attest-build-provenance missing")
 builds = [s for s in publish["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action@")]
 if len(builds) != 1:
-    die("publish.yml:publish : une seule construction docker/build-push-action attendue")
+    die("publish.yml:publish: expected exactly one docker/build-push-action step")
 bw = builds[0].get("with") or {}
 if bw.get("push") is not True:
-    die("publish.yml:publish : push: true attendu")
+    die("publish.yml:publish: expected push: true")
 platforms = {p.strip() for p in str(bw.get("platforms") or "").split(",")}
 if platforms != {"linux/amd64", "linux/arm64"}:
-    die("publish.yml:publish : plateformes attendues linux/amd64,linux/arm64")
+    die("publish.yml:publish: expected platforms linux/amd64,linux/arm64")
 if "cache-from" in bw or "cache-to" in bw or bw.get("no-cache") is not True:
-    die("publish.yml:publish : construction publiée sans cache exigée (no-cache: true, ni cache-from ni cache-to)")
+    die("publish.yml:publish: cacheless published build required (no-cache: true, neither cache-from nor cache-to)")
 if any("cache" in u.split("@")[0].lower() for u in pub_uses):
-    die("publish.yml:publish : aucune action de cache dans le job de publication")
+    die("publish.yml:publish: no cache action allowed in publish job")
 logins = [s for s in publish["steps"] if str(s.get("uses") or "").startswith("docker/login-action@")]
 if len(logins) != 2:
-    die("publish.yml:publish : deux connexions attendues (GHCR, Docker Hub)")
+    die("publish.yml:publish: expected two logins (GHCR, Docker Hub)")
 for s in logins:
     w = s.get("with") or {}
     if w.get("logout") is not True:
-        die("publish.yml:publish : docker/login-action sans logout: true")
+        die("publish.yml:publish: docker/login-action missing logout: true")
     if "secrets.DOCKERHUB_TOKEN" in str(w.get("password")) and not s.get("if"):
-        die("publish.yml:publish : la connexion Docker Hub doit être conditionnelle")
+        die("publish.yml:publish: Docker Hub login must be conditional")
 labels = dump(publish)
 for needle in ("org.opencontainers.image.revision", "org.opencontainers.image.source", "ghcr.io"):
     if needle not in labels:
-        die(f"publish.yml:publish : « {needle} » absent")
+        die(f"publish.yml:publish: '{needle}' missing")
 
 if published.get("needs") not in ("publish", ["publish"]):
-    die("publish.yml:verify-published : needs: [publish] exigé")
+    die("publish.yml:verify-published: needs: [publish] required")
 if published.get("permissions") != {}:
-    die("publish.yml:verify-published : permissions: {} exigé")
+    die("publish.yml:verify-published: permissions: {} required")
 pub_runs = " ".join(str(s.get("run") or "") for s in published.get("steps") or [])
 for needle in ("docker pull", "@$DIGEST", "2001", "/healthz", "docker.io/"):
     if needle not in pub_runs:
-        die(f"publish.yml:verify-published : contrôle « {needle} » absent")
+        die(f"publish.yml:verify-published: check '{needle}' missing")
 if any(str(s.get("uses") or "").startswith("docker/login-action@") for s in published.get("steps") or []):
-    die("publish.yml:verify-published : aucune connexion à un registre (tirage anonyme)")
+    die("publish.yml:verify-published: no registry login allowed (anonymous pull)")
 
-# Contrôle du manifeste : même étape dans ci.yml (job manifest) et publish.yml (job verify).
-# Son script est extrait pour être rejoué sur l'export (section 3) : il doit calculer la même
-# empreinte que dist/assemble-public.sh.
-MANIFEST_STEP = "Manifeste — empreinte de l'arbre"
+# Manifest check: same step in ci.yml (manifest job) and publish.yml (verify job).
+# Its script is extracted and replayed against the export (section 3): it must compute the same
+# hash as dist/assemble-public.sh.
+MANIFEST_STEP = "Manifest — tree hash"
 def manifest_script(job, where):
     steps = [s for s in job.get("steps") or [] if s.get("name") == MANIFEST_STEP]
     if len(steps) != 1 or not steps[0].get("run"):
-        die(f"{where} : étape « {MANIFEST_STEP} » absente")
+        die(f"{where}: step '{MANIFEST_STEP}' missing")
     if steps[0].get("if") is not None:
-        die(f"{where} : l'étape « {MANIFEST_STEP} » ne doit pas être conditionnelle")
+        die(f"{where}: step '{MANIFEST_STEP}' must not be conditional")
     return steps[0]["run"]
 ci_manifest = manifest_script(ci["jobs"]["manifest"], "ci.yml:manifest")
 if manifest_script(verify, "publish.yml:verify") != ci_manifest:
-    die("le contrôle du manifeste diffère entre ci.yml et publish.yml")
+    die("manifest check differs between ci.yml and publish.yml")
 pathlib.Path(work, "manifest-check.sh").write_text(ci_manifest, encoding="utf-8")
 
-print("Workflows publics conformes :", ", ".join(sorted(workflows)))
+print("Public workflows compliant:", ", ".join(sorted(workflows)))
 PY
 
 if command -v actionlint >/dev/null 2>&1; then
   actionlint "$PUBLIC_WORKFLOWS"/*.yml
 else
-  echo "actionlint absent : contrôle sauté"
+  echo "actionlint not installed: check skipped"
 fi
 if command -v zizmor >/dev/null 2>&1; then
   zizmor --offline "$PUBLIC_WORKFLOWS"
 else
-  echo "zizmor absent : contrôle sauté"
+  echo "zizmor not installed: check skipped"
 fi
 
-echo "=== 2. Rien de privé dans l'export ==="
+echo "=== 2. Nothing private in the export ==="
 for forbidden in \
   .github .git web infra docs openspec site dist \
   server/crates/saas server/modules/tenant-saas server/modules/josh-pool \
   server/target cli/target
 do
-  [ ! -e "$EXPORT_DIR/$forbidden" ] || fail "chemin interdit dans l'export : $forbidden"
+  [ ! -e "$EXPORT_DIR/$forbidden" ] || fail "forbidden path in export: $forbidden"
 done
 stray=$(find "$EXPORT_DIR" \( -name '*.local.env' -o -name '.env' -o -name '.env.*' -o -name 'hosts.json' \
   -o -name '*.tfstate' -o -name '*.tfvars' -o -name 'target' -o -name 'node_modules' \) -print)
-[ -z "$stray" ] || fail "fichier ou dossier interdit dans l'export : $stray"
+[ -z "$stray" ] || fail "forbidden file or directory in export: $stray"
 special=$(find "$EXPORT_DIR" ! -type f ! -type d -print)
-[ -z "$special" ] || fail "lien ou fichier spécial dans l'export : $special"
-# Clés : seules les clés d'essai des tests unitaires, à leur place connue.
+[ -z "$special" ] || fail "symlink or special file in export: $special"
+# Keys: only unit-test fixture keys at their known location.
 pems=$(find "$EXPORT_DIR" -name '*.pem' ! -path "$EXPORT_DIR/server/modules/identity-oidc/tests/fixtures/*" -print)
-[ -z "$pems" ] || fail "clé hors des fichiers d'essai : $pems"
+[ -z "$pems" ] || fail "key outside test fixtures: $pems"
 keys=$(find "$EXPORT_DIR" \( -name '*.key' -o -name '*.p12' -o -name '*.pfx' -o -name 'id_rsa*' -o -name 'id_ed25519*' \) -print)
-[ -z "$keys" ] || fail "fichier de clé dans l'export : $keys"
+[ -z "$keys" ] || fail "key file in export: $keys"
 
-# Motifs interdits dans le contenu (expressions régulières étendues). Les jetons sont cherchés
-# par leur forme réelle (préfixe + longueur), pas par leur seul préfixe.
+# Forbidden content patterns (extended regular expressions). Tokens are matched by their actual
+# shape (prefix + length), not prefix alone.
 scan_forbidden() {
   local label="$1" pattern="$2" hits
   hits=$(grep -rnE -- "$pattern" "$EXPORT_DIR" 2>/dev/null | cut -c1-240 | head -20 || true)
   if [ -n "$hits" ]; then
     printf '%s\n' "$hits" >&2
-    fail "contenu interdit dans l'export ($label)"
+    fail "forbidden content in export ($label)"
   fi
 }
-scan_forbidden "module ou paquet privé" 'tenant[-_]saas|josh[-_]pool|crates/saas|gitfacet[-_]saas'
-scan_forbidden "symbole privé" 'ClerkSaasResolver|JoshPool'
-scan_forbidden "nom de secret privé" 'INTERNAL_API_SECRET|RAILWAY_API_TOKEN|GODADDY_API_TOKEN|CLOUDFLARE_API_TOKEN|CLERK_SECRET_KEY'
-scan_forbidden "identifiant d'infrastructure privée" 'glorious-leech|0bd3c23c-5f19-401e-9671-801c378e8e30'
-scan_forbidden "dépôt ou compte privé" 'eltonio450|git-acl-cd-e2e|gitfacet/gitfacet([^a-zA-Z0-9_-]|$)'
-scan_forbidden "renvoi vers un dossier privé" '(^|[^[:alnum:]_.-])(web|infra|openspec)/|docs/(security|design)/|\.github'
-scan_forbidden "jeton GitHub" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
-scan_forbidden "clé secrète sk_test_ / sk_live_" 'sk_(test|live)_[A-Za-z0-9]{8,}'
-echo "Aucun chemin, paquet, symbole, secret ni jeton privé dans l'export"
+scan_forbidden "private module or crate" 'tenant[-_]saas|josh[-_]pool|crates/saas|gitfacet[-_]saas'
+scan_forbidden "private symbol" 'ClerkSaasResolver|JoshPool'
+scan_forbidden "private secret name" 'INTERNAL_API_SECRET|RAILWAY_API_TOKEN|GODADDY_API_TOKEN|CLOUDFLARE_API_TOKEN|CLERK_SECRET_KEY'
+scan_forbidden "private infrastructure ID" 'glorious-leech|0bd3c23c-5f19-401e-9671-801c378e8e30'
+scan_forbidden "private repo or account" 'eltonio450|git-acl-cd-e2e|gitfacet/gitfacet([^a-zA-Z0-9_-]|$)'
+scan_forbidden "reference to private directory" '(^|[^[:alnum:]_.-])(web|infra|openspec)/|docs/(security|design)/|\.github'
+scan_forbidden "GitHub token" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
+scan_forbidden "secret key sk_test_ / sk_live_" 'sk_(test|live)_[A-Za-z0-9]{8,}'
+echo "No private paths, crates, symbols, secrets, or tokens in export"
 
-echo "=== 3. Manifeste, espace de travail Cargo, politique des dépendances ==="
-[ -f "$EXPORT_DIR/PUBLIC_MANIFEST.json" ] || fail "PUBLIC_MANIFEST.json absent"
+echo "=== 3. Manifest, Cargo workspace, dependency policy ==="
+[ -f "$EXPORT_DIR/PUBLIC_MANIFEST.json" ] || fail "PUBLIC_MANIFEST.json missing"
 tree_before=$("$ASSEMBLE" --tree-hash "$EXPORT_DIR")
 python3 - "$EXPORT_DIR" "$tree_before" "$REPO_ROOT" <<'PY'
 import json, pathlib, re, sys
@@ -338,19 +337,19 @@ import json, pathlib, re, sys
 export, tree, repo_root = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
 
 def die(msg):
-    sys.exit(f"verify-public-export: ÉCHEC : {msg}")
+    sys.exit(f"verify-public-export: FAIL: {msg}")
 
 m = json.loads((export / "PUBLIC_MANIFEST.json").read_text(encoding="utf-8"))
 if set(m) != {"schema_version", "repository", "source_commit", "oss_tree_sha256", "versions"}:
-    die(f"PUBLIC_MANIFEST.json : champs inattendus {sorted(m)}")
+    die(f"PUBLIC_MANIFEST.json: unexpected fields {sorted(m)}")
 if m["schema_version"] != 1:
-    die("PUBLIC_MANIFEST.json : schema_version doit valoir 1")
+    die("PUBLIC_MANIFEST.json: schema_version must be 1")
 if m["repository"] != "gitfacet/gitfacet-server":
-    die("PUBLIC_MANIFEST.json : repository doit valoir gitfacet/gitfacet-server")
+    die("PUBLIC_MANIFEST.json: repository must be gitfacet/gitfacet-server")
 if not re.fullmatch(r"[0-9a-f]{40}|unknown", m["source_commit"]):
-    die("PUBLIC_MANIFEST.json : source_commit doit être une empreinte de commit")
+    die("PUBLIC_MANIFEST.json: source_commit must be a commit hash")
 if m["oss_tree_sha256"] != tree:
-    die(f"PUBLIC_MANIFEST.json : oss_tree_sha256 ne correspond pas à l'arbre ({tree} calculé)")
+    die(f"PUBLIC_MANIFEST.json: oss_tree_sha256 does not match tree (computed {tree})")
 versions = {}
 for line in (export / "versions.env").read_text(encoding="utf-8").splitlines():
     line = line.strip()
@@ -358,7 +357,7 @@ for line in (export / "versions.env").read_text(encoding="utf-8").splitlines():
         k, _, v = line.partition("=")
         versions[k] = v
 if m["versions"] != versions or not versions:
-    die("PUBLIC_MANIFEST.json : versions différentes de versions.env")
+    die("PUBLIC_MANIFEST.json: versions differ from versions.env")
 
 expected = {
     "crates/acl", "crates/core", "crates/gateway",
@@ -369,10 +368,10 @@ cargo = (export / "server/Cargo.toml").read_text(encoding="utf-8")
 mm = re.search(r"(?m)^members = \[(.*)\]$", cargo)
 members = set(re.findall(r'"([^"]+)"', mm.group(1))) if mm else set()
 if members != expected:
-    die(f"server/Cargo.toml : membres inattendus {sorted(members ^ expected)}")
+    die(f"server/Cargo.toml: unexpected members {sorted(members ^ expected)}")
 present = {str(p.parent.relative_to(export / "server")) for p in (export / "server").glob("*/*/Cargo.toml")}
 if present != expected:
-    die(f"server/ : paquets présents différents de la liste libre {sorted(present ^ expected)}")
+    die(f"server/: crates present differ from open-source list {sorted(present ^ expected)}")
 lock = (export / "server/Cargo.lock").read_text(encoding="utf-8")
 local = set(re.findall(r'(?m)^\[\[package\]\]\nname = "([^"]+)"\nversion = "[^"]+"\n(?!source = )', lock))
 names = set()
@@ -380,27 +379,27 @@ for member in expected:
     t = (export / "server" / member / "Cargo.toml").read_text(encoding="utf-8")
     names.add(re.search(r'(?ms)^\[package\]\s.*?^name\s*=\s*"([^"]+)"', t).group(1))
 if local != names:
-    die(f"server/Cargo.lock : paquets locaux inattendus {sorted(local ^ names)}")
+    die(f"server/Cargo.lock: unexpected local packages {sorted(local ^ names)}")
 
 def rules(path):
     return [l.strip() for l in path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.strip().startswith("#")]
 if rules(export / "deny.toml") != rules(repo_root / "deny.toml"):
-    die("deny.toml de l'export : règles différentes de deny.toml à la racine de ce dépôt (mettre dist/public-repo/deny.toml à jour)")
+    die("export deny.toml: rules differ from root deny.toml (update dist/public-repo/deny.toml)")
 
 lic = (export / "LICENSE").read_text(encoding="utf-8")
 if "MIT License" not in lic or "GitFacet contributors" not in lic:
-    die("LICENSE : licence MIT au nom de « GitFacet contributors » attendue")
-print("Manifeste cohérent, oss_tree_sha256 =", tree)
+    die("LICENSE: expected MIT license for 'GitFacet contributors'")
+print("Manifest consistent, oss_tree_sha256 =", tree)
 PY
-# Le contrôle « manifeste » des workflows publics accepte cet export (même calcul d'empreinte).
-(cd "$EXPORT_DIR" && bash "$WORK/manifest-check.sh") || fail "le contrôle du manifeste des workflows publics refuse l'export"
-[ -x "$EXPORT_DIR/entrypoint.sh" ] || fail "entrypoint.sh doit être exécutable"
+# The manifest check from the public workflows accepts this export (identical hash computation).
+(cd "$EXPORT_DIR" && bash "$WORK/manifest-check.sh") || fail "public workflow manifest check rejected the export"
+[ -x "$EXPORT_DIR/entrypoint.sh" ] || fail "entrypoint.sh must be executable"
 sh -n "$EXPORT_DIR/entrypoint.sh"
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -s sh "$EXPORT_DIR/entrypoint.sh"
 fi
 
-echo "=== 4. Rust : server/ et cli/ de l'export (fmt, clippy, tests, --locked) ==="
+echo "=== 4. Rust: export server/ and cli/ (fmt, clippy, tests, --locked) ==="
 TARGET_ROOT="${VERIFY_PUBLIC_TARGET_DIR:-${TMPDIR:-/tmp}/gitfacet-public-verify-target}"
 for crate_dir in server cli; do
   echo "--- $crate_dir"
@@ -413,12 +412,12 @@ for crate_dir in server cli; do
   )
 done
 
-echo "=== 5. Image construite depuis l'export : démarrage, utilisateur 2001, /healthz ==="
+echo "=== 5. Image built from export: startup, user 2001, /healthz ==="
 if docker compose version >/dev/null 2>&1; then
   docker compose -f "$EXPORT_DIR/docker-compose.yml" config -q
   docker compose -f "$EXPORT_DIR/docker-compose.yml" --profile compose config -q
 else
-  echo "docker compose absent : validation de docker-compose.yml sautée"
+  echo "docker compose not installed: skipping docker-compose.yml validation"
 fi
 IMG="${PUBLIC_EXPORT_IMAGE:-}"
 if [ -z "$IMG" ]; then
@@ -426,11 +425,11 @@ if [ -z "$IMG" ]; then
   docker build -t "$IMG" "$EXPORT_DIR"
 fi
 if out=$(docker run --rm -e IDENTITY_PROVIDER=dev "$IMG" 2>&1); then
-  fail "l'image a démarré sans dépôt configuré"
+  fail "image started without a configured repository"
 fi
-printf '%s\n' "$out" | grep -Eq 'GITACL_REPO.*est obligatoire' || { echo "$out"; fail "refus sans dépôt : message inattendu"; }
+printf '%s\n' "$out" | grep -Eq 'GITACL_REPO.*(is required|est obligatoire)' || { echo "$out"; fail "missing-repo rejection: unexpected message"; }
 user=$(docker inspect --format '{{.Config.User}}' "$IMG")
-[ "$user" = "2001:2001" ] || fail "utilisateur de l'image : « $user » (2001:2001 attendu)"
+[ "$user" = "2001:2001" ] || fail "image user: '$user' (expected 2001:2001)"
 docker run -d --name "$SMOKE_NAME" -p 127.0.0.1::19090 \
   -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
   -e GITHUB_REPO=https://github.com/test/repo -e PORT=19090 \
@@ -445,16 +444,16 @@ done
 uid=$(docker exec "$SMOKE_NAME" id -u || true)
 if [ "$code" != 200 ] || [ "$uid" != 2001 ]; then
   docker logs "$SMOKE_NAME" >&2 || true
-  fail "démarrage : /healthz=$code, UID=$uid (200 et 2001 attendus)"
+  fail "startup: /healthz=$code, UID=$uid (expected 200 and 2001)"
 fi
 docker rm -f "$SMOKE_NAME" >/dev/null
-echo "Image $IMG : refus sans dépôt, utilisateur 2001:2001, UID 2001, /healthz=200"
+echo "Image $IMG: missing-repo rejection, user 2001:2001, UID 2001, /healthz=200"
 
-echo "=== 6. trivy : configuration, secrets des sources, image ==="
+echo "=== 6. trivy: config, source secrets, image ==="
 TRIVY_DOCKER_IMAGE="aquasec/trivy:${TRIVY_VERSION:-0.76.2}"
-# trivy installé : lancé tel quel. Sinon : image officielle, l'export étant copié dans le
-# conteneur (docker cp), ce qui marche aussi quand Docker ne voit pas le dossier de l'hôte.
-# Dans les arguments, @ROOT@ désigne l'export.
+# If trivy is installed, run it directly. Otherwise use the official image, copying the export into
+# the container (docker cp), which also works when Docker cannot see host directories.
+# In arguments, @ROOT@ refers to the export directory.
 run_trivy() {
   local args=() a
   if command -v trivy >/dev/null 2>&1; then
@@ -485,9 +484,9 @@ fi
 run_trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --ignorefile @ROOT@/.trivyignore "${image_ref[@]}"
 run_trivy image --scanners secret --exit-code 1 "${image_ref[@]}"
 
-# Les contrôles n'ont rien écrit dans l'export.
+# Checks must not have written anything into the export.
 tree_after=$("$ASSEMBLE" --tree-hash "$EXPORT_DIR")
-[ "$tree_before" = "$tree_after" ] || fail "l'export a été modifié pendant les contrôles"
-[ ! -e "$EXPORT_DIR/server/target" ] && [ ! -e "$EXPORT_DIR/cli/target" ] || fail "dossier target créé dans l'export"
+[ "$tree_before" = "$tree_after" ] || fail "export was modified during checks"
+[ ! -e "$EXPORT_DIR/server/target" ] && [ ! -e "$EXPORT_DIR/cli/target" ] || fail "target directory created in export"
 
 echo "verify-public-export: OK ($EXPORT_DIR, oss_tree_sha256=$tree_after)"

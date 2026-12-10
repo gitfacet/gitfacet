@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Test de santé de la landing déployée (site/, nginx) :
-#   1. <URL>/healthz répond 200 (réessais : SMOKE_RETRIES fois, SMOKE_SLEEP secondes d'écart) ;
-#   2. <URL>/ répond 200, avec les en-têtes Content-Security-Policy et X-Frame-Options: DENY,
-#      et contient « GitFacet » et « Coding agent as company brain » ;
-#   3. chaque fichier /_astro/… cité par la page (href= ou src=) répond 200 ;
+# Health smoke test for the deployed landing page (site/, nginx):
+#   1. <URL>/healthz responds 200 (retries: SMOKE_RETRIES times, SMOKE_SLEEP seconds apart);
+#   2. <URL>/ responds 200, with Content-Security-Policy and X-Frame-Options: DENY headers,
+#      and contains "GitFacet" and "Coding agent as company brain";
+#   3. every /_astro/… asset referenced by the page (href= or src=) responds 200;
 #   4. www redirect: <SITE_REDIRECT_FROM>/ and <SITE_REDIRECT_FROM>/healthz?smoke=1 answer 301 with
 #      Location <URL>/ and <URL>/healthz?smoke=1 (path and query string kept), without following it.
 #      SITE_REDIRECT_FROM defaults to https://www.gitfacet.com when URL is the production
 #      https://gitfacet.com, and is disabled otherwise (local or non-production URL). Set it to
 #      another origin to check that one, or to an empty value to skip the check.
-# Usage : bash tests/e2e/smoke-site.sh [URL]   (défaut https://gitfacet.com)
-# Compatible bash 3.2 (macOS) : ni mapfile, ni tableau associatif, ni ${var,,}.
+# Usage: bash tests/e2e/smoke-site.sh [URL]   (default https://gitfacet.com)
+# Compatible with bash 3.2 (macOS): no mapfile, no associative arrays, no ${var,,}.
 set -euo pipefail
 
 base=${1:-https://gitfacet.com}
@@ -30,11 +30,11 @@ trap 'rm -rf "$work"' EXIT
 failures=0
 ok() { echo "OK     $*"; }
 ko() {
-  echo "ÉCHEC  $*" >&2
+  echo "FAIL   $*" >&2
   failures=$((failures + 1))
 }
 
-# <url> -> code HTTP (000 si injoignable) ; corps dans $work/body, en-têtes dans $work/headers.
+# <url> -> HTTP status code (000 if unreachable); body in $work/body, headers in $work/headers.
 fetch() {
   local c
   : >"$work/body"
@@ -43,58 +43,58 @@ fetch() {
   echo "${c:-000}"
 }
 
-# 1. /healthz, avec réessais (déploiement encore en cours).
+# 1. /healthz, with retries (deployment may still be rolling out).
 code=000
 i=1
 while [ "$i" -le "$retries" ]; do
   code=$(fetch "$base/healthz")
   [ "$code" = 200 ] && break
-  echo "attente de $base/healthz (essai $i/$retries, code $code)"
+  echo "waiting for $base/healthz (attempt $i/$retries, status $code)"
   i=$((i + 1))
   [ "$i" -le "$retries" ] && sleep "$pause"
 done
 if [ "$code" != 200 ]; then
-  echo "ÉCHEC  $base/healthz : code $code après $retries essais" >&2
+  echo "FAIL   $base/healthz: status $code after $retries attempts" >&2
   exit 1
 fi
-ok "/healthz : 200"
+ok "/healthz: 200"
 
-# 2. Page d'accueil.
+# 2. Landing page.
 code=$(fetch "$base/")
-if [ "$code" = 200 ]; then ok "/ : 200"; else ko "/ : code $code"; fi
+if [ "$code" = 200 ]; then ok "/: 200"; else ko "/: status $code"; fi
 cp "$work/body" "$work/index.html"
 
 if grep -qi '^content-security-policy:' "$work/headers"; then
-  ok "en-tête Content-Security-Policy présent"
+  ok "header Content-Security-Policy present"
 else
-  ko "en-tête Content-Security-Policy absent"
+  ko "header Content-Security-Policy missing"
 fi
 if grep -Eqi '^x-frame-options:[[:space:]]*deny[[:space:]]*$' "$work/headers"; then
-  ok "en-tête X-Frame-Options: DENY présent"
+  ok "header X-Frame-Options: DENY present"
 else
-  ko "en-tête X-Frame-Options: DENY absent"
+  ko "header X-Frame-Options: DENY missing"
 fi
 for needle in 'GitFacet' 'Coding agent as company brain'; do
   if grep -Fq "$needle" "$work/index.html"; then
-    ok "page : « $needle » présent"
+    ok "page: '$needle' present"
   else
-    ko "page : « $needle » absent"
+    ko "page: '$needle' missing"
   fi
 done
 
-# 3. Fichiers /_astro/ cités par la page.
+# 3. /_astro/ assets referenced by the page.
 grep -Eo '(href|src)=["'\'']?/_astro/[^"'\'' >]+' "$work/index.html" |
   sed -E 's/^(href|src)=["'\'']?//' | sort -u >"$work/assets" || true
 if [ ! -s "$work/assets" ]; then
-  ko "aucun fichier /_astro/ référencé par la page"
+  ko "no /_astro/ asset referenced by the page"
 fi
 while IFS= read -r asset; do
   [ -n "$asset" ] || continue
   code=$(fetch "$base$asset")
-  if [ "$code" = 200 ]; then ok "$asset : 200"; else ko "$asset : code $code"; fi
+  if [ "$code" = 200 ]; then ok "$asset: 200"; else ko "$asset: status $code"; fi
 done <"$work/assets"
 
-# 4. Redirection www -> canonical address (never followed: the answer itself is checked).
+# 4. www redirect -> canonical address (never followed: the response itself is checked).
 # <url> -> HTTP code; Location header (CR removed) in $work/location.
 fetch_no_follow() {
   local c
@@ -108,17 +108,17 @@ if [ -n "$redirect_from" ]; then
     code=$(fetch_no_follow "$redirect_from$suffix")
     location=$(cat "$work/location")
     if [ "$code" = 301 ] && [ "$location" = "$base$suffix" ]; then
-      ok "$redirect_from$suffix : 301 -> $location"
+      ok "$redirect_from$suffix: 301 -> $location"
     else
-      ko "$redirect_from$suffix : code $code, Location « $location » (attendu 301 -> $base$suffix)"
+      ko "$redirect_from$suffix: status $code, Location '$location' (expected 301 -> $base$suffix)"
     fi
   done
 else
-  echo "SAUTÉ  redirection www (SITE_REDIRECT_FROM vide ou URL hors production)"
+  echo "SKIP   www redirect (SITE_REDIRECT_FROM empty or non-production URL)"
 fi
 
 if [ "$failures" -gt 0 ]; then
-  echo "smoke-site : $failures échec(s) sur $base" >&2
+  echo "smoke-site: $failures failure(s) on $base" >&2
   exit 1
 fi
-echo "smoke-site : tout est OK sur $base"
+echo "smoke-site: all OK on $base"

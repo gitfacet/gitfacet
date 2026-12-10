@@ -7,8 +7,8 @@ resource "clerk_application_settings" "this" {
   enable_organizations = true
 }
 
-# Client OAuth public de la CLI gfct. Le fournisseur n'envoie ni redirect_uris ni
-# pkce_required : terraform_data.gfct_pkce les complète par l'API Clerk.
+# Public OAuth client for the gfct CLI. The provider sets neither redirect_uris nor
+# pkce_required: terraform_data.gfct_pkce completes them via the Clerk API.
 resource "clerk_oauth_application" "gfct" {
   name                   = "gfct-${var.env_name}"
   callback_url           = local.cli_redirect_uri
@@ -16,7 +16,7 @@ resource "clerk_oauth_application" "gfct" {
   public                 = true
   consent_screen_enabled = false
   lifecycle {
-    # Clerk réordonne la liste des portées.
+    # Clerk reorders the scopes list.
     ignore_changes = [scopes]
   }
 }
@@ -24,8 +24,8 @@ resource "clerk_oauth_application" "gfct" {
 resource "terraform_data" "gfct_pkce" {
   triggers_replace = [clerk_oauth_application.gfct.id, local.cli_redirect_uri]
   provisioner "local-exec" {
-    # CLERK_API_KEY est lue dans l'environnement du processus tofu : elle n'apparaît ni dans la
-    # configuration ni dans l'état.
+    # CLERK_API_KEY is read from the tofu process environment: it appears neither in
+    # configuration nor in state.
     command = "${path.module}/../../scripts/clerk-oauth-app-ensure.sh"
     environment = {
       OAUTH_APPLICATION_ID = clerk_oauth_application.gfct.id

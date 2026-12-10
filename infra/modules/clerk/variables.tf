@@ -1,27 +1,27 @@
 variable "env_name" {
-  description = "Nom court de l'environnement (oss-demo, staging, production)."
+  description = "Short environment name (oss-demo, staging, production)."
   type        = string
 }
 
 variable "gateway_public_url" {
-  description = "Adresse publique de la passerelle : audience (aud) du modèle de jeton Git."
+  description = "Public URL of the gateway: audience (aud) of the Git JWT template."
   type        = string
 }
 
 variable "manage_instance_settings" {
-  description = "Active les organisations sur l'instance. Une seule racine par instance Clerk."
+  description = "Enable organizations on the instance. Only one root per Clerk instance."
   type        = bool
   default     = false
 }
 
 variable "jwt_template_name" {
-  description = "Nom du modèle de jeton Git ; null = pas de modèle."
+  description = "Name of the Git JWT template; null = no template."
   type        = string
   default     = null
 }
 
 variable "e2e_tenants" {
-  description = "Locataires de test : organisation et compte sans mot de passe, administrateur de l'organisation."
+  description = "Test tenants: organization and passwordless admin account for the organization."
   type = map(object({
     organization = string
     email        = string

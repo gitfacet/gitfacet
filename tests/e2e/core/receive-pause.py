@@ -1,9 +1,9 @@
-"""Relais HTTP du banc core (scénario X15) entre la passerelle et josh-proxy : transmet tout, et
-exécute une commande juste avant de transmettre la première écriture (POST …/git-receive-pack).
+"""HTTP relay for the core suite (scenario X15) between gateway and josh-proxy: forwards
+everything, and executes a command right before forwarding the first write (POST .../git-receive-pack).
 
-Usage : receive-pause.py <adresse de josh> <fichier où écrire le port> <fichier de commande>
-La commande est relue à chaque écriture : vide, rien n'est exécuté (le relais est réarmé en
-écrivant une nouvelle commande). Journal (sortie d'erreur) : une ligne par requête.
+Usage: receive-pause.py <josh URL> <port output file> <hook command file>
+The command file is re-read on every write: if empty, nothing runs (the relay can be re-armed by
+writing a new command). Log (stderr): one line per request.
 """
 import http.client
 import os

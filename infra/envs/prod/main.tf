@@ -1,5 +1,5 @@
-# SaaS, production. Le projet gitfacet-saas est créé par la racine staging : on lit son
-# identifiant dans l'état de staging (même base, adresse dans PG_CONN_STR).
+# SaaS production. The gitfacet-saas project is created by the staging root: we read its
+# project ID from staging state (same database, connection string in PG_CONN_STR).
 
 data "terraform_remote_state" "staging" {
   backend = "pg"
@@ -97,8 +97,8 @@ module "github" {
   }
 }
 
-# Environnement sans validation, lu par le plan de prod sur demande de fusion (infra-ci.yml) :
-# il ne contient que les clés Clerk de production.
+# Unprotected environment read by the prod plan on pull requests (infra-ci.yml):
+# holds only the production Clerk keys.
 resource "github_repository_environment" "plan" {
   count               = var.manage_github ? 1 : 0
   repository          = var.github_repository

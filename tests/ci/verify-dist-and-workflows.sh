@@ -1,33 +1,33 @@
 #!/usr/bin/env bash
-# Contrôles de non-régression CI/CD & packaging dist/ :
-# 1. Syntaxe shell + shellcheck de dist/entrypoint.sh et dist/assemble.sh.
-# 2. Invariants YAML des workflows GitHub Actions (docs/security/remediation-plan.md, A4 et § 9) :
-#    - chaque `uses:` est épinglé sur une empreinte de commit de 40 caractères
-#    - aucun `npm install -g` sans version exacte
-#    - tout download-artifact avec run-id impose permissions.actions == read
-#    - cd-dist : workflow en lecture, job package en lecture (persist-credentials: false), job
-#      publish seul en écriture et sans script du dépôt, include-hidden-files: true
-#    - cd-dist et cd-railway : lancement par workflow_run seulement après un push sur main de ce
-#      dépôt ; cd-railway en environnement production, empreintes vérifiées (sha256sum -c)
-#    - aucune construction Docker ne pousse vers un registre public (push: true interdit)
-#    - ci.yml : un seul job `ci` (une machine) avec rust-toolchain, portes de sécurité (cargo
-#      audit/deny, npm audit, trivy, actionlint, zizmor), bancs sur l'image construite une fois,
-#      SBOM et export public ; aucun continue-on-error
-# 3. Si VERIFY_DOCKER_IMAGE est défini : smoke tests conteneur (sans GITACL_REPO, GITHUB_REPO
-#    en URL sans .git, et profil Clerk Railway avec OIDC_ORG_ID sans ORG_DOMAIN ni OIDC_AUDIENCES).
+# CI/CD & dist/ packaging regression checks:
+# 1. Shell syntax + shellcheck on dist/entrypoint.sh and dist/assemble.sh.
+# 2. GitHub Actions workflow YAML invariants (docs/security/remediation-plan.md, A4 and § 9):
+#    - every `uses:` is pinned to a 40-character commit SHA
+#    - no `npm install -g` without an exact version
+#    - every download-artifact with run-id requires permissions.actions == read
+#    - cd-dist: read-only workflow, read-only package job (persist-credentials: false), publish job
+#      alone has write permission and executes no repo script, include-hidden-files: true
+#    - cd-dist and cd-railway: triggered via workflow_run only after a push to main on this repo;
+#      cd-railway in production environment, checksums verified (sha256sum -c)
+#    - no Docker build pushes to a public registry (push: true forbidden)
+#    - ci.yml: single `ci` job (one runner) with rust-toolchain, security gates (cargo audit/deny,
+#      npm audit, trivy, actionlint, zizmor), test suites on the image built once, SBOM and public
+#      export; no continue-on-error
+# 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
+#    without .git, and Clerk Railway profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "=== 1. Syntaxe et shellcheck ==="
+echo "=== 1. Shell syntax and shellcheck ==="
 sh -n dist/entrypoint.sh dist/assemble.sh
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
 fi
 
-echo "=== 2. Invariants des workflows GitHub Actions ==="
+echo "=== 2. GitHub Actions workflow invariants ==="
 if command -v actionlint >/dev/null 2>&1; then
   actionlint .github/workflows/*.yml
 fi
@@ -61,20 +61,20 @@ for name, wf in workflows.items():
         if re.search(r"(^|\s)(-g|--global)(\s|$)", args):
             pkgs = [a for a in args.split() if not a.startswith("-")]
             assert pkgs and all(re.search(r".@\d", p) for p in pkgs), (
-                f"{name}: npm install -g sans version exacte : {m.group(0)}"
+                f"{name}: npm install -g without exact version: {m.group(0)}"
             )
     for job_id, job in (wf.get("jobs") or {}).items():
         for step in job.get("steps") or []:
             uses = str(step.get("uses") or "")
             w = step.get("with") or {}
             if uses and not uses.startswith(("./", "docker://")):
-                assert SHA.match(uses), f"{name}:{job_id}: action non épinglée par empreinte : {uses}"
+                assert SHA.match(uses), f"{name}:{job_id}: action not pinned by SHA: {uses}"
             if uses.startswith("actions/download-artifact") and "run-id" in w:
                 assert perms.get("actions") == "read", (
-                    f"{name}:{job_id}: download-artifact avec run-id exige permissions.actions == read"
+                    f"{name}:{job_id}: download-artifact with run-id requires permissions.actions == read"
                 )
             if uses.startswith("docker/build-push-action"):
-                assert w.get("push") is False, f"{name}:{job_id}: push Docker doit rester false"
+                assert w.get("push") is False, f"{name}:{job_id}: Docker push must remain false"
 
 GUARDS = (
     "github.event.workflow_run.event == 'push'",
@@ -84,15 +84,15 @@ GUARDS = (
 def guarded(wf_name, job_id, job):
     cond = " ".join(str(job.get("if") or "").split())
     for g in GUARDS:
-        assert g in cond, f"{wf_name}:{job_id}: condition « {g} » absente"
+        assert g in cond, f"{wf_name}:{job_id}: missing guard '{g}'"
 
-# cd-dist : lecture par défaut, écriture réservée au job publish qui ne lance aucun script.
+# cd-dist: read-only by default, write permission reserved for publish job which executes no script.
 cd_dist = workflows["cd-dist.yml"]
-assert (cd_dist.get("permissions") or {}).get("contents") == "read", "cd-dist : workflow en lecture"
+assert (cd_dist.get("permissions") or {}).get("contents") == "read", "cd-dist: read-only workflow"
 package, publish = cd_dist["jobs"]["package"], cd_dist["jobs"]["publish"]
-assert (package.get("permissions") or {}).get("contents") == "read", "cd-dist:package en lecture"
-assert (publish.get("permissions") or {}).get("contents") == "write", "cd-dist:publish en écriture"
-assert publish.get("needs") in ("package", ["package"]), "cd-dist:publish dépend de package"
+assert (package.get("permissions") or {}).get("contents") == "read", "cd-dist:package read-only"
+assert (publish.get("permissions") or {}).get("contents") == "write", "cd-dist:publish write"
+assert publish.get("needs") in ("package", ["package"]), "cd-dist:publish depends on package"
 for job_id, job in (("package", package), ("publish", publish)):
     guarded("cd-dist.yml", job_id, job)
 for step in package["steps"]:
@@ -101,42 +101,42 @@ for step in package["steps"]:
 for step in publish["steps"]:
     run = str(step.get("run") or "")
     assert not re.search(r"(^|[\s;&|(])(\./|bash\s|sh\s|source\s|\.\s)", run), (
-        f"cd-dist:publish exécute un script : {run[:80]}"
+        f"cd-dist:publish executes a script: {run[:80]}"
     )
-    assert not str(step.get("uses") or "").startswith("./"), "cd-dist:publish : action locale"
+    assert not str(step.get("uses") or "").startswith("./"), "cd-dist:publish: local action"
 assert any("sha256sum" in str(s.get("run") or "") and "-c" in str(s.get("run") or "") for s in publish["steps"])
 pkg_text = " ".join(str(s.get("run") or "") for s in package["steps"])
-assert "DIST_SHA256SUMS" in pkg_text, "cd-dist:package doit produire DIST_SHA256SUMS"
+assert "DIST_SHA256SUMS" in pkg_text, "cd-dist:package must produce DIST_SHA256SUMS"
 up_steps = [s for s in package["steps"] if str(s.get("uses") or "").startswith("actions/upload-artifact")]
 assert up_steps and (up_steps[0].get("with") or {}).get("include-hidden-files") is True
 
-# cd-railway : chaîné après cd-e2e-live, mêmes gardes de branche/dépôt, environnement production,
-# empreintes vérifiées, pas de ré-assemblage.
+# cd-railway: chained after cd-e2e-live, same branch/repo guards, production environment,
+# checksums verified, no re-assembly.
 cd_railway_wf = workflows["cd-railway.yml"]
 wr_on = cd_railway_wf.get("on", cd_railway_wf.get(True, {})).get("workflow_run") or {}
-assert wr_on.get("workflows") == ["cd-e2e-live"], f"cd-railway doit suivre cd-e2e-live : {wr_on}"
+assert wr_on.get("workflows") == ["cd-e2e-live"], f"cd-railway must follow cd-e2e-live: {wr_on}"
 deploy = cd_railway_wf["jobs"]["deploy"]
 guarded("cd-railway.yml", "deploy", deploy)
 guarded("cd-e2e-live.yml", "live", workflows["cd-e2e-live.yml"]["jobs"]["live"])
 guarded("cd-saas.yml", "gate", workflows["cd-saas.yml"]["jobs"]["gate"])
-assert deploy.get("environment") == "production", "cd-railway:deploy environnement production"
+assert deploy.get("environment") == "production", "cd-railway:deploy production environment"
 deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
-assert "sha256sum" in deploy_runs and "-c DIST_SHA256SUMS" in deploy_runs, "cd-railway : sha256sum -c"
-assert "assemble.sh" not in deploy_runs, "cd-railway : aucun ré-assemblage"
+assert "sha256sum" in deploy_runs and "-c DIST_SHA256SUMS" in deploy_runs, "cd-railway: sha256sum -c"
+assert "assemble.sh" not in deploy_runs, "cd-railway: no re-assembly"
 
-# ci.yml : un seul job `ci` sur une machine, chaîne Rust des bancs, portes de sécurité bloquantes.
+# ci.yml: single `ci` job on one runner, Rust toolchain for test suites, blocking security gates.
 ci_jobs = workflows["ci.yml"]["jobs"]
-assert "ci" in ci_jobs, "job ci absent de ci.yml"
+assert "ci" in ci_jobs, "job ci missing from ci.yml"
 for job_id, job in ci_jobs.items():
     assert job.get("continue-on-error") in (None, False), f"ci.yml:{job_id} continue-on-error"
     for step in job.get("steps") or []:
         assert step.get("continue-on-error") in (None, False), (
-            f"ci.yml:{job_id}: étape en continue-on-error : {step.get('name') or step.get('run')}"
+            f"ci.yml:{job_id}: step has continue-on-error: {step.get('name') or step.get('run')}"
         )
 ci_steps = ci_jobs["ci"].get("steps") or []
 ci_uses = [str(s.get("uses") or "") for s in ci_steps]
 ci_runs = " ".join(str(s.get("run") or "") for s in ci_steps)
-assert any(u.startswith("dtolnay/rust-toolchain") for u in ci_uses), "ci.yml:ci doit installer dtolnay/rust-toolchain"
+assert any(u.startswith("dtolnay/rust-toolchain") for u in ci_uses), "ci.yml:ci must install dtolnay/rust-toolchain"
 for s in ci_steps:
     if str(s.get("uses") or "").startswith("actions/checkout"):
         assert (s.get("with") or {}).get("persist-credentials") is False, "ci.yml:ci persist-credentials"
@@ -146,27 +146,27 @@ for needle in (
     "cyclonedx", "SECURITY_IMAGE=git-acl-dist:ci", "ENDURANCE_IMAGE=git-acl-dist:ci",
     "verify-public-export.sh",
 ):
-    assert needle in ci_runs, f"ci.yml:ci : « {needle} » absent"
-# Toute interpolation ${{ … }} dans la détection passe par env:, jamais dans run:.
+    assert needle in ci_runs, f"ci.yml:ci: missing '{needle}'"
+# All ${{ ... }} interpolations in change detection pass via env:, never directly in run:.
 changes = [s for s in ci_steps if s.get("id") == "changes"]
-assert changes and "${{" not in str(changes[0].get("run") or ""), "ci.yml:ci : étape changes sans interpolation directe"
+assert changes and "${{" not in str(changes[0].get("run") or ""), "ci.yml:ci: changes step without direct interpolation"
 
 print("Workflow invariants OK:", sorted(workflows.keys()))
 PY
 
 IMG="${VERIFY_DOCKER_IMAGE:-}"
 if [ -n "$IMG" ]; then
-  echo "=== 3. Smoke tests conteneur ($IMG) ==="
+  echo "=== 3. Container smoke tests ($IMG) ==="
   cleanup() {
     docker rm -f smoke-dev smoke-clerk >/dev/null 2>&1 || true
   }
   trap cleanup EXIT
 
-  # Sans dépôt : refus clair.
+  # Without repo: clear rejection.
   if out=$(docker run --rm -e IDENTITY_PROVIDER=dev "$IMG" 2>&1); then
-    echo "::error::l'image a démarré sans GITACL_REPO"; exit 1
+    echo "::error::image started without GITACL_REPO"; exit 1
   fi
-  printf '%s\n' "$out" | grep -Eq 'GITACL_REPO.*est obligatoire' || { echo "$out"; exit 1; }
+  printf '%s\n' "$out" | grep -Eq 'GITACL_REPO.*(is required|est obligatoire)' || { echo "$out"; exit 1; }
 
   wait_http() {
     local url="$1" code=000
@@ -178,7 +178,7 @@ if [ -n "$IMG" ]; then
     echo "$code"
   }
 
-  # Mode dev + GITHUB_REPO URL sans .git : /healthz=200, /ready=503 (amont volontairement down).
+  # Dev mode + GITHUB_REPO URL without .git: /healthz=200, /ready=503 (upstream intentionally down).
   docker run -d --name smoke-dev -p 127.0.0.1:19090:19090 \
     -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
     -e GITHUB_REPO=https://github.com/test/repo -e PORT=19090 \
@@ -189,8 +189,8 @@ if [ -n "$IMG" ]; then
   [ "$rd" = 503 ] || { docker logs smoke-dev; echo "smoke-dev /ready=$rd"; exit 1; }
   docker rm -f smoke-dev >/dev/null
 
-  # Profil Clerk Railway (OIDC_ORG_ID, sans ORG_DOMAIN ni OIDC_AUDIENCES) : /healthz=200, /ready=503,
-  # découverte 200.
+  # Clerk Railway profile (OIDC_ORG_ID, without ORG_DOMAIN or OIDC_AUDIENCES): /healthz=200, /ready=503,
+  # discovery 200.
   docker run -d --name smoke-clerk -p 127.0.0.1:19091:19091 \
     -e IDENTITY_PROVIDER=oidc \
     -e OIDC_ISSUER=https://clerk.example.test \

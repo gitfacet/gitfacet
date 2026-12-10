@@ -29,7 +29,7 @@ wait "$alice_pid" "$bob_pid"
 alice_rc=$(cat "$alice_rc_file")
 bob_rc=$(cat "$bob_rc_file")
 if [[ "$alice_rc" -ne 0 && "$bob_rc" -ne 0 ]]; then
-  echo "les deux pushes parallèles ont échoué (alice=$alice_rc, bob=$bob_rc)" >&2
+  echo "both parallel pushes failed (alice=$alice_rc, bob=$bob_rc)" >&2
   failures=1
 fi
 if [[ "$alice_rc" -ne 0 ]]; then
@@ -50,5 +50,5 @@ check assert_upstream_file_contains users/alice/notes.md 'parallel alice'
 check assert_upstream_file_contains users/bob/notes.md 'parallel bob'
 check assert_upstream_tree_unchanged rh/confidentiel "$rh_tree"
 check assert_upstream_tree_unchanged direction "$direction_tree"
-report_verdict "deux pushes concurrents réconciliés" "main linéaire, deux fichiers présents"
+report_verdict "two concurrent pushes reconciled" "linear main, both files present"
 (( failures == 0 ))

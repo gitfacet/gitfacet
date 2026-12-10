@@ -1,18 +1,18 @@
 # Tests
 
-| Banc | Ce qu'il vérifie |
+| Suite | What it verifies |
 |---|---|
-| [`phase0/`](phase0/README.md) | Les hypothèses josh dont dépend git-acl, sur un vrai `josh-proxy` : vues filtrées, push, coupure dans le temps, révocation, fuites possibles. |
-| [`idp/`](idp/README.md) | La vérification des jetons d'identité (connexion Google) que la passerelle doit appliquer, face à un faux fournisseur d'identité. |
-| [`e2e/`](e2e/README.md) | La passerelle Rust de `server/`, construite telle quelle, devant `josh-proxy` durci et un serveur Git amont : 13 scénarios (dont le dépôt réel `etdej/git-acl-demo`) et sous-commandes de harnais proxy local (`up`, `inspect`, `reset`, `proxy-test`, `self-test`, `down`) ; écarts avec la spécification du MVP consignés à part. |
+| [`phase0/`](phase0/README.md) | The josh assumptions git-acl relies on, against a real `josh-proxy`: filtered views, push, time cutoffs, revocation, potential leaks. |
+| [`idp/`](idp/README.md) | Identity token verification (Google sign-in) that the gateway must enforce, against a mock identity provider. |
+| [`e2e/`](e2e/README.md) | The Rust gateway in `server/`, built as-is, in front of a hardened `josh-proxy` and an upstream Git server: 13 scenarios (including the real `etdej/git-acl-demo` repo) and local proxy harness subcommands (`up`, `inspect`, `reset`, `proxy-test`, `self-test`, `down`); gaps against the MVP spec are tracked separately. |
 
 ```bash
 tests/run.sh
 ```
 
-Lance les trois bancs l'un après l'autre (environ cinq minutes, plus une minute la première
-fois pour compiler la passerelle) et rend un code de sortie non nul si l'un échoue.
-Prérequis : `bash`, `git`, `docker` (avec `docker compose`), `node` 22 ou plus, `npm`, `curl`
-et `perl`. Tout ce que les bancs démarrent est détruit à la fin.
+Runs all three suites in sequence (about five minutes, plus one minute the first time to compile
+the gateway) and exits non-zero if any fails. Prerequisites: `bash`, `git`, `docker` (with
+`docker compose`), `node` 22 or newer, `npm`, `curl`, and `perl`. Everything started by the suites
+is torn down on exit.
 
-Détails, options et lancement d'un seul scénario : voir les README de chaque banc.
+Details, options, and running a single scenario: see each suite's README.

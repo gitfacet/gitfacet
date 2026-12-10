@@ -1,5 +1,5 @@
 variable "railway_token" {
-  description = "Jeton d'espace de travail Railway (secret RAILWAY_API_TOKEN)."
+  description = "Railway workspace token (secret RAILWAY_API_TOKEN)."
   type        = string
   sensitive   = true
 }
@@ -22,55 +22,55 @@ variable "cloudflare_zone_id" {
 }
 
 variable "workspace_id" {
-  description = "Espace de travail Railway « Git Facet »."
+  description = "Railway workspace ID ('Git Facet')."
   type        = string
   default     = "0bd3c23c-5f19-401e-9671-801c378e8e30"
 }
 
 variable "zone" {
-  description = "Zone DNS."
+  description = "DNS zone."
   type        = string
   default     = "gitfacet.com"
 }
 
 variable "github_owner" {
-  description = "Propriétaire du dépôt GitHub."
+  description = "GitHub repository owner."
   type        = string
   default     = "gitfacet"
 }
 
 variable "github_repository" {
-  description = "Dépôt GitHub dont on gère environnements et règles."
+  description = "GitHub repository whose environments and rulesets are managed."
   type        = string
   default     = "gitfacet"
 }
 
 variable "manage_github" {
-  description = "false tant qu'INFRA_GITHUB_TOKEN n'existe pas : le module github n'est pas appelé."
+  description = "false while INFRA_GITHUB_TOKEN is unset: skips calling the github module."
   type        = bool
   default     = true
 }
 
 variable "oidc_issuer" {
-  description = "Émetteur OIDC (instance Clerk de test, partagée avec la démo)."
+  description = "OIDC issuer (test Clerk instance, shared with the demo)."
   type        = string
   default     = "https://glorious-leech-9328.clerk.accounts.dev"
 }
 
 variable "web_domain" {
-  description = "Domaine du site."
+  description = "Web app domain."
   type        = string
   default     = "staging.gitfacet.com"
 }
 
 variable "gateway_domain" {
-  description = "Domaine de la passerelle."
+  description = "Gateway domain."
   type        = string
   default     = "git-staging.gitfacet.com"
 }
 
 variable "e2e_tenants" {
-  description = "Locataires de test (organisation Clerk et compte administrateur)."
+  description = "Test tenants (Clerk organization and admin account)."
   type = map(object({
     organization = string
     email        = string
@@ -82,39 +82,39 @@ variable "e2e_tenants" {
 }
 
 variable "gateway_image" {
-  description = "Image de la passerelle SaaS (référence avec empreinte)."
+  description = "SaaS gateway image (digest-pinned reference)."
   type        = string
 }
 
 variable "web_image" {
-  description = "Image du site, construite depuis web/Dockerfile (référence avec empreinte)."
+  description = "Web app image, built from web/Dockerfile (digest-pinned reference)."
   type        = string
 }
 
 variable "ghcr_pull_username" {
-  description = "Compte propriétaire du jeton de tirage (variable GHCR_PULL_USERNAME)."
+  description = "GitHub account owning the pull token (variable GHCR_PULL_USERNAME)."
   type        = string
 }
 
 variable "ghcr_pull_token" {
-  description = "Jeton classique read:packages (secret GHCR_PULL_TOKEN)."
+  description = "Classic read:packages token (secret GHCR_PULL_TOKEN)."
   type        = string
   sensitive   = true
 }
 
 variable "clerk_secret_key" {
-  description = "Clé secrète de l'instance Clerk (secret CLERK_SECRET_KEY)."
+  description = "Clerk instance secret key (secret CLERK_SECRET_KEY)."
   type        = string
   sensitive   = true
 }
 
 variable "clerk_publishable_key" {
-  description = "Clé publique de l'instance Clerk (NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY)."
+  description = "Clerk instance publishable key (NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY)."
   type        = string
 }
 
 variable "github_app" {
-  description = "App GitHub de l'environnement : les cinq secrets écrits par infra/github-app/create-app.sh."
+  description = "Environment GitHub App: the five secrets written by infra/github-app/create-app.sh."
   type = object({
     id             = string
     private_key    = string
@@ -126,7 +126,7 @@ variable "github_app" {
 }
 
 variable "secrets_version" {
-  description = "À changer pour renvoyer les variables secrètes à Railway."
+  description = "Bump to re-send secret variables to Railway."
   type        = string
   default     = "1"
 }

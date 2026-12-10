@@ -19,17 +19,17 @@ output "dns_records" {
 }
 
 output "service_ids" {
-  description = "Identifiants Railway des services."
+  description = "Railway service IDs."
   value       = { web = railway_service.web.railway_id, gateway = railway_service.gateway.railway_id }
 }
 
 output "deployed_images" {
-  description = "Images appliquées, relues par cd-saas pour le retour arrière."
+  description = "Applied images, read back by cd-saas for rollbacks."
   value       = { gateway = var.gateway_image, web = var.web_image }
 }
 
 output "internal_api_secret" {
-  description = "Secret partagé entre la passerelle et le site."
+  description = "Shared secret between the gateway and web app."
   value       = random_password.internal_api_secret.result
   sensitive   = true
 }

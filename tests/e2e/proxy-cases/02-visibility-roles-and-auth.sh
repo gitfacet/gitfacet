@@ -52,5 +52,5 @@ check assert_client_fails
 run_git ../bad ls-remote "$PROXY_URL"
 check assert_client_fails
 check assert_upstream_head_equals "$BASE_SHA"
-report_verdict "clones, rôles et rejets 401" "HEAD inchangé ($BASE_SHA)"
+report_verdict "clones, roles, and 401 rejections" "HEAD unchanged ($BASE_SHA)"
 (( failures == 0 ))

@@ -1,27 +1,27 @@
-# Contrôle quotidien : le dépôt public gitfacet/gitfacet-server et l'image publiée suivent-ils
-# le code libre de `main` ? Lance tests/ci/verify-public-sync.sh en mode strict et échoue si :
-#   PR_OPEN      une PR de synchronisation attend encore sa relecture ;
-#   DRIFT        `main` du dépôt public diffère du code libre, sans PR à jour ;
-#   IMAGE_STALE  l'image publiée ne vient pas du dernier commit de `main` public, ou n'est pas
-#                lisible sans s'identifier.
-# Tant que le dépôt public n'existe pas (NOT_BOOTSTRAPPED) : annonce et succès.
-# Lecture seule, aucun secret : tout ce qui est lu est public. Le rapport est écrit dans le
-# résumé du run. Réglages : dist/public-repo/README.md.
+# Daily check: do the public repository gitfacet/gitfacet-server and its published image match the
+# open-source code on `main`? Runs tests/ci/verify-public-sync.sh in strict mode and fails on:
+#   PR_OPEN      a sync PR is still waiting for human review;
+#   DRIFT        public `main` differs from open-source code, with no up-to-date PR;
+#   IMAGE_STALE  the published image does not come from the latest commit on public `main`, or is
+#                not publicly readable.
+# Before the public repo exists (NOT_BOOTSTRAPPED): posts a notice and succeeds.
+# Read-only, no secrets: everything queried is public. Report is written to the run summary.
+# Setup: dist/public-repo/README.md.
 name: cd-public-verify
 
 on:
   schedule:
-    # Tous les jours à 05:17 UTC (minute décalée pour éviter l'affluence de l'heure pile).
+    # Daily at 05:17 UTC (off-minute to avoid top-of-the-hour load).
     - cron: "17 5 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "strict : une PR en attente est un échec ; allow-pending-pr : elle est tolérée"
+        description: "strict: pending PR fails; allow-pending-pr: pending PR is allowed"
         type: choice
         options: [strict, allow-pending-pr]
         default: strict
       require_bootstrapped:
-        description: "Échouer si le dépôt public n'existe pas encore"
+        description: "Fail if the public repository does not exist yet"
         type: boolean
         default: false
 
@@ -34,8 +34,8 @@ concurrency:
 
 jobs:
   verify:
-    name: dépôt public et image publiée à jour
-    # Seulement le code de main : une exécution planifiée part toujours de la branche par défaut.
+    name: public repo and published image in sync
+    # Only on main: scheduled runs always start from the default branch.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -45,10 +45,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - name: Comparer le code libre, le dépôt public et l'image publiée
+      - name: Compare OSS code, public repo, and published image
         env:
-          # Jeton de ce run, en lecture : sert seulement à ne pas subir le plafond des appels
-          # anonymes à l'API GitHub. Jamais envoyé aux registres d'images.
+          # Read-only token from this run: only used to avoid anonymous GitHub API rate limits.
+          # Never sent to container registries.
           PUBLIC_API_TOKEN: ${{ github.token }}
           DOCKERHUB_REPO: ${{ vars.PUBLIC_DOCKERHUB_REPO }}
           MODE: ${{ inputs.mode || 'strict' }}
@@ -59,7 +59,7 @@ jobs:
             strict) set -- --strict ;;
             allow-pending-pr) set -- --allow-pending-pr ;;
             *)
-              echo "::error::mode inconnu : $MODE"
+              echo "::error::unknown mode: $MODE"
               exit 2
               ;;
           esac

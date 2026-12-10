@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Relais HTTP compteur devant josh-proxy (banc de sécurité, T-DOS-09).
+"""Counting HTTP relay in front of josh-proxy (security harness, T-DOS-09).
 
-Transmet chaque requête telle quelle à la cible et ajoute une ligne « MÉTHODE chemin » au
-journal pour chaque requête reçue.
+Forwards each request as-is to the target and appends a "METHOD path" line to
+the log file for every request received.
 
-Usage : relay.py <url cible> <fichier où écrire le port> <journal>
+Usage: relay.py <target url> <port file> <log file>
 """
 import http.client
 import os

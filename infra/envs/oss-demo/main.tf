@@ -1,5 +1,5 @@
-# Démo open source : projet gitfacet-oss-demo, service gateway alimenté par `railway up`
-# (cd-railway.yml), client OAuth de la démo, domaine demo.gitfacet.com et son DNS, règle sur main.
+# Open-source demo: project gitfacet-oss-demo, gateway service deployed by `railway up`
+# (cd-railway.yml), demo OAuth client, demo.gitfacet.com domain and DNS, main branch ruleset.
 
 resource "railway_project" "this" {
   name                     = "gitfacet-oss-demo"
@@ -29,8 +29,8 @@ resource "railway_service" "gateway" {
   environment_id = railway_project.this.default_environment_id
   name           = "gateway"
   source         = { empty = {} }
-  # Mêmes réglages que dist/railway/railway.toml : sans cette copie, chaque application
-  # remettrait les valeurs par défaut que railway.toml corrige au déploiement suivant.
+  # Same settings as dist/railway/railway.toml: without this copy, every apply would reset
+  # defaults that railway.toml overrides on the next deployment.
   build = { builder = "DOCKERFILE", dockerfile_path = "Dockerfile" }
   deploy = {
     healthcheck_path           = "/ready"
@@ -47,7 +47,7 @@ resource "railway_service" "gateway" {
     GITHUB_REPO            = var.demo_github_repo
     PORT                   = "8080"
   }, local.org_variables)
-  # Posé une fois à la main dans Railway, jamais géré ici.
+  # Set once manually in Railway, never managed here.
   preserve_variables = ["GITHUB_TOKEN"]
 }
 
