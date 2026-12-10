@@ -1,6 +1,6 @@
 # Architecture par modules
 
-La passerelle git-acl se découpe en un **cœur** (droits, vue filtrée, relais Git) et **quatre modules injectables** (dépôt servi, identité, accès à l'amont, lecture des règles). Ce document décrit le découpage actuel, les interfaces Rust visées, leur assemblage et les déplacements de code prévus en passe 2. Décision : [ADR-003](adr/ADR-003-architecture-modulaire.md).
+La passerelle git-acl se découpe en un **cœur** (droits, vue filtrée, relais Git) et **quatre modules injectables** (dépôt servi, identité, accès à l'amont, lecture des règles). Ce document décrit le découpage en place depuis la passe 2 (lot A, tickets #16, #17, #22, #23), les interfaces Rust, leur assemblage et l'historique de la migration. Décision : [ADR-003](adr/ADR-003-architecture-modulaire.md).
 
 Termes : un **module injectable** est une implémentation interchangeable d'une interface (un *trait* Rust), choisie au démarrage. Le **locataire** (*tenant*) est le couple organisation + dépôt servi par une requête. L'**amont** est le dépôt Git complet (GitHub en production, dépôt local dans le banc). **josh-proxy** est le serveur qui calcule les vues filtrées d'un dépôt Git.
 
@@ -17,21 +17,39 @@ client git ──HTTP──▶ passerelle (server/crates/gateway)
                      josh-proxy durci ──UpstreamBackend──▶ amont (GitHub / dépôt local)
 ```
 
+## 1 bis. État en place (passe 2, lot A)
+
+| Crate | Rôle |
+|---|---|
+| `server/crates/acl` | Cœur pur : `.permissions`, rôles, filtre josh, refus au push, classement des refus de l'amont (#23) |
+| `server/crates/core` (`gitacl-core`) | Types et interfaces partagés, cache des règles `AclStore`, entretien des paquets de josh (`PackMaintenance`, #16), lancement sûr de `git` (`gitcmd`), masquage des secrets. Ne dépend d'aucun module, ni d'`axum`, ni de `jsonwebtoken` |
+| `server/crates/gateway` | Bibliothèque `gitacl_gateway` (chaîne HTTP, relais, push, `StaticJosh`) et binaire `git-acl-gateway` (image OSS), seul endroit qui choisit les modules |
+| `server/modules/tenant-single` | Un seul dépôt : `GITACL_REPO` (repli `GITHUB_REPO`), `GITACL_BRANCH` |
+| `server/modules/identity-dev`, `identity-oidc` | Identité à deux champs : `person` (nom dans les droits) et `external_subject` (identifiant stable, `sub` en OIDC) ; `OIDC_USER_CLAIM` |
+| `server/modules/upstream-github`, `upstream-local-git` | Accès à l'amont, choisi par `UPSTREAM_BACKEND` (`github` par défaut, `local-git` pour les bancs) |
+| `server/modules/policy-josh` | `JoshPolicy` : tête par l'API GraphQL de josh, règles par la vue des droits |
+
+Fonctionnalités Cargo du binaire (toutes actives par défaut) : `tenant-single`, `policy-josh`, `identity-dev`, `identity-oidc`, `upstream-github`, `upstream-local-git`. Une construction sans module d'identité ou sans module d'amont échoue à la compilation ; un module absent choisi par variable arrête le démarrage (« module absent de cette image »).
+
+Ordre de la chaîne HTTP : routes fixes (`/healthz`, `/ready`, découverte), chemin du dépôt, identité (401), dépôt servi (404 indiscernable), bail josh et durcissement (503), droits, relais. L'identité est vérifiée **avant** la recherche du dépôt : un client anonyme reçoit 401 quel que soit le chemin, sans rien apprendre de l'existence du dépôt.
+
 ## 2. Composants du dépôt
 
 | Dossier | Rôle | État |
 |---|---|---|
 | `cli/` | CLI `gfct` : `auth login` (découverte, PKCE, retour local), assistant d'identifiants de `git` | En place ; `logout`, `whoami` à faire |
 | `server/crates/acl` | Cœur pur, sans entrée-sortie : lecture des `.permissions` et `.org/`, rôles, compilation du filtre josh, coupure dans le temps (`periods.rs`) | En place ; `@all` intégré et refus au push à faire |
-| `server/crates/gateway` | Binaire `git-acl-gateway` : configuration, identité, lecture des règles par josh, relais Git, `/ready`, découverte | En place ; push répond 403 |
+| `server/crates/core` | Types, interfaces, cache des règles, entretien des paquets de josh | En place (passe 2) |
+| `server/crates/gateway` | Bibliothèque `gitacl_gateway` et binaire `git-acl-gateway` : chaîne HTTP, relais Git, push contrôlé, `/ready`, découverte | En place |
+| `server/modules/*` | Six modules injectables (§1 bis) | En place (passe 2) |
 | `dist/` | Image Docker privée de production (passerelle + josh durci), cible Railway | En cours (hors de ce lot de documentation) |
 | `tests/phase0/` | Preuves techniques sur josh seul | Fait |
 | `tests/e2e/` | Banc de bout en bout hermétique, catalogue des 72 scénarios | Lecture en place ; catalogue à brancher |
 | `tests/idp/` | Fournisseur d'identité simulé pour tester la chaîne OIDC | En place |
-| `examples/company-repo/` | Dépôt d'exemple, lu par les tests de `server/crates/acl` | À garder tel quel jusqu'à la passe 2 |
+| `server/crates/acl/tests/fixtures/company-repo/` | Dépôt d'exemple, lu par les tests de `server/crates/acl` (ancien `examples/company-repo/`, déplacé en passe 2) | En place |
 | `site/`, `web/` | Page statique de présentation ; interface web Next.js | En attente de la décision #11 ([ADR-006](adr/ADR-006-revue-pr1.md), point 6) |
 
-## 3. Découpage actuel de `gateway`
+## 3. Découpage de `gateway` avant la passe 2 (historique)
 
 | Fichier | Contenu | Module visé |
 |---|---|---|
@@ -183,6 +201,8 @@ server/
 ```
 
 ## 6. Plan de migration (passe 2)
+
+Étapes 1 à 6 et 8 faites (lot A) ; la copie v2 de la fixture pour les tests de compatibilité reste à faire. Plan d'origine :
 
 À faire **après** ce lot de documentation, un pas par demande de fusion, sans changement de comportement ; le banc E2E et `cargo test` doivent rester verts à chaque pas.
 

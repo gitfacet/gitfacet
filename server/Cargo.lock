@@ -348,14 +348,142 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "flate2",
+ "futures-core",
+ "gitacl-core",
+ "gitacl-identity-dev",
+ "gitacl-identity-oidc",
+ "gitacl-policy-josh",
+ "gitacl-tenant-single",
+ "gitacl-upstream-github",
+ "gitacl-upstream-local-git",
  "http-body-util",
- "jsonwebtoken",
  "reqwest",
  "ring",
- "serde",
  "serde_json",
  "tokio",
  "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "gitacl-core"
+version = "0.1.0"
+dependencies = [
+ "acl",
+ "anyhow",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "gitacl-identity-dev"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gitacl-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "gitacl-identity-oidc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "gitacl-core",
+ "jsonwebtoken",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "gitacl-josh-pool"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gitacl-core",
+ "libc",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "gitacl-policy-josh"
+version = "0.1.0"
+dependencies = [
+ "acl",
+ "anyhow",
+ "gitacl-core",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "gitacl-tenant-saas"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "gitacl-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "gitacl-tenant-single"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gitacl-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "gitacl-upstream-github"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "gitacl-core",
+ "tokio",
+]
+
+[[package]]
+name = "gitacl-upstream-local-git"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "gitacl-core",
+ "tokio",
+]
+
+[[package]]
+name = "gitfacet-saas"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "git-acl-gateway",
+ "gitacl-core",
+ "gitacl-identity-dev",
+ "gitacl-identity-oidc",
+ "gitacl-josh-pool",
+ "gitacl-policy-josh",
+ "gitacl-tenant-saas",
+ "reqwest",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

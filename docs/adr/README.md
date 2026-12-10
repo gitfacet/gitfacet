@@ -14,6 +14,7 @@ Les comportements détaillés sont dans les spécifications canoniques [`openspe
 | [ADR-004](ADR-004-packaging-docker-railway.md) | Image Docker privée, déploiement Railway, banc E2E séparé | Acceptée | 9 décembre 2026 |
 | [ADR-005](ADR-005-authentification-duale.md) | Authentification : fournisseurs `dev` et `oidc`, connexion par la CLI `gfct` | Acceptée | 9 décembre 2026 |
 | [ADR-006](ADR-006-revue-pr1.md) | Suite de la revue de la PR #1 : les 8 points de « décisions à trancher » | Acceptée (2 points ouverts) | 9 décembre 2026 |
+| [ADR-007](ADR-007-pipeline-multi-locataire.md) | Chaîne de traitement multi-locataire : identité avant dépôt, bail josh, entretien par espace de travail | Acceptée | 10 décembre 2026 |
 
 ## Questions encore ouvertes
 

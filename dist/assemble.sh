@@ -44,6 +44,7 @@ if [ -f "$repo_root/server/README.md" ]; then
   cp "$repo_root/server/README.md" "$stage/server/README.md"
 fi
 cp -R "$repo_root/server/crates" "$stage/server/crates"
+cp -R "$repo_root/server/modules" "$stage/server/modules"
 find "$stage/server" -type d -name target -prune -exec rm -rf {} +
 find "$stage/server" -type f -name '*.local.env' -delete
 # Clés de test (SEC-28) : seulement pour `cargo test`, inutiles à `cargo build --release`.

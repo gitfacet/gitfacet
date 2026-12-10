@@ -79,6 +79,7 @@ services:
       ORG_DOMAIN: acme.test
       SSL_CERT_FILE: /idp/tls/ca.pem
       GITACL_REPO: private/depot
+      UPSTREAM_BACKEND: local-git
       GITACL_JOSH_URL: http://josh:8000
       GITACL_UPSTREAM_USER: svc
       GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
@@ -88,7 +89,7 @@ services:
       # IDENTITY_PROVIDER=dev (SEC-19).
       GITACL_DEV_ALLOW_REMOTE: "1"
       # Le filtre n'est journalisé en clair qu'au niveau debug (SEC-25) ; lu par last_filter.
-      RUST_LOG: info,git_acl_gateway=debug
+      RUST_LOG: info,gitacl_gateway=debug
       NO_COLOR: "1"
     ports:
       - "127.0.0.1::8080"
@@ -114,6 +115,7 @@ services:
       ORG_DOMAIN: acme.test
       SSL_CERT_FILE: /idp/tls/ca.pem
       GITACL_REPO: private/depot
+      UPSTREAM_BACKEND: local-git
       GITACL_JOSH_URL: http://josh-vanilla:8000
       GITACL_UPSTREAM_USER: svc
       GITACL_UPSTREAM_TOKEN: jeton-de-service-amont
@@ -123,7 +125,7 @@ services:
       # IDENTITY_PROVIDER=dev (SEC-19).
       GITACL_DEV_ALLOW_REMOTE: "1"
       # Le filtre n'est journalisé en clair qu'au niveau debug (SEC-25) ; lu par last_filter.
-      RUST_LOG: info,git_acl_gateway=debug
+      RUST_LOG: info,gitacl_gateway=debug
       NO_COLOR: "1"
     ports:
       - "127.0.0.1::8080"

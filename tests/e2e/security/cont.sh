@@ -40,7 +40,7 @@ cont_up() {
     --network "${PROJECT}_default" \
     -p 127.0.0.1::8080 \
     -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
-    -e GITACL_REPO=private/depot \
+    -e GITACL_REPO=private/depot -e UPSTREAM_BACKEND=local-git \
     -e JOSH_REMOTE=http://upstream:80 \
     -e GITACL_UPSTREAM_USER=svc -e GITACL_UPSTREAM_TOKEN="$MARK_CORE_TOKEN" \
     "$SECURITY_IMAGE" >/dev/null || return 1

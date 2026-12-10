@@ -1,21 +1,175 @@
-//! git-acl : passerelle Git Smart HTTP devant josh-proxy (fetch filtré et push contrôlé par
-//! utilisateur).
-//! Voir docs/plan-passerelle-fetch.md et server/README.md.
+//! `git-acl-gateway` : binaire de l'image OSS. Seul endroit qui choisit les modules :
+//! un dépôt (`tenant-single`), une identité (`identity-dev` ou `identity-oidc`), un accès amont
+//! (`upstream-github` ou `upstream-local-git`), les règles lues par josh (`policy-josh`) et un
+//! josh fixe ([`StaticJosh`]). Voir docs/architecture-modules.md et server/README.md.
 
-mod acl_store;
-mod config;
-mod gitcmd;
-mod identity;
-mod limits;
-mod pktline;
-mod proxy;
-mod push;
-mod secret;
+#[cfg(not(any(feature = "identity-dev", feature = "identity-oidc")))]
+compile_error!("au moins un module d'identité est requis : identity-dev ou identity-oidc");
+#[cfg(not(any(feature = "upstream-github", feature = "upstream-local-git")))]
+compile_error!(
+    "au moins un module d'accès amont est requis : upstream-github ou upstream-local-git"
+);
 
-use std::sync::Arc;
-use std::time::Duration;
+use anyhow::{bail, Result};
+use gitacl_core::{
+    AclStore, IdentityProvider, MaintenanceConfig, PackMaintenance, ProtectedResourceMetadata,
+    TenantContext, UpstreamAccess, UpstreamBackend, Verdict,
+};
+use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh};
+use gitacl_policy_josh::JoshPolicy;
+use gitacl_tenant_single::SingleTenantResolver;
 
-use anyhow::Result;
+/// Identité choisie par `IDENTITY_PROVIDER` (`oidc` par défaut, `dev` pour les bancs).
+enum AnyIdentity {
+    #[cfg(feature = "identity-dev")]
+    Dev(gitacl_identity_dev::Dev),
+    #[cfg(feature = "identity-oidc")]
+    Oidc(Box<gitacl_identity_oidc::Oidc>),
+}
+
+impl IdentityProvider for AnyIdentity {
+    fn name(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "identity-dev")]
+            AnyIdentity::Dev(d) => d.name(),
+            #[cfg(feature = "identity-oidc")]
+            AnyIdentity::Oidc(o) => o.name(),
+        }
+    }
+
+    async fn identify(&self, basic_user: &str, secret: &str) -> Verdict {
+        match self {
+            #[cfg(feature = "identity-dev")]
+            AnyIdentity::Dev(d) => d.identify(basic_user, secret).await,
+            #[cfg(feature = "identity-oidc")]
+            AnyIdentity::Oidc(o) => o.identify(basic_user, secret).await,
+        }
+    }
+
+    async fn is_ready(&self) -> bool {
+        match self {
+            #[cfg(feature = "identity-dev")]
+            AnyIdentity::Dev(d) => d.is_ready().await,
+            #[cfg(feature = "identity-oidc")]
+            AnyIdentity::Oidc(o) => o.is_ready().await,
+        }
+    }
+
+    fn discovery(&self, public_origin: &str) -> Option<ProtectedResourceMetadata> {
+        match self {
+            #[cfg(feature = "identity-dev")]
+            AnyIdentity::Dev(d) => d.discovery(public_origin),
+            #[cfg(feature = "identity-oidc")]
+            AnyIdentity::Oidc(o) => o.discovery(public_origin),
+        }
+    }
+}
+
+/// Accès amont choisi par `UPSTREAM_BACKEND` (`github` par défaut, `local-git` pour les bancs).
+enum AnyUpstream {
+    #[cfg(feature = "upstream-github")]
+    Github(gitacl_upstream_github::GithubToken),
+    #[cfg(feature = "upstream-local-git")]
+    LocalGit(gitacl_upstream_local_git::LocalGit),
+}
+
+impl UpstreamBackend for AnyUpstream {
+    fn kind(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "upstream-github")]
+            AnyUpstream::Github(g) => g.kind(),
+            #[cfg(feature = "upstream-local-git")]
+            AnyUpstream::LocalGit(l) => l.kind(),
+        }
+    }
+
+    async fn access(&self, tenant: &TenantContext) -> Result<UpstreamAccess> {
+        match self {
+            #[cfg(feature = "upstream-github")]
+            AnyUpstream::Github(g) => g.access(tenant).await,
+            #[cfg(feature = "upstream-local-git")]
+            AnyUpstream::LocalGit(l) => l.access(tenant).await,
+        }
+    }
+}
+
+/// Variable posée et non vide.
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+#[allow(dead_code)] // inutilisée quand tous les modules sont présents
+fn absent(module: &str) -> anyhow::Error {
+    anyhow::anyhow!("module absent de cette image : {module}")
+}
+
+fn upstream_from_env() -> Result<AnyUpstream> {
+    match var("UPSTREAM_BACKEND").as_deref() {
+        None | Some("github") => {
+            #[cfg(feature = "upstream-github")]
+            return Ok(AnyUpstream::Github(
+                gitacl_upstream_github::GithubToken::from_env()?,
+            ));
+            #[cfg(not(feature = "upstream-github"))]
+            return Err(absent("upstream-github"));
+        }
+        Some("local-git") => {
+            #[cfg(feature = "upstream-local-git")]
+            return Ok(AnyUpstream::LocalGit(
+                gitacl_upstream_local_git::LocalGit::from_env()?,
+            ));
+            #[cfg(not(feature = "upstream-local-git"))]
+            return Err(absent("upstream-local-git"));
+        }
+        Some(_) => {
+            bail!("configuration invalide : UPSTREAM_BACKEND doit valoir github ou local-git")
+        }
+    }
+}
+
+async fn identity_from_env(cfg: &mut GatewayConfig) -> Result<AnyIdentity> {
+    match var("IDENTITY_PROVIDER").as_deref() {
+        None | Some("oidc") => {
+            #[cfg(feature = "identity-oidc")]
+            {
+                let oidc = gitacl_identity_oidc::Oidc::from_env()?;
+                oidc.preload().await?;
+                Ok(AnyIdentity::Oidc(Box::new(oidc)))
+            }
+            #[cfg(not(feature = "identity-oidc"))]
+            {
+                let _ = cfg;
+                Err(absent("identity-oidc"))
+            }
+        }
+        Some("dev") => {
+            #[cfg(feature = "identity-dev")]
+            {
+                use gitacl_identity_dev::Dev;
+                Dev::check_env(var)?;
+                // SEC-19 : sans vérification d'identité, seule une écoute locale est admise.
+                Dev::check_listen(
+                    cfg.listen,
+                    std::env::var("GITACL_DEV_ALLOW_REMOTE").as_deref() == Ok("1"),
+                )?;
+                // Bancs de développement : pas de limite de débit des pushs sauf demande explicite.
+                if std::env::var_os("GITACL_PUSHES_PER_MINUTE").is_none() {
+                    cfg.limits.pushes_per_minute = usize::MAX;
+                }
+                tracing::warn!(
+                    "IDENTITY_PROVIDER=dev : l'identité est le nom d'utilisateur HTTP Basic, sans vérification. Jamais en production."
+                );
+                Ok(AnyIdentity::Dev(Dev::new()))
+            }
+            #[cfg(not(feature = "identity-dev"))]
+            {
+                let _ = cfg;
+                Err(absent("identity-dev"))
+            }
+        }
+        Some(_) => bail!("configuration invalide : IDENTITY_PROVIDER doit valoir oidc ou dev"),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -25,121 +179,30 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let mut cfg = config::Config::from_env()?;
-    let identity_cfg = identity::ProviderConfig::from_env()?;
-    match &identity_cfg {
-        identity::ProviderConfig::Dev => {
-            // SEC-19 : sans vérification d'identité, seule une écoute locale est admise.
-            if !cfg.listen.ip().is_loopback()
-                && std::env::var("GITACL_DEV_ALLOW_REMOTE").as_deref() != Ok("1")
-            {
-                anyhow::bail!(
-                    "configuration invalide : IDENTITY_PROVIDER=dev écoute sur {} ; seule une adresse \
-                     de boucle locale est admise (GITACL_DEV_ALLOW_REMOTE=1 pour un banc en conteneur)",
-                    cfg.listen
-                );
-            }
-            // Bancs de développement : pas de limite de débit des pushs sauf demande explicite.
-            if std::env::var_os("GITACL_PUSHES_PER_MINUTE").is_none() {
-                cfg.limits.pushes_per_minute = usize::MAX;
-            }
-        }
-        identity::ProviderConfig::Oidc(_) => {
-            if cfg.public_url.is_none() {
-                anyhow::bail!(
-                    "configuration invalide : PUBLIC_URL est obligatoire avec IDENTITY_PROVIDER=oidc"
-                );
-            }
-        }
-    }
-    let identity = identity::Provider::new(identity_cfg).await?;
-    if let identity::Provider::Dev = identity {
-        tracing::warn!(
-            "IDENTITY_PROVIDER=dev : l'identité est le nom d'utilisateur HTTP Basic, sans vérification. Jamais en production."
-        );
-    }
-    cfg.prepare_state_dir()?;
-    gitcmd::set_timeout(cfg.limits.git_timeout_secs);
-    // Appels à josh : délais bornés, aucune redirection suivie (SEC-05, SEC-20).
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .read_timeout(Duration::from_secs(cfg.limits.upstream_timeout_secs))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let source = acl_store::JoshSource::new(&cfg, http.clone()).await?;
-    let store = acl_store::AclStore::with_source(source);
+    // Ordre des contrôles : dépôt servi d'abord (message recherché par les bancs de l'image).
+    let mut cfg = GatewayConfig::from_env()?;
+    let upstream = upstream_from_env()?;
+    let tenants = SingleTenantResolver::from_env(upstream)?;
+    let identity = identity_from_env(&mut cfg).await?;
 
-    let listen = cfg.listen;
-    let app = Arc::new(proxy::App::new(cfg, store, http, identity));
-
-    // Contrôle du durcissement de josh : tant qu'il n'est pas fait, aucune demande d'objets
-    // n'est relayée et /ready répond 503. Un josh non durci arrête la passerelle.
-    let probe = app.clone();
-    tokio::spawn(async move {
-        let mut warned = false;
-        loop {
-            match proxy::check_josh(&probe).await {
-                Ok(()) => {
-                    tracing::info!("josh-proxy durci : vérifié");
-                    return;
-                }
-                Err(e @ pktline::PktError::NotHardened(_)) => {
-                    tracing::error!("{e} ; la passerelle refuse de démarrer");
-                    std::process::exit(2);
-                }
-                Err(e) => {
-                    if !warned {
-                        tracing::warn!(
-                            "josh pas encore vérifié (nouvel essai chaque seconde) : {e}"
-                        );
-                        warned = true;
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
-    });
-
-    // Requêtes en cours bornées (SEC-05) ; `/healthz` reste hors limite pour la sonde de vie.
-    let limited = axum::Router::new()
-        .fallback(proxy::handle)
-        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
-            app.cfg.limits.max_connections,
-        ))
-        .with_state(app.clone());
-    let router = axum::Router::new()
-        .route(
-            "/healthz",
-            axum::routing::get(|| async {
-                (
-                    [(axum::http::header::CACHE_CONTROL, "no-store, private")],
-                    "ok\n",
-                )
-            }),
-        )
-        .merge(limited);
-
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!(%listen, repo = %app.cfg.repo, branch = %app.cfg.branch, josh = %app.cfg.josh_url, identity = app.identity.name(), "git-acl prêt");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown())
-        .await?;
-    Ok(())
-}
-
-/// Arrêt propre sur SIGTERM (conteneur) ou SIGINT (terminal).
-async fn shutdown() {
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term => {}
-    }
-    tracing::info!("arrêt demandé : fin des requêtes en cours");
+    let http = http_client(&cfg)?;
+    let maintenance = PackMaintenance::new(MaintenanceConfig::from_env()?);
+    let josh = StaticJosh::from_env(maintenance)?;
+    let policy = AclStore::with_source(JoshPolicy::new(cfg.state_dir.clone(), http.clone()));
+    tracing::info!(
+        repo = %tenants.tenant().repo,
+        branch = %tenants.tenant().branch,
+        josh = %josh.base_url(),
+        upstream = tenants.upstream().kind(),
+        "modules assemblés"
+    );
+    serve(Gateway {
+        cfg,
+        tenants,
+        identity,
+        policy,
+        josh,
+        http,
+    })
+    .await
 }

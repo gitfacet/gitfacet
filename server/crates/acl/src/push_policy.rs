@@ -80,7 +80,9 @@ impl Code {
                 "fichier de plus de 100 Mio, refusé par GitHub (Git LFS non pris en charge)"
             }
             Code::PushTropGros => "push trop volumineux pour la passerelle : poussez en plusieurs fois",
-            Code::Amont => "le dépôt amont a refusé l'écriture : réessayez après git pull --rebase",
+            Code::Amont => {
+                "le dépôt amont n'a pas enregistré l'écriture : réessayez, puis prévenez l'administrateur si l'échec persiste"
+            },
             Code::Debit => "trop de pushs, réessayez dans une minute",
         }
     }
@@ -106,6 +108,102 @@ impl std::fmt::Display for Code {
 /// Explication du code `amont` quand `main` a bougé pendant le push.
 pub const MAIN_MOVED: &str =
     "main a changé pendant le push : faites git pull --rebase puis poussez à nouveau";
+
+/// Cause d'un échec de l'écriture vers l'amont (#23). Le code envoyé au client reste `amont`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpstreamFailure {
+    /// `main` a bougé : `MAIN_MOVED`.
+    Conflict,
+    /// Le jeton de service n'a pas le droit d'écrire : `UPSTREAM_DENIED`.
+    Denied,
+    /// Une règle de l'amont (branche protégée, contrôle obligatoire) : `UPSTREAM_REJECTED`.
+    Rejected,
+    /// Autre : explication par défaut de `Code::Amont`.
+    Unknown,
+}
+
+impl UpstreamFailure {
+    /// Explication envoyée au client.
+    pub fn explanation(self) -> &'static str {
+        match self {
+            UpstreamFailure::Conflict => MAIN_MOVED,
+            UpstreamFailure::Denied => UPSTREAM_DENIED,
+            UpstreamFailure::Rejected => UPSTREAM_REJECTED,
+            UpstreamFailure::Unknown => Code::Amont.explanation(),
+        }
+    }
+
+    /// Mot du journal (`cause=…`).
+    pub fn cause(self) -> &'static str {
+        match self {
+            UpstreamFailure::Conflict => "conflit",
+            UpstreamFailure::Denied => "droits",
+            UpstreamFailure::Rejected => "rejet",
+            UpstreamFailure::Unknown => "inconnu",
+        }
+    }
+}
+
+/// Explication du code `amont` quand le jeton de service ne peut pas écrire.
+pub const UPSTREAM_DENIED: &str =
+    "la passerelle n'a pas le droit d'écrire dans le dépôt amont : prévenez l'administrateur, réessayer n'y changera rien";
+/// Explication du code `amont` quand une règle de l'amont a rejeté le push.
+pub const UPSTREAM_REJECTED: &str =
+    "le dépôt amont a rejeté ce push par une de ses règles (branche protégée, contrôle obligatoire) : prévenez l'administrateur";
+
+const DENIED_MARKERS: &[&str] = &[
+    "write access to repository not granted",
+    "permission denied",
+    "authentication failed",
+    "invalid username or password",
+    "bad credentials",
+    "resource not accessible by integration",
+    "returned error: 401",
+    "returned error: 403",
+];
+const CONFLICT_MARKERS: &[&str] = &[
+    "non-fast-forward",
+    "fetch first",
+    "stale info",
+    "cannot lock ref",
+];
+const REJECTED_MARKERS: &[&str] = &[
+    "protected branch",
+    "gh006",
+    "gh013",
+    "repository rule violations",
+    "refusing to allow",
+    "hook declined",
+    "push declined",
+];
+
+/// Classement d'un échec du `git push` vers josh (blueprint §2.8), règles dans l'ordre.
+/// `stderr` : sortie d'erreur du push ; `head_moved` : la tête a changé pendant le push.
+pub fn classify_upstream_failure(stderr: &str, head_moved: bool) -> UpstreamFailure {
+    if head_moved {
+        return UpstreamFailure::Conflict;
+    }
+    let s = stderr.to_lowercase();
+    let has = |markers: &[&str]| markers.iter().any(|m| s.contains(m));
+    if has(DENIED_MARKERS) || permission_to_denied(&s) {
+        UpstreamFailure::Denied
+    } else if has(CONFLICT_MARKERS) {
+        UpstreamFailure::Conflict
+    } else if has(REJECTED_MARKERS) {
+        UpstreamFailure::Rejected
+    } else {
+        UpstreamFailure::Unknown
+    }
+}
+
+/// `permission to … denied` sur une même ligne (message de GitHub : `Permission to o/r.git
+/// denied to x.`).
+fn permission_to_denied(lower: &str) -> bool {
+    lower.lines().any(|l| {
+        l.find("permission to ")
+            .is_some_and(|i| l[i + "permission to ".len()..].contains(" denied"))
+    })
+}
 
 /// Un motif de refus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1837,5 +1935,105 @@ mod tests {
         for u in ["julien", "zoe", ""] {
             assert!(!f.acl.may_write_somewhere(u), "{u}");
         }
+    }
+
+    #[test]
+    fn upstream_failures_are_classified_in_order() {
+        use UpstreamFailure::*;
+        let c = classify_upstream_failure;
+        // 1. tête déplacée : toujours un conflit.
+        assert_eq!(c("remote: Permission denied", true), Conflict);
+        // 2. droits.
+        for s in [
+            "remote: Write access to repository not granted: the token is read-only",
+            "remote: Permission to o/r.git denied to bot.",
+            "fatal: Authentication failed for 'https://x'",
+            "remote: Invalid username or password.",
+            "Bad credentials",
+            "Resource not accessible by integration",
+            "error: RPC failed; The requested URL returned error: 403",
+            "The requested URL returned error: 401",
+            "ERROR: Permission denied (publickey)",
+        ] {
+            assert_eq!(c(s, false), Denied, "{s}");
+        }
+        // 3. conflits.
+        for s in [
+            " ! [rejected] main -> main (non-fast-forward)",
+            " ! [rejected] main -> main (fetch first)",
+            " ! [rejected] (stale info)",
+            "error: cannot lock ref 'refs/heads/main'",
+        ] {
+            assert_eq!(c(s, false), Conflict, "{s}");
+        }
+        // 4. règles de l'amont.
+        for s in [
+            "remote: error: GH006: Protected branch update failed",
+            "remote: error: GH013: Repository rule violations found",
+            "refusing to allow a GitHub App to create or update workflow",
+            " ! [remote rejected] main -> main (pre-receive hook declined)",
+            " ! [remote rejected] main (push declined due to policy)",
+        ] {
+            assert_eq!(c(s, false), Rejected, "{s}");
+        }
+        // Un refus de droits l'emporte sur un conflit mentionné ensuite.
+        assert_eq!(c("permission denied\nnon-fast-forward", false), Denied);
+        // 5. sinon.
+        assert_eq!(c("error: RPC failed; HTTP 500", false), Unknown);
+        assert_eq!(c("", false), Unknown);
+        // « permission to » sans « denied » sur la même ligne : pas un refus de droits.
+        assert_eq!(c("permission to push\nwas denied", false), Unknown);
+    }
+
+    #[test]
+    fn upstream_failure_texts() {
+        use UpstreamFailure::*;
+        assert_eq!(Conflict.explanation(), MAIN_MOVED);
+        assert_eq!(Denied.explanation(), UPSTREAM_DENIED);
+        assert_eq!(Rejected.explanation(), UPSTREAM_REJECTED);
+        assert_eq!(
+            Unknown.explanation(),
+            "le dépôt amont n'a pas enregistré l'écriture : réessayez, puis prévenez l'administrateur si l'échec persiste"
+        );
+        assert_eq!(
+            [Conflict, Denied, Rejected, Unknown].map(|f| f.cause()),
+            ["conflit", "droits", "rejet", "inconnu"]
+        );
+        for f in [Denied, Rejected, Unknown] {
+            assert!(!f.explanation().contains("pull --rebase"), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_refusal_line_never_carries_git_output() {
+        let r5 = "remote: Write access to repository not granted: SECRET-X\n\
+                  To http://svc:jeton@josh/r.git\n ! [remote rejected] main (pre-receive hook declined)";
+        for (stderr, moved) in [
+            (r5, false),
+            (" ! [rejected] main -> main (fetch first)", false),
+            (
+                "remote: error: GH006: Protected branch update failed for SECRET-X",
+                false,
+            ),
+            ("fatal: early EOF SECRET-X", false),
+            ("remote: Permission denied SECRET-X", true),
+        ] {
+            let f = classify_upstream_failure(stderr, moved);
+            let line = Refusal::with("refs/heads/main", Code::Amont, f.explanation()).line();
+            assert!(
+                line.starts_with("git-acl: refusé : refs/heads/main : amont : "),
+                "{line}"
+            );
+            assert!(
+                !line.contains("SECRET") && !line.contains("remote") && !line.contains("jeton")
+            );
+        }
+        assert_eq!(
+            classify_upstream_failure(r5, false),
+            UpstreamFailure::Denied
+        );
+        assert!(!UpstreamFailure::Denied
+            .explanation()
+            .contains("pull --rebase"));
     }
 }

@@ -157,6 +157,43 @@ jobs:
       - name: Banc de sécurité
         run: bash tests/e2e/run-security.sh
 
+  e2e-endurance:
+    name: e2e endurance (entretien des paquets de josh)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # Image tout-en-un construite par le banc (dist/assemble.sh + docker build) : 45 clones et
+      # 45 pushs, jamais plus de 28 paquets dans le dépôt interne de josh (#16).
+      - name: Banc d'endurance
+        run: bash tests/e2e/run-endurance.sh
+
+  e2e-multitenant:
+    name: e2e multi-locataire (si présent)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # Le banc multi-locataire arrive avec le lot SaaS : sans lui, le job passe sans rien lancer.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        if: hashFiles('tests/e2e/run-multitenant-e2e.sh') != ''
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: hashFiles('tests/e2e/run-multitenant-e2e.sh') != ''
+        with:
+          workspaces: server
+      - name: Banc multi-locataire
+        if: hashFiles('tests/e2e/run-multitenant-e2e.sh') != ''
+        run: bash tests/e2e/run-multitenant-e2e.sh
+      - name: Banc multi-locataire absent
+        if: hashFiles('tests/e2e/run-multitenant-e2e.sh') == ''
+        run: echo "tests/e2e/run-multitenant-e2e.sh absent, rien à lancer"
+
   security-rust:
     name: sécurité Rust (cargo audit, cargo deny)
     runs-on: ubuntu-latest
