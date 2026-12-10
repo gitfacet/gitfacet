@@ -106,7 +106,7 @@ jobs:
                 .github/workflows/ci.yml|deny.toml|.trivyignore*) all=true ;;
               esac
               case "$p" in server/*|cli/*|tests/e2e/*|tests/phase0/*|deny.toml) F[rust]=true ;; esac
-              case "$p" in dist/*|server/*|cli/*|tests/ci/*|.trivyignore*|.github/workflows/*) F[dist]=true ;; esac
+              case "$p" in dist/*|server/*|cli/*|tests/ci/*|.trivyignore*|.github/workflows/cd-dist.yml|.github/workflows/cd-e2e-live.yml|.github/workflows/cd-railway.yml|.github/workflows/cd-saas.yml) F[dist]=true ;; esac
               case "$p" in server/*|cli/*|dist/*|tests/ci/*) F[public_export]=true ;; esac
               case "$p" in web/*|tests/idp/*) F[web]=true ;; esac
               case "$p" in site/*) F[site]=true ;; esac
