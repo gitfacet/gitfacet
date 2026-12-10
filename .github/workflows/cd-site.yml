@@ -64,7 +64,7 @@ jobs:
     needs: [verify]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     environment: production
     permissions:
       contents: read
@@ -119,6 +119,20 @@ jobs:
             site
           echo "deployed=true" >>"$GITHUB_OUTPUT"
           echo "::notice::Déploiement Railway de la landing lancé : $msg"
+
+      - name: Domaine vérifié et certificat TLS valide (30 minutes au plus)
+        if: steps.deploy.outputs.deployed == 'true'
+        env:
+          RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+          PROJECT_NAME: ${{ vars.SITE_RAILWAY_PROJECT_NAME || 'gitfacet-site' }}
+          SITE_PUBLIC_URL: ${{ vars.SITE_PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          url="${SITE_PUBLIC_URL:-https://www.gitfacet.com}"
+          domain="${url#https://}"
+          domain="${domain#http://}"
+          domain="${domain%%/*}"
+          bash infra/scripts/railway-domain-status.sh "$PROJECT_NAME" production landing "$domain" --wait 1800
 
       - name: Test de santé de la landing déployée
         if: steps.deploy.outputs.deployed == 'true'
