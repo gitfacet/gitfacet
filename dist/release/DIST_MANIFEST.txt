@@ -1,16 +1,16 @@
 package=git-acl-dist
-source_commit=069775a33e159bdc705a64df544f628c17ed9028
-# Versions épinglées de l'image distribuable (dist/Dockerfile). Identiques à
-# tests/phase0/versions.env (josh) et tests/e2e/versions.env (Rust) : changer une version ici
-# impose de la changer aussi dans les bancs de test, et inversement.
-# Empreintes : index multi-architecture, obtenu par `docker buildx imagetools inspect <image>:<tag>`.
-# Copié dans le dossier distribuable par dist/assemble.sh (manifeste DIST_MANIFEST.txt) ; les
-# valeurs par défaut des ARG de dist/Dockerfile reprennent les mêmes valeurs.
+source_commit=e639d8643cdfefbc612ec669d4ede64f3a72fa1f
+# Pinned versions for the distributable image (dist/Dockerfile). Identical to
+# tests/phase0/versions.env (josh) and tests/e2e/versions.env (Rust): changing a version here
+# requires updating the test harnesses too, and vice versa.
+# Digests: multi-architecture index, obtained via `docker buildx imagetools inspect <image>:<tag>`.
+# Copied into the distributable folder by dist/assemble.sh (DIST_MANIFEST.txt); the default
+# ARG values in dist/Dockerfile match these values.
 
-# Construction de la passerelle Rust (server/).
+# Rust gateway build (server/).
 RUST_TAG=1.91.1-alpine3.22
 RUST_DIGEST=sha256:8efbfb788786eeb127adc581394349c5fb567712156e0f8c2e499acadbc23756
 
-# Image d'exécution : josh-proxy (Alpine 3.22, utilisateur non-root git, UID/GID 2001).
+# Runtime image: josh-proxy (Alpine 3.22, non-root user git, UID/GID 2001).
 JOSH_TAG=r26.08.28
 JOSH_DIGEST=sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b

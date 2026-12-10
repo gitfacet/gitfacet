@@ -1,18 +1,18 @@
-# Modèle Railway du service git-acl (voir README.md à côté).
-# Lors de l'assemblage par `dist/assemble.sh`, ce fichier devient `railway.toml` à la racine du
-# dossier distribuable autonome `dist/release/` (avec `dockerfilePath = "Dockerfile"`).
+# Railway template for the git-acl service (see README.md alongside this file).
+# During assembly by `dist/assemble.sh`, this file becomes `railway.toml` at the root of the
+# standalone distributable folder `dist/release/` (with `dockerfilePath = "Dockerfile"`).
 #
-# Déploiement normal : Railway construit et déploie directement `dist/release/Dockerfile` via
-# `.github/workflows/cd-railway.yml` (`railway up --ci --path-as-root ... dist/release`) après
-# réussite de `ci.yml` puis `cd-dist.yml`. Aucune image publique n'est publiée.
+# Normal deployment: Railway builds and deploys `dist/release/Dockerfile` directly via
+# `.github/workflows/cd-railway.yml` (`railway up --ci --path-as-root ... dist/release`) after
+# `ci.yml` and `cd-dist.yml` succeed. No public image is published.
 
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-# /ready répond 200 seulement quand la passerelle peut servir (josh-proxy vérifié durci,
-# clés de l'émetteur d'identité chargées) : Railway ne bascule le trafic qu'à ce moment-là.
+# /ready returns 200 only when the gateway can serve (hardened josh-proxy verified, identity
+# issuer keys loaded): Railway switches traffic only once ready.
 healthcheckPath = "/ready"
 healthcheckTimeout = 60
 restartPolicyType = "ON_FAILURE"
