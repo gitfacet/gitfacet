@@ -1,6 +1,6 @@
 # ADR-004 — Image Docker privée, déploiement Railway, banc E2E séparé
 
-**Statut :** acceptée, 9 décembre 2026. Remplace l'hypothèse « un conteneur sans serveur sur Cloud Run ou Fly » de [`docs/archive/architecture.md`](../archive/architecture.md).
+**Statut :** acceptée, 9 décembre 2026. Remplace l'hypothèse « un conteneur sans serveur sur Cloud Run ou Fly » de [`docs/archive/architecture.md`](../archive/architecture.md). Point 2 remplacé pour l'image open source par [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) ; projet Railway et chaîne de la démo précisés par [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md).
 
 ## Contexte
 
