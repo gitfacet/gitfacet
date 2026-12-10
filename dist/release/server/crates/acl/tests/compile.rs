@@ -125,8 +125,11 @@ fn compile_is_deterministic() {
     }
 }
 
+/// Rules plus a directory that declares every name these tests cite.
 fn parse(files: &[(&str, &str)]) -> Result<Acl, acl::AclErrors> {
-    Acl::from_files(files.iter().copied())
+    const USERS: &str =
+        "version: 2\nusers:\n  bob:\n    sub: b\n  carl:\n    admin: true\n    sub: c\n";
+    Acl::from_files(std::iter::once((".org/users.yaml", USERS)).chain(files.iter().copied()))
 }
 
 #[test]
@@ -151,6 +154,9 @@ fn rejects_invalid_rules() {
     assert!(parse(&[(".permissions", "version: 1\ngrants:\n  bob: owner\n")]).is_err());
     // YAML vide.
     assert!(parse(&[(".permissions", "# rien\n")]).is_err());
+    // The directory itself is required.
+    assert!(Acl::from_files([(".permissions", "version: 2\ngrants:\n  bob: read\n")]).is_err());
+    assert!(parse(&[(".permissions", "version: 2\ngrants:\n  bob: read\n")]).is_ok());
 }
 
 #[test]

@@ -24,7 +24,7 @@ pub struct Claimed<'a> {
 /// Nom retenu pour une requête.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Person {
-    /// Pas d'annuaire, ou fournisseur sans émetteur : le nom du fournisseur.
+    /// Provider without issuer (`dev` test identity): the provider's name.
     Derived(String),
     /// Couple (`iss`, `sub`) trouvé dans l'annuaire.
     Bound(String),
@@ -56,13 +56,14 @@ fn issuer_matches(entry: &UserEntry, issuer: &str) -> bool {
 impl Acl {
     /// Nom de la personne `who` au regard de l'annuaire.
     ///
-    /// 1. Sans annuaire, ou sans émetteur (`dev`) : le nom du fournisseur.
+    /// 1. Without issuer (`dev`): the provider's name.
     /// 2. (`iss`, `sub`) déclaré : le nom de l'entrée.
     /// 3. Entrée sans `sub` dont l'email vaut l'email vérifié : le nom de l'entrée (en attente).
     /// 4. Sinon le nom du fournisseur, s'il n'est pas déclaré ; déclaré pour quelqu'un d'autre :
     ///    refus, pour qu'un autre compte ne prenne jamais les droits d'un nom déjà attribué.
     pub fn resolve_person(&self, who: Claimed<'_>) -> Result<Person, NameTaken> {
-        let (Some(users), Some(issuer)) = (&self.users, who.issuer) else {
+        let users = &self.users;
+        let Some(issuer) = who.issuer else {
             return Ok(Person::Derived(who.derived.to_string()));
         };
         if let Some((name, _)) = users
@@ -111,16 +112,33 @@ mod tests {
         }
     }
 
-    const DIR: &str = "version: 1\nusers:\n  etienne:\n    iss: https://clerk.acme.test/\n    sub: user_1\n    email: Etienne@acme.test\n  claire:\n    email: claire@acme.test\n";
+    const DIR: &str = "version: 2\nusers:\n  etienne:\n    admin: true\n    iss: https://clerk.acme.test/\n    sub: user_1\n    email: Etienne@acme.test\n  claire:\n    email: claire@acme.test\n";
 
     #[test]
-    fn without_directory_the_derived_name_is_kept() {
-        let a =
-            Acl::from_files(vec![(".permissions", "version: 2\ngrants:\n  bob: read\n")]).unwrap();
-        assert_eq!(
-            a.resolve_person(who("x", None, "bob")),
-            Ok(Person::Derived("bob".into()))
-        );
+    fn the_directory_is_required() {
+        let e = Acl::from_files(vec![(".permissions", "version: 2\ngrants:\n  bob: read\n")])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(".org/users.yaml : missing"), "{e}");
+        let v1 = "version: 1\nusers:\n  bob:\n    sub: a\n";
+        let e = Acl::from_files(vec![(".org/users.yaml", v1)])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("version must be 2"), "{e}");
+    }
+
+    #[test]
+    fn admins_come_from_the_directory() {
+        let a = acl(DIR);
+        assert!(a.is_admin("etienne"));
+        assert!(!a.is_admin("claire"));
+        // A legacy .org/admins.yaml grants nothing.
+        let a = Acl::from_files(vec![
+            (".org/users.yaml", DIR),
+            (".org/admins.yaml", "version: 1\nadmins:\n  - claire\n"),
+        ])
+        .unwrap();
+        assert!(!a.is_admin("claire"));
     }
 
     #[test]
@@ -180,13 +198,12 @@ mod tests {
         let files = vec![
             (
                 ".org/users.yaml",
-                "version: 1\nusers:\n  etienne:\n    sub: user_1\n",
+                "version: 2\nusers:\n  etienne:\n    admin: true\n    sub: user_1\n",
             ),
             (
-                ".org/admins.yaml",
-                "version: 1\nadmins:\n  - etienne\n  - etiene\n",
+                ".org/groups/dev.yaml",
+                "version: 1\nmembers:\n  - bob\n  - etiene\n",
             ),
-            (".org/groups/dev.yaml", "version: 1\nmembers:\n  - bob\n"),
             (
                 "dev/.permissions",
                 "version: 2\ngrants:\n  \"@dev\": write\n  alice: admin\n  agent-ci: read\n",
@@ -204,28 +221,32 @@ mod tests {
     fn directory_entries_are_checked() {
         let bad = [
             (
-                "version: 1\nusers:\n  Etienne:\n    sub: a\n",
+                "version: 2\nusers:\n  Etienne:\n    sub: a\n",
                 "nom invalide",
             ),
             (
-                "version: 1\nusers:\n  e:\n    iss: x\n",
+                "version: 2\nusers:\n  e:\n    iss: x\n",
                 "sans sub ni email",
             ),
             (
-                "version: 1\nusers:\n  a:\n    sub: s\n  b:\n    sub: s\n",
+                "version: 2\nusers:\n  a:\n    sub: s\n  b:\n    sub: s\n",
                 "même sub",
             ),
             (
-                "version: 1\nusers:\n  a:\n    email: X@a.t\n  b:\n    email: x@a.t\n",
+                "version: 2\nusers:\n  a:\n    email: X@a.t\n  b:\n    email: x@a.t\n",
                 "même email",
             ),
             (
-                "version: 1\nusers:\n  a:\n    email: nope\n",
+                "version: 2\nusers:\n  a:\n    email: nope\n",
                 "email invalide",
             ),
             (
-                "version: 1\nusers:\n  a:\n    sub: s\n    phone: 1\n",
+                "version: 2\nusers:\n  a:\n    sub: s\n    phone: 1\n",
                 "unknown field",
+            ),
+            (
+                "version: 2\nusers:\n  a:\n    sub: s\n    admin: yes-please\n",
+                "admin",
             ),
         ];
         for (text, want) in bad {
@@ -235,7 +256,7 @@ mod tests {
             assert!(e.contains(want), "{text} → {e}");
         }
         // Même sub chez deux émetteurs : deux personnes distinctes.
-        let ok = "version: 1\nusers:\n  a:\n    iss: https://one\n    sub: s\n  b:\n    iss: https://two\n    sub: s\n";
+        let ok = "version: 2\nusers:\n  a:\n    iss: https://one\n    sub: s\n  b:\n    iss: https://two\n    sub: s\n";
         assert!(Acl::from_files(vec![(".org/users.yaml", ok)]).is_ok());
     }
 }

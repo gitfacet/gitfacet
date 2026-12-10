@@ -35,17 +35,6 @@ struct RawFileEntry {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawAdmins {
-    #[allow(dead_code)]
-    version: u8,
-    #[allow(dead_code)]
-    push_mode: Option<PushMode>,
-    #[serde(default)]
-    admins: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawGroup {
     #[allow(dead_code)]
     version: u8,
@@ -59,7 +48,6 @@ struct RawGroup {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawUsers {
-    #[allow(dead_code)]
     version: u8,
     #[serde(default)]
     users: BTreeMap<String, RawUser>,
@@ -68,16 +56,21 @@ struct RawUsers {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawUser {
+    #[serde(default)]
+    admin: bool,
     iss: Option<String>,
     sub: Option<String>,
     email: Option<String>,
 }
 
-/// Chemin de l'annuaire des personnes.
+/// Path of the people directory. Required: it names every person and the super-admins.
 pub const USERS_PATH: &str = ".org/users.yaml";
 
-/// Annuaire `.org/users.yaml` : noms valides, chaque entrée liée (`sub`) ou en attente
-/// (`email`), couples (`iss`, `sub`) et emails uniques.
+/// Version of the `.org/users.yaml` format (2: `admin` flag, replaces `.org/admins.yaml`).
+pub const USERS_VERSION: u8 = 2;
+
+/// Directory `.org/users.yaml`: valid names, each entry bound (`sub`) or pending (`email`),
+/// unique (`iss`, `sub`) pairs and emails.
 fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, UserEntry>> {
     let raw = match serde_yaml::from_str::<RawUsers>(text) {
         Ok(r) => r,
@@ -86,6 +79,12 @@ fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, 
             return None;
         }
     };
+    if raw.version != USERS_VERSION {
+        errors.push(format!(
+            "{USERS_PATH} : version must be {USERS_VERSION} (found {})",
+            raw.version
+        ));
+    }
     let clean = |v: Option<String>| v.map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
     let mut users = BTreeMap::new();
     let mut subjects = BTreeMap::new();
@@ -96,6 +95,7 @@ fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, 
             continue;
         }
         let entry = UserEntry {
+            admin: u.admin,
             iss: clean(u.iss).map(|i| i.trim_end_matches('/').to_string()),
             sub: clean(u.sub),
             email: clean(u.email).map(|e| e.to_lowercase()),
@@ -236,6 +236,8 @@ impl Acl {
     ) -> Result<Acl, AclErrors> {
         let mut acl = Acl::default();
         let mut errors = Vec::new();
+        let mut users = None;
+        let mut users_seen = false;
 
         for (path, text) in files {
             if let Some(dir) = permissions_dir(path) {
@@ -246,12 +248,8 @@ impl Acl {
                     Err(e) => errors.extend(e.0),
                 }
             } else if path == USERS_PATH {
-                acl.users = parse_users(text, &mut errors);
-            } else if path == ".org/admins.yaml" {
-                match serde_yaml::from_str::<RawAdmins>(text) {
-                    Ok(a) => acl.admins = a.admins.into_iter().collect(),
-                    Err(e) => errors.push(format!("{path} : {e}")),
-                }
+                users = parse_users(text, &mut errors);
+                users_seen = true;
             } else if let Some(name) = group_name(path) {
                 if name == crate::model::ALL_GROUP {
                     // @all est intégré : un ancien all.yaml est ignoré (jamais une restriction).
@@ -267,6 +265,20 @@ impl Acl {
                     Err(e) => errors.push(format!("{path} : {e}")),
                 }
             }
+        }
+
+        // The directory is required: without it nobody is an admin and no name can be checked.
+        if !users_seen {
+            errors.push(format!("{USERS_PATH} : missing (required)"));
+        }
+        let directory_read = users.is_some();
+        if let Some(users) = users {
+            acl.admins = users
+                .iter()
+                .filter(|(_, e)| e.admin)
+                .map(|(n, _)| n.clone())
+                .collect();
+            acl.users = users;
         }
 
         // Principaux : syntaxe valide et groupes existants.
@@ -292,13 +304,10 @@ impl Acl {
             }
         }
 
-        // Avec un annuaire, toute personne nommée dans les règles doit y être déclarée : une
-        // faute de frappe est refusée au push au lieu d'ouvrir un nom libre.
-        if let Some(users) = &acl.users {
+        // Every person named in the rules must be declared in the directory: a typo is refused
+        // at push instead of opening a free name.
+        if directory_read {
             let mut named: BTreeSet<(String, String)> = BTreeSet::new();
-            for a in &acl.admins {
-                named.insert((".org/admins.yaml".into(), a.clone()));
-            }
             for (g, members) in &acl.groups {
                 for m in members {
                     named.insert((format!(".org/groups/{g}.yaml"), m.clone()));
@@ -313,7 +322,7 @@ impl Acl {
                 }
             }
             for (place, name) in named {
-                if !name.starts_with("agent-") && !users.contains_key(&name) {
+                if !name.starts_with("agent-") && !acl.users.contains_key(&name) {
                     errors.push(format!("{place} : \"{name}\" absent de {USERS_PATH}"));
                 }
             }
