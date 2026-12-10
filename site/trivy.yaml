@@ -1,0 +1,8 @@
+# Configuration Trivy lue automatiquement quand Trivy tourne depuis site/.
+# Les dépendances installées localement (node_modules) et le build (dist) ne font pas
+# partie du code livré : on ne scanne que les fichiers du projet.
+scan:
+  skip-dirs:
+    - node_modules
+    - dist
+    - .astro
