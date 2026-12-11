@@ -314,9 +314,10 @@ where
         };
 
         // Push admission (#81): rate limit and push permit, before josh-proxy and any read.
-        let permit = if route == Route::ReceivePack {
-            match self.admit_push(&resolution.tenant, &identity, req.headers()) {
-                Ok(p) => Some(p),
+        let permit = if matches!(route, Route::ReceivePack | Route::ReceiveAdvertise) {
+            let post = route == Route::ReceivePack;
+            match self.admit_push(&resolution.tenant, &identity, req.headers(), post) {
+                Ok(p) => p,
                 Err(r) => return r,
             }
         } else {
@@ -1832,8 +1833,14 @@ mod tests {
             "rate",
         )
         .await;
-        // Pre-flight requests are not counted.
+        const ADV: &str = "/private/depot.git/info/refs?service=git-receive-pack";
+        let advertise = |user: &str| get(ADV, Some(&basic(user)));
+        // Advertisements and pre-flight requests are not counted.
         for _ in 0..3 {
+            assert_ne!(
+                call(&app, advertise("claire")).await.0,
+                StatusCode::TOO_MANY_REQUESTS
+            );
             assert_eq!(call(&app, push_req("claire", true)).await.0, StatusCode::OK);
         }
         assert_eq!(
@@ -1850,6 +1857,14 @@ mod tests {
                 .parse()
                 .unwrap();
             assert!((1..=60).contains(&wait), "{wait}");
+        }
+        // Same refusal line as before admission moved. Git prints the body of a refused
+        // advertisement (first request of the next push), not that of a refused POST.
+        for req in [push_req("claire", false), advertise("claire")] {
+            let (status, body) = call(&app, req).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains(": rate-limit: "), "{body}");
         }
         assert!(app.limits.try_push().is_some());
         // Per identity: etienne is not limited by claire's pushes.

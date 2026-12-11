@@ -95,22 +95,24 @@ where
         )
     }
 
-    /// Admission of a `POST git-receive-pack` (#81), called by [`App::handle`] as soon as the
-    /// identity and the workspace are known: before josh-proxy, the identity's name in the
-    /// rules, the tip and the body, so that an extra push is refused at once and never waits
-    /// behind a read.
+    /// Admission of a push (#81), called by [`App::handle`] as soon as the identity and the
+    /// workspace are known: before josh-proxy, the identity's name in the rules, the tip and
+    /// the body, so that an extra push is refused at once and never waits behind a read.
     ///
     /// 1. Rate limit per workspace and identity (SEC-10, SEC-15), keyed by the authenticated
-    ///    subject: `429` with `Retry-After`. Git's `0000` pre-flight request (declared length 4,
-    ///    sent before a large push and followed by the push itself) is checked, not counted.
-    /// 2. Push permit (`GITACL_MAX_CONCURRENT_PUSHES`), non-blocking: `503` with
+    ///    subject: `429` with `Retry-After` and the `rate-limit` refusal line. Only a
+    ///    `POST git-receive-pack` is counted; the advertisement (`GET info/refs`, first request
+    ///    of every push, whose error body git prints) and Git's `0000` pre-flight request
+    ///    (declared length 4, followed by the push itself) are checked, not counted.
+    /// 2. For a `POST`, push permit (`GITACL_MAX_CONCURRENT_PUSHES`), non-blocking: `503` with
     ///    `Retry-After: 15`. It is held until the push response is built.
     pub(crate) fn admit_push(
         &self,
         tenant: &TenantContext,
         identity: &AuthenticatedIdentity,
         headers: &HeaderMap,
-    ) -> Result<OwnedSemaphorePermit, Response<Body>> {
+        post: bool,
+    ) -> Result<Option<OwnedSemaphorePermit>, Response<Body>> {
         let declared = headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
@@ -121,27 +123,33 @@ where
             identity.issuer.as_deref().unwrap_or(""),
             identity.external_subject
         );
-        let rate = if declared == Some(4) {
-            self.limits.check_push(&key)
-        } else {
+        let rate = if post && declared != Some(4) {
             self.limits.allow_push(&key)
+        } else {
+            self.limits.check_push(&key)
         };
         if let Err(wait) = rate {
             tracing::info!(user = %identity.person, "push refused: rate limit");
+            // Same refusal line as when the limit was checked after the body read.
+            let branch_ref = format!("refs/heads/{}", tenant.branch);
             return Err(retry_later(
                 StatusCode::TOO_MANY_REQUESTS,
-                &format!("git-acl: {TOO_MANY}"),
+                &Refusal::with(branch_ref, Code::RateLimit, TOO_MANY).line(),
                 wait.as_secs().max(1),
             ));
         }
-        self.limits.try_push().ok_or_else(|| {
+        if !post {
+            return Ok(None);
+        }
+        let permit = self.limits.try_push().ok_or_else(|| {
             tracing::info!(user = %identity.person, "push refused: too many concurrent pushes");
             retry_later(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "git-acl: too many pushes in progress, try again",
                 PUSH_RETRY_AFTER_SECS,
             )
-        })
+        })?;
+        Ok(Some(permit))
     }
 
     /// `POST git-receive-pack`, admitted by [`App::admit_push`] (`_permit`).
