@@ -1,0 +1,40 @@
+# Proposal
+
+## Why
+
+The stress test of December 11, 2026 (1.3 GiB repository, 155,000 files, ~150 identities) and the load suite of pull request #87 trace most defects to one cause: the gateway and josh-proxy ask GitHub on every command.
+
+- Every no-op `git` command costs ~2 s: the gateway calls josh-proxy twice (tip by GraphQL, then the pinned advertisement) and josh-proxy runs a `git fetch` and a `git ls-remote` against GitHub for each call, under a one-slot lock (#78, #79). The instance serves ~31 commands per minute whatever the number of clients.
+- Reads after a new head wait behind that same queue and are refused with "access rules unavailable" under load (#86).
+- A push downloads the full tree of the repository from GitHub through josh-proxy (`fetch --depth=1`, ~1.3 GiB) and lists 155,000 paths by GraphQL, whatever its size: 80-130 s and 3-4 GB of memory (#80).
+- Two pushes on separate folders conflict: the second is rebuilt on the head read at its start, and GitHub refuses it at the end (#82).
+
+Measured on the load suite of #87 (small profile, current `main`): with the upstream answering in 150 ms, a no-op command takes 2.0 s and 20 concurrent reads 38.7 s; with an upstream answering at once (a local repository), the same code gives 0.11 s and 1.42 s (845 commands per minute). What remains is josh-proxy's one-slot lock and its four upstream operations per read.
+
+## What Changes
+
+The gateway keeps a **local reference repository**: a disposable bare copy of the upstream repository, rebuilt from GitHub at every start, that it alone synchronizes with GitHub. GitHub stays the source of truth: a push is confirmed only once GitHub accepted it, and on any difference GitHub wins.
+
+- **Reads without GitHub.** The served head is held by the gateway in memory; josh-proxy's upstream becomes an internal read-only Git service of the gateway that serves the reference repository; the advertisement of a view at a given head is cached (it never changes). A no-op command makes no call to GitHub and no call to josh-proxy.
+- **Freshness.** At most every second (setting `GITACL_UPSTREAM_POLL_SECS`, default 1), one check of `refs/heads/main` on GitHub; when it moved outside the gateway, only the difference is fetched, the rules of the new head are loaded, then the served head switches.
+- **Conditional write.** A push is rebuilt on the reference repository (no full download), then written to GitHub with the expected previous value of `main` (`main` goes from H to C only if it is still H). One attempt only: on refusal, the gateway fetches only the difference, updates its copy, then refuses the push.
+- **Concurrent pushes aligned on GitHub.** A push is refused at once with Git's standard "fetch first" status when `main` moved, exactly like GitHub; the author runs `pull --rebase`. Pushes through the gateway are queued per repository instead of refused, each starting at the head the previous one wrote, so two pushes on folders invisible to each other are both accepted.
+
+## Capabilities
+
+### New Capabilities
+
+- `reference-repository`: the local reference repository, its synchronization with GitHub (startup, polling, after a push, after an outside write, during an outage), reads served from it, conditional writes, isolation.
+
+### Modified Capabilities
+
+- `controle-push`: "Write on the checked head" (conditional write on the reference head, concurrent-push rule), "Push result read back from the upstream repository" (read back from GitHub, outcome unknown), "Upstream repository refusal" (write no longer goes through josh-proxy); added "Conditional write with an explicit expected value", "Standard refusal when main moved", "Pushes queued per repository".
+- `image-deployable`: "No durable state" (the reference repository lives in the temporary folder), "Readiness check endpoint" (answers from memory), "Confined upstream token" (josh-proxy no longer receives it), "Repacking never concurrent with a push" (pushes no longer go through josh-proxy).
+
+## Impact
+
+- Code (later pull requests, one per batch in `tasks.md`): `server/crates/gateway/src/push.rs`, `proxy.rs`, `limits.rs`, `server/crates/core/src/acl_store.rs`, a new module for the reference repository and its internal Git service, `server/modules/policy-josh` (head and paths no longer read by GraphQL), `dist/entrypoint.sh` (`JOSH_REMOTE` to the internal service).
+- Tests: load suite of #87 (A1, B1, C1, D1, E1, I1 turn green across the batches; E1 adjusted, E2 added), phase0 and security suites re-run on the new josh-proxy upstream.
+- No change to the permission model, the views, the refusal format, or the josh-proxy version (`r26.08.28` stays).
+- Relation to pending changes: this change supersedes batches 3, 4, 5 and 7 of the correction plan and the E1 scenario proposed by `add-load-robustness-requirements` (#87); keepalive during a push (#85) stays a separate change and is compatible.
+- Out of scope: the product code itself; keepalive (#85); several gateway instances behind one address beyond what the conditional write already guarantees; the SaaS image (josh pool), where the reference repository is optional (see `design.md`).
