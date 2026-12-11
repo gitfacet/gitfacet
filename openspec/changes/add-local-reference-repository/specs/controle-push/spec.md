@@ -27,7 +27,7 @@ Each push is tied to one commit X of `main` (`reference-repository` capability, 
 - **AND** her next push is checked at X2 and refused with the code `non-autorise`
 
 ### Requirement: Push result read back from the upstream repository
-After each write attempt, accepted or not, the gateway MUST read back the head G of `main` from the upstream and decide from it, never from a return code alone: accepted if the written commit C is G or an ancestor of G; refused if C is not in the history of G; if G cannot be read, a failed status with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never a refusal.
+After each write attempt (succeeded, failed or interrupted), the gateway MUST read back the head G of `main` upstream without any cache, retrying for 10 s in all, and decide from it, never from a return code alone: succeeded if G is the written commit C or descends from it; refused only if the write failed and G provably cannot contain C; otherwise a failed status with the line `push outcome unknown`, never a refusal. The read-back only reads; it never repeats the write.
 
 #### Scenario: push written despite a failure reported by josh (19)
 - **GIVEN** the upstream applied bob's write and the write reported a failure or its answer was lost (the name is kept from the current spec: the write no longer goes through josh-proxy)
@@ -35,14 +35,34 @@ After each write attempt, accepted or not, the gateway MUST read back the head G
 - **THEN** bob's `git push` succeeds, and a `git fetch` by bob receives no new commit
 
 #### Scenario: real failure
-- **GIVEN** the write failed and the head of `main` is still X
+- **GIVEN** the upstream explicitly refused bob's write (for example a branch rule) and the head of `main` is still the base commit X
 - **WHEN** the gateway reads back the head
 - **THEN** bob's `git push` fails with the code `amont` and nothing is written
 
-#### Scenario: another commit written right after the push
-- **GIVEN** the upstream applied bob's commit C, then another writer put a commit on top of C before the gateway read back the head
-- **WHEN** the gateway reads back the head G, of which C is an ancestor
-- **THEN** bob's `git push` succeeds
+#### Scenario: write call failed without an answer
+- **GIVEN** the write call times out or its connection drops, with no answer from the upstream repository
+- **WHEN** the head of `main` stays the base commit X for the whole read-back
+- **THEN** bob's `git push` fails with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never with the code `amont`
+
+#### Scenario: write reported accepted but commit absent
+- **GIVEN** the upstream reported bob's write accepted
+- **WHEN** the head read back stays X for 10 s, or descends from X without C
+- **THEN** bob's `git push` fails with `push outcome unknown`, never a refusal, and the gateway logs an alert
+
+#### Scenario: another push lands right after the write
+- **GIVEN** bob's commit C was written, then another commit was written on top of it before the read-back
+- **WHEN** the gateway reads back the head G
+- **THEN** it checks, within 100 commits and the 10 s, that C is an ancestor of G, and bob's `git push` succeeds
+
+#### Scenario: head read back older than the base commit
+- **GIVEN** the head read back is an ancestor of the base commit X
+- **WHEN** the gateway relates it to bob's commit
+- **THEN** it reads again, and if no read is conclusive within 10 s, bob's `git push` fails with `push outcome unknown`, never with the code `amont`
+
+#### Scenario: head unreadable after the write (F2)
+- **GIVEN** bob's write was sent and the upstream stops answering before the gateway can read the head back
+- **WHEN** the read-back still fails after 10 seconds, even if an earlier read had returned the base commit
+- **THEN** bob's `git push` fails with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main` and never with the code `amont`
 
 #### Scenario: accepted push whose rules cannot be loaded
 - **GIVEN** GitHub accepted carole's push C, and the rules of C fail to load

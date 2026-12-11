@@ -153,7 +153,22 @@ Flow (constraint 8), for one push:
    - *Why "without forcing".* `--force-with-lease` is a forced-push mode of the git client: it lets the client send an update that is not a fast-forward. Here it never does, because C is built with X as its only parent (step 5): the update is a fast-forward, and GitHub's branch rule that forbids forced pushes accepts it. If C did not descend from X (a replay bug), the lease would still require `main` = X, but the write would remove commits; GitHub's branch rule (forced pushes forbidden on `main`, `image-deployable`) would then refuse it, which stays the last guard. The replay keeps that invariant and R3 tests it.
 7. **Accepted:** `update-ref refs/heads/main C X` in the reference, rules of C loaded, served head switched to C, lock released, then the answer. The next queued push starts at C. If the rules of C cannot be loaded (for example a failure reading the reference), the push is still announced accepted to the client, since it is on GitHub, which is the reference; the served head then follows the rule "Rules of a new head that cannot be loaded" (choice 2).
 8. **Refused because `main` moved** (stale info or failed update): the gateway fetches the difference, loads the rules of X' and switches the served head **before** answering and releasing the lock; then refuses with the standard status (below). No second attempt, no rebase by the gateway. If the fetch fails, the refusal is `amont` instead. If the rules of X' cannot be loaded, the refusal is still "fetch first", and the served head follows the rule of choice 2.
-9. **Result read back after every write attempt**, accepted or not (`controle-push` "Push result read back from the upstream repository", same rule as batch 2 and #87): the gateway reads the head G of `main` on GitHub (`ls-remote`) and checks in the reference repository, after fetching G, whether C is G or an ancestor of G (`git merge-base --is-ancestor C G`). C is G or an ancestor → accepted (someone may have written right after); C absent → refused (`fetch first` if G ≠ X, `amont` otherwise); G unreadable or not fetchable → "push outcome unknown" (fixed message of #87, F2), never a refusal.
+9. **Result read back after every write attempt**, succeeded, failed or interrupted (`controle-push` "Push result read back from the upstream repository"). The decision table is the one of batch 2 (pull request #89, `fix-truthful-push-outcome`, head `8c54f15f`), kept line for line; H there is X here (the base of the checks), C the written commit, G the head read back:
+
+   | Write | G read back | Outcome |
+   |---|---|---|
+   | ok or failed | C | accepted |
+   | ok or failed | descendant of C (another push landed right after) | accepted |
+   | failed, explicit upstream answer | X | refused, classified cause (`amont`) |
+   | failed, no answer (timeout, connection cut) | X for the whole 10 s | unknown |
+   | ok | X for the whole 10 s (stale read) | unknown + alert |
+   | failed | descendant of X, complete history above X without C | refused: `fetch first` here, `MAIN_MOVED` ("main a changé pendant le push") in #89 |
+   | ok | descendant of X without C | unknown + alert (anomaly) |
+   | any | unreadable, older than X, beyond 100 commits or 10 s, unrelated | unknown |
+
+   **Same outcome, other means.** (a) G is read by the head check of choice 2 (a check started after the write, `ls-refs` on GitHub, no cache), not by josh-proxy's GraphQL; it is repeated with #89's backoff (0.25 s doubling up to 2 s) within one 10 s budget, each check bounded by what is left of it and by `GITACL_HEAD_CHECK_SECS`. (b) Ancestry is read in the reference repository after fetching G from GitHub (`git merge-base --is-ancestor C G`, and `git rev-list --count X..G` ≤ 100), instead of a `--depth=100` fetch from josh-proxy into the replay repository; the 100-commit and 10 s bounds are kept and anything beyond them answers unknown. (c) The write is conditional ("`main` goes from X to C"), so the lease refusal ("stale info") or a failed update is an explicit upstream answer.
+   **Deliberate differences.** (1) The "`main` moved" refusal uses Git's standard `fetch first` status (constraint 5, requirement "Standard refusal when main moved") instead of #89's `MAIN_MOVED` text; the outcome (refused) is the same. (2) The row "ok, descendant of X without C" becomes impossible with a working conditional write: GitHub only applies it if `main` is X, and C, child of X, is then the head; a later writer can only build on C. It stays in the table as an anomaly (GitHub misbehaving, a rewind by the emergency procedure), answering unknown + alert. The row "ok, X for the whole 10 s" likewise needs a stale read, unlikely without a cache but kept.
+   **Not a new attempt.** The read-back after a write only reads the head (up to 10 s), it never sends the write again: "one attempt" (constraint 8) and "GitHub down → immediate refusal, no retry" (choice 2) apply to the write and to the checks before it, and the read-back's own outage answer is "push outcome unknown", not a refusal.
 
 **Status returned to the client.** Two paths, read in git's source (`send-pack.c` l.235-238, `transport.c` l.806-835 and l.920-940, git `master` read on Dec 11, 2026):
 
@@ -251,6 +266,11 @@ Recommended option first. Settled by the maintainer and now constraints: head ch
 3. **Envelope and budgets (choice 10):** (a) the proposed values, confirmed or adjusted after the large-profile measures of `tasks.md` 3.10 [recommended]; (b) fixed now as proposed.
 4. **Guarantee threshold (choice 10):** (a) served with warning (alert, `/status`, fixed `remote:` line on each push) [recommended]; (b) refused like the resource threshold.
 5. **Head-check timeout `GITACL_HEAD_CHECK_SECS`:** (a) 3 s [recommended]; (b) 5 s.
+
+## To reconcile with pending pull requests
+
+- **#89 (batch 2, `fix-truthful-push-outcome`)**: decision table taken over line for line in choice 5 step 9 and in `controle-push` "Push result read back from the upstream repository" (same scenario names, so the deltas compose whichever merges first); differences listed there. Its added requirement "View of the written commit does not decide the push" is not touched here.
+- **#92 (batch 1)**: reuses a `/ready` result for up to 60 s, keeps `/ready` under the connection ceiling for now (or takes it out, depending on its final version), and answers `Retry-After: 15`. Values not changed here; this study replaces them in batch R1 (`GITACL_READY_CHECK_SECS`, probes outside the ceiling, tasks 3.6 and 3.7f) and in batch R3 (push queue, task 5.2).
 
 ## Effect on the batches of the correction plan
 
