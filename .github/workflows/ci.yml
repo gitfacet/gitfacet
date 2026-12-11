@@ -67,11 +67,32 @@ jobs:
     name: ci (single runner, path filtering)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Every step of this job runs pull-request code, which can use this token too: it cannot push
+    # code (contents: read), and forks are disabled on this repository.
+    permissions:
+      contents: read # checkout
+      actions: read # change detection reads earlier `ci` runs
+      pull-requests: write # the AI reviewer's last step publishes its review (docs/ai-reviewer.md)
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      # AI reviewer (docs/ai-reviewer.md), first half: prepares the pull request as data (diff and
+      # head files read from Git objects), then starts the model in the background with the key on
+      # standard input and a cleaned environment. Never fails. Its result is published by the last
+      # step of this job.
+      - name: ai-review — start in the background
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITFACET_REVIEW_MODEL: ${{ vars.GITFACET_REVIEW_MODEL }}
+          GITFACET_REVIEW_REASONING_EFFORT: ${{ vars.GITFACET_REVIEW_REASONING_EFFORT }}
+          GITFACET_REVIEW_PROVIDERS: ${{ vars.GITFACET_REVIEW_PROVIDERS }}
+          GITFACET_REVIEW_MAX_SECONDS: ${{ vars.GITFACET_REVIEW_MAX_SECONDS }}
+        run: python3 -I scripts/ai-review/review.py start
 
       # Read back by the merge shortcut of a later push run (see Detect changed files): a
       # pull_request run tests the merge of its head into ITS base branch, and the same head can be
@@ -191,7 +212,8 @@ jobs:
               esac
               case "$p" in web/*|tests/idp/*) F[web]=true ;; esac
               case "$p" in infra/*) F[infra]=true ;; esac
-              case "$p" in .github/workflows/*|tests/ci/*|dist/*|infra/*) F[workflows]=true ;; esac
+              # scripts/ai-review: the AI reviewer's unit tests run in tests/ci/verify-dist-and-workflows.sh.
+              case "$p" in .github/workflows/*|tests/ci/*|dist/*|infra/*|scripts/ai-review/*) F[workflows]=true ;; esac
               case "$p" in tests/phase0/*) F[phase0]=true ;; esac
             done <<<"$files"
           fi
@@ -528,3 +550,13 @@ jobs:
           GITACL_PUBLIC_URL: https://gateway.example.test
           INTERNAL_API_SECRET: ci-dummy-ci-dummy-ci-dummy-ci-dummy
         run: npm run build
+
+      # AI reviewer, second half: waits for the model (never beyond its time limit), then publishes
+      # one summary comment and one COMMENT review for the head commit. Fails only when the review
+      # is incomplete or could not be published: that failure comes from the reviewer, not from the
+      # tests above. Keep this step last.
+      - name: ai-review — publish (a failure here is the reviewer's, not the tests')
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ai-review/review.py publish

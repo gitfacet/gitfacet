@@ -13,6 +13,8 @@
 #    - ci.yml: single `ci` job (one runner) with rust-toolchain, security gates (cargo audit/deny,
 #      npm audit, trivy, actionlint, zizmor), test suites on the image built once, SBOM and public
 #      export; no continue-on-error
+#    - AI reviewer in the ci job: starts right after checkout and publishes in the last step; the
+#      OpenRouter key appears in the start step only, never at job or workflow level
 #    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
 #    - deploy chain skipped only through an explicit `scope` decision: cd-dist publishes only a
 #      new release, cd-e2e-live/cd-railway/cd-public-pr run their work only when one exists
@@ -20,6 +22,7 @@
 #      repository with a stubbed gh: tests/phase0 changes run the Rust suites, dist/release is
 #      skipped on push only, an API error runs everything, an undeployed release is rebuilt, and
 #      a commit older than the release is refused
+#    - AI reviewer unit tests (scripts/ai-review/tests, standard library only)
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
 #    without .git, and Clerk Railway profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
 set -euo pipefail
@@ -214,6 +217,29 @@ assert any(str(s.get("name") or "") == "pull request base: ${{ github.base_ref |
     "ci.yml: step recording the pull request base branch"
 )
 
+# AI reviewer (docs/ai-reviewer.md): two one-line steps of the ci job. The start step comes right
+# after checkout and is the only place the OpenRouter key appears; the publish step is the last step
+# and holds only the GitHub token. No separate reviewer workflow.
+assert not [n for n in workflows if n.startswith("ai-review")], "ai-review: no separate workflow"
+ci_wf = workflows["ci.yml"]
+ci_job = ci_wf["jobs"]["ci"]
+assert ci_job.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "write"}, ci_job.get("permissions")
+KEY = "secrets.OPENROUTER_API_KEY"
+assert KEY not in json.dumps(ci_wf.get("env") or {}) and KEY not in json.dumps(ci_job.get("env") or {}), (
+    "ai-review: the OpenRouter key never at workflow or job level"
+)
+key_steps = [i for i, s in enumerate(ci_steps) if KEY in json.dumps(s)]
+assert key_steps == [1], f"ai-review: the key must appear in the step right after checkout only: {key_steps}"
+start_step, publish_step = ci_steps[1], ci_steps[-1]
+assert str(ci_steps[0].get("uses") or "").startswith("actions/checkout"), "ci.yml: checkout first"
+assert start_step.get("run") == "python3 -I scripts/ai-review/review.py start", start_step.get("run")
+assert start_step.get("if") == "github.event_name == 'pull_request'", start_step.get("if")
+assert publish_step.get("run") == "python3 -I scripts/ai-review/review.py publish", "ai-review: publish is the last step"
+assert set((publish_step.get("env") or {})) == {"GH_TOKEN"}, publish_step.get("env")
+publish_if = " ".join(str(publish_step.get("if") or "").split())
+assert "!cancelled()" in publish_if and "github.event_name == 'pull_request'" in publish_if, publish_if
+assert sum("scripts/ai-review/review.py" in str(s.get("run") or "") for s in ci_steps) == 2, "ai-review: exactly two steps"
+
 # Behaviour of the detection scripts is checked below on a scratch repository.
 out = pathlib.Path(os.environ["WF_SCRIPTS"])
 scope_step = [s for s in package["steps"] if s.get("id") == "scope"]
@@ -343,6 +369,9 @@ expect "cd-dist: re-run of an older commit" "$(STUB_RAILWAY_RUNS='9 success\n' S
 : "$rel"
 rm -rf "$WF_SCRIPTS"
 trap - EXIT
+
+echo "=== 2c. AI reviewer unit tests (scripts/ai-review) ==="
+python3 -m unittest discover -s scripts/ai-review/tests
 
 IMG="${VERIFY_DOCKER_IMAGE:-}"
 if [ -n "$IMG" ]; then
