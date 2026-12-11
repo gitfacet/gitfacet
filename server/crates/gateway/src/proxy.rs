@@ -352,8 +352,9 @@ where
             None
         };
 
-        // 4. Josh lease, hardening.
-        let op = if route == Route::ReceivePack {
+        // 4. Josh lease, hardening. Git's pre-flight request (admitted without a permit) writes
+        // nothing: a read lease, since the name lookup below may still read the rules.
+        let op = if route == Route::ReceivePack && permit.is_some() {
             JoshOp::Write
         } else {
             JoshOp::Read
@@ -515,6 +516,10 @@ where
     /// `READY_WAIT` (recent success known) or `READY_WAIT_UNKNOWN` (SEC-15, #81).
     pub(crate) async fn ready(self: &Arc<Self>) -> Response<Body> {
         let not_ready = |why: &str| text(StatusCode::SERVICE_UNAVAILABLE, why);
+        // Bounded number of probes in progress: beyond it, "not ready" at once.
+        let Ok(_probe) = self.readiness.probes.try_acquire() else {
+            return not_ready("not ready");
+        };
         if !self.gw.josh.is_ready().await {
             return not_ready("not ready");
         }
@@ -1948,6 +1953,35 @@ mod tests {
         app.gw.policy.source().head_reads.load(Ordering::SeqCst)
     }
 
+    /// Git's pre-flight request creates no working directory and starts no git process: with
+    /// the push directory replaced by a file, it is still answered, byte for byte as before, while a
+    /// push request (which needs that directory for `git init`) fails.
+    #[tokio::test]
+    async fn preflight_creates_no_work_directory() {
+        let app = push_gateway(crate::LimitsConfig::default(), "preflight-nowork").await;
+        let pushes = app.gw.cfg.state_dir.join("pushes");
+        // Same answer as the pre-flight sent without a declared length (taken through the
+        // working directory, with a permit), recorded first.
+        let full = |r: Response<Body>| async move {
+            let (parts, body) = r.into_parts();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap().to_vec();
+            (parts.status, format!("{:?}", parts.headers), body)
+        };
+        let reference = full(respond(&app, push_req("claire", false)).await).await;
+        assert_eq!(reference.0, StatusCode::OK);
+        std::fs::remove_dir_all(&pushes).unwrap();
+        std::fs::write(&pushes, b"").unwrap();
+        let preflight = full(respond(&app, push_req("claire", true)).await).await;
+        assert_eq!(preflight, reference);
+        assert!(pushes.is_file());
+        // Control: a push request does need the directory, and fails without it.
+        assert_eq!(
+            call(&app, push_req("claire", false)).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
     #[tokio::test]
     async fn extra_push_is_refused_before_any_read() {
         let app = push_gateway(
@@ -2157,6 +2191,26 @@ mod tests {
             assert_eq!(ready().await, StatusCode::OK);
         }
         assert_eq!(head_reads(&app), reads);
+    }
+
+    /// At most READY_MAX_PROBES probes in progress: beyond, "not ready" at once.
+    #[tokio::test]
+    async fn ready_probes_are_bounded() {
+        let (app, _) = gateway(false).await;
+        check(&app).await.unwrap();
+        assert_eq!(call(&app, get("/ready", None)).await.0, StatusCode::OK);
+        let held = app
+            .readiness
+            .probes
+            .try_acquire_many(readiness::READY_MAX_PROBES as u32)
+            .unwrap();
+        let started = Instant::now();
+        let (status, body) = call(&app, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, b"not ready\n");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(held);
+        assert_eq!(call(&app, get("/ready", None)).await.0, StatusCode::OK);
     }
 
     #[tokio::test]

@@ -169,7 +169,7 @@ where
         Ok(Some(permit))
     }
 
-    /// `POST git-receive-pack`, admitted by [`App::admit_push`]: with a permit (`_permit`), or
+    /// `POST git-receive-pack`, admitted by [`App::admit_push`]: with a permit (`permit`), or
     /// without one for Git's pre-flight request, whose body is then capped at 4 bytes and must
     /// be exactly `0000` (a request declaring 4 bytes cannot carry a push).
     pub(crate) async fn receive(
@@ -177,9 +177,9 @@ where
         s: &RepoSession,
         user: &str,
         req: Request<Body>,
-        _permit: Option<OwnedSemaphorePermit>,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Response<Body> {
-        let preflight_only = _permit.is_none();
+        let preflight_only = permit.is_none();
         let app = self;
         let branch_ref = format!("refs/heads/{}", s.tenant.branch);
         let limit = app
@@ -208,6 +208,11 @@ where
             Some("gzip") | Some("x-gzip") => true,
             Some(_) => return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request"),
         };
+        if preflight_only {
+            // Git's pre-flight request, admitted without a permit: read in memory (at most
+            // 4 bytes), no working directory and no git process (#81).
+            return preflight(user, body, gzip).await;
+        }
         // (b) Write permission, before reading the body: rules at the tip last read (already
         // in memory: the identity's name was resolved from them, `App::person`). It only sizes
         // the body read; the push itself is checked at a tip read afterwards (step 2).
@@ -222,9 +227,7 @@ where
                 return bad_gateway();
             }
         };
-        let cap = if preflight_only {
-            PREFLIGHT_LEN
-        } else if may_write {
+        let cap = if may_write {
             limit
         } else {
             limit.min(NO_WRITE_BODY_CAP)
@@ -247,10 +250,6 @@ where
         .await;
         match read {
             Ok(()) => {}
-            Err(BodyError::TooBig) if preflight_only => {
-                tracing::info!(%user, "push refused: body longer than its pre-flight declaration");
-                return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
-            }
             Err(BodyError::TooBig) if !may_write => {
                 tracing::info!(%user, "push refused: no write permission (body not read)");
                 return refuse_no_write(&branch_ref);
@@ -300,22 +299,8 @@ where
             }
         };
         if head_bytes.as_slice() == b"0000" && total == 4 {
-            // Git pre-flight probe before a large push ("0000" body): checks access only.
-            return no_store(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(
-                        header::CONTENT_TYPE,
-                        "application/x-git-receive-pack-result",
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            );
-        }
-        if preflight_only {
-            // Admitted without a permit as a pre-flight request: anything else is refused.
-            tracing::info!(%user, "push refused: not a pre-flight request");
-            return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
+            // Git pre-flight probe sent without a declared length: checks access only.
+            return preflight_ok();
         }
         let request = match pktline::parse_receive_request(&head_bytes) {
             Ok(r) => r,
@@ -769,6 +754,76 @@ impl PackFile {
         let mut f = std::fs::File::open(&self.path)?;
         f.seek(SeekFrom::Start(self.offset))?;
         Ok(f)
+    }
+}
+
+/// Answer to Git's pre-flight request (`0000` body): access checked, nothing else done.
+fn preflight_ok() -> Response<Body> {
+    no_store(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-result",
+            )
+            .body(Body::empty())
+            .unwrap(),
+    )
+}
+
+/// Git's pre-flight request, admitted without a permit (declared `Content-Length: 4`): the
+/// body is read in memory, at most 4 bytes within [`BODY_IDLE`], and must be exactly `0000`.
+/// Anything else (longer, other bytes, compressed, too slow) is refused 400.
+async fn preflight(user: &str, body: Body, gzip: bool) -> Response<Body> {
+    use http_body_util::BodyExt;
+    let unreadable = || text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
+    if gzip {
+        tracing::info!(%user, "push refused: compressed pre-flight request");
+        return unreadable();
+    }
+    let read = async {
+        let mut body = body;
+        let mut buf = Vec::with_capacity(PREFLIGHT_LEN as usize);
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| BodyError::Io(e.to_string()))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            telemetry::add_bytes_in(data.len() as u64);
+            if buf.len() + data.len() > PREFLIGHT_LEN as usize {
+                return Err(BodyError::TooBig);
+            }
+            buf.extend_from_slice(&data);
+        }
+        Ok(buf)
+    };
+    let read = telemetry::timed(
+        Phase::RequestBody,
+        async {
+            tokio::time::timeout(BODY_IDLE, read)
+                .await
+                .unwrap_or_else(|_| Err(BodyError::Io("idle body".into())))
+        },
+        |r| match r {
+            Ok(_) => PhaseOutcome::Ok,
+            Err(_) => PhaseOutcome::Refused,
+        },
+    )
+    .await;
+    match read {
+        Ok(b) if b == b"0000" => preflight_ok(),
+        Ok(_) => {
+            tracing::info!(%user, "push refused: not a pre-flight request");
+            unreadable()
+        }
+        Err(BodyError::TooBig) => {
+            tracing::info!(%user, "push refused: body longer than its pre-flight declaration");
+            unreadable()
+        }
+        Err(BodyError::Io(e)) => {
+            tracing::info!(%user, "pre-flight request interrupted: {e}");
+            unreadable()
+        }
     }
 }
 

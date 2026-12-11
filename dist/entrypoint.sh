@@ -28,17 +28,21 @@ log() { printf 'entrypoint: %s\n' "$*" >&2; }
 josh_pid=''
 gw_pid=''
 signalled=0
-# Shutdown order (#84): the gateway first (INT: it refuses new connections and lets requests in
-# flight finish, for at most GITACL_DRAIN_SECS, default 30 s), josh-proxy only once the gateway
-# has exited, since the requests being drained still read from it. The host's delay between
-# the stop signal and a forced kill must be at least GITACL_DRAIN_SECS plus a few seconds.
-stop_gateway() { [ -z "$gw_pid" ] || kill -INT "$gw_pid" 2>/dev/null || true; }
-# Waits for a child even when a signal interrupts `wait` (a trap returns from it early; the
-# child is reaped only by the `wait` that returns its status), and sets `status` to its exit code.
+# Shutdown order (#84): the gateway first (TERM: it refuses new connections and lets requests
+# in flight finish, for at most GITACL_DRAIN_SECS, default 30 s), josh-proxy only once the
+# gateway has exited, since the requests being drained still read from it. The host's delay
+# between the stop signal and a forced kill must be at least GITACL_DRAIN_SECS plus a few
+# seconds. TERM rather than INT: a background process of a non-interactive shell starts with
+# INT ignored, so an INT sent before the gateway sets up its own handling would be lost.
+stop_gateway() { [ -z "$gw_pid" ] || kill -TERM "$gw_pid" 2>/dev/null || true; }
+# Waits for a child and sets `status` to its exit code. `wait` comes first: a child that has
+# already exited no longer answers `kill -0`, but its status is kept until `wait` collects it.
+# A trap interrupts `wait` early (status above 128 while the child still runs): wait again.
 wait_exit() {
   status=0
-  while kill -0 "$1" 2>/dev/null; do
+  while :; do
     if wait "$1" 2>/dev/null; then status=0; else status=$?; fi
+    kill -0 "$1" 2>/dev/null || break
   done
 }
 # josh-proxy gets TERM, then KILL if it is still running 5 s later.
@@ -168,7 +172,13 @@ if [ "$signalled" = 1 ]; then
   wait_exit "$gw_pid"
   gw_status=$status
   stop_josh
-  # Exit code of the gateway: 0 only if it drained and exited cleanly.
+  # Exit code of the gateway: 0 only if it drained and exited cleanly. 143 (killed by TERM)
+  # means the signal arrived before the gateway set up its own handling, during its startup:
+  # nothing was in flight, so this is a clean stop.
+  if [ "$gw_status" = 143 ]; then
+    log "git-acl-gateway stopped during its startup"
+    gw_status=0
+  fi
   [ "$gw_status" = 0 ] || log "git-acl-gateway exited with code $gw_status during shutdown"
   exit "$gw_status"
 fi
