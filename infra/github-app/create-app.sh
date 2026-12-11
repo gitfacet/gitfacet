@@ -19,7 +19,8 @@
 # Environment overrides: GITHUB_APP_REPO (default gitfacet/gitfacet), GITHUB_APP_ORG (default
 # gitfacet), GITHUB_APP_NAME (App name; GitHub App names are globally unique),
 # GITHUB_APP_SECRETS_ENV (target GitHub environment for the secrets; default: the environment
-# argument; for self-tests against a throwaway environment).
+# argument; for self-tests against a throwaway environment), GITHUB_APP_LISTEN_TIMEOUT (seconds the
+# local page waits for the click; default 600).
 #
 # Requires: curl, jq, python3; outside --dry-run, `gh` authenticated with permission to write
 # repository environment secrets.
@@ -29,6 +30,7 @@ manifest_file=$here/manifest.json
 repo=${GITHUB_APP_REPO:-gitfacet/gitfacet}
 org=${GITHUB_APP_ORG:-gitfacet}
 port=8765
+listen_timeout=${GITHUB_APP_LISTEN_TIMEOUT:-600}
 redirect_url="http://127.0.0.1:$port/created"
 usage="usage: create-app.sh <staging|production> [--dry-run | --from-file <path>]"
 
@@ -45,6 +47,7 @@ done
 [[ -n $env_name ]] || { echo "$usage" >&2; exit 64; }
 ((dry_run)) && [[ -n $from_file ]] && { echo "$usage" >&2; exit 64; }
 for cmd in curl jq python3; do command -v "$cmd" >/dev/null || { echo "create-app: $cmd not found" >&2; exit 2; }; done
+[[ $listen_timeout =~ ^[1-9][0-9]*$ ]] || { echo "create-app: GITHUB_APP_LISTEN_TIMEOUT must be a positive number of seconds" >&2; exit 64; }
 secrets_env=${GITHUB_APP_SECRETS_ENV:-$env_name}
 saved_file=${XDG_STATE_HOME:-$HOME/.local/state}/gitfacet/github-app-$secrets_env.json
 
@@ -101,10 +104,10 @@ gh api "repos/$repo/environments/$secrets_env/secrets/public-key" >/dev/null 2>&
 if [[ -z $from_file ]]; then
   state=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
   echo "Open http://127.0.0.1:$port/ in your browser, then click 'Create GitHub App'." >&2
-  echo "(Automatically shuts down after callback or 10 minutes.)" >&2
+  echo "(Automatically shuts down after callback or $listen_timeout seconds.)" >&2
 
   # The local server only prints the one-time exchange code (valid for one hour).
-  code=$(MANIFEST="$manifest" STATE="$state" ORG="$org" PORT="$port" python3 -I - <<'PY'
+  code=$(MANIFEST="$manifest" STATE="$state" ORG="$org" PORT="$port" TIMEOUT="$listen_timeout" python3 -I - <<'PY'
 import html, json, os, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -153,12 +156,13 @@ try:
 except OSError as e:
     print(f"create-app: cannot listen on 127.0.0.1:{port}: {e}", file=sys.stderr, flush=True)
     os._exit(1)
-threading.Timer(600, srv.shutdown).start()
+timeout = int(os.environ["TIMEOUT"])
+threading.Timer(timeout, srv.shutdown).start()
 srv.serve_forever()
 if "code" in result and result["code"]:
     print(result["code"], flush=True)
     os._exit(0)
-print("create-app: " + result.get("error", "no callback from GitHub within 10 minutes"), file=sys.stderr, flush=True)
+print("create-app: " + result.get("error", f"no callback from GitHub within {timeout} seconds"), file=sys.stderr, flush=True)
 os._exit(1)
 PY
   ) || exit 1

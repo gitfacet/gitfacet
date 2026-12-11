@@ -73,12 +73,12 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 
 `infra/github-app/create-app.sh <staging|production>` creates the GitHub App and writes these six
 secrets. It does not open a browser: it prints `http://127.0.0.1:8765/` and waits up to 10 minutes
-for the "Create GitHub App" click. Right after GitHub returns the one-time credentials, it saves
-the raw response to `${XDG_STATE_HOME:-~/.local/state}/gitfacet/github-app-<env>.json` (mode 600)
-before writing any secret, and deletes that file once all six secrets are written. If a secret
-write fails, rerun with `--from-file <that path>` to retry without creating a new App. GitHub App
-names are globally unique: delete an earlier App with the same name first, or set
-`GITHUB_APP_NAME`.
+(override with `GITHUB_APP_LISTEN_TIMEOUT`, in seconds) for the "Create GitHub App" click. Right
+after GitHub returns the one-time credentials, it saves the raw response to
+`${XDG_STATE_HOME:-~/.local/state}/gitfacet/github-app-<env>.json` (mode 600) before writing
+any secret, and deletes that file once all six secrets are written. If a secret write fails, rerun
+with `--from-file <that path>` to retry without creating a new App. GitHub App names are globally
+unique: delete an earlier App with the same name first, or set `GITHUB_APP_NAME`.
 
 Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature switch),
 `GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
