@@ -10,6 +10,11 @@
 # service in Railway already has the configuration of the state, so untainting it is safe: the
 # apply then updates it in place (new image or variables), which starts and waits for a new
 # deployment. Only railway_service resources are untainted; nothing else is touched.
+# It also undoes a deliberate `tofu taint` of a railway_service. That is harmless with this provider:
+# such a replacement can never succeed anyway, since the creation is refused while the service
+# exists in Railway; replacing a service means deleting it first (tofu destroy -target), not tainting it.
+# A service whose latest deployment stays failed is caught after the apply by
+# assert-railway-deployments.sh.
 #
 # Exit 0 when nothing was tainted or every taint was cleared, 1 otherwise.
 set -euo pipefail

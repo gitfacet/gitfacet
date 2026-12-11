@@ -18,6 +18,11 @@ The required and read lists come from the code, not from a second hand-kept list
   web      TypeScript/JavaScript sources of web/ (app, lib, db, proxy.ts, next.config.ts, tests
            left out): required = requireEnv("<NAME>") and `<NAME> is missing` errors; read =
            process.env.<NAME>, process.env["<NAME>"] and "<NAME>" string literals.
+Limit: a required variable is seen only when that literal wording names it: the gateway's
+"invalid configuration: <NAME> is required", the front's requireEnv("<NAME>") or "<NAME> is missing".
+A requirement written another way (a helper that receives the name from a variable or a formatted
+string, an unwrap or panic on a missing variable, another message) is missed; so is a variable read
+only through a name built at run time. Keep that wording for new required variables.
 Only what the code cannot show is listed here, each with a reason: SDK_REQUIRED (variables a
 library requires) and PLATFORM (variables read by Railway, Next.js or a library, not by our code).
 Exit 0 when consistent, 1 with every problem listed, 2 on bad input.

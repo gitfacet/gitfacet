@@ -763,7 +763,8 @@ Inputs: `env_name`, `gateway_public_url`, `manage_instance_settings` (default `f
 Outputs: `gfct_client_id`, `oidc_discovery_url`, `e2e_org_ids`, `e2e_user_ids`.
 
 The test instance is shared by the demo and preproduction: the token template is therefore
-called `git-acl-staging` (and not `git-acl`), and the site receives `CLERK_GIT_JWT_TEMPLATE=git-acl-staging`.
+called `git-acl-staging` (and not `git-acl`). The site no longer reads it; the two-tenant end-to-end test
+(`tests/e2e/run-saas-tenants.sh`) mints its tokens from it (`CLERK_GIT_JWT_TEMPLATE`, default `git-acl-staging`).
 
 ### 6.5 `infra/modules/github` module
 
@@ -798,7 +799,7 @@ Gateway variables: `IDENTITY_PROVIDER=oidc`, `OIDC_ISSUER`, `OIDC_CLI_CLIENT_ID`
 `OIDC_AUDIENCES` and `PUBLIC_URL` (public address of the gateway).
 
 Site variables: `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in`,
-`NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up`, `CLERK_GIT_JWT_TEMPLATE`, `GITACL_PUBLIC_URL`;
+`NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up`, `GITACL_PUBLIC_URL`;
 secrets: `CLERK_SECRET_KEY` and the five values of the GitHub App.
 
 DNS records of the production Clerk instance: five CNAMEs (`clerk`, `accounts`,
