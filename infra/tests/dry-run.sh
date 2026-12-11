@@ -838,6 +838,39 @@ clerk_prod_i = guard_before("deploy-production", "assert-clerk-config.sh", "prod
                             ["docker/build-push-action@", "tofu -chdir=infra/envs/prod apply"])
 if not (0 <= head_i and clerk_prod_i == head_i + 1):
     failures.append("deploy-production: assert-clerk-config.sh production must come right after assert-main-head.sh")
+# A guard must still count where it stands: no `if:`, no `continue-on-error` (step or job), and a
+# `run:` that is exactly the expected call (nothing appended, such as `|| true`).
+guard_runs = {
+    ("build", "assert-clerk-config.sh"): "bash infra/scripts/assert-clerk-config.sh staging",
+    ("deploy-staging", "clerk-dns-records-check.sh"): "bash infra/scripts/clerk-dns-records-check.sh",
+    ("deploy-staging", "assert-clerk-config.sh"): "bash infra/scripts/assert-clerk-config.sh staging",
+    ("deploy-production", "assert-main-head.sh"): 'bash infra/scripts/assert-main-head.sh "$SHA"',
+    ("deploy-production", "assert-clerk-config.sh"): "bash infra/scripts/assert-clerk-config.sh production",
+    ("deploy-production", "clerk-dns-records-check.sh"): "bash infra/scripts/clerk-dns-records-check.sh",
+    ("deploy-production", "assert-staging-runs.sh"): "set -euo pipefail\nsource infra/scripts/tofu-env.sh\n"
+        "tofu -chdir=infra/envs/staging init -input=false\n"
+        'bash infra/scripts/assert-staging-runs.sh "$STAGED_GW" "$STAGED_WEB"',
+}
+guard_names = sorted({g for _, g in guard_runs})
+for j, job in jobs.items():
+    for s in job.get("steps", []):
+        for g in guard_names:
+            if g not in s.get("run", ""):
+                continue
+            label = "%s: step %r (%s)" % (j, s.get("name", ""), g)
+            if (j, g) not in guard_runs:
+                failures.append(label + ": this guard is not expected in this job")
+                continue
+            if s.get("run", "").strip() != guard_runs[(j, g)]:
+                failures.append(label + ": run must be exactly %r" % guard_runs[(j, g)])
+            for key in ("if", "continue-on-error"):
+                if key in s:
+                    failures.append(label + ": a guard step must not have %s" % key)
+for j, g in guard_runs:
+    if sum(g in s.get("run", "") for s in jobs[j]["steps"]) != 1:
+        failures.append("%s: %s must run exactly once" % (j, g))
+    if "continue-on-error" in jobs[j]:
+        failures.append("%s: a job with guards must not have continue-on-error" % j)
 for j in ("rollback-staging", "rollback-production"):
     if "assert-clerk-config.sh" in "\n".join(s.get("run", "") for s in jobs[j]["steps"]):
         failures.append("%s: a rollback must not be blocked by assert-clerk-config.sh" % j)
