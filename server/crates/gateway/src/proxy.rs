@@ -947,6 +947,7 @@ where
         }
         let sent = telemetry::timed(Phase::JoshUpload, out.body(plain).send(), |r| match r {
             Ok(r) if r.status() == reqwest::StatusCode::OK => PhaseOutcome::Ok,
+            Ok(r) if r.status().is_client_error() => PhaseOutcome::Refused,
             _ => PhaseOutcome::Error,
         })
         .await;
@@ -1165,6 +1166,30 @@ mod tests {
             match secret {
                 "refuse" => Verdict::Refused("token refused".into()),
                 "outage" => Verdict::Unavailable("issuer unreachable".into()),
+                // Holds the request (and its concurrency slot) for a while.
+                "slow" => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    Verdict::Person(AuthenticatedIdentity {
+                        person: user.into(),
+                        external_subject: format!("sub-{user}"),
+                        issuer: None,
+                        email: None,
+                    })
+                }
+                // `oidc-iss:<issuer host>:<sub>:<email>`: every identity field chosen by the
+                // caller (the gateway holds no other field, such as a display name).
+                s if s.starts_with("oidc-iss:") => {
+                    let mut parts = s.splitn(4, ':').skip(1);
+                    let iss = parts.next().unwrap_or_default();
+                    let sub = parts.next().unwrap_or_default();
+                    let email = parts.next().unwrap_or_default();
+                    Verdict::Person(AuthenticatedIdentity {
+                        person: user.into(),
+                        external_subject: sub.into(),
+                        issuer: Some(format!("https://{iss}")),
+                        email: Some(email.into()),
+                    })
+                }
                 // `oidc:<sub>:<email>`: identity with issuer, like an OIDC token.
                 s if s.starts_with("oidc:") => {
                     let mut parts = s.splitn(3, ':').skip(1);
@@ -1922,6 +1947,7 @@ mod tests {
     /// Gateway with in-memory OpenTelemetry exporters, served over real HTTP.
     async fn traced_gateway(
         state_dir: &std::path::Path,
+        max_connections: Option<usize>,
     ) -> (
         String,
         Arc<TestApp>,
@@ -1934,6 +1960,9 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.state_dir = state_dir.to_path_buf();
         cfg.prepare_state_dir().unwrap();
+        if let Some(max) = max_connections {
+            cfg.limits.max_connections = max;
+        }
         let (app, _, _) = gateway_cfg(false, Who::default(), cfg, telemetry).await;
         set_head(&app, HCANARY);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1962,9 +1991,21 @@ mod tests {
         )
     }
 
-    /// Drives real requests whose path, query string, Basic credentials, ref name, file names
-    /// and response content all carry a marker, and checks that no exported span, metric,
-    /// resource, or telemetry log field contains it.
+    /// `Authorization` value for `user`/`secret` (both with `MARK` replaced by the marker).
+    /// Records every encoded form of the credential in `forms`: the exact header value and its
+    /// base64 text, which do not contain the marker themselves.
+    fn marked_credential(user: &str, secret: &str, forms: &mut Vec<String>) -> String {
+        let (user, secret) = (user.replace("MARK", CANARY), secret.replace("MARK", CANARY));
+        let header = basic_with(&user, &secret);
+        let b64 = header["Basic ".len()..].to_string();
+        forms.extend([header.clone(), b64]);
+        header
+    }
+
+    /// Drives real requests whose path, query string, Basic credentials, identity fields
+    /// (subject, issuer, e-mail, name), ref name, file names and response content all carry a
+    /// marker, and checks that no exported span, metric, resource, or telemetry log field
+    /// contains the marker or an encoded form of a credential.
     #[tokio::test]
     async fn telemetry_canary_never_leaves_the_process() {
         let logs = TelemetryLogs::default();
@@ -1974,10 +2015,12 @@ mod tests {
                 logs.clone(),
             ));
         let state = private_state_dir("canary");
-        let (base, app, spans, metrics) = traced_gateway(&state).await;
+        let (base, app, spans, metrics) = traced_gateway(&state, None).await;
         let http = reqwest::Client::new();
         let mark = |s: &str| s.replace("MARK", CANARY);
-        let auth = |user: &str| basic_with(&mark(user), &mark("MARK_token"));
+        let mut forms = Vec::new();
+        let auth =
+            |user: &str, forms: &mut Vec<String>| marked_credential(user, "MARK_token", forms);
 
         // Unknown repository whose path carries the marker.
         let r = http
@@ -1985,7 +2028,7 @@ mod tests {
                 "{base}{}",
                 mark("/MARK_org/MARK_repo.git/info/refs?service=git-upload-pack&MARK_q=1")
             ))
-            .header("authorization", auth("claire"))
+            .header("authorization", auth("claire", &mut forms))
             .send()
             .await
             .unwrap();
@@ -1996,18 +2039,36 @@ mod tests {
                 "{base}/private/depot.git/info/refs?service=git-upload-pack&{}=1",
                 mark("MARK_q")
             ))
-            .header("authorization", auth("MARK_user"))
+            .header("authorization", auth("MARK_user", &mut forms))
             .send()
             .await
             .unwrap();
         assert_eq!(r.status(), 403);
+        // OIDC-like identities: subject, e-mail, issuer and name all carry the marker.
+        for secret in [
+            "oidc:MARK_sub:MARK@example.com",
+            "oidc-iss:MARK.example:MARK_sub2:MARK_2@example.com",
+        ] {
+            let r = http
+                .get(format!(
+                    "{base}/private/depot.git/info/refs?service=git-upload-pack"
+                ))
+                .header(
+                    "authorization",
+                    marked_credential("MARK_person", secret, &mut forms),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403);
+        }
         // Advertisement of a view whose filter names the marked folder.
         let r = http
             .get(format!(
                 "{base}/private/depot.git/info/refs?service=git-upload-pack&{}=1",
                 mark("MARK_q")
             ))
-            .header("authorization", auth("claire"))
+            .header("authorization", auth("claire", &mut forms))
             .send()
             .await
             .unwrap();
@@ -2036,7 +2097,7 @@ mod tests {
                 "{base}/private/depot.git/git-upload-pack?{}",
                 mark("MARK_q")
             ))
-            .header("authorization", auth("claire"))
+            .header("authorization", auth("claire", &mut forms))
             .header("content-type", "application/x-git-upload-pack-request")
             .body(b)
             .send()
@@ -2058,7 +2119,7 @@ mod tests {
         b.extend_from_slice(mark("PACK MARK_commit_message").as_bytes());
         let r = http
             .post(format!("{base}/private/depot.git/git-receive-pack"))
-            .header("authorization", auth("etienne"))
+            .header("authorization", auth("etienne", &mut forms))
             .header("content-type", "application/x-git-receive-pack-request")
             .body(b)
             .send()
@@ -2078,6 +2139,9 @@ mod tests {
         // The test sees real telemetry: not a vacuous pass.
         for expected in [
             "gateway.request",
+            "gateway.queue",
+            "gateway.authenticate",
+            "directory.person",
             "acl.filter",
             "josh.upload",
             "response.stream",
@@ -2098,7 +2162,64 @@ mod tests {
                 !txt.contains(CANARY),
                 "{what} contain the canary marker: {txt}"
             );
+            for form in &forms {
+                assert!(
+                    !txt.contains(form.as_str()),
+                    "{what} contain an encoded credential ({form}): {txt}"
+                );
+            }
         }
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Waiting for a slot of the concurrency limit is measured (`gateway.queue`) and is part of
+    /// the request's duration; what clients get is unchanged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_wait_is_part_of_the_request() {
+        let state = private_state_dir("queue");
+        let (base, app, spans, _) = traced_gateway(&state, Some(1)).await;
+        let http = reqwest::Client::new();
+        let url = format!("{base}/private/depot.git/info/refs?service=git-upload-pack");
+        // Holds the only slot for 400 ms (slow identity check).
+        let first = tokio::spawn(
+            http.get(&url)
+                .header("authorization", basic_with("claire", "slow"))
+                .send(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let second = http
+            .get(&url)
+            .header("authorization", basic_with("claire", "x"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 200);
+        second.bytes().await.unwrap();
+        let first = first.await.unwrap().unwrap();
+        assert_eq!(first.status(), 200);
+        first.bytes().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        app.gw.telemetry.flush();
+        let finished = spans.get_finished_spans().unwrap();
+        let took = |name: &str| -> Vec<Duration> {
+            let mut d: Vec<Duration> = finished
+                .iter()
+                .filter(|s| s.name == name)
+                .map(|s| s.end_time.duration_since(s.start_time).unwrap())
+                .collect();
+            d.sort();
+            d
+        };
+        let queued = took("gateway.queue");
+        assert_eq!(queued.len(), 2, "{queued:?}");
+        // The second request waited for the first one's slot (about 300 ms).
+        assert!(queued[0] < Duration::from_millis(100), "{queued:?}");
+        assert!(queued[1] >= Duration::from_millis(200), "{queued:?}");
+        // Both requests last at least that long: the wait is inside the request span.
+        let requests = took("gateway.request");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0] >= Duration::from_millis(200), "{requests:?}");
         let _ = std::fs::remove_dir_all(&state);
     }
 

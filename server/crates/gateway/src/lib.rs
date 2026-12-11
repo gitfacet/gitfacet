@@ -46,7 +46,8 @@ pub fn http_client(cfg: &GatewayConfig) -> Result<reqwest::Client> {
 }
 
 /// Gateway router: `/healthz` exempt from limits (liveness probe), everything else under
-/// the in-flight request limit (SEC-05).
+/// the in-flight request limit (SEC-05). When telemetry is enabled, its middleware wraps the
+/// limit, so that waiting for a slot is measured; it changes nothing a client sees.
 pub fn router<T, I, P, J>(app: Arc<App<T, I, P, J>>) -> axum::Router
 where
     T: TenantResolver + 'static,
@@ -59,21 +60,20 @@ where
         .fallback(
             |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, J>>>,
              req: axum::http::Request<axum::body::Body>| async move {
-                let op = app.gw.telemetry.is_enabled().then(|| {
-                    telemetry::Operation::classify(
-                        req.method(),
-                        req.uri().path(),
-                        req.uri().query(),
-                    )
-                });
-                match op.and_then(|op| app.gw.telemetry.start(op)) {
-                    Some(trace) => trace.run(app.handle(req)).await,
-                    None => app.handle(req).await,
-                }
+                telemetry::admitted();
+                app.handle(req).await
             },
         )
         .layer(tower::limit::GlobalConcurrencyLimitLayer::new(max))
-        .with_state(app);
+        .with_state(app.clone());
+    let limited = if app.gw.telemetry.is_enabled() {
+        limited.layer(axum::middleware::from_fn_with_state(
+            app.gw.telemetry.clone(),
+            telemetry::middleware,
+        ))
+    } else {
+        limited
+    };
     axum::Router::new()
         .route(
             "/healthz",
