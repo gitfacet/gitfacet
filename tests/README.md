@@ -16,4 +16,6 @@ the gateway) and exits non-zero if any fails. Prerequisites: `bash`, `git`, `doc
 `docker compose`), `node` 22 or newer, `npm`, `curl`, and `perl`. Everything started by the suites
 is torn down on exit.
 
-Details, options, and running a single scenario: see each suite's README.
+Details, options, and running a single scenario: see each suite's README. In CI, every suite is a
+task of [`tests/ci/tasks.sh`](ci/tasks.sh), run in parallel by Turborepo: see
+[`docs/ci.md`](../docs/ci.md).

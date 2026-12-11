@@ -2,26 +2,20 @@
 # (tests/), distributable image build (dist/, never published), and security gates
 # (docs/security/remediation-plan.md § 9): all blocking, none with continue-on-error.
 #
-# Single `ci` job on one runner: Rust compiled once (cache shared by test suites), distributable
-# image built once and reused by every suite that needs it.
-# The first step (`changes`) computes which blocks to run based on changed files;
-# any change to this workflow, deny.toml, or .trivyignore* runs everything.
+# One `ci` job on one machine. The tasks are defined in tests/ci/tasks.sh and orchestrated by
+# Turborepo (turbo.json): every task starts at once (most suites wait on containers and network);
+# CPU-heavy steps (Rust compilation, image builds) run one at a time, each result shared by the
+# suites that need it. A task runs only when the content of its inputs changed: its result is
+# otherwise taken from the cache of an earlier run (GitHub Actions cache, no outside service).
+# See docs/ci.md, including how to switch to a larger machine (GITFACET_CI_RUNNER variable).
 #
 # Actions minutes (private repository, paid minutes):
-# - a push to main is diffed against the last main commit whose `ci` push run succeeded (not just
-#   the previous commit), so a cancelled or failed run never lets untested changes reach the
-#   deploy chain (cd-dist, cd-saas). Superseded runs are therefore cancelled on main too;
-# - a merge commit whose tree is byte-identical to the head of the merged pull request (pull
-#   request up to date with main) is not tested a second time, provided that pull request's `ci`
-#   run passed and ran every block this push needs (checked step by step); on any doubt or API
-#   error, the push is tested normally. No SBOM is generated for such a merge;
+# - tools are installed only for the tasks that actually run (cache misses);
+# - a push to main restores the result cache of main and, for a merged pull request, the results
+#   of that pull request's run: a merge commit whose tree was already tested re-runs nothing
+#   (results are matched on input content, never on commit names);
+# - a cancelled or failed run caches only the tasks that passed: the rest runs again next time;
 # - the josh endurance suite runs in cd-e2e-live (before any deployment), not here;
-# - the josh assumption suite (tests/phase0/run.sh) runs only when tests/phase0/ changes: it does
-#   not use server/ code. Any tests/phase0/ change still runs the Rust suites, which read the
-#   pinned josh version, the shared upstream, and the shell library from that folder;
-# - the public export block runs only when a file the export script reads or checks changes;
-#   cd-public-pr re-runs the same verification (tests/ci/verify-public-export.sh) before anything
-#   is proposed publicly;
 # - the SBOM is generated on pushes to main only.
 #
 # Actions pinned by 40-character commit SHA; tools pinned to exact versions.
@@ -36,14 +30,17 @@ on:
   workflow_dispatch:
     inputs:
       full_run:
-        description: "Run everything without path filtering"
+        description: "Run every task, ignoring cached results"
         type: boolean
         default: true
+      profile:
+        description: "Run tasks one at a time and record CPU time and memory per task (slow)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  # Change detection reads earlier `ci` runs (last green main commit, pull request results) and
-  # which merged pull request a commit belongs to.
+  # Reading the merged pull request's run and downloading its result cache (push to main).
   actions: read
   pull-requests: read
 
@@ -61,231 +58,139 @@ env:
   ACTIONLINT_VERSION: 1.7.12
   ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
   ZIZMOR_VERSION: 1.33.1
+  # Turborepo: no telemetry, no update check.
+  TURBO_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
+  TURBO_NO_UPDATE_NOTIFIER: "1"
 
 jobs:
   ci:
-    name: ci (single runner, path filtering)
-    runs-on: ubuntu-latest
+    name: ci
+    # Machine: repository variable GITFACET_CI_RUNNER (a runner label, e.g. of a faster provider),
+    # GitHub's ubuntu-latest when unset. See docs/ci.md.
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-          fetch-depth: 0
 
-      # Read back by the merge shortcut of a later push run (see Detect changed files): a
-      # pull_request run tests the merge of its head into ITS base branch, and the same head can be
-      # proposed to several branches. This step name, rendered with the base branch, is the proof
-      # that a run tested a merge into main.
-      - name: "pull request base: ${{ github.base_ref || 'none' }}"
-        run: "true"
+      - name: Machine
+        run: |
+          {
+            echo "### Machine"
+            echo
+            echo "runner \`${RUNNER_NAME:-?}\`, $(nproc) cores, $(free -m | awk '/^Mem:/ {print $2}') MiB memory, $(df -h / | awk 'NR == 2 {print $4}') free disk"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # --- Scope: which blocks to run based on changed files. ---
-      - name: Detect changed files
-        id: changes
+      # Node 24 satisfies the root package.json (Turborepo), web/ and tests/idp/.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24"
+      - name: Install Turborepo (root package-lock.json)
+        run: npm ci --ignore-scripts --no-fund --no-audit
+
+      # Task results of earlier runs: this branch's latest, else the base branch's (main).
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .turbo/cache
+          key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: turbo-v1-
+
+      # A pull request's cache is not visible from main: the results of the merged pull request
+      # are taken from its run's artifact. Only pull requests from this repository, merged into
+      # main with this commit; a result is used only if its inputs are identical. Any error: the
+      # tasks simply run.
+      - name: Reuse the results of the merged pull request
+        if: github.event_name == 'push'
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          BEFORE_SHA: ${{ github.event.before }}
-          CUR_SHA: ${{ github.sha }}
-          INPUT_FULL_RUN: ${{ inputs.full_run }}
-          REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
           set -uo pipefail
-          FLAGS="rust dist public_export web infra workflows phase0 sbom"
-          all=false
-          files=""
-          note=""
-          pr_run=""
-          pr_head=""
-          has_commit() { [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null; }
-          diff_or_all() {
-            if ! files=$(git diff --name-only "$1"); then
-              echo "git diff $1 failed: running all blocks"
-              all=true
-            fi
-          }
-          case "$EVENT_NAME" in
-            workflow_dispatch)
-              if [ "${INPUT_FULL_RUN:-true}" = "true" ]; then
-                all=true
-              else
-                base=$(git merge-base origin/main "$CUR_SHA" 2>/dev/null || true)
-                if has_commit "$base"; then diff_or_all "$base..$CUR_SHA"; else all=true; fi
+          mkdir -p .turbo/cache
+          heads=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq ".[] | select(.base.ref == \"main\" and .merged_at != null and .head.repo.full_name == \$ENV.REPO) | .head.sha" \
+            2>/dev/null | sort -u) || heads=""
+          for head in $heads; do
+            runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&per_page=5" \
+              --jq ".workflow_runs[] | select(.head_repository.full_name == \$ENV.REPO) | .id" 2>/dev/null) || continue
+            for run in $runs; do
+              rm -rf "$RUNNER_TEMP/pr-cache"
+              if gh run download "$run" -R "$REPO" -n turbo-cache -D "$RUNNER_TEMP/pr-cache" >/dev/null 2>&1; then
+                n=$(find "$RUNNER_TEMP/pr-cache" -type f | wc -l)
+                cp -n "$RUNNER_TEMP"/pr-cache/* .turbo/cache/ 2>/dev/null || true
+                echo "imported $n cache files from pull request run $run (head $head)" | tee -a "$GITHUB_STEP_SUMMARY"
+                break 2
               fi
-              ;;
-            pull_request)
-              if has_commit "${PR_BASE_SHA:-}"; then diff_or_all "$PR_BASE_SHA...$CUR_SHA"; else all=true; fi
-              ;;
-            push)
-              # Base: last main commit whose `ci` push run succeeded. Commits of cancelled or
-              # failed runs in between are therefore included in this diff.
-              green=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
-                --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)
-              if has_commit "$green" && git merge-base --is-ancestor "$green" "$CUR_SHA"; then
-                diff_or_all "$green..$CUR_SHA"
-                note="base: last green main commit $green"
-                # Merge commit of a pull request that was up to date with main: candidate when the
-                # merge tree is identical to the pull request head, that head contains the previous
-                # main commit, the pull request was merged into main with that exact head, and a
-                # `ci` pull_request run on that head succeeded after testing a merge into main (step
-                # "pull request base: main"; the commit's pull request list cannot show this: once the
-                # head is on main, it lists only the pull request that merged it, not other open pull
-                # requests with the same head into other branches). The flags above still come from the
-                # diff against the last green main commit; that run must have passed every one of
-                # those blocks, checked after the flags are computed.
-                if has_commit "${BEFORE_SHA:-}"; then
-                  tree=$(git rev-parse "$CUR_SHA^{tree}")
-                  for parent in $(git rev-list --parents -n 1 "$CUR_SHA" | awk '{for (i = 3; i <= NF; i++) print $i}'); do
-                    [ "$(git rev-parse "$parent^{tree}")" = "$tree" ] || continue
-                    git merge-base --is-ancestor "$BEFORE_SHA" "$parent" || continue
-                    # The run's own pull request list is emptied once the pull request is merged:
-                    # ask which merged pull request has this exact head instead.
-                    merged=$(gh api "repos/$REPO/commits/$parent/pulls" \
-                      --jq "[.[] | select(.base.ref == \"main\" and .head.sha == \"$parent\" and .merged_at != null)] | length" 2>/dev/null) || merged=0
-                    [ "${merged:-0}" -gt 0 ] 2>/dev/null || continue
-                    run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$parent&per_page=1" \
-                      --jq '.workflow_runs[0].id // empty' 2>/dev/null) || run=""
-                    if [ -n "$run" ]; then
-                      pr_run=$run
-                      pr_head=$parent
-                      break
-                    fi
-                  done
-                fi
-              else
-                echo "no usable green main commit ($green): running all blocks"
-                all=true
-              fi
-              ;;
-            *)
-              all=true
-              ;;
-          esac
-          declare -A F=()
-          for f in $FLAGS; do F[$f]=false; done
-          if [ "$all" != true ]; then
-            while IFS= read -r p; do
-              [ -n "$p" ] || continue
-              case "$p" in
-                # Generated by cd-dist (commits marked [skip ci]): not an input on push. A pull
-                # request editing it by hand is checked: a manual cd-railway run deploys it as is.
-                dist/release/*) if [ "$EVENT_NAME" = push ]; then continue; fi ;;
-                .github/workflows/ci.yml|deny.toml|.trivyignore*) all=true ;;
-              esac
-              # tests/phase0 holds the pinned josh version, the shared upstream git server, and the
-              # shell library used by the core, OIDC, and multi-tenant suites.
-              case "$p" in server/*|cli/*|tests/e2e/*|tests/phase0/*|deny.toml) F[rust]=true ;; esac
-              case "$p" in dist/*|server/*|cli/*|tests/ci/*|.trivyignore*) F[dist]=true ;; esac
-              # Every file dist/assemble-public.sh reads or checks beyond the OSS crate sources
-              # (those are verified again by cd-public-pr before anything is proposed publicly).
-              case "$p" in
-                dist/assemble-public.sh|dist/public-repo/*|dist/Dockerfile|dist/versions.env|dist/entrypoint.sh|\
-                dist/git-acl.example.env|dist/docker-compose.yml|dist/railway/*|\
-                server/Cargo.toml|server/Cargo.lock|server/README.md|server/.gitignore|server/tests/e2e.sh|\
-                server/crates/*/Cargo.toml|server/modules/*/Cargo.toml|server/crates/gateway/src/lib.rs|\
-                server/crates/acl/tests/compile.rs|server/crates/acl/src/push_policy.rs|server/crates/acl/src/periods.rs|\
-                cli/Cargo.toml|cli/Cargo.lock|cli/src/main.rs|tests/e2e/oidc/mock-idp.py|tests/e2e/live/fake-browser.sh|\
-                tests/ci/verify-public-export.sh|tests/ci/verify-public-sync.sh|tests/ci/test-public-sync.sh) F[public_export]=true ;;
-              esac
-              case "$p" in web/*|tests/idp/*) F[web]=true ;; esac
-              case "$p" in infra/*) F[infra]=true ;; esac
-              case "$p" in .github/workflows/*|tests/ci/*|dist/*|infra/*) F[workflows]=true ;; esac
-              case "$p" in tests/phase0/*) F[phase0]=true ;; esac
-            done <<<"$files"
-          fi
-          if [ "$all" = true ]; then
-            for f in $FLAGS; do F[$f]=true; done
-          fi
-          # Identical tree already tested on its pull request: skip only if that run actually ran
-          # (and passed) the step that proves each block needed here, and tested a merge into main
-          # (not into another base branch with the same head). Any API error: run.
-          if [ -n "$pr_run" ]; then
-            declare -A PROOF=(
-              [rust]="e2e core (gateway + josh)"
-              [phase0]="e2e phase0 (josh assumptions)"
-              [dist]="security-image — fixable high and critical vulnerabilities"
-              [public_export]="public export — verify (private content, Rust, image, scans, public workflows)"
-              [web]="web — npm ci, types, lint, tests"
-              [workflows]="actionlint"
-              [infra]="trivy config (dist/, infra/ if present)"
-            )
-            covered=false
-            if passed_steps=$(gh api "repos/$REPO/actions/runs/$pr_run/jobs?per_page=100" \
-              --jq '.jobs[].steps[] | select(.conclusion == "success") | .name' 2>/dev/null) && [ -n "$passed_steps" ]; then
-              covered=true
-              # The same head may also be proposed to another branch: only a run that tested the
-              # merge into main counts.
-              if ! grep -qxF -- "pull request base: main" <<<"$passed_steps"; then
-                covered=false
-                echo "pull request run $pr_run did not test a merge into main: testing everything here"
-              fi
-              for f in $FLAGS; do
-                # sbom is decided below; any other needed block without a proof step: run.
-                [ "$f" != sbom ] && [ "${F[$f]}" = true ] || continue
-                if [ -z "${PROOF[$f]:-}" ] || ! grep -qxF -- "${PROOF[$f]}" <<<"$passed_steps"; then
-                  covered=false
-                  echo "pull request run $pr_run did not run block $f: testing it here"
-                fi
-              done
-            fi
-            if [ "$covered" = true ]; then
-              note="identical tree already passed ci (run $pr_run) on pull request head $pr_head, every needed block included: nothing to re-run"
-              all=false
-              for f in $FLAGS; do F[$f]=false; done
-            fi
-          fi
-          # SBOM: release inventory, generated for main (and manual runs), not for pull requests.
-          if [ "$EVENT_NAME" = pull_request ]; then F[sbom]=false; else F[sbom]=${F[dist]}; fi
-          {
-            echo "all=$all"
-            for f in $FLAGS; do echo "$f=${F[$f]}"; done
-          } >>"$GITHUB_OUTPUT"
-          {
-            echo "### CI scope ($EVENT_NAME)"
-            echo
-            if [ -n "$note" ]; then echo "$note"; echo; fi
-            echo "| block | run |"
-            echo "|---|---|"
-            echo "| all | $all |"
-            for f in $FLAGS; do echo "| $f | ${F[$f]} |"; done
-            echo
-            echo "<details><summary>Changed files</summary>"
-            echo
-            echo '```'
-            if [ "$all" = true ] && [ -z "$files" ]; then echo "(all)"; else printf '%s\n' "$files"; fi
-            echo '```'
-            echo "</details>"
-          } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
-          echo "all=$all"
-          for f in $FLAGS; do echo "$f=${F[$f]}"; done
+            done
+          done
+          true
 
-      # --- Shared tools, installed once. ---
+      # Which tasks miss the cache, and the tools they need (tests/ci/tasks.sh needs).
+      - name: Plan
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_RUN: ${{ inputs.full_run || inputs.profile }}
+        run: |
+          set -euo pipefail
+          tasks=$(bash tests/ci/tasks.sh list | tr -s ' \n' ' ')
+          # SBOM: release inventory, generated for main (and manual runs), not for pull requests.
+          if [ "$EVENT_NAME" != pull_request ]; then tasks="$tasks sbom"; fi
+          mkdir -p .ci-out
+          # shellcheck disable=SC2086
+          npx --no-install turbo run $tasks --dry=json >.ci-out/plan.json
+          if [ "$FULL_RUN" = true ]; then
+            run=$tasks
+          else
+            run=$(jq -r '.tasks[] | select(.cache.status != "HIT") | .taskId | sub("^//#"; "")' .ci-out/plan.json | tr -s ' \n' ' ')
+          fi
+          # shellcheck disable=SC2086
+          need=$(bash tests/ci/tasks.sh needs $run | tr '\n' ' ')
+          {
+            echo "tasks=$tasks"
+            echo "run=$run"
+            for t in rust cargo-tools scanners buildx node docker; do
+              case " $need " in *" $t "*) echo "$t=true" ;; *) echo "$t=false" ;; esac
+            done
+          } | tee -a "$GITHUB_OUTPUT"
+          {
+            echo "### CI plan ($EVENT_NAME)"
+            echo
+            echo "| task | cached result |"
+            echo "|---|---|"
+            jq -r '.tasks[] | "| \(.taskId | sub("^//#"; "")) | \(if .cache.status == "HIT" then "yes" else "no: runs" end) |"' .ci-out/plan.json
+            echo
+            echo "Tools needed: ${need:-none}"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      # --- Tools, installed only for the tasks that run. ---
       # In the background: deletion takes about a minute and the space is only needed later, by
       # the Docker image builds. The runner reaps leftover processes when the job ends.
       - name: Free disk space (Rust builds and Docker images)
-        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
+        if: steps.plan.outputs.rust == 'true' || steps.plan.outputs.buildx == 'true' || steps.plan.outputs.docker == 'true'
         run: |
           nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
           df -h /
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
+        if: steps.plan.outputs.rust == 'true' || steps.plan.outputs.cargo-tools == 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
+        if: steps.plan.outputs.rust == 'true'
         with:
           workspaces: |
             server
             cli
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
+        if: steps.plan.outputs.cargo-tools == 'true'
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.1,cargo-cyclonedx@0.5.10
       - name: Install trivy, actionlint, and zizmor (exact versions, verified checksums)
-        if: steps.changes.outputs.workflows == 'true' || steps.changes.outputs.dist == 'true' || steps.changes.outputs.public_export == 'true'
+        if: steps.plan.outputs.scanners == 'true'
         run: |
           set -euo pipefail
           curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
@@ -297,234 +202,71 @@ jobs:
           tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
           pipx install "zizmor==${ZIZMOR_VERSION}"
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      # Node 24 satisfies web/ and tests/idp/.
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        if: steps.changes.outputs.web == 'true' || steps.changes.outputs.dist == 'true'
-        with:
-          node-version: "24"
-
-      # --- Rust: formatting, linting, tests, dependencies (single build). ---
-      - name: server — cargo fmt, clippy, test
-        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
-        working-directory: server
-        run: |
-          set -euo pipefail
-          cargo fmt --check
-          cargo clippy --all-targets --locked -- -D warnings
-          cargo test --locked
-      - name: cli — cargo fmt, test
-        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
-        working-directory: cli
-        run: |
-          set -euo pipefail
-          cargo fmt --check
-          cargo test --locked
-      - name: cargo audit (server, cli; exceptions from deny.toml)
-        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
-        run: |
-          set -euo pipefail
-          ignores=()
-          while IFS= read -r id; do
-            ignores+=(--ignore "$id")
-          done < <(grep -o 'id = "RUSTSEC-[0-9]*-[0-9]*"' deny.toml | grep -o 'RUSTSEC-[0-9-]*')
-          for d in server cli; do
-            echo "::group::cargo audit $d"
-            (cd "$d" && cargo audit --deny warnings "${ignores[@]}")
-            echo "::endgroup::"
-          done
-      - name: cargo deny (server, cli)
-        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.dist == 'true'
-        run: |
-          set -euo pipefail
-          for d in server cli; do
-            cargo deny --manifest-path "$d/Cargo.toml" --config deny.toml check advisories bans licenses sources
-          done
-
-      # --- End-to-end suites reusing server/target and cli/target. ---
-      - name: e2e phase0 (josh assumptions)
-        if: steps.changes.outputs.phase0 == 'true'
-        run: tests/phase0/run.sh
-      - name: e2e core (gateway + josh)
-        if: steps.changes.outputs.rust == 'true'
-        run: bash tests/e2e/run-core.sh
-      - name: e2e oidc + gfct (prod regressions)
-        if: steps.changes.outputs.rust == 'true'
-        run: bash tests/e2e/run-oidc-e2e.sh
-      # Builds its own image (dist/Dockerfile.saas, identity-dev feature): removed afterward.
-      - name: e2e multi-tenant
-        if: steps.changes.outputs.rust == 'true'
-        run: |
-          set -euo pipefail
-          bash tests/e2e/run-multitenant-e2e.sh
-          docker image rm -f gitfacet-saas:e2e >/dev/null 2>&1 || true
-          df -h /
-
-      # --- Distributable image: built once, reused by all subsequent suites. ---
-      - name: Syntax and lint for entrypoint.sh and assemble.sh
-        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
-        run: |
-          sh -n dist/entrypoint.sh dist/assemble.sh
-          shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
-      - name: Assemble standalone distributable directory
-        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
-        run: ./dist/assemble.sh /tmp/git-acl-dist-ci
-      - name: Validate docker-compose.yml (source and standalone)
-        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
-        run: |
-          docker compose -f dist/docker-compose.yml config -q
-          docker compose -f dist/docker-compose.yml --profile compose config -q
-          docker compose -f /tmp/git-acl-dist-ci/docker-compose.yml config -q
-          docker compose -f /tmp/git-acl-dist-ci/docker-compose.yml --profile compose config -q
+      # Image builds keep their layer cache in the GitHub Actions cache (docker buildx, type=gha):
+      # the runtime action exposes the cache endpoint to tests/ci/tasks.sh.
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true' || steps.changes.outputs.public_export == 'true'
-      - name: Build image from distributable directory (no publish)
-        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: /tmp/git-acl-dist-ci
-          file: /tmp/git-acl-dist-ci/Dockerfile
-          load: true
-          push: false
-          tags: git-acl-dist:ci
-          cache-from: type=gha,scope=git-acl-dist
-          cache-to: type=gha,mode=max,scope=git-acl-dist
-      - name: Packaging, workflow, and container image checks
-        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
-        run: VERIFY_DOCKER_IMAGE=git-acl-dist:ci bash tests/ci/verify-dist-and-workflows.sh
-      - name: e2e security (attack suite, prebuilt image)
-        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
-        run: SECURITY_IMAGE=git-acl-dist:ci bash tests/e2e/run-security.sh
-      # The endurance suite (tests/e2e/run-endurance.sh, josh pack maintenance) runs in
-      # cd-e2e-live on the release image, before any deployment.
-      # Load and robustness (quick profile, ~8 min): scenarios A1-I1 reproduce the defects of the
-      # Dec 11, 2026 stress test and are strict expected failures (tests/e2e/load/known-failures.tsv);
-      # the large profile runs in load.yml (manual).
-      - name: e2e load and robustness (quick profile, prebuilt image)
-        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
-        timeout-minutes: 25
-        run: LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh
+        if: steps.plan.outputs.buildx == 'true'
+      - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+        if: steps.plan.outputs.buildx == 'true'
 
-      # --- security-image: fixable vulnerabilities and secrets in the image. ---
-      - name: security-image — fixable high and critical vulnerabilities
-        if: steps.changes.outputs.dist == 'true'
-        run: trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore git-acl-dist:ci
-      - name: security-image — secrets in layers
-        if: steps.changes.outputs.dist == 'true'
-        run: trivy image --scanners secret --exit-code 1 git-acl-dist:ci
-
-      # --- sbom: CycloneDX inventories for the image, Rust crates, and web app. ---
-      - name: sbom — generate inventories
-        if: steps.changes.outputs.sbom == 'true'
+      # --- Every task: server, cli, rust-deps, e2e suites, image, security, public export,
+      # workflows, web (tests/ci/tasks.sh list). ---
+      - name: Run tasks (Turborepo)
+        env:
+          TASKS: ${{ steps.plan.outputs.tasks }}
+          FULL_RUN: ${{ inputs.full_run || inputs.profile }}
+          PROFILE: ${{ inputs.profile }}
+          CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/sbom
-          trivy image --format cyclonedx --output /tmp/sbom/sbom-image.cdx.json git-acl-dist:ci
-          for d in server cli; do
-            (cd "$d" && cargo cyclonedx --format json --override-filename "sbom-$d.cdx")
-            find "$d" -name "sbom-$d.cdx.json" -exec cp {} /tmp/sbom/ \;
+          read -ra tasks <<<"$TASKS"
+          args=(--log-order=grouped --output-logs=new-only --summarize)
+          if [ "$FULL_RUN" = true ]; then args+=(--force); fi
+          if [ "$PROFILE" = true ]; then
+            # One task at a time, each measured (tests/ci/measure.sh): CPU time and peak memory.
+            export CI_MEASURE=1
+            args+=(--concurrency=1)
+          else
+            # Every task at once, whatever the number of cores (see tests/ci/tasks.sh).
+            args+=(--concurrency="$(( ${#tasks[@]} + 1 ))")
+          fi
+          bash tests/ci/measure.sh all-tasks npx --no-install turbo run "${tasks[@]}" "${args[@]}"
+
+      - name: Task report
+        if: always() && steps.plan.outcome == 'success'
+        run: bash tests/ci/report.sh >>"$GITHUB_STEP_SUMMARY"
+
+      # Results of the tasks that passed, for later runs (old entries pruned: each task is
+      # re-validated at least every 14 days).
+      - name: Prune the result cache
+        if: always() && steps.plan.outcome == 'success'
+        run: |
+          find .turbo/cache -type f -mtime +14 -delete 2>/dev/null || true
+          mkdir -p "$RUNNER_TEMP/turbo-export"
+          # This run's results only, for the push of the merge (see above).
+          for h in $(jq -r '.tasks[].hash' .ci-out/plan.json); do
+            cp .turbo/cache/"$h"* "$RUNNER_TEMP/turbo-export/" 2>/dev/null || true
           done
-          (cd web && npm ci --ignore-scripts --no-fund && npm sbom --sbom-format cyclonedx >/tmp/sbom/sbom-web.cdx.json)
-          for f in sbom-image sbom-server sbom-cli sbom-web; do
-            test -s "/tmp/sbom/$f.cdx.json" || { echo "::error::$f.cdx.json missing or empty"; exit 1; }
-          done
-          ls -l /tmp/sbom
+          du -sh .turbo/cache "$RUNNER_TEMP/turbo-export" || true
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: always() && steps.plan.outcome == 'success'
+        with:
+          path: .turbo/cache
+          key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Result cache for the merge (pull requests)
+        if: always() && github.event_name == 'pull_request' && steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: turbo-cache
+          path: ${{ runner.temp }}/turbo-export
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: sbom — upload artifact
-        if: steps.changes.outputs.sbom == 'true'
+        if: github.event_name != 'pull_request' && hashFiles('.ci-out/sbom/*.cdx.json') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
-          path: /tmp/sbom
+          path: .ci-out/sbom
+          include-hidden-files: true
           retention-days: 90
-
-      # --- Open-source export to public repository gitfacet/gitfacet-server (dist/public-repo/README.md):
-      # assembles and checks what cd-public-pr would propose, without publishing anything. ---
-      - name: public export — syntax and lint of export and check scripts
-        if: steps.changes.outputs.public_export == 'true'
-        run: |
-          sh -n dist/assemble-public.sh
-          shellcheck -s sh dist/assemble-public.sh
-          shellcheck tests/ci/verify-public-export.sh tests/ci/verify-public-sync.sh tests/ci/test-public-sync.sh
-      - name: public export — assemble
-        if: steps.changes.outputs.public_export == 'true'
-        run: ./dist/assemble-public.sh /tmp/gitfacet-server-public-ci
-      - name: public export — build image (no publish)
-        if: steps.changes.outputs.public_export == 'true'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: /tmp/gitfacet-server-public-ci
-          file: /tmp/gitfacet-server-public-ci/Dockerfile
-          load: true
-          push: false
-          tags: gitfacet-server-public:ci
-          cache-from: type=gha,scope=gitfacet-server-public
-          cache-to: type=gha,mode=max,scope=gitfacet-server-public
-      - name: public export — verify (private content, Rust, image, scans, public workflows)
-        if: steps.changes.outputs.public_export == 'true'
-        run: PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci VERIFY_PUBLIC_TARGET_DIR="$RUNNER_TEMP/public-verify-target" bash tests/ci/verify-public-export.sh /tmp/gitfacet-server-public-ci
-      - name: public export — governance files (initial commit of public repo)
-        if: steps.changes.outputs.public_export == 'true'
-        run: |
-          set -euo pipefail
-          ./dist/assemble-public.sh --with-governance /tmp/gitfacet-server-public-bootstrap
-          for f in .github/workflows/ci.yml .github/workflows/publish.yml .github/CODEOWNERS .github/dependabot.yml; do
-            test -s "/tmp/gitfacet-server-public-bootstrap/$f" || { echo "::error::$f missing from bootstrap export"; exit 1; }
-          done
-          # Governance files must not change the open-source tree hash.
-          a=$(./dist/assemble-public.sh --tree-hash /tmp/gitfacet-server-public-ci)
-          b=$(./dist/assemble-public.sh --tree-hash /tmp/gitfacet-server-public-bootstrap)
-          test "$a" = "$b" || { echo "::error::tree hashes differ with and without governance files"; exit 1; }
-      - name: public export — sync, hermetic tests (local mock servers)
-        if: steps.changes.outputs.public_export == 'true'
-        run: bash tests/ci/test-public-sync.sh
-
-      # --- Configuration: trivy config, actionlint, zizmor. ---
-      - name: trivy config (dist/, infra/ if present)
-        if: steps.changes.outputs.workflows == 'true'
-        run: |
-          set -euo pipefail
-          trivy config --exit-code 1 --severity HIGH,CRITICAL --ignorefile .trivyignore.yaml dist/
-          if [ -d infra ]; then trivy config --exit-code 1 --severity HIGH,CRITICAL infra/; fi
-      - name: actionlint
-        if: steps.changes.outputs.workflows == 'true'
-        run: actionlint
-      - name: zizmor (static workflow analysis)
-        if: steps.changes.outputs.workflows == 'true'
-        run: zizmor --offline .github/workflows
-      - name: Packaging and workflow checks (no image)
-        if: steps.changes.outputs.workflows == 'true' && steps.changes.outputs.dist != 'true' && steps.changes.outputs.rust != 'true'
-        run: bash tests/ci/verify-dist-and-workflows.sh
-
-      # --- Web application (web/) and test identity provider (tests/idp/). ---
-      - name: npm audit (web, tests/idp)
-        if: steps.changes.outputs.web == 'true'
-        run: |
-          set -euo pipefail
-          for d in web tests/idp; do
-            echo "::group::$d"
-            (cd "$d" && npm ci --ignore-scripts --no-fund && npm audit --omit=dev --audit-level=high && npm audit signatures)
-            echo "::endgroup::"
-          done
-      - name: e2e idp (identity provider)
-        if: steps.changes.outputs.web == 'true'
-        run: tests/idp/run.sh
-      - name: web — npm ci, types, lint, tests
-        if: steps.changes.outputs.web == 'true'
-        working-directory: web
-        run: |
-          set -euo pipefail
-          npm ci --no-fund
-          npx --no-install tsc --noEmit
-          npm run lint --if-present
-          npm test --if-present
-      - name: web — npm run build (dummy variables)
-        if: steps.changes.outputs.web == 'true'
-        working-directory: web
-        env:
-          NEXT_TELEMETRY_DISABLED: "1"
-          # Validly formatted dummy Clerk publishable key (pk_test_ + base64 of "example.clerk.accounts.dev$").
-          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_ZXhhbXBsZS5jbGVyay5hY2NvdW50cy5kZXYk
-          CLERK_SECRET_KEY: sk_test_dummy
-          DATABASE_URL: postgres://ci:ci@127.0.0.1:5432/ci
-          GITACL_PUBLIC_URL: https://gateway.example.test
-          INTERNAL_API_SECRET: ci-dummy-ci-dummy-ci-dummy-ci-dummy
-        run: npm run build

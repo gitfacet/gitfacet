@@ -1,0 +1,261 @@
+{
+  "$schema": "https://turborepo.com/schema.v2.json",
+  "ui": "stream",
+  "envMode": "loose",
+  "globalDependencies": [
+    ".github/workflows/ci.yml",
+    "turbo.json",
+    "package.json",
+    "package-lock.json",
+    "tests/ci/tasks.sh",
+    "deny.toml",
+    ".trivyignore*"
+  ],
+  "globalEnv": [
+    "RUST_TOOLCHAIN",
+    "TRIVY_VERSION",
+    "ACTIONLINT_VERSION",
+    "ZIZMOR_VERSION",
+    "CI_CACHE_SALT"
+  ],
+  "tasks": {
+    "server-rust": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**"
+      ],
+      "outputs": []
+    },
+    "cli-rust": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**"
+      ],
+      "outputs": []
+    },
+    "rust-deps": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**"
+      ],
+      "outputs": []
+    },
+    "e2e-phase0": {
+      "inputs": [
+        "tests/phase0/**"
+      ],
+      "outputs": []
+    },
+    "e2e-core": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml"
+      ],
+      "outputs": []
+    },
+    "e2e-oidc": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml"
+      ],
+      "outputs": []
+    },
+    "e2e-multitenant": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/Dockerfile.saas",
+        "dist/saas/**",
+        ".dockerignore"
+      ],
+      "outputs": []
+    },
+    "dist-checks": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**"
+      ],
+      "outputs": []
+    },
+    "e2e-security": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**"
+      ],
+      "outputs": []
+    },
+    "e2e-load": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**"
+      ],
+      "outputs": []
+    },
+    "image-scan": {
+      "inputs": [
+        "dist/**",
+        "server/**",
+        "cli/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**"
+      ],
+      "outputs": []
+    },
+    "sbom": {
+      "inputs": [
+        "dist/**",
+        "server/**",
+        "cli/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "web/package.json",
+        "web/package-lock.json",
+        "!dist/release/**"
+      ],
+      "outputs": [
+        ".ci-out/sbom/**"
+      ],
+      "dependsOn": [
+        "web"
+      ]
+    },
+    "public-export": {
+      "inputs": [
+        "dist/assemble-public.sh",
+        "dist/public-repo/**",
+        "dist/Dockerfile",
+        "dist/versions.env",
+        "dist/entrypoint.sh",
+        "dist/git-acl.example.env",
+        "dist/docker-compose.yml",
+        "dist/railway/**",
+        "server/Cargo.toml",
+        "server/Cargo.lock",
+        "server/README.md",
+        "server/.gitignore",
+        "server/tests/e2e.sh",
+        "server/crates/*/Cargo.toml",
+        "server/modules/*/Cargo.toml",
+        "server/crates/gateway/src/lib.rs",
+        "server/crates/acl/tests/compile.rs",
+        "server/crates/acl/src/push_policy.rs",
+        "server/crates/acl/src/periods.rs",
+        "cli/Cargo.toml",
+        "cli/Cargo.lock",
+        "cli/src/main.rs",
+        "tests/e2e/oidc/mock-idp.py",
+        "tests/e2e/live/fake-browser.sh",
+        "tests/ci/verify-public-export.sh",
+        "tests/ci/verify-public-sync.sh",
+        "tests/ci/test-public-sync.sh"
+      ],
+      "outputs": []
+    },
+    "public-sync": {
+      "inputs": [
+        "dist/assemble-public.sh",
+        "dist/public-repo/**",
+        "dist/Dockerfile",
+        "dist/versions.env",
+        "dist/entrypoint.sh",
+        "dist/git-acl.example.env",
+        "dist/docker-compose.yml",
+        "dist/railway/**",
+        "server/Cargo.toml",
+        "server/Cargo.lock",
+        "server/README.md",
+        "server/.gitignore",
+        "server/tests/e2e.sh",
+        "server/crates/*/Cargo.toml",
+        "server/modules/*/Cargo.toml",
+        "server/crates/gateway/src/lib.rs",
+        "server/crates/acl/tests/compile.rs",
+        "server/crates/acl/src/push_policy.rs",
+        "server/crates/acl/src/periods.rs",
+        "cli/Cargo.toml",
+        "cli/Cargo.lock",
+        "cli/src/main.rs",
+        "tests/e2e/oidc/mock-idp.py",
+        "tests/e2e/live/fake-browser.sh",
+        "tests/ci/verify-public-export.sh",
+        "tests/ci/verify-public-sync.sh",
+        "tests/ci/test-public-sync.sh"
+      ],
+      "outputs": []
+    },
+    "workflow-lint": {
+      "inputs": [
+        ".github/workflows/**",
+        "tests/ci/**",
+        "dist/**",
+        "infra/**",
+        ".trivyignore.yaml"
+      ],
+      "outputs": []
+    },
+    "web": {
+      "inputs": [
+        "web/**"
+      ],
+      "outputs": []
+    },
+    "idp": {
+      "inputs": [
+        "tests/idp/**"
+      ],
+      "outputs": []
+    }
+  }
+}

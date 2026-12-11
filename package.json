@@ -1,0 +1,28 @@
+{
+  "name": "gitfacet-ci",
+  "private": true,
+  "description": "CI task orchestration only (Turborepo): see docs/ci.md. The applications have their own package.json (web/, tests/idp/).",
+  "packageManager": "npm@11.6.2",
+  "scripts": {
+    "server-rust": "bash tests/ci/tasks.sh run server-rust",
+    "cli-rust": "bash tests/ci/tasks.sh run cli-rust",
+    "rust-deps": "bash tests/ci/tasks.sh run rust-deps",
+    "e2e-phase0": "bash tests/ci/tasks.sh run e2e-phase0",
+    "e2e-core": "bash tests/ci/tasks.sh run e2e-core",
+    "e2e-oidc": "bash tests/ci/tasks.sh run e2e-oidc",
+    "e2e-multitenant": "bash tests/ci/tasks.sh run e2e-multitenant",
+    "dist-checks": "bash tests/ci/tasks.sh run dist-checks",
+    "e2e-security": "bash tests/ci/tasks.sh run e2e-security",
+    "e2e-load": "bash tests/ci/tasks.sh run e2e-load",
+    "image-scan": "bash tests/ci/tasks.sh run image-scan",
+    "sbom": "bash tests/ci/tasks.sh run sbom",
+    "public-export": "bash tests/ci/tasks.sh run public-export",
+    "public-sync": "bash tests/ci/tasks.sh run public-sync",
+    "workflow-lint": "bash tests/ci/tasks.sh run workflow-lint",
+    "web": "bash tests/ci/tasks.sh run web",
+    "idp": "bash tests/ci/tasks.sh run idp"
+  },
+  "devDependencies": {
+    "turbo": "2.11.13"
+  }
+}

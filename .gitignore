@@ -7,3 +7,8 @@
 plan.bin
 *.tfstate
 *.tfstate.backup
+
+# CI orchestration (Turborepo, tests/ci/tasks.sh): local cache, run summaries, task outputs
+node_modules/
+.turbo/
+.ci-out/

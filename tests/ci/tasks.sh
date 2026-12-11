@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# CI tasks, one function per task. Turborepo (turbo.json, root package.json) decides which tasks
+# run, in parallel and only when their inputs changed; this file only says what each task does and
+# which tools it needs. See docs/ci.md.
+#
+# Usage: tests/ci/tasks.sh run <task>       run one task (what `turbo run <task>` calls)
+#        tests/ci/tasks.sh needs <task>...  tools the tasks need: rust, node, scanners, buildx
+#        tests/ci/tasks.sh list             every task of a full run
+#
+# Every task starts at once, whatever the number of cores: most suites spend their time waiting
+# (containers, network, polling), and each has its own Docker project, working directory and
+# random host ports. CPU-heavy work (Rust compilation, image builds) goes through `compute`: one
+# at a time, with all cores, in critical-path order, each result built once and shared. Other
+# shared resources (the distributable image, the trivy database) are taken under a lock.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+cd "$REPO_ROOT"
+OUT="$REPO_ROOT/.ci-out"
+mkdir -p "$OUT/locks"
+
+# Every task of a full run (pull request); `sbom` is added on pushes to main.
+TASKS="server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
+e2e-security e2e-load image-scan public-export public-sync workflow-lint web idp"
+
+# --- Helpers -------------------------------------------------------------------------------------
+
+# locked <name> <command...>: runs the command while holding a lock shared by every task.
+locked() {
+  local name=$1
+  shift
+  if command -v flock >/dev/null 2>&1; then
+    flock "$OUT/locks/$name.lock" "$@"
+  else # macOS without flock: directory lock.
+    until mkdir "$OUT/locks/$name.d" 2>/dev/null; do sleep 1; done
+    local rc=0
+    "$@" || rc=$?
+    rmdir "$OUT/locks/$name.d"
+    return "$rc"
+  fi
+}
+
+# compute <priority> <command...>: CPU-heavy step. Runs alone among compute steps (waiting suites
+# keep running), lowest priority number first among those waiting:
+#   1 host gateway and CLI (core, OIDC, security)   2 distributable image (security, load)
+#   3 SaaS image (multi-tenant)                      4 clippy and test builds
+#   5 public export (image, Rust checks)             6 web build
+compute() {
+  local prio=$1 q="$OUT/compute-queue" me first rc=0
+  shift
+  mkdir -p "$q"
+  local t0 t1 t2
+  t0=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
+  me="$prio-$t0-$$-$RANDOM"
+  : >"$q/$me"
+  while :; do
+    first=$(find "$q" -type f -exec basename {} \; | sort | head -n 1)
+    # Entries and lock of a task that died (cancelled run, local interrupt) are dropped.
+    if [ "$first" != "$me" ] && ! kill -0 "$(printf '%s' "$first" | cut -d- -f3)" 2>/dev/null; then
+      rm -f "$q/$first"
+      continue
+    fi
+    if [ -f "$OUT/locks/compute.d/pid" ] && ! kill -0 "$(cat "$OUT/locks/compute.d/pid")" 2>/dev/null; then
+      rm -rf "$OUT/locks/compute.d"
+    fi
+    if [ "$first" = "$me" ] && mkdir "$OUT/locks/compute.d" 2>/dev/null; then break; fi
+    sleep 1
+  done
+  echo $$ >"$OUT/locks/compute.d/pid"
+  rm -f "$q/$me"
+  t1=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
+  echo "compute[$prio] start: $*"
+  "$@" || rc=$?
+  rm -rf "$OUT/locks/compute.d"
+  t2=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
+  printf '%s\t%.0f\t%.0f\t%s\t%s\n' "$prio" "$(perl -e "print $t1 - $t0")" "$(perl -e "print $t2 - $t1")" "$rc" "$*" >>"$OUT/compute.tsv"
+  echo "compute[$prio] done ($rc) in $(perl -e "printf '%.0f', $t2 - $t1") s: $*"
+  return "$rc"
+}
+
+# Host gateway and CLI, debug profile, shared through server/target and cli/target.
+host_binaries() {
+  compute 1 cargo build -q --locked --manifest-path server/Cargo.toml -p git-acl-gateway
+  compute 1 cargo build -q --locked --manifest-path cli/Cargo.toml
+}
+
+# The trivy database is shared: one trivy process at a time (the function runs the binary).
+trivy() { locked trivy "$(type -P trivy)" "$@"; }
+
+# build_image <tag> <context> <cache scope> <priority>: docker build once per CI run (other tasks wait on the
+# lock, then reuse it). Layer cache in the GitHub Actions cache when the runtime exposes it.
+build_image() {
+  locked "image-$1" build_image_unlocked "$@"
+}
+build_image_unlocked() {
+  local tag=$1 ctx=$2 scope=$3 prio=$4 stamp="${CI_IMAGE_STAMP:-}"
+  if [ -n "$stamp" ] && [ -f "$OUT/image-$tag.$stamp" ] && docker image inspect "$tag" >/dev/null 2>&1; then
+    echo "image $tag already built in this run"
+    return 0
+  fi
+  echo "Building image $tag from $ctx"
+  if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && docker buildx version >/dev/null 2>&1; then
+    compute "$prio" docker buildx build --load --progress plain -t "$tag" -f "$ctx/Dockerfile" \
+      --cache-from "type=gha,scope=$scope" --cache-to "type=gha,mode=max,scope=$scope" "$ctx"
+  else
+    compute "$prio" docker build -t "$tag" -f "$ctx/Dockerfile" "$ctx"
+  fi
+  if [ -n "$stamp" ]; then : >"$OUT/image-$tag.$stamp"; fi
+}
+
+# Distributable image (dist/assemble.sh output), shared by dist-checks, e2e-security, e2e-load,
+# image-scan and sbom.
+DIST_IMAGE=git-acl-dist:ci
+dist_image() {
+  locked "image-$DIST_IMAGE" dist_image_unlocked
+}
+dist_image_unlocked() {
+  local stamp="${CI_IMAGE_STAMP:-}"
+  if [ -n "$stamp" ] && [ -f "$OUT/image-$DIST_IMAGE.$stamp" ] && docker image inspect "$DIST_IMAGE" >/dev/null 2>&1; then
+    return 0
+  fi
+  rm -rf "$OUT/dist"
+  ./dist/assemble.sh "$OUT/dist"
+  build_image_unlocked "$DIST_IMAGE" "$OUT/dist" git-acl-dist 2
+}
+
+group() { echo "::group::$*"; }
+endgroup() { echo "::endgroup::"; }
+
+# --- Tasks ---------------------------------------------------------------------------------------
+
+# Rust: formatting, linting, tests, dependencies.
+task_server-rust() {
+  cd server
+  cargo fmt --check
+  compute 4 cargo clippy --all-targets --locked -- -D warnings
+  compute 4 cargo test --locked --no-run
+  cargo test --locked
+}
+task_cli-rust() {
+  cd cli
+  cargo fmt --check
+  compute 4 cargo test --locked --no-run
+  cargo test --locked
+}
+task_rust-deps() {
+  local ignores=() id d
+  while IFS= read -r id; do
+    ignores+=(--ignore "$id")
+  done < <(grep -o 'id = "RUSTSEC-[0-9]*-[0-9]*"' deny.toml | grep -o 'RUSTSEC-[0-9-]*')
+  for d in server cli; do
+    group "cargo audit $d"
+    (cd "$d" && cargo audit --deny warnings "${ignores[@]}")
+    endgroup
+  done
+  for d in server cli; do
+    cargo deny --manifest-path "$d/Cargo.toml" --config deny.toml check advisories bans licenses sources
+  done
+}
+
+# End-to-end suites (each with its own Docker project and working directory). The host gateway and
+# CLI are built once (host_binaries); the suites' own `cargo build` is then a no-op.
+task_e2e-phase0() { tests/phase0/run.sh; }
+task_e2e-core() {
+  host_binaries
+  GITACL_E2E_PROJECT=gitacl-core bash tests/e2e/run-core.sh
+}
+task_e2e-oidc() {
+  host_binaries
+  GITACL_E2E_PROJECT=gitacl-oidc-e2e bash tests/e2e/run-oidc-e2e.sh
+}
+# SaaS image (dist/Dockerfile.saas, identity-dev feature), the same build the suite would run
+# itself: removed afterward.
+task_e2e-multitenant() {
+  compute 3 docker build -q -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev -t gitfacet-saas:e2e .
+  MULTITENANT_IMAGE=gitfacet-saas:e2e bash tests/e2e/run-multitenant-e2e.sh
+  docker image rm -f gitfacet-saas:e2e >/dev/null 2>&1 || true
+}
+
+# Distributable image: packaging checks, then the suites that run on it.
+task_dist-checks() {
+  sh -n dist/entrypoint.sh dist/assemble.sh
+  shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
+  rm -rf "$OUT/dist-standalone"
+  ./dist/assemble.sh "$OUT/dist-standalone"
+  docker compose -f dist/docker-compose.yml config -q
+  docker compose -f dist/docker-compose.yml --profile compose config -q
+  docker compose -f "$OUT/dist-standalone/docker-compose.yml" config -q
+  docker compose -f "$OUT/dist-standalone/docker-compose.yml" --profile compose config -q
+  dist_image
+  # Container smoke tests only: the static checks of this script run in workflow-lint.
+  VERIFY_IMAGE_ONLY=1 VERIFY_DOCKER_IMAGE=git-acl-dist:ci bash tests/ci/verify-dist-and-workflows.sh
+}
+task_e2e-security() {
+  host_binaries
+  dist_image
+  SECURITY_IMAGE=git-acl-dist:ci GITACL_E2E_PROJECT=gitacl-security bash tests/e2e/run-security.sh
+}
+# Load and robustness (quick profile): scenarios A1-I1 reproduce the defects of the Dec 11, 2026
+# stress test and are strict expected failures (tests/e2e/load/known-failures.tsv); the large
+# profile runs in load.yml (manual).
+task_e2e-load() {
+  dist_image
+  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh
+}
+# security-image: fixable vulnerabilities and secrets in the image.
+task_image-scan() {
+  dist_image
+  trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore git-acl-dist:ci
+  trivy image --scanners secret --exit-code 1 git-acl-dist:ci
+}
+# CycloneDX inventories for the image, Rust crates and web app (pushes to main only).
+task_sbom() {
+  local d f sbom="$OUT/sbom"
+  dist_image
+  rm -rf "$sbom"
+  mkdir -p "$sbom"
+  trivy image --format cyclonedx --output "$sbom/sbom-image.cdx.json" git-acl-dist:ci
+  for d in server cli; do
+    (cd "$d" && cargo cyclonedx --format json --override-filename "sbom-$d.cdx")
+    find "$d" -name "sbom-$d.cdx.json" -not -path '*/target/*' -exec mv {} "$sbom/" \;
+  done
+  (cd web && npm ci --ignore-scripts --no-fund && npm sbom --sbom-format cyclonedx >"$sbom/sbom-web.cdx.json")
+  for f in sbom-image sbom-server sbom-cli sbom-web; do
+    test -s "$sbom/$f.cdx.json" || { echo "::error::$f.cdx.json missing or empty"; exit 1; }
+  done
+  ls -l "$sbom"
+}
+
+# Open-source export to the public repository (dist/public-repo/README.md): assembles and checks
+# what cd-public-pr would propose, without publishing anything.
+task_public-export() {
+  local exp="$OUT/public-export" boot="$OUT/public-bootstrap" a b f
+  sh -n dist/assemble-public.sh
+  shellcheck -s sh dist/assemble-public.sh
+  shellcheck tests/ci/verify-public-export.sh tests/ci/verify-public-sync.sh tests/ci/test-public-sync.sh
+  rm -rf "$exp" "$boot"
+  ./dist/assemble-public.sh "$exp"
+  build_image gitfacet-server-public:ci "$exp" gitfacet-server-public 5
+  # Mostly Rust compilation of the export (fmt, clippy, tests in a separate target directory).
+  compute 5 env PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci \
+    VERIFY_PUBLIC_TARGET_DIR="${RUNNER_TEMP:-$OUT}/public-verify-target" \
+    bash tests/ci/verify-public-export.sh "$exp"
+  # Governance files (initial commit of the public repository).
+  ./dist/assemble-public.sh --with-governance "$boot"
+  for f in .github/workflows/ci.yml .github/workflows/publish.yml .github/CODEOWNERS .github/dependabot.yml; do
+    test -s "$boot/$f" || { echo "::error::$f missing from bootstrap export"; exit 1; }
+  done
+  # Governance files must not change the open-source tree hash.
+  a=$(./dist/assemble-public.sh --tree-hash "$exp")
+  b=$(./dist/assemble-public.sh --tree-hash "$boot")
+  test "$a" = "$b" || { echo "::error::tree hashes differ with and without governance files"; exit 1; }
+}
+# Public sync, hermetic tests (local mock servers).
+task_public-sync() { bash tests/ci/test-public-sync.sh; }
+
+# Configuration: trivy config, actionlint, zizmor, workflow invariants, task graph.
+task_workflow-lint() {
+  trivy config --exit-code 1 --severity HIGH,CRITICAL --ignorefile .trivyignore.yaml dist/
+  if [ -d infra ]; then trivy config --exit-code 1 --severity HIGH,CRITICAL infra/; fi
+  actionlint
+  zizmor --offline .github/workflows
+  bash tests/ci/verify-dist-and-workflows.sh
+  bash tests/ci/verify-task-graph.sh
+}
+
+# Web application (web/) and test identity provider (tests/idp/).
+task_web() {
+  cd web
+  npm ci --no-fund
+  npm audit --omit=dev --audit-level=high
+  npm audit signatures
+  compute 6 npx --no-install tsc --noEmit
+  npm run lint --if-present
+  npm test --if-present
+  # Production build with dummy variables (validly formatted dummy Clerk publishable key:
+  # pk_test_ + base64 of "example.clerk.accounts.dev$").
+  NEXT_TELEMETRY_DISABLED=1 \
+    NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_ZXhhbXBsZS5jbGVyay5hY2NvdW50cy5kZXYk \
+    CLERK_SECRET_KEY=sk_test_dummy \
+    DATABASE_URL=postgres://ci:ci@127.0.0.1:5432/ci \
+    GITACL_PUBLIC_URL=https://gateway.example.test \
+    INTERNAL_API_SECRET=ci-dummy-ci-dummy-ci-dummy-ci-dummy \
+    compute 6 npm run build
+}
+task_idp() {
+  (cd tests/idp && npm ci --ignore-scripts --no-fund && npm audit --omit=dev --audit-level=high && npm audit signatures)
+  tests/idp/run.sh
+}
+
+# --- Tools each task needs (the workflow installs only what the tasks to run need) ---------------
+needs() {
+  case "$1" in
+    server-rust | cli-rust | e2e-core | e2e-oidc) echo rust ;;
+    rust-deps) echo rust cargo-tools ;;
+    e2e-phase0 | e2e-multitenant | public-sync) echo docker ;;
+    dist-checks) echo rust buildx scanners ;;
+    e2e-security | e2e-load) echo rust buildx ;;
+    image-scan) echo buildx scanners ;;
+    sbom) echo rust cargo-tools buildx scanners node ;;
+    public-export) echo rust buildx scanners ;;
+    workflow-lint) echo scanners node ;;
+    web | idp) echo node ;;
+    *) echo "unknown task: $1" >&2; return 1 ;;
+  esac
+}
+
+case "${1:-}" in
+  run)
+    [ $# -eq 2 ] || { echo "usage: $0 run <task>" >&2; exit 2; }
+    declare -F "task_$2" >/dev/null || { echo "unknown task: $2" >&2; exit 2; }
+    if [ "${CI_MEASURE:-0}" = 1 ]; then
+      exec bash "$HERE/measure.sh" "$2" bash "$0" run-unmeasured "$2"
+    fi
+    "task_$2"
+    ;;
+  run-unmeasured)
+    "task_$2"
+    ;;
+  needs)
+    shift
+    for t in "$@"; do needs "$t"; done | tr ' ' '\n' | sed '/^$/d' | sort -u
+    ;;
+  list)
+    printf '%s\n' "$TASKS" | tr -s ' \n' ' ' | sed 's/ $//'; echo
+    ;;
+  *)
+    echo "usage: $0 run <task> | needs <task>... | list" >&2
+    exit 2
+    ;;
+esac
