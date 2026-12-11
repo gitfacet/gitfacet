@@ -405,7 +405,7 @@ where
             _ => return unavailable(),
         }
 
-        // 5. Name in rules: `.org/users.yaml` directory at tip (`iss` + `sub` key).
+        // 5. Name in rules: `.org/identities.yaml` directory at tip (`iss` + `sub` key).
         let user = match telemetry::timed(
             Phase::Person,
             self.person(&session, &identity),
@@ -413,6 +413,7 @@ where
         )
         .await
         {
+
             Ok(u) => u,
             Err(r) => return r,
         };
@@ -435,7 +436,7 @@ where
         }
     }
 
-    /// Name of `identity` in permission rules, according to `.org/users.yaml` at the last
+    /// Name of `identity` in permission rules, according to the directory at the last
     /// seen tip (read from josh if none yet). A name already assigned to another person is
     /// refused (403): another account never inherits their permissions.
     async fn person(
@@ -465,21 +466,24 @@ where
             subject: &identity.external_subject,
             email: identity.email.as_deref(),
             derived: &identity.person,
+            machine: identity.machine,
         };
         let sub = loggable(&identity.external_subject, 200);
         match acl.resolve_person(claimed) {
             Ok(acl::Person::Pending(name)) => {
-                tracing::warn!(user = %name, %sub, "pending binding: add this sub to {}", acl::USERS_PATH);
+                tracing::warn!(user = %name, %sub, "pending binding: add this sub to {}", acl::IDENTITIES_PATH);
                 Ok(name)
             }
             Ok(p) => Ok(p.name().to_string()),
             Err(acl::DirectoryError::Unlisted) => {
-                tracing::warn!(user = %identity.person, %sub, path = acl::USERS_PATH, "access denied: account absent from directory");
+            Err(acl::DirectoryError::Unlisted) => {
+                tracing::warn!(user = %identity.person, %sub, path = acl::IDENTITIES_PATH, "access denied: account absent from directory");
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
             Err(acl::DirectoryError::NameTaken(name)) => {
-                tracing::warn!(user = %name, %sub, path = acl::USERS_PATH, "access denied: name already bound to another user");
+                tracing::warn!(user = %name, %sub, path = acl::IDENTITIES_PATH, "access denied: name already bound to another user");
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
+
             }
         }
     }
@@ -1360,6 +1364,7 @@ mod tests {
                         external_subject: sub.into(),
                         issuer: Some(TEST_ISS.into()),
                         email: email.map(str::to_string),
+                        machine: false,
                     })
                 }
                 _ => Verdict::Person(AuthenticatedIdentity {
@@ -1367,6 +1372,7 @@ mod tests {
                     external_subject: format!("sub-{user}"),
                     issuer: None,
                     email: None,
+                    machine: false,
                 }),
             }
         }

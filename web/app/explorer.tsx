@@ -183,7 +183,7 @@ export default function Explorer({
   initialAs: string;
   /** "all": the admin view of the whole repository, when it isn't the default. */
   initialView?: string;
-  /** The signed-in person's name in .org/users.yaml, or "" when they aren't in it. */
+  /** The signed-in person's name in the directory (.org/identities.yaml), or "" when they aren't in it. */
   currentUser?: string;
 }) {
   const types = useMemo(() => new Map(model.entries.map((e) => [e.path, e.type])), [model]);
@@ -924,8 +924,8 @@ function AccessPanel({
                 avatar={<PrincipalAvatar principal={a} />}
                 name={a}
                 control={<RoleSelectLabel role="admin" />}
-                source="Super-admin: full access everywhere (.org/users.yaml)"
-                href={link(".org/users.yaml")()}
+                source={`Super-admin: full access everywhere (${model.org.directoryPath ?? ".org/identities.yaml"})`}
+                href={link(model.org.directoryPath ?? ".org/identities.yaml")()}
               />
             ))}
           </ul>
@@ -1253,7 +1253,7 @@ function Details({
   type: EntryType;
   users: string[];
   viewAs: string;
-  /** The signed-in person's name in .org/users.yaml, or "". */
+  /** The signed-in person's name in the directory, or "". */
   self: string;
   visRole?: { role: RoleOrNone; vis: string };
   onSelect: (p: string) => void;

@@ -118,14 +118,28 @@ export async function createCommit(
   parent: string,
   file: { path: string; text: string; message: string; author?: { name: string; email: string } },
 ): Promise<{ sha: string; nodeId: string }> {
+  return createCommitFiles(s, parent, { files: [{ path: file.path, text: file.text }], message: file.message, author: file.author });
+}
+
+/** Like `createCommit`, for several files at once; `text: null` deletes the file. */
+export async function createCommitFiles(
+  s: RepoSource,
+  parent: string,
+  change: { files: { path: string; text: string | null }[]; message: string; author?: { name: string; email: string } },
+): Promise<{ sha: string; nodeId: string }> {
   const parentCommit = await gh<{ tree: { sha: string } }>(s, `/git/commits/${parent}`, { method: "GET" });
   const tree = await gh<{ sha: string }>(s, "/git/trees", {
     method: "POST",
-    body: { base_tree: parentCommit.tree.sha, tree: [{ path: file.path, mode: "100644", type: "blob", content: file.text }] },
+    body: {
+      base_tree: parentCommit.tree.sha,
+      tree: change.files.map((f) =>
+        f.text === null ? { path: f.path, mode: "100644", type: "blob", sha: null } : { path: f.path, mode: "100644", type: "blob", content: f.text },
+      ),
+    },
   });
   const commit = await gh<{ sha: string; node_id: string }>(s, "/git/commits", {
     method: "POST",
-    body: { message: file.message, tree: tree.sha, parents: [parent], ...(file.author ? { author: file.author } : {}) },
+    body: { message: change.message, tree: tree.sha, parents: [parent], ...(change.author ? { author: change.author } : {}) },
   });
   return { sha: commit.sha, nodeId: commit.node_id };
 }

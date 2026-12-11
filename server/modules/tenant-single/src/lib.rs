@@ -144,6 +144,7 @@ mod tests {
             external_subject: "alice".into(),
             issuer: None,
             email: None,
+            machine: false,
         }
     }
 

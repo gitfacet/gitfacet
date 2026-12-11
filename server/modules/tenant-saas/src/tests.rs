@@ -128,6 +128,7 @@ fn identity(subject: &str) -> AuthenticatedIdentity {
         external_subject: subject.into(),
         issuer: None,
         email: None,
+        machine: false,
     }
 }
 

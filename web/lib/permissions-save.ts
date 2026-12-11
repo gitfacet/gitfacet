@@ -57,7 +57,7 @@ export async function saveFolderAccess(deps: SaveDeps, req: SaveRequest): Promis
 
     // Rights and content are checked on the exact commit the new commit will sit on.
     const me = directoryName(head.model.org, identity.sub, identity.emails);
-    if (!me) return { ok: false, status: 403, error: "forbidden", message: "Your account isn't in .org/users.yaml, so it has no rights to change." };
+    if (!me) return { ok: false, status: 403, error: "forbidden", message: "Your account isn't in this repository's directory (.org/identities.yaml), so it has no rights to change." };
     if (dir !== "" && !head.model.entries.some((e) => e.path === dir && e.type === "dir"))
       return { ok: false, status: 404, error: "not_found", message: `The folder ${dir}/ no longer exists on ${req.branch}.` };
     if (resolve(head.model, me, dir, "dir").role !== "admin")

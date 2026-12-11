@@ -24,6 +24,22 @@ impl Acl {
         self.admins.contains(user)
     }
 
+    /// True for a service account of the directory.
+    pub fn is_service(&self, name: &str) -> bool {
+        self.users
+            .get(name)
+            .is_some_and(|e| e.kind == crate::model::IdentityKind::Service)
+    }
+
+    /// A service account reads and writes at most: `admin` would let it change its own rights.
+    fn cap(&self, user: &str, role: Option<Role>) -> Option<Role> {
+        if self.is_service(user) {
+            role.map(|r| r.min(Role::Write))
+        } else {
+            role
+        }
+    }
+
     /// True if `user` has a write role anywhere (super-admin, or any scope granting `write`
     /// or `admin`). False: any push by this identity will be rejected, so the gateway responds
     /// without reading the body (SEC-04).
@@ -38,10 +54,11 @@ impl Acl {
             })
     }
 
-    /// `@all` (built-in) matches every authenticated person, without a group file.
+    /// `@all` (built-in) matches every authenticated person, without a group file. Service
+    /// accounts are not part of it: they only get what is granted to them by name.
     pub(crate) fn matches(&self, principal: &str, user: &str) -> bool {
         match principal.strip_prefix('@') {
-            Some(crate::model::ALL_GROUP) => true,
+            Some(crate::model::ALL_GROUP) => !self.is_service(user),
             Some(g) => self.groups.get(g).is_some_and(|m| m.contains(user)),
             None => principal == user,
         }
@@ -62,10 +79,11 @@ impl Acl {
         if self.is_admin(user) {
             return Some(Role::Admin);
         }
-        dir_chain(dir).fold(None, |acc, d| match self.perms.get(d) {
+        let role = dir_chain(dir).fold(None, |acc, d| match self.perms.get(d) {
             Some(p) => self.apply(&p.folder, user, acc),
             None => acc,
-        })
+        });
+        self.cap(user, role)
     }
 
     /// Role on a file, including `files:` overrides. `None` = invisible.
@@ -80,7 +98,7 @@ impl Acl {
             .get(dir)
             .and_then(|p| p.files.get(base_name(path)))
         {
-            Some(entry) => self.apply(entry, user, role),
+            Some(entry) => self.cap(user, self.apply(entry, user, role)),
             None => role,
         }
     }

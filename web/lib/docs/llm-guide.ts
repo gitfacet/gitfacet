@@ -11,8 +11,9 @@ itself, in YAML files. Follow these rules exactly; anything not listed here is r
 
 ## Files that carry rules
 
-- \`.org/users.yaml\`: the directory of people (required): links names to login identities and
-  marks the super-admins (\`admin: true\`).
+- \`.org/identities.yaml\`: the directory of people and service accounts (required): links names
+  to login identities and marks the super-admins (\`admin: true\`). Older repositories may still
+  have \`.org/users.yaml\` instead (never both).
 - \`.org/groups/<name>.yaml\`: one file per group.
 - \`<folder>/.permissions\`: rules for a folder and everything below it. Any folder outside
   \`.org/\` may have one, including the repository root (\`/.permissions\`).
@@ -40,11 +41,11 @@ members: [carole, claire]    # optional, default empty; usernames only, no neste
 
 Group file names match \`^[a-z0-9][a-z0-9-]*$\` and must not be \`all\`.
 
-## .org/users.yaml (required)
+## .org/identities.yaml (required)
 
 \`\`\`yaml
-version: 2
-users:
+version: 3
+identities:
   etienne:
     admin: true                       # super-admin; optional, default false
     sub: user_1xyz
@@ -52,9 +53,16 @@ users:
     iss: https://issuer.example.com   # optional
     sub: user_2abc                    # sub and/or email required
     email: alice@acme.io
+  agent-ci:
+    type: service                     # service account: name starts with agent-
+    owner: etienne                    # optional: a person of this file
+    sub: mch_3def                     # required: its machine identity
 \`\`\`
 
-Allowed entry keys: \`admin\`, \`iss\`, \`sub\`, \`email\`. At least one entry has \`admin: true\`.
+Allowed entry keys: \`type\` (\`user\` by default, or \`service\`), \`admin\`, \`iss\`, \`sub\`,
+\`email\`, \`owner\` (services only). At least one person has \`admin: true\`. A service account has
+no email, is never admin, is not part of \`@all\`, can't be a group member and is never granted
+\`admin\`. A legacy \`.org/users.yaml\` (\`version: 2\`, \`users:\`, people only) is still read.
 Every username used anywhere in \`.org/\` or in \`grants\` must be declared in it. The file can't be
 deleted. There is no \`.org/admins.yaml\` any more: super-admins are the \`admin: true\` entries.
 
@@ -75,7 +83,7 @@ There is no "deny" role. To take away an inherited right, use \`inherit: false\`
 
 ## How access is computed (for user U on path P)
 
-1. If U has \`admin: true\` in \`.org/users.yaml\`, U is admin everywhere (even under \`inherit: false\`).
+1. If U has \`admin: true\` in \`.org/identities.yaml\`, U is admin everywhere (even under \`inherit: false\`).
 2. Otherwise start at "none" and walk every folder from the root down to P's folder.
 3. At each folder that has a \`.permissions\`: if \`inherit: false\`, reset to "none"; then keep the
    strongest role among the \`grants\` entries that match U (directly, through a group, or \`@all\`).
@@ -103,7 +111,7 @@ Rights apply to whole folders. To protect a single file, move it into a subfolde
 - Prefer the smallest change. Reuse existing groups instead of listing many usernames.
 - To give a team access, prefer a group: create \`.org/groups/<team>.yaml\` (needs a super-admin)
   and grant \`"@<team>"\` in the folder.
-- A username that is not yet in \`.org/users.yaml\` must be added there in the same change
+- A username that is not yet in \`.org/identities.yaml\` must be added there in the same change
   (needs a super-admin).
 - To make a folder private, set \`inherit: false\` and list who keeps access.
 - Explain in one or two sentences who gains or loses access, folder by folder.

@@ -52,20 +52,38 @@ pub struct PermFile {
 /// All rules for a commit: `.org/` + every `**/.permissions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Acl {
-    /// Super-admins: the `.org/users.yaml` entries with `admin: true`.
+    /// Super-admins: the directory's user entries with `admin: true`.
     pub admins: BTreeSet<String>,
     /// Group name (without `@`) → members.
     pub groups: BTreeMap<String, BTreeSet<String>>,
     /// Folder (`""` = root, without trailing `/`) → rules.
     pub perms: BTreeMap<String, PermFile>,
-    /// Directory `.org/users.yaml` (required): name → identity at the provider.
+    /// Directory (required): name → identity at the provider, people and service accounts.
+    /// Read from `.org/identities.yaml`, or from the legacy `.org/users.yaml`.
     pub users: BTreeMap<String, UserEntry>,
+    /// Path of the directory this state was read from (`""` when there is none).
+    pub directory_path: &'static str,
 }
 
-/// A person in the `.org/users.yaml` directory. The identity key is the (`iss`, `sub`) pair;
-/// email is only used for initial linking while `sub` is absent.
+/// Kind of directory entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IdentityKind {
+    /// A person, signed in through the identity provider.
+    #[default]
+    User,
+    /// A service account (`agent-…`): a machine identity, owned by a person, that never holds
+    /// `admin`, never is a super-admin and is not part of `@all`.
+    Service,
+}
+
+/// An entry of the directory. The identity key is the (`iss`, `sub`) pair; email is only used
+/// for initial linking of a person while `sub` is absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserEntry {
+    /// Person or service account.
+    pub kind: IdentityKind,
+    /// Service account: the person accountable for it (a user entry of the directory), if any.
+    pub owner: Option<String>,
     /// Super-admin: every right everywhere, and the only one who writes `.org/`.
     pub admin: bool,
     /// OIDC issuer. Absent: any issuer accepted by the gateway.

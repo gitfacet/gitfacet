@@ -83,7 +83,7 @@ export default function DocsPage() {
           <p>Three kinds of files carry the rules:</p>
           <ul className="list-disc space-y-1 pl-6">
             <li>
-              <Code>.org/users.yaml</Code> (required): every person, linked to a sign-in identity; entries with{" "}
+              <Code>.org/identities.yaml</Code> (required): every person and service account, linked to a sign-in identity; entries with{" "}
               <Code>admin: true</Code> are the super-admins, who can see and change everything.
             </li>
             <li>
@@ -123,7 +123,7 @@ export default function DocsPage() {
           <p>A company repository where everyone reads the docs, developers write code, and HR is private:</p>
           <Pre title="repository layout">{`.
 ├── .org/
-│   ├── users.yaml
+│   ├── identities.yaml
 │   └── groups/
 │       ├── dev.yaml
 │       └── rh.yaml
@@ -251,7 +251,7 @@ grants:
           </p>
           <ol className="list-decimal space-y-2 pl-6">
             <li>
-              If <em>U</em> has <Code>admin: true</Code> in <Code>.org/users.yaml</Code>, <em>U</em> is <Code>admin</Code> everywhere, including inside
+              If <em>U</em> has <Code>admin: true</Code> in <Code>.org/identities.yaml</Code>, <em>U</em> is <Code>admin</Code> everywhere, including inside
               folders with <Code>inherit: false</Code>.
             </li>
             <li>
@@ -291,18 +291,29 @@ members: [carole, claire]`}</Pre>
             <li>A group must exist before a folder grants it, and can&apos;t be deleted while a folder still uses it.</li>
           </ul>
           <p>
-            <Code>.org/users.yaml</Code> is required. It declares every person, links each username to a sign-in identity and marks the
-            super-admins. Every username used in groups or grants must be declared there, and at least one entry must have{" "}
-            <Code>admin: true</Code>:
+            <Code>.org/identities.yaml</Code> is required. It declares every person and service account, links each name to a
+            sign-in identity and marks the super-admins. Every name used in groups or grants must be declared there, and at least one
+            person must have <Code>admin: true</Code>:
           </p>
-          <Pre title=".org/users.yaml">{`version: 2
-users:
+          <Pre title=".org/identities.yaml">{`version: 3
+identities:
   etienne:
     admin: true               # super-admin; default false
     sub: user_1xyz
   alice:
     sub: user_2abc            # identity provider subject
-    email: alice@acme.io      # verified email, for a pending link`}</Pre>
+    email: alice@acme.io      # verified email, for a pending link
+  agent-ci:
+    type: service             # service account (an agent)
+    owner: etienne            # optional: the person accountable for it
+    sub: mch_3def             # its Clerk machine`}</Pre>
+          <p>
+            A service account&apos;s name starts with <Code>agent-</Code>. It signs in with short-lived machine tokens created from
+            the team settings, is never a super-admin, is not part of <Code>@all</Code>, can&apos;t join groups, and gets at most{" "}
+            <Code>write</Code>: grant it folders by name. Repositories created before this format may still have{" "}
+            <Code>.org/users.yaml</Code> (<Code>version: 2</Code>, <Code>users:</Code>); it keeps working, and the first change from the
+            app renames it.
+          </p>
         </section>
 
         <section className="space-y-4">

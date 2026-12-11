@@ -65,7 +65,14 @@ pub struct OidcConfig {
     /// Claim providing `person` (`OIDC_USER_CLAIM`). `None`: local part before `@` of the
     /// verified email.
     pub user_claim: Option<String>,
+    /// Accept machine tokens (Clerk M2M JWTs, `sub` = `mch_…`) as service accounts
+    /// (`OIDC_MACHINE_TOKENS`, default on). They carry no email: only a `type: service` entry
+    /// of `.org/identities.yaml` bound to their (`iss`, `sub`) opens a repository.
+    pub machine_tokens: bool,
 }
+
+/// Subject prefix of a Clerk machine (M2M token `sub`).
+pub const MACHINE_SUBJECT_PREFIX: &str = "mch_";
 
 /// `email` claim (default for `OIDC_USER_CLAIM`).
 pub const EMAIL_CLAIM: &str = "email";
@@ -162,6 +169,12 @@ impl OidcConfig {
                 Some(c)
             }
         };
+        let machine_tokens = match var("OIDC_MACHINE_TOKENS").map(|v| v.trim().to_lowercase()) {
+            None => true,
+            Some(v) if v == "on" || v == "true" => true,
+            Some(v) if v == "off" || v == "false" => false,
+            Some(v) => bail!("invalid configuration: OIDC_MACHINE_TOKENS must be on or off: {v:?}"),
+        };
         Ok(OidcConfig {
             issuer,
             audiences,
@@ -172,6 +185,7 @@ impl OidcConfig {
             max_lifetime,
             allow_multi_org,
             user_claim,
+            machine_tokens,
         })
     }
 }
@@ -193,6 +207,8 @@ const RESERVED_CLAIMS: &[&str] = &[
 /// Fields read from the token. `aud`: string or array; `email_verified`: boolean or string.
 #[derive(Debug, Deserialize)]
 pub struct Claims {
+    /// Absent on machine tokens (Clerk puts the machine's scopes there when present).
+    #[serde(default)]
     pub aud: serde_json::Value,
     pub iat: i64,
     pub exp: i64,
@@ -213,22 +229,8 @@ pub struct Claims {
     pub other: HashMap<String, serde_json::Value>,
 }
 
-/// Checks on the contents of a token whose signature and `iss` are already verified.
-pub fn check_claims(
-    cfg: &OidcConfig,
-    c: &Claims,
-    now: i64,
-) -> Result<AuthenticatedIdentity, String> {
-    // Single audience, among the expected ones (check 7).
-    let aud = match &c.aud {
-        serde_json::Value::String(s) => s.as_str(),
-        serde_json::Value::Array(a) if a.len() == 1 => a[0].as_str().unwrap_or(""),
-        _ => return Err("aud: missing or multiple audiences".into()),
-    };
-    if !cfg.audiences.iter().any(|a| a == aud) {
-        return Err(format!("aud: unexpected audience {}", loggable(aud, 200)));
-    }
-    // Timestamps (checks 8 to 10).
+/// Expiry, issue and not-before times, and maximum lifetime (checks 8 to 11).
+fn check_times(cfg: &OidcConfig, c: &Claims, now: i64) -> Result<(), String> {
     // Checked arithmetic: an extreme timestamp is a refusal, never a panic (SEC-26).
     let late = now.checked_add(CLOCK_SKEW).ok_or("invalid clock")?;
     match c.exp.checked_add(CLOCK_SKEW) {
@@ -246,6 +248,41 @@ pub fn check_claims(
         Some(life) => return Err(format!("lifetime {life}s > {}s", cfg.max_lifetime)),
         None => return Err("invalid lifetime".into()),
     }
+    Ok(())
+}
+
+/// Checks on the contents of a token whose signature and `iss` are already verified.
+pub fn check_claims(
+    cfg: &OidcConfig,
+    c: &Claims,
+    now: i64,
+) -> Result<AuthenticatedIdentity, String> {
+    // Machine token: no email nor organization, and `aud` lists the machines it may call
+    // (Clerk scopes), not us. Signature, issuer and lifetime still apply; the directory decides.
+    let machine = cfg.machine_tokens && c.sub.starts_with(MACHINE_SUBJECT_PREFIX);
+    if machine {
+        check_times(cfg, c, now)?;
+        if !is_external_subject(&c.sub) {
+            return Err("sub: empty, too long, or contains a control character".into());
+        }
+        return Ok(AuthenticatedIdentity {
+            person: "machine".into(),
+            external_subject: c.sub.clone(),
+            issuer: Some(cfg.issuer.clone()),
+            email: None,
+            machine: true,
+        });
+    }
+    // Single audience, among the expected ones (check 7).
+    let aud = match &c.aud {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Array(a) if a.len() == 1 => a[0].as_str().unwrap_or(""),
+        _ => return Err("aud: missing or multiple audiences".into()),
+    };
+    if !cfg.audiences.iter().any(|a| a == aud) {
+        return Err(format!("aud: unexpected audience {}", loggable(aud, 200)));
+    }
+    check_times(cfg, c, now)?;
     // Clerk organization (optional; ignored if membership is checked elsewhere).
     if let (Some(want), false) = (&cfg.org_id, cfg.allow_multi_org) {
         if c.org_id.as_deref() != Some(want.as_str()) {
@@ -269,6 +306,7 @@ pub fn check_claims(
                 external_subject,
                 issuer: Some(cfg.issuer.clone()),
                 email: verified_email(c),
+                machine: false,
             });
         }
     }
@@ -321,6 +359,7 @@ pub fn check_claims(
         external_subject,
         issuer: Some(cfg.issuer.clone()),
         email: Some(email),
+        machine: false,
     })
 }
 
@@ -657,7 +696,8 @@ pub fn verify_with_key(cfg: &OidcConfig, token: &str, key: &DecodingKey, now: i6
         issuers.push("accounts.google.com".into());
     }
     v.set_issuer(&issuers);
-    v.set_required_spec_claims(&["iss", "aud", "sub", "exp", "iat"]);
+    // `aud` is checked by check_claims (required for people, not for machine tokens).
+    v.set_required_spec_claims(&["iss", "sub", "exp", "iat"]);
     // Timestamps and audience: verified by check_claims using our own rules.
     v.validate_exp = false;
     v.validate_aud = false;
@@ -718,7 +758,59 @@ mod tests {
             max_lifetime: DEFAULT_MAX_LIFETIME,
             allow_multi_org: false,
             user_claim: None,
+            machine_tokens: true,
         }
+    }
+
+    /// Clerk M2M JWT: machine subject, scopes in `aud`, no email nor organization.
+    fn machine_claims() -> serde_json::Value {
+        json!({
+            "iss": ISS, "sub": "mch_2xYz", "jti": "mt_1", "aud": ["mch_other", "mch_third"],
+            "iat": T0, "exp": T0 + 3600,
+        })
+    }
+
+    #[test]
+    fn machine_tokens_are_machine_identities() {
+        match check_full(&cfg(), machine_claims()) {
+            Verdict::Person(id) => {
+                assert!(id.machine);
+                assert_eq!(id.external_subject, "mch_2xYz");
+                assert_eq!(id.issuer.as_deref(), Some(ISS));
+                assert_eq!(id.email, None);
+            }
+            v => panic!("{v:?}"),
+        }
+        // Without aud, too.
+        let mut c = machine_claims();
+        c.as_object_mut().unwrap().remove("aud");
+        assert!(matches!(check_full(&cfg(), c), Verdict::Person(id) if id.machine));
+    }
+
+    #[test]
+    fn machine_tokens_keep_issuer_and_lifetime_checks() {
+        let mut c = machine_claims();
+        c["exp"] = json!(T0 + 86_400);
+        assert!(matches!(check_full(&cfg(), c), Verdict::Refused(w) if w.contains("lifetime")));
+        let mut c = machine_claims();
+        c["exp"] = json!(T0 - 3600);
+        c["iat"] = json!(T0 - 7200);
+        assert!(matches!(check_full(&cfg(), c), Verdict::Refused(w) if w.contains("exp")));
+        let mut c = machine_claims();
+        c["iss"] = json!("https://evil.test");
+        assert!(matches!(check_full(&cfg(), c), Verdict::Refused(_)));
+        // Turned off: a machine token is just a token without email.
+        let mut off = cfg();
+        off.machine_tokens = false;
+        assert!(matches!(
+            check_full(&off, machine_claims()),
+            Verdict::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn a_person_token_without_aud_is_still_refused() {
+        assert!(matches!(check(without("aud")), Verdict::Refused(w) if w.contains("aud")));
     }
 
     fn base() -> serde_json::Value {
@@ -783,6 +875,7 @@ mod tests {
             external_subject: "user_2abc".into(),
             issuer: None,
             email: None,
+            machine: false,
         })
     }
 
