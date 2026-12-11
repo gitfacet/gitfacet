@@ -8,8 +8,10 @@
 #   1. the _railway-verify TXT record is visible on public DNS (1.1.1.1) with the expected value;
 #   2. /, /api/health and /sign-in, requested from the Railway target with the apex host name
 #      (curl --connect-to <domain>:443:<target>:443 -k): no x-railway-fallback header, no 5xx,
-#      /api/health 200 and /sign-in 200.
+#      /api/health 200 with the body only the web app produces ({"ok":true}, web/app/api/health),
+#      and /sign-in 200.
 # Exit 0: go. Exit 1: no go. With --info, prints the same report and always exits 0.
+# infra-ci.yml runs it before any apply that points the apex at Railway and refuses on no go.
 set -euo pipefail
 
 info=0
@@ -38,20 +40,27 @@ else
   echo "NO GO  TXT $vname: expected $vvalue, seen: ${txt:-nothing}"
   go=0
 fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/apex-probe.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
 for path in / /api/health /sign-in; do
-  headers=$(curl -sS -k -o /dev/null -D - --max-time 20 \
-    --connect-to "$domain:443:$target:443" "https://$domain$path" 2>/dev/null | tr -d '\r' || true)
+  : >"$tmp/headers"
+  : >"$tmp/body"
+  curl -sS -k -D "$tmp/headers" -o "$tmp/body" --max-time 20 \
+    --connect-to "$domain:443:$target:443" "https://$domain$path" 2>/dev/null || true
+  headers=$(tr -d '\r' <"$tmp/headers")
   code=$(awk 'NR == 1 {print $2}' <<<"$headers")
   fallback=$(grep -ci '^x-railway-fallback: *true' <<<"$headers" || true)
-  verdict=OK
+  verdict=OK note=''
   if [[ -z $code ]] || ((fallback > 0)) || [[ $code == 5* ]]; then
     verdict="NO GO"
   elif [[ $path != / && $code != 200 ]]; then
     verdict="NO GO"
+  elif [[ $path == /api/health ]] && ! jq -e '.ok == true' >/dev/null 2>&1 <"$tmp/body"; then
+    verdict="NO GO" note=', body is not {"ok":true}'
   fi
   [[ $verdict == OK ]] || go=0
-  printf '%-6s https://%s%s via %s: HTTP %s%s\n' "$verdict" "$domain" "$path" "$target" "${code:-none}" \
-    "$( ((fallback > 0)) && echo ', x-railway-fallback: true' || true)"
+  printf '%-6s https://%s%s via %s: HTTP %s%s%s\n' "$verdict" "$domain" "$path" "$target" "${code:-none}" \
+    "$( ((fallback > 0)) && echo ', x-railway-fallback: true' || true)" "$note"
 done
 if ((go)); then
   echo "apex-cutover-probe: GO"

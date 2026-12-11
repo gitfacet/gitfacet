@@ -7,11 +7,14 @@
 # - "pages" (default): the former Cloudflare Pages project, as before this root;
 # - "railway": the custom domain of the web service of production (infra/envs/prod), whose CNAME
 #   target and _railway-verify record are read from the production state, never hard-coded.
-# Until production has a state with its web_domain output, only "pages" is possible and the TXT
-# record is absent; asking for "railway" then fails at plan time and changes nothing.
-# terraform_remote_state cannot read a state that does not exist yet, so the production state is
-# only read when var.production_state is set: infra-ci.yml sets it once infra/scripts/apex-position.sh
-# finds a production state.
+#
+# Production is only read when var.production_state is set. infra/scripts/apex-position.sh sets it
+# once it has checked that the production state exists, can be read and has a valid web_domain
+# output (terraform_remote_state fails on a state that does not exist). Otherwise:
+# - "railway" fails at plan time and changes nothing;
+# - "pages" still works: the way back never depends on production. The TXT record is then kept as
+#   last applied (var.kept_verification, read from this root's own state), neither deleted nor
+#   required.
 #
 # The apex is proxied in both positions, as Railway documents for a root domain on Cloudflare:
 # visitors get the Cloudflare edge certificate, so the switch never waits for Railway to issue
@@ -35,11 +38,21 @@ data "terraform_remote_state" "prod" {
 }
 
 locals {
-  # null until production has been applied.
-  web = try(data.terraform_remote_state.prod[0].outputs.web_domain, null)
-  apex_target = var.apex_mode == "railway" ? try(local.web.cname_target, "") : (
-    cloudflare_pages_project.landing.subdomain
-  )
+  # null until production has been applied (or when apex-position.sh could not read it).
+  prod_web = try(data.terraform_remote_state.prod[0].outputs.web_domain, null)
+  # "" when production is not read or its output has no target: railway is then refused (outputs.tf).
+  railway_target = try(trimspace(local.prod_web.cname_target), "")
+  apex_target    = var.apex_mode == "railway" ? local.railway_target : cloudflare_pages_project.landing.subdomain
+
+  # Ownership TXT record: the value from production when it has one, otherwise the record as last
+  # applied by this root, otherwise none. Never an empty record.
+  verification = try(length(local.prod_web.verification_value) > 0, false) ? {
+    name  = try(length(local.prod_web.verification_name) > 0, false) ? local.prod_web.verification_name : "_railway-verify"
+    value = local.prod_web.verification_value
+    } : (try(length(var.kept_verification.value) > 0, false) ? {
+      name  = var.kept_verification.name
+      value = var.kept_verification.value
+  } : null)
 }
 
 # Former landing page project, kept untouched as the rollback target: never modified, never
@@ -92,11 +105,11 @@ module "dns" {
     },
     # Railway ownership check of the apex, published in both positions once production exists,
     # so that Railway verifies the domain before visitors move.
-    local.web == null ? {} : {
+    local.verification == null ? {} : {
       landing-verify = {
-        name = local.web.verification_name == "" ? "_railway-verify" : local.web.verification_name
+        name = local.verification.name
         type = "TXT"
-        data = local.web.verification_value
+        data = local.verification.value
       }
     },
   )

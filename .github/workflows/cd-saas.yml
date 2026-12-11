@@ -599,27 +599,41 @@ jobs:
       - name: Gateway smoke check (read-only)
         run: bash tests/e2e/smoke-deployed.sh https://git.gitfacet.com https://clerk.gitfacet.com
       # The apex gitfacet.com only serves production once envs/apex-bridge points it at Railway
-      # (apex_mode = railway); before that it is still the former Pages site.
+      # (apex_mode = railway); before that it is still the former Pages site. Reading the position
+      # must never fail this job: rollback-production runs when it fails, and a rollback must
+      # follow a proven breakage, not an unreadable state. So the three steps below continue on
+      # error, and an unknown position makes the web check a warning only
+      # (infra/scripts/verify-production-web.sh).
       - name: Tool versions
         id: apex_tofu
+        continue-on-error: true
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        continue-on-error: true
         with:
           tofu_version: ${{ steps.apex_tofu.outputs.opentofu }}
           tofu_wrapper: false
       - name: Apex position (apex-bridge and prod states, read-only)
         id: apex
+        continue-on-error: true
         env:
           RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
         run: |
           set -euo pipefail
-          bash infra/bootstrap/create-tfstate-db.sh --print-only
-          PG_CONN_STR=$(sed -n 's/^PG_CONN_STR=//p' "$GITHUB_ENV" | tail -n 1)
-          export PG_CONN_STR
-          bash infra/scripts/apex-position.sh
+          for attempt in 1 2 3; do
+            if bash infra/bootstrap/create-tfstate-db.sh --print-only &&
+              PG_CONN_STR=$(sed -n 's/^PG_CONN_STR=//p' "$GITHUB_ENV" | tail -n 1) &&
+              PG_CONN_STR=$PG_CONN_STR bash infra/scripts/apex-position.sh; then
+              exit 0
+            fi
+            echo "::warning::apex position not read (attempt $attempt of 3)"
+            sleep $((attempt * 10))
+          done
+          exit 1
       - name: Web app smoke check
         env:
-          APEX_MODE: ${{ steps.apex.outputs.apex_mode }}
+          # Empty when the position could not be read: the check then only warns.
+          APEX_MODE: ${{ steps.apex.outcome == 'success' && steps.apex.outputs.apex_mode || '' }}
           RAILWAY_TARGET: ${{ steps.apex.outputs.railway_target }}
           VERIFICATION_NAME: ${{ steps.apex.outputs.verification_name }}
           VERIFICATION_VALUE: ${{ steps.apex.outputs.verification_value }}

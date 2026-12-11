@@ -43,7 +43,7 @@ variable "pages_project_name" {
 }
 
 variable "apex_mode" {
-  description = "Position of the apex: pages (default, the former Cloudflare Pages site) or railway (the web service of production). Chosen by the apex_mode input of a manual infra-ci.yml dispatch."
+  description = "Position of the apex: pages (default, the former Cloudflare Pages site) or railway (the web service of production). Resolved by infra/scripts/apex-position.sh from the apex_mode input of infra-ci.yml (keep = the position recorded in this root's state)."
   type        = string
   default     = "pages"
   validation {
@@ -57,6 +57,15 @@ variable "production_state" {
   type = object({
     backend = string
     config  = map(string)
+  })
+  default = null
+}
+
+variable "kept_verification" {
+  description = "The _railway-verify TXT record as last applied by this root ({name, value}), or null. Set by infra-ci.yml from infra/scripts/apex-position.sh; used only when production is not read or has no verification value, so that a pages apply never deletes the record."
+  type = object({
+    name  = string
+    value = string
   })
   default = null
 }

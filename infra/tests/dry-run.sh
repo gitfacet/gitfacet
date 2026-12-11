@@ -201,7 +201,9 @@ unset TF_VAR_cloudflare_api_url
 # ---------------------------------------------------------------- 6b. apex-bridge switch
 echo "== 6b. apex-bridge switch: production without and with state, cutover, rollback, guard"
 # The real root with a local state instead of the pg backend, on the mock zone dryrun.test. The
-# production state is a local file: absent first, then holding a web_domain output.
+# production state is a local file: absent first, then holding a web_domain output. Every plan and
+# apply takes its position and production from infra/scripts/apex-position.sh --export, as
+# infra-ci.yml does. The pg backend itself is covered at the end of this step (Docker).
 ab=$work/apex-bridge
 mkdir -p "$ab"
 for f in main.tf variables.tf outputs.tf providers.tf .terraform.lock.hcl; do
@@ -211,26 +213,46 @@ prod_state=$work/prod.tfstate
 export TF_VAR_cloudflare_api_url=$CLOUDFLARE_API_URL TF_VAR_cloudflare_api_token=dry-run-token-0000000000000000000000000000 \
   TF_VAR_cloudflare_account_id=0123456789abcdef0123456789abcd01 \
   TF_VAR_cloudflare_zone_id=0123456789abcdef0123456789abcd02 TF_VAR_zone=dryrun.test \
-  TF_VAR_apex_domain=dryrun.test
+  TF_VAR_apex_domain=dryrun.test APEX_DOMAIN=dryrun.test
 abt() { "$tofu_bin" -chdir="$ab" "$@" -no-color >>"$work/tofu.log" 2>&1; }
 pages_target=gitfacet-site.pages.dev
 railway_target=web1234.up.railway.app
 verify_value=railway-verify=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-write_prod_state() { # production applied: its web_domain output, as infra/envs/prod writes it
-  jq -n --arg t "$railway_target" --arg v "$verify_value" '{version: 4, terraform_version: "1.13.0",
-    serial: 1, lineage: "dry-run-prod", resources: [], outputs: {web_domain: {
-      value: {domain: "dryrun.test", cname_target: $t, verification_name: "_railway-verify", verification_value: $v},
-      type: ["object", {domain: "string", cname_target: "string", verification_name: "string", verification_value: "string"}]}}}' >"$prod_state"
+web_domain_json() { # [target] [verification value] [domain]
+  jq -cn --arg t "${1-$railway_target}" --arg v "${2-$verify_value}" --arg d "${3-dryrun.test}" \
+    '{domain: $d, cname_target: $t, verification_name: "_railway-verify", verification_value: $v}'
 }
-plan_json() { # <apex_mode> -> plan JSON on stdout (empty if the plan fails)
-  abt plan -var "apex_mode=$1" -out=check.bin && "$tofu_bin" -chdir="$ab" show -json check.bin
+write_prod_state() { # [web_domain JSON | none]: production applied, as infra/envs/prod writes it
+  local web=${1:-$(web_domain_json)}
+  jq -n --argjson web "$( [[ $web == none ]] && echo null || echo "$web")" '{version: 4, terraform_version: "1.13.0",
+    serial: 1, lineage: "dry-run-prod", resources: [], outputs: (if $web == null then {} else {web_domain: {value: $web,
+      type: ["object", {domain: "string", cname_target: "string", verification_name: "string", verification_value: "string"}]}} end)}' >"$prod_state"
 }
-plan_counts() { # <apex_mode> -> "add change destroy"
+local_src() { printf '{"backend": "local", "config": {"path": "%s"}}' "$1"; }
+position() { # [--export]: apex-position.sh on the local states, REQUESTED_APEX_MODE from the caller
+  APEX_STATE_JSON=$(local_src "$ab/terraform.tfstate") PROD_STATE_JSON=$(local_src "$prod_state") \
+    TOFU=$tofu_bin bash "$root/infra/scripts/apex-position.sh" "$@" 2>>"$work/tofu.log"
+}
+pos_line() { position | sed -n "s/^$1=//p"; } # <key>
+adopt() { # <requested mode>: TF_VAR_* as infra-ci.yml sets them
+  local exports
+  exports=$(REQUESTED_APEX_MODE=$1 position --export) || return 1
+  eval "$exports"
+}
+plan_json() { # <requested mode> -> plan JSON on stdout (empty if the plan fails)
+  adopt "$1" && abt plan -out=check.bin && "$tofu_bin" -chdir="$ab" show -json check.bin
+}
+plan_counts() { # <requested mode> -> "add change destroy"
   plan_json "$1" | jq -r '[.resource_changes[].change.actions]
-    | "\(map(select(index("create"))) | length) \(map(select(. == ["update"])) | length) \(map(select(index("delete"))) | length)"'
+    | "\(map(select(index("create"))) | length) \(map(select(. == ["update"])) | length) \(map(select(index("delete") or index("forget"))) | length)"'
 }
-guard_accepts() { # <apex_mode>: the real plan passes infra/scripts/apex-plan-guard.sh
-  plan_json "$1" >"$work/guard-plan.json" && bash "$root/infra/scripts/apex-plan-guard.sh" "$work/guard-plan.json" >>"$work/tofu.log" 2>&1
+apply_mode() { adopt "$1" && abt apply -auto-approve; } # <requested mode>
+guard() { bash "$root/infra/scripts/apex-plan-guard.sh" "$1" >>"$work/tofu.log" 2>&1; }
+guard_accepts() { # <requested mode>: the real plan passes infra/scripts/apex-plan-guard.sh
+  plan_json "$1" >"$work/guard-plan.json" && guard "$work/guard-plan.json"
+}
+guard_refuses_plan() { # <requested mode>: the real plan succeeds and the guard refuses it
+  plan_json "$1" >"$work/guard-plan.json" && test -s "$work/guard-plan.json" && ! guard "$work/guard-plan.json"
 }
 writes_since() { # <n>: Cloudflare writes after line <n>, as "METHOD path-tail type content proxied value"
   since "$1" | jq -r 'select(.service == "cloudflare" and .method != "GET" and ((.query // "") | tostring | contains("dry_run") | not))
@@ -241,18 +263,18 @@ only_apex_written() { # <n> <target>: exactly one write, the apex record, proxie
   w=$(writes_since "$1")
   [[ $(wc -l <<<"$w" | tr -d ' ') == 1 && $w =~ ^(PUT|PATCH)\ dns_records/[0-9a-f]+\ CNAME\ $2\ true\ -$ ]]
 }
-no_drift() { # <apex_mode>: an empty plan
-  abt plan -detailed-exitcode -var "apex_mode=$1"
+no_drift() { adopt "$1" && abt plan -detailed-exitcode; } # <requested mode>: an empty plan
+refused_no_write() { # <requested mode>: the apply fails before any write to Cloudflare
+  local n rc=0
+  n=$(ncalls)
+  apply_mode "$1" || rc=$?
+  [[ $rc != 0 && -z $(writes_since "$n") ]]
 }
-position() { # <apex state> <prod state>
-  APEX_STATE_JSON="{\"backend\": \"local\", \"config\": {\"path\": \"$1\"}}" \
-    PROD_STATE_JSON="{\"backend\": \"local\", \"config\": {\"path\": \"$2\"}}" \
-    TOFU=$tofu_bin bash "$root/infra/scripts/apex-position.sh" 2>>"$work/tofu.log"
+txt_kept() { # the TXT record is still in the state with the production value
+  "$tofu_bin" -chdir="$ab" state show -no-color 'module.dns.cloudflare_dns_record.record["landing-verify"]' 2>/dev/null |
+    grep -Fq "$verify_value"
 }
-guard_refuses_plan() { # <apex_mode>: the real plan succeeds and the guard refuses it
-  plan_json "$1" >"$work/guard-plan.json" && test -s "$work/guard-plan.json" &&
-    ! bash "$root/infra/scripts/apex-plan-guard.sh" "$work/guard-plan.json" >>"$work/tofu.log" 2>&1
-}
+fields() { grep -E "^($1)=" | cut -d= -f2- | tr '\n' ' '; } # <key|key…>: values of those KEY=value lines
 with_env() { # KEY=value… -- command…: runs the command with those variables exported, in a subshell
   (
     while [[ $1 != -- ]]; do
@@ -279,17 +301,14 @@ check "seed: zone SSL strict, as today" cf_zone_ssl strict
 check "seed: apex proxied to $pages_target" test "$(writes_since "$n" | grep -c "CNAME $pages_target true")" = 1
 
 # Production without state: only pages; no TXT record; railway refused before any write.
-check "no prod state: pull request plan (default pages) = 0 add, 1 change (SSL), 0 destroy" test "$(plan_counts pages)" = "0 1 0"
+check "no prod state: apex-position -> production absent, not read" \
+  test "$(pos_line production)/$(pos_line production_state)" = "absent/"
+check "no prod state: pull request plan (keep) = 0 add, 1 change (SSL), 0 destroy" test "$(plan_counts keep)" = "0 1 0"
 check "no prod state: plan guard accepts the first pages apply" guard_accepts pages
-n=$(ncalls)
-rc=0
-abt apply -auto-approve -var apex_mode=railway || rc=$?
-check "no prod state: railway refused (rc=$rc), no write to Cloudflare" test "$rc" != 0 -a -z "$(writes_since "$n")"
-check "no prod state: apex-position leaves production unread" \
-  test -z "$(position "$ab/terraform.tfstate" "$prod_state" | sed -n 's/^production_state=//p')"
+check "no prod state: railway refused, no write to Cloudflare" refused_no_write railway
 check "no prod state: message 'apply production first' displayed" grep -q 'needs the web_domain output of infra/envs/prod' "$work/tofu.log"
 n=$(ncalls)
-check "no prod state: first pages apply" abt apply -auto-approve -var apex_mode=pages
+check "no prod state: first pages apply" apply_mode pages
 check "no prod state: only the zone SSL mode set to full" test "$(writes_since "$n")" = "PATCH settings/ssl - - - full"
 check "no prod state: no drift" no_drift pages
 check "guard: refuses a real plan that renames www and changes the redirect" \
@@ -297,13 +316,11 @@ check "guard: refuses a real plan that renames www and changes the redirect" \
 
 # Production applied: pages publishes the TXT record, then cutover and rollback move the apex only.
 write_prod_state
-production_state=$(position "$ab/terraform.tfstate" "$prod_state" | sed -n 's/^production_state=//p')
-check "apex-position: production state found" test -n "$production_state"
-export TF_VAR_production_state=$production_state
+check "apex-position: production state found and valid" test "$(pos_line production)" = ok
 check "prod state: pages plan = 1 add (TXT), 0 change, 0 destroy" test "$(plan_counts pages)" = "1 0 0"
 check "prod state: plan guard accepts the pages apply" guard_accepts pages
 n=$(ncalls)
-check "prod state: pages apply" abt apply -auto-approve -var apex_mode=pages
+check "prod state: pages apply" apply_mode pages
 check "prod state: only the TXT _railway-verify written, unproxied" \
   test "$(writes_since "$n")" = "POST dns_records TXT $verify_value false -" -a \
   "$(since "$n" | jq -s '[.[] | select(.method == "POST" and .body.name == "_railway-verify.dryrun.test")] | length')" = 1
@@ -311,53 +328,150 @@ check "prod state: no drift after pages" no_drift pages
 check "cutover plan (railway) = 0 add, 1 change, 0 destroy" test "$(plan_counts railway)" = "0 1 0"
 check "cutover: plan guard accepts" guard_accepts railway
 n=$(ncalls)
-check "cutover: apply railway" abt apply -auto-approve -var apex_mode=railway
+check "cutover: apply railway" apply_mode railway
 check "cutover: only the apex record written, proxied to $railway_target" only_apex_written "$n" "$railway_target"
 check "cutover: no drift" no_drift railway
+check "after cutover: apex-position records railway" test "$(pos_line apex_mode)" = railway
+check "after cutover: keep resolves to railway (pull request plan: no change)" no_drift keep
+check "after cutover: keep -> TF_VAR_apex_mode=railway" test "$(REQUESTED_APEX_MODE=keep position --export | head -n1)" = "export TF_VAR_apex_mode=railway"
 check "rollback plan (pages) = 0 add, 1 change, 0 destroy" test "$(plan_counts pages)" = "0 1 0"
 check "rollback: plan guard accepts" guard_accepts pages
 n=$(ncalls)
-check "rollback: apply pages" abt apply -auto-approve -var apex_mode=pages
+check "rollback: apply pages" apply_mode pages
 check "rollback: only the apex record written, proxied to $pages_target" only_apex_written "$n" "$pages_target"
 check "rollback: no drift, TXT kept" no_drift pages
-for bad in vercel Railway ''; do
+check "after rollback: keep resolves to pages" test "$(REQUESTED_APEX_MODE=keep position --export | head -n1)" = "export TF_VAR_apex_mode=pages"
+for bad in vercel Railway; do
   n=$(ncalls)
   rc=0
   abt apply -auto-approve -var "apex_mode=$bad" || rc=$?
-  check "apex_mode='$bad' refused (rc=$rc), no write to Cloudflare" test "$rc" != 0 -a -z "$(writes_since "$n")"
+  check "apex_mode='$bad' refused by OpenTofu (rc=$rc), no write to Cloudflare" test "$rc" != 0 -a -z "$(writes_since "$n")"
+  check "REQUESTED_APEX_MODE='$bad' refused by apex-position.sh" fails with_env REQUESTED_APEX_MODE="$bad" -- position --export
 done
 check "message 'apex_mode must be pages or railway' displayed" grep -q 'apex_mode must be pages or railway' "$work/tofu.log"
 
-# Plan guard: synthetic replace, delete and out-of-list plans.
-guard_refuses() { # <address> <actions JSON>
-  jq -n --arg a "$1" --argjson act "$2" '{resource_changes: [{address: $a, change: {actions: $act}}]}' >"$work/guard-synthetic.json"
-  ! bash "$root/infra/scripts/apex-plan-guard.sh" "$work/guard-synthetic.json" >>"$work/tofu.log" 2>&1
-}
-check "guard: refuses a replace of the apex record" guard_refuses 'module.dns.cloudflare_dns_record.record["landing-route"]' '["delete", "create"]'
-check "guard: refuses a delete of the TXT record" guard_refuses 'module.dns.cloudflare_dns_record.record["landing-verify"]' '["delete"]'
-check "guard: refuses an update of www" guard_refuses 'module.dns.cloudflare_dns_record.record["landing-www"]' '["update"]'
-check "guard: refuses a change to the redirect ruleset" guard_refuses 'module.edge.cloudflare_ruleset.www_redirect' '["update"]'
+# The way back never depends on production (from railway each time): production unreadable,
+# without its output, for another domain, or without a target. pages still moves the apex back and
+# keeps the TXT record as last applied; railway is refused before any write.
+for case in corrupted no-output other-domain empty-target newer-tofu; do
+  write_prod_state
+  apply_mode railway >/dev/null 2>&1 || true
+  case $case in
+    corrupted) echo '{"version": 4, "lineage": "dry-run-prod", ' >"$prod_state"; want=unreadable ;;
+    no-output) write_prod_state none; want=no-output ;;
+    other-domain) write_prod_state "$(web_domain_json "$railway_target" "$verify_value" other.test)"; want=invalid ;;
+    empty-target) write_prod_state "$(web_domain_json '' "$verify_value")"; want=invalid ;;
+    newer-tofu) write_prod_state; jq '.terraform_version = "99.0.0"' "$prod_state" >"$prod_state.new"; mv "$prod_state.new" "$prod_state"; want=ok ;;
+  esac
+  check "prod $case: apex-position -> production=$want" test "$(pos_line production)" = "$want"
+  if [[ $want != ok ]]; then
+    check "prod $case: railway refused, no write to Cloudflare" refused_no_write railway
+  fi
+  check "prod $case: pages plan = apex only (0 add, 1 change, 0 destroy)" test "$(plan_counts pages)" = "0 1 0"
+  n=$(ncalls)
+  check "prod $case: pages apply moves the apex back only" apply_mode pages
+  check "prod $case: only the apex record written" only_apex_written "$n" "$pages_target"
+  check "prod $case: TXT record kept with its value" txt_kept
+  check "prod $case: no drift" no_drift pages
+done
+# Empty verification value from production: never an empty TXT record (kept as last applied here).
+write_prod_state "$(web_domain_json "$railway_target" '')"
+check "prod empty verification value: pages plan, no change" no_drift pages
+cp "$ab/terraform.tfstate" "$work/ab-saved.tfstate"
+abt state rm 'module.dns.cloudflare_dns_record.record["landing-verify"]'
+check "prod empty verification value, no TXT yet: no TXT record planned" \
+  test "$(plan_json pages | jq '[.resource_changes[] | select(.address | test("landing-verify"))] | length')" = 0
+cp "$work/ab-saved.tfstate" "$ab/terraform.tfstate"
+write_prod_state
+check "prod restored: no drift" no_drift pages
 
-# apex-position.sh reads both states with no provider; verify-production-web.sh and the go / no-go
-# probe run against stub curl and dig.
-check "apex-position: no states -> pages, no target, production not read" \
-  test "$(position "$work/none.tfstate" "$work/none.tfstate" | tr '\n' ' ')" = "apex_mode=pages railway_target= verification_name= verification_value= production_state= "
-abt apply -auto-approve -var apex_mode=railway || true
-check "apex-position: after the cutover -> railway and the production target" \
-  test "$(position "$ab/terraform.tfstate" "$prod_state" | head -2 | tr '\n' ' ')" = "apex_mode=railway railway_target=$railway_target "
-abt apply -auto-approve -var apex_mode=pages || true
+# Plan guard: fails closed on unreadable documents, and on every change it does not recognise.
+route='module.dns.cloudflare_dns_record.record["landing-route"]'
+verify='module.dns.cloudflare_dns_record.record["landing-verify"]'
+ssl='module.edge.cloudflare_zone_setting.this["ssl"]'
+synthetic() { # <address> <actions JSON> [before JSON] [after JSON]: a one-change plan document
+  jq -n --arg a "$1" --argjson act "$2" --argjson b "${3:-null}" --argjson af "${4:-null}" \
+    '{format_version: "1.2", resource_changes: [{address: $a, mode: "managed", change: {actions: $act, before: $b, after: $af}}]}'
+}
+guard_on() { printf '%s' "$1" >"$work/guard-synthetic.json" && guard "$work/guard-synthetic.json"; } # <document>
+apex_before='{"name": "dryrun.test", "type": "CNAME", "content": "gitfacet-site.pages.dev", "proxied": true}'
+apex_after() { jq -c ". + $1" <<<"$apex_before"; } # <changes JSON>
+check "guard: accepts the apex moved in place" guard_on "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"content": "web1234.up.railway.app"}')")"
+check "guard: accepts the TXT created" guard_on "$(synthetic "$verify" '["create"]' null '{"type": "TXT", "content": "railway-verify=abc"}')"
+check "guard: accepts SSL set to full" guard_on "$(synthetic "$ssl" '["update"]' '{"value": "strict"}' '{"value": "full"}')"
+for doc in '' '{}' 'null' '{"format_version": "1.2", "resource_changes": null}' '{"resource_changes": []}' \
+  '{"format_version": "1.2", "resource_changes": [], "errored": true}'; do
+  check "guard: refuses the document '${doc:-<empty>}'" fails guard_on "$doc"
+done
+check "guard: refuses a replace of the apex record" fails guard_on "$(synthetic "$route" '["delete", "create"]' "$apex_before" "$apex_before")"
+check "guard: refuses a forget of the apex record" fails guard_on "$(synthetic "$route" '["forget"]' "$apex_before" null)"
+check "guard: refuses a create of the apex record" fails guard_on "$(synthetic "$route" '["create"]' null "$apex_before")"
+check "guard: refuses an apex update that renames it" fails guard_on "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"name": "x.dryrun.test"}')")"
+check "guard: refuses an apex update to type A" fails guard_on "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"type": "A"}')")"
+check "guard: refuses an apex update to DNS only" fails guard_on "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"proxied": false}')")"
+check "guard: refuses SSL set to off" fails guard_on "$(synthetic "$ssl" '["update"]' '{"value": "full"}' '{"value": "off"}')"
+check "guard: refuses an empty TXT value" fails guard_on "$(synthetic "$verify" '["create"]' null '{"type": "TXT", "content": ""}')"
+check "guard: refuses a delete of the TXT record" fails guard_on "$(synthetic "$verify" '["delete"]' '{"type": "TXT", "content": "x"}' null)"
+check "guard: refuses an update of www" fails guard_on "$(synthetic 'module.dns.cloudflare_dns_record.record["landing-www"]' '["update"]' '{}' '{}')"
+check "guard: refuses a change to the redirect ruleset" fails guard_on "$(synthetic 'module.edge.cloudflare_ruleset.www_redirect' '["update"]' '{}' '{}')"
+
+# apex-position.sh on states that do not exist: nothing (local backend) or the empty document the
+# pg backend prints (stub tofu below, real Postgres further down).
+check "apex-position: no states -> pages, production absent" test "$(
+  APEX_STATE_JSON=$(local_src "$work/none.tfstate") PROD_STATE_JSON=$(local_src "$work/none.tfstate") \
+    TOFU=$tofu_bin bash "$root/infra/scripts/apex-position.sh" 2>/dev/null | tr '\n' ' ')" = \
+  "apex_mode=pages effective_apex_mode=pages production=absent railway_target= verification_name= verification_value= production_state= kept_verification= "
 stubs=$work/stubs
 mkdir -p "$stubs"
+cat >"$stubs/tofu-empty-state" <<'STUB'
+#!/usr/bin/env bash
+# init succeeds; state pull prints what the pg backend prints for a state that does not exist.
+[[ " $* " == *" state pull "* || " $* " == *" pull "* ]] &&
+  printf '%s\n' '{"version":4,"terraform_version":"1.13.11","serial":0,"lineage":"","outputs":{},"resources":[],"check_results":null}'
+exit 0
+STUB
+chmod +x "$stubs/tofu-empty-state"
+check "apex-position: empty pg document for both states -> pages, production absent, not read" test "$(
+  TOFU=$stubs/tofu-empty-state bash "$root/infra/scripts/apex-position.sh" 2>/dev/null | fields 'apex_mode|production|production_state')" = "pages absent  "
+check "apex-position --export on empty pg documents: production unset" \
+  test "$(TOFU=$stubs/tofu-empty-state bash "$root/infra/scripts/apex-position.sh" --export 2>/dev/null | tr '\n' ' ')" = \
+  "export TF_VAR_apex_mode=pages unset TF_VAR_production_state unset TF_VAR_kept_verification "
+
+# verify-production-web.sh and the go / no-go probe run against stub curl and dig.
 cat >"$stubs/curl" <<'STUB'
 #!/usr/bin/env bash
-# -w '%{http_code}': public check; otherwise the probe, which reads the headers (-D -).
-url=${*: -1}
-if [[ " $* " == *" -w "* ]]; then printf '%s' "${STUB_PUBLIC_CODE:-200}"; exit 0; fi
-case $url in
-  */api/health) printf 'HTTP/2 %s\r\n%b\r\n' "${STUB_HEALTH:-200}" "${STUB_EXTRA:-}" ;;
-  */sign-in) printf 'HTTP/2 %s\r\n%b\r\n' "${STUB_SIGNIN:-200}" "${STUB_EXTRA:-}" ;;
-  *) printf 'HTTP/2 %s\r\n%b\r\n' "${STUB_ROOT:-200}" "${STUB_EXTRA:-}" ;;
-esac
+# Through the Railway edge (--connect-to): STUB_ROOT / STUB_HEALTH / STUB_SIGNIN, STUB_HEALTH_BODY,
+# extra headers STUB_EXTRA. Public name: STUB_PUBLIC_CODE, STUB_PUBLIC_HEALTH_BODY.
+hdr='' out='' fmt='' edge=0 url=''
+while (($#)); do
+  case $1 in
+    -D) hdr=$2; shift ;;
+    -o) out=$2; shift ;;
+    -w) fmt=$2; shift ;;
+    --max-time) shift ;;
+    --connect-to) edge=1; shift ;;
+    -*) ;;
+    *) url=$1 ;;
+  esac
+  shift
+done
+path=/${url#https://*/}
+[[ $url == https://*/* ]] || path=/
+if ((edge)); then
+  case $path in
+    /api/health) code=${STUB_HEALTH:-200} body=${STUB_HEALTH_BODY-'{"ok":true}'} ;;
+    /sign-in) code=${STUB_SIGNIN:-200} body='<html>sign in</html>' ;;
+    *) code=${STUB_ROOT:-200} body='<html></html>' ;;
+  esac
+  extra=${STUB_EXTRA:-}
+else
+  code=${STUB_PUBLIC_CODE:-200} extra=''
+  if [[ $path == /api/health ]]; then body=${STUB_PUBLIC_HEALTH_BODY-'{"ok":true}'}; else body='<html></html>'; fi
+fi
+headers=$(printf 'HTTP/2 %s\r\n%b\r\n' "$code" "$extra")
+if [[ $hdr == - ]]; then printf '%s\n' "$headers"; elif [[ -n $hdr ]]; then printf '%s\n' "$headers" >"$hdr"; fi
+if [[ -n $out ]]; then printf '%s' "$body" >"$out"; fi
+if [[ -n $fmt ]]; then printf '%s' "$code"; fi
 STUB
 cat >"$stubs/dig" <<'STUB'
 #!/usr/bin/env bash
@@ -366,24 +480,88 @@ STUB
 chmod +x "$stubs/curl" "$stubs/dig"
 probe() { PATH=$stubs:$PATH bash "$root/infra/scripts/apex-cutover-probe.sh" dryrun.test "$railway_target" _railway-verify "$verify_value" >>"$work/tofu.log" 2>&1; }
 fallback='x-railway-fallback: true'
-check "probe: go (TXT, /api/health 200, /sign-in 200)" with_env STUB_TXT="\"$verify_value\"" -- probe
+check "probe: go (TXT, /api/health 200 {\"ok\":true}, /sign-in 200)" with_env STUB_TXT="\"$verify_value\"" -- probe
 check "probe: no go on today's answer (404, x-railway-fallback)" \
   fails with_env STUB_TXT="$verify_value" STUB_ROOT=404 STUB_HEALTH=404 STUB_SIGNIN=404 STUB_EXTRA="$fallback" -- probe
 check "probe: no go on a 5xx" fails with_env STUB_TXT="$verify_value" STUB_ROOT=502 -- probe
 check "probe: no go without the TXT record" fails with_env STUB_TXT= -- probe
-vpw() { # verify-production-web.sh with stubs; summary in $work/summary.md
+check "probe: no go when /api/health is 200 but not the web app's body" \
+  fails with_env STUB_TXT="$verify_value" STUB_HEALTH_BODY='<html>static</html>' -- probe
+vpw() { # verify-production-web.sh with stubs; summary in $work/summary.md, output in $work/vpw.log
   : >"$work/summary.md"
   PATH=$stubs:$PATH GITHUB_STEP_SUMMARY=$work/summary.md WEB_DOMAIN=dryrun.test RAILWAY_TARGET=$railway_target \
     VERIFICATION_NAME=_railway-verify VERIFICATION_VALUE=$verify_value \
-    bash "$root/infra/scripts/verify-production-web.sh" >>"$work/tofu.log" 2>&1
+    bash "$root/infra/scripts/verify-production-web.sh" >"$work/vpw.log" 2>&1
 }
-check "verify-production, railway: public /sign-in 200 passes" with_env APEX_MODE=railway STUB_PUBLIC_CODE=200 -- vpw
-check "verify-production, railway: public /sign-in 404 fails" fails with_env APEX_MODE=railway STUB_PUBLIC_CODE=404 -- vpw
+check "verify-production, railway: health {\"ok\":true} and /sign-in 200 pass" with_env APEX_MODE=railway -- vpw
+check "verify-production, railway: public 404 fails" fails with_env APEX_MODE=railway STUB_PUBLIC_CODE=404 -- vpw
+check "verify-production, railway: a static site answering 200 everywhere fails" \
+  fails with_env APEX_MODE=railway STUB_PUBLIC_HEALTH_BODY='<html>static</html>' -- vpw
 check "verify-production, pages: public 404 and edge fallback do not fail" \
   with_env APEX_MODE=pages STUB_PUBLIC_CODE=404 STUB_ROOT=404 STUB_HEALTH=404 STUB_SIGNIN=404 STUB_EXTRA="$fallback" -- vpw
 check "verify-production, pages: summary says the public front is not cut over" grep -q 'public front not cut over yet' "$work/summary.md"
+check "verify-production, position unknown: a broken public front only warns" with_env APEX_MODE= STUB_PUBLIC_CODE=404 -- vpw
+check "verify-production, position unknown: the warning is written" grep -q '::warning::apex position unknown' "$work/vpw.log"
+check "verify-production, position unknown: a healthy public front passes" with_env APEX_MODE= -- vpw
+
+# The real pg backend (Docker): a state that does not exist prints an empty document, which must
+# read as "no production"; an existing production state is read by apex-position.sh and by
+# terraform_remote_state in a real apex-bridge plan; a state without outputs is "no-output".
+if [[ ${DRY_RUN_SKIP_DOCKER:-0} == 1 ]] || ! docker info >/dev/null 2>&1; then
+  echo "SKIP   apex-position on the pg backend: Docker not available"
+else
+  pg_name=gf-dry-run-apex-$$
+  docker run -d --name "$pg_name" -e POSTGRES_PASSWORD=dryrun -e POSTGRES_DB=tfstate -p 127.0.0.1::5432 \
+    "${PG_IMAGE:-postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0}" >/dev/null
+  pg_port=$(docker port "$pg_name" 5432/tcp | head -n1 | sed 's/.*://')
+  for _ in $(seq 1 60); do docker exec "$pg_name" psql -U postgres -d tfstate -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
+  pg_conn="postgres://postgres:dryrun@127.0.0.1:$pg_port/tfstate?sslmode=disable"
+  pg_src() { printf '{"backend": "pg", "config": {"conn_str": "%s", "schema_name": "%s"}}' "$pg_conn" "$1"; }
+  pg_position() { # <apex schema> <prod schema> [--export]
+    APEX_STATE_JSON=$(pg_src "$1") PROD_STATE_JSON=$(pg_src "$2") TOFU=$tofu_bin \
+      bash "$root/infra/scripts/apex-position.sh" "${@:3}" 2>>"$work/tofu.log"
+  }
+  pg_push() { # <schema> <state file>: writes a state into the pg backend
+    local d=$work/pg-push-$1
+    mkdir -p "$d"
+    printf 'terraform {\n  backend "pg" {}\n}\n' >"$d/backend.tf"
+    "$tofu_bin" -chdir="$d" init -input=false -no-color -backend-config="conn_str=$pg_conn" \
+      -backend-config="schema_name=$1" >>"$work/tofu.log" 2>&1 &&
+      "$tofu_bin" -chdir="$d" state push -force -no-color "$2" >>"$work/tofu.log" 2>&1
+  }
+  pg_raw_pull_is_empty_document() { # what made B1: the pg backend prints a document, not nothing
+    local d=$work/pg-raw
+    mkdir -p "$d"
+    printf 'terraform {\n  backend "pg" {}\n}\n' >"$d/backend.tf"
+    "$tofu_bin" -chdir="$d" init -input=false -no-color -backend-config="conn_str=$pg_conn" \
+      -backend-config=schema_name=raw >>"$work/tofu.log" 2>&1 &&
+      "$tofu_bin" -chdir="$d" state pull | jq -e '.lineage == "" and .version == 4' >/dev/null
+  }
+  check "pg: state pull of a missing state prints an empty document (lineage \"\")" pg_raw_pull_is_empty_document
+  check "pg: no states -> pages, production absent, production_state empty" \
+    test "$(pg_position site_none prod_none | fields 'apex_mode|production|production_state')" = "pages absent  "
+  check "pg: a missing prod state is never handed to OpenTofu" \
+    grep -qx 'unset TF_VAR_production_state' <(pg_position site_none prod_none --export)
+  write_prod_state none
+  check "pg: prod state pushed with no outputs" pg_push prod_empty "$prod_state"
+  check "pg: prod state without outputs -> no-output, not read" test "$(pg_position site_none prod_empty | sed -n 's/^production=//p')" = no-output
+  write_prod_state
+  check "pg: prod state pushed with web_domain" pg_push prod "$prod_state"
+  check "pg: apex state pushed" pg_push site "$ab/terraform.tfstate"
+  check "pg: valid prod state -> production ok" test "$(pg_position site prod | sed -n 's/^production=//p')" = ok
+  pg_plan() { # the real apex-bridge plan, production read by terraform_remote_state on the pg backend
+    local exports
+    exports=$(REQUESTED_APEX_MODE=$1 pg_position site prod --export) && eval "$exports" && abt plan -detailed-exitcode
+  }
+  check "pg: real plan reads production through the pg backend (pages: no change)" pg_plan pages
+  pg_plan_changes() { local rc=0; pg_plan "$1" || rc=$?; [[ $rc == 2 ]]; } # exit 2 = changes planned
+  check "pg: real plan, railway through the pg backend (the apex change is planned)" pg_plan_changes railway
+  docker rm -f "$pg_name" >/dev/null 2>&1 || true
+fi
+adopt pages || true
 unset TF_VAR_cloudflare_api_url TF_VAR_cloudflare_api_token TF_VAR_cloudflare_account_id \
-  TF_VAR_cloudflare_zone_id TF_VAR_zone TF_VAR_apex_domain TF_VAR_production_state
+  TF_VAR_cloudflare_zone_id TF_VAR_zone TF_VAR_apex_domain TF_VAR_production_state TF_VAR_kept_verification \
+  TF_VAR_apex_mode APEX_DOMAIN
 
 # ---------------------------------------------------------------- 0. curl portability
 echo "== 0. curl script portability (no -H @<(...))"
@@ -514,6 +692,7 @@ ok = (
                                 'data    = local.apex_target', 'settings       = { ssl = "full" }'))
     and main.count('prevent_destroy = true') == 2 and main.count('ignore_changes  = all') == 2
     and default("apex_mode") == "pages" and default("production_state") == "null"
+    and default("kept_verification") == "null"
     and 'variable "railway_target"' not in variables and 'variable "railway_verification"' not in variables
     and not re.search(r'railway-verify=[0-9a-f]{8}|[a-z0-9]+\.up\.railway\.app', everything)
     and "apex_mode = railway needs the web_domain output of infra/envs/prod" in outputs
@@ -636,13 +815,15 @@ check "infra-ci and cd-saas: actions pinned to 40-char SHAs, persist-credentials
 check "infra-ci.yml: plan matrix has oss-demo, apex-bridge, staging, prod" \
   grep -Fq 'root: [oss-demo, apex-bridge, staging, prod]' "$wf/infra-ci.yml"
 # shellcheck disable=SC2016 # literal GitHub expressions
-apex_mode_dispatch_only() { # choice input defaulting to pages, read by the apply job only
+apex_mode_dispatch_only() { # choice input defaulting to keep, read by the plan step and the apply job
   grep -Fq 'options: [none, oss-demo, apex-bridge]' "$wf/infra-ci.yml" &&
-    grep -Fq 'options: [pages, railway]' "$wf/infra-ci.yml" &&
-    grep -A4 '^      apex_mode:$' "$wf/infra-ci.yml" | grep -Fxq '        default: pages' &&
+    grep -Fq 'options: [keep, pages, railway]' "$wf/infra-ci.yml" &&
+    grep -A4 '^      apex_mode:$' "$wf/infra-ci.yml" | grep -Fxq '        default: keep' &&
     test "$(sed -n '/^  apply-apex-bridge:$/,$p' "$wf/infra-ci.yml" | grep -c 'inputs.apex_mode')" = 2 &&
-    test "$(grep -c 'inputs.apex_mode' "$wf/infra-ci.yml")" = 2 &&
-    grep -Fq 'TF_VAR_apex_mode: ${{ inputs.apex_mode }}' "$wf/infra-ci.yml"
+    test "$(grep -c 'inputs.apex_mode' "$wf/infra-ci.yml")" = 3 &&
+    test "$(grep -c 'REQUESTED_APEX_MODE: ${{ inputs.apex_mode }}' "$wf/infra-ci.yml")" = 2 &&
+    test "$(grep -c 'bash infra/scripts/apex-position.sh --export)' "$wf/infra-ci.yml")" = 2 &&
+    ! grep -Fq 'TF_VAR_apex_mode:' "$wf/infra-ci.yml"
 }
 # The real `if:` of apply-apex-bridge, evaluated: main and dispatch only; pages (rollback) runs even
 # when verify failed, railway needs a green verify; nothing runs on a PR, a push or another branch.
@@ -688,9 +869,46 @@ apex_bridge_guard_before_apply() {
   a=$(grep -n 'apply .*apply.bin' <<<"$body" | head -n1 | cut -d: -f1)
   [[ -n $g && -n $a && $g -lt $a ]] && grep -Fq 'show -json apply.bin > plan.json' <<<"$body"
 }
+# Pointing the apex at Railway: the go / no-go probe runs first and a no go stops the job.
+# shellcheck disable=SC2016 # literal shell text of the workflow
+apex_bridge_probe_before_plan() {
+  local body p t
+  body=$(sed -n '/^  apply-apex-bridge:$/,$p' "$wf/infra-ci.yml")
+  p=$(grep -n 'bash infra/scripts/apex-cutover-probe.sh' <<<"$body" | head -n1 | cut -d: -f1)
+  t=$(grep -n 'plan -input=false' <<<"$body" | head -n1 | cut -d: -f1)
+  [[ -n $p && -n $t && $p -lt $t ]] && grep -Fq 'if [[ $TF_VAR_apex_mode == railway ]]; then' <<<"$body" &&
+    grep -Fq 'no go, nothing applied' <<<"$body"
+}
 check "infra-ci.yml: apply-apex-bridge condition (main + dispatch; pages despite a failed verify)" apex_bridge_apply_condition
 check "infra-ci.yml: apex_mode dispatch input (default pages) read by apply-apex-bridge only" apex_mode_dispatch_only
 check "infra-ci.yml: plan guard runs between plan and apply" apex_bridge_guard_before_apply
+check "infra-ci.yml: go / no-go probe runs before a railway plan and stops on no go" apex_bridge_probe_before_plan
+# verify-production: reading the apex position never fails the job (rollback-production runs on its
+# failure), and an unreadable position reaches the web check as an empty APEX_MODE.
+# shellcheck disable=SC2016 # literal GitHub expression
+verify_production_position_never_fails() {
+  python3 - "$wf/cd-saas.yml" <<'PY2'
+import json, subprocess, sys
+try:
+    import yaml
+    wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
+steps = wf["jobs"]["verify-production"]["steps"]
+names = [s.get("name") or s.get("uses", "") for s in steps]
+i = next(k for k, s in enumerate(steps) if s.get("id") == "apex_tofu")
+reading = steps[i:i + 3]
+web = next(s for s in steps if s.get("name") == "Web app smoke check")
+ok = (all(s.get("continue-on-error") is True for s in reading)
+      and reading[2].get("id") == "apex"
+      and web["env"]["APEX_MODE"] == "${{ steps.apex.outcome == 'success' && steps.apex.outputs.apex_mode || '' }}"
+      and "continue-on-error" not in web
+      and all("continue-on-error" not in s for s in steps if s not in reading))
+sys.exit(0 if ok else 1)
+PY2
+}
+check "cd-saas.yml: verify-production never fails on the apex position read, only on the checks" verify_production_position_never_fails
 
 # ---------------------------------------------------------------- 12. first deployment ordering
 # The gateway's /ready health check needs the OIDC issuer, which needs the Clerk DNS records.
