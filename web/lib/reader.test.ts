@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildModel } from "./model.ts";
-import { canReadFile, findNode, isSafePath, pageTitle, parseInline, parseMarkdown, readmeOf, resolveRelative, visibleTree } from "./reader.ts";
+import { canReadFile, findNode, isSafePath, pageNode, pageTitle, parseInline, parseMarkdown, readmeOf, resolveRelative, visibleTree } from "./reader.ts";
 
 const FILES: Record<string, string> = {
   ".org/users.yaml": "version: 2\nusers:\n  root:\n    admin: true\n",
@@ -10,6 +10,9 @@ const FILES: Record<string, string> = {
   "README.md": "# Acme\n",
   "hr/.permissions": "version: 2\ninherit: false\ngrants:\n  bob: read\nfiles:\n  shared.md:\n    grants:\n      alice: read\n",
   "hr/salaries.md": "secret",
+  "hr/salaries.csv": "name,amount",
+  "hr/payroll.js": "secret()",
+  "hr/badge.png": "png",
   "hr/shared.md": "# Shared",
   "dev/README.md": "# Dev",
   "dev/stack.md": "stack",
@@ -40,6 +43,22 @@ test("file rights come from the resolver", () => {
   assert.equal(canReadFile(model, "bob", "hr/salaries.md"), true);
   assert.equal(canReadFile(model, "nobody", "README.md"), false);
   assert.equal(canReadFile(model, "root", "hr/salaries.md"), true);
+});
+
+test("reader page: a hidden path and a missing one get the same answer, whatever the extension", () => {
+  const tree = visibleTree(model, "alice");
+  for (const ext of ["md", "csv", "js", "png"]) {
+    // hr/salaries.md, hr/salaries.csv, hr/payroll.js, hr/badge.png are hidden from alice.
+    const hidden = { md: "hr/salaries.md", csv: "hr/salaries.csv", js: "hr/payroll.js", png: "hr/badge.png" }[ext]!;
+    assert.equal(pageNode(tree, model, "alice", hidden), null, hidden);
+    assert.equal(pageNode(tree, model, "alice", `hr/missing.${ext}`), null);
+    assert.equal(pageNode(tree, model, "alice", `nowhere/missing.${ext}`), null);
+    // Positive control: someone with rights gets the file.
+    assert.equal(pageNode(visibleTree(model, "bob"), model, "bob", hidden)?.path, hidden);
+  }
+  // Not in the directory (no rights at all): nothing, not even the root's files.
+  assert.equal(pageNode(visibleTree(model, ""), model, "", "README.md"), null);
+  assert.equal(pageNode(tree, model, "alice", "hr/shared.md")?.path, "hr/shared.md");
 });
 
 test("paths and relative links", () => {

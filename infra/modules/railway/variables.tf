@@ -72,6 +72,13 @@ variable "web_migrate_command" {
   default     = ["node db/migrate.mjs"]
 }
 
+variable "web_cdn_enabled" {
+  description = "Railway CDN (edge cache) in front of the web service: build assets only, never HTML or API answers. false switches it off on Railway."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
 variable "josh_pool_max_workers" {
   description = "Number of josh-proxy worker processes."
   type        = number
