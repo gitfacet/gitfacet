@@ -82,10 +82,6 @@ Isolation between suites that run together:
 - the load suite's thresholds are unchanged; its timing scenarios measure the gateway, which runs
   in its own container.
 
-Rust unit tests run with one test thread (`RUST_TEST_THREADS=1` in `tasks.sh`): tests that install
-their own log capture can lose events when another test of the same process registers a log call
-site at the same moment, which a busy machine makes likely.
-
 When Turborepo stops a run (cancellation), each task stops its whole process tree, so no orphaned
 suite keeps the step open.
 
@@ -200,11 +196,23 @@ To go back to GitHub's machines, delete the variable.
 
 `verify-dist-and-workflows.sh` fails if one of steps 1 to 3 is missing.
 
-## Adding a task that calls an outside service (automated reviewer)
+## AI reviewer
 
-A task that sends the pull request to an outside service (for instance an automated reviewer)
-fits the same model: it starts with the other tasks, needs no build, uses almost no CPU, and so
-does not lengthen the run unless it is the longest task.
+The AI reviewer ([`docs/ai-reviewer.md`](ai-reviewer.md)) is not a Turborepo task: it is two steps
+of the same job, around the tasks. Right after checkout, `review.py start` prepares the pull request
+and starts the model in the background (its own process session, so stopping a task never reaches
+it); the OpenRouter key is given to this step only, never to the *Run tasks* step, so the test
+suites never see it. The last step, `review.py publish`, waits for the review within its time limit
+and publishes it; it runs after the tasks, also when they failed, and its failure is the reviewer's,
+not the tests'. Its unit tests (`scripts/ai-review/tests`) run in the `workflow-lint` task.
+
+On a pull request, the job therefore lasts at least as long as the review: when the tasks come from
+the cache or only a few run, the wait in the publish step sets the duration.
+
+## Adding a task that calls an outside service
+
+The reviewer could also be written as a task. Such a task fits the same model: it starts with the other tasks, needs no
+build, uses almost no CPU, and so does not lengthen the run unless it is the longest task.
 
 1. **Task.** Add it as above, with `dependsOn` empty and no `compute`. Its inputs are what it
    reviews (for example `["**"]`, or the diff it reads).

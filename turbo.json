@@ -269,7 +269,8 @@
         "tests/ci/**",
         "dist/**",
         "infra/**",
-        ".trivyignore.yaml"
+        ".trivyignore.yaml",
+        "scripts/ai-review/**"
       ],
       "outputs": []
     },

@@ -89,6 +89,7 @@ check "web" web/package.json "web sbom" "$RUST_TASKS e2e-phase0 idp workflow-lin
 check "test identity provider" tests/idp/run.sh "idp" "$RUST_TASKS web e2e-phase0"
 check "infra" infra/README.md "workflow-lint" "$RUST_TASKS web idp"
 check "another workflow" .github/workflows/load.yml "workflow-lint" "$RUST_TASKS web idp"
+check "AI reviewer (its unit tests)" scripts/ai-review/review.py "workflow-lint" "$RUST_TASKS web idp"
 check "docs only" docs/README.md "" "$ALL"
 for f in .github/workflows/ci.yml turbo.json package.json package-lock.json tests/ci/tasks.sh deny.toml .trivyignore; do
   check "$f" "$f" all
