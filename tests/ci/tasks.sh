@@ -24,6 +24,12 @@ mkdir -p "$OUT/locks"
 TASKS="server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
 e2e-security e2e-load image-scan public-export public-sync workflow-lint web idp"
 
+# Rust unit tests run one at a time inside their process (server, cli, public export). Tests that
+# install their own log capture (tracing::subscriber::set_default) lose events when another test
+# registers a log call site at the same moment, which happens on a busy machine: reproduced 4 times
+# in 60 runs under CPU load, 0 in 100 with one test thread. Same tests, a few seconds longer.
+export RUST_TEST_THREADS=1
+
 # Tasks that call an outside service (an automated reviewer, for instance) rather than check the
 # code: never cached (`"cache": false` in turbo.json, nothing else may set it). Empty for now; see
 # docs/ci.md, "Adding a task that calls an outside service".

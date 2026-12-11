@@ -82,6 +82,10 @@ Isolation between suites that run together:
 - the load suite's thresholds are unchanged; its timing scenarios measure the gateway, which runs
   in its own container.
 
+Rust unit tests run with one test thread (`RUST_TEST_THREADS=1` in `tasks.sh`): tests that install
+their own log capture can lose events when another test of the same process registers a log call
+site at the same moment, which a busy machine makes likely.
+
 When Turborepo stops a run (cancellation), each task stops its whole process tree, so no orphaned
 suite keeps the step open.
 
