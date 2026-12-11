@@ -1,5 +1,6 @@
-# Open-source demo: project gitfacet-oss-demo, gateway service deployed by `railway up`
-# (cd-railway.yml), demo OAuth client, demo.gitfacet.com domain and DNS, main branch ruleset.
+# Open-source demo: project gitfacet-oss-demo, gateway service running the private image
+# ghcr.io/gitfacet/gitfacet-gateway-oss built from dist/release by cd-railway.yml, demo OAuth client,
+# demo.gitfacet.com domain and DNS, main branch ruleset.
 
 resource "railway_project" "this" {
   name                     = "gitfacet-oss-demo"
@@ -28,15 +29,14 @@ locals {
 resource "railway_service" "gateway" {
   environment_id = railway_project.this.default_environment_id
   name           = "gateway"
-  source         = { empty = {} }
-  # Same settings as dist/railway/railway.toml: without this copy, every apply would reset
-  # defaults that railway.toml overrides on the next deployment.
-  build = { builder = "DOCKERFILE", dockerfile_path = "Dockerfile" }
+  source         = { image = { image = var.gateway_image } }
   deploy = {
-    healthcheck_path           = "/ready"
-    healthcheck_timeout        = 60
-    restart_policy_type        = "ON_FAILURE"
-    restart_policy_max_retries = 10
+    registry_credentials = { username = var.ghcr_pull_username, password = var.ghcr_pull_token }
+    healthcheck_path     = "/ready"
+    healthcheck_timeout  = 60
+    # ON_FAILURE with Railway's default of 10 retries: Railway stores the default as no value,
+    # so setting restart_policy_max_retries = 10 showed a change in every plan.
+    restart_policy_type = "ON_FAILURE"
   }
   variables = merge({
     IDENTITY_PROVIDER      = "oidc"
@@ -47,8 +47,12 @@ resource "railway_service" "gateway" {
     GITHUB_REPO            = var.demo_github_repo
     PORT                   = "8080"
   }, local.org_variables)
-  # Set once manually in Railway, never managed here.
-  preserve_variables = ["GITHUB_TOKEN"]
+  # GITHUB_TOKEN: managed here once the DEMO_GITHUB_TOKEN secret exists; until then the value set
+  # by hand in Railway is kept as is.
+  # nonsensitive: only whether the token is set shows in the plan, never its value.
+  secret_variables    = nonsensitive(var.demo_github_token == "") ? {} : { GITHUB_TOKEN = var.demo_github_token }
+  preserve_variables  = nonsensitive(var.demo_github_token == "") ? ["GITHUB_TOKEN"] : []
+  wait_for_deployment = { timeout = "15m" }
 }
 
 resource "railway_custom_domain" "gateway" {

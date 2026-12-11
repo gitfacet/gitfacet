@@ -72,6 +72,7 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
+| `DEMO_GITHUB_TOKEN` (optional secret) | `TF_VAR_demo_github_token`, set directly by `infra-ci.yml` and `cd-railway.yml` (`envs/oss-demo` only): the demo's `GITHUB_TOKEN`; absent → the value set in Railway is kept |
 | `GH_APP_ID`, `GH_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets; GitHub Actions forbids secret names starting with `GITHUB_`) | `TF_VAR_github_app` (JSON object) |
 
 `infra/github-app/create-app.sh <staging|production>` creates the GitHub App and writes these six
@@ -357,20 +358,31 @@ those records without contacting GoDaddy. OpenTofu still needs the token-less `r
 that state migration is pending. Remove each root's `removed` block, stub, and lock-file entry after
 its state has migrated.
 
-## 5. Migration from `gitfacet-demo`
+## 5. Open-source demo deployment
 
-The demo moves from the old personal project `gitfacet-demo` to `gitfacet-oss-demo`, described by
-`envs/oss-demo`:
+`envs/oss-demo` describes the whole demo (`gitfacet-oss-demo`, `demo.gitfacet.com`). Its gateway
+runs the private image `ghcr.io/gitfacet/gitfacet-gateway-oss`, built from `dist/release/`:
 
-1. Trigger `infra-ci` manually on `main` with input `apply: oss-demo`: project, empty service,
-   OAuth client, domain, and DNS are created; the old demo is untouched.
-2. Set `GITHUB_TOKEN` manually on the new service (it is listed in `preserve_variables`), and set
-   `DEMO_GITHUB_REPO` plus `DEMO_OIDC_ORG_ID` or `DEMO_ORG_DOMAIN`.
-3. Merge the update switching `cd-railway.yml` onto `infra/scripts/railway-ids.sh` (security
-   package): the next deployment targets the new project.
-4. After acceptance testing and two successful deployments, work through the cleanup checklist in
-   §4.4 of the master blueprint (old `RAILWAY_TOKEN`, `RAILWAY_SERVICE_ID`,
-   `RAILWAY_ENVIRONMENT_ID` secrets, old Clerk client, old project).
+1. `cd-railway.yml` (after `cd-e2e-live` on `main`, or a manual run on `main`) builds the image,
+   pushes it, checks that an anonymous pull is refused (`scripts/ghcr-assert-private.sh`), then runs
+   `tofu apply -var gateway_image=<image by digest>` on `envs/oss-demo`. OpenTofu waits for the
+   Railway deployment to answer `/ready` (`wait_for_deployment`) and fails the job otherwise; the
+   previous deployment keeps serving.
+2. `infra-ci` plans and applies (`apply: oss-demo`) with the image last applied, read from the
+   state output `deployed_image` (a `:bootstrap` placeholder in the plan before the first
+   deployment). A manual apply never changes the image.
+3. `GITHUB_TOKEN` of the demo: while the `DEMO_GITHUB_TOKEN` secret is absent, the value set in
+   Railway is kept (`preserve_variables`); once it exists, OpenTofu sends it as a write-only secret
+   variable and preserves nothing.
+
+The Railway command-line tool is no longer used. The old secrets `RAILWAY_TOKEN`,
+`RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` and `RAILWAY_PROJECT_ID` are read by no workflow;
+deleting them, the old Clerk client and the old `gitfacet-demo` project follows §4.4 of the master
+blueprint.
+
+Read-only inventory of the workspace (projects, services, image or repository sources, Railway and
+custom domains, latest deployment, volumes; never a variable): run `infra-ci` manually with
+`inventory: true` (`scripts/railway-inventory.sh`); the tables land in the job summary.
 
 ## 6. Local Checks
 

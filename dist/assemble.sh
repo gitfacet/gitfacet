@@ -114,7 +114,7 @@ code and Docker/Railway packaging (no CLI, E2E harnesses, or internal docs).
 
 - Local build: `docker build -t git-acl .`
 - Compose run: `docker compose up --build` (after copying `git-acl.example.env` to `git-acl.local.env`)
-- Railway deployment: handled by `.github/workflows/cd-railway.yml` from this directory alone (`railway.toml` + `Dockerfile`).
+- Railway deployment: `.github/workflows/cd-railway.yml` builds a private image from this directory alone (`Dockerfile`) and deploys it with OpenTofu; `railway.toml` serves a Railway service built from this folder.
 EOF
 
 # 8. Integrity checks on the assembled directory.

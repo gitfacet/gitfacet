@@ -2,9 +2,9 @@
 # During assembly by `dist/assemble.sh`, this file becomes `railway.toml` at the root of the
 # standalone distributable folder `dist/release/` (with `dockerfilePath = "Dockerfile"`).
 #
-# Normal deployment: Railway builds and deploys `dist/release/Dockerfile` directly via
-# `.github/workflows/cd-railway.yml` (`railway up --ci --path-as-root ... dist/release`) after
-# `ci.yml` and `cd-dist.yml` succeed. No public image is published.
+# For a Railway service built from this folder. The project's own demo does not read this file: it
+# runs the private image built from `dist/release/` by `.github/workflows/cd-railway.yml` and
+# deployed by OpenTofu (`infra/envs/oss-demo`), which sets the same healthcheck.
 
 [build]
 builder = "DOCKERFILE"

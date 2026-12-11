@@ -9,6 +9,8 @@
 # Step 8: OpenTofu root validity and unified Railway web domain contract.
 # Step 10: Cloudflare invariants of the workflows and scripts (no GoDaddy left).
 # Step 16: infra/bootstrap/clerk-instance.sh against the mock Clerk Platform API, fake clerk and gh.
+# Step 19: railway-inventory.sh against the mock, and infra-ci.yml inventory gating.
+# Step 20: demo deployment path: oss-demo planned with the image, cd-railway.yml build then apply.
 # Step 7 (Postgres migrations): delegated to web/scripts/test-migrations.sh, owned by the web
 # package (web/db/migrate.mjs, embedded in web/Dockerfile). Run if the script exists and
 # DRY_RUN_SKIP_DOCKER != 1; skipped with a notice otherwise.
@@ -2272,6 +2274,226 @@ sys.exit(0 if ok else 1)
 GUARD
 }
 check "infra-ci.yml: staging plan uses staging-plan and runs assert-clerk-config.sh staging before tofu plan" infra_ci_staging_guard
+
+# ---------------------------------------------------------------- 19. Railway inventory
+# railway-inventory.sh against the mock: readable table, one read-only query with no secret-bearing
+# field, and an API error fails without printing the token. Then the infra-ci.yml gating: the
+# inventory job runs only on a manual dispatch that asks for it, and such a dispatch runs nothing else.
+echo "== 19. railway-inventory.sh and infra-ci.yml inventory gating"
+inv=$root/infra/scripts/railway-inventory.sh
+n=$(ncalls)
+query_text=$("$inv" --print-query)
+check "--print-query sends no request" test "$(ncalls)" = "$n"
+check "query is a single read-only query" grep -Eq '^query Inventory\(' <<<"$query_text"
+no_secret_fields() { ! grep -Eqiw 'variables|mutation|meta|config|token|verificationToken' <<<"$query_text"; }
+check "query text has no variables, meta, config or token field and no mutation" no_secret_fields
+n=$(ncalls)
+rc=0
+inv_out=$(RAILWAY_WORKSPACE_ID=ws-inventory GITHUB_STEP_SUMMARY=$work/inventory-summary.md "$inv" 2>&1) || rc=$?
+check "inventory succeeds (rc=$rc)" test "$rc" = 0
+check "exactly one Railway call, a query named Inventory" \
+  test "$(since "$n" | jq -sc 'map({kind, operation})')" = '[{"kind":"query","operation":"Inventory"}]'
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "project heading and id" grep -Fq '## Project `gitfacet-saas`' <<<"$inv_out"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "table row: custom domain with its DNS target, verification and deployment" grep -Fq \
+  '| production | web | image `ghcr.io/gitfacet/gitfacet-web:abc` | `web-production.up.railway.app` | `gitfacet.com`: DNS_RECORD_TYPE_CNAME gitfacet.com -> `kwcn3rg7.up.railway.app`' <<<"$inv_out"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "table row: repository source and no deployment" grep -Fq \
+  '| staging | web | repo `gitfacet/gitfacet` | - | - | none |' <<<"$inv_out"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "service without instance reported" grep -Fq 'services with no instance in any environment: `orphan`' <<<"$inv_out"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "volume with its mount" grep -Fq 'Volumes: `josh-cache` (`v-josh`, created 2026-12-01 10:03) production: web at `/cache`' <<<"$inv_out"
+check "same report appended to GITHUB_STEP_SUMMARY" test "$(cat "$work/inventory-summary.md")" = "$inv_out"
+rc=0
+inv_err=$(RAILWAY_API_TOKEN=canary-token-5f3a RAILWAY_WORKSPACE_ID=ws-denied "$inv" 2>&1) || rc=$?
+check "API error: non-zero exit (rc=$rc)" test "$rc" != 0
+check "API error: message printed" grep -Fq 'Not Authorized' <<<"$inv_err"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "API error: token never printed" bash -c '! grep -Fq canary-token-5f3a <<<"$1"' _ "$inv_err"
+if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
+  echo "SKIP   infra-ci inventory gating: neither PyYAML nor ruby available to read YAML"
+else
+  inv_gating=$(python3 - "$wf/infra-ci.yml" <<'PY3'
+import json, re, subprocess, sys
+
+try:  # same fallback as tests/ci/verify-dist-and-workflows.sh
+    import yaml
+    wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
+jobs = wf["jobs"]
+
+def evaluate(expr, ctx):
+    expr = str(expr).strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2]
+    py = re.sub(r"'[^']*'|[A-Za-z_][\w-]*(?:\.[\w-]+)+(?!\()",
+                lambda m: m.group(0) if m.group(0).startswith("'") else "ctx(%r)" % m.group(0), expr)
+    py = py.replace("&&", " and ").replace("||", " or ")
+    py = re.sub(r"!(?!=)", " not ", py)
+    # Not cancelled; needs.<job>.result as GitHub reports it for a job that ran or was skipped.
+    py = py.replace("cancelled()", "False")
+    return bool(eval(py, {"ctx": lambda k: ctx.get(k)}))
+
+def run(ctx):
+    result = {}
+    for j, job in jobs.items():  # declaration order is topological in this file
+        cond = str(job.get("if", ""))
+        if any(f in cond for f in ("always()", "failure()")):
+            raise SystemExit("unexpected status function in %s" % j)
+        deps = job.get("needs", [])
+        deps = [deps] if isinstance(deps, str) else deps
+        job_ctx = dict(ctx, **{"needs.%s.result" % d: "success" if result[d] else "skipped" for d in deps})
+        # A condition with cancelled() runs whatever its needs concluded (GitHub semantics).
+        ok = ("cancelled()" in cond or all(result[d] for d in deps)) and ("if" not in job or evaluate(cond, job_ctx))
+        result[j] = ok
+    return sorted(j for j, ok in result.items() if ok)
+
+base = {"github.repository": "gitfacet/gitfacet", "github.ref": "refs/heads/feature"}
+pr = dict(base, **{"github.event_name": "pull_request",
+                   "github.event.pull_request.head.repo.full_name": "gitfacet/gitfacet"})
+scenarios = [
+    ("pull request", pr, ["plan", "verify"]),
+    ("pull request from a fork", dict(pr, **{"github.event.pull_request.head.repo.full_name": "x/y"}), ["verify"]),
+    # No plan on the push to main: the pull request plan already covered it.
+    ("push to main", dict(base, **{"github.event_name": "push", "github.ref": "refs/heads/main"}), ["verify"]),
+    ("dispatch, defaults", dict(base, **{"github.event_name": "workflow_dispatch", "inputs.apply": "none",
+                                          "inputs.inventory": False}), ["plan", "verify"]),
+    ("dispatch apply on main", dict(base, **{"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main",
+                                              "inputs.apply": "oss-demo", "inputs.inventory": False}),
+     ["apply-oss-demo", "plan", "verify"]),
+    ("dispatch inventory", dict(base, **{"github.event_name": "workflow_dispatch", "inputs.apply": "none",
+                                          "inputs.inventory": True}), ["inventory"]),
+    ("dispatch inventory and apply on main", dict(base, **{"github.event_name": "workflow_dispatch",
+                                                            "github.ref": "refs/heads/main", "inputs.apply": "oss-demo",
+                                                            "inputs.inventory": True}), ["inventory"]),
+    ("dispatch inventory and apex-bridge rollback on main", dict(base, **{"github.event_name": "workflow_dispatch",
+                                                                           "github.ref": "refs/heads/main",
+                                                                           "inputs.apply": "apex-bridge",
+                                                                           "inputs.apex_mode": "pages",
+                                                                           "inputs.inventory": True}), ["inventory"]),
+    # A stray inventory input on another event must not start the job.
+    ("push with inventory set", dict(base, **{"github.event_name": "push", "inputs.inventory": True}), ["verify"]),
+]
+failures = ["%s: ran %s, expected %s" % (name, got, want)
+            for name, ctx, want in scenarios if (got := run(ctx)) != want]
+inv = jobs["inventory"]
+if inv.get("permissions") != {"contents": "read"}:
+    failures.append("inventory: permissions must be exactly contents: read")
+if "environment" in inv or "needs" in inv:
+    failures.append("inventory: no GitHub environment and no needs")
+if set(inv.get("env", {})) != {"RAILWAY_API_TOKEN"}:
+    failures.append("inventory: only RAILWAY_API_TOKEN in its environment")
+if [s.get("run") for s in inv["steps"] if "run" in s] != ["bash infra/scripts/railway-inventory.sh"]:
+    failures.append("inventory: must only run railway-inventory.sh")
+print("\n".join(failures) if failures else "ok")
+PY3
+  ) || inv_gating="evaluator crashed: $inv_gating"
+  check "infra-ci.yml: inventory only on its manual dispatch, which runs nothing else (9 scenarios)" test "$inv_gating" = ok
+  if [[ $inv_gating != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$inv_gating"; fi
+fi
+
+# ---------------------------------------------------------------- 20. demo deployment
+# The open-source demo runs the private image built from dist/release by cd-railway.yml and is
+# deployed by `tofu apply` on envs/oss-demo, never by the Railway CLI. Planned on a copy of the root
+# (local state, no refresh, no request): image source with registry credentials, wait for a healthy
+# deployment, no setting Railway drops (build, restart_policy_max_retries), and GITHUB_TOKEN kept as
+# set in Railway until DEMO_GITHUB_TOKEN exists, then managed without its value in the plan.
+echo "== 20. demo deployment: private image applied by OpenTofu"
+demo=$work/oss-demo
+mkdir -p "$demo"
+for f in "$root/infra/envs/oss-demo"/*.tf; do
+  [[ $(basename "$f") == backend.tf ]] && continue
+  sed "s#\"../../modules/#\"$root/infra/modules/#" "$f" >"$demo/$(basename "$f")"
+done
+cp "$root/infra/envs/oss-demo/.terraform.lock.hcl" "$demo/"
+demo_image=ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:3333333333333333333333333333333333333333333333333333333333333333
+jq -n --arg cf "$CLOUDFLARE_API_URL" --arg img "$demo_image" '{
+  cloudflare_api_url: $cf, cloudflare_api_token: "dry-run-token-0000000000000000000000000000",
+  cloudflare_zone_id: "0123456789abcdef0123456789abcdef", railway_token: "dry-run", manage_github: false,
+  demo_github_repo: "gitfacet/demo", gateway_image: $img,
+  ghcr_pull_username: "dry-run-user", ghcr_pull_token: "dry-run-pull"}' >"$demo/dry.tfvars.json"
+dt() { CLERK_API_KEY=sk_test_dry_run "$tofu_bin" -chdir="$demo" "$@" -no-color >>"$work/tofu.log" 2>&1; }
+check "oss-demo: tofu init (local state)" dt init -input=false -lockfile=readonly
+n=$(ncalls)
+check "oss-demo: plan without DEMO_GITHUB_TOKEN" dt plan -refresh=false -input=false -var-file=dry.tfvars.json -out=keep.plan
+check "oss-demo: plan with DEMO_GITHUB_TOKEN" dt plan -refresh=false -input=false -var-file=dry.tfvars.json \
+  -var demo_github_token=ghp_canary_demo_7c1e -out=managed.plan
+check "oss-demo: planning sends no request" test "$(ncalls)" = "$n"
+gateway_after() { CLERK_API_KEY=sk_test_dry_run "$tofu_bin" -chdir="$demo" show -json "$1" 2>>"$work/tofu.log" |
+  jq -c '.resource_changes[] | select(.address == "railway_service.gateway") | .change.after'; }
+keep=$(gateway_after keep.plan)
+managed=$(gateway_after managed.plan)
+check "oss-demo: gateway runs the image given by cd-railway, pulled with the GHCR credentials" test "$(jq -c \
+  '[.source.image.image, .source.empty, .source.github, .deploy.registry_credentials]' <<<"$keep")" = \
+  "[\"$demo_image\",null,null,{\"password\":\"dry-run-pull\",\"username\":\"dry-run-user\"}]"
+check "oss-demo: apply waits for a healthy deployment (/ready)" test "$(jq -c \
+  '[.wait_for_deployment.timeout, .deploy.healthcheck_path, .deploy.restart_policy_type]' <<<"$keep")" = '["15m","/ready","ON_FAILURE"]'
+check "oss-demo: no setting Railway drops (build, restart_policy_max_retries)" test "$(jq -c \
+  '[.build, .deploy.restart_policy_max_retries]' <<<"$keep")" = '[null,null]'
+check "oss-demo: without DEMO_GITHUB_TOKEN, GITHUB_TOKEN is preserved as set in Railway" \
+  test "$(jq -c '.preserve_variables' <<<"$keep")" = '["GITHUB_TOKEN"]'
+check "oss-demo: with DEMO_GITHUB_TOKEN, nothing is preserved" test "$(jq -c '.preserve_variables' <<<"$managed")" = '[]'
+# shellcheck disable=SC2016 # $1 and $2 of the child shell
+check "oss-demo: the token never shows in the plan text" bash -c '! CLERK_API_KEY=x "$1" -chdir="$2" show -no-color managed.plan 2>&1 | grep -Fq ghp_canary_demo_7c1e' _ "$tofu_bin" "$demo"
+if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
+  echo "SKIP   cd-railway.yml demo deployment: neither PyYAML nor ruby available to read YAML"
+else
+  demo_wf=$(python3 - "$wf/cd-railway.yml" "$wf/infra-ci.yml" <<'PY4'
+import json, subprocess, sys
+
+def load(path):
+    try:  # same fallback as tests/ci/verify-dist-and-workflows.sh
+        import yaml
+        return yaml.safe_load(open(path, encoding="utf-8"))
+    except ImportError:
+        return json.loads(subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path], text=True))
+
+text = open(sys.argv[1], encoding="utf-8").read()
+cd, ci = load(sys.argv[1]), load(sys.argv[2])
+failures = []
+for needle in ("railway up", "releases/download", "RAILWAY_TOKEN", "RAILWAY_PROJECT_ID",
+               "RAILWAY_SERVICE_ID", "RAILWAY_ENVIRONMENT_ID", "railway-ids.sh"):
+    if needle in text:
+        failures.append("cd-railway.yml still mentions " + needle)
+build, deploy = cd["jobs"]["build"], cd["jobs"]["deploy"]
+runs = lambda job: "\n".join(str(s.get("run", "")) for s in job["steps"])
+if build.get("permissions", {}).get("packages") != "write" or "packages" in deploy.get("permissions", {}):
+    failures.append("packages: write on build only")
+if build.get("env", {}).get("GATEWAY_REPO") != "gitfacet/gitfacet-gateway-oss":
+    failures.append("build: image ghcr.io/gitfacet/gitfacet-gateway-oss")
+push = runs(build).find("docker push")
+private = runs(build).find('ghcr-assert-private.sh "$GATEWAY_REPO"')
+if push < 0 or private < push:
+    failures.append("build: image pushed, then checked private")
+if "environment" in deploy:
+    failures.append("deploy: no GitHub environment (its Clerk key would not be the demo's)")
+if "build" not in deploy.get("needs", []):
+    failures.append("deploy: needs build")
+apply = [s for s in deploy["steps"] if s.get("id") == "deploy"]
+if not apply or 'tofu -chdir=infra/envs/oss-demo apply' not in apply[0]["run"] or \
+        '-var "gateway_image=$GW"' not in apply[0]["run"] or \
+        apply[0].get("env", {}).get("GW") != "${{ needs.build.outputs.gateway_image }}":
+    failures.append("deploy: tofu apply oss-demo with the image built by build")
+env = deploy.get("env", {})
+for k in ("GHCR_PULL_TOKEN", "GHCR_PULL_USERNAME", "TF_VAR_demo_github_token", "RAILWAY_API_TOKEN"):
+    if k not in env:
+        failures.append("deploy: env lacks " + k)
+plan = "\n".join(str(s.get("run", "")) for s in ci["jobs"]["plan"]["steps"])
+if "output -raw deployed_image" not in plan or "gitfacet-gateway-oss:bootstrap" not in plan:
+    failures.append("infra-ci plan: oss-demo planned with the deployed image")
+if "output -raw deployed_image" not in runs(ci["jobs"]["apply-oss-demo"]):
+    failures.append("infra-ci apply-oss-demo: keeps the deployed image")
+print("\n".join(failures) if failures else "ok")
+PY4
+  ) || demo_wf="evaluator crashed: $demo_wf"
+  check "cd-railway.yml: private image pushed and checked, then tofu apply on oss-demo; no Railway CLI or legacy secret" test "$demo_wf" = ok
+  if [[ $demo_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$demo_wf"; fi
+fi
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. Postgres migrations"
