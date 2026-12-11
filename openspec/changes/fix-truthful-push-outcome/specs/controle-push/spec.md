@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Push result read back from the upstream repository
-After each write attempt (succeeded, failed or interrupted), the gateway MUST read back the head of `main` upstream without any cache, retrying for 10 s in all, and decide from it, never from josh's return code alone: succeeded if the head is the written commit or descends from it; refused with the code `amont` only if the write failed and the head provably cannot contain it; otherwise a failed status with the line `push outcome unknown`, never a refusal.
+After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from josh's return code alone: succeeded if the head is the written commit or descends from it; refused with the code `amont` only if the write failed and the head provably cannot contain it (an upstream refusal is only its status line for `main`); otherwise a failed status with the line `push outcome unknown`, never a refusal.
 
 #### Scenario: push written despite a failure reported by josh (19)
 - **GIVEN** josh-proxy returns an error after having written bob's commit into the upstream repository
@@ -11,9 +11,14 @@ After each write attempt (succeeded, failed or interrupted), the gateway MUST re
 - **THEN** bob's `git push` succeeds, and a `git fetch` by bob receives no new commit
 
 #### Scenario: real failure
-- **GIVEN** josh-proxy returns an explicit refusal of the upstream repository and the head of `main` is still the base commit
-- **WHEN** the gateway reads back the head
+- **GIVEN** josh-proxy relays the upstream repository's status line refusing `main` (for example `! [rejected] … -> main (non-fast-forward)`) and the head of `main` is still the base commit
+- **WHEN** the gateway reads back the head twice in a row, at least 1 s apart
 - **THEN** bob's `git push` fails with the code `amont` and nothing is written
+
+#### Scenario: refusal word outside the upstream status line
+- **GIVEN** the write call failed and its output contains a refusal word (for example `cannot lock ref` or `hook declined`) but no upstream status line refusing `main`
+- **WHEN** the head of `main` stays the base commit for the whole read-back
+- **THEN** bob's `git push` fails with `push outcome unknown`, never with the code `amont`
 
 #### Scenario: write call failed without an answer
 - **GIVEN** the write call times out or its connection drops, with no answer from the upstream repository
@@ -23,7 +28,7 @@ After each write attempt (succeeded, failed or interrupted), the gateway MUST re
 #### Scenario: another push lands right after the write
 - **GIVEN** bob's commit was written, then alice's push was written on top of it before the read-back
 - **WHEN** the gateway reads back the head of `main` and finds alice's commit
-- **THEN** it checks, fetching at most 100 commits and within the 10 s, that bob's commit is an ancestor of that head, and bob's `git push` succeeds
+- **THEN** it checks, fetching only commits not older than the base commit, at most 100 of them and within the 10 s, that bob's commit is an ancestor of that head, and bob's `git push` succeeds
 
 #### Scenario: head read back older than the base commit
 - **GIVEN** the head read back is an ancestor of the base commit (stale copy of the upstream repository)
