@@ -106,7 +106,7 @@ For its upstream condition, `/ready` SHALL use the last head check made by an ac
 - **THEN** the answer comes in less than 1 s
 
 ### Requirement: Operator status
-`GET /status` SHALL answer only to an authenticated super-admin of the served head, with the state of the resource and guarantee thresholds per repository (`reference-repository`) and counters (requests in flight, pushes queued, checks per second, alerts raised). It MUST contain no path, file name, identity or key. Anyone else, with or without credentials, MUST receive the same HTTP 404 as an unknown address.
+`GET /status` SHALL list only the repositories of which the authenticated caller is a super-admin, each with its threshold states (`reference-repository`) and its own counters (requests in flight, pushes queued, checks per second, alerts). It MUST contain no path, file name, identity, key or whole-instance figure (those stay in the operator's log and alerts). A caller who is super-admin of none MUST get the same HTTP 404 as an unknown address.
 
 #### Scenario: status refused to a non super-admin
 - **WHEN** bob, who is not a super-admin, or a caller without credentials, calls `GET /status`
@@ -115,4 +115,9 @@ For its upstream condition, `/ready` SHALL use the last head check made by an ac
 #### Scenario: status for a super-admin
 - **GIVEN** a repository of 2.5 GiB above an envelope limit of 2 GiB
 - **WHEN** antoine, super-admin, calls `GET /status`
-- **THEN** the response gives that repository's guarantee threshold as exceeded with 2.5 GiB and 2 GiB and the counters, and contains no path, file name, identity or key
+- **THEN** the response gives that repository's guarantee threshold as exceeded with 2.5 GiB and 2 GiB and its counters, and contains no path, file name, identity or key
+
+#### Scenario: two workspaces on one hosted instance
+- **GIVEN** workspaces A and B on one instance, B's repository outside the envelope, and zoe super-admin of A only
+- **WHEN** zoe calls `GET /status`
+- **THEN** the response lists only A's repository and A's counters, nothing in it reveals that B exists, and a caller with no workspace gets the 404 of an unknown address

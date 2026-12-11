@@ -27,35 +27,35 @@ Each push is tied to one commit X of `main` (`reference-repository` capability, 
 - **AND** her next push is checked at X2 and refused with the code `non-autorise`
 
 ### Requirement: Push result read back from the upstream repository
-After each write attempt (succeeded, failed or interrupted), the gateway MUST read back the head G of `main` upstream without any cache, retrying for 10 s in all, and decide from it, never from a return code alone: succeeded if G is the written commit C or descends from it; refused only if the write failed and G provably cannot contain C; otherwise a failed status with the line `push outcome unknown`, never a refusal. The read-back only reads; it never repeats the write.
+After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone: succeeded if the head is the written commit or descends from it; refused with the code `amont` only if the write failed and the head provably cannot contain it (an upstream refusal is only GitHub's status line for `main`); otherwise a failed status with the line `push outcome unknown`, never a refusal.
 
 #### Scenario: push written despite a failure reported by josh (19)
-- **GIVEN** the upstream applied bob's write and the write reported a failure or its answer was lost (the name is kept from the current spec: the write no longer goes through josh-proxy)
+- **GIVEN** the upstream applied bob's write and the write call then reported a failure or lost its answer (name kept from #89: the write no longer goes through josh-proxy)
 - **WHEN** the gateway reads back the head of `main`
 - **THEN** bob's `git push` succeeds, and a `git fetch` by bob receives no new commit
 
 #### Scenario: real failure
-- **GIVEN** the upstream explicitly refused bob's write (for example a branch rule) and the head of `main` is still the base commit X
-- **WHEN** the gateway reads back the head
+- **GIVEN** the write returns GitHub's status line refusing `main` (for example `! [remote rejected] … -> main (protected branch hook declined)`) and the head of `main` is still the base commit
+- **WHEN** the gateway reads back the head twice in a row, at least 1 s apart
 - **THEN** bob's `git push` fails with the code `amont` and nothing is written
+
+#### Scenario: refusal word outside the upstream status line
+- **GIVEN** the write call failed and its output contains a refusal word (for example `cannot lock ref` or `hook declined`) but no upstream status line refusing `main`
+- **WHEN** the head of `main` stays the base commit for the whole read-back
+- **THEN** bob's `git push` fails with `push outcome unknown`, never with the code `amont`
 
 #### Scenario: write call failed without an answer
 - **GIVEN** the write call times out or its connection drops, with no answer from the upstream repository
-- **WHEN** the head of `main` stays the base commit X for the whole read-back
+- **WHEN** the head of `main` stays the base commit for the whole read-back
 - **THEN** bob's `git push` fails with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never with the code `amont`
 
-#### Scenario: write reported accepted but commit absent
-- **GIVEN** the upstream reported bob's write accepted
-- **WHEN** the head read back stays X for 10 s, or descends from X without C
-- **THEN** bob's `git push` fails with `push outcome unknown`, never a refusal, and the gateway logs an alert
-
 #### Scenario: another push lands right after the write
-- **GIVEN** bob's commit C was written, then another commit was written on top of it before the read-back
-- **WHEN** the gateway reads back the head G
-- **THEN** it checks, within 100 commits and the 10 s, that C is an ancestor of G, and bob's `git push` succeeds
+- **GIVEN** bob's commit was written, then alice's push was written on top of it before the read-back
+- **WHEN** the gateway reads back the head of `main` and finds alice's commit
+- **THEN** it checks, fetching only commits not older than the base commit, at most 100 of them and within the 10 s, that bob's commit is an ancestor of that head, and bob's `git push` succeeds
 
 #### Scenario: head read back older than the base commit
-- **GIVEN** the head read back is an ancestor of the base commit X
+- **GIVEN** the head read back is an ancestor of the base commit (stale copy of the upstream repository)
 - **WHEN** the gateway relates it to bob's commit
 - **THEN** it reads again, and if no read is conclusive within 10 s, bob's `git push` fails with `push outcome unknown`, never with the code `amont`
 
@@ -64,21 +64,44 @@ After each write attempt (succeeded, failed or interrupted), the gateway MUST re
 - **WHEN** the read-back still fails after 10 seconds, even if an earlier read had returned the base commit
 - **THEN** bob's `git push` fails with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main` and never with the code `amont`
 
+#### Scenario: write reported accepted but commit absent
+- **GIVEN** the upstream reported bob's write accepted
+- **WHEN** the head read back stays the base commit for 10 s, or descends from it without bob's commit
+- **THEN** bob's `git push` fails with `push outcome unknown`, never a refusal, and the gateway logs an alert
+
+#### Scenario: service token refused before any upload
+- **GIVEN** GitHub answers 401 or 403 to the first request of the write (`GET info/refs?service=git-receive-pack`), so no pack was sent
+- **WHEN** the gateway decides the outcome
+- **THEN** bob's `git push` fails at once with the code `amont` and the fixed explanation, the token is renewed and an alert is logged, without waiting 10 s
+
 #### Scenario: accepted push whose rules cannot be loaded
 - **GIVEN** GitHub accepted carole's push C, and the rules of C fail to load
 - **WHEN** the gateway answers
 - **THEN** carole's `git push` succeeds, and the served head follows "Rules of a new head that cannot be loaded" (`reference-repository` capability)
 
 ### Requirement: Upstream repository refusal
-If the upstream refuses the write for a reason other than a moved `main` (outage, GitHub rule, token rights), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase`, without retry. It MUST NOT relay the upstream's text, which can contain names or paths; the log keeps only its code. No partial commit MUST remain written.
+If the upstream repository explicitly refuses the write (GitHub rule, rights of the token), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. No partial commit MUST remain written; the text of the refusal is never relayed ("Upstream refusal text never relayed").
 
 #### Scenario: GitHub rule that refuses
 - **GIVEN** a GitHub rule refuses writes on `main` during a maintenance
 - **WHEN** bob pushes an authorized change of `dev/choix-tech.md`
-- **THEN** `git push` fails with the code `amont` and the fixed explanation, without the text returned by GitHub, nor the service token
+- **THEN** `git push` fails with the code `amont` and the fixed explanation, without the text returned by GitHub or by josh-proxy, nor the service token
 - **AND** the log contains the code `amont` and not this text
 
+#### Scenario: write left without an answer
+- **GIVEN** GitHub stops answering while bob's write is being sent
+- **WHEN** the gateway decides the outcome
+- **THEN** it follows "Push result read back from the upstream repository": `push outcome unknown`, never the code `amont`
+
 ## ADDED Requirements
+
+### Requirement: Upstream refusal text never relayed
+For a refusal of the upstream repository, the gateway MUST NOT relay the text of this refusal, which can contain the filter (hence hidden names) or branch names; the log only keeps its code.
+
+#### Scenario: refusal text kept out of the answer and the log
+- **GIVEN** GitHub refuses bob's write with a text naming a branch and a path
+- **WHEN** the gateway answers bob
+- **THEN** neither the answer nor the log contain that text, only the code `amont` and the fixed explanation
 
 ### Requirement: Conditional write with an explicit expected value
 The gateway SHALL write directly to the upstream with X, the commit of the rights, as explicit expected value of `main` (`git push --force-with-lease=refs/heads/main:<X>`, no `+` nor `--force`): `main` is updated only if it is still exactly X, checked by the upstream when it applies the update, even if `main` moved after the head check. The expected value MUST NOT be the value advertised at write time nor rely only on fast-forward. Only objects not reachable from X SHALL be sent.
