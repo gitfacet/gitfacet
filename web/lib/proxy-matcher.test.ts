@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, relative } from "node:path";
 
@@ -33,7 +33,7 @@ test("reader URLs that look like static files go through the middleware", () => 
 
 test("pages and API routes go through the middleware", () => {
   for (const p of ["/", "/acme", "/acme/settings", "/onboarding", "/api/org/repos", "/api/org/repos/x.json", "/api/org/repos/1/permissions",
-    "/api/github/install", "/api/healthz", "/api/internalx", "/api/github/webhooks", "/logos", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {
+    "/api/github/install", "/api/healthz", "/api/internalx", "/api/github/webhooks", "/logos", "/logos/ditto.svg", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {
     assert.ok(runs(p), p);
   }
 });
@@ -52,8 +52,8 @@ test("every file under public/ is excluded, and nothing else is", () => {
       else files.push("/" + relative(join(web, "public"), join(dir, e.name)).split("\\").join("/"));
     }
   };
-  walk(join(web, "public"));
-  assert.ok(files.length > 0);
+  // public/ has no file today (git keeps no empty folder): then the matcher lists none.
+  if (existsSync(join(web, "public"))) walk(join(web, "public"));
   for (const f of files) assert.ok(!runs(f), `${f} exists under public/ but the middleware runs on it`);
   const listed = [...source.matchAll(/\|([a-z0-9/_-]+(?:\\\\\.[a-z0-9]+)+)\$/gi)].map((m) => "/" + m[1].replaceAll("\\\\", ""));
   assert.deepEqual(listed.sort(), files.sort(), "matcher's public files differ from public/");
