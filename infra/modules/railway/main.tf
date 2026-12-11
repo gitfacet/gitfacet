@@ -25,6 +25,35 @@ resource "railway_volume" "josh_cache" {
   size_mb        = var.josh_cache_size_mb
 }
 
+# Every variable each service receives. infra/tests/service-env.py checks these names against the
+# code of the images (server/, web/): a variable an image requires that its service lacks, or a
+# variable nothing reads, fails the dry run. Names only reach that check (output variable_names).
+locals {
+  web_variables = merge(var.web_variables, { PORT = "3000", HOSTNAME = "::" })
+  web_secret_variables = merge(var.web_secret_variables, {
+    INTERNAL_API_SECRET = random_password.internal_api_secret.result
+    GITHUB_STATE_SECRET = random_password.github_state_secret.result
+  })
+  web_variable_references = {
+    DATABASE_URL = { resource = railway_database.postgres.address, output = "DATABASE_URL" }
+  }
+  gateway_variables = merge(var.gateway_variables, {
+    PORT = "8080"
+    # web over Railway's private network: plain http (the gateway accepts it for a
+    # .railway.internal host) on web's own port. web listens on :: (HOSTNAME above), so it
+    # answers over both IPv6 and IPv4.
+    GITFACET_CONTROL_URL  = "http://web.railway.internal:3000"
+    JOSH_POOL_MAX_WORKERS = tostring(var.josh_pool_max_workers)
+    JOSH_POOL_CACHE_DIR   = "/cache/josh"
+    # Read by Railway, not by the image: start as root so dist/saas/entrypoint.sh can hand the
+    # volume (mounted as root) to user git before dropping privileges.
+    RAILWAY_RUN_UID = "0"
+  })
+  gateway_secret_variables = merge(var.gateway_secret_variables, {
+    INTERNAL_API_SECRET = random_password.internal_api_secret.result
+  })
+}
+
 resource "railway_service" "web" {
   environment_id = var.environment_id
   name           = "web"
@@ -39,15 +68,10 @@ resource "railway_service" "web" {
     # previous version serving traffic.
     pre_deploy_command = var.web_migrate_command
   }
-  variables = merge(var.web_variables, { PORT = "3000", HOSTNAME = "::" })
-  secret_variables = merge(var.web_secret_variables, {
-    INTERNAL_API_SECRET = random_password.internal_api_secret.result
-    GITHUB_STATE_SECRET = random_password.github_state_secret.result
-  })
+  variables                = local.web_variables
+  secret_variables         = local.web_secret_variables
   secret_variables_version = var.secrets_version
-  variable_references = {
-    DATABASE_URL = { resource = railway_database.postgres.address, output = "DATABASE_URL" }
-  }
+  variable_references      = local.web_variable_references
   # Railway CDN (edge cache), web only. Every page and API route of web/ answers
   # `private, no-store` (Next.js dynamic rendering, next.config.ts for /api), which Railway never
   # caches, so only build assets (/_next/static, immutable) and /llms.txt are cached. HTML is
@@ -73,16 +97,8 @@ resource "railway_service" "gateway" {
     restart_policy_type        = "ON_FAILURE"
     restart_policy_max_retries = 10
   }
-  variables = merge(var.gateway_variables, {
-    PORT                  = "8080"
-    INTERNAL_API_URL      = "http://web.railway.internal:3000"
-    JOSH_POOL_MAX_WORKERS = tostring(var.josh_pool_max_workers)
-    JOSH_CACHE_DIR        = "/cache/josh"
-    RAILWAY_RUN_UID       = "0"
-  })
-  secret_variables = merge(var.gateway_secret_variables, {
-    INTERNAL_API_SECRET = random_password.internal_api_secret.result
-  })
+  variables                = local.gateway_variables
+  secret_variables         = local.gateway_secret_variables
   secret_variables_version = var.secrets_version
   volume_mounts            = { "/cache/josh" = railway_volume.josh_cache.name }
   # Never cached at the edge: git traffic and discovery stay uncached even if someone turns the

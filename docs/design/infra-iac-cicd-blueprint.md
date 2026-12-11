@@ -642,9 +642,9 @@ resource "railway_service" "gateway" {
   }
   variables = merge(var.gateway_variables, {
     PORT                  = "8080"
-    INTERNAL_API_URL      = "http://web.railway.internal:3000"
+    GITFACET_CONTROL_URL  = "http://web.railway.internal:3000"
     JOSH_POOL_MAX_WORKERS = tostring(var.josh_pool_max_workers)
-    JOSH_CACHE_DIR        = "/cache/josh"
+    JOSH_POOL_CACHE_DIR   = "/cache/josh"
     RAILWAY_RUN_UID       = "0"
   })
   secret_variables = merge(var.gateway_secret_variables, {
@@ -817,7 +817,7 @@ These elements do not exist yet in the repository; they are not within the remit
 
 | Expected | Current state | Consequence |
 |---|---|---|
-| `gateway-saas` image: multi-repository gateway, reading `INTERNAL_API_URL`, `INTERNAL_API_SECRET`, `JOSH_POOL_MAX_WORKERS`, `JOSH_CACHE_DIR` | `server/` only serves one repository (`GITACL_REPO`) | `cd-saas` reads the path of the Dockerfile from a variable; as long as it is missing, the pipeline stops at the build |
+| `gateway-saas` image: multi-repository gateway, reading `GITFACET_CONTROL_URL`, `INTERNAL_API_SECRET`, `JOSH_POOL_MAX_WORKERS`, `JOSH_POOL_CACHE_DIR` | `server/` only serves one repository (`GITACL_REPO`) | `cd-saas` reads the path of the Dockerfile from a variable; as long as it is missing, the pipeline stops at the build |
 | Site compatible with an ordinary Postgres | `web/lib/server/db.ts` uses `@neondatabase/serverless`, which only talks to Neon | The site does not start on Railway's Postgres without this change |
 | Routes `/api/github/callback` and `/api/github/webhook`, installation tokens | `getRepoToken` throws "not implemented" | The two-tenant tests on private repositories fail as long as this is not done |
 

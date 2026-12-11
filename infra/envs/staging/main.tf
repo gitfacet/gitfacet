@@ -57,7 +57,6 @@ module "railway" {
     NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = var.clerk_publishable_key
     NEXT_PUBLIC_CLERK_SIGN_IN_URL     = "/sign-in"
     NEXT_PUBLIC_CLERK_SIGN_UP_URL     = "/sign-up"
-    CLERK_GIT_JWT_TEMPLATE            = "git-acl-staging"
     GITACL_PUBLIC_URL                 = "https://${var.gateway_domain}"
     APP_URL                           = "https://${var.web_domain}"
     GITHUB_APP_SLUG                   = var.github_app.slug
