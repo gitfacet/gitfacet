@@ -11,11 +11,17 @@
 #   copies the artifact, commits, and pushes;
 # - automatically triggered only after a successful `ci` run on a push to `main` on this repo.
 #
-# Actions minutes: when nothing shipped changed since the commit recorded in dist/release (server/,
-# cli/, dist/, tests/e2e/, tests/ci/, deny.toml, .trivyignore*, the deploy workflows), `package`
-# stops after a one-minute check and uploads no `dist-release` artifact. Without that artifact,
-# cd-e2e-live, cd-railway, and cd-public-pr stop after their own one-minute check. A manual run
-# always rebuilds.
+# Actions minutes: `package` stops after a one-minute check, and uploads no `dist-release`
+# artifact, when both hold:
+# - nothing shipped changed since the commit recorded in dist/release on main (server/, cli/,
+#   dist/, tests/e2e/, tests/phase0/, tests/ci/, deny.toml, .trivyignore*, the deploy workflows);
+# - that release is the one last deployed by cd-railway, which only deploys after cd-e2e-live
+#   passed: cd-railway records each successful deployment as an artifact named
+#   `deployed-release-<source commit>`. If the last deployment failed, or recorded another
+#   release, or anything cannot be read, the release is rebuilt and the chain runs again.
+# Without the artifact, cd-e2e-live, cd-railway, and cd-public-pr stop after their own one-minute
+# check. A manual run always rebuilds. A commit that does not contain the released commit is
+# refused (a re-run of an older run would roll the release back).
 name: cd-dist
 
 on:
@@ -49,9 +55,11 @@ jobs:
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
+      # Reads cd-railway runs and their artifacts (last deployed release).
+      actions: read
     outputs:
       changed: ${{ steps.scope.outputs.changed }}
     steps:
@@ -61,29 +69,69 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Did anything shipped change since dist/release was last published?
+      - name: Is a new release needed (shipped change, or last release not deployed)?
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
+          shipped=(server cli dist tests/e2e tests/phase0 tests/ci deny.toml .trivyignore .trivyignore.yaml
+            .github/workflows/cd-dist.yml .github/workflows/cd-e2e-live.yml .github/workflows/cd-railway.yml
+            .github/workflows/cd-public-pr.yml ':(exclude)dist/release')
+          # Source commit of the last release deployed by cd-railway (after cd-e2e-live passed), or
+          # nothing if the latest deployment attempt failed or anything cannot be read.
+          last_deployed() {
+            local runs id conclusion name
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cd-railway.yml/runs?branch=main&status=completed&per_page=50" \
+              --jq '.workflow_runs[] | "\(.id) \(.conclusion)"') || return 0
+            while read -r id conclusion; do
+              case "$conclusion" in
+                success) ;;
+                skipped | neutral) continue ;;
+                *)
+                  echo "cd-railway run ${id:-?} ended ${conclusion:-unknown}" >&2
+                  return 0
+                  ;;
+              esac
+              name=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" \
+                --jq '[.artifacts[].name | select(test("^deployed-release-[0-9a-f]{40}$"))][0] // empty') || return 0
+              if [ -n "$name" ]; then
+                echo "${name#deployed-release-}"
+                return 0
+              fi
+            done <<<"$runs"
+          }
+          # Released commit: dist/release on main, not on HEAD_SHA (an older commit carries an older
+          # dist/release). Checkout with fetch-depth 0 fetches origin/main with full history.
+          if ! git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then
+            echo "::error::origin/main is not available in the checkout: cannot tell which release is current."
+            exit 1
+          fi
+          prev=$(git show origin/main:dist/release/DIST_MANIFEST.txt 2>/dev/null | sed -n 's/^source_commit=//p' | head -n 1)
+          usable_prev=false
+          if [ -n "$prev" ] && git cat-file -e "$prev^{commit}" 2>/dev/null; then usable_prev=true; fi
+          if [ "$usable_prev" = true ] && ! git merge-base --is-ancestor "$prev" "$HEAD_SHA"; then
+            echo "::error::Refusing to build $HEAD_SHA: it does not contain $prev, the commit of the release on main. Publishing it would roll the release back (re-run of an older run?). Run cd-dist on the latest main commit instead."
+            exit 1
+          fi
           changed=true
-          prev=$(sed -n 's/^source_commit=//p' dist/release/DIST_MANIFEST.txt 2>/dev/null | head -n 1)
           if [ "$EVENT_NAME" = workflow_dispatch ]; then
             echo "Manual run: rebuilding."
-          elif [ -z "$prev" ] || ! git cat-file -e "$prev^{commit}" 2>/dev/null; then
-            echo "No usable source commit in dist/release ($prev): rebuilding."
-          elif git diff --quiet "$prev" "$HEAD_SHA" -- server cli dist tests/e2e tests/ci deny.toml \
-            .trivyignore .trivyignore.yaml .github/workflows/cd-dist.yml .github/workflows/cd-e2e-live.yml \
-            .github/workflows/cd-railway.yml .github/workflows/cd-public-pr.yml ':(exclude)dist/release'; then
-            changed=false
-            echo "::notice::Nothing shipped changed since $prev: no new release, deploy chain stops here."
-          else
+          elif [ "$usable_prev" != true ]; then
+            echo "No usable source commit in dist/release on main (${prev:-none}): rebuilding."
+          elif ! git diff --quiet "$prev" "$HEAD_SHA" -- "${shipped[@]}"; then
             echo "Shipped files changed since $prev:"
-            git diff --name-only "$prev" "$HEAD_SHA" -- server cli dist tests/e2e tests/ci deny.toml \
-              .trivyignore .trivyignore.yaml .github/workflows/cd-dist.yml .github/workflows/cd-e2e-live.yml \
-              .github/workflows/cd-railway.yml .github/workflows/cd-public-pr.yml ':(exclude)dist/release' | head -n 50
+            git diff --name-only "$prev" "$HEAD_SHA" -- "${shipped[@]}" | head -n 50
+          else
+            deployed=$(last_deployed)
+            if [ "$deployed" = "$prev" ]; then
+              changed=false
+              echo "::notice::Nothing shipped changed since $prev, which passed cd-e2e-live and was deployed: no new release, deploy chain stops here."
+            else
+              echo "::warning::Nothing shipped changed since $prev, but the last recorded deployment is ${deployed:-unknown}: rebuilding so cd-e2e-live and cd-railway run again."
+            fi
           fi
           echo "changed=$changed" >>"$GITHUB_OUTPUT"
 

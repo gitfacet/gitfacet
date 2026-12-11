@@ -11,13 +11,17 @@
 # - a push to main is diffed against the last main commit whose `ci` push run succeeded (not just
 #   the previous commit), so a cancelled or failed run never lets untested changes reach the
 #   deploy chain (cd-dist, cd-saas). Superseded runs are therefore cancelled on main too;
-# - a merge commit whose tree is byte-identical to a pull request head that already passed `ci`
-#   (pull request up to date with main) is not tested a second time;
+# - a merge commit whose tree is byte-identical to the head of the merged pull request (pull
+#   request up to date with main) is not tested a second time, provided that pull request's `ci`
+#   run passed and ran every block this push needs (checked step by step); on any doubt or API
+#   error, the push is tested normally. No SBOM is generated for such a merge;
 # - the josh endurance suite runs in cd-e2e-live (before any deployment), not here;
-# - the josh assumption suite (tests/phase0) runs only when tests/phase0/ changes: it does not
-#   use server/ code;
-# - the public export block runs only when the export tooling changes; cd-public-pr re-runs the
-#   same verification (tests/ci/verify-public-export.sh) before anything is proposed publicly;
+# - the josh assumption suite (tests/phase0/run.sh) runs only when tests/phase0/ changes: it does
+#   not use server/ code. Any tests/phase0/ change still runs the Rust suites, which read the
+#   pinned josh version, the shared upstream, and the shell library from that folder;
+# - the public export block runs only when a file the export script reads or checks changes;
+#   cd-public-pr re-runs the same verification (tests/ci/verify-public-export.sh) before anything
+#   is proposed publicly;
 # - the SBOM is generated on pushes to main only.
 #
 # Actions pinned by 40-character commit SHA; tools pinned to exact versions.
@@ -38,8 +42,10 @@ on:
 
 permissions:
   contents: read
-  # Change detection reads earlier `ci` runs (last green main commit, pull request results).
+  # Change detection reads earlier `ci` runs (last green main commit, pull request results) and
+  # which merged pull request a commit belongs to.
   actions: read
+  pull-requests: read
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
@@ -84,6 +90,8 @@ jobs:
           all=false
           files=""
           note=""
+          pr_run=""
+          pr_head=""
           has_commit() { [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null; }
           diff_or_all() {
             if ! files=$(git diff --name-only "$1"); then
@@ -111,19 +119,27 @@ jobs:
               if has_commit "$green" && git merge-base --is-ancestor "$green" "$CUR_SHA"; then
                 diff_or_all "$green..$CUR_SHA"
                 note="base: last green main commit $green"
-                # Merge of a pull request that was up to date with main: if the merge tree is
-                # identical to a pull request head whose `ci` run passed against main, that run
-                # already tested these exact files with the same changed-file set.
-                if [ "$all" != true ] && [ "$green" = "${BEFORE_SHA:-}" ]; then
+                # Merge commit of a pull request that was up to date with main: candidate when the
+                # merge tree is identical to the pull request head, that head contains the previous
+                # main commit, the pull request was merged into main with that exact head, and a
+                # `ci` pull_request run on that head succeeded. The flags above still come from the
+                # diff against the last green main commit; that run must have passed every one of
+                # those blocks, checked after the flags are computed.
+                if has_commit "${BEFORE_SHA:-}"; then
                   tree=$(git rev-parse "$CUR_SHA^{tree}")
                   for parent in $(git rev-list --parents -n 1 "$CUR_SHA" | awk '{for (i = 3; i <= NF; i++) print $i}'); do
                     [ "$(git rev-parse "$parent^{tree}")" = "$tree" ] || continue
                     git merge-base --is-ancestor "$BEFORE_SHA" "$parent" || continue
-                    passed=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$parent&per_page=20" \
-                      --jq '[.workflow_runs[] | select(any(.pull_requests[]?; .base.ref == "main"))] | length' 2>/dev/null || echo 0)
-                    if [ "${passed:-0}" -gt 0 ] 2>/dev/null; then
-                      note="identical tree already passed ci on pull request head $parent: nothing to re-run"
-                      files=""
+                    # The run's own pull request list is emptied once the pull request is merged:
+                    # ask which merged pull request has this exact head instead.
+                    merged=$(gh api "repos/$REPO/commits/$parent/pulls" \
+                      --jq "[.[] | select(.base.ref == \"main\" and .head.sha == \"$parent\" and .merged_at != null)] | length" 2>/dev/null) || merged=0
+                    [ "${merged:-0}" -gt 0 ] 2>/dev/null || continue
+                    run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$parent&per_page=1" \
+                      --jq '.workflow_runs[0].id // empty' 2>/dev/null) || run=""
+                    if [ -n "$run" ]; then
+                      pr_run=$run
+                      pr_head=$parent
                       break
                     fi
                   done
@@ -143,13 +159,26 @@ jobs:
             while IFS= read -r p; do
               [ -n "$p" ] || continue
               case "$p" in
-                # Generated by cd-dist (commits marked [skip ci]): never an input.
-                dist/release/*) continue ;;
+                # Generated by cd-dist (commits marked [skip ci]): not an input on push. A pull
+                # request editing it by hand is checked: a manual cd-railway run deploys it as is.
+                dist/release/*) if [ "$EVENT_NAME" = push ]; then continue; fi ;;
                 .github/workflows/ci.yml|deny.toml|.trivyignore*) all=true ;;
               esac
-              case "$p" in server/*|cli/*|tests/e2e/*|deny.toml) F[rust]=true ;; esac
+              # tests/phase0 holds the pinned josh version, the shared upstream git server, and the
+              # shell library used by the core, OIDC, and multi-tenant suites.
+              case "$p" in server/*|cli/*|tests/e2e/*|tests/phase0/*|deny.toml) F[rust]=true ;; esac
               case "$p" in dist/*|server/*|cli/*|tests/ci/*|.trivyignore*) F[dist]=true ;; esac
-              case "$p" in dist/assemble-public.sh|dist/public-repo/*|tests/ci/verify-public-export.sh|tests/ci/verify-public-sync.sh|tests/ci/test-public-sync.sh) F[public_export]=true ;; esac
+              # Every file dist/assemble-public.sh reads or checks beyond the OSS crate sources
+              # (those are verified again by cd-public-pr before anything is proposed publicly).
+              case "$p" in
+                dist/assemble-public.sh|dist/public-repo/*|dist/Dockerfile|dist/versions.env|dist/entrypoint.sh|\
+                dist/git-acl.example.env|dist/docker-compose.yml|dist/railway/*|\
+                server/Cargo.toml|server/Cargo.lock|server/README.md|server/.gitignore|server/tests/e2e.sh|\
+                server/crates/*/Cargo.toml|server/modules/*/Cargo.toml|server/crates/gateway/src/lib.rs|\
+                server/crates/acl/tests/compile.rs|server/crates/acl/src/push_policy.rs|server/crates/acl/src/periods.rs|\
+                cli/Cargo.toml|cli/Cargo.lock|cli/src/main.rs|tests/e2e/oidc/mock-idp.py|tests/e2e/live/fake-browser.sh|\
+                tests/ci/verify-public-export.sh|tests/ci/verify-public-sync.sh|tests/ci/test-public-sync.sh) F[public_export]=true ;;
+              esac
               case "$p" in web/*|tests/idp/*) F[web]=true ;; esac
               case "$p" in infra/*) F[infra]=true ;; esac
               case "$p" in .github/workflows/*|tests/ci/*|dist/*|infra/*) F[workflows]=true ;; esac
@@ -158,6 +187,37 @@ jobs:
           fi
           if [ "$all" = true ]; then
             for f in $FLAGS; do F[$f]=true; done
+          fi
+          # Identical tree already tested on its pull request: skip only if that run actually ran
+          # (and passed) the step that proves each block needed here. Any API error: run.
+          if [ -n "$pr_run" ]; then
+            declare -A PROOF=(
+              [rust]="e2e core (gateway + josh)"
+              [phase0]="e2e phase0 (josh assumptions)"
+              [dist]="security-image — fixable high and critical vulnerabilities"
+              [public_export]="public export — verify (private content, Rust, image, scans, public workflows)"
+              [web]="web — npm ci, types, lint, tests"
+              [workflows]="actionlint"
+              [infra]="trivy config (dist/, infra/ if present)"
+            )
+            covered=false
+            if passed_steps=$(gh api "repos/$REPO/actions/runs/$pr_run/jobs?per_page=100" \
+              --jq '.jobs[].steps[] | select(.conclusion == "success") | .name' 2>/dev/null) && [ -n "$passed_steps" ]; then
+              covered=true
+              for f in $FLAGS; do
+                # sbom is decided below; any other needed block without a proof step: run.
+                [ "$f" != sbom ] && [ "${F[$f]}" = true ] || continue
+                if [ -z "${PROOF[$f]:-}" ] || ! grep -qxF -- "${PROOF[$f]}" <<<"$passed_steps"; then
+                  covered=false
+                  echo "pull request run $pr_run did not run block $f: testing it here"
+                fi
+              done
+            fi
+            if [ "$covered" = true ]; then
+              note="identical tree already passed ci (run $pr_run) on pull request head $pr_head, every needed block included: nothing to re-run"
+              all=false
+              for f in $FLAGS; do F[$f]=false; done
+            fi
           fi
           # SBOM: release inventory, generated for main (and manual runs), not for pull requests.
           if [ "$EVENT_NAME" = pull_request ]; then F[sbom]=false; else F[sbom]=${F[dist]}; fi

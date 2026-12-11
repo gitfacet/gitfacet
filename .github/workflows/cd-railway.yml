@@ -10,6 +10,9 @@
 #   gitfacet-oss-demo; environment production; service gateway);
 # - otherwise RAILWAY_TOKEN (project token) with RAILWAY_SERVICE_ID and RAILWAY_ENVIRONMENT_ID.
 # Without either: posts a notice and succeeds without deploying.
+#
+# After a real deployment, an artifact `deployed-release-<source commit>` records which release
+# reached Railway; cd-dist skips a rebuild only when that release is the one on main.
 name: cd-railway
 
 on:
@@ -128,6 +131,7 @@ jobs:
           echo "dir=$src" >>"$GITHUB_OUTPUT"
 
       - name: Deploy dist/release to Railway
+        id: deploy
         env:
           API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
           PROJECT_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
@@ -184,3 +188,29 @@ jobs:
             --message "$msg" \
             "$DEPLOY_DIR"
           echo "::notice::Railway deployment started from dist/release: $msg"
+          echo "deployed=true" >>"$GITHUB_OUTPUT"
+
+      # Marker read by cd-dist: the release with this source commit passed cd-e2e-live (or was
+      # redeployed by hand from main) and reached Railway. Only written after a real deployment.
+      - name: Record deployed release
+        id: marker
+        if: steps.deploy.outputs.deployed == 'true'
+        env:
+          DEPLOY_DIR: ${{ steps.source.outputs.dir }}
+        run: |
+          set -euo pipefail
+          commit=$(sed -n 's/^source_commit=//p' "$DEPLOY_DIR/DIST_MANIFEST.txt" | head -n 1)
+          if ! printf '%s' "$commit" | grep -Eqx '[0-9a-f]{40}'; then
+            echo "::warning::No source commit in $DEPLOY_DIR/DIST_MANIFEST.txt: deployment not recorded (cd-dist will rebuild next time)."
+            exit 0
+          fi
+          printf 'source_commit=%s\n' "$commit" >"$RUNNER_TEMP/deployed-release.txt"
+          echo "name=deployed-release-$commit" >>"$GITHUB_OUTPUT"
+
+      - name: Upload deployed release marker
+        if: steps.marker.outputs.name != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.marker.outputs.name }}
+          path: ${{ runner.temp }}/deployed-release.txt
+          retention-days: 90

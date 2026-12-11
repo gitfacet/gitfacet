@@ -33,7 +33,9 @@ permissions:
 
 concurrency:
   group: infra-ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  # Pull requests only: a cancelled push run on main would not run again until the next infra/
+  # change (the push trigger is filtered on infra/).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Secret-free checks on a single runner: static validation, Trivy scan, dry run.
