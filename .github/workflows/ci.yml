@@ -396,6 +396,13 @@ jobs:
         run: SECURITY_IMAGE=git-acl-dist:ci bash tests/e2e/run-security.sh
       # The endurance suite (tests/e2e/run-endurance.sh, josh pack maintenance) runs in
       # cd-e2e-live on the release image, before any deployment.
+      # Load and robustness (quick profile, ~8 min): scenarios A1-I1 reproduce the defects of the
+      # Dec 11, 2026 stress test and are strict expected failures (tests/e2e/load/known-failures.tsv);
+      # the large profile runs in load.yml (manual).
+      - name: e2e load and robustness (quick profile, prebuilt image)
+        if: steps.changes.outputs.dist == 'true' || steps.changes.outputs.rust == 'true'
+        timeout-minutes: 25
+        run: LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh
 
       # --- security-image: fixable vulnerabilities and secrets in the image. ---
       - name: security-image — fixable high and critical vulnerabilities

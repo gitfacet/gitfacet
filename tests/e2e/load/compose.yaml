@@ -1,0 +1,67 @@
+# Load and robustness suite (tests/e2e/run-load.sh). Launched by load/lib.sh with:
+#   docker compose -p gitacl-load --env-file ../../phase0/versions.env --env-file versions.env
+#
+#   git client -> [client-relay] -> gateway (dist image, started by lib.sh) -> josh-proxy
+#              -> upstream-relay -> upstream (git http-backend)
+#
+# The gateway containers run the distributable image (dist/, production entrypoint) on this
+# project's network: all-in-one mode with JOSH_REMOTE=http://upstream-relay:8080, or composed
+# mode in front of josh-relay -> josh (to count what the gateway reads from josh-proxy).
+# Relays publish their port on 127.0.0.1 only, for the control API (/__relay/...).
+name: gitacl-load
+
+x-relay: &relay
+  build:
+    context: .
+    dockerfile: relay.Dockerfile
+    args:
+      ALPINE_DIGEST: ${ALPINE_DIGEST}
+      APK_PYTHON3: ${APK_PYTHON3}
+  image: ${GITACL_LOAD_PROJECT:-gitacl-load}-relay:local
+
+services:
+  # Same upstream Git server as tests/phase0 (git http-backend behind lighttpd), repository
+  # /private/depot.git protected by the svc service account.
+  upstream:
+    build:
+      context: ../../phase0/upstream
+      args:
+        ALPINE_DIGEST: ${ALPINE_DIGEST}
+        APK_GIT: ${APK_GIT}
+        APK_LIGHTTPD: ${APK_LIGHTTPD}
+    image: ${GITACL_LOAD_PROJECT:-gitacl-load}-upstream:local
+
+  # Instrumented upstream: latency, counters and write faults between josh-proxy and upstream.
+  upstream-relay:
+    <<: *relay
+    command: ["http://upstream:80", "0.0.0.0:8080"]
+    ports:
+      - "127.0.0.1::8080"
+    depends_on:
+      - upstream
+
+  # Separate hardened josh-proxy for composed-mode gateways only (same settings as
+  # tests/e2e/compose.yaml); all-in-one gateways run their own josh inside the image.
+  josh:
+    image: joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
+    environment:
+      JOSH_REMOTE: http://upstream-relay:8080
+      JOSH_HTTP_PORT: "8000"
+      GIT_CONFIG_COUNT: "3"
+      GIT_CONFIG_KEY_0: uploadpack.allowAnySHA1InWant
+      GIT_CONFIG_VALUE_0: "false"
+      GIT_CONFIG_KEY_1: uploadpack.allowReachableSHA1InWant
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: uploadpack.allowTipSHA1InWant
+      GIT_CONFIG_VALUE_2: "false"
+    depends_on:
+      - upstream-relay
+
+  # Counts requests and bytes between a composed-mode gateway and josh-proxy.
+  josh-relay:
+    <<: *relay
+    command: ["http://josh:8000", "0.0.0.0:8080"]
+    ports:
+      - "127.0.0.1::8080"
+    depends_on:
+      - josh
