@@ -29,7 +29,7 @@ The gateway keeps a **local reference repository**: a disposable bare copy of th
 ### Modified Capabilities
 
 - `controle-push`: "Write on the checked head" (conditional write on the reference head, concurrent-push rule), "Push result read back from the upstream repository" (read back from GitHub, outcome unknown), "Upstream repository refusal" (write no longer goes through josh-proxy); added "Conditional write with an explicit expected value", "Standard refusal when main moved", "Pushes queued per repository".
-- `image-deployable`: "No durable state" (the reference repository lives in the temporary folder), "Readiness check endpoint" (answers from memory), "Confined upstream token" (josh-proxy no longer receives it), "Repacking never concurrent with a push" (pushes no longer go through josh-proxy).
+- `image-deployable`: "No durable state" (the reference repository lives in the temporary folder), "Readiness check endpoint" (answers from memory; conditions kept in the added "Readiness conditions"), "Confined upstream token" (josh-proxy no longer receives it), "Repacking never concurrent with a push" (pushes no longer go through josh-proxy).
 
 ## Impact
 

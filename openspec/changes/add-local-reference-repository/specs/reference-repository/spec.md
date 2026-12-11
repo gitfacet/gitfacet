@@ -35,7 +35,7 @@ The served head SHALL switch from X to a new head X' only once X' is in the refe
 - **THEN** every read succeeds at X, none is refused with `git-acl: access rules unavailable`, and later reads are served at X'
 
 ### Requirement: Freshness check
-The gateway SHALL check the head of `main` of the upstream repository at most every `GITACL_UPSTREAM_POLL_SECS` seconds (default 1, from 1 to 60), with one check in flight at most, fetching only the missing objects. A write made outside the gateway, including a right removal, MUST take effect within the check interval plus `GITACL_RULES_FAIL_SECS` (default 5): a detected head is served at most that long after its detection, otherwise "Rules of a new head that cannot be loaded" applies.
+The gateway SHALL check the head of `main` upstream at most every `GITACL_UPSTREAM_POLL_SECS` seconds (default 1, from 1 to 60), one check in flight at most per repository, fetching only the missing objects. An outside write, including a right removal, MUST take effect within the check interval plus `GITACL_RULES_FAIL_SECS`: a detected head is served at most that long after detection, otherwise "Rules of a new head that cannot be loaded" applies.
 
 #### Scenario: right removed directly upstream
 - **GIVEN** julien reads `rh/` and an administrator removes this right directly on GitHub (emergency procedure)
