@@ -111,12 +111,19 @@ disk), December 11, 2026.
 | after, everything forced, `server/` changed (Rust builds in images not cached) | 17 tasks | 26.1 min | 48838872702 |
 | after, pull request after merging `main` (`server/`, `web/`, workflows changed) | 13 tasks, 3 cached | 25.2 min | 48838884166 |
 | after, one task at a time (profile) | 17 tasks | 29.0 min | 48843812279 |
+| after, pull request, every task run (`ci.yml` changed), image layers cached, AI reviewer | 16 tasks | 13.4 min | 48857608541 |
+| after, everything forced, image layers cached | 17 tasks | 15.9 min | 48857614134 |
+| after, nothing changed since the last run | 17 tasks cached | 1.2 min | 48860655784 |
 
 With `server/` changed, the two cores are busy all along (1.85 busy cores on average, 2,700 s of
 CPU time): the Rust release builds inside the SaaS image (about 800 s) and the export image
 (about 360 s) set the duration. When those builds come from the layer cache, the tasks add up to
-1,320 s of CPU time and the longest task (`e2e-load`) to 450 s, so a forced run lasts about
-11 to 12 min.
+1,320 s of CPU time (one at a time) and the longest task (`e2e-load`) to 450 s; run together on
+two cores they last 12 to 15 min (measured above), the job 13 to 16 min.
+
+In run 48857608541 the AI reviewer's publish step waited 5 s: the review (81 to 287 s measured by
+its author) had finished during the tasks. When the tasks come from the cache (about 1 min), the
+review sets the duration of a pull request's run: about 2 to 6 min.
 
 **Per task** (profile run 48843812279, one task at a time, image layers cached):
 
@@ -157,12 +164,13 @@ cores, memory and free disk in the job summary).
 
 ### Is a larger machine worth it?
 
-Yes, for pull requests that change `server/`. Those runs are limited by CPU (1.85 of 2 cores busy
-on average), and cargo uses every core. Estimates from the measures above:
+Yes. Every run that executes the suites is limited by CPU on two cores (1.77 to 1.85 cores busy on
+average), most of all when `server/` changes, since cargo uses every core. Estimates from the
+measures above:
 
 | machine | `server/` changed | image layers cached | price per minute | cost of a `server/` run |
 |---|---|---|---|---|
-| GitHub `ubuntu-latest`, 2 cores (now) | 25 min (measured) | ~12 min | $0.006 (above free minutes) | ~$0.15 |
+| GitHub `ubuntu-latest`, 2 cores (now) | 25 min (measured) | 13 to 16 min (measured) | $0.006 (above free minutes) | ~$0.15 |
 | Blacksmith 4 vCPU, 16 GB | ~14 min | ~9 min | $0.008 | ~$0.11 |
 | Blacksmith 8 vCPU, 32 GB | ~9 min | ~8 min | $0.016 | ~$0.14 |
 | GitHub larger runner, 8 cores | ~9 min | ~8 min | $0.022 (Team or Enterprise plan) | ~$0.20 |
