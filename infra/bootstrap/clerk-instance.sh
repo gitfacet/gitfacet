@@ -29,7 +29,10 @@
 #   CLERK_PLATFORM_API_KEY  an account-level key (ak_…), sent by curl in an Authorization header;
 #   otherwise the logged-in `clerk` command-line tool (`clerk auth login`), whose own credentials
 #   stay in the system keychain.
-#   CLERK_PLATFORM_API_URL  overrides https://api.clerk.com in both modes (tests point it at a mock).
+#   CLERK_PLATFORM_API_URL  must be unset or https://api.clerk.com: the `clerk` tool reads it too,
+#                           so any other value would receive its session token. A loopback
+#                           http://127.0.0.1:<port> or http://localhost:<port> is accepted only
+#                           with CLERK_INSTANCE_TEST_MOCK=1, which the dry run sets for its mock.
 # Other inputs: CLERK_INSTANCES_FILE (declaration, default next to this script), GH_REPOSITORY
 # (default gitfacet/gitfacet), the logged-in `gh` command-line tool. Exit 64 on bad usage.
 set -euo pipefail
@@ -62,6 +65,15 @@ die() {
   if [[ -n ${GITHUB_ACTIONS:-} ]]; then echo "::error title=Clerk instance $env_name::$*"; else log "ERROR: $*"; fi
   exit 1
 }
+
+# Checked before any request and before the `clerk` tool ever runs (it reads the same variable).
+if [[ $api_base != https://api.clerk.com ]]; then
+  if [[ ${CLERK_INSTANCE_TEST_MOCK:-} == 1 && $api_base =~ ^http://(127\.0\.0\.1|localhost):[0-9]{1,5}$ ]]; then
+    log "test mode: Clerk Platform API at $api_base (CLERK_INSTANCE_TEST_MOCK=1)"
+  else
+    die "CLERK_PLATFORM_API_URL is set to '$api_base': only https://api.clerk.com is accepted (a loopback mock only with CLERK_INSTANCE_TEST_MOCK=1). Unset it (unset CLERK_PLATFORM_API_URL), then re-run"
+  fi
+fi
 
 tmp=$(mktemp -d)
 chmod 700 "$tmp"
@@ -109,7 +121,11 @@ elif ! command -v clerk >/dev/null 2>&1; then
 fi
 status=''
 clerk_api() {
-  local method=$1 path=$2 data=${3:-}
+  local method=$1 path=$2 data=${3:-} f
+  # No request at all, keys or not, may name an application this project does not own.
+  for f in "${forbidden_ids[@]}"; do
+    [[ $path != *"$f"* ]] || die "refusing to send $method ${path%%\?*}: $f is not managed by this project"
+  done
   : >"$tmp/body"
   if [[ $mode == key ]]; then
     local args=(-sS --max-time 60 -o "$tmp/body" -w '%{http_code}' -X "$method" -H @"$tmp/auth" -H 'Accept: application/json')
@@ -148,6 +164,11 @@ lookup_app() {
   clerk_api GET '/platform/applications?include_secret_keys=false&limit=500'
   expect 200 -- "listing the Clerk applications"
   local matches
+  # One page holds at most 500 applications: a full page could hide the declared one, which would
+  # then be created twice.
+  if (($(jq '(if type == "array" then . else .data end) | length' "$tmp/body") >= 500)); then
+    die "the Clerk workspace lists 500 applications or more; this script reads one page of 500 and could miss \"$app_name\". Delete unused applications, or add pagination, then re-run"
+  fi
   matches=$(jq -c --arg n "$app_name" '[(if type == "array" then . else .data end)[] | select(.name == $n) | .application_id]' "$tmp/body")
   : >"$tmp/body"
   case $(jq length <<<"$matches") in
@@ -163,9 +184,16 @@ lookup_app() {
 
 # Reads the application (secret keys only when $1 == true) into $tmp/app.json.
 read_app() {
+  # clerk_api refuses any path naming a forbidden id, so a created or adopted id is covered too.
   clerk_api GET "/platform/applications/$app_id?include_secret_keys=$1"
   expect 200 -- "reading the Clerk application $app_name ($app_id)"
   mv "$tmp/body" "$tmp/app.json"
+  # A recognisable answer only: without it, a missing instance could not be told from a changed
+  # format, and apply would try to create one.
+  jq -e --arg id "$app_id" '.application_id == $id and (.instances | type == "array")
+    and all(.instances[]; (.instance_id | type == "string") and (.environment_type | type == "string"))' \
+    "$tmp/app.json" >/dev/null ||
+    die "Clerk's answer for $app_name ($app_id) has no recognisable \"instances\" list; nothing was changed. Check the Platform API's answer format before re-running"
 }
 
 # Fills inst_id, inst_pk (and, from an app read with secrets, inst_sk) for the declared type.
@@ -429,7 +457,6 @@ do_apply() {
   desired_values
   validate
   log "Clerk: $instance_type instance $inst_id validated (issuer $want_issuer)"
-  if [[ -n ${GITHUB_ACTIONS:-} ]]; then echo "::add-mask::$inst_sk"; fi
   local g fresh=$((created || rewrite_secrets))
   for g in "${gh_envs[@]}"; do plan_env "$g" "$fresh"; done
   if ((${#changes[@]} == 0)); then

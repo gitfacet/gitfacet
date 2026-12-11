@@ -29,6 +29,11 @@ Starts four HTTP servers on free ports on 127.0.0.1:
   dns_check_status (e.g. 409), complete_after_reads (status reads before DNS and certificates are
   complete, counted after the first dns_check; default 1), mail_status (default "complete").
   Calls are logged with their query string and request body; responses are never logged.
+  create_id makes the next application creation return (and store) that id;
+  app_without_instances drops "instances" from an application read.
+- Clerk Backend API GET /v1/domains, answered for the instance of the secret key in the bearer:
+  a key of <dir>/platform.json, or one mapped to a front-end URL in <dir>/clerk_backend_keys.json
+  ({"<secret key>": "https://<front-end host>"}); any other key gets 401. The key is never logged.
 - Egress sink: a proxy for HTTPS_PROXY/HTTP_PROXY that records and refuses every request, so a
   test can prove that no call left for a real service (GoDaddy, Railway…).
 
@@ -657,6 +662,23 @@ def platform_new_app(name, domain, env_types, flags):
     return app
 
 
+def backend_frontend_url(secret_key):
+    """Front-end URL of the instance a secret key belongs to, or None."""
+    mapped = platform_load("clerk_backend_keys.json", {})
+    if secret_key in mapped:
+        return mapped[secret_key]
+    for app in platform_load("platform.json", {"apps": []})["apps"]:
+        for i in app["instances"]:
+            if i.get("secret_key") == secret_key:
+                if i["environment_type"] == "production":
+                    d = next((d for d in app["domains"] if d["instance"]["id"] == i["instance_id"]), None)
+                    return d and d["frontend_api_url"]
+                import base64
+                b64 = i["publishable_key"].split("_", 2)[2]
+                return "https://" + base64.b64decode(b64 + "=" * (-len(b64) % 4)).decode().rstrip("$")
+    return None
+
+
 def platform_route(method, path, query, body):
     state = platform_load("platform.json", {"apps": []})
     flags = platform_load("platform_flags.json", {})
@@ -672,6 +694,8 @@ def platform_route(method, path, query, body):
             if not b.get("name"):
                 return 422, {"errors": [{"code": "form_param_missing", "message": "name"}]}
             app = platform_new_app(b["name"], b.get("domain"), b.get("environment_types") or ["development"], flags)
+            if flags.get("create_id"):
+                app["application_id"] = flags["create_id"]
             state["apps"].append(app)
             platform_save(state)
             return 200, platform_app_view(app, True)
@@ -684,7 +708,10 @@ def platform_route(method, path, query, body):
         return err404
     sub = m.group(2) or ""
     if sub == "" and method == "GET":
-        return 200, platform_app_view(app, secrets)
+        view = platform_app_view(app, secrets)
+        if flags.get("app_without_instances"):
+            del view["instances"]
+        return 200, view
     if sub == "/instances" and method == "POST":
         if flags.get("instance_status"):
             return flags["instance_status"], {"errors": [{"code": "payment_required", "message": "Your current plan does not allow this"}]}
@@ -744,6 +771,14 @@ class Clerk(Base):
         log_call({"service": "clerk", "method": method, "path": path})
         if not self.authorized():
             return None
+        if method == "GET" and path == "/v1/domains":
+            with LOCK:
+                url = backend_frontend_url(self.headers.get("Authorization", "")[len("Bearer "):])
+            if url is None:
+                return self.reply(401, {"errors": [{"code": "authentication_invalid", "message": "invalid secret key"}]})
+            host = url.split("://", 1)[1]
+            return self.reply(200, {"data": [{"object": "domain", "id": "dmn_backend", "name": host.removeprefix("clerk."),
+                                               "is_satellite": False, "frontend_api_url": url}], "total_count": 1})
         m = re.match(r"^/v1/oauth_applications/([^/]+)$", path)
         with LOCK:
             if m:
