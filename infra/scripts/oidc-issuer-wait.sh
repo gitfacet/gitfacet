@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# oidc-issuer-wait.sh <issuer> [<seconds>]
+# Waits until <issuer>/.well-known/openid-configuration answers 200 with a JSON document whose
+# "issuer" equals <issuer> and whose "jwks_uri" answers 200 too. That is what the SaaS gateway
+# needs before its /ready endpoint (the Railway health check) can succeed.
+# Default wait: 300 seconds, polled every OIDC_WAIT_INTERVAL seconds (default 15).
+# Exit 0 when ready, 1 on timeout (with resume instructions), 64 on bad usage.
+# Reads no secret and sends no credential.
+set -euo pipefail
+if (($# < 1 || $# > 2)) || [[ -z $1 ]]; then
+  echo "usage: oidc-issuer-wait.sh <issuer> [<seconds>]" >&2
+  exit 64
+fi
+issuer=${1%/}
+timeout_s=${2:-300}
+interval=${OIDC_WAIT_INTERVAL:-15}
+[[ $timeout_s =~ ^[0-9]+$ && $interval =~ ^[1-9][0-9]*$ ]] || {
+  echo "oidc-issuer-wait: <seconds> and OIDC_WAIT_INTERVAL must be whole numbers" >&2
+  exit 64
+}
+# The gateway only talks to an https issuer; plain http is accepted for local tests only.
+if [[ $issuer != https://* && ${OIDC_WAIT_ALLOW_HTTP:-0} != 1 ]]; then
+  echo "oidc-issuer-wait: the issuer must be an https URL: $issuer" >&2
+  exit 64
+fi
+url=$issuer/.well-known/openid-configuration
+curl_opts=(-sS --max-time 10 --proto '=https,http')
+
+attempt() {
+  local body advertised jwks code
+  body=$(curl "${curl_opts[@]}" -f "$url" 2>&1) || { echo "  discovery: ${body:-no answer}"; return 1; }
+  advertised=$(jq -r '.issuer // empty' <<<"$body" 2>/dev/null) || { echo "  discovery: not JSON"; return 1; }
+  if [[ ${advertised%/} != "$issuer" ]]; then
+    echo "  discovery: advertises issuer '${advertised:0:200}', expected '$issuer'"
+    return 1
+  fi
+  jwks=$(jq -r '.jwks_uri // empty' <<<"$body")
+  [[ -n $jwks ]] || { echo "  discovery: no jwks_uri"; return 1; }
+  code=$(curl "${curl_opts[@]}" -o /dev/null -w '%{http_code}' "$jwks" 2>/dev/null) || code=000
+  [[ $code == 200 ]] || { echo "  signing keys ($jwks): HTTP $code"; return 1; }
+}
+
+deadline=$(($(date +%s) + timeout_s))
+n=0
+while :; do
+  n=$((n + 1))
+  echo "oidc-issuer-wait: attempt $n on $url"
+  if attempt; then
+    echo "oidc-issuer-wait: OK ($issuer)"
+    exit 0
+  fi
+  if (($(date +%s) + interval > deadline)); then
+    break
+  fi
+  sleep "$interval"
+done
+
+resume="gh run rerun <run id> --failed"
+if [[ -n ${GITHUB_RUN_ID:-} && -n ${GITHUB_REPOSITORY:-} ]]; then
+  resume="gh run rerun $GITHUB_RUN_ID --failed --repo $GITHUB_REPOSITORY"
+fi
+msg="The OIDC issuer $issuer did not answer within ${timeout_s}s, so the gateway was NOT deployed (its /ready health check needs the issuer). \
+The Clerk DNS records are in place. Wait until Clerk has verified the domain and issued its certificate \
+(Clerk dashboard, Domains page; or 'clerk deploy status --wait'), check that $url answers, then resume with: $resume"
+if [[ -n ${GITHUB_ACTIONS:-} ]]; then
+  echo "::error title=OIDC issuer not ready::$msg"
+else
+  echo "oidc-issuer-wait: $msg" >&2
+fi
+exit 1

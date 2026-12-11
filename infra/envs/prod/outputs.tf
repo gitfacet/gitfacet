@@ -15,5 +15,5 @@ output "gfct_client_id" {
 }
 
 output "dns_records" {
-  value = module.dns.record_ids
+  value = merge(module.dns.record_ids, module.dns_clerk.record_ids)
 }
