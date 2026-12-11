@@ -338,8 +338,8 @@ mkdir -p "$fake_bin"
 cat >"$fake_bin/gh" <<'FAKEGH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${FAKE_GH_LOG:?}"
-[[ ${FAKE_GH_FAIL:-0} != 1 ]] || exit 1
-if [[ $1 == api && -n ${FAKE_GH_HEAD:-} ]]; then echo "$FAKE_GH_HEAD"; exit 0; fi
+if [[ ${FAKE_GH_FAIL:-0} == 1 ]]; then echo "gh: fake API failure (HTTP 502)" >&2; exit 1; fi
+if [[ $1 == api && -n ${FAKE_GH_JSON:-} ]]; then cat "$FAKE_GH_JSON"; exit 0; fi
 if [[ $1 == secret ]]; then cat >/dev/null; fi
 exit 0
 FAKEGH
@@ -383,23 +383,67 @@ check "clerk-dns-records-check.sh: a complete value accepted" \
   env CLERK_DNS_RECORDS='{"c":{"name":"clerk.staging","type":"CNAME","data":"frontend-api.clerk.services"}}' \
   bash "$clerk_dns_check"
 
-# Production only ships the current head of main (assert-main-head.sh, fake gh answering the head).
-head_check() { # <head answered by gh, or "fail"> <sha to deploy>: exit code of assert-main-head.sh
-  local rc=0
-  if [[ $1 == fail ]]; then
-    PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log FAKE_GH_FAIL=1 GITHUB_REPOSITORY=o/r \
-      bash "$root/infra/scripts/assert-main-head.sh" "$2" >/dev/null 2>&1 || rc=$?
-  else
-    PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log FAKE_GH_HEAD=$1 GITHUB_REPOSITORY=o/r \
-      bash "$root/infra/scripts/assert-main-head.sh" "$2" >/dev/null 2>&1 || rc=$?
-  fi
+# Production only ships the current head of main, dist release commits aside (assert-main-head.sh,
+# fake gh answering the compare API with a fixture).
+sha_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+compare_fixture() { # <status> <commit spec…>: compare API answer; spec = kind:file[,file…]
+  local status=$1 commits='[]' files='[]' spec kind f n=0 ahead=0 behind=0
+  shift
+  for spec in "$@"; do
+    kind=${spec%%:*} n=$((n + 1))
+    case $kind in
+      dist) commits=$(jq -c --arg s "$(printf 'c%039d' "$n")" '. + [{sha: $s, author: {login: "github-actions[bot]"},
+        commit: {author: {name: "github-actions[bot]"}, message: "chore(dist): publish dist/release from 1234567 [skip ci]"},
+        parents: [{sha: "p"}]}]' <<<"$commits") ;;
+      human) commits=$(jq -c --arg s "$(printf 'c%039d' "$n")" '. + [{sha: $s, author: {login: "someone"},
+        commit: {author: {name: "Someone"}, message: "feat: change"}, parents: [{sha: "p"}]}]' <<<"$commits") ;;
+    esac
+    for f in ${spec#*:}; do files=$(jq -c --arg f "$f" '. + [{filename: $f, status: "modified"}]' <<<"$files"); done
+  done
+  case $status in ahead) ahead=$n ;; behind) behind=2 ;; diverged) ahead=$n behind=1 ;; esac
+  jq -n --arg st "$status" --argjson a "$ahead" --argjson b "$behind" --argjson c "$commits" --argjson f "$files" \
+    '{status: $st, ahead_by: $a, behind_by: $b, total_commits: $a, commits: $c, files: $f}' >"$work/compare.json"
+}
+head_check() { # [fail]: exit code of assert-main-head.sh against $work/compare.json; stderr in $work/head.err
+  local rc=0 fail=0
+  [[ ${1:-} == fail ]] && fail=1
+  PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log FAKE_GH_FAIL=$fail FAKE_GH_JSON=$work/compare.json \
+    GITHUB_REPOSITORY=o/r bash "$root/infra/scripts/assert-main-head.sh" "$sha_a" >/dev/null 2>"$work/head.err" || rc=$?
   echo "$rc"
 }
-sha_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa sha_b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-check "assert-main-head.sh: commit equal to the head of main accepted" test "$(head_check "$sha_a" "$sha_a")" = 0
-check "assert-main-head.sh: older commit (head moved) refused" test "$(head_check "$sha_b" "$sha_a")" = 1
-check "assert-main-head.sh: unreadable head refused" test "$(head_check fail "$sha_a")" = 1
-check "assert-main-head.sh: malformed answer refused" test "$(head_check "<html>" "$sha_a")" = 1
+compare_fixture identical
+check "assert-main-head.sh: commit equal to the head of main accepted" test "$(head_check)" = 0
+compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt dist/release/DIST_SHA256SUMS"
+check "assert-main-head.sh: main ahead by one bot dist commit touching only dist/release/ accepted" test "$(head_check)" = 0
+compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt" "dist:dist/release/DIST_SHA256SUMS"
+check "assert-main-head.sh: main ahead by two bot dist commits accepted" test "$(head_check)" = 0
+compare_fixture ahead "human:web/app.ts"
+check "assert-main-head.sh: main ahead by a normal commit refused" test "$(head_check)" = 1
+compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt" "human:web/app.ts"
+check "assert-main-head.sh: a bot dist commit followed by a normal commit refused" test "$(head_check)" = 1
+compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt .github/workflows/cd-saas.yml"
+check "assert-main-head.sh: bot name and subject but a file outside dist/release/ refused" test "$(head_check)" = 1
+compare_fixture ahead "dist:dist/release-other/x"
+check "assert-main-head.sh: a path that only starts like dist/release refused" test "$(head_check)" = 1
+compare_fixture behind
+check "assert-main-head.sh: main behind the commit refused" test "$(head_check)" = 1
+compare_fixture diverged "dist:dist/release/DIST_MANIFEST.txt"
+check "assert-main-head.sh: main diverged from the commit refused" test "$(head_check)" = 1
+compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt"
+jq '.ahead_by = 2' "$work/compare.json" >"$work/compare.tmp" && mv "$work/compare.tmp" "$work/compare.json"
+check "assert-main-head.sh: commit list shorter than ahead_by (truncated) refused" test "$(head_check)" = 1
+compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt"
+jq '.files = [range(300) | {filename: "dist/release/f\(.)", status: "modified"}]' "$work/compare.json" >"$work/compare.tmp" &&
+  mv "$work/compare.tmp" "$work/compare.json"
+check "assert-main-head.sh: 300 files listed (possibly truncated) refused" test "$(head_check)" = 1
+compare_fixture ahead "dist:dist/release/DIST_MANIFEST.txt"
+jq '.files[0] += {status: "renamed", previous_filename: "infra/x.tf"}' "$work/compare.json" >"$work/compare.tmp" &&
+  mv "$work/compare.tmp" "$work/compare.json"
+check "assert-main-head.sh: a file renamed into dist/release/ from elsewhere refused" test "$(head_check)" = 1
+printf '<html>' >"$work/compare.json"
+check "assert-main-head.sh: malformed answer refused" test "$(head_check)" = 1
+head_api_error_visible() { [[ $(head_check fail) == 1 ]] && grep -Fq 'fake API failure (HTTP 502)' "$work/head.err"; }
+check "assert-main-head.sh: API error refused, gh's error message kept" head_api_error_visible
 workflows_pinned() {
   local f
   for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml"; do
