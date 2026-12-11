@@ -268,6 +268,7 @@ jobs:
       E2E_ORG_IDS: ${{ needs.deploy-staging.outputs.e2e_org_ids }}
       GATEWAY_URL: https://git-staging.gitfacet.com
       WEB_URL: https://staging.gitfacet.com
+      OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
       SAAS_TENANTS_REQUIRED: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -280,7 +281,7 @@ jobs:
           bash infra/scripts/railway-domain-status.sh gitfacet-saas staging gateway git-staging.gitfacet.com --wait 1800
           bash infra/scripts/railway-domain-status.sh gitfacet-saas staging web staging.gitfacet.com --wait 1800
       - name: Gateway smoke check
-        run: bash tests/e2e/smoke-deployed.sh "$GATEWAY_URL" https://glorious-leech-9328.clerk.accounts.dev
+        run: bash tests/e2e/smoke-deployed.sh "$GATEWAY_URL" "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}"
       - name: Web app smoke check
         run: |
           set -euo pipefail
