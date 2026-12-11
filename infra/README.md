@@ -195,32 +195,49 @@ The gateway's Railway health check is `/ready`, which answers 200 only once the 
 the OIDC issuer's discovery document and signing keys. The issuer
 (`https://clerk.staging.gitfacet.com`, `https://clerk.gitfacet.com` in production) only exists
 once its Clerk DNS records are in place **and** Clerk has verified the domain and issued its
-certificate. So in each root the Clerk records live in their own module instance, `dns_clerk`, that
-depends on nothing from Railway, and `module.railway` depends on it. `deploy-staging` (and
-`deploy-production`) then:
+certificates. So in each root the Clerk records live in their own module instance, `dns_clerk`,
+that depends on nothing from Railway, and `module.railway` depends on it.
 
-0. `infra/scripts/clerk-dns-records-check.sh`: fails at once when the repository variable
-   `CLERK_DNS_RECORDS` is empty, `{}` or incomplete (otherwise step 1 would create nothing and
-   step 2 would fail five minutes later);
-1. `tofu apply -target=module.dns_clerk`: creates only the Clerk records (no Railway change, no
-   image recorded in the state);
-2. `infra/scripts/oidc-issuer-wait.sh <issuer> 300`: waits at most 5 minutes for
-   `<issuer>/.well-known/openid-configuration` (matching `issuer`, reachable `jwks_uri`);
-3. the full `tofu apply`, which deploys web, then the gateway, then the Railway DNS records.
+**Order for a new environment.** Every step is a command, run from a terminal or by the pipeline.
 
-If the issuer does not answer in time, the job stops at step 2 with an error naming the command
-to resume. Nothing was deployed on Railway, so `rollback-staging` does not run, and the images
-stay in the registry. Once the discovery URL answers, run
-`gh run rerun <run id> --failed`: only the failed job and the jobs after it run again, `build` is
-not repeated, and step 1 is a no-op.
+1. `bash infra/bootstrap/clerk-instance.sh apply <env>` (from a machine where `clerk auth login`
+   and `gh auth login` were run): creates the Clerk application and its production instance on
+   the declared domain if they do not exist yet, checks what Clerk returned, then publishes
+   `CLERK_SECRET_KEY`, `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `OIDC_ISSUER` and
+   `CLERK_DNS_RECORDS` to the GitHub environments of `infra/bootstrap/clerk-instances.json`.
+   Run `check <env>` first to see what it would do (exit 0 in sync, 2 would change).
+2. The pipeline creates the DNS records: `deploy-staging` (or `deploy-production`) runs
+   `infra/scripts/clerk-dns-records-check.sh` (fails at once if `CLERK_DNS_RECORDS` is unusable),
+   then `tofu apply -target=module.dns_clerk` (only the Clerk records, no Railway change), then
+   waits at most 15 minutes for the issuer (`infra/scripts/oidc-issuer-wait.sh <issuer> 900 <env>`).
+3. While the pipeline waits: `bash infra/bootstrap/clerk-instance.sh verify <env>` asks Clerk to
+   check the new records and waits until DNS and certificates are complete (a pending mail check
+   is only a warning; it stops after `CLERK_VERIFY_TIMEOUT`, 900 s by default, and says how to
+   resume).
+4. The pipeline continues: once the issuer answers, the full `tofu apply` deploys web, then the
+   gateway, then the Railway DNS records.
 
-Clerk domain verification: Clerk checks the DNS records of a production instance itself once they
-exist, then issues the certificate. To follow or hurry it: the Clerk dashboard (Domains page of the
-instance, which shows each record's status), `clerk deploy status --wait` (read-only status of DNS,
-SSL and email DNS, retried until verified), or the Platform API
-`POST /platform/applications/{applicationID}/domains/{domain}/dns_check` ("Trigger DNS check",
-listed by `clerk api ls --platform`). The Backend API reachable with `CLERK_SECRET_KEY` has no
-such endpoint.
+If the issuer does not answer in time, the job stops at step 2 with an error naming
+`clerk-instance.sh verify <env>`. Nothing was deployed on Railway, so `rollback-staging` does not
+run, and the images stay in the registry. Run `verify`, then `gh run rerun <run id> --failed`:
+only the failed job and the jobs after it run again, `build` is not repeated, and the targeted
+apply is a no-op.
+
+**What the bootstrap script guarantees.** It never deletes an application or an instance, never
+changes a domain and never rotates a key: when Clerk differs from the declaration it stops and
+says how. A second `apply` sends no write. Secret keys are requested only for the application
+being converged, never printed, and reach `gh secret set` on standard input. Secrets cannot be
+read back from GitHub, so `apply` writes them when missing or newly created, or with
+`--rewrite-secrets`. Credentials: the logged-in `clerk` tool, or `CLERK_PLATFORM_API_KEY` (an
+account-level `ak_` key). The `staging-plan` and `production-plan` environments receive the same
+values, so pull request plans (`infra-ci`) use the right instance.
+
+**Next step, parked: applications managed by OpenTofu.** Clerk's account-level Platform API can
+create applications, production instances and domains, so a `clerk_app` resource in a provider
+could replace this script. It is parked until Clerk offers an account-level key that can be
+limited to some applications: today an `ak_` key acts on every application of the workspace,
+including ones this project must not touch, and it would sit in CI. Until then the bootstrap
+runs from a logged-in machine.
 
 ### Smoke check (always) and two-tenant E2E (`STAGING_E2E_ENABLED`)
 
