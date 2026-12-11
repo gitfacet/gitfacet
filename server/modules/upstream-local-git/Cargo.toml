@@ -11,7 +11,7 @@ name = "gitacl_upstream_local_git"
 [dependencies]
 gitacl-core = { path = "../../crates/core", version = "0.1.0" }
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }
