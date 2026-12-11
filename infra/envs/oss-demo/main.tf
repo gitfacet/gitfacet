@@ -63,7 +63,7 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  records = {
+  records = merge({
     gateway-route = {
       name = railway_custom_domain.gateway.host_label == "" ? "@" : railway_custom_domain.gateway.host_label
       type = "CNAME"
@@ -74,7 +74,7 @@ module "dns" {
       type = "TXT"
       data = railway_custom_domain.gateway.verification_record_value
     }
-  }
+  }, var.clerk_dns_records)
 }
 
 # Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy

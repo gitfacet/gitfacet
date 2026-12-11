@@ -271,6 +271,32 @@ prod_dns_only_contract() {
     grep -Fq 'proxied = false' "$root/infra/envs/prod/variables.tf"
 }
 check "prod: Railway and Clerk records remain DNS only" prod_dns_only_contract
+staging_oidc_issuer_is_dedicated() {
+  python3 - "$root/infra/envs/staging/variables.tf" <<'PY2'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'variable "oidc_issuer" \{.*?default\s*=\s*"([^"]*)"', text, re.S)
+sys.exit(0 if m and m.group(1) == "https://clerk.staging.gitfacet.com" else 1)
+PY2
+}
+check "staging: default oidc_issuer = https://clerk.staging.gitfacet.com" staging_oidc_issuer_is_dedicated
+clerk_dns_merge_everywhere() {
+  for r in staging prod oss-demo; do
+    grep -Fq 'var.clerk_dns_records' "$root/infra/envs/$r/main.tf" || return 1
+    grep -Fq 'proxied = false' "$root/infra/envs/$r/variables.tf" || return 1
+  done
+}
+check "staging, prod, oss-demo: merge var.clerk_dns_records (DNS only)" clerk_dns_merge_everywhere
+# shellcheck disable=SC2016 # variables are evaluated inside the subshell
+tofu_env_maps_clerk_vars() {
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" OIDC_ISSUER="https://clerk.staging.gitfacet.com" \
+    CLERK_DNS_RECORDS='{"c":{"name":"clerk","type":"CNAME","data":"x"}}' bash -c '
+      source "$1"
+      [[ "$TF_VAR_oidc_issuer" == "https://clerk.staging.gitfacet.com" ]] &&
+        jq -e ".c.name == \"clerk\"" <<<"$TF_VAR_clerk_dns_records" >/dev/null
+    ' _ "$root/infra/scripts/tofu-env.sh"
+}
+check "tofu-env.sh: maps OIDC_ISSUER and CLERK_DNS_RECORDS" tofu_env_maps_clerk_vars
 
 # ---------------------------------------------------------------- 10. Cloudflare invariants
 echo "== 10. workflows and scripts: Cloudflare only, no GoDaddy left"

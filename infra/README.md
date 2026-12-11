@@ -63,6 +63,8 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `RAILWAY_API_TOKEN` | `TF_VAR_railway_token` (both Railway providers); `PG_CONN_STR` via bootstrap |
 | `CLERK_SECRET_KEY` | `CLERK_API_KEY` (Clerk provider) and `TF_VAR_clerk_secret_key` |
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `TF_VAR_clerk_publishable_key` |
+| `CLERK_DNS_RECORDS` (env variable) / `DEMO_CLERK_DNS_RECORDS` | `TF_VAR_clerk_dns_records` |
+| `OIDC_ISSUER` (env variable) / `DEMO_OIDC_ISSUER` | `TF_VAR_oidc_issuer` |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
@@ -71,8 +73,9 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 
 Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature switch),
 `GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
-demo, decision D5), `DEMO_OIDC_ORG_ID` or `DEMO_ORG_DOMAIN` (demo organization restriction,
-mandatory since SEC-02 hardening).
+demo, decision D5), `DEMO_OIDC_ORG_ID` or `DEMO_ORG_DOMAIN` (optional IdP defense-in-depth
+restriction; `.org/users.yaml` is the strict allowlist), `DEMO_OIDC_ISSUER`, and
+`DEMO_CLERK_DNS_RECORDS`.
 
 The Railway token is never exported as `RAILWAY_TOKEN`: the Railway CLI would interpret that name
 as a project-scoped token.
@@ -88,8 +91,11 @@ redirects.
 | `gitfacet.com` | Unified Next.js web application (`web/`) | Railway CNAME on `@`, DNS only, with CNAME flattening | `envs/prod` |
 | `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/prod` (`modules/site-edge`) |
 | `git.gitfacet.com` | SaaS gateway | Railway CNAME, DNS only | `envs/prod` |
+| `clerk.gitfacet.com` (+ 4 Clerk CNAMEs) | Production Clerk instance | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/prod` |
 | `demo.gitfacet.com` | Open source demo | CNAME, DNS only | `envs/oss-demo` |
+| `clerk.demo.gitfacet.com` (+ 4 Clerk CNAMEs) | Optional dedicated Clerk Production instance for demo | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/oss-demo` |
 | `staging.gitfacet.com`, `git-staging.gitfacet.com` | Pre-production | CNAME, DNS only | `envs/staging` |
+| `clerk.staging.gitfacet.com` (+ 4 Clerk CNAMEs) | Dedicated Staging Clerk Production instance | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/staging` |
 
 - **CNAME flattening.** Cloudflare accepts a CNAME on the zone apex `@` and answers it with the
   target's addresses, so the apex can point at another name like any subdomain.

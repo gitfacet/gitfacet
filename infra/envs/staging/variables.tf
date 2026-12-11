@@ -52,9 +52,25 @@ variable "manage_github" {
 }
 
 variable "oidc_issuer" {
-  description = "OIDC issuer (test Clerk instance, shared with the demo)."
+  description = "OIDC issuer (dedicated GitFacet Staging Clerk Production instance)."
   type        = string
-  default     = "https://glorious-leech-9328.clerk.accounts.dev"
+  default     = "https://clerk.staging.gitfacet.com"
+}
+
+variable "clerk_dns_records" {
+  description = "The five CNAMEs of the staging Clerk instance, copied once from the Clerk dashboard. Clerk requires them DNS only (proxied = false)."
+  type = map(object({
+    name    = string
+    type    = string
+    data    = string
+    ttl     = optional(number, 1)
+    proxied = optional(bool, false)
+  }))
+  default = {}
+  validation {
+    condition     = alltrue([for r in values(var.clerk_dns_records) : !r.proxied])
+    error_message = "Clerk records must stay DNS only (proxied = false)."
+  }
 }
 
 variable "web_domain" {

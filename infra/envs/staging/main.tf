@@ -60,7 +60,7 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  records = module.railway.dns_records
+  records = merge(module.railway.dns_records, var.clerk_dns_records)
 }
 
 # Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy
