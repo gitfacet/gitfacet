@@ -46,3 +46,11 @@ output "internal_api_secret" {
   value       = random_password.internal_api_secret.result
   sensitive   = true
 }
+
+output "variable_names" {
+  description = "Names (never values) of the variables each service receives, for infra/tests/service-env.py."
+  value = {
+    web     = sort(concat(keys(local.web_variables), nonsensitive(keys(local.web_secret_variables)), keys(local.web_variable_references)))
+    gateway = sort(concat(keys(local.gateway_variables), nonsensitive(keys(local.gateway_secret_variables))))
+  }
+}

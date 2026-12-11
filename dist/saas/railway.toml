@@ -1,7 +1,8 @@
 # Railway `gateway` service for GitFacet SaaS (see README.md alongside this file):
 # multi-tenant gitfacet-saas gateway, built from the repository root.
 #
-# Topology: `gateway` (this file) + `web` (web/railway.toml) + Railway-managed Postgres.
+# Topology: `gateway` (this file) + `web` (image from web/Dockerfile, deployed by OpenTofu,
+# infra/modules/railway) + Railway-managed Postgres.
 # A Railway volume must be mounted at /cache/josh; `gateway` stays at ONE instance
 # (a Railway volume cannot be shared across instances).
 # SaaS continuous deployment workflows are tracked under issue #13.

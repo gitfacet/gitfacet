@@ -10,14 +10,16 @@ export default clerkMiddleware(async (auth, req) => {
   if (!isPublic(req)) await auth.protect();
 });
 
-// Excluded from Clerk middleware, each with its own authentication:
+// The middleware runs on every path except:
+// - _next/: Next.js internals (static chunks, image optimizer); no route can start with "_".
+// - the files that exist under public/ (none today), each listed exactly (a folder prefix such
+//   as "logos/" would also skip a workspace whose slug is "logos"); proxy-matcher.test.ts checks
+//   this list against public/;
 // - api/internal: shared secret with the gateway (INTERNAL_API_SECRET);
 // - api/github/webhook: GitHub HMAC signature;
 // - api/health: public, Railway and gateway health check.
-// Static assets and _next are excluded as well.
+// Never exclude by file extension: reader URLs (/<workspace>/gh/<owner>/<repo>/read/<path>) and
+// repository names (next.js) end in ".js", ".png", ".csv"... and must go through Clerk.
 export const config = {
-  matcher: [
-    "/((?!_next|api/internal|api/github/webhook|api/health|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
-    "/(api(?!/internal|/github/webhook|/health)|trpc)(.*)",
-  ],
+  matcher: ["/((?!_next/|api/internal(?:/|$)|api/github/webhook(?:/|$)|api/health(?:/|$)).*)"],
 };

@@ -22,3 +22,8 @@ output "web_domain" {
   description = "Railway custom domain of the web service (CNAME target, _railway-verify name and value), published on the apex by envs/apex-bridge."
   value       = module.railway.web_domain
 }
+
+output "variable_names" {
+  description = "Names of the variables each Railway service receives (no values)."
+  value       = module.railway.variable_names
+}
