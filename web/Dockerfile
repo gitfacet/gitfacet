@@ -30,6 +30,8 @@ ENV NODE_ENV=production \
     PORT=3000
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/.next/static ./.next/static
+# Standalone output leaves public/ out: without it, /logos/* falls through to the app.
+COPY --from=build --chown=node:node /app/public ./public
 COPY --from=build --chown=node:node /app/db ./db
 # The migration runner only uses pg, already present in .next/standalone/node_modules (traced by server.js).
 USER node
