@@ -5,10 +5,9 @@
 A1	upstream-ops-per-noop,noop-latency	https://github.com/gitfacet/gitfacet/issues/78
 B1	reads-serialized,upstream-ops-scale-with-clients	https://github.com/gitfacet/gitfacet/issues/79
 C1	push-bytes,push-slow	https://github.com/gitfacet/gitfacet/issues/80
-D1	ready-slow,refusal-slow,reads-slow-under-push-load	https://github.com/gitfacet/gitfacet/issues/81
+D1	reads-slow-under-push-load	https://github.com/gitfacet/gitfacet/issues/81
 E1	concurrent-push-refused	https://github.com/gitfacet/gitfacet/issues/82
 F1	refused-but-written	https://github.com/gitfacet/gitfacet/issues/83
 F2	refused-but-written	https://github.com/gitfacet/gitfacet/issues/83
-G1	inflight-failed-on-shutdown	https://github.com/gitfacet/gitfacet/issues/84
 H1	silent-push	https://github.com/gitfacet/gitfacet/issues/85
 I1	rules-unavailable-under-load	https://github.com/gitfacet/gitfacet/issues/86

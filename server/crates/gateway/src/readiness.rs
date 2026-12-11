@@ -1,0 +1,356 @@
+//! `/ready` answered from memory (#81).
+//!
+//! The readiness check used to read the branch tip through josh-proxy while holding a lock, so
+//! under push saturation it waited behind josh-proxy's queue and stayed silent for minutes.
+//! Now the network checks (identity provider, tenant resolver, josh lease and hardening, tip,
+//! rules at the tip) run in a background **refresh**, one at a time, and the probe answers from
+//! the last refresh and from what requests observed:
+//!
+//! - josh-proxy hardened and usable: checked on every probe, locally (no network);
+//! - last refresh successful, and a successful read of the tip (by the refresh or by a request)
+//!   less than [`READY_MAX_AGE`] ago;
+//! - rules at the tip last seen by requests not known to be invalid (in-memory rules cache).
+//!
+//! A probe never performs a network call. It starts a refresh when the last one is older than
+//! [`READY_TTL`], failed, or describes another tip than the one requests see; it then waits for
+//! that refresh at most [`READY_WAIT`] when a recent success is known (so the answer stays under
+//! one second whatever josh-proxy is doing), or [`READY_WAIT_UNKNOWN`] when nothing good is
+//! known yet (cold start, outage, invalid rules: the answer would otherwise be 503 while the
+//! service may already have recovered).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use gitacl_core::RepoKey;
+
+/// A successful refresh or tip read younger than this is answered without waiting.
+pub const READY_TTL: Duration = Duration::from_secs(5);
+/// Past this age without a successful tip read, the instance is not ready.
+pub const READY_MAX_AGE: Duration = Duration::from_secs(60);
+/// Longest wait for a refresh in flight when a recent success is known.
+pub const READY_WAIT: Duration = Duration::from_millis(400);
+/// Longest wait for a refresh in flight when no success is known.
+pub const READY_WAIT_UNKNOWN: Duration = Duration::from_secs(5);
+
+/// Outcome of one refresh.
+#[derive(Clone, Debug)]
+pub struct Probe {
+    pub at: Instant,
+    /// Served repository and tip checked; `None` without a fixed repository (multi-tenant).
+    pub tip: Option<(RepoKey, String)>,
+    /// `Err(reason)`: logged reason class, never returned in detail.
+    pub outcome: Result<(), &'static str>,
+}
+
+/// What requests know about the tip, compared to the last refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tip {
+    /// Same tip as the last refresh (or no fixed repository).
+    Same,
+    /// Requests saw another tip whose rules are loaded and valid.
+    MovedValid,
+    /// Requests saw another tip whose rules are invalid (everyone gets 503).
+    MovedInvalid,
+    /// Requests saw another tip whose rules are not loaded yet.
+    MovedUnknown,
+}
+
+/// Decision for one probe.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Answer now (`Ok`: 200), or `None`: wait for the refresh, then answer.
+    pub now: Option<Result<(), &'static str>>,
+    /// Start a refresh (if none is running).
+    pub refresh: bool,
+}
+
+/// Answer from the known state, without waiting.
+pub fn answer(
+    last: Option<&Probe>,
+    tip: Tip,
+    tip_read: Option<Instant>,
+    now: Instant,
+) -> Result<(), &'static str> {
+    if tip == Tip::MovedInvalid {
+        return Err("rules unavailable");
+    }
+    let Some(p) = last else {
+        return Err("not ready");
+    };
+    p.outcome?;
+    if age(p, tip_read, now) >= READY_MAX_AGE {
+        return Err("not ready");
+    }
+    Ok(())
+}
+
+/// Age of the most recent successful tip read: the refresh's, or a request's on the same tip.
+fn age(p: &Probe, tip_read: Option<Instant>, now: Instant) -> Duration {
+    let last = match tip_read {
+        Some(t) if t > p.at => t,
+        _ => p.at,
+    };
+    now.saturating_duration_since(last)
+}
+
+/// Plan for a probe: answer now when the state is recent and unambiguous, otherwise refresh.
+pub fn plan(last: Option<&Probe>, tip: Tip, tip_read: Option<Instant>, now: Instant) -> Plan {
+    let refresh = match last {
+        None => true,
+        Some(p) => {
+            p.outcome.is_err()
+                || tip != Tip::Same
+                || now.saturating_duration_since(p.at) >= READY_TTL
+        }
+    };
+    let answer_now = match (tip, last) {
+        // Invalid rules at the tip requests saw: the tip may have moved on since (fix pushed
+        // upstream), only a refresh can tell.
+        (Tip::MovedInvalid | Tip::MovedUnknown, _) | (_, None) => None,
+        (_, Some(p)) if p.outcome.is_err() => None,
+        (_, Some(p)) if age(p, tip_read, now) < READY_TTL => Some(Ok(())),
+        _ => None,
+    };
+    Plan {
+        now: answer_now,
+        refresh,
+    }
+}
+
+/// How long a probe that could not answer at once waits for the refresh.
+pub fn wait_for(
+    last: Option<&Probe>,
+    tip: Tip,
+    tip_read: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    match last {
+        Some(p)
+            if tip != Tip::MovedInvalid
+                && p.outcome.is_ok()
+                && age(p, tip_read, now) < READY_MAX_AGE =>
+        {
+            READY_WAIT
+        }
+        _ => READY_WAIT_UNKNOWN,
+    }
+}
+
+/// Shared state: last refresh, single refresh in flight, completion signal.
+pub struct Readiness {
+    last: Mutex<Option<Probe>>,
+    running: AtomicBool,
+    pub done: tokio::sync::Notify,
+}
+
+impl Default for Readiness {
+    fn default() -> Self {
+        Readiness {
+            last: Mutex::new(None),
+            running: AtomicBool::new(false),
+            done: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl Readiness {
+    pub fn last(&self) -> Option<Probe> {
+        self.last.lock().unwrap().clone()
+    }
+
+    /// `true` if the caller must run the refresh (none was running).
+    pub fn try_start(&self) -> bool {
+        !self.running.swap(true, Ordering::SeqCst)
+    }
+
+    /// Records a finished refresh and wakes the probes waiting for it.
+    pub fn finish(&self, probe: Probe) {
+        *self.last.lock().unwrap() = Some(probe);
+        self.running.store(false, Ordering::SeqCst);
+        self.done.notify_waiters();
+    }
+
+    /// Ends a refresh that could not complete (task cancelled): lets the next probe retry.
+    pub fn abandon(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.done.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> RepoKey {
+        gitacl_core::TenantContext {
+            id: "default".into(),
+            repo: "o/r".into(),
+            branch: "main".into(),
+        }
+        .cache_key()
+    }
+
+    fn probe(at: Instant, outcome: Result<(), &'static str>) -> Probe {
+        Probe {
+            at,
+            tip: Some((key(), "h1".into())),
+            outcome,
+        }
+    }
+
+    const S: fn(u64) -> Duration = Duration::from_secs;
+
+    #[test]
+    fn cold_start_waits_for_the_first_refresh() {
+        let now = Instant::now();
+        let p = plan(None, Tip::Same, None, now);
+        assert_eq!(
+            p,
+            Plan {
+                now: None,
+                refresh: true
+            }
+        );
+        assert_eq!(wait_for(None, Tip::Same, None, now), READY_WAIT_UNKNOWN);
+        assert_eq!(answer(None, Tip::Same, None, now), Err("not ready"));
+    }
+
+    #[test]
+    fn recent_success_answers_at_once() {
+        let t0 = Instant::now();
+        let last = probe(t0, Ok(()));
+        let p = plan(Some(&last), Tip::Same, None, t0 + S(1));
+        assert_eq!(
+            p,
+            Plan {
+                now: Some(Ok(())),
+                refresh: false
+            }
+        );
+    }
+
+    #[test]
+    fn stale_success_refreshes_and_waits_briefly() {
+        let t0 = Instant::now();
+        let last = probe(t0, Ok(()));
+        let now = t0 + S(10);
+        let p = plan(Some(&last), Tip::Same, None, now);
+        assert_eq!(
+            p,
+            Plan {
+                now: None,
+                refresh: true
+            }
+        );
+        assert_eq!(wait_for(Some(&last), Tip::Same, None, now), READY_WAIT);
+        // Refresh still running after the wait (josh-proxy saturated): last success holds.
+        assert_eq!(answer(Some(&last), Tip::Same, None, now), Ok(()));
+    }
+
+    #[test]
+    fn request_reads_keep_the_success_recent() {
+        let t0 = Instant::now();
+        let last = probe(t0, Ok(()));
+        let now = t0 + S(70);
+        // A request read the same tip 2 s ago: answered at once, refresh in the background.
+        let p = plan(Some(&last), Tip::Same, Some(now - S(2)), now);
+        assert_eq!(
+            p,
+            Plan {
+                now: Some(Ok(())),
+                refresh: true
+            }
+        );
+        // Without it, a 70 s old success is not enough.
+        assert_eq!(answer(Some(&last), Tip::Same, None, now), Err("not ready"));
+        assert_eq!(
+            wait_for(Some(&last), Tip::Same, None, now),
+            READY_WAIT_UNKNOWN
+        );
+    }
+
+    #[test]
+    fn failure_is_never_trusted_without_a_new_refresh() {
+        let t0 = Instant::now();
+        let last = probe(t0, Err("rules unavailable"));
+        let p = plan(Some(&last), Tip::Same, Some(t0 + S(1)), t0 + S(1));
+        assert_eq!(
+            p,
+            Plan {
+                now: None,
+                refresh: true
+            }
+        );
+        assert_eq!(
+            wait_for(Some(&last), Tip::Same, None, t0 + S(1)),
+            READY_WAIT_UNKNOWN
+        );
+        assert_eq!(
+            answer(Some(&last), Tip::Same, None, t0 + S(1)),
+            Err("rules unavailable")
+        );
+    }
+
+    #[test]
+    fn tip_with_invalid_rules_waits_for_the_refresh() {
+        let t0 = Instant::now();
+        let last = probe(t0, Ok(()));
+        let now = t0 + S(1);
+        let p = plan(Some(&last), Tip::MovedInvalid, None, now);
+        assert_eq!(
+            p,
+            Plan {
+                now: None,
+                refresh: true
+            }
+        );
+        assert_eq!(
+            wait_for(Some(&last), Tip::MovedInvalid, None, now),
+            READY_WAIT_UNKNOWN
+        );
+        // Refresh not finished in time: not ready.
+        assert_eq!(
+            answer(Some(&last), Tip::MovedInvalid, None, now),
+            Err("rules unavailable")
+        );
+    }
+
+    #[test]
+    fn moved_tip_with_valid_rules_is_ready() {
+        let t0 = Instant::now();
+        let last = probe(t0, Ok(()));
+        let p = plan(Some(&last), Tip::MovedValid, None, t0 + S(1));
+        assert_eq!(p.now, Some(Ok(())));
+        assert!(p.refresh);
+    }
+
+    #[test]
+    fn moved_tip_not_loaded_waits_for_the_refresh() {
+        let t0 = Instant::now();
+        let last = probe(t0, Ok(()));
+        let p = plan(Some(&last), Tip::MovedUnknown, None, t0 + S(1));
+        assert_eq!(p.now, None);
+        assert!(p.refresh);
+        assert_eq!(
+            wait_for(Some(&last), Tip::MovedUnknown, None, t0 + S(1)),
+            READY_WAIT
+        );
+    }
+
+    #[tokio::test]
+    async fn single_refresh_in_flight() {
+        let r = Readiness::default();
+        assert!(r.try_start());
+        assert!(!r.try_start());
+        let waiter = r.done.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+        r.finish(probe(Instant::now(), Ok(())));
+        waiter.await;
+        assert!(r.last().is_some_and(|p| p.outcome.is_ok()));
+        assert!(r.try_start());
+        r.abandon();
+        assert!(r.try_start());
+    }
+}

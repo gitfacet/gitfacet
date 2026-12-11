@@ -9,8 +9,10 @@ pub mod limits;
 pub mod pktline;
 pub mod proxy;
 pub mod push;
+pub mod readiness;
 pub mod static_josh;
 
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,6 +80,12 @@ where
 
 /// Listens, serves, shuts down gracefully on SIGINT and SIGTERM, then calls `josh.shutdown()`.
 ///
+/// Shutdown: on the first signal the listener is closed (new connections are refused) and the
+/// requests in flight may finish for at most `GITACL_DRAIN_SECS`; past that delay the remaining
+/// connections are dropped. Either way the function returns `Ok` (exit code 0). In the
+/// all-in-one image, `dist/entrypoint.sh` stops josh-proxy only after this process has exited,
+/// so the requests drained here can still reach it.
+///
 /// Before listening: prepares private state dir (removes push leftovers), configures max
 /// duration of `git` commands. Background task: probes josh hardening on the fixed repository
 /// returned by `tenants.probe()` (single-tenant), once per second until verified; an unhardened
@@ -106,11 +114,47 @@ where
         josh = app.gw.josh.name(),
         "git-acl ready"
     );
-    axum::serve(listener, router(app.clone()))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let drain = Duration::from_secs(app.gw.cfg.drain_secs);
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, router(app.clone())).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = stopping.send(());
+    });
+    drain_bounded(server.into_future(), stopped, drain).await?;
     app.gw.josh.shutdown().await;
     Ok(())
+}
+
+/// Runs `server` until it ends by itself; once `stopping` fires (shutdown requested), waits at
+/// most `drain` for it to finish draining, then drops it with whatever is still in flight.
+async fn drain_bounded<F>(
+    server: F,
+    stopping: tokio::sync::oneshot::Receiver<()>,
+    drain: Duration,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    tokio::pin!(server);
+    let deadline = async {
+        // A dropped sender means the server ended without a signal: the select below has
+        // already returned the server's result.
+        if stopping.await.is_ok() {
+            tokio::time::sleep(drain).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        r = &mut server => r,
+        _ = deadline => {
+            tracing::warn!(
+                drain_secs = drain.as_secs(),
+                "shutdown: requests still in flight after the drain delay (GITACL_DRAIN_SECS); dropping them"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Graceful shutdown on SIGTERM (container) or SIGINT (terminal).
@@ -127,5 +171,55 @@ async fn shutdown_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term => {}
     }
-    tracing::info!("shutdown requested: draining in-flight requests");
+    tracing::info!("shutdown requested: refusing new connections, draining in-flight requests");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_waits_for_requests_in_flight() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Server that needs 50 ms to drain after the signal: ends well within a 5 s drain.
+        let server = async move {
+            let _ = tx.send(());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(())
+        };
+        let t0 = std::time::Instant::now();
+        drain_bounded(server, rx, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(50) && took < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn drain_is_bounded() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // A request that never ends: dropped after the drain delay.
+        let server = async move {
+            let _ = tx.send(());
+            std::future::pending::<std::io::Result<()>>().await
+        };
+        let t0 = std::time::Instant::now();
+        drain_bounded(server, rx, Duration::from_millis(200))
+            .await
+            .unwrap();
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn server_error_without_signal_is_returned() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            drop(tx);
+            Err(std::io::Error::other("listener failed"))
+        };
+        assert!(drain_bounded(server, rx, Duration::from_secs(30))
+            .await
+            .is_err());
+    }
 }

@@ -321,6 +321,16 @@ impl<P: PolicyStore> AclStore<P> {
         self.source.head(s).await.map_err(source_error)
     }
 
+    /// Rules at commit `head` if already loaded (valid or invalid), without any read:
+    /// `None` when they were never loaded or were evicted. Used by `/ready`, which must not
+    /// wait on josh-proxy or on the loading lock.
+    pub fn cached_rules(&self, repo: &RepoKey, head: &str) -> Option<Rules> {
+        self.by_head
+            .lock()
+            .unwrap()
+            .get(&(repo.clone(), head.to_string()))
+    }
+
     /// Rules at commit `head`.
     pub async fn rules_at(&self, s: &RepoSession, head: &str) -> Rules {
         let repo = s.cache_key();
@@ -814,6 +824,26 @@ mod tests {
         store.rules_at(&sess(), H4).await.unwrap();
         store.rules_at(&sess(), H1).await.unwrap();
         assert_eq!(store.source().reads.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cached_rules_never_read() {
+        let store = AclStore::with_source(fake());
+        let repo = sess().cache_key();
+        assert!(store.cached_rules(&repo, H1).is_none());
+        store.rules_at(&sess(), H1).await.unwrap();
+        assert!(store.rules_at(&sess(), H3).await.is_err());
+        let reads = store.source().reads.load(Ordering::SeqCst);
+        assert!(matches!(store.cached_rules(&repo, H1), Some(Ok(_))));
+        assert!(matches!(
+            store.cached_rules(&repo, H3),
+            Some(Err(RulesError::Invalid { .. }))
+        ));
+        assert!(store.cached_rules(&repo, H4).is_none());
+        assert!(store
+            .cached_rules(&session("other").cache_key(), H1)
+            .is_none());
+        assert_eq!(store.source().reads.load(Ordering::SeqCst), reads);
     }
 
     #[tokio::test]

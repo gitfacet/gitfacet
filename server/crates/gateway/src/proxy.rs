@@ -4,7 +4,7 @@
 
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,9 @@ use gitacl_core::{
     TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };
 
-use crate::limits::{Limits, READY_TTL};
+use crate::limits::Limits;
 use crate::pktline::{self, PktError, UploadRequest};
+use crate::readiness::{self, Probe, Readiness, Tip};
 use crate::Gateway;
 
 /// Duration during which an advertisement made to an identity remains usable for the
@@ -28,7 +29,7 @@ use crate::Gateway;
 /// commit's rules.
 pub const ANNOUNCE_RETENTION: Duration = Duration::from_secs(300);
 const ANNOUNCES_KEPT: usize = 4096;
-/// Repositories whose last seen tip is remembered (`/ready` cache invalidation).
+/// Repositories whose last seen tip is remembered (`/ready`).
 const HEADS_KEPT: usize = 1024;
 /// Maximum uncompressed size of an upload-pack request (`want` and `have` list).
 const MAX_REQUEST_BODY: usize = 32 << 20;
@@ -57,10 +58,13 @@ pub struct App<T, I, P, J> {
     pub gw: Gateway<T, I, P, J>,
     /// `(repo, identity, advertised SHA under refs/heads/<branch>)` → `(commit H, timestamp)`.
     announced: Mutex<Bounded<AnnounceKey, (String, Instant)>>,
-    /// Resource limits (concurrent pushes, rate limit, `/ready` cache).
+    /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
-    /// Last tip seen by a request, per repository: invalidates the `/ready` cache.
-    last_head: Mutex<Bounded<RepoKey, String>>,
+    /// Last tip successfully read, per repository, and when: identity names (`person`) and
+    /// `/ready`.
+    last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
+    /// `/ready` state: last background refresh (`readiness` module).
+    readiness: Readiness,
 }
 
 /// Client headers forwarded to Josh. Neither `Authorization`, `Git-Protocol` (josh is always
@@ -192,10 +196,10 @@ where
 
 impl<T, I, P, J> App<T, I, P, J>
 where
-    T: TenantResolver,
-    I: IdentityProvider,
-    P: PolicyStore,
-    J: JoshRuntime,
+    T: TenantResolver + 'static,
+    I: IdentityProvider + 'static,
+    P: PolicyStore + 'static,
+    J: JoshRuntime + 'static,
 {
     pub fn new(gw: Gateway<T, I, P, J>) -> Self {
         App {
@@ -203,6 +207,7 @@ where
             gw,
             announced: Mutex::new(Bounded::new(ANNOUNCES_KEPT)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
+            readiness: Readiness::default(),
         }
     }
 
@@ -224,7 +229,7 @@ where
     }
 
     /// Full request pipeline.
-    pub async fn handle(&self, req: Request<Body>) -> Response<Body> {
+    pub async fn handle(self: &Arc<Self>, req: Request<Body>) -> Response<Body> {
         let path = req.uri().path().to_string();
         let query = req.uri().query().map(str::to_string);
         if path.len() + query.as_deref().map_or(0, str::len) > MAX_URI_LEN {
@@ -308,6 +313,16 @@ where
             }
         };
 
+        // Push admission (#81): rate limit and push permit, before josh-proxy and any read.
+        let permit = if route == Route::ReceivePack {
+            match self.admit_push(&resolution.tenant, &identity, req.headers()) {
+                Ok(p) => Some(p),
+                Err(r) => return r,
+            }
+        } else {
+            None
+        };
+
         // 4. Josh lease, hardening.
         let op = if route == Route::ReceivePack {
             JoshOp::Write
@@ -353,7 +368,10 @@ where
             Route::Advertise => self.advertise(&session, &user).await,
             Route::Upload => self.upload(session, &user, req).await,
             Route::ReceiveAdvertise => self.receive_advertise(&session, &user).await,
-            Route::ReceivePack => self.receive(&session, &user, req).await,
+            Route::ReceivePack => match permit {
+                Some(p) => self.receive(&session, &user, req, p).await,
+                None => text(StatusCode::NOT_FOUND, NOT_FOUND),
+            },
             Route::NotFound => text(StatusCode::NOT_FOUND, NOT_FOUND),
         }
     }
@@ -368,7 +386,7 @@ where
     ) -> Result<String, Response<Body>> {
         let known = self.last_head.lock().unwrap().get(&s.cache_key());
         let head = match known {
-            Some(h) => h,
+            Some((h, _)) => h,
             None => self.current_head(s).await?,
         };
         let acl = match self.gw.policy.rules_at(s, &head).await {
@@ -439,37 +457,95 @@ where
         )
     }
 
-    /// Readiness: identity ready, josh ready, tenants reachable; with a fixed repo
-    /// (single-tenant), hardening verified and tip rules readable. A success is cached for
-    /// `READY_TTL` while the tip seen by requests does not change; a failure is never cached.
-    /// Single concurrent probe (SEC-15).
-    async fn ready(&self) -> Response<Body> {
+    /// Readiness: josh ready (checked locally on every probe), identity ready, tenants
+    /// reachable; with a fixed repo (single-tenant), hardening verified, tip read recently and
+    /// rules at that tip valid. Answered from memory (`readiness` module): the network checks
+    /// run in a single background refresh, which a probe waits for at most
+    /// `READY_WAIT` (recent success known) or `READY_WAIT_UNKNOWN` (SEC-15, #81).
+    async fn ready(self: &Arc<Self>) -> Response<Body> {
         let not_ready = |why: &str| text(StatusCode::SERVICE_UNAVAILABLE, why);
         if !self.gw.josh.is_ready().await {
             return not_ready("not ready");
         }
-        let mut cache = self.limits.ready.lock().await;
-        if let Some((at, key, head)) = cache.as_ref() {
-            let seen = self.last_head.lock().unwrap().get(key);
-            if at.elapsed() < READY_TTL && seen.as_deref().is_none_or(|s| s == head) {
-                return text(StatusCode::OK, "ok");
-            }
+        let now = Instant::now();
+        let (last, tip, tip_read) = self.ready_state();
+        let plan = readiness::plan(last.as_ref(), tip, tip_read, now);
+        // Registered before the refresh starts, so that its end cannot be missed.
+        let done = self.readiness.done.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        if plan.refresh && self.readiness.try_start() {
+            let app = self.clone();
+            tokio::spawn(async move {
+                let probing = app.clone();
+                // Inner task: a panic during the refresh must not leave it marked running.
+                match tokio::spawn(async move { probing.probe_readiness().await }).await {
+                    Ok(p) => app.readiness.finish(p),
+                    Err(_) => app.readiness.abandon(),
+                }
+            });
         }
-        *cache = None;
+        let outcome = match plan.now {
+            Some(o) => o,
+            None => {
+                let wait = readiness::wait_for(last.as_ref(), tip, tip_read, now);
+                let _ = tokio::time::timeout(wait, done).await;
+                let (last, tip, tip_read) = self.ready_state();
+                readiness::answer(last.as_ref(), tip, tip_read, Instant::now())
+            }
+        };
+        match outcome {
+            Ok(()) => text(StatusCode::OK, "ok"),
+            Err(why) => not_ready(why),
+        }
+    }
+
+    /// Last refresh, tip seen by requests compared to it, and when requests last read that tip.
+    /// Memory only: never reads josh nor waits on the rules loading lock.
+    fn ready_state(&self) -> (Option<Probe>, Tip, Option<Instant>) {
+        let last = self.readiness.last();
+        let Some((key, head)) = last.as_ref().and_then(|p| p.tip.clone()) else {
+            return (last, Tip::Same, None);
+        };
+        let seen = self.last_head.lock().unwrap().get(&key);
+        match seen {
+            None => (last, Tip::Same, None),
+            Some((h, at)) if h == head => (last, Tip::Same, Some(at)),
+            Some((h, at)) => match self.gw.policy.cached_rules(&key, &h) {
+                Some(Ok(_)) => (last, Tip::MovedValid, Some(at)),
+                Some(Err(_)) => (last, Tip::MovedInvalid, None),
+                None => (last, Tip::MovedUnknown, None),
+            },
+        }
+    }
+
+    /// Background refresh of `/ready`: the checks that need the network.
+    async fn probe_readiness(&self) -> Probe {
+        let failed = |why: &'static str| Probe {
+            at: Instant::now(),
+            tip: None,
+            outcome: Err(why),
+        };
         if !self.gw.identity.is_ready().await {
-            return not_ready("identity provider unavailable");
+            return failed("identity provider unavailable");
         }
         let resolution = match self.gw.tenants.probe().await {
             Ok(Some(r)) => r,
-            Ok(None) => return text(StatusCode::OK, "ok"),
+            Ok(None) => {
+                return Probe {
+                    at: Instant::now(),
+                    tip: None,
+                    outcome: Ok(()),
+                }
+            }
             Err(e) => {
                 tracing::warn!("/ready: tenants unavailable: {e:?}");
-                return not_ready("tenants unavailable");
+                return failed("tenants unavailable");
             }
         };
         let lease = match self.gw.josh.lease(&resolution.tenant, JoshOp::Read).await {
             Ok(l) => l,
-            Err(_) => return not_ready("not ready"),
+            Err(_) => return failed("not ready"),
         };
         let session = RepoSession {
             tenant: resolution.tenant,
@@ -477,17 +553,20 @@ where
             josh: lease,
         };
         if session.josh.hardening.load(Ordering::SeqCst) != JOSH_HARDENED {
-            return not_ready("not ready");
+            return failed("not ready");
         }
         let head = match self.current_head(&session).await {
             Ok(h) => h,
-            Err(_) => return not_ready("rules unavailable"),
+            Err(_) => return failed("rules unavailable"),
         };
-        if self.gw.policy.rules_at(&session, &head).await.is_ok() {
-            *cache = Some((Instant::now(), session.cache_key(), head));
-            text(StatusCode::OK, "ok")
-        } else {
-            not_ready("rules unavailable")
+        let outcome = match self.gw.policy.rules_at(&session, &head).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err("rules unavailable"),
+        };
+        Probe {
+            at: Instant::now(),
+            tip: Some((session.cache_key(), head)),
+            outcome,
         }
     }
 
@@ -604,13 +683,22 @@ where
         self.gw.tenants.upstream_denied(&s.tenant).await;
     }
 
+    /// Tip last read for `s`'s repository (by any request), without reading it again.
+    pub(crate) fn known_head(&self, s: &RepoSession) -> Option<String> {
+        self.last_head
+            .lock()
+            .unwrap()
+            .get(&s.cache_key())
+            .map(|(h, _)| h)
+    }
+
     pub(crate) async fn current_head(&self, s: &RepoSession) -> Result<String, Response<Body>> {
         match self.gw.policy.head(s).await {
             Ok(head) => {
                 self.last_head
                     .lock()
                     .unwrap()
-                    .insert(s.cache_key(), head.clone());
+                    .insert(s.cache_key(), (head.clone(), Instant::now()));
                 Ok(head)
             }
             Err(e) => {
@@ -987,6 +1075,7 @@ mod tests {
 
     struct Src {
         head: Mutex<String>,
+        head_reads: AtomicUsize,
     }
     fn rules(rh: &str) -> Vec<(String, String)> {
         vec![
@@ -1007,6 +1096,7 @@ mod tests {
     }
     impl PolicyStore for Src {
         async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
+            self.head_reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.head.lock().unwrap().clone())
         }
         async fn rules_files(
@@ -1205,6 +1295,7 @@ mod tests {
             max_file_bytes: crate::DEFAULT_MAX_FILE_BYTES,
             max_push_bytes: crate::DEFAULT_MAX_PUSH_BYTES,
             limits: Default::default(),
+            drain_secs: crate::config::DEFAULT_DRAIN_SECS,
         }
     }
 
@@ -1213,16 +1304,25 @@ mod tests {
         who: Who,
         public_url: Option<&str>,
     ) -> (Arc<TestApp>, Seen, Arc<AtomicBool>) {
-        let deny = Arc::new(AtomicBool::new(false));
-        let (josh, seen) = fake_josh(unsafe_caps, deny.clone()).await;
         let mut cfg = test_cfg();
         cfg.public_url = public_url.map(str::to_string);
+        gateway_cfg(unsafe_caps, who, cfg).await
+    }
+
+    async fn gateway_cfg(
+        unsafe_caps: bool,
+        who: Who,
+        cfg: GatewayConfig,
+    ) -> (Arc<TestApp>, Seen, Arc<AtomicBool>) {
+        let deny = Arc::new(AtomicBool::new(false));
+        let (josh, seen) = fake_josh(unsafe_caps, deny.clone()).await;
         let app = Arc::new(App::new(Gateway {
             cfg,
             tenants: One::default(),
             identity: who,
             policy: AclStore::with_source(Src {
                 head: Mutex::new(H1.into()),
+                head_reads: AtomicUsize::new(0),
             }),
             josh: StaticJosh::new(
                 josh,
@@ -1662,6 +1762,116 @@ mod tests {
         set_head(&app, H2);
         assert_eq!(ready().await, StatusCode::OK);
         assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
+    }
+
+    /// Gateway whose pushes can reach the body read: private state directory, given limits.
+    async fn push_gateway(limits: crate::LimitsConfig, tag: &str) -> Arc<TestApp> {
+        let mut cfg = test_cfg();
+        cfg.state_dir =
+            std::env::temp_dir().join(format!("git-acl-admission-{tag}-{}", std::process::id()));
+        cfg.limits = limits;
+        cfg.prepare_state_dir().unwrap();
+        let (app, _, _) = gateway_cfg(false, Who::default(), cfg).await;
+        check(&app).await.unwrap();
+        // The identity's name is resolved at the tip: the tip is known from now on.
+        assert_eq!(info_refs(&app, "claire").await.0, StatusCode::OK);
+        app
+    }
+
+    /// `POST git-receive-pack` with a flush-only body (Git's pre-flight request when
+    /// `declared` is set, as Git does).
+    fn push_req(user: &str, declared: bool) -> Request<Body> {
+        let mut r = Request::post("/private/depot.git/git-receive-pack")
+            .header("authorization", basic(user))
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-request",
+            );
+        if declared {
+            r = r.header(header::CONTENT_LENGTH, "4");
+        }
+        r.body(Body::from("0000")).unwrap()
+    }
+
+    fn head_reads(app: &TestApp) -> usize {
+        app.gw.policy.source().head_reads.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn extra_push_is_refused_before_any_read() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                ..Default::default()
+            },
+            "permit",
+        )
+        .await;
+        let held = app.limits.try_push().unwrap();
+        let reads = head_reads(&app);
+        let r = respond(&app, push_req("claire", true)).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "15");
+        // Refused without reading the tip (nor the rules: same tip, already in memory).
+        assert_eq!(head_reads(&app), reads);
+        drop(held);
+        let r = respond(&app, push_req("claire", true)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(head_reads(&app), reads);
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_is_checked_before_the_permit() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                pushes_per_minute: 1,
+                ..Default::default()
+            },
+            "rate",
+        )
+        .await;
+        // Pre-flight requests are not counted.
+        for _ in 0..3 {
+            assert_eq!(call(&app, push_req("claire", true)).await.0, StatusCode::OK);
+        }
+        assert_eq!(
+            call(&app, push_req("claire", false)).await.0,
+            StatusCode::OK
+        );
+        // Limit reached: refused at once, the permit stays free for others.
+        for declared in [false, true] {
+            let r = respond(&app, push_req("claire", declared)).await;
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+            let wait: u64 = r.headers()[header::RETRY_AFTER]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((1..=60).contains(&wait), "{wait}");
+        }
+        assert!(app.limits.try_push().is_some());
+        // Per identity: etienne is not limited by claire's pushes.
+        assert_eq!(
+            call(&app, push_req("etienne", false)).await.0,
+            StatusCode::OK
+        );
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn ready_answers_from_memory_while_josh_is_slow() {
+        let (app, _) = gateway(false).await;
+        check(&app).await.unwrap();
+        let ready = || async { call(&app, get("/ready", None)).await.0 };
+        assert_eq!(ready().await, StatusCode::OK);
+        // The last success is recent: answered without a new tip read.
+        let reads = head_reads(&app);
+        for _ in 0..20 {
+            assert_eq!(ready().await, StatusCode::OK);
+        }
+        assert_eq!(head_reads(&app), reads);
     }
 
     #[tokio::test]

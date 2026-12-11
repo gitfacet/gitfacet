@@ -59,6 +59,8 @@ services:
       PORT: "8080"
     ports:
       - "127.0.0.1:8080:8080"
+    # At least GITACL_DRAIN_SECS (30 s) plus a margin: requests in flight finish on stop.
+    stop_grace_period: 40s
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
       interval: 30s

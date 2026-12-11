@@ -116,21 +116,37 @@ export GITACL_JOSH_DIR="$josh_dir"
 gw_pid=$!
 log "git-acl-gateway started (pid $gw_pid, listening on $listen)"
 
-# Shutdown requested: gateway stops gracefully on INT or TERM (draining in-flight requests);
-# TERM for josh-proxy.
-stop_all() {
-  kill -INT "$gw_pid" 2>/dev/null || true
-  kill -TERM "$josh_pid" 2>/dev/null || true
+# Shutdown order (#84): the gateway first (INT: it refuses new connections and lets requests in
+# flight finish, for at most GITACL_DRAIN_SECS, default 30 s), josh-proxy only once the gateway
+# has exited, since the requests being drained still read from it. The host's delay between
+# the stop signal and a forced kill must be at least GITACL_DRAIN_SECS plus a few seconds.
+stop_gateway() { kill -INT "$gw_pid" 2>/dev/null || true; }
+stop_josh() { kill -TERM "$josh_pid" 2>/dev/null || true; }
+# Waits for a child even when a signal interrupts `wait` (a trap returns from it early).
+wait_exit() {
+  while kill -0 "$1" 2>/dev/null; do
+    wait "$1" 2>/dev/null || true
+  done
 }
 signalled=0
-trap 'signalled=1; stop_all' TERM INT
+trap 'signalled=1; stop_gateway' TERM INT
 
 # Supervision without `wait -n` (absent in POSIX sh): short interruptible sleep.
-while kill -0 "$josh_pid" 2>/dev/null && kill -0 "$gw_pid" 2>/dev/null; do
+while [ "$signalled" = 0 ] && kill -0 "$josh_pid" 2>/dev/null && kill -0 "$gw_pid" 2>/dev/null; do
   sleep 1 &
   wait $! 2>/dev/null || true
 done
 
+if [ "$signalled" = 1 ]; then
+  log "shutdown requested: draining the gateway, then stopping josh-proxy"
+  wait_exit "$gw_pid"
+  stop_josh
+  wait_exit "$josh_pid"
+  exit 0
+fi
+
+# One process exited on its own: abnormal (even with code 0), stop the other one and exit
+# non-zero so the host restarts the container.
 if kill -0 "$gw_pid" 2>/dev/null; then
   first=josh-proxy
   first_pid=$josh_pid
@@ -140,14 +156,10 @@ else
 fi
 rc=0
 wait "$first_pid" 2>/dev/null || rc=$?
-[ "$signalled" = 1 ] || log "$first exited (code $rc); stopping the other process"
-
-stop_all
-wait "$gw_pid" 2>/dev/null || true
-wait "$josh_pid" 2>/dev/null || true
-
-# Shutdown requested by signal: clean exit. Otherwise, either process exiting is abnormal
-# (even with code 0): exit non-zero so the host restarts the container.
-[ "$signalled" = 1 ] && exit 0
+log "$first exited (code $rc); stopping the other process"
+stop_gateway
+wait_exit "$gw_pid"
+stop_josh
+wait_exit "$josh_pid"
 [ "$rc" = 0 ] && rc=1
 exit "$rc"
