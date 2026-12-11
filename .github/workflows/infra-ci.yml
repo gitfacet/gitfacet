@@ -45,7 +45,7 @@ jobs:
           persist-credentials: false
       - name: Tool versions
         run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
           tofu_wrapper: false
@@ -123,7 +123,7 @@ jobs:
           persist-credentials: false
       - name: Tool versions
         run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
           tofu_wrapper: false
@@ -240,7 +240,7 @@ jobs:
           persist-credentials: false
       - name: Tool versions
         run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
           tofu_wrapper: false
