@@ -5,8 +5,8 @@
 #                    ▼                  ▼                ▼                                    ▼
 #                             rollback-staging                                         rollback-production
 #
-# Feature switch: while repository variable SAAS_CD_ENABLED != "true", the workflow exits cleanly
-# without building anything.
+# Feature switch: while repository variable SAAS_CD_ENABLED != "true", every job is skipped (no
+# runner starts, no Actions minutes).
 #
 # Repository variables that gate the later stages (infra/README.md):
 # - STAGING_E2E_ENABLED == "true": the two-tenant E2E (e2e-staging) runs. Its prerequisites live
@@ -91,13 +91,16 @@ env:
 jobs:
   gate:
     # Privileged workflow_run: only a push to this repository, never an external fork.
+    # While SAAS_CD_ENABLED != "true", the whole run is skipped without starting a runner.
     if: >-
+      vars.SAAS_CD_ENABLED == 'true' && (
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+       github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       enabled: ${{ steps.gate.outputs.enabled }}
       sha: ${{ steps.gate.outputs.sha }}
@@ -274,7 +277,7 @@ jobs:
       - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
@@ -302,6 +305,13 @@ jobs:
             -var "gateway_image=$GW" -var "web_image=$WEB"
       - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
         run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 900 staging
+      # A service whose first deployment failed is tainted: untaint it, or every later plan fails
+      # ("Railway resource already exists"). See the script.
+      - name: Railway services whose first deployment failed are updated, not replaced
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          bash infra/scripts/untaint-railway-services.sh infra/envs/staging
       - name: Mark the start of the Railway apply (rollback-staging only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"
@@ -331,6 +341,18 @@ jobs:
             echo "e2e_org_ids=$org_ids"
             echo "gfct_client_id=$client_id"
           } >> "$GITHUB_OUTPUT"
+      # The apply does not wait for a service whose settings did not change: refuse while the latest
+      # Railway deployment of a service is FAILED, CRASHED or REMOVED. See the script.
+      - name: Latest Railway deployment of each service is not failed
+        run: bash infra/scripts/assert-railway-deployments.sh infra/envs/staging
+      # Prints the end of the logs of a Railway deployment that did not succeed (deploy logs of a
+      # deployment that may have served traffic: staging only, see the script). Never fails the job
+      # and requests no variable from Railway.
+      - name: Railway logs of a failed deployment
+        if: failure() && steps.applying.outputs.started == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash infra/scripts/railway-deploy-logs.sh infra/envs/staging 100
 
   # Needs no tenant data: proves the deployment is alive and wired (domains and certificates,
   # web health, gateway /healthz and /ready, issuer announced in the OAuth protected-resource
@@ -457,7 +479,7 @@ jobs:
       - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
@@ -542,7 +564,7 @@ jobs:
       - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
@@ -627,6 +649,13 @@ jobs:
             -var "gateway_image=$GW" -var "web_image=$WEB"
       - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
         run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 900 production
+      # A service whose first deployment failed is tainted: untaint it, or every later plan fails
+      # ("Railway resource already exists"). See the script.
+      - name: Railway services whose first deployment failed are updated, not replaced
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          bash infra/scripts/untaint-railway-services.sh infra/envs/prod
       - name: Mark the start of the Railway apply (rollback-production only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"
@@ -639,6 +668,18 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod apply -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
+      # The apply does not wait for a service whose settings did not change: refuse while the latest
+      # Railway deployment of a service is FAILED, CRASHED or REMOVED. See the script.
+      - name: Latest Railway deployment of each service is not failed
+        run: bash infra/scripts/assert-railway-deployments.sh infra/envs/prod
+      # Prints the end of the logs of a Railway deployment that did not succeed (deploy logs of a
+      # deployment that may have served traffic: staging only, see the script). Never fails the job
+      # and requests no variable from Railway.
+      - name: Railway logs of a failed deployment
+        if: failure() && steps.applying.outputs.started == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash infra/scripts/railway-deploy-logs.sh infra/envs/prod 100
 
   verify-production:
     needs: [deploy-production]
@@ -692,7 +733,7 @@ jobs:
       - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false

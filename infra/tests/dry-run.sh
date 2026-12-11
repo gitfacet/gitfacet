@@ -900,6 +900,57 @@ clerk_prod_i = guard_before("deploy-production", "assert-clerk-config.sh", "prod
                             ["docker/build-push-action@", "tofu -chdir=infra/envs/prod apply"])
 if not (0 <= head_i and clerk_prod_i == head_i + 1):
     failures.append("deploy-production: assert-clerk-config.sh production must come right after assert-main-head.sh")
+# A guard must still count where it stands: no `if:`, no `continue-on-error` (step or job), and a
+# `run:` that is exactly the expected call (nothing appended, such as `|| true`).
+guard_runs = {
+    ("build", "assert-clerk-config.sh"): "bash infra/scripts/assert-clerk-config.sh staging",
+    ("deploy-staging", "clerk-dns-records-check.sh"): "bash infra/scripts/clerk-dns-records-check.sh",
+    ("deploy-staging", "assert-clerk-config.sh"): "bash infra/scripts/assert-clerk-config.sh staging",
+    ("deploy-production", "assert-main-head.sh"): 'bash infra/scripts/assert-main-head.sh "$SHA"',
+    ("deploy-production", "assert-clerk-config.sh"): "bash infra/scripts/assert-clerk-config.sh production",
+    ("deploy-production", "clerk-dns-records-check.sh"): "bash infra/scripts/clerk-dns-records-check.sh",
+    ("deploy-production", "assert-staging-runs.sh"): "set -euo pipefail\nsource infra/scripts/tofu-env.sh\n"
+        "tofu -chdir=infra/envs/staging init -input=false\n"
+        'bash infra/scripts/assert-staging-runs.sh "$STAGED_GW" "$STAGED_WEB"',
+    ("deploy-staging", "assert-railway-deployments.sh"): "bash infra/scripts/assert-railway-deployments.sh infra/envs/staging",
+    ("deploy-production", "assert-railway-deployments.sh"): "bash infra/scripts/assert-railway-deployments.sh infra/envs/prod",
+}
+guard_names = sorted({g for _, g in guard_runs})
+for j, job in jobs.items():
+    for s in job.get("steps", []):
+        for g in guard_names:
+            if g not in s.get("run", ""):
+                continue
+            label = "%s: step %r (%s)" % (j, s.get("name", ""), g)
+            if (j, g) not in guard_runs:
+                failures.append(label + ": this guard is not expected in this job")
+                continue
+            if s.get("run", "").strip() != guard_runs[(j, g)]:
+                failures.append(label + ": run must be exactly %r" % guard_runs[(j, g)])
+            # `shell:` ("true {0}" turns the script into a no-op), `working-directory:` and any
+            # other key could change what the run does: only these keys are allowed.
+            for key in s:
+                if key not in ("name", "id", "run", "env", "timeout-minutes"):
+                    failures.append(label + ": a guard step must not have %s" % key)
+            for key in ("BASH_ENV", "ENV"):
+                if key in (s.get("env") or {}):
+                    failures.append(label + ": a guard step must not set %s (bash would run that file first)" % key)
+for j, g in guard_runs:
+    if sum(g in s.get("run", "") for s in jobs[j]["steps"]) != 1:
+        failures.append("%s: %s must run exactly once" % (j, g))
+for j in sorted({j for j, _ in guard_runs}):
+    for key in ("continue-on-error", "defaults"):
+        if key in jobs[j]:
+            failures.append("%s: a job with guards must not have %s" % (j, key))
+    for key in ("BASH_ENV", "ENV"):
+        if key in (jobs[j].get("env") or {}):
+            failures.append("%s: a job with guards must not set %s" % (j, key))
+for key in ("defaults",):
+    if key in wf:
+        failures.append("cd-saas.yml: no workflow-level %s (it would apply to every guard step)" % key)
+for key in ("BASH_ENV", "ENV"):
+    if key in (wf.get("env") or {}):
+        failures.append("cd-saas.yml: no workflow-level %s" % key)
 for j in ("rollback-staging", "rollback-production"):
     if "assert-clerk-config.sh" in "\n".join(s.get("run", "") for s in jobs[j]["steps"]):
         failures.append("%s: a rollback must not be blocked by assert-clerk-config.sh" % j)
@@ -976,11 +1027,168 @@ done
 check "web/next.config.ts: Cache-Control no-store on every /api route" \
   grep -Fq '{ source: "/api/(.*)", headers: [{ key: "Cache-Control", value: "no-store" }] }' "$root/web/next.config.ts"
 
-# ---------------------------------------------------------------- 16. Clerk instance bootstrap
+# ---------------------------------------------------------------- 16. service variables vs images
+# The gateway's first deployment failed because its service lacked GITFACET_CONTROL_URL. Every
+# variable an image requires must be set on its service, and every variable a service sets must be
+# read by its image: infra/tests/service-env.py derives both lists from the code (server/, web/)
+# and checks the variable_names output planned in step 15 (names only).
+echo "== 16. Railway services give their images every variable they require"
+for env in staging prod; do
+  dir=$work/first-deploy-$env
+  "$tofu_bin" -chdir="$dir" show -json cdn-true.plan 2>>"$work/tofu.log" |
+    jq '.planned_values.outputs.variable_names.value' >"$dir/variable-names.json" 2>>"$work/tofu.log" || true
+  check "$env: planned variable names match what the images require and read" \
+    python3 "$root/infra/tests/service-env.py" "$dir/variable-names.json" "$root"
+  # Negative control: the variable set of the failed first deployment.
+  jq '.gateway |= (map(select(. != "GITFACET_CONTROL_URL")) + ["INTERNAL_API_URL"])' "$dir/variable-names.json" >"$dir/variable-names-old.json"
+  python3 "$root/infra/tests/service-env.py" "$dir/variable-names-old.json" "$root" >/dev/null 2>"$dir/service-env.err" && rc=0 || rc=$?
+  # shellcheck disable=SC2016 # expanded by eval
+  check "$env: the failed first deployment's gateway variables are refused, missing and unread names named (rc=$rc)" \
+    eval '[[ $rc == 1 ]] && grep -Fq "requires GITFACET_CONTROL_URL" "$dir/service-env.err" && grep -Fq "sets INTERNAL_API_URL, which nothing" "$dir/service-env.err"'
+done
+
+# ---------------------------------------------------------------- 17. failed Railway deployment
+# cd-saas.yml, after a failed apply: railway-deploy-logs.sh prints the last 100 build and deploy log
+# lines of each service whose latest deployment did not succeed (mock Railway: 150 lines each),
+# asks Railway for nothing but deployments and logs, and never fails the job. Before the apply,
+# untaint-railway-services.sh clears the taint a failed FIRST deployment leaves (lachieh/railway
+# saves the service, then fails; the replacement plan would fail with "already exists").
+echo "== 17. failed Railway deployment: logs printed, tainted service untainted"
+cat >"$fake_bin/tofu" <<'FAKETOFU'
+#!/usr/bin/env bash
+# Fake tofu: `show -json` answers FAKE_TOFU_STATE, `untaint` is logged to FAKE_TOFU_LOG.
+case "$*" in
+  *"show -json"*) cat "${FAKE_TOFU_STATE:?}" ;;
+  *" untaint "*) echo "$*" >>"${FAKE_TOFU_LOG:?}"; echo "Resource instance ${*: -1} has been successfully untainted." ;;
+  *) echo "fake tofu: unexpected call: $*" >&2; exit 1 ;;
+esac
+FAKETOFU
+chmod +x "$fake_bin/tofu"
+jq -n '{format_version: "1.0", values: {root_module: {child_modules: [{address: "module.railway", resources: [
+  {address: "module.railway.railway_service.web", mode: "managed", type: "railway_service", name: "web",
+   values: {name: "web", railway_id: "svc-web-ok", environment_id: "env-dry"}},
+  {address: "module.railway.railway_service.gateway", mode: "managed", type: "railway_service", name: "gateway", tainted: true,
+   values: {name: "gateway", railway_id: "svc-failed-gateway", environment_id: "env-dry", variables: {PORT: "8080"}}},
+  {address: "module.railway.railway_volume.josh_cache", mode: "managed", type: "railway_volume", name: "josh_cache", tainted: true,
+   values: {name: "josh-cache"}}]}]}}}' >"$work/fake-state.json"
+n=$(ncalls)
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state.json bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/staging \
+  >"$work/logs.out" 2>"$work/logs.err" && rc=0 || rc=$?
+check "railway-deploy-logs.sh: exit 0 (rc=$rc)" test "$rc" = 0
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: gateway build and deploy logs, 100 lines each, the last one included" \
+  eval '[[ $(grep -c "^== gateway: " "$work/logs.out") == 2 ]] && [[ $(grep -c " info build line " "$work/logs.out") == 99 ]] && [[ $(grep -c " info deploy line " "$work/logs.out") == 99 ]] && [[ $(grep -c "GITFACET_CONTROL_URL is required second line" "$work/logs.out") == 2 ]] && ! grep -q "line 50 of" "$work/logs.out"'
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: no logs for a service whose deployment succeeded" \
+  eval '! grep -q "^== web" "$work/logs.out" && [[ $(since "$n" | jq -s "[.[] | select(.service == \"railway\" and .operation == \"Deployments\")] | length") == 2 ]]'
+check "railway-deploy-logs.sh: only deployments and logs requested (no variables)" \
+  test "$(since "$n" | jq -s '[.[] | select(.service == "railway") | .operation] | unique == ["BuildLogs", "DeploymentLogs", "Deployments"]')" = true
+RAILWAY_GRAPHQL_ENDPOINT=http://127.0.0.1:9/graphql/v2 TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state.json \
+  bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/staging >/dev/null 2>&1 && rc=0 || rc=$?
+check "railway-deploy-logs.sh: Railway unreachable still exits 0 (rc=$rc)" test "$rc" = 0
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=/nonexistent bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/staging >/dev/null 2>&1 && rc=0 || rc=$?
+check "railway-deploy-logs.sh: unreadable state still exits 0 (rc=$rc)" test "$rc" = 0
+: >"$work/untaint.log"
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state.json FAKE_TOFU_LOG=$work/untaint.log \
+  bash "$root/infra/scripts/untaint-railway-services.sh" infra/envs/staging >/dev/null && rc=0 || rc=$?
+# shellcheck disable=SC2016 # expanded by eval
+check "untaint-railway-services.sh: only the tainted Railway service is untainted (rc=$rc)" \
+  eval '[[ $rc == 0 ]] && [[ $(cat "$work/untaint.log") == "-chdir=infra/envs/staging untaint -lock-timeout=10m module.railway.railway_service.gateway" ]]'
+jq 'del(.. | .tainted?)' "$work/fake-state.json" >"$work/fake-state-clean.json"
+: >"$work/untaint.log"
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state-clean.json FAKE_TOFU_LOG=$work/untaint.log \
+  bash "$root/infra/scripts/untaint-railway-services.sh" infra/envs/staging >/dev/null && rc=0 || rc=$?
+# shellcheck disable=SC2016 # expanded by eval
+check "untaint-railway-services.sh: nothing tainted, nothing done (rc=$rc)" eval '[[ $rc == 0 && ! -s $work/untaint.log ]]'
+cdsaas_failure_steps() {
+  python3 - "$root/.github/workflows/cd-saas.yml" <<'PY2'
+import json, subprocess, sys
+try:  # same fallback as step 14
+    import yaml
+    wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
+jobs = wf["jobs"]
+ok = True
+for job, env in (("deploy-staging", "staging"), ("deploy-production", "prod")):
+    steps = jobs[job]["steps"]
+    runs = [s.get("run", "") for s in steps]
+    apply = next(i for i, r in enumerate(runs) if f"tofu -chdir=infra/envs/{env} apply -auto-approve" in r and "-target" not in r)
+    untaint = next((i for i, r in enumerate(runs) if f"untaint-railway-services.sh infra/envs/{env}" in r), None)
+    logs = next((i for i, r in enumerate(runs) if f"railway-deploy-logs.sh infra/envs/{env}" in r), None)
+    health = next((i for i, r in enumerate(runs) if f"assert-railway-deployments.sh infra/envs/{env}" in r), None)
+    ok = ok and untaint is not None and untaint < apply
+    ok = ok and health == apply + 1 and logs == apply + 2 and str(steps[logs].get("if", "")).startswith("failure()") and steps[logs].get("continue-on-error") is True
+sys.exit(0 if ok else 1)
+PY2
+}
+check "cd-saas.yml: untaint before each Railway apply, deployment check right after it, then logs on failure, never failing the job" cdsaas_failure_steps
+
+# Deploy logs of a deployment that may have served traffic hold customer data: in production, only
+# a FAILED deployment (never healthy, so no traffic) has its deploy logs printed; build logs always.
+railway_state() { # railway_state <file> <gateway service id> <web service id>
+  jq -n --arg g "$2" --arg w "$3" '{values: {root_module: {child_modules: [{resources: [
+    {address: "module.railway.railway_service.gateway", mode: "managed", type: "railway_service", values: {name: "gateway", railway_id: $g, environment_id: "env-dry"}},
+    {address: "module.railway.railway_service.web", mode: "managed", type: "railway_service", values: {name: "web", railway_id: $w, environment_id: "env-dry"}}]}]}}}' >"$1"
+}
+railway_state "$work/state-crashed.json" svc-status-CRASHED-gateway svc-status-SUCCESS-web
+for env in prod staging; do
+  TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/state-crashed.json bash "$root/infra/scripts/railway-deploy-logs.sh" "infra/envs/$env" \
+    >"$work/logs-$env.out" 2>"$work/logs-$env.err" && rc=0 || rc=$?
+done
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: CRASHED in production prints build logs and a pointer, no deploy log line" \
+  eval '[[ $(grep -c " info build line " "$work/logs-prod.out") == 99 ]] && ! grep -q "deploy line\|deploy logs of" "$work/logs-prod.out" && grep -q "deployment dep-svc-status-CRASHED-gateway is CRASHED: .*not printed in production" "$work/logs-prod.err"'
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: CRASHED in staging prints build and deploy logs" \
+  eval '[[ $(grep -c " info build line " "$work/logs-staging.out") == 99 && $(grep -c " info deploy line " "$work/logs-staging.out") == 99 ]] && [[ ! -s $work/logs-staging.err ]]'
+railway_state "$work/state-failed.json" svc-failed-gateway svc-status-SUCCESS-web
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/state-failed.json bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/prod \
+  >"$work/logs-prodf.out" 2>/dev/null && rc=0 || rc=$?
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: FAILED in production (never served) prints build and deploy logs" \
+  eval '[[ $rc == 0 && $(grep -c " info build line " "$work/logs-prodf.out") == 99 && $(grep -c " info deploy line " "$work/logs-prodf.out") == 99 ]]'
+
+# assert-railway-deployments.sh, right after a successful apply: fails only on FAILED, CRASHED or
+# REMOVED, warns on any other status, fails closed when Railway cannot be read.
+health() { # health <state file> [endpoint] -> output in $work/health.out, rc in $rc
+  RAILWAY_HEALTH_ATTEMPTS=2 RAILWAY_HEALTH_DELAY=0 RAILWAY_GRAPHQL_ENDPOINT=${2:-$RAILWAY_GRAPHQL_ENDPOINT} \
+    TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$1 bash "$root/infra/scripts/assert-railway-deployments.sh" infra/envs/staging \
+    >"$work/health.out" 2>&1 && rc=0 || rc=$?
+}
+railway_state "$work/h.json" svc-status-SUCCESS-gateway svc-status-SLEEPING-web
+n=$(ncalls)
+health "$work/h.json"
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: all healthy passes, deployments only requested" \
+  eval '[[ $rc == 0 ]] && ! grep -q "error\|warning" "$work/health.out" && [[ $(since "$n" | jq -sc "[.[] | select(.service == \"railway\") | .operation] | unique") == "[\"Deployments\"]" ]]'
+railway_state "$work/h.json" svc-failed-gateway svc-status-SUCCESS-web
+health "$work/h.json"
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: gateway FAILED fails (rc=$rc)" eval '[[ $rc == 1 ]] && grep -q "error: gateway: latest deployment dep-svc-failed-gateway is FAILED" "$work/health.out"'
+for bad in CRASHED REMOVED; do
+  railway_state "$work/h.json" "svc-status-$bad-gateway" svc-status-SUCCESS-web
+  health "$work/h.json"
+  check "assert-railway-deployments.sh: gateway $bad fails (rc=$rc)" test "$rc" = 1
+done
+railway_state "$work/h.json" svc-status-SUCCESS-gateway svc-status-SOMETHINGNEW-web
+health "$work/h.json"
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: unknown status warns and passes (rc=$rc)" eval '[[ $rc == 0 ]] && grep -q "warning: web: latest deployment dep-svc-status-SOMETHINGNEW-web is SOMETHINGNEW" "$work/health.out"'
+railway_state "$work/h.json" svc-status-SUCCESS-gateway svc-status-SUCCESS-web
+health "$work/h.json" http://127.0.0.1:9/graphql/v2
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: Railway unreachable fails closed (rc=$rc)" eval '[[ $rc == 1 ]] && [[ $(grep -c "cannot read its latest deployment from Railway after 2 attempts" "$work/health.out") == 2 ]]'
+health /nonexistent
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: unreadable state fails closed (rc=$rc)" eval '[[ $rc == 1 ]] && grep -q "cannot read the Railway services" "$work/health.out"'
+
+# ---------------------------------------------------------------- 18. Clerk instance bootstrap
 # infra/bootstrap/clerk-instance.sh against the mock Platform API, with a fake `clerk` (the
 # logged-in command-line tool) and a fake `gh` that keeps the GitHub environments in a JSON file
 # (secret values are stored as a kind and a hash only). Neither fake can reach a real service.
-echo "== 16. clerk-instance.sh: Clerk instance bootstrap"
+echo "== 18. clerk-instance.sh: Clerk instance bootstrap"
 ci_sh=$root/infra/bootstrap/clerk-instance.sh
 ci_bin=$work/clerk-bin
 mkdir -p "$ci_bin"
@@ -1085,7 +1293,7 @@ pk_sha() { # <application name>: sha256 of the publishable key of its production
     tr -d '\n' | shasum -a 256 | cut -d' ' -f1
 }
 
-# 16a. Creation from nothing (production), CLI mode.
+# 18a. Creation from nothing (production), CLI mode.
 ci_seed
 n=$(ncalls)
 ci check production
@@ -1120,7 +1328,7 @@ published_pass_guard() { # the published values pass the guards cd-saas.yml runs
 }
 check "published publishable key and OIDC_ISSUER belong together (assert-clerk-config.sh)" published_pass_guard
 
-# 16b. Second run changes nothing; check then says "in sync".
+# 18b. Second run changes nothing; check then says "in sync".
 n=$(ncalls)
 ci_log_reset
 ci apply production
@@ -1137,7 +1345,7 @@ ci_log_reset
 ci apply production
 check "apply restores only that variable" test "$(cat "$ci_log" | grep -E '^(secret|variable) set' | tr '\n' '|')" = 'variable set OIDC_ISSUER --env production -R gitfacet/gitfacet --body https://clerk.gitfacet.com|'
 
-# 16c. An existing application is adopted with no Clerk write (account-level key mode this time).
+# 18c. An existing application is adopted with no Clerk write (account-level key mode this time).
 ci_key() { # <args…>: clerk-instance.sh with CLERK_PLATFORM_API_KEY and no `clerk` tool at all
   ci_rc=0
   PATH="$ci_nogh:$PATH" CLERK_PLATFORM_API_KEY=ak_dryrun CLERK_PLATFORM_API_URL="$CLERK_API_URL" CLERK_INSTANCE_TEST_MOCK=1 \
@@ -1175,7 +1383,7 @@ staging_issuers() {
 }
 check "OIDC_ISSUER of staging and staging-plan is https://clerk.staging.gitfacet.com" staging_issuers
 
-# 16d. Verify: a 409 "already running" is fine, a pending mail check is a warning; then a timeout.
+# 18d. Verify: a 409 "already running" is fine, a pending mail check is a warning; then a timeout.
 echo '{"dns_check_status": 409, "mail_status": "pending", "complete_after_reads": 1}' >"$flags"
 n=$(ncalls)
 ci verify staging
@@ -1193,7 +1401,7 @@ check "verify times out with exit 1 (rc=$ci_rc)" test "$ci_rc" = 1
 check "timeout message says how to resume" \
   grep -q 'resume with: bash infra/bootstrap/clerk-instance.sh verify staging' "$work/verify-timeout.out"
 
-# 16e. Refusals: different domain, 402, validation failure. None publishes anything.
+# 18e. Refusals: different domain, 402, validation failure. None publishes anything.
 ci_seed
 platform_create '{"name":"gitfacet-staging","domain":"staging.other.test","environment_types":["development","production"]}'
 n=$(ncalls)
@@ -1230,7 +1438,7 @@ check "validation failure (publishable key names another host): apply fails (rc=
 check "validation failure: says nothing was published" grep -q 'nothing was published to GitHub' "$ci_out"
 check "validation failure: no GitHub write at all" test "$(gh_writes)" = 0
 
-# 16f. Credentials and declaration guards.
+# 18f. Credentials and declaration guards.
 ci_seed
 ci_rc=0
 env -u CLERK_PLATFORM_API_KEY PATH="$ci_bin:$PATH" CLERK_PLATFORM_API_URL="$CLERK_API_URL" CLERK_INSTANCE_TEST_MOCK=1 FAKE_CLERK_LOGGED_OUT=1 \
@@ -1253,7 +1461,7 @@ CLERK_INSTANCES_FILE=$work/decl-forbidden.json env -u CLERK_PLATFORM_API_KEY PAT
 check "a declaration naming a forbidden application is refused before any call (rc=$ci_rc)" \
   test "$ci_rc:$(count_since "$n" '.service == "clerk-platform"')" = 1:0
 
-# 16f2. Address override (A1): only https://api.clerk.com, or a loopback mock with the test flag.
+# 18f2. Address override (A1): only https://api.clerk.com, or a loopback mock with the test flag.
 ci_override() { # <mode cli|key> <url> <flag>: exit code; no request may reach the mock
   local rc=0 key=()
   [[ $1 == key ]] && key=(CLERK_PLATFORM_API_KEY=ak_dryrun)
@@ -1277,7 +1485,7 @@ check "address override: other host or loopback without CLERK_INSTANCE_TEST_MOCK
 check "address override: loopback mock with CLERK_INSTANCE_TEST_MOCK=1 accepted (positive control)" \
   test "$(ci_override cli "$CLERK_API_URL" 1)" = 2
 
-# 16f3. A creation that returns a forbidden id (A2): refused, no key read, no request naming it.
+# 18f3. A creation that returns a forbidden id (A2): refused, no key read, no request naming it.
 ci_seed
 echo '{"create_id": "app_3NJw0mNu9OihSo1MJIaBcemUXBs"}' >"$flags"
 n=$(ncalls)
@@ -1290,7 +1498,7 @@ created_forbidden_refused() {
 }
 check "creation returning a forbidden id: refused, 0 key reads, nothing published (rc=$ci_rc)" created_forbidden_refused
 
-# 16f4. Listing of 500 applications (B3) and an answer without "instances" (B4): refused, no write.
+# 18f4. Listing of 500 applications (B3) and an answer without "instances" (B4): refused, no write.
 ci_seed
 jq '.apps += [range(500) | {application_id: "app_filler\(.)", name: "filler-\(.)", domains: [], instances: []}]' "$pf" >"$pf.t" && mv "$pf.t" "$pf"
 n=$(ncalls)
@@ -1305,7 +1513,7 @@ ci apply production
 check "an application answer without \"instances\": refused, no instance created, nothing published (rc=$ci_rc)" \
   test "$ci_rc:$(platform_writes_since "$n"):$(gh_writes)" = 1:0:0
 
-# 16f5. GITHUB_ACTIONS=true (B5): a creation publishes fresh keys, and none reaches stdout or stderr.
+# 18f5. GITHUB_ACTIONS=true (B5): a creation publishes fresh keys, and none reaches stdout or stderr.
 ci_seed
 ci_rc=0
 env -u CLERK_PLATFORM_API_KEY PATH="$ci_bin:$PATH" CLERK_PLATFORM_API_URL="$CLERK_API_URL" CLERK_INSTANCE_TEST_MOCK=1 GITHUB_ACTIONS=true \
@@ -1317,7 +1525,7 @@ actions_no_secret() {
 }
 check "under GITHUB_ACTIONS=true, apply prints no secret (no add-mask line) (rc=$ci_rc)" actions_no_secret
 
-# 16g. Across every run above: no secret anywhere, forbidden applications never read, no delete.
+# 18g. Across every run above: no secret anywhere, forbidden applications never read, no delete.
 ci_log_reset
 no_secret_anywhere() { # positive control: the mock's secret keys do carry the marker
   grep -q MOCKSECRET "$pf" &&

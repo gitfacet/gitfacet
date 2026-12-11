@@ -168,8 +168,18 @@ def railway_op(op, v):
         return {"tcpProxyCreate": t}
     if op == "Deployments":
         i = v["input"]
+        if i["serviceId"].startswith("svc-failed"):  # railway-deploy-logs.sh: a failed deployment
+            return {"deployments": edges([{"id": "dep-" + i["serviceId"], "status": "FAILED", "createdAt": CF_TS}])}
+        if i["serviceId"].startswith("svc-status-"):  # svc-status-<STATUS>[-name]: latest deployment in that status
+            status = i["serviceId"].split("-")[2]
+            return {"deployments": edges([{"id": "dep-" + i["serviceId"], "status": status, "createdAt": CF_TS}])}
         ds = st["deployments"].get((i["environmentId"], i["serviceId"]), [])
         return {"deployments": edges(ds[:1])}
+    if op in ("BuildLogs", "DeploymentLogs"):  # 150 lines, oldest first, at most `limit` of them
+        kind = "build" if op == "BuildLogs" else "deploy"
+        logs = [{"timestamp": CF_TS, "severity": "info", "message": f"{kind} line {n} of {v['deploymentId']}"} for n in range(1, 151)]
+        logs[-1]["message"] = "Error: invalid configuration: GITFACET_CONTROL_URL is required\nsecond line"
+        return {"buildLogs" if op == "BuildLogs" else "deploymentLogs": logs[-int(v.get("limit") or 500):]}
     if op == "ServiceInstanceDeployV2":
         d = {"id": new_id(), "status": "SUCCESS"}
         st["deployments"].setdefault((v["e"], v["s"]), []).insert(0, d)

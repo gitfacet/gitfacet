@@ -1,0 +1,608 @@
+# shellcheck shell=bash
+# Load and robustness scenarios A1..N1 (tests/e2e/run-load.sh), loaded after load/lib.sh.
+#
+# Each scenario reproduces a defect found by the stress test of Dec 11, 2026 (A..I) or locks in
+# what held (J..N). It reports failures with `fail_reason <token>`: the token is what
+# known-failures.tsv matches, so an expected failure only stays green while it fails for the
+# expected reason. Requirements cited are in openspec/changes/add-load-robustness-requirements/.
+#
+# "GitHub-like latency" = GITHUB_LATENCY_MS (150 ms) per upstream HTTP request: with it, a no-op
+# command costs 2.0 s and the instance serves 31 commands per minute, the values measured on the
+# real instance.
+
+# ---------------------------------------------------------------------------------------------
+# A1 — Fixed cost of a no-op command.
+# Defect A: the gateway calls josh twice per command (`current_head` in
+# server/crates/gateway/src/proxy.rs, then the pinned request) and josh contacts the upstream twice
+# per call, without cache (dist/entrypoint.sh starts josh without upstream caching).
+# Dec 11: ls-remote 2.06 s (p95 2.16 s) and no-op fetch 2.22 s, against 0.7 s directly on GitHub.
+# Requirement "No-op command cost": at most one upstream Git operation per command; p95 < 2 s in
+# front of GitHub, i.e. < 1.0 s here (3 HTTP round trips at 150 ms plus local work).
+ld_A1() {
+  setup_test aio || return
+  local me=u01 i r ops maxops=0 times="" t
+  work_clone "$me" a1 || { fail_reason setup "clone failed"; return; }
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
+  for i in 1 2 3 4 5 6; do
+    relay_reset upstream
+    r="$WORK/c/$SC/r$i"
+    if [ $i -le 3 ]; then timed "$r" gx "$me" ls-remote "$URL"; else timed "$r" gx "$me" -C "$(D a1)" fetch -q origin; fi
+    [ "$(res_rc "$r")" = 0 ] || fail_reason read-failed "no-op command $i failed" "$(cat "$r.out")"
+    ops="$(m upstream ops)"; t="$(res_secs "$r")"
+    note "command $i: ${t}s, $ops upstream operations, $(m upstream requests) upstream HTTP requests"
+    [ "$ops" -gt "$maxops" ] && maxops="$ops"
+    times="$times $t"
+  done
+  measure noop_upstream_operations_max "$maxops"
+  measure noop_seconds_p50 "$(stat_of p50 $times)" s
+  measure noop_seconds_max "$(stat_of max $times)" s
+  [ "$maxops" -le 1 ] || fail_reason upstream-ops-per-noop "$maxops upstream Git operations for one no-op command (limit 1)"
+  fcmp "$(stat_of p50 $times)" le 1.0 \
+    || fail_reason noop-latency "no-op command p50 $(stat_of p50 $times)s with ${GITHUB_LATENCY_MS} ms upstream latency (limit 1.0 s)"
+}
+
+# ---------------------------------------------------------------------------------------------
+# B1 — Reads served one at a time.
+# Defect B: josh-proxy contacts the upstream one request at a time (single queue) and nothing is
+# cached, so the instance serves a fixed number of commands per minute whatever the number of
+# clients.
+# Dec 11: 31 commands/min at every level; read p95 9.8 s with 5 clients, 19.6 s with 10, 183 s
+# with 100 (GitHub direct: ~1 s at every level).
+# Requirement "Concurrent reads": 20 simultaneous no-op reads finish within 3x a single read, and
+# the upstream work does not grow with the number of clients when the head has not changed.
+ld_B1() {
+  setup_test aio || return
+  local n=20 i u r single="" t0 wall ops times="" fails=0
+  # Warm every identity's view without latency (first reads compute views).
+  for i in $(seq 1 "$n"); do gx "$(printf 'u%02d' "$i")" ls-remote "$URL" >/dev/null 2>&1; done
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
+  for i in 1 2 3; do
+    timed "$WORK/c/$SC/single$i" gx u01 ls-remote "$URL"
+    single="$single $(res_secs "$WORK/c/$SC/single$i")"
+  done
+  relay_reset upstream
+  t0="$(now)"
+  for i in $(seq 1 "$n"); do
+    u="$(printf 'u%02d' "$i")"
+    timed "$WORK/c/$SC/burst$i" gx "$u" ls-remote "$URL" &
+  done
+  wait
+  wall="$(since "$t0")"
+  for i in $(seq 1 "$n"); do
+    r="$WORK/c/$SC/burst$i"
+    times="$times $(res_secs "$r")"
+    [ "$(res_rc "$r")" = 0 ] || fails=$((fails + 1))
+  done
+  ops="$(m upstream ops)"
+  measure single_read_seconds_p50 "$(stat_of p50 $single)" s
+  measure burst_wall_seconds "$wall" s
+  measure burst_read_seconds_p95 "$(stat_of p95 $times)" s
+  measure burst_upstream_operations "$ops"
+  measure upstream_max_in_flight "$(m upstream max-in-flight)"
+  measure commands_per_minute "$(calc "$n * 60 / $wall")"
+  [ "$fails" -eq 0 ] || fail_reason read-failed "$fails of $n concurrent reads failed"
+  local limit; limit="$(calc "3 * $(stat_of p50 $single) + 0.5")"
+  fcmp "$wall" le "$limit" \
+    || fail_reason reads-serialized "$n concurrent no-op reads took ${wall}s, single read $(stat_of p50 $single)s (limit ${limit}s)"
+  [ "$ops" -le 2 ] \
+    || fail_reason upstream-ops-scale-with-clients "$ops upstream Git operations for $n no-op reads of an unchanged head (limit 2)"
+}
+
+# ---------------------------------------------------------------------------------------------
+# C1 — Cost of a small push on a big repository.
+# Defect C: `run_push` (server/crates/gateway/src/push.rs) fetches the author's whole view, then
+# the full upstream tree (`fetch --depth=1` of the unfiltered view, step 9) and lists every path
+# (`all_paths_at`), whatever the size of the commit.
+# Dec 11: a one-commit push took 80-130 s and 3-4 GB of memory on a 1.3 GiB repository,
+# whatever the author's view (0.3 MiB to 1 GiB).
+# Requirement "Push cost": what the gateway reads from josh/upstream for a push is bounded by the
+# author's view and the pushed data, not by the repository; push p95 < 15 s in front of GitHub.
+# Composed mode: the josh relay counts what the gateway reads from josh-proxy.
+ld_C1() {
+  setup_test composed || return
+  local me=u01 folder view bytes up bound r mem
+  folder="$(first_owned "$me")"
+  relay_reset josh
+  work_clone "$me" c1 || { fail_reason setup "clone failed"; return; }
+  view="$(m josh bytes)"
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
+  small_commit c1 "$folder" "c1-push-$$" 1024
+  relay_reset josh; relay_reset upstream
+  mem_sampler_start
+  r="$WORK/c/$SC/push"
+  timed "$r" gx "$me" -C "$(D c1)" push -q origin HEAD:main
+  mem="$(mem_sampler_stop)"
+  bytes="$(m josh bytes)"; up="$(m upstream bytes)"
+  bound=$((2 * view + 4 * 1048576))
+  measure author_view_clone_bytes "$view" B
+  measure push_bytes_from_josh "$bytes" B
+  measure push_bytes_from_upstream "$up" B
+  measure repository_bundle_bytes "$GEN_BUNDLE_BYTES" B
+  measure push_seconds "$(res_secs "$r")" s
+  measure push_peak_memory "$mem" MiB
+  measure push_josh_requests "$(m josh requests)"
+  [ "$(res_rc "$r")" = 0 ] || { fail_reason push-refused "1 KiB push refused" "$(cat "$r.out")"; return; }
+  [ "$bytes" -le "$bound" ] \
+    || fail_reason push-bytes "1 KiB push read $bytes bytes from josh (author's view $view bytes; limit $bound = 2 x view + 4 MiB)"
+  fcmp "$(res_secs "$r")" le 15 \
+    || fail_reason push-slow "1 KiB push took $(res_secs "$r")s with ${GITHUB_LATENCY_MS} ms upstream latency (limit 15 s)"
+  if [ "$PROFILE" = large ] && [ "$mem" -gt 4096 ]; then
+    fail_reason push-memory "peak memory ${mem} MiB during a 1 KiB push (limit 4096 MiB)"
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# D1 — Saturation by pushes.
+# Defect D: `receive` (push.rs) reads the head and the rules (josh, upstream) BEFORE taking the
+# non-blocking push permit, so each "too many pushes" refusal queues behind the reads; `/ready`
+# (proxy.rs) goes through the same josh queue.
+# Dec 11, peak at 5 pushes/min: 1 push accepted out of 50 in 10 min, refusals taking 4 to 46 s,
+# reads 15-90 s, `/ready` silent for 6.5 min.
+# Requirement "Push saturation": while pushes are saturated, `/ready` answers in < 1 s, a push
+# over the limit is refused in < 1 s with 503 and Retry-After, reads stay within budget (3 s here).
+ld_D1() {
+  setup_test aio GITACL_MAX_CONCURRENT_PUSHES=1 || return
+  local me=u01 folder i j u r codes slow=0 noretry=0 bad=0 probes=0 maxref="" rmax rtimes="" ready_bad
+  folder="$(first_owned "$me")"
+  work_clone "$me" d1 || { fail_reason setup "clone failed"; return; }
+  small_commit d1 "$folder" "d1-holder-$$" 512
+  for i in $(seq 2 10); do gx "$(printf 'u%02d' "$i")" ls-remote "$URL" >/dev/null 2>&1; done
+  # The holder's write reaches the upstream, whose answer is held for 30 s: the only push permit
+  # stays taken.
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS,\"hold_receive_pack_s\":30,\"fault_count\":1}"
+  timed "$WORK/c/$SC/holder" gx "$me" -C "$(D d1)" push -q origin HEAD:main &
+  local holder=$!
+  for i in $(seq 1 120); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.5; done
+  [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "holder push never reached the upstream write"; wait "$holder"; return; }
+  # Saturation window: 8 identities try to push (refusal expected), /ready probed, one reader.
+  ready_probe 15 0.5 "$WORK/c/$SC/ready" &
+  local rp=$!
+  printf '0000' >"$WORK/c/$SC/flush.req"
+  for i in $(seq 2 9); do
+    u="$(printf 'u%02d' "$i")"
+    ( for j in 1 2 3; do
+        curl -s -o /dev/null -D "$WORK/c/$SC/p$i-$j.h" -m 60 -w '%{http_code} %{time_total}\n' \
+          -H "Authorization: Basic $(basic_of "$u")" -H "Content-Type: application/x-git-receive-pack-request" \
+          --data-binary "@$WORK/c/$SC/flush.req" "$URL/git-receive-pack" >"$WORK/c/$SC/p$i-$j" 2>/dev/null \
+          || echo "000 60" >"$WORK/c/$SC/p$i-$j"
+        sleep 1
+      done ) &
+  done
+  for j in 1 2 3; do
+    timed "$WORK/c/$SC/read$j" gx u10 ls-remote "$URL"
+    rtimes="$rtimes $(res_secs "$WORK/c/$SC/read$j")"
+    sleep 1
+  done
+  wait $rp
+  for i in $(seq 2 9); do for j in 1 2 3; do
+    r="$WORK/c/$SC/p$i-$j"
+    while [ ! -s "$r" ]; do sleep 0.5; done
+    probes=$((probes + 1))
+    # shellcheck disable=SC2046 # "<status> <seconds>"
+    set -- $(cat "$r")
+    maxref="$maxref $2"
+    [ "$1" = 503 ] || bad=$((bad + 1))
+    fcmp "$2" lt 1.0 || slow=$((slow + 1))
+    grep -qi '^retry-after:' "$r.h" || noretry=$((noretry + 1))
+  done; done
+  wait "$holder"
+  # shellcheck disable=SC2046 # one value per sample
+  rmax="$(stat_of max $(awk '{print $2}' "$WORK/c/$SC/ready"))"
+  ready_bad="$(awk '$1 != 200' "$WORK/c/$SC/ready" | wc -l | tr -d ' ')"
+  measure ready_seconds_max "$rmax" s
+  measure ready_non_200 "$ready_bad"
+  measure refusal_seconds_p50 "$(stat_of p50 $maxref)" s
+  measure refusal_seconds_max "$(stat_of max $maxref)" s
+  measure refusals_not_503 "$bad"
+  measure read_seconds_max "$(stat_of max $rtimes)" s
+  measure holder_push_rc "$(res_rc "$WORK/c/$SC/holder")"
+  fcmp "$rmax" lt 1.0 && [ "$ready_bad" -eq 0 ] \
+    || fail_reason ready-slow "/ready took up to ${rmax}s ($ready_bad non-200) while pushes were saturated (limit 1 s)"
+  [ "$slow" -eq 0 ] \
+    || fail_reason refusal-slow "$slow of $probes over-limit pushes answered in >= 1 s (max $(stat_of max $maxref)s)"
+  [ "$bad" -eq 0 ] && [ "$noretry" -eq 0 ] \
+    || fail_reason refusal-not-explicit "$bad of $probes over-limit pushes not answered 503, $noretry without Retry-After"
+  fcmp "$(stat_of max $rtimes)" le 3.0 \
+    || fail_reason reads-slow-under-push-load "reads took up to $(stat_of max $rtimes)s during push saturation (limit 3 s)"
+  [ "$(res_rc "$WORK/c/$SC/holder")" = 0 ] \
+    || fail_reason holder-push-failed "the push holding the permit failed" "$(cat "$WORK/c/$SC/holder.out")"
+}
+
+# ---------------------------------------------------------------------------------------------
+# E1 — Two simultaneous pushes in different folders.
+# Defect E: each push is replayed onto the head read at its start; when another push lands
+# meanwhile, the upstream refuses the write at the very end ("main changed during the push").
+# Dec 11, real rate 0.5 push/min: 3 of 8 attempts failed that way, after ~100 s of work each.
+# Requirement "Concurrent pushes on separate folders" (NEW, product decision): two pushes by
+# different identities on folders that do not overlap are both accepted.
+ld_E1() {
+  setup_test aio || return
+  local a=u01 b=u02 fa fb ra rb
+  fa="$(first_owned "$a")"; fb="$(first_owned "$b")"
+  work_clone "$a" e1a && work_clone "$b" e1b || { fail_reason setup "clone failed"; return; }
+  small_commit e1a "$fa" "e1-a-$$" 1024
+  small_commit e1b "$fb" "e1-b-$$" 1024
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
+  ra="$WORK/c/$SC/pa"; rb="$WORK/c/$SC/pb"
+  timed "$ra" gx "$a" -C "$(D e1a)" push origin HEAD:main &
+  timed "$rb" gx "$b" -C "$(D e1b)" push origin HEAD:main &
+  wait
+  measure push_a_seconds "$(res_secs "$ra")" s
+  measure push_b_seconds "$(res_secs "$rb")" s
+  measure push_a_rc "$(res_rc "$ra")"
+  measure push_b_rc "$(res_rc "$rb")"
+  local f
+  for f in "$ra" "$rb"; do
+    if [ "$(res_rc "$f")" != 0 ]; then
+      if grep -q "main changed during the push" "$f.out"; then
+        fail_reason concurrent-push-refused "push on a separate folder refused after $(res_secs "$f")s: main changed during the push" "$(grep -i 'git-acl' "$f.out")"
+      else
+        fail_reason push-refused "push refused for another reason" "$(cat "$f.out")"
+      fi
+    fi
+  done
+  if [ "$(res_rc "$ra")" = 0 ] && [ "$(res_rc "$rb")" = 0 ]; then
+    up_has_token "e1-a-$$" && up_has_token "e1-b-$$" \
+      || fail_reason accepted-but-missing "both pushes accepted but a commit is missing upstream"
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# F1, F2 — A push announced refused although written upstream.
+# Defect F: `run_push` (push.rs) reports `upstream` (refused) whenever the write call fails or the
+# tip cannot be re-read (step 10), even if the upstream already applied the write.
+# Dec 11 (restart): the push of commit a893b47b was written on GitHub then announced refused,
+# with "ALERT: write accepted by josh but pushed commit does not match the view at the new tip".
+# Requirement "Truthful push outcome" (NEW): if the commit is upstream, the client is told it
+# was accepted (or, if the gateway cannot know, an explicit "outcome unknown" message), never
+# "refused"; if the client is told it failed, the commit is not upstream.
+UNKNOWN_OUTCOME="git-acl: push outcome unknown"
+push_outcome_invariant() { # push_outcome_invariant <result file> <token>
+  local r="$1" tok="$2" written=0
+  up_has_token "$tok" && written=1
+  measure client_rc "$(res_rc "$r")"
+  measure commit_upstream "$written"
+  if [ "$written" = 1 ] && [ "$(res_rc "$r")" != 0 ] && ! grep -q "$UNKNOWN_OUTCOME" "$r.out"; then
+    fail_reason refused-but-written "commit written upstream but the client was told the push failed" \
+      "$(grep -E 'git-acl|rejected|error|fatal' "$r.out")"
+  fi
+  if [ "$written" = 0 ] && [ "$(res_rc "$r")" = 0 ]; then
+    fail_reason accepted-but-missing "client told the push was accepted, commit absent upstream"
+  fi
+}
+# F1: the upstream applies the write, then the connection drops before its answer.
+ld_F1() {
+  setup_test aio || return
+  local me=u01 folder tok r
+  folder="$(first_owned "$me")"; tok="f1-$$"
+  work_clone "$me" f1 || { fail_reason setup "clone failed"; return; }
+  small_commit f1 "$folder" "$tok" 512
+  relay_config upstream '{"drop_receive_pack":true,"fault_count":1}'
+  r="$WORK/c/$SC/push"
+  timed "$r" gx "$me" -C "$(D f1)" push origin HEAD:main
+  measure faults_applied "$(m upstream faults)"
+  [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "fault not applied"; return; }
+  push_outcome_invariant "$r" "$tok"
+  if gw_logs | grep "ALERT: write accepted by josh" >/dev/null; then note "gateway logged the ALERT line"; fi
+}
+# F2: SIGTERM to the container while the upstream holds its answer to an applied write.
+ld_F2() {
+  setup_test aio || return
+  local me=u01 folder tok r pid i
+  folder="$(first_owned "$me")"; tok="f2-$$"
+  work_clone "$me" f2 || { fail_reason setup "clone failed"; return; }
+  small_commit f2 "$folder" "$tok" 512
+  relay_config upstream '{"hold_receive_pack_s":20,"fault_count":1}'
+  r="$WORK/c/$SC/push"
+  timed "$r" gx "$me" -C "$(D f2)" push origin HEAD:main &
+  pid=$!
+  for i in $(seq 1 120); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.25; done
+  [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "fault not applied"; wait "$pid"; return; }
+  sleep 1
+  docker kill -s TERM "$GW_CONT" >/dev/null
+  wait "$pid"
+  push_outcome_invariant "$r" "$tok"
+}
+
+# ---------------------------------------------------------------------------------------------
+# G1 — Graceful shutdown.
+# Defect G: on SIGTERM, `stop_all` (dist/entrypoint.sh) stops josh-proxy at the same time as the
+# gateway; the gateway drains its in-flight requests, but they fail because josh is gone.
+# Dec 11 (restart): 3 reads in flight failed with 503 "access rules unavailable" at 13:13:04.8.
+# Requirement "Graceful shutdown": on SIGTERM, requests in flight complete (within 30 s) and new
+# requests are refused immediately (connection refused or 503); the container exits with 0.
+ld_G1() {
+  setup_test aio || return
+  local me=u01 r pid t0 code exitc i
+  gx "$me" ls-remote "$URL" >/dev/null 2>&1
+  # Slow upstream: one read in flight lasts ~12 s.
+  relay_config upstream '{"latency_ms":1000}'
+  r="$WORK/c/$SC/read"
+  timed "$r" gx "$me" ls-remote "$URL" &
+  pid=$!
+  sleep 2
+  t0="$(now)"
+  docker kill -s TERM "$GW_CONT" >/dev/null
+  sleep 0.5
+  code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' -H "Authorization: Basic $(basic_of u02)" \
+    "$URL/info/refs?service=git-upload-pack" 2>/dev/null)"
+  wait "$pid"
+  for i in $(seq 1 60); do
+    [ "$(docker inspect -f '{{.State.Running}}' "$GW_CONT" 2>/dev/null)" = false ] && break
+    sleep 0.5
+  done
+  exitc="$(docker inspect -f '{{.State.ExitCode}}' "$GW_CONT" 2>/dev/null)"
+  measure inflight_read_rc "$(res_rc "$r")"
+  measure inflight_read_seconds "$(res_secs "$r")" s
+  measure new_request_status "${code:-none}"
+  measure stop_seconds "$(since "$t0")" s
+  measure exit_code "$exitc"
+  [ "$(res_rc "$r")" = 0 ] \
+    || fail_reason inflight-failed-on-shutdown "read in flight at SIGTERM failed" "$(cat "$r.out")"
+  case "$code" in 000 | 503) ;; *) fail_reason new-request-not-refused "request after SIGTERM answered $code (expected refused connection or 503)" ;; esac
+  [ "$exitc" = 0 ] || fail_reason unclean-exit "container exit code $exitc after SIGTERM"
+}
+
+# ---------------------------------------------------------------------------------------------
+# H1 — Silent connection during a long push.
+# Defect H: the gateway sends nothing to the client until the push is fully processed; a host that
+# closes idle connections (Railway: 5 min without data) cuts long pushes.
+# Dec 11, peak: 3 pushes cut after exactly 5 minutes without data (502 on the git side).
+# Requirement "Push keepalive" (NEW): while a push is processed, the client receives data
+# (progress or keepalive) at least every 10 s.
+ld_H1() {
+  setup_test aio || return
+  local me=u01 folder r gap
+  folder="$(first_owned "$me")"
+  work_clone "$me" h1 || { fail_reason setup "clone failed"; return; }
+  client_relay_start || { fail_reason setup "client relay did not start"; return; }
+  small_commit h1 "$folder" "h1-$$" 512
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS,\"hold_receive_pack_s\":25,\"fault_count\":1}"
+  r="$WORK/c/$SC/push"
+  timed "$r" gx "$me" -C "$(D h1)" push "$CURL" HEAD:main
+  gap="$(m client max-gap receive-pack)"
+  measure push_seconds "$(res_secs "$r")" s
+  measure longest_silence_seconds "$gap" s
+  [ "$(res_rc "$r")" = 0 ] || fail_reason push-refused "long push refused" "$(cat "$r.out")"
+  fcmp "$gap" le 10 \
+    || fail_reason silent-push "client received nothing for ${gap}s during a $(res_secs "$r")s push (limit 10 s)"
+}
+
+# ---------------------------------------------------------------------------------------------
+# I1 — Reads refused with "access rules unavailable" under load (large profile and manual runs:
+# needs ~2 min of saturation).
+# Defect I: after a new head, reading the head and loading the rules go through josh-proxy, which
+# serves upstream requests one at a time (defect B). With enough clients, a read waits longer
+# than its budget and is refused with 503 "git-acl: access rules unavailable": either the head
+# request to josh times out (GITACL_UPSTREAM_TIMEOUT_SECS, 60 s; what this rig produces) or the
+# per-repository rules loading lock gives up (`LOADING_WAIT`, 150 s, "rules loading timed out" in
+# server/crates/core/src/acl_store.rs; what the Dec 11 instance logged).
+# Dec 11, peak: two reads refused with "rules loading timed out" at 11:47.
+# Requirement "Concurrent reads": no read is refused because rules loading or the head read waited
+# behind other requests.
+ld_I1() {
+  setup_test aio || return
+  local n="${LOAD_I1_CLIENTS:-60}" i u fails=0 unavailable lock josh_timeout
+  for i in $(seq 1 "$GEN_IDS"); do gx "$(printf 'u%02d' "$i")" ls-remote "$URL" >/dev/null 2>&1; done
+  relay_config upstream '{"latency_ms":300}'
+  up_change "i1: new head" "echo i1 >f-000/i1.txt"
+  for i in $(seq 1 "$n"); do
+    u="$(printf 'u%02d' $(( (i - 1) % GEN_IDS + 1 )))"
+    timed "$WORK/c/$SC/r$i" gx "$u" ls-remote "$URL" &
+  done
+  wait
+  unavailable=0
+  for i in $(seq 1 "$n"); do
+    [ "$(res_rc "$WORK/c/$SC/r$i")" = 0 ] && continue
+    fails=$((fails + 1))
+    grep "access rules unavailable" "$WORK/c/$SC/r$i.out" >/dev/null && unavailable=$((unavailable + 1))
+  done
+  lock="$(gw_logs | grep -c 'rules loading timed out')"
+  josh_timeout="$(gw_logs | grep -c 'josh unreachable (head).*timed out')"
+  measure clients "$n"
+  measure failed_reads "$fails"
+  measure refused_rules_unavailable "$unavailable"
+  measure log_rules_loading_timed_out "$lock"
+  measure log_josh_head_timed_out "$josh_timeout"
+  [ "$unavailable" -eq 0 ] || fail_reason rules-unavailable-under-load \
+    "$unavailable of $n concurrent reads refused with 'access rules unavailable' ($lock rules loading timeouts, $josh_timeout josh head timeouts in the log)"
+  [ "$fails" -eq "$unavailable" ] || fail_reason read-failed "$((fails - unavailable)) of $n reads failed for another reason"
+}
+
+# ---------------------------------------------------------------------------------------------
+# J1 — Isolation under concurrent reads and pushes (non-regression: held on Dec 11).
+# Dec 11: commits by lt-ext in loadtest/lt-ext/ stayed invisible to lt-s and lt-m (4 of 4 checks)
+# during concurrent pushes and reads; no commit ever visible to an identity without the right.
+# Requirement "Isolation under load" (vue-filtree, "What an identity receives", restated under
+# concurrency).
+visible_ok() { # visible_ok <identity> <clone dir> <label>: tree and objects limited to the view
+  local who="$1" dir="$2" label="$3" top allowed f bad="" pat hits
+  allowed=" $(visible_to "$who" | tr '\n' ' ')"
+  top="$(git -C "$dir" ls-tree --name-only origin/main 2>/dev/null)"
+  for f in $top; do
+    case "$allowed " in *" $f "*) ;; *) bad="$bad $f" ;; esac
+  done
+  [ -z "$bad" ] || fail_reason leak "$label: $who sees folders outside its view:$bad"
+  # Markers (MARK.txt content, pushed tokens) of folders outside the view, searched in every
+  # commit message and every file of every commit of the clone.
+  pat="$dir.forbidden"
+  awk -F'\t' -v a="$allowed " 'index(a, " " $1 " ") == 0 {print $4; print "j1-" $1 "-"}' "$DATA/manifest.tsv" >"$pat"
+  hits="$(git -C "$dir" log --all --format=%B 2>/dev/null | grep -F -f "$pat" | head -3)"
+  [ -z "$hits" ] || fail_reason leak "$label: $who received commit messages of other folders" "$hits"
+  # shellcheck disable=SC2046
+  hits="$(git -C "$dir" grep -l -F -f "$pat" $(git -C "$dir" rev-list --all 2>/dev/null) -- 2>/dev/null | head -3)"
+  [ -z "$hits" ] || fail_reason leak "$label: $who received content of other folders" "$hits"
+}
+ld_J1() {
+  setup_test aio || return
+  local i u k pushers="u01 u02 u03" readers="u05 u06 u07 u08 u09 u10" end
+  relay_config upstream '{"latency_ms":20}'
+  for u in $pushers $readers wide; do work_clone "$u" "j1-$u" || { fail_reason setup "clone $u failed"; return; }; done
+  end="$(perl -e 'print time + 30')"
+  for u in $pushers; do
+    ( f="$(first_owned "$u")"
+      for k in 1 2; do
+        small_commit "j1-$u" "$f" "j1-$f-$k" 256
+        for _try in 1 2 3 4 5 6; do
+          gx "$u" -C "$(D "j1-$u")" push -q origin HEAD:main >/dev/null 2>&1 && break
+          gx "$u" -C "$(D "j1-$u")" pull -q --rebase origin main >/dev/null 2>&1
+          sleep 1
+        done
+      done ) &
+  done
+  for u in $readers wide; do
+    ( while [ "$(perl -e 'print time')" -lt "$end" ]; do
+        gx "$u" -C "$(D "j1-$u")" fetch -q origin >/dev/null 2>&1
+        git -C "$(D "j1-$u")" ls-tree --name-only origin/main >>"$(D "j1-$u").tops" 2>/dev/null
+        sleep 1
+      done ) &
+  done
+  wait
+  for u in $readers wide; do
+    visible_ok "$u" "$(D "j1-$u")" "during load"
+    for k in $(sort -u "$(D "j1-$u").tops"); do
+      visible_to "$u" | grep -x -- "$k" >/dev/null || fail_reason leak "during load: $u fetched folder $k"
+    done
+  done
+  for u in $(echo "$GEN_IDENTITIES" | tr ' ' '\n' | head -12) wide; do
+    work_clone "$u" "j1-final-$u" || { fail_reason setup "final clone $u failed"; continue; }
+    visible_ok "$u" "$(D "j1-final-$u")" "after load"
+  done
+  local landed=0
+  for u in $pushers; do for k in 1 2; do up_has_token "j1-$(first_owned "$u")-$k" && landed=$((landed + 1)); done; done
+  measure commits_landed "$landed"
+  measure leak_reasons "$(printf '%s' "$REASONS" | grep -c leak)"
+  [ "$landed" -ge 1 ] || fail_reason setup "no push landed during the isolation run"
+}
+
+# ---------------------------------------------------------------------------------------------
+# K1 — Propagation of an accepted commit (non-regression: held on Dec 11).
+# Dec 11: after an accepted push, another reader of the folder received it 3.3-6.0 s later.
+# Requirement "Propagation": an accepted commit is received by another reader of the folder on
+# its next fetch, within 10 s in front of GitHub.
+ld_K1() {
+  setup_test aio || return
+  local a=u01 b=u02 folder tok t0 seen="" i
+  folder="$(first_owned "$a")"; tok="k1-$$"
+  work_clone "$a" k1a && work_clone "$b" k1b || { fail_reason setup "clone failed"; return; }
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
+  small_commit k1a "$folder" "$tok" 256
+  gx "$a" -C "$(D k1a)" push -q origin HEAD:main >"$WORK/c/$SC/push.out" 2>&1 \
+    || { fail_reason push-refused "push refused" "$(cat "$WORK/c/$SC/push.out")"; return; }
+  t0="$(now)"
+  for i in $(seq 1 30); do
+    gx "$b" -C "$(D k1b)" fetch -q origin >/dev/null 2>&1
+    if git -C "$(D k1b)" log --format=%s origin/main | grep -- "$tok" >/dev/null; then seen="$(since "$t0")"; break; fi
+  done
+  measure propagation_seconds "${seen:-never}" s
+  [ -n "$seen" ] || { fail_reason propagation-missing "the commit never reached the other reader"; return; }
+  fcmp "$seen" le 10 || fail_reason propagation-slow "commit received after ${seen}s (limit 10 s)"
+}
+
+# ---------------------------------------------------------------------------------------------
+# L1 — Cost independent of history length (non-regression: held on Dec 11).
+# Theoretical risk: `moves_at` (server/crates/core/src/acl_store.rs) walks the history of each new
+# head down to the oldest rights state, 500 commits per josh request.
+# Dec 11: from 47 to 1000 commits since putting into service, ls-remote stayed at 2.1-2.2 s and
+# incremental fetch at 3.2-3.4 s.
+# Requirement "History length": no-op command cost and upstream operations do not grow with the
+# number of commits since putting into service (600 here: two history pages).
+ld_L1() {
+  setup_test aio || return
+  local me=u01 i before="" after="" first n="${LOAD_L1_COMMITS:-600}" ops_b ops_a r
+  gx "$me" ls-remote "$URL" >/dev/null 2>&1
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
+  for i in 1 2 3 4 5; do timed "$WORK/c/$SC/b$i" gx "$me" ls-remote "$URL"; before="$before $(res_secs "$WORK/c/$SC/b$i")"; done
+  relay_reset upstream; gx "$me" ls-remote "$URL" >/dev/null 2>&1; ops_b="$(m upstream ops)"
+  # n commits since putting into service, written directly upstream (outside u01's view).
+  up_exec sh -c "set -e; rm -rf /tmp/w; git clone -q $REPO_PATH /tmp/w; cd /tmp/w;
+    git config user.name setup; git config user.email setup@example.test;
+    i=0; while [ \$i -lt $n ]; do i=\$((i+1)); echo \$i >f-039/history-l1.txt; git add -A; git commit -q -m \"l1 \$i\"; done;
+    git push -q origin HEAD:main; cd /; rm -rf /tmp/w" >/dev/null || { fail_reason setup "history writing failed"; return; }
+  r="$WORK/c/$SC/first"
+  timed "$r" gx "$me" ls-remote "$URL"; first="$(res_secs "$r")"
+  for i in 1 2 3 4 5; do timed "$WORK/c/$SC/a$i" gx "$me" ls-remote "$URL"; after="$after $(res_secs "$WORK/c/$SC/a$i")"; done
+  relay_reset upstream; gx "$me" ls-remote "$URL" >/dev/null 2>&1; ops_a="$(m upstream ops)"
+  measure commits_added "$n"
+  measure noop_seconds_p50_before "$(stat_of p50 $before)" s
+  measure noop_seconds_p50_after "$(stat_of p50 $after)" s
+  measure first_read_after_new_head_seconds "$first" s
+  measure upstream_operations_before "$ops_b"
+  measure upstream_operations_after "$ops_a"
+  local lim; lim="$(calc "1.25 * $(stat_of p50 $before) + 0.2")"
+  fcmp "$(stat_of p50 $after)" le "$lim" \
+    || fail_reason history-cost "no-op p50 $(stat_of p50 $after)s after $n commits vs $(stat_of p50 $before)s before (limit ${lim}s)"
+  [ "$ops_a" -le "$ops_b" ] || fail_reason history-cost "upstream operations per command grew from $ops_b to $ops_a"
+  local lf; lf="$(calc "$(stat_of p50 $before) + 5")"
+  fcmp "$first" le "$lf" || fail_reason history-first-read "first read after $n new commits took ${first}s (limit ${lf}s)"
+}
+
+# ---------------------------------------------------------------------------------------------
+# M1 — Restart without losing accepted commits (non-regression: held on Dec 11).
+# Dec 11: `railway restart`, service back alone in ~1 min 40 s, no accepted commit lost, views
+# recomputed on first access (2-5 s), super-admin full clone correct afterwards (69 s, 1.35 GiB).
+# Requirement "Restart": the instance becomes ready again by itself, every accepted commit is
+# upstream, and a full clone after the restart matches the upstream.
+ld_M1() {
+  setup_test aio || return
+  local me=u01 folder k toks="" t0 ok_all=1
+  folder="$(first_owned "$me")"
+  work_clone "$me" m1 || { fail_reason setup "clone failed"; return; }
+  for k in 1 2 3; do
+    small_commit m1 "$folder" "m1-$$-$k" 256
+    gx "$me" -C "$(D m1)" push -q origin HEAD:main >"$WORK/c/$SC/push$k.out" 2>&1 \
+      || fail_reason push-refused "push $k refused before restart" "$(cat "$WORK/c/$SC/push$k.out")"
+    toks="$toks m1-$$-$k"
+  done
+  t0="$(now)"
+  docker restart -t 30 "$GW_CONT" >/dev/null || { fail_reason setup "docker restart failed"; return; }
+  gw_url
+  if gw_wait_ready "${LOAD_RESTART_READY_S:-120}"; then
+    measure restart_to_ready_seconds "$(since "$t0")" s
+  else
+    fail_reason restart-not-ready "not ready ${LOAD_RESTART_READY_S:-120}s after restart"; return
+  fi
+  for k in $toks; do up_has_token "$k" || { fail_reason lost-commit "accepted commit $k missing upstream"; ok_all=0; }; done
+  work_clone admin m1-admin || { fail_reason clone-after-restart "super-admin clone failed after restart"; return; }
+  [ "$(git -C "$(D m1-admin)" rev-parse HEAD)" = "$(up_head)" ] \
+    || fail_reason clone-after-restart "super-admin clone head differs from upstream"
+  [ "$(git -C "$(D m1-admin)" rev-parse 'HEAD^{tree}')" = "$(up_git rev-parse 'main^{tree}' | tr -d '\r')" ] \
+    || fail_reason clone-after-restart "super-admin clone tree differs from upstream"
+  work_clone "$me" m1-after || { fail_reason clone-after-restart "clone of $me failed after restart"; return; }
+  for k in $toks; do
+    [ -f "$(D m1-after)/$folder/$k.txt" ] || fail_reason clone-after-restart "$me's clone misses $k after restart"
+  done
+}
+
+# ---------------------------------------------------------------------------------------------
+# N1 — Cold start on a big repository (non-regression: held on Dec 11).
+# Dec 11: new instance ready ~1 min 40 s after a restart (josh downloads the whole repository);
+# clone of the largest view (lt-l, 36 folders, 1016 MiB) in 44 s cold, 41 s warm.
+# Requirement "Cold start": a fresh instance answers /ready 200 by itself and serves a first full
+# clone; clone of a ~22-folder view < 2 min in front of GitHub (large profile).
+ld_N1() {
+  REASONS=""
+  rm -rf "$WORK/c/$SC"; mkdir -p "$WORK/c/$SC"
+  dataset_load || { fail_reason setup "dataset loading failed"; return; }
+  relay_clean upstream
+  local budget=60 clone_budget=30 t0 r
+  [ "$PROFILE" = large ] && budget=600 && clone_budget=120
+  GW_READY_TIMEOUT="$budget" gw_start aio \
+    || { fail_reason cold-start-not-ready "fresh instance not ready within ${budget}s"; return; }
+  measure cold_start_ready_seconds "$READY_AFTER" s
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
+  r="$WORK/c/$SC/wide"
+  t0="$(now)"
+  work_clone wide n1-wide; echo "$? $(since "$t0")" >"$r"
+  measure wide_view_clone_seconds "$(res_secs "$r")" s
+  measure wide_view_folders "$(git -C "$(D n1-wide)" ls-tree -d --name-only HEAD 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$(res_rc "$r")" = 0 ] || { fail_reason cold-start-clone "first clone of the wide view failed"; return; }
+  fcmp "$(res_secs "$r")" le "$clone_budget" \
+    || fail_reason view-clone-slow "first clone of a $(git -C "$(D n1-wide)" ls-tree -d --name-only HEAD | wc -l | tr -d ' ')-folder view took $(res_secs "$r")s (limit ${clone_budget}s)"
+  relay_config upstream '{"latency_ms":0}'
+  t0="$(now)"
+  work_clone admin n1-admin || { fail_reason cold-start-clone "super-admin full clone failed"; return; }
+  measure full_clone_seconds "$(since "$t0")" s
+  [ "$(git -C "$(D n1-admin)" rev-parse 'HEAD^{tree}')" = "$(up_git rev-parse 'main^{tree}' | tr -d '\r')" ] \
+    || fail_reason cold-start-clone "super-admin full clone differs from upstream"
+}

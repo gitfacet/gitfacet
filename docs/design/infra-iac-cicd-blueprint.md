@@ -642,9 +642,9 @@ resource "railway_service" "gateway" {
   }
   variables = merge(var.gateway_variables, {
     PORT                  = "8080"
-    INTERNAL_API_URL      = "http://web.railway.internal:3000"
+    GITFACET_CONTROL_URL  = "http://web.railway.internal:3000"
     JOSH_POOL_MAX_WORKERS = tostring(var.josh_pool_max_workers)
-    JOSH_CACHE_DIR        = "/cache/josh"
+    JOSH_POOL_CACHE_DIR   = "/cache/josh"
     RAILWAY_RUN_UID       = "0"
   })
   secret_variables = merge(var.gateway_secret_variables, {
@@ -763,7 +763,8 @@ Inputs: `env_name`, `gateway_public_url`, `manage_instance_settings` (default `f
 Outputs: `gfct_client_id`, `oidc_discovery_url`, `e2e_org_ids`, `e2e_user_ids`.
 
 The test instance is shared by the demo and preproduction: the token template is therefore
-called `git-acl-staging` (and not `git-acl`), and the site receives `CLERK_GIT_JWT_TEMPLATE=git-acl-staging`.
+called `git-acl-staging` (and not `git-acl`). The site no longer reads it; the two-tenant end-to-end test
+(`tests/e2e/run-saas-tenants.sh`) mints its tokens from it (`CLERK_GIT_JWT_TEMPLATE`, default `git-acl-staging`).
 
 ### 6.5 `infra/modules/github` module
 
@@ -798,7 +799,7 @@ Gateway variables: `IDENTITY_PROVIDER=oidc`, `OIDC_ISSUER`, `OIDC_CLI_CLIENT_ID`
 `OIDC_AUDIENCES` and `PUBLIC_URL` (public address of the gateway).
 
 Site variables: `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in`,
-`NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up`, `CLERK_GIT_JWT_TEMPLATE`, `GITACL_PUBLIC_URL`;
+`NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up`, `GITACL_PUBLIC_URL`;
 secrets: `CLERK_SECRET_KEY` and the five values of the GitHub App.
 
 Clerk keys and DNS records of each instance: `infra/bootstrap/clerk-instance.sh apply <env>`
@@ -820,7 +821,7 @@ These elements do not exist yet in the repository; they are not within the remit
 
 | Expected | Current state | Consequence |
 |---|---|---|
-| `gateway-saas` image: multi-repository gateway, reading `INTERNAL_API_URL`, `INTERNAL_API_SECRET`, `JOSH_POOL_MAX_WORKERS`, `JOSH_CACHE_DIR` | `server/` only serves one repository (`GITACL_REPO`) | `cd-saas` reads the path of the Dockerfile from a variable; as long as it is missing, the pipeline stops at the build |
+| `gateway-saas` image: multi-repository gateway, reading `GITFACET_CONTROL_URL`, `INTERNAL_API_SECRET`, `JOSH_POOL_MAX_WORKERS`, `JOSH_POOL_CACHE_DIR` | `server/` only serves one repository (`GITACL_REPO`) | `cd-saas` reads the path of the Dockerfile from a variable; as long as it is missing, the pipeline stops at the build |
 | Site compatible with an ordinary Postgres | `web/lib/server/db.ts` uses `@neondatabase/serverless`, which only talks to Neon | The site does not start on Railway's Postgres without this change |
 | Routes `/api/github/callback` and `/api/github/webhook`, installation tokens | `getRepoToken` throws "not implemented" | The two-tenant tests on private repositories fail as long as this is not done |
 

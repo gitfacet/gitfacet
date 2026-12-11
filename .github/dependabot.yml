@@ -1,28 +1,51 @@
-# Automated dependency updates (docs/security/remediation-plan.md, A3): weekly PR per
-# ecosystem; GitHub Actions remain pinned by commit SHA.
+# Automated dependency updates (docs/security/remediation-plan.md, A3); GitHub Actions remain
+# pinned by commit SHA.
+#
+# Actions minutes: every Dependabot pull request, and every rebase of one, runs `ci` (up to about
+# 35 minutes when Rust, the image, or a workflow changes). So version updates are:
+# - grouped: one pull request per ecosystem, covering every directory of that ecosystem;
+# - monthly, with at most one open pull request per ecosystem.
+# Security updates still open as soon as an advisory is published: the monthly schedule, the
+# grouping, and the one-pull-request limit apply to version updates only.
+#
+# `rebase-strategy: disabled` applies to every Dependabot pull request of the ecosystem, security
+# updates included: none is rebased automatically, neither when main moves nor when it conflicts.
+# Comment `@dependabot rebase` on the pull request to bring it up to date before merging.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    rebase-strategy: disabled
+    groups:
+      github-actions:
+        patterns: ["*"]
   - package-ecosystem: cargo
-    directory: /server
+    directories: [/server, /cli]
     schedule:
-      interval: weekly
-  - package-ecosystem: cargo
-    directory: /cli
-    schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    rebase-strategy: disabled
+    groups:
+      cargo:
+        patterns: ["*"]
   - package-ecosystem: npm
-    directory: /web
+    directories: [/web, /tests/idp]
     schedule:
-      interval: weekly
-  - package-ecosystem: npm
-    directory: /tests/idp
-    schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    rebase-strategy: disabled
+    groups:
+      npm:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: /dist
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    rebase-strategy: disabled
+    groups:
+      docker:
+        patterns: ["*"]

@@ -1,0 +1,30 @@
+# Unprivileged pull-request entry point. The implementation and the OpenRouter
+# secret stay in the trusted reusable workflow on main.
+name: ai-review
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: gitfacet-ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # GitHub withholds secrets from fork pull requests. The trusted workflow
+    # is reserved for branches in this repository until a separate reviewed
+    # intake for external contributions is added.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    uses: gitfacet/gitfacet/.github/workflows/ai-review-trusted.yml@f45091f3149f1d9bfd1b208751858bf61df34497 # trusted reviewer revision
+    with:
+      pull_request_number: ${{ github.event.pull_request.number }}
+      base_sha: ${{ github.event.pull_request.base.sha }}
+      head_sha: ${{ github.event.pull_request.head.sha }}
+    permissions:
+      contents: read
+      pull-requests: write

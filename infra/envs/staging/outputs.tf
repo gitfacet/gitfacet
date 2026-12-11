@@ -29,3 +29,8 @@ output "e2e_user_ids" {
 output "dns_records" {
   value = merge(module.dns.record_ids, module.dns_clerk.record_ids)
 }
+
+output "variable_names" {
+  description = "Names of the variables each Railway service receives (no values)."
+  value       = module.railway.variable_names
+}

@@ -139,15 +139,6 @@
 }
 
 /* "Trusted by" band under the home hero */
-.gf-trusted { border-bottom: var(--border-width) solid var(--color-line); }
-.gf-trusted .gf-container { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-10); padding-block: var(--space-6); }
-.gf-trusted .gf-label { margin: 0; }
-.gf-trusted ul { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); margin: 0; padding: 0; list-style: none; }
-.gf-trusted li { display: flex; align-items: center; height: 2rem; opacity: 0.75; transition: opacity var(--duration-fast) var(--ease-out); }
-.gf-trusted li:hover { opacity: 1; }
-.gf-trusted img { height: 1.6rem; width: auto; filter: grayscale(1); }
-.gf-trusted-wordmark { font-size: 1.5rem; font-weight: var(--weight-black); letter-spacing: -0.02em; text-transform: uppercase; color: var(--color-text); }
-@media (prefers-color-scheme: dark) { .gf-trusted img { filter: grayscale(1) invert(1); } }
 
 /* Tools that work with GitFacet unchanged (home, "Just a Git server") */
 .gf-clients { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0 0 var(--space-6); padding: 0; list-style: none; }

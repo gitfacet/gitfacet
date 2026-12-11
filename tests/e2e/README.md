@@ -167,6 +167,60 @@ tests/e2e/run.sh down [--purge-cache]                # stops containers and clea
 
 The 5 cases in `proxy-cases/` (`01` Alice visibility, `02` roles & 401, `03` allowed write, `04` denied write/collision/branch, `05` concurrent push + rebase) systematically check both the **response returned to the client** and the **final state of the upstream repository**. On the read-only `server/` gateway, `01`, `02`, and `04` pass; `03` and `05` validate push support.
 
+## Load and Robustness Suite (`run-load.sh`, `load/`)
+
+Reproduces the defects found by the stress test of December 11, 2026 (scenarios `A1`-`I1`) and
+locks in what held (`J1`-`N1`), against the distributable image (`dist/`, production entrypoint)
+in `IDENTITY_PROVIDER=dev`. Requirements: `openspec/changes/add-load-robustness-requirements/`.
+
+```bash
+tests/e2e/run-load.sh                          # quick profile (64 MiB repository, ~9 minutes)
+tests/e2e/run-load.sh A1 F2                    # only the listed scenarios
+LOAD_PROFILE=large tests/e2e/run-load.sh       # ~1.2 GiB, >= 100,000 files, adds I1 (~1 hour)
+LOAD_IMAGE=git-acl-dist:ci tests/e2e/run-load.sh   # reuse a built image instead of building one
+```
+
+Setup (Docker project `gitacl-load`, torn down on exit unless `KEEP=1`): a local Git upstream
+behind `load/relay.py`, an instrumented relay that adds latency (150 ms per request reproduces
+the production numbers in front of GitHub: 2.0 s per no-op command, 31 commands per minute),
+counts requests and bytes by kind, and injects write faults (holds or drops the upstream answer
+after the write is applied). Each scenario starts a fresh gateway container; `load/gen-repo.py`
+generates the synthetic repository (folders `f-NNN` with an owner and a reader each, heavy
+`bulk-NN` folders, identities `admin`, `u01`..`uNN`, `wide`), with fixed dates and seed.
+
+| Scenario | Checks |
+|---|---|
+| A1 | upstream operations and time per no-op command |
+| B1 | 20 concurrent reads vs one read, upstream work vs number of clients |
+| C1 | bytes read from josh-proxy for a 1 KiB push vs the author's view, push time, memory |
+| D1 | `/ready`, refusals of extra pushes (503 + `Retry-After` in < 1 s) and reads while the push permit is taken |
+| E1 | two simultaneous pushes on separate folders |
+| F1, F2 | a push written upstream is never announced refused (dropped answer; SIGTERM during the write) |
+| G1 | SIGTERM: read in flight completes, new requests refused, exit code 0 |
+| H1 | longest silence seen by the client during a long push |
+| I1 | reads after a new head under load not refused with "access rules unavailable" (large profile) |
+| J1 | isolation of every identity's fetches and clones while others push and read |
+| K1 | propagation of an accepted commit to another reader |
+| L1 | cost independent of the history length (600 commits added) |
+| M1 | restart: ready again, no accepted commit lost, full clone matches upstream |
+| N1 | cold start: `/ready`, first clone of the `wide` view, full clone |
+
+Outcomes: `PASS`; `XFAIL` when the scenario is listed in `load/known-failures.tsv` (scenario,
+allowed reasons, issue) and fails only for those reasons; `XPASS` when a listed scenario passes;
+`FAIL` for an unlisted failure or an unexpected reason. The suite exits 1 on `FAIL` or `XPASS`.
+Each failure prints `FAIL[<reason>]` with the measured value and its bound; measures go to
+`tests/e2e/.work/load/measures.tsv`, the summary to `results.md`.
+
+- **A defect is fixed**: the scenario turns `XPASS` and the suite fails; remove its line from
+  `load/known-failures.tsv` in the same pull request.
+- **Adding a scenario**: write `ld_<ID>()` in `load/cases.sh` (start with `setup_test`, report
+  with `fail_reason <token> <message>` and `measure`), with a header comment giving the defect, the
+  measurement and the requirement; add the ID to `SMALL` or `LARGE` in `run-load.sh`; if it
+  reproduces an open defect, add its line to `known-failures.tsv` with the issue.
+
+In CI, the quick profile runs in `ci.yml` after the endurance suite; the large profile is the
+manual workflow `load.yml` (profile and scenario inputs).
+
 ## Files
 
 | File | Role |
@@ -178,4 +232,5 @@ The 5 cases in `proxy-cases/` (`01` Alice visibility, `02` roles & 401, `03` all
 | `lib/pause-proxy.py` | Local HTTP relay that holds the first object request of a clone long enough to write a commit upstream (scenario 12) |
 | `scenarios/NN-*.sh` | Standard Docker harness scenarios `01` through `13`, runnable individually |
 | `proxy-cases/NN-*.sh` | Local proxy harness cases `01` through `05` (visibility, writes, concurrency) |
+| `run-load.sh`, `load/` | Load and robustness suite: instrumented relay (`relay.py`), synthetic repository generator (`gen-repo.py`), helpers (`lib.sh`, `metrics.py`), scenarios (`cases.sh`), expected failures (`known-failures.tsv`) |
 | `run.sh` | Single entry point: scenarios `01`..`13` or proxy harness subcommands |
