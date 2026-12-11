@@ -66,6 +66,13 @@ assert {"ci.yml", "cd-dist.yml", "cd-railway.yml"}.issubset(workflows.keys()), w
 
 import re
 
+# A workflow started by workflow_run after another workflow_run-started one (cd-e2e-live, cd-railway,
+# cd-public-pr) only gets read access to the Actions cache: `cache-to` fails its build.
+wr = {wf.get("name"): ((wf.get("on", wf.get(True)) or {}).get("workflow_run") or {}).get("workflows") or [] for wf in workflows.values()}
+for name, wf in workflows.items():
+    if any(wr.get(up) for up in wr.get(wf.get("name"), [])):
+        assert "cache-to:" not in pathlib.Path(".github/workflows", name).read_text(encoding="utf-8"), f"{name}: chained workflow_run cannot write the Actions cache"
+
 SHA = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 for name, wf in workflows.items():
     perms = wf.get("permissions") or {}

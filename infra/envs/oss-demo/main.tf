@@ -50,9 +50,11 @@ resource "railway_service" "gateway" {
   # GITHUB_TOKEN: managed here once the DEMO_GITHUB_TOKEN secret exists; until then the value set
   # by hand in Railway is kept as is.
   # nonsensitive: only whether the token is set shows in the plan, never its value.
-  secret_variables    = nonsensitive(var.demo_github_token == "") ? {} : { GITHUB_TOKEN = var.demo_github_token }
-  preserve_variables  = nonsensitive(var.demo_github_token == "") ? ["GITHUB_TOKEN"] : []
-  wait_for_deployment = { timeout = "15m" }
+  secret_variables = nonsensitive(var.demo_github_token == "") ? {} : { GITHUB_TOKEN = var.demo_github_token }
+  # A new token changes the version, so Railway receives it again; only a hash is stored.
+  secret_variables_version = nonsensitive(var.demo_github_token == "") ? null : nonsensitive(sha256(var.demo_github_token))
+  preserve_variables       = nonsensitive(var.demo_github_token == "") ? ["GITHUB_TOKEN"] : []
+  wait_for_deployment      = { timeout = "15m" }
 }
 
 resource "railway_custom_domain" "gateway" {

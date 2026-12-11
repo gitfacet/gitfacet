@@ -370,7 +370,8 @@ runs the private image `ghcr.io/gitfacet/gitfacet-gateway-oss`, built from `dist
    previous deployment keeps serving.
 2. `infra-ci` plans and applies (`apply: oss-demo`) with the image last applied, read from the
    state output `deployed_image` (a `:bootstrap` placeholder in the plan before the first
-   deployment). A manual apply never changes the image.
+   deployment). A manual apply never changes the image, and only works once `cd-railway` has
+   deployed the demo once (it reads `deployed_image`).
 3. `GITHUB_TOKEN` of the demo: while the `DEMO_GITHUB_TOKEN` secret is absent, the value set in
    Railway is kept (`preserve_variables`); once it exists, OpenTofu sends it as a write-only secret
    variable and preserves nothing.

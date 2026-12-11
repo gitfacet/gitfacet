@@ -2437,6 +2437,9 @@ check "oss-demo: no setting Railway drops (build, restart_policy_max_retries)" t
 check "oss-demo: without DEMO_GITHUB_TOKEN, GITHUB_TOKEN is preserved as set in Railway" \
   test "$(jq -c '.preserve_variables' <<<"$keep")" = '["GITHUB_TOKEN"]'
 check "oss-demo: with DEMO_GITHUB_TOKEN, nothing is preserved" test "$(jq -c '.preserve_variables' <<<"$managed")" = '[]'
+check "oss-demo: without DEMO_GITHUB_TOKEN, no secret version (plan unchanged)" test "$(jq -c '.secret_variables_version' <<<"$keep")" = null
+check "oss-demo: with DEMO_GITHUB_TOKEN, the secret version is its SHA-256 (a new token is sent again)" \
+  test "$(jq -r '.secret_variables_version' <<<"$managed")" = "$(printf '%s' ghp_canary_demo_7c1e | shasum -a 256 | cut -d' ' -f1)"
 # shellcheck disable=SC2016 # $1 and $2 of the child shell
 check "oss-demo: the token never shows in the plan text" bash -c '! CLERK_API_KEY=x "$1" -chdir="$2" show -no-color managed.plan 2>&1 | grep -Fq ghp_canary_demo_7c1e' _ "$tofu_bin" "$demo"
 if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then

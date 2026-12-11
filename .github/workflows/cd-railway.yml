@@ -143,8 +143,9 @@ jobs:
           load: true
           tags: ghcr.io/${{ env.GATEWAY_REPO }}:${{ env.SHA }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=gitfacet-gateway-oss
-          cache-to: type=gha,mode=max,scope=gitfacet-gateway-oss
+          # Read only: a workflow started by a chained workflow_run cannot write the Actions cache.
+          # cd-dist fills this scope when it builds the same dist/release image.
+          cache-from: type=gha,scope=git-acl-dist
       - name: Push to ghcr.io and record digest
         id: push
         env:
