@@ -478,6 +478,69 @@ staging_error_visible() { [[ $(staging_check fail) == 1 ]] && grep -Fq 'fake sta
 check "assert-staging-runs.sh: unreadable staging state refused, tofu's error kept" staging_error_visible
 check "assert-staging-runs.sh: empty image argument refused" \
   test "$(bash "$root/infra/scripts/assert-staging-runs.sh" "" "$img_web_new" >/dev/null 2>&1; echo $?)" = 64
+# Clerk keys and issuer must name the same instance (assert-clerk-config.sh). Fake secret keys
+# only: the script reads their prefix.
+clerk_pk() { printf 'pk_%s_%s' "$1" "$(printf '%s$' "$2" | base64 | tr -d '\n')"; }
+pk_stg=$(clerk_pk live clerk.staging.gitfacet.com) pk_prod=$(clerk_pk live clerk.gitfacet.com)
+pk_dev=$(clerk_pk test example-dev-1234.clerk.accounts.dev)
+clerk_cfg() { # <env> <pk> <sk> <issuer> [VAR=value…]: exit code of assert-clerk-config.sh; stderr in $work/clerk.err
+  local env_name=$1 pk=$2 sk=$3 iss=$4 rc=0
+  shift 4
+  env -i PATH="$PATH" NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY="$pk" CLERK_SECRET_KEY="$sk" OIDC_ISSUER="$iss" "$@" \
+    bash "$root/infra/scripts/assert-clerk-config.sh" "$env_name" >/dev/null 2>"$work/clerk.err" || rc=$?
+  echo "$rc"
+}
+prod_values=(CLERK_DNS_RECORDS='{"c":{"name":"clerk","type":"CNAME","data":"frontend-api.clerk.services"}}'
+  GH_APP_ID=1 GH_APP_SLUG=s GH_APP_PRIVATE_KEY=p GH_APP_WEBHOOK_SECRET=w GH_APP_CLIENT_ID=c GH_APP_CLIENT_SECRET=x)
+check "assert-clerk-config.sh: staging (live instance, issuer https://clerk.staging.gitfacet.com) accepted" \
+  test "$(clerk_cfg staging "$pk_stg" sk_live_dryrun https://clerk.staging.gitfacet.com)" = 0
+check "assert-clerk-config.sh: staging with OIDC_ISSUER unset uses the staging default, accepted" \
+  test "$(clerk_cfg staging "$pk_stg" sk_live_dryrun '')" = 0
+check "assert-clerk-config.sh: development instance (pk_test_, *.clerk.accounts.dev issuer) accepted" \
+  test "$(clerk_cfg staging "$pk_dev" sk_test_dryrun https://example-dev-1234.clerk.accounts.dev)" = 0
+check "assert-clerk-config.sh: production, live keys and every value present, accepted" \
+  test "$(clerk_cfg production "$pk_prod" sk_live_dryrun https://clerk.gitfacet.com "${prod_values[@]}")" = 0
+clerk_mismatch_named() {
+  [[ $(clerk_cfg staging "$pk_dev" sk_test_dryrun https://clerk.staging.gitfacet.com) == 1 ]] &&
+    grep -Fq 'example-dev-1234.clerk.accounts.dev but OIDC_ISSUER is https://clerk.staging.gitfacet.com' "$work/clerk.err"
+}
+check "assert-clerk-config.sh: key and issuer of different instances refused, both named" clerk_mismatch_named
+check "assert-clerk-config.sh: development key with the production default issuer refused" \
+  test "$(clerk_cfg production "$pk_dev" sk_test_dryrun '' "${prod_values[@]}")" = 1
+clerk_mixed_hidden() {
+  [[ $(clerk_cfg staging "$pk_stg" sk_test_SECRETVALUE https://clerk.staging.gitfacet.com) == 1 ]] &&
+    grep -Fq 'CLERK_SECRET_KEY is a test key but NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY is a live key' "$work/clerk.err" &&
+    ! grep -Fq SECRETVALUE "$work/clerk.err" &&
+    [[ $(clerk_cfg staging "$pk_dev" sk_live_dryrun https://example-dev-1234.clerk.accounts.dev) == 1 ]] &&
+    [[ $(clerk_cfg staging "$pk_stg" not_a_key_SECRETVALUE https://clerk.staging.gitfacet.com) == 1 ]] &&
+    ! grep -Fq SECRETVALUE "$work/clerk.err"
+}
+check "assert-clerk-config.sh: mixed live/test or malformed secret key refused, secret never printed" clerk_mixed_hidden
+check "assert-clerk-config.sh: production with test keys of a consistent instance refused" \
+  test "$(clerk_cfg production "$(clerk_pk test clerk.gitfacet.com)" sk_test_dryrun https://clerk.gitfacet.com "${prod_values[@]}")" = 1
+clerk_prod_missing() {
+  local v kept
+  for v in CLERK_DNS_RECORDS GH_APP_ID GH_APP_SLUG GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET GH_APP_CLIENT_ID GH_APP_CLIENT_SECRET; do
+    kept=()
+    local kv
+    for kv in "${prod_values[@]}"; do [[ $kv == "$v="* ]] || kept+=("$kv"); done
+    [[ $(clerk_cfg production "$pk_prod" sk_live_dryrun https://clerk.gitfacet.com "${kept[@]}") == 1 ]] || return 1
+    grep -Fq "$v is empty" "$work/clerk.err" || return 1
+  done
+}
+check "assert-clerk-config.sh: production with any of the seven values missing refused, value named" clerk_prod_missing
+clerk_malformed() {
+  local pk
+  for pk in '' pk_live_ pk_live_%%% "pk_prod_$(printf 'clerk.gitfacet.com$' | base64)" "pk_live_$(printf 'clerk.gitfacet.com' | base64)" \
+    "pk_live_$(printf 'not a host$' | base64)"; do
+    [[ $(clerk_cfg staging "$pk" sk_live_dryrun https://clerk.gitfacet.com) == 1 ]] || return 1
+  done
+  [[ $(clerk_cfg staging "$pk_stg" sk_live_dryrun http://clerk.staging.gitfacet.com) == 1 ]] &&
+    [[ $(clerk_cfg staging "$pk_stg" '' https://clerk.staging.gitfacet.com) == 1 ]]
+}
+check "assert-clerk-config.sh: malformed or empty key, key without \$, non-https issuer, empty secret refused" clerk_malformed
+check "assert-clerk-config.sh: unknown environment refused" \
+  test "$(clerk_cfg oss-demo "$pk_stg" sk_live_dryrun https://clerk.staging.gitfacet.com)" = 64
 workflows_pinned() {
   local f
   for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml"; do
@@ -759,6 +822,25 @@ head_i = next((i for i, t in enumerate(prod_text) if "assert-main-head.sh" in t)
 first_work = next((i for i, t in enumerate(prod_text) if "actions/checkout@" not in t and "assert-main-head.sh" not in t), -1)
 if not (0 <= head_i < first_work):
     failures.append("deploy-production: assert-main-head.sh must run before anything is built or published")
+def guard_before(job, needle, arg, work_needles):
+    texts = [s.get("name", "") + "\n" + s.get("run", "") + "\n" + str(s.get("uses", "")) for s in jobs[job]["steps"]]
+    gi = next((i for i, t in enumerate(texts) if needle in t), -1)
+    wi = [i for i, t in enumerate(texts) if any(w in t for w in work_needles)]
+    if gi < 0 or ("%s %s" % (needle, arg)) not in texts[gi] or not wi or gi > min(wi):
+        failures.append("%s: %s %s must run before %s" % (job, needle, arg, " / ".join(work_needles)))
+    return gi
+guard_before("build", "assert-clerk-config.sh", "staging", ["docker/build-push-action@"])
+build_guard = next((s for s in jobs["build"]["steps"] if "assert-clerk-config.sh" in s.get("run", "")), {})
+if sorted(build_guard.get("env", {})) != ["CLERK_SECRET_KEY", "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY", "OIDC_ISSUER"]:
+    failures.append("build: assert-clerk-config.sh needs the publishable key, the secret key and OIDC_ISSUER")
+guard_before("deploy-staging", "assert-clerk-config.sh", "staging", ["tofu -chdir=infra/envs/staging apply"])
+clerk_prod_i = guard_before("deploy-production", "assert-clerk-config.sh", "production",
+                            ["docker/build-push-action@", "tofu -chdir=infra/envs/prod apply"])
+if not (0 <= head_i and clerk_prod_i == head_i + 1):
+    failures.append("deploy-production: assert-clerk-config.sh production must come right after assert-main-head.sh")
+for j in ("rollback-staging", "rollback-production"):
+    if "assert-clerk-config.sh" in "\n".join(s.get("run", "") for s in jobs[j]["steps"]):
+        failures.append("%s: a rollback must not be blocked by assert-clerk-config.sh" % j)
 staged_i = next((i for i, t in enumerate(prod_text) if "assert-staging-runs.sh" in t), -1)
 work_i = [i for i, t in enumerate(prod_text) if "docker/build-push-action@" in t or "tofu -chdir=infra/envs/prod apply" in t]
 if not (0 <= staged_i and work_i and staged_i < min(work_i)):

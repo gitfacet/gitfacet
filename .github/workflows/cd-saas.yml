@@ -17,7 +17,11 @@
 #   after e2e-staging SUCCEEDED in the same run (a skipped E2E never counts). infra-ci.yml reads
 #   the same variable to allow the prod plan. deploy-production also refuses a commit that is no
 #   longer the head of main, dist release commits aside (re-run of an old run), and images that
-#   staging no longer runs (re-run of failed jobs after rollback-staging). The GitHub "production" environment has no
+#   staging no longer runs (re-run of failed jobs after rollback-staging). Before building or
+#   applying, build, deploy-staging and deploy-production run assert-clerk-config.sh: the Clerk
+#   keys and OIDC_ISSUER must name the same instance (production: live keys, and its own DNS
+#   records and GitHub App), because a value missing from a GitHub environment silently falls
+#   back to the repository-level one. The GitHub "production" environment has no
 #   protection rule (no required reviewers on this plan): these conditions are the only guard.
 #
 # Jobs that deploy use `!cancelled()` rather than `always()`, so cancelling a run stops them;
@@ -127,6 +131,14 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+      # A secret or variable missing from the GitHub environment silently falls back to the
+      # repository-level value: refuse keys and issuer that name different Clerk instances.
+      - name: Clerk settings belong together (before the staging web image is built)
+        env:
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+        run: bash infra/scripts/assert-clerk-config.sh staging
       - name: SaaS gateway Dockerfile
         run: |
           if [[ -z "$GATEWAY_SAAS_DOCKERFILE" || ! -f "$GATEWAY_SAAS_DOCKERFILE" ]]; then
@@ -241,6 +253,8 @@ jobs:
           persist-credentials: false
       - name: Clerk DNS records are set (repository variable CLERK_DNS_RECORDS)
         run: bash infra/scripts/clerk-dns-records-check.sh
+      - name: Clerk settings belong together (before anything is applied)
+        run: bash infra/scripts/assert-clerk-config.sh staging
       - name: Images to deploy
         id: images
         env:
@@ -516,6 +530,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash infra/scripts/assert-main-head.sh "$SHA"
+      # The "production" environment must hold its own live Clerk keys, issuer, DNS records and
+      # GitHub App: a missing one silently falls back to the repository-level (development) value.
+      - name: Clerk settings belong together, live keys and production values present
+        run: bash infra/scripts/assert-clerk-config.sh production
       - name: Clerk DNS records are set (repository variable CLERK_DNS_RECORDS)
         run: bash infra/scripts/clerk-dns-records-check.sh
       - name: Tool versions
