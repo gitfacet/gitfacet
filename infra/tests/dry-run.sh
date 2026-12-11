@@ -331,6 +331,15 @@ no_forbidden_github_secrets() {
   ! grep -Eq 'secrets\.GITHUB_APP_|set_secret GITHUB_' "$wf/cd-saas.yml" "$root/infra/github-app/create-app.sh"
 }
 check "cd-saas.yml and create-app.sh: no forbidden GITHUB_* secret names" no_forbidden_github_secrets
+create_app_resume_guards() { # rejects an incomplete saved response before calling gh, and keeps it
+  local f=$work/github-app-incomplete.json
+  printf '{"id":1,"slug":"s","pem":"","webhook_secret":"w","client_id":"c","client_secret":"x"}\n' >"$f"
+  ! bash"$root/infra/github-app/create-app.sh" staging --from-file "$f" 2>/dev/null &&
+    [[ -f $f ]] &&
+    ! bash "$root/infra/github-app/create-app.sh" staging --dry-run --from-file "$f" 2>/dev/null &&
+    bash "$root/infra/github-app/create-app.sh" staging --dry-run | jq -e '.name == "GitFacet Staging"' >/dev/null
+}
+check "create-app.sh: --from-file validates the saved response; --dry-run unchanged" create_app_resume_guards
 workflows_pinned() {
   local f
   for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml"; do
