@@ -28,14 +28,14 @@ missing piece: read permissions per folder, history included, enforced at clone 
 | `/product/permissions` | Product: permissions | The `.permissions` model: roles, inheritance, groups, push checks | Built |
 | `/product/agents` | Product: agents | First wedge: skills, AGENTS.md and docs, one facet per agent | Built |
 | `/product/security` | Product: security, "SOC 2-ready knowledge management" | Approver page: control mapping, roadmap, limits | Built |
-| `/compare` | Compare | GitFacet vs wikis, enterprise AI search, DIY git | Built |
+| `/compare` | Compare | GitFacet vs wikis, enterprise AI search, DIY git | Removed: the table lives on the home and manifesto pages |
 | `/docs` | Documentation | Existing | Exists |
 | `/pricing` | Pricing | Open-source free, hosted per human seat, agents not metered | Later: price not validated |
 | `/customers` | Case studies | Proof | Later: no customers to cite yet |
 
 ## Navigation
 
-Header: **Product** dropdown (Knowledge base, Permissions, Agents, Security), Manifesto, Docs, Sign in, GitHub stars. Compare is reached from the footer and from the manifesto page. Below 62rem only Product, Docs, Sign in and GitHub stay visible. The footer lists the same pages.
+Header: **Product** dropdown (Knowledge base, Permissions, Agents, Security), Manifesto, Docs, Sign in, GitHub stars. The comparison table appears on the home and manifesto pages. Below 62rem only Product, Docs, Sign in and GitHub stay visible. The footer lists the same pages.
 
 ## Home page, section by section
 
@@ -44,7 +44,7 @@ Header: **Product** dropdown (Knowledge base, Permissions, Agents, Security), Ma
 3. **How it works.** A `.permissions` file, then three steps.
 4. **Use cases.** Three cards linking to `/product/agents`, `/product/knowledge-base` and `/product/security`.
 5. **Security and audits.** Bounded blast radius, access review as a diff. Link to `/product/security`.
-6. **Compare.** Short table, link to `/compare`.
+6. **Compare.** Short table.
 7. **Guarantees and closing call to action.**
 
 ## Claims we may and may not make

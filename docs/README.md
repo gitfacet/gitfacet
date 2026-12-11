@@ -19,6 +19,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | [`architecture-modules.md`](architecture-modules.md) | Repository components, Rust interfaces of the pluggable modules, wiring, pass 2 plan |
 | [`permissions.schema.json`](permissions.schema.json) | JSON Schema of a strict-format `.permissions` (for input assistance in an editor) |
 | [`josh-filtres.html`](josh-filtres.html) | How josh filters and two-pass reading work, in diagrams |
+| [`design/agent-load-and-github-throttling.md`](design/agent-load-and-github-throttling.md) | Agent load: why GitFacet stalls at 5 pushes per minute, what GitHub enforces and how it throttles Git, repacking |
 | [`naming.md`](naming.md) | Product name (GitFacet) and competition |
 | [`archive/`](archive/README.md) | Former design documents, with what replaces them |
 | [`server/README.md`](../server/README.md) | Gateway manual: variables, startup, josh hardening |

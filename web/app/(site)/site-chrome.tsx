@@ -1,6 +1,6 @@
 import Link from "next/link";
-import { ProductMenu } from "./product-menu";
-import { PRODUCT_PAGES } from "./product-pages";
+import { NavMenu } from "./product-menu";
+import { PRODUCT_PAGES, SOLUTION_PAGES } from "./product-pages";
 
 export const SITE_URL = "https://gitfacet.com";
 const OSS_REPO = "gitfacet/gitfacet-server";
@@ -69,8 +69,9 @@ export async function SiteHeader() {
           GitFacet
         </Link>
         <nav className="gf-nav" aria-label="Main">
-          <ProductMenu />
           <Link className="gf-nav-section" href="/manifesto">Manifesto</Link>
+          <NavMenu label="Product" pages={PRODUCT_PAGES} />
+          <NavMenu label="Solutions" pages={SOLUTION_PAGES} />
           <Link className="gf-nav-section" href="/docs">Docs</Link>
         </nav>
         <div className="gf-header-actions">
@@ -93,12 +94,12 @@ export function SiteFooter() {
       <div className="gf-container">
         <p>© {new Date().getFullYear()} GitFacet</p>
         <p>
-          {PRODUCT_PAGES.map((p) => (
+          {[...PRODUCT_PAGES, ...SOLUTION_PAGES].map((p) => (
             <span key={p.href}>
               <Link href={p.href}>{p.title}</Link> ·{" "}
             </span>
           ))}
-          <Link href="/manifesto">Manifesto</Link> · <Link href="/compare">Compare</Link> ·{" "}
+          <Link href="/manifesto">Manifesto</Link> ·{" "}
           <Link href="/docs">Docs</Link> · <a href={`${SITE_URL}/brand`}>Brand</a> ·{" "}
           <a href={OSS_REPO_URL} rel="noopener">
             GitHub

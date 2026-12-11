@@ -3,7 +3,6 @@ import Link from "next/link";
 import { auth } from "@clerk/nextjs/server";
 import { redirect } from "next/navigation";
 import { FacetViewer } from "../_components/facet-viewer";
-import { CompareTable } from "../_components/compare-table";
 import { ClosingCta, OSS_REPO_URL } from "../site-chrome";
 
 export const metadata: Metadata = {
@@ -12,41 +11,35 @@ export const metadata: Metadata = {
     "GitFacet adds per-folder read permissions to a Git repository. Each person and each AI agent clones only what they may read, history included, with plain git.",
 };
 
-const useCases = [
-  {
-    href: "/product/agents",
-    label: "For AI agents",
-    title: "Context for every agent, cut to its job.",
-    text: "Skills, AGENTS.md and docs in one repository. Each coding or ops agent clones only its facet and reads it with grep, diff and blame.",
-  },
+
+/** Git clients that work with GitFacet unchanged: it is a Git remote like any other. */
+const gitClients = ["git", "VS Code", "JetBrains IDEs", "Claude Code", "Codex", "Cursor", "GitHub Actions", "Any CI runner"];
+
+/** Knowledge in, memory out: the two directions of the same repository. */
+const knowledgeAndMemory = [
   {
     href: "/product/knowledge-base",
     label: "Knowledge base",
-    title: "One handbook instead of two.",
-    text: "Keep public and internal pages in one repository with one history. Publish the public facet as your site, the rest as your intranet.",
+    title: "What your company knows.",
+    text: "People curate handbooks, skills and docs. Every person and every agent reads the folders it may read, and nothing else.",
   },
   {
-    href: "/product/security",
-    label: "Security and SOC 2",
-    title: "Access you can review as a diff.",
-    text: "Who can read a folder is written in the repository. Every change is a commit. Your access review becomes a file, not a spreadsheet.",
+    href: "/product/memory",
+    label: "Memory",
+    title: "What your agents learn.",
+    text: "Agents commit what they learn to their own memory folder. Each push is checked, and every memory is a diff you can review or revert.",
+  },
+  {
+    href: "/product/memory",
+    label: "The loop",
+    title: "Memory becomes knowledge.",
+    text: "A useful lesson moves from an agent's memory into the knowledge base through a pull request, reviewed like any other page.",
   },
 ];
 
-const guarantees = [
-  {
-    title: "No leaks, history included",
-    text: "A forbidden folder appears neither in the tree, nor in the history, nor in commit messages. What an identity may not read is never sent to it.",
-  },
-  {
-    title: "Every push is checked",
-    text: "Write access is checked on every push, folder by folder. Changing a .permissions file requires the admin role on its folder.",
-  },
-  {
-    title: "Open source or hosted",
-    text: "Run the server on your own infrastructure, or use the hosted version. Either way, your tools stay the same: git and gfct.",
-  },
-];
+
+/** Why .permissions files beat an admin console. */
+const permissionsAsCode = ["Reviewed in pull requests", "Versioned in git log", "Checked on every push"];
 
 const steps = [
   {
@@ -87,16 +80,12 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               <span className="gf-dim">A facet for every person and every AI agent.</span>
             </h1>
             <p className="gf-lead">
-              Markdown in Git is becoming the company brain that people and agents share. GitFacet adds what it was
-              missing: read permissions per folder. Each identity clones only what it may read, history and commit
-              messages included, with the <code>git</code> commands it already knows.
+              Per-folder permissions on a plain Git server. Everyone clones only what they may read.{" "}
+              <Link href="/manifesto">Read the manifesto →</Link>
             </p>
             <div className="gf-actions">
               <Link className="gf-button gf-button-primary" href="/sign-up">
                 Create a workspace
-              </Link>
-              <Link className="gf-button" href="/product/agents">
-                See how agents use it
               </Link>
             </div>
           </div>
@@ -123,33 +112,72 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       </section>
 
-      <section className="gf-section gf-section-alt" aria-labelledby="facets-title">
+      <section className="gf-trusted" aria-label="Trusted by">
         <div className="gf-container">
-          <div className="gf-section-head">
-            <div>
-              <p className="gf-label">The facets</p>
-              <h2 id="facets-title">One repository in. One facet per identity out.</h2>
-            </div>
-            <p className="gf-lead">
-              Pick who clones. The tree and the commit log are filtered together: whatever an identity may not read
-              disappears from its clone entirely.
-            </p>
-          </div>
-          <FacetViewer />
+          <p className="gf-label">Trusted by</p>
+          <ul>
+            <li>
+              <span className="gf-trusted-wordmark">Ovrsea</span>
+            </li>
+            <li>
+              <img src="/logos/ditto.svg" alt="Ditto" width={120} height={32} />
+            </li>
+          </ul>
         </div>
       </section>
 
-      <section className="gf-section" aria-labelledby="how-title">
-        <div className="gf-container">
-          <div className="gf-split">
-            <div>
-              <p className="gf-label">How it works</p>
-              <h2 id="how-title">Permissions live next to the files.</h2>
-              <p className="gf-lead">
-                A <code>.permissions</code> file in <code>hr/</code> says who may read, write or administer that folder.
-                Rules apply to subfolders, and a subfolder can close itself off with <code>inherit: false</code>.
-              </p>
-            </div>
+      <section className="gf-section" aria-labelledby="git-server-title">
+        <div className="gf-container gf-split">
+          <div>
+            <p className="gf-label">Just a Git server</p>
+            <h2 id="git-server-title">No new app to adopt. It is a Git server.</h2>
+            <p className="gf-lead">
+              GitFacet speaks the Git protocol over HTTPS. Clone, pull and push as you would with any remote: your
+              editor, your agents and your CI keep working as they are. Only what each of them receives changes.
+            </p>
+            <p className="gf-note">
+              Sign in once with <code>gfct</code>, which sets up git&apos;s credentials. After that, it is plain git: no
+              SDK, no plugin, no sync client.
+            </p>
+          </div>
+          <div>
+            <ul className="gf-clients" aria-label="Tools that work with GitFacet as they are">
+              {gitClients.map((c) => (
+                <li key={c}>{c}</li>
+              ))}
+            </ul>
+            <figure className="gf-terminal" aria-label="GitFacet is an ordinary git remote">
+              <figcaption>Any existing clone</figcaption>
+              <pre>
+                <code>
+                  <span className="tok-prompt">$ </span>git remote -v
+                  {"\n"}
+                  <span className="tok-out">origin  https://git.gitfacet.com/acme/gh/acme-inc/company.git</span>
+                  {"\n"}
+                  <span className="tok-prompt">$ </span>git pull &amp;&amp; git push
+                  {"\n"}
+                  <span className="tok-comment"># Same commands, same tools. Permissions apply on the server.</span>
+                </code>
+              </pre>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <section className="gf-section gf-section-alt" aria-labelledby="perms-title">
+        <div className="gf-container gf-split">
+          <div>
+            <p className="gf-label">Permissions as code</p>
+            <h2 id="perms-title">Access rules live in the repo.</h2>
+            <p className="gf-lead">
+              One <code>.permissions</code> file per folder. Changed like code, reviewed like code.
+            </p>
+            <ul className="gf-proofs">
+              {permissionsAsCode.map((p) => (
+                <li key={p}>{p}</li>
+              ))}
+            </ul>
+          </div>
             <figure className="gf-terminal" aria-label="Example .permissions files for the hr folder and its salaries subfolder">
               <figcaption>hr/.permissions · hr/salaries/.permissions</figcaption>
               <pre>
@@ -168,7 +196,56 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
                 </code>
               </pre>
             </figure>
+        </div>
+      </section>
+
+      <section className="gf-section" aria-labelledby="facets-title">
+        <div className="gf-container">
+          <div className="gf-section-head">
+            <div>
+              <p className="gf-label">The facets</p>
+              <h2 id="facets-title">One repository in. One facet per identity out.</h2>
+            </div>
+            <p className="gf-lead">
+              Pick who clones. The tree and the commit log are filtered together: whatever an identity may not read
+              disappears from its clone entirely.
+            </p>
           </div>
+          <FacetViewer />
+        </div>
+      </section>
+
+      <section className="gf-section gf-section-alt" aria-labelledby="memory-title">
+        <div className="gf-container">
+          <div className="gf-section-head">
+            <div>
+              <p className="gf-label">Knowledge and memory</p>
+              <h2 id="memory-title">Knowledge in. Memory out. One repository.</h2>
+            </div>
+            <p className="gf-lead">
+              The same files, history and <code>.permissions</code> hold what your company knows and what your agents
+              learn. Only who writes changes.
+            </p>
+          </div>
+          <ul className="gf-cards gf-cards-links">
+            {knowledgeAndMemory.map((k) => (
+              <li key={k.label}>
+                <Link href={k.href}>
+                  <p className="gf-label">{k.label}</p>
+                  <h3>{k.title}</h3>
+                  <p>{k.text}</p>
+                  <span className="gf-more">Read more →</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+
+      <section className="gf-section" aria-labelledby="how-title">
+        <div className="gf-container">
+          <p className="gf-label">How it works</p>
+          <h2 id="how-title">Live in three steps.</h2>
           <ol className="gf-steps">
             {steps.map((s) => (
               <li key={s.n}>
@@ -178,97 +255,6 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               </li>
             ))}
           </ol>
-        </div>
-      </section>
-
-      <section className="gf-section gf-section-alt" aria-labelledby="usecases-title">
-        <div className="gf-container">
-          <p className="gf-label">Use cases</p>
-          <h2 id="usecases-title">Start where the boundary hurts most.</h2>
-          <ul className="gf-cards gf-cards-links">
-            {useCases.map((u) => (
-              <li key={u.href}>
-                <Link href={u.href}>
-                  <p className="gf-label">{u.label}</p>
-                  <h3>{u.title}</h3>
-                  <p>{u.text}</p>
-                  <span className="gf-more">Read more →</span>
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </div>
-      </section>
-
-      <section className="gf-section gf-section-ink" aria-labelledby="security-title">
-        <div className="gf-container gf-split">
-          <div>
-            <p className="gf-label gf-on-ink">Security and audits</p>
-            <h2 id="security-title">Bound what an agent can leak. Show the auditor why.</h2>
-            <p>
-              An agent&apos;s clone holds only its facet, so a poisoned document can only exfiltrate what that agent may
-              read anyway. And because permissions are files under review, &quot;who can read finance, and what changed
-              this quarter&quot; is a diff you can hand to your SOC 2 auditor.
-            </p>
-            <div className="gf-actions">
-              <Link className="gf-button" href="/product/security">
-                Security and SOC 2
-              </Link>
-            </div>
-          </div>
-          <figure className="gf-terminal" aria-label="Quarterly access review as a git diff">
-            <figcaption>Access review · Q4</figcaption>
-            <pre>
-              <code>
-                <span className="tok-prompt">$ </span>git log --since=2026-10-01 -- &apos;**/.permissions&apos;
-                {"\n"}
-                <span className="tok-out">a3e2e08 finance: grant read to accounting-bot</span>
-                {"\n"}
-                <span className="tok-out">7c41b9d hr: remove @contractors</span>
-                {"\n\n"}
-                <span className="tok-prompt">$ </span>git diff v2026-q3 -- finance/.permissions
-                {"\n"}
-                {"   grants:\n"}
-                {'     "@finance": write\n'}
-                <span className="tok-ok">{'+    "accounting-bot": read'}</span>
-              </code>
-            </pre>
-          </figure>
-        </div>
-      </section>
-
-      <section className="gf-section" aria-labelledby="compare-title">
-        <div className="gf-container">
-          <div className="gf-section-head">
-            <div>
-              <p className="gf-label">Compare</p>
-              <h2 id="compare-title">Filter at clone time, not at query time.</h2>
-            </div>
-            <p className="gf-lead">
-              Wikis and AI search check permissions on every request. GitFacet decides once, when the clone is cut, and
-              the agent works on plain files from then on.
-            </p>
-          </div>
-          <CompareTable compact />
-          <p className="gf-table-more">
-            <Link href="/compare">Full comparison →</Link>
-          </p>
-        </div>
-      </section>
-
-      <section className="gf-section gf-section-alt" aria-labelledby="guarantees-title">
-        <div className="gf-container">
-          <p className="gf-label">Guarantees</p>
-          <h2 id="guarantees-title">What GitFacet guarantees.</h2>
-          <ul className="gf-cards">
-            {guarantees.map((g, i) => (
-              <li key={g.title}>
-                <p className="gf-label">Guarantee {i + 1}</p>
-                <h3>{g.title}</h3>
-                <p>{g.text}</p>
-              </li>
-            ))}
-          </ul>
         </div>
       </section>
 

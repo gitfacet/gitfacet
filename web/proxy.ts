@@ -2,9 +2,9 @@ import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 
 // Fail closed (SEC-24.1): every page and route goes through Clerk and requires a session,
 // except sign-in, sign-up, SSO callback, and public documentation routes.
-// Also public: the marketing pages (/home, /product/*, /manifesto, /compare) and the entry point (/), which sends signed-out visitors to
+// Also public: the marketing pages (/home, /product/*, /manifesto) and the entry point (/), which sends signed-out visitors to
 // /home and signed-in users to their workspace (app/page.tsx).
-const isPublic = createRouteMatcher(["/", "/home", "/product/(.*)", "/compare", "/manifesto", "/sign-in(.*)", "/sign-up(.*)", "/sso-callback(.*)", "/docs(.*)", "/llms.txt"]);
+const isPublic = createRouteMatcher(["/", "/home", "/product/(.*)", "/manifesto", "/sign-in(.*)", "/sign-up(.*)", "/sso-callback(.*)", "/docs(.*)", "/llms.txt"]);
 
 export default clerkMiddleware(async (auth, req) => {
   if (!isPublic(req)) await auth.protect();
