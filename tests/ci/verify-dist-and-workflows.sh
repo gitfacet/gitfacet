@@ -13,8 +13,8 @@
 #    - ci.yml: single `ci` job (one runner) with rust-toolchain, security gates (cargo audit/deny,
 #      npm audit, trivy, actionlint, zizmor), test suites on the image built once, SBOM and public
 #      export; no continue-on-error
-#    - ai-review: never pull_request_target; the OpenRouter key and the GitHub token never share a
-#      step; the reviewer runs from the trusted checkout, never from the pull-request head
+#    - AI reviewer in the ci job: starts right after checkout and publishes in the last step; the
+#      OpenRouter key appears in the start step only, never at job or workflow level
 #    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
 #    - deploy chain skipped only through an explicit `scope` decision: cd-dist publishes only a
 #      new release, cd-e2e-live/cd-railway/cd-public-pr run their work only when one exists
@@ -217,32 +217,28 @@ assert any(str(s.get("name") or "") == "pull request base: ${{ github.base_ref |
     "ci.yml: step recording the pull request base branch"
 )
 
-# ai-review: advisory reviewer (docs/ai-reviewer.md). Pull-request code is data, never executed;
-# the OpenRouter key and the GitHub token are never in the same step.
-ai = workflows["ai-review.yml"]
-ai_on = ai.get("on", ai.get(True, {}))
-assert set(ai_on) == {"pull_request", "workflow_dispatch"}, f"ai-review triggers: {sorted(ai_on)}"
-assert ai.get("permissions") == {}, "ai-review: empty workflow-level permissions"
-ai_job = ai["jobs"]["review"]
-assert ai_job.get("permissions") == {"contents": "read", "pull-requests": "write"}, ai_job.get("permissions")
-assert "environment" not in ai_job, "ai-review: repository secret, no environment (docs/ai-reviewer.md)"
-for step in ai_job["steps"]:
-    env = {k: str(v) for k, v in (step.get("env") or {}).items()}
-    run = str(step.get("run") or "")
-    values = " ".join(env.values())
-    has_key = "secrets.OPENROUTER_API_KEY }}" in values  # the gate's `!= ''` test is only a boolean
-    has_token = "github.token" in values or "secrets.GITHUB_TOKEN" in values
-    assert not (has_key and has_token), f"ai-review: key and GitHub token in one step: {step.get('name')}"
-    if str(step.get("uses") or "").startswith("actions/checkout"):
-        assert (step.get("with") or {}).get("persist-credentials") is False, f"ai-review: {step.get('name')}"
-    for line in run.splitlines():
-        if "python3" in line:
-            assert "python3 -I trusted/scripts/ai-review/review.py" in line, f"ai-review: untrusted script: {line}"
-    assert "${{" not in run, f"ai-review: interpolation inside run: {step.get('name')}"
-assert "REVIEW_INTERFACE_VERSION = 2" in " ".join(str(s.get("run") or "") for s in ai_job["steps"])
-assert "\nREVIEW_INTERFACE_VERSION = 2\n" in pathlib.Path("scripts/ai-review/review.py").read_text(encoding="utf-8"), (
-    "ai-review.yml and scripts/ai-review/review.py must agree on the interface version"
+# AI reviewer (docs/ai-reviewer.md): two one-line steps of the ci job. The start step comes right
+# after checkout and is the only place the OpenRouter key appears; the publish step is the last step
+# and holds only the GitHub token. No separate reviewer workflow.
+assert not [n for n in workflows if n.startswith("ai-review")], "ai-review: no separate workflow"
+ci_wf = workflows["ci.yml"]
+ci_job = ci_wf["jobs"]["ci"]
+assert ci_job.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "write"}, ci_job.get("permissions")
+KEY = "secrets.OPENROUTER_API_KEY"
+assert KEY not in json.dumps(ci_wf.get("env") or {}) and KEY not in json.dumps(ci_job.get("env") or {}), (
+    "ai-review: the OpenRouter key never at workflow or job level"
 )
+key_steps = [i for i, s in enumerate(ci_steps) if KEY in json.dumps(s)]
+assert key_steps == [1], f"ai-review: the key must appear in the step right after checkout only: {key_steps}"
+start_step, publish_step = ci_steps[1], ci_steps[-1]
+assert str(ci_steps[0].get("uses") or "").startswith("actions/checkout"), "ci.yml: checkout first"
+assert start_step.get("run") == "python3 -I scripts/ai-review/review.py start", start_step.get("run")
+assert start_step.get("if") == "github.event_name == 'pull_request'", start_step.get("if")
+assert publish_step.get("run") == "python3 -I scripts/ai-review/review.py publish", "ai-review: publish is the last step"
+assert set((publish_step.get("env") or {})) == {"GH_TOKEN"}, publish_step.get("env")
+publish_if = " ".join(str(publish_step.get("if") or "").split())
+assert "!cancelled()" in publish_if and "github.event_name == 'pull_request'" in publish_if, publish_if
+assert sum("scripts/ai-review/review.py" in str(s.get("run") or "") for s in ci_steps) == 2, "ai-review: exactly two steps"
 
 # Behaviour of the detection scripts is checked below on a scratch repository.
 out = pathlib.Path(os.environ["WF_SCRIPTS"])

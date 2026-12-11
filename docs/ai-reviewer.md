@@ -1,133 +1,181 @@
 # GitFacet AI pull-request reviewer
 
-An advisory reviewer comments on every pull request. A DeepSeek model, called through OpenRouter,
-explores the pull request with read-only tools and publishes one GitHub review. It never approves,
-never requests changes and never turns a pull request red for a reason of its own.
-
-Files:
+Every pull request gets a review from a DeepSeek model, called through OpenRouter, inside the main
+`ci` job. The model explores the pull request with read-only tools; the job publishes one summary
+comment and one `COMMENT` review per commit. It never approves and never requests changes.
 
 | File | Role |
 |---|---|
-| [`.github/workflows/ai-review.yml`](../.github/workflows/ai-review.yml) | The only workflow: gate, checkouts, stage, review, publish |
-| [`scripts/ai-review/review.py`](../scripts/ai-review/review.py) | Standard-library Python: diff staging, agent loop, OpenRouter client, GitHub publication |
+| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Two one-line steps of the `ci` job: `start` right after checkout, `publish` last |
+| [`scripts/ai-review/review.py`](../scripts/ai-review/review.py) | Standard-library Python: preparation, model loop, OpenRouter client, GitHub publication |
 | [`scripts/ai-review/review-agent.md`](../scripts/ai-review/review-agent.md) | Versioned system prompt with GitFacet's review priorities |
-| [`scripts/ai-review/tests/`](../scripts/ai-review/tests/) | Unit tests against fake OpenRouter and GitHub servers |
+| [`scripts/ai-review/tests/`](../scripts/ai-review/tests/) | Unit tests against a scratch repository and fake OpenRouter and GitHub servers, run by `tests/ci/verify-dist-and-workflows.sh` |
+
+The script and prompt come from the pull-request checkout: a pull request that changes the
+reviewer is reviewed by its own version.
 
 ## How it works
 
-1. **Gate.** The job reads the pull request from the GitHub API and stops, green with a warning,
-   for a draft, a bot author (Dependabot), a fork, a closed pull request, a head that has already
-   moved, or a missing `OPENROUTER_API_KEY` secret.
-2. **Trusted code.** The reviewer script and its prompt are checked out from a trusted revision:
-   the pull request's base commit for a `pull_request` event, the workflow commit for a manual
-   run. Never from the pull-request head. If that revision has no compatible reviewer
-   (`REVIEW_INTERFACE_VERSION = 2` in `review.py`), the job is skipped with a warning. This is what
-   happens on the pull request that introduces or changes the interface: the new reviewer runs
-   once it is on the base branch.
-3. **Pull request as data.** The head is checked out in a separate folder without credentials,
-   submodules or LFS. Nothing in it is executed. The diff is computed against the merge base with
-   Git attributes read from the merge base, so a pull request cannot hide its own content with
-   `-diff` in `.gitattributes`.
-4. **Agent loop.** The model receives the description, the changed-file list and the diff (or only
-   the list when the diff is over 120,000 characters). Its tools are `list_files`, `read_file`
-   (line ranges), `search` (pure Python, literal or regex), `get_file_diff` and `submit_review`.
-   No write, execution or network tool exists. Paths stay inside the checkout: `..`, absolute
-   paths, `.git/` and symbolic links are refused, binary and very large files are skipped.
-5. **Validation with feedback.** An invalid `submit_review` (format, or an anchor that is not a
-   commentable line of the diff) goes back to the model with the error and the valid line ranges
-   of the file. After two corrections, findings still without a valid anchor are listed in the
-   review body instead of failing the review.
-6. **Publication.** A separate step re-checks that the head has not moved, skips if a review
-   already carries the marker `gitfacet-ai-review:<head sha>`, posts one `COMMENT` review, and
-   hides the reviewer's older reviews as outdated (GraphQL `minimizeComment`). `@mentions` are
-   neutralized, HTML comments and forged markers removed, bodies kept under GitHub's 65,536
-   character limit. If GitHub refuses an inline anchor, the findings move into the body.
+1. **Start (right after checkout, never fails).** `review.py start` reads the `pull_request`
+   event, computes the diff from the merge base to the head, and writes the head's files into
+   `$RUNNER_TEMP/ai-review/head` straight from Git objects (no checkout, filter or hook; symbolic
+   links and submodules skipped). The job's working directory, a merge commit that later steps
+   modify, is never read. Git attributes come from the merge base, so a pull request cannot hide
+   its content with `-diff` in `.gitattributes`. Repository instructions (`AGENTS.md`,
+   `CLAUDE.md`) are read from the merge base too. It then starts the model loop as a background
+   process in its own session, with the key on standard input and an environment reduced to
+   `PATH`, `HOME` and locale variables: no GitHub token, no key.
+2. **Model loop (in parallel with the tests).** The model receives the description, the
+   unresolved review threads, the changed-file list and the diff (or only the list when the diff
+   is over 120,000 characters). Every diff line and every file line it reads carries its head
+   line number, so its anchors do not drift. Tools: `list_files`, `read_file`, `search`,
+   `get_file_diff`, `submit_review`. No write, execution or network tool exists; `..`, absolute
+   paths, `.git/` and symbolic links are refused. An invalid `submit_review` (unknown verdict,
+   empty summary, finding without title or body, anchor that is not a commentable head line) goes
+   back to the model with the error and the valid line ranges, twice at most. There is no limit on
+   the number of findings or on text length.
+3. **Publish (last step).** `review.py publish` waits for the result, never beyond the time limit
+   counted from the launch (it then stops the loop). It stops without publishing if the pull
+   request has moved to a newer commit. Otherwise it rewrites the single summary comment and posts
+   one `COMMENT` review for the head commit with the inline findings on the right-hand side. A
+   finding whose path and title match an unresolved thread of the reviewer is not reposted; the
+   summary lists it under "Still open in earlier inline threads, not reposted:".
 
-The step that holds the OpenRouter key has no GitHub token; the steps that hold the GitHub token
-never see the key. `tests/ci/verify-dist-and-workflows.sh` checks this, along with the triggers
-and the trusted script path.
+`@mentions` are neutralized, HTML comments and forged markers removed, and anything that looks
+like a key, token or account identifier is replaced by `[redacted]` in logs and published text.
+
+## Result of the check
+
+| Case | `ci` job | Published |
+|---|---|---|
+| Complete review, with or without findings | green | summary + review |
+| Review incomplete: model or provider down, rate limit, credit exhausted (402), key rejected (401), time limit, output still invalid after two corrections, anchor refused by GitHub (422), or the model reports incomplete coverage | red, last step only | summary + review "⚠️ Review incomplete — human review required" with the cause |
+| Publication impossible (GitHub API error) | red, last step only | nothing or partial |
+| `OPENROUTER_API_KEY` secret missing for a human's pull request | red, last step only | nothing |
+| Bot pull request without secrets (Dependabot) | green, warning | nothing |
+| Head already has a complete review (reopened, ready for review), first attempt | green, notice | nothing new |
+| Re-run of the job (`run_attempt` > 1) | as above | new review, even for a reviewed head |
+| Pull request superseded by a newer commit | green, notice (usually cancelled first) | nothing |
+
+The error message of the last step always says that the failure comes from the AI reviewer, not
+from the tests. 401 and 402 are not retried; 408, 429 and 5xx are, honouring `Retry-After`.
+
+Formats, as in Themis' deep review:
+
+- Header `## 🤿 Deep review — DeepSeek agent`, then one verdict: `✅ **No blockers identified in
+  this pass**`, `🔍 **Needs a closer look**` or `⚠️ **Review incomplete — human review
+  required**`, followed by ` — N finding(s)`. The script recounts N and turns a clean verdict with
+  findings into "Needs a closer look".
+- Inline findings: 🔴 near-certain bug or leak, 🟠 probable bug or risky compatibility change,
+  🟡 precise doubt for a human. English only, no style remarks.
+
+**Merge blocking.** Branch protection and rulesets are not available on this plan for a private
+repository (`gh api repos/gitfacet/gitfacet/branches/main/protection` answers HTTP 403, "Upgrade
+to GitHub Pro or make this repository public"). A red check is therefore visible but does not
+block the merge button.
 
 ## Setting the secret
 
-The key is a **repository** secret, not an environment secret. An environment protects a secret
-only through its rules (required reviewers, branch policy), and neither fits: the job must run on
-every pull-request branch without a manual approval. An environment without rules adds nothing and
-writes a "deployed" event into every pull request's timeline. ADR-010's rule against
-repository-level secrets concerns publishing credentials, which this key is not.
-
-From a workstation authenticated to GitHub (the command prompts for the value):
+`OPENROUTER_API_KEY` is a repository secret (Settings, Secrets and variables, Actions). Use a
+dedicated key with a spending limit, used for nothing else.
 
 ```sh
-gh secret set OPENROUTER_API_KEY --repo gitfacet/gitfacet
+gh secret set OPENROUTER_API_KEY --repo gitfacet/gitfacet   # prompts for the value
 ```
-
-The `ai-review` environment created for the previous version is no longer used and can be deleted.
 
 ## Variables
 
-Repository variables (Settings, Secrets and variables, Actions, Variables), all optional:
+Repository variables, all optional:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GITFACET_REVIEW_MODEL` | `deepseek/deepseek-v4-pro-0813` | OpenRouter model. Cheaper fallback: `deepseek/deepseek-v4.1-flash-1017` |
-| `GITFACET_REVIEW_RUNNER` | `ubuntu-latest` | Runner label (the runner needs `python3` 3.10+ and `git` 2.40+) |
-| `GITFACET_REVIEW_PROVIDERS` | (any eligible) | Comma-separated OpenRouter provider slugs allowed, e.g. `deepinfra,nebius` |
+| `GITFACET_REVIEW_MODEL` | `deepseek/deepseek-v4.1-flash-1017` | OpenRouter model; `deepseek/deepseek-v4-pro-0813` is the stronger, about 15 to 20 times dearer option |
+| `GITFACET_REVIEW_REASONING_EFFORT` | `high` | `reasoning.effort` sent to OpenRouter; `none` omits it |
+| `GITFACET_REVIEW_PROVIDERS` | (any eligible) | Comma-separated OpenRouter provider slugs allowed |
+| `GITFACET_REVIEW_MAX_SECONDS` | `600` | Time limit counted from the launch of the model loop |
 
-Budgets are environment variables of the review step, with these defaults: 30 model turns
-(`GITFACET_REVIEW_MAX_TURNS`), 1,500,000 cumulative input tokens (`..._MAX_INPUT_TOKENS`),
-900 seconds (`..._MAX_SECONDS`), 20,000 characters per tool result (`..._MAX_TOOL_CHARS`),
-32,000 output tokens per call, reasoning included (`..._MAX_OUTPUT_TOKENS`), 120,000 characters
-of inline diff (`..._INLINE_DIFF_CHARS`), reasoning effort `medium`
-(`GITFACET_REVIEW_REASONING_EFFORT`). Near a limit the model is told to submit and
-`submit_review` becomes mandatory; if it still does not submit, nothing is published and the job
-ends green with a warning.
-
-Both models were checked on 2026-12-11 in `https://openrouter.ai/api/v1/models`: 1M-token
-context, tool calls supported, and several zero-data-retention endpoints each.
+Other limits (environment of the start step): 60 model turns (`GITFACET_REVIEW_MAX_TURNS`),
+3,000,000 cumulative input tokens (`..._MAX_INPUT_TOKENS`), 20,000 characters per tool result
+(`..._MAX_TOOL_CHARS`), 32,000 output tokens per call, reasoning included
+(`..._MAX_OUTPUT_TOKENS`), 120,000 characters of inline diff (`..._INLINE_DIFF_CHARS`). Near a
+limit, or with less than a quarter of the time left (two minutes at least), the model is told to
+submit and `submit_review` becomes mandatory.
 
 ## Data sent to OpenRouter
 
 Every request carries `provider: {data_collection: "deny", zdr: true, require_parameters: true}`:
-OpenRouter routes only to endpoints that neither store nor train on the data, and that support
-every parameter of the request (tools, reasoning). If no endpoint qualifies, the job ends green
-with a warning naming this policy. Error handling: 429 and 5xx are retried with growing waits,
-honouring `Retry-After`; a refused key (401), exhausted credits (402) or a refusal (403) stop the
-review with a clear warning.
+OpenRouter routes only to endpoints that neither store nor train on the data and that support
+every parameter of the request (tools, reasoning). If none qualifies, the review is incomplete and
+names this policy. The request contains the system prompt, the repository instructions, the
+pull-request title and description, review threads, the diff and the files the model chooses to
+read.
 
-## Manual run
+## Local run
 
-Actions, `ai-review`, "Run workflow", enter the pull-request number. It also reviews drafts. The
-reviewer code then comes from the branch the workflow is run from (normally `main`).
+From a clone holding the base and head commits (for example after
+`git fetch origin refs/pull/<n>/head`), with an event file built from the pull request:
 
 ```sh
-gh workflow run ai-review.yml --repo gitfacet/gitfacet -f pull_request=123
+gh api repos/gitfacet/gitfacet/pulls/<n> | jq '{pull_request: ., repository: {full_name: "gitfacet/gitfacet"}}' > /tmp/event.json
+OPENROUTER_API_KEY=... GH_TOKEN="$(gh auth token)" \
+  python3 -I scripts/ai-review/review.py run --dry-run --force --work /tmp/ai-review --event /tmp/event.json
 ```
 
-## Expected cost
+`--dry-run` posts nothing: the summary and review are written to `/tmp/ai-review/publication.json`
+and printed. The subcommands `prepare`, `review` (key on standard input) and `publish` can also be
+run one by one.
 
-The job summary shows the turns, tool calls, tokens and the cost reported by OpenRouter for each
-review. Order of magnitude, to be confirmed on the first real reviews:
+## Measured cost and duration
 
-- **Model.** With `deepseek-v4-pro-0813` on zero-data-retention endpoints (about $1.0 to $1.3 per
-  million input tokens and $2 to $4 per million output tokens on 2026-12-11), a typical review of
-  10 to 20 turns costs about $0.20 to $0.80. The input-token budget caps a review at about $2.
-  `deepseek-v4.1-flash-1017` costs roughly ten times less.
-- **Runner.** 3 to 15 minutes on a GitHub-hosted runner: $0.02 to $0.09.
+Local runs on 2026-12-11, effort `high`, nothing published:
+
+| Pull request | Model | Turns | Input tokens (cached) | Output tokens (reasoning) | Cost | Duration |
+|---|---|---|---|---|---|---|
+| #73, 1 file, 3 lines | flash-1017 | 16 | 667,842 (557,312) | 22,113 (20,011) | $0.013 | 231 s |
+| #73 | pro-0813 | 18 | 697,664 (632,832) | 20,790 (17,959) | $0.213 | 193 s |
+| #87, 19 files, 2,010 lines | flash-1017 | 17 | 642,963 (478,720) | 19,413 (17,316) | $0.022 | 81 s |
+| #87 | pro-0813 | 18 | 964,467 (883,968) | 58,412 (55,559) | $0.428 | 334 s |
+
+Each run produced one specific, evidenced finding; the two models found different, equally
+plausible problems. Flash is the default: one to two cents per review against twenty to forty for
+pro. The runner time is mostly hidden behind the tests; on a short `ci` run the last step can wait
+up to the time limit (10 minutes, $0.06 on a GitHub-hosted runner).
 
 ## Threat model
 
-- Anyone who can push a branch to this repository can change `ai-review.yml` in a pull request,
-  and the workflow file of a `pull_request` run comes from the pull request. Such a person can
-  therefore read `OPENROUTER_API_KEY`. The trusted checkout protects against injected content in
-  ordinary pull requests, not against a collaborator who edits the workflow; `.github/` changes
-  require a maintainer review (CODEOWNERS), which comes after the run.
-- Forks are disabled on this repository and fork pull requests are skipped: no outside
-  contributor reaches the secret.
-- Hence: use a **dedicated OpenRouter key with a spending limit**, used for nothing else, and
-  rotate it when a collaborator leaves.
-- The model reads untrusted text. The prompt says so, its tools cannot write or execute anything,
-  and its output is validated and neutralized before publication. A prompt injection can at worst
-  produce a misleading advisory comment.
+- The `ci` job runs pull-request code and its dependencies (build scripts, tests, npm packages).
+  That code can read `OPENROUTER_API_KEY` (from the start step's environment or the process
+  memory while it runs) and use the job's `pull-requests: write` token. Anyone who can push a
+  branch to this repository can also change `ci.yml` itself.
+- Mitigations: forks are disabled on this repository, so only collaborators reach the secret;
+  the key is dedicated and capped; the token cannot push code (`contents: read`); the reviewer
+  only posts `COMMENT` reviews, never approvals.
+- Within the job, the key is limited to the start step and the model process (passed on standard
+  input, never in that process's environment); the GitHub token goes to the start step (reads)
+  and the publish step. `tests/ci/verify-dist-and-workflows.sh` checks that the key appears in
+  the start step only.
+- The model reads untrusted text. Its tools cannot write or execute anything, and its output is
+  validated and neutralized before publication. A prompt injection can at worst produce a
+  misleading review.
+- Alternative: a separate job that never runs pull-request code would isolate the key and the
+  write token, at the cost of a second runner billed for the whole review.
+
+## Differences from Themis' deep review
+
+Behaviour follows Themis' deep review wherever no decision was taken here. Deliberate
+differences:
+
+- Runs inside the `ci` job instead of its own workflow and job.
+- A standard-library Python loop with read-only tools instead of the Pi coding agent with a
+  shell.
+- Strict zero-data-retention routing; Themis allows data collection and pins its providers.
+- No session resume between pushes; earlier findings are matched by path and title.
+- Time limit of 10 minutes instead of 45 (investigation) and 55 (publication).
+- No `/deepreview` comment command: re-run the `ci` job instead.
+- Concurrency follows `ci.yml` (a newer push cancels the run); Themis queues runs per pull request
+  without cancelling.
+- A bot pull request without secrets is skipped green with a warning; Themis turns it red.
+- An anchor refused by GitHub makes the review incomplete; Themis relaunches the model once.
 
 ## Runner cost comparison
 
@@ -149,5 +197,5 @@ repository.
 GitHub announced on December 16, 2025 a $0.002/min platform fee on third-party and self-hosted
 runners, then suspended it the next day; it does not apply as of this writing.
 
-Switching runner needs no code change: set `GITFACET_REVIEW_RUNNER` to the provider's label once
-its GitHub app is installed on the organization.
+The reviewer runs on the `ci` job's runner (`ubuntu-latest`); moving it to another provider means
+moving the whole `ci` job.
