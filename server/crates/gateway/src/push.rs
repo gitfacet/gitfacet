@@ -20,15 +20,16 @@
 //!    fast-forward: if `main` moved since H, nothing is written. (Pushing into the filtered
 //!    view would cause josh to attach the commit to the oldest upstream commit with the same
 //!    view, breaking every push after a commit invisible to the identity.)
-//! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip back,
-//!     uncached, with bounded retries (#83): the tip is the replayed commit or descends from
-//!     it (ancestry checked in the replay repo, fetching only the newer commits) → accepted (a
-//!     view at the new tip that differs from the client's commit only adds a warning); the
-//!     write failed and the tip lacks it → `upstream` (never josh's or upstream's raw
-//!     message), with an explanation chosen by `acl::push_policy::classify_upstream_failure`
-//!     (#23): conflict, service-token permissions, upstream rule, or unknown cause; anything
-//!     else (tip or ancestry not checkable, commit missing after a write reported ok) →
-//!     failed status with the fixed line "push outcome unknown", never a refusal.
+//! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip G
+//!     back, uncached, with retries, 10 s in all (#83). G is the written commit C or descends
+//!     from it (bounded ancestry check in the replay repo) → accepted; a view of C that differs
+//!     from the client's commit only adds a warning. The write failed and G is past H without
+//!     C, or G is H with an explicit upstream answer → `upstream` (never josh's or upstream's
+//!     raw message), with an explanation chosen by `acl::push_policy::classify_upstream_failure`
+//!     (#23): conflict, service-token permissions, upstream rule, or unknown cause. Anything
+//!     else (G unreadable or not related within the bounds, a failed write without answer, C
+//!     missing after a write reported ok) → failed status with the fixed line "push outcome
+//!     unknown", never a refusal.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -65,14 +66,15 @@ const UNKNOWN_REASON: &str = "push outcome unknown";
 /// Line sent when the upstream tip can neither confirm nor rule out the write (#83).
 const OUTCOME_UNKNOWN: &str =
     "git-acl: push outcome unknown: run git fetch to check whether your commit is on main";
-/// Warning sent with an accepted push whose view at the new tip is not the client's commit.
-const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of main at the new head is not your commit (for example after a permissions change): run git pull --rebase before your next push";
+/// Warning sent with an accepted push whose view of the written commit is not the client's commit.
+const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run git pull --rebase before your next push";
 /// Total time spent reading the upstream tip back after a write attempt (#83).
 const READ_BACK_BUDGET: Duration = Duration::from_secs(10);
 const READ_BACK_FIRST_DELAY: Duration = Duration::from_millis(250);
 const READ_BACK_MAX_DELAY: Duration = Duration::from_secs(2);
-/// Minimum time given to one ancestry check of a newer upstream tip (#83).
-const ANCESTRY_MIN: Duration = Duration::from_secs(5);
+/// Commits fetched at most from a newer upstream tip to relate it to the written commit (#83):
+/// bounds the volume of the ancestry check; beyond it, the outcome is unknown.
+const ANCESTRY_DEPTH: &str = "100";
 
 impl<T, I, P, J> App<T, I, P, J>
 where
@@ -537,7 +539,7 @@ where
             .read_back(s, &work, &head, &tip, write_ok, answered)
             .await;
         let after = after.as_deref().unwrap_or("unreadable");
-        match decide_outcome(write_ok, seen) {
+        match decide_outcome(write_ok, answered, seen) {
             PushOutcome::Accepted => {
                 if !write_ok {
                     tracing::warn!(
@@ -598,10 +600,9 @@ where
     }
 
     /// Reads the upstream tip after a write attempt (never cached: every call goes through josh
-    /// to the upstream) and relates it to the replayed commit `tip`, retrying for at most
-    /// [`READ_BACK_BUDGET`] until [`settles`]. A tip that is neither `tip` nor the base is
-    /// checked for ancestry in the replay repo `work` ([`Work::descends_from`]). Returns what
-    /// was observed last and the last tip read (for logs).
+    /// to the upstream) and relates it to the replayed commit `tip` ([`read_back_loop`]). A
+    /// tip that is neither `tip` nor the base is related in the replay repo `work`
+    /// ([`Work::relate`], bounded fetch). Returns what was observed last and the last tip read.
     async fn read_back(
         &self,
         s: &RepoSession,
@@ -611,51 +612,37 @@ where
         write_ok: bool,
         answered: bool,
     ) -> (Observed, Option<String>) {
-        let deadline = tokio::time::Instant::now() + READ_BACK_BUDGET;
-        let mut delay = READ_BACK_FIRST_DELAY;
-        let mut last = (Observed::Unknown, None);
-        loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            match tokio::time::timeout(left, self.gw.policy.head(s)).await {
-                Ok(Ok(h)) => {
-                    let seen = if h == tip {
-                        Observed::Tip
-                    } else if h == base {
-                        Observed::Lacks { moved: false }
-                    } else {
-                        let url = git_url(&s.pinned_url(&h, UNFILTERED));
-                        let limit = left.max(ANCESTRY_MIN);
-                        match work.descends_from(&url, &h, tip, limit).await {
-                            Some(true) => Observed::Descendant,
-                            Some(false) => Observed::Lacks { moved: true },
-                            None => {
-                                tracing::warn!(tenant = %s.tenant.id, after = %h, "ancestry of the replayed commit not checkable");
-                                Observed::Unknown
-                            }
-                        }
-                    };
-                    last = (seen, Some(h));
-                    if settles(seen, write_ok, answered) {
-                        return last;
-                    }
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(tenant = %s.tenant.id, "tip unreadable after write: {e}")
-                }
-                Err(_) => tracing::warn!(tenant = %s.tenant.id, "tip read-back timed out"),
-            }
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                return last;
-            }
-            tokio::time::sleep(delay.min(left)).await;
-            delay = (delay * 2).min(READ_BACK_MAX_DELAY);
+        let read = || async {
+            self.gw
+                .policy
+                .head(s)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        let relate = |g: String| {
+            let url = git_url(&s.pinned_url(&g, UNFILTERED));
+            async move { work.relate(&url, &g, base, tip).await }
+        };
+        let (seen, after) = read_back_loop(
+            read,
+            relate,
+            base,
+            tip,
+            write_ok,
+            answered,
+            READ_BACK_BUDGET,
+        )
+        .await;
+        if seen == Observed::Unknown {
+            tracing::warn!(tenant = %s.tenant.id, after = after.as_deref().unwrap_or("unreadable"), "upstream tip unreadable or not related to the replayed commit within the budget");
         }
+        (seen, after)
     }
 
-    /// After an accepted push: the identity's view at the new tip should be the client's
-    /// commit. A mismatch no longer turns a written push into a refusal (#83): it is logged and
-    /// the client gets a fixed warning. If the view cannot be computed, only a log line.
+    /// After an accepted push: the identity's view of the written commit C (`tip`) should be
+    /// the client's commit. A mismatch no longer turns a written push into a refusal (#83): it
+    /// is logged and the client gets a fixed warning. If the view cannot be computed, only a
+    /// log line.
     async fn view_check(
         &self,
         s: &RepoSession,
@@ -669,14 +656,14 @@ where
         };
         match view {
             None => {
-                tracing::warn!(%user, tenant = %s.tenant.id, %tip, "view at the new tip not computable after an accepted push");
+                tracing::warn!(%user, tenant = %s.tenant.id, %tip, "view of the written commit not computable after an accepted push");
                 None
             }
             Some(a) if a.tip.as_deref() == Some(new) => None,
             Some(_) => {
                 tracing::error!(
                     %user, tenant = %s.tenant.id, %tip, commit = %new,
-                    "ALERT: push written but the pushed commit does not match the view at the new tip"
+                    "ALERT: push written but the identity's view of the written commit is not the pushed commit"
                 );
                 Some(VIEW_DIFFERS)
             }
@@ -878,16 +865,20 @@ enum Verdict {
     Http(Response<Body>),
 }
 
-/// What the upstream tip, read back after a write attempt, says about the replayed commit C.
+/// What the upstream tip G, read back after a write attempt, says about the written commit C
+/// (child of the base H).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Observed {
-    /// The tip is C.
+    /// G is C.
     Tip,
-    /// The tip descends from C: another push landed on top of it.
+    /// G descends from C: another push landed on top of it.
     Descendant,
-    /// C is neither the tip nor one of its ancestors. `moved`: the tip is not the base H.
-    Lacks { moved: bool },
-    /// Tip unreadable, or its ancestry not checkable, within the budget.
+    /// G is H.
+    Base,
+    /// G descends from H and its complete history above H lacks C: C can no longer land.
+    Moved,
+    /// G unreadable, or not related to C and H within the bounds (for example a stale read
+    /// older than H, or history beyond the fetch depth).
     Unknown,
 }
 
@@ -903,27 +894,104 @@ enum PushOutcome {
     },
 }
 
-/// Whether an observation settles the outcome, or another read may still change it. A tip
-/// containing C settles; a tip elsewhere than H without C settles (a fast-forward on H can no
-/// longer land, and after a write reported ok rereading will not help). A tip still on H
-/// settles only for a failed write the upstream explicitly answered (`answered`): after a
-/// write reported ok it may be a stale read, after a lost answer the write may still land.
+/// Whether an observation settles the outcome, or another read may still change it. G
+/// containing C settles; G past H without C settles (a fast-forward on H can no longer land,
+/// and after a write reported ok rereading will not help). G still on H settles only for a
+/// failed write the upstream explicitly answered (`answered`): after a write reported ok it
+/// may be a stale read, after a failed write without an answer the write may still land.
 fn settles(seen: Observed, write_ok: bool, answered: bool) -> bool {
     match seen {
-        Observed::Tip | Observed::Descendant | Observed::Lacks { moved: true } => true,
-        Observed::Lacks { moved: false } => !write_ok && answered,
+        Observed::Tip | Observed::Descendant | Observed::Moved => true,
+        Observed::Base => !write_ok && answered,
         Observed::Unknown => false,
     }
 }
 
-/// Decision after a write attempt. Only a tip containing the replayed commit proves the write;
-/// only a tip without it, after a failed write, proves the refusal. A write reported ok whose
-/// commit is missing is an anomaly: unknown, with an alert.
-fn decide_outcome(write_ok: bool, seen: Observed) -> PushOutcome {
+/// Decision after a write attempt. Only G containing C proves the write. A refusal requires a
+/// failed write and either G past H without C, or G on H with an explicit upstream answer: a
+/// client told "refused" never finds its commit upstream. Everything else is unknown (a write
+/// reported ok whose commit is missing is an anomaly, logged as an alert).
+fn decide_outcome(write_ok: bool, answered: bool, seen: Observed) -> PushOutcome {
     match seen {
         Observed::Tip | Observed::Descendant => PushOutcome::Accepted,
-        Observed::Lacks { moved } if !write_ok => PushOutcome::Refused { head_moved: moved },
-        Observed::Lacks { .. } | Observed::Unknown => PushOutcome::Unknown,
+        Observed::Moved if !write_ok => PushOutcome::Refused { head_moved: true },
+        Observed::Base if !write_ok && answered => PushOutcome::Refused { head_moved: false },
+        Observed::Moved | Observed::Base | Observed::Unknown => PushOutcome::Unknown,
+    }
+}
+
+/// Read-back loop (#83): reads the upstream tip G with `read`, relates a G other than C and
+/// H with `relate`, and retries with backoff until the observation [`settles`] or `budget` is
+/// spent. Every read and every relation is bounded by the time left to the deadline, so the
+/// whole loop never exceeds `budget`. A failed or late read, or relation, resets the
+/// observation to unknown: an older observation is kept only for logs (the returned tip).
+async fn read_back_loop<R, RF, A, AF>(
+    mut read: R,
+    mut relate: A,
+    base: &str,
+    tip: &str,
+    write_ok: bool,
+    answered: bool,
+    budget: Duration,
+) -> (Observed, Option<String>)
+where
+    R: FnMut() -> RF,
+    RF: std::future::Future<Output = Result<String>>,
+    A: FnMut(String) -> AF,
+    AF: std::future::Future<Output = Result<Observed>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut delay = READ_BACK_FIRST_DELAY;
+    let mut last_tip = None;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let seen = match tokio::time::timeout(left, read()).await {
+            Ok(Ok(g)) => {
+                let observed = if g == tip {
+                    Observed::Tip
+                } else if g == base {
+                    Observed::Base
+                } else {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(left, relate(g.clone())).await {
+                        Ok(Ok(o)) => o,
+                        Ok(Err(e)) => {
+                            // Free-form git and upstream text: debug level only (SEC-25).
+                            tracing::warn!("ancestry check failed");
+                            tracing::debug!(
+                                "ancestry check: {}",
+                                mask_credentials(&format!("{e:#}"))
+                            );
+                            Observed::Unknown
+                        }
+                        Err(_) => {
+                            tracing::warn!("ancestry check timed out");
+                            Observed::Unknown
+                        }
+                    }
+                };
+                last_tip = Some(g);
+                observed
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("tip unreadable after write");
+                tracing::debug!("tip read-back: {}", mask_credentials(&format!("{e:#}")));
+                Observed::Unknown
+            }
+            Err(_) => {
+                tracing::warn!("tip read-back timed out");
+                Observed::Unknown
+            }
+        };
+        if settles(seen, write_ok, answered) {
+            return (seen, last_tip);
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return (seen, last_tip);
+        }
+        tokio::time::sleep(delay.min(left)).await;
+        delay = (delay * 2).min(READ_BACK_MAX_DELAY);
     }
 }
 
@@ -1130,45 +1198,45 @@ impl Work {
             .map(|t| t.trim().to_string())
     }
 
-    /// Whether the replayed commit `tip` is an ancestor of the upstream commit `after` (#83).
-    /// Fetches from josh (`url` pinned at `after`, unfiltered: this is the replay repo, never
-    /// the identity's) only what this repo lacks: `tip` and H are offered as known commits, so
-    /// a tip that descends from them costs only the newer commits. `None` if the fetch fails or
-    /// exceeds `limit`: the caller then answers "unknown", never "refused".
-    async fn descends_from(
-        &self,
-        url: &str,
-        after: &str,
-        tip: &str,
-        limit: Duration,
-    ) -> Option<bool> {
-        let check = async {
-            self.run(&["update-ref", "refs/heads/replayed", tip])
-                .await?;
-            let refspec = format!("+refs/heads/_{after}:refs/heads/after");
-            self.run(&[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                url,
-                &refspec,
-            ])
+    /// Relates the upstream tip `g` to the written commit `tip` (C) and the base `base` (H),
+    /// in the replay repo (unfiltered: never the identity's repo, SEC-03) (#83). Fetches `g`
+    /// from josh (`url` pinned at `g`) with at most [`ANCESTRY_DEPTH`] commits, C and H offered
+    /// as known commits, so a tip that descends from them costs only the newer commits. Proofs
+    /// only: C reachable from `g` → `Descendant`; H reachable from `g` with the whole history
+    /// between them fetched (no shallow boundary) and without C → `Moved`; anything else
+    /// (older than H, deeper than the bound, unrelated) → `Unknown`. The caller bounds the time.
+    async fn relate(&self, url: &str, g: &str, base: &str, tip: &str) -> Result<Observed> {
+        self.run(&["update-ref", "refs/heads/replayed", tip])
             .await?;
-            let got = self.run(&["rev-parse", "refs/heads/after"]).await?;
-            if got.trim() != after {
-                bail!("fetched tip differs from the tip read back");
-            }
-            self.is_ancestor(tip, after).await
-        };
-        match tokio::time::timeout(limit, check).await {
-            Ok(Ok(v)) => Some(v),
-            Ok(Err(e)) => {
-                tracing::warn!("ancestry check failed: {e:#}");
-                None
-            }
-            Err(_) => None,
+        let refspec = format!("+refs/heads/_{g}:refs/heads/after");
+        let depth = format!("--depth={ANCESTRY_DEPTH}");
+        self.run(&[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            &depth,
+            url,
+            &refspec,
+        ])
+        .await?;
+        let got = self.run(&["rev-parse", "refs/heads/after"]).await?;
+        if got.trim() != g {
+            bail!("fetched tip differs from the tip read back");
         }
+        if self.is_ancestor(tip, g).await? {
+            return Ok(Observed::Descendant);
+        }
+        if !self.is_ancestor(base, g).await? {
+            return Ok(Observed::Unknown);
+        }
+        let above = self.run(&["rev-list", g, &format!("^{base}")]).await?;
+        let shallow = std::fs::read_to_string(self.dir.join("shallow")).unwrap_or_default();
+        let cut: std::collections::HashSet<&str> = shallow.lines().collect();
+        if above.lines().any(|c| cut.contains(c)) {
+            return Ok(Observed::Unknown);
+        }
+        Ok(Observed::Moved)
     }
 
     async fn is_ancestor(&self, a: &str, b: &str) -> Result<bool> {
@@ -1395,31 +1463,40 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
 mod tests {
     use super::*;
 
-    /// #83: write ok / failed × replayed commit C at the tip, below it, or absent (tip still
-    /// on H or moved elsewhere) × tip readable / unreadable or ancestry not checkable. Never a
-    /// refusal while C may be upstream, never an acceptance without it.
+    const BASE: &str = "1111111111111111111111111111111111111111";
+    const TIP: &str = "2222222222222222222222222222222222222222";
+    const OTHER: &str = "3333333333333333333333333333333333333333";
+
+    /// #83, final decision table: write ok / failed (with or without an explicit upstream
+    /// answer) × G = C, G below C, G = H, G past H without C, G not related (unreadable, older
+    /// than H, beyond the bounds). Never a refusal while C may be upstream, never an
+    /// acceptance without it.
     #[test]
     fn push_outcome_table() {
         use Observed::*;
         use PushOutcome::*;
+        // (write ok, upstream answered, observed, expected)
         let cases = [
-            // (write ok, observed, expected)
-            (true, Tip, Accepted),
-            (false, Tip, Accepted),
-            (true, Descendant, Accepted),
-            (false, Descendant, Accepted),
-            (true, Observed::Unknown, PushOutcome::Unknown),
-            (false, Observed::Unknown, PushOutcome::Unknown),
-            (true, Lacks { moved: false }, PushOutcome::Unknown),
-            (true, Lacks { moved: true }, PushOutcome::Unknown),
-            (false, Lacks { moved: false }, Refused { head_moved: false }),
-            (false, Lacks { moved: true }, Refused { head_moved: true }),
+            (true, false, Tip, Accepted),
+            (false, false, Tip, Accepted),
+            (false, true, Tip, Accepted),
+            (true, false, Descendant, Accepted),
+            (false, false, Descendant, Accepted),
+            (true, false, Base, PushOutcome::Unknown),
+            (false, false, Base, PushOutcome::Unknown),
+            (false, true, Base, Refused { head_moved: false }),
+            (true, false, Moved, PushOutcome::Unknown),
+            (false, false, Moved, Refused { head_moved: true }),
+            (false, true, Moved, Refused { head_moved: true }),
+            (true, false, Observed::Unknown, PushOutcome::Unknown),
+            (false, false, Observed::Unknown, PushOutcome::Unknown),
+            (false, true, Observed::Unknown, PushOutcome::Unknown),
         ];
-        for (write_ok, seen, want) in cases {
+        for (write_ok, answered, seen, want) in cases {
             assert_eq!(
-                decide_outcome(write_ok, seen),
+                decide_outcome(write_ok, answered, seen),
                 want,
-                "write_ok={write_ok} seen={seen:?}"
+                "write_ok={write_ok} answered={answered} seen={seen:?}"
             );
         }
     }
@@ -1428,37 +1505,109 @@ mod tests {
     fn read_back_stops_only_when_conclusive() {
         use Observed::*;
         for (write_ok, answered) in [(true, false), (false, false), (false, true)] {
-            // C at the tip or below it, or a tip elsewhere without C: settled.
             assert!(settles(Tip, write_ok, answered));
             assert!(settles(Descendant, write_ok, answered));
-            assert!(settles(Lacks { moved: true }, write_ok, answered));
-            // Unreadable or ancestry not checkable: read again.
+            assert!(settles(Moved, write_ok, answered));
             assert!(!settles(Unknown, write_ok, answered));
         }
-        // Tip still on H: stale read after a write reported ok, or a lost answer: read again.
-        assert!(!settles(Lacks { moved: false }, true, false));
-        assert!(!settles(Lacks { moved: false }, false, false));
-        // Failed write explicitly answered by the upstream (permissions, rule, conflict).
-        assert!(settles(Lacks { moved: false }, false, true));
+        // G still on H: stale read after a write reported ok, or a write without an answer
+        // that may still land: read again.
+        assert!(!settles(Base, true, false));
+        assert!(!settles(Base, false, false));
+        assert!(settles(Base, false, true));
     }
 
-    /// The ancestry check fetches only the newer upstream commits and tells a descendant tip
-    /// from a diverging one; an unreachable josh gives `None` (unknown), never `false`.
+    /// Scripted read-back: `reads` are returned in order (`None` = read error), then errors;
+    /// `relation` answers every ancestry check (`None` = never answers).
+    async fn scripted(
+        reads: Vec<Option<&'static str>>,
+        relation: Option<Observed>,
+        write_ok: bool,
+        answered: bool,
+        budget: Duration,
+    ) -> ((Observed, Option<String>), usize, Duration) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = std::sync::Arc::new(reads);
+        let (c, r) = (calls.clone(), reads.clone());
+        let read = move || {
+            let i = c.fetch_add(1, Ordering::SeqCst);
+            let next = r.get(i).copied().flatten();
+            async move { next.map(str::to_string).context("josh unreachable") }
+        };
+        let relate = move |_g: String| async move {
+            match relation {
+                Some(o) => Ok(o),
+                None => {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    Ok(Observed::Unknown)
+                }
+            }
+        };
+        let t = std::time::Instant::now();
+        let out = read_back_loop(read, relate, BASE, TIP, write_ok, answered, budget).await;
+        (out, calls.load(Ordering::SeqCst), t.elapsed())
+    }
+
     #[tokio::test]
-    async fn ancestry_of_the_replayed_commit() {
-        let state = std::env::temp_dir().join(format!("git-acl-anc-{}", std::process::id()));
+    async fn read_back_loop_sequences() {
+        let budget = Duration::from_millis(1500);
+        let slack = Duration::from_millis(400);
+        // B: H read once, then josh gone: unknown (not "refused"), last tip kept for logs.
+        for write_ok in [true, false] {
+            let ((seen, last), n, _) =
+                scripted(vec![Some(BASE)], None, write_ok, false, budget).await;
+            assert_eq!((seen, last.as_deref()), (Observed::Unknown, Some(BASE)));
+            assert!(n >= 2);
+            assert_eq!(
+                decide_outcome(write_ok, false, seen),
+                PushOutcome::Unknown,
+                "a stale H must not become a refusal"
+            );
+        }
+        // A: write call failed without answer (timeout, connection cut), G stays on H for the
+        // whole budget: unknown, after several reads.
+        let reads = vec![Some(BASE); 50];
+        let ((seen, _), n, t) = scripted(reads, None, false, false, budget).await;
+        assert_eq!(seen, Observed::Base);
+        assert!(n >= 3, "{n} reads");
+        assert!(t <= budget + slack);
+        assert_eq!(decide_outcome(false, false, seen), PushOutcome::Unknown);
+        // Same with an explicit upstream answer: one read, refused.
+        let ((seen, _), n, _) = scripted(vec![Some(BASE)], None, false, true, budget).await;
+        assert_eq!((seen, n), (Observed::Base, 1));
+        // The write lands late: H, H, then C.
+        let reads = vec![Some(BASE), Some(BASE), Some(TIP)];
+        let ((seen, _), n, _) = scripted(reads, None, false, false, budget).await;
+        assert_eq!((seen, n), (Observed::Tip, 3));
+        // A newer tip below which C is: accepted on the first read.
+        let reads = vec![Some(OTHER)];
+        let ((seen, _), n, _) =
+            scripted(reads, Some(Observed::Descendant), true, false, budget).await;
+        assert_eq!((seen, n), (Observed::Descendant, 1));
+        // D: G older than H (relation unknown): retried, then unknown.
+        let reads = vec![Some(OTHER); 50];
+        let ((seen, _), n, _) =
+            scripted(reads, Some(Observed::Unknown), false, false, budget).await;
+        assert_eq!(seen, Observed::Unknown);
+        assert!(n >= 2);
+        // C: an ancestry check that never answers stays within the budget.
+        let ((seen, _), _, t) = scripted(vec![Some(OTHER); 50], None, false, false, budget).await;
+        assert_eq!(seen, Observed::Unknown);
+        assert!(t <= budget + slack, "{t:?}");
+    }
+
+    /// The bounded fetch relates G to C and H through a real smart-HTTP server
+    /// (`git http-backend`), only with proofs.
+    #[tokio::test]
+    async fn relate_upstream_tip() {
+        let state = std::env::temp_dir().join(format!("git-acl-rel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).unwrap();
-        // Bare "upstream" served by path, refs named like josh's pinned refs.
         let up = state.join("up.git");
         let git = |dir: &Path, args: &[&str]| {
             let o = std::process::Command::new("git")
                 .current_dir(dir)
                 .args(args)
-                .env("GIT_AUTHOR_NAME", "A")
-                .env("GIT_AUTHOR_EMAIL", "a@x")
-                .env("GIT_COMMITTER_NAME", "A")
-                .env("GIT_COMMITTER_EMAIL", "a@x")
                 .output()
                 .unwrap();
             assert!(
@@ -1469,53 +1618,91 @@ mod tests {
             String::from_utf8(o.stdout).unwrap().trim().to_string()
         };
         git(&state, &["init", "-q", "--bare", up.to_str().unwrap()]);
-        let empty = git(&up, &["hash-object", "-t", "tree", "-w", "--stdin"]);
+        // Distinct trees so that each commit carries its own objects.
         let commit = |parent: Option<&str>, msg: &str| {
-            let mut a = vec!["commit-tree", empty.as_str(), "-m", msg];
+            let o = std::process::Command::new("git")
+                .current_dir(&up)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    use std::io::Write;
+                    c.stdin.take().unwrap().write_all(msg.as_bytes())?;
+                    c.wait_with_output()
+                })
+                .unwrap();
+            let blob = String::from_utf8(o.stdout).unwrap().trim().to_string();
+            let o = std::process::Command::new("git")
+                .current_dir(&up)
+                .args(["mktree"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut c| {
+                    use std::io::Write;
+                    c.stdin
+                        .take()
+                        .unwrap()
+                        .write_all(format!("100644 blob {blob}\tf-{msg}\n").as_bytes())?;
+                    c.wait_with_output()
+                })
+                .unwrap();
+            let tree = String::from_utf8(o.stdout).unwrap().trim().to_string();
+            let mut a = vec!["-c", "user.name=A", "-c", "user.email=a@x"];
+            a.extend(["commit-tree", tree.as_str(), "-m", msg]);
             if let Some(p) = parent {
                 a.extend(["-p", p]);
             }
             git(&up, &a)
         };
-        let h = commit(None, "H");
+        let h0 = commit(None, "H0");
+        let h = commit(Some(&h0), "H");
         let c = commit(Some(&h), "C");
         let d = commit(Some(&c), "D");
         let e = commit(Some(&h), "E");
-        for x in [&h, &d, &e] {
+        let mut far = h.clone();
+        for i in 0..110 {
+            far = commit(Some(&far), &format!("F{i}"));
+        }
+        for x in [&h, &h0, &d, &e, &far] {
             git(&up, &["update-ref", &format!("refs/heads/_{x}"), x]);
         }
-        git(&up, &["update-server-info"]);
-        let port = serve_files(state.clone()).await;
-        // Replay repo: H and C, as after step 9.
-        let work = Work::new(&state, None).await.unwrap();
+        let port = serve_git(state.clone()).await;
         let url = format!("http://127.0.0.1:{port}/up.git");
+        // Replay repo as after step 9: H shallow (depth 1), and C.
+        let work = Work::new(&state, None).await.unwrap();
         let h_ref = format!("+refs/heads/_{h}:refs/heads/upstream");
-        // H is a root commit here: same content as the shallow fetch of step 9 (the "dumb"
-        // HTTP transport of this test server has no shallow support).
-        work.run(&["fetch", "--quiet", "--no-tags", &url, &h_ref])
+        work.run(&["fetch", "--quiet", "--no-tags", "--depth=1", &url, &h_ref])
             .await
             .unwrap();
-        // C itself, written into the replay repo as replay_on would.
-        let c_raw = git(&up, &["cat-file", "commit", &c]);
-        let c_local = work
-            .run_bytes(
-                &["hash-object", "-t", "commit", "-w", "--stdin"],
-                format!("{c_raw}\n").as_bytes(),
-            )
+        let c_ref = format!("+refs/heads/_{d}:refs/heads/tmp");
+        work.run(&["fetch", "--quiet", "--no-tags", "--depth=2", &url, &c_ref])
             .await
             .unwrap();
-        assert_eq!(String::from_utf8(c_local).unwrap().trim(), c);
-        let limit = Duration::from_secs(20);
-        assert_eq!(work.descends_from(&url, &d, &c, limit).await, Some(true));
-        assert_eq!(work.descends_from(&url, &e, &c, limit).await, Some(false));
+        work.run(&["update-ref", "-d", "refs/heads/tmp"])
+            .await
+            .unwrap();
+        let rel = |g: String| {
+            let (w, u, h, c) = (&work, url.clone(), h.clone(), c.clone());
+            async move { w.relate(&u, &g, &h, &c).await.unwrap() }
+        };
+        assert_eq!(rel(d.clone()).await, Observed::Descendant);
+        assert_eq!(rel(e.clone()).await, Observed::Moved);
+        // D: older than H, never "moved".
+        assert_eq!(rel(h0.clone()).await, Observed::Unknown);
+        // E: beyond the fetch depth, never "moved".
+        assert_eq!(rel(far.clone()).await, Observed::Unknown);
+        // josh unreachable: error, hence unknown for the caller.
         let gone = format!("http://127.0.0.1:{port}/missing.git");
-        assert_eq!(work.descends_from(&gone, &d, &c, limit).await, None);
+        assert!(work.relate(&gone, &d, &h, &c).await.is_err());
         drop(work);
         let _ = std::fs::remove_dir_all(&state);
     }
 
-    /// Minimal static HTTP server (git "dumb" protocol) over `root`, for the ancestry test.
-    async fn serve_files(root: PathBuf) -> u16 {
+    /// Minimal smart-HTTP git server for tests: each request runs `git http-backend` (CGI)
+    /// over `root`.
+    async fn serve_git(root: PathBuf) -> u16 {
         use tokio::io::AsyncReadExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
@@ -1526,25 +1713,87 @@ mod tests {
                 };
                 let root = root.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req.split_whitespace().nth(1).unwrap_or("/");
-                    let path = path.split('?').next().unwrap_or("/");
-                    let file = root.join(path.trim_start_matches('/'));
-                    let resp = match std::fs::read(&file) {
-                        Ok(body) if !path.contains("..") => {
-                            let mut r = format!(
-                                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n",
-                                body.len()
-                            )
-                            .into_bytes();
-                            r.extend(body);
-                            r
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0u8; 65536];
+                    let head_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
                         }
-                        _ => b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
                     };
-                    let _ = sock.write_all(&resp).await;
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut lines = head.lines();
+                    let mut first = lines.next().unwrap_or("").split_whitespace();
+                    let method = first.next().unwrap_or("GET").to_string();
+                    let target = first.next().unwrap_or("/").to_string();
+                    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                    let mut headers = HashMap::new();
+                    for l in lines {
+                        if let Some((k, v)) = l.split_once(':') {
+                            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let len: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = buf[head_end..].to_vec();
+                    while body.len() < len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..n]);
+                    }
+                    let h = |k: &str| headers.get(k).cloned().unwrap_or_default();
+                    let mut cmd = Command::new("git");
+                    cmd.arg("http-backend")
+                        .env("GIT_PROJECT_ROOT", &root)
+                        .env("GIT_HTTP_EXPORT_ALL", "1")
+                        .env("REQUEST_METHOD", &method)
+                        .env("PATH_INFO", path)
+                        .env("QUERY_STRING", query)
+                        .env("CONTENT_TYPE", h("content-type"))
+                        .env("CONTENT_LENGTH", body.len().to_string())
+                        .env("HTTP_CONTENT_ENCODING", h("content-encoding"))
+                        .env("GIT_PROTOCOL", h("git-protocol"))
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped());
+                    let mut child = cmd.spawn().unwrap();
+                    let mut stdin = child.stdin.take().unwrap();
+                    stdin.write_all(&body).await.unwrap();
+                    drop(stdin);
+                    let out = child.wait_with_output().await.unwrap().stdout;
+                    let split = out
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|i| (i, 4))
+                        .or_else(|| out.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)))
+                        .unwrap_or((0, 0));
+                    let cgi_head = String::from_utf8_lossy(&out[..split.0]).to_string();
+                    let cgi_body = &out[split.0 + split.1..];
+                    let mut status = "200 OK".to_string();
+                    let mut resp = String::new();
+                    for l in cgi_head.lines() {
+                        match l.split_once(':') {
+                            Some((k, v)) if k.eq_ignore_ascii_case("status") => {
+                                status = v.trim().to_string()
+                            }
+                            Some(_) => resp.push_str(&format!("{l}\r\n")),
+                            None => {}
+                        }
+                    }
+                    let mut r = format!(
+                        "HTTP/1.0 {status}\r\n{resp}Content-Length: {}\r\n\r\n",
+                        cgi_body.len()
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(cgi_body);
+                    let _ = sock.write_all(&r).await;
                 });
             }
         });
