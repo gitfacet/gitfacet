@@ -266,13 +266,22 @@ task_sbom() {
 # The export's own build directory starts as a copy of the main ones (server/target, cli/target,
 # restored by the Rust cache and filled by server-rust and cli-rust): the dependencies are already
 # compiled, only the export's crates are built. A copy, not the same directory: the export's
-# binaries must not replace the ones the end-to-end suites run.
+# binaries must not replace the ones the end-to-end suites run. The copy holds cargo's own build
+# lock (target/debug/.cargo-lock, flock), so it never reads a directory that server-rust or
+# cli-rust is writing; a copy taken before their build is only older, and cargo's fingerprints
+# rebuild what changed.
 public_verify() {
   local exp=$1 tgt=$2 c
   rm -rf "$tgt"
   for c in server cli; do
     mkdir -p "$tgt/$c"
-    if [ -d "$c/target/debug" ]; then cp -a "$c/target/debug" "$tgt/$c/"; fi
+    if [ -d "$c/target/debug" ]; then
+      if command -v flock >/dev/null 2>&1; then
+        flock "$c/target/debug/.cargo-lock" cp -a "$c/target/debug" "$tgt/$c/"
+      else
+        cp -a "$c/target/debug" "$tgt/$c/"
+      fi
+    fi
   done
   echo "export build directory seeded: $(du -sh "$tgt" | cut -f1), $(df -h "$tgt" | awk 'NR == 2 {print $4}') free"
   PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci VERIFY_PUBLIC_TARGET_DIR="$tgt" \

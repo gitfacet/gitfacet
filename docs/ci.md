@@ -66,7 +66,9 @@ merged pull request, in this repository, is used; setting the repository variabl
 14 days are pruned.
 
 To run everything regardless of the cache: **Actions → ci → Run workflow** with *Run every task*
-checked (unchecked by default: a manual run then reuses the cache), or bump `CI_CACHE_SALT`.
+checked (unchecked by default: a manual run then reuses the cache). To ignore every cached result
+from now on, set or change the repository variable `CI_CACHE_SALT` (Settings → Secrets and variables
+→ Actions → Variables): it is hashed into every task.
 
 ## Parallel run on one machine
 

@@ -50,6 +50,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Hashed into every task (turbo.json globalEnv): set or change the repository variable
+  # CI_CACHE_SALT to ignore every cached result from then on.
+  CI_CACHE_SALT: ${{ vars.CI_CACHE_SALT }}
   # Same Rust version as the image (dist/versions.env, RUST_TAG).
   RUST_TOOLCHAIN: 1.91.1
   # Exact security tool versions (captured 2026-12-09, published for at least 2 weeks).
