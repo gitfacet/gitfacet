@@ -112,20 +112,6 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       </section>
 
-      <section className="gf-trusted" aria-label="Trusted by">
-        <div className="gf-container">
-          <p className="gf-label">Trusted by</p>
-          <ul>
-            <li>
-              <span className="gf-trusted-wordmark">Ovrsea</span>
-            </li>
-            <li>
-              <img src="/logos/ditto.svg" alt="Ditto" width={120} height={32} />
-            </li>
-          </ul>
-        </div>
-      </section>
-
       <section className="gf-section" aria-labelledby="git-server-title">
         <div className="gf-container gf-split">
           <div>

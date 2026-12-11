@@ -10,6 +10,10 @@
 #   gitfacet-oss-demo; environment production; service gateway);
 # - otherwise RAILWAY_TOKEN (project token) with RAILWAY_SERVICE_ID and RAILWAY_ENVIRONMENT_ID.
 # Without either: posts a notice and succeeds without deploying.
+#
+# After a successful deployment started by the chain (not by a manual run), an artifact
+# `deployed-release-<source commit>` records which release passed cd-e2e-live and reached Railway;
+# cd-dist skips a rebuild only when that release is the one on main.
 name: cd-railway
 
 on:
@@ -35,13 +39,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  # cd-e2e-live re-uploads `dist-release` only after testing a new release: without it there is
+  # nothing new to deploy (see cd-dist.yml, Actions minutes).
+  scope:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ship: ${{ steps.artifact.outputs.ship }}
+    steps:
+      - name: New release tested by cd-e2e-live?
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            echo "ship=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+            --jq '[.artifacts[] | select(.name == "dist-release" and (.expired | not))] | length')
+          if [ "$n" -gt 0 ]; then
+            echo "ship=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "ship=false" >>"$GITHUB_OUTPUT"
+            echo "::notice::No new release from cd-e2e-live: nothing to deploy."
+          fi
+
+  deploy:
+    needs: [scope]
+    if: >-
+      needs.scope.outputs.ship == 'true' && (
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
@@ -91,6 +132,7 @@ jobs:
           echo "dir=$src" >>"$GITHUB_OUTPUT"
 
       - name: Deploy dist/release to Railway
+        id: deploy
         env:
           API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
           PROJECT_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
@@ -139,11 +181,50 @@ jobs:
           railway="$RUNNER_TEMP/railway"
 
           # Export only one token, under the variable name expected by the CLI.
+          # With --ci, the CLI streams the build logs, then waits for the deployment's final
+          # status: it prints "Deploy complete" and exits 0 on SUCCESS (deployment live, after the
+          # /ready healthcheck of railway.toml), exits 1 on FAILED or CRASHED (src/commands/up.rs
+          # of railwayapp/cli at this version). It can also return 0 if the status stream ends
+          # without a final status, so success is taken from that line, not the exit code alone.
+          up_log="$RUNNER_TEMP/railway-up.log"
           env "$token_name=$token" "$railway" up --ci \
             --path-as-root \
             "$@" \
             --service "$service_id" \
             --environment "$environment_id" \
             --message "$msg" \
-            "$DEPLOY_DIR"
-          echo "::notice::Railway deployment started from dist/release: $msg"
+            "$DEPLOY_DIR" 2>&1 | tee "$up_log"
+          if ! grep -q 'Deploy complete' "$up_log"; then
+            echo "::error::railway up ended without reporting a successful deployment: status unknown."
+            exit 1
+          fi
+          echo "::notice::Railway deployment complete from dist/release: $msg"
+          echo "deployed=true" >>"$GITHUB_OUTPUT"
+
+      # Marker read by cd-dist: the release with this source commit passed cd-e2e-live and reached
+      # Railway. Only written after a successful deployment started by the chain (workflow_run):
+      # cd-dist publishes dist/release to main before cd-e2e-live runs, so a manual redeploy of
+      # main may ship a release that failed cd-e2e-live. It leaves no marker, and the next cd-dist
+      # rebuilds.
+      - name: Record deployed release
+        id: marker
+        if: github.event_name == 'workflow_run' && steps.deploy.outputs.deployed == 'true'
+        env:
+          DEPLOY_DIR: ${{ steps.source.outputs.dir }}
+        run: |
+          set -euo pipefail
+          commit=$(sed -n 's/^source_commit=//p' "$DEPLOY_DIR/DIST_MANIFEST.txt" | head -n 1)
+          if ! printf '%s' "$commit" | grep -Eqx '[0-9a-f]{40}'; then
+            echo "::warning::No source commit in $DEPLOY_DIR/DIST_MANIFEST.txt: deployment not recorded (cd-dist will rebuild next time)."
+            exit 0
+          fi
+          printf 'source_commit=%s\n' "$commit" >"$RUNNER_TEMP/deployed-release.txt"
+          echo "name=deployed-release-$commit" >>"$GITHUB_OUTPUT"
+
+      - name: Upload deployed release marker
+        if: steps.marker.outputs.name != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.marker.outputs.name }}
+          path: ${{ runner.temp }}/deployed-release.txt
+          retention-days: 90
