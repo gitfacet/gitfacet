@@ -38,7 +38,8 @@ export default async function ReaderLayout({
   }
 
   return (
-    <div className="flex w-full">
+    // App shell under the 49px app header: the sidebar and the page scroll on their own, the header stays.
+    <div className="flex h-[calc(100dvh-49px)] w-full overflow-hidden">
       <ReaderSidebar
         tree={ctx.tree}
         base={readerPath(ctx.workspace.slug, ctx.record.githubRepo)}
@@ -47,7 +48,7 @@ export default async function ReaderLayout({
         workspaceHref={workspacePath(ctx.workspace.slug)}
         me={ctx.me}
       />
-      <div className="min-w-0 flex-1">{children}</div>
+      <div className="h-full min-w-0 flex-1">{children}</div>
     </div>
   );
 }

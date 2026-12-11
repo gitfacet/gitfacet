@@ -121,7 +121,7 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, me 
     });
 
   return (
-    <aside className="sticky top-0 hidden h-[calc(100dvh-49px)] w-64 shrink-0 flex-col border-r bg-muted/40 md:flex">
+    <aside className="hidden h-full w-64 shrink-0 flex-col border-r bg-muted/40 md:flex">
       <div className="px-3 pt-3 pb-2">
         <Link href={workspaceHref} className="block truncate px-2 text-xs text-muted-foreground hover:text-foreground">
           {workspace}

@@ -101,7 +101,7 @@ function Blocks({ blocks, ctx, tight }: { blocks: Block[]; ctx: Ctx; tight?: boo
           case "heading": {
             const H = `h${b.level}` as "h1";
             return (
-              <H key={i} id={b.id} className={cn("group scroll-mt-20 tracking-tight first:mt-0", HEADING[b.level])}>
+              <H key={i} id={b.id} className={cn("group scroll-mt-16 tracking-tight first:mt-0", HEADING[b.level])}>
                 <Inlines c={b.c} ctx={ctx} />
               </H>
             );

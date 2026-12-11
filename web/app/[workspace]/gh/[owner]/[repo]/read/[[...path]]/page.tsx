@@ -182,8 +182,9 @@ function Page({ crumbs, actions, aside, children }: {
   children: React.ReactNode;
 }) {
   return (
-    <div className="min-h-[calc(100dvh-49px)]">
-      <div className="sticky top-0 z-10 flex h-11 items-center justify-between gap-4 bg-background/90 px-4 backdrop-blur">
+    // The page is its own scroll container (inside the reader shell), so each page opens at the top.
+    <div className="h-full overflow-y-auto overscroll-contain">
+      <div className="sticky top-0 z-10 flex h-11 items-center justify-between gap-4 border-b border-transparent bg-background/90 px-4 backdrop-blur">
         <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-0.5 text-sm text-muted-foreground">
           {crumbs.map((c, i) => (
             <span key={c.href} className="flex min-w-0 items-center gap-0.5">
@@ -207,7 +208,11 @@ function Page({ crumbs, actions, aside, children }: {
       </div>
       <div className="flex justify-center gap-10 px-6 sm:px-12">
         <article className="w-full max-w-[720px] pt-14 pb-32">{children}</article>
-        {aside && <div className="sticky top-20 hidden h-fit w-48 shrink-0 pt-40 xl:block">{aside}</div>}
+        {aside && (
+          <div className="hidden w-48 shrink-0 xl:block">
+            <div className="sticky top-16 mt-14 max-h-[calc(100dvh-49px-6rem)] overflow-y-auto">{aside}</div>
+          </div>
+        )}
       </div>
     </div>
   );
