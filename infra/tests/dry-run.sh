@@ -1386,8 +1386,13 @@ if sorted(prod_jobs) != ["deploy-production", "rollback-production", "verify-pro
     failures.append("unexpected jobs in the production environment: %s" % prod_jobs)
 expect("first run, E2E and prod off", {"ctx": push, "outputs": started},
        {"build": True, "deploy-staging": True, "smoke-staging": True, "e2e-staging": False, "rollback-staging": False, **none_prod})
-expect("prod on, E2E off", {"ctx": {**push, "vars.PROD_INFRA_ENABLED": "true"}, "outputs": started},
-       {"e2e-staging": False, **none_prod})
+expect("prod on, E2E off: smoke-staging is enough", {"ctx": {**push, "vars.PROD_INFRA_ENABLED": "true"}, "outputs": started},
+       {"e2e-staging": False, "deploy-production": True, "verify-production": True, "rollback-production": False})
+expect("prod on, E2E off, smoke failed", {"ctx": {**push, "vars.PROD_INFRA_ENABLED": "true"},
+       "outcome": {"smoke-staging": "failure"}, "outputs": started},
+       {"e2e-staging": False, "rollback-staging": True, **none_prod})
+expect("prod on, E2E on, E2E cancelled", {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"},
+       "outcome": {"e2e-staging": "cancelled"}, "outputs": started}, none_prod)
 expect("E2E succeeded, prod off", {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true"}, "outputs": started},
        {"e2e-staging": True, **none_prod})
 expect("E2E failed, prod on", {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"},
@@ -1547,7 +1552,7 @@ for needle in ("smoke-deployed.sh", "/api/health", "railway-domain-status.sh", "
 print("\n".join(failures) if failures else "ok")
 PY2
   ) || gating_out="evaluator crashed: $gating_out"
-  check "cd-saas.yml: production, E2E and rollback gating under 17 scenarios, cancellation included" test "$gating_out" = ok
+  check "cd-saas.yml: production, E2E and rollback gating under 19 scenarios, cancellation included" test "$gating_out" = ok
   if [[ $gating_out != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$gating_out"; fi
 fi
 
