@@ -73,23 +73,16 @@ module "railway" {
   }
 }
 
-# Unified domain split: gitfacet.com serves the Railway web/ application through Cloudflare apex
-# CNAME flattening, with DNS-only Railway records. www.gitfacet.com is a proxied placeholder that
-# the site-edge module redirects to the canonical apex. git.gitfacet.com serves the Railway gateway
-# with DNS-only records. Clerk records remain DNS-only as required by Clerk.
-module "edge" {
-  source         = "../../modules/site-edge"
-  zone_id        = var.cloudflare_zone_id
-  canonical_host = var.web_domain
-}
-
+# Public names: git.gitfacet.com serves the Railway gateway with DNS-only records, and Clerk
+# records stay DNS only as Clerk requires. The apex gitfacet.com (the web service custom domain)
+# is published by envs/apex-bridge, which owns the apex record, its _railway-verify TXT record,
+# www and the zone edge settings, and reads the web domain values from the web_domain output
+# below. Production therefore declares no apex record and no zone setting.
 module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  records = merge(module.railway.dns_records, {
-    "web-www" = { name = "www", type = "AAAA", data = "100::", ttl = 1, proxied = true }
-  })
+  records = { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }
 }
 
 # Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy
