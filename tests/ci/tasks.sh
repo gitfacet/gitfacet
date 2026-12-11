@@ -24,6 +24,12 @@ mkdir -p "$OUT/locks"
 TASKS="server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
 e2e-security e2e-load image-scan public-export public-sync workflow-lint web idp"
 
+# Commands the tasks expect on the machine (GitHub's ubuntu-latest has them all). The workflow
+# installs the rest itself (Node, Rust, cargo tools, Trivy, actionlint, zizmor, buildx); `prereqs`
+# fails the job at its start, naming what is missing, on a machine without them.
+PREREQS="bash git docker curl python3 perl openssl jq tar gzip pgrep bc sha256sum base64 nc timeout
+shellcheck awk sed find"
+
 # Tasks that call an outside service (an automated reviewer, for instance) rather than check the
 # code: never cached (`"cache": false` in turbo.json, nothing else may set it). Empty for now; see
 # docs/ci.md, "Adding a task that calls an outside service".
@@ -381,6 +387,19 @@ case "${1:-}" in
     shift
     for t in "$@"; do needs "$t"; done | tr ' ' '\n' | sed '/^$/d' | sort -u
     ;;
+  prereqs)
+    missing=""
+    for c in $PREREQS; do command -v "$c" >/dev/null 2>&1 || missing="$missing $c"; done
+    docker compose version >/dev/null 2>&1 || missing="$missing docker-compose-plugin"
+    docker buildx version >/dev/null 2>&1 || missing="$missing docker-buildx-plugin"
+    python3 -c 'import yaml' 2>/dev/null || command -v ruby >/dev/null 2>&1 || missing="$missing python3-yaml"
+    if [ -n "$missing" ]; then
+      echo "::error title=Machine prerequisites::missing on this runner:$missing (see docs/ci.md, Switching to another machine)"
+      exit 1
+    fi
+    # shellcheck disable=SC2086 # the list, split on purpose
+    echo "machine prerequisites present: $(printf "%s " $PREREQS)docker-compose docker-buildx python3-yaml"
+    ;;
   uncached)
     printf '%s\n' "$UNCACHED_TASKS"
     ;;
@@ -388,7 +407,7 @@ case "${1:-}" in
     printf '%s\n' "$TASKS" | tr -s ' \n' ' ' | sed 's/ $//'; echo
     ;;
   *)
-    echo "usage: $0 run <task> | needs <task>... | list | uncached" >&2
+    echo "usage: $0 run <task> | needs <task>... | list | uncached | prereqs" >&2
     exit 2
     ;;
 esac

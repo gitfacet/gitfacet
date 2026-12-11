@@ -12,3 +12,5 @@ plan.bin
 node_modules/
 .turbo/
 .ci-out/
+__pycache__/
+*.pyc

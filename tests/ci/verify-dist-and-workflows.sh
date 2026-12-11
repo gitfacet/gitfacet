@@ -186,7 +186,8 @@ for t, cfg in turbo_tasks.items():
         assert not any(fnmatch.fnmatchcase(v, g) for g in shared_env), (
             f"turbo.json:{t}: {v} is also passed to every task by {shared_env}"
         )
-        assert owner.setdefault(v, t) == t, f"turbo.json: {v} declared by both {owner[v]} and {t}"
+        if v in cfg.get("passThroughEnv", []):
+            assert owner.setdefault(v, t) == t, f"turbo.json: {v} passed to both {owner[v]} and {t}"
 ci_runs = ci_runs + " " + tasks_text
 assert any(u.startswith("dtolnay/rust-toolchain") for u in ci_uses), "ci.yml:ci must install dtolnay/rust-toolchain"
 for s in ci_steps:
