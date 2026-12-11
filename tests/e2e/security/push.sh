@@ -143,3 +143,33 @@ sc_T_PUSH_08() {
   if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/ready")" = 200 ]; then ok; else ko "/ready during rate limit"; fi
   sec_stop rate
 }
+# Pre-flight requests (`Content-Length: 4`, `0000` body) only check access and never take a push
+# permit (#81): while another identity holds stalled pre-flight requests, a member's push passes.
+sc_T_PUSH_09() {
+  local port pid
+  sec_gateway preflight GITACL_MAX_CONCURRENT_PUSHES=1 || { ko "preflight gateway"; return; }
+  port="$(cat "$WORK/port-preflight")"
+  local url="http://127.0.0.1:$port/private/depot.git"
+  # Three pre-flight requests whose 4-byte body never arrives (held 25 s, under the 30 s idle limit).
+  python3 - "$port" <<'PY' &
+import base64, socket, sys, time
+auth = base64.b64encode(b"intrus:intrus").decode()
+socks = []
+for _ in range(3):
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+    s.sendall((
+        "POST /private/depot.git/git-receive-pack HTTP/1.1\r\nHost: x\r\n"
+        f"Authorization: Basic {auth}\r\n"
+        "Content-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\n\r\n"
+    ).encode())
+    socks.append(s)
+time.sleep(25)
+PY
+  pid=$!
+  sleep 2
+  clone bob b "$url"
+  put b dev/preflight.md "x"; commit b "preflight"; push bob b
+  expect_rc0 "bob push while stalled pre-flight requests are held"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  sec_stop preflight
+}

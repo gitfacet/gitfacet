@@ -157,7 +157,11 @@ ld_D1() {
   # Saturation window: 8 identities try to push (refusal expected), /ready probed, one reader.
   ready_probe 15 0.5 "$WORK/c/$SC/ready" &
   local rp=$!
-  printf '0000' >"$WORK/c/$SC/flush.req"
+  # A push request (one ref update command, then flush), not Git's 4-byte `0000` pre-flight
+  # request: the pre-flight only checks access and takes no permit (#81), so it is not refused.
+  local cmd
+  cmd="$(printf '%040d %s refs/heads/d1-probe' 0 "$(printf '1%.0s' $(seq 40))")"
+  printf '%04x%s\0report-status\n0000' $((${#cmd} + 4 + 15)) "$cmd" >"$WORK/c/$SC/flush.req"
   for i in $(seq 2 9); do
     u="$(printf 'u%02d' "$i")"
     ( for j in 1 2 3; do
