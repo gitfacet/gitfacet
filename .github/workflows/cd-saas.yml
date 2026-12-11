@@ -29,9 +29,11 @@
 #
 # First deployment of an environment: deploy-staging checks that CLERK_DNS_RECORDS is set, creates
 # the Clerk DNS records alone
-# (tofu apply -target=module.dns_clerk), then waits at most 5 minutes for the OIDC issuer, because
-# the gateway's /ready health check needs it. If Clerk has not verified its domain yet, the job
-# stops before deploying anything on Railway; resume with `gh run rerun <run id> --failed`.
+# (tofu apply -target=module.dns_clerk), then waits at most 15 minutes for the OIDC issuer, because
+# the gateway's /ready health check needs it. During that wait, run
+# `bash infra/bootstrap/clerk-instance.sh verify <env>` so that Clerk checks the new records (see
+# infra/README.md). If Clerk has not verified its domain in time, the job stops before deploying
+# anything on Railway; resume with `gh run rerun <run id> --failed`.
 #
 # Private images on ghcr.io: built via docker/build-push-action (push: false, load: true), pushed
 # via `docker push`, then verified private (anonymous pull rejected).
@@ -298,8 +300,8 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/staging apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 300
+      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
+        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 900 staging
       - name: Mark the start of the Railway apply (rollback-staging only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"
@@ -494,7 +496,8 @@ jobs:
       needs.e2e-staging.result == 'success' &&
       vars.PROD_INFRA_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Same as deploy-staging: room for the 15-minute OIDC issuer wait of a first deployment.
+    timeout-minutes: 75
     environment: production
     permissions:
       contents: read
@@ -622,8 +625,8 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 300
+      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
+        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 900 production
       - name: Mark the start of the Railway apply (rollback-production only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"

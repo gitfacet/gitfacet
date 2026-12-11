@@ -102,3 +102,14 @@ module "github" {
     GFCT_CLIENT_ID = module.clerk.gfct_client_id
   }
 }
+
+# Unprotected environment read by the staging plan on pull requests (infra-ci.yml): holds only the
+# staging Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS (infra/bootstrap/clerk-instance.sh apply).
+# The "staging" environment itself only accepts the main branch.
+resource "github_repository_environment" "plan" {
+  count               = var.manage_github ? 1 : 0
+  repository          = var.github_repository
+  environment         = "staging-plan"
+  prevent_self_review = false
+  can_admins_bypass   = false
+}
