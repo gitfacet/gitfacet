@@ -21,12 +21,14 @@
 //!    view would cause josh to attach the commit to the oldest upstream commit with the same
 //!    view, breaking every push after a commit invisible to the identity.)
 //! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip back,
-//!     uncached, with bounded retries (#83): the tip is the replayed commit → accepted (a view
-//!     at the new tip that differs from the client's commit only adds a warning); the write
-//!     failed and the tip shows it absent → `upstream` (never josh's or upstream's raw
+//!     uncached, with bounded retries (#83): the tip is the replayed commit or descends from
+//!     it (ancestry checked in the replay repo, fetching only the newer commits) → accepted (a
+//!     view at the new tip that differs from the client's commit only adds a warning); the
+//!     write failed and the tip lacks it → `upstream` (never josh's or upstream's raw
 //!     message), with an explanation chosen by `acl::push_policy::classify_upstream_failure`
 //!     (#23): conflict, service-token permissions, upstream rule, or unknown cause; anything
-//!     else → failed status with the fixed line "push outcome unknown", never a refusal.
+//!     else (tip or ancestry not checkable, commit missing after a write reported ok) →
+//!     failed status with the fixed line "push outcome unknown", never a refusal.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -69,6 +71,8 @@ const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of ma
 const READ_BACK_BUDGET: Duration = Duration::from_secs(10);
 const READ_BACK_FIRST_DELAY: Duration = Duration::from_millis(250);
 const READ_BACK_MAX_DELAY: Duration = Duration::from_secs(2);
+/// Minimum time given to one ancestry check of a newer upstream tip (#83).
+const ANCESTRY_MIN: Duration = Duration::from_secs(5);
 
 impl<T, I, P, J> App<T, I, P, J>
 where
@@ -529,14 +533,20 @@ where
         // 10. The upstream decides (#83): read its tip back, whatever the write call returned.
         let failure = classify_upstream_failure(&stderr, false);
         let answered = !write_ok && failure != UpstreamFailure::Unknown;
-        let read = app.read_back(s, &head, &tip, write_ok, answered).await;
-        match decide_outcome(write_ok, &read, &head, &tip) {
+        let (seen, after) = app
+            .read_back(s, &work, &head, &tip, write_ok, answered)
+            .await;
+        let after = after.as_deref().unwrap_or("unreadable");
+        match decide_outcome(write_ok, seen) {
             PushOutcome::Accepted => {
                 if !write_ok {
                     tracing::warn!(
-                        %user, tenant = %s.tenant.id, base = %head, %tip,
-                        "write call failed but the upstream tip is the replayed commit: push accepted"
+                        %user, tenant = %s.tenant.id, base = %head, %tip, %after,
+                        "write call failed but the upstream tip contains the replayed commit: push accepted"
                     );
+                }
+                if seen == Observed::Descendant {
+                    tracing::info!(%user, tenant = %s.tenant.id, %tip, %after, "replayed commit already below a newer upstream tip");
                 }
                 let note = app.view_check(s, user, &tip, &cmd.new).await;
                 Ok(Verdict::Accepted {
@@ -546,13 +556,9 @@ where
                 })
             }
             PushOutcome::Unknown => {
-                let after = match &read {
-                    ReadBack::Tip(t) => t.as_str(),
-                    ReadBack::Unreadable => "unreadable",
-                };
                 tracing::error!(
-                    %user, tenant = %s.tenant.id, base = %head, %tip, %after, write_ok,
-                    "ALERT: push outcome unknown: upstream tip unreadable or not the replayed commit"
+                    %user, tenant = %s.tenant.id, base = %head, %tip, %after, write_ok, ?seen,
+                    "ALERT: push outcome unknown: upstream tip unreadable, ancestry not checkable, or written commit missing after a successful write"
                 );
                 Ok(Verdict::Unknown)
             }
@@ -592,27 +598,44 @@ where
     }
 
     /// Reads the upstream tip after a write attempt (never cached: every call goes through josh
-    /// to the upstream), retrying for at most [`READ_BACK_BUDGET`] until the answer is
-    /// conclusive: the tip is the replayed commit, or the write failed and the tip shows it
-    /// cannot land any more (moved elsewhere, or the upstream explicitly answered the write).
+    /// to the upstream) and relates it to the replayed commit `tip`, retrying for at most
+    /// [`READ_BACK_BUDGET`] until [`settles`]. A tip that is neither `tip` nor the base is
+    /// checked for ancestry in the replay repo `work` ([`Work::descends_from`]). Returns what
+    /// was observed last and the last tip read (for logs).
     async fn read_back(
         &self,
         s: &RepoSession,
+        work: &Work,
         base: &str,
         tip: &str,
         write_ok: bool,
         answered: bool,
-    ) -> ReadBack {
+    ) -> (Observed, Option<String>) {
         let deadline = tokio::time::Instant::now() + READ_BACK_BUDGET;
         let mut delay = READ_BACK_FIRST_DELAY;
-        let mut last = ReadBack::Unreadable;
+        let mut last = (Observed::Unknown, None);
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(left, self.gw.policy.head(s)).await {
                 Ok(Ok(h)) => {
-                    let done = conclusive(&h, base, tip, write_ok, answered);
-                    last = ReadBack::Tip(h);
-                    if done {
+                    let seen = if h == tip {
+                        Observed::Tip
+                    } else if h == base {
+                        Observed::Lacks { moved: false }
+                    } else {
+                        let url = git_url(&s.pinned_url(&h, UNFILTERED));
+                        let limit = left.max(ANCESTRY_MIN);
+                        match work.descends_from(&url, &h, tip, limit).await {
+                            Some(true) => Observed::Descendant,
+                            Some(false) => Observed::Lacks { moved: true },
+                            None => {
+                                tracing::warn!(tenant = %s.tenant.id, after = %h, "ancestry of the replayed commit not checkable");
+                                Observed::Unknown
+                            }
+                        }
+                    };
+                    last = (seen, Some(h));
+                    if settles(seen, write_ok, answered) {
                         return last;
                     }
                 }
@@ -855,12 +878,17 @@ enum Verdict {
     Http(Response<Body>),
 }
 
-/// Upstream tip read back after a write attempt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ReadBack {
-    Tip(String),
-    /// josh or the upstream did not answer within [`READ_BACK_BUDGET`].
-    Unreadable,
+/// What the upstream tip, read back after a write attempt, says about the replayed commit C.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Observed {
+    /// The tip is C.
+    Tip,
+    /// The tip descends from C: another push landed on top of it.
+    Descendant,
+    /// C is neither the tip nor one of its ancestors. `moved`: the tip is not the base H.
+    Lacks { moved: bool },
+    /// Tip unreadable, or its ancestry not checkable, within the budget.
+    Unknown,
 }
 
 /// Outcome of a push once a write was attempted; the upstream tip decides (#83).
@@ -875,27 +903,27 @@ enum PushOutcome {
     },
 }
 
-/// Whether a read-back tip `h` settles the outcome, or another read may still change it: the
-/// replayed commit is there; or the write failed and either the tip moved elsewhere (a
-/// fast-forward on the base can no longer land) or the upstream explicitly answered the write
-/// (`answered`: the answer was not lost). A write reported ok with another tip is retried
-/// (stale read); a failed write without an answer, tip still on the base, is retried (the
-/// upstream may still apply it).
-fn conclusive(h: &str, base: &str, tip: &str, write_ok: bool, answered: bool) -> bool {
-    h == tip || (!write_ok && (answered || h != base))
+/// Whether an observation settles the outcome, or another read may still change it. A tip
+/// containing C settles; a tip elsewhere than H without C settles (a fast-forward on H can no
+/// longer land, and after a write reported ok rereading will not help). A tip still on H
+/// settles only for a failed write the upstream explicitly answered (`answered`): after a
+/// write reported ok it may be a stale read, after a lost answer the write may still land.
+fn settles(seen: Observed, write_ok: bool, answered: bool) -> bool {
+    match seen {
+        Observed::Tip | Observed::Descendant | Observed::Lacks { moved: true } => true,
+        Observed::Lacks { moved: false } => !write_ok && answered,
+        Observed::Unknown => false,
+    }
 }
 
-/// Decision after a write attempt. Only an upstream tip equal to the replayed commit proves
-/// the write; only a readable tip without it, after a failed write, proves the refusal.
-fn decide_outcome(write_ok: bool, read: &ReadBack, base: &str, tip: &str) -> PushOutcome {
-    match read {
-        ReadBack::Tip(t) if t == tip => PushOutcome::Accepted,
-        ReadBack::Tip(t) if !write_ok => PushOutcome::Refused {
-            head_moved: t != base,
-        },
-        // Write reported ok but the tip shows another commit (stale read, or a later push on
-        // top): the gateway cannot tell.
-        ReadBack::Tip(_) | ReadBack::Unreadable => PushOutcome::Unknown,
+/// Decision after a write attempt. Only a tip containing the replayed commit proves the write;
+/// only a tip without it, after a failed write, proves the refusal. A write reported ok whose
+/// commit is missing is an anomaly: unknown, with an alert.
+fn decide_outcome(write_ok: bool, seen: Observed) -> PushOutcome {
+    match seen {
+        Observed::Tip | Observed::Descendant => PushOutcome::Accepted,
+        Observed::Lacks { moved } if !write_ok => PushOutcome::Refused { head_moved: moved },
+        Observed::Lacks { .. } | Observed::Unknown => PushOutcome::Unknown,
     }
 }
 
@@ -1100,6 +1128,47 @@ impl Work {
             .await
             .ok()
             .map(|t| t.trim().to_string())
+    }
+
+    /// Whether the replayed commit `tip` is an ancestor of the upstream commit `after` (#83).
+    /// Fetches from josh (`url` pinned at `after`, unfiltered: this is the replay repo, never
+    /// the identity's) only what this repo lacks: `tip` and H are offered as known commits, so
+    /// a tip that descends from them costs only the newer commits. `None` if the fetch fails or
+    /// exceeds `limit`: the caller then answers "unknown", never "refused".
+    async fn descends_from(
+        &self,
+        url: &str,
+        after: &str,
+        tip: &str,
+        limit: Duration,
+    ) -> Option<bool> {
+        let check = async {
+            self.run(&["update-ref", "refs/heads/replayed", tip])
+                .await?;
+            let refspec = format!("+refs/heads/_{after}:refs/heads/after");
+            self.run(&[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                url,
+                &refspec,
+            ])
+            .await?;
+            let got = self.run(&["rev-parse", "refs/heads/after"]).await?;
+            if got.trim() != after {
+                bail!("fetched tip differs from the tip read back");
+            }
+            self.is_ancestor(tip, after).await
+        };
+        match tokio::time::timeout(limit, check).await {
+            Ok(Ok(v)) => Some(v),
+            Ok(Err(e)) => {
+                tracing::warn!("ancestry check failed: {e:#}");
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     async fn is_ancestor(&self, a: &str, b: &str) -> Result<bool> {
@@ -1326,51 +1395,160 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
 mod tests {
     use super::*;
 
-    const BASE: &str = "1111111111111111111111111111111111111111";
-    const TIP: &str = "2222222222222222222222222222222222222222";
-    const OTHER: &str = "3333333333333333333333333333333333333333";
-
-    /// #83: write ok / failed × commit present / absent (head unchanged or moved) × tip
-    /// readable / unreadable. Never a refusal while the replayed commit may be upstream, never
-    /// an acceptance without it.
+    /// #83: write ok / failed × replayed commit C at the tip, below it, or absent (tip still
+    /// on H or moved elsewhere) × tip readable / unreadable or ancestry not checkable. Never a
+    /// refusal while C may be upstream, never an acceptance without it.
     #[test]
     fn push_outcome_table() {
+        use Observed::*;
         use PushOutcome::*;
-        let tip = |t: &str| ReadBack::Tip(t.to_string());
         let cases = [
-            // (write ok, read back, expected)
-            (true, tip(TIP), Accepted),
-            (false, tip(TIP), Accepted),
-            (true, ReadBack::Unreadable, Unknown),
-            (false, ReadBack::Unreadable, Unknown),
-            (true, tip(BASE), Unknown),
-            (true, tip(OTHER), Unknown),
-            (false, tip(BASE), Refused { head_moved: false }),
-            (false, tip(OTHER), Refused { head_moved: true }),
+            // (write ok, observed, expected)
+            (true, Tip, Accepted),
+            (false, Tip, Accepted),
+            (true, Descendant, Accepted),
+            (false, Descendant, Accepted),
+            (true, Observed::Unknown, PushOutcome::Unknown),
+            (false, Observed::Unknown, PushOutcome::Unknown),
+            (true, Lacks { moved: false }, PushOutcome::Unknown),
+            (true, Lacks { moved: true }, PushOutcome::Unknown),
+            (false, Lacks { moved: false }, Refused { head_moved: false }),
+            (false, Lacks { moved: true }, Refused { head_moved: true }),
         ];
-        for (write_ok, read, want) in cases {
+        for (write_ok, seen, want) in cases {
             assert_eq!(
-                decide_outcome(write_ok, &read, BASE, TIP),
+                decide_outcome(write_ok, seen),
                 want,
-                "write_ok={write_ok} read={read:?}"
+                "write_ok={write_ok} seen={seen:?}"
             );
         }
     }
 
     #[test]
     fn read_back_stops_only_when_conclusive() {
-        // The replayed commit is upstream: always conclusive.
-        assert!(conclusive(TIP, BASE, TIP, true, false));
-        assert!(conclusive(TIP, BASE, TIP, false, false));
-        // Write ok but another tip: maybe a stale read, read again.
-        assert!(!conclusive(BASE, BASE, TIP, true, false));
-        assert!(!conclusive(OTHER, BASE, TIP, true, false));
-        // Failed write: the tip moved elsewhere, the commit can no longer land.
-        assert!(conclusive(OTHER, BASE, TIP, false, false));
-        // Failed write, no answer (lost, timeout), tip still on the base: read again.
-        assert!(!conclusive(BASE, BASE, TIP, false, false));
+        use Observed::*;
+        for (write_ok, answered) in [(true, false), (false, false), (false, true)] {
+            // C at the tip or below it, or a tip elsewhere without C: settled.
+            assert!(settles(Tip, write_ok, answered));
+            assert!(settles(Descendant, write_ok, answered));
+            assert!(settles(Lacks { moved: true }, write_ok, answered));
+            // Unreadable or ancestry not checkable: read again.
+            assert!(!settles(Unknown, write_ok, answered));
+        }
+        // Tip still on H: stale read after a write reported ok, or a lost answer: read again.
+        assert!(!settles(Lacks { moved: false }, true, false));
+        assert!(!settles(Lacks { moved: false }, false, false));
         // Failed write explicitly answered by the upstream (permissions, rule, conflict).
-        assert!(conclusive(BASE, BASE, TIP, false, true));
+        assert!(settles(Lacks { moved: false }, false, true));
+    }
+
+    /// The ancestry check fetches only the newer upstream commits and tells a descendant tip
+    /// from a diverging one; an unreachable josh gives `None` (unknown), never `false`.
+    #[tokio::test]
+    async fn ancestry_of_the_replayed_commit() {
+        let state = std::env::temp_dir().join(format!("git-acl-anc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(&state).unwrap();
+        // Bare "upstream" served by path, refs named like josh's pinned refs.
+        let up = state.join("up.git");
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "A")
+                .env("GIT_AUTHOR_EMAIL", "a@x")
+                .env("GIT_COMMITTER_NAME", "A")
+                .env("GIT_COMMITTER_EMAIL", "a@x")
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8(o.stdout).unwrap().trim().to_string()
+        };
+        git(&state, &["init", "-q", "--bare", up.to_str().unwrap()]);
+        let empty = git(&up, &["hash-object", "-t", "tree", "-w", "--stdin"]);
+        let commit = |parent: Option<&str>, msg: &str| {
+            let mut a = vec!["commit-tree", empty.as_str(), "-m", msg];
+            if let Some(p) = parent {
+                a.extend(["-p", p]);
+            }
+            git(&up, &a)
+        };
+        let h = commit(None, "H");
+        let c = commit(Some(&h), "C");
+        let d = commit(Some(&c), "D");
+        let e = commit(Some(&h), "E");
+        for x in [&h, &d, &e] {
+            git(&up, &["update-ref", &format!("refs/heads/_{x}"), x]);
+        }
+        git(&up, &["update-server-info"]);
+        let port = serve_files(state.clone()).await;
+        // Replay repo: H and C, as after step 9.
+        let work = Work::new(&state, None).await.unwrap();
+        let url = format!("http://127.0.0.1:{port}/up.git");
+        let h_ref = format!("+refs/heads/_{h}:refs/heads/upstream");
+        // H is a root commit here: same content as the shallow fetch of step 9 (the "dumb"
+        // HTTP transport of this test server has no shallow support).
+        work.run(&["fetch", "--quiet", "--no-tags", &url, &h_ref])
+            .await
+            .unwrap();
+        // C itself, written into the replay repo as replay_on would.
+        let c_raw = git(&up, &["cat-file", "commit", &c]);
+        let c_local = work
+            .run_bytes(
+                &["hash-object", "-t", "commit", "-w", "--stdin"],
+                format!("{c_raw}\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(c_local).unwrap().trim(), c);
+        let limit = Duration::from_secs(20);
+        assert_eq!(work.descends_from(&url, &d, &c, limit).await, Some(true));
+        assert_eq!(work.descends_from(&url, &e, &c, limit).await, Some(false));
+        let gone = format!("http://127.0.0.1:{port}/missing.git");
+        assert_eq!(work.descends_from(&gone, &d, &c, limit).await, None);
+        drop(work);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Minimal static HTTP server (git "dumb" protocol) over `root`, for the ancestry test.
+    async fn serve_files(root: PathBuf) -> u16 {
+        use tokio::io::AsyncReadExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = l.accept().await else {
+                    return;
+                };
+                let root = root.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let path = path.split('?').next().unwrap_or("/");
+                    let file = root.join(path.trim_start_matches('/'));
+                    let resp = match std::fs::read(&file) {
+                        Ok(body) if !path.contains("..") => {
+                            let mut r = format!(
+                                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            )
+                            .into_bytes();
+                            r.extend(body);
+                            r
+                        }
+                        _ => b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                    };
+                    let _ = sock.write_all(&resp).await;
+                });
+            }
+        });
+        port
     }
 
     /// Fixed client lines (SEC-25): no upstream text, never worded as a refusal.

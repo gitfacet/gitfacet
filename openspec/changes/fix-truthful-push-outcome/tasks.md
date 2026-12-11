@@ -6,7 +6,8 @@
 - [x] 1.2 `push.rs`: outcome decided by the upstream tip (`decide_outcome`); `Verdict::Unknown` with fixed line and `ng` reason
 - [x] 1.3 `push.rs`: an error of the write call goes through the read-back instead of a 502
 - [x] 1.4 `push.rs`: view at the new tip checked after acceptance, alert log and fixed warning on mismatch
-- [x] 1.5 Unit tests: outcome table (write ok / failed × commit present / absent × tip readable / unreadable), conclusive reads, fixed client lines
+- [x] 1.5 `push.rs`: a newer tip that descends from the replayed commit accepts the push (`Work::descends_from`: fetch of the missing commits only, bounded in time; not checkable → unknown)
+- [x] 1.6 Unit tests: outcome table (write ok / failed × commit at the tip / below it / absent × tip readable / unreadable), conclusive reads, ancestry check against a local HTTP server, fixed client lines
 
 ## 2. Tests
 

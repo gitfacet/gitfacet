@@ -15,13 +15,13 @@ The load suite reproduces paths 3 and 1 (scenarios F1 and F2 of `add-load-robust
 ## What Changes
 
 - After **every** write attempt (succeeded, failed, or interrupted), the gateway reads the upstream tip back, uncached, with bounded retries (10 s in total), and the upstream state decides:
-  - tip == replayed commit: **accepted**;
-  - write failed and the tip shows the commit absent: **refused** (`upstream`, classified explanation, as today);
-  - anything else (tip unreadable, or write reported ok but another tip): failed status with the fixed line `git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never a refusal.
+  - tip == replayed commit, or tip descending from it (another push landed right after): **accepted**;
+  - write failed and the tip does not contain the commit: **refused** (`upstream`, classified explanation, as today);
+  - anything else (tip or ancestry not checkable in time, or commit missing after a write reported ok, an anomaly logged as an alert): failed status with the fixed line `git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never a refusal.
 - The check "the identity's view at the new tip is the client's commit" no longer decides the outcome: a mismatch is logged as an alert and the client gets a fixed warning line with its accepted push.
 - `controle-push`: requirement "Push result read back from the upstream repository" rewritten, requirement "View at the new head does not decide the push" added.
 
-Out of scope: the shutdown order of josh and the gateway (lot 1, issue #84), the cost of the read-back itself (lot 3, head service), and pushes landing on top of each other (lot 7, issue #82).
+Out of scope: the shutdown order of josh and the gateway (lot 1, issue #84), the cost of the read-back itself (lot 3, head service), and concurrent pushes on the same base (lot 7, issue #82).
 
 ## Capabilities
 
