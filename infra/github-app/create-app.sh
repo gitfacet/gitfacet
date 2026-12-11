@@ -130,12 +130,13 @@ fi
 set_secret() { # <name> <jq filter>
   jq -r "$2" <<<"$conversion" | gh secret set "$1" --env "$env_name" --repo "$repo"
 }
-set_secret GITHUB_APP_ID '.id | tostring'
-set_secret GITHUB_APP_SLUG '.slug'
-set_secret GITHUB_APP_PRIVATE_KEY '.pem'
-set_secret GITHUB_APP_WEBHOOK_SECRET '.webhook_secret'
-set_secret GITHUB_APP_CLIENT_ID '.client_id'
-set_secret GITHUB_APP_CLIENT_SECRET '.client_secret'
+# GitHub Actions forbids secret names starting with GITHUB_ (HTTP 422), hence the GH_APP_ prefix.
+set_secret GH_APP_ID '.id | tostring'
+set_secret GH_APP_SLUG '.slug'
+set_secret GH_APP_PRIVATE_KEY '.pem'
+set_secret GH_APP_WEBHOOK_SECRET '.webhook_secret'
+set_secret GH_APP_CLIENT_ID '.client_id'
+set_secret GH_APP_CLIENT_SECRET '.client_secret'
 
 app_id=$(jq -r '.id' <<<"$conversion")
 slug=$(jq -r '.slug' <<<"$conversion")

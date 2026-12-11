@@ -319,14 +319,18 @@ check "infra-ci.yml: Cloudflare token and zone on every tofu job" cloudflare_env
 check "cd-saas.yml: Cloudflare token and zone on every tofu job" cloudflare_env_ok "$wf/cd-saas.yml"
 # shellcheck disable=SC2016 # literal workflow expressions are evaluated in the child shell
 tofu_env_maps_github_app() {
-  env -i PATH="$PATH" HOME="${HOME:-/tmp}" GITHUB_APP_ID=id GITHUB_APP_SLUG=slug \
-    GITHUB_APP_PRIVATE_KEY=key GITHUB_APP_WEBHOOK_SECRET=hook GITHUB_APP_CLIENT_ID=client \
-    GITHUB_APP_CLIENT_SECRET=secret bash -c '
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" GH_APP_ID=id GH_APP_SLUG=slug \
+    GH_APP_PRIVATE_KEY=key GH_APP_WEBHOOK_SECRET=hook GH_APP_CLIENT_ID=client \
+    GH_APP_CLIENT_SECRET=secret bash -c '
       source "$1"
       jq -e ".id == \"id\" and .slug == \"slug\" and .webhook_secret == \"hook\"" <<<"$TF_VAR_github_app" >/dev/null
     ' _ "$root/infra/scripts/tofu-env.sh"
 }
 check "tofu-env.sh: GitHub App slug included in TF_VAR_github_app" tofu_env_maps_github_app
+no_forbidden_github_secrets() {
+  ! grep -Eq 'secrets\.GITHUB_APP_|set_secret GITHUB_' "$wf/cd-saas.yml" "$root/infra/github-app/create-app.sh"
+}
+check "cd-saas.yml and create-app.sh: no forbidden GITHUB_* secret names" no_forbidden_github_secrets
 workflows_pinned() {
   local f
   for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml"; do
