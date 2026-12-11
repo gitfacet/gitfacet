@@ -10,6 +10,8 @@
 #   steers the apex-bridge plan and apply: cutover and rollback of the gitfacet.com apex
 #   (infra/README.md). staging and prod are applied
 #   via cd-saas.yml.
+# - inventory: manual dispatch with input inventory = true; read-only listing of the Railway
+#   workspace (infra/scripts/railway-inventory.sh). Only this job runs on such a dispatch.
 #
 # Every `uses:` is pinned to the exact 40-character commit SHA of the tag noted in comments.
 name: infra-ci
@@ -36,6 +38,10 @@ on:
         type: choice
         options: [keep, pages, railway]
         default: keep
+      inventory:
+        description: "Only list the Railway workspace (read-only); skips every other job"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,6 +55,8 @@ concurrency:
 jobs:
   # Secret-free checks on a single runner: static validation, Trivy scan, dry run.
   verify:
+    # plan and apply-oss-demo need verify, so an inventory dispatch skips them too.
+    if: github.event_name != 'workflow_dispatch' || !inputs.inventory
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -297,7 +305,7 @@ jobs:
     # A rollback to pages must not be blocked by an unrelated verify failure (the plan guard below
     # still protects it); pointing the apex at Railway requires a green verify.
     if: >-
-      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' &&
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' && !inputs.inventory &&
       github.ref == 'refs/heads/main' &&
       (needs.verify.result == 'success' || inputs.apex_mode == 'pages')
     runs-on: ubuntu-latest
@@ -367,3 +375,19 @@ jobs:
           cat guard.log
           [[ $rc -eq 0 ]] || exit "$rc"
           tofu -chdir="$dir" apply -auto-approve -lock-timeout=10m -no-color apply.bin
+
+  # Read-only inventory of the Railway workspace, on manual dispatch only.
+  inventory:
+    if: github.event_name == 'workflow_dispatch' && inputs.inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Railway inventory (read-only)
+        run: bash infra/scripts/railway-inventory.sh
