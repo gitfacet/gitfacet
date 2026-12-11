@@ -24,6 +24,16 @@ mkdir -p "$OUT/locks"
 TASKS="server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
 e2e-security e2e-load image-scan public-export public-sync workflow-lint web idp"
 
+# Tasks that call an outside service (an automated reviewer, for instance) rather than check the
+# code: never cached (`"cache": false` in turbo.json, nothing else may set it). Empty for now; see
+# docs/ci.md, "Adding a task that calls an outside service".
+UNCACHED_TASKS=""
+
+# Tasks whose failure is reported (warning, step summary) without failing the run: a space-separated
+# list, set in ci.yml (CI_NONBLOCKING_TASKS). Honoured only for UNCACHED_TASKS: a test suite's
+# failure always fails the run.
+NONBLOCKING_TASKS="${CI_NONBLOCKING_TASKS:-}"
+
 # --- Helpers -------------------------------------------------------------------------------------
 
 # locked <name> <command...>: runs the command while holding a lock shared by every task.
@@ -51,7 +61,7 @@ locked() {
 #   3 SaaS image (multi-tenant)                      4 clippy and test builds
 #   5 public export (image, Rust checks)             6 web build
 compute() {
-  local prio=$1 q="$OUT/compute-queue" me first rc=0
+  local prio=$1 q="$OUT/compute-queue" me first holder rc=0
   shift
   mkdir -p "$q"
   local t0 t1 t2
@@ -65,7 +75,8 @@ compute() {
       rm -f "$q/$first"
       continue
     fi
-    if [ -f "$OUT/locks/compute.d/pid" ] && ! kill -0 "$(cat "$OUT/locks/compute.d/pid")" 2>/dev/null; then
+    holder=$(cat "$OUT/locks/compute.d/pid" 2>/dev/null || true)
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
       rm -rf "$OUT/locks/compute.d"
     fi
     if [ "$first" = "$me" ] && mkdir "$OUT/locks/compute.d" 2>/dev/null; then break; fi
@@ -94,6 +105,19 @@ trivy() { locked trivy "$(type -P trivy)" "$@"; }
 
 # build_image <tag> <context> <cache scope> <priority>: docker build once per CI run (other tasks wait on the
 # lock, then reuse it). Layer cache in the GitHub Actions cache when the runtime exposes it.
+# docker_build <priority> <cache scope> <docker build arguments...>: in the compute queue; in CI,
+# with BuildKit's layer cache kept in the GitHub Actions cache (an unchanged Rust build is reused).
+docker_build() {
+  local prio=$1 scope=$2
+  shift 2
+  if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && docker buildx version >/dev/null 2>&1; then
+    compute "$prio" docker buildx build --load --progress plain \
+      --cache-from "type=gha,scope=$scope" --cache-to "type=gha,mode=max,scope=$scope" "$@"
+  else
+    compute "$prio" docker build "$@"
+  fi
+}
+
 build_image() {
   locked "image-$1" build_image_unlocked "$@"
 }
@@ -104,12 +128,7 @@ build_image_unlocked() {
     return 0
   fi
   echo "Building image $tag from $ctx"
-  if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && docker buildx version >/dev/null 2>&1; then
-    compute "$prio" docker buildx build --load --progress plain -t "$tag" -f "$ctx/Dockerfile" \
-      --cache-from "type=gha,scope=$scope" --cache-to "type=gha,mode=max,scope=$scope" "$ctx"
-  else
-    compute "$prio" docker build -t "$tag" -f "$ctx/Dockerfile" "$ctx"
-  fi
+  docker_build "$prio" "$scope" -t "$tag" -f "$ctx/Dockerfile" "$ctx"
   if [ -n "$stamp" ]; then : >"$OUT/image-$tag.$stamp"; fi
 }
 
@@ -177,7 +196,8 @@ task_e2e-oidc() {
 # SaaS image (dist/Dockerfile.saas, identity-dev feature), the same build the suite would run
 # itself: removed afterward.
 task_e2e-multitenant() {
-  compute 3 docker build -q -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev -t gitfacet-saas:e2e .
+  docker_build 3 gitfacet-saas-e2e -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev \
+    -t gitfacet-saas:e2e .
   MULTITENANT_IMAGE=gitfacet-saas:e2e bash tests/e2e/run-multitenant-e2e.sh
   docker image rm -f gitfacet-saas:e2e >/dev/null 2>&1 || true
 }
@@ -234,6 +254,23 @@ task_sbom() {
 
 # Open-source export to the public repository (dist/public-repo/README.md): assembles and checks
 # what cd-public-pr would propose, without publishing anything.
+# The export's own build directory starts as a copy of the main ones (server/target, cli/target,
+# restored by the Rust cache and filled by server-rust and cli-rust): the dependencies are already
+# compiled, only the export's crates are built. A copy, not the same directory: the export's
+# binaries must not replace the ones the end-to-end suites run.
+public_verify() {
+  local exp=$1 tgt=$2 c
+  rm -rf "$tgt"
+  for c in server cli; do
+    mkdir -p "$tgt/$c"
+    if [ -d "$c/target/debug" ]; then cp -a "$c/target/debug" "$tgt/$c/"; fi
+  done
+  echo "export build directory seeded: $(du -sh "$tgt" | cut -f1), $(df -h "$tgt" | awk 'NR == 2 {print $4}') free"
+  PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci VERIFY_PUBLIC_TARGET_DIR="$tgt" \
+    bash tests/ci/verify-public-export.sh "$exp"
+  rm -rf "$tgt"
+}
+
 task_public-export() {
   local exp="$OUT/public-export" boot="$OUT/public-bootstrap" a b f
   sh -n dist/assemble-public.sh
@@ -243,9 +280,7 @@ task_public-export() {
   ./dist/assemble-public.sh "$exp"
   build_image gitfacet-server-public:ci "$exp" gitfacet-server-public 5
   # Mostly Rust compilation of the export (fmt, clippy, tests in a separate target directory).
-  compute 5 env PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci \
-    VERIFY_PUBLIC_TARGET_DIR="${RUNNER_TEMP:-$OUT}/public-verify-target" \
-    bash tests/ci/verify-public-export.sh "$exp"
+  compute 5 public_verify "$exp" "${RUNNER_TEMP:-$OUT}/public-verify-target"
   # Governance files (initial commit of the public repository).
   ./dist/assemble-public.sh --with-governance "$boot"
   for f in .github/workflows/ci.yml .github/workflows/publish.yml .github/CODEOWNERS .github/dependabot.yml; do
@@ -333,17 +368,27 @@ case "${1:-}" in
     trap 'kill_tree "$child"; wait "$child" 2>/dev/null; exit 143' TERM INT HUP
     rc=0
     wait "$child" || rc=$?
+    if [ "$rc" -ne 0 ] && [[ " $NONBLOCKING_TASKS " == *" $2 "* && " $UNCACHED_TASKS " == *" $2 "* ]]; then
+      echo "::warning title=$2 (non-blocking)::task $2 failed (exit $rc); the run goes on"
+      if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        echo "- :warning: non-blocking task \`$2\` failed (exit $rc)" >>"$GITHUB_STEP_SUMMARY"
+      fi
+      rc=0
+    fi
     exit "$rc"
     ;;
   needs)
     shift
     for t in "$@"; do needs "$t"; done | tr ' ' '\n' | sed '/^$/d' | sort -u
     ;;
+  uncached)
+    printf '%s\n' "$UNCACHED_TASKS"
+    ;;
   list)
     printf '%s\n' "$TASKS" | tr -s ' \n' ' ' | sed 's/ $//'; echo
     ;;
   *)
-    echo "usage: $0 run <task> | needs <task>... | list" >&2
+    echo "usage: $0 run <task> | needs <task>... | list | uncached" >&2
     exit 2
     ;;
 esac

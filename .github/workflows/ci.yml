@@ -217,10 +217,13 @@ jobs:
           FULL_RUN: ${{ inputs.full_run || inputs.profile }}
           PROFILE: ${{ inputs.profile }}
           CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
+          # Tasks whose failure only warns (only tasks of UNCACHED_TASKS in tests/ci/tasks.sh).
+          CI_NONBLOCKING_TASKS: ""
         run: |
           set -euo pipefail
           read -ra tasks <<<"$TASKS"
-          args=(--log-order=grouped --output-logs=new-only --summarize)
+          # --continue: a failing task stops neither the others nor hides their results.
+          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
           if [ "$FULL_RUN" = true ]; then args+=(--force); fi
           if [ "$PROFILE" = true ]; then
             # One task at a time, each measured (tests/ci/measure.sh): CPU time and peak memory.

@@ -48,7 +48,7 @@ export WF_SCRIPTS
 trap 'rm -rf "$WF_SCRIPTS"' EXIT
 
 python3 - <<'PY'
-import glob, json, os, pathlib, subprocess
+import fnmatch, glob, json, os, pathlib, subprocess
 
 def parse_yaml(path: str):
     try:
@@ -164,7 +164,26 @@ assert sorted(turbo_tasks) == sorted(all_tasks), f"turbo.json tasks {sorted(turb
 for t in all_tasks:
     assert scripts.get(t) == f"bash tests/ci/tasks.sh run {t}", f"package.json script {t}"
     assert re.search(rf"^task_{re.escape(t)}\(\)", tasks_text, re.M), f"tests/ci/tasks.sh: task_{t} missing"
-assert "cache" not in str(turbo_tasks), "turbo.json: no task opts out of the result cache"
+# Only the tasks listed in UNCACHED_TASKS (tests/ci/tasks.sh: calls to an outside service, such as
+# an automated reviewer) may opt out of the result cache.
+uncached = subprocess.check_output(["bash", "tests/ci/tasks.sh", "uncached"], text=True).split()
+for t, cfg in turbo_tasks.items():
+    if "cache" in cfg:
+        assert t in uncached and cfg["cache"] is False, f"turbo.json:{t}: only UNCACHED_TASKS may set cache"
+# Environment: strict mode, so a task sees only the variables passed to every task plus its own
+# passThroughEnv. A variable declared for one task (a reviewer's API key) must not also be
+# matched by a variable passed to every task, nor be declared by another task.
+turbo_cfg = json.loads(pathlib.Path("turbo.json").read_text(encoding="utf-8"))
+assert turbo_cfg.get("envMode") == "strict", "turbo.json: envMode must be strict"
+shared_env = turbo_cfg.get("globalPassThroughEnv", []) + turbo_cfg.get("globalEnv", [])
+owner = {}
+for t, cfg in turbo_tasks.items():
+    for v in cfg.get("passThroughEnv", []) + cfg.get("env", []):
+        assert "*" not in v, f"turbo.json:{t}: per-task variable {v} must be an exact name"
+        assert not any(fnmatch.fnmatchcase(v, g) for g in shared_env), (
+            f"turbo.json:{t}: {v} is also passed to every task by {shared_env}"
+        )
+        assert owner.setdefault(v, t) == t, f"turbo.json: {v} declared by both {owner[v]} and {t}"
 ci_runs = ci_runs + " " + tasks_text
 assert any(u.startswith("dtolnay/rust-toolchain") for u in ci_uses), "ci.yml:ci must install dtolnay/rust-toolchain"
 for s in ci_steps:
