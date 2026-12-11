@@ -934,6 +934,83 @@ for env in staging prod; do
     eval '[[ $rc == 1 ]] && grep -Fq "requires GITFACET_CONTROL_URL" "$dir/service-env.err" && grep -Fq "sets INTERNAL_API_URL, which nothing" "$dir/service-env.err"'
 done
 
+# ---------------------------------------------------------------- 17. failed Railway deployment
+# cd-saas.yml, after a failed apply: railway-deploy-logs.sh prints the last 100 build and deploy log
+# lines of each service whose latest deployment did not succeed (mock Railway: 150 lines each),
+# asks Railway for nothing but deployments and logs, and never fails the job. Before the apply,
+# untaint-railway-services.sh clears the taint a failed FIRST deployment leaves (lachieh/railway
+# saves the service, then fails; the replacement plan would fail with "already exists").
+echo "== 17. failed Railway deployment: logs printed, tainted service untainted"
+cat >"$fake_bin/tofu" <<'FAKETOFU'
+#!/usr/bin/env bash
+# Fake tofu: `show -json` answers FAKE_TOFU_STATE, `untaint` is logged to FAKE_TOFU_LOG.
+case "$*" in
+  *"show -json"*) cat "${FAKE_TOFU_STATE:?}" ;;
+  *" untaint "*) echo "$*" >>"${FAKE_TOFU_LOG:?}"; echo "Resource instance ${*: -1} has been successfully untainted." ;;
+  *) echo "fake tofu: unexpected call: $*" >&2; exit 1 ;;
+esac
+FAKETOFU
+chmod +x "$fake_bin/tofu"
+jq -n '{format_version: "1.0", values: {root_module: {child_modules: [{address: "module.railway", resources: [
+  {address: "module.railway.railway_service.web", mode: "managed", type: "railway_service", name: "web",
+   values: {name: "web", railway_id: "svc-web-ok", environment_id: "env-dry"}},
+  {address: "module.railway.railway_service.gateway", mode: "managed", type: "railway_service", name: "gateway", tainted: true,
+   values: {name: "gateway", railway_id: "svc-failed-gateway", environment_id: "env-dry", variables: {PORT: "8080"}}},
+  {address: "module.railway.railway_volume.josh_cache", mode: "managed", type: "railway_volume", name: "josh_cache", tainted: true,
+   values: {name: "josh-cache"}}]}]}}}' >"$work/fake-state.json"
+n=$(ncalls)
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state.json bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/staging \
+  >"$work/logs.out" 2>"$work/logs.err" && rc=0 || rc=$?
+check "railway-deploy-logs.sh: exit 0 (rc=$rc)" test "$rc" = 0
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: gateway build and deploy logs, 100 lines each, the last one included" \
+  eval '[[ $(grep -c "^== gateway: " "$work/logs.out") == 2 ]] && [[ $(grep -c " info build line " "$work/logs.out") == 99 ]] && [[ $(grep -c " info deploy line " "$work/logs.out") == 99 ]] && [[ $(grep -c "GITFACET_CONTROL_URL is required second line" "$work/logs.out") == 2 ]] && ! grep -q "line 50 of" "$work/logs.out"'
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: no logs for a service whose deployment succeeded" \
+  eval '! grep -q "^== web" "$work/logs.out" && [[ $(since "$n" | jq -s "[.[] | select(.service == \"railway\" and .operation == \"Deployments\")] | length") == 2 ]]'
+check "railway-deploy-logs.sh: only deployments and logs requested (no variables)" \
+  test "$(since "$n" | jq -s '[.[] | select(.service == "railway") | .operation] | unique == ["BuildLogs", "DeploymentLogs", "Deployments"]')" = true
+RAILWAY_GRAPHQL_ENDPOINT=http://127.0.0.1:9/graphql/v2 TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state.json \
+  bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/staging >/dev/null 2>&1 && rc=0 || rc=$?
+check "railway-deploy-logs.sh: Railway unreachable still exits 0 (rc=$rc)" test "$rc" = 0
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=/nonexistent bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/staging >/dev/null 2>&1 && rc=0 || rc=$?
+check "railway-deploy-logs.sh: unreadable state still exits 0 (rc=$rc)" test "$rc" = 0
+: >"$work/untaint.log"
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state.json FAKE_TOFU_LOG=$work/untaint.log \
+  bash "$root/infra/scripts/untaint-railway-services.sh" infra/envs/staging >/dev/null && rc=0 || rc=$?
+# shellcheck disable=SC2016 # expanded by eval
+check "untaint-railway-services.sh: only the tainted Railway service is untainted (rc=$rc)" \
+  eval '[[ $rc == 0 ]] && [[ $(cat "$work/untaint.log") == "-chdir=infra/envs/staging untaint -lock-timeout=10m module.railway.railway_service.gateway" ]]'
+jq 'del(.. | .tainted?)' "$work/fake-state.json" >"$work/fake-state-clean.json"
+: >"$work/untaint.log"
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state-clean.json FAKE_TOFU_LOG=$work/untaint.log \
+  bash "$root/infra/scripts/untaint-railway-services.sh" infra/envs/staging >/dev/null && rc=0 || rc=$?
+# shellcheck disable=SC2016 # expanded by eval
+check "untaint-railway-services.sh: nothing tainted, nothing done (rc=$rc)" eval '[[ $rc == 0 && ! -s $work/untaint.log ]]'
+cdsaas_failure_steps() {
+  python3 - "$root/.github/workflows/cd-saas.yml" <<'PY2'
+import json, subprocess, sys
+try:  # same fallback as step 14
+    import yaml
+    wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
+jobs = wf["jobs"]
+ok = True
+for job, env in (("deploy-staging", "staging"), ("deploy-production", "prod")):
+    steps = jobs[job]["steps"]
+    runs = [s.get("run", "") for s in steps]
+    apply = next(i for i, r in enumerate(runs) if f"tofu -chdir=infra/envs/{env} apply -auto-approve" in r and "-target" not in r)
+    untaint = next((i for i, r in enumerate(runs) if f"untaint-railway-services.sh infra/envs/{env}" in r), None)
+    logs = next((i for i, r in enumerate(runs) if f"railway-deploy-logs.sh infra/envs/{env}" in r), None)
+    ok = ok and untaint is not None and untaint < apply
+    ok = ok and logs == apply + 1 and str(steps[logs].get("if", "")).startswith("failure()") and steps[logs].get("continue-on-error") is True
+sys.exit(0 if ok else 1)
+PY2
+}
+check "cd-saas.yml: untaint before each Railway apply, logs right after it on failure, never failing the job" cdsaas_failure_steps
+
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. Postgres migrations"
 mig=$root/web/scripts/test-migrations.sh

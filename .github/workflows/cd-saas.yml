@@ -300,6 +300,13 @@ jobs:
             -var "gateway_image=$GW" -var "web_image=$WEB"
       - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
         run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 300
+      # A service whose first deployment failed is tainted: untaint it, or every later plan fails
+      # ("Railway resource already exists"). See the script.
+      - name: Railway services whose first deployment failed are updated, not replaced
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          bash infra/scripts/untaint-railway-services.sh infra/envs/staging
       - name: Mark the start of the Railway apply (rollback-staging only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"
@@ -329,6 +336,13 @@ jobs:
             echo "e2e_org_ids=$org_ids"
             echo "gfct_client_id=$client_id"
           } >> "$GITHUB_OUTPUT"
+      # Prints the end of the build and deploy logs of a Railway deployment that did not succeed.
+      # Never fails the job and requests no variable from Railway.
+      - name: Railway logs of a failed deployment
+        if: failure() && steps.applying.outputs.started == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash infra/scripts/railway-deploy-logs.sh infra/envs/staging 100
 
   # Needs no tenant data: proves the deployment is alive and wired (domains and certificates,
   # web health, gateway /healthz and /ready, issuer announced in the OAuth protected-resource
@@ -624,6 +638,13 @@ jobs:
             -var "gateway_image=$GW" -var "web_image=$WEB"
       - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
         run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 300
+      # A service whose first deployment failed is tainted: untaint it, or every later plan fails
+      # ("Railway resource already exists"). See the script.
+      - name: Railway services whose first deployment failed are updated, not replaced
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          bash infra/scripts/untaint-railway-services.sh infra/envs/prod
       - name: Mark the start of the Railway apply (rollback-production only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"
@@ -636,6 +657,13 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod apply -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
+      # Prints the end of the build and deploy logs of a Railway deployment that did not succeed.
+      # Never fails the job and requests no variable from Railway.
+      - name: Railway logs of a failed deployment
+        if: failure() && steps.applying.outputs.started == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash infra/scripts/railway-deploy-logs.sh infra/envs/prod 100
 
   verify-production:
     needs: [deploy-production]

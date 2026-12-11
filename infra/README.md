@@ -222,6 +222,23 @@ SSL and email DNS, retried until verified), or the Platform API
 listed by `clerk api ls --platform`). The Backend API reachable with `CLERK_SECRET_KEY` has no
 such endpoint.
 
+### A failed Railway deployment
+
+- **Logs in the job.** When the full `tofu apply` fails, the next step
+  (`infra/scripts/railway-deploy-logs.sh`) prints the last 100 build and deploy log lines of every
+  service whose latest Railway deployment did not succeed. It asks Railway only for deployments
+  and logs, never for variables, and never fails the job.
+- **A failed first deployment is updated on the next run, not replaced.** `lachieh/railway` saves
+  a new service in the state before waiting for its first deployment, so when that deployment
+  fails OpenTofu marks the service tainted. Replacing it would fail at plan ("Railway resource
+  already exists"), so before each apply `infra/scripts/untaint-railway-services.sh` untaints
+  tainted `railway_service` resources. The apply then updates the service in place and waits for
+  its new deployment. If nothing changed since the failed run, the apply starts no deployment: fix
+  the cause (image or variables) first.
+- **Variables checked against the code.** Dry-run step 16 (`infra/tests/service-env.py`) fails
+  when a service lacks a variable its image requires, or sets one its image never reads. Both
+  lists come from the code in `server/` and `web/`.
+
 ### Smoke check (always) and two-tenant E2E (`STAGING_E2E_ENABLED`)
 
 `smoke-staging` needs no tenant data: Railway domains verified with valid certificates, web
