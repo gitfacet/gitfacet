@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
 # railway-deploy-logs.sh <tofu root dir> [lines]
-# After a failed `tofu apply` (cd-saas.yml, `if: failure()`): prints the last build and deploy
-# log lines of the latest deployment of every Railway service in the root's state whose latest
-# deployment did not succeed, so the next failure is readable from the job log.
+# After a failed `tofu apply` or deployment check (cd-saas.yml, `if: failure()`): for every Railway
+# service of the root whose latest deployment did not succeed, prints the end of its logs, so the
+# next failure is readable from the job log.
 #
-# Reads only deployments and their logs through Railway's public API (railway-gql.sh, the job's
-# RAILWAY_API_TOKEN): no variable is ever requested. At most <lines> (default 100) lines per log.
-# Never fails the job: every error is reported as a warning and the script exits 0.
+# Which logs (deploy logs of a service that served traffic can hold customer data: user names,
+# repository paths, tenant ids):
+# - build logs: always (no traffic is involved);
+# - deploy logs of a FAILED deployment: always (it never passed its health check, so it never
+#   served traffic);
+# - deploy logs of any other status (CRASHED after serving, REMOVED, still running…): printed in
+#   staging only; in production, only the deployment id and status, to read in Railway.
+# The environment comes from the root's folder name: only a root named "staging"
+# (infra/envs/staging) counts as staging; every other root, infra/envs/prod included, is treated as
+# production.
+#
+# Reads only deployments and their logs through Railway's public API (railway-gql.sh and
+# railway-deployments.sh, the job's RAILWAY_API_TOKEN): no variable is ever requested. At most
+# <lines> (default 100) lines per log. Never fails the job: every error is reported as a warning
+# and the script exits 0.
 set -uo pipefail
 dir=${1:?usage: railway-deploy-logs.sh <tofu root dir> [lines]}
 lines=${2:-100}
@@ -14,21 +26,18 @@ lines=${2:-100}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=infra/scripts/railway-gql.sh
 source "$here/railway-gql.sh"
+# shellcheck source=infra/scripts/railway-deployments.sh
+source "$here/railway-deployments.sh"
 set +e
 warn() { if [[ -n ${GITHUB_ACTIONS:-} ]]; then echo "::warning title=Railway logs::$1"; else echo "railway-deploy-logs: $1" >&2; fi; }
+if [[ $(basename "$dir") == staging ]]; then environment=staging; else environment=production; fi
 
-services=$(${TOFU:-tofu} -chdir="$dir" show -json 2>/dev/null | jq -c '
-  [.. | objects | select(.type? == "railway_service" and .mode? == "managed")
-   | {name: .values.name, id: .values.railway_id, env: .values.environment_id}
-   | select(.id != null and .id != "" and .env != null)]') || services=''
-if [[ -z $services || $services == '[]' ]]; then
+if ! services=$(railway_state_services "$dir") || [[ -z $services ]]; then
   warn "no Railway service in the state of $dir: nothing to show"
   exit 0
 fi
 
-# GraphQL variables ($input, $first…), not shell expansions.
-# shellcheck disable=SC2016
-deployments_q='query Deployments($input: DeploymentListInput!, $first: Int) { deployments(input: $input, first: $first) { edges { node { id status createdAt } } } }'
+# GraphQL variables ($deploymentId…), not shell expansions.
 # shellcheck disable=SC2016
 build_q='query BuildLogs($deploymentId: String!, $limit: Int) { buildLogs(deploymentId: $deploymentId, limit: $limit) { timestamp severity message } }'
 # shellcheck disable=SC2016
@@ -36,23 +45,24 @@ deploy_q='query DeploymentLogs($deploymentId: String!, $limit: Int) { deployment
 format='.[] | "\(.timestamp // "") \(.severity // "") \(.message // "" | gsub("[\\r\\n]+"; " ") | .[0:500])"'
 
 while IFS=$'\t' read -r name id env; do
-  vars=$(jq -cn --arg s "$id" --arg e "$env" '{input: {serviceId: $s, environmentId: $e}, first: 1}')
-  if ! latest=$(railway_gql "$deployments_q" "$vars" 2>&1); then
+  if ! latest=$(railway_latest_deployment "$id" "$env" 2>&1); then
     warn "$name: cannot list deployments (${latest//$'\n'/ })"
     continue
   fi
-  read -r dep status < <(jq -r '.deployments.edges[0].node | "\(.id // "") \(.status // "")"' <<<"$latest" 2>/dev/null)
+  read -r dep status <<<"$latest"
   if [[ -z ${dep:-} ]]; then
     echo "railway-deploy-logs: $name has no deployment"
     continue
   fi
-  case $status in
-    SUCCESS | SLEEPING | SKIPPED)
-      echo "railway-deploy-logs: $name: latest deployment $dep is $status"
-      continue
-      ;;
-  esac
+  if [[ " $RAILWAY_DEPLOYMENT_HEALTHY " == *" $status "* ]]; then
+    echo "railway-deploy-logs: $name: latest deployment $dep is $status"
+    continue
+  fi
   for kind in build deploy; do
+    if [[ $kind == deploy && $status != FAILED && $environment == production ]]; then
+      warn "$name: deployment $dep is $status: it may have served traffic, so its deploy logs can hold customer data and are not printed in production. Read them in Railway (deployment $dep)."
+      continue
+    fi
     if [[ $kind == build ]]; then q=$build_q field=buildLogs; else q=$deploy_q field=deploymentLogs; fi
     [[ -n ${GITHUB_ACTIONS:-} ]] && echo "::group::$name: $kind logs of deployment $dep ($status), last $lines lines"
     [[ -z ${GITHUB_ACTIONS:-} ]] && echo "== $name: $kind logs of deployment $dep ($status), last $lines lines"
@@ -63,5 +73,6 @@ while IFS=$'\t' read -r name id env; do
     fi
     [[ -n ${GITHUB_ACTIONS:-} ]] && echo "::endgroup::"
   done
-done < <(jq -r '.[] | [.name, .id, .env] | @tsv' <<<"$services")
+  dep='' status=''
+done <<<"$services"
 exit 0

@@ -224,10 +224,20 @@ such endpoint.
 
 ### A failed Railway deployment
 
-- **Logs in the job.** When the full `tofu apply` fails, the next step
-  (`infra/scripts/railway-deploy-logs.sh`) prints the last 100 build and deploy log lines of every
-  service whose latest Railway deployment did not succeed. It asks Railway only for deployments
-  and logs, never for variables, and never fails the job.
+- **Deployment check after the apply.** The provider does not wait for a service whose settings
+  did not change, so the apply can succeed while that service's latest deployment is still failed.
+  Right after the full apply, `infra/scripts/assert-railway-deployments.sh` fails the job when the
+  latest deployment of a service is `FAILED`, `CRASHED` or `REMOVED`, warns on any other status
+  that is not `SUCCESS`, `SLEEPING` or `SKIPPED`, and fails closed when Railway cannot be read
+  after three attempts.
+- **Logs in the job.** When the apply or that check fails, the next step
+  (`infra/scripts/railway-deploy-logs.sh`) prints the last 100 log lines of every service whose
+  latest Railway deployment did not succeed. Build logs are always printed. Deploy logs are printed
+  for a `FAILED` deployment (it never passed its health check, so it served no traffic); for any
+  other status (`CRASHED` after serving traffic…) they can hold customer data, so in production
+  the step prints only the deployment id and status, and in staging the logs. The environment is
+  the root's folder name: only `infra/envs/staging` counts as staging. It asks Railway only for
+  deployments and logs, never for variables, and never fails the job.
 - **A failed first deployment is updated on the next run, not replaced.** `lachieh/railway` saves
   a new service in the state before waiting for its first deployment, so when that deployment
   fails OpenTofu marks the service tainted. Replacing it would fail at plan ("Railway resource

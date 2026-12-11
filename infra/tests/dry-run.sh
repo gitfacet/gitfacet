@@ -850,6 +850,8 @@ guard_runs = {
     ("deploy-production", "assert-staging-runs.sh"): "set -euo pipefail\nsource infra/scripts/tofu-env.sh\n"
         "tofu -chdir=infra/envs/staging init -input=false\n"
         'bash infra/scripts/assert-staging-runs.sh "$STAGED_GW" "$STAGED_WEB"',
+    ("deploy-staging", "assert-railway-deployments.sh"): "bash infra/scripts/assert-railway-deployments.sh infra/envs/staging",
+    ("deploy-production", "assert-railway-deployments.sh"): "bash infra/scripts/assert-railway-deployments.sh infra/envs/prod",
 }
 guard_names = sorted({g for _, g in guard_runs})
 for j, job in jobs.items():
@@ -863,14 +865,30 @@ for j, job in jobs.items():
                 continue
             if s.get("run", "").strip() != guard_runs[(j, g)]:
                 failures.append(label + ": run must be exactly %r" % guard_runs[(j, g)])
-            for key in ("if", "continue-on-error"):
-                if key in s:
+            # `shell:` ("true {0}" turns the script into a no-op), `working-directory:` and any
+            # other key could change what the run does: only these keys are allowed.
+            for key in s:
+                if key not in ("name", "id", "run", "env", "timeout-minutes"):
                     failures.append(label + ": a guard step must not have %s" % key)
+            for key in ("BASH_ENV", "ENV"):
+                if key in (s.get("env") or {}):
+                    failures.append(label + ": a guard step must not set %s (bash would run that file first)" % key)
 for j, g in guard_runs:
     if sum(g in s.get("run", "") for s in jobs[j]["steps"]) != 1:
         failures.append("%s: %s must run exactly once" % (j, g))
-    if "continue-on-error" in jobs[j]:
-        failures.append("%s: a job with guards must not have continue-on-error" % j)
+for j in sorted({j for j, _ in guard_runs}):
+    for key in ("continue-on-error", "defaults"):
+        if key in jobs[j]:
+            failures.append("%s: a job with guards must not have %s" % (j, key))
+    for key in ("BASH_ENV", "ENV"):
+        if key in (jobs[j].get("env") or {}):
+            failures.append("%s: a job with guards must not set %s" % (j, key))
+for key in ("defaults",):
+    if key in wf:
+        failures.append("cd-saas.yml: no workflow-level %s (it would apply to every guard step)" % key)
+for key in ("BASH_ENV", "ENV"):
+    if key in (wf.get("env") or {}):
+        failures.append("cd-saas.yml: no workflow-level %s" % key)
 for j in ("rollback-staging", "rollback-production"):
     if "assert-clerk-config.sh" in "\n".join(s.get("run", "") for s in jobs[j]["steps"]):
         failures.append("%s: a rollback must not be blocked by assert-clerk-config.sh" % j)
@@ -1037,12 +1055,72 @@ for job, env in (("deploy-staging", "staging"), ("deploy-production", "prod")):
     apply = next(i for i, r in enumerate(runs) if f"tofu -chdir=infra/envs/{env} apply -auto-approve" in r and "-target" not in r)
     untaint = next((i for i, r in enumerate(runs) if f"untaint-railway-services.sh infra/envs/{env}" in r), None)
     logs = next((i for i, r in enumerate(runs) if f"railway-deploy-logs.sh infra/envs/{env}" in r), None)
+    health = next((i for i, r in enumerate(runs) if f"assert-railway-deployments.sh infra/envs/{env}" in r), None)
     ok = ok and untaint is not None and untaint < apply
-    ok = ok and logs == apply + 1 and str(steps[logs].get("if", "")).startswith("failure()") and steps[logs].get("continue-on-error") is True
+    ok = ok and health == apply + 1 and logs == apply + 2 and str(steps[logs].get("if", "")).startswith("failure()") and steps[logs].get("continue-on-error") is True
 sys.exit(0 if ok else 1)
 PY2
 }
-check "cd-saas.yml: untaint before each Railway apply, logs right after it on failure, never failing the job" cdsaas_failure_steps
+check "cd-saas.yml: untaint before each Railway apply, deployment check right after it, then logs on failure, never failing the job" cdsaas_failure_steps
+
+# Deploy logs of a deployment that may have served traffic hold customer data: in production, only
+# a FAILED deployment (never healthy, so no traffic) has its deploy logs printed; build logs always.
+railway_state() { # railway_state <file> <gateway service id> <web service id>
+  jq -n --arg g "$2" --arg w "$3" '{values: {root_module: {child_modules: [{resources: [
+    {address: "module.railway.railway_service.gateway", mode: "managed", type: "railway_service", values: {name: "gateway", railway_id: $g, environment_id: "env-dry"}},
+    {address: "module.railway.railway_service.web", mode: "managed", type: "railway_service", values: {name: "web", railway_id: $w, environment_id: "env-dry"}}]}]}}}' >"$1"
+}
+railway_state "$work/state-crashed.json" svc-status-CRASHED-gateway svc-status-SUCCESS-web
+for env in prod staging; do
+  TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/state-crashed.json bash "$root/infra/scripts/railway-deploy-logs.sh" "infra/envs/$env" \
+    >"$work/logs-$env.out" 2>"$work/logs-$env.err" && rc=0 || rc=$?
+done
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: CRASHED in production prints build logs and a pointer, no deploy log line" \
+  eval '[[ $(grep -c " info build line " "$work/logs-prod.out") == 99 ]] && ! grep -q "deploy line\|deploy logs of" "$work/logs-prod.out" && grep -q "deployment dep-svc-status-CRASHED-gateway is CRASHED: .*not printed in production" "$work/logs-prod.err"'
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: CRASHED in staging prints build and deploy logs" \
+  eval '[[ $(grep -c " info build line " "$work/logs-staging.out") == 99 && $(grep -c " info deploy line " "$work/logs-staging.out") == 99 ]] && [[ ! -s $work/logs-staging.err ]]'
+railway_state "$work/state-failed.json" svc-failed-gateway svc-status-SUCCESS-web
+TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/state-failed.json bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/prod \
+  >"$work/logs-prodf.out" 2>/dev/null && rc=0 || rc=$?
+# shellcheck disable=SC2016 # expanded by eval
+check "railway-deploy-logs.sh: FAILED in production (never served) prints build and deploy logs" \
+  eval '[[ $rc == 0 && $(grep -c " info build line " "$work/logs-prodf.out") == 99 && $(grep -c " info deploy line " "$work/logs-prodf.out") == 99 ]]'
+
+# assert-railway-deployments.sh, right after a successful apply: fails only on FAILED, CRASHED or
+# REMOVED, warns on any other status, fails closed when Railway cannot be read.
+health() { # health <state file> [endpoint] -> output in $work/health.out, rc in $rc
+  RAILWAY_HEALTH_ATTEMPTS=2 RAILWAY_HEALTH_DELAY=0 RAILWAY_GRAPHQL_ENDPOINT=${2:-$RAILWAY_GRAPHQL_ENDPOINT} \
+    TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$1 bash "$root/infra/scripts/assert-railway-deployments.sh" infra/envs/staging \
+    >"$work/health.out" 2>&1 && rc=0 || rc=$?
+}
+railway_state "$work/h.json" svc-status-SUCCESS-gateway svc-status-SLEEPING-web
+n=$(ncalls)
+health "$work/h.json"
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: all healthy passes, deployments only requested" \
+  eval '[[ $rc == 0 ]] && ! grep -q "error\|warning" "$work/health.out" && [[ $(since "$n" | jq -sc "[.[] | select(.service == \"railway\") | .operation] | unique") == "[\"Deployments\"]" ]]'
+railway_state "$work/h.json" svc-failed-gateway svc-status-SUCCESS-web
+health "$work/h.json"
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: gateway FAILED fails (rc=$rc)" eval '[[ $rc == 1 ]] && grep -q "error: gateway: latest deployment dep-svc-failed-gateway is FAILED" "$work/health.out"'
+for bad in CRASHED REMOVED; do
+  railway_state "$work/h.json" "svc-status-$bad-gateway" svc-status-SUCCESS-web
+  health "$work/h.json"
+  check "assert-railway-deployments.sh: gateway $bad fails (rc=$rc)" test "$rc" = 1
+done
+railway_state "$work/h.json" svc-status-SUCCESS-gateway svc-status-SOMETHINGNEW-web
+health "$work/h.json"
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: unknown status warns and passes (rc=$rc)" eval '[[ $rc == 0 ]] && grep -q "warning: web: latest deployment dep-svc-status-SOMETHINGNEW-web is SOMETHINGNEW" "$work/health.out"'
+railway_state "$work/h.json" svc-status-SUCCESS-gateway svc-status-SUCCESS-web
+health "$work/h.json" http://127.0.0.1:9/graphql/v2
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: Railway unreachable fails closed (rc=$rc)" eval '[[ $rc == 1 ]] && [[ $(grep -c "cannot read its latest deployment from Railway after 2 attempts" "$work/health.out") == 2 ]]'
+health /nonexistent
+# shellcheck disable=SC2016 # expanded by eval
+check "assert-railway-deployments.sh: unreadable state fails closed (rc=$rc)" eval '[[ $rc == 1 ]] && grep -q "cannot read the Railway services" "$work/health.out"'
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. Postgres migrations"

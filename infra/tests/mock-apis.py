@@ -157,6 +157,9 @@ def railway_op(op, v):
         i = v["input"]
         if i["serviceId"].startswith("svc-failed"):  # railway-deploy-logs.sh: a failed deployment
             return {"deployments": edges([{"id": "dep-" + i["serviceId"], "status": "FAILED", "createdAt": CF_TS}])}
+        if i["serviceId"].startswith("svc-status-"):  # svc-status-<STATUS>[-name]: latest deployment in that status
+            status = i["serviceId"].split("-")[2]
+            return {"deployments": edges([{"id": "dep-" + i["serviceId"], "status": status, "createdAt": CF_TS}])}
         ds = st["deployments"].get((i["environmentId"], i["serviceId"]), [])
         return {"deployments": edges(ds[:1])}
     if op in ("BuildLogs", "DeploymentLogs"):  # 150 lines, oldest first, at most `limit` of them

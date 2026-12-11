@@ -339,8 +339,13 @@ jobs:
             echo "e2e_org_ids=$org_ids"
             echo "gfct_client_id=$client_id"
           } >> "$GITHUB_OUTPUT"
-      # Prints the end of the build and deploy logs of a Railway deployment that did not succeed.
-      # Never fails the job and requests no variable from Railway.
+      # The apply does not wait for a service whose settings did not change: refuse while the latest
+      # Railway deployment of a service is FAILED, CRASHED or REMOVED. See the script.
+      - name: Latest Railway deployment of each service is not failed
+        run: bash infra/scripts/assert-railway-deployments.sh infra/envs/staging
+      # Prints the end of the logs of a Railway deployment that did not succeed (deploy logs of a
+      # deployment that may have served traffic: staging only, see the script). Never fails the job
+      # and requests no variable from Railway.
       - name: Railway logs of a failed deployment
         if: failure() && steps.applying.outputs.started == 'true'
         continue-on-error: true
@@ -660,8 +665,13 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod apply -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-      # Prints the end of the build and deploy logs of a Railway deployment that did not succeed.
-      # Never fails the job and requests no variable from Railway.
+      # The apply does not wait for a service whose settings did not change: refuse while the latest
+      # Railway deployment of a service is FAILED, CRASHED or REMOVED. See the script.
+      - name: Latest Railway deployment of each service is not failed
+        run: bash infra/scripts/assert-railway-deployments.sh infra/envs/prod
+      # Prints the end of the logs of a Railway deployment that did not succeed (deploy logs of a
+      # deployment that may have served traffic: staging only, see the script). Never fails the job
+      # and requests no variable from Railway.
       - name: Railway logs of a failed deployment
         if: failure() && steps.applying.outputs.started == 'true'
         continue-on-error: true
