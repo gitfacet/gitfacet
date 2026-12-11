@@ -52,7 +52,7 @@ After each write attempt, the gateway MUST read back the head of `main` upstream
 #### Scenario: another push lands right after the write
 - **GIVEN** bob's commit was written, then alice's push was written on top of it before the read-back
 - **WHEN** the gateway reads back the head of `main` and finds alice's commit
-- **THEN** it checks, fetching only commits not older than the base commit, at most 100 of them and within the 10 s, that bob's commit is an ancestor of that head, and bob's `git push` succeeds
+- **THEN** it checks, walking at most 100 commits above the base commit and within the 10 s, that bob's commit is an ancestor of that head, and bob's `git push` succeeds
 
 #### Scenario: head read back older than the base commit
 - **GIVEN** the head read back is an ancestor of the base commit (stale copy of the upstream repository)
@@ -80,7 +80,7 @@ After each write attempt, the gateway MUST read back the head of `main` upstream
 - **THEN** carole's `git push` succeeds, and the served head follows "Rules of a new head that cannot be loaded" (`reference-repository` capability)
 
 ### Requirement: Upstream repository refusal
-If the upstream repository explicitly refuses the write (GitHub rule, rights of the token), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. No partial commit MUST remain written; the text of the refusal is never relayed ("Upstream refusal text never relayed").
+On GitHub's status line refusing `main` (GitHub rule), or GitHub refusing the service token before any pack is sent, the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. Any other failed write follows the read-back table. No partial commit MUST remain written; the refusal text is never relayed.
 
 #### Scenario: GitHub rule that refuses
 - **GIVEN** a GitHub rule refuses writes on `main` during a maintenance
@@ -92,6 +92,11 @@ If the upstream repository explicitly refuses the write (GitHub rule, rights of 
 - **GIVEN** GitHub stops answering while bob's write is being sent
 - **WHEN** the gateway decides the outcome
 - **THEN** it follows "Push result read back from the upstream repository": `push outcome unknown`, never the code `amont`
+
+#### Scenario: write failed without a status line for main
+- **GIVEN** bob's write fails with a refusal word in its output (for example `cannot lock ref`) but no GitHub status line refusing `main`
+- **WHEN** the gateway decides the outcome
+- **THEN** it follows the read-back table, never the code `amont` on that word alone
 
 ## ADDED Requirements
 
