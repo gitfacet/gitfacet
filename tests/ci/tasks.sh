@@ -31,7 +31,11 @@ locked() {
   local name=$1
   shift
   if command -v flock >/dev/null 2>&1; then
-    flock "$OUT/locks/$name.lock" "$@"
+    # Lock held on a file descriptor of a subshell, so the command may be a shell function.
+    (
+      flock 9
+      "$@"
+    ) 9>"$OUT/locks/$name.lock"
   else # macOS without flock: directory lock.
     until mkdir "$OUT/locks/$name.d" 2>/dev/null; do sleep 1; done
     local rc=0
