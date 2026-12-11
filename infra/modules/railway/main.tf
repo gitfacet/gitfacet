@@ -72,9 +72,10 @@ resource "railway_service" "web" {
   secret_variables         = local.web_secret_variables
   secret_variables_version = var.secrets_version
   variable_references      = local.web_variable_references
-  # Railway CDN (edge cache), web only. Every page and API route of web/ answers
-  # `private, no-store` (Next.js dynamic rendering, next.config.ts for /api), which Railway never
-  # caches, so only build assets (/_next/static, immutable) and /llms.txt are cached. HTML is
+  # Railway CDN (edge cache), web only. Every path of web/ answers `private, no-store` (the
+  # catch-all rule of web/next.config.ts, `no-store` on /api; web/lib/cache-policy.test.ts checks
+  # every page and route), which Railway never caches, except an explicit public list: build
+  # assets (/_next/static, immutable), the files of public/ and /llms.txt. HTML is
   # never cached even if a page later sends a public max-age, and a deploy (rollbacks included)
   # purges everything. Disabled = `enabled = false`, not a missing block: the provider leaves the
   # setting untouched on Railway when the block is absent. See infra/README.md.

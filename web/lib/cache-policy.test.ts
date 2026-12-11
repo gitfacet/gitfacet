@@ -82,8 +82,11 @@ test("every page and route handler of app/ is private and no-store, or on the pu
         problems.push(`${r.file} answers ${path} with Cache-Control ${c ? `"${c.value}" (rule ${c.source})` : "unset"}`);
       }
     }
-    // A handler or page can still make itself cacheable: an explicit public header, or a static or
-    // revalidated rendering that Next.js marks "s-maxage". Only public paths may do that.
+    // Advisory only: a text scan for a route that asks for a shared cache itself (an explicit public
+    // header, a static or revalidated rendering). It misses headers set through new Headers().set()
+    // or a constant, static pages, generateStaticParams and opengraph-image routes. The guarantee is
+    // the path check above: the catch-all rule of next.config.ts overrides a route's own
+    // Cache-Control, so every non-public path answers "private, no-store" whatever the route does.
     const cacheable = /["']Cache-Control["']\s*:\s*["'][^"']*(public|s-maxage|max-age=[1-9])/i.test(source) ||
       /export\s+const\s+(dynamic\s*=\s*["']force-static["']|revalidate\s*=\s*[1-9])/.test(source);
     if (cacheable && !r.samples.every(isPublic)) {
