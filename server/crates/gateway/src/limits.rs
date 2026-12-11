@@ -89,6 +89,11 @@ impl Limits {
         self.pushes.clone().try_acquire_owned().ok()
     }
 
+    /// Push permits currently free.
+    pub fn available_pushes(&self) -> usize {
+        self.pushes.available_permits()
+    }
+
     /// Sliding one-minute window per key: records one push attempt, or returns how long to
     /// wait before the next one is allowed (limit reached, nothing recorded).
     pub fn allow_push(&self, key: &str) -> Result<(), Duration> {

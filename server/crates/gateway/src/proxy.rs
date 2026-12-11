@@ -46,6 +46,9 @@ pub const NOT_FOUND: &str = "git-acl: not found";
 pub const UNKNOWN_REPO: &str = "git-acl: repository not found or access denied";
 /// 503 response when the tenant resolver is unreachable.
 pub const TENANTS_UNAVAILABLE: &str = "git-acl: service unavailable";
+/// Refusal of an identity absent from `.org/users.yaml` (or whose name belongs to someone else).
+pub const ACCESS_DENIED: &str =
+    "git-acl: access denied: account not authorized for this repository";
 
 /// CLI discovery (RFC 9728): OIDC issuer and OAuth client for `gfct auth login`.
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
@@ -62,7 +65,7 @@ pub struct App<T, I, P, J> {
     pub limits: Limits,
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
     /// `/ready`.
-    last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
+    pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
@@ -369,10 +372,7 @@ where
             Route::Advertise => self.advertise(&session, &user).await,
             Route::Upload => self.upload(session, &user, req).await,
             Route::ReceiveAdvertise => self.receive_advertise(&session, &user).await,
-            Route::ReceivePack => match permit {
-                Some(p) => self.receive(&session, &user, req, p).await,
-                None => text(StatusCode::NOT_FOUND, NOT_FOUND),
-            },
+            Route::ReceivePack => self.receive(&session, &user, req, permit).await,
             Route::NotFound => text(StatusCode::NOT_FOUND, NOT_FOUND),
         }
     }
@@ -394,6 +394,14 @@ where
             Ok(a) => a,
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
+        Self::name_in(&acl, identity)
+    }
+
+    /// Name of `identity` in already loaded rules (`.org/users.yaml`), or the 403 refusal.
+    pub(crate) fn name_in(
+        acl: &acl::Acl,
+        identity: &AuthenticatedIdentity,
+    ) -> Result<String, Response<Body>> {
         let claimed = acl::Claimed {
             issuer: identity.issuer.as_deref(),
             subject: &identity.external_subject,
@@ -409,17 +417,11 @@ where
             Ok(p) => Ok(p.name().to_string()),
             Err(acl::DirectoryError::Unlisted) => {
                 tracing::warn!(user = %identity.person, %sub, path = acl::USERS_PATH, "access denied: account absent from directory");
-                Err(text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: access denied: account not authorized for this repository",
-                ))
+                Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
             Err(acl::DirectoryError::NameTaken(name)) => {
                 tracing::warn!(user = %name, %sub, path = acl::USERS_PATH, "access denied: name already bound to another user");
-                Err(text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: access denied: account not authorized for this repository",
-                ))
+                Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
         }
     }
@@ -463,7 +465,7 @@ where
     /// rules at that tip valid. Answered from memory (`readiness` module): the network checks
     /// run in a single background refresh, which a probe waits for at most
     /// `READY_WAIT` (recent success known) or `READY_WAIT_UNKNOWN` (SEC-15, #81).
-    async fn ready(self: &Arc<Self>) -> Response<Body> {
+    pub(crate) async fn ready(self: &Arc<Self>) -> Response<Body> {
         let not_ready = |why: &str| text(StatusCode::SERVICE_UNAVAILABLE, why);
         if !self.gw.josh.is_ready().await {
             return not_ready("not ready");
@@ -479,11 +481,14 @@ where
             let app = self.clone();
             tokio::spawn(async move {
                 let probing = app.clone();
-                // Inner task: a panic during the refresh must not leave it marked running.
-                match tokio::spawn(async move { probing.probe_readiness().await }).await {
-                    Ok(p) => app.readiness.finish(p),
-                    Err(_) => app.readiness.abandon(),
-                }
+                // Own task and time limit: neither a panic nor a hung network call can leave
+                // the refresh marked running.
+                app.readiness
+                    .refresh(
+                        async move { probing.probe_readiness().await },
+                        readiness::READY_REFRESH_TIMEOUT,
+                    )
+                    .await;
             });
         }
         let outcome = match plan.now {
@@ -1782,8 +1787,12 @@ mod tests {
     /// `POST git-receive-pack` with a flush-only body (Git's pre-flight request when
     /// `declared` is set, as Git does).
     fn push_req(user: &str, declared: bool) -> Request<Body> {
+        push_req_as(&basic(user), declared)
+    }
+
+    fn push_req_as(authorization: &str, declared: bool) -> Request<Body> {
         let mut r = Request::post("/private/depot.git/git-receive-pack")
-            .header("authorization", basic(user))
+            .header("authorization", authorization)
             .header(
                 header::CONTENT_TYPE,
                 "application/x-git-receive-pack-request",
@@ -1810,15 +1819,134 @@ mod tests {
         .await;
         let held = app.limits.try_push().unwrap();
         let reads = head_reads(&app);
-        let r = respond(&app, push_req("claire", true)).await;
+        let r = respond(&app, push_req("claire", false)).await;
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(r.headers()[header::RETRY_AFTER], "15");
         // Refused without reading the tip (nor the rules: same tip, already in memory).
         assert_eq!(head_reads(&app), reads);
         drop(held);
-        let r = respond(&app, push_req("claire", true)).await;
+        let r = respond(&app, push_req("claire", false)).await;
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(head_reads(&app), reads);
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    /// Request body that never ends (a client that stalls).
+    struct Stalled;
+    impl futures_core::Stream for Stalled {
+        type Item = Result<axum::body::Bytes, std::io::Error>;
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_is_outside_the_connection_limit() {
+        use tower::ServiceExt;
+        let mut cfg = test_cfg();
+        cfg.limits.max_connections = 1;
+        let (app, _, _) = gateway_cfg(false, Who::default(), cfg).await;
+        check(&app).await.unwrap();
+        let router = crate::router(app.clone());
+        // The only in-flight slot is held by a fetch whose body never arrives.
+        let stalled = Request::post("/private/depot.git/git-upload-pack")
+            .header("authorization", basic("claire"))
+            .body(Body::from_stream(Stalled))
+            .unwrap();
+        let held = tokio::spawn(router.clone().oneshot(stalled));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let read = get(
+            "/private/depot.git/info/refs?service=git-upload-pack",
+            Some(&basic("claire")),
+        );
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(300), router.clone().oneshot(read));
+        assert!(blocked.await.is_err(), "the slot should be taken");
+        for path in ["/ready", "/healthz"] {
+            let r = tokio::time::timeout(
+                Duration::from_secs(2),
+                router.clone().oneshot(get(path, None)),
+            )
+            .await
+            .expect(path)
+            .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+        }
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_identity_never_takes_a_push_slot() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                pushes_per_minute: 2,
+                ..Default::default()
+            },
+            "unknown",
+        )
+        .await;
+        let reads = head_reads(&app);
+        // Absent from `.org/users.yaml` (rules in memory): same 403 as for a read, refused
+        // before the limit and the permit, without any read.
+        for declared in [true, false, true, false] {
+            let zoe = basic_with("zoe", "oidc:user_z:zoe@gmail.com");
+            let (status, body) = call(&app, push_req_as(&zoe, declared)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(String::from_utf8_lossy(&body).trim_end(), ACCESS_DENIED);
+            assert_eq!(app.limits.available_pushes(), 1);
+        }
+        // Refused by the directory, not by the permit: 403 even while the permit is taken.
+        let held = app.limits.try_push().unwrap();
+        let zoe = basic_with("zoe", "oidc:user_z:zoe@gmail.com");
+        assert_eq!(
+            call(&app, push_req_as(&zoe, false)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        drop(held);
+        assert_eq!(head_reads(&app), reads);
+        // Members are unaffected: claire's limit and the permit are intact.
+        for _ in 0..2 {
+            assert_eq!(
+                call(&app, push_req("claire", false)).await.0,
+                StatusCode::OK
+            );
+        }
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn preflight_takes_no_push_slot() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                ..Default::default()
+            },
+            "preflight",
+        )
+        .await;
+        let held = app.limits.try_push().unwrap();
+        // Git's pre-flight request only checks access: answered while the permit is taken.
+        assert_eq!(call(&app, push_req("claire", true)).await.0, StatusCode::OK);
+        assert_eq!(app.limits.available_pushes(), 0);
+        // Declaring 4 bytes cannot carry a push: a longer body or another content is refused.
+        for body in ["0000000000", "0006a\n"] {
+            let r = Request::post("/private/depot.git/git-receive-pack")
+                .header("authorization", basic("claire"))
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(call(&app, r).await.0, StatusCode::BAD_REQUEST, "{body:?}");
+        }
+        // A push request still needs the permit.
+        assert_eq!(
+            call(&app, push_req("claire", false)).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(held);
         let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
     }
 

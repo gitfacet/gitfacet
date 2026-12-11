@@ -43,8 +43,9 @@ pub fn http_client(cfg: &GatewayConfig) -> Result<reqwest::Client> {
         .build()?)
 }
 
-/// Gateway router: `/healthz` exempt from limits (liveness probe), everything else under
-/// the in-flight request limit (SEC-05).
+/// Gateway router: `/healthz` (liveness) and `/ready` (readiness, answered from memory) exempt
+/// from limits, so that the host's probes are answered while requests fill the in-flight
+/// request limit (SEC-05); everything else under that limit.
 pub fn router<T, I, P, J>(app: Arc<App<T, I, P, J>>) -> axum::Router
 where
     T: TenantResolver + 'static,
@@ -53,6 +54,7 @@ where
     J: JoshRuntime + 'static,
 {
     let max = app.gw.cfg.limits.max_connections;
+    let probes = app.clone();
     let limited = axum::Router::new()
         .fallback(
             |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, J>>>,
@@ -73,6 +75,13 @@ where
                     ],
                     "ok\n",
                 )
+            }),
+        )
+        .route(
+            "/ready",
+            axum::routing::any(move || {
+                let app = probes.clone();
+                async move { app.ready().await }
             }),
         )
         .merge(limited)
@@ -177,6 +186,44 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A push cannot pass for Git's pre-flight request (`Content-Length: 4`, admitted without
+    /// a push permit): with `Transfer-Encoding: chunked` too, the server either refuses the
+    /// request or drops the declared length before the handler sees it (#81).
+    #[tokio::test]
+    async fn chunked_body_never_keeps_a_declared_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(|req: axum::extract::Request| async move {
+                let declared = req
+                    .headers()
+                    .get(axum::http::header::CONTENT_LENGTH)
+                    .cloned();
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                format!("declared={declared:?} read={}", body.len())
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\na\r\n0000000000\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        let status = out.split(' ').nth(1).unwrap_or("");
+        assert!(
+            status == "400" || (status == "200" && out.contains("declared=None read=10")),
+            "{out}"
+        );
+    }
 
     #[tokio::test]
     async fn drain_waits_for_requests_in_flight() {

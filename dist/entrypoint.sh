@@ -22,6 +22,47 @@ umask 077
 
 log() { printf 'entrypoint: %s\n' "$*" >&2; }
 
+# Stop signals are handled from the start (this script is PID 1 in all-in-one mode: a signal
+# without a handler would be ignored). Before the children exist, a signal stops what was
+# started and exits 0; afterwards, it starts the drain below (#84).
+josh_pid=''
+gw_pid=''
+signalled=0
+# Shutdown order (#84): the gateway first (INT: it refuses new connections and lets requests in
+# flight finish, for at most GITACL_DRAIN_SECS, default 30 s), josh-proxy only once the gateway
+# has exited, since the requests being drained still read from it. The host's delay between
+# the stop signal and a forced kill must be at least GITACL_DRAIN_SECS plus a few seconds.
+stop_gateway() { [ -z "$gw_pid" ] || kill -INT "$gw_pid" 2>/dev/null || true; }
+# Waits for a child even when a signal interrupts `wait` (a trap returns from it early; the
+# child is reaped only by the `wait` that returns its status), and sets `status` to its exit code.
+wait_exit() {
+  status=0
+  while kill -0 "$1" 2>/dev/null; do
+    if wait "$1" 2>/dev/null; then status=0; else status=$?; fi
+  done
+}
+# josh-proxy gets TERM, then KILL if it is still running 5 s later.
+stop_josh() {
+  [ -n "$josh_pid" ] || return 0
+  kill -TERM "$josh_pid" 2>/dev/null || return 0
+  ( sleep 5; kill -KILL "$josh_pid" 2>/dev/null && log "josh-proxy ignored TERM: killed" ) &
+  watchdog=$!
+  wait_exit "$josh_pid"
+  kill "$watchdog" 2>/dev/null || true
+}
+# shellcheck disable=SC2329 # invoked by the trap below
+on_signal() {
+  signalled=1
+  if [ -n "$gw_pid" ]; then
+    stop_gateway
+  else
+    log "shutdown requested during startup"
+    stop_josh
+    exit 0
+  fi
+}
+trap on_signal TERM INT
+
 # Git hardening, always exported: forbids fetching unadvertised objects by SHA (otherwise a
 # client could read hidden files), disables HTTP redirects, disables file:// and ext::
 # protocols (SEC-21).
@@ -116,21 +157,6 @@ export GITACL_JOSH_DIR="$josh_dir"
 gw_pid=$!
 log "git-acl-gateway started (pid $gw_pid, listening on $listen)"
 
-# Shutdown order (#84): the gateway first (INT: it refuses new connections and lets requests in
-# flight finish, for at most GITACL_DRAIN_SECS, default 30 s), josh-proxy only once the gateway
-# has exited, since the requests being drained still read from it. The host's delay between
-# the stop signal and a forced kill must be at least GITACL_DRAIN_SECS plus a few seconds.
-stop_gateway() { kill -INT "$gw_pid" 2>/dev/null || true; }
-stop_josh() { kill -TERM "$josh_pid" 2>/dev/null || true; }
-# Waits for a child even when a signal interrupts `wait` (a trap returns from it early).
-wait_exit() {
-  while kill -0 "$1" 2>/dev/null; do
-    wait "$1" 2>/dev/null || true
-  done
-}
-signalled=0
-trap 'signalled=1; stop_gateway' TERM INT
-
 # Supervision without `wait -n` (absent in POSIX sh): short interruptible sleep.
 while [ "$signalled" = 0 ] && kill -0 "$josh_pid" 2>/dev/null && kill -0 "$gw_pid" 2>/dev/null; do
   sleep 1 &
@@ -140,9 +166,11 @@ done
 if [ "$signalled" = 1 ]; then
   log "shutdown requested: draining the gateway, then stopping josh-proxy"
   wait_exit "$gw_pid"
+  gw_status=$status
   stop_josh
-  wait_exit "$josh_pid"
-  exit 0
+  # Exit code of the gateway: 0 only if it drained and exited cleanly.
+  [ "$gw_status" = 0 ] || log "git-acl-gateway exited with code $gw_status during shutdown"
+  exit "$gw_status"
 fi
 
 # One process exited on its own: abnormal (even with code 0), stop the other one and exit
@@ -154,12 +182,11 @@ else
   first=git-acl-gateway
   first_pid=$gw_pid
 fi
-rc=0
-wait "$first_pid" 2>/dev/null || rc=$?
+wait_exit "$first_pid"
+rc=$status
 log "$first exited (code $rc); stopping the other process"
 stop_gateway
 wait_exit "$gw_pid"
 stop_josh
-wait_exit "$josh_pid"
 [ "$rc" = 0 ] && rc=1
 exit "$rc"

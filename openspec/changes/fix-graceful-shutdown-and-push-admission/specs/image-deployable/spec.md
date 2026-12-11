@@ -1,7 +1,22 @@
+## MODIFIED Requirements
+
+### Requirement: Readiness check endpoint
+`GET /ready` SHALL answer HTTP 200 only if: josh-proxy answers locally with the three hardened settings, with `oidc`, the issuer's discovery and keys are loaded, and the upstream repository answers with the upstream token and contains `main`. Otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets. With a fixed repository, these checks MAY date from the last successful one, for at most 60 s (requirement "Readiness answered from memory"); without a fixed repository (multi-tenant), every answer comes from a check made for it.
+
+#### Scenario: upstream token revoked
+- **GIVEN** the upstream token has been revoked on GitHub
+- **WHEN** the platform calls `/ready`
+- **THEN** the response is HTTP 503 with an empty body, and the log says `dépôt amont : refusé (401)` ("upstream repository: refused (401)")
+
+#### Scenario: instance ready
+- **WHEN** all the checks succeed
+- **THEN** `/ready` answers HTTP 200 without details, and the log says `josh-proxy r26.08.28`, with `oidc` the issuer, and `dépôt amont : ok` ("upstream repository: ok")
+- **AND** with `dev`, the startup log also contains a JSON line that carries `fournisseur` set to `dev` and the full warning of the `dev` provider (`identite` capability)
+
 ## ADDED Requirements
 
 ### Requirement: Readiness answered from memory
-The checks of `GET /ready` that need the network SHALL run in a single background refresh, started when the last one is older than 5 s, failed, or checked another tip than the one requests see. A probe MUST NOT wait for it more than 0.4 s when a successful tip read less than 60 s old is known, 5 s otherwise. `/ready` MUST answer 503 when the last refresh failed, when no successful tip read is less than 60 s old, or when the rules at the tip seen by requests are invalid.
+With a fixed repository, the checks of `GET /ready` that need the network SHALL run in a single background refresh, started when the last one is older than 5 s, failed, or checked another tip than the one requests see. A probe MUST NOT wait for it more than 0.4 s when a successful tip read less than 60 s old is known, 5 s otherwise. `/ready` MUST answer 503 when the last refresh failed, when no successful tip read is less than 60 s old, or when the rules at the tip seen by requests are invalid.
 
 #### Scenario: readiness while every push permit is taken (D1)
 - **GIVEN** a ready instance whose only push permit is held by a push whose upstream write takes 30 s, and josh-proxy slowed down by reads
@@ -17,6 +32,14 @@ The checks of `GET /ready` that need the network SHALL run in a single backgroun
 - **GIVEN** the SaaS image, without a fixed repository, answering `/ready` HTTP 200
 - **WHEN** the control plane stops and `/ready` is called once
 - **THEN** the call waits for a refresh (a success is never reused without a fixed repository) and answers HTTP 503
+
+### Requirement: Readiness refresh time limit
+A background refresh of `/ready` MUST end within 30 s: past that delay it SHALL be cancelled and recorded as failed, and the next probe starts a new one.
+
+#### Scenario: hung check
+- **GIVEN** a refresh whose network call never answers
+- **WHEN** 30 s have passed
+- **THEN** `/ready` answers HTTP 503 and the next probe starts a new refresh
 
 ### Requirement: Graceful shutdown
 On SIGTERM or SIGINT, the instance MUST refuse new connections at once and SHALL let the requests in flight finish for at most `GITACL_DRAIN_SECS` seconds (default 30, from 1 to 3600; any other value stops the startup), then exit with code 0. In the all-in-one image, josh-proxy MUST be stopped only after the gateway has exited.

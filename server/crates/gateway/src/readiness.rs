@@ -37,6 +37,9 @@ pub const READY_MAX_AGE: Duration = Duration::from_secs(60);
 pub const READY_WAIT: Duration = Duration::from_millis(400);
 /// Longest wait for a refresh in flight when no success is known.
 pub const READY_WAIT_UNKNOWN: Duration = Duration::from_secs(5);
+/// Longest duration of one refresh: past it, the refresh is cancelled and recorded as failed,
+/// so that a hung network call cannot leave it running forever.
+pub const READY_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Outcome of one refresh.
 #[derive(Clone, Debug)]
@@ -183,11 +186,73 @@ impl Readiness {
         self.running.store(false, Ordering::SeqCst);
         self.done.notify_waiters();
     }
+
+    /// Runs one refresh started by [`Readiness::try_start`], in its own task (a panic only
+    /// abandons it) and for at most `limit` (then cancelled and recorded as failed).
+    pub async fn refresh<F>(&self, probe: F, limit: Duration)
+    where
+        F: std::future::Future<Output = Probe> + Send + 'static,
+    {
+        let task = tokio::spawn(probe);
+        let abort = task.abort_handle();
+        match tokio::time::timeout(limit, task).await {
+            Ok(Ok(p)) => self.finish(p),
+            Ok(Err(_)) => self.abandon(),
+            Err(_) => {
+                abort.abort();
+                tracing::warn!("/ready: background check timed out");
+                self.finish(Probe {
+                    at: Instant::now(),
+                    tip: None,
+                    outcome: Err("readiness check timed out"),
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hung_refresh_is_recorded_as_failed_and_can_restart() {
+        let r = Readiness::default();
+        assert!(r.try_start());
+        r.refresh(std::future::pending(), Duration::from_millis(50))
+            .await;
+        let last = r.last().unwrap();
+        assert_eq!(last.outcome, Err("readiness check timed out"));
+        assert_eq!(
+            answer(Some(&last), Tip::Same, None, Instant::now()),
+            Err("readiness check timed out")
+        );
+        // No longer marked running: the next probe starts a new refresh.
+        assert!(r.try_start());
+        let at = Instant::now();
+        r.refresh(
+            async move {
+                Probe {
+                    at,
+                    tip: Some((key(), "h1".into())),
+                    outcome: Ok(()),
+                }
+            },
+            READY_REFRESH_TIMEOUT,
+        )
+        .await;
+        assert_eq!(r.last().unwrap().outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn panicking_refresh_is_abandoned() {
+        let r = Readiness::default();
+        assert!(r.try_start());
+        r.refresh(async { panic!("probe") }, READY_REFRESH_TIMEOUT)
+            .await;
+        assert!(r.last().is_none());
+        assert!(r.try_start());
+    }
 
     fn key() -> RepoKey {
         gitacl_core::TenantContext {
