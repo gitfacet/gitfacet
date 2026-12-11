@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # CI/CD & dist/ packaging regression checks:
-# 1. Shell syntax + shellcheck on dist/entrypoint.sh and dist/assemble.sh.
+# 1. Shell syntax + shellcheck on dist/entrypoint.sh and dist/assemble.sh; every pin of
+#    dist/versions.env is the default ARG of dist/Dockerfile and dist/Dockerfile.saas.
 # 2. GitHub Actions workflow YAML invariants (docs/security/remediation-plan.md, A4 and § 9):
 #    - every `uses:` is pinned to a 40-character commit SHA
 #    - no `npm install -g` without an exact version
@@ -40,6 +41,18 @@ sh -n dist/entrypoint.sh dist/assemble.sh
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
 fi
+
+echo "=== 1b. Pinned versions: dist/versions.env = default ARGs of both Dockerfiles ==="
+python3 - <<'PY'
+import pathlib, re
+pins = dict(l.split("=", 1) for l in pathlib.Path("dist/versions.env").read_text().splitlines()
+            if l.strip() and not l.lstrip().startswith("#"))
+for f in ("dist/Dockerfile", "dist/Dockerfile.saas"):
+    args = dict(re.findall(r"^ARG ([A-Z_]+)=(\S*)$", pathlib.Path(f).read_text(), re.M))
+    for k, v in pins.items():
+        assert args.get(k) == v, f"{f}: ARG {k}={args.get(k)} but dist/versions.env has {v}"
+print("versions OK:", ", ".join(sorted(pins)))
+PY
 
 echo "=== 2. GitHub Actions workflow invariants ==="
 if command -v actionlint >/dev/null 2>&1; then
