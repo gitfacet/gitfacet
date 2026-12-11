@@ -444,6 +444,40 @@ printf '<html>' >"$work/compare.json"
 check "assert-main-head.sh: malformed answer refused" test "$(head_check)" = 1
 head_api_error_visible() { [[ $(head_check fail) == 1 ]] && grep -Fq 'fake API failure (HTTP 502)' "$work/head.err"; }
 check "assert-main-head.sh: API error refused, gh's error message kept" head_api_error_visible
+# Production only promotes the images staging runs (assert-staging-runs.sh, fake tofu answering
+# the staging output deployed_images).
+cat >"$fake_bin/tofu" <<'FAKETOFU'
+#!/usr/bin/env bash
+if [[ ${FAKE_TOFU_FAIL:-0} == 1 ]]; then echo "Error: fake state backend unreachable" >&2; exit 1; fi
+[[ $* == *"output -json deployed_images"* ]] || { echo "fake tofu: unexpected call: $*" >&2; exit 1; }
+cat "${FAKE_TOFU_IMAGES:?}"
+FAKETOFU
+chmod +x "$fake_bin/tofu"
+img_gw_new=ghcr.io/gitfacet/gitfacet-gateway-saas@sha256:$(printf '1%.0s' {1..64})
+img_gw_old=ghcr.io/gitfacet/gitfacet-gateway-saas@sha256:$(printf '2%.0s' {1..64})
+img_web_new=ghcr.io/gitfacet/gitfacet-web@sha256:$(printf '3%.0s' {1..64})
+img_web_old=ghcr.io/gitfacet/gitfacet-web@sha256:$(printf '4%.0s' {1..64})
+staging_check() { # <staging state answer (JSON) or "fail">: exit code of assert-staging-runs.sh for the new images
+  local rc=0 fail=0
+  if [[ $1 == fail ]]; then fail=1; else printf '%s' "$1" >"$work/staging-images.json"; fi
+  TOFU=$fake_bin/tofu FAKE_TOFU_FAIL=$fail FAKE_TOFU_IMAGES=$work/staging-images.json \
+    bash "$root/infra/scripts/assert-staging-runs.sh" "$img_gw_new" "$img_web_new" >/dev/null 2>"$work/staging.err" || rc=$?
+  echo "$rc"
+}
+check "assert-staging-runs.sh: staging runs the images this run deployed (normal case) accepted" \
+  test "$(staging_check "{\"gateway\":\"$img_gw_new\",\"web\":\"$img_web_new\"}")" = 0
+check "assert-staging-runs.sh: after rollback-staging (previous images restored) refused" \
+  test "$(staging_check "{\"gateway\":\"$img_gw_old\",\"web\":\"$img_web_old\"}")" = 1
+check "assert-staging-runs.sh: only the gateway rolled back refused" \
+  test "$(staging_check "{\"gateway\":\"$img_gw_old\",\"web\":\"$img_web_new\"}")" = 1
+check "assert-staging-runs.sh: only the web app rolled back refused" \
+  test "$(staging_check "{\"gateway\":\"$img_gw_new\",\"web\":\"$img_web_old\"}")" = 1
+check "assert-staging-runs.sh: no images recorded in staging refused" test "$(staging_check '{}')" = 1
+check "assert-staging-runs.sh: malformed state answer refused" test "$(staging_check '<html>')" = 1
+staging_error_visible() { [[ $(staging_check fail) == 1 ]] && grep -Fq 'fake state backend unreachable' "$work/staging.err"; }
+check "assert-staging-runs.sh: unreadable staging state refused, tofu's error kept" staging_error_visible
+check "assert-staging-runs.sh: empty image argument refused" \
+  test "$(bash "$root/infra/scripts/assert-staging-runs.sh" "" "$img_web_new" >/dev/null 2>&1; echo $?)" = 64
 workflows_pinned() {
   local f
   for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml"; do
@@ -725,6 +759,18 @@ head_i = next((i for i, t in enumerate(prod_text) if "assert-main-head.sh" in t)
 first_work = next((i for i, t in enumerate(prod_text) if "actions/checkout@" not in t and "assert-main-head.sh" not in t), -1)
 if not (0 <= head_i < first_work):
     failures.append("deploy-production: assert-main-head.sh must run before anything is built or published")
+staged_i = next((i for i, t in enumerate(prod_text) if "assert-staging-runs.sh" in t), -1)
+work_i = [i for i, t in enumerate(prod_text) if "docker/build-push-action@" in t or "tofu -chdir=infra/envs/prod apply" in t]
+if not (0 <= staged_i and work_i and staged_i < min(work_i)):
+    failures.append("deploy-production: assert-staging-runs.sh must run before the production image is built and before any prod apply")
+staged_env = (prod_steps[staged_i].get("env", {}) if staged_i >= 0 else {})
+if staged_env.get("STAGED_GW") != "${{ needs.deploy-staging.outputs.gateway_image }}" or \
+   staged_env.get("STAGED_WEB") != "${{ needs.deploy-staging.outputs.web_image }}":
+    failures.append("deploy-production: assert-staging-runs.sh must compare deploy-staging's gateway_image and web_image outputs")
+if jobs["deploy-staging"].get("outputs", {}).get("web_image") != "${{ steps.images.outputs.web_image }}":
+    failures.append("deploy-staging: output web_image missing")
+if "assert-staging-runs.sh" in "\n".join(s.get("run", "") for s in jobs["rollback-production"]["steps"]):
+    failures.append("rollback-production: must not depend on staging (a production rollback restores production's own previous images)")
 if not any("clerk-dns-records-check.sh" in t for t in prod_text[:next((i for i, t in enumerate(prod_text) if "-target=module.dns_clerk" in t), 0)]):
     failures.append("deploy-production: CLERK_DNS_RECORDS check missing before the targeted apply")
 e2e_flag = [jobs[j].get("env", {}).get("TF_VAR_e2e_tenants_enabled") for j in ("deploy-staging", "rollback-staging")]
