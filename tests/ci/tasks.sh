@@ -28,7 +28,7 @@ e2e-security e2e-load image-scan public-export public-sync workflow-lint web idp
 # installs the rest itself (Node, Rust, cargo tools, Trivy, actionlint, zizmor, buildx); `prereqs`
 # fails the job at its start, naming what is missing, on a machine without them.
 PREREQS="bash git docker curl python3 perl openssl jq tar gzip pgrep bc sha256sum base64 nc timeout
-shellcheck awk sed find pipx sudo"
+shellcheck awk sed find pipx sudo flock"
 
 # Tasks that call an outside service (an automated reviewer, for instance) rather than check the
 # code: never cached (`"cache": false` in turbo.json, nothing else may set it). Empty for now; see
@@ -67,33 +67,36 @@ locked() {
 #   3 SaaS image (multi-tenant)                      4 clippy and test builds
 #   5 public export (image, Rust checks)             6 web build
 compute() {
-  local prio=$1 q="$OUT/compute-queue" me first holder rc=0
+  local prio=$1 q="$OUT/compute-queue" me first
   shift
   mkdir -p "$q"
-  local t0 t1 t2
+  local t0
   t0=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
   me="$prio-$t0-$$-$RANDOM"
   : >"$q/$me"
+  # Order: wait until this entry is the first of the queue. Entries of a task that died (cancelled
+  # run, local interrupt) are dropped.
   while :; do
-    first=$(find "$q" -type f -exec basename {} \; | sort | head -n 1)
-    # Entries and lock of a task that died (cancelled run, local interrupt) are dropped.
-    if [ "$first" != "$me" ] && ! kill -0 "$(printf '%s' "$first" | cut -d- -f3)" 2>/dev/null; then
+    first=$(find "$q" -type f -exec basename {} \; 2>/dev/null | sort | head -n 1)
+    [ "$first" = "$me" ] && break
+    if ! kill -0 "$(printf '%s' "$first" | cut -d- -f3)" 2>/dev/null; then
       rm -f "$q/$first"
       continue
     fi
-    holder=$(cat "$OUT/locks/compute.d/pid" 2>/dev/null || true)
-    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-      rm -rf "$OUT/locks/compute.d"
-    fi
-    if [ "$first" = "$me" ] && mkdir "$OUT/locks/compute.d" 2>/dev/null; then break; fi
     sleep 1
   done
-  echo $$ >"$OUT/locks/compute.d/pid"
-  rm -f "$q/$me"
+  # Mutual exclusion: the shared lock (flock, released by the kernel if its holder dies). The entry
+  # leaves the queue once the lock is held, so the next one waits for the lock in turn.
+  locked compute compute_run "$prio" "$t0" "$q/$me" "$@"
+}
+# compute_run <priority> <queued at> <queue entry> <command...>: compute's step, under the lock.
+compute_run() {
+  local prio=$1 t0=$2 entry=$3 rc=0 t1 t2
+  shift 3
+  rm -f "$entry"
   t1=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
   echo "compute[$prio] start: $*"
   "$@" || rc=$?
-  rm -rf "$OUT/locks/compute.d"
   t2=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
   printf '%s\t%.0f\t%.0f\t%s\t%s\n' "$prio" "$(perl -e "print $t1 - $t0")" "$(perl -e "print $t2 - $t1")" "$rc" "$*" >>"$OUT/compute.tsv"
   echo "compute[$prio] done ($rc) in $(perl -e "printf '%.0f', $t2 - $t1") s: $*"
