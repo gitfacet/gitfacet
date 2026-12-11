@@ -33,7 +33,10 @@ Starts four HTTP servers on free ports on 127.0.0.1:
   app_without_instances drops "instances" from an application read.
 - Clerk Backend API GET /v1/domains, answered for the instance of the secret key in the bearer:
   a key of <dir>/platform.json, or one mapped to a front-end URL in <dir>/clerk_backend_keys.json
-  ({"<secret key>": "https://<front-end host>"}); any other key gets 401. The key is never logged.
+  ({"<secret key>": "https://<front-end host>"}, or {"<secret key>": {"frontend_api_url": …,
+  "is_satellite": <any JSON>}} to send an odd is_satellite); any other key gets 401. The key is
+  never logged. The flag backend_503 (in platform_flags.json) answers that many requests with 503
+  first.
 - Egress sink: a proxy for HTTPS_PROXY/HTTP_PROXY that records and refuses every request, so a
   test can prove that no call left for a real service (GoDaddy, Railway…).
 
@@ -783,12 +786,22 @@ class Clerk(Base):
             return None
         if method == "GET" and path == "/v1/domains":
             with LOCK:
+                flags = platform_load("platform_flags.json", {})
+                if flags.get("backend_503", 0) > 0:
+                    flags["backend_503"] -= 1
+                    with open(platform_file("platform_flags.json"), "w", encoding="utf-8") as f:
+                        json.dump(flags, f)
+                    return self.reply(503, {"errors": [{"code": "unavailable", "message": "try again"}]})
                 url = backend_frontend_url(self.headers.get("Authorization", "")[len("Bearer "):])
             if url is None:
                 return self.reply(401, {"errors": [{"code": "authentication_invalid", "message": "invalid secret key"}]})
+            satellite = False
+            if isinstance(url, dict):
+                satellite = url.get("is_satellite", False)
+                url = url["frontend_api_url"]
             host = url.split("://", 1)[1]
             return self.reply(200, {"data": [{"object": "domain", "id": "dmn_backend", "name": host.removeprefix("clerk."),
-                                               "is_satellite": False, "frontend_api_url": url}], "total_count": 1})
+                                               "is_satellite": satellite, "frontend_api_url": url}], "total_count": 1})
         m = re.match(r"^/v1/oauth_applications/([^/]+)$", path)
         with LOCK:
             if m:

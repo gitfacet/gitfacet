@@ -33,6 +33,8 @@
 #      instance would otherwise let OpenTofu's Clerk provider change that other instance).
 # Never prints a secret value. Exit 0 when consistent, 1 otherwise (every problem listed), 64 on
 # bad usage.
+# Tracing off: under `bash -x`, the line writing the secret key's header would print it.
+{ set +x; } 2>/dev/null
 set -euo pipefail
 case ${1:-} in
   staging) default_issuer=https://clerk.staging.gitfacet.com ;;
@@ -120,12 +122,16 @@ if ((${#problems[@]} == 0)); then
       umask 077
       printf 'Authorization: Bearer %s\n' "$CLERK_SECRET_KEY" >"$tmp/auth"
     )
-    code=$(curl -sS --max-time 20 --proto '=https,http' -o "$tmp/body" -w '%{http_code}' -H @"$tmp/auth" \
-      -H 'Accept: application/json' "$api/v1/domains" 2>/dev/null) || code=000
+    # Transient answers only (timeout, 408, 429, 5xx) are retried, by curl; a 401 or 403 is final.
+    code=$(curl -sS --max-time 20 --retry 3 --retry-max-time 60 --proto '=https,http' -o "$tmp/body" \
+      -w '%{http_code}' -H @"$tmp/auth" -H 'Accept: application/json' "$api/v1/domains" 2>/dev/null) || code=000
     if [[ $code != 200 ]]; then
       problem "Clerk's Backend API did not accept CLERK_SECRET_KEY (GET $api/v1/domains: HTTP $code; value not shown), so it cannot be shown to belong to https://$issuer_host. Expected the secret key of that instance."
+    elif ! jq -e '(.data | type == "array") and all(.data[]; (.is_satellite | type) == "boolean")' "$tmp/body" >/dev/null 2>&1; then
+      # Fail closed: a satellite written as "true" (or missing) must not count as the primary domain.
+      problem "Clerk's Backend API answer (GET $api/v1/domains) has no domain list with a boolean is_satellite, so CLERK_SECRET_KEY cannot be shown to belong to https://$issuer_host."
     else
-      fapi=$(jq -r '[.data[]? | select(.is_satellite != true) | .frontend_api_url // empty | sub("/+$"; "")] | unique | join(" ")' "$tmp/body" 2>/dev/null) || fapi=''
+      fapi=$(jq -r '[.data[] | select(.is_satellite == false) | .frontend_api_url // empty | sub("/+$"; "")] | unique | join(" ")' "$tmp/body" 2>/dev/null) || fapi=''
       if [[ $fapi != "https://$issuer_host" ]]; then
         problem "CLERK_SECRET_KEY (value not shown) belongs to the Clerk instance '${fapi:-<no primary domain in the answer>}', but OIDC_ISSUER is https://$issuer_host: the secret key of another instance would let OpenTofu's Clerk provider change that instance."
       fi

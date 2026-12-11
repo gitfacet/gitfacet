@@ -219,12 +219,13 @@ jobs:
       ((github.event_name == 'workflow_run' && needs.build.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
     runs-on: ubuntu-latest
-    # Worst case of a successful run, about 90 minutes: setup (~5), state lock wait before the
-    # Clerk targeted apply (10), issuer wait (15), untaint of up to two tainted services (10 lock
-    # wait each), lock wait before the full apply (10), up to 15 minutes each for web and the
-    # gateway to become healthy (30), deployment check (~2). A timeout in the middle of
-    # `tofu apply` would leave the state behind reality.
-    timeout-minutes: 90
+    # Worst case of a successful run, about 100 minutes: setup (~5), state database wait of
+    # create-tfstate-db.sh (5), two `tofu init` (~2), state lock wait before the Clerk targeted
+    # apply (10) and that apply (~2), issuer wait (15), untaint of up to two tainted services (10
+    # lock wait each), lock wait before the full apply (10) and its refresh (~3), up to 15 minutes
+    # each for web and the gateway to become healthy (30), deployment check (~2). 120 leaves room:
+    # a timeout in the middle of `tofu apply` would leave the state behind reality.
+    timeout-minutes: 120
     environment: staging
     outputs:
       gateway_image: ${{ steps.images.outputs.gateway_image }}
@@ -520,9 +521,9 @@ jobs:
       needs.e2e-staging.result == 'success' &&
       vars.PROD_INFRA_ENABLED == 'true'
     runs-on: ubuntu-latest
-    # Same waits as deploy-staging (about 90 minutes at worst), plus the production web image
-    # build: this limit only bites when several lock waits reach their 10 minutes in one run.
-    timeout-minutes: 90
+    # Same waits as deploy-staging (about 100 minutes at worst), plus the production web image
+    # build (~10): 120.
+    timeout-minutes: 120
     environment: production
     permissions:
       contents: read

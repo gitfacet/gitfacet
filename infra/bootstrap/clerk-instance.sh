@@ -33,8 +33,15 @@
 #                           so any other value would receive its session token. A loopback
 #                           http://127.0.0.1:<port> or http://localhost:<port> is accepted only
 #                           with CLERK_INSTANCE_TEST_MOCK=1, which the dry run sets for its mock.
-# Other inputs: CLERK_INSTANCES_FILE (declaration, default next to this script), GH_REPOSITORY
-# (default gitfacet/gitfacet), the logged-in `gh` command-line tool. Exit 64 on bad usage.
+#   CLERK_OAUTH_BASE_URL, CLERK_OAUTH_CLIENT_ID, CLERK_BACKEND_API_URL, CLERK_DASHBOARD_URL and
+#   CLERK_CONFIG_DIR must be unset: the `clerk` tool reads them too (it sends its refresh token to
+#   <CLERK_OAUTH_BASE_URL>/oauth/token), so any of them could redirect its credentials.
+# GitHub: the target repository comes from the declaration ("repository") and is passed to every
+# `gh` call; GH_HOST must be unset, and GH_REPO / GH_REPOSITORY, when set, must name that same
+# repository. Other inputs: CLERK_INSTANCES_FILE (declaration, default next to this script), the
+# logged-in `gh` command-line tool. Exit 64 on bad usage.
+# Tracing off: under `bash -x`, every line handling a secret key would print it.
+{ set +x; } 2>/dev/null
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -51,7 +58,6 @@ if (($# == 3)); then
 fi
 
 decl_file=${CLERK_INSTANCES_FILE:-$here/clerk-instances.json}
-repo=${GH_REPOSITORY:-gitfacet/gitfacet}
 api_base=${CLERK_PLATFORM_API_URL:-https://api.clerk.com}
 api_base=${api_base%/}
 
@@ -74,6 +80,11 @@ if [[ $api_base != https://api.clerk.com ]]; then
     die "CLERK_PLATFORM_API_URL is set to '$api_base': only https://api.clerk.com is accepted (a loopback mock only with CLERK_INSTANCE_TEST_MOCK=1). Unset it (unset CLERK_PLATFORM_API_URL), then re-run"
   fi
 fi
+# The `clerk` tool (4.7.0) also reads these: each one could send its session or refresh token, or
+# read its credentials, somewhere else. The dry run needs none of them, so no test exception.
+for v in CLERK_OAUTH_BASE_URL CLERK_OAUTH_CLIENT_ID CLERK_BACKEND_API_URL CLERK_DASHBOARD_URL CLERK_CONFIG_DIR; do
+  [[ -z ${!v+set} ]] || die "$v is set: the clerk command-line tool would use it for its credentials. Unset it (unset $v), then re-run"
+done
 
 tmp=$(mktemp -d)
 chmod 700 "$tmp"
@@ -84,6 +95,13 @@ trap 'rm -rf "$tmp"' EXIT
 entry=$(jq -c --arg e "$env_name" '.environments[$e] // empty' "$decl_file")
 [[ -n $entry ]] || die "no environment \"$env_name\" in $decl_file (declared: $(jq -r '.environments | keys | join(", ")' "$decl_file"))"
 [[ $(jq -r '.enabled != false' <<<"$entry") == true ]] || die "environment \"$env_name\" is declared with \"enabled\": false in $decl_file; set it to true (or remove the field) to manage it"
+repo=$(jq -r '.repository // empty' "$decl_file")
+[[ $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "$decl_file has no valid \"repository\" (owner/name) to publish to"
+# gh would otherwise let the environment choose the host or the repository the secrets go to.
+[[ -z ${GH_HOST+set} ]] || die "GH_HOST is set: the secrets would go to that host. Unset it (unset GH_HOST), then re-run"
+for v in GH_REPO GH_REPOSITORY; do
+  [[ -z ${!v:-} || ${!v} == "$repo" ]] || die "$v names ${!v}, but $decl_file publishes to $repo. Unset it (unset $v), then re-run"
+done
 app_name=$(jq -r '.application // empty' <<<"$entry")
 domain=$(jq -r '.domain // empty' <<<"$entry")
 instance_type=$(jq -r '.instance // empty' <<<"$entry")
@@ -122,6 +140,11 @@ fi
 status=''
 clerk_api() {
   local method=$1 path=$2 data=${3:-} f
+  # A server decodes %-escapes and resolves "..": either could make a path name another
+  # application than the one compared below. Refused before anything else.
+  if [[ $path == *%* || $path == *..* || $path =~ [[:space:][:cntrl:]] ]]; then
+    die "refusing to send $method: the path contains '%', '..', a space or a control character (${path%%\?*})"
+  fi
   # No request at all, keys or not, may name an application this project does not own.
   for f in "${forbidden_ids[@]}"; do
     [[ $path != *"$f"* ]] || die "refusing to send $method ${path%%\?*}: $f is not managed by this project"
@@ -158,6 +181,11 @@ expect() { # expect <allowed statuses…> -- <what>
 }
 
 # --- Clerk state -------------------------------------------------------------------------------
+# valid_id <prefix> <value> <what>: every identifier Clerk returns is checked before any use (in a
+# path or in a request body).
+valid_id() {
+  [[ $2 =~ ^${1}_[A-Za-z0-9]+$ ]] || die "Clerk returned an invalid $3 id ('${2:0:80}', expected $1_ and letters or digits); nothing more was sent"
+}
 # Lookup by name, without secret keys; only names and ids are kept.
 app_id=''
 lookup_app() {
@@ -173,7 +201,10 @@ lookup_app() {
   : >"$tmp/body"
   case $(jq length <<<"$matches") in
     0) app_id='' ;;
-    1) app_id=$(jq -r '.[0]' <<<"$matches") ;;
+    1)
+      app_id=$(jq -r '.[0]' <<<"$matches")
+      valid_id app "$app_id" application
+      ;;
     *) die "several Clerk applications are named \"$app_name\" ($(jq -r 'join(", ")' <<<"$matches")): rename or delete the extra ones in Clerk, then re-run" ;;
   esac
   local f
@@ -203,6 +234,8 @@ pick_instance() {
   inst_pk=$(jq -r --arg t "$instance_type" '[.instances[]? | select(.environment_type == $t)][0].publishable_key // empty' "$tmp/app.json")
   inst_sk=$(jq -r --arg t "$instance_type" '[.instances[]? | select(.environment_type == $t)][0].secret_key // empty' "$tmp/app.json")
   dev_inst_id=$(jq -r '[.instances[]? | select(.environment_type == "development")][0].instance_id // empty' "$tmp/app.json")
+  [[ -z $inst_id ]] || valid_id ins "$inst_id" instance
+  [[ -z $dev_inst_id ]] || valid_id ins "$dev_inst_id" "development instance"
 }
 
 # The primary domain of the declared instance → $tmp/domain.json; refuses anything ambiguous or
@@ -223,7 +256,8 @@ read_domain() {
   esac
   [[ $names == "$domain" ]] || die "the $instance_type instance of $app_name ($app_id) uses the domain $names, but $decl_file declares $domain. This script never changes a domain: fix the declaration, or change the domain in Clerk, then re-run"
   jq '.[0]' <<<"$primary" >"$tmp/domain.json"
-  dom_id=$(jq -r '.id' "$tmp/domain.json")
+  dom_id=$(jq -r '.id // empty' "$tmp/domain.json")
+  valid_id dmn "$dom_id" domain
 }
 
 # Front-end host encoded in a publishable key (pk_live_/pk_test_ + base64("<host>$")), or empty.
@@ -433,6 +467,7 @@ do_apply() {
     app_id=$(jq -r '.application_id // empty' "$tmp/body")
     : >"$tmp/body"
     [[ -n $app_id ]] || die "Clerk created \"$app_name\" but returned no application id; run check $env_name before anything else"
+    valid_id app "$app_id" application
     log "Clerk: application created ($app_id)"
     created=1
   else

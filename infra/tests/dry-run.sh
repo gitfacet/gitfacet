@@ -591,6 +591,38 @@ clerk_names_plan_env() {
     grep -Fq 'to the GitHub environment "staging-plan"' "$work/clerk.err"
 }
 check "assert-clerk-config.sh: failure names the GitHub environment given (staging-plan)" clerk_names_plan_env
+clerk_retry_transient() { # S1: two 503 answers, then 200: accepted, three requests
+  local n rc
+  n=$(ncalls)
+  echo '{"backend_503": 2}' >"$work/mock/platform_flags.json"
+  rc=$(clerk_cfg staging "$pk_stg" sk_live_MATCHING https://clerk.staging.gitfacet.com)
+  echo '{}' >"$work/mock/platform_flags.json"
+  [[ $rc == 0 && $(count_since "$n" '.path == "/v1/domains"') == 3 ]]
+}
+check "assert-clerk-config.sh: two transient 503 answers are retried, then the key is accepted" clerk_retry_transient
+clerk_no_retry_401() { # S1: a 401 is final: one request only
+  local n
+  n=$(ncalls)
+  [[ $(clerk_cfg staging "$pk_stg" sk_live_UNKNOWNKEY https://clerk.staging.gitfacet.com) == 1 &&
+    $(count_since "$n" '.path == "/v1/domains"') == 1 ]]
+}
+check "assert-clerk-config.sh: a 401 fails at once (not retried)" clerk_no_retry_401
+clerk_satellite_text() { # S6: "is_satellite": "true" (text, not a boolean) fails closed
+  local f=$work/mock/clerk_backend_keys.json
+  jq '.sk_live_SATELLITETEXT = {frontend_api_url: "https://clerk.staging.gitfacet.com", is_satellite: "true"}' "$f" >"$f.t" && mv "$f.t" "$f"
+  [[ $(clerk_cfg staging "$pk_stg" sk_live_SATELLITETEXT https://clerk.staging.gitfacet.com) == 1 ]] &&
+    grep -q 'has no domain list with a boolean is_satellite' "$work/clerk.err"
+}
+check "assert-clerk-config.sh: an is_satellite that is not a boolean fails closed" clerk_satellite_text
+clerk_xtrace_silent() { # S2: under bash -x, the secret key never reaches the output
+  local rc=0
+  backend_map sk_live_XTRACESECRET https://clerk.staging.gitfacet.com
+  env -i PATH="$PATH" NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY="$pk_stg" CLERK_SECRET_KEY=sk_live_XTRACESECRET \
+    OIDC_ISSUER=https://clerk.staging.gitfacet.com CLERK_BACKEND_API_URL="$CLERK_API_URL" CLERK_INSTANCE_TEST_MOCK=1 \
+    bash -x "$root/infra/scripts/assert-clerk-config.sh" staging >"$work/clerk-xtrace.out" 2>&1 || rc=$?
+  [[ $rc == 0 ]] && ! grep -q XTRACESECRET "$work/clerk-xtrace.out"
+}
+check "assert-clerk-config.sh: run under bash -x, prints no secret" clerk_xtrace_silent
 clerk_map=1
 workflows_pinned() {
   local f
@@ -877,8 +909,8 @@ targeted, waited, applied = index("-target=module.dns_clerk"), index("oidc-issue
 if not (0 <= checked < targeted < waited < applied):
     failures.append("deploy-staging: CLERK_DNS_RECORDS check, Clerk targeted apply, issuer wait, then full apply, in that order")
 for j in ("deploy-staging", "deploy-production"):
-    if int(jobs[j].get("timeout-minutes", 0)) < 90:
-        failures.append("%s: timeout-minutes below 90 (lock waits, 15-minute issuer wait, untaint, two 15-minute health checks)" % j)
+    if int(jobs[j].get("timeout-minutes", 0)) < 120:
+        failures.append("%s: timeout-minutes below 120 (lock waits, 15-minute issuer wait, untaint, two 15-minute health checks)" % j)
 prod_steps = jobs["deploy-production"]["steps"]
 prod_text = [s.get("name", "") + "\n" + s.get("run", "") + "\n" + str(s.get("uses", "")) for s in prod_steps]
 head_i = next((i for i, t in enumerate(prod_text) if "assert-main-head.sh" in t), -1)
@@ -1200,6 +1232,8 @@ cat >"$ci_bin/clerk" <<'FAKECLERK'
 # stdout, exit 1 on an HTTP error). FAKE_CLERK_LOGGED_OUT=1 behaves as a logged-out tool.
 import json, os, sys, urllib.request, urllib.error
 a = sys.argv[1:]
+if os.environ.get("FAKE_CLERK_CALLS"):
+    with open(os.environ["FAKE_CLERK_CALLS"], "a") as f: f.write(" ".join(a) + "\n")
 if os.environ.get("FAKE_CLERK_LOGGED_OUT") == "1":
     print("Error: not logged in. Run `clerk auth login`.", file=sys.stderr); sys.exit(1)
 if a[:3] != ["api", "--platform", "--include"] or os.environ.get("CLERK_MODE") != "agent":
@@ -1526,6 +1560,135 @@ actions_no_secret() {
 }
 check "under GITHUB_ACTIONS=true, apply prints no secret (no add-mask line) (rc=$ci_rc)" actions_no_secret
 
+# 18f6. Identifiers from Clerk (M1): an encoded or malformed id is refused before any use.
+encoded_id_refused() { # <application id as Clerk lists it for gitfacet-production>
+  local n
+  ci_seed "$(jq -cn --arg id "$1" '[{application_id: $id, name: "gitfacet-production", domains: [], instances: []}]')"
+  n=$(ncalls)
+  ci apply production
+  [[ $ci_rc == 1 ]] &&
+    [[ $(count_since "$n" '.service == "clerk-platform" and (.path | test("3NJw0mNu9OihSo1MJIaB"))') == 0 ]] &&
+    [[ $(count_since "$n" '.service == "clerk-platform" and (.query | test("include_secret_keys=true"))') == 0 ]] &&
+    [[ $(platform_writes_since "$n") == 0 && $(gh_writes) == 0 ]]
+}
+for bad_id in 'app%5F3NJw0mNu9OihSo1MJIaBcemUXBs' 'app_3NJw0mNu9OihSo1MJIaBcemUXB%73' 'x/..%2Fapp%5F3NJw0mNu9OihSo1MJIaBcemUXBs'; do
+  check "application id '$bad_id' from Clerk: refused, 0 requests naming it, 0 key reads, 0 writes" encoded_id_refused "$bad_id"
+done
+ci_seed
+platform_create '{"name":"gitfacet-production","domain":"gitfacet.com","environment_types":["development","production"]}'
+jq '(.apps[] | select(.name == "gitfacet-production") | .domains[0].id) = "dmn_abc?x=1"' "$pf" >"$pf.t" && mv "$pf.t" "$pf"
+n=$(ncalls)
+ci verify production
+check "malformed domain id from Clerk: refused before it is used in a path (rc=$ci_rc)" \
+  test "$ci_rc:$(count_since "$n" '.service == "clerk-platform" and (.path | test("/domains/"))'):$(platform_writes_since "$n")" = 1:0:0
+check "malformed domain id: the message names it" grep -q "invalid domain id ('dmn_abc?x=1'" "$ci_out"
+ci_seed
+platform_create '{"name":"gitfacet-production","domain":"gitfacet.com","environment_types":["development"]}'
+jq '(.apps[] | select(.name == "gitfacet-production") | .instances[0].instance_id) = "ins_dev\",\"x\":\"y"' "$pf" >"$pf.t" && mv "$pf.t" "$pf"
+n=$(ncalls)
+ci apply production
+check "malformed development instance id: refused before it goes into a request body (rc=$ci_rc)" \
+  test "$ci_rc:$(platform_writes_since "$n"):$(gh_writes)" = 1:0:0
+check "malformed development instance id: the message names it" grep -q 'invalid development instance id' "$ci_out"
+
+# 18f7. The request function alone (M1): a path with %, .., a space or a control character is never
+# sent, even when it does not spell a forbidden id.
+clerk_api_alone() { # <path>: runs only clerk_api of clerk-instance.sh, key mode, against the mock
+  bash -c '
+    set -euo pipefail
+    die() { echo "died: $*"; exit 1; }
+    tmp=$(mktemp -d)
+    trap "rm -rf \"$tmp\"" EXIT
+    mode=key api_base=$1 forbidden_ids=(app_3NJw0mNu9OihSo1MJIaBcemUXBs) verb=check env_name=production
+    printf "Authorization: Bearer ak_dryrun\n" >"$tmp/auth"
+    eval "$(sed -n "/^clerk_api() {/,/^}/p" "$2")"
+    clerk_api GET "$3"
+    echo "sent: $status"
+  ' _ "$CLERK_API_URL" "$ci_sh" "$1" 2>&1 || true
+}
+path_filter_refuses() {
+  local n p
+  n=$(ncalls)
+  for p in '/platform/applications/app%5F3NJw0mNu9OihSo1MJIaBcemUXBs?include_secret_keys=true' \
+    '/platform/applications/app_3NJw0mNu9OihSo1MJIaBcemUXB%73' '/platform/applications/x/..%2Fapp%5F3NJw0mNu9OihSo1MJIaBcemUXBs' \
+    '/platform/applications/x/../y' '/platform/applications/a b' $'/platform/applications/a\tb'; do
+    [[ $(clerk_api_alone "$p") == "died: refusing to send GET: the path contains"* ]] || return 1
+  done
+  [[ $(count_since "$n" '.service == "clerk-platform"') == 0 ]] &&
+    [[ $(clerk_api_alone /platform/applications/app_unknown1) == "sent: 404" ]] # positive control
+}
+check "request function: paths with %, .., a space or a tab refused with 0 requests; a plain path is sent" path_filter_refuses
+
+# 18f8. Variables the clerk tool reads (M2): each one set refuses the run before the tool runs.
+ci_env_refused() { # <VAR=value>
+  local n rc=0
+  n=$(ncalls)
+  : >"$work/fake-clerk-calls"
+  env -u CLERK_PLATFORM_API_KEY PATH="$ci_bin:$PATH" CLERK_PLATFORM_API_URL="$CLERK_API_URL" CLERK_INSTANCE_TEST_MOCK=1 \
+    FAKE_GH_STATE="$ci_state" FAKE_GH_LOG="$ci_log" FAKE_CLERK_CALLS="$work/fake-clerk-calls" "$1" \
+    bash "$ci_sh" check production >"$work/ci-env.out" 2>&1 || rc=$?
+  cat "$work/ci-env.out" >>"$ci_out"
+  [[ $rc == 1 && ! -s $work/fake-clerk-calls && $(count_since "$n" '.service == "clerk-platform"') == 0 ]] &&
+    grep -q "${1%%=*} is set" "$work/ci-env.out"
+}
+ci_seed
+for v in CLERK_OAUTH_BASE_URL=http://127.0.0.1:1 CLERK_OAUTH_CLIENT_ID=other-client CLERK_BACKEND_API_URL=https://evil.example \
+  CLERK_DASHBOARD_URL=https://evil.example CLERK_CONFIG_DIR=; do
+  check "$v set: refused, 0 requests, the clerk tool never invoked" ci_env_refused "$v"
+done
+ci_env_control() { # positive control: the same run without them invokes the tool
+  : >"$work/fake-clerk-calls"
+  FAKE_CLERK_CALLS="$work/fake-clerk-calls" ci check production
+  [[ $ci_rc == 2 && -s $work/fake-clerk-calls ]]
+}
+check "without those variables, the clerk tool is invoked (positive control)" ci_env_control
+
+# 18f9. GitHub target (S5): the repository of the declaration, never one chosen by the environment.
+gh_env_refused() { # <VAR=value>
+  local n
+  ci_log_reset
+  n=$(ncalls)
+  local name=${1%%=*} value=${1#*=}
+  ci_rc=0
+  env -u CLERK_PLATFORM_API_KEY PATH="$ci_bin:$PATH" CLERK_PLATFORM_API_URL="$CLERK_API_URL" CLERK_INSTANCE_TEST_MOCK=1 \
+    FAKE_GH_STATE="$ci_state" FAKE_GH_LOG="$ci_log" "$name=$value" bash "$ci_sh" apply production >"$work/ci-gh.out" 2>&1 || ci_rc=$?
+  cat "$work/ci-gh.out" >>"$ci_out"
+  [[ $ci_rc == 1 && ! -s $ci_log && $(count_since "$n" '.service == "clerk-platform"') == 0 ]] &&
+    grep -q "$name" "$work/ci-gh.out"
+}
+ci_seed
+for v in GH_HOST=github.com GH_REPO=someone/else GH_REPOSITORY=someone/else; do
+  check "$v: refused before any request, no gh call" gh_env_refused "$v"
+done
+ci_seed
+GH_REPOSITORY=gitfacet/gitfacet GH_REPO=gitfacet/gitfacet ci check production
+check "GH_REPO / GH_REPOSITORY naming the declared repository: accepted (rc=$ci_rc)" test "$ci_rc" = 2
+alt_decl=$work/clerk-instances-alt.json
+jq '.repository = "example/other"' "$root/infra/bootstrap/clerk-instances.json" >"$alt_decl"
+ci_seed
+CLERK_INSTANCES_FILE=$alt_decl ci apply production
+gh_repo_from_decl() {
+  [[ $ci_rc == 0 && -s $ci_log ]] && ! grep -v 'example/other' "$ci_log" | grep -q .
+}
+check "every gh call names the repository of the declaration (example/other here)" gh_repo_from_decl
+ci_seed
+jq '.repository = "not a repo"' "$root/infra/bootstrap/clerk-instances.json" >"$alt_decl"
+n=$(ncalls)
+CLERK_INSTANCES_FILE=$alt_decl ci check production
+check "a declaration without a valid repository: refused before any request (rc=$ci_rc)" \
+  test "$ci_rc:$(count_since "$n" '.service == "clerk-platform"'):$(wc -l <"$ci_log" | tr -d ' ')" = 1:0:0
+
+# 18f10. bash -x (S2): apply under tracing creates and publishes keys, and prints none of them.
+ci_seed
+ci_rc=0
+env -u CLERK_PLATFORM_API_KEY PATH="$ci_bin:$PATH" CLERK_PLATFORM_API_URL="$CLERK_API_URL" CLERK_INSTANCE_TEST_MOCK=1 \
+  FAKE_GH_STATE="$ci_state" FAKE_GH_LOG="$ci_log" bash -x "$ci_sh" apply production >"$work/ci-xtrace.out" 2>&1 || ci_rc=$?
+cat "$work/ci-xtrace.out" >>"$ci_out"
+xtrace_no_secret() {
+  [[ $ci_rc == 0 ]] && grep -q 'secret CLERK_SECRET_KEY set' "$work/ci-xtrace.out" && ! grep -q 'MOCKSECRET' "$work/ci-xtrace.out"
+}
+check "clerk-instance.sh apply under bash -x prints no secret (rc=$ci_rc)" xtrace_no_secret
+
 # 18g. Across every run above: no secret anywhere, forbidden applications never read, no delete.
 ci_log_reset
 no_secret_anywhere() { # positive control: the mock's secret keys do carry the marker
@@ -1537,6 +1700,10 @@ secrets_on_stdin() { # positive control: secrets were set; none on the command l
   grep -q '^secret set CLERK_SECRET_KEY' "$ci_log_all" && ! grep -E "^secret set .*(--body|sk_live|pk_live|sk_test|pk_test)" "$ci_log_all"
 }
 check "secrets reach gh on stdin only (never as an argument)" secrets_on_stdin
+gh_calls_name_repo() { # S5: every gh call of the section names a repository explicitly
+  [[ -s $ci_log_all ]] && ! grep -vE '(-R |repos/)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' "$ci_log_all" | grep -q .
+}
+check "every gh call names its repository (-R or repos/<owner>/<name>)" gh_calls_name_repo
 check "forbidden applications are never queried (no call names their ids)" \
   test "$(jq -s '[.[] | select(.service == "clerk-platform" and (.path | test("app_3NJw0mNu9OihSo1MJIaBcemUXBs|app_3NFd4BBoTh4eQpIo7ApSxCV6rk3")))] | length' "$calls")" = 0
 check "the application list is always read without secret keys" \

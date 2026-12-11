@@ -1,5 +1,6 @@
 {
-  "$comment": "Clerk applications owned by this project, one per environment. Read by infra/bootstrap/clerk-instance.sh and infra/tests/dry-run.sh. application: Clerk application name (unique in the Clerk workspace). domain: production domain (the issuer is https://clerk.<domain>), or null for a development instance. instance: the instance type the environment uses. github_environments: GitHub environments that receive CLERK_SECRET_KEY, NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, OIDC_ISSUER and (custom domain only) CLERK_DNS_RECORDS. enabled: false keeps an entry as an example; the script refuses it.",
+  "$comment": "Clerk applications owned by this project, one per environment. Read by infra/bootstrap/clerk-instance.sh and infra/tests/dry-run.sh. application: Clerk application name (unique in the Clerk workspace). domain: production domain (the issuer is https://clerk.<domain>), or null for a development instance. instance: the instance type the environment uses. github_environments: GitHub environments that receive CLERK_SECRET_KEY, NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, OIDC_ISSUER and (custom domain only) CLERK_DNS_RECORDS. enabled: false keeps an entry as an example; the script refuses it. repository: the GitHub repository (owner/name) every value is published to.",
+  "repository": "gitfacet/gitfacet",
   "environments": {
     "staging": {
       "application": "gitfacet-staging",
