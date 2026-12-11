@@ -2010,7 +2010,7 @@ mod tests {
     async fn telemetry_canary_never_leaves_the_process() {
         let logs = TelemetryLogs::default();
         let _log_guard =
-            tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+            crate::telemetry::capture_logs(tracing_subscriber::layer::SubscriberExt::with(
                 tracing_subscriber::Registry::default(),
                 logs.clone(),
             ));
