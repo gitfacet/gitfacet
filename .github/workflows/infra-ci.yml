@@ -158,6 +158,8 @@ jobs:
           echo "skip=false" >> "$GITHUB_OUTPUT"
       - name: Clerk settings belong to the staging instance
         if: steps.tfstate.outputs.skip != 'true' && matrix.root == 'staging'
+        env:
+          CLERK_GITHUB_ENVIRONMENT: staging-plan
         run: bash infra/scripts/assert-clerk-config.sh staging
       - name: tofu plan
         id: plan

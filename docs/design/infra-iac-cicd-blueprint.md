@@ -801,10 +801,13 @@ Site variables: `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `NEXT_PUBLIC_CLERK_SIGN_IN_
 `NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up`, `CLERK_GIT_JWT_TEMPLATE`, `GITACL_PUBLIC_URL`;
 secrets: `CLERK_SECRET_KEY` and the five values of the GitHub App.
 
-DNS records of the production Clerk instance: five CNAMEs (`clerk`, `accounts`,
-`clkmail`, `clk._domainkey`, `clk2._domainkey`) whose targets are only readable in the
-Clerk dashboard, for lack of a platform key. Antoine copies them once into the variable
-`clerk_dns_records` of the `prod` root, which the `dns` module applies with the others.
+Clerk keys and DNS records of each instance: `infra/bootstrap/clerk-instance.sh apply <env>`
+creates the Clerk application and its production instance from
+`infra/bootstrap/clerk-instances.json`, then publishes `CLERK_SECRET_KEY`,
+`NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `OIDC_ISSUER` and `CLERK_DNS_RECORDS` (the Clerk CNAMEs and
+the `_dmarc` TXT record, read from Clerk's Platform API) to the GitHub environments. The `dns_clerk`
+module of each root applies those records; `clerk-instance.sh verify <env>` then has Clerk check
+them. Nothing is copied by hand (see `infra/README.md`, §7).
 
 Root domain: as long as D1 is not settled, the plan of `prod` stops on the validation
 "no CNAME on `@`", with this message. `infra/scripts/railway-domain-status.sh` displays the

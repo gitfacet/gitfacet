@@ -216,7 +216,7 @@ jobs:
       ((github.event_name == 'workflow_run' && needs.build.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
     runs-on: ubuntu-latest
-    # State lock wait (10 min), issuer wait (5 min), then up to 15 minutes each for web and the
+    # State lock wait (10 min), issuer wait (15 min), then up to 15 minutes each for web and the
     # gateway to become healthy: a timeout in the middle of `tofu apply` would leave the state
     # behind reality.
     timeout-minutes: 75

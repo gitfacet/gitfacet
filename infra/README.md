@@ -200,6 +200,8 @@ that depends on nothing from Railway, and `module.railway` depends on it.
 
 **Order for a new environment.** Every step is a command, run from a terminal or by the pipeline.
 
+0. Add the environment's entry to `infra/bootstrap/clerk-instances.json` (application name,
+   production domain, instance type, GitHub environments) and merge it.
 1. `bash infra/bootstrap/clerk-instance.sh apply <env>` (from a machine where `clerk auth login`
    and `gh auth login` were run): creates the Clerk application and its production instance on
    the declared domain if they do not exist yet, checks what Clerk returned, then publishes
@@ -229,8 +231,28 @@ says how. A second `apply` sends no write. Secret keys are requested only for th
 being converged, never printed, and reach `gh secret set` on standard input. Secrets cannot be
 read back from GitHub, so `apply` writes them when missing or newly created, or with
 `--rewrite-secrets`. Credentials: the logged-in `clerk` tool, or `CLERK_PLATFORM_API_KEY` (an
-account-level `ak_` key). The `staging-plan` and `production-plan` environments receive the same
-values, so pull request plans (`infra-ci`) use the right instance.
+account-level `ak_` key); `CLERK_PLATFORM_API_URL` must stay unset (or `https://api.clerk.com`),
+since the `clerk` tool would send its session to any other address. The `staging-plan` and
+`production-plan` environments receive the same values, so pull request plans (`infra-ci`) use
+the right instance.
+
+**What `check` cannot see.** GitHub never returns a secret's value, so `check` compares only the
+variables and the presence of `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`. It still
+says "in sync" after a key was rotated in Clerk, or when GitHub already held keys of another
+instance before an existing application was adopted. Remedy: `bash
+infra/bootstrap/clerk-instance.sh apply <env> --rewrite-secrets`. `infra/scripts/assert-clerk-config.sh`
+(run by `cd-saas` and by the staging plan) catches the second case at run time: it asks Clerk's
+Backend API (`GET /v1/domains` with the secret key) which instance the key belongs to and fails
+unless it is the issuer's.
+
+**`staging-plan` and `production-plan` are unprotected on purpose.** Any pull request branch of
+this repository (never a fork: GitHub gives forks no secrets) can read them, so every
+same-repository branch gets the live secret key of staging and of production. That is what lets
+pull requests plan against the real instances; the alternative is plans without Clerk.
+
+**When this change reaches `main`.** Run `bash infra/bootstrap/clerk-instance.sh apply staging`
+before merging it, so that `staging-plan` exists and holds the staging values: from then on the
+staging plan of every pull request reads it, and fails at `assert-clerk-config.sh` without it.
 
 **Next step, parked: applications managed by OpenTofu.** Clerk's account-level Platform API can
 create applications, production instances and domains, so a `clerk_app` resource in a provider
