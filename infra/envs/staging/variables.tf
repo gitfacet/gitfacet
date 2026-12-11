@@ -114,9 +114,10 @@ variable "clerk_publishable_key" {
 }
 
 variable "github_app" {
-  description = "Environment GitHub App: the five secrets written by infra/github-app/create-app.sh."
+  description = "Environment GitHub App values written by infra/github-app/create-app.sh."
   type = object({
     id             = string
+    slug           = string
     private_key    = string
     webhook_secret = string
     client_id      = string

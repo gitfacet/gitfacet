@@ -20,11 +20,10 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `bootstrap/create-tfstate-db.sh` | Creates the Postgres state database if needed and outputs its connection string |
 | `modules/railway` | SaaS web app, gateway, Postgres, and cache inside a Railway environment |
 | `modules/dns` | DNS records in the Cloudflare zone (`cloudflare/cloudflare` v5), DNS only unless `proxied = true` |
-| `modules/site-edge` | Cloudflare edge for the landing page: 301 from `www` to the apex (Single Redirect rule) and zone TLS settings |
+| `modules/site-edge` | Cloudflare edge for the unified public domain: 301 from `www` to the apex (Single Redirect rule) and zone TLS settings |
 | `modules/clerk` | OAuth client for the `gfct` CLI, Git JWT template, test organizations |
 | `modules/github` | GitHub Actions environment, its variables and secrets, `main` ruleset |
 | `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
-| `envs/site` | Static Astro landing page (`site/`) on Cloudflare Pages, project `gitfacet-site` (`https://gitfacet.com`, `www` redirected) |
 | `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, staging and production |
 | `scripts/` | Railway and Clerk API calls that providers do not support natively |
 | `github-app/` | GitHub App manifest (locked) and creation script |
@@ -66,10 +65,9 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `TF_VAR_clerk_publishable_key` |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
-| `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id` (account that owns the Pages project of `envs/site`) |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
-| `GITHUB_APP_ID`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets) | `TF_VAR_github_app` (JSON object) |
+| `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets) | `TF_VAR_github_app` (JSON object) |
 
 Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature switch),
 `GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
@@ -82,16 +80,14 @@ as a project-scoped token.
 ## 4. DNS on Cloudflare
 
 The `gitfacet.com` zone is hosted by Cloudflare (Free plan); every record is described in
-OpenTofu. The API token has rights on this zone (zone read, DNS, zone settings, SSL, dynamic
-redirects) and on Cloudflare Pages of the account (`Account > Cloudflare Pages > Edit`, used by
-`envs/site` and by `wrangler pages deploy` in `cd-site.yml`).
+OpenTofu. The API token has rights on this zone for DNS, zone settings, SSL, and dynamic
+redirects.
 
 | Domain | Content | Cloudflare record | OpenTofu root |
 |---|---|---|---|
-| `gitfacet.com` | Canonical address of the static Astro landing page (`site/`) on Cloudflare Pages, deployed by `cd-site.yml` | CNAME on `@` to `gitfacet-site.pages.dev` (CNAME flattening), proxied | `envs/site` |
-| `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | `AAAA 100::` placeholder, proxied, plus a Single Redirect rule | `envs/site` (`modules/site-edge`) |
-| `app.gitfacet.com` | Next.js web application (`web/`), variable `web_domain` | CNAME, DNS only | `envs/prod` |
-| `git.gitfacet.com` | SaaS gateway, variable `gateway_domain` | CNAME, DNS only | `envs/prod` |
+| `gitfacet.com` | Unified Next.js web application (`web/`) | Railway CNAME on `@`, DNS only, with CNAME flattening | `envs/prod` |
+| `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/prod` (`modules/site-edge`) |
+| `git.gitfacet.com` | SaaS gateway | Railway CNAME, DNS only | `envs/prod` |
 | `demo.gitfacet.com` | Open source demo | CNAME, DNS only | `envs/oss-demo` |
 | `staging.gitfacet.com`, `git-staging.gitfacet.com` | Pre-production | CNAME, DNS only | `envs/staging` |
 
@@ -101,9 +97,8 @@ redirects) and on Cloudflare Pages of the account (`Account > Cloudflare Pages >
   renews the TLS certificate itself (ACME), and `git push` / `git clone` on `git.*` and `demo.*`
   avoid the 100 MB request body limit of the Cloudflare Free proxy. Clerk records must stay
   DNS only as well.
-- **The landing page apex is proxied.** Cloudflare Pages serves it behind the Cloudflare edge,
-  with the edge certificate already issued for `gitfacet.com` and `*.gitfacet.com`; no Railway
-  ownership check is involved any more.
+- **The unified web apex is DNS only.** Railway issues the certificate for `gitfacet.com`; Cloudflare
+  apex CNAME flattening publishes the Railway target while the edge handles the `www` redirect.
 - **`www` only exists for the redirect.** Its `AAAA 100::` record (a discard address, never
   reached) is proxied so that Cloudflare receives the requests and answers the 301 itself.
 - **Zone settings** (`modules/site-edge`): SSL mode `strict` (Cloudflare checks the origin
@@ -125,43 +120,20 @@ tofu -chdir=infra/envs/<root> import \
   'module.dns.cloudflare_dns_record.record["<key>"]' '<zone_id>/<record_id>'
 ```
 
+### Cutover from legacy Cloudflare Pages `gitfacet-site`
+
+Immediately before the first production apply, manually delete the legacy Cloudflare Pages project
+`gitfacet-site` and remove its `@`, `www`, and `www_redirect` ruleset entries from the zone. The
+production root then creates the Railway DNS records and the `www` redirect managed by
+`modules/site-edge`.
+
 ### Migration from GoDaddy
 
-The four roots used to manage their records through the GoDaddy v3 API (`Mastercard/restapi`).
-`oss-demo`, `staging` and `prod` still have a
-`removed { from = module.dns.restapi_object.record, destroy = false }` block: the next plan
-"forgets" those records (`N to forget`) without any call to GoDaddy and without GoDaddy token,
-and creates their Cloudflare equivalents. OpenTofu 1.13 still needs a `restapi` provider
-configuration to read such a state, so each of these roots keeps a token-less stub pointing at
-a closed local port (`http://127.0.0.1:9`): refreshing the forgotten records fails locally and
-is ignored. Once a root's state is migrated, delete its `removed` block, its `restapi` stub and
-its lock file entry. `envs/site` is already migrated (run 48549011093) and no longer has them.
-
-### Landing page: from Railway to Cloudflare Pages
-
-`envs/site` used to run the landing page as a Railway service (`gitfacet-site` project, `landing`
-service, custom domain `gitfacet.com`). Railway never validated the apex behind Cloudflare's
-CNAME flattening, so the landing page now lives on Cloudflare Pages (free plan). Migration, in
-this order:
-
-1. Set the repository variable `CLOUDFLARE_ACCOUNT_ID` and give the `CLOUDFLARE_API_TOKEN`
-   token the `Account > Cloudflare Pages > Edit` permission.
-2. Run `infra-ci` by hand on `main` with `apply: site`. The apply creates the Pages project
-   `gitfacet-site` and its custom domain `gitfacet.com`, moves the apex CNAME to
-   `gitfacet-site.pages.dev` (proxied), deletes the `_railway-verify` TXT record, destroys the
-   Railway `landing` service and custom domain, and only forgets the Railway project
-   (`removed { destroy = false }`). The apex answers an error until step 3.
-3. Run `cd-site` (`workflow_dispatch`): it builds `site/dist`, uploads it with
-   `wrangler pages deploy` and checks it with `tests/e2e/smoke-site.sh`.
-4. Delete the empty Railway project `gitfacet-site` by hand. Then remove the `removed` block,
-   the `railway` and `railwayc` providers of `envs/site`, the `railway_token` variable and their
-   lock file entries.
-
-Step 11 of `tests/dry-run.sh` proves step 2 on the real `envs/site` root: the state of
-the Railway era (Cloudflare records and edge applied for real against the fake Cloudflare, plus
-the three Railway resources) is planned and applied without any outgoing request. Railway
-destructions are only planned: `terraform-community-providers/railway` always calls the real
-Railway API, which the dry run blocks.
+The three SaaS roots used to manage records through the GoDaddy v3 API. They still contain a
+`removed { from = module.dns.restapi_object.record, destroy = false }` block so the next plan forgets
+those records without contacting GoDaddy. OpenTofu still needs the token-less `restapi` stub while
+that state migration is pending. Remove each root's `removed` block, stub, and lock-file entry after
+its state has migrated.
 
 ## 5. Migration from `gitfacet-demo`
 
@@ -182,10 +154,10 @@ The demo moves from the old personal project `gitfacet-demo` to `gitfacet-oss-de
 
 ```bash
 tofu fmt -check -recursive infra
-for r in infra/envs/oss-demo infra/envs/site infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
+for r in infra/envs/oss-demo infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
   tofu -chdir="$r" init -backend=false -input=false && tofu -chdir="$r" validate
 done
-bash infra/tests/dry-run.sh          # fake Railway, Cloudflare (DNS, Pages) and Clerk; no secret
+bash infra/tests/dry-run.sh          # fake Railway, Cloudflare DNS/edge, and Clerk; no secret
 trivy config --exit-code 1 --severity HIGH,CRITICAL infra
 bash infra/github-app/create-app.sh staging --dry-run
 ```

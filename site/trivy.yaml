@@ -1,8 +1,0 @@
-# Trivy configuration loaded automatically when Trivy runs from site/.
-# Locally installed dependencies (node_modules) and build output (dist) are not
-# committed source code: only scan project files.
-scan:
-  skip-dirs:
-    - node_modules
-    - dist
-    - .astro

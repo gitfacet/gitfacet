@@ -1,9 +1,0 @@
----
-/* GitFacet emblem: the Venn diagram core (shared by all three circles), cut into three facets. */
-import { coreEdges, corePath, coreViewBox } from '../data/venn';
----
-
-<svg class="brand-mark" viewBox={coreViewBox} aria-hidden="true" focusable="false">
-  <path class="mark-body" d={corePath}></path>
-  {coreEdges.map((d) => <path class="mark-edge" d={d} />)}
-</svg>

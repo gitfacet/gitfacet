@@ -8,7 +8,7 @@ variable "zone_id" {
 }
 
 variable "canonical_host" {
-  description = "Canonical host of the site (e.g. gitfacet.com): www.<canonical_host> is redirected to it."
+  description = "Canonical public host (e.g. gitfacet.com): www.<canonical_host> is redirected to it."
   type        = string
 }
 

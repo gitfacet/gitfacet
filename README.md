@@ -32,7 +32,7 @@ git (alice) ──HTTPS──▶ git-acl gateway ──address pinned @H + filte
 | [`tests/`](tests/README.md) | Suites: Phase 0 (josh alone), mock identity provider, end-to-end E2E |
 | [`openspec/`](openspec/specs/README.md) | Canonical specifications (`openspec/specs/`) and change proposals (`openspec/changes/`) |
 | [`docs/`](docs/README.md) | Decisions (ADR), architecture, archive |
-| [`site/`](site/index.html), [`web/`](web/) | Static landing page and Next.js web interface (future decided in issue #11) |
+| [`web/`](web/) | Unified Next.js public site and SaaS control plane, hosted on Railway at `https://gitfacet.com` |
 
 ## Signing in with `gfct`
 

@@ -291,7 +291,7 @@ fi
 
 echo "=== 2. Nothing private in the export ==="
 for forbidden in \
-  .github .git web infra docs openspec site dist \
+  .github .git web infra docs openspec dist \
   server/crates/saas server/modules/tenant-saas server/modules/josh-pool \
   server/target cli/target
 do
