@@ -1,11 +1,15 @@
 # Declarative infrastructure checks (infra/). Blueprint §7.1, specification §8.1.
 #
 # - verify (static, Trivy, dry run): no secrets, single runner, on every pull request.
-# - plan (oss-demo, staging, prod): with secrets; on pull requests (never from an external fork)
-#   and manual runs. Posts/updates one plan summary comment per root. Not re-run on the push to
-#   main: the pull request plan already covered it, and cd-saas plans again when it applies.
-# - apply-oss-demo: manual dispatch on main only with input apply = oss-demo. staging and prod
-#   are applied via cd-saas.yml.
+# - plan (oss-demo, apex-bridge, staging, prod): with secrets; on pull requests (never from an
+#   external fork) and manual runs. Posts/updates one plan summary comment per root. Not re-run on
+#   the push to main: the pull request plan already covered it, and cd-saas plans again when it
+#   applies.
+# - apply-oss-demo, apply-apex-bridge: manual dispatch on main only with input apply = oss-demo or
+#   apply = apex-bridge. apex_mode (keep by default = the recorded position, pages or railway)
+#   steers the apex-bridge plan and apply: cutover and rollback of the gitfacet.com apex
+#   (infra/README.md). staging and prod are applied
+#   via cd-saas.yml.
 #
 # Every `uses:` is pinned to the exact 40-character commit SHA of the tag noted in comments.
 name: infra-ci
@@ -25,8 +29,13 @@ on:
       apply:
         description: "Root to apply after checks (none = skip apply)"
         type: choice
-        options: [none, oss-demo]
+        options: [none, oss-demo, apex-bridge]
         default: none
+      apex_mode:
+        description: "apex-bridge only: where gitfacet.com points (keep = position recorded in the state, pages = former Cloudflare Pages site, railway = production web service)"
+        type: choice
+        options: [keep, pages, railway]
+        default: keep
 
 permissions:
   contents: read
@@ -57,7 +66,7 @@ jobs:
       - name: Validate every root (no remote state, no secrets)
         run: |
           set -euo pipefail
-          for r in infra/envs/oss-demo infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
+          for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
             echo "::group::$r"
             tofu -chdir="$r" init -backend=false -input=false >/dev/null
             tofu -chdir="$r" validate
@@ -101,9 +110,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        root: [oss-demo, staging, prod]
-    # prod reads production Clerk keys from an environment without human approval.
-    environment: ${{ matrix.root == 'prod' && 'production-plan' || '' }}
+        root: [oss-demo, apex-bridge, staging, prod]
+    # staging and prod read their own Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS from an
+    # environment without human approval, filled by infra/bootstrap/clerk-instance.sh apply. Without
+    # one, the repository-level Clerk keys (another instance) would be planned against.
+    environment: ${{ matrix.root == 'prod' && 'production-plan' || matrix.root == 'staging' && 'staging-plan' || '' }}
     concurrency:
       group: tofu-plan-${{ matrix.root }}-${{ github.ref }}
       cancel-in-progress: false
@@ -112,6 +123,8 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      # Account of the former Cloudflare Pages project, kept by envs/apex-bridge.
+      TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
       CLERK_DNS_RECORDS: ${{ matrix.root == 'oss-demo' && vars.DEMO_CLERK_DNS_RECORDS || vars.CLERK_DNS_RECORDS }}
@@ -159,15 +172,29 @@ jobs:
             exit "$rc"
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
+      - name: Clerk settings belong to the staging instance
+        if: steps.tfstate.outputs.skip != 'true' && matrix.root == 'staging'
+        env:
+          CLERK_GITHUB_ENVIRONMENT: staging-plan
+        run: bash infra/scripts/assert-clerk-config.sh staging
       - name: tofu plan
         id: plan
         if: steps.tfstate.outputs.skip != 'true'
+        env:
+          # apex-bridge only; empty on pull requests = keep the recorded position.
+          REQUESTED_APEX_MODE: ${{ inputs.apex_mode }}
+          APEX_DOMAIN: gitfacet.com
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
           dir="infra/envs/$ROOT"
           tofu -chdir="$dir" init -input=false
           args=(-lock-timeout=5m -out=plan.bin -no-color)
+          if [[ "$ROOT" == apex-bridge ]]; then
+            # Position (keep = as recorded) and production, read only when valid (apex-position.sh).
+            exports=$(bash infra/scripts/apex-position.sh --export)
+            eval "$exports"
+          fi
           if [[ "$ROOT" == staging || "$ROOT" == prod ]]; then
             # Previously deployed images, or bootstrap placeholders for the very first plan.
             images=$(tofu -chdir="$dir" output -json deployed_images 2>/dev/null || echo '{}')
@@ -259,3 +286,79 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/oss-demo init -input=false
           tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color
+
+  apply-apex-bridge:
+    needs: [verify]
+    # A rollback to pages must not be blocked by an unrelated verify failure (the plan guard below
+    # still protects it); pointing the apex at Railway requires a green verify.
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' &&
+      github.ref == 'refs/heads/main' &&
+      (needs.verify.result == 'success' || inputs.apex_mode == 'pages')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: tofu-apply-apex-bridge
+      cancel-in-progress: false
+    env:
+      # State database only (no Railway resource in this root).
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      APEX_DOMAIN: gitfacet.com
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Tool versions
+        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ env.OPENTOFU_VERSION }}
+          tofu_wrapper: false
+      - name: State database (create if missing)
+        run: bash infra/bootstrap/create-tfstate-db.sh
+      - name: tofu apply apex-bridge
+        env:
+          REQUESTED_APEX_MODE: ${{ inputs.apex_mode }}
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          dir=infra/envs/apex-bridge
+          # Position (keep = as recorded) and production, read only when valid: pages never depends
+          # on production; railway is refused at plan time when production is not read.
+          exports=$(bash infra/scripts/apex-position.sh --export)
+          eval "$exports"
+          if [[ $TF_VAR_apex_mode == railway ]]; then
+            # Go / no-go before any visitor is sent to Railway.
+            pos=$(GITHUB_OUTPUT='' bash infra/scripts/apex-position.sh)
+            val() { sed -n "s/^$1=//p" <<<"$pos"; }
+            rc=0
+            bash infra/scripts/apex-cutover-probe.sh "$APEX_DOMAIN" "$(val railway_target)" \
+              "$(val verification_name)" "$(val verification_value)" > probe.log 2>&1 || rc=$?
+            cat probe.log
+            { echo "### apex-bridge: go / no-go probe"; echo '```'; cat probe.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            if [[ $rc -ne 0 ]]; then
+              echo "::error::apex-cutover-probe: no go, nothing applied"
+              exit 1
+            fi
+          fi
+          tofu -chdir="$dir" init -input=false
+          tofu -chdir="$dir" plan -input=false -lock-timeout=10m -no-color -out=apply.bin | tee plan.log
+          tofu -chdir="$dir" show -json apply.bin > plan.json
+          rc=0
+          bash infra/scripts/apex-plan-guard.sh plan.json > guard.log 2>&1 || rc=$?
+          {
+            echo "### apex-bridge: apex_mode = \`$TF_VAR_apex_mode\` (requested: \`${REQUESTED_APEX_MODE:-keep}\`)"
+            echo '```'
+            grep -E '^  # |^Plan:|^No changes' plan.log || true
+            echo '```'
+            if [[ $rc -eq 0 ]]; then echo "Plan guard: accepted."; else echo "Plan guard: **refused**, nothing applied."; fi
+            echo '```'
+            cat guard.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat guard.log
+          [[ $rc -eq 0 ]] || exit "$rc"
+          tofu -chdir="$dir" apply -auto-approve -lock-timeout=10m -no-color apply.bin

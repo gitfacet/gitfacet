@@ -29,9 +29,11 @@
 #
 # First deployment of an environment: deploy-staging checks that CLERK_DNS_RECORDS is set, creates
 # the Clerk DNS records alone
-# (tofu apply -target=module.dns_clerk), then waits at most 5 minutes for the OIDC issuer, because
-# the gateway's /ready health check needs it. If Clerk has not verified its domain yet, the job
-# stops before deploying anything on Railway; resume with `gh run rerun <run id> --failed`.
+# (tofu apply -target=module.dns_clerk), then waits at most 15 minutes for the OIDC issuer, because
+# the gateway's /ready health check needs it. During that wait, run
+# `bash infra/bootstrap/clerk-instance.sh verify <env>` so that Clerk checks the new records (see
+# infra/README.md). If Clerk has not verified its domain in time, the job stops before deploying
+# anything on Railway; resume with `gh run rerun <run id> --failed`.
 #
 # Private images on ghcr.io: built via docker/build-push-action (push: false, load: true), pushed
 # via `docker push`, then verified private (anonymous pull rejected).
@@ -217,10 +219,13 @@ jobs:
       ((github.event_name == 'workflow_run' && needs.build.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
     runs-on: ubuntu-latest
-    # State lock wait (10 min), issuer wait (5 min), then up to 15 minutes each for web and the
-    # gateway to become healthy: a timeout in the middle of `tofu apply` would leave the state
-    # behind reality.
-    timeout-minutes: 75
+    # Worst case of a successful run, about 100 minutes: setup (~5), state database wait of
+    # create-tfstate-db.sh (5), two `tofu init` (~2), state lock wait before the Clerk targeted
+    # apply (10) and that apply (~2), issuer wait (15), untaint of up to two tainted services (10
+    # lock wait each), lock wait before the full apply (10) and its refresh (~3), up to 15 minutes
+    # each for web and the gateway to become healthy (30), deployment check (~2). 120 leaves room:
+    # a timeout in the middle of `tofu apply` would leave the state behind reality.
+    timeout-minutes: 120
     environment: staging
     outputs:
       gateway_image: ${{ steps.images.outputs.gateway_image }}
@@ -301,8 +306,8 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/staging apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 300
+      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
+        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 900 staging
       # A service whose first deployment failed is tainted: untaint it, or every later plan fails
       # ("Railway resource already exists"). See the script.
       - name: Railway services whose first deployment failed are updated, not replaced
@@ -516,7 +521,9 @@ jobs:
       needs.e2e-staging.result == 'success' &&
       vars.PROD_INFRA_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Same waits as deploy-staging (about 100 minutes at worst), plus the production web image
+    # build (~10): 120.
+    timeout-minutes: 120
     environment: production
     permissions:
       contents: read
@@ -644,8 +651,8 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 300
+      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
+        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 900 production
       # A service whose first deployment failed is tainted: untaint it, or every later plan fails
       # ("Railway resource already exists"). See the script.
       - name: Railway services whose first deployment failed are updated, not replaced
@@ -690,11 +697,46 @@ jobs:
           persist-credentials: false
       - name: Gateway smoke check (read-only)
         run: bash tests/e2e/smoke-deployed.sh https://git.gitfacet.com https://clerk.gitfacet.com
-      - name: Web app smoke check
+      # The apex gitfacet.com only serves production once envs/apex-bridge points it at Railway
+      # (apex_mode = railway); before that it is still the former Pages site. Reading the position
+      # must never fail this job: rollback-production runs when it fails, and a rollback must
+      # follow a proven breakage, not an unreadable state. So the three steps below continue on
+      # error, and an unknown position makes the web check a warning only
+      # (infra/scripts/verify-production-web.sh).
+      - name: Tool versions
+        id: apex_tofu
+        continue-on-error: true
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        continue-on-error: true
+        with:
+          tofu_version: ${{ steps.apex_tofu.outputs.opentofu }}
+          tofu_wrapper: false
+      - name: Apex position (apex-bridge and prod states, read-only)
+        id: apex
+        continue-on-error: true
+        env:
+          RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
         run: |
           set -euo pipefail
-          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 https://gitfacet.com/sign-in)
-          [[ "$code" == 200 ]] || { echo "::error::https://gitfacet.com/sign-in: HTTP $code"; exit 1; }
+          for attempt in 1 2 3; do
+            if bash infra/bootstrap/create-tfstate-db.sh --print-only &&
+              PG_CONN_STR=$(sed -n 's/^PG_CONN_STR=//p' "$GITHUB_ENV" | tail -n 1) &&
+              PG_CONN_STR=$PG_CONN_STR bash infra/scripts/apex-position.sh; then
+              exit 0
+            fi
+            echo "::warning::apex position not read (attempt $attempt of 3)"
+            sleep $((attempt * 10))
+          done
+          exit 1
+      - name: Web app smoke check
+        env:
+          # Empty when the position could not be read: the check then only warns.
+          APEX_MODE: ${{ steps.apex.outcome == 'success' && steps.apex.outputs.apex_mode || '' }}
+          RAILWAY_TARGET: ${{ steps.apex.outputs.railway_target }}
+          VERIFICATION_NAME: ${{ steps.apex.outputs.verification_name }}
+          VERIFICATION_VALUE: ${{ steps.apex.outputs.verification_value }}
+        run: bash infra/scripts/verify-production-web.sh
 
   rollback-production:
     needs: [gate, deploy-production, verify-production]
