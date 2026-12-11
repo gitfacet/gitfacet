@@ -44,6 +44,8 @@ The meaning is unchanged (200 only if the instance can serve): a probe answers 2
 
 Waiting: a probe that cannot answer at once waits for the refresh at most 0.4 s when a recent success is known (so the answer stays under the 1 s budget whatever josh-proxy is doing), 5 s otherwise (cold start, outage, invalid rules at the tip). This keeps the existing one-shot checks of the e2e suites true (`/ready` 503 right after an invalid permission commit, 200 right after its fix) without a network call in the probe itself.
 
+Without a fixed repository (SaaS image), no request-side tip read can confirm the service, and the control plane is the dependency to watch (multi-tenant scenario M12: control plane stopped, `/ready` 503 at once). There, as before, a success is never reused: every probe waits for a refresh, at most 5 s, shared by concurrent probes.
+
 - Rejected: periodic background polling. It would add upstream operations when nobody probes (the load suite counts them per command: A1, L1) and cost GitHub calls on idle instances.
 - Rejected: strict "answer the last result, never wait". At cold start and after an outage, `/ready` would lag one probe behind reality; Railway probes repeatedly so it would converge, but the e2e suites' one-shot checks (scenarios 02 and 03) would become flaky.
 - Rejected: keep the lock and add a timeout to the inline probe. The lock still serializes probes, and a timeout gives 503 under saturation, which tells the host the instance is down when it is only busy.

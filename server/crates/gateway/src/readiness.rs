@@ -17,6 +17,11 @@
 //! one second whatever josh-proxy is doing), or [`READY_WAIT_UNKNOWN`] when nothing good is
 //! known yet (cold start, outage, invalid rules: the answer would otherwise be 503 while the
 //! service may already have recovered).
+//!
+//! Without a fixed repository (multi-tenant), no tip read by requests can confirm that the
+//! service still works, and the control plane is the dependency to watch: every probe then
+//! waits for a refresh (shared by concurrent probes), at most [`READY_WAIT_UNKNOWN`], and a
+//! success is never reused, as before.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -100,6 +105,7 @@ pub fn plan(last: Option<&Probe>, tip: Tip, tip_read: Option<Instant>, now: Inst
         None => true,
         Some(p) => {
             p.outcome.is_err()
+                || p.tip.is_none()
                 || tip != Tip::Same
                 || now.saturating_duration_since(p.at) >= READY_TTL
         }
@@ -108,7 +114,7 @@ pub fn plan(last: Option<&Probe>, tip: Tip, tip_read: Option<Instant>, now: Inst
         // Invalid rules at the tip requests saw: the tip may have moved on since (fix pushed
         // upstream), only a refresh can tell.
         (Tip::MovedInvalid | Tip::MovedUnknown, _) | (_, None) => None,
-        (_, Some(p)) if p.outcome.is_err() => None,
+        (_, Some(p)) if p.outcome.is_err() || p.tip.is_none() => None,
         (_, Some(p)) if age(p, tip_read, now) < READY_TTL => Some(Ok(())),
         _ => None,
     };
@@ -128,6 +134,7 @@ pub fn wait_for(
     match last {
         Some(p)
             if tip != Tip::MovedInvalid
+                && p.tip.is_some()
                 && p.outcome.is_ok()
                 && age(p, tip_read, now) < READY_MAX_AGE =>
         {
@@ -227,6 +234,29 @@ mod tests {
                 now: Some(Ok(())),
                 refresh: false
             }
+        );
+    }
+
+    #[test]
+    fn without_a_fixed_repository_every_probe_waits_for_a_refresh() {
+        // Multi-tenant (M12): the control plane can stop at any time; a success is not reused.
+        let t0 = Instant::now();
+        let last = Probe {
+            at: t0,
+            tip: None,
+            outcome: Ok(()),
+        };
+        let now = t0 + Duration::from_millis(100);
+        assert_eq!(
+            plan(Some(&last), Tip::Same, None, now),
+            Plan {
+                now: None,
+                refresh: true
+            }
+        );
+        assert_eq!(
+            wait_for(Some(&last), Tip::Same, None, now),
+            READY_WAIT_UNKNOWN
         );
     }
 

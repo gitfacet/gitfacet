@@ -13,6 +13,11 @@ The checks of `GET /ready` that need the network SHALL run in a single backgroun
 - **WHEN** a request has seen it and `/ready` is called, then a fixing commit is pushed upstream and `/ready` is called once
 - **THEN** the first call answers HTTP 503 and the second HTTP 200
 
+#### Scenario: control plane stopped (multi-tenant, M12)
+- **GIVEN** the SaaS image, without a fixed repository, answering `/ready` HTTP 200
+- **WHEN** the control plane stops and `/ready` is called once
+- **THEN** the call waits for a refresh (a success is never reused without a fixed repository) and answers HTTP 503
+
 ### Requirement: Graceful shutdown
 On SIGTERM or SIGINT, the instance MUST refuse new connections at once and SHALL let the requests in flight finish for at most `GITACL_DRAIN_SECS` seconds (default 30, from 1 to 3600; any other value stops the startup), then exit with code 0. In the all-in-one image, josh-proxy MUST be stopped only after the gateway has exited.
 
