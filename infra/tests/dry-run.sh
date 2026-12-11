@@ -876,8 +876,9 @@ checked = index("clerk-dns-records-check.sh")
 targeted, waited, applied = index("-target=module.dns_clerk"), index("oidc-issuer-wait.sh"), index("tofu apply staging")
 if not (0 <= checked < targeted < waited < applied):
     failures.append("deploy-staging: CLERK_DNS_RECORDS check, Clerk targeted apply, issuer wait, then full apply, in that order")
-if int(jobs["deploy-staging"].get("timeout-minutes", 0)) < 75:
-    failures.append("deploy-staging: timeout-minutes below 75 (lock wait, issuer wait, two 15-minute health checks)")
+for j in ("deploy-staging", "deploy-production"):
+    if int(jobs[j].get("timeout-minutes", 0)) < 90:
+        failures.append("%s: timeout-minutes below 90 (lock waits, 15-minute issuer wait, untaint, two 15-minute health checks)" % j)
 prod_steps = jobs["deploy-production"]["steps"]
 prod_text = [s.get("name", "") + "\n" + s.get("run", "") + "\n" + str(s.get("uses", "")) for s in prod_steps]
 head_i = next((i for i, t in enumerate(prod_text) if "assert-main-head.sh" in t), -1)
