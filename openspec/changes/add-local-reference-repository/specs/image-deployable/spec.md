@@ -19,7 +19,7 @@ The instance MUST NOT use a database, a persistent volume or an external cache. 
 - **THEN** bob's commit is on `main` of the upstream repository and in the next clone
 
 ### Requirement: Readiness check endpoint
-`GET /ready` SHALL answer 200 only if josh-proxy is hardened, with `oidc` the issuer is loaded, the reference repository is filled, the served head has its rules loaded, and an upstream check succeeded less than `GITACL_UPSTREAM_STALE_SECS` ago; otherwise 503. It MUST answer from memory, without network call. `/ready` and `/healthz` are public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets.
+`GET /ready` SHALL answer 200, from memory, only if josh-proxy is hardened, with `oidc` the issuer is loaded, the reference is filled, the served head has its rules, and an upstream check succeeded within `GITACL_UPSTREAM_STALE_SECS`; otherwise 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets.
 
 #### Scenario: upstream token revoked
 - **GIVEN** the upstream token has been revoked on GitHub
