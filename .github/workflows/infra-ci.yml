@@ -2,7 +2,9 @@
 #
 # - verify (static, Trivy, dry run): no secrets, single runner, on every pull request.
 # - plan (oss-demo, apex-bridge, staging, prod): with secrets; on pull requests (never from an
-#   external fork) and manual runs. Posts/updates one plan summary comment per root. Not re-run on
+#   external fork) and manual runs. infra/envs/stress is validated and dry-run planned by verify,
+#   but not planned here: its Clerk keys live only in the GitHub environment "stress", applied by
+#   stress.yml alone. Posts/updates one plan summary comment per root. Not re-run on
 #   the push to main: the pull request plan already covered it, and cd-saas plans again when it
 #   applies.
 # - apply-oss-demo, apply-apex-bridge: manual dispatch on main only with input apply = oss-demo or
@@ -21,6 +23,8 @@ on:
     paths:
       - "infra/**"
       - ".github/workflows/infra-ci.yml"
+      - ".github/workflows/stress.yml"
+      - "tests/e2e/load/remote.sh"
   push:
     branches: [main]
     paths:
@@ -74,7 +78,8 @@ jobs:
       - name: Validate every root (no remote state, no secrets)
         run: |
           set -euo pipefail
-          for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
+          for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/envs/stress \
+            infra/tests/dns-fixture infra/tests/railway-fixture; do
             echo "::group::$r"
             tofu -chdir="$r" init -backend=false -input=false >/dev/null
             tofu -chdir="$r" validate
@@ -84,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t scripts < <(find infra -name '*.sh' -type f | sort)
-          scripts+=(tests/e2e/smoke-deployed.sh tests/e2e/run-saas-tenants.sh)
+          scripts+=(tests/e2e/smoke-deployed.sh tests/e2e/run-saas-tenants.sh tests/e2e/load/remote.sh)
           for s in "${scripts[@]}"; do bash -n "$s"; done
           shellcheck "${scripts[@]}"
       - name: Mock services (Python)

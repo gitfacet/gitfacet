@@ -24,13 +24,24 @@ variable "ghcr_pull_token" {
   sensitive   = true
 }
 
+variable "domain_mode" {
+  description = "custom: web_domain and gateway_domain are our own domains (DNS records in output dns_records). railway: they are subdomains of up.railway.app, with no DNS records."
+  type        = string
+  default     = "custom"
+  nullable    = false
+  validation {
+    condition     = contains(["custom", "railway"], var.domain_mode)
+    error_message = "domain_mode must be custom or railway."
+  }
+}
+
 variable "web_domain" {
-  description = "Custom domain for the web app."
+  description = "Domain of the web app: a custom domain, or the subdomain of up.railway.app when domain_mode = railway."
   type        = string
 }
 
 variable "gateway_domain" {
-  description = "Custom domain for the gateway."
+  description = "Domain of the gateway: a custom domain, or the subdomain of up.railway.app when domain_mode = railway."
   type        = string
 }
 
@@ -89,4 +100,10 @@ variable "josh_cache_size_mb" {
   description = "Size of the josh cache volume, in MB."
   type        = number
   default     = 20000
+}
+
+variable "gateway_memory_bytes" {
+  description = "Memory limit of the gateway container, in bytes; null keeps Railway's plan limit."
+  type        = number
+  default     = null
 }

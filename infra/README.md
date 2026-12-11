@@ -18,7 +18,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 |---|---|
 | `versions.tofu.env` | OpenTofu and Trivy (config scan) versions read by workflows |
 | `bootstrap/create-tfstate-db.sh` | Creates the Postgres state database if needed and outputs its connection string |
-| `modules/railway` | SaaS web app, gateway, Postgres, and cache inside a Railway environment |
+| `modules/railway` | SaaS web app, gateway, Postgres, and cache inside a Railway environment; `domain_mode` = `custom` (our domains, DNS records) or `railway` (`*.up.railway.app`), optional `gateway_memory_bytes` |
 | `modules/dns` | DNS records in the Cloudflare zone (`cloudflare/cloudflare` v5), DNS only unless `proxied = true` |
 | `modules/site-edge` | Cloudflare edge for the unified public domain: 301 from `www` to the apex (Single Redirect rule) and zone TLS settings |
 | `modules/clerk` | OAuth client for the `gfct` CLI, Git JWT template, test organizations |
@@ -26,6 +26,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
 | `envs/apex-bridge` | Public apex `gitfacet.com`: switch between Cloudflare Pages and the production web service, `www` redirect and zone settings (§4) |
 | `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, staging and production |
+| `envs/stress` | Load-test environment `gitfacet-stress`: gateway only during a `stress.yml` run (§9) |
 | `scripts/` | Railway and Clerk API calls that providers do not support natively |
 | `github-app/` | GitHub App manifest (locked) and creation script |
 | `tests/` | Mock services and dry run (`dry-run.sh`) |
@@ -625,3 +626,44 @@ in the linked project (purge is per service; it reaches every edge location in a
 and apply (or `TF_VAR_web_cdn_enabled=false` for a local plan). The module then sends
 `enabled = false`; removing the block would leave Railway's setting as it was. The change applies
 without a redeploy.
+
+## 9. Load-Test Environment (`envs/stress`, `stress.yml`)
+
+A load-test run deploys the open-source gateway built from `dist/` at the dispatched commit into
+its own Railway project, `gitfacet-stress`, in front of a GitHub repository that holds only the
+synthetic dataset of `tests/e2e/load/gen-repo.py`, runs `tests/e2e/load/remote.sh` against it
+from the GitHub runner, and turns the gateway off again. `.github/workflows/stress.yml` is the
+only thing that applies this root, on manual dispatch from `main`.
+
+- **Own everything.** Its own Railway project (never staging, production or the demo), its own
+  state schema (`stress`), its own Clerk application `gitfacet-stress` (development instance,
+  `bootstrap/clerk-instances.json`) and its own GitHub environment `stress`.
+- **Nothing between runs.** `active = false` keeps only the empty project, the Clerk OAuth client,
+  JWT template and test accounts, none of which costs anything. A run applies `active = true` (one
+  gateway, 4 GiB, 4 vCPU, `https://gitfacet-stress-gateway.up.railway.app`), then `active =
+  false` in a step that runs even when the suite fails or the run is cancelled, after
+  `scripts/stress-teardown-guard.sh` checked that the plan only removes the gateway and its
+  address. No workflow runs `tofu destroy`; the project has `prevent_destroy`.
+- **Synthetic data only.** Test accounts are `<identity>@stress.gitfacet.test`; the repository
+  `gitfacet/stress-fixture` is force-reset at the start of each run.
+- **Results.** `results.md` and `measures.tsv` are uploaded as the `stress-<profile>` artifact and
+  shown in the job summary, with the commit and image digest.
+
+**One-time setup**, in this order:
+
+1. Clerk application: set `"enabled": true` on the `stress` entry of
+   `bootstrap/clerk-instances.json` (pull request), then run
+   `bash infra/bootstrap/clerk-instance.sh apply stress` (logged-in `clerk` tool or
+   `CLERK_PLATFORM_API_KEY`, and `gh` with admin rights on the repository). It creates
+   `gitfacet-stress` with a development instance, creates the GitHub environment `stress` and
+   writes its secrets `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and its variable
+   `OIDC_ISSUER`.
+2. Synthetic repository: `gh repo create gitfacet/stress-fixture --private`.
+3. Its token: a fine-grained personal access token limited to `gitfacet/stress-fixture`, with
+   Contents read and write (GitHub has no API to create one: in a browser), stored with
+   `gh secret set STRESS_FIXTURE_TOKEN --env stress -R gitfacet/gitfacet` (value on standard
+   input).
+4. First run: `gh workflow run stress.yml --ref main -f profile=small`, then `-f profile=large`.
+
+`RAILWAY_API_TOKEN`, `GHCR_PULL_TOKEN` and `GHCR_PULL_USERNAME` are the repository-level values
+already used by the demo; the `stress` state schema is created by the first `tofu init`.

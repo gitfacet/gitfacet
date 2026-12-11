@@ -11,6 +11,8 @@
 # Step 16: infra/bootstrap/clerk-instance.sh against the mock Clerk Platform API, fake clerk and gh.
 # Step 19: railway-inventory.sh against the mock, and infra-ci.yml inventory gating.
 # Step 20: demo deployment path: oss-demo planned with the image, cd-railway.yml build then apply.
+# Step 21: modules/railway domain switch (existing roots unchanged), stress root, teardown guard,
+# stress Clerk declaration, remote.sh seed and stress.yml invariants.
 # Step 7 (Postgres migrations): delegated to web/scripts/test-migrations.sh, owned by the web
 # package (web/db/migrate.mjs, embedded in web/Dockerfile). Run if the script exists and
 # DRY_RUN_SKIP_DOCKER != 1; skipped with a notice otherwise.
@@ -624,7 +626,8 @@ validate_root() {
   TF_DATA_DIR=$data "$tofu_bin" -chdir="$root/$r" init -backend=false -input=false -lockfile=readonly -no-color >>"$work/tofu.log" 2>&1 &&
     TF_DATA_DIR=$data "$tofu_bin" -chdir="$root/$r" validate -no-color >>"$work/tofu.log" 2>&1
 }
-for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod; do
+for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/envs/stress \
+  infra/tests/railway-fixture; do
   check "tofu validate $r" validate_root "$r"
 done
 prod_web_domain_is_canonical() {
@@ -2496,6 +2499,228 @@ PY4
   ) || demo_wf="evaluator crashed: $demo_wf"
   check "cd-railway.yml: private image pushed and checked, then tofu apply on oss-demo; no Railway CLI or legacy secret" test "$demo_wf" = ok
   if [[ $demo_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$demo_wf"; fi
+fi
+
+# ---------------------------------------------------------------- 21. stress environment
+# modules/railway domain switch (custom by default, railway for *.up.railway.app addresses) and the
+# load-test root infra/envs/stress with .github/workflows/stress.yml. Plans without refresh against
+# empty local states: no request leaves the machine.
+echo "== 21. Railway domain switch, stress environment and stress.yml"
+# Default (custom) mode: the staging and prod plans of step 15 keep the module's resource
+# addresses, with no Railway-provided domain and no memory limit.
+railway_addresses() { # <plan dir> <plan file>
+  "$tofu_bin" -chdir="$1" show -json "$2" 2>>"$work/tofu.log" |
+    jq -c '[.resource_changes[] | select(.address | startswith("module.railway.")) | .address] | sort'
+}
+custom_addresses='["module.railway.railway_custom_domain.gateway","module.railway.railway_custom_domain.web","module.railway.railway_database.postgres","module.railway.railway_service.gateway","module.railway.railway_service.web","module.railway.railway_volume.josh_cache","module.railway.random_password.github_state_secret","module.railway.random_password.internal_api_secret"]'
+for env in staging prod; do
+  dir=$work/first-deploy-$env
+  check "$env: custom domain mode keeps the module's resource addresses (no index, no service domain)" \
+    test "$(railway_addresses "$dir" cdn-true.plan)" = "$custom_addresses"
+  check "$env: no gateway memory limit unless asked (Railway plan limits kept)" test "$("$tofu_bin" -chdir="$dir" show -json cdn-true.plan 2>>"$work/tofu.log" |
+    jq -c '.resource_changes[] | select(.address == "module.railway.railway_service.gateway") | .change.after.deploy.limit_override')" = null
+done
+rf=$work/railway-fixture
+mkdir -p "$rf"
+sed "s#\"../../modules/#\"$root/infra/modules/#" "$root/infra/tests/railway-fixture/main.tf" >"$rf/main.tf"
+cp "$root/infra/tests/railway-fixture/.terraform.lock.hcl" "$rf/"
+rft() { "$tofu_bin" -chdir="$rf" "$@" -no-color >>"$work/tofu.log" 2>&1; }
+check "railway-fixture: tofu init (local state)" rft init -input=false -lockfile=readonly
+n=$(ncalls)
+check "railway-fixture: plan with domain_mode = railway" rft plan -refresh=false -input=false -out=railway.plan
+rf_json=$("$tofu_bin" -chdir="$rf" show -json railway.plan 2>>"$work/tofu.log" || echo '{}')
+check "railway-fixture: Railway-provided domains on the given subdomains, no custom domain" jq -e '
+  ([.resource_changes[] | select(.type == "railway_custom_domain")] | length == 0) and
+  ([.resource_changes[] | select(.type == "railway_service_domain") | {(.name): [.change.after.subdomain, .change.after.target_port]}] | add ==
+    {web: ["gitfacet-fixture-web", 3000], gateway: ["gitfacet-fixture-git", 8080]})' <<<"$rf_json"
+check "railway-fixture: no DNS record and no web custom domain for apex-bridge" \
+  jq -e '.planned_values.outputs.dns_records.value == {} and .planned_values.outputs.web_domain.value == null' <<<"$rf_json"
+check "railway-fixture: gateway memory limit passed to Railway" jq -e '.resource_changes[] |
+  select(.address == "module.railway.railway_service.gateway") | .change.after.deploy.limit_override.memory_bytes == 2147483648' <<<"$rf_json"
+rc=0
+sed -i.bak 's/domain_mode          = "railway"/domain_mode          = "both"/' "$rf/main.tf"
+rft plan -refresh=false -input=false || rc=$?
+check "railway-fixture: an unknown domain_mode is refused (rc=$rc)" test "$rc" = 1
+mv "$rf/main.tf.bak" "$rf/main.tf"
+
+# The stress root: own project, own state schema, own Clerk application, gateway only while active.
+st=$work/stress
+mkdir -p "$st"
+for f in "$root/infra/envs/stress"/*.tf; do
+  [[ $(basename "$f") == backend.tf ]] && continue
+  sed "s#\"../../modules/#\"$root/infra/modules/#" "$f" >"$st/$(basename "$f")"
+done
+cp "$root/infra/envs/stress/.terraform.lock.hcl" "$st/"
+stress_image=ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:6666666666666666666666666666666666666666666666666666666666666666
+jq -n --arg img "$stress_image" '{railway_token: "dry-run", oidc_issuer: "https://stress-dry-run.clerk.accounts.dev",
+  ghcr_pull_username: "dry-run-user", ghcr_pull_token: "dry-run-pull", fixture_token: "ghp_canary_stress_5d2a"}' >"$st/dry.tfvars.json"
+stt() { CLERK_API_KEY=sk_test_dry_run "$tofu_bin" -chdir="$st" "$@" -no-color >>"$work/tofu.log" 2>&1; }
+check "stress: tofu init (local state)" stt init -input=false -lockfile=readonly
+n=$(ncalls)
+check "stress: plan with active = false" stt plan -refresh=false -input=false -var-file=dry.tfvars.json -out=idle.plan
+check "stress: plan with active = true" stt plan -refresh=false -input=false -var-file=dry.tfvars.json \
+  -var active=true -var "gateway_image=$stress_image" -out=run.plan
+check "stress: planning sends no request" test "$(ncalls)" = "$n"
+st_json() { CLERK_API_KEY=x "$tofu_bin" -chdir="$st" show -json "$1" 2>>"$work/tofu.log" || echo '{}'; }
+idle=$(st_json idle.plan)
+run=$(st_json run.plan)
+check "stress: idle = project gitfacet-stress in the Git Facet workspace, Clerk objects, 26 test accounts, no service" jq -e '
+  ([.resource_changes[] | select(.type == "railway_project") | .change.after | [.name, .workspace_id]] == [["gitfacet-stress", "0bd3c23c-5f19-401e-9671-801c378e8e30"]]) and
+  ([.resource_changes[] | select(.type == "clerk_user")] | length == 26) and
+  ([.resource_changes[] | select(.type == "railway_service" or .type == "railway_service_domain")] | length == 0)' <<<"$idle"
+check "stress: test accounts use synthetic addresses only" jq -e '
+  [.resource_changes[] | select(.type == "clerk_user") | .change.after.email_addresses[]] | all(endswith("@stress.gitfacet.test"))' <<<"$idle"
+added=$(jq -r '[.resource_changes[] | select(.type == "railway_service" or .type == "railway_service_domain") | .address] |
+  sort | join(" ")' <<<"$run")
+check "stress: active adds exactly the gateway and its Railway address" \
+  test "$added" = "railway_service.gateway railway_service_domain.gateway"
+check "stress: gateway = image, 4 GiB / 4 vCPU, OIDC audience = its fixed address, synthetic repository" jq -e '
+  .resource_changes[] | select(.address == "railway_service.gateway") | .change.after |
+  .source.image.image == "'"$stress_image"'" and .deploy.limit_override.memory_bytes == 4294967296 and
+  .deploy.limit_override.cpu == 4 and .deploy.healthcheck_path == "/ready" and
+  .variables.PUBLIC_URL == "https://gitfacet-stress-gateway.up.railway.app" and
+  .variables.OIDC_AUDIENCES == .variables.PUBLIC_URL and .variables.IDENTITY_PROVIDER == "oidc" and
+  .variables.OIDC_ISSUER == "https://stress-dry-run.clerk.accounts.dev" and
+  .variables.GITHUB_REPO == "gitfacet/stress-fixture"' <<<"$run"
+check "stress: Git JWT template audience = the gateway address" jq -e '
+  .resource_changes[] | select(.address == "module.clerk.clerk_jwt_template.git[0]") | .change.after |
+  .name == "git-acl-stress" and (.claims | fromjson | .aud) == "https://gitfacet-stress-gateway.up.railway.app"' <<<"$run"
+# shellcheck disable=SC2016 # $1 and $2 of the child shell
+check "stress: the repository token never shows in the plan text" bash -c '! CLERK_API_KEY=x "$1" -chdir="$2" show -no-color run.plan 2>&1 | grep -Fq ghp_canary_stress_5d2a' _ "$tofu_bin" "$st"
+stress_isolated() {
+  grep -Fq 'schema_name = "stress"' "$root/infra/envs/stress/backend.tf" &&
+    [[ $(grep -h 'schema_name' "$root"/infra/envs/*/backend.tf | sort | uniq -d) == '' ]] &&
+    grep -Fq 'prevent_destroy = true' "$root/infra/envs/stress/main.tf" &&
+    ! grep -Eq 'terraform_remote_state|gitfacet-saas|gitfacet-oss-demo' "$root"/infra/envs/stress/*.tf &&
+    ! grep -rEq 'gitfacet-loadtest|app_3NJw0mNu9OihSo1MJIaBcemUXBs|agents-monorepo|ovrsea' \
+      "$root/infra/envs/stress" "$root/.github/workflows/stress.yml" "$root/tests/e2e/load/remote.sh"
+}
+check "stress: own state schema, project kept, reads no other root, never names the forbidden Clerk application" stress_isolated
+
+# The teardown guard: only the run's gateway and its address may go.
+guard_plan() { # <actions per address as JSON object> -> plan JSON file
+  jq -n --argjson c "$1" '{resource_changes: [$c | to_entries[] | {address: .key, change: {actions: .value}}]}' >"$work/guard-plan.json"
+  echo "$work/guard-plan.json"
+}
+guard_rc() { local rc=0; bash "$root/infra/scripts/stress-teardown-guard.sh" "$(guard_plan "$1")" >/dev/null 2>&1 || rc=$?; echo "$rc"; }
+check "stress-teardown-guard.sh: removing the gateway and its address accepted" test "$(guard_rc \
+  '{"railway_service.gateway": ["delete"], "railway_service_domain.gateway": ["delete"], "railway_project.this": ["no-op"], "clerk_user.load[\"u01\"]": ["no-op"]}')" = 0
+check "stress-teardown-guard.sh: removing the project refused" test "$(guard_rc '{"railway_service.gateway": ["delete"], "railway_project.this": ["delete"]}')" = 1
+check "stress-teardown-guard.sh: creating or replacing anything refused" test "$(guard_rc '{"railway_project.this": ["create"]}')$(guard_rc \
+  '{"railway_service.gateway": ["delete", "create"]}')$(guard_rc '{"clerk_user.load[\"u01\"]": ["delete"]}')" = 111
+check "stress-teardown-guard.sh: an empty plan (nothing running) accepted" test "$(guard_rc '{}')" = 0
+
+# Clerk: the gitfacet-stress application is declared, disabled until someone applies it; the
+# workflow refuses keys that are not from a stress environment.
+check "clerk-instances.json: stress = gitfacet-stress, development instance, environment stress, disabled" jq -e '
+  .environments.stress == {enabled: false, application: "gitfacet-stress", domain: null, instance: "development", github_environments: ["stress"]}' \
+  "$root/infra/bootstrap/clerk-instances.json"
+ci check stress
+check "clerk-instance.sh: the disabled stress declaration is refused (rc=$ci_rc)" test "$ci_rc" = 1
+clerk_map=1
+check "assert-clerk-config.sh: stress with a development instance's keys and issuer accepted" \
+  test "$(clerk_cfg stress "$pk_dev" sk_test_dryrun https://example-dev-1234.clerk.accounts.dev)" = 0
+stress_no_issuer() {
+  [[ $(clerk_cfg stress "$pk_dev" sk_test_dryrun '') == 1 ]] && grep -Fq 'OIDC_ISSUER () is not of the form' "$work/clerk.err"
+}
+check "assert-clerk-config.sh: stress without OIDC_ISSUER (environment never filled) refused" stress_no_issuer
+
+# remote.sh seed: synthetic dataset, identities bound to the test accounts, pushed (here to a local
+# bare repository). Small profile: a few seconds.
+seed_dir=$work/stress-seed
+mkdir -p "$seed_dir"
+git init -q --bare "$seed_dir/target.git"
+jq -n '{admin: "user_admin_x", u01: "user_u01_x", wide: "user_wide_x"}' >"$seed_dir/ids.json"
+seed_rc=0
+env LOAD_WORK="$seed_dir/work" LOAD_PROFILE=small STRESS_REPO=gitfacet/stress-fixture STRESS_USER_IDS="$seed_dir/ids.json" \
+  OIDC_ISSUER=https://stress-dry-run.clerk.accounts.dev STRESS_FIXTURE_TOKEN=dry-run STRESS_PUSH_URL="$seed_dir/target.git" \
+  bash "$root/tests/e2e/load/remote.sh" seed >"$seed_dir/seed.log" 2>&1 || seed_rc=$?
+seed_bound() {
+  [[ $seed_rc == 0 ]] &&
+    git -C "$seed_dir/target.git" show main:.org/users.yaml >"$seed_dir/users.yaml" &&
+    python3 - "$seed_dir/users.yaml" <<'PY5'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+want = """version: 2
+users:
+  admin:
+    admin: true
+    iss: https://stress-dry-run.clerk.accounts.dev
+    sub: user_admin_x
+  u01:
+    iss: https://stress-dry-run.clerk.accounts.dev
+    sub: user_u01_x
+  wide:
+    iss: https://stress-dry-run.clerk.accounts.dev
+    sub: user_wide_x
+"""
+sys.exit(0 if text == want else 1)
+PY5
+}
+check "remote.sh seed: synthetic dataset pushed, identities bound to the Clerk test accounts (rc=$seed_rc)" seed_bound
+check "remote.sh seed: one commit on top of the generated dataset" \
+  test "$(git -C "$seed_dir/target.git" rev-list --count main 2>/dev/null)" = 22
+
+# stress.yml: manual dispatch from main only, its own root only, gateway always turned off.
+if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
+  echo "SKIP   stress.yml invariants: neither PyYAML nor ruby available to read YAML"
+else
+  stress_wf=$(python3 - "$wf" <<'PY6'
+import glob, json, os, re, subprocess, sys
+
+def load(path):
+    try:  # same fallback as tests/ci/verify-dist-and-workflows.sh
+        import yaml
+        return yaml.safe_load(open(path, encoding="utf-8"))
+    except ImportError:
+        return json.loads(subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path], text=True))
+
+wf_dir = sys.argv[1]
+path = os.path.join(wf_dir, "stress.yml")
+text = open(path, encoding="utf-8").read()
+wf = load(path)
+on = wf.get("on", wf.get(True))
+failures = []
+if list(on) != ["workflow_dispatch"]:
+    failures.append("trigger: workflow_dispatch only")
+if wf.get("permissions") != {}:
+    failures.append("workflow permissions: none by default")
+jobs = wf["jobs"]
+build, stress = jobs.get("build", {}), jobs.get("stress", {})
+for name, job in jobs.items():
+    if job.get("if") != "github.ref == 'refs/heads/main'":
+        failures.append(f"{name}: runs from main only")
+if build.get("permissions") != {"contents": "read", "packages": "write"} or "environment" in build:
+    failures.append("build: packages write, no environment secrets")
+if stress.get("permissions") != {"contents": "read"} or stress.get("environment") != "stress":
+    failures.append("stress: contents read, GitHub environment stress")
+steps = stress.get("steps", [])
+runs = [str(s.get("run", "")) for s in steps]
+if not any("assert-clerk-config.sh stress" in r for r in runs[:3]):
+    failures.append("stress: Clerk keys checked before anything else")
+for m in re.finditer(r"-chdir=(\S+)", text):
+    if m.group(1).strip('"') not in ("infra/envs/stress", "$dir"):
+        failures.append("stress: tofu on another root: " + m.group(1))
+if 'dir=infra/envs/stress' not in text or "tofu destroy" in text or re.search(r"\bdestroy\b", " ".join(runs)):
+    failures.append("stress: never tofu destroy, teardown on infra/envs/stress")
+down = [s for s in steps if "active=false -out=down.bin" in str(s.get("run", ""))]
+if not down or "always()" not in str(down[0].get("if", "")) or not str(down[0]["run"]).index("stress-teardown-guard.sh") < str(down[0]["run"]).index("apply"):
+    failures.append("stress: teardown always runs, guard before apply")
+load_steps = [s for s in steps if "remote.sh run" in str(s.get("run", ""))]
+if not load_steps or not isinstance(load_steps[0].get("timeout-minutes"), int) or load_steps[0]["timeout-minutes"] >= stress.get("timeout-minutes", 0):
+    failures.append("stress: the load step times out before the job, so the teardown still runs")
+for name in os.listdir(wf_dir):
+    # Other workflows may validate the root (infra-ci verify), never plan or apply it.
+    if name != "stress.yml" and re.search(r'-chdir="?infra/envs/stress', open(os.path.join(wf_dir, name), encoding="utf-8").read()):
+        failures.append(name + " runs tofu on infra/envs/stress")
+    if name != "stress.yml" and re.search(r"workflows:\s*\[[^\]]*\bstress\b", open(os.path.join(wf_dir, name), encoding="utf-8").read()):
+        failures.append(name + " chains after stress")
+print("\n".join(failures) if failures else "ok")
+PY6
+  ) || stress_wf="evaluator crashed: $stress_wf"
+  check "stress.yml: manual from main, own root and state only, least privilege, gateway always turned off" test "$stress_wf" = ok
+  if [[ $stress_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$stress_wf"; fi
 fi
 
 # ---------------------------------------------------------------- 7. migrations

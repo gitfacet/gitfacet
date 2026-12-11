@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# assert-clerk-config.sh <staging|production>
+# assert-clerk-config.sh <staging|production|stress>
 # Fails unless the sign-in settings a cd-saas job is about to use belong together. Used by
-# cd-saas.yml before a web image is built or anything is applied for an environment.
+# cd-saas.yml before a web image is built or anything is applied for an environment, and by
+# stress.yml before anything is applied (stress has no default issuer: an empty OIDC_ISSUER means
+# the GitHub environment "stress" was never filled by clerk-instance.sh, and the repository-level
+# Clerk keys, another application's, would be used).
 #
 # A job that declares a GitHub environment silently falls back to the repository-level secret or
 # variable when the environment has none. The repository-level Clerk keys may be those of another
@@ -39,8 +42,9 @@ set -euo pipefail
 case ${1:-} in
   staging) default_issuer=https://clerk.staging.gitfacet.com ;;
   production) default_issuer=https://clerk.gitfacet.com ;;
+  stress) default_issuer='' ;;
   *)
-    echo "usage: assert-clerk-config.sh <staging|production>" >&2
+    echo "usage: assert-clerk-config.sh <staging|production|stress>" >&2
     exit 64
     ;;
 esac
