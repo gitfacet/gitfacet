@@ -178,7 +178,7 @@ provide:
 - Ubuntu 22.04 or 24.04 on x86-64, passwordless `sudo` (disk clean-up), about 14 GB free disk;
 - Docker Engine with the Compose and Buildx plugins, usable by the job's user;
 - `bash git curl python3` (with PyYAML, or `ruby`) `perl openssl jq tar gzip pgrep bc sha256sum
-  base64 nc timeout shellcheck awk sed find`.
+  base64 nc timeout shellcheck awk sed find pipx` (`pipx` installs zizmor).
 
 ### Is a larger machine worth it?
 

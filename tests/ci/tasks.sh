@@ -28,7 +28,7 @@ e2e-security e2e-load image-scan public-export public-sync workflow-lint web idp
 # installs the rest itself (Node, Rust, cargo tools, Trivy, actionlint, zizmor, buildx); `prereqs`
 # fails the job at its start, naming what is missing, on a machine without them.
 PREREQS="bash git docker curl python3 perl openssl jq tar gzip pgrep bc sha256sum base64 nc timeout
-shellcheck awk sed find"
+shellcheck awk sed find pipx sudo"
 
 # Tasks that call an outside service (an automated reviewer, for instance) rather than check the
 # code: never cached (`"cache": false` in turbo.json, nothing else may set it). Empty for now; see
@@ -313,7 +313,8 @@ task_workflow-lint() {
 # Web application (web/) and test identity provider (tests/idp/).
 task_web() {
   cd web
-  npm ci --no-fund
+  # No dependency install scripts (none is needed: the lock file marks no package with one).
+  npm ci --ignore-scripts --no-fund
   npm audit --omit=dev --audit-level=high
   npm audit signatures
   compute 6 npx --no-install tsc --noEmit
@@ -393,12 +394,14 @@ case "${1:-}" in
     docker compose version >/dev/null 2>&1 || missing="$missing docker-compose-plugin"
     docker buildx version >/dev/null 2>&1 || missing="$missing docker-buildx-plugin"
     python3 -c 'import yaml' 2>/dev/null || command -v ruby >/dev/null 2>&1 || missing="$missing python3-yaml"
+    # Disk clean-up before image builds (ci.yml) needs sudo without a password prompt.
+    sudo -n true 2>/dev/null || missing="$missing passwordless-sudo"
     if [ -n "$missing" ]; then
       echo "::error title=Machine prerequisites::missing on this runner:$missing (see docs/ci.md, Switching to another machine)"
       exit 1
     fi
     # shellcheck disable=SC2086 # the list, split on purpose
-    echo "machine prerequisites present: $(printf "%s " $PREREQS)docker-compose docker-buildx python3-yaml"
+    echo "machine prerequisites present: $(printf "%s " $PREREQS)docker-compose docker-buildx python3-yaml passwordless-sudo"
     ;;
   uncached)
     printf '%s\n' "$UNCACHED_TASKS"
