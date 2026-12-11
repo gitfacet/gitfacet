@@ -651,19 +651,22 @@ only thing that applies this root, on manual dispatch from `main`.
 
 **One-time setup**, in this order:
 
-1. Clerk application: set `"enabled": true` on the `stress` entry of
-   `bootstrap/clerk-instances.json` (pull request), then run
+1. Clerk application: the `stress` entry of `bootstrap/clerk-instances.json` is enabled; run
    `bash infra/bootstrap/clerk-instance.sh apply stress` (logged-in `clerk` tool or
    `CLERK_PLATFORM_API_KEY`, and `gh` with admin rights on the repository). It creates
    `gitfacet-stress` with a development instance, creates the GitHub environment `stress` and
    writes its secrets `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and its variable
    `OIDC_ISSUER`.
-2. Synthetic repository: `gh repo create gitfacet/stress-fixture --private`.
-3. Its token: a fine-grained personal access token limited to `gitfacet/stress-fixture`, with
+2. Restrict the environment `stress` to the `main` branch, as `production` is, so that a workflow
+   pushed on another branch cannot read its secrets:
+   `gh api -X PUT repos/gitfacet/gitfacet/environments/stress -F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true'`,
+   then `gh api -X POST repos/gitfacet/gitfacet/environments/stress/deployment-branch-policies -f name=main -f type=branch`.
+3. Synthetic repository: `gh repo create gitfacet/stress-fixture --private`.
+4. Its token: a fine-grained personal access token limited to `gitfacet/stress-fixture`, with
    Contents read and write (GitHub has no API to create one: in a browser), stored with
    `gh secret set STRESS_FIXTURE_TOKEN --env stress -R gitfacet/gitfacet` (value on standard
    input).
-4. First run: `gh workflow run stress.yml --ref main -f profile=small`, then `-f profile=large`.
+5. First run: `gh workflow run stress.yml --ref main -f profile=small`, then `-f profile=large`.
 
 `RAILWAY_API_TOKEN`, `GHCR_PULL_TOKEN` and `GHCR_PULL_USERNAME` are the repository-level values
 already used by the demo; the `stress` state schema is created by the first `tofu init`.

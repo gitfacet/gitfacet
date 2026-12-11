@@ -2435,8 +2435,8 @@ check "oss-demo: gateway runs the image given by cd-railway, pulled with the GHC
   "[\"$demo_image\",null,null,{\"password\":\"dry-run-pull\",\"username\":\"dry-run-user\"}]"
 check "oss-demo: apply waits for a healthy deployment (/ready)" test "$(jq -c \
   '[.wait_for_deployment.timeout, .deploy.healthcheck_path, .deploy.restart_policy_type]' <<<"$keep")" = '["15m","/ready","ON_FAILURE"]'
-check "oss-demo: no setting Railway drops (build, restart_policy_max_retries)" test "$(jq -c \
-  '[.build, .deploy.restart_policy_max_retries]' <<<"$keep")" = '[null,null]'
+check "oss-demo: the builder Railway keeps (DOCKERFILE), no setting Railway drops (restart_policy_max_retries)" test "$(jq -c \
+  '[.build, .deploy.restart_policy_max_retries]' <<<"$keep")" = '[{"build_command":null,"build_environment":null,"builder":"DOCKERFILE","dockerfile_path":null,"nixpacks_config_path":null,"nixpacks_version":null,"railpack_version":null,"watch_patterns":null},null]'
 check "oss-demo: without DEMO_GITHUB_TOKEN, GITHUB_TOKEN is preserved as set in Railway" \
   test "$(jq -c '.preserve_variables' <<<"$keep")" = '["GITHUB_TOKEN"]'
 check "oss-demo: with DEMO_GITHUB_TOKEN, nothing is preserved" test "$(jq -c '.preserve_variables' <<<"$managed")" = '[]'
@@ -2610,13 +2610,27 @@ check "stress-teardown-guard.sh: creating or replacing anything refused" test "$
   '{"railway_service.gateway": ["delete", "create"]}')$(guard_rc '{"clerk_user.load[\"u01\"]": ["delete"]}')" = 111
 check "stress-teardown-guard.sh: an empty plan (nothing running) accepted" test "$(guard_rc '{}')" = 0
 
-# Clerk: the gitfacet-stress application is declared, disabled until someone applies it; the
-# workflow refuses keys that are not from a stress environment.
-check "clerk-instances.json: stress = gitfacet-stress, development instance, environment stress, disabled" jq -e '
-  .environments.stress == {enabled: false, application: "gitfacet-stress", domain: null, instance: "development", github_environments: ["stress"]}' \
+# Clerk: the gitfacet-stress application is declared and enabled (clerk-instance.sh apply stress
+# creates it); the workflow refuses keys that are not from a stress environment.
+check "clerk-instances.json: stress = gitfacet-stress, development instance, environment stress, enabled" jq -e '
+  .environments.stress == {enabled: true, application: "gitfacet-stress", domain: null, instance: "development", github_environments: ["stress"]}' \
   "$root/infra/bootstrap/clerk-instances.json"
+ci_seed
+n=$(ncalls)
 ci check stress
-check "clerk-instance.sh: the disabled stress declaration is refused (rc=$ci_rc)" test "$ci_rc" = 1
+check "clerk-instance.sh check stress, nothing exists: exit 2 'would change', no write (rc=$ci_rc)" \
+  test "$ci_rc:$(platform_writes_since "$n"):$(gh_writes)" = 2:0:0
+ci apply stress
+check "clerk-instance.sh apply stress: creates gitfacet-stress, development instance only (rc=$ci_rc)" \
+  test "$ci_rc:$(count_since "$n" '.service == "clerk-platform" and .method == "POST" and .path == "/v1/platform/applications"
+    and .body.name == "gitfacet-stress" and .body.environment_types == ["development"]'):$(platform_writes_since "$n")" = 0:1:1
+stress_published() {
+  jq -e '.stress | .secrets.CLERK_SECRET_KEY.kind == "sk_test_" and .secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY != null
+    and (.variables.OIDC_ISSUER | test("^https://[a-z0-9-]+\\.clerk\\.accounts\\.dev$"))' "$ci_state" >/dev/null &&
+    grep -qx 'api -X PUT repos/gitfacet/gitfacet/environments/stress --silent' "$ci_log" &&
+    ! grep -q loadtest "$ci_log"
+}
+check "clerk-instance.sh apply stress: creates the GitHub environment stress, publishes its keys and OIDC_ISSUER" stress_published
 clerk_map=1
 check "assert-clerk-config.sh: stress with a development instance's keys and issuer accepted" \
   test "$(clerk_cfg stress "$pk_dev" sk_test_dryrun https://example-dev-1234.clerk.accounts.dev)" = 0
@@ -2710,6 +2724,27 @@ if not down or "always()" not in str(down[0].get("if", "")) or not str(down[0]["
 load_steps = [s for s in steps if "remote.sh run" in str(s.get("run", ""))]
 if not load_steps or not isinstance(load_steps[0].get("timeout-minutes"), int) or load_steps[0]["timeout-minutes"] >= stress.get("timeout-minutes", 0):
     failures.append("stress: the load step times out before the job, so the teardown still runs")
+# Secrets per step, never for the whole job: the load suite only mints tokens with the Clerk key.
+if any("secrets." in str(v) for v in stress.get("env", {}).values()):
+    failures.append("stress: no secret in the job environment")
+def secrets_of(step):
+    return sorted(set(re.findall(r"secrets\.(\w+)", json.dumps(step.get("env", {})))))
+expected = {
+    "assert-clerk-config.sh stress": ["CLERK_SECRET_KEY", "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY"],
+    "create-tfstate-db.sh": ["RAILWAY_API_TOKEN"],
+    "-var active=false\n": ["CLERK_SECRET_KEY", "RAILWAY_API_TOKEN"],
+    "remote.sh seed": ["STRESS_FIXTURE_TOKEN"],
+    "-var active=true": ["CLERK_SECRET_KEY", "GHCR_PULL_TOKEN", "RAILWAY_API_TOKEN", "STRESS_FIXTURE_TOKEN"],
+    "remote.sh run": ["CLERK_SECRET_KEY"],
+    "active=false -out=down.bin": ["CLERK_SECRET_KEY", "RAILWAY_API_TOKEN"],
+}
+for marker, want in expected.items():
+    hit = [s for s in steps if marker in str(s.get("run", ""))]
+    if len(hit) != 1 or secrets_of(hit[0]) != want:
+        failures.append(f"stress: step running {marker.strip()!r} gets exactly {want}")
+for s in steps:
+    if not any(m in str(s.get("run", "")) for m in expected) and secrets_of(s):
+        failures.append(f"stress: step {s.get('name') or s.get('uses')} gets no secret")
 for name in os.listdir(wf_dir):
     # Other workflows may validate the root (infra-ci verify), never plan or apply it.
     if name != "stress.yml" and re.search(r'-chdir="?infra/envs/stress', open(os.path.join(wf_dir, name), encoding="utf-8").read()):
@@ -2719,7 +2754,7 @@ for name in os.listdir(wf_dir):
 print("\n".join(failures) if failures else "ok")
 PY6
   ) || stress_wf="evaluator crashed: $stress_wf"
-  check "stress.yml: manual from main, own root and state only, least privilege, gateway always turned off" test "$stress_wf" = ok
+  check "stress.yml: manual from main, own root and state only, secrets per step, gateway always turned off" test "$stress_wf" = ok
   if [[ $stress_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$stress_wf"; fi
 fi
 
