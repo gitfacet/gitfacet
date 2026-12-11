@@ -1,0 +1,28 @@
+# Tasks
+
+## 1. Shutdown (#84)
+
+- [x] 1.1 `GITACL_DRAIN_SECS` (default 30, 1 to 3600) in `GatewayConfig`, with unit tests
+- [x] 1.2 Bounded drain in `serve` (`drain_bounded`), with unit tests (drain completes, drain bounded, server error returned)
+- [x] 1.3 `dist/entrypoint.sh`: INT to the gateway, wait for its exit, then TERM to josh-proxy; exit 0 on a requested stop
+- [x] 1.4 Host delay: `drainingSeconds = 40` (Railway template), `stop_grace_period: 40s` (compose), documentation in `server/README.md` and `dist/railway/README.md`
+- [x] 1.5 Load scenario G1 passes: line removed from `tests/e2e/load/known-failures.tsv`
+
+## 2. Push admission (#81)
+
+- [x] 2.1 `App::admit_push` in `handle`, before josh lease, name lookup, tip and body: rate limit (keyed by issuer and subject, pre-flight not counted, 429 + `Retry-After`) then permit (503 + `Retry-After: 15`)
+- [x] 2.2 Write-permission check of `receive` from the rules at the tip already in memory
+- [x] 2.3 Unit tests: refusal without any tip read; rate limit checked before the permit, per identity, pre-flight not counted
+
+## 3. `/ready` from memory (#81)
+
+- [x] 3.1 `readiness.rs`: decision functions and single background refresh, with unit tests
+- [x] 3.2 `AclStore::cached_rules` (memory only), `last_head` records the time of each successful tip read
+- [x] 3.3 Load scenario D1: `ready-slow` and `refusal-slow` gone; D1 stays listed with `reads-slow-under-push-load` only (read-path lots 3 and 4)
+
+## 4. Verification
+
+- [x] 4.1 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (server)
+- [x] 4.2 Load suite (quick profile) three times locally, security suite once
+- [ ] 4.3 After merge and deploy: set Railway "Draining seconds" if the template is not applied, then redo measure P7 of the stress test (0 request in flight failed on restart) and P4 at the peak (refusals < 1 s, `/ready` answers)
+- [ ] 4.4 Update `openspec/changes/add-load-robustness-requirements/tasks.md` 3.4 and 3.7 once both changes are merged
