@@ -53,25 +53,6 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
 
 ## Configuration
 
-### Privacy-preserving telemetry
-
-Structured request events are always written to standard output. Export is disabled unless
-`GITACL_OTLP_ENDPOINT` is set. When enabled, the gateway sends best-effort OTLP-compatible JSON
-over HTTPS with a 250 ms timeout from a background task, so exporter failure cannot affect Git
-requests. `GITACL_TELEMETRY_SAMPLE_PERCENT` defaults to `100` and accepts `0` through `100`.
-
-The telemetry allowlist contains only typed operation (`read`, `write`, `other`), outcome class,
-HTTP status, and elapsed milliseconds. Repository and tenant identifiers may be added by a future
-exporter from their typed resolver fields. File content, file names and paths, commit messages,
-ref or branch names, tokens, authorization headers, cookies, raw queries, email addresses, IP
-addresses, user agents, and opaque user subjects are never telemetry fields. This deliberately
-uses the stricter classification for every borderline value. Request sizes must come from transport
-counters before they are introduced into an exporter.
-
-The default keeps the self-hosted image entirely offline. To enable export, create an account with
-an OTLP/HTTP provider, then set `GITACL_OTLP_ENDPOINT` to its HTTPS endpoint and provide any
-provider-specific authentication through its network gateway. No credentials are logged.
-
 | Variable | Default | Role |
 |---|---|---|
 | `GITACL_REPO` | `GITHUB_REPO` | Repository on Josh's upstream, e.g. `etdej/git-acl-demo`. Only this path is served. `GITHUB_REPO` is accepted as a fallback, including as a URL (`https://github.com/o/r.git`, `git@github.com:o/r.git`). One of the two is required. |
@@ -105,6 +86,16 @@ provider-specific authentication through its network gateway. No credentials are
 | `PUBLIC_URL` | — (required in `oidc`) | Public gateway URL advertised by CLI discovery (`resource` field). Never derived from the `Host` header. |
 
 `GITACL_ACL_TTL_SECS` no longer exists: rules do not age out; they are read at the served commit. If still set, the gateway ignores it and logs a warning.
+
+### Telemetry (optional)
+
+Export of performance telemetry with OpenTelemetry (OTLP over HTTP) is disabled unless
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set; `OTEL_EXPORTER_OTLP_HEADERS` carries a hosted service's
+API key (secret) and `OTEL_TRACES_SAMPLER_ARG` the fraction of requests traced. Exported data is
+limited to durations, byte counts, fixed-value labels, status classes, and the workspace id and
+`owner/name` of the resolved repository: never file content, paths, refs, commit messages,
+request URLs, credentials or user names. The full list, the overhead and a comparison of hosted
+services are in [`docs/observability.md`](../docs/observability.md).
 
 ## Behavior
 
