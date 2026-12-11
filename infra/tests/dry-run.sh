@@ -914,6 +914,26 @@ done
 check "web/next.config.ts: Cache-Control no-store on every /api route" \
   grep -Fq '{ source: "/api/(.*)", headers: [{ key: "Cache-Control", value: "no-store" }] }' "$root/web/next.config.ts"
 
+# ---------------------------------------------------------------- 16. service variables vs images
+# The gateway's first deployment failed because its service lacked GITFACET_CONTROL_URL. Every
+# variable an image requires must be set on its service, and every variable a service sets must be
+# read by its image: infra/tests/service-env.py derives both lists from the code (server/, web/)
+# and checks the variable_names output planned in step 15 (names only).
+echo "== 16. Railway services give their images every variable they require"
+for env in staging prod; do
+  dir=$work/first-deploy-$env
+  "$tofu_bin" -chdir="$dir" show -json cdn-true.plan 2>>"$work/tofu.log" |
+    jq '.planned_values.outputs.variable_names.value' >"$dir/variable-names.json" 2>>"$work/tofu.log" || true
+  check "$env: planned variable names match what the images require and read" \
+    python3 "$root/infra/tests/service-env.py" "$dir/variable-names.json" "$root"
+  # Negative control: the variable set of the failed first deployment.
+  jq '.gateway |= (map(select(. != "GITFACET_CONTROL_URL")) + ["INTERNAL_API_URL"])' "$dir/variable-names.json" >"$dir/variable-names-old.json"
+  python3 "$root/infra/tests/service-env.py" "$dir/variable-names-old.json" "$root" >/dev/null 2>"$dir/service-env.err" && rc=0 || rc=$?
+  # shellcheck disable=SC2016 # expanded by eval
+  check "$env: the failed first deployment's gateway variables are refused, missing and unread names named (rc=$rc)" \
+    eval '[[ $rc == 1 ]] && grep -Fq "requires GITFACET_CONTROL_URL" "$dir/service-env.err" && grep -Fq "sets INTERNAL_API_URL, which nothing" "$dir/service-env.err"'
+done
+
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. Postgres migrations"
 mig=$root/web/scripts/test-migrations.sh
