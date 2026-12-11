@@ -5,6 +5,8 @@
 #   Posts/updates one plan summary comment per root.
 # - apply-oss-demo: manual dispatch on main only with input apply = oss-demo. staging and prod
 #   are applied via cd-saas.yml.
+# - inventory: manual dispatch with input inventory = true; read-only listing of the Railway
+#   workspace (infra/scripts/railway-inventory.sh). Only this job runs on such a dispatch.
 #
 # Every `uses:` is pinned to the exact 40-character commit SHA of the tag noted in comments.
 name: infra-ci
@@ -26,6 +28,10 @@ on:
         type: choice
         options: [none, oss-demo]
         default: none
+      inventory:
+        description: "Only list the Railway workspace (read-only); skips every other job"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,6 +43,8 @@ concurrency:
 jobs:
   # Secret-free checks on a single runner: static validation, Trivy scan, dry run.
   verify:
+    # plan and apply-oss-demo need verify, so an inventory dispatch skips them too.
+    if: github.event_name != 'workflow_dispatch' || !inputs.inventory
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -254,3 +262,19 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/oss-demo init -input=false
           tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color
+
+  # Read-only inventory of the Railway workspace, on manual dispatch only.
+  inventory:
+    if: github.event_name == 'workflow_dispatch' && inputs.inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Railway inventory (read-only)
+        run: bash infra/scripts/railway-inventory.sh

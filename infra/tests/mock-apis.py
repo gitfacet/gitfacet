@@ -7,7 +7,9 @@ Starts four HTTP servers on free ports on 127.0.0.1:
 
 - Railway (POST /graphql/v2): projects, environments, services, variables, volumes, TCP proxies,
   and domains in memory. Answers the named operations used by create-tfstate-db.sh,
-  railway-ids.sh, and railway-domain-status.sh; anything else returns `errors`.
+  railway-ids.sh, and railway-domain-status.sh; anything else returns `errors`. `Inventory`
+  (railway-inventory.sh) returns the fixed INVENTORY answer for workspace "ws-inventory" and an
+  authorization error for any other workspace.
 - Cloudflare v4 (/client/v4/zones/{zone_id}…), the routes used by the cloudflare/cloudflare v5
   provider: zone, dns_records (CRUD, names returned fully qualified, CNAME allowed on "@",
   ttl 1 or 60–86 400, no proxied TXT, CNAME conflicts), settings/{ssl,always_use_https,
@@ -110,8 +112,41 @@ def find_service(service_id):
     return None, None
 
 
+# Fixed answer for railway-inventory.sh (dry-run step 15): one project with two environments, a
+# custom domain and its DNS target, a service without instance, and an attached volume.
+INVENTORY = {"projects": {"pageInfo": {"hasNextPage": False}, "edges": [{"node": {
+    "id": "p-saas", "name": "gitfacet-saas", "createdAt": "2026-12-01T10:00:00.000Z",
+    "services": edges([{"id": "s-web", "name": "web", "createdAt": "2026-12-01T10:01:00.000Z"},
+                       {"id": "s-orphan", "name": "orphan", "createdAt": "2026-12-01T10:02:00.000Z"}]),
+    "volumes": edges([{"id": "v-josh", "name": "josh-cache", "createdAt": "2026-12-01T10:03:00.000Z"}]),
+    "environments": edges([
+        {"id": "e-prod", "name": "production", "createdAt": "2026-12-01T10:00:00.000Z",
+         "serviceInstances": edges([{
+             "serviceId": "s-web", "serviceName": "web",
+             "source": {"image": "ghcr.io/gitfacet/gitfacet-web:abc", "repo": None},
+             "domains": {"serviceDomains": [{"domain": "web-production.up.railway.app"}],
+                         "customDomains": [{"domain": "gitfacet.com", "status": {
+                             "verified": True, "certificateStatus": "CERTIFICATE_STATUS_TYPE_VALID",
+                             "dnsRecords": [{"fqdn": "gitfacet.com", "recordType": "DNS_RECORD_TYPE_CNAME",
+                                             "requiredValue": "kwcn3rg7.up.railway.app",
+                                             "currentValue": "kwcn3rg7.up.railway.app",
+                                             "status": "DNS_RECORD_STATUS_PROPAGATED"}]}}]},
+             "latestDeployment": {"status": "SUCCESS", "createdAt": "2026-12-10T08:00:00.000Z"}}]),
+         "volumeInstances": edges([{"volumeId": "v-josh", "serviceId": "s-web", "mountPath": "/cache"}])},
+        {"id": "e-staging", "name": "staging", "createdAt": "2026-12-01T10:00:00.000Z",
+         "serviceInstances": edges([{
+             "serviceId": "s-web", "serviceName": "web", "source": {"image": None, "repo": "gitfacet/gitfacet"},
+             "domains": {"serviceDomains": [], "customDomains": []}, "latestDeployment": None}]),
+         "volumeInstances": edges([])}]),
+}}]}}
+
+
 def railway_op(op, v):
     st = RAILWAY
+    if op == "Inventory":
+        if v.get("ws") != "ws-inventory":
+            raise ValueError("Not Authorized")
+        return INVENTORY
     if op == "Projects":
         ps = [p for p in st["projects"].values() if p["workspaceId"] == v["ws"]]
         return {"projects": edges([project_view(p) for p in ps])}

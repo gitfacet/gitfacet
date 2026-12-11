@@ -8,6 +8,7 @@
 # rejections before any API call).
 # Step 8: OpenTofu root validity and unified Railway web domain contract.
 # Step 10: Cloudflare invariants of the workflows and scripts (no GoDaddy left).
+# Step 15: railway-inventory.sh against the mock, and infra-ci.yml inventory gating.
 # Step 7 (Postgres migrations): delegated to web/scripts/test-migrations.sh, owned by the web
 # package (web/db/migrate.mjs, embedded in web/Dockerfile). Run if the script exists and
 # DRY_RUN_SKIP_DOCKER != 1; skipped with a notice otherwise.
@@ -699,6 +700,116 @@ PY2
   ) || gating_out="evaluator crashed: $gating_out"
   check "cd-saas.yml: production, E2E and rollback gating under 17 scenarios, cancellation included" test "$gating_out" = ok
   if [[ $gating_out != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$gating_out"; fi
+fi
+
+# ---------------------------------------------------------------- 15. Railway inventory
+# railway-inventory.sh against the mock: readable table, one read-only query with no secret-bearing
+# field, and an API error fails without printing the token. Then the infra-ci.yml gating: the
+# inventory job runs only on a manual dispatch that asks for it, and such a dispatch runs nothing else.
+echo "== 15. railway-inventory.sh and infra-ci.yml inventory gating"
+inv=$root/infra/scripts/railway-inventory.sh
+n=$(ncalls)
+query_text=$("$inv" --print-query)
+check "--print-query sends no request" test "$(ncalls)" = "$n"
+check "query is a single read-only query" grep -Eq '^query Inventory\(' <<<"$query_text"
+no_secret_fields() { ! grep -Eqiw 'variables|mutation|meta|config|token|verificationToken' <<<"$query_text"; }
+check "query text has no variables, meta, config or token field and no mutation" no_secret_fields
+n=$(ncalls)
+rc=0
+inv_out=$(RAILWAY_WORKSPACE_ID=ws-inventory GITHUB_STEP_SUMMARY=$work/inventory-summary.md "$inv" 2>&1) || rc=$?
+check "inventory succeeds (rc=$rc)" test "$rc" = 0
+check "exactly one Railway call, a query named Inventory" \
+  test "$(since "$n" | jq -sc 'map({kind, operation})')" = '[{"kind":"query","operation":"Inventory"}]'
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "project heading and id" grep -Fq '## Project `gitfacet-saas`' <<<"$inv_out"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "table row: custom domain with its DNS target, verification and deployment" grep -Fq \
+  '| production | web | image `ghcr.io/gitfacet/gitfacet-web:abc` | `web-production.up.railway.app` | `gitfacet.com`: DNS_RECORD_TYPE_CNAME gitfacet.com -> `kwcn3rg7.up.railway.app`' <<<"$inv_out"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "table row: repository source and no deployment" grep -Fq \
+  '| staging | web | repo `gitfacet/gitfacet` | - | - | none |' <<<"$inv_out"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "service without instance reported" grep -Fq 'services with no instance in any environment: `orphan`' <<<"$inv_out"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "volume with its mount" grep -Fq 'Volumes: `josh-cache` (`v-josh`, created 2026-12-01 10:03) production: web at `/cache`' <<<"$inv_out"
+check "same report appended to GITHUB_STEP_SUMMARY" test "$(cat "$work/inventory-summary.md")" = "$inv_out"
+rc=0
+inv_err=$(RAILWAY_API_TOKEN=canary-token-5f3a RAILWAY_WORKSPACE_ID=ws-denied "$inv" 2>&1) || rc=$?
+check "API error: non-zero exit (rc=$rc)" test "$rc" != 0
+check "API error: message printed" grep -Fq 'Not Authorized' <<<"$inv_err"
+# shellcheck disable=SC2016 # literal backticks of the expected Markdown, and $1 of the child shell
+check "API error: token never printed" bash -c '! grep -Fq canary-token-5f3a <<<"$1"' _ "$inv_err"
+if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
+  echo "SKIP   infra-ci inventory gating: neither PyYAML nor ruby available to read YAML"
+else
+  inv_gating=$(python3 - "$wf/infra-ci.yml" <<'PY3'
+import json, re, subprocess, sys
+
+try:  # same fallback as tests/ci/verify-dist-and-workflows.sh
+    import yaml
+    wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
+jobs = wf["jobs"]
+
+def evaluate(expr, ctx):
+    expr = str(expr).strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2]
+    py = re.sub(r"'[^']*'|[A-Za-z_][\w-]*(?:\.[\w-]+)+(?!\()",
+                lambda m: m.group(0) if m.group(0).startswith("'") else "ctx(%r)" % m.group(0), expr)
+    py = py.replace("&&", " and ").replace("||", " or ")
+    py = re.sub(r"!(?!=)", " not ", py)
+    return bool(eval(py, {"ctx": lambda k: ctx.get(k)}))
+
+def run(ctx):
+    result = {}
+    for j, job in jobs.items():  # declaration order is topological in this file
+        if any(f in str(job.get("if", "")) for f in ("always()", "cancelled()", "failure()")):
+            raise SystemExit("unexpected status function in %s" % j)
+        deps = job.get("needs", [])
+        deps = [deps] if isinstance(deps, str) else deps
+        ok = all(result[d] for d in deps) and ("if" not in job or evaluate(job["if"], ctx))
+        result[j] = ok
+    return sorted(j for j, ok in result.items() if ok)
+
+base = {"github.repository": "gitfacet/gitfacet", "github.ref": "refs/heads/feature"}
+pr = dict(base, **{"github.event_name": "pull_request",
+                   "github.event.pull_request.head.repo.full_name": "gitfacet/gitfacet"})
+scenarios = [
+    ("pull request", pr, ["plan", "verify"]),
+    ("pull request from a fork", dict(pr, **{"github.event.pull_request.head.repo.full_name": "x/y"}), ["verify"]),
+    ("push to main", dict(base, **{"github.event_name": "push", "github.ref": "refs/heads/main"}), ["plan", "verify"]),
+    ("dispatch, defaults", dict(base, **{"github.event_name": "workflow_dispatch", "inputs.apply": "none",
+                                          "inputs.inventory": False}), ["plan", "verify"]),
+    ("dispatch apply on main", dict(base, **{"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main",
+                                              "inputs.apply": "oss-demo", "inputs.inventory": False}),
+     ["apply-oss-demo", "plan", "verify"]),
+    ("dispatch inventory", dict(base, **{"github.event_name": "workflow_dispatch", "inputs.apply": "none",
+                                          "inputs.inventory": True}), ["inventory"]),
+    ("dispatch inventory and apply on main", dict(base, **{"github.event_name": "workflow_dispatch",
+                                                            "github.ref": "refs/heads/main", "inputs.apply": "oss-demo",
+                                                            "inputs.inventory": True}), ["inventory"]),
+    # A stray inventory input on another event must not start the job.
+    ("push with inventory set", dict(base, **{"github.event_name": "push", "inputs.inventory": True}), ["plan", "verify"]),
+]
+failures = ["%s: ran %s, expected %s" % (name, got, want)
+            for name, ctx, want in scenarios if (got := run(ctx)) != want]
+inv = jobs["inventory"]
+if inv.get("permissions") != {"contents": "read"}:
+    failures.append("inventory: permissions must be exactly contents: read")
+if "environment" in inv or "needs" in inv:
+    failures.append("inventory: no GitHub environment and no needs")
+if set(inv.get("env", {})) != {"RAILWAY_API_TOKEN"}:
+    failures.append("inventory: only RAILWAY_API_TOKEN in its environment")
+if [s.get("run") for s in inv["steps"] if "run" in s] != ["bash infra/scripts/railway-inventory.sh"]:
+    failures.append("inventory: must only run railway-inventory.sh")
+print("\n".join(failures) if failures else "ok")
+PY3
+  ) || inv_gating="evaluator crashed: $inv_gating"
+  check "infra-ci.yml: inventory only on its manual dispatch, which runs nothing else (8 scenarios)" test "$inv_gating" = ok
+  if [[ $inv_gating != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$inv_gating"; fi
 fi
 
 # ---------------------------------------------------------------- 7. migrations
