@@ -223,7 +223,7 @@ validate_root() {
   TF_DATA_DIR=$data "$tofu_bin" -chdir="$root/$r" init -backend=false -input=false -lockfile=readonly -no-color >>"$work/tofu.log" 2>&1 &&
     TF_DATA_DIR=$data "$tofu_bin" -chdir="$root/$r" validate -no-color >>"$work/tofu.log" 2>&1
 }
-for r in infra/envs/oss-demo infra/envs/staging infra/envs/prod; do
+for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod; do
   check "tofu validate $r" validate_root "$r"
 done
 prod_web_domain_is_canonical() {
@@ -297,6 +297,31 @@ tofu_env_maps_clerk_vars() {
     ' _ "$root/infra/scripts/tofu-env.sh"
 }
 check "tofu-env.sh: maps OIDC_ISSUER and CLERK_DNS_RECORDS" tofu_env_maps_clerk_vars
+# The apex bridge must keep the addresses of the former site root (same state, in-place update),
+# point the apex at Railway DNS only, and never modify or destroy the Pages rollback target.
+apex_bridge_contract() {
+  python3 - "$root/infra/envs/apex-bridge" <<'PY2'
+import re, sys
+d = sys.argv[1]
+backend, main, variables = (open(f"{d}/{f}", encoding="utf-8").read() for f in ("backend.tf", "main.tf", "variables.tf"))
+def default(name):
+    m = re.search(r'variable "%s" \{.*?default\s*=\s*("[^"]*"|true|false)' % name, variables, re.S)
+    return m and m.group(1).strip('"')
+ok = (
+    'schema_name = "site"' in backend
+    and all(k in main for k in ('landing-route = {', 'landing-verify = {', 'landing-www = {',
+                                'resource "cloudflare_pages_project" "landing"',
+                                'resource "cloudflare_pages_domain" "landing"', 'module "edge"'))
+    and 'data    = var.apex_target' in main and 'proxied = var.apex_proxied' in main
+    and 'name = "_railway-verify"' in main
+    and main.count('prevent_destroy = true') == 2 and main.count('ignore_changes  = all') == 2
+    and default("apex_target").endswith(".up.railway.app") and default("apex_proxied") == "false"
+    and re.fullmatch(r"railway-verify=[0-9a-f]{64}", default("railway_verification") or "")
+)
+sys.exit(0 if ok else 1)
+PY2
+}
+check "apex-bridge: site state addresses, DNS-only Railway apex, Pages kept as rollback" apex_bridge_contract
 
 # ---------------------------------------------------------------- 10. Cloudflare invariants
 echo "== 10. workflows and scripts: Cloudflare only, no GoDaddy left"
@@ -335,8 +360,13 @@ workflows_pinned() {
   done
 }
 check "infra-ci and cd-saas: actions pinned to 40-char SHAs, persist-credentials: false" workflows_pinned
-check "infra-ci.yml: plan matrix has oss-demo, staging, prod" \
-  grep -Fq 'root: [oss-demo, staging, prod]' "$wf/infra-ci.yml"
+check "infra-ci.yml: plan matrix has oss-demo, apex-bridge, staging, prod" \
+  grep -Fq 'root: [oss-demo, apex-bridge, staging, prod]' "$wf/infra-ci.yml"
+apex_bridge_apply_main_only() {
+  grep -Fq 'options: [none, oss-demo, apex-bridge]' "$wf/infra-ci.yml" &&
+    grep -Fq "if: github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' && github.ref == 'refs/heads/main'" "$wf/infra-ci.yml"
+}
+check "infra-ci.yml: apex-bridge applied by manual dispatch on main only" apex_bridge_apply_main_only
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. Postgres migrations"

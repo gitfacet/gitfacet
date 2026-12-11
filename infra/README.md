@@ -24,6 +24,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `modules/clerk` | OAuth client for the `gfct` CLI, Git JWT template, test organizations |
 | `modules/github` | GitHub Actions environment, its variables and secrets, `main` ruleset |
 | `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
+| `envs/apex-bridge` | Public apex `gitfacet.com` pointed at a Railway service until `envs/prod` takes it over (§4) |
 | `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, staging and production |
 | `scripts/` | Railway and Clerk API calls that providers do not support natively |
 | `github-app/` | GitHub App manifest (locked) and creation script |
@@ -36,7 +37,8 @@ web service (`web_migrate_command` variable, default `node db/migrate.mjs`).
 ## 2. Bootstrapping the `gitfacet-tfstate` State Database
 
 Each root's state lives in its own schema of the `tfstate` database inside Railway project
-`gitfacet-tfstate` ("Git Facet" workspace): `oss_demo`, `staging`, `prod`. No extra secret is
+`gitfacet-tfstate` ("Git Facet" workspace): `oss_demo`, `staging`, `prod`, and `site`
+(`envs/apex-bridge`, which kept the schema of the former landing root). No extra secret is
 needed: the connection string is derived from the Railway API token.
 
 ```bash
@@ -67,6 +69,7 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `OIDC_ISSUER` (env variable) / `DEMO_OIDC_ISSUER` | `TF_VAR_oidc_issuer` |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
+| `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets) | `TF_VAR_github_app` (JSON object) |
@@ -88,8 +91,8 @@ redirects.
 
 | Domain | Content | Cloudflare record | OpenTofu root |
 |---|---|---|---|
-| `gitfacet.com` | Unified Next.js web application (`web/`) | Railway CNAME on `@`, DNS only, with CNAME flattening | `envs/prod` |
-| `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/prod` (`modules/site-edge`) |
+| `gitfacet.com` | Unified Next.js web application (`web/`) | Railway CNAME on `@`, DNS only, with CNAME flattening, plus the `_railway-verify` TXT | `envs/apex-bridge` today, `envs/prod` after the takeover below |
+| `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/apex-bridge` today, `envs/prod` after the takeover (`modules/site-edge`) |
 | `git.gitfacet.com` | SaaS gateway | Railway CNAME, DNS only | `envs/prod` |
 | `clerk.gitfacet.com` (+ 4 Clerk CNAMEs) | Production Clerk instance | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/prod` |
 | `demo.gitfacet.com` | Open source demo | CNAME, DNS only | `envs/oss-demo` |
@@ -126,12 +129,91 @@ tofu -chdir=infra/envs/<root> import \
   'module.dns.cloudflare_dns_record.record["<key>"]' '<zone_id>/<record_id>'
 ```
 
-### Cutover from legacy Cloudflare Pages `gitfacet-site`
+### Public apex bridge (`envs/apex-bridge`)
 
-Immediately before the first production apply, manually delete the legacy Cloudflare Pages project
-`gitfacet-site` and remove its `@`, `www`, and `www_redirect` ruleset entries from the zone. The
-production root then creates the Railway DNS records and the `www` redirect managed by
-`modules/site-edge`.
+`envs/apex-bridge` points `gitfacet.com` at a Railway service before `envs/prod` exists. It reuses
+the state (schema `site`) and the resource addresses of the former landing root `envs/site`,
+deleted in `a45dc8fa` without destroying anything. It manages:
+
+- `module.dns.cloudflare_dns_record.record["landing-route"]`: the apex CNAME, target
+  `var.apex_target` (default `kwcn3rg7.up.railway.app`), DNS only (`var.apex_proxied = false`);
+- `module.dns.cloudflare_dns_record.record["landing-verify"]`: TXT `_railway-verify`, value
+  `var.railway_verification`;
+- `module.dns.cloudflare_dns_record.record["landing-www"]`, `module.edge` (www redirect ruleset and
+  zone settings): unchanged from the former root;
+- the Cloudflare Pages project `gitfacet-site` and its custom domain `gitfacet.com`: kept as the
+  rollback target, never modified (`ignore_changes = all`) nor destroyed (`prevent_destroy`).
+
+Apply: after merge, run `infra-ci` manually on `main` with input `apply: apex-bridge`. Then check
+that the apex answers with the Railway address and that Railway serves it once the domain is
+verified:
+
+```bash
+dig +short CNAME gitfacet.com; dig +short A gitfacet.com     # Railway addresses, no Cloudflare proxy
+dig +short TXT _railway-verify.gitfacet.com                   # "railway-verify=…"
+curl -sI https://gitfacet.com | grep -iE '^(HTTP|server|x-railway)'   # no x-railway-fallback
+curl -sI https://www.gitfacet.com | grep -iE '^(HTTP|location)'       # 301 to https://gitfacet.com/
+```
+
+Rollback (the apex served by Cloudflare Pages again, as before this root): set the defaults of
+`apex_target` to `gitfacet-site.pages.dev` (output `pages_subdomain`) and `apex_proxied` to `true`
+in `envs/apex-bridge/variables.tf`, merge, and apply `apex-bridge` again. The plan is a single
+in-place update of `landing-route`; the TXT record can stay.
+
+### Takeover by `envs/prod`
+
+`envs/prod` declares the same apex, `www` and edge objects under its own addresses
+(`web-route`, `web-verify`, `web-www`, `module.edge`). Cloudflare accepts only one redirect ruleset
+per zone phase and one record per name and type, so prod must adopt the existing objects, never
+create a second copy. Before the first prod apply:
+
+1. Note the identifiers: `tofu -chdir=infra/envs/apex-bridge output` (`dns_records`,
+   `redirect_ruleset_id`).
+2. In `envs/apex-bridge/main.tf`, replace `module "dns"` and `module "edge"` with the blocks
+   below (and drop the outputs that read them), then apply `apex-bridge`: the plan must only forget objects (`0 to destroy`). The Pages
+   project can be forgotten the same way, or deleted by hand once the rollback path is no longer
+   needed.
+
+   ```hcl
+   removed {
+     from = module.dns
+     lifecycle { destroy = false }
+   }
+   removed {
+     from = module.edge
+     lifecycle { destroy = false }
+   }
+   ```
+3. In `envs/prod`, add `import` blocks for the adopted objects (Cloudflare provider v5 import
+   identifiers), and run the first prod plan: it must show imports and in-place updates only (new
+   Railway target and verification value), no creation of these names and no destroy.
+
+   ```hcl
+   import {
+     to = module.dns.cloudflare_dns_record.record["web-route"]   # former landing-route
+     id = "${var.cloudflare_zone_id}/<landing-route id>"
+   }
+   import {
+     to = module.dns.cloudflare_dns_record.record["web-verify"]  # former landing-verify
+     id = "${var.cloudflare_zone_id}/<landing-verify id>"
+   }
+   import {
+     to = module.dns.cloudflare_dns_record.record["web-www"]     # former landing-www
+     id = "${var.cloudflare_zone_id}/<landing-www id>"
+   }
+   import {
+     to = module.edge.cloudflare_ruleset.www_redirect
+     id = "zones/${var.cloudflare_zone_id}/<redirect_ruleset_id>"
+   }
+   import {
+     for_each = toset(["ssl", "always_use_https", "min_tls_version"])
+     to       = module.edge.cloudflare_zone_setting.this[each.key]
+     id       = "${var.cloudflare_zone_id}/${each.key}"
+   }
+   ```
+
+4. Once prod is applied, delete `envs/apex-bridge` and its `infra-ci.yml` entries (matrix,
+   `apply-apex-bridge` job, dispatch option).
 
 ### Migration from GoDaddy
 
@@ -160,7 +242,7 @@ The demo moves from the old personal project `gitfacet-demo` to `gitfacet-oss-de
 
 ```bash
 tofu fmt -check -recursive infra
-for r in infra/envs/oss-demo infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
+for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
   tofu -chdir="$r" init -backend=false -input=false && tofu -chdir="$r" validate
 done
 bash infra/tests/dry-run.sh          # fake Railway, Cloudflare DNS/edge, and Clerk; no secret

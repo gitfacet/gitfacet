@@ -1,10 +1,10 @@
 # Declarative infrastructure checks (infra/). Blueprint §7.1, specification §8.1.
 #
 # - verify (static, Trivy, dry run): no secrets, single runner, on every pull request.
-# - plan (oss-demo, staging, prod): with secrets; never for a PR from an external fork.
-#   Posts/updates one plan summary comment per root.
-# - apply-oss-demo: manual dispatch on main only with input apply = oss-demo. staging and prod
-#   are applied via cd-saas.yml.
+# - plan (oss-demo, apex-bridge, staging, prod): with secrets; never for a PR from an external
+#   fork. Posts/updates one plan summary comment per root.
+# - apply-oss-demo, apply-apex-bridge: manual dispatch on main only with input apply = oss-demo or
+#   apply = apex-bridge. staging and prod are applied via cd-saas.yml.
 #
 # Every `uses:` is pinned to the exact 40-character commit SHA of the tag noted in comments.
 name: infra-ci
@@ -24,7 +24,7 @@ on:
       apply:
         description: "Root to apply after checks (none = skip apply)"
         type: choice
-        options: [none, oss-demo]
+        options: [none, oss-demo, apex-bridge]
         default: none
 
 permissions:
@@ -54,7 +54,7 @@ jobs:
       - name: Validate every root (no remote state, no secrets)
         run: |
           set -euo pipefail
-          for r in infra/envs/oss-demo infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
+          for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
             echo "::group::$r"
             tofu -chdir="$r" init -backend=false -input=false >/dev/null
             tofu -chdir="$r" validate
@@ -96,7 +96,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        root: [oss-demo, staging, prod]
+        root: [oss-demo, apex-bridge, staging, prod]
     # prod reads production Clerk keys from an environment without human approval.
     environment: ${{ matrix.root == 'prod' && 'production-plan' || '' }}
     concurrency:
@@ -107,6 +107,8 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      # Account of the former Cloudflare Pages project, kept by envs/apex-bridge.
+      TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
       CLERK_DNS_RECORDS: ${{ matrix.root == 'oss-demo' && vars.DEMO_CLERK_DNS_RECORDS || vars.CLERK_DNS_RECORDS }}
@@ -252,3 +254,36 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/oss-demo init -input=false
           tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color
+
+  apply-apex-bridge:
+    needs: [verify]
+    if: github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: tofu-apply-apex-bridge
+      cancel-in-progress: false
+    env:
+      # State database only (no Railway resource in this root).
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Tool versions
+        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
+      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        with:
+          tofu_version: ${{ env.OPENTOFU_VERSION }}
+          tofu_wrapper: false
+      - name: State database (create if missing)
+        run: bash infra/bootstrap/create-tfstate-db.sh
+      - name: tofu apply apex-bridge
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          tofu -chdir=infra/envs/apex-bridge init -input=false
+          tofu -chdir=infra/envs/apex-bridge apply -auto-approve -lock-timeout=10m -no-color
