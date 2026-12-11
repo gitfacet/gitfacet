@@ -103,16 +103,16 @@ srv = HTTPServer(("127.0.0.1", port), H)
 threading.Timer(600, srv.shutdown).start()
 srv.serve_forever()
 if "code" in result and result["code"]:
-    print(result["code"])
+    print(result["code"], flush=True)
     os._exit(0)
-print("create-app: " + result.get("error", "no callback from GitHub within 10 minutes"), file=sys.stderr)
+print("create-app: " + result.get("error", "no callback from GitHub within 10 minutes"), file=sys.stderr, flush=True)
 os._exit(1)
 PY
 )
+[[ -n $code ]] || { echo "create-app: empty manifest code" >&2; exit 1; }
 
 # The exchange response stays in memory: never written to disk or printed.
-# POST /app-manifests/{code}/conversions is unauthenticated by design: sending a `gh` OAuth
-# token (`Authorization: token gho_...`) causes GitHub to reject the exchange with HTTP 404.
+# POST /app-manifests/{code}/conversions is unauthenticated per GitHub REST API docs.
 resp=$(curl -sS -X POST \
   -H "Accept: application/vnd.github+json" \
   -H "X-GitHub-Api-Version: 2022-11-28" \
