@@ -53,17 +53,36 @@ An interrupted stream (client gone, gateway stopped, network cut) has no final s
 
 - **Deadlines.** The task runs the same code with the same limits as before (git commands 120 s, josh-proxy reads 60 s idle, read-back of `main` 10 s): the keepalive adds no wait and no retry.
 - **Push permit.** Owned by the task, released when the result is known (or the task aborted), as before when the handler returned. Unit test `streamed_push_holds_its_permit_until_the_result`.
-- **Client gone.** hyper drops the response body when the connection closes; dropping `Streamed` aborts the task (`PushTask` drop), as hyper dropped the handler before: the running `git` commands are killed (`kill_on_drop`), the temporary repositories removed. If the upstream write already started, the outcome is the same as before when a client left mid-push: the read-back does not run, and the next fetch shows the truth. Unit tests `dropped_stream_stops_the_processing`, `dropped_response_aborts_the_processing`.
+- **Client gone, before this change.** hyper drops the handler of a connection that closes while the handler is still running: the push stopped wherever it was and its permit came back at once (unit test `whole_push_is_cancelled_when_its_client_leaves`: permit back well under 2 s while the processing would have waited 5 s). If that happened during the upstream write, the local `git push` to josh-proxy was killed, josh-proxy could still complete the write on GitHub, and no log line said what happened.
+- **Client gone, streamed push, before the upstream write.** hyper drops the response body; dropping `Streamed` drops the task handle (`PushTask`), which aborts the task, as before: its temporary repository is removed and its permit released (unit tests `dropped_stream_stops_the_processing`, `dropped_response_aborts_the_processing`). The `git` commands it ran are spawned with `kill_on_drop` (`gitacl_core::gitcmd`), so they end with it (from the code, not tested).
+- **Client gone, streamed push, after the upstream write started** (`write_starting`, just before the `git push` to josh-proxy). The task is no longer aborted: it runs the write and the read-back of `fix-truthful-push-outcome` to their outcome within their existing limits (`GITACL_GIT_TIMEOUT_SECS`, 10 s read-back budget), holds its push permit until then, and logs `push response dropped after the upstream write started: processing continues to its outcome`, then `push finished after its response was dropped` with the workspace and the outcome (`accepted`, `refused`, `unknown`, `error`), both at `info` with fixed text. It holds the permit no longer than a client that stays connected (unit test `dropped_response_after_the_write_started_runs_to_its_outcome`). Rejected: keep aborting and only log "outcome unknown"; the write may well have been applied, and the read-back costs at most 10 s.
 - **Connection limit.** `GITACL_MAX_CONNECTIONS` counts a request until its handler returns, as for a clone: a streamed push frees its slot when the response starts. Its resources stay bounded by the push permit (`GITACL_MAX_CONCURRENT_PUSHES`), which it holds until its result.
-- **Shutdown** (`fix-graceful-shutdown-and-push-admission`). A streamed push is a request in flight: keepalives continue during the drain, the push ends normally if it finishes within `GITACL_DRAIN_SECS`, otherwise the stream is cut at the deadline and git fails. Unit test `shutdown_drain_keeps_sending_keepalives_then_cuts`.
+- **Shutdown** (`fix-graceful-shutdown-and-push-admission`). A streamed push is a request in flight: keepalives continue during the drain, the push ends normally if it finishes within `GITACL_DRAIN_SECS`, otherwise the stream is cut at the deadline and git fails. Unit test `shutdown_drain_keeps_sending_keepalives_then_cuts`. A push left running without a connection holds a push permit: `serve` also waits for every permit to come back, inside the same bounded drain (`drain_bounded`), so the deadline still ends everything and the process exits.
 
 ### 4. Telemetry
 
-The task re-enters the request's telemetry context (`telemetry::carry`), so `push.run` and `push.replay` are recorded as before. `push.receive` normally ends with the handler; for a streamed push it is recorded when the final bytes are sent (`Deferred` extension, `timed_response`), or `aborted` if the response is dropped first. The request's outcome comes from the status (`ok` for 200) except for an error reported in the Git status, which keeps the outcome of the error's own status (`error` for 5xx, `refused` for 403), while `http.status_class` stays `2xx`. Unit test `streamed_push_telemetry_keeps_its_outcome`.
+The task re-enters the request's telemetry context (`telemetry::carry`), so `push.run` and `push.replay` are recorded as before. `push.receive` normally ends with the handler; for a streamed push it is recorded when the final bytes are sent (`Deferred` extension, `timed_response`), or `aborted` if the response is dropped first. The request's outcome comes from the status (`ok` for 200) except for an error reported in the Git status, which keeps the outcome of the error's own status (`error` for 5xx, `refused` for 403), while `http.status_class` stays `2xx`. A failed processing task (panic, cancellation: `Finished::Failed`) answers "push outcome unknown" and is counted as `error` on the request and on `push.receive`, streamed or not. Unit tests `streamed_push_telemetry_keeps_its_outcome`, `errors_after_the_start_are_failed_git_statuses`.
 
-### 5. Setting
+### 5. Setting and the 10 s guarantee
 
-`GITACL_PUSH_KEEPALIVE_SECS`, default 5 as in Git; 0 disables (the behaviour before this change); at most 3600. The `load-robustness` requirement asks for at most 10 s between data.
+`GITACL_PUSH_KEEPALIVE_SECS`, default 5 as in Git; 0 disables (the behaviour before this change); at most 3600. The client-visible guarantee stays the one of `load-robustness` "Push keepalive" (`add-load-robustness-requirements`): data at least every 10 s. This change's requirement is named "Push keepalive interval" so that the two do not collide once archived; it states the default and the setting, and that any value from 1 to 10 meets the guarantee. Load scenario H1 checks at most 7 s of silence: with the default, a packet every 5 s plus scheduling margin, while a single packet in the middle of the 25 s hold (which a 10 s limit could let through) fails it. Task 3.8 of `add-load-robustness-requirements` is checked.
+
+### 6. Requirements that impose an HTTP code
+
+Searching `openspec/specs/` for "HTTP 5", "HTTP 4" and "HTTP code". Concerned (an error that can be decided after the pushed content is read, in `run_push`); each is met by the general requirement "HTTP code of an error decided after the push body" once the response has started, and keeps its HTTP code before:
+
+| Capability | Requirement | Code |
+|---|---|---|
+| `vue-filtree` | Linear history required for the cut | 503 |
+| `vue-filtree` | Empty view | 403 |
+| `vue-filtree` | View impossible to compute or to serve | 503 |
+| `resolution-droits` | Rights on .org (empty view, by reference to `vue-filtree`) | 403 |
+| `format-permissions` | Invalid permission files at the head of main | 503 |
+| `image-deployable` | Configuration error versus network outage (network outage part) | 503 |
+| `image-deployable` | Emergency procedure on the upstream repository (scenario "invalid permission file at the head") | 503 |
+| `banc-e2e` | Double oracle (client side: the HTTP code on refusal) | 401, 403, 404, 503 |
+
+Not concerned, decided before the body is read or on other routes: `identite` (401, 403, 503 of identification), `cli` (401), `vue-filtree` "single address" (404), `controle-push` Git LFS (404 on the LFS routes), `image-deployable` readiness and probe routes (`/ready`, `/healthz`, 404 routes). None of these requirements is modified, to avoid conflicts with the open changes of pull requests #92, #89 and #90.
 
 ## Limits
 

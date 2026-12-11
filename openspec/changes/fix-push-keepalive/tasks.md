@@ -17,6 +17,8 @@
 - [x] 2.5 Real `git` client against keepalives then `ok`, `ng`, and a cut stream (`real_git_client_accepts_keepalives`)
 - [x] 2.6 Telemetry of a streamed push (`streamed_push_telemetry_keeps_its_outcome`)
 - [x] 2.7 Load scenario H1 hardened (longest silence at most 7 s, push held at least 20 s by the upstream, no error line) and removed from `tests/e2e/load/known-failures.tsv`; fails on the base without this change
+- [x] 2.8 Client gone after the upstream write started: run to the outcome, logged (`dropped_response_after_the_write_started_runs_to_its_outcome`); whole push cancelled by hyper when its client leaves (`whole_push_is_cancelled_when_its_client_leaves`); drain waits for push permits
+- [x] 2.9 Failed processing task counted as an error (`Finished::Failed`)
 
 ## 3. Documentation
 

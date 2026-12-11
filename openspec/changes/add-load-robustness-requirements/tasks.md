@@ -20,5 +20,5 @@
 - [ ] 3.5 E1: per the decision 2.2
 - [ ] 3.6 F1, F2: push outcome read back from the upstream, "outcome unknown" when impossible
 - [ ] 3.7 G1: josh-proxy stopped after the gateway has drained
-- [ ] 3.8 H1: progress or keepalive during a push
+- [x] 3.8 H1: progress or keepalive during a push (change `fix-push-keepalive`: Git keepalive packet every 5 s by default)
 - [ ] 3.9 I1: no read refused because rules loading waited behind other requests
