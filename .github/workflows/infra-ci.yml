@@ -132,6 +132,9 @@ jobs:
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
+      # Public name of the environment's GitHub App (github.com/apps/<slug>), not a secret: the
+      # plan environments hold it as a variable, so the plan shows no change on GITHUB_APP_SLUG.
+      GH_APP_SLUG: ${{ vars.GH_APP_SLUG }}
       TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
       TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
       TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
@@ -153,7 +156,7 @@ jobs:
           PROD_INFRA_ENABLED: ${{ vars.PROD_INFRA_ENABLED }}
         run: |
           if [[ "$ROOT" == "prod" && "$PROD_INFRA_ENABLED" != "true" ]]; then
-            echo "::notice::Prod plan disabled while PROD_INFRA_ENABLED != true (see issue #25)"
+            echo "::notice::Prod plan disabled while PROD_INFRA_ENABLED != true (see issue #27)"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -204,9 +207,11 @@ jobs:
             args+=(-var "web_image=${web:-ghcr.io/gitfacet/gitfacet-web:bootstrap}")
             # GitHub App secrets live in staging and production environments, inaccessible to PR
             # branches: plan-only placeholders. Railway only receives secret variables on apply
-            # (never during plan).
+            # (never during plan). The slug is public: the plan environment's GH_APP_SLUG.
             if [[ -z "${TF_VAR_github_app:-}" ]]; then
-              export TF_VAR_github_app='{"id":"plan","slug":"placeholder-slug","private_key":"plan","webhook_secret":"plan","client_id":"plan","client_secret":"plan"}'
+              TF_VAR_github_app=$(jq -cn --arg slug "${GH_APP_SLUG:-placeholder-slug}" \
+                '{id: "plan", slug: $slug, private_key: "plan", webhook_secret: "plan", client_id: "plan", client_secret: "plan"}')
+              export TF_VAR_github_app
             fi
             if [[ -z "${TF_VAR_ghcr_pull_username:-}" ]]; then
               export TF_VAR_ghcr_pull_username='plan'

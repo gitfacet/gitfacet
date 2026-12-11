@@ -549,11 +549,13 @@ issuer, and an anonymous git request refused with 401 (`tests/e2e/smoke-deployed
 
 The GitHub `production` environment has no protection rule: required reviewers are not available
 for a private repository on the current plan. Nothing that builds, publishes, or deploys for
-production runs unless **both** `e2e-staging` succeeded in the same run (skipped does not count)
-**and** the repository variable `PROD_INFRA_ENABLED` is `true`; `rollback-production` also
+production runs unless the repository variable `PROD_INFRA_ENABLED` is `true` **and**, in the same
+run, `smoke-staging` succeeded **and** `e2e-staging` either succeeded or was skipped because
+`STAGING_E2E_ENABLED` is not `true` (its prerequisites above are not met yet). A failed or
+cancelled `e2e-staging` blocks production. `rollback-production` also
 requires the variable. `infra-ci` reads the same variable to allow the prod plan, so a single switch
 says "production is managed". A manual `cd-saas` dispatch with `target: production` deploys
-nothing, since that run has no E2E. `deploy-production` first checks that the commit is still the
+nothing: only a run triggered by `ci` on `main` deploys production. `deploy-production` first checks that the commit is still the
 head of `main` (`infra/scripts/assert-main-head.sh`) and stops before building anything otherwise,
 so re-running an old run (possible for 30 days) never ships an older commit. Jobs that deploy use
 `!cancelled()`, so cancelling a run stops them; only the rollback jobs keep `always()`.
