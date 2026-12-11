@@ -13,6 +13,9 @@
 #    - ci.yml: single `ci` job (one runner) with rust-toolchain, security gates (cargo audit/deny,
 #      npm audit, trivy, actionlint, zizmor), test suites on the image built once, SBOM and public
 #      export; no continue-on-error
+#    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
+#    - deploy chain skipped only through an explicit `scope` decision: cd-dist publishes only a
+#      new release, cd-e2e-live/cd-railway/cd-public-pr run their work only when one exists
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
 #    without .git, and Clerk Railway profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
 set -euo pipefail
@@ -143,13 +146,34 @@ for s in ci_steps:
 for needle in (
     "cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor",
     "run-security.sh", "trivy image --exit-code 1", "--scanners secret",
-    "cyclonedx", "SECURITY_IMAGE=git-acl-dist:ci", "ENDURANCE_IMAGE=git-acl-dist:ci",
-    "verify-public-export.sh",
+    "cyclonedx", "SECURITY_IMAGE=git-acl-dist:ci", "verify-public-export.sh",
 ):
     assert needle in ci_runs, f"ci.yml:ci: missing '{needle}'"
 # All ${{ ... }} interpolations in change detection pass via env:, never directly in run:.
 changes = [s for s in ci_steps if s.get("id") == "changes"]
 assert changes and "${{" not in str(changes[0].get("run") or ""), "ci.yml:ci: changes step without direct interpolation"
+
+# Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
+# live suite, so it gates every deployment.
+e2e_live = workflows["cd-e2e-live.yml"]["jobs"]
+live_runs = [str(s.get("run") or "") for s in e2e_live["live"]["steps"]]
+endurance = [i for i, r in enumerate(live_runs) if "ENDURANCE_IMAGE=git-acl-release:live" in r and "run-endurance.sh" in r]
+live_suite = [i for i, r in enumerate(live_runs) if "run-cd-live-github.sh" in r and "--reset-only" not in r]
+assert endurance and live_suite and endurance[0] < live_suite[0], "cd-e2e-live:live: endurance suite before live suite"
+
+# Deploy chain: skipping is an explicit decision of a `scope` step/job, never a silent default.
+assert package.get("outputs", {}).get("changed"), "cd-dist:package must output changed"
+assert "needs.package.outputs.changed == 'true'" in " ".join(str(publish.get("if") or "").split()), (
+    "cd-dist:publish only for a new release"
+)
+for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-railway.yml", "deploy"), ("cd-public-pr.yml", "prepare")):
+    job = workflows[wf_name]["jobs"][job_id]
+    assert job.get("needs") in ("scope", ["scope"]), f"{wf_name}:{job_id} needs scope"
+    assert "needs.scope.outputs.ship == 'true'" in " ".join(str(job.get("if") or "").split()), (
+        f"{wf_name}:{job_id} must run only for a new release"
+    )
+    scope_runs = " ".join(str(s.get("run") or "") for s in workflows[wf_name]["jobs"]["scope"]["steps"])
+    assert '"dist-release"' in scope_runs, f"{wf_name}:scope must look for the dist-release artifact"
 
 print("Workflow invariants OK:", sorted(workflows.keys()))
 PY

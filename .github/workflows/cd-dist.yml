@@ -10,6 +10,12 @@
 # - `publish` alone holds write permissions and runs no repository scripts: it verifies checksums,
 #   copies the artifact, commits, and pushes;
 # - automatically triggered only after a successful `ci` run on a push to `main` on this repo.
+#
+# Actions minutes: when nothing shipped changed since the commit recorded in dist/release (server/,
+# cli/, dist/, tests/e2e/, tests/ci/, deny.toml, .trivyignore*, the deploy workflows), `package`
+# stops after a one-minute check and uploads no `dist-release` artifact. Without that artifact,
+# cd-e2e-live, cd-railway, and cd-public-pr stop after their own one-minute check. A manual run
+# always rebuilds.
 name: cd-dist
 
 on:
@@ -43,16 +49,46 @@ jobs:
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      changed: ${{ steps.scope.outputs.changed }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Did anything shipped change since dist/release was last published?
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -uo pipefail
+          changed=true
+          prev=$(sed -n 's/^source_commit=//p' dist/release/DIST_MANIFEST.txt 2>/dev/null | head -n 1)
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            echo "Manual run: rebuilding."
+          elif [ -z "$prev" ] || ! git cat-file -e "$prev^{commit}" 2>/dev/null; then
+            echo "No usable source commit in dist/release ($prev): rebuilding."
+          elif git diff --quiet "$prev" "$HEAD_SHA" -- server cli dist tests/e2e tests/ci deny.toml \
+            .trivyignore .trivyignore.yaml .github/workflows/cd-dist.yml .github/workflows/cd-e2e-live.yml \
+            .github/workflows/cd-railway.yml .github/workflows/cd-public-pr.yml ':(exclude)dist/release'; then
+            changed=false
+            echo "::notice::Nothing shipped changed since $prev: no new release, deploy chain stops here."
+          else
+            echo "Shipped files changed since $prev:"
+            git diff --name-only "$prev" "$HEAD_SHA" -- server cli dist tests/e2e tests/ci deny.toml \
+              .trivyignore .trivyignore.yaml .github/workflows/cd-dist.yml .github/workflows/cd-e2e-live.yml \
+              .github/workflows/cd-railway.yml .github/workflows/cd-public-pr.yml ':(exclude)dist/release' | head -n 50
+          fi
+          echo "changed=$changed" >>"$GITHUB_OUTPUT"
 
       - name: Assemble standalone distributable directory
+        if: steps.scope.outputs.changed == 'true'
         env:
           SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
@@ -61,8 +97,10 @@ jobs:
           docker compose -f /tmp/git-acl-dist-release/docker-compose.yml --profile compose config -q
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        if: steps.scope.outputs.changed == 'true'
 
       - name: Build Docker image from distributable directory
+        if: steps.scope.outputs.changed == 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: /tmp/git-acl-dist-release
@@ -74,6 +112,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=git-acl-dist
 
       - name: Quick smoke check on assembled image
+        if: steps.scope.outputs.changed == 'true'
         run: |
           if out=$(docker run --rm -e IDENTITY_PROVIDER=dev git-acl-release:cd 2>&1); then
             echo "::error::assembled image started without GITACL_REPO"
@@ -82,6 +121,7 @@ jobs:
           echo "$out" | grep -Eq 'GITACL_REPO.*(is required|est obligatoire)' || { echo "$out"; exit 1; }
 
       - name: Checksums of assembled directory (DIST_SHA256SUMS)
+        if: steps.scope.outputs.changed == 'true'
         working-directory: /tmp/git-acl-dist-release
         run: |
           set -euo pipefail
@@ -90,6 +130,7 @@ jobs:
           wc -l DIST_SHA256SUMS
 
       - name: Upload dist-release artifact
+        if: steps.scope.outputs.changed == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-release
@@ -100,13 +141,14 @@ jobs:
   publish:
     needs: package
     if: >-
+      needs.package.outputs.changed == 'true' && (
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_to_branch) ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+       github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
