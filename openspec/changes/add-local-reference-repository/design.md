@@ -55,6 +55,7 @@ So the tip of a view moves only when the view's content or history changes (josh
 8. **Push flow, one attempt.** (1) The push starts from the reference repository at X, the head GitHub announced at the push's arrival (constraint 6) or the head the gateway itself wrote since. (2) Rights computed at X; if the author's commit does not start from the current tip of its view at X: immediate refusal with the standard non-fast-forward status, the author runs `pull --rebase`. (3) Commit rebuilt on X, sent to GitHub with the explicit condition "`main` is X". (4) If GitHub refuses, or its advertisement at the start of the exchange shows another head: immediate refusal with the same standard status, and the gateway updates its copy at once. One attempt, no server-side retry, no "remote moving too fast" message.
 9. **Rule removal made directly on GitHub:** an action that discovers a new head whose rules must be reloaded waits for that load at most `GITACL_RULES_FAIL_SECS` (15 s, to confirm by the R1 measure), then is refused with 503; it is never served with the old rights.
 10. **No batching** of several pushes into one GitHub write.
+11. **The reference repository is always on**, everywhere, including the hosted multi-tenant offer: performance is guaranteed within a declared envelope, which requires serving from the local copy at all times. There is no setting to turn it off.
 
 ## Decision 7 against the current code (security finding)
 
@@ -79,7 +80,7 @@ Finding: **the invariant is respected for every forward move of `main`, not guar
 | Hardening, SEC rules | unchanged josh-proxy hardening; josh-proxy keeps the GitHub token | unchanged josh-proxy hardening; josh-proxy no longer receives the GitHub token (internal secret instead); author's push repository stays isolated (SEC-03) | phase0 and security suites (which prove josh-proxy's behavior) to rewrite |
 | Disk, memory | josh cache (1.3 GiB) + mirror (1.3 GiB) | reference (1.3 GiB) + josh cache (1.3 GiB); push memory no longer 3-4 GB (estimated, to measure in R3, P2) | reference only |
 | Cold start | as today (~1 min 40 s) | full clone into the reference (~50 s at the Dec 11 rate) then josh-proxy fills from the local service (local, estimated 10-30 s): about as today | clone only |
-| Josh pool, SaaS (#68) | per-workspace cache timers | the internal service takes `/<repo>.git` paths: one `--remote` for every josh-proxy of the pool; reference per workspace, optional | pool removed |
+| Josh pool, SaaS (#68) | per-workspace cache timers | the internal service takes `/<repo>.git` paths: one `--remote` for every josh-proxy of the pool; reference per workspace, always on | pool removed |
 | No durable state | yes | yes (temporary folder) | yes |
 
 Rejected:
@@ -175,9 +176,41 @@ Changes: the permit counts waiting pushes too, with a default of 8 (a push no lo
 
 The conditional write is the only coordination needed: two instances behind one address each keep a reference; the loser of a race gets "stale info", fetches the difference and refuses with "fetch first" (choice 5); its author's next push goes through if its view did not change. Each instance checks GitHub's head for every action, so reads never lag GitHub beyond one round trip and a rules load. The SaaS image keeps a single gateway instance (volume), unchanged.
 
-### 9. Josh pool and SaaS
+### 9. Josh pool and hosted offer
 
-The internal service routes by `/<repo>.git`, so one `--remote` serves every josh-proxy of the pool. A reference per active workspace costs one copy of each repository on the SaaS volume; it is optional there (`GITACL_REFERENCE=on|off`), the SaaS keeping today's GitHub path until measured. Issue #68 (OSS image on the pool with one worker) is independent of this change.
+The internal service routes by `/<repo>.git`, so one `--remote` serves every josh-proxy of the pool. Every workspace has its reference repository, always on (constraint 11). Issue #68 (OSS image on the pool with one worker) is independent of this change.
+
+- **Isolation between tenants:** one reference repository per workspace in its own directory `<GITACL_STATE_DIR>/reference/<tenant>.git` (mode 0700), filled and written only with that workspace's upstream token; the internal service only serves `/<repo>.git` of a repository the josh-proxy request is routed for, with the per-start secret; a client never reaches a reference repository (requirement "Reference repository isolated from pushed content"). No object store is shared between workspaces (no alternates across references).
+- **Sizing per repository:** disk = reference + josh-proxy cache + push room ≈ 2 × repository size + 2 GiB (GitHub's push limit); memory per active repository: rules, rights history, path lists and caches, to measure (estimate ≤ 1 GiB at the large profile).
+- **No room for a new repository:** before filling a reference, the gateway checks free disk against the sizing above; if it does not fit, that repository is not activated: its requests get 503 with a fixed message `git-acl: capacité de l'instance atteinte pour ce dépôt`, the log carries `ALERT capacity` with the needed and free sizes, and the repositories already served are not affected.
+
+**Rejected by the maintainer: reference repository as an option** (`GITACL_REFERENCE=on|off`, with today's GitHub path when off). Reason: performance must be guaranteed within limits, which requires serving from the local copy at all times; two modes would also double the tests.
+
+### 10. Performance envelope and budgets
+
+The budgets below are guaranteed only within the declared envelope; outside it the behavior is explicit (next paragraph), never a silent slowdown. Values are a proposal to confirm on the large profile (open decision 3). M = measured, E = estimated, TM = to measure.
+
+| Envelope (per repository, per instance) | Proposed value | Basis |
+|---|---|---|
+| Repository size (packed) | ≤ 2 GiB | E; Dec 11 repository 1.31 GiB (M, stress test) |
+| Files at the head | ≤ 200,000 | E; 155,000 (M, stress test) |
+| Identities / grants in permission files | ≤ 200 / ≤ 500 | E; ~150 / 430 (M, stress test) |
+| Simultaneous clients per instance | ≤ 100 | E; 100 readers in the stress test plan, phase P3 (M on today's code, TM on this design) |
+| Pushes | ≤ 6 per minute sustained, bursts queued up to 8 | GitHub recommendation (cited); queue E |
+| Repositories per instance | all-in-one: 1; hosted: as many as disk and memory allow | E |
+| Disk per repository | 2 × size + 2 GiB (≈ 4.6 GiB for 1.3 GiB) | E |
+| Memory per repository | ≤ 1 GiB | TM |
+
+| Budget inside the envelope | Proposed value | Basis |
+|---|---|---|
+| No-op command (head check + cached advertisement) | median ≤ 0.6 s at 150 ms per upstream request (#87 suite); p95 ≤ 1 s in front of GitHub | E from M head check 0.17-0.35 s |
+| 20 simultaneous no-op reads | ≤ 2 s in all at 150 ms | E from M (1 shared check) |
+| 100 simultaneous clients | p95 ≤ 2 s per no-op command, no error | TM |
+| Push (accepted, not queued) | p95 ≤ 15 s, memory < 4 GiB (#87 P2) | TM; 1.85 s M without latency (V1) |
+| Right removal made directly on GitHub | effective for the next action, or 503 within 15 s | maintainer's bound; load time TM |
+| Start (repository at the envelope limit) | ready ≤ 3 min | E: clone ~50 s (M, 33 MiB/s from the Mac) + local fill; 48-58 s start M on Dec 11 |
+
+**Outside the envelope.** (1) At start or when a repository is activated: if its size or file count exceeds the envelope, or the disk check fails, the repository is not served (503 with a fixed message, `/ready` 503 in the all-in-one image) and the log carries `ALERT envelope` with the measured value and the limit; no attempt to serve it slowly. (2) At run time, when load exceeds the ceilings (`GITACL_MAX_CONNECTIONS`, push permits): fast refusals, 503 with `Retry-After`, in under 1 s. (3) A repository that grows past the envelope while served keeps being served and the log carries `ALERT envelope` once per hour, so the owner can act before the budgets drift; the guarantee no longer holds for it.
 
 ## Limits that remain
 
@@ -189,11 +222,11 @@ The internal service routes by `/<repo>.git`, so one `--remote` serves every jos
 
 ## Open decisions (for the maintainer)
 
-Recommended option first. Settled by the maintainer and now constraints: head check on every action and refusal when GitHub is unavailable (6), 15 s bound for a rights reload (9), no batching (10), single push attempt (8).
+Recommended option first. Settled by the maintainer and now constraints: head check on every action and refusal when GitHub is unavailable (6), 15 s bound for a rights reload (9), no batching (10), single push attempt (8), reference repository always on (11).
 
 1. **Push queue:** (a) 8 pushes admitted per instance (processing and waiting), wait for the write lock at most 60 s [recommended]; (b) 4 and 30 s.
 2. **Side-band line with a refusal after upload:** (a) `ng refs/heads/main fetch first` plus the fixed line with code `avance-rapide` and the `pull --rebase` advice, since git prints no advice for a server refusal [recommended]; (b) `ng refs/heads/main fetch first` alone.
-3. **SaaS image:** (a) reference repository optional (`GITACL_REFERENCE=on|off`), off by default until measured [recommended]; (b) on for every workspace.
+3. **Envelope and budgets (choice 10):** (a) the proposed values, confirmed or adjusted after the large-profile measures of `tasks.md` 3.10 [recommended]; (b) fixed now as proposed.
 
 ## Effect on the batches of the correction plan
 

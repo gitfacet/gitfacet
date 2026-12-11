@@ -6,7 +6,7 @@ Each batch is one pull request with its own change (or the matching part of this
 
 ## 0. Decisions
 
-- [ ] 0.1 Maintainer settles the open decisions left in `design.md` (push queue size and wait, refusal line after upload, SaaS image)
+- [ ] 0.1 Maintainer settles the open decisions left in `design.md` (push queue size and wait, refusal line after upload, envelope and budget values after 3.10)
 - [ ] 0.2 Reconcile with `add-load-robustness-requirements` (#87): its E1 scenario and its "Write on the checked head" delta are replaced by this change's
 
 ## 1. Batch 1 — shutdown order and fast refusals (unchanged from the correction plan; small)
@@ -34,8 +34,11 @@ Each batch is one pull request with its own change (or the matching part of this
 - [ ] 3.7d Measure the rules load time of a head with changed permission files on the large profile (155,000 files, ~150 identities, 430 grants), p50 and p95, and confirm the 15 s default of `GITACL_RULES_FAIL_SECS` (maintainer's bound)
 - [ ] 3.7b Synchronization log: one line per synchronization (cause `start`, `action`, `push`, `refusal`; heads before and after; bytes fetched; duration), no path, no token
 - [ ] 3.7c Reference repository maintenance: repack and prune of unreachable objects older than one hour, under the per-repository write lock (never during a write); test: a push arrived during a maintenance waits then succeeds; ten simultaneous pushes around a due maintenance all accepted
+- [ ] 3.7e Envelope checks at activation: repository size and file count against the envelope, free disk against 2 × size + 2 GiB; not served with 503 and `ALERT envelope` / `ALERT capacity` otherwise, other repositories unaffected; `ALERT envelope` hourly for a served repository that grew past it
 - [ ] 3.8 Tests: A1, B1, I1 green with budgets at 150 ms per upstream request A1 median ≤ 0.6 s, B1 ≤ 2 s (estimates from the measured head check, to confirm), exactly one upstream request per action for a no-op, at most two checks for 20 simultaneous reads (D1 with batch 1); new unit tests for the switch (no read ever served at a head whose rules are not loaded) and the rewind
 - [ ] 3.9 Re-measure on Railway: P1 (no-op p95 < 2 s) and P3 (100 clients)
+- [ ] 3.10 Large-profile measures for the envelope (design choice 10): start time, disk and memory per repository, no-op p50/p95 with 20 and 100 clients, rules load time; publish the measured values in `design.md` and propose the final envelope and budgets
+- [ ] 3.11 Envelope tests: repository above the size or file limit → not served, 503 and `ALERT envelope`; disk too small for a new repository → 503 for that repository only, `ALERT capacity`, others served; load above `GITACL_MAX_CONNECTIONS` → 503 with `Retry-After` in under 1 s; hosted offer: two workspaces, no object of one reachable from the other's reference or josh-proxy route
 
 ## 4. Batch R2 — josh-proxy reads the reference repository (medium, 2 days)
 
@@ -43,7 +46,6 @@ Each batch is one pull request with its own change (or the matching part of this
 - [ ] 4.2 `dist/entrypoint.sh`: `JOSH_REMOTE` to the internal service; the gateway sends the internal secret to josh-proxy; the GitHub token no longer reaches josh-proxy
 - [ ] 4.3 Verify which wants josh-proxy `r26.08.28` sends for pinned addresses and serve exactly that
 - [ ] 4.4 Re-run `tests/phase0/`, the security suite and `check_josh` against the new upstream
-- [ ] 4.4b Setting `GITACL_REFERENCE=on|off` (all-in-one image: `on`; SaaS image: `off` by default until measured, today's GitHub path kept when `off`); test both values start and serve
 - [ ] 4.5 Tests: new load scenario "josh-proxy never calls the upstream" (upstream relay counter at 0 for reads after start); K1 budget kept; incremental fetch p95 < 5 s
 
 ## 5. Batch R3 — push rebuilt locally, conditional write, concurrent pushes (large, 4-5 days)

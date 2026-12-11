@@ -118,3 +118,32 @@ The gateway SHALL log one line per synchronization (heads before and after, caus
 #### Scenario: outside write detected
 - **WHEN** a commit is written directly on GitHub
 - **THEN** the next action's check logs a synchronization line with the cause `action`, the two heads and the duration, and no path
+
+### Requirement: Performance guaranteed within a declared envelope
+The reference repository SHALL always be on, in every image. Within the declared envelope (repository size, file count, identities, simultaneous clients, push rhythm, disk and memory per repository), the gateway SHALL meet its declared budgets: no-op command median at most 0.6 s with 150 ms per upstream request, 20 simultaneous no-op reads within 2 s, accepted push p95 at most 15 s, start at most 3 min.
+
+#### Scenario: no-op budget inside the envelope
+- **GIVEN** a repository of 1.3 GiB and 155,000 files and an upstream answering in 150 ms per request
+- **WHEN** u01 runs `git ls-remote` ten times
+- **THEN** the median duration is at most 0.6 s
+
+#### Scenario: simultaneous reads inside the envelope
+- **WHEN** 20 identities run `git ls-remote` at the same time against that repository
+- **THEN** all succeed within 2 s
+
+### Requirement: Behavior outside the envelope
+Outside the envelope the gateway MUST NOT degrade silently: a repository above the size or file limit, or without enough free disk, MUST NOT be served (503 with a fixed message, alert in the log with the value and the limit), without affecting the other repositories; load above the ceilings MUST be refused in under 1 s with 503 and `Retry-After`. Reference repositories of different workspaces MUST NOT share objects.
+
+#### Scenario: repository too large
+- **GIVEN** an envelope limit of 2 GiB and a repository of 2.5 GiB
+- **WHEN** the instance activates it
+- **THEN** its requests get 503 with the fixed message and the log carries `ALERT envelope` with 2.5 GiB and 2 GiB
+
+#### Scenario: no room for a new repository
+- **GIVEN** a hosted instance whose free disk is below 2 × size + 2 GiB for a new workspace's repository
+- **WHEN** that workspace is activated
+- **THEN** its requests get 503, the log carries `ALERT capacity`, and the other workspaces keep being served
+
+#### Scenario: load above the ceiling
+- **WHEN** more requests arrive than `GITACL_MAX_CONNECTIONS` allows
+- **THEN** the extra ones get 503 with `Retry-After` in under 1 s, and the others keep their budgets
