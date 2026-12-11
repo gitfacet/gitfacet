@@ -34,6 +34,8 @@ const csp = [
   "object-src 'none'",
 ].join("; ");
 
+const PRIVATE_NO_STORE = "private, no-cache, no-store, max-age=0, must-revalidate";
+
 const securityHeaders = [
   { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains" },
   { key: "Content-Security-Policy", value: csp },
@@ -51,10 +53,14 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       { source: "/(.*)", headers: securityHeaders },
+      // A shared cache (Railway's CDN) must never store a per-person answer: every path is
+      // private and no-store except the explicit public list below, which serves the same bytes
+      // to everyone and no repository content (Next.js build assets, the files of public/,
+      // /llms.txt). Reader URLs can end in ".js", ".png"... which a CDN caches by default.
+      // lib/cache-policy.test.ts walks every route of app/ and fails on any route left uncovered.
+      // Same value Next.js sends on pages rendered on demand, so those answers do not change.
+      { source: "/:path((?!_next/static/|logos/ditto\\.svg$|llms\\.txt$).*)", headers: [{ key: "Cache-Control", value: PRIVATE_NO_STORE }] },
       { source: "/api/(.*)", headers: [{ key: "Cache-Control", value: "no-store" }] },
-      // Repository pages (replica and reader): their URLs can end in ".js", ".png"... which a CDN
-      // caches by default. Every answer, the sign-in redirect included, is per person.
-      { source: "/:workspace/gh/:path*", headers: [{ key: "Cache-Control", value: "private, no-store" }] },
     ];
   },
 };

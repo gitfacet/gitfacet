@@ -319,6 +319,9 @@ Railway also caches responses whose `Content-Type` looks static (images, fonts, 
 PDF, CSV…) by default, even without `Cache-Control`. A route that returns repository content
 with such a type must send `Cache-Control: private, no-store`, or it would be shared between
 members. `infra/tests/dry-run.sh` (step 15) checks the `/api` rule and the planned `cdn` blocks.
+`web/next.config.ts` therefore makes every path private and no-store except an explicit public
+list, and `web/lib/cache-policy.test.ts` walks every page and route of `web/app` and fails on any
+route a shared cache could store that is not on that list.
 
 **Verify after a deployment.** The edge adds `x-cache` (`HIT`, `MISS`, `STALE`, or `DYNAMIC` for
 an uncacheable answer) and, on a hit, `age`:

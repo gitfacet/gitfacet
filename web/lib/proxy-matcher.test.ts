@@ -62,7 +62,7 @@ test("every file under public/ is excluded, and nothing else is", () => {
 test("repository pages, sign-in redirect included, are never cacheable (next.config.ts headers)", async () => {
   const { default: nextConfig } = (await import("../next.config.ts")) as { default: { headers: () => Promise<{ source: string; headers: { key: string; value: string }[] }[]> } };
   const { tryToParsePath } = require("next/dist/lib/try-to-parse-path.js") as { tryToParsePath: (s: string) => { regexStr?: string } };
-  const rules = (await nextConfig.headers()).filter((r) => r.headers.some((h) => h.key === "Cache-Control" && h.value === "private, no-store"));
+  const rules = (await nextConfig.headers()).filter((r) => r.headers.some((h) => h.key === "Cache-Control" && /\bprivate\b/.test(h.value) && /\bno-store\b/.test(h.value)));
   const covered = (p: string) => rules.some((r) => new RegExp(tryToParsePath(r.source).regexStr!).test(p));
   for (const p of ["/acme/gh/o/r", "/acme/gh/vercel/next.js", "/acme/gh/o/r/read", "/acme/gh/o/r/read/src/app.js", "/acme/gh/o/r/read/docs/logo.png", "/acme/gh/o/r/read/a.csv"]) {
     assert.ok(covered(p), p);
