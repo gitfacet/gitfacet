@@ -20,10 +20,13 @@
 //!    fast-forward: if `main` moved since H, nothing is written. (Pushing into the filtered
 //!    view would cause josh to attach the commit to the oldest upstream commit with the same
 //!    view, breaking every push after a commit invisible to the identity.)
-//! 10. re-read tip: succeed if the pushed commit matches the identity's view at the new tip;
-//!     otherwise `upstream` (never josh's or upstream's raw message), with an explanation
-//!     chosen by `acl::push_policy::classify_upstream_failure` (#23): conflict, service-token
-//!     permissions, upstream rule, or unknown cause.
+//! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip back,
+//!     uncached, with bounded retries (#83): the tip is the replayed commit → accepted (a view
+//!     at the new tip that differs from the client's commit only adds a warning); the write
+//!     failed and the tip shows it absent → `upstream` (never josh's or upstream's raw
+//!     message), with an explanation chosen by `acl::push_policy::classify_upstream_failure`
+//!     (#23): conflict, service-token permissions, upstream rule, or unknown cause; anything
+//!     else → failed status with the fixed line "push outcome unknown", never a refusal.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -55,6 +58,17 @@ const ZERO_ID: &str = "0000000000000000000000000000000000000000";
 const COMMANDS_SLACK: usize = 1 << 20;
 /// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).
 const NG_REASON: &str = "denied by git-acl";
+/// `ng` reason when the outcome of a write is unknown: never worded as a refusal (#83).
+const UNKNOWN_REASON: &str = "push outcome unknown";
+/// Line sent when the upstream tip can neither confirm nor rule out the write (#83).
+const OUTCOME_UNKNOWN: &str =
+    "git-acl: push outcome unknown: run git fetch to check whether your commit is on main";
+/// Warning sent with an accepted push whose view at the new tip is not the client's commit.
+const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of main at the new head is not your commit (for example after a permissions change): run git pull --rebase before your next push";
+/// Total time spent reading the upstream tip back after a write attempt (#83).
+const READ_BACK_BUDGET: Duration = Duration::from_secs(10);
+const READ_BACK_FIRST_DELAY: Duration = Duration::from_millis(250);
+const READ_BACK_MAX_DELAY: Duration = Duration::from_secs(2);
 
 impl<T, I, P, J> App<T, I, P, J>
 where
@@ -286,9 +300,14 @@ where
         }
 
         match app.run_push(s, user, &command, work, &pack).await {
-            Ok(Verdict::Accepted { head, new }) => {
+            Ok(Verdict::Accepted { head, new, note }) => {
                 tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepted");
-                outcome.respond(&[])
+                let notes: Vec<String> = note.iter().map(|n| n.to_string()).collect();
+                outcome.reply(&notes, Ok(()))
+            }
+            Ok(Verdict::Unknown) => {
+                tracing::warn!(%user, tenant = %s.tenant.id, "push outcome unknown");
+                outcome.reply(&[OUTCOME_UNKNOWN.to_string()], Err(UNKNOWN_REASON))
             }
             Ok(Verdict::Refused(r)) => {
                 tracing::info!(%user, "push refused: {}", codes(&r));
@@ -486,79 +505,159 @@ where
         .context("fetching H")?;
         let tip = work.replay_on(&head, &pushed).await?;
         let target = format!("{tip}:refs/heads/{}", s.tenant.branch);
-        // Full stderr (classification #23), never sent to the client.
-        let written = work
+        // Full stderr (classification #23), never sent to the client. A failed or interrupted
+        // call (timeout, josh gone) is a write attempt too: the upstream may have applied it.
+        let (write_ok, stderr) = match work
             .output(&["push", "--quiet", "--no-verify", &upstream, &target])
-            .await?;
-        let stderr = String::from_utf8_lossy(&written.stderr).into_owned();
-        if !written.status.success() {
+            .await
+        {
+            Ok(o) => (
+                o.status.success(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            ),
+            Err(e) => {
+                tracing::warn!(%user, tenant = %s.tenant.id, %head, "write call to josh failed: {e:#}");
+                (false, String::new())
+            }
+        };
+        if !write_ok && !stderr.is_empty() {
             // At info level, only HTTP status codes reported by josh: the upstream response body
             // is free-form text (T-FUITE-04, SEC-25).
             tracing::warn!(%user, tenant = %s.tenant.id, %head, "write rejected by josh: {}", upstream_summary(&stderr));
         }
 
-        // 10. Re-read tip.
-        let after = match app.gw.policy.head(s).await {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::error!(%user, tenant = %s.tenant.id, "tip unreadable after write: {e}");
-                return Ok(Verdict::Refused(vec![Refusal::new(
+        // 10. The upstream decides (#83): read its tip back, whatever the write call returned.
+        let failure = classify_upstream_failure(&stderr, false);
+        let answered = !write_ok && failure != UpstreamFailure::Unknown;
+        let read = app.read_back(s, &head, &tip, write_ok, answered).await;
+        match decide_outcome(write_ok, &read, &head, &tip) {
+            PushOutcome::Accepted => {
+                if !write_ok {
+                    tracing::warn!(
+                        %user, tenant = %s.tenant.id, base = %head, %tip,
+                        "write call failed but the upstream tip is the replayed commit: push accepted"
+                    );
+                }
+                let note = app.view_check(s, user, &tip, &cmd.new).await;
+                Ok(Verdict::Accepted {
+                    head,
+                    new: cmd.new.clone(),
+                    note,
+                })
+            }
+            PushOutcome::Unknown => {
+                let after = match &read {
+                    ReadBack::Tip(t) => t.as_str(),
+                    ReadBack::Unreadable => "unreadable",
+                };
+                tracing::error!(
+                    %user, tenant = %s.tenant.id, base = %head, %tip, %after, write_ok,
+                    "ALERT: push outcome unknown: upstream tip unreadable or not the replayed commit"
+                );
+                Ok(Verdict::Unknown)
+            }
+            PushOutcome::Refused { head_moved } => {
+                // Write failure: classified cause (#23), single fixed line for the client.
+                let failure = if head_moved {
+                    UpstreamFailure::Conflict
+                } else {
+                    failure
+                };
+                let cause = failure.cause();
+                match failure {
+                    UpstreamFailure::Denied => {
+                        tracing::error!(
+                            %user, tenant = %s.tenant.id, repo = %s.tenant.repo, cause,
+                            "ALERT upstream configuration: service token cannot write to upstream repository"
+                        );
+                        app.gw.tenants.upstream_denied(&s.tenant).await;
+                    }
+                    _ => tracing::warn!(
+                        %user, tenant = %s.tenant.id, repo = %s.tenant.repo, cause,
+                        "write rejected by upstream"
+                    ),
+                }
+                tracing::debug!(
+                    tenant = %s.tenant.id, cause,
+                    "git push output: {}",
+                    mask_credentials(&stderr)
+                );
+                Ok(Verdict::Refused(vec![Refusal::with(
                     branch_ref,
                     Code::Upstream,
-                )]));
+                    failure.explanation(),
+                )]))
             }
+        }
+    }
+
+    /// Reads the upstream tip after a write attempt (never cached: every call goes through josh
+    /// to the upstream), retrying for at most [`READ_BACK_BUDGET`] until the answer is
+    /// conclusive: the tip is the replayed commit, or the write failed and the tip shows it
+    /// cannot land any more (moved elsewhere, or the upstream explicitly answered the write).
+    async fn read_back(
+        &self,
+        s: &RepoSession,
+        base: &str,
+        tip: &str,
+        write_ok: bool,
+        answered: bool,
+    ) -> ReadBack {
+        let deadline = tokio::time::Instant::now() + READ_BACK_BUDGET;
+        let mut delay = READ_BACK_FIRST_DELAY;
+        let mut last = ReadBack::Unreadable;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(left, self.gw.policy.head(s)).await {
+                Ok(Ok(h)) => {
+                    let done = conclusive(&h, base, tip, write_ok, answered);
+                    last = ReadBack::Tip(h);
+                    if done {
+                        return last;
+                    }
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(tenant = %s.tenant.id, "tip unreadable after write: {e}")
+                }
+                Err(_) => tracing::warn!(tenant = %s.tenant.id, "tip read-back timed out"),
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return last;
+            }
+            tokio::time::sleep(delay.min(left)).await;
+            delay = (delay * 2).min(READ_BACK_MAX_DELAY);
+        }
+    }
+
+    /// After an accepted push: the identity's view at the new tip should be the client's
+    /// commit. A mismatch no longer turns a written push into a refusal (#83): it is logged and
+    /// the client gets a fixed warning. If the view cannot be computed, only a log line.
+    async fn view_check(
+        &self,
+        s: &RepoSession,
+        user: &str,
+        tip: &str,
+        new: &str,
+    ) -> Option<&'static str> {
+        let view = match self.filter_at(s, user, tip).await {
+            Ok(f) => self.pinned_advertisement(s, user, tip, &f).await.ok(),
+            Err(_) => None,
         };
-        if written.status.success() {
-            if after != head {
-                let view_after = match app.filter_at(s, user, &after).await {
-                    Ok(f) => app.pinned_advertisement(s, user, &after, &f).await.ok(),
-                    Err(_) => None,
-                };
-                if after != tip {
-                    tracing::warn!(%user, base = %head, %after, %tip, "upstream tip differs from replayed commit");
-                }
-                if view_after.and_then(|a| a.tip).as_deref() == Some(cmd.new.as_str()) {
-                    return Ok(Verdict::Accepted {
-                        head,
-                        new: cmd.new.clone(),
-                    });
-                }
+        match view {
+            None => {
+                tracing::warn!(%user, tenant = %s.tenant.id, %tip, "view at the new tip not computable after an accepted push");
+                None
             }
-            tracing::error!(
-                %user, base = %head, %after, commit = %cmd.new,
-                "ALERT: write accepted by josh but pushed commit does not match the view at the new tip"
-            );
-            return Ok(Verdict::Refused(vec![Refusal::new(
-                branch_ref,
-                Code::Upstream,
-            )]));
-        }
-        // Write failure: classified cause (#23), single fixed line for the client.
-        let failure = classify_upstream_failure(&stderr, after != head);
-        let cause = failure.cause();
-        match failure {
-            UpstreamFailure::Denied => {
+            Some(a) if a.tip.as_deref() == Some(new) => None,
+            Some(_) => {
                 tracing::error!(
-                    %user, tenant = %s.tenant.id, repo = %s.tenant.repo, cause,
-                    "ALERT upstream configuration: service token cannot write to upstream repository"
+                    %user, tenant = %s.tenant.id, %tip, commit = %new,
+                    "ALERT: push written but the pushed commit does not match the view at the new tip"
                 );
-                app.gw.tenants.upstream_denied(&s.tenant).await;
+                Some(VIEW_DIFFERS)
             }
-            _ => tracing::warn!(
-                %user, tenant = %s.tenant.id, repo = %s.tenant.repo, cause,
-                "write rejected by upstream"
-            ),
         }
-        tracing::debug!(
-            tenant = %s.tenant.id, cause,
-            "git push output: {}",
-            mask_credentials(&stderr)
-        );
-        Ok(Verdict::Refused(vec![Refusal::with(
-            branch_ref,
-            Code::Upstream,
-            failure.explanation(),
-        )]))
     }
 }
 
@@ -576,24 +675,23 @@ struct Outcome {
 
 impl Outcome {
     fn respond(&self, refusals: &[Refusal]) -> Response<Body> {
+        let status = if refusals.is_empty() {
+            Ok(())
+        } else {
+            Err(NG_REASON)
+        };
+        self.reply(&render_refusals(refusals), status)
+    }
+
+    /// Fixed `messages` on band 2 (git prints them after `remote: `), then the same status for
+    /// every ref: `ok`, or `ng` with `reason`.
+    fn reply(&self, messages: &[String], status: Result<(), &str>) -> Response<Body> {
         let refs: Vec<(String, Result<(), String>)> = self
             .refs
             .iter()
-            .map(|r| {
-                let res = if refusals.is_empty() {
-                    Ok(())
-                } else {
-                    Err(NG_REASON.to_string())
-                };
-                (r.clone(), res)
-            })
+            .map(|r| (r.clone(), status.map_err(str::to_string)))
             .collect();
-        let body = pktline::receive_result(
-            self.sideband,
-            self.report,
-            &render_refusals(refusals),
-            &refs,
-        );
+        let body = pktline::receive_result(self.sideband, self.report, messages, &refs);
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -745,9 +843,60 @@ fn too_big(branch_ref: &str) -> Response<Body> {
 }
 
 enum Verdict {
-    Accepted { head: String, new: String },
+    /// Written: the upstream tip is the replayed commit. `note`: fixed warning for the client.
+    Accepted {
+        head: String,
+        new: String,
+        note: Option<&'static str>,
+    },
     Refused(Vec<Refusal>),
+    /// A write was attempted and the upstream tip could not confirm or rule it out (#83).
+    Unknown,
     Http(Response<Body>),
+}
+
+/// Upstream tip read back after a write attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadBack {
+    Tip(String),
+    /// josh or the upstream did not answer within [`READ_BACK_BUDGET`].
+    Unreadable,
+}
+
+/// Outcome of a push once a write was attempted; the upstream tip decides (#83).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushOutcome {
+    Accepted,
+    /// Failed status with [`OUTCOME_UNKNOWN`]: never a refusal for a commit that may be written.
+    Unknown,
+    /// The commit is not upstream. `head_moved`: the tip is no longer the base H.
+    Refused {
+        head_moved: bool,
+    },
+}
+
+/// Whether a read-back tip `h` settles the outcome, or another read may still change it: the
+/// replayed commit is there; or the write failed and either the tip moved elsewhere (a
+/// fast-forward on the base can no longer land) or the upstream explicitly answered the write
+/// (`answered`: the answer was not lost). A write reported ok with another tip is retried
+/// (stale read); a failed write without an answer, tip still on the base, is retried (the
+/// upstream may still apply it).
+fn conclusive(h: &str, base: &str, tip: &str, write_ok: bool, answered: bool) -> bool {
+    h == tip || (!write_ok && (answered || h != base))
+}
+
+/// Decision after a write attempt. Only an upstream tip equal to the replayed commit proves
+/// the write; only a readable tip without it, after a failed write, proves the refusal.
+fn decide_outcome(write_ok: bool, read: &ReadBack, base: &str, tip: &str) -> PushOutcome {
+    match read {
+        ReadBack::Tip(t) if t == tip => PushOutcome::Accepted,
+        ReadBack::Tip(t) if !write_ok => PushOutcome::Refused {
+            head_moved: t != base,
+        },
+        // Write reported ok but the tip shows another commit (stale read, or a later push on
+        // top): the gateway cannot tell.
+        ReadBack::Tip(_) | ReadBack::Unreadable => PushOutcome::Unknown,
+    }
 }
 
 /// URL for the git command line: filter characters that curl rejects in URLs (quotes, angle
@@ -1176,6 +1325,71 @@ fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BASE: &str = "1111111111111111111111111111111111111111";
+    const TIP: &str = "2222222222222222222222222222222222222222";
+    const OTHER: &str = "3333333333333333333333333333333333333333";
+
+    /// #83: write ok / failed × commit present / absent (head unchanged or moved) × tip
+    /// readable / unreadable. Never a refusal while the replayed commit may be upstream, never
+    /// an acceptance without it.
+    #[test]
+    fn push_outcome_table() {
+        use PushOutcome::*;
+        let tip = |t: &str| ReadBack::Tip(t.to_string());
+        let cases = [
+            // (write ok, read back, expected)
+            (true, tip(TIP), Accepted),
+            (false, tip(TIP), Accepted),
+            (true, ReadBack::Unreadable, Unknown),
+            (false, ReadBack::Unreadable, Unknown),
+            (true, tip(BASE), Unknown),
+            (true, tip(OTHER), Unknown),
+            (false, tip(BASE), Refused { head_moved: false }),
+            (false, tip(OTHER), Refused { head_moved: true }),
+        ];
+        for (write_ok, read, want) in cases {
+            assert_eq!(
+                decide_outcome(write_ok, &read, BASE, TIP),
+                want,
+                "write_ok={write_ok} read={read:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_back_stops_only_when_conclusive() {
+        // The replayed commit is upstream: always conclusive.
+        assert!(conclusive(TIP, BASE, TIP, true, false));
+        assert!(conclusive(TIP, BASE, TIP, false, false));
+        // Write ok but another tip: maybe a stale read, read again.
+        assert!(!conclusive(BASE, BASE, TIP, true, false));
+        assert!(!conclusive(OTHER, BASE, TIP, true, false));
+        // Failed write: the tip moved elsewhere, the commit can no longer land.
+        assert!(conclusive(OTHER, BASE, TIP, false, false));
+        // Failed write, no answer (lost, timeout), tip still on the base: read again.
+        assert!(!conclusive(BASE, BASE, TIP, false, false));
+        // Failed write explicitly answered by the upstream (permissions, rule, conflict).
+        assert!(conclusive(BASE, BASE, TIP, false, true));
+    }
+
+    /// Fixed client lines (SEC-25): no upstream text, never worded as a refusal.
+    #[test]
+    fn unknown_outcome_is_not_a_refusal() {
+        assert!(OUTCOME_UNKNOWN.starts_with("git-acl: push outcome unknown"));
+        for m in [OUTCOME_UNKNOWN, UNKNOWN_REASON, VIEW_DIFFERS] {
+            assert!(!m.contains("denied"), "{m}");
+        }
+        let o = Outcome {
+            sideband: true,
+            report: true,
+            refs: vec!["refs/heads/main".into()],
+        };
+        let resp = o.reply(&[OUTCOME_UNKNOWN.to_string()], Err(UNKNOWN_REASON));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let accepted = o.reply(&[VIEW_DIFFERS.to_string()], Ok(()));
+        assert_eq!(accepted.status(), StatusCode::OK);
+    }
 
     #[test]
     fn upstream_body_is_not_logged() {
