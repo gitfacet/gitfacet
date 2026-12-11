@@ -52,6 +52,9 @@ const nextConfig: NextConfig = {
     return [
       { source: "/(.*)", headers: securityHeaders },
       { source: "/api/(.*)", headers: [{ key: "Cache-Control", value: "no-store" }] },
+      // Repository pages (replica and reader): their URLs can end in ".js", ".png"... which a CDN
+      // caches by default. Every answer, the sign-in redirect included, is per person.
+      { source: "/:workspace/gh/:path*", headers: [{ key: "Cache-Control", value: "private, no-store" }] },
     ];
   },
 };

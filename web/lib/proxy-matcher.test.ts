@@ -1,0 +1,70 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join, relative } from "node:path";
+
+// The Clerk middleware's matcher (proxy.ts), compiled by Next.js's own function, exactly as the
+// build does. proxy.ts is read as text: Next.js reads `config` statically, so the matcher is a
+// literal, and importing proxy.ts would load Clerk.
+const web = join(import.meta.dirname, "..");
+const source = readFileSync(join(web, "proxy.ts"), "utf8");
+const literal = source.match(/matcher:\s*\[([\s\S]*?)\]\s*,?\s*\}/)?.[1];
+assert.ok(literal, "matcher array not found in proxy.ts");
+const sources = [...literal.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => JSON.parse(`"${m[1]}"`) as string);
+const require = createRequire(join(web, "package.json"));
+const { getMiddlewareMatchers } = require("next/dist/build/analysis/get-page-static-info.js") as {
+  getMiddlewareMatchers: (m: string[], config: object) => { regexp: string }[];
+};
+const matchers = getMiddlewareMatchers(sources, {}).map((m) => new RegExp(m.regexp));
+const runs = (pathname: string) => matchers.some((r) => r.test(pathname));
+
+test("reader URLs that look like static files go through the middleware", () => {
+  for (const ext of ["js", "mjs", "css", "png", "jpg", "svg", "ico", "json", "csv", "html", "txt", "md", "zip", "woff2", "webmanifest"]) {
+    for (const p of [`/acme/gh/o/r/read/src/file.${ext}`, `/acme/gh/o/r/read/file.${ext}`, `/logos/gh/o/r/read/ditto.${ext}`]) {
+      assert.ok(runs(p), p);
+    }
+  }
+  // Repository names may contain dots (next.js, socket.io).
+  for (const p of ["/acme/gh/vercel/next.js", "/acme/gh/vercel/next.js/read", "/acme/gh/vercel/next.js/read/docs/a.md", "/acme/gh/o/logo.png"]) {
+    assert.ok(runs(p), p);
+  }
+});
+
+test("pages and API routes go through the middleware", () => {
+  for (const p of ["/", "/acme", "/acme/settings", "/onboarding", "/api/org/repos", "/api/org/repos/x.json", "/api/org/repos/1/permissions",
+    "/api/github/install", "/api/healthz", "/api/internalx", "/api/github/webhooks", "/logos", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {
+    assert.ok(runs(p), p);
+  }
+});
+
+test("only Next.js internals, real public files and self-authenticated routes skip it", () => {
+  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health"]) {
+    assert.ok(!runs(p), p);
+  }
+});
+
+test("every file under public/ is excluded, and nothing else is", () => {
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(join(dir, e.name));
+      else files.push("/" + relative(join(web, "public"), join(dir, e.name)).split("\\").join("/"));
+    }
+  };
+  walk(join(web, "public"));
+  assert.ok(files.length > 0);
+  for (const f of files) assert.ok(!runs(f), `${f} exists under public/ but the middleware runs on it`);
+  const listed = [...source.matchAll(/\|([a-z0-9/_-]+(?:\\\\\.[a-z0-9]+)+)\$/gi)].map((m) => "/" + m[1].replaceAll("\\\\", ""));
+  assert.deepEqual(listed.sort(), files.sort(), "matcher's public files differ from public/");
+});
+
+test("repository pages, sign-in redirect included, are never cacheable (next.config.ts headers)", async () => {
+  const { default: nextConfig } = (await import("../next.config.ts")) as { default: { headers: () => Promise<{ source: string; headers: { key: string; value: string }[] }[]> } };
+  const { tryToParsePath } = require("next/dist/lib/try-to-parse-path.js") as { tryToParsePath: (s: string) => { regexStr?: string } };
+  const rules = (await nextConfig.headers()).filter((r) => r.headers.some((h) => h.key === "Cache-Control" && h.value === "private, no-store"));
+  const covered = (p: string) => rules.some((r) => new RegExp(tryToParsePath(r.source).regexStr!).test(p));
+  for (const p of ["/acme/gh/o/r", "/acme/gh/vercel/next.js", "/acme/gh/o/r/read", "/acme/gh/o/r/read/src/app.js", "/acme/gh/o/r/read/docs/logo.png", "/acme/gh/o/r/read/a.csv"]) {
+    assert.ok(covered(p), p);
+  }
+});
