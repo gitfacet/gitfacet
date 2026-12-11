@@ -73,6 +73,13 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      # Read back by the merge shortcut of a later push run (see Detect changed files): a
+      # pull_request run tests the merge of its head into ITS base branch, and the same head can be
+      # proposed to several branches. This step name, rendered with the base branch, is the proof
+      # that a run tested a merge into main.
+      - name: "pull request base: ${{ github.base_ref || 'none' }}"
+        run: "true"
+
       # --- Scope: which blocks to run based on changed files. ---
       - name: Detect changed files
         id: changes
@@ -122,7 +129,10 @@ jobs:
                 # Merge commit of a pull request that was up to date with main: candidate when the
                 # merge tree is identical to the pull request head, that head contains the previous
                 # main commit, the pull request was merged into main with that exact head, and a
-                # `ci` pull_request run on that head succeeded. The flags above still come from the
+                # `ci` pull_request run on that head succeeded after testing a merge into main (step
+                # "pull request base: main"; the commit's pull request list cannot show this: once the
+                # head is on main, it lists only the pull request that merged it, not other open pull
+                # requests with the same head into other branches). The flags above still come from the
                 # diff against the last green main commit; that run must have passed every one of
                 # those blocks, checked after the flags are computed.
                 if has_commit "${BEFORE_SHA:-}"; then
@@ -189,7 +199,8 @@ jobs:
             for f in $FLAGS; do F[$f]=true; done
           fi
           # Identical tree already tested on its pull request: skip only if that run actually ran
-          # (and passed) the step that proves each block needed here. Any API error: run.
+          # (and passed) the step that proves each block needed here, and tested a merge into main
+          # (not into another base branch with the same head). Any API error: run.
           if [ -n "$pr_run" ]; then
             declare -A PROOF=(
               [rust]="e2e core (gateway + josh)"
@@ -204,6 +215,12 @@ jobs:
             if passed_steps=$(gh api "repos/$REPO/actions/runs/$pr_run/jobs?per_page=100" \
               --jq '.jobs[].steps[] | select(.conclusion == "success") | .name' 2>/dev/null) && [ -n "$passed_steps" ]; then
               covered=true
+              # The same head may also be proposed to another branch: only a run that tested the
+              # merge into main counts.
+              if ! grep -qxF -- "pull request base: main" <<<"$passed_steps"; then
+                covered=false
+                echo "pull request run $pr_run did not test a merge into main: testing everything here"
+              fi
               for f in $FLAGS; do
                 # sbom is decided below; any other needed block without a proof step: run.
                 [ "$f" != sbom ] && [ "${F[$f]}" = true ] || continue

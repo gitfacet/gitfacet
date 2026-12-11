@@ -198,6 +198,21 @@ marker = [s for s in deploy["steps"] if str(s.get("uses") or "").startswith("act
 assert marker and "deployed-release" in str(marker[0].get("if") or "") + str(marker[0].get("with") or {}) + deploy_runs, (
     "cd-railway:deploy must record the deployed release"
 )
+# The marker vouches for a release that passed cd-e2e-live: never from a manual run (it deploys the
+# dist/release on main, published before cd-e2e-live), and only once Railway reported success.
+record = [s for s in deploy["steps"] if s.get("id") == "marker"]
+assert record and "github.event_name == 'workflow_run'" in str(record[0].get("if") or ""), (
+    "cd-railway: deployed-release marker only for chained (workflow_run) deployments"
+)
+deploy_step = [s for s in deploy["steps"] if s.get("id") == "deploy"]
+assert deploy_step and "grep -q 'Deploy complete'" in str(deploy_step[0].get("run") or ""), (
+    "cd-railway: deployed=true only after Railway reports a successful deployment"
+)
+# The merge shortcut of ci.yml needs each pull_request run to name its base branch in a step.
+ci_steps = workflows["ci.yml"]["jobs"]["ci"]["steps"]
+assert any(str(s.get("name") or "") == "pull request base: ${{ github.base_ref || 'none' }}" for s in ci_steps), (
+    "ci.yml: step recording the pull request base branch"
+)
 
 # Behaviour of the detection scripts is checked below on a scratch repository.
 out = pathlib.Path(os.environ["WF_SCRIPTS"])
@@ -287,17 +302,21 @@ g checkout -q main
 g reset -q --hard "$web"
 g merge -q --no-ff --no-edit -m merge pr-head
 merge=$(g rev-parse HEAD)
-rust_steps='e2e core (gateway + josh)\nsecurity-image — fixable high and critical vulnerabilities\n'
+rust_steps='pull request base: main\ne2e core (gateway + josh)\nsecurity-image — fixable high and critical vulnerabilities\n'
 expect "push: merge, PR run covered rust+dist" \
   "$(STUB_GREEN=$web STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS="$rust_steps" ci_flags push "$web" "$merge")" all=false rust=false dist=false
 expect "push: merge, PR run missed dist" \
-  "$(STUB_GREEN=$web STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS='e2e core (gateway + josh)\n' ci_flags push "$web" "$merge")" rust=true dist=true
+  "$(STUB_GREEN=$web STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS='pull request base: main\ne2e core (gateway + josh)\n' ci_flags push "$web" "$merge")" rust=true dist=true
 # Last green main commit older than the previous main tip ([skip ci] dist/release commit and an
 # untested web/ change in between): the web block must also be proven by the pull request run.
 expect "push: merge, older green, web not proven" \
   "$(STUB_GREEN=$s STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS="$rust_steps" ci_flags push "$web" "$merge")" rust=true web=true
 expect "push: merge, older green, web proven" \
   "$(STUB_GREEN=$s STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS="${rust_steps}web — npm ci, types, lint, tests\n" ci_flags push "$web" "$merge")" all=false rust=false web=false
+# The same head also proposed to another branch: the run found tested a merge into that branch,
+# not into main.
+expect "push: merge, PR run tested a merge into another branch" \
+  "$(STUB_GREEN=$web STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS="${rust_steps/pull request base: main/pull request base: foo}" ci_flags push "$web" "$merge")" rust=true dist=true
 expect "push: merge, no merged PR with that head" \
   "$(STUB_GREEN=$web STUB_MERGED=0 STUB_PR_RUN=7 STUB_STEPS="$rust_steps" ci_flags push "$web" "$merge")" rust=true dist=true
 g reset -q --hard "$web"

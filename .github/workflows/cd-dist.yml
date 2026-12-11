@@ -15,10 +15,12 @@
 # artifact, when both hold:
 # - nothing shipped changed since the commit recorded in dist/release on main (server/, cli/,
 #   dist/, tests/e2e/, tests/phase0/, tests/ci/, deny.toml, .trivyignore*, the deploy workflows);
-# - that release is the one last deployed by cd-railway, which only deploys after cd-e2e-live
-#   passed: cd-railway records each successful deployment as an artifact named
-#   `deployed-release-<source commit>`. If the last deployment failed, or recorded another
-#   release, or anything cannot be read, the release is rebuilt and the chain runs again.
+# - that release is the one last recorded by cd-railway: only a deployment started by the chain
+#   (after cd-e2e-live passed on that release) and reported successful by Railway uploads an
+#   artifact named `deployed-release-<source commit>`. A manual cd-railway run deploys the
+#   dist/release already on main, which this workflow publishes before cd-e2e-live tests it, so it
+#   records nothing. If the last deployment failed, or the last recorded release is another one,
+#   or anything cannot be read, the release is rebuilt and the chain runs again.
 # Without the artifact, cd-e2e-live, cd-railway, and cd-public-pr stop after their own one-minute
 # check. A manual run always rebuilds. A commit that does not contain the released commit is
 # refused (a re-run of an older run would roll the release back).

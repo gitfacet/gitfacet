@@ -11,8 +11,9 @@
 # - otherwise RAILWAY_TOKEN (project token) with RAILWAY_SERVICE_ID and RAILWAY_ENVIRONMENT_ID.
 # Without either: posts a notice and succeeds without deploying.
 #
-# After a real deployment, an artifact `deployed-release-<source commit>` records which release
-# reached Railway; cd-dist skips a rebuild only when that release is the one on main.
+# After a successful deployment started by the chain (not by a manual run), an artifact
+# `deployed-release-<source commit>` records which release passed cd-e2e-live and reached Railway;
+# cd-dist skips a rebuild only when that release is the one on main.
 name: cd-railway
 
 on:
@@ -180,21 +181,34 @@ jobs:
           railway="$RUNNER_TEMP/railway"
 
           # Export only one token, under the variable name expected by the CLI.
+          # With --ci, the CLI streams the build logs, then waits for the deployment's final
+          # status: it prints "Deploy complete" and exits 0 on SUCCESS (deployment live, after the
+          # /ready healthcheck of railway.toml), exits 1 on FAILED or CRASHED (src/commands/up.rs
+          # of railwayapp/cli at this version). It can also return 0 if the status stream ends
+          # without a final status, so success is taken from that line, not the exit code alone.
+          up_log="$RUNNER_TEMP/railway-up.log"
           env "$token_name=$token" "$railway" up --ci \
             --path-as-root \
             "$@" \
             --service "$service_id" \
             --environment "$environment_id" \
             --message "$msg" \
-            "$DEPLOY_DIR"
-          echo "::notice::Railway deployment started from dist/release: $msg"
+            "$DEPLOY_DIR" 2>&1 | tee "$up_log"
+          if ! grep -q 'Deploy complete' "$up_log"; then
+            echo "::error::railway up ended without reporting a successful deployment: status unknown."
+            exit 1
+          fi
+          echo "::notice::Railway deployment complete from dist/release: $msg"
           echo "deployed=true" >>"$GITHUB_OUTPUT"
 
-      # Marker read by cd-dist: the release with this source commit passed cd-e2e-live (or was
-      # redeployed by hand from main) and reached Railway. Only written after a real deployment.
+      # Marker read by cd-dist: the release with this source commit passed cd-e2e-live and reached
+      # Railway. Only written after a successful deployment started by the chain (workflow_run):
+      # cd-dist publishes dist/release to main before cd-e2e-live runs, so a manual redeploy of
+      # main may ship a release that failed cd-e2e-live. It leaves no marker, and the next cd-dist
+      # rebuilds.
       - name: Record deployed release
         id: marker
-        if: steps.deploy.outputs.deployed == 'true'
+        if: github.event_name == 'workflow_run' && steps.deploy.outputs.deployed == 'true'
         env:
           DEPLOY_DIR: ${{ steps.source.outputs.dir }}
         run: |
