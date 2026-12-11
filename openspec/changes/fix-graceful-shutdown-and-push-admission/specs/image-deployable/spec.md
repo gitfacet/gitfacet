@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Readiness check endpoint
-`GET /ready` SHALL answer HTTP 200 only if: josh-proxy answers locally with the three hardened settings, with `oidc`, the issuer's discovery and keys are loaded, and the upstream repository answers with the upstream token and contains `main`. Otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets. With a fixed repository, these checks MAY date from the last successful one, for at most 60 s (requirement "Readiness answered from memory"); without a fixed repository (multi-tenant), every answer comes from a check made for it.
+`GET /ready` SHALL answer HTTP 200 only if: josh-proxy answers locally with the three hardened settings, with `oidc`, the issuer's discovery and keys are loaded, and the upstream repository answers with the upstream token and contains `main`. Otherwise HTTP 503. The details go into the log, without secrets. With a fixed repository, these checks MAY date from the last successful one, for at most 60 s; without one (multi-tenant), each answer comes from a check made for it.
 
 #### Scenario: upstream token revoked
 - **GIVEN** the upstream token has been revoked on GitHub
@@ -14,6 +14,18 @@
 - **AND** with `dev`, the startup log also contains a JSON line that carries `fournisseur` set to `dev` and the full warning of the `dev` provider (`identite` capability)
 
 ## ADDED Requirements
+
+### Requirement: Public probe endpoints
+The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. At most 16 `/ready` probes SHALL be in progress at once; beyond, a probe MUST get HTTP 503 at once.
+
+#### Scenario: probe without credentials
+- **WHEN** the platform calls `/ready` or `/healthz` without credentials
+- **THEN** the response carries the status code, and neither the version, nor the issuer, nor the state of the upstream repository
+
+#### Scenario: probe flood
+- **GIVEN** 16 `/ready` probes in progress
+- **WHEN** another probe arrives
+- **THEN** it gets HTTP 503 at once
 
 ### Requirement: Readiness answered from memory
 With a fixed repository, the checks of `GET /ready` that need the network SHALL run in a single background refresh, started when the last one is older than 5 s, failed, or checked another tip than the one requests see. A probe MUST NOT wait for it more than 0.4 s when a successful tip read less than 60 s old is known, 5 s otherwise. `/ready` MUST answer 503 when the last refresh failed, when no successful tip read is less than 60 s old, or when the rules at the tip seen by requests are invalid.
