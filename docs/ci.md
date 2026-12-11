@@ -100,7 +100,52 @@ cat .ci-out/measures.tsv
 
 ## Measures
 
-<!-- MEASURES -->
+Measured on GitHub's `ubuntu-latest` (private repository: 2 cores, 7.9 GB memory, 14 GB free
+disk), December 11, 2026.
+
+**Whole run** (job duration, setup included):
+
+| run | what ran | duration | run id |
+|---|---|---|---|
+| before (one job, steps in sequence) | everything, `server/` changed | 44.3 min | 48821091455 |
+| after, everything forced, `server/` changed (Rust builds in images not cached) | 17 tasks | 26.1 min | 48838872702 |
+| after, pull request after merging `main` (`server/`, `web/`, workflows changed) | 13 tasks, 3 cached | 25.2 min | 48838884166 |
+| after, one task at a time (profile) | 17 tasks | 29.0 min | 48843812279 |
+
+With `server/` changed, the two cores are busy all along (1.85 busy cores on average, 2,700 s of
+CPU time): the Rust release builds inside the SaaS image (about 800 s) and the export image
+(about 360 s) set the duration. When those builds come from the layer cache, the tasks add up to
+1,320 s of CPU time and the longest task (`e2e-load`) to 450 s, so a forced run lasts about
+11 to 12 min.
+
+**Per task** (profile run 48843812279, one task at a time, image layers cached):
+
+| task | duration | CPU time | busy cores | peak memory added | mostly |
+|---|---|---|---|---|---|
+| e2e-load | 453 s | 205 s | 0.45 | 225 MiB | waiting (timers, network) |
+| e2e-core | 360 s | 411 s | 1.14 | 331 MiB | mixed |
+| e2e-security | 262 s | 194 s | 0.74 | 262 MiB | waiting |
+| e2e-phase0 | 193 s | 141 s | 0.73 | 123 MiB | waiting |
+| public-export | 95 s | 91 s | 0.96 | 448 MiB | compute (Rust checks) |
+| e2e-multitenant | 58 s | 30 s | 0.53 | 101 MiB | waiting |
+| server-rust | 47 s | 75 s | 1.60 | 515 MiB | compute |
+| web | 37 s | 59 s | 1.61 | 829 MiB | compute |
+| image-scan | 24 s | 16 s | 0.65 | 121 MiB | waiting (scan) |
+| idp | 17 s | 16 s | 0.93 | 244 MiB | mixed |
+| sbom | 15 s | 20 s | 1.37 | 830 MiB | compute |
+| e2e-oidc | 10 s | 5 s | 0.57 | 78 MiB | waiting |
+| dist-checks | 10 s | 5 s | 0.52 | 99 MiB | waiting |
+| workflow-lint | 9 s | 15 s | 1.68 | 129 MiB | compute |
+| rust-deps | 6 s | 7 s | 1.16 | 66 MiB | compute |
+| cli-rust | 4 s | 5 s | 1.22 | 200 MiB | compute |
+| public-sync | 4 s | 4 s | 1.02 | 1 MiB | compute |
+
+Cold builds (not in the table, `server/` changed): SaaS image about 800 s, export image about
+360 s, server clippy and test builds about 80 s, on two cores.
+
+With every task at once, the peak memory added was 1.35 GB: memory is not the limit on 8 GB.
+The load suite passed with its thresholds unchanged in every parallel run (same expected failures,
+same passes as alone).
 
 ## Switching to another machine
 
@@ -110,7 +155,34 @@ label; when it is unset or empty, GitHub's `ubuntu-latest` is used. Deleting the
 back. Nothing else in the workflow depends on the machine (the plan step prints the number of
 cores, memory and free disk in the job summary).
 
-<!-- PROVIDER -->
+### Is a larger machine worth it?
+
+Yes, for pull requests that change `server/`. Those runs are limited by CPU (1.85 of 2 cores busy
+on average), and cargo uses every core. Estimates from the measures above:
+
+| machine | `server/` changed | image layers cached | price per minute | cost of a `server/` run |
+|---|---|---|---|---|
+| GitHub `ubuntu-latest`, 2 cores (now) | 25 min (measured) | ~12 min | $0.006 (above free minutes) | ~$0.15 |
+| Blacksmith 4 vCPU, 16 GB | ~14 min | ~9 min | $0.008 | ~$0.11 |
+| Blacksmith 8 vCPU, 32 GB | ~9 min | ~8 min | $0.016 | ~$0.14 |
+| GitHub larger runner, 8 cores | ~9 min | ~8 min | $0.022 (Team or Enterprise plan) | ~$0.20 |
+
+Below about 8 minutes, the load suite (`e2e-load`, 7.5 min, mostly timers) sets the duration
+whatever the machine. Before this change, one run cost about 44 minutes (~$0.27).
+
+Prices are the public list prices of December 2026; Blacksmith includes 3,000 free 2-vCPU minutes
+per month.
+
+### How to switch (Blacksmith)
+
+1. Sign in at <https://app.blacksmith.sh> with GitHub and install the Blacksmith GitHub app on the
+   organisation, for this repository only.
+2. In the repository: Settings → Secrets and variables → Actions → **Variables** → New repository
+   variable: name `GITFACET_CI_RUNNER`, value `blacksmith-8vcpu-ubuntu-2404` (or
+   `blacksmith-4vcpu-ubuntu-2404`).
+3. Re-run a CI run: the *Machine* line of the job summary shows the runner and its cores.
+
+To go back to GitHub's machines, delete the variable.
 
 ## Adding a task
 
