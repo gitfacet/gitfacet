@@ -27,7 +27,7 @@ The gateway SHALL keep, per served repository, a bare reference repository in it
 - **THEN** the reference repository and the served head follow the upstream head, and the log carries an alert line without paths
 
 ### Requirement: Served head advances only with its rules
-The served head SHALL switch from X to a new head X' only once X' is in the reference repository and its rules, rights history and paths are loaded; the switch MUST be atomic. A rules load SHALL happen only if a permission file changed between X and X'. An action whose head check announced X' MUST wait for the switch and be served at X', never at X.
+The served head SHALL switch from X to a new head X' only once X' is in the reference repository and its rules, rights history and paths are loaded; the switch MUST be atomic. A rules load SHALL happen only if a permission file (`format-permissions`: any `.permissions` file and any file under `.org/`) changed between X and X'. An action whose head check announced X' MUST wait for the switch and be served at X', never at X.
 
 #### Scenario: reads during the load of a new head
 - **GIVEN** the rules of a new head X' are being loaded
@@ -53,7 +53,7 @@ Each Git request that serves repository data SHALL start with one head check of 
 - **THEN** the upstream repository receives at most two head checks and no other request
 
 ### Requirement: Upload served under the rights of its check
-A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the head its own check announced still allow it: same head, or no permission file changed since the advertisement's head, served; otherwise the view is recomputed at the new head and a request for objects no longer in it MUST be refused with a retryable error. Only the advertised view tip MAY be requested; any other identifier MUST be refused.
+A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the head of its own check, made at the start of the request, still allow it; a head change during the sending MUST NOT interrupt it: same head, or no permission file changed since the advertised head, served; otherwise the view is recomputed at the new head and a request for objects no longer in it MUST be refused with a retryable error. Only the advertised view tip MAY be requested; any other identifier MUST be refused.
 
 #### Scenario: right removed between the advertisement and the transfer
 - **GIVEN** julien's `git fetch` received the advertisement of his view with `rh/` at X
@@ -115,7 +115,7 @@ The temporary repository that receives a push MUST NOT borrow objects from the r
 - **THEN** the push is refused for an incomplete pack, and nothing is written
 
 ### Requirement: Upstream outage
-A head check MUST end within `GITACL_HEAD_CHECK_SECS` (default 3). When it fails or times out, the action MUST be refused at once with HTTP 503, `Retry-After: 30` and `git-acl: GitHub injoignable, réessayez dans 30 s`, without retry and without serving an older head. Exception: the read-back after a write ends in "push outcome unknown" (`controle-push`), never a refusal. Service SHALL resume at the first successful check.
+A head check MUST end within `GITACL_HEAD_CHECK_SECS` (default 3). When it fails or times out, every action waiting for a check MUST be refused at once, without starting its own, with HTTP 503, `Retry-After: 30` and `git-acl: GitHub injoignable, réessayez dans 30 s`, without serving an older head. Exception: the read-back after a write ends in "push outcome unknown" (`controle-push`), never a refusal. Service SHALL resume at the first successful check.
 
 #### Scenario: GitHub unreachable for two minutes
 - **WHEN** the upstream stops answering for 2 min
@@ -124,7 +124,7 @@ A head check MUST end within `GITACL_HEAD_CHECK_SECS` (default 3). When it fails
 #### Scenario: GitHub stops answering without closing the connection
 - **GIVEN** the upstream accepts connections but never answers
 - **WHEN** bob runs `git fetch`
-- **THEN** he gets HTTP 503 with the fixed message in under 4 s
+- **THEN** he gets HTTP 503 with the fixed message in under 4 s, and so does alice, whose `git fetch` arrived while that check was in flight
 
 #### Scenario: outage right after a write
 - **GIVEN** GitHub received bob's write, then stops answering before the read-back
@@ -159,7 +159,7 @@ The reference repository SHALL always be on, in every image. Within the declared
 - **THEN** all succeed within the proposed budget of 2 s
 
 ### Requirement: Resource threshold
-A repository for which the instance lacks the disk (2 × size + 2 GiB) or the memory to hold its reference repository MUST NOT be served: its requests get 503 with `git-acl: capacité de l'instance atteinte pour ce dépôt`, the log carries `ALERT capacity` with the needed and free amounts, and the other repositories keep being served.
+A repository for which the instance lacks, at start or when the repository is activated, the disk (2 × size + 2 GiB) or the memory to hold its reference repository MUST NOT be served: its requests get 503 with `git-acl: capacité de l'instance atteinte pour ce dépôt`, the log carries `ALERT capacity` with the needed and free amounts, and the other repositories keep being served.
 
 #### Scenario: no room for a new repository
 - **GIVEN** a hosted instance whose free disk is below 2 × size + 2 GiB for a new workspace's repository
@@ -172,7 +172,7 @@ A repository for which the instance lacks the disk (2 × size + 2 GiB) or the me
 - **THEN** it is not served, with the same 503 and `ALERT capacity`
 
 ### Requirement: Guarantee threshold
-A repository or a load outside the declared envelope while resources suffice SHALL keep being served, the budgets no longer applying: the log carries `ALERT envelope` with the value and the limit (at most hourly), the state is readable by the operator on `GET /status` (authenticated, super-admins), and each push prints `remote: git-acl: dépôt hors de l'enveloppe déclarée : durées non garanties`.
+A repository or a load outside the declared envelope while resources suffice SHALL keep being served, the budgets no longer applying: the log carries `ALERT envelope` with the value and the limit (at most hourly), the state is readable on `GET /status` (`image-deployable` "Operator status"), and each push prints `remote: git-acl: dépôt hors de l'enveloppe déclarée : durées non garanties`.
 
 #### Scenario: repository larger than the envelope
 - **GIVEN** an envelope limit of 2 GiB, a repository of 2.5 GiB and enough disk and memory
@@ -180,8 +180,8 @@ A repository or a load outside the declared envelope while resources suffice SHA
 - **THEN** both succeed, his push prints the fixed warning line, and the log carries `ALERT envelope` with 2.5 GiB and 2 GiB
 
 #### Scenario: load above the ceiling
-- **WHEN** more Git requests are in flight than `GITACL_MAX_CONNECTIONS` (default 100, the envelope's client count)
-- **THEN** the extra ones get 503 with `Retry-After` in under 1 s, and the others are served
+- **WHEN** more Git requests are in flight than `GITACL_MAX_CONNECTIONS` (proposed default 150: the envelope's 100 clients, 8 pushes, margin), `/ready` and `/healthz` not counted
+- **THEN** the extra ones get 503 with `Retry-After` in under 1 s instead of waiting, and the others are served
 
 ### Requirement: Workspace isolation
 Each workspace SHALL have its own reference repository, filled and updated only with that workspace's upstream token, sharing no object with another one. No request routed for one workspace MUST reach another workspace's reference repository.

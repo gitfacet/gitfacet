@@ -18,6 +18,19 @@ The instance MUST NOT use a database, a persistent volume or an external cache. 
 - **WHEN** the instance restarts and loses its temporary folder
 - **THEN** bob's commit is on `main` of the upstream repository and in the next clone
 
+### Requirement: Served addresses
+With any provider, the gateway SHALL serve `GET /healthz` (not written yet: only `/ready` exists today), `GET /ready`, `GET /status` ("Operator status") and, for the repository, `GET /<repository>.git/info/refs?service=git-upload-pack` or `?service=git-receive-pack`, `POST /<repository>.git/git-upload-pack` and `POST /<repository>.git/git-receive-pack`, plus the address of "Discovery address with oidc". Any other address MUST receive HTTP 404 (under `/<repository>.git`, after authentication).
+
+#### Scenario: unknown address
+- **WHEN** one calls `GET /admin` without credentials
+- **THEN** the response is HTTP 404
+
+#### Scenario: no discovery with dev
+- **GIVEN** the `dev` provider is active
+- **WHEN** one calls `GET /.well-known/oauth-protected-resource`
+- **THEN** the response is HTTP 404
+- **AND** `GET /ready` behaves as with `oidc`
+
 ### Requirement: Readiness check endpoint
 `GET /ready` SHALL answer HTTP 200, from memory or through one shared head check ("Readiness conditions"), only if every condition of "Readiness conditions" holds; otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets.
 
@@ -63,8 +76,16 @@ The maintenance of the reference repository (repack, pruning of unreachable obje
 
 ## ADDED Requirements
 
+### Requirement: Discovery address with oidc
+With `oidc` only, the gateway SHALL also serve `GET /.well-known/oauth-protected-resource` (discovery for the CLI, `identite` capability). No web sign-in page is served: sign-in goes through the `gfct` CLI.
+
+#### Scenario: discovery with oidc
+- **GIVEN** the `oidc` provider is active
+- **WHEN** one calls `GET /.well-known/oauth-protected-resource`
+- **THEN** the response is HTTP 200
+
 ### Requirement: Readiness conditions
-The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream contains `main`, per an action's head check less than `GITACL_READY_CHECK_SECS` old (default 10), else one shared check bounded by `GITACL_HEAD_CHECK_SECS`.
+The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, per requirement "Readiness head check".
 
 #### Scenario: main missing upstream
 - **GIVEN** the upstream repository answers with the upstream token but no longer contains `main`
@@ -75,3 +96,23 @@ The conditions of `/ready` SHALL be: josh-proxy answers locally with the three h
 - **GIVEN** josh-proxy answers locally without one of its three hardened settings
 - **WHEN** the platform calls `/ready`
 - **THEN** the response is HTTP 503 with an empty body
+
+### Requirement: Readiness head check
+For its upstream condition, `/ready` SHALL use the last head check made by an action if it is less than `GITACL_READY_CHECK_SECS` old (default 10), otherwise one head check shared with actions and bounded by `GITACL_HEAD_CHECK_SECS`. `/ready` and `/healthz` MUST NOT count against `GITACL_MAX_CONNECTIONS`.
+
+#### Scenario: probe at the connection ceiling
+- **GIVEN** as many Git requests are in flight as `GITACL_MAX_CONNECTIONS` allows, pushes waiting in the queue included
+- **WHEN** the platform calls `/ready`
+- **THEN** the answer comes in less than 1 s
+
+### Requirement: Operator status
+`GET /status` SHALL answer only to an authenticated super-admin of the served head, with the state of the resource and guarantee thresholds per repository (`reference-repository`) and counters (requests in flight, pushes queued, checks per second, alerts raised). It MUST contain no path, file name, identity or key. Anyone else, with or without credentials, MUST receive the same HTTP 404 as an unknown address.
+
+#### Scenario: status refused to a non super-admin
+- **WHEN** bob, who is not a super-admin, or a caller without credentials, calls `GET /status`
+- **THEN** the response is HTTP 404, identical to `GET /admin`
+
+#### Scenario: status for a super-admin
+- **GIVEN** a repository of 2.5 GiB above an envelope limit of 2 GiB
+- **WHEN** antoine, super-admin, calls `GET /status`
+- **THEN** the response gives that repository's guarantee threshold as exceeded with 2.5 GiB and 2 GiB and the counters, and contains no path, file name, identity or key
