@@ -707,7 +707,7 @@ jobs:
         id: apex_tofu
         continue-on-error: true
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         continue-on-error: true
         with:
           tofu_version: ${{ steps.apex_tofu.outputs.opentofu }}
