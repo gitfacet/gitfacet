@@ -191,7 +191,8 @@ jobs:
               esac
               case "$p" in web/*|tests/idp/*) F[web]=true ;; esac
               case "$p" in infra/*) F[infra]=true ;; esac
-              case "$p" in .github/workflows/*|tests/ci/*|dist/*|infra/*) F[workflows]=true ;; esac
+              # scripts/ai-review: the AI reviewer's unit tests run in tests/ci/verify-dist-and-workflows.sh.
+              case "$p" in .github/workflows/*|tests/ci/*|dist/*|infra/*|scripts/ai-review/*) F[workflows]=true ;; esac
               case "$p" in tests/phase0/*) F[phase0]=true ;; esac
             done <<<"$files"
           fi

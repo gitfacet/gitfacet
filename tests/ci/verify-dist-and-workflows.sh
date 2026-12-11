@@ -13,6 +13,8 @@
 #    - ci.yml: single `ci` job (one runner) with rust-toolchain, security gates (cargo audit/deny,
 #      npm audit, trivy, actionlint, zizmor), test suites on the image built once, SBOM and public
 #      export; no continue-on-error
+#    - ai-review: never pull_request_target; the OpenRouter key and the GitHub token never share a
+#      step; the reviewer runs from the trusted checkout, never from the pull-request head
 #    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
 #    - deploy chain skipped only through an explicit `scope` decision: cd-dist publishes only a
 #      new release, cd-e2e-live/cd-railway/cd-public-pr run their work only when one exists
@@ -20,6 +22,7 @@
 #      repository with a stubbed gh: tests/phase0 changes run the Rust suites, dist/release is
 #      skipped on push only, an API error runs everything, an undeployed release is rebuilt, and
 #      a commit older than the release is refused
+#    - AI reviewer unit tests (scripts/ai-review/tests, standard library only)
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
 #    without .git, and Clerk Railway profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
 set -euo pipefail
@@ -214,6 +217,33 @@ assert any(str(s.get("name") or "") == "pull request base: ${{ github.base_ref |
     "ci.yml: step recording the pull request base branch"
 )
 
+# ai-review: advisory reviewer (docs/ai-reviewer.md). Pull-request code is data, never executed;
+# the OpenRouter key and the GitHub token are never in the same step.
+ai = workflows["ai-review.yml"]
+ai_on = ai.get("on", ai.get(True, {}))
+assert set(ai_on) == {"pull_request", "workflow_dispatch"}, f"ai-review triggers: {sorted(ai_on)}"
+assert ai.get("permissions") == {}, "ai-review: empty workflow-level permissions"
+ai_job = ai["jobs"]["review"]
+assert ai_job.get("permissions") == {"contents": "read", "pull-requests": "write"}, ai_job.get("permissions")
+assert "environment" not in ai_job, "ai-review: repository secret, no environment (docs/ai-reviewer.md)"
+for step in ai_job["steps"]:
+    env = {k: str(v) for k, v in (step.get("env") or {}).items()}
+    run = str(step.get("run") or "")
+    values = " ".join(env.values())
+    has_key = "secrets.OPENROUTER_API_KEY }}" in values  # the gate's `!= ''` test is only a boolean
+    has_token = "github.token" in values or "secrets.GITHUB_TOKEN" in values
+    assert not (has_key and has_token), f"ai-review: key and GitHub token in one step: {step.get('name')}"
+    if str(step.get("uses") or "").startswith("actions/checkout"):
+        assert (step.get("with") or {}).get("persist-credentials") is False, f"ai-review: {step.get('name')}"
+    for line in run.splitlines():
+        if "python3" in line:
+            assert "python3 -I trusted/scripts/ai-review/review.py" in line, f"ai-review: untrusted script: {line}"
+    assert "${{" not in run, f"ai-review: interpolation inside run: {step.get('name')}"
+assert "REVIEW_INTERFACE_VERSION = 2" in " ".join(str(s.get("run") or "") for s in ai_job["steps"])
+assert "\nREVIEW_INTERFACE_VERSION = 2\n" in pathlib.Path("scripts/ai-review/review.py").read_text(encoding="utf-8"), (
+    "ai-review.yml and scripts/ai-review/review.py must agree on the interface version"
+)
+
 # Behaviour of the detection scripts is checked below on a scratch repository.
 out = pathlib.Path(os.environ["WF_SCRIPTS"])
 scope_step = [s for s in package["steps"] if s.get("id") == "scope"]
@@ -343,6 +373,9 @@ expect "cd-dist: re-run of an older commit" "$(STUB_RAILWAY_RUNS='9 success\n' S
 : "$rel"
 rm -rf "$WF_SCRIPTS"
 trap - EXIT
+
+echo "=== 2c. AI reviewer unit tests (scripts/ai-review) ==="
+python3 -m unittest discover -s scripts/ai-review/tests
 
 IMG="${VERIFY_DOCKER_IMAGE:-}"
 if [ -n "$IMG" ]; then
