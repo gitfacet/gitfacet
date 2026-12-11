@@ -10,6 +10,7 @@ pub mod pktline;
 pub mod proxy;
 pub mod push;
 pub mod static_josh;
+pub mod telemetry;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ pub use config::{GatewayConfig, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PUSH_BYTES};
 pub use limits::LimitsConfig;
 pub use proxy::App;
 pub use static_josh::StaticJosh;
+pub use telemetry::Telemetry;
 
 /// Assembled modules and shared configuration.
 pub struct Gateway<T, I, P, J> {
@@ -30,6 +32,7 @@ pub struct Gateway<T, I, P, J> {
     pub policy: AclStore<P>,
     pub josh: J,
     pub http: reqwest::Client,
+    pub telemetry: Telemetry,
 }
 
 /// HTTP client to josh: bounded timeouts, no redirects followed (SEC-05, SEC-20).
@@ -55,7 +58,12 @@ where
         .fallback(
             |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, J>>>,
              req: axum::http::Request<axum::body::Body>| async move {
-                app.handle(req).await
+                let started = std::time::Instant::now();
+                let method = req.method().clone();
+                let result = app.handle(req).await;
+                let status = result.status().as_u16();
+                app.gw.telemetry.record(&method, status, started.elapsed());
+                result
             },
         )
         .layer(tower::limit::GlobalConcurrencyLimitLayer::new(max))

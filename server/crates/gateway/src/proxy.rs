@@ -1230,6 +1230,7 @@ mod tests {
                 PackMaintenance::new(MaintenanceConfig::default()),
             ),
             http: reqwest::Client::new(),
+            telemetry: crate::Telemetry::default(),
         }));
         (app, seen, deny)
     }
