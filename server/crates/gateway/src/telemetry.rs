@@ -686,6 +686,21 @@ fn check_endpoint(endpoint: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Installs `subscriber` as the current thread's default, for tests that capture log lines.
+///
+/// `tracing` caches, per log statement, whether any subscriber listens. While a single
+/// subscriber is alive it asks only the calling thread's default, so a statement first reached
+/// on another test's thread (no subscriber there) stays cached as disabled, and the capturing
+/// test sees nothing. A second, permanent subscriber makes the cache consult every live one.
+#[cfg(test)]
+pub(crate) fn capture_logs(
+    subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+) -> tracing::subscriber::DefaultGuard {
+    static KEEPER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEPER.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::Registry::default()));
+    tracing::subscriber::set_default(subscriber)
+}
+
 /// Exporter to `endpoint` with every span exported and no compression (tests and examples).
 #[cfg(test)]
 pub(crate) fn build_otlp(endpoint: &str, ratio: f64) -> Result<Telemetry, String> {
@@ -1503,7 +1518,7 @@ mod tests {
 
     impl Logs {
         fn install(&self) -> tracing::subscriber::DefaultGuard {
-            tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+            capture_logs(tracing_subscriber::layer::SubscriberExt::with(
                 tracing_subscriber::Registry::default(),
                 self.clone(),
             ))
