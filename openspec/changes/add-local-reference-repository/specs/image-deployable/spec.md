@@ -19,11 +19,11 @@ The instance MUST NOT use a database, a persistent volume or an external cache. 
 - **THEN** bob's commit is on `main` of the upstream repository and in the next clone
 
 ### Requirement: Readiness check endpoint
-`GET /ready` SHALL answer HTTP 200, from memory and without network call, only if every condition of "Readiness conditions" holds; otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets.
+`GET /ready` SHALL answer HTTP 200, from memory or through one shared head check ("Readiness conditions"), only if every condition of "Readiness conditions" holds; otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets.
 
 #### Scenario: upstream token revoked
 - **GIVEN** the upstream token has been revoked on GitHub
-- **WHEN** the platform calls `/ready` after `GITACL_UPSTREAM_STALE_SECS`
+- **WHEN** the platform calls `/ready`
 - **THEN** the response is HTTP 503 with an empty body, and the log says `dépôt amont : refusé (401)` ("upstream repository: refused (401)")
 
 #### Scenario: instance ready
@@ -64,12 +64,12 @@ The maintenance of the reference repository (repack, pruning of unreachable obje
 ## ADDED Requirements
 
 ### Requirement: Readiness conditions
-The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, as found by the last upstream check, kept in memory and less than `GITACL_UPSTREAM_STALE_SECS` old.
+The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, as found by the last head check of an action if it is less than 10 s old, otherwise by one head check shared with actions, bounded by 2 s.
 
 #### Scenario: main missing upstream
 - **GIVEN** the upstream repository answers with the upstream token but no longer contains `main`
-- **WHEN** the platform calls `/ready` after `GITACL_UPSTREAM_STALE_SECS`
-- **THEN** the response is HTTP 503 with an empty body, computed without network call
+- **WHEN** the platform calls `/ready`
+- **THEN** the response is HTTP 503 with an empty body, from the last head check if it is less than 10 s old, otherwise from a new shared check
 
 #### Scenario: josh-proxy not hardened
 - **GIVEN** josh-proxy answers locally without one of its three hardened settings

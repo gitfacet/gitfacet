@@ -15,8 +15,8 @@ Measured on the load suite of #87 (small profile, current `main`): with the upst
 
 The gateway keeps a **local reference repository**: a disposable bare copy of the upstream repository, rebuilt from GitHub at every start, that it alone synchronizes with GitHub. GitHub stays the source of truth: a push is confirmed only once GitHub accepted it, and on any difference GitHub wins.
 
-- **Reads without GitHub.** The served head is held by the gateway in memory; josh-proxy's upstream becomes an internal read-only Git service of the gateway that serves the reference repository; the advertisement of a view at a given head is cached (it never changes). A no-op command makes no call to GitHub and no call to josh-proxy.
-- **Freshness.** At most every second (setting `GITACL_UPSTREAM_POLL_SECS`, default 1), one check of `refs/heads/main` on GitHub; when it moved outside the gateway, only the difference is fetched, the rules of the new head are loaded, then the served head switches.
+- **Reads from a local copy.** The gateway keeps a reference repository; josh-proxy's upstream becomes an internal read-only Git service of the gateway that serves it; the advertisement of a view at a given head is cached (it never changes). A no-op command makes one head check on GitHub and no call to josh-proxy.
+- **Head check on every action.** For each read or push, the gateway reads the head of `main` on GitHub (one round trip, shared by simultaneous actions); if it moved, only the difference is fetched and the rules are reloaded when a permission file changed, then the action is served at the new head, never at an older one. If GitHub does not answer, the action is refused at once (503). An action waiting for a rules reload is refused after 15 s, never served with old rights.
 - **Conditional write.** A push is rebuilt on the reference repository (no full download), then written to GitHub with the expected previous value of `main` (`main` goes from H to C only if it is still H). One attempt only: on refusal, the gateway fetches only the difference, updates its copy, then refuses the push.
 - **Concurrent pushes aligned on GitHub.** A push is refused at once with Git's standard "fetch first" status when `main` moved, exactly like GitHub; the author runs `pull --rebase`. Pushes through the gateway are queued per repository instead of refused, each starting at the head the previous one wrote, so two pushes on folders invisible to each other are both accepted.
 
@@ -24,7 +24,7 @@ The gateway keeps a **local reference repository**: a disposable bare copy of th
 
 ### New Capabilities
 
-- `reference-repository`: the local reference repository, its synchronization with GitHub (startup, polling, after a push, after an outside write, during an outage), reads served from it, conditional writes, isolation.
+- `reference-repository`: the local reference repository, its synchronization with GitHub (startup, head check on every action, after a push, after an outside write, during an outage), reads served from it, conditional writes, isolation.
 
 ### Modified Capabilities
 

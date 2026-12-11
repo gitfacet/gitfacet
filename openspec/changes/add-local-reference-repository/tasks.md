@@ -6,7 +6,7 @@ Each batch is one pull request with its own change (or the matching part of this
 
 ## 0. Decisions
 
-- [ ] 0.1 Maintainer settles the open decisions of `design.md` (outage reads, push queue size and wait, batching, refusal line, SaaS, freshness check, old rights against unavailability) and the `/ready` behavior change (state of the last upstream check, up to `GITACL_UPSTREAM_STALE_SECS` old)
+- [ ] 0.1 Maintainer settles the open decisions left in `design.md` (push queue size and wait, refusal line after upload, SaaS image)
 - [ ] 0.2 Reconcile with `add-load-robustness-requirements` (#87): its E1 scenario and its "Write on the checked head" delta are replaced by this change's
 
 ## 1. Batch 1 — shutdown order and fast refusals (unchanged from the correction plan; small)
@@ -23,17 +23,18 @@ Each batch is one pull request with its own change (or the matching part of this
 ## 3. Batch R1 — reference repository and served head (medium-large, 3-4 days)
 
 - [ ] 3.1 Reference repository module: bare repository per served repository in `GITACL_STATE_DIR/reference/`, full fetch at start, private mode, rebuilt at every start
-- [ ] 3.2 Poller: `ls-remote` of `refs/heads/main` at most every `GITACL_UPSTREAM_POLL_SECS` (default 1), one in flight, fetch of the difference only, rewind followed with an alert
-- [ ] 3.3 Served head in memory; switch only once rules, rights history and paths of the new head are loaded (decision 7); `PolicyStore::head` / `current_head` read it without network
+- [ ] 3.2 Head check on every action: `ls-refs` of `refs/heads/main` by Git protocol v2 over a kept-alive connection with the upstream token; one check in flight per repository, an action only uses a check started after its arrival, actions arriving meanwhile share the next one; fetch of the difference only; rewind followed with an alert; remove the 150 s loading wait
+- [ ] 3.2b Verify against GitHub that `POST git-upload-pack` with `ls-refs` is answered without the preceding `GET info/refs` (one round trip instead of two); measure the check from Railway to GitHub (p50, p95) and count checks per second at the P3 peak against GitHub's 15 read operations per second per repository
+- [ ] 3.3 Served head in memory; switch only once rules, rights history and paths of the new head are loaded (decision 7); `current_head` returns the head of the action's check, after the switch; `PolicyStore::head` no longer asks josh-proxy by GraphQL
 - [ ] 3.4 `all_paths_at` and permission files from the reference repository, cached per head
 - [ ] 3.5 Advertisement cache keyed by `(repository, head, filter hash)`, bounded
-- [ ] 3.6 `/ready` from memory (no network call, no lock across a network call)
-- [ ] 3.7a Rules load only when a permission file changed between X and X' (otherwise reuse the rules of X, extend paths and history locally, no closure possible). Rules of a new head that cannot be loaded: `GITACL_RULES_FAIL_SECS` (default 5, provisional until 3.7d) after a new upstream head X' is detected, if its rules are not loaded (failed or still loading), stop serving X: 503 for every Git operation (generic message, details for super-admins of the last valid state), `/ready` 503, `ALERT rules unavailable` without paths; resume at the first head whose rules load; test: broken `.permissions` injected upstream → 503 within 10 s, fix → service back without restart; slow load (20 s) of a head that removes a right → 503 after 5 s, never the old view
-- [ ] 3.7 Outage behavior (reads at the last head within the decided limit, pushes refused `amont`, `/ready` 503 after `GITACL_UPSTREAM_STALE_SECS`)
-- [ ] 3.7d Measure the rules load time of a head with changed permission files on the large profile (155,000 files, ~150 identities, 430 grants), p50 and p95, and set the default of `GITACL_RULES_FAIL_SECS` from it (open decision 7)
-- [ ] 3.7b Synchronization log: one line per synchronization (cause `start`, `check`, `push`, `refusal`; heads before and after; bytes fetched; duration), no path, no token
+- [ ] 3.6 `/ready`: three existing conditions plus reference and rules; answers from the last head check of an action if less than 10 s old, otherwise one shared check bounded by 2 s; no lock across a network call
+- [ ] 3.7a Rules load only when a permission file changed between X and X' (otherwise reuse the rules of X, extend paths and history locally). An action whose check announced X' waits for the load at most `GITACL_RULES_FAIL_SECS` (default 15, to confirm by 3.7d), then 503 with a generic message (details for super-admins of the last valid state); never served at X; failed load → `/ready` 503 and `ALERT rules unavailable` without paths; resume at the first head whose rules load; tests: broken `.permissions` injected upstream → 503, fix → service back without restart; slow load (20 s) of a head that removes a right → fetch waits 15 s then 503, never the old view; push waiting for a load keeps receiving keepalive progress (with #85)
+- [ ] 3.7 Outage: failed head check → every action refused at once, 503, `Retry-After: 30`, fixed message `git-acl: GitHub injoignable, réessayez dans 30 s`; no retry, no old head served; remove `GITACL_UPSTREAM_POLL_SECS`, `GITACL_UPSTREAM_STALE_SECS`, `GITACL_UPSTREAM_STALE_MAX_SECS`
+- [ ] 3.7d Measure the rules load time of a head with changed permission files on the large profile (155,000 files, ~150 identities, 430 grants), p50 and p95, and confirm the 15 s default of `GITACL_RULES_FAIL_SECS` (maintainer's bound)
+- [ ] 3.7b Synchronization log: one line per synchronization (cause `start`, `action`, `push`, `refusal`; heads before and after; bytes fetched; duration), no path, no token
 - [ ] 3.7c Reference repository maintenance: repack and prune of unreachable objects older than one hour, under the per-repository write lock (never during a write); test: a push arrived during a maintenance waits then succeeds; ten simultaneous pushes around a due maintenance all accepted
-- [ ] 3.8 Tests: A1, B1, I1 green (D1 with batch 1); new unit tests for the switch (no read ever served at a head whose rules are not loaded) and the rewind
+- [ ] 3.8 Tests: A1, B1, I1 green with budgets at 150 ms per upstream request A1 median ≤ 0.6 s, B1 ≤ 2 s (estimates from the measured head check, to confirm), exactly one upstream request per action for a no-op, at most two checks for 20 simultaneous reads (D1 with batch 1); new unit tests for the switch (no read ever served at a head whose rules are not loaded) and the rewind
 - [ ] 3.9 Re-measure on Railway: P1 (no-op p95 < 2 s) and P3 (100 clients)
 
 ## 4. Batch R2 — josh-proxy reads the reference repository (medium, 2 days)
