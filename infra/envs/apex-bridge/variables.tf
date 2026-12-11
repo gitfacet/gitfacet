@@ -42,20 +42,24 @@ variable "pages_project_name" {
   default     = "gitfacet-site"
 }
 
-variable "apex_target" {
-  description = "Target of the apex CNAME: the Railway service domain. Rollback: gitfacet-site.pages.dev with apex_proxied = true."
+variable "apex_mode" {
+  description = "Position of the apex: railway (the Railway service, the desired state) or pages (the former Cloudflare Pages project, as before this root). Chosen by the apex_mode input of a manual infra-ci.yml dispatch."
   type        = string
-  default     = "kwcn3rg7.up.railway.app"
+  default     = "railway"
   validation {
-    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.apex_target))
-    error_message = "apex_target must be a lowercase host name such as abcd1234.up.railway.app."
+    condition     = contains(["railway", "pages"], var.apex_mode)
+    error_message = "apex_mode must be railway or pages."
   }
 }
 
-variable "apex_proxied" {
-  description = "Whether the apex goes through the Cloudflare proxy. false for Railway (it validates the domain and issues the certificate itself)."
-  type        = bool
-  default     = false
+variable "railway_target" {
+  description = "CNAME target given by Railway for the gitfacet.com custom domain (apex_mode = railway)."
+  type        = string
+  default     = "kwcn3rg7.up.railway.app"
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.railway_target))
+    error_message = "railway_target must be a lowercase host name such as abcd1234.up.railway.app."
+  }
 }
 
 variable "railway_verification" {

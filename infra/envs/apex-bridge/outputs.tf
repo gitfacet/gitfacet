@@ -2,13 +2,18 @@ output "public_url" {
   value = "https://${var.apex_domain}"
 }
 
+output "apex_mode" {
+  description = "Position of the apex applied by this run: railway or pages."
+  value       = var.apex_mode
+}
+
 output "apex_target" {
   description = "Current target of the apex CNAME."
-  value       = var.apex_target
+  value       = local.apex.target
 }
 
 output "pages_subdomain" {
-  description = "Default *.pages.dev address of the former Pages project: apex target for a rollback."
+  description = "Default *.pages.dev address of the former Pages project: apex target when apex_mode = pages."
   value       = cloudflare_pages_project.landing.subdomain
 }
 

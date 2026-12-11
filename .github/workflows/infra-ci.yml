@@ -4,7 +4,9 @@
 # - plan (oss-demo, apex-bridge, staging, prod): with secrets; never for a PR from an external
 #   fork. Posts/updates one plan summary comment per root.
 # - apply-oss-demo, apply-apex-bridge: manual dispatch on main only with input apply = oss-demo or
-#   apply = apex-bridge. staging and prod are applied via cd-saas.yml.
+#   apply = apex-bridge. apex_mode (railway or pages) only steers apply-apex-bridge: rehearsal,
+#   cutover and rollback of the gitfacet.com apex (infra/README.md). staging and prod are applied
+#   via cd-saas.yml.
 #
 # Every `uses:` is pinned to the exact 40-character commit SHA of the tag noted in comments.
 name: infra-ci
@@ -26,6 +28,11 @@ on:
         type: choice
         options: [none, oss-demo, apex-bridge]
         default: none
+      apex_mode:
+        description: "apex-bridge only: where gitfacet.com points (railway = Railway service, pages = former Cloudflare Pages site)"
+        type: choice
+        options: [railway, pages]
+        default: railway
 
 permissions:
   contents: read
@@ -282,8 +289,18 @@ jobs:
       - name: State database (create if missing)
         run: bash infra/bootstrap/create-tfstate-db.sh
       - name: tofu apply apex-bridge
+        env:
+          TF_VAR_apex_mode: ${{ inputs.apex_mode }}
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
-          tofu -chdir=infra/envs/apex-bridge init -input=false
-          tofu -chdir=infra/envs/apex-bridge apply -auto-approve -lock-timeout=10m -no-color
+          dir=infra/envs/apex-bridge
+          tofu -chdir="$dir" init -input=false
+          tofu -chdir="$dir" plan -input=false -lock-timeout=10m -no-color -out=apply.bin | tee plan.log
+          {
+            echo "### apex-bridge: apex_mode = \`$TF_VAR_apex_mode\`"
+            echo '```'
+            grep -E '^  # |^Plan:|^No changes' plan.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          tofu -chdir="$dir" apply -auto-approve -lock-timeout=10m -no-color apply.bin

@@ -2,14 +2,27 @@
 #
 # This root reuses the state of the former landing root (schema "site", see backend.tf) and keeps
 # its resource addresses, so that:
-# - the apex record (landing-route) is updated in place from the proxied CNAME to the Cloudflare
-#   Pages project to a DNS-only CNAME to the Railway service (no window without a record);
-# - the Railway ownership TXT record (landing-verify) is created;
+# - the apex record (landing-route) is updated in place between its two positions (var.apex_mode,
+#   no window without a record): "railway" (the Railway service) or "pages" (the Cloudflare Pages
+#   project, as before this root); both stay proxied by Cloudflare;
+# - the Railway ownership TXT record (landing-verify) is managed in both positions, so that Railway
+#   can verify the domain before the apex moves (rehearsal, infra/README.md);
 # - everything else stays exactly as the former root left it: www placeholder record, www -> apex
 #   redirect ruleset, zone settings, and the Cloudflare Pages project gitfacet-site with its custom
 #   domain, kept as the rollback path (infra/README.md, "Public apex bridge").
 #
-# DNS only: Railway must see the real requests to validate the domain and issue its certificate.
+# Proxied in both positions, as Railway documents for a root domain on Cloudflare: visitors get the
+# Cloudflare edge certificate that already covers gitfacet.com, so the switch never waits for
+# Railway to issue a certificate. Railway routes the domain as soon as the TXT record has verified
+# it, and serves its *.up.railway.app certificate to Cloudflare, which SSL mode "full" accepts and
+# "strict" refuses (error 526). The zone SSL mode therefore follows the position: "full" for
+# railway, "strict" for pages (unchanged from the former root).
+locals {
+  apex = {
+    railway = { target = var.railway_target, ssl = "full" }
+    pages   = { target = cloudflare_pages_project.landing.subdomain, ssl = "strict" }
+  }[var.apex_mode]
+}
 
 # Former landing page project, kept untouched as the rollback target: never modified, never
 # destroyed by this root.
@@ -44,9 +57,9 @@ module "dns" {
     landing-route = {
       name    = "@"
       type    = "CNAME"
-      data    = var.apex_target
+      data    = local.apex.target
       ttl     = 1
-      proxied = var.apex_proxied
+      proxied = true
     }
     # Railway domain ownership check for the apex.
     landing-verify = {
@@ -70,4 +83,5 @@ module "edge" {
   source         = "../../modules/site-edge"
   zone_id        = var.cloudflare_zone_id
   canonical_host = var.apex_domain
+  settings       = { ssl = local.apex.ssl }
 }

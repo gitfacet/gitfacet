@@ -198,6 +198,78 @@ check "message 'TXT not proxiable' displayed" grep -q 'Cloudflare only proxies A
 check "TTL error message displayed" grep -q 'Cloudflare requires ttl = 1 (automatic) or 60 <= ttl <= 86400' "$work/tofu.log"
 unset TF_VAR_cloudflare_api_url
 
+# ---------------------------------------------------------------- 6b. apex-bridge switch
+echo "== 6b. apex-bridge switch: rehearsal, cutover and rollback against mock Cloudflare"
+# The real root with a local state instead of the pg backend, on the mock zone dryrun.test.
+ab=$work/apex-bridge
+mkdir -p "$ab"
+for f in main.tf variables.tf outputs.tf providers.tf .terraform.lock.hcl; do
+  sed "s#\"../../modules/#\"$root/infra/modules/#" "$root/infra/envs/apex-bridge/$f" >"$ab/$f"
+done
+export TF_VAR_cloudflare_api_url=$CLOUDFLARE_API_URL TF_VAR_cloudflare_api_token=dry-run-token-0000000000000000000000000000 \
+  TF_VAR_cloudflare_account_id=0123456789abcdef0123456789abcd01 \
+  TF_VAR_cloudflare_zone_id=0123456789abcdef0123456789abcd02 TF_VAR_zone=dryrun.test \
+  TF_VAR_apex_domain=dryrun.test
+abt() { "$tofu_bin" -chdir="$ab" "$@" -no-color >>"$work/tofu.log" 2>&1; }
+railway_target=$(sed -n '/variable "railway_target"/,/^}/s/^ *default *= *"\(.*\)"$/\1/p' "$root/infra/envs/apex-bridge/variables.tf")
+pages_target=gitfacet-site.pages.dev
+plan_counts() { # <apex_mode or ""> -> "add change destroy" of the plan from the current state
+  local args=(-out=check.bin)
+  [[ -n $1 ]] && args+=(-var "apex_mode=$1")
+  abt plan "${args[@]}" || { echo "plan failed"; return; }
+  "$tofu_bin" -chdir="$ab" show -json check.bin | jq -r '[.resource_changes[].change.actions]
+    | "\(map(select(index("create"))) | length) \(map(select(. == ["update"])) | length) \(map(select(index("delete"))) | length)"'
+}
+apex_written() { # <n> <target>: the apex record was written once, proxied, to <target>
+  test "$(since "$1" | jq -s --arg t "$2" '[.[] | select(.service == "cloudflare" and (.method == "POST" or .method == "PUT" or .method == "PATCH") and .body.type == "CNAME" and .body.name == "dryrun.test")]
+    | length == 1 and .[0].body.content == $t and .[0].body.proxied == true')" = true
+}
+ssl_written() { # <n> <mode>
+  test "$(since "$1" | jq -s --arg m "$2" '[.[] | select(.service == "cloudflare" and .method == "PATCH" and (.path | endswith("/settings/ssl")))] | length == 1 and .[0].body.value == $m')" = true
+}
+apex_and_ssl() { apex_written "$1" "$2" && ssl_written "$1" "$3"; } # <n> <target> <SSL mode>
+no_drift() { # <apex_mode>: an empty plan, the TXT record still read back from the mock
+  local rc=0
+  abt plan -detailed-exitcode -var "apex_mode=$1" || rc=$?
+  ((rc == 0)) && "$tofu_bin" -chdir="$ab" state list | grep -Fq 'module.dns.cloudflare_dns_record.record["landing-verify"]'
+}
+check "apex-bridge: tofu init" abt init -input=false -lockfile=readonly
+# State before the switch, as the former site root left it: apex proxied to Pages, no TXT record.
+n=$(ncalls)
+check "seed: former site state applied" abt apply -auto-approve -var apex_mode=pages \
+  -target=cloudflare_pages_domain.landing -target='module.dns.cloudflare_dns_record.record["landing-route"]' \
+  -target='module.dns.cloudflare_dns_record.record["landing-www"]' -target=module.edge
+check "seed: apex proxied to $pages_target, SSL strict" apex_and_ssl "$n" "$pages_target" strict
+check "pull request plan (default apex_mode): 1 add, 2 change, 0 destroy" test "$(plan_counts '')" = "1 2 0"
+check "rehearsal plan (pages): 1 add, 0 change, 0 destroy" test "$(plan_counts pages)" = "1 0 0"
+n=$(ncalls)
+check "rehearsal: apply pages" abt apply -auto-approve -var apex_mode=pages
+check "rehearsal: TXT _railway-verify created, unproxied" test "$(since "$n" | jq -s '[.[] | select(.method == "POST" and .body.type == "TXT" and .body.name == "_railway-verify.dryrun.test" and .body.proxied == false and (.body.content | test("^railway-verify=[0-9a-f]{64}$")))] | length')" = 1
+check "rehearsal: apex and zone settings untouched" test "$(since "$n" | jq -s '[.[] | select(.service == "cloudflare" and .method != "GET" and (.body.type // "") != "TXT")] | length')" = 0
+check "rehearsal: no drift, TXT kept" no_drift pages
+check "cutover plan (railway): 0 add, 2 change, 0 destroy" test "$(plan_counts railway)" = "0 2 0"
+n=$(ncalls)
+check "cutover: apply railway" abt apply -auto-approve -var apex_mode=railway
+check "cutover: apex proxied to $railway_target, SSL full" apex_and_ssl "$n" "$railway_target" full
+check "cutover: nothing created or deleted" test "$(($(cf_count "$n" POST '/dns_records$') + $(cf_count "$n" DELETE '/')))" = 0
+check "cutover: no drift, TXT kept" no_drift railway
+check "rollback plan (pages): 0 add, 2 change, 0 destroy" test "$(plan_counts pages)" = "0 2 0"
+n=$(ncalls)
+check "rollback: apply pages" abt apply -auto-approve -var apex_mode=pages
+check "rollback: apex proxied to $pages_target, SSL strict" apex_and_ssl "$n" "$pages_target" strict
+check "rollback: nothing created or deleted" test "$(($(cf_count "$n" POST '/dns_records$') + $(cf_count "$n" DELETE '/')))" = 0
+check "rollback: no drift, TXT kept" no_drift pages
+for bad in vercel Railway ''; do
+  n=$(ncalls)
+  rc=0
+  abt apply -auto-approve -var "apex_mode=$bad" || rc=$?
+  check "apex_mode='$bad' refused (rc=$rc), no write to Cloudflare" \
+    test "$rc" != 0 -a "$(since "$n" | jq -s '[.[] | select(.method != "GET")] | length')" = 0
+done
+check "message 'apex_mode must be railway or pages' displayed" grep -q 'apex_mode must be railway or pages' "$work/tofu.log"
+unset TF_VAR_cloudflare_api_url TF_VAR_cloudflare_api_token TF_VAR_cloudflare_account_id \
+  TF_VAR_cloudflare_zone_id TF_VAR_zone TF_VAR_apex_domain
+
 # ---------------------------------------------------------------- 0. curl portability
 echo "== 0. curl script portability (no -H @<(...))"
 no_proc_sub_headers() {
@@ -312,16 +384,16 @@ ok = (
     and all(k in main for k in ('landing-route = {', 'landing-verify = {', 'landing-www = {',
                                 'resource "cloudflare_pages_project" "landing"',
                                 'resource "cloudflare_pages_domain" "landing"', 'module "edge"'))
-    and 'data    = var.apex_target' in main and 'proxied = var.apex_proxied' in main
+    and 'data    = local.apex.target' in main and 'settings       = { ssl = local.apex.ssl }' in main
     and 'name = "_railway-verify"' in main
     and main.count('prevent_destroy = true') == 2 and main.count('ignore_changes  = all') == 2
-    and default("apex_target").endswith(".up.railway.app") and default("apex_proxied") == "false"
+    and default("railway_target").endswith(".up.railway.app") and default("apex_mode") == "railway"
     and re.fullmatch(r"railway-verify=[0-9a-f]{64}", default("railway_verification") or "")
 )
 sys.exit(0 if ok else 1)
 PY2
 }
-check "apex-bridge: site state addresses, DNS-only Railway apex, Pages kept as rollback" apex_bridge_contract
+check "apex-bridge: site state addresses, Railway apex by default, Pages kept as rollback" apex_bridge_contract
 
 # ---------------------------------------------------------------- 10. Cloudflare invariants
 echo "== 10. workflows and scripts: Cloudflare only, no GoDaddy left"
@@ -366,7 +438,15 @@ apex_bridge_apply_main_only() {
   grep -Fq 'options: [none, oss-demo, apex-bridge]' "$wf/infra-ci.yml" &&
     grep -Fq "if: github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' && github.ref == 'refs/heads/main'" "$wf/infra-ci.yml"
 }
+# shellcheck disable=SC2016 # literal GitHub expression
+apex_mode_dispatch_only() { # choice input defaulting to railway, read by the apply job only
+  grep -Fq 'options: [railway, pages]' "$wf/infra-ci.yml" &&
+    test "$(grep -c 'inputs.apex_mode' "$wf/infra-ci.yml")" = 1 &&
+    grep -Fq 'TF_VAR_apex_mode: ${{ inputs.apex_mode }}' "$wf/infra-ci.yml" &&
+    grep -A4 '^      apex_mode:$' "$wf/infra-ci.yml" | grep -Fxq '        default: railway'
+}
 check "infra-ci.yml: apex-bridge applied by manual dispatch on main only" apex_bridge_apply_main_only
+check "infra-ci.yml: apex_mode dispatch input (default railway) read by apply-apex-bridge only" apex_mode_dispatch_only
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. Postgres migrations"
