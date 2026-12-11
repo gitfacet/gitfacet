@@ -54,7 +54,32 @@ matches a run that passed is **not run again**: its log is replayed from the cac
   (`dist-checks`, `e2e-security`, `e2e-load`, `image-scan`): the Plan step compares the merge with
   its base and passes the edit to those tasks (`GITFACET_DIST_RELEASE_EDIT`, part of their hash).
 
+Files Git ignores are never inputs: each task's `inputs` end with the patterns of every
+`.gitignore` (`target/`, `node_modules/`, suite work directories `.work/`, `tests/e2e/.cache/`,
+`web/.next/`, local environment files, `.turbo/`, `.ci-out/`, ...). Otherwise a Rust build or a
+suite run would change the hashes between the Plan step and the run, and the cache would be saved
+under hashes no later run asks for. A new entry in a `.gitignore` needs the same pattern in
+`turbo.json`: `verify-task-graph.sh` creates a file for every `.gitignore` pattern (checking that Git
+ignores it) and fails if any hash changes.
+
 `verify-task-graph.sh` checks these cases on a throwaway copy of the repository.
+
+After the run, the step *Plan and run agree* (`tests/ci/plan-check.sh check`) compares every task's
+hash in the Plan (`.ci-out/plan.json`) with the run (`.turbo/runs/*.json`), and the tasks announced
+as running with the tasks that ran; any difference fails the job and names the tasks. The step
+summary gives the counts (announced, ran, from the cache). A pull request exports to the
+`turbo-cache` artifact one entry per task of its run, by the hash the run used
+(`plan-check.sh export`); a task that passed without an entry fails the job.
+
+**Published tasks** (`PUBLISHED_TASKS` in `tasks.sh`: `sbom`, uploaded as the release inventory)
+always run on `main`: if the cache imported from the merged pull request holds them, the Plan step
+drops those entries and plans again. They come from `main`'s own cache only.
+
+**Install scripts.** Every `npm ci` runs with `--ignore-scripts`. The step *Lockfiles — no package
+with an install script* (`tasks.sh install-scripts`) fails, naming the lockfile and package, if
+`package-lock.json`, `web/package-lock.json` or `tests/idp/package-lock.json` holds a package that
+declares one (`hasInstallScript`): such a package would be installed without the script it expects.
+Review it, then replace it or change this rule here.
 
 The cache (`.turbo/cache`) is kept between runs with `actions/cache` (key
 `turbo-v1-<run id>`, restored from the newest `turbo-v1-*` entry). A pull request's cache is not
@@ -241,6 +266,18 @@ To go back to GitHub's machines, delete the variable.
 - **Public export inputs.** The inputs of `public-export` and `public-sync` list the files the
   export scripts read, not every Rust source published; as before this change, `cd-public-pr`
   checks the export again before anything is published.
+- **Manual runs reuse the cache.** A manual run with *Run every task* unchecked (`full_run` false)
+  answers unchanged tasks from the cache. Outside pull requests `dist/release` is not part of any
+  hash (`GITFACET_DIST_RELEASE_EDIT` is set only for pull requests), so such a run does not detect a
+  hand edit of `dist/release`: check *Run every task* for that.
+- **`dist/release` content is not tested.** No task reads the files under `dist/release`: when a
+  pull request edits it, the distribution checks run again on the image assembled from the sources
+  (`dist/`, `server/`, `cli/`), as on `main` before this change. They do not test the edited
+  release files themselves; `cd-dist` regenerates them after the merge.
+- **Order of heavy steps.** The compute queue orders waiting steps by priority, then lets one run at
+  a time under a `flock` lock. A step that arrives while another holds the lock may still take the
+  lock before a waiting step of higher priority (`flock` does not queue fairly): the priority is a
+  preference, not a guarantee. It changes durations only, never results.
 - **Checks against outside databases.** `cargo audit`, `cargo deny`, Trivy and `npm audit` compare
   with advisory databases that change without any change in the repository. Their cached result
   can be reused for up to 14 days (cache pruning); a forced run (*Run every task*) checks against

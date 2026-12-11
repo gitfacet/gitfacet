@@ -188,6 +188,27 @@ for t, cfg in turbo_tasks.items():
         )
         if v in cfg.get("passThroughEnv", []):
             assert owner.setdefault(v, t) == t, f"turbo.json: {v} passed to both {owner[v]} and {t}"
+# Plan and run: the job compares their hashes, exports this run's entries by the run's hashes,
+# re-runs published tasks rather than taking them from an imported pull request cache, and checks
+# the lockfiles for install scripts before the first install.
+step_runs = [str(s.get("run") or "") for s in ci_steps]
+idx = lambda needle: next((i for i, r in enumerate(step_runs) if needle in r), None)
+assert idx("plan-check.sh check") is not None and idx("plan-check.sh check") > idx("turbo run \"${tasks[@]}\""), (
+    "ci.yml:ci: Plan and run hashes compared after the run"
+)
+assert idx("plan-check.sh export") is not None and ".ci-out/plan.json" not in step_runs[idx("plan-check.sh export")], (
+    "ci.yml:ci: export by the run's hashes"
+)
+assert "tests/ci/tasks.sh published" in step_runs[idx("--dry=json")] and "turbo-imported" in step_runs[idx("--dry=json")], (
+    "ci.yml:ci: Plan re-runs published tasks imported from a pull request"
+)
+assert idx("tasks.sh install-scripts") is not None and idx("tasks.sh install-scripts") < idx("npm ci"), (
+    "ci.yml:ci: lockfiles checked for install scripts before the first install"
+)
+published = subprocess.check_output(["bash", "tests/ci/tasks.sh", "published"], text=True).split()
+assert "sbom" in published, "tests/ci/tasks.sh: sbom is published (release artifact)"
+lockfiles = set(subprocess.check_output(["git", "ls-files", "*package-lock.json", "package-lock.json"], text=True).split())
+assert all(f in tasks_text for f in lockfiles), f"tests/ci/tasks.sh LOCKFILES must list {sorted(lockfiles)}"
 ci_runs = ci_runs + " " + tasks_text
 assert any(u.startswith("dtolnay/rust-toolchain") for u in ci_uses), "ci.yml:ci must install dtolnay/rust-toolchain"
 for s in ci_steps:
