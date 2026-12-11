@@ -32,6 +32,14 @@
 //!     else (G unreadable or not related within the bounds, a failed write without answer, C
 //!     missing after a write reported ok) → failed status with the fixed line "push outcome
 //!     unknown", never a refusal.
+//!
+//! Keepalive (#85, like Git's `receive.keepAlive`): steps 2 to 10 run after the body is fully
+//! read. With side-band negotiated and `GITACL_PUSH_KEEPALIVE_SECS` > 0, they run in their own
+//! task (holding the push permit); if they last longer than the interval, the response starts
+//! (HTTP 200) with the empty side-band packet [`KEEPALIVE`], repeated at each interval, then the
+//! final status. An error response produced after that start is sent as a failed Git status
+//! carrying its fixed `git-acl: ` line ([`relayable`]). Dropping the response (client gone,
+//! shutdown deadline) aborts the task, as a dropped handler did before.
 
 use std::collections::HashMap;
 use std::future::Future;
