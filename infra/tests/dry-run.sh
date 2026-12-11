@@ -873,6 +873,47 @@ PY2
   if [[ $gating_out != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$gating_out"; fi
 fi
 
+# ---------------------------------------------------------------- 15. web CDN
+# Railway's CDN sits in front of the web service only. Planned on the staging and prod roots of
+# step 12 (no refresh, the Railway provider pointed at the mock): enabled by default with HTML
+# never cached and a full purge on deploy, explicitly off when web_cdn_enabled = false (an absent
+# block would leave Railway's setting as it was), and always off on the gateway. The routes stay
+# out of the cache because web/ answers `no-store` on /api (next.config.ts) and Next.js answers
+# `private, no-store` on dynamically rendered pages; this guards the first half.
+echo "== 15. web CDN: web service only, switchable per environment"
+cdn_plan() { # <dir> <true|false> -> JSON {web, gateway} of the planned cdn blocks
+  local dir=$1 enabled=$2
+  "$tofu_bin" -chdir="$dir" plan -refresh=false -target=module.railway -var-file=dry.tfvars.json \
+    -var "web_cdn_enabled=$enabled" -out="cdn-$enabled.plan" -no-color >>"$work/tofu.log" 2>&1 &&
+    "$tofu_bin" -chdir="$dir" show -json "cdn-$enabled.plan" 2>>"$work/tofu.log" |
+    jq -c '[.resource_changes[] | select(.type == "railway_service") | {key: .name, value: .change.after.cdn}] | from_entries'
+}
+# prod reads the project ID from staging state in Postgres: serve it from a local state file.
+python3 - "$work/first-deploy-prod/main.tf" <<'PY2'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+old = 'backend = "pg"\n  config = {\n    schema_name = "staging"\n  }'
+if old not in text:
+    sys.exit("prod: terraform_remote_state.staging not found")
+open(path, "w", encoding="utf-8").write(text.replace(old, 'backend = "local"\n  config = {\n    path = "staging.tfstate"\n  }'))
+PY2
+jq -n '{version: 4, terraform_version: "1.13.0", serial: 1, lineage: "dry-run", resources: [],
+  outputs: {project_id: {value: "00000000-0000-0000-0000-000000000000", type: "string"}}}' \
+  >"$work/first-deploy-prod/staging.tfstate"
+for env in staging prod; do
+  dir=$work/first-deploy-$env
+  on=$(cdn_plan "$dir" true || echo '{}')
+  check "$env: CDN on for web (HTML never cached, purge all on deploy)" \
+    jq -e '.web.enabled == true and .web.html_caching == "never" and .web.purge_on_deploy == "all"' <<<"$on"
+  check "$env: CDN explicitly off on the gateway" jq -e '.gateway.enabled == false' <<<"$on"
+  off=$(cdn_plan "$dir" false || echo '{}')
+  check "$env: web_cdn_enabled = false switches the web CDN off" \
+    jq -e '.web.enabled == false and .gateway.enabled == false' <<<"$off"
+done
+check "web/next.config.ts: Cache-Control no-store on every /api route" \
+  grep -Fq '{ source: "/api/(.*)", headers: [{ key: "Cache-Control", value: "no-store" }] }' "$root/web/next.config.ts"
+
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. Postgres migrations"
 mig=$root/web/scripts/test-migrations.sh

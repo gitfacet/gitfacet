@@ -48,6 +48,17 @@ resource "railway_service" "web" {
   variable_references = {
     DATABASE_URL = { resource = railway_database.postgres.address, output = "DATABASE_URL" }
   }
+  # Railway CDN (edge cache), web only. Every page and API route of web/ answers
+  # `private, no-store` (Next.js dynamic rendering, next.config.ts for /api), which Railway never
+  # caches, so only build assets (/_next/static, immutable) and /llms.txt are cached. HTML is
+  # never cached even if a page later sends a public max-age, and a deploy (rollbacks included)
+  # purges everything. Disabled = `enabled = false`, not a missing block: the provider leaves the
+  # setting untouched on Railway when the block is absent. See infra/README.md.
+  cdn = var.web_cdn_enabled ? {
+    enabled         = true
+    html_caching    = "never"
+    purge_on_deploy = "all"
+  } : { enabled = false, html_caching = null, purge_on_deploy = null }
   wait_for_deployment = { timeout = "15m" }
 }
 
@@ -74,8 +85,11 @@ resource "railway_service" "gateway" {
   })
   secret_variables_version = var.secrets_version
   volume_mounts            = { "/cache/josh" = railway_volume.josh_cache.name }
-  wait_for_deployment      = { timeout = "15m" }
-  depends_on               = [railway_service.web]
+  # Never cached at the edge: git traffic and discovery stay uncached even if someone turns the
+  # CDN on in the dashboard (an absent block would not undo that).
+  cdn                 = { enabled = false }
+  wait_for_deployment = { timeout = "15m" }
+  depends_on          = [railway_service.web]
 }
 
 resource "railway_custom_domain" "web" {

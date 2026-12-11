@@ -288,3 +288,53 @@ nothing, since that run has no E2E. `deploy-production` first checks that the co
 head of `main` (`infra/scripts/assert-main-head.sh`) and stops before building anything otherwise,
 so re-running an old run (possible for 30 days) never ships an older commit. Jobs that deploy use
 `!cancelled()`, so cancelling a run stops them; only the rollback jobs keep `always()`.
+
+## 8. Edge Cache (Railway CDN) on `web`
+
+`module.railway` turns on [Railway's CDN](https://docs.railway.com/networking/cdn) for the `web`
+service only (`cdn` block of `railway_service.web`, variable `web_cdn_enabled`, default `true` in
+`envs/staging` and `envs/prod`). The `gateway` service carries `cdn = { enabled = false }`, so
+git traffic never goes through the cache, even if someone switches it on in the dashboard.
+
+**What is cached.** Railway caches `GET`/`HEAD` requests without an `Authorization` header, keyed by
+method, host, path, and query string; cookies are not part of the key. With `html_caching =
+"never"`, only these responses of `web/` end up in the cache:
+
+- build assets under `/_next/static/*` (`public, max-age=31536000, immutable`; their names change
+  with each build);
+- `/llms.txt` (`public, max-age=3600`, the same text for everyone).
+
+**What is never cached.** Railway skips any response with `Cache-Control: private` or `no-store`,
+with `Set-Cookie`, or with `Vary: Cookie`, and never caches other methods:
+
+- every page, the landing page (`/home`) and the repository reader (`/<workspace>/gh/…/read/…`)
+  included: Next.js renders them on demand and answers `private, no-cache, no-store`, and HTML is
+  never cached anyway (`html_caching = "never"`);
+- every `/api/*` route (`no-store` from `web/next.config.ts`): `/api/health`, the GitHub App
+  callback, install and webhook, and `/api/internal/repo-token`, which the gateway also calls over
+  the private network, where the CDN does not apply;
+- sign-in redirects (`307` without a freshness directive).
+
+Railway also caches responses whose `Content-Type` looks static (images, fonts, CSS, JavaScript,
+PDF, CSV…) by default, even without `Cache-Control`. A route that returns repository content
+with such a type must send `Cache-Control: private, no-store`, or it would be shared between
+members. `infra/tests/dry-run.sh` (step 15) checks the `/api` rule and the planned `cdn` blocks.
+
+**Verify after a deployment.** The edge adds `x-cache` (`HIT`, `MISS`, `STALE`, or `DYNAMIC` for
+an uncacheable answer) and, on a hit, `age`:
+
+```bash
+asset=$(curl -s https://staging.gitfacet.com/home | grep -o '/_next/static/[^"]*\.js' | head -1)
+curl -sI "https://staging.gitfacet.com$asset" | grep -iE '^(x-cache|age):'   # 2nd call: HIT
+curl -sI https://staging.gitfacet.com/home | grep -i '^x-cache:'              # DYNAMIC
+curl -s https://staging.gitfacet.com/.railway/cdn-trace                       # edge location
+```
+
+**Purge.** Every successful deploy purges everything (`purge_on_deploy = "all"`), rollbacks
+included. By hand: **Purge All** in the service's **Edge** settings, or `railway cdn purge all`
+in the linked project (purge is per service; it reaches every edge location in about 10 s).
+
+**Switch it off.** Set the default of `web_cdn_enabled` to `false` in `infra/envs/<env>/variables.tf`
+and apply (or `TF_VAR_web_cdn_enabled=false` for a local plan). The module then sends
+`enabled = false`; removing the block would leave Railway's setting as it was. The change applies
+without a redeploy.

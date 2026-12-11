@@ -47,6 +47,7 @@ module "railway" {
   web_domain         = var.web_domain
   gateway_domain     = var.gateway_domain
   secrets_version    = var.secrets_version
+  web_cdn_enabled    = var.web_cdn_enabled
   gateway_variables = {
     IDENTITY_PROVIDER  = "oidc"
     OIDC_ISSUER        = var.oidc_issuer
