@@ -47,6 +47,7 @@ module "railway" {
   web_domain         = var.web_domain
   gateway_domain     = var.gateway_domain
   secrets_version    = var.secrets_version
+  web_cdn_enabled    = var.web_cdn_enabled
   gateway_variables = {
     IDENTITY_PROVIDER  = "oidc"
     OIDC_ISSUER        = var.oidc_issuer
@@ -58,7 +59,6 @@ module "railway" {
     NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = var.clerk_publishable_key
     NEXT_PUBLIC_CLERK_SIGN_IN_URL     = "/sign-in"
     NEXT_PUBLIC_CLERK_SIGN_UP_URL     = "/sign-up"
-    CLERK_GIT_JWT_TEMPLATE            = "git-acl"
     GITACL_PUBLIC_URL                 = "https://${var.gateway_domain}"
     APP_URL                           = "https://${var.web_domain}"
     GITHUB_APP_SLUG                   = var.github_app.slug
@@ -118,8 +118,8 @@ module "github" {
   }
 }
 
-# Unprotected environment read by the prod plan on pull requests (infra-ci.yml):
-# holds only the production Clerk keys.
+# Unprotected environment read by the prod plan on pull requests (infra-ci.yml): holds only the
+# production Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS (infra/bootstrap/clerk-instance.sh apply).
 resource "github_repository_environment" "plan" {
   count               = var.manage_github ? 1 : 0
   repository          = var.github_repository

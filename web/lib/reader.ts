@@ -50,6 +50,17 @@ export function canReadFile(model: RepoModel, user: string, path: string): boole
   return resolve(model, user, path, "file").role !== "none";
 }
 
+/**
+ * The node the reader page shows for `path`, or `null` when it answers "No page here". A path
+ * that does not exist and a path hidden by `user`'s rights get the same answer, whatever their
+ * extension.
+ */
+export function pageNode(tree: ReaderNode, model: RepoModel, user: string, path: string): ReaderNode | null {
+  const node = findNode(tree, path);
+  if (!node || (node.type === "file" && !canReadFile(model, user, path))) return null;
+  return node;
+}
+
 /** README of a folder node, if one is visible. */
 export function readmeOf(dir: ReaderNode): ReaderNode | null {
   const files = (dir.children ?? []).filter((c) => c.type === "file" && README.test(c.name));

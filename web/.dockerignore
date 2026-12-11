@@ -10,7 +10,6 @@ node_modules
 next-env.d.ts
 Dockerfile
 .dockerignore
-railway.toml
 scripts
 **/*.test.ts
 **/*.test.mjs

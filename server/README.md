@@ -88,6 +88,18 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
 
 `GITACL_ACL_TTL_SECS` no longer exists: rules do not age out; they are read at the served commit. If still set, the gateway ignores it and logs a warning.
 
+### Telemetry (optional)
+
+Export of performance telemetry with OpenTelemetry (OTLP over HTTP) is disabled unless
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set; `OTEL_EXPORTER_OTLP_HEADERS` carries a hosted service's
+API key (secret), `OTEL_TRACES_SAMPLER_ARG` the fraction of requests traced and
+`OTEL_EXPORTER_OTLP_COMPRESSION` `gzip` or `none`. An invalid value disables telemetry with one
+startup log line and never stops the gateway. Exported data is
+limited to durations, byte counts, fixed-value labels, status classes, and the workspace id and
+`owner/name` of the resolved repository: never file content, paths, refs, commit messages,
+request URLs, credentials or user names. The full list, the overhead and a comparison of hosted
+services are in [`docs/observability.md`](../docs/observability.md).
+
 ## Behavior
 
 - **`oidc` identity:** the password in `Authorization: Basic` is an OpenID Connect ID token (RS256 JWT). The gateway reads `{OIDC_ISSUER}/.well-known/openid-configuration` (the advertised issuer must match, otherwise startup aborts), caches keys from `jwks_uri`, and reloads them when an unknown `kid` arrives (at most once every 30 s). An identity has two fields: the name used in permission files (`OIDC_USER_CLAIM`) and a stable identifier, the `sub` claim (non-empty, at most 255 bytes, no control characters). Checks: RS256 only, signature, single expected `aud`, `iss`, `exp` (± 60 s), `iat` not in the future, `nbf` (not yet valid), lifetime ≤ `OIDC_MAX_LIFETIME_SECS` (`3600` s / 1 h by default), `email` present and `email_verified`, `hd` = `ORG_DOMAIN` when `ORG_DOMAIN` is configured, email ending in `@ORG_DOMAIN` when configured, identifier `^[a-z0-9][a-z0-9._-]*$` without `agent-` prefix, `org_id` if `OIDC_ORG_ID` is set. Rejected token: `401`; unreachable issuer: `503` without `WWW-Authenticate`, so `git` does not erase the saved token.
@@ -103,7 +115,7 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
     claire:
       email: claire@acme.test   # pending binding
   ```
-- **Clerk:** a JWT template named `git-acl` (configurable in the frontend via `CLERK_GIT_JWT_TEMPLATE`), lifetime 3600 s, with claims `{"aud": "<OIDC_AUDIENCES>", "email": "{{user.primary_email_address}}", "email_verified": "{{user.email_verified}}", "org_id": "{{org.id}}"}`. Clerk signs this token with RS256 using the keys published on its OIDC discovery endpoint.
+- **Clerk:** a JWT template named `git-acl` (`git-acl-staging` on the instance staging uses; the frontend no longer reads it: the two-tenant end-to-end test, `tests/e2e/run-saas-tenants.sh`, mints its tokens from it and takes its name from `CLERK_GIT_JWT_TEMPLATE`), lifetime 3600 s, with claims `{"aud": "<OIDC_AUDIENCES>", "email": "{{user.primary_email_address}}", "email_verified": "{{user.email_verified}}", "org_id": "{{org.id}}"}`. Clerk signs this token with RS256 using the keys published on its OIDC discovery endpoint.
 - **CLI discovery (RFC 9728):** in `oidc` mode, `GET /.well-known/oauth-protected-resource` returns `resource`, `authorization_servers` (`[OIDC_ISSUER]`) and, if configured, `gitfacet_cli_client_id` / `gitfacet_cli_client_secret`. `gfct auth login --url <gateway>` uses it (see [`cli/README.md`](../cli/README.md)). In `dev` mode: `404`.
 - **`dev` identity:** the username from `Authorization: Basic`, **without verification**. Any `OIDC_*`/`ORG_DOMAIN` variable present aborts startup, as does listening outside loopback without `GITACL_DEV_ALLOW_REMOTE=1`. Never in production.
 - **One commit per request.** For each Git request, the gateway reads the tip H of `GITACL_BRANCH` once (via Josh's GraphQL endpoint `/~/graphql`), fetches the permission files at commit H (`…/<repo>.git@<H>:[::**/.permissions,::.org/].git`), computes the filter, and forwards to `…/<repo>.git@<H><filter>.git`. Served content and applied permissions always come from the same commit. A commit's rules never change: they are cached in memory by commit (at most 256), with no TTL.

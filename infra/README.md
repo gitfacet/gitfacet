@@ -195,32 +195,98 @@ The gateway's Railway health check is `/ready`, which answers 200 only once the 
 the OIDC issuer's discovery document and signing keys. The issuer
 (`https://clerk.staging.gitfacet.com`, `https://clerk.gitfacet.com` in production) only exists
 once its Clerk DNS records are in place **and** Clerk has verified the domain and issued its
-certificate. So in each root the Clerk records live in their own module instance, `dns_clerk`, that
-depends on nothing from Railway, and `module.railway` depends on it. `deploy-staging` (and
-`deploy-production`) then:
+certificates. So in each root the Clerk records live in their own module instance, `dns_clerk`,
+that depends on nothing from Railway, and `module.railway` depends on it.
 
-0. `infra/scripts/clerk-dns-records-check.sh`: fails at once when the repository variable
-   `CLERK_DNS_RECORDS` is empty, `{}` or incomplete (otherwise step 1 would create nothing and
-   step 2 would fail five minutes later);
-1. `tofu apply -target=module.dns_clerk`: creates only the Clerk records (no Railway change, no
-   image recorded in the state);
-2. `infra/scripts/oidc-issuer-wait.sh <issuer> 300`: waits at most 5 minutes for
-   `<issuer>/.well-known/openid-configuration` (matching `issuer`, reachable `jwks_uri`);
-3. the full `tofu apply`, which deploys web, then the gateway, then the Railway DNS records.
+**Order for a new environment.** Every step is a command, run from a terminal or by the pipeline.
 
-If the issuer does not answer in time, the job stops at step 2 with an error naming the command
-to resume. Nothing was deployed on Railway, so `rollback-staging` does not run, and the images
-stay in the registry. Once the discovery URL answers, run
-`gh run rerun <run id> --failed`: only the failed job and the jobs after it run again, `build` is
-not repeated, and step 1 is a no-op.
+0. Add the environment's entry to `infra/bootstrap/clerk-instances.json` (application name,
+   production domain, instance type, GitHub environments) and merge it.
+1. `bash infra/bootstrap/clerk-instance.sh apply <env>` (from a machine where `clerk auth login`
+   and `gh auth login` were run): creates the Clerk application and its production instance on
+   the declared domain if they do not exist yet, checks what Clerk returned, then publishes
+   `CLERK_SECRET_KEY`, `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `OIDC_ISSUER` and
+   `CLERK_DNS_RECORDS` to the GitHub environments of `infra/bootstrap/clerk-instances.json`.
+   Run `check <env>` first to see what it would do (exit 0 in sync, 2 would change).
+2. The pipeline creates the DNS records: `deploy-staging` (or `deploy-production`) runs
+   `infra/scripts/clerk-dns-records-check.sh` (fails at once if `CLERK_DNS_RECORDS` is unusable),
+   then `tofu apply -target=module.dns_clerk` (only the Clerk records, no Railway change), then
+   waits at most 15 minutes for the issuer (`infra/scripts/oidc-issuer-wait.sh <issuer> 900 <env>`).
+3. While the pipeline waits: `bash infra/bootstrap/clerk-instance.sh verify <env>` asks Clerk to
+   check the new records and waits until DNS and certificates are complete (a pending mail check
+   is only a warning; it stops after `CLERK_VERIFY_TIMEOUT`, 900 s by default, and says how to
+   resume).
+4. The pipeline continues: once the issuer answers, the full `tofu apply` deploys web, then the
+   gateway, then the Railway DNS records.
 
-Clerk domain verification: Clerk checks the DNS records of a production instance itself once they
-exist, then issues the certificate. To follow or hurry it: the Clerk dashboard (Domains page of the
-instance, which shows each record's status), `clerk deploy status --wait` (read-only status of DNS,
-SSL and email DNS, retried until verified), or the Platform API
-`POST /platform/applications/{applicationID}/domains/{domain}/dns_check` ("Trigger DNS check",
-listed by `clerk api ls --platform`). The Backend API reachable with `CLERK_SECRET_KEY` has no
-such endpoint.
+If the issuer does not answer in time, the job stops at step 2 with an error naming
+`clerk-instance.sh verify <env>`. Nothing was deployed on Railway, so `rollback-staging` does not
+run, and the images stay in the registry. Run `verify`, then `gh run rerun <run id> --failed`:
+only the failed job and the jobs after it run again, `build` is not repeated, and the targeted
+apply is a no-op.
+
+**What the bootstrap script guarantees.** It never deletes an application or an instance, never
+changes a domain and never rotates a key: when Clerk differs from the declaration it stops and
+says how. A second `apply` sends no write. Secret keys are requested only for the application
+being converged, never printed, and reach `gh secret set` on standard input. Secrets cannot be
+read back from GitHub, so `apply` writes them when missing or newly created, or with
+`--rewrite-secrets`. Credentials: the logged-in `clerk` tool, or `CLERK_PLATFORM_API_KEY` (an
+account-level `ak_` key); `CLERK_PLATFORM_API_URL` must stay unset (or `https://api.clerk.com`),
+since the `clerk` tool would send its session to any other address. The `staging-plan` and
+`production-plan` environments receive the same values, so pull request plans (`infra-ci`) use
+the right instance.
+
+**What `check` cannot see.** GitHub never returns a secret's value, so `check` compares only the
+variables and the presence of `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`. It still
+says "in sync" after a key was rotated in Clerk, or when GitHub already held keys of another
+instance before an existing application was adopted. Remedy: `bash
+infra/bootstrap/clerk-instance.sh apply <env> --rewrite-secrets`. `infra/scripts/assert-clerk-config.sh`
+(run by `cd-saas` and by the staging plan) catches the second case at run time: it asks Clerk's
+Backend API (`GET /v1/domains` with the secret key) which instance the key belongs to and fails
+unless it is the issuer's.
+
+**`staging-plan` and `production-plan` are unprotected on purpose.** Any pull request branch of
+this repository (never a fork: GitHub gives forks no secrets) can read them, so every
+same-repository branch gets the live secret key of staging and of production. That is what lets
+pull requests plan against the real instances; the alternative is plans without Clerk.
+
+**When this change reaches `main`.** Run `bash infra/bootstrap/clerk-instance.sh apply staging`
+before merging it, so that `staging-plan` exists and holds the staging values: from then on the
+staging plan of every pull request reads it, and fails at `assert-clerk-config.sh` without it.
+
+**Next step, parked: applications managed by OpenTofu.** Clerk's account-level Platform API can
+create applications, production instances and domains, so a `clerk_app` resource in a provider
+could replace this script. It is parked until Clerk offers an account-level key that can be
+limited to some applications: today an `ak_` key acts on every application of the workspace,
+including ones this project must not touch, and it would sit in CI. Until then the bootstrap
+runs from a logged-in machine.
+
+### A failed Railway deployment
+
+- **Deployment check after the apply.** The provider does not wait for a service whose settings
+  did not change, so the apply can succeed while that service's latest deployment is still failed.
+  Right after the full apply, `infra/scripts/assert-railway-deployments.sh` fails the job when the
+  latest deployment of a service is `FAILED`, `CRASHED` or `REMOVED`, warns on any other status
+  that is not `SUCCESS`, `SLEEPING` or `SKIPPED`, and fails closed when Railway cannot be read
+  after three attempts.
+- **Logs in the job.** When the apply or that check fails, the next step
+  (`infra/scripts/railway-deploy-logs.sh`) prints the last 100 log lines of every service whose
+  latest Railway deployment did not succeed. Build logs are always printed. Deploy logs are printed
+  for a `FAILED` deployment (it never passed its health check, so it served no traffic); for any
+  other status (`CRASHED` after serving traffic…) they can hold customer data, so in production
+  the step prints only the deployment id and status, and in staging the logs. The environment is
+  the root's folder name: only `infra/envs/staging` counts as staging. It asks Railway only for
+  deployments and logs, never for variables, and never fails the job.
+- **A failed first deployment is updated on the next run, not replaced.** `lachieh/railway` saves
+  a new service in the state before waiting for its first deployment, so when that deployment
+  fails OpenTofu marks the service tainted. Replacing it would fail at plan ("Railway resource
+  already exists"), so before each apply `infra/scripts/untaint-railway-services.sh` untaints
+  tainted `railway_service` resources. The apply then updates the service in place and waits for
+  its new deployment. If nothing changed since the failed run, the apply starts no deployment: fix
+  the cause (image or variables) first.
+- **Variables checked against the code.** Dry-run step 16 (`infra/tests/service-env.py`) fails
+  when a service lacks a variable its image requires, or sets one its image never reads. Both
+  lists come from the code in `server/` and `web/`.
 
 ### Smoke check (always) and two-tenant E2E (`STAGING_E2E_ENABLED`)
 
@@ -288,3 +354,56 @@ nothing, since that run has no E2E. `deploy-production` first checks that the co
 head of `main` (`infra/scripts/assert-main-head.sh`) and stops before building anything otherwise,
 so re-running an old run (possible for 30 days) never ships an older commit. Jobs that deploy use
 `!cancelled()`, so cancelling a run stops them; only the rollback jobs keep `always()`.
+
+## 8. Edge Cache (Railway CDN) on `web`
+
+`module.railway` turns on [Railway's CDN](https://docs.railway.com/networking/cdn) for the `web`
+service only (`cdn` block of `railway_service.web`, variable `web_cdn_enabled`, default `true` in
+`envs/staging` and `envs/prod`). The `gateway` service carries `cdn = { enabled = false }`, so
+git traffic never goes through the cache, even if someone switches it on in the dashboard.
+
+**What is cached.** Railway caches `GET`/`HEAD` requests without an `Authorization` header, keyed by
+method, host, path, and query string; cookies are not part of the key. With `html_caching =
+"never"`, only these responses of `web/` end up in the cache:
+
+- build assets under `/_next/static/*` (`public, max-age=31536000, immutable`; their names change
+  with each build);
+- `/llms.txt` (`public, max-age=3600`, the same text for everyone).
+
+**What is never cached.** Railway skips any response with `Cache-Control: private` or `no-store`,
+with `Set-Cookie`, or with `Vary: Cookie`, and never caches other methods:
+
+- every page, the landing page (`/home`) and the repository reader (`/<workspace>/gh/…/read/…`)
+  included: Next.js renders them on demand and answers `private, no-cache, no-store`, and HTML is
+  never cached anyway (`html_caching = "never"`);
+- every `/api/*` route (`no-store` from `web/next.config.ts`): `/api/health`, the GitHub App
+  callback, install and webhook, and `/api/internal/repo-token`, which the gateway also calls over
+  the private network, where the CDN does not apply;
+- sign-in redirects (`307` without a freshness directive).
+
+Railway also caches responses whose `Content-Type` looks static (images, fonts, CSS, JavaScript,
+PDF, CSV…) by default, even without `Cache-Control`. A route that returns repository content
+with such a type must send `Cache-Control: private, no-store`, or it would be shared between
+members. `infra/tests/dry-run.sh` (step 15) checks the `/api` rule and the planned `cdn` blocks.
+`web/next.config.ts` therefore makes every path private and no-store except an explicit public
+list, and `web/lib/cache-policy.test.ts` walks every page and route of `web/app` and fails on any
+route a shared cache could store that is not on that list.
+
+**Verify after a deployment.** The edge adds `x-cache` (`HIT`, `MISS`, `STALE`, or `DYNAMIC` for
+an uncacheable answer) and, on a hit, `age`:
+
+```bash
+asset=$(curl -s https://staging.gitfacet.com/home | grep -o '/_next/static/[^"]*\.js' | head -1)
+curl -sI "https://staging.gitfacet.com$asset" | grep -iE '^(x-cache|age):'   # 2nd call: HIT
+curl -sI https://staging.gitfacet.com/home | grep -i '^x-cache:'              # DYNAMIC
+curl -s https://staging.gitfacet.com/.railway/cdn-trace                       # edge location
+```
+
+**Purge.** Every successful deploy purges everything (`purge_on_deploy = "all"`), rollbacks
+included. By hand: **Purge All** in the service's **Edge** settings, or `railway cdn purge all`
+in the linked project (purge is per service; it reaches every edge location in about 10 s).
+
+**Switch it off.** Set the default of `web_cdn_enabled` to `false` in `infra/envs/<env>/variables.tf`
+and apply (or `TF_VAR_web_cdn_enabled=false` for a local plan). The module then sends
+`enabled = false`; removing the block would leave Railway's setting as it was. The change applies
+without a redeploy.

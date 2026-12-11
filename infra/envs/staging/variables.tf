@@ -153,3 +153,10 @@ variable "secrets_version" {
   type        = string
   default     = "1"
 }
+
+variable "web_cdn_enabled" {
+  description = "Railway CDN (edge cache) in front of the web service (build assets only). false switches it off (change the default here, or TF_VAR_web_cdn_enabled=false)."
+  type        = bool
+  default     = true
+  nullable    = false
+}

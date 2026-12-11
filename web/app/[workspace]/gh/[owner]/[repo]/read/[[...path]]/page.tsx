@@ -10,6 +10,7 @@ import {
   isSafePath,
   looksBinary,
   outline,
+  pageNode,
   pageTitle,
   parseMarkdown,
   readmeOf,
@@ -58,13 +59,13 @@ export default async function ReaderPage({ params }: { params: Promise<Params> }
   const decodedPath = segments.map(decode).join("/");
   const path = findNode(ctx.tree, decodedPath) ? decodedPath : rawPath;
   if (!isSafePath(path)) notFound();
-  const node = findNode(ctx.tree, path);
   const me = ctx.me ?? "";
+  const node = pageNode(ctx.tree, ctx.model, me, path);
   const repoName = ctx.record.githubRepo.split("/")[1];
   const link = (p: string, hash = "") => readerPath(ctx.workspace.slug, ctx.record.githubRepo, p) + hash;
 
   // Unknown, or hidden by the reader's rights: same answer, so the page reveals nothing.
-  if (!node || (node.type === "file" && !canReadFile(ctx.model, me, path))) {
+  if (!node) {
     return (
       <Page crumbs={crumbs(path, repoName, link)}>
         <div className="flex flex-col items-start gap-3 pt-10">

@@ -49,6 +49,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::limits::PUSH_RETRY_AFTER_SECS;
 use crate::pktline;
 use crate::proxy::{bad_gateway, no_store, text, App};
+use crate::telemetry::{self, Phase, PhaseOutcome};
 
 /// Identity josh filter: the upstream repository as-is.
 const UNFILTERED: &str = ":/";
@@ -235,7 +236,16 @@ where
             )
         };
         let raw_path = work.dir.join("incoming");
-        match read_body_to_file(body, &raw_path, cap).await {
+        let read = telemetry::timed(
+            Phase::RequestBody,
+            read_body_to_file(body, &raw_path, cap),
+            |r| match r {
+                Ok(()) => PhaseOutcome::Ok,
+                Err(_) => PhaseOutcome::Refused,
+            },
+        )
+        .await;
+        match read {
             Ok(()) => {}
             Err(BodyError::TooBig) if preflight_only => {
                 tracing::info!(%user, "push refused: body longer than its pre-flight declaration");
@@ -353,7 +363,18 @@ where
             // Two commands targeting the same ref.
             return outcome.respond(&[Refusal::new(branch_ref, Code::Branch)]);
         }
-        match app.run_push(s, user, &command, work, &pack).await {
+        let pushed = telemetry::timed(
+            Phase::PushRun,
+            app.run_push(s, user, &command, work, &pack),
+            |r| match r {
+                Ok(Verdict::Accepted { .. }) => PhaseOutcome::Ok,
+                Ok(Verdict::Refused(_)) => PhaseOutcome::Refused,
+                Ok(Verdict::Http(resp)) => PhaseOutcome::of_status(resp.status()),
+                Err(_) => PhaseOutcome::Error,
+            },
+        )
+        .await;
+        match pushed {
             Ok(Verdict::Accepted { head, new }) => {
                 tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepted");
                 outcome.respond(&[])
@@ -569,7 +590,14 @@ where
         ])
         .await
         .context("fetching H")?;
-        let tip = work.replay_on(&head, &pushed).await?;
+        let tip = telemetry::timed(Phase::PushReplay, work.replay_on(&head, &pushed), |r| {
+            if r.is_ok() {
+                PhaseOutcome::Ok
+            } else {
+                PhaseOutcome::Error
+            }
+        })
+        .await?;
         let target = format!("{tip}:refs/heads/{}", s.tenant.branch);
         // Full stderr (classification #23), never sent to the client.
         let written = work
@@ -775,6 +803,7 @@ async fn read_body_to_file(body: Body, path: &Path, cap: u64) -> Result<(), Body
             continue;
         };
         written += data.len() as u64;
+        telemetry::add_bytes_in(data.len() as u64);
         if written > cap {
             return Err(BodyError::TooBig);
         }
