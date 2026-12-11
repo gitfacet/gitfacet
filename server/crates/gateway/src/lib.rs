@@ -32,6 +32,7 @@ pub struct Gateway<T, I, P, J> {
     pub policy: AclStore<P>,
     pub josh: J,
     pub http: reqwest::Client,
+    /// Optional OpenTelemetry export ([`Telemetry::from_env`]); disabled by default.
     pub telemetry: Telemetry,
 }
 
@@ -58,12 +59,17 @@ where
         .fallback(
             |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, J>>>,
              req: axum::http::Request<axum::body::Body>| async move {
-                let started = std::time::Instant::now();
-                let method = req.method().clone();
-                let result = app.handle(req).await;
-                let status = result.status().as_u16();
-                app.gw.telemetry.record(&method, status, started.elapsed());
-                result
+                let op = app.gw.telemetry.is_enabled().then(|| {
+                    telemetry::Operation::classify(
+                        req.method(),
+                        req.uri().path(),
+                        req.uri().query(),
+                    )
+                });
+                match op.and_then(|op| app.gw.telemetry.start(op)) {
+                    Some(trace) => trace.run(app.handle(req)).await,
+                    None => app.handle(req).await,
+                }
             },
         )
         .layer(tower::limit::GlobalConcurrencyLimitLayer::new(max))
@@ -117,6 +123,7 @@ where
     axum::serve(listener, router(app.clone()))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    app.gw.telemetry.shutdown().await;
     app.gw.josh.shutdown().await;
     Ok(())
 }
