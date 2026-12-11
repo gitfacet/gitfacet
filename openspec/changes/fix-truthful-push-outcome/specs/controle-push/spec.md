@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Upstream repository refusal
-If the upstream repository or josh-proxy refuses the write (outage, GitHub rule), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. This refusal MUST rest on the upstream's status line refusing `main`; any other failed write follows the push result read back.
+If the upstream repository or josh-proxy refuses the write (GitHub rule, conflict), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. This refusal MUST rest on the upstream's status line refusing `main`; any other failed write follows the push result read back.
 
 #### Scenario: GitHub rule that refuses
 - **GIVEN** a GitHub rule refuses writes on `main` during a maintenance
