@@ -27,14 +27,15 @@ else
   export TF_VAR_manage_github=false
 fi
 
-if [[ -n ${GITHUB_APP_ID:-} ]]; then
+gh_app_id=${GH_APP_ID:-${GITHUB_APP_ID:-}}
+if [[ -n $gh_app_id ]]; then
   TF_VAR_github_app=$(jq -cn \
-    --arg id "$GITHUB_APP_ID" \
-    --arg slug "${GITHUB_APP_SLUG:-}" \
-    --arg private_key "${GITHUB_APP_PRIVATE_KEY:-}" \
-    --arg webhook_secret "${GITHUB_APP_WEBHOOK_SECRET:-}" \
-    --arg client_id "${GITHUB_APP_CLIENT_ID:-}" \
-    --arg client_secret "${GITHUB_APP_CLIENT_SECRET:-}" \
+    --arg id "$gh_app_id" \
+    --arg slug "${GH_APP_SLUG:-${GITHUB_APP_SLUG:-}}" \
+    --arg private_key "${GH_APP_PRIVATE_KEY:-${GITHUB_APP_PRIVATE_KEY:-}}" \
+    --arg webhook_secret "${GH_APP_WEBHOOK_SECRET:-${GITHUB_APP_WEBHOOK_SECRET:-}}" \
+    --arg client_id "${GH_APP_CLIENT_ID:-${GITHUB_APP_CLIENT_ID:-}}" \
+    --arg client_secret "${GH_APP_CLIENT_SECRET:-${GITHUB_APP_CLIENT_SECRET:-}}" \
     '{id: $id, slug: $slug, private_key: $private_key, webhook_secret: $webhook_secret, client_id: $client_id, client_secret: $client_secret}')
   export TF_VAR_github_app
 fi
