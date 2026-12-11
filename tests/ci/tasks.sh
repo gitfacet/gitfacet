@@ -317,10 +317,23 @@ case "${1:-}" in
     if [ "${CI_MEASURE:-0}" = 1 ]; then
       exec bash "$HERE/measure.sh" "$2" bash "$0" run-unmeasured "$2"
     fi
-    "task_$2"
+    exec bash "$0" run-unmeasured "$2"
     ;;
   run-unmeasured)
-    "task_$2"
+    # When Turborepo stops the run (another task failed, cancellation), stop this task's whole
+    # process tree too: an orphaned suite would keep running and hold the CI step open.
+    # shellcheck disable=SC2329 # called from the trap
+    kill_tree() {
+      local c
+      for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+      kill -TERM "$1" 2>/dev/null || true
+    }
+    "task_$2" &
+    child=$!
+    trap 'kill_tree "$child"; wait "$child" 2>/dev/null; exit 143' TERM INT HUP
+    rc=0
+    wait "$child" || rc=$?
+    exit "$rc"
     ;;
   needs)
     shift
