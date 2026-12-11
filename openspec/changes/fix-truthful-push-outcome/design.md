@@ -53,7 +53,7 @@ Consequence: a service token refused by the upstream (HTTP 401/403, no ref statu
 - Cost: zero extra reads for an accepted push; one extra read and 1 s for an upstream refusal; up to 10 s for an unexplained failure, a rare case where waiting is the point.
 - Logs: fixed phrases with the workspace (`tenant`); the detail of a failed read or check at debug level after `mask_credentials`.
 
-### 3. Ancestry check, bounded in time and volume (`Work::relate`, tested against `git http-backend`)
+### 3. Ancestry check, bounded in time, commit count and size (`Work::relate`, tested against `git http-backend`)
 
 When G is neither C nor H, the replay repository (the second, unfiltered one of step 9; never the identity's repository, SEC-03) points a ref at C and fetches G from josh pinned on it (`+refs/heads/_<G>`), cut at H's committer date (`--shallow-since=<date of H>`), C and H offered as known commits. Then, proofs only:
 
@@ -67,7 +67,12 @@ Volume, measured on the load suite stack (josh-proxy r26.08.28) with G = H + 1 o
 - `--filter=tree:0` or `blob:none`: josh-proxy ignores them (`filtering not recognized by server`, tested); not used.
 - `--depth` and `--shallow-since` cannot be combined (git's server refuses: `deepen and deepen-since (or deepen-not) cannot be used together`; through josh the connection is closed; both tested). The 100-commit bound is therefore checked after the fetch; the transfer is bounded by the date cut and by the time left to the 10 s.
 - A wrong or non-monotonic date can only hide history (a commit older than H is cut, its child becomes a shallow boundary): the result is "unknown", never "accepted" (needs C actually reachable) nor "moved" (needs no shallow boundary above H). Tested with a commit dated before H above H, and above C. A G older than H selects nothing (git error): unknown.
-- Residual cost: a G whose history has dates after H's but is unrelated, or a merged branch with recent dates, is fetched until the deadline kills the fetch; the temporary repository is deleted at the end of the push.
+Three bounds, each ending in "unknown":
+
+- **Time**: the 10 s budget of the whole read-back; at the deadline the fetch is killed with its process group.
+- **Commit count**: more than 100 commits between H and G (`ANCESTRY_MAX_COMMITS`), checked after the fetch.
+- **Size**: 50 MiB written by the fetch at most (`ANCESTRY_MAX_BYTES`). The git process gets a file size limit (`setrlimit(RLIMIT_FSIZE)` set just before `exec`, inherited by `index-pack`) and `-c fetch.unpackLimit=1` keeps every received object in a single pack file, so the limit bounds the whole download. Beyond it the kernel stops the write (`SIGXFSZ`), `index-pack` dies, the fetch fails; the gateway then deletes the partial `objects/pack/tmp_*` files and answers "unknown". Core dumps are disabled on that process (`RLIMIT_CORE = 0`, the image allows unlimited core files by default). Chosen over watching the folder size: no polling, no race, enforced by the kernel on every child. Tested with a lowered bound (64 KiB against a 400 KB commit): error, no `tmp_*` file left, no git process left; the same test passes in the real image (Alpine 3.22, git 2.50, busybox), three runs.
+- Residual cost: a G whose history has dates after H's but is unrelated, or a merged branch with recent dates, is fetched until one of the three bounds stops it; the temporary repository is deleted at the end of the push.
 - This fetch disappears with the local reference repository (lot R3 of the study, PR #90): the ancestry is then read in the local copy, without any transfer.
 
 ### 4. A failed or interrupted write call is a write attempt
@@ -86,6 +91,15 @@ After an accepted push, the gateway recomputes the identity's view of the writte
 - An "accepted" answer requires the upstream tip to contain the gateway's own C, which can only exist after all checks passed.
 - Josh never forces the write (needed by the "moved → refused" row): in josh-proxy r26.08.28, `upstream.rs:482` forces only for a non-normal push mode or the `force` push option; the mode is normal for `refs/heads/main` (`josh-changes/src/stacked.rs:23-49`, only `refs/publish/for` changes it), and the gateway sends no push option (it refuses the client's and passes none). Observed on the load suite stack: a push on a moved `main` is rejected `non-fast-forward`. This does not make the write conditional on H in general (issue #91): if another path forced `main` upstream, the row would rely on that hypothesis.
 - Refusal code: the specification names it `amont`; the code currently prints `upstream` (`Code::Upstream`), as for every other `amont` refusal of `controle-push`. This change does not touch that label.
+
+### 7. Service token refused by the upstream — **to be validated by Antoine** (decision 3.3)
+
+When the upstream answers the write with HTTP 401 or 403 (service token refused), josh relays no status line for `main`. Two options:
+
+- **"unknown" (retained, implemented)**: the push follows the read-back like any failed write without a status line; the gateway logs the fixed alert `ALERT upstream configuration: service token cannot write to upstream repository` and evicts the token (`upstream_denied`), so the next push gets a fresh one. Reason: the 401/403 text comes from josh's own `git push`, relayed among other josh and git lines; nothing in it proves that no write reached `main` (josh may retry or have written before failing), and the specification forbids a refusal without the upstream's status line. Cost: the client waits up to 10 s and reads "unknown" instead of a clear cause.
+- **Clear refusal ("contact the administrator")**: clearer for the client, but it rests on a text that does not prove the write was not applied.
+
+The direct write to GitHub of lot R3 (PR #90) removes the ambiguity: the gateway then gets GitHub's HTTP status itself, a 401/403 proves that nothing was written, and a clear refusal becomes safe.
 
 ## Alternatives considered
 
@@ -107,4 +121,4 @@ After an accepted push, the gateway recomputes the identity's view of the writte
 - During a shutdown, F2 depends on the shutdown order (lot 1, #84): josh stopped at the same time as the gateway makes the read-back fail, and the client gets "unknown" (truthful). With lot 1, josh outlives in-flight pushes and the answer becomes "accepted".
 - An unexplained write failure now answers "unknown" after up to 10 s instead of a refusal; the client is told to `git fetch` before retrying.
 - A tip read back more than 100 commits past H, a merge of a branch forked below H, or history with dates older than H answers "unknown".
-- A service token refused by the upstream answers "unknown" after 10 s instead of "contact the administrator" (decision 3.3).
+- A service token refused by the upstream answers "unknown" after 10 s instead of "contact the administrator" (section 7, decision 3.3).

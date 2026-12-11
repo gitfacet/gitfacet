@@ -82,6 +82,10 @@ const REFUSAL_READ_GAP: Duration = Duration::from_secs(1);
 /// Commits at most between H and a newer upstream tip to relate it to the written commit (#83);
 /// beyond it, the outcome is unknown.
 const ANCESTRY_MAX_COMMITS: usize = 100;
+/// Bytes at most written by the ancestry fetch (#83): file size limit set on the git process
+/// and its children (`RLIMIT_FSIZE`), objects kept in a single pack (`fetch.unpackLimit=1`),
+/// so the limit bounds the whole download. Beyond it, git is stopped and the outcome is unknown.
+const ANCESTRY_MAX_BYTES: u64 = 50 << 20;
 
 impl<T, I, P, J> App<T, I, P, J>
 where
@@ -600,18 +604,10 @@ where
         )
         .await;
         let after = done.after.as_deref().unwrap_or("unreadable");
-        // Service token refused by the upstream (HTTP 401/403 before any ref status, so never a
-        // proof by itself): the token is evicted so the next call requests a fresh one. Only
-        // this side effect and a fixed alert, whatever the client is told.
-        if done.outcome != PushOutcome::Accepted
-            && classify_upstream_failure(&write.stderr, false) == UpstreamFailure::Denied
-        {
-            tracing::error!(
-                %user, tenant = %s.tenant.id, repo = %s.tenant.repo,
-                "ALERT upstream configuration: service token cannot write to upstream repository"
-            );
-            app.gw.tenants.upstream_denied(&s.tenant).await;
-        }
+        evict_refused_token(&write, done.outcome, &s.tenant.id, &s.tenant.repo, || {
+            app.gw.tenants.upstream_denied(&s.tenant)
+        })
+        .await;
         match done.outcome {
             PushOutcome::Accepted => {
                 if !write.ok {
@@ -1033,6 +1029,35 @@ where
     }
 }
 
+/// Service token refused by the upstream (HTTP 401/403 before any ref status, so never a proof
+/// that nothing was written, the outcome follows [`conclude`]): logs a fixed alert and evicts
+/// the token with `evict`, so the next call requests a fresh one. This side effect is harmless
+/// if the guess is wrong; no upstream text is logged. Returns whether the token was evicted.
+async fn evict_refused_token<E, EF>(
+    write: &WriteCall,
+    outcome: PushOutcome,
+    tenant: &str,
+    repo: &str,
+    evict: E,
+) -> bool
+where
+    E: FnOnce() -> EF,
+    EF: std::future::Future<Output = ()>,
+{
+    if outcome == PushOutcome::Accepted
+        || classify_upstream_failure(&write.stderr, false) != UpstreamFailure::Denied
+    {
+        return false;
+    }
+    tracing::error!(
+        tenant,
+        repo,
+        "ALERT upstream configuration: service token cannot write to upstream repository"
+    );
+    evict().await;
+    true
+}
+
 /// Whether an observation settles the outcome, or another read may still change it. G
 /// containing C settles; G past H without C settles (a fast-forward on H can no longer land,
 /// and after a write reported ok rereading will not help). G on H ([`Observed::Base`], only
@@ -1379,6 +1404,19 @@ impl Work {
     /// `Unknown`. A cut only hides history, so a wrong date can only yield `Unknown`. The
     /// caller bounds the time.
     async fn relate(&self, url: &str, g: &str, base: &str, tip: &str) -> Result<Observed> {
+        self.relate_within(url, g, base, tip, ANCESTRY_MAX_BYTES)
+            .await
+    }
+
+    /// [`Self::relate`] with the size bound of the download as a parameter (tests).
+    async fn relate_within(
+        &self,
+        url: &str,
+        g: &str,
+        base: &str,
+        tip: &str,
+        max_bytes: u64,
+    ) -> Result<Observed> {
         self.run(&["update-ref", "refs/heads/replayed", tip])
             .await?;
         let since = self.run(&["log", "-1", "--format=%ct", base]).await?;
@@ -1388,7 +1426,10 @@ impl Work {
         }
         let refspec = format!("+refs/heads/_{g}:refs/heads/after");
         let since = format!("--shallow-since={since}");
-        self.run(&[
+        let mut cmd = self.git();
+        cmd.args([
+            "-c",
+            "fetch.unpackLimit=1",
             "fetch",
             "--quiet",
             "--no-tags",
@@ -1396,8 +1437,37 @@ impl Work {
             &since,
             url,
             &refspec,
-        ])
-        .await?;
+        ]);
+        let limit = max_bytes as libc::rlim_t;
+        // SAFETY: only setrlimit, async-signal-safe, between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                let fsize = libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                let core = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &fsize) != 0
+                    || libc::setrlimit(libc::RLIMIT_CORE, &core) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = gitcmd::output(&mut cmd, Input::None).await?;
+        if !out.status.success() {
+            // Size bound exceeded (git stopped by SIGXFSZ) or fetch error: drop the partial
+            // pack, the outcome is unknown for the caller.
+            self.remove_partial_packs();
+            bail!(
+                "ancestry fetch failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
         let got = self.run(&["rev-parse", "refs/heads/after"]).await?;
         if got.trim() != g {
             bail!("fetched tip differs from the tip read back");
@@ -1418,6 +1488,18 @@ impl Work {
             return Ok(Observed::Unknown);
         }
         Ok(Observed::Moved)
+    }
+
+    /// Removes temporary pack files left by an interrupted fetch.
+    fn remove_partial_packs(&self) {
+        let pack = self.dir.join("objects").join("pack");
+        if let Ok(entries) = std::fs::read_dir(&pack) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with("tmp_") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
     }
 
     async fn is_ancestor(&self, a: &str, b: &str) -> Result<bool> {
@@ -1712,6 +1794,57 @@ mod tests {
     /// Josh failing on a step of its own after the write, with a conflict keyword.
     const ERR_JOSH_LOCK: &str = "remote: josh-proxy: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: error: cannot lock ref 'refs/josh/upstream/main': is at 1 but expected 2        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs\n";
 
+    /// Service token refused by the upstream on the write (HTTP 403 relayed by josh, measured
+    /// on the load suite stack), plus a free-form line as GitHub sends it.
+    const ERR_TOKEN: &str = "remote: josh-proxy: pre-receive hook        \nremote: upstream: response status: 500 Internal Server Error        \nremote: upstream: response body:        \nremote: \nremote: remote: Permission to acme/SECRET-NAME.git denied to bot.        \nremote: fatal: unable to access 'http://upstream-relay:8080/private/depot.git/': The requested URL returned error: 403        \nremote: error: hook declined to update refs/heads/main        \nerror: failed to push some refs to 'http://josh:8000/private/depot.git@588b6ec653374c1c7ed1080df17f5b096127d45a:/.git'\n";
+
+    /// #83: a service token refused without a status line is not a refusal: "unknown", with a
+    /// fixed alert and the token evicted, no upstream text in any log line.
+    #[tokio::test]
+    async fn refused_token_is_unknown_with_alert_and_eviction() {
+        let (buf, _g) = capture_logs();
+        reset_logs(&buf);
+        let write = WriteCall::new(false, OUT_REJECTED, ERR_TOKEN, "main");
+        assert!(write.refusal.is_none());
+        let (c, n, _) = concluded(
+            write,
+            vec![Some(BASE); 50],
+            None,
+            Duration::from_millis(1500),
+        )
+        .await;
+        assert_eq!(c.outcome, PushOutcome::Unknown);
+        assert!(n >= 3, "{n} reads");
+        let write = WriteCall::new(false, OUT_REJECTED, ERR_TOKEN, "main");
+        let evicted = std::sync::atomic::AtomicUsize::new(0);
+        let did = evict_refused_token(&write, c.outcome, "t1", "acme/repo", || async {
+            evicted.fetch_add(1, Ordering::SeqCst);
+        })
+        .await;
+        assert!(did);
+        assert_eq!(evicted.load(Ordering::SeqCst), 1);
+        let l = logs(&buf);
+        assert!(
+            l.contains("ALERT upstream configuration: service token cannot write"),
+            "{l}"
+        );
+        assert!(l.contains("ALERT: push outcome unknown"), "{l}");
+        for leak in [
+            "SECRET-NAME",
+            "Permission to",
+            "unable to access",
+            "returned error",
+        ] {
+            assert!(!l.contains(leak), "{leak} in {l}");
+        }
+        // The client only gets the fixed "unknown" line (`unknown_outcome_is_not_a_refusal`).
+        // An accepted push or another failure never evicts the token.
+        let none = || async { panic!("evicted") };
+        assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", "r", none).await);
+        let other = WriteCall::new(false, OUT_REJECTED, ERR_DROPPED, "main");
+        assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", "r", none).await);
+    }
+
     /// #83 point 1: only the upstream's own status line for the branch is an explicit answer;
     /// a keyword anywhere else never is.
     #[test]
@@ -1851,13 +1984,13 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(move || w.clone())
             .finish();
-        (buf, tracing::subscriber::set_default(sub))
+        // Same helper as the telemetry tests: lines reached first on other test threads are not
+        // lost.
+        (buf, crate::telemetry::capture_logs(sub))
     }
 
-    /// Clears the captured lines. Interest is rebuilt first: other tests may have registered
-    /// the same callsites concurrently while no subscriber was listening.
+    /// Clears the captured lines.
     fn reset_logs(buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
-        tracing::callsite::rebuild_interest_cache();
         buf.lock().unwrap().clear();
     }
 
@@ -2034,7 +2167,21 @@ mod tests {
                     .unwrap();
                 String::from_utf8(o.stdout).unwrap().trim().to_string()
             };
-            let blob = pipe(&["hash-object", "-w", "--stdin"], msg.repeat(200));
+            // "BIG…": about 400 KB of incompressible text, for the size bound.
+            let content = if msg.starts_with("BIG") {
+                let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+                (0..50_000)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        format!("{x:016x}")
+                    })
+                    .collect::<String>()
+            } else {
+                msg.repeat(200)
+            };
+            let blob = pipe(&["hash-object", "-w", "--stdin"], content);
             let tree = pipe(&["mktree"], format!("100644 blob {blob}\tf-{msg}\n"));
             let mut a = vec!["commit-tree", tree.as_str(), "-m", msg];
             for p in parents {
@@ -2080,7 +2227,8 @@ mod tests {
         let w2 = commit(&[&w1], "W2", 2_600);
         let x1 = commit(&[&c], "X1", 100);
         let x2 = commit(&[&x1], "X2", 4_100);
-        for x in [&h, &h0, &d, &e, &far, &merge, &u1, &w2, &x2] {
+        let big = commit(&[&h], "BIG", 3_600);
+        for x in [&h, &h0, &d, &e, &far, &merge, &u1, &w2, &x2, &big] {
             git(&up, &["update-ref", &format!("refs/heads/_{x}"), x]);
         }
         let port = serve_git(state.clone()).await;
@@ -2148,11 +2296,66 @@ mod tests {
             let done = conclude(&write, read, relate, &h, &c, "t1", Duration::from_secs(10)).await;
             assert_eq!(done.outcome, want);
         }
+        // Size bound: a download beyond it stops git; error (unknown for the caller), no
+        // partial pack left, no git process left; the same tip within the bound is related.
+        let small = 64 * 1024;
+        let err = work
+            .relate_within(&url, &big, &h, &c, small)
+            .await
+            .unwrap_err();
+        // index-pack, the process writing the pack, is the one stopped.
+        assert!(format!("{err:#}").contains("index-pack"), "{err:#}");
+        let leftovers: Vec<String> = walk(&work.dir)
+            .into_iter()
+            .filter(|p| p.contains("/objects/pack/tmp_"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let port_s = format!("127.0.0.1:{port}");
+        // `ps -A -o args=` (macOS, procps), `ps -o args` (busybox, in the image).
+        let ps = std::process::Command::new("ps")
+            .args(["-A", "-o", "args="])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .unwrap_or_else(|| {
+                std::process::Command::new("ps")
+                    .args(["-o", "args"])
+                    .output()
+                    .unwrap()
+            });
+        let ps = String::from_utf8_lossy(&ps.stdout);
+        assert!(
+            !ps.lines()
+                .any(|l| l.contains(&port_s) && !l.contains("ps -A")),
+            "git process left: {ps}"
+        );
+        assert_eq!(
+            work.relate_within(&url, &big, &h, &c, ANCESTRY_MAX_BYTES)
+                .await
+                .unwrap(),
+            Observed::Moved
+        );
         // josh unreachable: error, hence unknown for the caller.
         let gone = format!("http://127.0.0.1:{port}/missing.git");
         assert!(work.relate(&gone, &d, &h, &c).await.is_err());
         drop(work);
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Every file path under `dir`.
+    fn walk(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    out.extend(walk(&p));
+                } else {
+                    out.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        out
     }
 
     /// Minimal smart-HTTP git server for tests: each request runs `git http-backend` (CGI)

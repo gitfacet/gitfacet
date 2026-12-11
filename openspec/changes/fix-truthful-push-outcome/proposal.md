@@ -27,10 +27,10 @@ Out of scope: the shutdown order of josh and the gateway (lot 1, issue #84), the
 
 ### Modified Capabilities
 
-- `controle-push`: "Push result read back from the upstream repository" (modified) and "View of the written commit does not decide the push" (added).
+- `controle-push`: "Push result read back from the upstream repository" and "Upstream repository refusal" (modified: a refusal `amont` requires the upstream's status line refusing `main`), "View of the written commit does not decide the push", "Upstream refusal text not relayed" (sentences moved from "Upstream repository refusal", unchanged) and "Failed write without an upstream status line" (added).
 
 ## Impact
 
 - Code: `server/crates/gateway/src/push.rs` only (end of `run_push`, `Verdict`, `Outcome`); no permission check moves: everything happens after the decision to write.
 - Tests: unit table of outcomes in `push.rs`; F1 and F2 removed from `tests/e2e/load/known-failures.tsv` (F1 now accepted; F2 answers "push outcome unknown" until lot 1 changes the shutdown order).
-- Behavior: a write failure without an upstream answer and a tip still on the base now answers "push outcome unknown" after up to 10 s instead of a refusal; refusals with the upstream's status line (conflict, rule) are unchanged; a service token refused by the upstream (no status line) now answers "unknown" with an alert.
+- Behavior: a write failure without an upstream answer and a tip still on the base now answers "push outcome unknown" after up to 10 s instead of a refusal; refusals with the upstream's status line (conflict, rule) are unchanged; a service token refused by the upstream (no status line) now answers "unknown" with an alert and token eviction. The ancestry fetch is bounded in time (10 s), commits (100) and size (50 MiB).
