@@ -10,7 +10,7 @@
 #   4. writes the six values into the GitHub environment secrets without printing them.
 # --dry-run: prints the manifest that would be submitted and exits.
 #
-# Requires: jq, python3; outside --dry-run, `gh` authenticated with permission to write
+# Requires: curl, jq, python3; outside --dry-run, `gh` authenticated with permission to write
 # repository environment secrets.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -29,7 +29,7 @@ for arg in "$@"; do
   esac
 done
 [[ -n $env_name ]] || { echo "usage: create-app.sh <staging|production> [--dry-run]" >&2; exit 64; }
-for cmd in jq python3; do command -v "$cmd" >/dev/null || { echo "create-app: $cmd not found" >&2; exit 2; }; done
+for cmd in curl jq python3; do command -v "$cmd" >/dev/null || { echo "create-app: $cmd not found" >&2; exit 2; }; done
 
 if [[ $env_name == staging ]]; then
   manifest=$(jq --arg r "$redirect_url" '
@@ -111,8 +111,22 @@ PY
 )
 
 # The exchange response stays in memory: never written to disk or printed.
-conversion=$(gh api -X POST "/app-manifests/$code/conversions")
-unset code
+# POST /app-manifests/{code}/conversions is unauthenticated by design: sending a `gh` OAuth
+# token (`Authorization: token gho_...`) causes GitHub to reject the exchange with HTTP 404.
+resp=$(curl -sS -X POST \
+  -H "Accept: application/vnd.github+json" \
+  -H "X-GitHub-Api-Version: 2022-11-28" \
+  -w '\n%{http_code}' \
+  "https://api.github.com/app-manifests/$code/conversions")
+http_code=${resp##*$'\n'}
+conversion=${resp%$'\n'*}
+unset resp code
+if [[ $http_code != 201 ]]; then
+  err_msg=$(jq -r '.message // empty' <<<"$conversion" 2>/dev/null || true)
+  unset conversion
+  echo "create-app: manifest conversion failed (HTTP $http_code${err_msg:+: $err_msg})" >&2
+  exit 1
+fi
 set_secret() { # <name> <jq filter>
   jq -r "$2" <<<"$conversion" | gh secret set "$1" --env "$env_name" --repo "$repo"
 }
