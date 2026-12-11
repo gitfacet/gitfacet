@@ -19,7 +19,7 @@ The instance MUST NOT use a database, a persistent volume or an external cache. 
 - **THEN** bob's commit is on `main` of the upstream repository and in the next clone
 
 ### Requirement: Readiness check endpoint
-`GET /ready` SHALL answer 200 only if josh-proxy is hardened, the identity provider is loaded (`oidc`), the reference repository is filled, the served head has its rules loaded, and an upstream check with the upstream token succeeded less than `GITACL_UPSTREAM_STALE_SECS` ago; otherwise 503. It MUST answer from memory, without network call or waiting behind another request, and return only the status code; details go to the log, without secrets.
+`GET /ready` SHALL answer 200 only if josh-proxy is hardened, with `oidc` the issuer is loaded, the reference repository is filled, the served head has its rules loaded, and an upstream check succeeded less than `GITACL_UPSTREAM_STALE_SECS` ago; otherwise 503. It MUST answer from memory, without network call. `/ready` and `/healthz` are public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets.
 
 #### Scenario: upstream token revoked
 - **GIVEN** the upstream token has been revoked on GitHub
@@ -29,6 +29,7 @@ The instance MUST NOT use a database, a persistent volume or an external cache. 
 #### Scenario: instance ready
 - **WHEN** all the checks succeed
 - **THEN** `/ready` answers HTTP 200 without details, and the log says `josh-proxy r26.08.28`, with `oidc` the issuer, and `dépôt amont : ok` ("upstream repository: ok")
+- **AND** with `dev`, the startup log also contains a JSON line that carries `fournisseur` set to `dev` and the full warning of the `dev` provider (`identite` capability)
 
 #### Scenario: ready under push load
 - **GIVEN** the instance processes as many pushes as allowed and other pushes are being refused

@@ -35,7 +35,7 @@ The served head SHALL switch from X to a new head X' only once X' is in the refe
 - **THEN** every read succeeds at X, none is refused with `git-acl: access rules unavailable`, and later reads are served at X'
 
 ### Requirement: Freshness check
-The gateway SHALL check the head of `main` of the upstream repository at most every `GITACL_UPSTREAM_POLL_SECS` seconds (default 1, from 1 to 60), with at most one check in flight per repository, whatever the number of requests. When the head moved outside the gateway, it SHALL fetch only the missing objects. A write made outside the gateway, including a right removal, SHALL therefore take effect within the check interval plus the time to fetch and load the new head.
+The gateway SHALL check the head of `main` of the upstream repository at most every `GITACL_UPSTREAM_POLL_SECS` seconds (default 1, from 1 to 60), with at most one check in flight per repository, whatever the number of requests. When the head moved outside the gateway, it SHALL fetch only the missing objects. A write made outside the gateway, including a right removal, MUST take effect within the check interval plus the time to fetch and load the new head.
 
 #### Scenario: right removed directly upstream
 - **GIVEN** julien reads `rh/` and an administrator removes this right directly on GitHub (emergency procedure)
@@ -46,6 +46,19 @@ The gateway SHALL check the head of `main` of the upstream repository at most ev
 - **GIVEN** an unchanged upstream head
 - **WHEN** 20 identities run `git ls-remote` at the same time
 - **THEN** the upstream repository receives at most one check per interval, and no other request
+
+### Requirement: Rules of a new head that cannot be loaded
+When the upstream head is X' and the rules of X' cannot be loaded (invalid permission file, load error), the gateway MUST stop serving the previous head after at most `GITACL_RULES_FAIL_SECS` (default 5): every Git operation gets 503, `/ready` answers 503, and the log carries an alert without paths, as `format-permissions` "Invalid permission files at the head of main" requires. Service SHALL resume by itself once a head whose rules load is served.
+
+#### Scenario: invalid permission file written directly on GitHub
+- **GIVEN** the served head is X and a commit with a broken `dev/.permissions` is written directly on GitHub (new head X')
+- **WHEN** bob runs `git fetch` 10 s later
+- **THEN** he gets HTTP 503 with the generic message, `/ready` answers 503, and the log carries `ALERT rules unavailable` without the file name
+
+#### Scenario: fix written on GitHub
+- **GIVEN** the gateway answers 503 because the rules of X' cannot be loaded
+- **WHEN** a commit that fixes `dev/.permissions` becomes the head X''
+- **THEN** the next check loads the rules of X'', reads and pushes are served again at X'' without restart, and `/ready` answers 200
 
 ### Requirement: No-op reads without upstream or josh call
 A no-op command SHALL be answered from the served head held in memory and from the advertisement of the view at `(served head, filter)`, cached because it never changes. It MUST cause no request to the upstream repository and no request to josh-proxy once the view at that head has been advertised once.
@@ -83,7 +96,7 @@ When the upstream repository does not answer, the gateway SHALL keep serving rea
 - **THEN** reads succeed at X, pushes are refused with the code `amont` and nothing is written, `/ready` answers 503 after 30 s, and everything is back to normal after the first successful check
 
 ### Requirement: Synchronization after an accepted push
-When the upstream repository accepts a push written by the gateway, the gateway SHALL update the reference repository to the written commit C, load the rules of C and switch the served head to C **before** answering the client. A right removed by that push therefore applies to the next request.
+When the upstream repository accepts a push written by the gateway, the gateway SHALL update the reference repository to the written commit C, load the rules of C and switch the served head to C **before** answering the client. A right removed by that push therefore applies to the next request. If the rules of C cannot be loaded, the push MUST still be announced accepted, since it is on the upstream, and the served head follows "Rules of a new head that cannot be loaded".
 
 #### Scenario: right removed through the gateway
 - **GIVEN** carole, `admin` on `rh/`, removes julien from `rh/.permissions` and her push is accepted

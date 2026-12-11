@@ -34,7 +34,7 @@ The gateway keeps a **local reference repository**: a disposable bare copy of th
 ## Impact
 
 - Code (later pull requests, one per batch in `tasks.md`): `server/crates/gateway/src/push.rs`, `proxy.rs`, `limits.rs`, `server/crates/core/src/acl_store.rs`, a new module for the reference repository and its internal Git service, `server/modules/policy-josh` (head and paths no longer read by GraphQL), `dist/entrypoint.sh` (`JOSH_REMOTE` to the internal service).
-- Tests: load suite of #87 (A1, B1, C1, D1, E1, I1 turn green across the batches; E1 adjusted, E2 added), phase0 and security suites re-run on the new josh-proxy upstream.
-- No change to the permission model, the views, the refusal format, or the josh-proxy version (`r26.08.28` stays).
+- Tests: load suite of #87 (A1, B1, C1, D1, E1, I1 turn green across the batches; E1 adjusted, E2-E5 and R-RIGHTS added), phase0 and security suites re-run on the new josh-proxy upstream. That suite lives in pull request #87, still open (`tests/e2e/load/` is not on `main`): the batches depend on it.
+- No change to the permission model, the views, or the josh-proxy version (`r26.08.28` stays). Refusals keep their format, but a push whose base moved is no longer refused with the code `amont` and "main a changé pendant le push": it gets Git's standard `fetch first` status, plus the fixed line with the code `avance-rapide` when the refusal comes after the upload.
 - Relation to pending changes: this change supersedes batches 3, 4, 5 and 7 of the correction plan and the E1 scenario proposed by `add-load-robustness-requirements` (#87); keepalive during a push (#85) stays a separate change and is compatible.
 - Out of scope: the product code itself; keepalive (#85); several gateway instances behind one address beyond what the conditional write already guarantees; the SaaS image (josh pool), where the reference repository is optional (see `design.md`).

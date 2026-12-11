@@ -27,10 +27,10 @@ Each push is tied to one commit X of `main` (`reference-repository` capability, 
 - **AND** her next push is checked at X2 and refused with the code `non-autorise`
 
 ### Requirement: Push result read back from the upstream repository
-After a write attempt whose answer is lost or ambiguous, the gateway MUST read the head of `main` back from the upstream and decide from it: accepted if it is the written commit; refused (`amont`) if it is still X. If the head cannot be read, the push MUST end with a failed status and `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never a refusal. A client told "refused" MUST find its commit absent upstream.
+After each write attempt, accepted or not, the gateway MUST read back the head G of `main` from the upstream and decide from it, never from a return code alone: accepted if the written commit C is G or an ancestor of G; refused if C is not in the history of G; if G cannot be read, a failed status with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never a refusal.
 
 #### Scenario: push written despite a failure reported by josh (19)
-- **GIVEN** the upstream applied bob's write and the answer reported a failure or was lost
+- **GIVEN** the upstream applied bob's write and the write reported a failure or its answer was lost (the name is kept from the current spec: the write no longer goes through josh-proxy)
 - **WHEN** the gateway reads back the head of `main`
 - **THEN** bob's `git push` succeeds, and a `git fetch` by bob receives no new commit
 
@@ -38,6 +38,16 @@ After a write attempt whose answer is lost or ambiguous, the gateway MUST read t
 - **GIVEN** the write failed and the head of `main` is still X
 - **WHEN** the gateway reads back the head
 - **THEN** bob's `git push` fails with the code `amont` and nothing is written
+
+#### Scenario: another commit written right after the push
+- **GIVEN** the upstream applied bob's commit C, then another writer put a commit on top of C before the gateway read back the head
+- **WHEN** the gateway reads back the head G, of which C is an ancestor
+- **THEN** bob's `git push` succeeds
+
+#### Scenario: accepted push whose rules cannot be loaded
+- **GIVEN** GitHub accepted carole's push C, and the rules of C fail to load
+- **WHEN** the gateway answers
+- **THEN** carole's `git push` succeeds, and the served head follows "Rules of a new head that cannot be loaded" (`reference-repository` capability)
 
 ### Requirement: Upstream repository refusal
 If the upstream refuses the write for a reason other than a moved `main` (outage, GitHub rule, token rights), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase`, without retry. It MUST NOT relay the upstream's text, which can contain names or paths; the log keeps only its code. No partial commit MUST remain written.

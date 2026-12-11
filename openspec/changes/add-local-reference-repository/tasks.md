@@ -2,6 +2,8 @@
 
 Each batch is one pull request with its own change (or the matching part of this one), and removes from `tests/e2e/load/known-failures.tsv` (#87) the lines of the scenarios it turns green. Sizes: small ≤ 1 day, medium 2-3 days, large 4-5 days.
 
+**Dependency:** the test tasks and measures below (A1, B1, C1, D1, E1-E5, F1, F2, G1, I1, K1, R-RIGHTS, `known-failures.tsv`) rely on the load suite of pull request #87, still open: `tests/e2e/load/` does not exist on `main`. #87 must be merged first, or each batch carries the scenarios it needs.
+
 ## 0. Decisions
 
 - [ ] 0.1 Maintainer settles the open decisions of `design.md` (outage reads, push queue size and wait, batching, refusal line, SaaS, freshness check)
@@ -26,7 +28,10 @@ Each batch is one pull request with its own change (or the matching part of this
 - [ ] 3.4 `all_paths_at` and permission files from the reference repository, cached per head
 - [ ] 3.5 Advertisement cache keyed by `(repository, head, filter hash)`, bounded
 - [ ] 3.6 `/ready` from memory (no network call, no lock across a network call)
+- [ ] 3.7a Rules of a new head that cannot be loaded: after `GITACL_RULES_FAIL_SECS` (default 5) of failure at a known upstream head X', stop serving X: 503 for every Git operation (generic message, details for super-admins of the last valid state), `/ready` 503, `ALERT rules unavailable` without paths; resume at the first head whose rules load; test: broken `.permissions` injected upstream → 503 within 10 s, fix → service back without restart
 - [ ] 3.7 Outage behavior (reads at the last head within the decided limit, pushes refused `amont`, `/ready` 503 after `GITACL_UPSTREAM_STALE_SECS`)
+- [ ] 3.7b Synchronization log: one line per synchronization (cause `start`, `check`, `push`, `refusal`; heads before and after; bytes fetched; duration), no path, no token
+- [ ] 3.7c Reference repository maintenance: repack and prune of unreachable objects older than one hour, under the per-repository write lock (never during a write); test: a push arrived during a maintenance waits then succeeds; ten simultaneous pushes around a due maintenance all accepted
 - [ ] 3.8 Tests: A1, B1, I1 green (D1 with batch 1); new unit tests for the switch (no read ever served at a head whose rules are not loaded) and the rewind
 - [ ] 3.9 Re-measure on Railway: P1 (no-op p95 < 2 s) and P3 (100 clients)
 
@@ -36,6 +41,7 @@ Each batch is one pull request with its own change (or the matching part of this
 - [ ] 4.2 `dist/entrypoint.sh`: `JOSH_REMOTE` to the internal service; the gateway sends the internal secret to josh-proxy; the GitHub token no longer reaches josh-proxy
 - [ ] 4.3 Verify which wants josh-proxy `r26.08.28` sends for pinned addresses and serve exactly that
 - [ ] 4.4 Re-run `tests/phase0/`, the security suite and `check_josh` against the new upstream
+- [ ] 4.4b Setting `GITACL_REFERENCE=on|off` (all-in-one image: `on`; SaaS image: `off` by default until measured, today's GitHub path kept when `off`); test both values start and serve
 - [ ] 4.5 Tests: new load scenario "josh-proxy never calls the upstream" (upstream relay counter at 0 for reads after start); K1 budget kept; incremental fetch p95 < 5 s
 
 ## 5. Batch R3 — push rebuilt locally, conditional write, concurrent pushes (large, 4-5 days)
@@ -45,12 +51,14 @@ Each batch is one pull request with its own change (or the matching part of this
 - [ ] 5.3 Conditional write `git push --force-with-lease=refs/heads/main:<X>` from the replay repository with the upstream token (no `+`, no `--force`); only new objects sent; one attempt, no retry
 - [ ] 5.4 On acceptance: reference updated, rules of C loaded, served head switched, lock released, then answer
 - [ ] 5.5 On refusal because `main` moved: fetch the difference, rules of X' loaded, served head switched, **then** answer and release the lock; answer `unpack ok`, `ng refs/heads/main fetch first` and the fixed `avance-rapide` line; `amont` if the fetch fails
-- [ ] 5.6 Read-back from GitHub for the outcome (keeps batch 2's rule)
+- [ ] 5.6 Read-back from GitHub after every write attempt, accepted or not (batch 2's rule): C is the read head or one of its ancestors → accepted; C absent → refused; head unreadable → "push outcome unknown"; accepted push whose rules of C fail to load → still announced accepted, served head per 3.7a
 - [ ] 5.7 Log per push: X, C, result, time waited in the queue, bytes sent, durations per step; no path
 - [ ] 5.8 Tests (load suite of #87): C1 green; **E1 adjusted**: u01 and u03 (folders invisible to each other in the small dataset) push at the same time → both accepted, no `fetch first`; **E2**: u01 and u02 at the same time, u02 reads u01's folder → the first accepted, the second refused `fetch first` in under 2 s after the first answer, then accepted after `pull --rebase`; **E3**: a commit written directly on the upstream in a folder u01 does not see, just before u01's write (relay holding the write) → u01 refused `fetch first`, its `git pull` brings nothing, its second push accepted; **E4**: head unchanged → accepted, one write to GitHub; **E5**: u02 behind its view → `! [rejected] (fetch first)` with git's advice, no pack sent
 - [ ] 5.9 New load scenario R-RIGHTS (decision 7): hold the write of carole's push (relay), remove her write right directly upstream (new head X'), release: the push is refused `fetch first`, never written; her next push is refused `non-autorise`; plus a variant where `main` is moved back upstream to an ancestor of X during the hold: the write is refused
-- [ ] 5.9b Queue limits: ninth push → 503 with `Retry-After` in under 1 s; upstream slowed so that the wait exceeds 60 s → `amont` refusal, nothing written
-- [ ] 5.10 Re-measure on Railway: P2 (push p95 < 15 s, memory < 4 GiB), P4 real rhythm and peak
+- [ ] 5.10 Queue limits: ninth push → 503 with `Retry-After` in under 1 s; upstream slowed so that the wait exceeds 60 s → `amont` refusal, nothing written
+- [ ] 5.11 Committed end-to-end test for the view-tip experiment V1 of `design.md` (u02 writes `f-001/`, u01's view tip unchanged, u02's and u03's changed; u01's stale push accepted on the new head; u02's stale push refused `fetch first` before upload)
+- [ ] 5.12 Test against real GitHub (test repository): `--force-with-lease=refs/heads/main:<X>` refused when `main` moved between the advertisement and the update, and with `main` rewound to an ancestor of X
+- [ ] 5.13 Re-measure on Railway: P2 (push p95 < 15 s, memory < 4 GiB), P4 real rhythm and peak
 
 ## 6. Keepalive (#85, separate change)
 
