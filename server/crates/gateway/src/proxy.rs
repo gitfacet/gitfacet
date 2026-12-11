@@ -21,7 +21,7 @@ use gitacl_core::{
 use crate::limits::Limits;
 use crate::pktline::{self, PktError, UploadRequest};
 use crate::readiness::{self, Probe, Readiness, Tip};
-use crate::telemetry::{self, of_response, of_result, Phase, PhaseOutcome, RepoIds};
+use crate::telemetry::{self, of_result, Phase, PhaseOutcome, RepoIds};
 use crate::Gateway;
 
 /// Duration during which an advertisement made to an identity remains usable for the
@@ -424,7 +424,9 @@ where
             Route::Upload => self.upload(session, &user, req).await,
             Route::ReceiveAdvertise => self.receive_advertise(&session, &user).await,
             Route::ReceivePack => {
-                telemetry::timed(
+                // A push answered with keepalive packets ends its `push.receive` phase when
+                // its response ends (`push.rs`), not when the handler returns.
+                telemetry::timed_response(
                     Phase::PushReceive,
                     self.receive(&session, &user, req, admission),
                     of_response,
@@ -1234,6 +1236,8 @@ mod tests {
     struct Src {
         head: Mutex<String>,
         head_reads: AtomicUsize,
+        /// Delay of every tip read, in milliseconds (a slow upstream).
+        head_delay_ms: std::sync::atomic::AtomicU64,
     }
     fn rules(rh: &str) -> Vec<(String, String)> {
         vec![
@@ -1255,6 +1259,10 @@ mod tests {
     impl PolicyStore for Src {
         async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
             self.head_reads.fetch_add(1, Ordering::SeqCst);
+            let delay = self.head_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
             Ok(self.head.lock().unwrap().clone())
         }
         async fn rules_files(
@@ -1492,6 +1500,7 @@ mod tests {
             max_push_bytes: crate::DEFAULT_MAX_PUSH_BYTES,
             limits: Default::default(),
             drain_secs: crate::config::DEFAULT_DRAIN_SECS,
+            push_keepalive_secs: crate::config::DEFAULT_PUSH_KEEPALIVE_SECS,
         }
     }
 
@@ -1520,6 +1529,7 @@ mod tests {
             policy: AclStore::with_source(Src {
                 head: Mutex::new(H1.into()),
                 head_reads: AtomicUsize::new(0),
+                head_delay_ms: Default::default(),
             }),
             josh: StaticJosh::new(
                 josh,
@@ -2139,6 +2149,176 @@ mod tests {
             call(&app, push_command_req("claire")).await.0,
             StatusCode::TOO_MANY_REQUESTS
         );
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    /// A push of `main` by etienne whose processing fails after the tip read (the fake josh
+    /// serves no pack): `502 git-acl: Git server unavailable` when answered as a whole.
+    fn failing_push(caps: &str) -> Request<Body> {
+        let mut b = Vec::new();
+        push_data(
+            &mut b,
+            format!("{H1} {H2} refs/heads/main\0{caps}\n").as_bytes(),
+        );
+        push_flush(&mut b);
+        b.extend_from_slice(b"PACK not a pack");
+        Request::post("/private/depot.git/git-receive-pack")
+            .header("authorization", basic("etienne"))
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-request",
+            )
+            .body(Body::from(b))
+            .unwrap()
+    }
+
+    /// Body chunks of a response with their arrival time (seconds since `t0`).
+    async fn chunks(r: Response<Body>, t0: Instant) -> Vec<(f64, Vec<u8>)> {
+        use http_body_util::BodyExt;
+        let mut body = r.into_body();
+        let mut out = Vec::new();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                out.push((t0.elapsed().as_secs_f64(), data.to_vec()));
+            }
+        }
+        out
+    }
+
+    async fn keepalive_gateway(tag: &str, keepalive_secs: u64) -> Arc<TestApp> {
+        let mut cfg = test_cfg();
+        cfg.state_dir =
+            std::env::temp_dir().join(format!("git-acl-keepalive-{tag}-{}", std::process::id()));
+        cfg.push_keepalive_secs = keepalive_secs;
+        cfg.prepare_state_dir().unwrap();
+        let (app, _, _) =
+            gateway_cfg(false, Who::default(), cfg, crate::Telemetry::disabled()).await;
+        check(&app).await.unwrap();
+        assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
+        app
+    }
+
+    /// #85: a push processed for longer than the keepalive interval gets Git's keepalive packet
+    /// at once and then every interval, and an error decided afterwards becomes a failed Git
+    /// status with the same fixed message. Without `side-band-64k`, with the keepalive disabled,
+    /// or when the push is fast, the error keeps its whole HTTP response, byte for byte.
+    #[tokio::test]
+    async fn slow_push_gets_keepalives_then_its_error_in_the_git_status() {
+        let app = keepalive_gateway("slow", 1).await;
+        let whole = |r: Response<Body>| async move {
+            let (parts, body) = r.into_parts();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap().to_vec();
+            (parts.status, format!("{:?}", parts.headers), body)
+        };
+        // Fast push: the whole 502 response, as before.
+        let fast = whole(respond(&app, failing_push("report-status side-band-64k")).await).await;
+        assert_eq!(fast.0, StatusCode::BAD_GATEWAY);
+        assert_eq!(fast.2, b"git-acl: Git server unavailable\n");
+        app.gw
+            .policy
+            .source()
+            .head_delay_ms
+            .store(2500, Ordering::SeqCst);
+        // Slow push without side-band-64k: same whole response, nothing before it.
+        let plain = whole(respond(&app, failing_push("report-status")).await).await;
+        assert_eq!(plain, fast);
+        // Slow push with side-band-64k: 200, keepalives, then the error as `ng`.
+        let t0 = Instant::now();
+        let r = respond(&app, failing_push("report-status side-band-64k")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(t0.elapsed() < Duration::from_millis(1500), "started late");
+        assert!(r.extensions().get::<telemetry::Deferred>().is_none());
+        let got = chunks(r, t0).await;
+        let (last, keepalives) = got.split_last().unwrap();
+        assert!(keepalives.len() >= 2, "{got:?}");
+        for (i, (at, data)) in keepalives.iter().enumerate() {
+            assert_eq!(data.as_slice(), crate::push::KEEPALIVE);
+            // First when the interval has passed since the body was read, then every interval.
+            let due = 1.0 + i as f64;
+            assert!(
+                *at >= due - 0.05 && *at < due + 0.5,
+                "keepalive {i} at {at}s"
+            );
+        }
+        let mut expected = Vec::new();
+        let mut status = Vec::new();
+        push_data(&mut status, b"unpack ok\n");
+        push_data(
+            &mut status,
+            b"ng refs/heads/main git-acl: Git server unavailable\n",
+        );
+        push_flush(&mut status);
+        let mut band1 = vec![1u8];
+        band1.extend_from_slice(&status);
+        push_data(&mut expected, &band1);
+        push_flush(&mut expected);
+        assert_eq!(last.1, expected, "{:?}", String::from_utf8_lossy(&last.1));
+        // Keepalive disabled (0): the whole response again.
+        let off = keepalive_gateway("off", 0).await;
+        off.gw
+            .policy
+            .source()
+            .head_delay_ms
+            .store(1500, Ordering::SeqCst);
+        let r = whole(respond(&off, failing_push("report-status side-band-64k")).await).await;
+        assert_eq!(r, fast);
+        for a in [&app, &off] {
+            let _ = std::fs::remove_dir_all(&a.gw.cfg.state_dir);
+        }
+    }
+
+    /// The push permit is held until the result is known, also when the response started
+    /// before: a second push is refused meanwhile, and admitted once the first one ended.
+    #[tokio::test]
+    async fn streamed_push_holds_its_permit_until_the_result() {
+        let mut cfg = test_cfg();
+        cfg.state_dir =
+            std::env::temp_dir().join(format!("git-acl-keepalive-permit-{}", std::process::id()));
+        cfg.push_keepalive_secs = 1;
+        cfg.limits.max_concurrent_pushes = 1;
+        cfg.prepare_state_dir().unwrap();
+        let (app, _, _) =
+            gateway_cfg(false, Who::default(), cfg, crate::Telemetry::disabled()).await;
+        check(&app).await.unwrap();
+        assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
+        app.gw
+            .policy
+            .source()
+            .head_delay_ms
+            .store(2000, Ordering::SeqCst);
+        let r = respond(&app, failing_push("report-status side-band-64k")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(app.limits.available_pushes(), 0);
+        let second = respond(&app, failing_push("report-status side-band-64k")).await;
+        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let got = chunks(r, Instant::now()).await;
+        assert!(got.len() >= 2);
+        assert_eq!(app.limits.available_pushes(), 1);
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    /// A client gone after the response started (body dropped): the processing is stopped and
+    /// the permit released, as when a handler was dropped before.
+    #[tokio::test]
+    async fn dropped_stream_stops_the_processing() {
+        let app = keepalive_gateway("dropped", 1).await;
+        app.gw
+            .policy
+            .source()
+            .head_delay_ms
+            .store(30_000, Ordering::SeqCst);
+        let before = app.limits.available_pushes();
+        let r = respond(&app, failing_push("report-status side-band-64k")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(app.limits.available_pushes(), before - 1);
+        drop(r);
+        for _ in 0..50 {
+            if app.limits.available_pushes() == before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(app.limits.available_pushes(), before);
         let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
     }
 
@@ -2778,6 +2958,103 @@ mod tests {
         let requests = took("gateway.request");
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(requests[0] >= Duration::from_millis(200), "{requests:?}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// #85: a push answered with keepalive packets is measured to its last byte. `push.receive`
+    /// ends with the response and `push.run` is recorded from the processing task; an error
+    /// reported in the Git status keeps the outcome of its HTTP status (`error`) on the phase
+    /// and on the request, whose status class stays the real one (`2xx`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streamed_push_telemetry_keeps_its_outcome() {
+        let state = private_state_dir("keepalive-telemetry");
+        let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let telemetry = crate::Telemetry::with_exporters(spans.clone(), metrics.clone());
+        let mut cfg = test_cfg();
+        cfg.state_dir = state.clone();
+        cfg.push_keepalive_secs = 1;
+        cfg.prepare_state_dir().unwrap();
+        let (app, _, _) = gateway_cfg(false, Who::default(), cfg, telemetry).await;
+        check(&app).await.unwrap();
+        assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let router = crate::router(app.clone());
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let http = reqwest::Client::new();
+        let send = |caps: &'static str| {
+            let (parts, body) = failing_push(caps).into_parts();
+            let http = http.clone();
+            let base = base.clone();
+            async move {
+                let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                let r = http
+                    .post(format!("{base}{}", parts.uri))
+                    .headers(parts.headers)
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                let st = r.status();
+                (st, r.bytes().await.unwrap())
+            }
+        };
+        let (st, _) = send("report-status side-band-64k").await;
+        assert_eq!(st, 502);
+        app.gw
+            .policy
+            .source()
+            .head_delay_ms
+            .store(2200, Ordering::SeqCst);
+        let (st, body) = send("report-status side-band-64k").await;
+        assert_eq!(st, 200);
+        assert!(body.starts_with(crate::push::KEEPALIVE));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        app.gw.telemetry.flush();
+        let finished = spans.get_finished_spans().unwrap();
+        let attr = |s: &opentelemetry_sdk::trace::SpanData, k: &str| {
+            s.attributes
+                .iter()
+                .find(|a| a.key.as_str() == k)
+                .map(|a| a.value.to_string())
+        };
+        let pushes: Vec<_> = finished
+            .iter()
+            .filter(|s| {
+                s.name == "gateway.request"
+                    && attr(s, "operation").as_deref() == Some("receive_pack")
+            })
+            .collect();
+        assert_eq!(pushes.len(), 2);
+        let (fast, slow) = (pushes[0], pushes[1]);
+        assert_eq!(attr(fast, "outcome").as_deref(), Some("error"));
+        assert_eq!(attr(fast, "http.status_class").as_deref(), Some("5xx"));
+        assert_eq!(attr(slow, "outcome").as_deref(), Some("error"));
+        assert_eq!(attr(slow, "http.status_class").as_deref(), Some("2xx"));
+        assert_eq!(attr(slow, "stream.end").as_deref(), Some("completed"));
+        let phases =
+            |name: &str, parent: &opentelemetry_sdk::trace::SpanData| -> Vec<(String, Duration)> {
+                finished
+                    .iter()
+                    .filter(|s| s.name == name && s.parent_span_id == parent.span_context.span_id())
+                    .map(|s| {
+                        (
+                            attr(s, "outcome").unwrap_or_default(),
+                            s.end_time.duration_since(s.start_time).unwrap(),
+                        )
+                    })
+                    .collect()
+            };
+        for (req, min) in [(fast, Duration::ZERO), (slow, Duration::from_millis(2200))] {
+            let receive = phases("push.receive", req);
+            assert_eq!(receive.len(), 1, "{receive:?}");
+            assert_eq!(receive[0].0, "error");
+            assert!(receive[0].1 >= min, "{receive:?}");
+            let run = phases("push.run", req);
+            assert_eq!(run.len(), 1, "{run:?}");
+            assert_eq!(run[0].0, "error");
+        }
         let _ = std::fs::remove_dir_all(&state);
     }
 

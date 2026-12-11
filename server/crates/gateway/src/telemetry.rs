@@ -26,7 +26,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime};
@@ -241,7 +241,21 @@ pub enum PhaseOutcome {
     Aborted,
 }
 
+/// No outcome set on a request (see `RequestTrace::outcome`).
+const NO_OUTCOME: u8 = u8::MAX;
+
 impl PhaseOutcome {
+    fn from_u8(v: u8) -> Option<Self> {
+        [
+            PhaseOutcome::Ok,
+            PhaseOutcome::Refused,
+            PhaseOutcome::Error,
+            PhaseOutcome::Aborted,
+        ]
+        .into_iter()
+        .find(|o| *o as u8 == v)
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             PhaseOutcome::Ok => "ok",
@@ -491,6 +505,7 @@ impl Telemetry {
             started,
             started_at: SystemTime::now(),
             bytes_in: AtomicU64::new(0),
+            outcome: AtomicU8::new(NO_OUTCOME),
             finished: AtomicBool::new(false),
         }))
     }
@@ -1169,6 +1184,10 @@ pub struct RequestTrace {
     started: Instant,
     started_at: SystemTime,
     bytes_in: AtomicU64,
+    /// Outcome of a response that completed with a status saying less than the result (a push
+    /// error reported in the Git status after keepalive packets, #85): [`NO_OUTCOME`] or the
+    /// [`PhaseOutcome`] as `u8`.
+    outcome: AtomicU8,
     /// Set once the request has been recorded (by [`Self::finish`] or on drop).
     finished: AtomicBool,
 }
@@ -1244,7 +1263,8 @@ impl RequestTrace {
         // A body that did not reach its end decides the outcome: a broken download is never
         // counted as a success (no extra metric attribute, so no extra series).
         let outcome = match end {
-            StreamEnd::Completed => PhaseOutcome::of_status(status),
+            StreamEnd::Completed => PhaseOutcome::from_u8(self.outcome.load(Ordering::Relaxed))
+                .unwrap_or_else(|| PhaseOutcome::of_status(status)),
             StreamEnd::Dropped => PhaseOutcome::Aborted,
             StreamEnd::Error => PhaseOutcome::Error,
         }
@@ -1377,6 +1397,68 @@ where
     let r = fut.await;
     trace.record_phase(phase, outcome(&r), started, Instant::now());
     r
+}
+
+/// Marker set on a response whose phase is recorded later, by the response body itself
+/// ([`Carried::record`]): [`timed_response`] then records nothing. Removed before the response
+/// leaves the gateway.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deferred;
+
+/// Times `fut` as `phase` of the current request, with the outcome of the response it returns
+/// ([`of_response`]), unless the response carries [`Deferred`].
+pub(crate) async fn timed_response<F>(phase: Phase, fut: F) -> Response<Body>
+where
+    F: Future<Output = Response<Body>>,
+{
+    let trace = CURRENT.try_with(Arc::clone).ok();
+    let started = Instant::now();
+    let mut r = fut.await;
+    let deferred = r.extensions_mut().remove::<Deferred>().is_some();
+    if let (Some(t), false) = (trace, deferred) {
+        t.record_phase(phase, of_response(&r), started, Instant::now());
+    }
+    r
+}
+
+/// The current request's telemetry, carried into work that goes on after the handler returned
+/// (a push answered with keepalive packets, #85). Empty outside a traced request: every method
+/// is then a no-op.
+#[derive(Clone, Default)]
+pub(crate) struct Carried(Option<Arc<RequestTrace>>);
+
+/// Captures the current request's telemetry (see [`Carried`]).
+pub(crate) fn carry() -> Carried {
+    Carried(CURRENT.try_with(Arc::clone).ok())
+}
+
+impl Carried {
+    /// Runs `fut` as part of the carried request: [`timed`], [`add_bytes_in`] and the core
+    /// probes inside it record on that request, wherever `fut` is polled.
+    pub(crate) async fn scope<F: Future>(self, fut: F) -> F::Output {
+        match self.0 {
+            Some(t) => {
+                let observer: Arc<dyn Observer> = t.clone();
+                CURRENT.scope(t, observe::scope(observer, fut)).await
+            }
+            None => fut.await,
+        }
+    }
+
+    /// Records `phase`, started at `started`, ending now.
+    pub(crate) fn record(&self, phase: Phase, outcome: PhaseOutcome, started: Instant) {
+        if let Some(t) = &self.0 {
+            t.record_phase(phase, outcome, started, Instant::now());
+        }
+    }
+
+    /// Outcome of the request if its response completes, instead of the one derived from its
+    /// HTTP status (fixed before the result was known).
+    pub(crate) fn set_outcome(&self, outcome: PhaseOutcome) {
+        if let Some(t) = &self.0 {
+            t.outcome.store(outcome as u8, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Outcome of a step that returns a ready response on failure.

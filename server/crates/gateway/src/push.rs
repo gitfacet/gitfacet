@@ -34,9 +34,13 @@
 //!     unknown", never a refusal.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
 
 use acl::push_policy::{
     check_push, classify_upstream_failure, needs_text, render_refusals, Change, Code, Entry,
@@ -197,9 +201,13 @@ where
     /// `POST git-receive-pack`, admitted by [`App::admit_push`]: with a permit (`permit`), or
     /// without one for Git's pre-flight request, whose body is then capped at 4 bytes and must
     /// be exactly `0000` (a request declaring 4 bytes cannot carry a push).
+    ///
+    /// Once the body is read, a client that negotiated `side-band-64k` gets Git's keepalive
+    /// packet when the processing lasts longer than `GITACL_PUSH_KEEPALIVE_SECS` (#85): the
+    /// response then starts (`200`) and the result follows in the Git status ([`Streamed`]).
     pub(crate) async fn receive(
-        &self,
-        s: &RepoSession,
+        self: &Arc<Self>,
+        session: RepoSession,
         user: &str,
         req: Request<Body>,
         admission: Option<(OwnedSemaphorePermit, String)>,
@@ -207,6 +215,8 @@ where
         let (permit, rate_key) = admission
             .map(|(permit, key)| (Some(permit), Some(key)))
             .unwrap_or((None, None));
+        let received = Instant::now();
+        let s = &session;
         let preflight_only = permit.is_none();
         let app = self;
         let branch_ref = format!("refs/heads/{}", s.tenant.branch);
@@ -276,6 +286,8 @@ where
             },
         )
         .await;
+        // Git starts its keepalive clock once the pushed data is received (`receive.keepAlive`).
+        let body_done = Instant::now();
         match read {
             Ok(()) => {}
             Err(BodyError::TooBig) if !may_write => {
@@ -387,9 +399,51 @@ where
                 return outcome.respond(&[Refusal::with(branch_ref, Code::RateLimit, TOO_MANY)]);
             }
         }
+        let keepalive = if outcome.sideband {
+            app.gw.cfg.push_keepalive()
+        } else {
+            None
+        };
+        let Some(every) = keepalive else {
+            // No keepalive (not negotiated, or disabled): the response is built at the end.
+            return app
+                .process(s, user, &command, work, &pack)
+                .await
+                .response(&outcome);
+        };
+        // The processing runs in its own task, aborted if this response is dropped (client
+        // gone, shutdown deadline): the same cancellation as a handler dropped before (#85).
+        let app = Arc::clone(app);
+        let who = user.to_string();
+        let mut task = PushTask::spawn(telemetry::carry().scope(async move {
+            // Held until the result is known, as when the handler built the whole response.
+            let _permit = permit;
+            let s = session;
+            app.process(&s, &who, &command, work, &pack).await
+        }));
+        tokio::select! {
+            biased;
+            done = &mut task => return done.response(&outcome),
+            _ = tokio::time::sleep_until((body_done + every).into()) => {}
+        }
+        tracing::info!(%user, "push: processing longer than the keepalive interval, response started");
+        Streamed::response(task, every, outcome, received)
+    }
+
+    /// Validation and write ([`App::run_push`]), timed as `push.run`, with its log line; the
+    /// result as a [`Finished`], rendered by the caller as a whole response or after keepalive
+    /// packets.
+    async fn process(
+        &self,
+        s: &RepoSession,
+        user: &str,
+        command: &pktline::RefCommand,
+        work: Work,
+        pack: &PackFile,
+    ) -> Finished {
         let pushed = telemetry::timed(
             Phase::PushRun,
-            app.run_push(s, user, &command, work, &pack),
+            self.run_push(s, user, command, work, pack),
             |r| match r {
                 Ok(Verdict::Accepted { .. }) => PhaseOutcome::Ok,
                 Ok(Verdict::Refused(_)) => PhaseOutcome::Refused,
@@ -403,21 +457,23 @@ where
         match pushed {
             Ok(Verdict::Accepted { head, new, note }) => {
                 tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepted");
-                let notes: Vec<String> = note.iter().map(|n| n.to_string()).collect();
-                outcome.reply(&notes, Ok(()))
+                Finished::Report {
+                    messages: note.iter().map(|n| n.to_string()).collect(),
+                    status: Ok(()),
+                }
             }
             Ok(Verdict::Unknown) => {
                 tracing::warn!(%user, tenant = %s.tenant.id, "push outcome unknown");
-                outcome.reply(&[OUTCOME_UNKNOWN.to_string()], Err(UNKNOWN_REASON))
+                Finished::unknown()
             }
             Ok(Verdict::Refused(r)) => {
                 tracing::info!(%user, "push refused: {}", codes(&r));
-                outcome.respond(&r)
+                Finished::refused(&r)
             }
-            Ok(Verdict::Http(resp)) => resp,
+            Ok(Verdict::Http(resp)) => Finished::http(resp).await,
             Err(e) => {
                 tracing::error!(%user, "push failed: {e:#}");
-                bad_gateway()
+                Finished::http(bad_gateway()).await
             }
         }
     }
@@ -783,12 +839,7 @@ impl Outcome {
     /// Fixed `messages` on band 2 (git prints them after `remote: `), then the same status for
     /// every ref: `ok`, or `ng` with `reason`.
     fn reply(&self, messages: &[String], status: Result<(), &str>) -> Response<Body> {
-        let refs: Vec<(String, Result<(), String>)> = self
-            .refs
-            .iter()
-            .map(|r| (r.clone(), status.map_err(str::to_string)))
-            .collect();
-        let body = pktline::receive_result(self.sideband, self.report, messages, &refs);
+        let body = self.result(messages, status);
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -799,6 +850,238 @@ impl Outcome {
                 .body(Body::from(body))
                 .unwrap(),
         )
+    }
+
+    /// Body of [`Self::reply`].
+    fn result(&self, messages: &[String], status: Result<(), &str>) -> Vec<u8> {
+        let refs: Vec<(String, Result<(), String>)> = self
+            .refs
+            .iter()
+            .map(|r| (r.clone(), status.map_err(str::to_string)))
+            .collect();
+        pktline::receive_result(self.sideband, self.report, messages, &refs)
+    }
+}
+
+/// Git's keepalive packet (`builtin/receive-pack.c`, `copy_to_sideband`): an empty packet on
+/// sideband 1, the data band. It carries no byte of the status report, and git skips it
+/// without printing anything.
+pub(crate) const KEEPALIVE: &[u8] = b"0005\x01";
+/// Message reported in the Git status when an error response cannot be relayed as is (#85).
+const STREAM_ERROR_FALLBACK: &str = "git-acl: Git server unavailable";
+/// Longest error message relayed in the Git status.
+const STREAM_ERROR_MAX: usize = 200;
+
+/// Result of a push processing, before it becomes a response.
+enum Finished {
+    /// Status report: fixed `messages` on band 2, then the same status for every ref.
+    Report {
+        messages: Vec<String>,
+        status: Result<(), &'static str>,
+    },
+    /// Error response decided after the body was read (`502`, `503`, `403`, `500`), body read
+    /// back in memory (always one fixed line from this crate).
+    Http {
+        parts: axum::http::response::Parts,
+        body: axum::body::Bytes,
+    },
+}
+
+impl Finished {
+    fn unknown() -> Self {
+        Finished::Report {
+            messages: vec![OUTCOME_UNKNOWN.to_string()],
+            status: Err(UNKNOWN_REASON),
+        }
+    }
+
+    fn refused(refusals: &[Refusal]) -> Self {
+        Finished::Report {
+            messages: render_refusals(refusals),
+            status: if refusals.is_empty() {
+                Ok(())
+            } else {
+                Err(NG_REASON)
+            },
+        }
+    }
+
+    async fn http(resp: Response<Body>) -> Self {
+        let (parts, body) = resp.into_parts();
+        let body = axum::body::to_bytes(body, 64 << 10)
+            .await
+            .unwrap_or_default();
+        Finished::Http { parts, body }
+    }
+
+    /// The whole response, as before keepalive packets existed.
+    fn response(self, outcome: &Outcome) -> Response<Body> {
+        match self {
+            Finished::Report { messages, status } => outcome.reply(&messages, status),
+            Finished::Http { parts, body } => Response::from_parts(parts, Body::from(body)),
+        }
+    }
+
+    /// The rest of a response already started with status `200` and keepalive packets (only
+    /// with `side-band-64k`), with the outcome of the request and of `push.receive`.
+    ///
+    /// A status report is sent unchanged. An error response cannot keep its HTTP status: its
+    /// fixed message becomes the `ng` reason of every ref (`! [remote rejected] main -> main
+    /// (<message>)`, `git push` exits with 1, as after an HTTP error), or, if the client did
+    /// not ask for a status report, a fatal error on band 3. Never a success.
+    fn streamed(self, outcome: &Outcome) -> (Vec<u8>, PhaseOutcome) {
+        match self {
+            Finished::Report { messages, status } => {
+                (outcome.result(&messages, status), PhaseOutcome::Ok)
+            }
+            Finished::Http { parts, body } => {
+                let msg = relayable(&body);
+                tracing::info!(
+                    status = parts.status.as_u16(),
+                    "push error reported in the Git status (response already started)"
+                );
+                let bytes = if outcome.report {
+                    outcome.result(&[], Err(msg))
+                } else {
+                    let mut out = Vec::new();
+                    pktline::push_data(&mut out, format!("\u{3}{msg}\n").as_bytes());
+                    out
+                };
+                (bytes, PhaseOutcome::of_status(parts.status))
+            }
+        }
+    }
+}
+
+/// The fixed message of an error response, if it is one line of printable ASCII starting with
+/// `git-acl: ` (every error response of this crate); otherwise [`STREAM_ERROR_FALLBACK`].
+/// Nothing else ever reaches the Git status.
+fn relayable(body: &[u8]) -> &str {
+    let text = std::str::from_utf8(body).unwrap_or("");
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    let ok = line.starts_with("git-acl: ")
+        && line.len() <= STREAM_ERROR_MAX
+        && line.bytes().all(|b| (0x20..0x7f).contains(&b));
+    if ok {
+        line
+    } else {
+        STREAM_ERROR_FALLBACK
+    }
+}
+
+/// Push processing in its own task, aborted when this handle is dropped. A task that panicked
+/// gives "push outcome unknown": the write may have been attempted.
+struct PushTask(tokio::task::JoinHandle<Finished>);
+
+impl PushTask {
+    fn spawn<F>(fut: F) -> Self
+    where
+        F: Future<Output = Finished> + Send + 'static,
+    {
+        PushTask(tokio::spawn(fut))
+    }
+}
+
+impl Future for PushTask {
+    type Output = Finished;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Finished> {
+        Pin::new(&mut self.0).poll(cx).map(|r| {
+            r.unwrap_or_else(|_| {
+                tracing::error!("push processing task failed: outcome unknown");
+                Finished::unknown()
+            })
+        })
+    }
+}
+
+impl Drop for PushTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Response of a push whose processing outlasts the keepalive interval (#85): status `200`,
+/// then [`KEEPALIVE`] at once and every `every` until the processing ends, then the result
+/// ([`Finished::streamed`]). The body owns the processing task: if the connection drops (client
+/// gone, end of the shutdown drain), the body is dropped, the task aborted, and `git push` has
+/// already failed on the missing status.
+struct Streamed {
+    task: Option<PushTask>,
+    tick: Pin<Box<tokio::time::Sleep>>,
+    every: Duration,
+    first: bool,
+    outcome: Outcome,
+    trace: telemetry::Carried,
+    received: Instant,
+}
+
+impl Streamed {
+    fn response(
+        task: PushTask,
+        every: Duration,
+        outcome: Outcome,
+        received: Instant,
+    ) -> Response<Body> {
+        let body = Streamed {
+            task: Some(task),
+            tick: Box::pin(tokio::time::sleep(every)),
+            every,
+            first: true,
+            outcome,
+            trace: telemetry::carry(),
+            received,
+        };
+        let mut r = no_store(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_TYPE,
+                    "application/x-git-receive-pack-result",
+                )
+                .body(Body::from_stream(body))
+                .unwrap(),
+        );
+        r.extensions_mut().insert(telemetry::Deferred);
+        r
+    }
+}
+
+impl futures_core::Stream for Streamed {
+    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let Some(task) = this.task.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if let Poll::Ready(done) = Pin::new(task).poll(cx) {
+            this.task = None;
+            let (bytes, outcome) = done.streamed(&this.outcome);
+            this.trace.set_outcome(outcome);
+            this.trace
+                .record(Phase::PushReceive, outcome, this.received);
+            return Poll::Ready(Some(Ok(bytes.into())));
+        }
+        let due = this.first || this.tick.as_mut().poll(cx).is_ready();
+        if due {
+            this.first = false;
+            let next = tokio::time::Instant::now() + this.every;
+            this.tick.as_mut().reset(next);
+            return Poll::Ready(Some(Ok(axum::body::Bytes::from_static(KEEPALIVE))));
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Streamed {
+    fn drop(&mut self) {
+        if self.task.is_some() {
+            // The task is aborted with it (`PushTask`): as a handler dropped before its end.
+            tracing::info!("push response dropped before the result: processing stopped");
+            self.trace
+                .record(Phase::PushReceive, PhaseOutcome::Aborted, self.received);
+        }
     }
 }
 
@@ -1885,6 +2168,523 @@ mod tests {
     const BASE: &str = "1111111111111111111111111111111111111111";
     const TIP: &str = "2222222222222222222222222222222222222222";
     const OTHER: &str = "3333333333333333333333333333333333333333";
+
+    // ---- Keepalive packets during a push (#85).
+
+    fn main_outcome(report: bool) -> Outcome {
+        Outcome {
+            sideband: true,
+            report,
+            refs: vec!["refs/heads/main".into()],
+        }
+    }
+
+    /// Band 1 payload (the status report) and band 2 lines of a sideband response; panics on
+    /// any other band or framing.
+    fn demux(body: &[u8]) -> (Vec<String>, Vec<String>, usize) {
+        let (mut band1, mut band2, mut keepalives) = (Vec::new(), Vec::new(), 0);
+        for p in pktline::parse(body).unwrap() {
+            match p {
+                pktline::Pkt::Data([1]) => keepalives += 1,
+                pktline::Pkt::Data([1, rest @ ..]) => band1.extend_from_slice(rest),
+                pktline::Pkt::Data([2, rest @ ..]) => {
+                    band2.push(String::from_utf8_lossy(rest).trim_end().to_string())
+                }
+                pktline::Pkt::Flush => {}
+                other => panic!("unexpected packet {other:?}"),
+            }
+        }
+        let status = pktline::parse(&band1)
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| match p {
+                pktline::Pkt::Data(d) => Some(String::from_utf8_lossy(d).trim_end().to_string()),
+                _ => None,
+            })
+            .collect();
+        (status, band2, keepalives)
+    }
+
+    /// Body of a streamed response, chunk by chunk with arrival times since `t0`.
+    async fn stream_chunks(r: Response<Body>, t0: Instant) -> Vec<(Duration, Vec<u8>)> {
+        use http_body_util::BodyExt;
+        let mut body = r.into_body();
+        let mut out = Vec::new();
+        while let Some(frame) = body.frame().await {
+            if let Ok(d) = frame.unwrap().into_data() {
+                out.push((t0.elapsed(), d.to_vec()));
+            }
+        }
+        out
+    }
+
+    /// A processing longer than the interval gives keepalive packets at once and then at the
+    /// interval, then the status unchanged: accepted (with its warning), refused, unknown.
+    #[tokio::test]
+    async fn keepalives_pace_a_long_push_then_its_status() {
+        let every = Duration::from_millis(100);
+        let cases = [
+            (
+                Finished::Report {
+                    messages: vec![VIEW_DIFFERS.to_string()],
+                    status: Ok(()),
+                },
+                vec!["unpack ok", "ok refs/heads/main"],
+                vec![VIEW_DIFFERS],
+            ),
+            (
+                Finished::refused(&[Refusal::new("refs/heads/main", Code::FastForward)]),
+                vec!["unpack ok", "ng refs/heads/main denied by git-acl"],
+                vec![],
+            ),
+            (
+                Finished::unknown(),
+                vec!["unpack ok", "ng refs/heads/main push outcome unknown"],
+                vec![OUTCOME_UNKNOWN],
+            ),
+        ];
+        for (done, status, messages) in cases {
+            let expected_whole = done_bytes(&done);
+            let t0 = Instant::now();
+            let task = PushTask::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                done
+            });
+            let r = Streamed::response(task, every, main_outcome(true), t0);
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(
+                r.headers()[header::CONTENT_TYPE],
+                "application/x-git-receive-pack-result"
+            );
+            let got = stream_chunks(r, t0).await;
+            let (last, keepalives) = got.split_last().unwrap();
+            assert!((4..=6).contains(&keepalives.len()), "{got:?}");
+            for (i, (at, data)) in keepalives.iter().enumerate() {
+                assert_eq!(data.as_slice(), KEEPALIVE);
+                let due = every * i as u32;
+                assert!(
+                    *at >= due && *at < due + Duration::from_millis(80),
+                    "{i}: {at:?}"
+                );
+            }
+            // The status is the one a whole response carries, after the keepalives.
+            assert_eq!(last.1, expected_whole);
+            let all: Vec<u8> = got.iter().flat_map(|(_, d)| d.clone()).collect();
+            let (st, band2, n) = demux(&all);
+            assert_eq!(st, status);
+            if let Some(first) = messages.first() {
+                // Refusals render their own lines; the other cases have fixed ones.
+                assert_eq!(band2, vec![first.to_string()]);
+            }
+            assert_eq!(n, keepalives.len());
+        }
+    }
+
+    /// Body of the whole response for `done` (side-band-64k, report-status).
+    fn done_bytes(done: &Finished) -> Vec<u8> {
+        match done {
+            Finished::Report { messages, status } => main_outcome(true).result(messages, *status),
+            Finished::Http { .. } => unreachable!(),
+        }
+    }
+
+    /// Every error response decided after the body was read, once the response has started:
+    /// `ng` with the same fixed message (git prints `! [remote rejected] main -> main (...)` and
+    /// exits with 1), a fatal band-3 error without status report, never `ok`; the request and
+    /// `push.receive` keep the outcome of the HTTP status.
+    #[tokio::test]
+    async fn errors_after_the_start_are_failed_git_statuses() {
+        use crate::proxy::{bad_gateway, unavailable};
+        let errors = [
+            (
+                bad_gateway(),
+                "git-acl: Git server unavailable",
+                PhaseOutcome::Error,
+            ),
+            (
+                unavailable(),
+                "git-acl: access rules unavailable",
+                PhaseOutcome::Error,
+            ),
+            (
+                text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: no access to this repository",
+                ),
+                "git-acl: no access to this repository",
+                PhaseOutcome::Refused,
+            ),
+            (
+                text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git-acl: rules not compilable",
+                ),
+                "git-acl: rules not compilable",
+                PhaseOutcome::Error,
+            ),
+            (
+                text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: view unavailable: contact a super-admin",
+                ),
+                "git-acl: view unavailable: contact a super-admin",
+                PhaseOutcome::Error,
+            ),
+            (
+                text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: non-linear history on main: history cutoff unsafe",
+                ),
+                "git-acl: non-linear history on main: history cutoff unsafe",
+                PhaseOutcome::Error,
+            ),
+            // Anything that is not one fixed line of this crate is never relayed.
+            (
+                text(
+                    StatusCode::BAD_GATEWAY,
+                    "remote: SECRET path rh/direction\nmore",
+                ),
+                STREAM_ERROR_FALLBACK,
+                PhaseOutcome::Error,
+            ),
+            (
+                text(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("git-acl: {}", "x".repeat(300)),
+                ),
+                STREAM_ERROR_FALLBACK,
+                PhaseOutcome::Error,
+            ),
+        ];
+        for (resp, msg, outcome) in errors {
+            let status = resp.status();
+            let done = Finished::http(resp).await;
+            let (bytes, o) = done.streamed(&main_outcome(true));
+            assert_eq!(o, outcome, "{status}");
+            let (st, band2, _) = demux(&bytes);
+            assert_eq!(
+                st,
+                vec!["unpack ok".to_string(), format!("ng refs/heads/main {msg}")]
+            );
+            assert!(band2.is_empty());
+            // Without report-status: a fatal error on band 3, which makes git fail.
+            let done = Finished::http(text(status, msg)).await;
+            let (bytes, _) = done.streamed(&main_outcome(false));
+            let mut expected = Vec::new();
+            pktline::push_data(&mut expected, format!("\u{3}{msg}\n").as_bytes());
+            assert_eq!(bytes, expected);
+        }
+        // A processing task that panicked: the write may have been attempted, outcome unknown.
+        let task = PushTask::spawn(async { panic!("boom") });
+        let (bytes, o) = task.await.streamed(&main_outcome(true));
+        assert_eq!(o, PhaseOutcome::Ok);
+        let (st, band2, _) = demux(&bytes);
+        assert_eq!(st[1], "ng refs/heads/main push outcome unknown");
+        assert_eq!(band2, vec![OUTCOME_UNKNOWN.to_string()]);
+    }
+
+    /// The keepalive packet is the one Git sends: an empty packet on band 1.
+    #[test]
+    fn keepalive_packet_is_gits() {
+        assert_eq!(KEEPALIVE, b"0005\x01");
+        assert_eq!(
+            pktline::parse(KEEPALIVE).unwrap(),
+            vec![pktline::Pkt::Data(&[1])]
+        );
+    }
+
+    /// Dropping the streamed response (client gone, end of the shutdown drain) aborts the
+    /// processing: its future is dropped, and no status was sent.
+    #[tokio::test]
+    async fn dropped_response_aborts_the_processing() {
+        struct Flag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Flag(dropped.clone());
+        let task = PushTask::spawn(async move {
+            let _flag = flag;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Finished::unknown()
+        });
+        let r = Streamed::response(
+            task,
+            Duration::from_millis(50),
+            main_outcome(true),
+            Instant::now(),
+        );
+        let mut body = r.into_body();
+        use http_body_util::BodyExt;
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.as_ref(), KEEPALIVE);
+        drop(body);
+        for _ in 0..50 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    /// A real `git push` over HTTP through a streamed response: the keepalive packets are
+    /// accepted without any output, the result is the one of the status (exit code and lines),
+    /// and a stream cut before the status (shutdown deadline) fails the push.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_git_client_accepts_keepalives() {
+        let dir =
+            std::env::temp_dir().join(format!("git-acl-keepalive-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{args:?}: {o:?}");
+        };
+        git(&["init", "-q", "-b", "main", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let app = axum::Router::new()
+            .route(
+                "/{mode}/r.git/info/refs",
+                axum::routing::get(|| async {
+                    Response::builder()
+                        .header(
+                            header::CONTENT_TYPE,
+                            "application/x-git-receive-pack-advertisement",
+                        )
+                        .body(Body::from(pktline::build_receive_advertisement(
+                            "main", None,
+                        )))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/{mode}/r.git/git-receive-pack",
+                axum::routing::post(
+                    |axum::extract::Path(mode): axum::extract::Path<String>,
+                     body: axum::body::Bytes| async move {
+                        let req = pktline::parse_receive_request(&body).unwrap();
+                        let outcome = Outcome {
+                            sideband: req.has_cap("side-band-64k"),
+                            report: req.has_cap("report-status"),
+                            refs: req.commands.iter().map(|c| c.name.clone()).collect(),
+                        };
+                        let cut_it = mode == "cut";
+                        let task = PushTask::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(1300)).await;
+                            match mode.as_str() {
+                                "ok" => Finished::Report {
+                                    messages: vec![],
+                                    status: Ok(()),
+                                },
+                                "error" => Finished::http(crate::proxy::bad_gateway()).await,
+                                _ => {
+                                    // Never ends: the response is cut below.
+                                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                                    Finished::unknown()
+                                }
+                            }
+                        });
+                        let r = Streamed::response(
+                            task,
+                            Duration::from_millis(200),
+                            outcome,
+                            Instant::now(),
+                        );
+                        if cut_it {
+                            // Stream whose connection is closed after 1 s of keepalives.
+                            let (parts, body) = r.into_parts();
+                            let stream = http_body_util::BodyStream::new(body);
+                            let cut = futures_util_take(stream, Duration::from_secs(1));
+                            return Response::from_parts(parts, Body::from_stream(cut));
+                        }
+                        r
+                    },
+                ),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let push = |mode: &'static str, dir: PathBuf| {
+            tokio::task::spawn_blocking(move || {
+                std::process::Command::new("git")
+                    .args([
+                        "push",
+                        &format!("http://127.0.0.1:{port}/{mode}/r.git"),
+                        "HEAD:refs/heads/main",
+                    ])
+                    .current_dir(&dir)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("HOME", &dir)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .output()
+                    .unwrap()
+            })
+        };
+        let ok = push("ok", dir.clone()).await.unwrap();
+        let err = String::from_utf8_lossy(&ok.stderr).to_string();
+        assert!(ok.status.success(), "{err}");
+        // Only git's own summary: no `remote:` line, no protocol complaint.
+        assert!(
+            !err.contains("remote:") && !err.contains("error") && !err.contains("fatal"),
+            "{err}"
+        );
+        assert!(err.contains("HEAD -> main"), "{err}");
+        let failed = push("error", dir.clone()).await.unwrap();
+        let err = String::from_utf8_lossy(&failed.stderr).to_string();
+        assert_eq!(failed.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("! [remote rejected] HEAD -> main (git-acl: Git server unavailable)"),
+            "{err}"
+        );
+        let cut = push("cut", dir.clone()).await.unwrap();
+        let err = String::from_utf8_lossy(&cut.stderr).to_string();
+        // Same failure as a connection cut during a push without keepalive.
+        assert_eq!(cut.status.code(), Some(1), "{err}");
+        assert!(err.contains("unexpected disconnect"), "{err}");
+        assert!(!err.contains("HEAD -> main"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shutdown (#84, #85): during the drain, a push in progress keeps receiving keepalive
+    /// packets; at the drain deadline the process ends (here, its runtime is dropped, as when
+    /// `main` returns) and the response is cut without any status: the client never reads a
+    /// success.
+    #[test]
+    fn shutdown_drain_keeps_sending_keepalives_then_cuts() {
+        let (port_tx, port_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let app = axum::Router::new().route(
+                    "/push",
+                    axum::routing::post(|| async {
+                        let task = PushTask::spawn(async {
+                            tokio::time::sleep(Duration::from_secs(3600)).await;
+                            Finished::Report {
+                                messages: vec![],
+                                status: Ok(()),
+                            }
+                        });
+                        Streamed::response(
+                            task,
+                            Duration::from_millis(100),
+                            main_outcome(true),
+                            Instant::now(),
+                        )
+                    }),
+                );
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                port_tx.send(l.local_addr().unwrap().port()).unwrap();
+                let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+                let server = axum::serve(l, app).with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                    let _ = stopping.send(());
+                });
+                crate::drain_bounded(
+                    std::future::IntoFuture::into_future(server),
+                    stopped,
+                    Duration::from_millis(800),
+                )
+                .await
+                .unwrap();
+            });
+            // `main` returns: the runtime and every connection task end with the process.
+            drop(rt);
+        });
+        let port = port_rx.recv().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let mut r = reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{port}/push"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            let first = r.chunk().await.unwrap().unwrap();
+            assert_eq!(first.as_ref(), KEEPALIVE);
+            let signal = Instant::now();
+            stop_tx.send(()).unwrap();
+            let (mut during, mut body) = (0, Vec::new());
+            let end = loop {
+                match r.chunk().await {
+                    Ok(Some(c)) => {
+                        if signal.elapsed() < Duration::from_millis(750) {
+                            during += 1;
+                        }
+                        body.extend_from_slice(&c);
+                    }
+                    Ok(None) => break "complete",
+                    Err(_) => break "cut",
+                }
+            };
+            let cut_after = signal.elapsed();
+            assert_eq!(end, "cut", "the response must not end normally");
+            assert!(during >= 5, "{during} keepalives during the drain");
+            assert!(cut_after >= Duration::from_millis(800), "{cut_after:?}");
+            assert!(cut_after < Duration::from_secs(5), "{cut_after:?}");
+            // Nothing but keepalive packets: no status, so no success.
+            assert!(
+                body.chunks(KEEPALIVE.len()).all(|c| c == KEEPALIVE),
+                "{body:?}"
+            );
+        });
+        server.join().unwrap();
+    }
+
+    /// The frames of `body` for `after`, then an error that makes the server close the
+    /// connection without ending the response (what a process exit does to a stream).
+    fn futures_util_take(
+        body: http_body_util::BodyStream<Body>,
+        after: Duration,
+    ) -> impl futures_core::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+        struct Take {
+            body: http_body_util::BodyStream<Body>,
+            deadline: Pin<Box<tokio::time::Sleep>>,
+        }
+        impl futures_core::Stream for Take {
+            type Item = Result<axum::body::Bytes, std::io::Error>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                if self.deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(Err(std::io::Error::other("cut"))));
+                }
+                match Pin::new(&mut self.body).poll_next(cx) {
+                    Poll::Ready(Some(Ok(f))) => {
+                        Poll::Ready(Some(Ok(f.into_data().unwrap_or_default())))
+                    }
+                    Poll::Ready(Some(Err(_))) | Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+        Take {
+            body,
+            deadline: Box::pin(tokio::time::sleep(after)),
+        }
+    }
 
     /// #83, final decision table: write ok / failed (with or without an explicit upstream
     /// answer) × G = C, G below C, G = H, G past H without C, G not related (unreadable, older
