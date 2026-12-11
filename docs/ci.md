@@ -80,7 +80,9 @@ What would compete for the CPU goes through a **compute queue** (`compute <prior
 built once per run and reused: the gateway and CLI binaries, the distributable image
 (`git-acl-dist:ci`, used by `dist-checks`, `e2e-security`, `e2e-load`, `image-scan`, `sbom`),
 the export image. Docker images use BuildKit's layer cache in the GitHub Actions cache, so an
-unchanged Rust build inside an image is not compiled again.
+unchanged Rust build inside an image is not compiled again. Both Dockerfiles compile the Rust
+dependencies in their own layer (cargo-chef, keyed on the Cargo manifests and lock file), so a
+change to `server/` sources recompiles only the workspace crates, not the dependencies.
 
 Isolation between suites that run together:
 
