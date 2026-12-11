@@ -16,9 +16,9 @@ that passed.
 
 | task | what it checks |
 |---|---|
-| `server-rust` | `server/`: fmt, clippy, tests, cargo-audit, cargo-deny, Trivy secret scan |
-| `cli-rust` | `cli/`: fmt, clippy, tests, cargo-audit, cargo-deny |
-| `rust-deps` | dependency policy of both crates (`deny.toml`) |
+| `server-rust` | `server/`: fmt, clippy, tests |
+| `cli-rust` | `cli/`: fmt, tests (no clippy, as before) |
+| `rust-deps` | `server/` and `cli/` dependencies: cargo-audit, cargo-deny (`deny.toml`) |
 | `e2e-phase0` | josh filter feasibility suite (`tests/phase0`) |
 | `e2e-core` | gateway end-to-end suite, permissions and data scenarios (`tests/e2e/run-core.sh`) |
 | `e2e-oidc` | OIDC login suite (`tests/e2e`) |
@@ -26,7 +26,7 @@ that passed.
 | `dist-checks` | distributable image: packaging, startup, `verify-dist-and-workflows.sh` image part |
 | `e2e-security` | attack suite against the distributable image (`tests/e2e/run-security.sh`) |
 | `e2e-load` | quick load profile with its thresholds (`tests/e2e/run-load.sh`) |
-| `image-scan` | Trivy scan of the distributable image (fails on fixable HIGH/CRITICAL) |
+| `image-scan` | Trivy scan of the distributable image: fixable HIGH/CRITICAL vulnerabilities, secrets in its layers (the only secret scan of this workflow, as before) |
 | `public-export` | open-source export: assembly, Rust checks of the export, image smoke test |
 | `public-sync` | public repository synchronisation scripts (stubbed GitHub) |
 | `workflow-lint` | Trivy config, actionlint, zizmor, workflow invariants, task graph test |
