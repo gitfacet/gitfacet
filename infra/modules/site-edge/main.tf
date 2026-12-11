@@ -1,4 +1,4 @@
-# Cloudflare edge of the landing page: zone-wide TLS settings and the 301 redirect from
+# Cloudflare edge of the unified public web domain: zone-wide TLS settings and the 301 redirect from
 # www.<canonical_host> to https://<canonical_host>, path and query string kept. The www name
 # itself is a proxied placeholder record (AAAA 100::) declared with the other DNS records:
 # without it, no request for www reaches the redirect rule.

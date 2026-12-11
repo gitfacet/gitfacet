@@ -7,7 +7,7 @@
 #      staging.gitfacet.com URLs, private) and adds redirect_url;
 #   2. opens a local page (127.0.0.1:8765) that posts the manifest to GitHub;
 #   3. after clicking "Create GitHub App", verifies `state` and exchanges the code;
-#   4. writes the five values into the GitHub environment secrets without printing them.
+#   4. writes the six values into the GitHub environment secrets without printing them.
 # --dry-run: prints the manifest that would be submitted and exits.
 #
 # Requires: jq, python3; outside --dry-run, `gh` authenticated with permission to write
@@ -117,6 +117,7 @@ set_secret() { # <name> <jq filter>
   jq -r "$2" <<<"$conversion" | gh secret set "$1" --env "$env_name" --repo "$repo"
 }
 set_secret GITHUB_APP_ID '.id | tostring'
+set_secret GITHUB_APP_SLUG '.slug'
 set_secret GITHUB_APP_PRIVATE_KEY '.pem'
 set_secret GITHUB_APP_WEBHOOK_SECRET '.webhook_secret'
 set_secret GITHUB_APP_CLIENT_ID '.client_id'

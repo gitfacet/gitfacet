@@ -37,4 +37,4 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | Push | Specified (ADR-002); every push answers 403 today |
 | Private image and Railway | Specified (ADR-004); `dist/` and continuous integration in progress |
 | Pluggable modules | Specified (ADR-003); code moves in pass 2 |
-| Web interface | Open (issue #11) |
+| Web interface | In place in `web/`, serving the public site and SaaS control plane on Railway |

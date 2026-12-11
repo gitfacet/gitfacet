@@ -43,14 +43,16 @@ module "railway" {
     NEXT_PUBLIC_CLERK_SIGN_UP_URL     = "/sign-up"
     CLERK_GIT_JWT_TEMPLATE            = "git-acl-staging"
     GITACL_PUBLIC_URL                 = "https://${var.gateway_domain}"
+    APP_URL                           = "https://${var.web_domain}"
+    GITHUB_APP_SLUG                   = var.github_app.slug
   }
   web_secret_variables = {
-    CLERK_SECRET_KEY          = var.clerk_secret_key
-    GITHUB_APP_ID             = var.github_app.id
-    GITHUB_APP_PRIVATE_KEY    = var.github_app.private_key
-    GITHUB_APP_WEBHOOK_SECRET = var.github_app.webhook_secret
-    GITHUB_APP_CLIENT_ID      = var.github_app.client_id
-    GITHUB_APP_CLIENT_SECRET  = var.github_app.client_secret
+    CLERK_SECRET_KEY         = var.clerk_secret_key
+    GITHUB_APP_ID            = var.github_app.id
+    GITHUB_APP_PRIVATE_KEY   = var.github_app.private_key
+    GITHUB_WEBHOOK_SECRET    = var.github_app.webhook_secret
+    GITHUB_APP_CLIENT_ID     = var.github_app.client_id
+    GITHUB_APP_CLIENT_SECRET = var.github_app.client_secret
   }
 }
 
@@ -58,7 +60,7 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  records = module.railway.dns_records
+  records = merge(module.railway.dns_records, var.clerk_dns_records)
 }
 
 # Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy

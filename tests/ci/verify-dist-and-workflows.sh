@@ -142,7 +142,7 @@ for s in ci_steps:
         assert (s.get("with") or {}).get("persist-credentials") is False, "ci.yml:ci persist-credentials"
 for needle in (
     "cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor",
-    "run-security.sh", "site/scripts/ci.sh", "trivy image --exit-code 1", "--scanners secret",
+    "run-security.sh", "trivy image --exit-code 1", "--scanners secret",
     "cyclonedx", "SECURITY_IMAGE=git-acl-dist:ci", "ENDURANCE_IMAGE=git-acl-dist:ci",
     "verify-public-export.sh",
 ):

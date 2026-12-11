@@ -1,5 +1,5 @@
 # Minimal root for the dry run (infra/tests/dry-run.sh): local state, cloudflare provider
-# pointed at the fake Cloudflare of mock-apis.py, calls the real dns and site-edge modules.
+# pointed at the fake Cloudflare of mock-apis.py, calls the real dns and public-domain edge modules.
 terraform {
   required_version = ">= 1.11"
   required_providers {
@@ -42,7 +42,7 @@ variable "records" {
 }
 
 variable "manage_edge" {
-  description = "Also apply the site-edge module (www redirect ruleset and zone settings)."
+  description = "Also apply the public-domain edge module (www redirect ruleset and zone settings)."
   type        = bool
   default     = false
 }

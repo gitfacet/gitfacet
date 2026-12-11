@@ -8,6 +8,11 @@ resource "random_password" "internal_api_secret" {
   special = false
 }
 
+resource "random_password" "github_state_secret" {
+  length  = 64
+  special = false
+}
+
 resource "railway_database" "postgres" {
   environment_id = var.environment_id
   name           = "postgres"
@@ -26,7 +31,7 @@ resource "railway_service" "web" {
   source         = { image = { image = var.web_image } }
   deploy = {
     registry_credentials       = { username = var.ghcr_pull_username, password = var.ghcr_pull_token }
-    healthcheck_path           = "/sign-in"
+    healthcheck_path           = "/api/health"
     healthcheck_timeout        = 120
     restart_policy_type        = "ON_FAILURE"
     restart_policy_max_retries = 10
@@ -37,6 +42,7 @@ resource "railway_service" "web" {
   variables = merge(var.web_variables, { PORT = "3000", HOSTNAME = "::" })
   secret_variables = merge(var.web_secret_variables, {
     INTERNAL_API_SECRET = random_password.internal_api_secret.result
+    GITHUB_STATE_SECRET = random_password.github_state_secret.result
   })
   secret_variables_version = var.secrets_version
   variable_references = {

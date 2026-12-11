@@ -58,9 +58,9 @@ variable "oidc_issuer" {
 }
 
 variable "web_domain" {
-  description = "Web application domain (web/). app.gitfacet.com; the landing page site/ is on the gitfacet.com apex (infra/envs/site)."
+  description = "Canonical public domain for the unified Next.js web application (web/)."
   type        = string
-  default     = "app.gitfacet.com"
+  default     = "gitfacet.com"
 }
 
 variable "gateway_domain" {
@@ -124,9 +124,10 @@ variable "clerk_publishable_key" {
 }
 
 variable "github_app" {
-  description = "Environment GitHub App: the five secrets written by infra/github-app/create-app.sh."
+  description = "Environment GitHub App values written by infra/github-app/create-app.sh."
   type = object({
     id             = string
+    slug           = string
     private_key    = string
     webhook_secret = string
     client_id      = string
