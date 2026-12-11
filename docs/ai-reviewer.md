@@ -41,8 +41,15 @@ reviewer is reviewed by its own version.
    finding whose path and title match an unresolved thread of the reviewer is not reposted; the
    summary lists it under "Still open in earlier inline threads, not reposted:".
 
-`@mentions` are neutralized, HTML comments and forged markers removed, and anything that looks
-like a key, token or account identifier is replaced by `[redacted]` in logs and published text.
+`@mentions` are neutralized and HTML comments and forged markers removed. OpenRouter keys
+(`sk-…`), bearer tokens and GitHub tokens (`ghp_…`, `ghs_…`, `github_pat_…`) are replaced by
+`[redacted]` in logs and published text; nothing else is masked, so code such as `org_id` reaches
+the model and the review intact. OpenRouter's own error text is never copied: causes use fixed
+wording with the HTTP status.
+
+A regular expression given to `search` runs in a child process stopped after 8 seconds; a
+pattern that backtracks without end (`(a|aa)+$`) comes back to the model as a tool error. Line
+numbers split on `\n` only, as Git and GitHub do.
 
 ## Result of the check
 
@@ -50,15 +57,23 @@ like a key, token or account identifier is replaced by `[redacted]` in logs and 
 |---|---|---|
 | Complete review, with or without findings | green | summary + review |
 | Review incomplete: model or provider down, rate limit, credit exhausted (402), key rejected (401), time limit, output still invalid after two corrections, anchor refused by GitHub (422), or the model reports incomplete coverage | red, last step only | summary + review "⚠️ Review incomplete — human review required" with the cause |
-| Publication impossible (GitHub API error) | red, last step only | nothing or partial |
+| Review impossible to post after three tries (GitHub API error) | red, last step only | summary rewritten as "⚠️ Review incomplete — human review required" with the cause, no review |
 | `OPENROUTER_API_KEY` secret missing for a human's pull request | red, last step only | nothing |
 | Bot pull request without secrets (Dependabot) | green, warning | nothing |
-| Head already has a complete review (reopened, ready for review), first attempt | green, notice | nothing new |
+| Head already has a complete review (pull request reopened), first attempt | green, notice | nothing new |
 | Re-run of the job (`run_attempt` > 1) | as above | new review, even for a reviewed head |
 | Pull request superseded by a newer commit | green, notice (usually cancelled first) | nothing |
 
 The error message of the last step always says that the failure comes from the AI reviewer, not
-from the tests. 401 and 402 are not retried; 408, 429 and 5xx are, honouring `Retry-After`.
+from the tests. OpenRouter: 401 and 402 are not retried; 408, 429 and every 5xx are, honouring
+`Retry-After`. GitHub: every call, reads and writes, is tried up to three times with a growing wait
+on network errors, 5xx and rate limits (429, or 403 with rate-limit headers). Posting a comment or
+a review is not idempotent: before each new try the script checks whether the previous one was in
+fact accepted, and never posts twice.
+
+Triggers are those of `ci.yml`: a pull request opened, reopened or given a new commit, drafts
+included. Marking a draft ready for review does not start a run, since every commit of the draft
+was already reviewed.
 
 Formats, as in Themis' deep review:
 
@@ -150,10 +165,16 @@ up to the time limit (10 minutes, $0.06 on a GitHub-hosted runner).
 - Mitigations: forks are disabled on this repository, so only collaborators reach the secret;
   the key is dedicated and capped; the token cannot push code (`contents: read`); the reviewer
   only posts `COMMENT` reviews, never approvals.
-- Within the job, the key is limited to the start step and the model process (passed on standard
-  input, never in that process's environment); the GitHub token goes to the start step (reads)
-  and the publish step. `tests/ci/verify-dist-and-workflows.sh` checks that the key appears in
-  the start step only.
+- The key is limited to the start step and the model process (passed on standard input, never
+  in that process's environment); `tests/ci/verify-dist-and-workflows.sh` checks that it appears
+  in the start step only.
+- The `pull-requests: write` permission is set on the whole `ci` job: every step and every
+  third-party action of the job receives a token that can comment on and review pull requests,
+  including on `push` and manual runs where the reviewer does not run. Only the start and publish
+  steps use it on purpose.
+- The repository setting "Allow GitHub Actions to create and approve pull requests" is off
+  (`can_approve_pull_request_reviews: false`), so even code that misuses the token cannot approve
+  a pull request.
 - The model reads untrusted text. Its tools cannot write or execute anything, and its output is
   validated and neutralized before publication. A prompt injection can at worst produce a
   misleading review.
@@ -176,6 +197,15 @@ differences:
   without cancelling.
 - A bot pull request without secrets is skipped green with a warning; Themis turns it red.
 - An anchor refused by GitHub makes the review incomplete; Themis relaunches the model once.
+- No run when a draft is marked ready for review (`ready_for_review`): `ci.yml` does not listen
+  to it, and adding it would rerun the whole CI for commits whose review is already published.
+
+## Known limitations
+
+- Links, raw HTML and `#123` references written by the model are published as is; only
+  `@mentions`, HTML comments and markers are neutralized.
+- A rare race: if a commit is pushed between the summary comment update and the review post, the
+  summary may briefly describe the older head; the next run rewrites it.
 
 ## Runner cost comparison
 

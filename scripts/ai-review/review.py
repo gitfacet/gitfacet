@@ -108,19 +108,18 @@ class Budget:
         return cls(**values)
 
 
+# Only credential shapes that never occur in ordinary code: repository text and review text pass
+# through unchanged. Provider error bodies are never copied (see explain_status).
 _REDACTIONS = (
     (re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_\-]{20,}"), "[redacted]"),
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9_.\-]{12,}"), "Bearer [redacted]"),
-    (re.compile(r"(?i)\b(authorization|api[_-]?key|[a-z]*_?token)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9_.\-]{16,}"), r"\1: [redacted]"),
-    (re.compile(r"(?i)[\"']?\b(user_id|org_id|userId)\b[\"']?\s*[:=]\s*[\"']?[^\s\"',}]+[\"']?"), r"\1: [redacted]"),
-    # Account identifiers such as user_2abc...: at least 20 characters mixing letters and digits.
-    (re.compile(r"\b(user|org)_(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,}\b"), "[redacted]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "[redacted]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "[redacted]"),
 )
 
 
 def redact(text: str) -> str:
-    """Remove credentials and account identifiers from text that may be logged or published."""
+    """Remove OpenRouter keys, bearer tokens and GitHub tokens from text that may be logged or published."""
 
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
@@ -362,6 +361,7 @@ class Workspace:
     MAX_FILE_BYTES = 2_000_000
     MAX_SCAN_BYTES = 60_000_000
     READ_LINES = 400
+    SEARCH_SECONDS = 8
 
     def __init__(self, root: Path):
         self.root = root.resolve(strict=True)
@@ -441,7 +441,7 @@ class Workspace:
             raise ToolError(f"{path}: {size} bytes, too large to read")
         if self._is_binary(target):
             raise ToolError(f"{path}: binary file")
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = git_lines(target.read_text(encoding="utf-8", errors="replace"))
         start = max(1, int(start_line or 1))
         end = int(end_line) if end_line else start + self.READ_LINES - 1
         end = min(end, start + self.READ_LINES - 1, len(lines))
@@ -470,7 +470,7 @@ class Workspace:
             raise ToolError(f"invalid regular expression: {exc}") from None
         target = self.resolve(path)
         candidates = [target] if target.is_file() else self._walk(target)
-        hits: list[str] = []
+        files: list[tuple[str, str]] = []
         scanned = 0
         truncated = False
         for file in candidates:
@@ -486,19 +486,68 @@ class Workspace:
             if scanned > self.MAX_SCAN_BYTES:
                 truncated = True
                 break
-            text = file.read_text(encoding="utf-8", errors="replace")
-            for number, line in enumerate(text.splitlines(), 1):
-                if compiled.search(line[:2000]):
-                    hits.append(f"{rel}:{number}: {line.strip()[:240]}")
-                    if len(hits) >= max_results:
-                        truncated = True
-                        break
-            if len(hits) >= max_results:
-                break
+            files.append((rel, str(file)))
+        if regex:
+            # A model-written regular expression can backtrack for minutes (`(a|aa)+$`), and Python
+            # cannot interrupt a match: run it in a child process that is killed at the time limit.
+            request = {"pattern": pattern, "flags": flags, "files": files, "max_results": max_results}
+            try:
+                done = subprocess.run(
+                    [sys.executable, "-I", str(Path(__file__).resolve()), MATCH_COMMAND],
+                    input=json.dumps(request), capture_output=True, text=True,
+                    timeout=self.SEARCH_SECONDS, env=child_environment(os.environ),
+                )
+                found = json.loads(done.stdout)
+                hits, more = list(found["hits"]), bool(found["truncated"])
+            except subprocess.TimeoutExpired:
+                raise ToolError(
+                    f"the regular expression did not finish within {self.SEARCH_SECONDS} seconds; simplify it "
+                    "(avoid nested or overlapping repetition such as (a|aa)+) or search for a literal string"
+                ) from None
+            except (OSError, ValueError, KeyError, TypeError):
+                raise ToolError("the regular expression search failed; try a simpler pattern") from None
+        else:
+            hits, more = match_files(re.compile(re.escape(pattern), flags), files, max_results)
         if not hits:
             return "No matches."
-        note = "\n[More matches exist; narrow the path, glob or pattern]" if truncated else ""
+        note = "\n[More matches exist; narrow the path, glob or pattern]" if truncated or more else ""
         return "\n".join(hits) + note
+
+
+MATCH_COMMAND = "_match"
+
+
+def git_lines(text: str) -> list[str]:
+    """Split like Git: on "\\n" only (not form feed, vertical tab or U+2028), so line numbers match
+    the diff and GitHub. A trailing carriage return is dropped from each line."""
+
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def match_files(compiled: re.Pattern[str], files: list[tuple[str, str]], max_results: int) -> tuple[list[str], bool]:
+    hits: list[str] = []
+    for rel, file in files:
+        text = Path(file).read_text(encoding="utf-8", errors="replace")
+        for number, line in enumerate(git_lines(text), 1):
+            if compiled.search(line[:2000]):
+                hits.append(f"{rel}:{number}: {line.strip()[:240]}")
+                if len(hits) >= max_results:
+                    return hits, True
+    return hits, False
+
+
+def match_main() -> int:
+    """Child process of Workspace.search for regular expressions: request on stdin, hits on stdout."""
+
+    request = json.loads(sys.stdin.read())
+    compiled = re.compile(request["pattern"], int(request["flags"]))
+    files = [(str(rel), str(path)) for rel, path in request["files"]]
+    hits, more = match_files(compiled, files, int(request["max_results"]))
+    sys.stdout.write(json.dumps({"hits": hits, "truncated": more}))
+    return 0
 
 
 # --------------------------------------------------------------------------------------------
@@ -714,30 +763,32 @@ class Usage:
             self.cost_known = False
 
 
-RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+def is_retryable(status: Any) -> bool:
+    """408, 429 and every 5xx (including Cloudflare's 52x) are transient; anything else is final."""
+
+    return isinstance(status, int) and (status in (408, 429) or 500 <= status <= 599)
 
 
-def explain_status(status: int, message: str) -> str:
-    """A publishable cause: fixed wording plus at most 200 redacted characters of the provider message."""
+def explain_status(status: int) -> str:
+    """A publishable cause in fixed wording. The provider's own error text is never copied: it can
+    carry account identifiers."""
 
-    message = " ".join(redact(message).split())[:200]
-    detail = f": {message}" if message else ""
     if status == 401:
-        return "OpenRouter rejected the key (HTTP 401); check the OPENROUTER_API_KEY secret" + detail
+        return "OpenRouter rejected the key (HTTP 401); check the OPENROUTER_API_KEY secret"
     if status == 402:
-        return "OpenRouter credit exhausted for this key or account (HTTP 402)" + detail
+        return "OpenRouter credit exhausted for this key or account (HTTP 402)"
     if status == 403:
-        return "OpenRouter refused the request (HTTP 403: key limit, guardrail or moderation)" + detail
+        return "OpenRouter refused the request (HTTP 403: key limit, guardrail or moderation)"
     if status in (404, 503):
         return (
             f"no OpenRouter provider accepts this request (HTTP {status}): only zero-data-retention providers "
-            "that do not collect data and support every request parameter are allowed" + detail
+            "that do not collect data and support every request parameter are allowed"
         )
     if status == 429:
-        return "OpenRouter rate limit (HTTP 429)" + detail
+        return "OpenRouter rate limit (HTTP 429)"
     if status == 400:
-        return "OpenRouter rejected the request as invalid (HTTP 400)" + detail
-    return f"OpenRouter request failed (HTTP {status})" + detail
+        return "OpenRouter rejected the request as invalid (HTTP 400)"
+    return f"OpenRouter request failed (HTTP {status})"
 
 
 class OpenRouterClient:
@@ -803,12 +854,6 @@ class OpenRouterClient:
             with exc:
                 return exc.code, dict(exc.headers.items()) if exc.headers else {}, exc.read()
 
-    @staticmethod
-    def _error_message(data: Any) -> str:
-        if isinstance(data, dict) and isinstance(data.get("error"), dict):
-            return str(data["error"].get("message") or "")
-        return ""
-
     def complete(self, messages: list[dict[str, Any]], tool_choice: Any, deadline: float) -> dict[str, Any]:
         """One chat completion. Retries 408/429/5xx and network errors; 401/402 and other refusals are final."""
 
@@ -842,17 +887,16 @@ class OpenRouterClient:
                         error = choice.get("error") or error
                         self.usage.add(data.get("usage"))
                     code = error.get("code") if isinstance(error, dict) else None
-                    message = self._error_message({"error": error}) if isinstance(error, dict) else ""
-                    if isinstance(code, int) and code not in RETRYABLE_STATUS and code != 200:
-                        raise ReviewFailure(explain_status(code, message))
-                    last = "provider error inside a 200 response" + (f": {' '.join(redact(message).split())[:200]}" if message else "")
+                    if isinstance(code, int) and code != 200 and not is_retryable(code):
+                        raise ReviewFailure(explain_status(code))
+                    last = "provider error inside a 200 response" + (f" (code {code})" if isinstance(code, int) else "")
                 elif status == 200:
                     last = "OpenRouter returned a body that is not a JSON object"
-                elif status in RETRYABLE_STATUS:
-                    last = explain_status(status, self._error_message(data))
+                elif is_retryable(status):
+                    last = explain_status(status)
                     retry_after = _retry_after(headers)
                 else:
-                    raise ReviewFailure(explain_status(status, self._error_message(data)))
+                    raise ReviewFailure(explain_status(status))
             if attempt == self.attempts:
                 break
             delay = retry_after if retry_after is not None else min(60.0, self.backoff_base ** attempt)
@@ -1276,11 +1320,11 @@ def materialize_tree(repo: Path, commit: str, dest: Path) -> dict[str, int]:
 
 
 class GitHub:
-    def __init__(self, token: str, api_url: str, graphql_url: str, sleep: Callable[[float], None] = time.sleep):
+    def __init__(self, token: str, api_url: str, graphql_url: str, sleep: Callable[[float], None] | None = None):
         self.token = token
         self.api_url = api_url.rstrip("/")
         self.graphql_url = graphql_url
-        self.sleep = sleep
+        self.sleep = sleep or (lambda seconds: time.sleep(seconds))
 
     @classmethod
     def from_env(cls) -> "GitHub | None":
@@ -1293,13 +1337,45 @@ class GitHub:
             os.environ.get("GITHUB_GRAPHQL_URL", "https://api.github.com/graphql"),
         )
 
-    def request(self, method: str, url: str, body: Any = None, attempts: int = 3) -> tuple[int, Any]:
-        """One API call. Reads are retried on 5xx and network errors; writes are never retried here."""
+    @staticmethod
+    def _transient(status: int, headers: dict[str, str]) -> bool:
+        """Network error, 5xx, or a primary or secondary rate limit (429, or 403 with rate headers)."""
+
+        if status == 0 or 500 <= status <= 599 or status == 429:
+            return True
+        return status == 403 and (headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers)
+
+    @staticmethod
+    def _delay(attempt: int, headers: dict[str, str]) -> float:
+        try:
+            if "retry-after" in headers:
+                return max(1.0, min(60.0, float(headers["retry-after"])))
+            if headers.get("x-ratelimit-remaining") == "0" and "x-ratelimit-reset" in headers:
+                return max(1.0, min(60.0, float(headers["x-ratelimit-reset"]) - time.time()))
+        except ValueError:
+            pass
+        return 2.0 ** attempt
+
+    def request(
+        self, method: str, url: str, body: Any = None, attempts: int = 3,
+        already_done: Callable[[], Any] | None = None,
+    ) -> tuple[int, Any]:
+        """One API call, tried up to `attempts` times on network errors, 5xx and rate limits, with a
+        growing wait. A write that is not idempotent passes `already_done`, called before each new
+        try: when it returns a value, the earlier try was in fact accepted and that value is
+        returned with status 200 instead of writing twice."""
 
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        tries = attempts if method == "GET" or url == self.graphql_url else 1
         status, raw = 0, b""
-        for attempt in range(1, tries + 1):
+        for attempt in range(1, attempts + 1):
+            if attempt > 1 and already_done is not None:
+                try:
+                    done = already_done()
+                except ReviewFailure:
+                    done = None
+                if done is not None:
+                    return 200, done
+            headers: dict[str, str] = {}
             request = urllib.request.Request(
                 url if url.startswith("http") else self.api_url + url,
                 data=data,
@@ -1318,12 +1394,15 @@ class GitHub:
             except urllib.error.HTTPError as exc:
                 with exc:
                     raw, status = exc.read(), exc.code
+                    headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
                 raw, status = b"", 0
-            if status and status < 500:
+            if not self._transient(status, headers):
                 break
-            if attempt < tries:
-                self.sleep(5)
+            if attempt < attempts:
+                delay = self._delay(attempt, headers)
+                print(f"GitHub {method} attempt {attempt} failed (HTTP {status or 'network error'}); retrying in {delay:.0f}s", flush=True)
+                self.sleep(delay)
         try:
             return status, json.loads(raw.decode("utf-8")) if raw else None
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1389,20 +1468,46 @@ def is_bot(login: str) -> bool:
     return login in BOT_LOGINS
 
 
+def reviews_for_head(gh: GitHub, repo: str, number: int, head: str) -> list[dict[str, Any]]:
+    """The reviews this reviewer published for `head`, oldest first."""
+
+    marker = f"<!-- {MARKER_PREFIX}{head} -->"
+    return [
+        item for item in gh.paginate(f"/repos/{repo}/pulls/{number}/reviews")
+        if is_bot((item.get("user") or {}).get("login") or "")
+        and item.get("commit_id") == head
+        and marker in (item.get("body") or "")
+        and (item.get("body") or "").startswith(HEADING + "\n")
+    ]
+
+
 def existing_review(gh: GitHub, repo: str, number: int, head: str) -> dict[str, Any] | None:
     """The latest review this reviewer already published for `head`, if any."""
 
-    marker = f"<!-- {MARKER_PREFIX}{head} -->"
-    found = None
-    for item in gh.paginate(f"/repos/{repo}/pulls/{number}/reviews"):
-        if (
-            is_bot((item.get("user") or {}).get("login") or "")
-            and item.get("commit_id") == head
-            and marker in (item.get("body") or "")
-            and (item.get("body") or "").startswith(HEADING + "\n")
-        ):
-            found = item
-    return found
+    found = reviews_for_head(gh, repo, number, head)
+    return found[-1] if found else None
+
+
+def post_review(gh: GitHub, repo: str, number: int, head: str, payload: dict[str, Any]) -> tuple[int, Any]:
+    """POST one review. Before a retry, and after a final failure, a review for `head` that did not
+    exist before this call proves that an earlier try was accepted: it is returned instead of
+    posting a duplicate."""
+
+    before = {item.get("id") for item in reviews_for_head(gh, repo, number, head)}
+
+    def accepted() -> dict[str, Any] | None:
+        new = [item for item in reviews_for_head(gh, repo, number, head) if item.get("id") not in before]
+        return new[-1] if new else None
+
+    status, created = gh.request("POST", f"/repos/{repo}/pulls/{number}/reviews", payload, already_done=accepted)
+    if status not in (200, 201) and status != 422:
+        try:
+            previous = accepted()
+        except ReviewFailure:
+            previous = None
+        if previous is not None:
+            return 200, previous
+    return status, created
 
 
 # --------------------------------------------------------------------------------------------
@@ -1732,19 +1837,39 @@ def _job_summary(state: dict[str, Any], result: dict[str, Any], verdict: str, li
     write_summary("### AI review\n\n| | |\n|---|---|\n" + table + ("\n\n" + "\n".join(f"- {u}" for u in links) if links else ""))
 
 
-def upsert_summary_comment(gh: GitHub, repo: str, number: int, body: str) -> str:
+def summary_comment(gh: GitHub, repo: str, number: int) -> dict[str, Any] | None:
     for item in gh.paginate(f"/repos/{repo}/issues/{number}/comments"):
         if is_bot((item.get("user") or {}).get("login") or "") and (item.get("body") or "").split("\n", 1)[0] == SUMMARY_MARKER:
-            if item.get("body") == body:
-                return str(item.get("html_url") or "")
-            status, data = gh.request("PATCH", f"/repos/{repo}/issues/comments/{item['id']}", {"body": body})
-            if status != 200 or not isinstance(data, dict):
-                raise ReviewFailure(f"GitHub refused to update the summary comment (HTTP {status})")
-            return str(data.get("html_url") or "")
-    status, data = gh.request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
-    if status != 201 or not isinstance(data, dict):
+            return item
+    return None
+
+
+def upsert_summary_comment(gh: GitHub, repo: str, number: int, body: str) -> str:
+    item = summary_comment(gh, repo, number)
+    if item is not None:
+        if item.get("body") == body:
+            return str(item.get("html_url") or "")
+        status, data = gh.request("PATCH", f"/repos/{repo}/issues/comments/{item['id']}", {"body": body})
+        if status != 200 or not isinstance(data, dict):
+            raise ReviewFailure(f"GitHub refused to update the summary comment (HTTP {status})")
+        return str(data.get("html_url") or "")
+    status, data = gh.request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body},
+                              already_done=lambda: summary_comment(gh, repo, number))
+    if status not in (200, 201) or not isinstance(data, dict):
         raise ReviewFailure(f"GitHub refused the summary comment (HTTP {status})")
     return str(data.get("html_url") or "")
+
+
+def as_incomplete(result: dict[str, Any], cause: str) -> dict[str, Any]:
+    """The same pass, published as incomplete: its findings become an unverified draft."""
+
+    if result.get("status") != "complete":
+        return {**result, "cause": f"{result.get('cause') or 'incomplete review'}; then {cause}"}
+    return {
+        "status": "incomplete", "model": result.get("model"), "usage": result.get("usage"),
+        "turns": result.get("turns"), "seconds": result.get("seconds"), "cause": cause,
+        "draft": {"summary": result.get("summary") or [], "findings": result.get("findings") or []},
+    }
 
 
 def head_moved(gh: GitHub, state: dict[str, Any]) -> str | None:
@@ -1826,23 +1951,23 @@ def cmd_publish(args: argparse.Namespace) -> int:
             if head_moved(gh, state):
                 annotate("notice", "the pull request moved during publication: the review was not posted")
                 return 0
-            status, created = gh.request("POST", f"/repos/{repo}/pulls/{number}/reviews", payload)
+            status, created = post_review(gh, repo, number, head, payload)
             if status == 422 and payload["comments"]:
                 # GitHub refused an inline anchor: keep the findings, but the review is incomplete.
-                result = {
-                    "status": "incomplete", "model": result.get("model"), "usage": result.get("usage"),
-                    "turns": result.get("turns"), "seconds": result.get("seconds"),
-                    "cause": "GitHub refused the inline anchors of the findings (HTTP 422)",
-                    "draft": {"summary": result.get("summary") or [], "findings": result.get("findings") or []},
-                }
+                result = as_incomplete(result, "GitHub refused the inline anchors of the findings (HTTP 422)")
                 summary_body, payload, verdict = build_publication(result, head, open_keys, summary_url)
                 upsert_summary_comment(gh, repo, number, summary_body)
-                status, created = gh.request("POST", f"/repos/{repo}/pulls/{number}/reviews", payload)
+                status, created = post_review(gh, repo, number, head, payload)
             if status not in (200, 201):
-                previous = existing_review(gh, repo, number, head)
-                if previous is None:
-                    raise ReviewFailure(f"GitHub refused the review (HTTP {status})")
-                created = previous
+                cause = f"GitHub refused the review (HTTP {status})" if status else "GitHub could not be reached to post the review"
+                # The summary was already rewritten for this pass: it must not keep a clean verdict
+                # for a review that does not exist.
+                summary_body, _, _ = build_publication(as_incomplete(result, cause), head, open_keys, None)
+                try:
+                    upsert_summary_comment(gh, repo, number, summary_body)
+                except ReviewFailure as exc:
+                    print(f"Could not mark the summary comment incomplete ({exc})", flush=True)
+                raise ReviewFailure(cause)
             links.append(f"review: {(created or {}).get('html_url', '')}")
             print("Published the AI review: " + "; ".join(links), flush=True)
     except ReviewFailure as exc:
@@ -1874,6 +1999,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == [MATCH_COMMAND]:
+        return match_main()
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
     here = Path(__file__).resolve().parent

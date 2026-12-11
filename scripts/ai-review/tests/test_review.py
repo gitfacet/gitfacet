@@ -165,6 +165,24 @@ class WorkspaceTests(unittest.TestCase):
             self.ws.search("(", regex=True)
 
 
+    def test_lines_are_split_like_git(self):
+        (self.ws.root / "odd.txt").write_text("one\x0ctwo\vx\nthree\u2028four\x1cy\nfive\r\n", encoding="utf-8")
+        out = self.ws.read_file("odd.txt")
+        self.assertIn("(lines 1-3 of 3)", out)
+        self.assertIn("     3| five", out)
+        self.assertNotIn("\r", out)
+        self.assertIn("odd.txt:3: five", self.ws.search("five"))
+        self.assertIn("odd.txt:3: five", self.ws.search("^five$", regex=True))
+
+    def test_runaway_regex_is_stopped_and_reported(self):
+        (self.ws.root / "trap.txt").write_text("a" * 40 + "b\n")
+        started = time.time()
+        with mock.patch.object(review.Workspace, "SEARCH_SECONDS", 1), self.assertRaises(review.ToolError) as ctx:
+            self.ws.search("(a|aa)+$", regex=True)
+        self.assertLess(time.time() - started, 5)
+        self.assertIn("did not finish within 1 seconds", str(ctx.exception))
+
+
 class SubmissionTests(unittest.TestCase):
     def setUp(self):
         self.files = review.parse_diff(SAMPLE_DIFF)
@@ -206,17 +224,20 @@ class TextSafetyTests(unittest.TestCase):
         self.assertNotIn("abcdef0123456789", text)
 
     def test_redact(self):
-        raw = ('Bearer sk-or-v1-' + "a" * 64 + ' {"user_id":"user_2abcDEF123","message":"x"} ghs_' + "a" * 30
-               + " user_2AbCdEfGhIjKlMnOpQrStUvWx1 api_key=abcdefghijklmnopqrstuv")
+        raw = ('Bearer sk-or-v1-' + "a" * 64 + " ghs_" + "a" * 30 + " github_pat_11ABCDEFG0" + "b" * 40)
         clean = review.redact(raw)
-        for secret in ("sk-or", "user_2abc", "ghs_", "user_2AbC", "abcdefghijklmnop"):
+        for secret in ("sk-or", "ghs_", "github_pat_", "aaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbb"):
             self.assertNotIn(secret, clean)
-        # Ordinary review text is left alone.
-        prose = "risk-assessment-of-the-change in clerk-mint-git-token.sh:42, user_permissions and org_domain"
-        self.assertEqual(review.redact(prose), prose)
-        message = "Insufficient credits for user_2AbCdEfGhIjKlMnOpQrStUvWx1"
-        self.assertIn("HTTP 402", review.explain_status(402, message))
-        self.assertNotIn("user_2AbC", review.explain_status(402, message))
+        # Repository code and ordinary review text are left alone.
+        for text in ("let org_id = claims.org_id;", '{"user_id": user.id, "org_id": org}',
+                     "org_2AbCdEfGhIjKlMnOpQrStUvWx1 and user_2AbCdEfGhIjKlMnOpQrStUvWx1",
+                     "let api_key = DEFAULT_OPENROUTER_KEY_NAME;",
+                     "risk-assessment-of-the-change in clerk-mint-git-token.sh:42, user_permissions and org_domain"):
+            with self.subTest(text=text):
+                self.assertEqual(review.redact(text), text)
+                self.assertEqual(review.neutralize(text), text)
+        # The provider's own error text is never copied into a cause.
+        self.assertEqual(review.explain_status(402), "OpenRouter credit exhausted for this key or account (HTTP 402)")
 
     def test_child_environment_has_no_secret(self):
         env = review.child_environment({"PATH": "/bin", "GH_TOKEN": "t", "GITHUB_TOKEN": "t", "OPENROUTER_API_KEY": "k",
@@ -403,6 +424,26 @@ class AgentTests(unittest.TestCase):
         ])
         self.assertEqual(agent.run().stop_reason, "submitted")
         self.assertEqual(self.sleeps, [7.0, 1.0 ** 2])
+
+    def test_every_5xx_is_retried(self):
+        for status in (500, 520, 524, 599):
+            with self.subTest(status=status):
+                agent = self.agent([(status, {"error": {"code": status, "message": "x"}}, {}), reply(tool_call("submit_review", GOOD))])
+                self.assertEqual(agent.run().stop_reason, "submitted")
+                self.assertEqual(len(self.server.requests), 2)
+                self.server.close()
+                self.server = None
+        self.assertTrue(review.is_retryable(408) and review.is_retryable(429))
+        self.assertFalse(review.is_retryable(401) or review.is_retryable(402) or review.is_retryable(600))
+
+    def test_runaway_regex_becomes_a_tool_error(self):
+        (self.ws.root / "trap.txt").write_text("a" * 40 + "b\n")
+        with mock.patch.object(review.Workspace, "SEARCH_SECONDS", 1):
+            agent = self.agent([reply(tool_call("search", {"pattern": "(a|aa)+$", "regex": True})),
+                                reply(tool_call("submit_review", GOOD))])
+            self.assertEqual(agent.run().stop_reason, "submitted")
+        tool = [m for m in self.server.requests[1]["body"]["messages"] if m["role"] == "tool"][0]
+        self.assertIn("Error: the regular expression did not finish", tool["content"])
 
     def test_persistent_5xx_fails(self):
         agent = self.agent([(503, {"error": {"code": 503, "message": "No endpoints"}}, {})] * 3)
@@ -700,6 +741,79 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(gh.posted_reviews[1]["comments"], [])
         self.assertIn("Review incomplete", gh.posted_reviews[1]["body"])
         self.assertIn("server/acl.rs:2", gh.comments[0]["body"])
+
+    def gh_env(self, model, gh):
+        return self.env(OPENROUTER_API_KEY="sk-x", OPENROUTER_BASE_URL=model.url, GH_TOKEN="t",
+                        GITHUB_API_URL=gh.server.url, GITHUB_GRAPHQL_URL=gh.server.url + "/graphql")
+
+    def test_review_that_cannot_be_posted_marks_the_summary_incomplete(self):
+        clean = {"verdict": "no_blockers", "summary": ["Read acl.rs."], "findings": []}
+        model = FakeServer([reply(tool_call("submit_review", clean))])
+        self.addCleanup(model.close)
+        gh = FakeGitHub(self.head)
+        self.addCleanup(gh.server.close)
+        route = gh.route
+
+        def failing(method, path, body):
+            if method == "POST" and path == "/repos/o/r/pulls/5/reviews":
+                gh.posted_reviews.append(body)
+                return (502, {"message": "bad gateway"}, {})
+            return route(method, path, body)
+
+        gh.server.router = failing
+        sleeps: list[float] = []
+        with mock.patch.object(review.time, "sleep", sleeps.append):
+            rc, out = self.run_main(["run", *self.args()], self.gh_env(model, gh))
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(gh.posted_reviews), 3)  # three tries with a growing wait
+        self.assertEqual(sleeps[-2:], [2.0, 4.0])
+        summary = gh.comments[0]["body"]
+        self.assertIn("⚠️ **Review incomplete — human review required** — 0 finding(s)", summary)
+        self.assertIn("GitHub refused the review (HTTP 502)", summary)
+        self.assertNotIn("✅", summary)
+        self.assertIn(review.NOT_TESTS, out)
+
+    def test_transient_github_errors_are_retried_without_duplicates(self):
+        clean = {"verdict": "no_blockers", "summary": ["Read acl.rs."], "findings": []}
+        model = FakeServer([reply(tool_call("submit_review", clean))])
+        self.addCleanup(model.close)
+        gh = FakeGitHub(self.head)
+        self.addCleanup(gh.server.close)
+        route = gh.route
+        calls = {"pr": 0, "comment": 0, "review": 0}
+
+        def flaky(method, path, body):
+            if method == "GET" and path.startswith("/repos/o/r/pulls/5?") or path == "/repos/o/r/pulls/5":
+                calls["pr"] += 1
+                if calls["pr"] == 1:  # secondary rate limit
+                    return (403, {"message": "You have exceeded a secondary rate limit"}, {"Retry-After": "3"})
+            if method == "POST" and path == "/repos/o/r/issues/5/comments":
+                calls["comment"] += 1
+                route(method, path, body)
+                if calls["comment"] == 1:  # accepted, but the answer is lost
+                    return (504, {"message": "timeout"}, {})
+            if method == "POST" and path == "/repos/o/r/pulls/5/reviews":
+                calls["review"] += 1
+                if calls["review"] == 1:  # accepted, but the answer is lost
+                    gh.posted_reviews.append(body)
+                    gh.reviews.append({"id": 77, "user": {"login": "github-actions[bot]"}, "commit_id": self.head,
+                                       "body": body["body"], "html_url": "https://gh/r/77"})
+                    return (502, {"message": "bad gateway"}, {})
+            if method == "POST" and path == "/repos/o/r/issues/5/comments" and calls["comment"] > 1:
+                return (201, gh.comments[-1], {})
+            return route(method, path, body)
+
+        gh.server.router = flaky
+        sleeps: list[float] = []
+        with mock.patch.object(review.time, "sleep", sleeps.append):
+            rc, out = self.run_main(["run", *self.args()], self.gh_env(model, gh))
+        self.assertEqual(rc, 0, out)
+        self.assertIn(3.0, sleeps)  # Retry-After honoured
+        self.assertEqual(calls["comment"], 1)  # the guard found the accepted comment
+        self.assertEqual(len(gh.comments), 1)
+        self.assertEqual(calls["review"], 1)  # the guard found the accepted review
+        self.assertEqual(len(gh.posted_reviews), 1)
+        self.assertIn("https://gh/r/77", out)
 
     def test_superseded_head_publishes_nothing(self):
         model = FakeServer([reply(tool_call("submit_review", {"verdict": "no_blockers", "summary": ["s"], "findings": []}))])
