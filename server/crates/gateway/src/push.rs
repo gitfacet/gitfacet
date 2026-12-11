@@ -39,7 +39,8 @@
 //! (HTTP 200) with the empty side-band packet [`KEEPALIVE`], repeated at each interval, then the
 //! final status. An error response produced after that start is sent as a failed Git status
 //! carrying its fixed `git-acl: ` line ([`relayable`]). Dropping the response (client gone,
-//! shutdown deadline) aborts the task, as a dropped handler did before.
+//! shutdown deadline) aborts the task before the upstream write starts, as a dropped handler
+//! was cancelled before; after that, the task runs to its outcome and logs it ([`PushTask`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -419,16 +420,22 @@ where
                 .await
                 .response(&outcome);
         };
-        // The processing runs in its own task, aborted if this response is dropped (client
-        // gone, shutdown deadline): the same cancellation as a handler dropped before (#85).
+        // The processing runs in its own task. If this response is dropped (client gone,
+        // shutdown deadline) before the upstream write starts, the task is aborted: the same
+        // cancellation as a handler dropped before (#85). Once the write has started, it runs to
+        // its outcome, which is logged ([`PushTask`]).
         let app = Arc::clone(app);
         let who = user.to_string();
-        let mut task = PushTask::spawn(telemetry::carry().scope(async move {
-            // Held until the result is known, as when the handler built the whole response.
-            let _permit = permit;
-            let s = session;
-            app.process(&s, &who, &command, work, &pack).await
-        }));
+        let tenant = s.tenant.id.to_string();
+        let mut task = PushTask::spawn_in(
+            &tenant,
+            telemetry::carry().scope(async move {
+                // Held until the result is known, as when the handler built the whole response.
+                let _permit = permit;
+                let s = session;
+                app.process(&s, &who, &command, work, &pack).await
+            }),
+        );
         tokio::select! {
             biased;
             done = &mut task => return done.response(&outcome),
@@ -475,7 +482,7 @@ where
                 Finished::unknown()
             }
             Ok(Verdict::Refused(r)) => {
-                tracing::info!(%user, "push refused: {}", codes(&r));
+                tracing::info!(%user, tenant = %s.tenant.id, "push refused: {}", codes(&r));
                 Finished::refused(&r)
             }
             Ok(Verdict::Http(resp)) => Finished::http(resp).await,
@@ -697,6 +704,8 @@ where
         // Full output kept for the decision (#83) and debug logs, never sent to the client. A
         // failed or interrupted call (timeout, josh gone) is a write attempt too: the upstream
         // may have applied it. `--porcelain`: one machine-readable status line per ref.
+        // From here, a streamed push runs to its outcome even if its client leaves (#85).
+        write_starting();
         let write = match work
             .output(&["push", "--porcelain", "--no-verify", &upstream, &target])
             .await
@@ -893,9 +902,26 @@ enum Finished {
         parts: axum::http::response::Parts,
         body: axum::body::Bytes,
     },
+    /// The processing task failed (panic, cancellation): the write may have been attempted, so
+    /// "push outcome unknown", counted as an error.
+    Failed,
 }
 
 impl Finished {
+    /// Fixed name of the outcome, for the log line of a push that outlived its response.
+    fn label(&self) -> &'static str {
+        match self {
+            Finished::Report { status: Ok(()), .. } => "accepted",
+            Finished::Report {
+                status: Err(UNKNOWN_REASON),
+                ..
+            }
+            | Finished::Failed => "unknown",
+            Finished::Report { .. } => "refused",
+            Finished::Http { .. } => "error",
+        }
+    }
+
     fn unknown() -> Self {
         Finished::Report {
             messages: vec![OUTCOME_UNKNOWN.to_string()],
@@ -927,6 +953,10 @@ impl Finished {
         match self {
             Finished::Report { messages, status } => outcome.reply(&messages, status),
             Finished::Http { parts, body } => Response::from_parts(parts, Body::from(body)),
+            Finished::Failed => {
+                telemetry::carry().set_outcome(PhaseOutcome::Error);
+                outcome.reply(&[OUTCOME_UNKNOWN.to_string()], Err(UNKNOWN_REASON))
+            }
         }
     }
 
@@ -942,6 +972,10 @@ impl Finished {
             Finished::Report { messages, status } => {
                 (outcome.result(&messages, status), PhaseOutcome::Ok)
             }
+            Finished::Failed => (
+                outcome.result(&[OUTCOME_UNKNOWN.to_string()], Err(UNKNOWN_REASON)),
+                PhaseOutcome::Error,
+            ),
             Finished::Http { parts, body } => {
                 let msg = relayable(&body);
                 tracing::info!(
@@ -977,16 +1011,73 @@ fn relayable(body: &[u8]) -> &str {
     }
 }
 
-/// Push processing in its own task, aborted when this handle is dropped. A task that panicked
-/// gives "push outcome unknown": the write may have been attempted.
-struct PushTask(tokio::task::JoinHandle<Finished>);
+tokio::task_local! {
+    /// Set by [`write_starting`] in a push processing task ([`PushTask`]).
+    static WRITE_STARTED: Arc<PushTaskState>;
+}
+
+/// Marks the start of the upstream write in the current push processing task, if any: from
+/// then on, dropping its response no longer aborts it (#85).
+fn write_starting() {
+    let _ = WRITE_STARTED.try_with(|st| st.writing.store(true, Ordering::SeqCst));
+}
+
+#[derive(Default)]
+struct PushTaskState {
+    /// The upstream write has started.
+    writing: std::sync::atomic::AtomicBool,
+    /// The response was dropped while the task ran on.
+    detached: std::sync::atomic::AtomicBool,
+}
+
+/// Push processing in its own task (#85). A task that panicked or was cancelled gives
+/// [`Finished::Failed`]: the write may have been attempted.
+///
+/// Dropping this handle (client gone, end of the shutdown drain) aborts the task before the
+/// upstream write starts, as a dropped handler was cancelled before. Once the write has started,
+/// the task is left to finish (write, then read-back, within their existing time limits, push
+/// permit held until then) and logs its outcome with fixed text: aborting it then would kill
+/// the local `git push` to josh-proxy, which may still complete the write upstream, and leave
+/// no trace of what happened. The shutdown drain waits for it within `GITACL_DRAIN_SECS`.
+struct PushTask {
+    handle: tokio::task::JoinHandle<Finished>,
+    state: Arc<PushTaskState>,
+    tenant: String,
+}
 
 impl PushTask {
+    fn spawn_in<F>(tenant: &str, fut: F) -> Self
+    where
+        F: Future<Output = Finished> + Send + 'static,
+    {
+        let state = Arc::new(PushTaskState::default());
+        let st = Arc::clone(&state);
+        let tenant = tenant.to_string();
+        let t = tenant.clone();
+        let handle = tokio::spawn(WRITE_STARTED.scope(Arc::clone(&state), async move {
+            let done = fut.await;
+            if st.detached.load(Ordering::SeqCst) {
+                tracing::info!(
+                    tenant = %t,
+                    outcome = done.label(),
+                    "push finished after its response was dropped"
+                );
+            }
+            done
+        }));
+        PushTask {
+            handle,
+            state,
+            tenant,
+        }
+    }
+
+    #[cfg(test)]
     fn spawn<F>(fut: F) -> Self
     where
         F: Future<Output = Finished> + Send + 'static,
     {
-        PushTask(tokio::spawn(fut))
+        Self::spawn_in("t1", fut)
     }
 }
 
@@ -994,10 +1085,10 @@ impl Future for PushTask {
     type Output = Finished;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Finished> {
-        Pin::new(&mut self.0).poll(cx).map(|r| {
+        Pin::new(&mut self.handle).poll(cx).map(|r| {
             r.unwrap_or_else(|_| {
                 tracing::error!("push processing task failed: outcome unknown");
-                Finished::unknown()
+                Finished::Failed
             })
         })
     }
@@ -1005,15 +1096,27 @@ impl Future for PushTask {
 
 impl Drop for PushTask {
     fn drop(&mut self) {
-        self.0.abort();
+        if self.handle.is_finished() {
+            return;
+        }
+        if self.state.writing.load(Ordering::SeqCst) {
+            self.state.detached.store(true, Ordering::SeqCst);
+            tracing::info!(
+                tenant = %self.tenant,
+                "push response dropped after the upstream write started: processing continues to its outcome"
+            );
+        } else {
+            self.handle.abort();
+        }
     }
 }
 
 /// Response of a push whose processing outlasts the keepalive interval (#85): status `200`,
 /// then [`KEEPALIVE`] at once and every `every` until the processing ends, then the result
 /// ([`Finished::streamed`]). The body owns the processing task: if the connection drops (client
-/// gone, end of the shutdown drain), the body is dropped, the task aborted, and `git push` has
-/// already failed on the missing status.
+/// gone, end of the shutdown drain), the body is dropped with the task handle ([`PushTask`]:
+/// aborted before the upstream write, run to its logged outcome after), and `git push` fails on
+/// the missing status.
 struct Streamed {
     task: Option<PushTask>,
     tick: Pin<Box<tokio::time::Sleep>>,
@@ -1085,8 +1188,8 @@ impl futures_core::Stream for Streamed {
 impl Drop for Streamed {
     fn drop(&mut self) {
         if self.task.is_some() {
-            // The task is aborted with it (`PushTask`): as a handler dropped before its end.
-            tracing::info!("push response dropped before the result: processing stopped");
+            // The task is aborted with it, unless the upstream write has started (`PushTask`).
+            tracing::info!("push response dropped before the result");
             self.trace
                 .record(Phase::PushReceive, PhaseOutcome::Aborted, self.received);
         }
@@ -2230,7 +2333,7 @@ mod tests {
     /// interval, then the status unchanged: accepted (with its warning), refused, unknown.
     #[tokio::test]
     async fn keepalives_pace_a_long_push_then_its_status() {
-        let every = Duration::from_millis(100);
+        let every = Duration::from_millis(200);
         let cases = [
             (
                 Finished::Report {
@@ -2255,7 +2358,7 @@ mod tests {
             let expected_whole = done_bytes(&done);
             let t0 = Instant::now();
             let task = PushTask::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(450)).await;
+                tokio::time::sleep(Duration::from_millis(900)).await;
                 done
             });
             let r = Streamed::response(task, every, main_outcome(true), t0);
@@ -2271,7 +2374,7 @@ mod tests {
                 assert_eq!(data.as_slice(), KEEPALIVE);
                 let due = every * i as u32;
                 assert!(
-                    *at >= due && *at < due + Duration::from_millis(80),
+                    *at >= due && *at < due + Duration::from_millis(150),
                     "{i}: {at:?}"
                 );
             }
@@ -2292,7 +2395,7 @@ mod tests {
     fn done_bytes(done: &Finished) -> Vec<u8> {
         match done {
             Finished::Report { messages, status } => main_outcome(true).result(messages, *status),
-            Finished::Http { .. } => unreachable!(),
+            Finished::Http { .. } | Finished::Failed => unreachable!(),
         }
     }
 
@@ -2382,10 +2485,11 @@ mod tests {
             pktline::push_data(&mut expected, format!("\u{3}{msg}\n").as_bytes());
             assert_eq!(bytes, expected);
         }
-        // A processing task that panicked: the write may have been attempted, outcome unknown.
+        // A processing task that panicked: the write may have been attempted, outcome unknown,
+        // counted as an error.
         let task = PushTask::spawn(async { panic!("boom") });
         let (bytes, o) = task.await.streamed(&main_outcome(true));
-        assert_eq!(o, PhaseOutcome::Ok);
+        assert_eq!(o, PhaseOutcome::Error);
         let (st, band2, _) = demux(&bytes);
         assert_eq!(st[1], "ng refs/heads/main push outcome unknown");
         assert_eq!(band2, vec![OUTCOME_UNKNOWN.to_string()]);
@@ -2436,6 +2540,59 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    /// #85: once the upstream write has started, a dropped response no longer stops the
+    /// processing: it runs to its outcome, logs it with fixed text and the workspace, and only
+    /// then releases its push permit.
+    #[tokio::test]
+    async fn dropped_response_after_the_write_started_runs_to_its_outcome() {
+        let (buf, _g) = capture_logs();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let task = PushTask::spawn_in("t1", async move {
+            let _permit = permit;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            write_starting();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Finished::Report {
+                messages: vec![],
+                status: Ok(()),
+            }
+        });
+        let r = Streamed::response(
+            task,
+            Duration::from_millis(50),
+            main_outcome(true),
+            Instant::now(),
+        );
+        let mut body = r.into_body();
+        use http_body_util::BodyExt;
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.as_ref(), KEEPALIVE);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(body);
+        // The write is under way: the permit is still held, the processing goes on.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(slots.available_permits(), 0);
+        for _ in 0..100 {
+            if slots.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(slots.available_permits(), 1);
+        let l = logs(&buf);
+        assert!(
+            l.contains("push response dropped after the upstream write started: processing continues to its outcome")
+                && l.contains("tenant=t1"),
+            "{l}"
+        );
+        assert!(
+            l.contains("push finished after its response was dropped")
+                && l.contains("outcome=\"accepted\""),
+            "{l}"
+        );
     }
 
     /// A real `git push` over HTTP through a streamed response: the keepalive packets are

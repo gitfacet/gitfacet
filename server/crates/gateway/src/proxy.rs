@@ -2311,6 +2311,13 @@ mod tests {
         let r = respond(&app, failing_push("report-status side-band-64k")).await;
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(app.limits.available_pushes(), before - 1);
+        let pushes = app.gw.cfg.state_dir.join("pushes");
+        let count = || std::fs::read_dir(&pushes).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(
+            count(),
+            1,
+            "the processing works in its temporary repository"
+        );
         drop(r);
         for _ in 0..50 {
             if app.limits.available_pushes() == before {
@@ -2319,6 +2326,55 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(app.limits.available_pushes(), before);
+        // Its temporary repository is gone too: the processing was dropped, not left running.
+        assert_eq!(count(), 0, "{pushes:?}");
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    /// What a push without keepalive did when its client left (#85, basis of the keepalive's
+    /// cancellation): hyper drops the handler of a closed connection, so the processing stops
+    /// and its push permit comes back long before the processing would have ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whole_push_is_cancelled_when_its_client_leaves() {
+        use tokio::io::AsyncWriteExt;
+        let app = keepalive_gateway("whole-gone", 0).await;
+        app.gw
+            .policy
+            .source()
+            .head_delay_ms
+            .store(5_000, Ordering::SeqCst);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let router = crate::router(app.clone());
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let (parts, body) = failing_push("report-status side-band-64k").into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let mut req = format!("POST {} HTTP/1.1\r\nhost: {addr}\r\n", parts.uri);
+        for (k, v) in &parts.headers {
+            req.push_str(&format!("{k}: {}\r\n", v.to_str().unwrap()));
+        }
+        req.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+        let before = app.limits.available_pushes();
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(req.as_bytes()).await.unwrap();
+        c.write_all(&body).await.unwrap();
+        // The handler holds the permit while it waits on the tip read (5 s).
+        let mut held = false;
+        for _ in 0..100 {
+            if app.limits.available_pushes() < before {
+                held = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(held);
+        let t = Instant::now();
+        drop(c);
+        while app.limits.available_pushes() < before && t.elapsed() < Duration::from_secs(4) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(app.limits.available_pushes(), before);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
     }
 

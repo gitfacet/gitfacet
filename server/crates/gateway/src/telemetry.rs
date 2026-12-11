@@ -1416,7 +1416,11 @@ where
     let mut r = fut.await;
     let deferred = r.extensions_mut().remove::<Deferred>().is_some();
     if let (Some(t), false) = (trace, deferred) {
-        t.record_phase(phase, of_response(&r), started, Instant::now());
+        // A whole response can carry an outcome other than its status's (a push whose
+        // processing task failed: `200` with "push outcome unknown", an error).
+        let outcome = PhaseOutcome::from_u8(t.outcome.load(Ordering::Relaxed))
+            .unwrap_or_else(|| of_response(&r));
+        t.record_phase(phase, outcome, started, Instant::now());
     }
     r
 }
