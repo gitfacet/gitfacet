@@ -6,6 +6,13 @@ Git's own server already solves this problem. `git receive-pack` (`builtin/recei
 
 Before this change, `receive` built the whole response only after `run_push` and the read-back of `main`: nothing reached the client in the meantime (load scenario H1: 25 s of silence).
 
+Measured with the load suite (quick profile, upstream holding its answer to the write for 25 s, `git` 2.x client):
+
+| | Base (pull requests #92 and #89) | This change |
+|---|---|---|
+| H1: longest silence seen by the client | 39.3 s (FAIL `silent-push`) | 5.0 s (PASS) |
+| Same push through a TCP proxy closing connections idle for 10 s | fails after 12.3 s (`RPC failed; curl 52 Empty reply from server`) | succeeds in 41.6 s |
+
 ## Technical choices
 
 ### 1. Lazy streaming
