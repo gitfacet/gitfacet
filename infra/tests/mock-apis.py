@@ -21,6 +21,22 @@ Starts four HTTP servers on free ports on 127.0.0.1:
 - Clerk (/v1/oauth_applications/{id}, /v1/sessions…): PATCH for pkce_required and
   redirect_uris; MOCK_CLERK_IGNORE_PKCE=1 (or the file <dir>/clerk_ignore_pkce)
   causes pkce_required to be ignored.
+- Clerk Platform API (/v1/platform/applications…), on the same server: list (bare array), read
+  (secret keys only with include_secret_keys=true), create an application or a production
+  instance, domains, domain status and dns_check. The state lives in <dir>/platform.json (tests
+  seed or reset it by writing the file); <dir>/platform_flags.json changes behaviour:
+  create_status / instance_status (e.g. 402), bad_pk_host (production key names another host),
+  dns_check_status (e.g. 409), complete_after_reads (status reads before DNS and certificates are
+  complete, counted after the first dns_check; default 1), mail_status (default "complete").
+  Calls are logged with their query string and request body; responses are never logged.
+  create_id makes the next application creation return (and store) that id;
+  app_without_instances drops "instances" from an application read.
+- Clerk Backend API GET /v1/domains, answered for the instance of the secret key in the bearer:
+  a key of <dir>/platform.json, or one mapped to a front-end URL in <dir>/clerk_backend_keys.json
+  ({"<secret key>": "https://<front-end host>"}, or {"<secret key>": {"frontend_api_url": …,
+  "is_satellite": <any JSON>}} to send an odd is_satellite); any other key gets 401. The key is
+  never logged. The flag backend_503 (in platform_flags.json) answers that many requests with 503
+  first.
 - Egress sink: a proxy for HTTPS_PROXY/HTTP_PROXY that records and refuses every request, so a
   test can prove that no call left for a real service (GoDaddy, Railway…).
 
@@ -155,8 +171,18 @@ def railway_op(op, v):
         return {"tcpProxyCreate": t}
     if op == "Deployments":
         i = v["input"]
+        if i["serviceId"].startswith("svc-failed"):  # railway-deploy-logs.sh: a failed deployment
+            return {"deployments": edges([{"id": "dep-" + i["serviceId"], "status": "FAILED", "createdAt": CF_TS}])}
+        if i["serviceId"].startswith("svc-status-"):  # svc-status-<STATUS>[-name]: latest deployment in that status
+            status = i["serviceId"].split("-")[2]
+            return {"deployments": edges([{"id": "dep-" + i["serviceId"], "status": status, "createdAt": CF_TS}])}
         ds = st["deployments"].get((i["environmentId"], i["serviceId"]), [])
         return {"deployments": edges(ds[:1])}
+    if op in ("BuildLogs", "DeploymentLogs"):  # 150 lines, oldest first, at most `limit` of them
+        kind = "build" if op == "BuildLogs" else "deploy"
+        logs = [{"timestamp": CF_TS, "severity": "info", "message": f"{kind} line {n} of {v['deploymentId']}"} for n in range(1, 151)]
+        logs[-1]["message"] = "Error: invalid configuration: GITFACET_CONTROL_URL is required\nsecond line"
+        return {"buildLogs" if op == "BuildLogs" else "deploymentLogs": logs[-int(v.get("limit") or 500):]}
     if op == "ServiceInstanceDeployV2":
         d = {"id": new_id(), "status": "SUCCESS"}
         st["deployments"].setdefault((v["e"], v["s"]), []).insert(0, d)
@@ -380,7 +406,11 @@ def cloudflare_route(method, zone_id, sub, query, body):
         if method == "GET":
             return cf_ok(cur)
         if method == "PUT":
-            return cf_ok(cf_ruleset_store(z, {**(body or {}), "kind": cur["kind"], "phase": cur["phase"]},
+            store = z
+            if parse_qs(query).get("dry_run") == ["true"]:
+                # The provider validates an updated ruleset at plan time: answer without storing.
+                store = {"rulesets": {}}
+            return cf_ok(cf_ruleset_store(store, {**(body or {}), "kind": cur["kind"], "phase": cur["phase"]},
                                           rid=cur["id"], old=cur))
         if method == "DELETE":
             del z["rulesets"][cur["id"]]
@@ -571,14 +601,211 @@ def ignore_pkce():
         os.path.join(STATE_DIR, "clerk_ignore_pkce"))
 
 
+# --------------------------------------------------------------------------- Clerk Platform API
+
+def platform_file(name):
+    return os.path.join(STATE_DIR, name)
+
+
+def platform_load(name, default):
+    try:
+        with open(platform_file(name), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def platform_save(state):
+    tmp = platform_file("platform.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, platform_file("platform.json"))
+
+
+def b64_host(host):
+    import base64
+    return base64.b64encode((host + "$").encode()).decode().rstrip("=")
+
+
+def platform_instance(env_type, host, flags):
+    if env_type == "production" and flags.get("bad_pk_host"):
+        host = "clerk.somewhere-else.test"
+    kind = "live" if env_type == "production" else "test"
+    return {"instance_id": "ins_" + uuid.uuid4().hex[:24], "environment_type": env_type,
+            "publishable_key": f"pk_{kind}_" + b64_host(host),
+            "secret_key": f"sk_{kind}_MOCKSECRET" + uuid.uuid4().hex}
+
+
+def platform_domain(name, instance, mail_id=None):
+    """A primary domain as Clerk describes it, DNS targets in Clerk's order (plus one optional)."""
+    if mail_id is None:
+        mail_id = "sopj5z5613w9" if name == "staging.gitfacet.com" else uuid.uuid4().hex[:12]
+    targets = [
+        ("clerk." + name, "CNAME", "frontend-api.clerk.services", True),
+        ("accounts." + name, "CNAME", "accounts.clerk.services", True),
+        ("clkmail." + name, "CNAME", f"mail.{mail_id}.clerk.services", True),
+        ("clk._domainkey." + name, "CNAME", f"dkim1.{mail_id}.clerk.services", True),
+        ("clk2._domainkey." + name, "CNAME", f"dkim2.{mail_id}.clerk.services", True),
+        ("_dmarc." + name, "TXT", "v=DMARC1; p=none;", True),
+        ("_optional-hint." + name, "TXT", "not-required", False),
+    ]
+    return {"object": "domain", "id": "dmn_" + uuid.uuid4().hex[:24], "name": name,
+            "is_satellite": False, "is_provider_domain": False,
+            "frontend_api_url": "https://clerk." + name, "accounts_portal_url": "https://accounts." + name,
+            "instance": {"object": "instance", "id": instance["instance_id"], "environment_type": "production"},
+            "dns_targets": [{"host": h, "value": v, "record_type": t, "required": r} for h, t, v, r in targets],
+            "checks": 0, "reads": 0}
+
+
+def platform_app_view(app, secrets):
+    out = {"application_id": app["application_id"], "name": app["name"], "instances": []}
+    for i in app["instances"]:
+        v = {k: i[k] for k in ("instance_id", "environment_type", "publishable_key")}
+        if secrets:
+            v["secret_key"] = i["secret_key"]
+        out["instances"].append(v)
+    return out
+
+
+def platform_new_app(name, domain, env_types, flags):
+    app = {"application_id": "app_" + uuid.uuid4().hex[:24], "name": name, "instances": [], "domains": []}
+    for t in env_types:
+        if t == "development":
+            app["instances"].append(platform_instance("development", name.lower().replace(" ", "-") + "-42.clerk.accounts.dev", flags))
+        elif t == "production":
+            inst = platform_instance("production", "clerk." + domain, flags)
+            app["instances"].append(inst)
+            app["domains"].append(platform_domain(domain, inst))
+    return app
+
+
+def backend_frontend_url(secret_key):
+    """Front-end URL of the instance a secret key belongs to, or None."""
+    mapped = platform_load("clerk_backend_keys.json", {})
+    if secret_key in mapped:
+        return mapped[secret_key]
+    for app in platform_load("platform.json", {"apps": []})["apps"]:
+        for i in app["instances"]:
+            if i.get("secret_key") == secret_key:
+                if i["environment_type"] == "production":
+                    d = next((d for d in app["domains"] if d["instance"]["id"] == i["instance_id"]), None)
+                    return d and d["frontend_api_url"]
+                import base64
+                b64 = i["publishable_key"].split("_", 2)[2]
+                return "https://" + base64.b64decode(b64 + "=" * (-len(b64) % 4)).decode().rstrip("$")
+    return None
+
+
+def platform_route(method, path, query, body):
+    state = platform_load("platform.json", {"apps": []})
+    flags = platform_load("platform_flags.json", {})
+    secrets = query.get("include_secret_keys", ["false"])[0] == "true"
+    err404 = (404, {"errors": [{"code": "resource_not_found", "message": "not found"}]})
+    if path == "/v1/platform/applications":
+        if method == "GET":
+            return 200, [platform_app_view(a, secrets) for a in state["apps"]]
+        if method == "POST":
+            if flags.get("create_status"):
+                return flags["create_status"], {"errors": [{"code": "payment_required", "message": "Your current plan does not allow this", "long_message": "Upgrade your plan to create more production instances"}]}
+            b = body or {}
+            if not b.get("name"):
+                return 422, {"errors": [{"code": "form_param_missing", "message": "name"}]}
+            app = platform_new_app(b["name"], b.get("domain"), b.get("environment_types") or ["development"], flags)
+            if flags.get("create_id"):
+                app["application_id"] = flags["create_id"]
+            state["apps"].append(app)
+            platform_save(state)
+            return 200, platform_app_view(app, True)
+        return err404
+    m = re.match(r"^/v1/platform/applications/([^/]+)(/.*)?$", path)
+    if not m:
+        return err404
+    app = next((a for a in state["apps"] if a["application_id"] == m.group(1)), None)
+    if app is None:
+        return err404
+    sub = m.group(2) or ""
+    if sub == "" and method == "GET":
+        view = platform_app_view(app, secrets)
+        if flags.get("app_without_instances"):
+            del view["instances"]
+        return 200, view
+    if sub == "/instances" and method == "POST":
+        if flags.get("instance_status"):
+            return flags["instance_status"], {"errors": [{"code": "payment_required", "message": "Your current plan does not allow this"}]}
+        b = body or {}
+        if any(i["environment_type"] == "production" for i in app["instances"]):
+            return 422, {"errors": [{"code": "production_instance_exists", "message": "exists"}]}
+        inst = platform_instance("production", "clerk." + b["domain"], flags)
+        app["instances"].append(inst)
+        app["domains"].append(platform_domain(b["domain"], inst))
+        platform_save(state)
+        return 201, {"instance_id": inst["instance_id"], "environment_type": "production"}
+    if sub == "/domains" and method == "GET":
+        view = [{k: v for k, v in d.items() if k not in ("checks", "reads")} for d in app["domains"]]
+        return 200, {"data": view, "total_count": len(view)}
+    m2 = re.match(r"^/domains/([^/]+)/(status|dns_check)$", sub)
+    if m2:
+        d = next((d for d in app["domains"] if m2.group(1) in (d["id"], d["name"])), None)
+        if d is None:
+            return err404
+        if m2.group(2) == "dns_check" and method == "POST":
+            d["checks"] += 1
+            platform_save(state)
+            code = flags.get("dns_check_status", 200)
+            if code == 409:
+                return 409, {"errors": [{"code": "dns_check_in_progress", "message": "A DNS check is already running"}]}
+            return code, {"status": "incomplete"}
+        if m2.group(2) == "status" and method == "GET":
+            if d["checks"] > 0:
+                d["reads"] += 1
+            platform_save(state)
+            done = d["checks"] > 0 and d["reads"] > flags.get("complete_after_reads", 1)
+            st = "complete" if done else "in_process"
+            cnames = {t["host"].split(".")[0]: {"record_type": t["record_type"], "from": t["host"], "to": t["value"],
+                                                 "verified": done, "required": t["required"]} for t in d["dns_targets"]}
+            return 200, {"dns": {"status": "complete" if done else "not_started", "cnames": cnames},
+                         "ssl": {"status": st, "required": True},
+                         "ssl_hosts": {"clerk." + d["name"]: {"status": st}, "accounts." + d["name"]: {"status": st}},
+                         "mail": {"status": flags.get("mail_status", "complete"), "required": True},
+                         "status": "complete" if done else "incomplete"}
+    return err404
+
+
 class Clerk(Base):
     service = "clerk"
 
     def route(self, method):
-        path = urlsplit(self.path).path
+        parts = urlsplit(self.path)
+        path = parts.path
+        if path.startswith("/v1/platform/"):
+            b = self.body()
+            log_call({"service": "clerk-platform", "method": method, "path": path, "query": parts.query, "body": b})
+            if not self.authorized():
+                return None
+            with LOCK:
+                status, payload = platform_route(method, path, parse_qs(parts.query), b)
+            return self.reply(status, payload)
         log_call({"service": "clerk", "method": method, "path": path})
         if not self.authorized():
             return None
+        if method == "GET" and path == "/v1/domains":
+            with LOCK:
+                flags = platform_load("platform_flags.json", {})
+                if flags.get("backend_503", 0) > 0:
+                    flags["backend_503"] -= 1
+                    with open(platform_file("platform_flags.json"), "w", encoding="utf-8") as f:
+                        json.dump(flags, f)
+                    return self.reply(503, {"errors": [{"code": "unavailable", "message": "try again"}]})
+                url = backend_frontend_url(self.headers.get("Authorization", "")[len("Bearer "):])
+            if url is None:
+                return self.reply(401, {"errors": [{"code": "authentication_invalid", "message": "invalid secret key"}]})
+            satellite = False
+            if isinstance(url, dict):
+                satellite = url.get("is_satellite", False)
+                url = url["frontend_api_url"]
+            host = url.split("://", 1)[1]
+            return self.reply(200, {"data": [{"object": "domain", "id": "dmn_backend", "name": host.removeprefix("clerk."),
+                                               "is_satellite": satellite, "frontend_api_url": url}], "total_count": 1})
         m = re.match(r"^/v1/oauth_applications/([^/]+)$", path)
         with LOCK:
             if m:

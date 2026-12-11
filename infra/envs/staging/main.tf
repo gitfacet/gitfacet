@@ -45,6 +45,7 @@ module "railway" {
   web_domain         = var.web_domain
   gateway_domain     = var.gateway_domain
   secrets_version    = var.secrets_version
+  web_cdn_enabled    = var.web_cdn_enabled
   gateway_variables = {
     IDENTITY_PROVIDER  = "oidc"
     OIDC_ISSUER        = var.oidc_issuer
@@ -56,7 +57,6 @@ module "railway" {
     NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = var.clerk_publishable_key
     NEXT_PUBLIC_CLERK_SIGN_IN_URL     = "/sign-in"
     NEXT_PUBLIC_CLERK_SIGN_UP_URL     = "/sign-up"
-    CLERK_GIT_JWT_TEMPLATE            = "git-acl-staging"
     GITACL_PUBLIC_URL                 = "https://${var.gateway_domain}"
     APP_URL                           = "https://${var.web_domain}"
     GITHUB_APP_SLUG                   = var.github_app.slug
@@ -100,4 +100,18 @@ module "github" {
     OIDC_ISSUER    = var.oidc_issuer
     GFCT_CLIENT_ID = module.clerk.gfct_client_id
   }
+}
+
+# Unprotected environment read by the staging plan on pull requests (infra-ci.yml): holds only the
+# staging Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS (infra/bootstrap/clerk-instance.sh apply).
+# Today neither this resource nor module.github is applied: INFRA_GITHUB_TOKEN is empty, so
+# tofu-env.sh sets manage_github=false. "staging-plan" was created by clerk-instance.sh apply, and
+# the "staging" environment has no branch rule yet. module.github would limit "staging" to the main
+# branch once INFRA_GITHUB_TOKEN holds a token allowed to administer the repository.
+resource "github_repository_environment" "plan" {
+  count               = var.manage_github ? 1 : 0
+  repository          = var.github_repository
+  environment         = "staging-plan"
+  prevent_self_review = false
+  can_admins_bypass   = false
 }

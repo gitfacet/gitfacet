@@ -16,7 +16,12 @@
 # - PROD_INFRA_ENABLED == "true": production may be built, published and deployed, and only
 #   after e2e-staging SUCCEEDED in the same run (a skipped E2E never counts). infra-ci.yml reads
 #   the same variable to allow the prod plan. deploy-production also refuses a commit that is no
-#   longer the head of main (re-run of an old run). The GitHub "production" environment has no
+#   longer the head of main, dist release commits aside (re-run of an old run), and images that
+#   staging no longer runs (re-run of failed jobs after rollback-staging). Before building or
+#   applying, build, deploy-staging and deploy-production run assert-clerk-config.sh: the Clerk
+#   keys and OIDC_ISSUER must name the same instance (production: live keys, and its own DNS
+#   records and GitHub App), because a value missing from a GitHub environment silently falls
+#   back to the repository-level one. The GitHub "production" environment has no
 #   protection rule (no required reviewers on this plan): these conditions are the only guard.
 #
 # Jobs that deploy use `!cancelled()` rather than `always()`, so cancelling a run stops them;
@@ -24,9 +29,11 @@
 #
 # First deployment of an environment: deploy-staging checks that CLERK_DNS_RECORDS is set, creates
 # the Clerk DNS records alone
-# (tofu apply -target=module.dns_clerk), then waits at most 5 minutes for the OIDC issuer, because
-# the gateway's /ready health check needs it. If Clerk has not verified its domain yet, the job
-# stops before deploying anything on Railway; resume with `gh run rerun <run id> --failed`.
+# (tofu apply -target=module.dns_clerk), then waits at most 15 minutes for the OIDC issuer, because
+# the gateway's /ready health check needs it. During that wait, run
+# `bash infra/bootstrap/clerk-instance.sh verify <env>` so that Clerk checks the new records (see
+# infra/README.md). If Clerk has not verified its domain in time, the job stops before deploying
+# anything on Railway; resume with `gh run rerun <run id> --failed`.
 #
 # Private images on ghcr.io: built via docker/build-push-action (push: false, load: true), pushed
 # via `docker push`, then verified private (anonymous pull rejected).
@@ -129,6 +136,14 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+      # A secret or variable missing from the GitHub environment silently falls back to the
+      # repository-level value: refuse keys and issuer that name different Clerk instances.
+      - name: Clerk settings belong together (before the staging web image is built)
+        env:
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+        run: bash infra/scripts/assert-clerk-config.sh staging
       - name: SaaS gateway Dockerfile
         run: |
           if [[ -z "$GATEWAY_SAAS_DOCKERFILE" || ! -f "$GATEWAY_SAAS_DOCKERFILE" ]]; then
@@ -204,13 +219,17 @@ jobs:
       ((github.event_name == 'workflow_run' && needs.build.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
     runs-on: ubuntu-latest
-    # State lock wait (10 min), issuer wait (5 min), then up to 15 minutes each for web and the
-    # gateway to become healthy: a timeout in the middle of `tofu apply` would leave the state
-    # behind reality.
-    timeout-minutes: 75
+    # Worst case of a successful run, about 100 minutes: setup (~5), state database wait of
+    # create-tfstate-db.sh (5), two `tofu init` (~2), state lock wait before the Clerk targeted
+    # apply (10) and that apply (~2), issuer wait (15), untaint of up to two tainted services (10
+    # lock wait each), lock wait before the full apply (10) and its refresh (~3), up to 15 minutes
+    # each for web and the gateway to become healthy (30), deployment check (~2). 120 leaves room:
+    # a timeout in the middle of `tofu apply` would leave the state behind reality.
+    timeout-minutes: 120
     environment: staging
     outputs:
       gateway_image: ${{ steps.images.outputs.gateway_image }}
+      web_image: ${{ steps.images.outputs.web_image }}
       gfct_client_id: ${{ steps.apply.outputs.gfct_client_id }}
       previous_gateway: ${{ steps.previous.outputs.gateway }}
       previous_web: ${{ steps.previous.outputs.web }}
@@ -242,6 +261,8 @@ jobs:
           persist-credentials: false
       - name: Clerk DNS records are set (repository variable CLERK_DNS_RECORDS)
         run: bash infra/scripts/clerk-dns-records-check.sh
+      - name: Clerk settings belong together (before anything is applied)
+        run: bash infra/scripts/assert-clerk-config.sh staging
       - name: Images to deploy
         id: images
         env:
@@ -259,7 +280,7 @@ jobs:
       - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
@@ -285,8 +306,15 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/staging apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 300
+      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
+        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 900 staging
+      # A service whose first deployment failed is tainted: untaint it, or every later plan fails
+      # ("Railway resource already exists"). See the script.
+      - name: Railway services whose first deployment failed are updated, not replaced
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          bash infra/scripts/untaint-railway-services.sh infra/envs/staging
       - name: Mark the start of the Railway apply (rollback-staging only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"
@@ -302,11 +330,32 @@ jobs:
             -var "gateway_image=$GW" -var "web_image=$WEB"
           # gfct_client_id: public OAuth client of the gfct CLI (not a secret); smoke-staging
           # expects the gateway to announce it.
+          # Each value is read into a variable first: inside "echo …=$(…)" a failing tofu output
+          # would go unnoticed, and an empty client id would make smoke-deployed.sh skip its check.
+          user_ids=$(tofu -chdir=infra/envs/staging output -json e2e_user_ids | jq -c .)
+          org_ids=$(tofu -chdir=infra/envs/staging output -json e2e_org_ids | jq -c .)
+          client_id=$(tofu -chdir=infra/envs/staging output -json gfct_client_id | jq -r '. // empty')
+          if [[ -z "$client_id" ]]; then
+            echo "::error title=gfct client id missing::tofu output gfct_client_id is empty: smoke-staging could not check that the gateway announces the gfct CLI client."
+            exit 1
+          fi
           {
-            echo "e2e_user_ids=$(tofu -chdir=infra/envs/staging output -json e2e_user_ids | jq -c .)"
-            echo "e2e_org_ids=$(tofu -chdir=infra/envs/staging output -json e2e_org_ids | jq -c .)"
-            echo "gfct_client_id=$(tofu -chdir=infra/envs/staging output -json gfct_client_id | jq -r '. // empty')"
+            echo "e2e_user_ids=$user_ids"
+            echo "e2e_org_ids=$org_ids"
+            echo "gfct_client_id=$client_id"
           } >> "$GITHUB_OUTPUT"
+      # The apply does not wait for a service whose settings did not change: refuse while the latest
+      # Railway deployment of a service is FAILED, CRASHED or REMOVED. See the script.
+      - name: Latest Railway deployment of each service is not failed
+        run: bash infra/scripts/assert-railway-deployments.sh infra/envs/staging
+      # Prints the end of the logs of a Railway deployment that did not succeed (deploy logs of a
+      # deployment that may have served traffic: staging only, see the script). Never fails the job
+      # and requests no variable from Railway.
+      - name: Railway logs of a failed deployment
+        if: failure() && steps.applying.outputs.started == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash infra/scripts/railway-deploy-logs.sh infra/envs/staging 100
 
   # Needs no tenant data: proves the deployment is alive and wired (domains and certificates,
   # web health, gateway /healthz and /ready, issuer announced in the OAuth protected-resource
@@ -336,15 +385,26 @@ jobs:
       - name: Verified domains and valid certificates (up to 35 minutes for both)
         run: |
           set -euo pipefail
-          deadline=$(($(date +%s) + DOMAINS_WAIT_SECONDS))
+          start=$(date +%s)
+          deadline=$((start + DOMAINS_WAIT_SECONDS))
           for pair in gateway:git-staging.gitfacet.com web:staging.gitfacet.com; do
             service=${pair%%:*} domain=${pair#*:}
             left=$((deadline - $(date +%s)))
             if ((left < 60)); then left=60; fi
-            bash infra/scripts/railway-domain-status.sh gitfacet-saas staging "$service" "$domain" --wait "$left" || {
-              echo "::error title=Domain not ready::$domain (service $service) is not verified with a valid certificate after waiting ${DOMAINS_WAIT_SECONDS}s in total for both domains. Check the DNS records above and the Railway dashboard, then resume with: gh run rerun $GITHUB_RUN_ID --failed --repo $GITHUB_REPOSITORY"
+            rc=0
+            bash infra/scripts/railway-domain-status.sh gitfacet-saas staging "$service" "$domain" --wait "$left" || rc=$?
+            if ((rc != 0)); then
+              waited=$(($(date +%s) - start))
+              case $rc in
+                5) why="is not verified with a valid certificate after waiting ${waited}s (limit ${DOMAINS_WAIT_SECONDS}s for both domains). Check the DNS records above and the Railway dashboard" ;;
+                4) why="was not found on the Railway service (exit code 4, after ${waited}s). Check the custom domains of the service" ;;
+                *) why="could not be checked: railway-domain-status.sh exited with code $rc after ${waited}s (see its output above)" ;;
+              esac
+              # rollback-staging runs after this failure. "Re-run failed jobs" does not re-run
+              # deploy-staging, so it is only valid when rollback-staging restored nothing.
+              echo "::error title=Domain not ready::$domain (service $service) $why. Then resume: if rollback-staging was skipped or had nothing to restore (first deployment), with gh run rerun $GITHUB_RUN_ID --failed --repo $GITHUB_REPOSITORY; if it restored the previous images, push a new commit or re-run all jobs (gh run rerun $GITHUB_RUN_ID --repo $GITHUB_REPOSITORY), otherwise the tests would run against the previous images."
               exit 1
-            }
+            fi
           done
       - name: Web app smoke check (health endpoint and sign-in page)
         run: |
@@ -422,7 +482,7 @@ jobs:
       - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
@@ -447,8 +507,10 @@ jobs:
   # Builds, publishes and deploys production. Runs only when BOTH the two-tenant E2E succeeded in
   # this run (skipped does not count) AND repository variable PROD_INFRA_ENABLED is "true".
   # A manual dispatch with target = production therefore deploys nothing: it has no E2E.
-  # Its first step stops the job when the commit is no longer the head of main (a re-run of an
-  # old run, possible for 30 days, would otherwise ship an older commit).
+  # Its first step stops the job when the commit is no longer the head of main, apart from the
+  # dist release commits cd-dist.yml pushes (a re-run of an old run, possible for 30 days, would
+  # otherwise ship an older commit). Before anything is built, it also stops when staging no
+  # longer runs the images deploy-staging deployed in this run (assert-staging-runs.sh).
   # No human approval: the GitHub "production" environment has no protection rule (required
   # reviewers are not available for a private repository on the current plan).
   deploy-production:
@@ -459,7 +521,9 @@ jobs:
       needs.e2e-staging.result == 'success' &&
       vars.PROD_INFRA_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Same waits as deploy-staging (about 100 minutes at worst), plus the production web image
+    # build (~10): 120.
+    timeout-minutes: 120
     environment: production
     permissions:
       contents: read
@@ -495,8 +559,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash infra/scripts/assert-main-head.sh "$SHA"
+      # The "production" environment must hold its own live Clerk keys, issuer, DNS records and
+      # GitHub App: a missing one silently falls back to the repository-level (development) value.
+      - name: Clerk settings belong together, live keys and production values present
+        run: bash infra/scripts/assert-clerk-config.sh production
       - name: Clerk DNS records are set (repository variable CLERK_DNS_RECORDS)
         run: bash infra/scripts/clerk-dns-records-check.sh
+      - name: Tool versions
+        id: tofu_ver
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
+          tofu_wrapper: false
+      - name: State database
+        run: bash infra/bootstrap/create-tfstate-db.sh
+      # After a rollback-staging, "re-run failed jobs" tests the previous images again but keeps
+      # this run's deploy-staging outputs: refuse unless staging runs exactly the images this run
+      # deployed there (staging state, output deployed_images).
+      - name: Staging still runs the images this run deployed and tested
+        env:
+          STAGED_GW: ${{ needs.deploy-staging.outputs.gateway_image }}
+          STAGED_WEB: ${{ needs.deploy-staging.outputs.web_image }}
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          tofu -chdir=infra/envs/staging init -input=false
+          bash infra/scripts/assert-staging-runs.sh "$STAGED_GW" "$STAGED_WEB"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         if: github.event_name == 'workflow_run'
       - name: Build web app (production, same commit)
@@ -543,15 +632,6 @@ jobs:
           [[ "$web" =~ ^ghcr\.io/gitfacet/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid web image"; exit 1; }
           echo "gateway_image=$gw" >> "$GITHUB_OUTPUT"
           echo "web_image=$web" >> "$GITHUB_OUTPUT"
-      - name: Tool versions
-        id: tofu_ver
-        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
-        with:
-          tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
-          tofu_wrapper: false
-      - name: State database
-        run: bash infra/bootstrap/create-tfstate-db.sh
       - name: Current image digests (for rollback)
         id: previous
         run: |
@@ -571,8 +651,15 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 300
+      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
+        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 900 production
+      # A service whose first deployment failed is tainted: untaint it, or every later plan fails
+      # ("Railway resource already exists"). See the script.
+      - name: Railway services whose first deployment failed are updated, not replaced
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          bash infra/scripts/untaint-railway-services.sh infra/envs/prod
       - name: Mark the start of the Railway apply (rollback-production only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"
@@ -585,6 +672,18 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod apply -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
+      # The apply does not wait for a service whose settings did not change: refuse while the latest
+      # Railway deployment of a service is FAILED, CRASHED or REMOVED. See the script.
+      - name: Latest Railway deployment of each service is not failed
+        run: bash infra/scripts/assert-railway-deployments.sh infra/envs/prod
+      # Prints the end of the logs of a Railway deployment that did not succeed (deploy logs of a
+      # deployment that may have served traffic: staging only, see the script). Never fails the job
+      # and requests no variable from Railway.
+      - name: Railway logs of a failed deployment
+        if: failure() && steps.applying.outputs.started == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash infra/scripts/railway-deploy-logs.sh infra/envs/prod 100
 
   verify-production:
     needs: [deploy-production]
@@ -598,11 +697,46 @@ jobs:
           persist-credentials: false
       - name: Gateway smoke check (read-only)
         run: bash tests/e2e/smoke-deployed.sh https://git.gitfacet.com https://clerk.gitfacet.com
-      - name: Web app smoke check
+      # The apex gitfacet.com only serves production once envs/apex-bridge points it at Railway
+      # (apex_mode = railway); before that it is still the former Pages site. Reading the position
+      # must never fail this job: rollback-production runs when it fails, and a rollback must
+      # follow a proven breakage, not an unreadable state. So the three steps below continue on
+      # error, and an unknown position makes the web check a warning only
+      # (infra/scripts/verify-production-web.sh).
+      - name: Tool versions
+        id: apex_tofu
+        continue-on-error: true
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        continue-on-error: true
+        with:
+          tofu_version: ${{ steps.apex_tofu.outputs.opentofu }}
+          tofu_wrapper: false
+      - name: Apex position (apex-bridge and prod states, read-only)
+        id: apex
+        continue-on-error: true
+        env:
+          RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
         run: |
           set -euo pipefail
-          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 https://gitfacet.com/sign-in)
-          [[ "$code" == 200 ]] || { echo "::error::https://gitfacet.com/sign-in: HTTP $code"; exit 1; }
+          for attempt in 1 2 3; do
+            if bash infra/bootstrap/create-tfstate-db.sh --print-only &&
+              PG_CONN_STR=$(sed -n 's/^PG_CONN_STR=//p' "$GITHUB_ENV" | tail -n 1) &&
+              PG_CONN_STR=$PG_CONN_STR bash infra/scripts/apex-position.sh; then
+              exit 0
+            fi
+            echo "::warning::apex position not read (attempt $attempt of 3)"
+            sleep $((attempt * 10))
+          done
+          exit 1
+      - name: Web app smoke check
+        env:
+          # Empty when the position could not be read: the check then only warns.
+          APEX_MODE: ${{ steps.apex.outcome == 'success' && steps.apex.outputs.apex_mode || '' }}
+          RAILWAY_TARGET: ${{ steps.apex.outputs.railway_target }}
+          VERIFICATION_NAME: ${{ steps.apex.outputs.verification_name }}
+          VERIFICATION_VALUE: ${{ steps.apex.outputs.verification_value }}
+        run: bash infra/scripts/verify-production-web.sh
 
   rollback-production:
     needs: [gate, deploy-production, verify-production]
@@ -638,7 +772,7 @@ jobs:
       - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
-      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false

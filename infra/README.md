@@ -24,6 +24,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `modules/clerk` | OAuth client for the `gfct` CLI, Git JWT template, test organizations |
 | `modules/github` | GitHub Actions environment, its variables and secrets, `main` ruleset |
 | `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
+| `envs/apex-bridge` | Public apex `gitfacet.com`: switch between Cloudflare Pages and the production web service, `www` redirect and zone settings (§4) |
 | `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, staging and production |
 | `scripts/` | Railway and Clerk API calls that providers do not support natively |
 | `github-app/` | GitHub App manifest (locked) and creation script |
@@ -36,7 +37,8 @@ web service (`web_migrate_command` variable, default `node db/migrate.mjs`).
 ## 2. Bootstrapping the `gitfacet-tfstate` State Database
 
 Each root's state lives in its own schema of the `tfstate` database inside Railway project
-`gitfacet-tfstate` ("Git Facet" workspace): `oss_demo`, `staging`, `prod`. No extra secret is
+`gitfacet-tfstate` ("Git Facet" workspace): `oss_demo`, `staging`, `prod`, and `site`
+(`envs/apex-bridge`, which kept the schema of the former landing root). No extra secret is
 needed: the connection string is derived from the Railway API token.
 
 ```bash
@@ -67,6 +69,7 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `OIDC_ISSUER` (env variable) / `DEMO_OIDC_ISSUER` | `TF_VAR_oidc_issuer` |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
+| `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
 | `GH_APP_ID`, `GH_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets; GitHub Actions forbids secret names starting with `GITHUB_`) | `TF_VAR_github_app` (JSON object) |
@@ -101,8 +104,8 @@ redirects.
 
 | Domain | Content | Cloudflare record | OpenTofu root |
 |---|---|---|---|
-| `gitfacet.com` | Unified Next.js web application (`web/`) | Railway CNAME on `@`, DNS only, with CNAME flattening | `envs/prod` |
-| `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/prod` (`modules/site-edge`) |
+| `gitfacet.com` | Unified Next.js web application (`web/`), served by the production `web` service | CNAME on `@`, proxied, with CNAME flattening, to Cloudflare Pages (`pages`, default) or to the production web custom domain (`railway`), plus the `_railway-verify` TXT once production exists (see below) | `envs/apex-bridge` (the Railway custom domain itself: `envs/prod`) |
+| `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/apex-bridge` (`modules/site-edge`) |
 | `git.gitfacet.com` | SaaS gateway | Railway CNAME, DNS only | `envs/prod` |
 | `clerk.gitfacet.com` (+ 4 Clerk CNAMEs) | Production Clerk instance | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/prod` |
 | `demo.gitfacet.com` | Open source demo | CNAME, DNS only | `envs/oss-demo` |
@@ -116,13 +119,16 @@ redirects.
   renews the TLS certificate itself (ACME), and `git push` / `git clone` on `git.*` and `demo.*`
   avoid the 100 MB request body limit of the Cloudflare Free proxy. Clerk records must stay
   DNS only as well.
-- **The unified web apex is DNS only.** Railway issues the certificate for `gitfacet.com`; Cloudflare
-  apex CNAME flattening publishes the Railway target while the edge handles the `www` redirect.
+- **The apex is the exception: proxied.** Railway documents a proxied CNAME with SSL mode `full`
+  for a root domain on Cloudflare. Visitors get the Cloudflare edge certificate; Railway routes
+  the name once the `_railway-verify` TXT has verified it, without waiting for its own
+  certificate (`envs/apex-bridge`).
 - **`www` only exists for the redirect.** Its `AAAA 100::` record (a discard address, never
   reached) is proxied so that Cloudflare receives the requests and answers the 301 itself.
-- **Zone settings** (`modules/site-edge`): SSL mode `strict` (Cloudflare checks the origin
-  certificate), always use HTTPS, TLS 1.2 minimum. They cannot be "destroyed": removing them
-  from the code only stops managing them.
+- **Zone settings** (`modules/site-edge`, applied by `envs/apex-bridge` only): SSL mode `full`
+  (Railway answers Cloudflare with its `*.up.railway.app` certificate, which `strict` refuses with
+  error 526; trade-off below), always use HTTPS, TLS 1.2 minimum. They cannot be "destroyed":
+  removing them from the code only stops managing them.
 - **Validations of `modules/dns`:** `proxied = true` is refused on any type other than A, AAAA
   and CNAME (TXT included); `ttl` is `1` (automatic) or between 60 and 86 400 seconds; a proxied
   record always gets `ttl = 1`. Names are sent fully qualified and TXT values without
@@ -139,12 +145,209 @@ tofu -chdir=infra/envs/<root> import \
   'module.dns.cloudflare_dns_record.record["<key>"]' '<zone_id>/<record_id>'
 ```
 
-### Cutover from legacy Cloudflare Pages `gitfacet-site`
+### Public apex (`envs/apex-bridge`)
 
-Immediately before the first production apply, manually delete the legacy Cloudflare Pages project
-`gitfacet-site` and remove its `@`, `www`, and `www_redirect` ruleset entries from the zone. The
-production root then creates the Railway DNS records and the `www` redirect managed by
-`modules/site-edge`.
+`gitfacet.com` is served by the `web` service of production: `envs/prod` creates it in the Railway
+workspace "Git Facet" together with its Railway custom domain `gitfacet.com`. Production does not
+publish the apex in DNS. `envs/apex-bridge` owns the public apex and everything zone-wide:
+
+- `module.dns.cloudflare_dns_record.record["landing-route"]`: the apex CNAME, always proxied. Its
+  target follows `var.apex_mode`:
+  - `pages` (the default): the former Cloudflare Pages project (`gitfacet-site.pages.dev`, read
+    from the project itself), exactly as before this root;
+  - `railway`: the CNAME target of the production web custom domain.
+- `module.dns.cloudflare_dns_record.record["landing-verify"]`: the ownership TXT record that
+  Railway asks for (`_railway-verify`), in both positions, once production exists.
+- `module.dns.cloudflare_dns_record.record["landing-www"]` and `module.edge` (www redirect ruleset,
+  zone settings): unchanged from the former landing root.
+- The Cloudflare Pages project `gitfacet-site` and its custom domain `gitfacet.com`: kept as the
+  way back, never modified (`ignore_changes = all`) nor destroyed (`prevent_destroy`).
+
+It reuses the state (schema `site`) and the resource addresses of the former landing root
+`envs/site`, deleted in `a45dc8fa` without destroying anything.
+
+**Where the Railway values come from.** `envs/prod` exports the output `web_domain` (CNAME target,
+verification name and value, from `modules/railway`). `envs/apex-bridge` reads it from the prod
+state with `terraform_remote_state`. Nothing Railway-specific is written in the code.
+
+- Reading a state that does not exist is an error in OpenTofu, so the read is conditional:
+  `infra/scripts/apex-position.sh` looks at both states (read-only, `tofu state pull`) and hands
+  production to OpenTofu (`TF_VAR_production_state`) only when its state exists, can be read, and
+  has a `web_domain` output for `gitfacet.com` with a CNAME target. On the Postgres backend a
+  missing state reads as an empty document (empty `lineage`), which counts as "no state".
+- Without a usable production state (none yet, unreadable, no output, wrong domain, empty target),
+  the script prints a warning and production is not read:
+  - `railway` fails at plan time with "apex_mode = railway needs the web_domain output of
+    infra/envs/prod with a CNAME target (…). Nothing was changed", before any write;
+  - `pages` still works, so the way back never depends on production. The TXT record stays as last
+    applied (the script passes it from this root's own state as `TF_VAR_kept_verification`),
+    neither deleted nor required.
+- The TXT record is only created with a non-empty value.
+
+**Why proxied.** On 2026-12-10 the apex pointed at Railway DNS only. Railway verified the TXT
+record within a minute, but its certificate was still `VALIDATING_OWNERSHIP` 19 minutes later, so
+visitors would have hit a certificate error; the apex went back to Pages 53 minutes after the
+switch. Railway documents a proxied CNAME with SSL mode `full` for a root domain on Cloudflare:
+visitors keep the Cloudflare certificate and Railway only needs the TXT record.
+
+**SSL mode `full` in both positions (trade-off).** The switch changes the apex record and nothing
+else, so the zone SSL mode stays `full` whichever way the apex points.
+
+- Traffic between Cloudflare and the server stays encrypted, but Cloudflare no longer checks the
+  server certificate (`strict` would refuse the `*.up.railway.app` certificate with error 526).
+- Today the only proxied name that reaches a server is the apex (`www` is answered by Cloudflare
+  itself, every other record is DNS only), so the relaxed check only concerns `gitfacet.com`.
+- Later hardening: keep the zone on `strict` and apply `full` to `gitfacet.com` alone with a
+  Cloudflare configuration rule. That needs an extra permission on the API token (configuration
+  rules), so it is left out for now.
+
+**Position input.** The `apex_mode` input of `infra-ci` is `keep` by default: re-apply the
+position recorded in the `apex-bridge` state (`pages` when there is none). `pages` and `railway`
+are explicit choices. Pull request plans also use `keep`, so after the cutover they show no
+change instead of a move back to Pages.
+
+**Plan guard.** The apply job runs `infra/scripts/apex-plan-guard.sh` on the saved plan
+(`tofu show -json`) between plan and apply. It fails closed: an unreadable document, an errored
+plan, any action other than create, update or no-op, and any change to another resource are
+refused. The apex record may only be updated in place, keeping its name, type `CNAME` and the
+proxy; the TXT record needs a non-empty value; the SSL setting may only become `full`. A refused
+plan applies nothing.
+
+**Go / no-go before `railway`.** When the requested position is `railway`, the apply job runs
+`infra/scripts/apex-cutover-probe.sh` before planning and stops on "no go" (step 4 below).
+
+**Job condition.** `apply-apex-bridge` runs on a manual dispatch on `main` only. `pages` (the way
+back) runs even if `verify` failed, so a rollback is never blocked by an unrelated check;
+`railway` and `keep` need a green `verify`.
+
+**What `verify-production` checks** (`cd-saas.yml`, `infra/scripts/verify-production-web.sh`). It
+reads the position from the apex-bridge state (`apex-position.sh`, three attempts):
+
+- `railway`: `https://gitfacet.com/api/health` must answer 200 with `{"ok":true}` (a body only the
+  web app produces, so a static site answering 200 everywhere fails) and `/sign-in` 200, or the
+  job fails and `rollback-production` runs;
+- `pages`: the gateway check only. The web service is probed for information through the Railway
+  edge with the name `gitfacet.com` (never a failure), and the job summary says that the public
+  front is not cut over yet;
+- position unknown (state database unreadable): the public front is checked as for `railway`,
+  but a failure is only a warning. A rollback must follow a proven breakage of the deployment,
+  not an unreadable state, and with the position unknown a failure cannot be pinned on it.
+  Accepted trade-off: if the state database stays unreadable after three attempts while the apex
+  really points at Railway and the front is broken, the job only warns and does not roll back.
+
+#### Sequence
+
+Each step after the merge is either a production deployment or one manual dispatch of `infra-ci`
+on `main`; there is no code change in between. The apply job writes the position, the plan and
+the guard verdict to its job summary.
+
+1. **After the merge, first `pages` apply.** Expected plan: `0 to add, 1 to change, 0 to destroy`
+   (zone SSL `strict` to `full`); the apex stays on Pages. (`keep` gives the same plan here.)
+
+   ```bash
+   gh workflow run infra-ci.yml --ref main -f apply=apex-bridge -f apex_mode=pages
+   ```
+
+2. **First production apply** (`cd-saas.yml`, with `PROD_INFRA_ENABLED`). It creates the `web`
+   service and its custom domain `gitfacet.com`, and no apex record or zone setting.
+
+   Before it, a one-time manual clean-up: `gitfacet.com` was once attached by hand, as a custom
+   domain, to a Railway service created outside OpenTofu. That attachment must be removed, in the
+   Railway dashboard (that service → Settings → Networking → the `gitfacet.com` custom domain →
+   delete), by someone with access to the Railway project holding that service. No command does
+   it: the resource is not in any OpenTofu state, and this repository never changes resources it
+   does not own. If it is still there, the production apply fails while creating
+   `module.railway.railway_custom_domain.web` with the error Railway returns for a domain already
+   in use (the exact wording has not been observed); nothing else is undone, and the apply can be
+   re-run after the clean-up.
+
+3. **`pages` apply again**, to publish the TXT record now that production exists. Expected plan:
+   `1 to add, 0 to change, 0 to destroy` (`landing-verify`); the apex stays on Pages.
+
+4. **Go / no-go probe.** The cutover dispatch runs it by itself and stops on "no go"; running it
+   by hand first (read-only) avoids a failed dispatch. It needs the connection string of the
+   state database, printed by the bootstrap script without creating anything (Railway API token
+   in `RAILWAY_API_TOKEN`):
+
+   ```bash
+   export "$(bash infra/bootstrap/create-tfstate-db.sh --print-only --print | grep '^PG_CONN_STR=')"
+   eval "$(bash infra/scripts/apex-position.sh)"
+   bash infra/scripts/apex-cutover-probe.sh gitfacet.com "$railway_target" "$verification_name" "$verification_value"
+   ```
+
+   It checks that the TXT record is visible on public DNS (`1.1.1.1`), then asks the Railway edge
+   for `/`, `/api/health` and `/sign-in` under the name `gitfacet.com`
+   (`curl --connect-to gitfacet.com:443:<target>:443 -k`), before any visitor is sent there.
+   - **Go**: no `x-railway-fallback` header, `/api/health` 200 with `{"ok":true}` and `/sign-in`
+     200.
+   - **No go**: a 404 with `x-railway-fallback: true` (Railway does not route the name), any 5xx,
+     or a missing TXT record. Do not cut over.
+
+5. **Cutover.** Expected plan: `0 to add, 1 to change, 0 to destroy` (only `landing-route`).
+
+   ```bash
+   gh workflow run infra-ci.yml --ref main -f apply=apex-bridge -f apex_mode=railway
+   ```
+
+   Then check, right away and for 30 minutes:
+
+   ```bash
+   curl -sI https://gitfacet.com/sign-in | grep -iE '^(HTTP|x-railway)'  # 200, no x-railway-fallback
+   curl -sI https://www.gitfacet.com | grep -iE '^(HTTP|location)'       # 301 to https://gitfacet.com/
+   ```
+
+   `dig` shows Cloudflare addresses in both positions (the record is proxied). A 404 with
+   `x-railway-fallback: true`, or a Cloudflare 52x error page, means Railway does not route the
+   name: roll back.
+
+6. **Rollback.** Expected plan: `0 to add, 1 to change, 0 to destroy` (only `landing-route`); the
+   TXT record and SSL `full` stay.
+
+   ```bash
+   gh workflow run infra-ci.yml --ref main -f apply=apex-bridge -f apex_mode=pages
+   ```
+
+Plans on pull requests and manual runs use the default `keep`: no change after the cutover or the
+rollback, as long as nothing else differs. A dispatch with the default input re-applies the
+recorded position; it is never a rollback.
+
+#### Manual way back
+
+The scripted rollback (`apex_mode=pages`) does not depend on production: it works even when the
+production state is unreadable or has lost its output (see above). It does need the state
+database of this root. If that is down (it is hosted on Railway):
+
+1. In the Cloudflare dashboard, zone `gitfacet.com` → DNS → Records, edit the CNAME record of
+   `gitfacet.com`: target `gitfacet-site.pages.dev`, proxy status **Proxied** (orange cloud).
+   Leave the `_railway-verify` TXT record and the SSL mode as they are.
+2. Once the state database is back, align the code with reality:
+
+   ```bash
+   gh workflow run infra-ci.yml --ref main -f apply=apex-bridge -f apex_mode=pages
+   ```
+
+   Its plan must show no change. Any change in it means something else differs: read it before
+   letting another apply run.
+
+#### When the guard refuses the way back
+
+The plan guard refuses the whole plan as soon as one change falls outside its list. So an
+unrelated drift (for example `www` or the redirect rule edited in the Cloudflare dashboard, which
+the plan then wants to put back) also blocks `apex_mode=pages`. The job summary then shows
+"Plan guard: refused" with the drifting resources. What to do, in this order, by the person running
+the rollback (they need access to the Cloudflare dashboard of the zone):
+
+1. Send visitors back first: step 1 of the manual way back above (apex CNAME to
+   `gitfacet-site.pages.dev`, proxied), in the dashboard.
+2. Read the refused plan in the job summary: each refused line names a resource and the change
+   OpenTofu wants to make to it.
+3. Undo each of those drifts in the dashboard so that the zone matches the code again (`www`:
+   `AAAA 100::`, proxied; the redirect rule: as described in `modules/site-edge`). If the drift is
+   in fact wanted, change the code instead, through a reviewed pull request, before going on.
+4. Dispatch `apex_mode=pages` again. Its plan must show no change, or only the apex record.
+
+The guard is never bypassed: not by editing `apex-plan-guard.sh` on a branch, not by applying by
+hand. Changing it is a code change like any other, reviewed and merged to `main` first.
 
 ### Migration from GoDaddy
 
@@ -173,7 +376,7 @@ The demo moves from the old personal project `gitfacet-demo` to `gitfacet-oss-de
 
 ```bash
 tofu fmt -check -recursive infra
-for r in infra/envs/oss-demo infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
+for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
   tofu -chdir="$r" init -backend=false -input=false && tofu -chdir="$r" validate
 done
 bash infra/tests/dry-run.sh          # fake Railway, Cloudflare DNS/edge, and Clerk; no secret
@@ -195,32 +398,98 @@ The gateway's Railway health check is `/ready`, which answers 200 only once the 
 the OIDC issuer's discovery document and signing keys. The issuer
 (`https://clerk.staging.gitfacet.com`, `https://clerk.gitfacet.com` in production) only exists
 once its Clerk DNS records are in place **and** Clerk has verified the domain and issued its
-certificate. So in each root the Clerk records live in their own module instance, `dns_clerk`, that
-depends on nothing from Railway, and `module.railway` depends on it. `deploy-staging` (and
-`deploy-production`) then:
+certificates. So in each root the Clerk records live in their own module instance, `dns_clerk`,
+that depends on nothing from Railway, and `module.railway` depends on it.
 
-0. `infra/scripts/clerk-dns-records-check.sh`: fails at once when the repository variable
-   `CLERK_DNS_RECORDS` is empty, `{}` or incomplete (otherwise step 1 would create nothing and
-   step 2 would fail five minutes later);
-1. `tofu apply -target=module.dns_clerk`: creates only the Clerk records (no Railway change, no
-   image recorded in the state);
-2. `infra/scripts/oidc-issuer-wait.sh <issuer> 300`: waits at most 5 minutes for
-   `<issuer>/.well-known/openid-configuration` (matching `issuer`, reachable `jwks_uri`);
-3. the full `tofu apply`, which deploys web, then the gateway, then the Railway DNS records.
+**Order for a new environment.** Every step is a command, run from a terminal or by the pipeline.
 
-If the issuer does not answer in time, the job stops at step 2 with an error naming the command
-to resume. Nothing was deployed on Railway, so `rollback-staging` does not run, and the images
-stay in the registry. Once the discovery URL answers, run
-`gh run rerun <run id> --failed`: only the failed job and the jobs after it run again, `build` is
-not repeated, and step 1 is a no-op.
+0. Add the environment's entry to `infra/bootstrap/clerk-instances.json` (application name,
+   production domain, instance type, GitHub environments) and merge it.
+1. `bash infra/bootstrap/clerk-instance.sh apply <env>` (from a machine where `clerk auth login`
+   and `gh auth login` were run): creates the Clerk application and its production instance on
+   the declared domain if they do not exist yet, checks what Clerk returned, then publishes
+   `CLERK_SECRET_KEY`, `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `OIDC_ISSUER` and
+   `CLERK_DNS_RECORDS` to the GitHub environments of `infra/bootstrap/clerk-instances.json`.
+   Run `check <env>` first to see what it would do (exit 0 in sync, 2 would change).
+2. The pipeline creates the DNS records: `deploy-staging` (or `deploy-production`) runs
+   `infra/scripts/clerk-dns-records-check.sh` (fails at once if `CLERK_DNS_RECORDS` is unusable),
+   then `tofu apply -target=module.dns_clerk` (only the Clerk records, no Railway change), then
+   waits at most 15 minutes for the issuer (`infra/scripts/oidc-issuer-wait.sh <issuer> 900 <env>`).
+3. While the pipeline waits: `bash infra/bootstrap/clerk-instance.sh verify <env>` asks Clerk to
+   check the new records and waits until DNS and certificates are complete (a pending mail check
+   is only a warning; it stops after `CLERK_VERIFY_TIMEOUT`, 900 s by default, and says how to
+   resume).
+4. The pipeline continues: once the issuer answers, the full `tofu apply` deploys web, then the
+   gateway, then the Railway DNS records.
 
-Clerk domain verification: Clerk checks the DNS records of a production instance itself once they
-exist, then issues the certificate. To follow or hurry it: the Clerk dashboard (Domains page of the
-instance, which shows each record's status), `clerk deploy status --wait` (read-only status of DNS,
-SSL and email DNS, retried until verified), or the Platform API
-`POST /platform/applications/{applicationID}/domains/{domain}/dns_check` ("Trigger DNS check",
-listed by `clerk api ls --platform`). The Backend API reachable with `CLERK_SECRET_KEY` has no
-such endpoint.
+If the issuer does not answer in time, the job stops at step 2 with an error naming
+`clerk-instance.sh verify <env>`. Nothing was deployed on Railway, so `rollback-staging` does not
+run, and the images stay in the registry. Run `verify`, then `gh run rerun <run id> --failed`:
+only the failed job and the jobs after it run again, `build` is not repeated, and the targeted
+apply is a no-op.
+
+**What the bootstrap script guarantees.** It never deletes an application or an instance, never
+changes a domain and never rotates a key: when Clerk differs from the declaration it stops and
+says how. A second `apply` sends no write. Secret keys are requested only for the application
+being converged, never printed, and reach `gh secret set` on standard input. Secrets cannot be
+read back from GitHub, so `apply` writes them when missing or newly created, or with
+`--rewrite-secrets`. Credentials: the logged-in `clerk` tool, or `CLERK_PLATFORM_API_KEY` (an
+account-level `ak_` key); `CLERK_PLATFORM_API_URL` must stay unset (or `https://api.clerk.com`),
+since the `clerk` tool would send its session to any other address. The `staging-plan` and
+`production-plan` environments receive the same values, so pull request plans (`infra-ci`) use
+the right instance.
+
+**What `check` cannot see.** GitHub never returns a secret's value, so `check` compares only the
+variables and the presence of `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`. It still
+says "in sync" after a key was rotated in Clerk, or when GitHub already held keys of another
+instance before an existing application was adopted. Remedy: `bash
+infra/bootstrap/clerk-instance.sh apply <env> --rewrite-secrets`. `infra/scripts/assert-clerk-config.sh`
+(run by `cd-saas` and by the staging plan) catches the second case at run time: it asks Clerk's
+Backend API (`GET /v1/domains` with the secret key) which instance the key belongs to and fails
+unless it is the issuer's.
+
+**`staging-plan` and `production-plan` are unprotected on purpose.** Any pull request branch of
+this repository (never a fork: GitHub gives forks no secrets) can read them, so every
+same-repository branch gets the live secret key of staging and of production. That is what lets
+pull requests plan against the real instances; the alternative is plans without Clerk.
+
+**When this change reaches `main`.** Run `bash infra/bootstrap/clerk-instance.sh apply staging`
+before merging it, so that `staging-plan` exists and holds the staging values: from then on the
+staging plan of every pull request reads it, and fails at `assert-clerk-config.sh` without it.
+
+**Next step, parked: applications managed by OpenTofu.** Clerk's account-level Platform API can
+create applications, production instances and domains, so a `clerk_app` resource in a provider
+could replace this script. It is parked until Clerk offers an account-level key that can be
+limited to some applications: today an `ak_` key acts on every application of the workspace,
+including ones this project must not touch, and it would sit in CI. Until then the bootstrap
+runs from a logged-in machine.
+
+### A failed Railway deployment
+
+- **Deployment check after the apply.** The provider does not wait for a service whose settings
+  did not change, so the apply can succeed while that service's latest deployment is still failed.
+  Right after the full apply, `infra/scripts/assert-railway-deployments.sh` fails the job when the
+  latest deployment of a service is `FAILED`, `CRASHED` or `REMOVED`, warns on any other status
+  that is not `SUCCESS`, `SLEEPING` or `SKIPPED`, and fails closed when Railway cannot be read
+  after three attempts.
+- **Logs in the job.** When the apply or that check fails, the next step
+  (`infra/scripts/railway-deploy-logs.sh`) prints the last 100 log lines of every service whose
+  latest Railway deployment did not succeed. Build logs are always printed. Deploy logs are printed
+  for a `FAILED` deployment (it never passed its health check, so it served no traffic); for any
+  other status (`CRASHED` after serving traffic…) they can hold customer data, so in production
+  the step prints only the deployment id and status, and in staging the logs. The environment is
+  the root's folder name: only `infra/envs/staging` counts as staging. It asks Railway only for
+  deployments and logs, never for variables, and never fails the job.
+- **A failed first deployment is updated on the next run, not replaced.** `lachieh/railway` saves
+  a new service in the state before waiting for its first deployment, so when that deployment
+  fails OpenTofu marks the service tainted. Replacing it would fail at plan ("Railway resource
+  already exists"), so before each apply `infra/scripts/untaint-railway-services.sh` untaints
+  tainted `railway_service` resources. The apply then updates the service in place and waits for
+  its new deployment. If nothing changed since the failed run, the apply starts no deployment: fix
+  the cause (image or variables) first.
+- **Variables checked against the code.** Dry-run step 16 (`infra/tests/service-env.py`) fails
+  when a service lacks a variable its image requires, or sets one its image never reads. Both
+  lists come from the code in `server/` and `web/`.
 
 ### Smoke check (always) and two-tenant E2E (`STAGING_E2E_ENABLED`)
 
@@ -288,3 +557,56 @@ nothing, since that run has no E2E. `deploy-production` first checks that the co
 head of `main` (`infra/scripts/assert-main-head.sh`) and stops before building anything otherwise,
 so re-running an old run (possible for 30 days) never ships an older commit. Jobs that deploy use
 `!cancelled()`, so cancelling a run stops them; only the rollback jobs keep `always()`.
+
+## 8. Edge Cache (Railway CDN) on `web`
+
+`module.railway` turns on [Railway's CDN](https://docs.railway.com/networking/cdn) for the `web`
+service only (`cdn` block of `railway_service.web`, variable `web_cdn_enabled`, default `true` in
+`envs/staging` and `envs/prod`). The `gateway` service carries `cdn = { enabled = false }`, so
+git traffic never goes through the cache, even if someone switches it on in the dashboard.
+
+**What is cached.** Railway caches `GET`/`HEAD` requests without an `Authorization` header, keyed by
+method, host, path, and query string; cookies are not part of the key. With `html_caching =
+"never"`, only these responses of `web/` end up in the cache:
+
+- build assets under `/_next/static/*` (`public, max-age=31536000, immutable`; their names change
+  with each build);
+- `/llms.txt` (`public, max-age=3600`, the same text for everyone).
+
+**What is never cached.** Railway skips any response with `Cache-Control: private` or `no-store`,
+with `Set-Cookie`, or with `Vary: Cookie`, and never caches other methods:
+
+- every page, the landing page (`/home`) and the repository reader (`/<workspace>/gh/…/read/…`)
+  included: Next.js renders them on demand and answers `private, no-cache, no-store`, and HTML is
+  never cached anyway (`html_caching = "never"`);
+- every `/api/*` route (`no-store` from `web/next.config.ts`): `/api/health`, the GitHub App
+  callback, install and webhook, and `/api/internal/repo-token`, which the gateway also calls over
+  the private network, where the CDN does not apply;
+- sign-in redirects (`307` without a freshness directive).
+
+Railway also caches responses whose `Content-Type` looks static (images, fonts, CSS, JavaScript,
+PDF, CSV…) by default, even without `Cache-Control`. A route that returns repository content
+with such a type must send `Cache-Control: private, no-store`, or it would be shared between
+members. `infra/tests/dry-run.sh` (step 15) checks the `/api` rule and the planned `cdn` blocks.
+`web/next.config.ts` therefore makes every path private and no-store except an explicit public
+list, and `web/lib/cache-policy.test.ts` walks every page and route of `web/app` and fails on any
+route a shared cache could store that is not on that list.
+
+**Verify after a deployment.** The edge adds `x-cache` (`HIT`, `MISS`, `STALE`, or `DYNAMIC` for
+an uncacheable answer) and, on a hit, `age`:
+
+```bash
+asset=$(curl -s https://staging.gitfacet.com/home | grep -o '/_next/static/[^"]*\.js' | head -1)
+curl -sI "https://staging.gitfacet.com$asset" | grep -iE '^(x-cache|age):'   # 2nd call: HIT
+curl -sI https://staging.gitfacet.com/home | grep -i '^x-cache:'              # DYNAMIC
+curl -s https://staging.gitfacet.com/.railway/cdn-trace                       # edge location
+```
+
+**Purge.** Every successful deploy purges everything (`purge_on_deploy = "all"`), rollbacks
+included. By hand: **Purge All** in the service's **Edge** settings, or `railway cdn purge all`
+in the linked project (purge is per service; it reaches every edge location in about 10 s).
+
+**Switch it off.** Set the default of `web_cdn_enabled` to `false` in `infra/envs/<env>/variables.tf`
+and apply (or `TF_VAR_web_cdn_enabled=false` for a local plan). The module then sends
+`enabled = false`; removing the block would leave Railway's setting as it was. The change applies
+without a redeploy.

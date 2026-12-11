@@ -18,6 +18,16 @@ output "dns_records" {
   )
 }
 
+output "web_domain" {
+  description = "Railway custom domain of the web service on its own: the CNAME target and the ownership TXT record that the public DNS must publish (read by envs/apex-bridge through the prod outputs)."
+  value = {
+    domain             = railway_custom_domain.web.domain
+    cname_target       = railway_custom_domain.web.dns_record_value
+    verification_name  = railway_custom_domain.web.verification_host_label
+    verification_value = railway_custom_domain.web.verification_record_value
+  }
+}
+
 output "service_ids" {
   description = "Railway service IDs."
   value       = { web = railway_service.web.railway_id, gateway = railway_service.gateway.railway_id }
@@ -35,4 +45,12 @@ output "internal_api_secret" {
   description = "Shared secret between the gateway and web app."
   value       = random_password.internal_api_secret.result
   sensitive   = true
+}
+
+output "variable_names" {
+  description = "Names (never values) of the variables each service receives, for infra/tests/service-env.py."
+  value = {
+    web     = sort(concat(keys(local.web_variables), nonsensitive(keys(local.web_secret_variables)), keys(local.web_variable_references)))
+    gateway = sort(concat(keys(local.gateway_variables), nonsensitive(keys(local.gateway_secret_variables))))
+  }
 }
