@@ -270,7 +270,7 @@ the guard verdict to its job summary.
    gh workflow run infra-ci.yml --ref main -f apply=apex-bridge -f apex_mode=pages
    ```
 
-Plans on pull requests and pushes to `main` use the default `pages`. After the cutover they show
+Plans on pull requests and manual runs use the default `pages`. After the cutover they show
 `1 to change` (the apex back to Pages) on purpose: that plan is never applied without a dispatch.
 
 #### Manual way back

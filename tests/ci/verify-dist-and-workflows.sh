@@ -13,6 +13,13 @@
 #    - ci.yml: single `ci` job (one runner) with rust-toolchain, security gates (cargo audit/deny,
 #      npm audit, trivy, actionlint, zizmor), test suites on the image built once, SBOM and public
 #      export; no continue-on-error
+#    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
+#    - deploy chain skipped only through an explicit `scope` decision: cd-dist publishes only a
+#      new release, cd-e2e-live/cd-railway/cd-public-pr run their work only when one exists
+#    - behaviour of ci.yml change detection and of the cd-dist release scope, on a scratch
+#      repository with a stubbed gh: tests/phase0 changes run the Rust suites, dist/release is
+#      skipped on push only, an API error runs everything, an undeployed release is rebuilt, and
+#      a commit older than the release is refused
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
 #    without .git, and Clerk Railway profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
 set -euo pipefail
@@ -32,8 +39,12 @@ if command -v actionlint >/dev/null 2>&1; then
   actionlint .github/workflows/*.yml
 fi
 
+WF_SCRIPTS=$(mktemp -d "${TMPDIR:-/tmp}/verify-workflows.XXXXXX")
+export WF_SCRIPTS
+trap 'rm -rf "$WF_SCRIPTS"' EXIT
+
 python3 - <<'PY'
-import glob, json, pathlib, subprocess
+import glob, json, os, pathlib, subprocess
 
 def parse_yaml(path: str):
     try:
@@ -143,16 +154,195 @@ for s in ci_steps:
 for needle in (
     "cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor",
     "run-security.sh", "trivy image --exit-code 1", "--scanners secret",
-    "cyclonedx", "SECURITY_IMAGE=git-acl-dist:ci", "ENDURANCE_IMAGE=git-acl-dist:ci",
-    "verify-public-export.sh",
+    "cyclonedx", "SECURITY_IMAGE=git-acl-dist:ci", "verify-public-export.sh",
 ):
     assert needle in ci_runs, f"ci.yml:ci: missing '{needle}'"
 # All ${{ ... }} interpolations in change detection pass via env:, never directly in run:.
 changes = [s for s in ci_steps if s.get("id") == "changes"]
 assert changes and "${{" not in str(changes[0].get("run") or ""), "ci.yml:ci: changes step without direct interpolation"
+# The merge skip compares an earlier run's passed steps against these names: they must exist.
+ci_step_names = {str(s.get("name") or "") for s in ci_steps}
+proof = dict(re.findall(r'\[(\w+)\]="([^"]+)"', str(changes[0]["run"])))
+assert {"rust", "phase0", "dist", "public_export", "web", "workflows"} <= proof.keys(), proof
+for flag, step_name in proof.items():
+    assert step_name in ci_step_names, f"ci.yml: proof step for {flag} not found: {step_name}"
+
+# Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
+# live suite, so it gates every deployment.
+e2e_live = workflows["cd-e2e-live.yml"]["jobs"]
+live_runs = [str(s.get("run") or "") for s in e2e_live["live"]["steps"]]
+endurance = [i for i, r in enumerate(live_runs) if "ENDURANCE_IMAGE=git-acl-release:live" in r and "run-endurance.sh" in r]
+live_suite = [i for i, r in enumerate(live_runs) if "run-cd-live-github.sh" in r and "--reset-only" not in r]
+assert endurance and live_suite and endurance[0] < live_suite[0], "cd-e2e-live:live: endurance suite before live suite"
+
+# Deploy chain: skipping is an explicit decision of a `scope` step/job, never a silent default.
+assert package.get("outputs", {}).get("changed"), "cd-dist:package must output changed"
+assert "needs.package.outputs.changed == 'true'" in " ".join(str(publish.get("if") or "").split()), (
+    "cd-dist:publish only for a new release"
+)
+for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-railway.yml", "deploy"), ("cd-public-pr.yml", "prepare")):
+    job = workflows[wf_name]["jobs"][job_id]
+    assert job.get("needs") in ("scope", ["scope"]), f"{wf_name}:{job_id} needs scope"
+    assert "needs.scope.outputs.ship == 'true'" in " ".join(str(job.get("if") or "").split()), (
+        f"{wf_name}:{job_id} must run only for a new release"
+    )
+    scope_runs = " ".join(str(s.get("run") or "") for s in workflows[wf_name]["jobs"]["scope"]["steps"])
+    assert '"dist-release"' in scope_runs, f"{wf_name}:scope must look for the dist-release artifact"
+
+# cd-dist skips only a release that cd-railway recorded as deployed, and needs full history for
+# the ancestry check against the released commit.
+pkg_checkout = [s for s in package["steps"] if str(s.get("uses") or "").startswith("actions/checkout")]
+assert pkg_checkout and (pkg_checkout[0].get("with") or {}).get("fetch-depth") == 0, "cd-dist:package fetch-depth 0"
+assert (package.get("permissions") or {}).get("actions") == "read", "cd-dist:package reads cd-railway runs"
+marker = [s for s in deploy["steps"] if str(s.get("uses") or "").startswith("actions/upload-artifact")]
+assert marker and "deployed-release" in str(marker[0].get("if") or "") + str(marker[0].get("with") or {}) + deploy_runs, (
+    "cd-railway:deploy must record the deployed release"
+)
+# The marker vouches for a release that passed cd-e2e-live: never from a manual run (it deploys the
+# dist/release on main, published before cd-e2e-live), and only once Railway reported success.
+record = [s for s in deploy["steps"] if s.get("id") == "marker"]
+assert record and "github.event_name == 'workflow_run'" in str(record[0].get("if") or ""), (
+    "cd-railway: deployed-release marker only for chained (workflow_run) deployments"
+)
+deploy_step = [s for s in deploy["steps"] if s.get("id") == "deploy"]
+assert deploy_step and "grep -q 'Deploy complete'" in str(deploy_step[0].get("run") or ""), (
+    "cd-railway: deployed=true only after Railway reports a successful deployment"
+)
+# The merge shortcut of ci.yml needs each pull_request run to name its base branch in a step.
+ci_steps = workflows["ci.yml"]["jobs"]["ci"]["steps"]
+assert any(str(s.get("name") or "") == "pull request base: ${{ github.base_ref || 'none' }}" for s in ci_steps), (
+    "ci.yml: step recording the pull request base branch"
+)
+
+# Behaviour of the detection scripts is checked below on a scratch repository.
+out = pathlib.Path(os.environ["WF_SCRIPTS"])
+scope_step = [s for s in package["steps"] if s.get("id") == "scope"]
+assert scope_step, "cd-dist:package scope step"
+(out / "ci-changes.sh").write_text(str(changes[0]["run"]), encoding="utf-8")
+(out / "cd-dist-scope.sh").write_text(str(scope_step[0]["run"]), encoding="utf-8")
 
 print("Workflow invariants OK:", sorted(workflows.keys()))
 PY
+
+echo "=== 2b. Change detection and release scope (scratch repository, stubbed gh) ==="
+# Runs the `changes` step of ci.yml and the `scope` step of cd-dist.yml as written in the
+# workflows. gh is replaced by a stub answering from STUB_* variables (already filtered, as --jq
+# would); STUB_FAIL=1 makes every API call fail.
+scratch="$WF_SCRIPTS/repo"
+mkdir -p "$WF_SCRIPTS/bin" "$scratch"
+cat >"$WF_SCRIPTS/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+[ "${STUB_FAIL:-0}" = 1 ] && { echo "stub gh: API error" >&2; exit 1; }
+url="$2"
+case "$url" in
+  *actions/workflows/ci.yml/runs\?branch=main*) printf '%s\n' "${STUB_GREEN:-}" ;;
+  */commits/*/pulls) printf '%s\n' "${STUB_MERGED:-0}" ;;
+  *actions/workflows/ci.yml/runs\?event=pull_request*) printf '%s\n' "${STUB_PR_RUN:-}" ;;
+  */actions/runs/*/jobs*) printf '%b' "${STUB_STEPS:-}" ;;
+  *actions/workflows/cd-railway.yml/runs*) printf '%b' "${STUB_RAILWAY_RUNS:-}" ;;
+  */actions/runs/*/artifacts) printf '%s\n' "${STUB_ARTIFACT:-}" ;;
+  *) echo "stub gh: unexpected call $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WF_SCRIPTS/bin/gh"
+
+g() { git -C "$scratch" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+commit_file() { # commit_file PATH CONTENT -> prints new commit
+  mkdir -p "$scratch/$(dirname "$1")"
+  printf '%s\n' "$2" >"$scratch/$1"
+  g add -- "$1" && g commit -q -m "edit $1" && g rev-parse HEAD
+}
+g init -q -b main
+c0=$(commit_file server/src.rs base)
+commit_file web/page.ts base >/dev/null
+commit_file tests/phase0/versions.env JOSH_TAG=a >/dev/null
+c0=$(commit_file tests/phase0/upstream/Dockerfile base)
+s=$(commit_file server/src.rs release)                    # released commit S
+rel=$(commit_file dist/release/DIST_MANIFEST.txt "source_commit=$s")
+web=$(commit_file web/page.ts after-release)              # unrelated merge after S
+g update-ref refs/remotes/origin/main "$web"
+
+ci_flags() { # ci_flags EVENT BASE CUR -> "flag=value ..." on one line
+  local o
+  o=$(cd "$scratch" && env PATH="$WF_SCRIPTS/bin:$PATH" EVENT_NAME="$1" PR_BASE_SHA="$2" BEFORE_SHA="$2" \
+    CUR_SHA="$3" INPUT_FULL_RUN= REPO=o/r GH_TOKEN=x GITHUB_OUTPUT=/dev/null GITHUB_STEP_SUMMARY=/dev/null \
+    bash "$WF_SCRIPTS/ci-changes.sh" 2>&1 | grep -E '^[a-z_0-9]+=(true|false)$' | tr '\n' ' ')
+  printf '%s\n' "$o"
+}
+expect() { # expect LABEL OUTPUT WORD...
+  local label=$1 o=$2 w
+  shift 2
+  for w in "$@"; do
+    case " $o " in *" $w "*) ;; *) echo "FAIL $label: expected $w in: $o" >&2; exit 1 ;; esac
+  done
+  echo "ok  $label: $o"
+}
+side() { # side FILE CONTENT -> commit on a branch from $c0, then back to main
+  local c
+  g checkout -q -b "side-$RANDOM" "$c0"
+  c=$(commit_file "$1" "$2")
+  g checkout -q main
+  printf '%s\n' "$c"
+}
+
+# Finding 1: any tests/phase0 change runs the Rust suites (core, OIDC, multi-tenant).
+expect "PR: tests/phase0/versions.env" "$(ci_flags pull_request "$c0" "$(side tests/phase0/versions.env JOSH_TAG=b)")" rust=true phase0=true
+expect "PR: tests/phase0/upstream/" "$(ci_flags pull_request "$c0" "$(side tests/phase0/upstream/Dockerfile changed)")" rust=true phase0=true
+# Finding 7: dist/release edited by hand in a pull request is checked; skipped on push only.
+dr=$(side dist/release/Dockerfile hand-edit)
+expect "PR: dist/release by hand" "$(ci_flags pull_request "$c0" "$dr")" dist=true workflows=true
+expect "push: dist/release only" "$(STUB_GREEN=$c0 ci_flags push "$c0" "$dr")" all=false rust=false dist=false workflows=false
+# API error during detection on push: everything runs.
+expect "push: API error" "$(STUB_FAIL=1 ci_flags push "$c0" "$dr")" all=true rust=true dist=true phase0=true
+# Merge of an up-to-date pull request (same tree as its head): skipped only when that pull
+# request was merged with this head and its run passed every needed block.
+g checkout -q -b pr-head "$web"
+head=$(commit_file server/src.rs pr-change)
+g checkout -q main
+g reset -q --hard "$web"
+g merge -q --no-ff --no-edit -m merge pr-head
+merge=$(g rev-parse HEAD)
+rust_steps='pull request base: main\ne2e core (gateway + josh)\nsecurity-image — fixable high and critical vulnerabilities\n'
+expect "push: merge, PR run covered rust+dist" \
+  "$(STUB_GREEN=$web STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS="$rust_steps" ci_flags push "$web" "$merge")" all=false rust=false dist=false
+expect "push: merge, PR run missed dist" \
+  "$(STUB_GREEN=$web STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS='pull request base: main\ne2e core (gateway + josh)\n' ci_flags push "$web" "$merge")" rust=true dist=true
+# Last green main commit older than the previous main tip ([skip ci] dist/release commit and an
+# untested web/ change in between): the web block must also be proven by the pull request run.
+expect "push: merge, older green, web not proven" \
+  "$(STUB_GREEN=$s STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS="$rust_steps" ci_flags push "$web" "$merge")" rust=true web=true
+expect "push: merge, older green, web proven" \
+  "$(STUB_GREEN=$s STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS="${rust_steps}web — npm ci, types, lint, tests\n" ci_flags push "$web" "$merge")" all=false rust=false web=false
+# The same head also proposed to another branch: the run found tested a merge into that branch,
+# not into main.
+expect "push: merge, PR run tested a merge into another branch" \
+  "$(STUB_GREEN=$web STUB_MERGED=1 STUB_PR_RUN=7 STUB_STEPS="${rust_steps/pull request base: main/pull request base: foo}" ci_flags push "$web" "$merge")" rust=true dist=true
+expect "push: merge, no merged PR with that head" \
+  "$(STUB_GREEN=$web STUB_MERGED=0 STUB_PR_RUN=7 STUB_STEPS="$rust_steps" ci_flags push "$web" "$merge")" rust=true dist=true
+g reset -q --hard "$web"
+: "$head"
+
+dist_scope() { # dist_scope HEAD -> "changed=..." or "exit=N"
+  local o rc=0
+  o=$(cd "$scratch" && env PATH="$WF_SCRIPTS/bin:$PATH" EVENT_NAME=workflow_run HEAD_SHA="$1" GH_TOKEN=x \
+    GITHUB_REPOSITORY=o/r GITHUB_OUTPUT=/dev/stdout bash "$WF_SCRIPTS/cd-dist-scope.sh" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then printf 'exit=%s\n' "$rc"; else printf '%s\n' "$o" | grep -E '^changed=' | tail -n 1; fi
+}
+# Finding 2: an unrelated merge skips the rebuild only when S was deployed.
+expect "cd-dist: web only, S deployed" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$web")" changed=false
+expect "cd-dist: web only, last deploy failed" "$(STUB_RAILWAY_RUNS='9 failure\n8 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$web")" changed=true
+expect "cd-dist: web only, deployed release is older" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$c0" dist_scope "$web")" changed=true
+expect "cd-dist: web only, API error" "$(STUB_FAIL=1 dist_scope "$web")" changed=true
+# Finding 1 (cd-dist side): a josh version bump is shipped.
+g checkout -q main
+josh=$(commit_file tests/phase0/versions.env JOSH_TAG=c)
+g update-ref refs/remotes/origin/main "$josh"
+expect "cd-dist: tests/phase0 change" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$josh")" changed=true
+# Finding 4: a re-run on a commit older than the release is refused.
+expect "cd-dist: re-run of an older commit" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$c0")" exit=1
+: "$rel"
+rm -rf "$WF_SCRIPTS"
+trap - EXIT
 
 IMG="${VERIFY_DOCKER_IMAGE:-}"
 if [ -n "$IMG" ]; then

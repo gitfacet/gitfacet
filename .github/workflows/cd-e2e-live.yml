@@ -2,7 +2,12 @@
 # The image built from the `dist-release` distributable directory is launched as in production in
 # front of https://github.com/gitfacet/git-acl-cd-e2e; `tests/e2e/run-cd-live-github.sh` proves it
 # filters reads and only writes to GitHub what is permitted. On success, `dist-release` is
-# re-uploaded for `cd-railway`.
+# re-uploaded for `cd-railway`. The josh endurance suite (tests/e2e/run-endurance.sh) also runs
+# here, on the same image, before anything touches GitHub.
+#
+# `scope`: cd-dist uploads `dist-release` only when something shipped changed. Without it there is
+# nothing new to test or deploy, and `live` is skipped (no artifact re-upload, so cd-railway and
+# cd-public-pr stop too).
 #
 # Required secret: CD_E2E_GITHUB_TOKEN (write access to the test repo only). Without it the job
 # fails: a skipped test would let the deployment through.
@@ -29,15 +34,50 @@ env:
   RUST_TOOLCHAIN: 1.91.1
 
 jobs:
-  live:
-    # `cd-dist` is itself triggered by `workflow_run` (after `ci` on a push to main): its event
-    # is therefore `workflow_run`, or `push` if ever triggered directly.
+  scope:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ship: ${{ steps.artifact.outputs.ship }}
+    steps:
+      - name: New release from cd-dist?
+        id: artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            echo "ship=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+            --jq '[.artifacts[] | select(.name == "dist-release" and (.expired | not))] | length')
+          if [ "$n" -gt 0 ]; then
+            echo "ship=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "ship=false" >>"$GITHUB_OUTPUT"
+            echo "::notice::cd-dist produced no new release: nothing to test or deploy."
+          fi
+
+  live:
+    needs: [scope]
+    # `cd-dist` is itself triggered by `workflow_run` (after `ci` on a push to main): its event
+    # is therefore `workflow_run`, or `push` if ever triggered directly.
+    if: >-
+      needs.scope.outputs.ship == 'true' && (
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -83,6 +123,11 @@ jobs:
           push: false
           tags: git-acl-release:live
           cache-from: type=gha,scope=git-acl-dist
+
+      # 45 clones and 45 pushes, never more than 28 packfiles in josh's internal repo (#16).
+      # Moved from ci (pull requests): it gates deployments, not merges.
+      - name: e2e endurance (josh pack maintenance, release image)
+        run: ENDURANCE_IMAGE=git-acl-release:live bash tests/e2e/run-endurance.sh
 
       - name: Live E2E suite against GitHub
         env:
