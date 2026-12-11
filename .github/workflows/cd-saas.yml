@@ -5,8 +5,8 @@
 #                    ▼                  ▼                ▼                                    ▼
 #                             rollback-staging                                         rollback-production
 #
-# Feature switch: while repository variable SAAS_CD_ENABLED != "true", the workflow exits cleanly
-# without building anything.
+# Feature switch: while repository variable SAAS_CD_ENABLED != "true", every job is skipped (no
+# runner starts, no Actions minutes).
 #
 # Repository variables that gate the later stages (infra/README.md):
 # - STAGING_E2E_ENABLED == "true": the two-tenant E2E (e2e-staging) runs. Its prerequisites live
@@ -84,13 +84,16 @@ env:
 jobs:
   gate:
     # Privileged workflow_run: only a push to this repository, never an external fork.
+    # While SAAS_CD_ENABLED != "true", the whole run is skipped without starting a runner.
     if: >-
+      vars.SAAS_CD_ENABLED == 'true' && (
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+       github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       enabled: ${{ steps.gate.outputs.enabled }}
       sha: ${{ steps.gate.outputs.sha }}
