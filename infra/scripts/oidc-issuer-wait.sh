@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # oidc-issuer-wait.sh <issuer> [<seconds>]
 # Waits until <issuer>/.well-known/openid-configuration answers 200 with a JSON document whose
-# "issuer" equals <issuer> and whose "jwks_uri" answers 200 too. That is what the SaaS gateway
-# needs before its /ready endpoint (the Railway health check) can succeed.
+# "issuer" equals <issuer> exactly and whose https "jwks_uri" answers 200 too. That is what the
+# SaaS gateway needs before its /ready endpoint (the Railway health check) can succeed.
+# <issuer> is read as the gateway reads OIDC_ISSUER (trailing slashes removed). The advertised
+# issuer must then match it character for character: tokens carry the advertised value in "iss"
+# and the gateway checks "iss" against its configured issuer, so an advertised trailing slash
+# would let /ready pass while every token is refused.
 # Default wait: 300 seconds, polled every OIDC_WAIT_INTERVAL seconds (default 15).
 # Exit 0 when ready, 1 on timeout (with resume instructions), 64 on bad usage.
 # Reads no secret and sends no credential.
@@ -11,13 +15,16 @@ if (($# < 1 || $# > 2)) || [[ -z $1 ]]; then
   echo "usage: oidc-issuer-wait.sh <issuer> [<seconds>]" >&2
   exit 64
 fi
-issuer=${1%/}
+issuer=$1
+while [[ $issuer == */ ]]; do issuer=${issuer%/}; done
 timeout_s=${2:-300}
 interval=${OIDC_WAIT_INTERVAL:-15}
-[[ $timeout_s =~ ^[0-9]+$ && $interval =~ ^[1-9][0-9]*$ ]] || {
-  echo "oidc-issuer-wait: <seconds> and OIDC_WAIT_INTERVAL must be whole numbers" >&2
+if ! [[ $timeout_s =~ ^[0-9]{1,6}$ && $interval =~ ^[0-9]{1,6}$ ]] || ((10#$interval == 0)); then
+  echo "oidc-issuer-wait: <seconds> and OIDC_WAIT_INTERVAL must be whole numbers (interval > 0)" >&2
   exit 64
-}
+fi
+# Base 10 explicitly: a leading zero ("0300") must not be read as octal.
+timeout_s=$((10#$timeout_s)) interval=$((10#$interval))
 # The gateway only talks to an https issuer; plain http is accepted for local tests only.
 if [[ $issuer != https://* && ${OIDC_WAIT_ALLOW_HTTP:-0} != 1 ]]; then
   echo "oidc-issuer-wait: the issuer must be an https URL: $issuer" >&2
@@ -30,12 +37,18 @@ attempt() {
   local body advertised jwks code
   body=$(curl "${curl_opts[@]}" -f "$url" 2>&1) || { echo "  discovery: ${body:-no answer}"; return 1; }
   advertised=$(jq -r '.issuer // empty' <<<"$body" 2>/dev/null) || { echo "  discovery: not JSON"; return 1; }
-  if [[ ${advertised%/} != "$issuer" ]]; then
+  if [[ $advertised != "$issuer" ]]; then
     echo "  discovery: advertises issuer '${advertised:0:200}', expected '$issuer'"
     return 1
   fi
   jwks=$(jq -r '.jwks_uri // empty' <<<"$body")
   [[ -n $jwks ]] || { echo "  discovery: no jwks_uri"; return 1; }
+  # The gateway refuses a jwks_uri that is not https (plain http only for local tests, with its
+  # own switch so the tests can prove the refusal).
+  if [[ $jwks != https://* && ${OIDC_WAIT_ALLOW_HTTP_JWKS:-0} != 1 ]]; then
+    echo "  discovery: jwks_uri is not https: ${jwks:0:200}"
+    return 1
+  fi
   code=$(curl "${curl_opts[@]}" -o /dev/null -w '%{http_code}' "$jwks" 2>/dev/null) || code=000
   [[ $code == 200 ]] || { echo "  signing keys ($jwks): HTTP $code"; return 1; }
 }

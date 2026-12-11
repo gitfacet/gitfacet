@@ -81,7 +81,9 @@ with `--from-file <that path>` to retry without creating a new App. GitHub App n
 unique: delete an earlier App with the same name first, or set `GITHUB_APP_NAME`.
 
 Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature switch),
-`STAGING_E2E_ENABLED` (runs the two-tenant E2E in `cd-saas`, see §7), `PROD_INFRA_ENABLED`
+`STAGING_E2E_ENABLED` (runs the two-tenant E2E in `cd-saas` and creates its Clerk test tenants,
+see §7), `STAGING_E2E_TENANTS_ENABLED` (creates the Clerk test tenants alone, before the E2E is
+switched on, see §7), `PROD_INFRA_ENABLED`
 (allows the prod plan in `infra-ci` and the production jobs of `cd-saas`, see §7),
 `GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
 demo, decision D5), `DEMO_OIDC_ORG_ID` or `DEMO_ORG_DOMAIN` (optional IdP defense-in-depth
@@ -197,6 +199,9 @@ certificate. So in each root the Clerk records live in their own module instance
 depends on nothing from Railway, and `module.railway` depends on it. `deploy-staging` (and
 `deploy-production`) then:
 
+0. `infra/scripts/clerk-dns-records-check.sh`: fails at once when the repository variable
+   `CLERK_DNS_RECORDS` is empty, `{}` or incomplete (otherwise step 1 would create nothing and
+   step 2 would fail five minutes later);
 1. `tofu apply -target=module.dns_clerk`: creates only the Clerk records (no Railway change, no
    image recorded in the state);
 2. `infra/scripts/oidc-issuer-wait.sh <issuer> 300`: waits at most 5 minutes for
@@ -236,7 +241,13 @@ issuer, and an anonymous git request refused with 401 (`tests/e2e/smoke-deployed
    account, so they share one installation and cannot belong to two different workspaces. Either
    move one test repository to another GitHub account (its own installation), or change the
    schema. This is not solved here.
-2. **Rows in the web database** (staging Postgres on Railway). For each tenant `t` in
+2. **Clerk test tenants.** The staging apply creates the two test organizations and their
+   passwordless users (`e2e_tenants`, addresses in `@gitfacet.test`) only when
+   `STAGING_E2E_ENABLED` or `STAGING_E2E_TENANTS_ENABLED` is `true` (OpenTofu variable
+   `e2e_tenants_enabled`, set by `cd-saas` and `infra-ci`); otherwise it creates none, and deletes
+   any created earlier. To get the IDs needed below before switching the E2E on, set
+   `STAGING_E2E_TENANTS_ENABLED` to `true` first and let one deployment run.
+3. **Rows in the web database** (staging Postgres on Railway). For each tenant `t` in
    `tenant-a`, `tenant-b`:
    - `workspaces`: `clerk_org_id` = the Clerk organization ID from the `e2e_org_ids` output of
      `envs/staging`, `slug` and `name` (for example `e2e-tenant-a`);
@@ -253,14 +264,14 @@ issuer, and an anonymous git request refused with 401 (`tests/e2e/smoke-deployed
    belongs to. The normal way to create these rows is the web app's installation flow (an
    organization admin installs the App from the web app, the webhook and the sync fill the
    tables); inserting them by hand works too.
-3. **Git tokens for a Clerk production instance.** `infra/scripts/clerk-mint-git-token.sh` refuses
+4. **Git tokens for a Clerk production instance.** `infra/scripts/clerk-mint-git-token.sh` refuses
    any key not starting with `sk_test_`, and it creates a session with `POST /v1/sessions`, which
    Clerk reserves for development instances. Staging uses a production instance (`sk_live_`), so
    the script needs another way to obtain a session for the test user, for example a sign-in token
    (`POST /v1/sign_in_tokens`) consumed through the instance's Frontend API, before calling
    `POST /v1/sessions/{session_id}/tokens/git-acl-staging`. The `sk_test_` guard must then be
    relaxed for this staging instance only, never for production.
-4. **Other inputs** already expected by the script: secret `CD_E2E_GITHUB_TOKEN` (write access to
+5. **Other inputs** already expected by the script: secret `CD_E2E_GITHUB_TOKEN` (write access to
    both test repositories, used to reset them), and on first live run, confirm
    `SAAS_REPO_URL_TEMPLATE` (default `{gateway}/{repo}.git`) and `SAAS_PERMISSION_SUBJECT` (default:
    the test account email).
@@ -273,4 +284,7 @@ production runs unless **both** `e2e-staging` succeeded in the same run (skipped
 **and** the repository variable `PROD_INFRA_ENABLED` is `true`; `rollback-production` also
 requires the variable. `infra-ci` reads the same variable to allow the prod plan, so a single switch
 says "production is managed". A manual `cd-saas` dispatch with `target: production` deploys
-nothing, since that run has no E2E.
+nothing, since that run has no E2E. `deploy-production` first checks that the commit is still the
+head of `main` (`infra/scripts/assert-main-head.sh`) and stops before building anything otherwise,
+so re-running an old run (possible for 30 days) never ships an older commit. Jobs that deploy use
+`!cancelled()`, so cancelling a run stops them; only the rollback jobs keep `always()`.

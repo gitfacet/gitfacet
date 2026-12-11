@@ -10,13 +10,20 @@
 #
 # Repository variables that gate the later stages (infra/README.md):
 # - STAGING_E2E_ENABLED == "true": the two-tenant E2E (e2e-staging) runs. Its prerequisites live
-#   outside this repository (GitHub App installations, web database rows, token minting).
+#   outside this repository (GitHub App installations, web database rows, token minting). It also
+#   makes the staging apply create the E2E test tenants in Clerk (TF_VAR_e2e_tenants_enabled);
+#   STAGING_E2E_TENANTS_ENABLED == "true" creates them alone, before the E2E is switched on.
 # - PROD_INFRA_ENABLED == "true": production may be built, published and deployed, and only
 #   after e2e-staging SUCCEEDED in the same run (a skipped E2E never counts). infra-ci.yml reads
-#   the same variable to allow the prod plan. The GitHub "production" environment has no
-#   protection rule (no required reviewers on this plan): these two conditions are the only guard.
+#   the same variable to allow the prod plan. deploy-production also refuses a commit that is no
+#   longer the head of main (re-run of an old run). The GitHub "production" environment has no
+#   protection rule (no required reviewers on this plan): these conditions are the only guard.
 #
-# First deployment of an environment: deploy-staging creates the Clerk DNS records alone
+# Jobs that deploy use `!cancelled()` rather than `always()`, so cancelling a run stops them;
+# only the rollback jobs keep `always()`.
+#
+# First deployment of an environment: deploy-staging checks that CLERK_DNS_RECORDS is set, creates
+# the Clerk DNS records alone
 # (tofu apply -target=module.dns_clerk), then waits at most 5 minutes for the OIDC issuer, because
 # the gateway's /ready health check needs it. If Clerk has not verified its domain yet, the job
 # stops before deploying anything on Railway; resume with `gh run rerun <run id> --failed`.
@@ -187,15 +194,21 @@ jobs:
 
   deploy-staging:
     needs: [gate, build]
+    # !cancelled() and not always(): runs although build is skipped on a manual dispatch, but
+    # never after the run was cancelled.
     if: >-
-      always() && needs.gate.outputs.enabled == 'true' &&
+      !cancelled() && needs.gate.outputs.enabled == 'true' &&
       ((github.event_name == 'workflow_run' && needs.build.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # State lock wait (10 min), issuer wait (5 min), then up to 15 minutes each for web and the
+    # gateway to become healthy: a timeout in the middle of `tofu apply` would leave the state
+    # behind reality.
+    timeout-minutes: 75
     environment: staging
     outputs:
       gateway_image: ${{ steps.images.outputs.gateway_image }}
+      gfct_client_id: ${{ steps.apply.outputs.gfct_client_id }}
       previous_gateway: ${{ steps.previous.outputs.gateway }}
       previous_web: ${{ steps.previous.outputs.web }}
       apply_started: ${{ steps.applying.outputs.started }}
@@ -218,11 +231,14 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      TF_VAR_e2e_tenants_enabled: ${{ vars.STAGING_E2E_ENABLED == 'true' || vars.STAGING_E2E_TENANTS_ENABLED == 'true' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+      - name: Clerk DNS records are set (repository variable CLERK_DNS_RECORDS)
+        run: bash infra/scripts/clerk-dns-records-check.sh
       - name: Images to deploy
         id: images
         env:
@@ -281,15 +297,23 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/staging apply -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-          echo "e2e_user_ids=$(tofu -chdir=infra/envs/staging output -json e2e_user_ids | jq -c .)" >> "$GITHUB_OUTPUT"
-          echo "e2e_org_ids=$(tofu -chdir=infra/envs/staging output -json e2e_org_ids | jq -c .)" >> "$GITHUB_OUTPUT"
+          # gfct_client_id: public OAuth client of the gfct CLI (not a secret); smoke-staging
+          # expects the gateway to announce it.
+          {
+            echo "e2e_user_ids=$(tofu -chdir=infra/envs/staging output -json e2e_user_ids | jq -c .)"
+            echo "e2e_org_ids=$(tofu -chdir=infra/envs/staging output -json e2e_org_ids | jq -c .)"
+            echo "gfct_client_id=$(tofu -chdir=infra/envs/staging output -json gfct_client_id | jq -r '. // empty')"
+          } >> "$GITHUB_OUTPUT"
 
   # Needs no tenant data: proves the deployment is alive and wired (domains and certificates,
   # web health, gateway /healthz and /ready, issuer announced in the OAuth protected-resource
   # metadata, anonymous git refused).
+  # Time budget: both domains share one 35-minute wait, then the gateway check retries for at most
+  # 10 minutes; with the other steps this stays well inside the 60-minute job limit, so a slow
+  # certificate ends as an explicit failure (which rollback-staging sees), never as a job timeout.
   smoke-staging:
     needs: [gate, deploy-staging]
-    if: always() && needs.deploy-staging.result == 'success'
+    if: "!cancelled() && needs.deploy-staging.result == 'success'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: staging
@@ -298,16 +322,27 @@ jobs:
       GATEWAY_URL: https://git-staging.gitfacet.com
       WEB_URL: https://staging.gitfacet.com
       OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      GFCT_CLIENT_ID: ${{ needs.deploy-staging.outputs.gfct_client_id }}
+      DOMAINS_WAIT_SECONDS: "2100"
+      SMOKE_TIMEOUT: "600"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      - name: Verified domains and valid certificates (up to 30 minutes)
+      - name: Verified domains and valid certificates (up to 35 minutes for both)
         run: |
           set -euo pipefail
-          bash infra/scripts/railway-domain-status.sh gitfacet-saas staging gateway git-staging.gitfacet.com --wait 1800
-          bash infra/scripts/railway-domain-status.sh gitfacet-saas staging web staging.gitfacet.com --wait 1800
+          deadline=$(($(date +%s) + DOMAINS_WAIT_SECONDS))
+          for pair in gateway:git-staging.gitfacet.com web:staging.gitfacet.com; do
+            service=${pair%%:*} domain=${pair#*:}
+            left=$((deadline - $(date +%s)))
+            if ((left < 60)); then left=60; fi
+            bash infra/scripts/railway-domain-status.sh gitfacet-saas staging "$service" "$domain" --wait "$left" || {
+              echo "::error title=Domain not ready::$domain (service $service) is not verified with a valid certificate after waiting ${DOMAINS_WAIT_SECONDS}s in total for both domains. Check the DNS records above and the Railway dashboard, then resume with: gh run rerun $GITHUB_RUN_ID --failed --repo $GITHUB_REPOSITORY"
+              exit 1
+            }
+          done
       - name: Web app smoke check (health endpoint and sign-in page)
         run: |
           set -euo pipefail
@@ -316,14 +351,14 @@ jobs:
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$WEB_URL/sign-in")
           [[ "$code" == 200 ]] || { echo "::error::$WEB_URL/sign-in: HTTP $code"; exit 1; }
       - name: Gateway smoke check (/healthz, /ready, issuer in metadata, anonymous git refused)
-        run: bash tests/e2e/smoke-deployed.sh "$GATEWAY_URL" "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}"
+        run: bash tests/e2e/smoke-deployed.sh "$GATEWAY_URL" "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" "$GFCT_CLIENT_ID"
 
   # Two-tenant E2E. Off until repository variable STAGING_E2E_ENABLED is "true": its prerequisites
   # (GitHub App installations, web database rows, token minting) are listed in infra/README.md.
   # Production depends on this job SUCCEEDING, so while it is skipped production never runs.
   e2e-staging:
     needs: [gate, deploy-staging, smoke-staging]
-    if: always() && needs.smoke-staging.result == 'success' && vars.STAGING_E2E_ENABLED == 'true'
+    if: "!cancelled() && needs.smoke-staging.result == 'success' && vars.STAGING_E2E_ENABLED == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: staging
@@ -374,6 +409,8 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      # Same value as deploy-staging: a rollback must not delete or create the E2E tenants.
+      TF_VAR_e2e_tenants_enabled: ${{ vars.STAGING_E2E_ENABLED == 'true' || vars.STAGING_E2E_TENANTS_ENABLED == 'true' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -407,12 +444,14 @@ jobs:
   # Builds, publishes and deploys production. Runs only when BOTH the two-tenant E2E succeeded in
   # this run (skipped does not count) AND repository variable PROD_INFRA_ENABLED is "true".
   # A manual dispatch with target = production therefore deploys nothing: it has no E2E.
+  # Its first step stops the job when the commit is no longer the head of main (a re-run of an
+  # old run, possible for 30 days, would otherwise ship an older commit).
   # No human approval: the GitHub "production" environment has no protection rule (required
   # reviewers are not available for a private repository on the current plan).
   deploy-production:
     needs: [gate, deploy-staging, e2e-staging]
     if: >-
-      always() && needs.gate.outputs.enabled == 'true' &&
+      !cancelled() && needs.gate.outputs.enabled == 'true' &&
       github.event_name == 'workflow_run' &&
       needs.e2e-staging.result == 'success' &&
       vars.PROD_INFRA_ENABLED == 'true'
@@ -449,6 +488,12 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+      - name: Commit is still the head of main (before anything is built or published)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash infra/scripts/assert-main-head.sh "$SHA"
+      - name: Clerk DNS records are set (repository variable CLERK_DNS_RECORDS)
+        run: bash infra/scripts/clerk-dns-records-check.sh
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         if: github.event_name == 'workflow_run'
       - name: Build web app (production, same commit)
@@ -540,7 +585,7 @@ jobs:
 
   verify-production:
     needs: [deploy-production]
-    if: always() && needs.deploy-production.result == 'success'
+    if: "!cancelled() && needs.deploy-production.result == 'success'"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
