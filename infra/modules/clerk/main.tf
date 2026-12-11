@@ -48,8 +48,10 @@ resource "clerk_jwt_template" "git" {
 
 resource "clerk_organization" "e2e" {
   for_each = var.e2e_tenants
-  name     = each.value.organization
-  slug     = each.value.organization
+  # Organizations must be enabled on the instance first (same apply, on a new instance).
+  depends_on = [clerk_application_settings.this]
+  name       = each.value.organization
+  slug       = each.value.organization
 }
 
 resource "clerk_user" "e2e" {

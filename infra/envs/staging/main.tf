@@ -16,12 +16,27 @@ module "clerk" {
   gateway_public_url       = "https://${var.gateway_domain}"
   manage_instance_settings = true
   jwt_template_name        = "git-acl-staging"
-  e2e_tenants              = var.e2e_tenants
+  # Test tenants (organizations and passwordless users) only when the two-tenant E2E needs them:
+  # cd-saas.yml and infra-ci.yml set e2e_tenants_enabled from the repository variables
+  # STAGING_E2E_ENABLED or STAGING_E2E_TENANTS_ENABLED. Off by default, so the first apply on the
+  # Clerk production instance creates no test account.
+  e2e_tenants = { for k, t in var.e2e_tenants : k => t if var.e2e_tenants_enabled }
+}
+
+# Clerk DNS records, in their own module instance: they depend on nothing from Railway, so
+# cd-saas.yml creates them first (tofu apply -target=module.dns_clerk), waits until the issuer
+# answers, and only then deploys the gateway, whose /ready health check needs the issuer.
+module "dns_clerk" {
+  source  = "../../modules/dns"
+  zone_id = var.cloudflare_zone_id
+  zone    = var.zone
+  records = var.clerk_dns_records
 }
 
 module "railway" {
   source             = "../../modules/railway"
   providers          = { railway = railway, railwayc = railwayc }
+  depends_on         = [module.dns_clerk]
   environment_id     = railway_project.saas.default_environment_id
   gateway_image      = var.gateway_image
   web_image          = var.web_image
@@ -60,7 +75,7 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  records = merge(module.railway.dns_records, var.clerk_dns_records)
+  records = module.railway.dns_records
 }
 
 # Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy

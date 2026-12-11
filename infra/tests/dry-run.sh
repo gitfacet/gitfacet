@@ -313,7 +313,7 @@ import sys
 text = open(sys.argv[1], encoding="utf-8").read()
 needles = [
     'module "edge"', 'canonical_host = var.web_domain',
-    'merge(module.railway.dns_records, var.clerk_dns_records',
+    'records = merge(module.railway.dns_records, {',
     '"web-www" = { name = "www", type = "AAAA", data = "100::", ttl = 1, proxied = true }',
     'APP_URL                           = "https://' + '$' + '{var.web_domain}"',
     'GITHUB_APP_SLUG                   = var.github_app.slug',
@@ -416,14 +416,87 @@ check "infra-ci.yml: Cloudflare token and zone on every tofu job" cloudflare_env
 check "cd-saas.yml: Cloudflare token and zone on every tofu job" cloudflare_env_ok "$wf/cd-saas.yml"
 # shellcheck disable=SC2016 # literal workflow expressions are evaluated in the child shell
 tofu_env_maps_github_app() {
-  env -i PATH="$PATH" HOME="${HOME:-/tmp}" GITHUB_APP_ID=id GITHUB_APP_SLUG=slug \
-    GITHUB_APP_PRIVATE_KEY=key GITHUB_APP_WEBHOOK_SECRET=hook GITHUB_APP_CLIENT_ID=client \
-    GITHUB_APP_CLIENT_SECRET=secret bash -c '
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" GH_APP_ID=id GH_APP_SLUG=slug \
+    GH_APP_PRIVATE_KEY=key GH_APP_WEBHOOK_SECRET=hook GH_APP_CLIENT_ID=client \
+    GH_APP_CLIENT_SECRET=secret bash -c '
       source "$1"
       jq -e ".id == \"id\" and .slug == \"slug\" and .webhook_secret == \"hook\"" <<<"$TF_VAR_github_app" >/dev/null
     ' _ "$root/infra/scripts/tofu-env.sh"
 }
 check "tofu-env.sh: GitHub App slug included in TF_VAR_github_app" tofu_env_maps_github_app
+no_forbidden_github_secrets() {
+  ! grep -Eq 'secrets\.GITHUB_APP_|set_secret GITHUB_' "$wf/cd-saas.yml" "$root/infra/github-app/create-app.sh"
+}
+check "cd-saas.yml and create-app.sh: no forbidden GITHUB_* secret names" no_forbidden_github_secrets
+# A fake `gh` comes first in PATH for every create-app.sh call: it answers success to everything
+# and logs its arguments, so a regression can never write real GitHub secrets.
+fake_bin=$work/fake-bin
+mkdir -p "$fake_bin"
+cat >"$fake_bin/gh" <<'FAKEGH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${FAKE_GH_LOG:?}"
+[[ ${FAKE_GH_FAIL:-0} != 1 ]] || exit 1
+if [[ $1 == api && -n ${FAKE_GH_HEAD:-} ]]; then echo "$FAKE_GH_HEAD"; exit 0; fi
+if [[ $1 == secret ]]; then cat >/dev/null; fi
+exit 0
+FAKEGH
+chmod +x "$fake_bin/gh"
+create_app() { # <args…>: create-app.sh with the fake gh and a throwaway state directory
+  PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log XDG_STATE_HOME=$work/xdg-state \
+    bash "$root/infra/github-app/create-app.sh" "$@"
+}
+create_app_resume_guards() { # rejects an incomplete saved response before calling gh, and keeps it
+  local f=$work/github-app-incomplete.json
+  printf '{"id":1,"slug":"s","pem":"","webhook_secret":"w","client_id":"c","client_secret":"x"}\n' >"$f"
+  : >"$work/fake-gh.log"
+  ! create_app staging --from-file "$f" 2>/dev/null &&
+    [[ -f $f && ! -s $work/fake-gh.log ]] &&
+    ! create_app staging --dry-run --from-file "$f" 2>/dev/null &&
+    create_app staging --dry-run | jq -e '.name == "GitFacet Staging"' >/dev/null
+}
+check "create-app.sh: --from-file validates the saved response; --dry-run unchanged" create_app_resume_guards
+create_app_resume_writes() { # positive control: a complete saved response writes the six secrets
+  local f=$work/github-app-complete.json
+  printf '{"id":1,"slug":"s","pem":"p","webhook_secret":"w","client_id":"c","client_secret":"x"}\n' >"$f"
+  : >"$work/fake-gh.log"
+  create_app staging --from-file "$f" >/dev/null 2>&1 &&
+    [[ $(grep -c '^secret set GH_APP_' "$work/fake-gh.log") == 6 && ! -e $f ]]
+}
+check "create-app.sh: a complete --from-file writes six secrets (fake gh), then deletes the file" create_app_resume_writes
+
+# Fails early when CLERK_DNS_RECORDS cannot create any record (cd-saas.yml, before the targeted apply).
+clerk_dns_check=$root/infra/scripts/clerk-dns-records-check.sh
+clerk_dns_rejects() {
+  local v
+  for v in '' ' ' '{}' '[]' 'not json' '{"a":{"name":"clerk","type":"CNAME"}}' '{"a":{"name":"","type":"CNAME","data":"x"}}'; do
+    CLERK_DNS_RECORDS=$v bash "$clerk_dns_check" >/dev/null 2>&1 && return 1
+  done
+  local out
+  out=$(GITHUB_ACTIONS=true CLERK_DNS_RECORDS='{}' bash "$clerk_dns_check" 2>&1) && return 1
+  grep -Fq '::error title=Clerk DNS records missing::' <<<"$out"
+}
+check "clerk-dns-records-check.sh: empty, {}, non-object or incomplete value refused" clerk_dns_rejects
+check "clerk-dns-records-check.sh: a complete value accepted" \
+  env CLERK_DNS_RECORDS='{"c":{"name":"clerk.staging","type":"CNAME","data":"frontend-api.clerk.services"}}' \
+  bash "$clerk_dns_check"
+
+# Production only ships the current head of main (assert-main-head.sh, fake gh answering the head).
+head_check() { # <head answered by gh, or "fail"> <sha to deploy>: exit code of assert-main-head.sh
+  local rc=0
+  if [[ $1 == fail ]]; then
+    PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log FAKE_GH_FAIL=1 GITHUB_REPOSITORY=o/r \
+      bash "$root/infra/scripts/assert-main-head.sh" "$2" >/dev/null 2>&1 || rc=$?
+  else
+    PATH="$fake_bin:$PATH" FAKE_GH_LOG=$work/fake-gh.log FAKE_GH_HEAD=$1 GITHUB_REPOSITORY=o/r \
+      bash "$root/infra/scripts/assert-main-head.sh" "$2" >/dev/null 2>&1 || rc=$?
+  fi
+  echo "$rc"
+}
+sha_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa sha_b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+check "assert-main-head.sh: commit equal to the head of main accepted" test "$(head_check "$sha_a" "$sha_a")" = 0
+check "assert-main-head.sh: older commit (head moved) refused" test "$(head_check "$sha_b" "$sha_a")" = 1
+check "assert-main-head.sh: unreadable head refused" test "$(head_check fail "$sha_a")" = 1
+check "assert-main-head.sh: malformed answer refused" test "$(head_check "<html>" "$sha_a")" = 1
 workflows_pinned() {
   local f
   for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml"; do
@@ -447,6 +520,296 @@ apex_mode_dispatch_only() { # choice input defaulting to railway, read by the ap
 }
 check "infra-ci.yml: apex-bridge applied by manual dispatch on main only" apex_bridge_apply_main_only
 check "infra-ci.yml: apex_mode dispatch input (default railway) read by apply-apex-bridge only" apex_mode_dispatch_only
+
+# ---------------------------------------------------------------- 12. first deployment ordering
+# The gateway's /ready health check needs the OIDC issuer, which needs the Clerk DNS records.
+# Proved on the real staging and prod roots (local state, mock Cloudflare): the Clerk records
+# depend on nothing from Railway, the gateway waits for them, and the targeted apply run first by
+# cd-saas.yml creates them alone, records no image, and is a no-op when re-run.
+echo "== 12. first deployment: Clerk DNS records before the gateway"
+first_deploy_root() { # <staging|prod>: copy of the root with a local backend
+  local env=$1 dir=$work/first-deploy-$1 f
+  mkdir -p "$dir"
+  for f in "$root/infra/envs/$env"/*.tf; do
+    [[ $(basename "$f") == backend.tf ]] && continue
+    sed "s#\"../../modules/#\"$root/infra/modules/#" "$f" >"$dir/$(basename "$f")"
+  done
+  cp "$root/infra/envs/$env/.terraform.lock.hcl" "$dir/"
+  jq -n --arg cf "$CLOUDFLARE_API_URL" --arg env "$env" '{
+    cloudflare_api_url: $cf, cloudflare_api_token: "dry-run-token-0000000000000000000000000000",
+    cloudflare_zone_id: "0123456789abcdef0123456789abcdef", railway_token: "dry-run", manage_github: false,
+    gateway_image: "ghcr.io/gitfacet/gitfacet-gateway-saas@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    web_image: "ghcr.io/gitfacet/gitfacet-web@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    ghcr_pull_username: "dry-run", ghcr_pull_token: "dry-run", clerk_secret_key: "sk_test_dry_run",
+    clerk_publishable_key: "pk_test_dry_run",
+    github_app: {id: "1", slug: "dry-run", private_key: "k", webhook_secret: "w", client_id: "c", client_secret: "s"},
+    clerk_dns_records: {
+      "clerk-fapi":     {name: "clerk.first-\($env)", type: "CNAME", data: "frontend-api.clerk.services"},
+      "clerk-accounts": {name: "accounts.first-\($env)", type: "CNAME", data: "accounts.clerk.services"}
+    }}' >"$dir/dry.tfvars.json"
+  echo "$dir"
+}
+graph_order_ok() { # <dot file>
+  python3 - "$1" <<'PY2'
+import collections, re, sys
+edges = collections.defaultdict(set)
+for a, b in re.findall(r'"([^"]+)" -> "([^"]+)"', open(sys.argv[1], encoding="utf-8").read()):
+    edges[a].add(b)
+def reach(src):
+    seen, todo = set(), [src]
+    while todo:
+        for m in edges.get(todo.pop(), ()):
+            if m not in seen:
+                seen.add(m)
+                todo.append(m)
+    return seen
+gateway = "[root] module.railway.railway_service.gateway (expand)"
+clerk = "[root] module.dns_clerk.cloudflare_dns_record.record (expand)"
+ok = gateway in edges and clerk in edges
+ok = ok and clerk in reach(gateway)                               # the gateway waits for the Clerk records
+ok = ok and not any("railway" in n for n in reach(clerk))         # the Clerk records wait for nothing from Railway
+sys.exit(0 if ok else 1)
+PY2
+}
+for env in staging prod; do
+  dir=$(first_deploy_root "$env")
+  ft() { "$tofu_bin" -chdir="$dir" "$@" -no-color >>"$work/tofu.log" 2>&1; }
+  check "$env: tofu init (local state)" ft init -input=false -lockfile=readonly
+  "$tofu_bin" -chdir="$dir" graph -type=plan -var-file=dry.tfvars.json >"$dir/graph.dot" 2>>"$work/tofu.log" || true
+  check "$env: gateway depends on the Clerk records, Clerk records on nothing from Railway" graph_order_ok "$dir/graph.dot"
+  n=$(ncalls)
+  check "$env: targeted apply of module.dns_clerk" ft apply -target=module.dns_clerk -auto-approve -var-file=dry.tfvars.json
+  check "$env: exactly the two Clerk records created" test "$(since "$n" | jq -s '[.[] | select(.service == "cloudflare" and .method == "POST" and (.path | endswith("/dns_records")))] | map(.body.name) | sort == ["accounts.first-'"$env"'.gitfacet.com", "clerk.first-'"$env"'.gitfacet.com"]')" = true
+  check "$env: no call to any other mock service (Railway, Clerk)" test "$(since "$n" | jq -s '[.[] | select(.service != "cloudflare")] | length')" = 0
+  check "$env: state holds only the Clerk records" test "$("$tofu_bin" -chdir="$dir" state list 2>>"$work/tofu.log" | grep -cv '^module\.dns_clerk\.')" = 0
+  # deployed_images must not report images that were never deployed: a re-run of the job reads it
+  # as the "previous" version for rollbacks.
+  check "$env: no deployed_images output after the targeted apply" \
+    test "$("$tofu_bin" -chdir="$dir" output -json 2>>"$work/tofu.log" | jq 'has("deployed_images")')" = false
+  rc=0
+  ft plan -target=module.dns_clerk -detailed-exitcode -var-file=dry.tfvars.json || rc=$?
+  check "$env: targeted re-run is a no-op (rc=$rc)" test "$rc" = 0
+done
+
+# ---------------------------------------------------------------- 13. OIDC issuer wait
+echo "== 13. oidc-issuer-wait.sh"
+wait_sh=$root/infra/scripts/oidc-issuer-wait.sh
+iss_dir=$work/issuer
+mkdir -p "$iss_dir/www/.well-known" "$iss_dir/bad/.well-known"
+iss_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+bad_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+issuer=http://127.0.0.1:$iss_port
+jq -n --arg i "$issuer" '{issuer: $i, jwks_uri: ($i + "/jwks.json")}' >"$iss_dir/www/.well-known/openid-configuration"
+echo '{"keys": []}' >"$iss_dir/www/jwks.json"
+jq -n '{issuer: "https://someone-else.test", jwks_uri: "https://someone-else.test/jwks"}' >"$iss_dir/bad/.well-known/openid-configuration"
+# Variants served by the same server under sub-paths: an advertised trailing slash, an http jwks_uri.
+mkdir -p "$iss_dir/www/slash/.well-known" "$iss_dir/www/httpkeys/.well-known"
+jq -n --arg i "$issuer" '{issuer: ($i + "/slash/"), jwks_uri: ($i + "/jwks.json")}' >"$iss_dir/www/slash/.well-known/openid-configuration"
+jq -n --arg i "$issuer" '{issuer: ($i + "/httpkeys"), jwks_uri: ($i + "/jwks.json")}' >"$iss_dir/www/httpkeys/.well-known/openid-configuration"
+python3 -m http.server "$iss_port" --bind 127.0.0.1 --directory "$iss_dir/www" >/dev/null 2>&1 &
+iss_pid=$!
+python3 -m http.server "$bad_port" --bind 127.0.0.1 --directory "$iss_dir/bad" >/dev/null 2>&1 &
+bad_pid=$!
+for _ in $(seq 1 50); do curl -sf "$issuer/jwks.json" >/dev/null 2>&1 && break; sleep 0.1; done
+wait_ok() { OIDC_WAIT_ALLOW_HTTP=1 OIDC_WAIT_ALLOW_HTTP_JWKS=1 OIDC_WAIT_INTERVAL=1 bash "$wait_sh" "$@" >>"$work/issuer.log" 2>&1; }
+check "issuer answering: ready" wait_ok "$issuer" 5
+check "configured issuer with a trailing slash: read as the gateway reads it, ready" wait_ok "$issuer/" 5
+leading_zero_ok() { # "09" is not valid octal: bash arithmetic would report "value too great for base"
+  local out
+  out=$(OIDC_WAIT_ALLOW_HTTP=1 OIDC_WAIT_ALLOW_HTTP_JWKS=1 OIDC_WAIT_INTERVAL=01 bash "$wait_sh" "$issuer" 09 2>&1) &&
+    ! grep -q 'value too great\|syntax error' <<<"$out"
+}
+check "timeout and interval with a leading zero (09, 01) read as decimal: ready, no arithmetic error" leading_zero_ok
+rc=0
+wait_ok "$issuer/slash" 2 || rc=$?
+check "issuer advertised with a trailing slash: refused (rc=$rc)" test "$rc" = 1
+rc=0
+OIDC_WAIT_ALLOW_HTTP=1 OIDC_WAIT_INTERVAL=1 bash "$wait_sh" "$issuer/httpkeys" 2 >"$work/issuer-http-jwks.log" 2>&1 || rc=$?
+check "jwks_uri not https: refused (rc=$rc)" test "$rc" = 1
+check "jwks_uri not https: reason given" grep -Fq 'jwks_uri is not https' "$work/issuer-http-jwks.log"
+rc=0
+wait_ok "$issuer" 1x || rc=$?
+check "non-numeric timeout: usage error (rc=$rc)" test "$rc" = 64
+rc=0
+wait_ok "http://127.0.0.1:$bad_port" 2 || rc=$?
+check "issuer advertising another name: timeout (rc=$rc)" test "$rc" = 1
+dead=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+start=$(date +%s)
+rc=0
+out=$(GITHUB_ACTIONS=true GITHUB_RUN_ID=42 GITHUB_REPOSITORY=o/r OIDC_WAIT_ALLOW_HTTP=1 OIDC_WAIT_INTERVAL=1 \
+  bash "$wait_sh" "http://127.0.0.1:$dead" 3 2>&1) || rc=$?
+check "issuer unreachable: exit 1 (rc=$rc), bounded wait" test "$rc" = 1 -a "$(($(date +%s) - start))" -le 20
+check "timeout message: GitHub error annotation with the resume command" \
+  grep -Fq '::error title=OIDC issuer not ready::' <<<"$out"
+check "timeout message: resume command" grep -Fq 'gh run rerun 42 --failed --repo o/r' <<<"$out"
+rc=0
+bash "$wait_sh" "http://127.0.0.1:$dead" 1 >/dev/null 2>&1 || rc=$?
+check "plain http issuer refused outside tests (rc=$rc)" test "$rc" = 64
+kill "$iss_pid" "$bad_pid" 2>/dev/null || true
+wait "$iss_pid" "$bad_pid" 2>/dev/null || true
+
+# ---------------------------------------------------------------- 14. cd-saas gating
+# Evaluates the real `if:` conditions of cd-saas.yml under several scenarios and checks which
+# jobs run: production only after a SUCCESSFUL two-tenant E2E and PROD_INFRA_ENABLED == true,
+# the E2E only when STAGING_E2E_ENABLED == true, rollbacks only after a real change.
+echo "== 14. cd-saas.yml: job gating"
+if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
+  echo "SKIP   cd-saas gating: neither PyYAML nor ruby available to read YAML"
+else
+  gating_out=$(python3 - "$wf/cd-saas.yml" <<'PY2'
+import json, re, subprocess, sys
+
+try:  # same fallback as tests/ci/verify-dist-and-workflows.sh
+    import yaml
+    wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
+jobs = wf["jobs"]
+order = list(jobs)  # declaration order is topological in this file
+
+def needs(j):
+    n = jobs[j].get("needs", [])
+    return [n] if isinstance(n, str) else n
+
+def evaluate(expr, ctx):
+    expr = expr.strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2]
+    def ref(m):
+        return "ctx(%r)" % m.group(0)
+    py = re.sub(r"'[^']*'|[A-Za-z_][\w-]*(?:\.[\w-]+)+(?!\()", lambda m: m.group(0) if m.group(0).startswith("'") else ref(m), expr)
+    py = py.replace("always()", "True").replace("!cancelled()", "!CANCELLED").replace("cancelled()", "CANCELLED")
+    py = py.replace("&&", " and ").replace("||", " or ")
+    py = re.sub(r"!(?!=)", " not ", py)
+    return bool(eval(py, {"ctx": lambda k: ctx.get(k, ""), "CANCELLED": ctx.get("CANCELLED", False)}))
+
+STATUS_FUNCTIONS = ("always()", "cancelled()", "success()", "failure()")
+
+def run(scenario):
+    # GitHub semantics: without a status function, `if:` implies success() (every needed job
+    # succeeded and the run is not cancelled); with one, only the expression decides.
+    ctx = dict(scenario["ctx"])
+    result = {}
+    for j in order:
+        cond = jobs[j].get("if")
+        deps = needs(j)
+        if cond is None or not any(f in str(cond) for f in STATUS_FUNCTIONS):
+            ok = (all(result[d] == "success" for d in deps) and not ctx.get("CANCELLED")
+                  and (cond is None or evaluate(str(cond), ctx)))
+        else:
+            ok = evaluate(str(cond), ctx)
+        result[j] = scenario.get("outcome", {}).get(j, "success") if ok else "skipped"
+        ctx["needs.%s.result" % j] = result[j]
+        for k, v in scenario.get("outputs", {}).get(j, {}).items():
+            ctx["needs.%s.outputs.%s" % (j, k)] = v
+        if j == "gate":
+            ctx["needs.gate.outputs.enabled"] = ctx.get("vars.SAAS_CD_ENABLED") == "true" and "true" or "false"
+        if j == scenario.get("cancel_after"):
+            ctx["CANCELLED"] = True  # the run is cancelled once this job has finished
+    return result
+
+push = {"github.event_name": "workflow_run", "github.event.workflow_run.conclusion": "success",
+        "github.event.workflow_run.event": "push", "github.event.workflow_run.head_branch": "main",
+        "github.event.workflow_run.head_repository.full_name": "gitfacet/gitfacet",
+        "github.repository": "gitfacet/gitfacet", "vars.SAAS_CD_ENABLED": "true"}
+started = {"deploy-staging": {"apply_started": "true"}, "deploy-production": {"apply_started": "true"}}
+prod_jobs = [j for j in order if jobs[j].get("environment") == "production"]
+failures = []
+def expect(name, scenario, want):
+    got = run(scenario)
+    for j, w in want.items():
+        if j not in got:
+            failures.append("%s: job %s missing" % (name, j))
+        elif (got[j] != "skipped") != w:
+            failures.append("%s: %s %s" % (name, j, "should run" if w else "should be skipped"))
+none_prod = {j: False for j in prod_jobs}
+
+if sorted(prod_jobs) != ["deploy-production", "rollback-production", "verify-production"]:
+    failures.append("unexpected jobs in the production environment: %s" % prod_jobs)
+expect("first run, E2E and prod off", {"ctx": push, "outputs": started},
+       {"build": True, "deploy-staging": True, "smoke-staging": True, "e2e-staging": False, "rollback-staging": False, **none_prod})
+expect("prod on, E2E off", {"ctx": {**push, "vars.PROD_INFRA_ENABLED": "true"}, "outputs": started},
+       {"e2e-staging": False, **none_prod})
+expect("E2E succeeded, prod off", {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true"}, "outputs": started},
+       {"e2e-staging": True, **none_prod})
+expect("E2E failed, prod on", {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"},
+       "outcome": {"e2e-staging": "failure"}, "outputs": started},
+       {"rollback-staging": True, **none_prod})
+expect("E2E succeeded, prod on (positive control)",
+       {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"}, "outputs": started},
+       {"deploy-production": True, "verify-production": True, "rollback-production": False})
+expect("prod value other than true", {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "1"},
+       "outputs": started}, none_prod)
+expect("smoke failed", {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"},
+       "outcome": {"smoke-staging": "failure"}, "outputs": started},
+       {"e2e-staging": False, "rollback-staging": True, **none_prod})
+expect("issuer not ready: deploy-staging failed before the Railway apply",
+       {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"},
+        "outcome": {"deploy-staging": "failure"}, "outputs": {}},
+       {"smoke-staging": False, "e2e-staging": False, "rollback-staging": False, **none_prod})
+expect("deploy-staging failed during the Railway apply",
+       {"ctx": {**push}, "outcome": {"deploy-staging": "failure"}, "outputs": started},
+       {"rollback-staging": True, **none_prod})
+dispatch = {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/main", "vars.SAAS_CD_ENABLED": "true",
+            "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"}
+expect("manual dispatch, target production", {"ctx": {**dispatch, "inputs.target": "production"}, "outputs": started}, none_prod)
+expect("manual dispatch, target staging", {"ctx": {**dispatch, "inputs.target": "staging"}, "outputs": started},
+       {"deploy-staging": True, **none_prod})
+expect("cd-saas disabled", {"ctx": {**push, "vars.SAAS_CD_ENABLED": "", "vars.STAGING_E2E_ENABLED": "true",
+       "vars.PROD_INFRA_ENABLED": "true"}}, {"build": False, "deploy-staging": False, **none_prod})
+all_on = {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"}
+expect("run cancelled after a successful E2E", {"ctx": all_on, "outputs": started, "cancel_after": "e2e-staging"},
+       {"e2e-staging": True, "rollback-staging": False, **none_prod})
+expect("run cancelled after build", {"ctx": all_on, "outputs": started, "cancel_after": "build"},
+       {"deploy-staging": False, "smoke-staging": False, "e2e-staging": False, **none_prod})
+expect("run cancelled after deploy-staging", {"ctx": all_on, "outputs": started, "cancel_after": "deploy-staging"},
+       {"smoke-staging": False, "e2e-staging": False, "rollback-staging": False, **none_prod})
+expect("run cancelled after a failed smoke check: rollback still runs",
+       {"ctx": all_on, "outcome": {"smoke-staging": "failure"}, "outputs": started, "cancel_after": "smoke-staging"},
+       {"rollback-staging": True, **none_prod})
+expect("run cancelled after a failed production verification: rollback still runs",
+       {"ctx": all_on, "outcome": {"verify-production": "failure"}, "outputs": started, "cancel_after": "verify-production"},
+       {"deploy-production": True, "rollback-production": True})
+for j in order:
+    if "always()" in str(jobs[j].get("if", "")) and not j.startswith("rollback-"):
+        failures.append("%s: always() keeps a deploying job running after a cancellation; use !cancelled()" % j)
+
+steps = [s.get("name", "") + "\n" + s.get("run", "") for s in jobs["deploy-staging"]["steps"]]
+jobs.setdefault("smoke-staging", {"steps": []})
+def index(needle):
+    return next((i for i, s in enumerate(steps) if needle in s), -1)
+checked = index("clerk-dns-records-check.sh")
+targeted, waited, applied = index("-target=module.dns_clerk"), index("oidc-issuer-wait.sh"), index("tofu apply staging")
+if not (0 <= checked < targeted < waited < applied):
+    failures.append("deploy-staging: CLERK_DNS_RECORDS check, Clerk targeted apply, issuer wait, then full apply, in that order")
+if int(jobs["deploy-staging"].get("timeout-minutes", 0)) < 75:
+    failures.append("deploy-staging: timeout-minutes below 75 (lock wait, issuer wait, two 15-minute health checks)")
+prod_steps = jobs["deploy-production"]["steps"]
+prod_text = [s.get("name", "") + "\n" + s.get("run", "") + "\n" + str(s.get("uses", "")) for s in prod_steps]
+head_i = next((i for i, t in enumerate(prod_text) if "assert-main-head.sh" in t), -1)
+first_work = next((i for i, t in enumerate(prod_text) if "actions/checkout@" not in t and "assert-main-head.sh" not in t), -1)
+if not (0 <= head_i < first_work):
+    failures.append("deploy-production: assert-main-head.sh must run before anything is built or published")
+if not any("clerk-dns-records-check.sh" in t for t in prod_text[:next((i for i, t in enumerate(prod_text) if "-target=module.dns_clerk" in t), 0)]):
+    failures.append("deploy-production: CLERK_DNS_RECORDS check missing before the targeted apply")
+e2e_flag = [jobs[j].get("env", {}).get("TF_VAR_e2e_tenants_enabled") for j in ("deploy-staging", "rollback-staging")]
+if not e2e_flag[0] or e2e_flag[0] != e2e_flag[1] or "STAGING_E2E_ENABLED" not in e2e_flag[0]:
+    failures.append("deploy-staging and rollback-staging: same TF_VAR_e2e_tenants_enabled, following STAGING_E2E_ENABLED")
+smoke_env = jobs["smoke-staging"].get("env", {})
+budget = int(smoke_env.get("DOMAINS_WAIT_SECONDS", 10**9)) + int(smoke_env.get("SMOKE_TIMEOUT", 10**9))
+if budget > (int(jobs["smoke-staging"].get("timeout-minutes", 0)) - 10) * 60:
+    failures.append("smoke-staging: domain and smoke waits (%ss) do not fit in the job limit with 10 minutes of margin" % budget)
+smoke = "\n".join(s.get("run", "") for s in jobs["smoke-staging"]["steps"])
+for needle in ("smoke-deployed.sh", "/api/health", "railway-domain-status.sh", "$GFCT_CLIENT_ID", "DOMAINS_WAIT_SECONDS"):
+    if needle not in smoke:
+        failures.append("smoke-staging: missing " + needle)
+print("\n".join(failures) if failures else "ok")
+PY2
+  ) || gating_out="evaluator crashed: $gating_out"
+  check "cd-saas.yml: production, E2E and rollback gating under 17 scenarios, cancellation included" test "$gating_out" = ok
+  if [[ $gating_out != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$gating_out"; fi
+fi
 
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. Postgres migrations"

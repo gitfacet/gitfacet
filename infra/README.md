@@ -72,9 +72,22 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
-| `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets) | `TF_VAR_github_app` (JSON object) |
+| `GH_APP_ID`, `GH_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets; GitHub Actions forbids secret names starting with `GITHUB_`) | `TF_VAR_github_app` (JSON object) |
+
+`infra/github-app/create-app.sh <staging|production>` creates the GitHub App and writes these six
+secrets. It does not open a browser: it prints `http://127.0.0.1:8765/` and waits up to 10 minutes
+(override with `GITHUB_APP_LISTEN_TIMEOUT`, in seconds) for the "Create GitHub App" click. Right
+after GitHub returns the one-time credentials, it saves the raw response to
+`${XDG_STATE_HOME:-~/.local/state}/gitfacet/github-app-<env>.json` (mode 600) before writing
+any secret, and deletes that file once all six secrets are written. If a secret write fails, rerun
+with `--from-file <that path>` to retry without creating a new App. GitHub App names are globally
+unique: delete an earlier App with the same name first, or set `GITHUB_APP_NAME`.
 
 Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature switch),
+`STAGING_E2E_ENABLED` (runs the two-tenant E2E in `cd-saas` and creates its Clerk test tenants,
+see §7), `STAGING_E2E_TENANTS_ENABLED` (creates the Clerk test tenants alone, before the E2E is
+switched on, see §7), `PROD_INFRA_ENABLED`
+(allows the prod plan in `infra-ci` and the production jobs of `cd-saas`, see §7),
 `GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
 demo, decision D5), `DEMO_OIDC_ORG_ID` or `DEMO_ORG_DOMAIN` (optional IdP defense-in-depth
 restriction; `.org/users.yaml` is the strict allowlist), `DEMO_OIDC_ISSUER`, and
@@ -301,3 +314,108 @@ bash infra/github-app/create-app.sh staging --dry-run
 
 Lock files `.terraform.lock.hcl` can be regenerated with
 `tofu providers lock -platform=linux_amd64 -platform=darwin_arm64` in each root.
+
+## 7. SaaS Delivery: First Deployment, E2E, and Production Guard
+
+`cd-saas` runs `build` → `deploy-staging` → `smoke-staging` → `e2e-staging` → `deploy-production`
+→ `verify-production`, with `rollback-staging` and `rollback-production` on failure.
+
+### First deployment and the OIDC issuer
+
+The gateway's Railway health check is `/ready`, which answers 200 only once the gateway has read
+the OIDC issuer's discovery document and signing keys. The issuer
+(`https://clerk.staging.gitfacet.com`, `https://clerk.gitfacet.com` in production) only exists
+once its Clerk DNS records are in place **and** Clerk has verified the domain and issued its
+certificate. So in each root the Clerk records live in their own module instance, `dns_clerk`, that
+depends on nothing from Railway, and `module.railway` depends on it. `deploy-staging` (and
+`deploy-production`) then:
+
+0. `infra/scripts/clerk-dns-records-check.sh`: fails at once when the repository variable
+   `CLERK_DNS_RECORDS` is empty, `{}` or incomplete (otherwise step 1 would create nothing and
+   step 2 would fail five minutes later);
+1. `tofu apply -target=module.dns_clerk`: creates only the Clerk records (no Railway change, no
+   image recorded in the state);
+2. `infra/scripts/oidc-issuer-wait.sh <issuer> 300`: waits at most 5 minutes for
+   `<issuer>/.well-known/openid-configuration` (matching `issuer`, reachable `jwks_uri`);
+3. the full `tofu apply`, which deploys web, then the gateway, then the Railway DNS records.
+
+If the issuer does not answer in time, the job stops at step 2 with an error naming the command
+to resume. Nothing was deployed on Railway, so `rollback-staging` does not run, and the images
+stay in the registry. Once the discovery URL answers, run
+`gh run rerun <run id> --failed`: only the failed job and the jobs after it run again, `build` is
+not repeated, and step 1 is a no-op.
+
+Clerk domain verification: Clerk checks the DNS records of a production instance itself once they
+exist, then issues the certificate. To follow or hurry it: the Clerk dashboard (Domains page of the
+instance, which shows each record's status), `clerk deploy status --wait` (read-only status of DNS,
+SSL and email DNS, retried until verified), or the Platform API
+`POST /platform/applications/{applicationID}/domains/{domain}/dns_check` ("Trigger DNS check",
+listed by `clerk api ls --platform`). The Backend API reachable with `CLERK_SECRET_KEY` has no
+such endpoint.
+
+### Smoke check (always) and two-tenant E2E (`STAGING_E2E_ENABLED`)
+
+`smoke-staging` needs no tenant data: Railway domains verified with valid certificates, web
+`/api/health` answering `{"ok":true}` and `/sign-in` answering 200, gateway `/healthz` and
+`/ready` answering 200, gateway `/.well-known/oauth-protected-resource` announcing the expected
+issuer, and an anonymous git request refused with 401 (`tests/e2e/smoke-deployed.sh`).
+
+`e2e-staging` (`tests/e2e/run-saas-tenants.sh`) runs only when the repository variable
+`STAGING_E2E_ENABLED` is `true`. Before setting it, all of the following must hold:
+
+1. **GitHub App installations.** "GitFacet Staging" (`gitfacet-staging`) installed with access to
+   `gitfacet/e2e-tenant-a` and `gitfacet/e2e-tenant-b`. Constraint from the schema
+   (`web/db/migrations/0002_github_installations.sql`): an installation belongs to exactly one
+   workspace (`github_installations.installation_id` is the key and carries one `workspace_id`;
+   `workspace_repos` points to it through `(github_app_installation_id, workspace_id)`), and a
+   GitHub account has at most one live installation. Both repositories are under the `gitfacet`
+   account, so they share one installation and cannot belong to two different workspaces. Either
+   move one test repository to another GitHub account (its own installation), or change the
+   schema. This is not solved here.
+2. **Clerk test tenants.** The staging apply creates the two test organizations and their
+   passwordless users (`e2e_tenants`, addresses in `@gitfacet.test`) only when
+   `STAGING_E2E_ENABLED` or `STAGING_E2E_TENANTS_ENABLED` is `true` (OpenTofu variable
+   `e2e_tenants_enabled`, set by `cd-saas` and `infra-ci`); otherwise it creates none, and deletes
+   any created earlier. To get the IDs needed below before switching the E2E on, set
+   `STAGING_E2E_TENANTS_ENABLED` to `true` first and let one deployment run.
+3. **Rows in the web database** (staging Postgres on Railway). For each tenant `t` in
+   `tenant-a`, `tenant-b`:
+   - `workspaces`: `clerk_org_id` = the Clerk organization ID from the `e2e_org_ids` output of
+     `envs/staging`, `slug` and `name` (for example `e2e-tenant-a`);
+   - `github_installations`: `installation_id`, `workspace_id`, `clerk_org_id`, `account_id`,
+     `account_login`, `account_type`, `repository_selection`, `html_url`, `installed_by_user_id`
+     (the tenant's Clerk user from `e2e_user_ids`), `installed_by_github_id`,
+     `installed_by_github_login`, `status = 'active'`;
+   - `workspace_repos`: `workspace_id`, `github_repo = 'gitfacet/e2e-<t>'`, `github_repo_id`
+     (GitHub numeric ID, must not be NULL), `github_app_installation_id`, `default_branch`,
+     `enabled = true`.
+
+   `POST /api/internal/repo-token` (`web/lib/server/store.ts`, `findRepoForOrgs`) answers 403
+   unless such a row joins an active installation of a workspace whose organization the user
+   belongs to. The normal way to create these rows is the web app's installation flow (an
+   organization admin installs the App from the web app, the webhook and the sync fill the
+   tables); inserting them by hand works too.
+4. **Git tokens for a Clerk production instance.** `infra/scripts/clerk-mint-git-token.sh` refuses
+   any key not starting with `sk_test_`, and it creates a session with `POST /v1/sessions`, which
+   Clerk reserves for development instances. Staging uses a production instance (`sk_live_`), so
+   the script needs another way to obtain a session for the test user, for example a sign-in token
+   (`POST /v1/sign_in_tokens`) consumed through the instance's Frontend API, before calling
+   `POST /v1/sessions/{session_id}/tokens/git-acl-staging`. The `sk_test_` guard must then be
+   relaxed for this staging instance only, never for production.
+5. **Other inputs** already expected by the script: secret `CD_E2E_GITHUB_TOKEN` (write access to
+   both test repositories, used to reset them), and on first live run, confirm
+   `SAAS_REPO_URL_TEMPLATE` (default `{gateway}/{repo}.git`) and `SAAS_PERMISSION_SUBJECT` (default:
+   the test account email).
+
+### Production guard (`PROD_INFRA_ENABLED`)
+
+The GitHub `production` environment has no protection rule: required reviewers are not available
+for a private repository on the current plan. Nothing that builds, publishes, or deploys for
+production runs unless **both** `e2e-staging` succeeded in the same run (skipped does not count)
+**and** the repository variable `PROD_INFRA_ENABLED` is `true`; `rollback-production` also
+requires the variable. `infra-ci` reads the same variable to allow the prod plan, so a single switch
+says "production is managed". A manual `cd-saas` dispatch with `target: production` deploys
+nothing, since that run has no E2E. `deploy-production` first checks that the commit is still the
+head of `main` (`infra/scripts/assert-main-head.sh`) and stops before building anything otherwise,
+so re-running an old run (possible for 30 days) never ships an older commit. Jobs that deploy use
+`!cancelled()`, so cancelling a run stops them; only the rollback jobs keep `always()`.
