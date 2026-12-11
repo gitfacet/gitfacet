@@ -1,9 +1,10 @@
 locals {
-  domains = { web = railway_custom_domain.web, gateway = railway_custom_domain.gateway }
+  custom  = var.domain_mode == "custom"
+  domains = local.custom ? { web = railway_custom_domain.web, gateway = railway_custom_domain.gateway } : {}
 }
 
 output "dns_records" {
-  description = "Records ready for the dns module: one CNAME (routing) and one TXT (ownership proof) per domain, DNS only with an automatic TTL."
+  description = "Records ready for the dns module: one CNAME (routing) and one TXT (ownership proof) per domain, DNS only with an automatic TTL. Empty when domain_mode = railway."
   value = merge(
     { for k, d in local.domains : "${k}-route" => {
       name = d.host_label == "" ? "@" : d.host_label
@@ -19,12 +20,23 @@ output "dns_records" {
 }
 
 output "web_domain" {
-  description = "Railway custom domain of the web service on its own: the CNAME target and the ownership TXT record that the public DNS must publish (read by envs/apex-bridge through the prod outputs)."
-  value = {
+  description = "Railway custom domain of the web service on its own: the CNAME target and the ownership TXT record that the public DNS must publish (read by envs/apex-bridge through the prod outputs). null when domain_mode = railway."
+  value = local.custom ? {
     domain             = railway_custom_domain.web.domain
     cname_target       = railway_custom_domain.web.dns_record_value
     verification_name  = railway_custom_domain.web.verification_host_label
     verification_value = railway_custom_domain.web.verification_record_value
+  } : null
+}
+
+output "public_urls" {
+  description = "Public https addresses of the web app and the gateway."
+  value = local.custom ? {
+    web     = "https://${var.web_domain}"
+    gateway = "https://${var.gateway_domain}"
+    } : {
+    web     = "https://${railway_service_domain.web.domain}"
+    gateway = "https://${railway_service_domain.gateway.domain}"
   }
 }
 
