@@ -106,8 +106,9 @@ To be run by an owner of the `gitfacet` organization, in this order:
    bypass.
 5. **Secrets and variables in `release` environment** (not repo-level): section 6.
 6. **`main` branch protection** (Settings -> Rules):
-   - pull request required, at least one approval, Code Owners review required, dismiss stale
-     approvals on new commits;
+   - pull request required, branch up to date with `main` before merging;
+   - zero required approvals and no Code Owners review for now (a single maintainer merges);
+     restoring one required approval is tracked in `gitfacet/gitfacet` issue #100;
    - required checks: all six jobs of `ci.yml` (`manifest`, `server`, `cli`, `security-rust`,
      `security-config`, `docker-build-and-scan`);
    - no direct push, no force push, no deletion, no bypass (including admins).
