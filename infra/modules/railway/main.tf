@@ -23,6 +23,9 @@ resource "railway_volume" "josh_cache" {
   environment_id = var.environment_id
   name           = "josh-cache"
   size_mb        = var.josh_cache_size_mb
+  # Railway adds these alerts to every volume and keeps them: without them the plan proposes to
+  # remove 80 and 95 on every run.
+  usage_alerts = [80, 95, 100]
 }
 
 # Every variable each service receives. infra/tests/service-env.py checks these names against the
@@ -59,11 +62,12 @@ resource "railway_service" "web" {
   name           = "web"
   source         = { image = { image = var.web_image } }
   deploy = {
-    registry_credentials       = { username = var.ghcr_pull_username, password = var.ghcr_pull_token }
-    healthcheck_path           = "/api/health"
-    healthcheck_timeout        = 120
-    restart_policy_type        = "ON_FAILURE"
-    restart_policy_max_retries = 10
+    registry_credentials = { username = var.ghcr_pull_username, password = var.ghcr_pull_token }
+    healthcheck_path     = "/api/health"
+    healthcheck_timeout  = 120
+    # ON_FAILURE with Railway's default of 10 retries: Railway stores the default as no value,
+    # so setting restart_policy_max_retries = 10 showed a change in every plan.
+    restart_policy_type = "ON_FAILURE"
     # Migrations run inside the private network before traffic cutover: a failure keeps the
     # previous version serving traffic.
     pre_deploy_command = var.web_migrate_command
@@ -92,11 +96,12 @@ resource "railway_service" "gateway" {
   name           = "gateway"
   source         = { image = { image = var.gateway_image } }
   deploy = {
-    registry_credentials       = { username = var.ghcr_pull_username, password = var.ghcr_pull_token }
-    healthcheck_path           = "/ready"
-    healthcheck_timeout        = 120
-    restart_policy_type        = "ON_FAILURE"
-    restart_policy_max_retries = 10
+    registry_credentials = { username = var.ghcr_pull_username, password = var.ghcr_pull_token }
+    healthcheck_path     = "/ready"
+    healthcheck_timeout  = 120
+    # ON_FAILURE with Railway's default of 10 retries: Railway stores the default as no value,
+    # so setting restart_policy_max_retries = 10 showed a change in every plan.
+    restart_policy_type = "ON_FAILURE"
   }
   variables                = local.gateway_variables
   secret_variables         = local.gateway_secret_variables

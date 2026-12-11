@@ -666,7 +666,7 @@ web_needles = [
     'GITHUB_APP_SLUG                   = var.github_app.slug',
     'GITHUB_WEBHOOK_SECRET',
 ]
-module_needles = ['GITHUB_STATE_SECRET', 'healthcheck_path           = "/api/health"']
+module_needles = ['GITHUB_STATE_SECRET', 'healthcheck_path     = "/api/health"']
 sys.exit(0 if all(all(n in t for n in web_needles) for t in (staging, prod)) and all(n in railway for n in module_needles) else 1)
 PY2
 }
