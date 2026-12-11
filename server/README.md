@@ -91,7 +91,9 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
 
 Export of performance telemetry with OpenTelemetry (OTLP over HTTP) is disabled unless
 `OTEL_EXPORTER_OTLP_ENDPOINT` is set; `OTEL_EXPORTER_OTLP_HEADERS` carries a hosted service's
-API key (secret) and `OTEL_TRACES_SAMPLER_ARG` the fraction of requests traced. Exported data is
+API key (secret), `OTEL_TRACES_SAMPLER_ARG` the fraction of requests traced and
+`OTEL_EXPORTER_OTLP_COMPRESSION` `gzip` or `none`. An invalid value disables telemetry with one
+startup log line and never stops the gateway. Exported data is
 limited to durations, byte counts, fixed-value labels, status classes, and the workspace id and
 `owner/name` of the resolved repository: never file content, paths, refs, commit messages,
 request URLs, credentials or user names. The full list, the overhead and a comparison of hosted
