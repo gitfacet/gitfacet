@@ -29,9 +29,11 @@
 #
 # First deployment of an environment: deploy-staging checks that CLERK_DNS_RECORDS is set, creates
 # the Clerk DNS records alone
-# (tofu apply -target=module.dns_clerk), then waits at most 5 minutes for the OIDC issuer, because
-# the gateway's /ready health check needs it. If Clerk has not verified its domain yet, the job
-# stops before deploying anything on Railway; resume with `gh run rerun <run id> --failed`.
+# (tofu apply -target=module.dns_clerk), then waits at most 15 minutes for the OIDC issuer, because
+# the gateway's /ready health check needs it. During that wait, run
+# `bash infra/bootstrap/clerk-instance.sh verify <env>` so that Clerk checks the new records (see
+# infra/README.md). If Clerk has not verified its domain in time, the job stops before deploying
+# anything on Railway; resume with `gh run rerun <run id> --failed`.
 #
 # Private images on ghcr.io: built via docker/build-push-action (push: false, load: true), pushed
 # via `docker push`, then verified private (anonymous pull rejected).
@@ -217,10 +219,13 @@ jobs:
       ((github.event_name == 'workflow_run' && needs.build.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
     runs-on: ubuntu-latest
-    # State lock wait (10 min), issuer wait (5 min), then up to 15 minutes each for web and the
-    # gateway to become healthy: a timeout in the middle of `tofu apply` would leave the state
-    # behind reality.
-    timeout-minutes: 75
+    # Worst case of a successful run, about 100 minutes: setup (~5), state database wait of
+    # create-tfstate-db.sh (5), two `tofu init` (~2), state lock wait before the Clerk targeted
+    # apply (10) and that apply (~2), issuer wait (15), untaint of up to two tainted services (10
+    # lock wait each), lock wait before the full apply (10) and its refresh (~3), up to 15 minutes
+    # each for web and the gateway to become healthy (30), deployment check (~2). 120 leaves room:
+    # a timeout in the middle of `tofu apply` would leave the state behind reality.
+    timeout-minutes: 120
     environment: staging
     outputs:
       gateway_image: ${{ steps.images.outputs.gateway_image }}
@@ -301,8 +306,8 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/staging apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 300
+      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
+        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 900 staging
       # A service whose first deployment failed is tainted: untaint it, or every later plan fails
       # ("Railway resource already exists"). See the script.
       - name: Railway services whose first deployment failed are updated, not replaced
@@ -516,7 +521,9 @@ jobs:
       needs.e2e-staging.result == 'success' &&
       vars.PROD_INFRA_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Same waits as deploy-staging (about 100 minutes at worst), plus the production web image
+    # build (~10): 120.
+    timeout-minutes: 120
     environment: production
     permissions:
       contents: read
@@ -644,8 +651,8 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
             -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 5 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 300
+      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
+        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 900 production
       # A service whose first deployment failed is tainted: untaint it, or every later plan fails
       # ("Railway resource already exists"). See the script.
       - name: Railway services whose first deployment failed are updated, not replaced

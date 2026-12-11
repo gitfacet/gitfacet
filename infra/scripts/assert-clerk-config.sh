@@ -17,12 +17,24 @@
 #   production only: CLERK_DNS_RECORDS and GH_APP_ID, GH_APP_SLUG, GH_APP_PRIVATE_KEY,
 #   GH_APP_WEBHOOK_SECRET, GH_APP_CLIENT_ID, GH_APP_CLIENT_SECRET (the production job reads them
 #   and none has a repository-level value that would be right for production).
+#   CLERK_GITHUB_ENVIRONMENT  GitHub environment the values came from, named in the failure
+#                             message (default: <staging|production>; infra-ci's plan sets
+#                             staging-plan).
+#   CLERK_BACKEND_API_URL     must be unset or https://api.clerk.com; a loopback mock
+#                             (http://127.0.0.1:<port>, http://localhost:<port>) only with
+#                             CLERK_INSTANCE_TEST_MOCK=1, as in the dry run.
 # Checks:
 #   1. the publishable key is well formed and its decoded host equals the host of the issuer;
 #   2. the secret key is of the same kind (live or test) as the publishable key;
-#   3. production only: both keys are live keys, and the values above are present.
+#   3. production only: both keys are live keys, and the values above are present;
+#   4. once 1-3 pass, the secret key belongs to the issuer's instance: Clerk's Backend API
+#      (GET /v1/domains with the secret key) must name the issuer as the frontend_api_url of the
+#      instance's primary domain. Any other answer, or no answer, fails (an sk_live_ key of another
+#      instance would otherwise let OpenTofu's Clerk provider change that other instance).
 # Never prints a secret value. Exit 0 when consistent, 1 otherwise (every problem listed), 64 on
 # bad usage.
+# Tracing off: under `bash -x`, the line writing the secret key's header would print it.
+{ set +x; } 2>/dev/null
 set -euo pipefail
 case ${1:-} in
   staging) default_issuer=https://clerk.staging.gitfacet.com ;;
@@ -33,6 +45,7 @@ case ${1:-} in
     ;;
 esac
 env_name=$1
+gh_env=${CLERK_GITHUB_ENVIRONMENT:-$env_name}
 pk=${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-}
 issuer=${OIDC_ISSUER:-$default_issuer}
 problems=()
@@ -94,7 +107,40 @@ if [[ $env_name == production ]]; then
   done
 fi
 
+# 4. The secret key belongs to the issuer's instance (only asked once the values look consistent).
+if ((${#problems[@]} == 0)); then
+  api=${CLERK_BACKEND_API_URL:-https://api.clerk.com}
+  api=${api%/}
+  if [[ $api != https://api.clerk.com ]] &&
+    ! [[ ${CLERK_INSTANCE_TEST_MOCK:-} == 1 && $api =~ ^http://(127\.0\.0\.1|localhost):[0-9]{1,5}$ ]]; then
+    problem "CLERK_BACKEND_API_URL is set to '$api': only https://api.clerk.com is accepted (the secret key is sent there). Unset it."
+  else
+    tmp=$(mktemp -d)
+    chmod 700 "$tmp"
+    trap 'rm -rf "$tmp"' EXIT
+    (
+      umask 077
+      printf 'Authorization: Bearer %s\n' "$CLERK_SECRET_KEY" >"$tmp/auth"
+    )
+    # Transient answers only (timeout, 408, 429, 5xx) are retried, by curl; a 401 or 403 is final.
+    code=$(curl -sS --max-time 20 --retry 3 --retry-max-time 60 --proto '=https,http' -o "$tmp/body" \
+      -w '%{http_code}' -H @"$tmp/auth" -H 'Accept: application/json' "$api/v1/domains" 2>/dev/null) || code=000
+    if [[ $code != 200 ]]; then
+      problem "Clerk's Backend API did not accept CLERK_SECRET_KEY (GET $api/v1/domains: HTTP $code; value not shown), so it cannot be shown to belong to https://$issuer_host. Expected the secret key of that instance."
+    elif ! jq -e '(.data | type == "array") and all(.data[]; (.is_satellite | type) == "boolean")' "$tmp/body" >/dev/null 2>&1; then
+      # Fail closed: a satellite written as "true" (or missing) must not count as the primary domain.
+      problem "Clerk's Backend API answer (GET $api/v1/domains) has no domain list with a boolean is_satellite, so CLERK_SECRET_KEY cannot be shown to belong to https://$issuer_host."
+    else
+      fapi=$(jq -r '[.data[] | select(.is_satellite == false) | .frontend_api_url // empty | sub("/+$"; "")] | unique | join(" ")' "$tmp/body" 2>/dev/null) || fapi=''
+      if [[ $fapi != "https://$issuer_host" ]]; then
+        problem "CLERK_SECRET_KEY (value not shown) belongs to the Clerk instance '${fapi:-<no primary domain in the answer>}', but OIDC_ISSUER is https://$issuer_host: the secret key of another instance would let OpenTofu's Clerk provider change that instance."
+      fi
+    fi
+  fi
+fi
+
 if ((${#problems[@]} > 0)); then
+  problem "Fix: bash infra/bootstrap/clerk-instance.sh check $env_name shows what differs, and apply $env_name publishes the right values to the GitHub environment \"$gh_env\" (with --rewrite-secrets for keys that are present but wrong)."
   for p in "${problems[@]}"; do
     if [[ -n ${GITHUB_ACTIONS:-} ]]; then echo "::error title=Clerk settings do not belong together::$p"; else echo "assert-clerk-config: $p" >&2; fi
   done

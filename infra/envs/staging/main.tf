@@ -101,3 +101,17 @@ module "github" {
     GFCT_CLIENT_ID = module.clerk.gfct_client_id
   }
 }
+
+# Unprotected environment read by the staging plan on pull requests (infra-ci.yml): holds only the
+# staging Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS (infra/bootstrap/clerk-instance.sh apply).
+# Today neither this resource nor module.github is applied: INFRA_GITHUB_TOKEN is empty, so
+# tofu-env.sh sets manage_github=false. "staging-plan" was created by clerk-instance.sh apply, and
+# the "staging" environment has no branch rule yet. module.github would limit "staging" to the main
+# branch once INFRA_GITHUB_TOKEN holds a token allowed to administer the repository.
+resource "github_repository_environment" "plan" {
+  count               = var.manage_github ? 1 : 0
+  repository          = var.github_repository
+  environment         = "staging-plan"
+  prevent_self_review = false
+  can_admins_bypass   = false
+}

@@ -118,8 +118,8 @@ module "github" {
   }
 }
 
-# Unprotected environment read by the prod plan on pull requests (infra-ci.yml):
-# holds only the production Clerk keys.
+# Unprotected environment read by the prod plan on pull requests (infra-ci.yml): holds only the
+# production Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS (infra/bootstrap/clerk-instance.sh apply).
 resource "github_repository_environment" "plan" {
   count               = var.manage_github ? 1 : 0
   repository          = var.github_repository
