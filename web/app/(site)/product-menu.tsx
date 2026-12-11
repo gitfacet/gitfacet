@@ -3,16 +3,16 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef } from "react";
-import { PRODUCT_PAGES } from "./product-pages";
+import type { NavPage } from "./product-pages";
 
 /** How long the pointer may leave the menu before it closes, so it can cross the gap to the panel. */
 const HOVER_CLOSE_DELAY_MS = 150;
 
 /**
- * Header "Product" dropdown. A <details> element, so it also opens without JavaScript.
+ * Header dropdown ("Product", "Solutions"). A <details> element, so it also opens without JavaScript.
  * With a mouse it opens on hover, like most marketing sites; touch and keyboard toggle it on click.
  */
-export function ProductMenu() {
+export function NavMenu({ label, pages }: { label: string; pages: readonly NavPage[] }) {
   const ref = useRef<HTMLDetailsElement>(null);
   const pathname = usePathname();
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -43,7 +43,7 @@ export function ProductMenu() {
 
   useEffect(() => () => clearTimeout(closeTimer.current), []);
 
-  // Close after navigating to a product page.
+  // Close after navigating to another page.
   useEffect(() => {
     ref.current?.removeAttribute("open");
   }, [pathname]);
@@ -69,7 +69,7 @@ export function ProductMenu() {
     };
   }, []);
 
-  const active = pathname.startsWith("/product/");
+  const active = pages.some((p) => p.href === pathname);
 
   return (
     <details
@@ -80,13 +80,13 @@ export function ProductMenu() {
       onPointerLeave={onPointerLeave}
     >
       <summary onPointerDown={onSummaryPointerDown} onClick={onSummaryClick}>
-        Product
+        {label}
         <svg viewBox="0 0 10 6" aria-hidden focusable="false">
           <path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" />
         </svg>
       </summary>
       <ul className="gf-menu-panel">
-        {PRODUCT_PAGES.map((p) => (
+        {pages.map((p) => (
           <li key={p.href}>
             <Link href={p.href} aria-current={pathname === p.href ? "page" : undefined}>
               <strong>{p.title}</strong>

@@ -12,7 +12,7 @@ const reasons = [
   {
     label: "Plain files",
     title: "Agents already read files best.",
-    text: "Coding agents work with grep, diff and blame. Skills are folders of markdown, and AGENTS.md is a file. A facet is a normal clone, so nothing new to integrate.",
+    text: "Coding agents work with grep, diff and blame. Skills are folders of markdown, and AGENTS.md is a file. GitFacet is just a Git server and a facet is a normal clone, so there is nothing new to integrate.",
   },
   {
     label: "Least privilege",

@@ -2,7 +2,12 @@
 
 type Cell = { text: string; good?: boolean };
 
-const columns = ["GitFacet", "Wikis (Notion, Confluence, Slite)", "Enterprise AI search (Glean, Copilot)", "Plain Git"];
+const columns: { name: string; examples?: string }[] = [
+  { name: "GitFacet", examples: "Open source, or hosted" },
+  { name: "Wikis", examples: "Notion, Confluence, Slite" },
+  { name: "Enterprise AI search", examples: "Glean, Copilot" },
+  { name: "Plain Git", examples: "GitHub, GitLab" },
+];
 
 const rows: { label: string; compact?: boolean; cells: Cell[] }[] = [
   {
@@ -66,7 +71,7 @@ const rows: { label: string; compact?: boolean; cells: Cell[] }[] = [
   {
     label: "Editing for non-developers",
     cells: [
-      { text: "Markdown and git: harder today" },
+      { text: "With the AI agent of your choice", good: true },
       { text: "Rich editor", good: true },
       { text: "Not an editor" },
       { text: "Markdown and git" },
@@ -74,19 +79,42 @@ const rows: { label: string; compact?: boolean; cells: Cell[] }[] = [
   },
 ];
 
+/** Green check for a strength, red cross otherwise. The text stays the accessible content. */
+function Verdict({ good }: { good: boolean }) {
+  return (
+    <span className="gf-verdict" data-good={good || undefined}>
+      <svg viewBox="0 0 16 16" aria-hidden focusable="false">
+        {good ? (
+          <path d="M3.5 8.5l3 3 6-7" />
+        ) : (
+          <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+        )}
+      </svg>
+      <span className="sr-only">{good ? "Strength: " : "Limitation: "}</span>
+    </span>
+  );
+}
+
 export function CompareTable({ compact = false }: { compact?: boolean }) {
   const shown = compact ? rows.filter((r) => r.compact) : rows;
   return (
     <div className="gf-table-scroll">
-      <table className="gf-table">
+      <table className="gf-table gf-compare">
+        <colgroup>
+          <col className="gf-compare-label" />
+          {columns.map((c) => (
+            <col key={c.name} />
+          ))}
+        </colgroup>
         <thead>
           <tr>
             <th scope="col">
               <span className="sr-only">Criterion</span>
             </th>
             {columns.map((c, i) => (
-              <th key={c} scope="col" data-us={i === 0 || undefined}>
-                {c}
+              <th key={c.name} scope="col" data-us={i === 0 || undefined}>
+                <span className="gf-compare-name">{c.name}</span>
+                {c.examples && <span className="gf-compare-examples">{c.examples}</span>}
               </th>
             ))}
           </tr>
@@ -96,8 +124,11 @@ export function CompareTable({ compact = false }: { compact?: boolean }) {
             <tr key={r.label}>
               <th scope="row">{r.label}</th>
               {r.cells.map((c, i) => (
-                <td key={i} data-us={i === 0 || undefined} data-good={c.good || undefined}>
-                  {c.text}
+                <td key={i} data-us={i === 0 || undefined}>
+                  <span className="gf-compare-cell">
+                    <Verdict good={!!c.good} />
+                    <span>{c.text}</span>
+                  </span>
                 </td>
               ))}
             </tr>

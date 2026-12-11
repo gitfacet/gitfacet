@@ -7,7 +7,7 @@ import "./home.css";
 const archivo = Archivo({ subsets: ["latin"], axes: ["wdth"], variable: "--font-archivo" });
 const mono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-jetbrains" });
 
-/** Public marketing pages (/home, /product/*, /security, /compare): shared brand, header and footer. */
+/** Public marketing pages (/home, /product/*, /manifesto): shared brand, header and footer. */
 export default function HomeLayout({ children }: { children: React.ReactNode }) {
   return (
     <div className={`gf-brand gf-fonts ${archivo.variable} ${mono.variable}`}>

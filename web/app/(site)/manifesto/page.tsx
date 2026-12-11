@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import Link from "next/link";
 import { CompareTable } from "../_components/compare-table";
 import { ClosingCta } from "../site-chrome";
 
@@ -39,9 +38,6 @@ export default function ManifestoPage() {
             </p>
           </div>
           <CompareTable />
-          <p className="gf-table-more">
-            <Link href="/compare">When to choose what →</Link>
-          </p>
         </div>
       </section>
 
