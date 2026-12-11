@@ -20,7 +20,7 @@ Two defects found by the stress test of December 11, 2026 are fixed here (lot 1 
 - `image-deployable`: new "Readiness answered from memory" (the meaning of "Readiness check endpoint" is unchanged), "Graceful shutdown", "Host stop delay".
 - `controle-push`: new "Push admission before any read", "Push rate limit per identity", "Push permit refusal".
 
-Related: `openspec/changes/add-load-robustness-requirements/` ([NEW] "Graceful shutdown" and "Push saturation" of `load-robustness`). This change meets "Graceful shutdown" (G1 removed from `known-failures.tsv`) and the refusal and `/ready` parts of "Push saturation"; the read budget under push saturation (D1 reason `reads-slow-under-push-load`) depends on the read-path lots (3 and 4 of the plan: tip read by the gateway, josh-proxy as a SHA-addressed cache) and stays listed.
+Related: `openspec/changes/add-load-robustness-requirements/` ([NEW] "Graceful shutdown" and "Push saturation" of `load-robustness`). This change meets "Graceful shutdown" (G1 removed from `known-failures.tsv`; F2, a push whose upstream answer arrives after SIGTERM, now finishes within the drain and is removed too, while F1 stays listed for #83) and the refusal and `/ready` parts of "Push saturation"; the read budget under push saturation (D1 reason `reads-slow-under-push-load`) depends on the read-path lots (3 and 4 of the plan: tip read by the gateway, josh-proxy as a SHA-addressed cache) and stays listed.
 
 ## Impact
 

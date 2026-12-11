@@ -7,6 +7,7 @@
 - [x] 1.3 `dist/entrypoint.sh`: INT to the gateway, wait for its exit, then TERM to josh-proxy; exit 0 on a requested stop
 - [x] 1.4 Host delay: `drainingSeconds = 40` (Railway template), `stop_grace_period: 40s` (compose), documentation in `server/README.md` and `dist/railway/README.md`
 - [x] 1.5 Load scenario G1 passes: line removed from `tests/e2e/load/known-failures.tsv`
+- [x] 1.6 Load scenario F2 (SIGTERM while the upstream holds its answer for 20 s) passes too, since the push now finishes within the drain: line removed; F1 (connection dropped by the upstream) stays listed for #83
 
 ## 2. Push admission (#81)
 

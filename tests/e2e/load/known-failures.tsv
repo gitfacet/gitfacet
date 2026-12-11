@@ -8,6 +8,5 @@ C1	push-bytes,push-slow	https://github.com/gitfacet/gitfacet/issues/80
 D1	reads-slow-under-push-load	https://github.com/gitfacet/gitfacet/issues/81
 E1	concurrent-push-refused	https://github.com/gitfacet/gitfacet/issues/82
 F1	refused-but-written	https://github.com/gitfacet/gitfacet/issues/83
-F2	refused-but-written	https://github.com/gitfacet/gitfacet/issues/83
 H1	silent-push	https://github.com/gitfacet/gitfacet/issues/85
 I1	rules-unavailable-under-load	https://github.com/gitfacet/gitfacet/issues/86
