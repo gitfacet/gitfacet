@@ -85,6 +85,12 @@ variable "gateway_domain" {
   default     = "git-staging.gitfacet.com"
 }
 
+variable "e2e_tenants_enabled" {
+  description = "Create the e2e_tenants in Clerk. True when repository variable STAGING_E2E_ENABLED or STAGING_E2E_TENANTS_ENABLED is \"true\" (set by cd-saas.yml and infra-ci.yml); false otherwise, which also deletes test tenants created earlier."
+  type        = bool
+  default     = false
+}
+
 variable "e2e_tenants" {
   description = "Test tenants (Clerk organization and admin account)."
   type = map(object({

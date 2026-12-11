@@ -27,5 +27,5 @@ output "e2e_user_ids" {
 }
 
 output "dns_records" {
-  value = module.dns.record_ids
+  value = merge(module.dns.record_ids, module.dns_clerk.record_ids)
 }
