@@ -43,31 +43,20 @@ variable "pages_project_name" {
 }
 
 variable "apex_mode" {
-  description = "Position of the apex: railway (the Railway service, the desired state) or pages (the former Cloudflare Pages project, as before this root). Chosen by the apex_mode input of a manual infra-ci.yml dispatch."
+  description = "Position of the apex: pages (default, the former Cloudflare Pages site) or railway (the web service of production). Chosen by the apex_mode input of a manual infra-ci.yml dispatch."
   type        = string
-  default     = "railway"
+  default     = "pages"
   validation {
-    condition     = contains(["railway", "pages"], var.apex_mode)
-    error_message = "apex_mode must be railway or pages."
+    condition     = contains(["pages", "railway"], var.apex_mode)
+    error_message = "apex_mode must be pages or railway."
   }
 }
 
-variable "railway_target" {
-  description = "CNAME target given by Railway for the gitfacet.com custom domain (apex_mode = railway)."
-  type        = string
-  default     = "kwcn3rg7.up.railway.app"
-  validation {
-    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.railway_target))
-    error_message = "railway_target must be a lowercase host name such as abcd1234.up.railway.app."
-  }
-}
-
-variable "railway_verification" {
-  description = "Content of the _railway-verify TXT record that proves ownership of the apex to Railway (public DNS data)."
-  type        = string
-  default     = "railway-verify=594c93dbaf4c20653001e69f28c3759c3c7b655ceb51f7bb64be4400e8f44853"
-  validation {
-    condition     = can(regex("^railway-verify=[0-9a-f]{64}$", var.railway_verification))
-    error_message = "railway_verification must look like railway-verify=<64 hexadecimal characters>."
-  }
+variable "production_state" {
+  description = "Where to read the production state (its web_domain output), or null while production has no state. Set by infra-ci.yml from infra/scripts/apex-position.sh ({\"backend\": \"pg\", \"config\": {\"schema_name\": \"prod\"}}); the dry run uses a local file."
+  type = object({
+    backend = string
+    config  = map(string)
+  })
+  default = null
 }

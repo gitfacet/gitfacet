@@ -4,7 +4,7 @@
 # - plan (oss-demo, apex-bridge, staging, prod): with secrets; never for a PR from an external
 #   fork. Posts/updates one plan summary comment per root.
 # - apply-oss-demo, apply-apex-bridge: manual dispatch on main only with input apply = oss-demo or
-#   apply = apex-bridge. apex_mode (railway or pages) only steers apply-apex-bridge: rehearsal,
+#   apply = apex-bridge. apex_mode (pages by default, or railway) only steers apply-apex-bridge:
 #   cutover and rollback of the gitfacet.com apex (infra/README.md). staging and prod are applied
 #   via cd-saas.yml.
 #
@@ -29,10 +29,10 @@ on:
         options: [none, oss-demo, apex-bridge]
         default: none
       apex_mode:
-        description: "apex-bridge only: where gitfacet.com points (railway = Railway service, pages = former Cloudflare Pages site)"
+        description: "apex-bridge only: where gitfacet.com points (pages = former Cloudflare Pages site, railway = production web service)"
         type: choice
-        options: [railway, pages]
-        default: railway
+        options: [pages, railway]
+        default: pages
 
 permissions:
   contents: read
@@ -172,6 +172,11 @@ jobs:
           dir="infra/envs/$ROOT"
           tofu -chdir="$dir" init -input=false
           args=(-lock-timeout=5m -out=plan.bin -no-color)
+          if [[ "$ROOT" == apex-bridge ]]; then
+            # Production is only read once it has a state (default apex_mode = pages).
+            ps=$(GITHUB_OUTPUT='' bash infra/scripts/apex-position.sh | sed -n 's/^production_state=//p')
+            if [[ -n "$ps" ]]; then export TF_VAR_production_state="$ps"; fi
+          fi
           if [[ "$ROOT" == staging || "$ROOT" == prod ]]; then
             # Previously deployed images, or bootstrap placeholders for the very first plan.
             images=$(tofu -chdir="$dir" output -json deployed_images 2>/dev/null || echo '{}')
@@ -266,7 +271,12 @@ jobs:
 
   apply-apex-bridge:
     needs: [verify]
-    if: github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' && github.ref == 'refs/heads/main'
+    # A rollback to pages must not be blocked by an unrelated verify failure (the plan guard below
+    # still protects it); pointing the apex at Railway requires a green verify.
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' &&
+      github.ref == 'refs/heads/main' &&
+      (needs.verify.result == 'success' || inputs.apex_mode == 'pages')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -297,12 +307,24 @@ jobs:
           set -euo pipefail
           source infra/scripts/tofu-env.sh
           dir=infra/envs/apex-bridge
+          # Production is only read once it has a state; railway is refused at plan time before.
+          ps=$(GITHUB_OUTPUT='' bash infra/scripts/apex-position.sh | sed -n 's/^production_state=//p')
+          if [[ -n "$ps" ]]; then export TF_VAR_production_state="$ps"; fi
           tofu -chdir="$dir" init -input=false
           tofu -chdir="$dir" plan -input=false -lock-timeout=10m -no-color -out=apply.bin | tee plan.log
+          tofu -chdir="$dir" show -json apply.bin > plan.json
+          rc=0
+          bash infra/scripts/apex-plan-guard.sh plan.json > guard.log 2>&1 || rc=$?
           {
             echo "### apex-bridge: apex_mode = \`$TF_VAR_apex_mode\`"
             echo '```'
             grep -E '^  # |^Plan:|^No changes' plan.log || true
             echo '```'
+            if [[ $rc -eq 0 ]]; then echo "Plan guard: accepted."; else echo "Plan guard: **refused**, nothing applied."; fi
+            echo '```'
+            cat guard.log
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          cat guard.log
+          [[ $rc -eq 0 ]] || exit "$rc"
           tofu -chdir="$dir" apply -auto-approve -lock-timeout=10m -no-color apply.bin

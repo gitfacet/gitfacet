@@ -595,11 +595,32 @@ jobs:
           persist-credentials: false
       - name: Gateway smoke check (read-only)
         run: bash tests/e2e/smoke-deployed.sh https://git.gitfacet.com https://clerk.gitfacet.com
-      - name: Web app smoke check
+      # The apex gitfacet.com only serves production once envs/apex-bridge points it at Railway
+      # (apex_mode = railway); before that it is still the former Pages site.
+      - name: Tool versions
+        id: apex_tofu
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        with:
+          tofu_version: ${{ steps.apex_tofu.outputs.opentofu }}
+          tofu_wrapper: false
+      - name: Apex position (apex-bridge and prod states, read-only)
+        id: apex
+        env:
+          RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
         run: |
           set -euo pipefail
-          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 https://gitfacet.com/sign-in)
-          [[ "$code" == 200 ]] || { echo "::error::https://gitfacet.com/sign-in: HTTP $code"; exit 1; }
+          bash infra/bootstrap/create-tfstate-db.sh --print-only
+          PG_CONN_STR=$(sed -n 's/^PG_CONN_STR=//p' "$GITHUB_ENV" | tail -n 1)
+          export PG_CONN_STR
+          bash infra/scripts/apex-position.sh
+      - name: Web app smoke check
+        env:
+          APEX_MODE: ${{ steps.apex.outputs.apex_mode }}
+          RAILWAY_TARGET: ${{ steps.apex.outputs.railway_target }}
+          VERIFICATION_NAME: ${{ steps.apex.outputs.verification_name }}
+          VERIFICATION_VALUE: ${{ steps.apex.outputs.verification_value }}
+        run: bash infra/scripts/verify-production-web.sh
 
   rollback-production:
     needs: [gate, deploy-production, verify-production]

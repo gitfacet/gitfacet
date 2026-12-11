@@ -199,76 +199,191 @@ check "TTL error message displayed" grep -q 'Cloudflare requires ttl = 1 (automa
 unset TF_VAR_cloudflare_api_url
 
 # ---------------------------------------------------------------- 6b. apex-bridge switch
-echo "== 6b. apex-bridge switch: rehearsal, cutover and rollback against mock Cloudflare"
-# The real root with a local state instead of the pg backend, on the mock zone dryrun.test.
+echo "== 6b. apex-bridge switch: production without and with state, cutover, rollback, guard"
+# The real root with a local state instead of the pg backend, on the mock zone dryrun.test. The
+# production state is a local file: absent first, then holding a web_domain output.
 ab=$work/apex-bridge
 mkdir -p "$ab"
 for f in main.tf variables.tf outputs.tf providers.tf .terraform.lock.hcl; do
   sed "s#\"../../modules/#\"$root/infra/modules/#" "$root/infra/envs/apex-bridge/$f" >"$ab/$f"
 done
+prod_state=$work/prod.tfstate
 export TF_VAR_cloudflare_api_url=$CLOUDFLARE_API_URL TF_VAR_cloudflare_api_token=dry-run-token-0000000000000000000000000000 \
   TF_VAR_cloudflare_account_id=0123456789abcdef0123456789abcd01 \
   TF_VAR_cloudflare_zone_id=0123456789abcdef0123456789abcd02 TF_VAR_zone=dryrun.test \
   TF_VAR_apex_domain=dryrun.test
 abt() { "$tofu_bin" -chdir="$ab" "$@" -no-color >>"$work/tofu.log" 2>&1; }
-railway_target=$(sed -n '/variable "railway_target"/,/^}/s/^ *default *= *"\(.*\)"$/\1/p' "$root/infra/envs/apex-bridge/variables.tf")
 pages_target=gitfacet-site.pages.dev
-plan_counts() { # <apex_mode or ""> -> "add change destroy" of the plan from the current state
-  local args=(-out=check.bin)
-  [[ -n $1 ]] && args+=(-var "apex_mode=$1")
-  abt plan "${args[@]}" || { echo "plan failed"; return; }
-  "$tofu_bin" -chdir="$ab" show -json check.bin | jq -r '[.resource_changes[].change.actions]
+railway_target=web1234.up.railway.app
+verify_value=railway-verify=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+write_prod_state() { # production applied: its web_domain output, as infra/envs/prod writes it
+  jq -n --arg t "$railway_target" --arg v "$verify_value" '{version: 4, terraform_version: "1.13.0",
+    serial: 1, lineage: "dry-run-prod", resources: [], outputs: {web_domain: {
+      value: {domain: "dryrun.test", cname_target: $t, verification_name: "_railway-verify", verification_value: $v},
+      type: ["object", {domain: "string", cname_target: "string", verification_name: "string", verification_value: "string"}]}}}' >"$prod_state"
+}
+plan_json() { # <apex_mode> -> plan JSON on stdout (empty if the plan fails)
+  abt plan -var "apex_mode=$1" -out=check.bin && "$tofu_bin" -chdir="$ab" show -json check.bin
+}
+plan_counts() { # <apex_mode> -> "add change destroy"
+  plan_json "$1" | jq -r '[.resource_changes[].change.actions]
     | "\(map(select(index("create"))) | length) \(map(select(. == ["update"])) | length) \(map(select(index("delete"))) | length)"'
 }
-apex_written() { # <n> <target>: the apex record was written once, proxied, to <target>
-  test "$(since "$1" | jq -s --arg t "$2" '[.[] | select(.service == "cloudflare" and (.method == "POST" or .method == "PUT" or .method == "PATCH") and .body.type == "CNAME" and .body.name == "dryrun.test")]
-    | length == 1 and .[0].body.content == $t and .[0].body.proxied == true')" = true
+guard_accepts() { # <apex_mode>: the real plan passes infra/scripts/apex-plan-guard.sh
+  plan_json "$1" >"$work/guard-plan.json" && bash "$root/infra/scripts/apex-plan-guard.sh" "$work/guard-plan.json" >>"$work/tofu.log" 2>&1
 }
-ssl_written() { # <n> <mode>
-  test "$(since "$1" | jq -s --arg m "$2" '[.[] | select(.service == "cloudflare" and .method == "PATCH" and (.path | endswith("/settings/ssl")))] | length == 1 and .[0].body.value == $m')" = true
+writes_since() { # <n>: Cloudflare writes after line <n>, as "METHOD path-tail type content proxied value"
+  since "$1" | jq -r 'select(.service == "cloudflare" and .method != "GET" and ((.query // "") | tostring | contains("dry_run") | not))
+    | "\(.method) \(.path | sub(".*/zones/[0-9a-f]+/"; "")) \(.body.type // "-") \(.body.content // "-") \(if .body.proxied == null then "-" else .body.proxied end) \(.body.value // "-")"'
 }
-apex_and_ssl() { apex_written "$1" "$2" && ssl_written "$1" "$3"; } # <n> <target> <SSL mode>
-no_drift() { # <apex_mode>: an empty plan, the TXT record still read back from the mock
-  local rc=0
-  abt plan -detailed-exitcode -var "apex_mode=$1" || rc=$?
-  ((rc == 0)) && "$tofu_bin" -chdir="$ab" state list | grep -Fq 'module.dns.cloudflare_dns_record.record["landing-verify"]'
+only_apex_written() { # <n> <target>: exactly one write, the apex record, proxied, to <target>
+  local w
+  w=$(writes_since "$1")
+  [[ $(wc -l <<<"$w" | tr -d ' ') == 1 && $w =~ ^(PUT|PATCH)\ dns_records/[0-9a-f]+\ CNAME\ $2\ true\ -$ ]]
 }
+no_drift() { # <apex_mode>: an empty plan
+  abt plan -detailed-exitcode -var "apex_mode=$1"
+}
+position() { # <apex state> <prod state>
+  APEX_STATE_JSON="{\"backend\": \"local\", \"config\": {\"path\": \"$1\"}}" \
+    PROD_STATE_JSON="{\"backend\": \"local\", \"config\": {\"path\": \"$2\"}}" \
+    TOFU=$tofu_bin bash "$root/infra/scripts/apex-position.sh" 2>>"$work/tofu.log"
+}
+guard_refuses_plan() { # <apex_mode>: the real plan succeeds and the guard refuses it
+  plan_json "$1" >"$work/guard-plan.json" && test -s "$work/guard-plan.json" &&
+    ! bash "$root/infra/scripts/apex-plan-guard.sh" "$work/guard-plan.json" >>"$work/tofu.log" 2>&1
+}
+with_env() { # KEY=value… -- command…: runs the command with those variables exported, in a subshell
+  (
+    while [[ $1 != -- ]]; do
+      export "${1?}"
+      shift
+    done
+    shift
+    "$@"
+  )
+}
+fails() { ! "$@"; }
 check "apex-bridge: tofu init" abt init -input=false -lockfile=readonly
-# State before the switch, as the former site root left it: apex proxied to Pages, no TXT record.
+
+# Today's state, as the former site root left it: apex proxied to Pages, SSL strict, no TXT.
 n=$(ncalls)
 check "seed: former site state applied" abt apply -auto-approve -var apex_mode=pages \
   -target=cloudflare_pages_domain.landing -target='module.dns.cloudflare_dns_record.record["landing-route"]' \
   -target='module.dns.cloudflare_dns_record.record["landing-www"]' -target=module.edge
-check "seed: apex proxied to $pages_target, SSL strict" apex_and_ssl "$n" "$pages_target" strict
-check "pull request plan (default apex_mode): 1 add, 2 change, 0 destroy" test "$(plan_counts '')" = "1 2 0"
-check "rehearsal plan (pages): 1 add, 0 change, 0 destroy" test "$(plan_counts pages)" = "1 0 0"
+cf_zone_ssl() { # <mode>: sets the zone SSL mode directly on the mock (the zone as it is today)
+  curl -sS -o /dev/null -X PATCH -H 'Authorization: Bearer dry-run' -H 'Content-Type: application/json' \
+    -d "{\"value\": \"$1\"}" "$CLOUDFLARE_API_URL/zones/$TF_VAR_cloudflare_zone_id/settings/ssl"
+}
+check "seed: zone SSL strict, as today" cf_zone_ssl strict
+check "seed: apex proxied to $pages_target" test "$(writes_since "$n" | grep -c "CNAME $pages_target true")" = 1
+
+# Production without state: only pages; no TXT record; railway refused before any write.
+check "no prod state: pull request plan (default pages) = 0 add, 1 change (SSL), 0 destroy" test "$(plan_counts pages)" = "0 1 0"
+check "no prod state: plan guard accepts the first pages apply" guard_accepts pages
 n=$(ncalls)
-check "rehearsal: apply pages" abt apply -auto-approve -var apex_mode=pages
-check "rehearsal: TXT _railway-verify created, unproxied" test "$(since "$n" | jq -s '[.[] | select(.method == "POST" and .body.type == "TXT" and .body.name == "_railway-verify.dryrun.test" and .body.proxied == false and (.body.content | test("^railway-verify=[0-9a-f]{64}$")))] | length')" = 1
-check "rehearsal: apex and zone settings untouched" test "$(since "$n" | jq -s '[.[] | select(.service == "cloudflare" and .method != "GET" and (.body.type // "") != "TXT")] | length')" = 0
-check "rehearsal: no drift, TXT kept" no_drift pages
-check "cutover plan (railway): 0 add, 2 change, 0 destroy" test "$(plan_counts railway)" = "0 2 0"
+rc=0
+abt apply -auto-approve -var apex_mode=railway || rc=$?
+check "no prod state: railway refused (rc=$rc), no write to Cloudflare" test "$rc" != 0 -a -z "$(writes_since "$n")"
+check "no prod state: apex-position leaves production unread" \
+  test -z "$(position "$ab/terraform.tfstate" "$prod_state" | sed -n 's/^production_state=//p')"
+check "no prod state: message 'apply production first' displayed" grep -q 'needs the web_domain output of infra/envs/prod' "$work/tofu.log"
+n=$(ncalls)
+check "no prod state: first pages apply" abt apply -auto-approve -var apex_mode=pages
+check "no prod state: only the zone SSL mode set to full" test "$(writes_since "$n")" = "PATCH settings/ssl - - - full"
+check "no prod state: no drift" no_drift pages
+check "guard: refuses a real plan that renames www and changes the redirect" \
+  with_env TF_VAR_apex_domain=other.dryrun.test -- guard_refuses_plan pages
+
+# Production applied: pages publishes the TXT record, then cutover and rollback move the apex only.
+write_prod_state
+production_state=$(position "$ab/terraform.tfstate" "$prod_state" | sed -n 's/^production_state=//p')
+check "apex-position: production state found" test -n "$production_state"
+export TF_VAR_production_state=$production_state
+check "prod state: pages plan = 1 add (TXT), 0 change, 0 destroy" test "$(plan_counts pages)" = "1 0 0"
+check "prod state: plan guard accepts the pages apply" guard_accepts pages
+n=$(ncalls)
+check "prod state: pages apply" abt apply -auto-approve -var apex_mode=pages
+check "prod state: only the TXT _railway-verify written, unproxied" \
+  test "$(writes_since "$n")" = "POST dns_records TXT $verify_value false -" -a \
+  "$(since "$n" | jq -s '[.[] | select(.method == "POST" and .body.name == "_railway-verify.dryrun.test")] | length')" = 1
+check "prod state: no drift after pages" no_drift pages
+check "cutover plan (railway) = 0 add, 1 change, 0 destroy" test "$(plan_counts railway)" = "0 1 0"
+check "cutover: plan guard accepts" guard_accepts railway
 n=$(ncalls)
 check "cutover: apply railway" abt apply -auto-approve -var apex_mode=railway
-check "cutover: apex proxied to $railway_target, SSL full" apex_and_ssl "$n" "$railway_target" full
-check "cutover: nothing created or deleted" test "$(($(cf_count "$n" POST '/dns_records$') + $(cf_count "$n" DELETE '/')))" = 0
-check "cutover: no drift, TXT kept" no_drift railway
-check "rollback plan (pages): 0 add, 2 change, 0 destroy" test "$(plan_counts pages)" = "0 2 0"
+check "cutover: only the apex record written, proxied to $railway_target" only_apex_written "$n" "$railway_target"
+check "cutover: no drift" no_drift railway
+check "rollback plan (pages) = 0 add, 1 change, 0 destroy" test "$(plan_counts pages)" = "0 1 0"
+check "rollback: plan guard accepts" guard_accepts pages
 n=$(ncalls)
 check "rollback: apply pages" abt apply -auto-approve -var apex_mode=pages
-check "rollback: apex proxied to $pages_target, SSL strict" apex_and_ssl "$n" "$pages_target" strict
-check "rollback: nothing created or deleted" test "$(($(cf_count "$n" POST '/dns_records$') + $(cf_count "$n" DELETE '/')))" = 0
+check "rollback: only the apex record written, proxied to $pages_target" only_apex_written "$n" "$pages_target"
 check "rollback: no drift, TXT kept" no_drift pages
 for bad in vercel Railway ''; do
   n=$(ncalls)
   rc=0
   abt apply -auto-approve -var "apex_mode=$bad" || rc=$?
-  check "apex_mode='$bad' refused (rc=$rc), no write to Cloudflare" \
-    test "$rc" != 0 -a "$(since "$n" | jq -s '[.[] | select(.method != "GET")] | length')" = 0
+  check "apex_mode='$bad' refused (rc=$rc), no write to Cloudflare" test "$rc" != 0 -a -z "$(writes_since "$n")"
 done
-check "message 'apex_mode must be railway or pages' displayed" grep -q 'apex_mode must be railway or pages' "$work/tofu.log"
+check "message 'apex_mode must be pages or railway' displayed" grep -q 'apex_mode must be pages or railway' "$work/tofu.log"
+
+# Plan guard: synthetic replace, delete and out-of-list plans.
+guard_refuses() { # <address> <actions JSON>
+  jq -n --arg a "$1" --argjson act "$2" '{resource_changes: [{address: $a, change: {actions: $act}}]}' >"$work/guard-synthetic.json"
+  ! bash "$root/infra/scripts/apex-plan-guard.sh" "$work/guard-synthetic.json" >>"$work/tofu.log" 2>&1
+}
+check "guard: refuses a replace of the apex record" guard_refuses 'module.dns.cloudflare_dns_record.record["landing-route"]' '["delete", "create"]'
+check "guard: refuses a delete of the TXT record" guard_refuses 'module.dns.cloudflare_dns_record.record["landing-verify"]' '["delete"]'
+check "guard: refuses an update of www" guard_refuses 'module.dns.cloudflare_dns_record.record["landing-www"]' '["update"]'
+check "guard: refuses a change to the redirect ruleset" guard_refuses 'module.edge.cloudflare_ruleset.www_redirect' '["update"]'
+
+# apex-position.sh reads both states with no provider; verify-production-web.sh and the go / no-go
+# probe run against stub curl and dig.
+check "apex-position: no states -> pages, no target, production not read" \
+  test "$(position "$work/none.tfstate" "$work/none.tfstate" | tr '\n' ' ')" = "apex_mode=pages railway_target= verification_name= verification_value= production_state= "
+abt apply -auto-approve -var apex_mode=railway || true
+check "apex-position: after the cutover -> railway and the production target" \
+  test "$(position "$ab/terraform.tfstate" "$prod_state" | head -2 | tr '\n' ' ')" = "apex_mode=railway railway_target=$railway_target "
+abt apply -auto-approve -var apex_mode=pages || true
+stubs=$work/stubs
+mkdir -p "$stubs"
+cat >"$stubs/curl" <<'STUB'
+#!/usr/bin/env bash
+# -w '%{http_code}': public check; otherwise the probe, which reads the headers (-D -).
+url=${*: -1}
+if [[ " $* " == *" -w "* ]]; then printf '%s' "${STUB_PUBLIC_CODE:-200}"; exit 0; fi
+case $url in
+  */api/health) printf 'HTTP/2 %s\r\n%b\r\n' "${STUB_HEALTH:-200}" "${STUB_EXTRA:-}" ;;
+  */sign-in) printf 'HTTP/2 %s\r\n%b\r\n' "${STUB_SIGNIN:-200}" "${STUB_EXTRA:-}" ;;
+  *) printf 'HTTP/2 %s\r\n%b\r\n' "${STUB_ROOT:-200}" "${STUB_EXTRA:-}" ;;
+esac
+STUB
+cat >"$stubs/dig" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "${STUB_TXT:-}"
+STUB
+chmod +x "$stubs/curl" "$stubs/dig"
+probe() { PATH=$stubs:$PATH bash "$root/infra/scripts/apex-cutover-probe.sh" dryrun.test "$railway_target" _railway-verify "$verify_value" >>"$work/tofu.log" 2>&1; }
+fallback='x-railway-fallback: true'
+check "probe: go (TXT, /api/health 200, /sign-in 200)" with_env STUB_TXT="\"$verify_value\"" -- probe
+check "probe: no go on today's answer (404, x-railway-fallback)" \
+  fails with_env STUB_TXT="$verify_value" STUB_ROOT=404 STUB_HEALTH=404 STUB_SIGNIN=404 STUB_EXTRA="$fallback" -- probe
+check "probe: no go on a 5xx" fails with_env STUB_TXT="$verify_value" STUB_ROOT=502 -- probe
+check "probe: no go without the TXT record" fails with_env STUB_TXT= -- probe
+vpw() { # verify-production-web.sh with stubs; summary in $work/summary.md
+  : >"$work/summary.md"
+  PATH=$stubs:$PATH GITHUB_STEP_SUMMARY=$work/summary.md WEB_DOMAIN=dryrun.test RAILWAY_TARGET=$railway_target \
+    VERIFICATION_NAME=_railway-verify VERIFICATION_VALUE=$verify_value \
+    bash "$root/infra/scripts/verify-production-web.sh" >>"$work/tofu.log" 2>&1
+}
+check "verify-production, railway: public /sign-in 200 passes" with_env APEX_MODE=railway STUB_PUBLIC_CODE=200 -- vpw
+check "verify-production, railway: public /sign-in 404 fails" fails with_env APEX_MODE=railway STUB_PUBLIC_CODE=404 -- vpw
+check "verify-production, pages: public 404 and edge fallback do not fail" \
+  with_env APEX_MODE=pages STUB_PUBLIC_CODE=404 STUB_ROOT=404 STUB_HEALTH=404 STUB_SIGNIN=404 STUB_EXTRA="$fallback" -- vpw
+check "verify-production, pages: summary says the public front is not cut over" grep -q 'public front not cut over yet' "$work/summary.md"
 unset TF_VAR_cloudflare_api_url TF_VAR_cloudflare_api_token TF_VAR_cloudflare_account_id \
-  TF_VAR_cloudflare_zone_id TF_VAR_zone TF_VAR_apex_domain
+  TF_VAR_cloudflare_zone_id TF_VAR_zone TF_VAR_apex_domain TF_VAR_production_state
 
 # ---------------------------------------------------------------- 0. curl portability
 echo "== 0. curl script portability (no -H @<(...))"
@@ -307,22 +422,29 @@ sys.exit(0 if m and m.group(1) == "gitfacet.com" else 1)
 PY2
 }
 check "prod: default web_domain = gitfacet.com" prod_web_domain_is_canonical
+# Production declares no apex record and no zone setting (envs/apex-bridge owns them) and exports
+# the web custom domain values that envs/apex-bridge reads.
 prod_domain_contract() {
-  python3 - "$root/infra/envs/prod/main.tf" <<'PY2'
-import sys
-text = open(sys.argv[1], encoding="utf-8").read()
+  python3 - "$root/infra/envs/prod" "$root/infra/modules/railway/outputs.tf" <<'PY2'
+import re, sys
+d = sys.argv[1]
+main, outputs = (open(f"{d}/{f}", encoding="utf-8").read() for f in ("main.tf", "outputs.tf"))
+railway_outputs = open(sys.argv[2], encoding="utf-8").read()
 needles = [
-    'module "edge"', 'canonical_host = var.web_domain',
-    'records = merge(module.railway.dns_records, {',
-    '"web-www" = { name = "www", type = "AAAA", data = "100::", ttl = 1, proxied = true }',
+    'records = { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }',
     'APP_URL                           = "https://' + '$' + '{var.web_domain}"',
     'GITHUB_APP_SLUG                   = var.github_app.slug',
     'GITHUB_WEBHOOK_SECRET',
 ]
-sys.exit(0 if all(n in text for n in needles) else 1)
+forbidden = ['module "edge"', 'cloudflare_zone_setting', '"web-www"', '"web-route"', '"web-verify"', 'canonical_host']
+ok = (all(n in main for n in needles) and not any(f in main for f in forbidden)
+      and re.search(r'output "web_domain" \{.*?value\s*=\s*module\.railway\.web_domain', outputs, re.S)
+      and all(k in railway_outputs for k in ('output "web_domain"', 'railway_custom_domain.web.dns_record_value',
+                                             'railway_custom_domain.web.verification_record_value')))
+sys.exit(0 if ok else 1)
 PY2
 }
-check "prod: edge redirect, web-www placeholder, DNS merge, and web variables" prod_domain_contract
+check "prod: no apex record or zone setting, gateway records only, web_domain exported" prod_domain_contract
 web_env_contracts() {
   python3 - "$root/infra/envs/staging/main.tf" "$root/infra/envs/prod/main.tf" "$root/infra/modules/railway/main.tf" <<'PY2'
 import sys
@@ -369,31 +491,37 @@ tofu_env_maps_clerk_vars() {
     ' _ "$root/infra/scripts/tofu-env.sh"
 }
 check "tofu-env.sh: maps OIDC_ISSUER and CLERK_DNS_RECORDS" tofu_env_maps_clerk_vars
-# The apex bridge must keep the addresses of the former site root (same state, in-place update),
-# point the apex at Railway DNS only, and never modify or destroy the Pages rollback target.
+# The apex bridge keeps the addresses of the former site root (same state, in-place updates), takes
+# the Railway target and verification value from the prod state only (no constant), defaults to
+# pages, keeps SSL full in both positions, and never modifies or destroys the Pages project.
 apex_bridge_contract() {
   python3 - "$root/infra/envs/apex-bridge" <<'PY2'
 import re, sys
 d = sys.argv[1]
-backend, main, variables = (open(f"{d}/{f}", encoding="utf-8").read() for f in ("backend.tf", "main.tf", "variables.tf"))
+backend, main, variables, outputs = (open(f"{d}/{f}", encoding="utf-8").read()
+                                     for f in ("backend.tf", "main.tf", "variables.tf", "outputs.tf"))
 def default(name):
-    m = re.search(r'variable "%s" \{.*?default\s*=\s*("[^"]*"|true|false)' % name, variables, re.S)
+    m = re.search(r'variable "%s" \{.*?default\s*=\s*("[^"]*"|true|false|null)' % name, variables, re.S)
     return m and m.group(1).strip('"')
+everything = main + variables + outputs
 ok = (
     'schema_name = "site"' in backend
     and all(k in main for k in ('landing-route = {', 'landing-verify = {', 'landing-www = {',
                                 'resource "cloudflare_pages_project" "landing"',
-                                'resource "cloudflare_pages_domain" "landing"', 'module "edge"'))
-    and 'data    = local.apex.target' in main and 'settings       = { ssl = local.apex.ssl }' in main
-    and 'name = "_railway-verify"' in main
+                                'resource "cloudflare_pages_domain" "landing"', 'module "edge"',
+                                'data "terraform_remote_state" "prod"',
+                                'count   = var.production_state == null ? 0 : 1',
+                                'data    = local.apex_target', 'settings       = { ssl = "full" }'))
     and main.count('prevent_destroy = true') == 2 and main.count('ignore_changes  = all') == 2
-    and default("railway_target").endswith(".up.railway.app") and default("apex_mode") == "railway"
-    and re.fullmatch(r"railway-verify=[0-9a-f]{64}", default("railway_verification") or "")
+    and default("apex_mode") == "pages" and default("production_state") == "null"
+    and 'variable "railway_target"' not in variables and 'variable "railway_verification"' not in variables
+    and not re.search(r'railway-verify=[0-9a-f]{8}|[a-z0-9]+\.up\.railway\.app', everything)
+    and "apex_mode = railway needs the web_domain output of infra/envs/prod" in outputs
 )
 sys.exit(0 if ok else 1)
 PY2
 }
-check "apex-bridge: site state addresses, Railway apex by default, Pages kept as rollback" apex_bridge_contract
+check "apex-bridge: site state addresses, pages by default, Railway values from prod only, SSL full" apex_bridge_contract
 
 # ---------------------------------------------------------------- 10. Cloudflare invariants
 echo "== 10. workflows and scripts: Cloudflare only, no GoDaddy left"
@@ -507,19 +635,62 @@ workflows_pinned() {
 check "infra-ci and cd-saas: actions pinned to 40-char SHAs, persist-credentials: false" workflows_pinned
 check "infra-ci.yml: plan matrix has oss-demo, apex-bridge, staging, prod" \
   grep -Fq 'root: [oss-demo, apex-bridge, staging, prod]' "$wf/infra-ci.yml"
-apex_bridge_apply_main_only() {
+# shellcheck disable=SC2016 # literal GitHub expressions
+apex_mode_dispatch_only() { # choice input defaulting to pages, read by the apply job only
   grep -Fq 'options: [none, oss-demo, apex-bridge]' "$wf/infra-ci.yml" &&
-    grep -Fq "if: github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' && github.ref == 'refs/heads/main'" "$wf/infra-ci.yml"
+    grep -Fq 'options: [pages, railway]' "$wf/infra-ci.yml" &&
+    grep -A4 '^      apex_mode:$' "$wf/infra-ci.yml" | grep -Fxq '        default: pages' &&
+    test "$(sed -n '/^  apply-apex-bridge:$/,$p' "$wf/infra-ci.yml" | grep -c 'inputs.apex_mode')" = 2 &&
+    test "$(grep -c 'inputs.apex_mode' "$wf/infra-ci.yml")" = 2 &&
+    grep -Fq 'TF_VAR_apex_mode: ${{ inputs.apex_mode }}' "$wf/infra-ci.yml"
 }
-# shellcheck disable=SC2016 # literal GitHub expression
-apex_mode_dispatch_only() { # choice input defaulting to railway, read by the apply job only
-  grep -Fq 'options: [railway, pages]' "$wf/infra-ci.yml" &&
-    test "$(grep -c 'inputs.apex_mode' "$wf/infra-ci.yml")" = 1 &&
-    grep -Fq 'TF_VAR_apex_mode: ${{ inputs.apex_mode }}' "$wf/infra-ci.yml" &&
-    grep -A4 '^      apex_mode:$' "$wf/infra-ci.yml" | grep -Fxq '        default: railway'
+# The real `if:` of apply-apex-bridge, evaluated: main and dispatch only; pages (rollback) runs even
+# when verify failed, railway needs a green verify; nothing runs on a PR, a push or another branch.
+apex_bridge_apply_condition() {
+  python3 - "$wf/infra-ci.yml" <<'PY2'
+import json, re, subprocess, sys
+try:
+    import yaml
+    wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
+job = wf["jobs"]["apply-apex-bridge"]
+expr = job["if"]
+def run(ctx):
+    py = re.sub(r"'[^']*'|[A-Za-z_][\w-]*(?:\.[\w-]+)+(?!\()",
+                lambda m: m.group(0) if m.group(0).startswith("'") else "ctx(%r)" % m.group(0), expr)
+    py = py.replace("!cancelled()", " not CANCELLED ").replace("&&", " and ").replace("||", " or ")
+    py = re.sub(r"!(?!=)", " not ", py)
+    return bool(eval(py, {"ctx": lambda k: ctx.get(k, ""), "CANCELLED": ctx.get("CANCELLED", False)}))
+base = {"github.event_name": "workflow_dispatch", "inputs.apply": "apex-bridge",
+        "github.ref": "refs/heads/main", "needs.verify.result": "success"}
+cases = [
+    ({}, "pages", True), ({}, "railway", True),
+    ({"needs.verify.result": "failure"}, "pages", True),
+    ({"needs.verify.result": "failure"}, "railway", False),
+    ({"needs.verify.result": "skipped"}, "railway", False),
+    ({"CANCELLED": True}, "pages", False),
+    ({"github.ref": "refs/heads/feature"}, "pages", False),
+    ({"github.event_name": "push"}, "pages", False),
+    ({"github.event_name": "pull_request"}, "railway", False),
+    ({"inputs.apply": "oss-demo"}, "pages", False),
+]
+bad = [(c, m) for c, m, want in cases if run({**base, **c, "inputs.apex_mode": m}) != want]
+sys.exit(1 if bad or job.get("needs") not in (["verify"], "verify") else 0)
+PY2
 }
-check "infra-ci.yml: apex-bridge applied by manual dispatch on main only" apex_bridge_apply_main_only
-check "infra-ci.yml: apex_mode dispatch input (default railway) read by apply-apex-bridge only" apex_mode_dispatch_only
+# The plan guard runs on the saved plan between plan and apply, and a refusal stops the job.
+apex_bridge_guard_before_apply() {
+  local body g a
+  body=$(sed -n '/^  apply-apex-bridge:$/,$p' "$wf/infra-ci.yml")
+  g=$(grep -n 'infra/scripts/apex-plan-guard.sh plan.json' <<<"$body" | head -n1 | cut -d: -f1)
+  a=$(grep -n 'apply .*apply.bin' <<<"$body" | head -n1 | cut -d: -f1)
+  [[ -n $g && -n $a && $g -lt $a ]] && grep -Fq 'show -json apply.bin > plan.json' <<<"$body"
+}
+check "infra-ci.yml: apply-apex-bridge condition (main + dispatch; pages despite a failed verify)" apex_bridge_apply_condition
+check "infra-ci.yml: apex_mode dispatch input (default pages) read by apply-apex-bridge only" apex_mode_dispatch_only
+check "infra-ci.yml: plan guard runs between plan and apply" apex_bridge_guard_before_apply
 
 # ---------------------------------------------------------------- 12. first deployment ordering
 # The gateway's /ready health check needs the OIDC issuer, which needs the Clerk DNS records.

@@ -380,7 +380,11 @@ def cloudflare_route(method, zone_id, sub, query, body):
         if method == "GET":
             return cf_ok(cur)
         if method == "PUT":
-            return cf_ok(cf_ruleset_store(z, {**(body or {}), "kind": cur["kind"], "phase": cur["phase"]},
+            store = z
+            if parse_qs(query).get("dry_run") == ["true"]:
+                # The provider validates an updated ruleset at plan time: answer without storing.
+                store = {"rulesets": {}}
+            return cf_ok(cf_ruleset_store(store, {**(body or {}), "kind": cur["kind"], "phase": cur["phase"]},
                                           rid=cur["id"], old=cur))
         if method == "DELETE":
             del z["rulesets"][cur["id"]]

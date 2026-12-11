@@ -3,13 +3,25 @@ output "public_url" {
 }
 
 output "apex_mode" {
-  description = "Position of the apex applied by this run: railway or pages."
+  description = "Position of the apex applied by the last run: pages or railway (read by cd-saas.yml verify-production)."
   value       = var.apex_mode
 }
 
 output "apex_target" {
   description = "Current target of the apex CNAME."
-  value       = local.apex.target
+  value       = local.apex_target
+
+  # Fails the plan, before any change, when the apex is asked to point at a production that does
+  # not exist yet.
+  precondition {
+    condition     = var.apex_mode == "pages" || local.web != null
+    error_message = "apex_mode = railway needs the web_domain output of infra/envs/prod (apply production first). Nothing was changed: use apex_mode = pages."
+  }
+}
+
+output "railway_target" {
+  description = "CNAME target of the production web custom domain, read from the production state (null before the first production apply)."
+  value       = try(local.web.cname_target, null)
 }
 
 output "pages_subdomain" {

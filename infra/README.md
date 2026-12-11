@@ -24,7 +24,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `modules/clerk` | OAuth client for the `gfct` CLI, Git JWT template, test organizations |
 | `modules/github` | GitHub Actions environment, its variables and secrets, `main` ruleset |
 | `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
-| `envs/apex-bridge` | Public apex `gitfacet.com` pointed at a Railway service until `envs/prod` takes it over (§4) |
+| `envs/apex-bridge` | Public apex `gitfacet.com`: switch between Cloudflare Pages and the production web service, `www` redirect and zone settings (§4) |
 | `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, staging and production |
 | `scripts/` | Railway and Clerk API calls that providers do not support natively |
 | `github-app/` | GitHub App manifest (locked) and creation script |
@@ -104,8 +104,8 @@ redirects.
 
 | Domain | Content | Cloudflare record | OpenTofu root |
 |---|---|---|---|
-| `gitfacet.com` | Unified Next.js web application (`web/`) | Railway CNAME on `@`, proxied, with CNAME flattening, plus the `_railway-verify` TXT (switchable back to Cloudflare Pages, see below) | `envs/apex-bridge` today, `envs/prod` after the takeover below |
-| `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/apex-bridge` today, `envs/prod` after the takeover (`modules/site-edge`) |
+| `gitfacet.com` | Unified Next.js web application (`web/`), served by the production `web` service | CNAME on `@`, proxied, with CNAME flattening, to Cloudflare Pages (`pages`, default) or to the production web custom domain (`railway`), plus the `_railway-verify` TXT once production exists (see below) | `envs/apex-bridge` (the Railway custom domain itself: `envs/prod`) |
+| `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/apex-bridge` (`modules/site-edge`) |
 | `git.gitfacet.com` | SaaS gateway | Railway CNAME, DNS only | `envs/prod` |
 | `clerk.gitfacet.com` (+ 4 Clerk CNAMEs) | Production Clerk instance | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/prod` |
 | `demo.gitfacet.com` | Open source demo | CNAME, DNS only | `envs/oss-demo` |
@@ -125,10 +125,10 @@ redirects.
   certificate (`envs/apex-bridge`).
 - **`www` only exists for the redirect.** Its `AAAA 100::` record (a discard address, never
   reached) is proxied so that Cloudflare receives the requests and answers the 301 itself.
-- **Zone settings** (`modules/site-edge`): SSL mode `strict` (Cloudflare checks the origin
-  certificate) by default, `full` while the apex points at Railway (Railway answers Cloudflare
-  with its `*.up.railway.app` certificate, which `strict` refuses with error 526), always use HTTPS, TLS 1.2 minimum. They cannot be "destroyed": removing them
-  from the code only stops managing them.
+- **Zone settings** (`modules/site-edge`, applied by `envs/apex-bridge` only): SSL mode `full`
+  (Railway answers Cloudflare with its `*.up.railway.app` certificate, which `strict` refuses with
+  error 526; trade-off below), always use HTTPS, TLS 1.2 minimum. They cannot be "destroyed":
+  removing them from the code only stops managing them.
 - **Validations of `modules/dns`:** `proxied = true` is refused on any type other than A, AAAA
   and CNAME (TXT included); `ttl` is `1` (automatic) or between 60 and 86 400 seconds; a proxied
   record always gets `ttl = 1`. Names are sent fully qualified and TXT values without
@@ -145,137 +145,149 @@ tofu -chdir=infra/envs/<root> import \
   'module.dns.cloudflare_dns_record.record["<key>"]' '<zone_id>/<record_id>'
 ```
 
-### Public apex bridge (`envs/apex-bridge`)
+### Public apex (`envs/apex-bridge`)
 
-`envs/apex-bridge` points `gitfacet.com` at a Railway service before `envs/prod` exists. It reuses
-the state (schema `site`) and the resource addresses of the former landing root `envs/site`,
-deleted in `a45dc8fa` without destroying anything. It manages:
+`gitfacet.com` is served by the `web` service of production: `envs/prod` creates it in the Railway
+workspace "Git Facet" together with its Railway custom domain `gitfacet.com`. Production does not
+publish the apex in DNS. `envs/apex-bridge` owns the public apex and everything zone-wide:
 
-- `module.dns.cloudflare_dns_record.record["landing-route"]`: the apex CNAME, always proxied, whose
-  target follows `var.apex_mode`: `railway` (default, the desired state) points at
-  `var.railway_target` (`kwcn3rg7.up.railway.app`); `pages` points at the former Pages project
-  (`gitfacet-site.pages.dev`, read from the project itself), exactly as before this root;
-- `module.dns.cloudflare_dns_record.record["landing-verify"]`: TXT `_railway-verify`, value
-  `var.railway_verification`, in both positions;
-- `module.edge`: www redirect ruleset and zone settings, with SSL mode `full` in position
-  `railway` and `strict` in position `pages`;
-- `module.dns.cloudflare_dns_record.record["landing-www"]`: unchanged from the former root;
-- the Cloudflare Pages project `gitfacet-site` and its custom domain `gitfacet.com`: kept as the
+- `module.dns.cloudflare_dns_record.record["landing-route"]`: the apex CNAME, always proxied. Its
+  target follows `var.apex_mode`:
+  - `pages` (the default): the former Cloudflare Pages project (`gitfacet-site.pages.dev`, read
+    from the project itself), exactly as before this root;
+  - `railway`: the CNAME target of the production web custom domain.
+- `module.dns.cloudflare_dns_record.record["landing-verify"]`: the ownership TXT record that
+  Railway asks for (`_railway-verify`), in both positions, once production exists.
+- `module.dns.cloudflare_dns_record.record["landing-www"]` and `module.edge` (www redirect ruleset,
+  zone settings): unchanged from the former landing root.
+- The Cloudflare Pages project `gitfacet-site` and its custom domain `gitfacet.com`: kept as the
   way back, never modified (`ignore_changes = all`) nor destroyed (`prevent_destroy`).
 
-Why proxied: on 2026-12-10 the apex pointed at Railway DNS only. Railway verified the TXT record
-within a minute, but its certificate was still `VALIDATING_OWNERSHIP` 19 minutes later, so
-visitors would have hit a certificate error; the apex was moved to Pages 53 minutes after the
-switch. Proxied, visitors keep the Cloudflare certificate and Railway only needs the TXT record.
+It reuses the state (schema `site`) and the resource addresses of the former landing root
+`envs/site`, deleted in `a45dc8fa` without destroying anything.
 
-#### Switching the apex
+**Where the Railway values come from.** `envs/prod` exports the output `web_domain` (CNAME target,
+verification name and value, from `modules/railway`). `envs/apex-bridge` reads it from the prod
+state with `terraform_remote_state`. Nothing Railway-specific is written in the code.
 
-Each step is one manual dispatch of `infra-ci` on `main` (after this root is merged); no code
-change in between. The apply job writes the position and the plan to its job summary.
+- Reading a state that does not exist is an error in OpenTofu, so the read is conditional:
+  `infra/scripts/apex-position.sh` looks at both states (read-only, `tofu state pull`) and prints
+  where the prod state is only when it exists. `infra-ci.yml` passes that as
+  `TF_VAR_production_state`; left empty, production is not read.
+- Without a production state: only `pages` works and there is no TXT record. `railway` fails at
+  plan time with "apex_mode = railway needs the web_domain output of infra/envs/prod (apply
+  production first). Nothing was changed", before any write.
 
-1. **Rehearsal**: publish the TXT record while the apex stays on Pages. Expected plan:
-   `1 to add, 0 to change, 0 to destroy` (only `landing-verify`).
+**Why proxied.** On 2026-12-10 the apex pointed at Railway DNS only. Railway verified the TXT
+record within a minute, but its certificate was still `VALIDATING_OWNERSHIP` 19 minutes later, so
+visitors would have hit a certificate error; the apex went back to Pages 53 minutes after the
+switch. Railway documents a proxied CNAME with SSL mode `full` for a root domain on Cloudflare:
+visitors keep the Cloudflare certificate and Railway only needs the TXT record.
+
+**SSL mode `full` in both positions (trade-off).** The switch changes the apex record and nothing
+else, so the zone SSL mode stays `full` whichever way the apex points.
+
+- Traffic between Cloudflare and the server stays encrypted, but Cloudflare no longer checks the
+  server certificate (`strict` would refuse the `*.up.railway.app` certificate with error 526).
+- Today the only proxied name that reaches a server is the apex (`www` is answered by Cloudflare
+  itself, every other record is DNS only), so the relaxed check only concerns `gitfacet.com`.
+- Later hardening: keep the zone on `strict` and apply `full` to `gitfacet.com` alone with a
+  Cloudflare configuration rule. That needs an extra permission on the API token (configuration
+  rules), so it is left out for now.
+
+**Plan guard.** The apply job runs `infra/scripts/apex-plan-guard.sh` on the saved plan
+(`tofu show -json`) between plan and apply. It refuses any delete or replacement, and any change
+outside the apex record, the TXT record and the zone SSL setting; a refused plan applies nothing.
+
+**Job condition.** `apply-apex-bridge` runs on a manual dispatch on `main` only. `pages` (the way
+back) runs even if `verify` failed, so a rollback is never blocked by an unrelated check;
+`railway` needs a green `verify`.
+
+**What `verify-production` checks** (`cd-saas.yml`, `infra/scripts/verify-production-web.sh`). It
+reads the position from the apex-bridge state (`apex-position.sh`):
+
+- `railway`: `https://gitfacet.com/sign-in` must answer 200, or the job fails;
+- `pages`: the gateway check only. The web service is probed for information through the Railway
+  edge with the name `gitfacet.com` (never a failure), and the job summary says that the public
+  front is not cut over yet.
+
+#### Sequence
+
+Each step after the merge is either a production deployment or one manual dispatch of `infra-ci`
+on `main`; there is no code change in between. The apply job writes the position, the plan and
+the guard verdict to its job summary.
+
+1. **After the merge, first `pages` apply.** Expected plan: `0 to add, 1 to change, 0 to destroy`
+   (zone SSL `strict` to `full`); the apex stays on Pages.
 
    ```bash
    gh workflow run infra-ci.yml --ref main -f apply=apex-bridge -f apex_mode=pages
    ```
 
-   Check, before going further:
+2. **First production apply** (`cd-saas.yml`, with `PROD_INFRA_ENABLED`). It creates the `web`
+   service and its custom domain `gitfacet.com`, and no apex record or zone setting. Before it,
+   remove the custom domain `gitfacet.com` attached by hand to any other Railway service, or
+   Railway may refuse to attach it again.
+
+3. **`pages` apply again**, to publish the TXT record now that production exists. Expected plan:
+   `1 to add, 0 to change, 0 to destroy` (`landing-verify`); the apex stays on Pages.
+
+4. **Go / no-go probe** (read-only, from a machine with access to the state database):
 
    ```bash
-   dig +short TXT _railway-verify.gitfacet.com @1.1.1.1   # "railway-verify=594c…4853"
-   curl -sI https://gitfacet.com | grep -iE '^(HTTP|server)'  # still 200 from Cloudflare Pages
+   eval "$(bash infra/scripts/apex-position.sh)"
+   bash infra/scripts/apex-cutover-probe.sh gitfacet.com "$railway_target" "$verification_name" "$verification_value"
    ```
 
-   and, in the Railway dashboard of the service (or `scripts/railway-domain-status.sh` with access
-   to its project), that the custom domain `gitfacet.com` is verified (green check, "Cloudflare
-   proxy detected" is expected). A "requires update" status on the CNAME is expected while the
-   apex still points at Pages. Do not go on until the domain is verified.
+   It checks that the TXT record is visible on public DNS (`1.1.1.1`), then asks the Railway edge
+   for `/`, `/api/health` and `/sign-in` under the name `gitfacet.com`
+   (`curl --connect-to gitfacet.com:443:<target>:443 -k`), before any visitor is sent there.
+   - **Go**: no `x-railway-fallback` header, `/api/health` 200 and `/sign-in` 200.
+   - **No go**: a 404 with `x-railway-fallback: true` (Railway does not route the name), any 5xx,
+     or a missing TXT record. Do not cut over.
 
-2. **Cutover**: point the apex at Railway. Expected plan: `0 to add, 2 to change, 0 to destroy`
-   (`landing-route` target, zone SSL `strict` to `full`).
+5. **Cutover.** Expected plan: `0 to add, 1 to change, 0 to destroy` (only `landing-route`).
 
    ```bash
    gh workflow run infra-ci.yml --ref main -f apply=apex-bridge -f apex_mode=railway
    ```
 
-   Check right away, then every few minutes for 30 minutes:
+   Then check, right away and for 30 minutes:
 
    ```bash
-   curl -sI https://gitfacet.com | grep -iE '^(HTTP|server|x-railway)'  # 2xx/3xx from the app, no x-railway-fallback
-   curl -sI https://www.gitfacet.com | grep -iE '^(HTTP|location)'      # 301 to https://gitfacet.com/
+   curl -sI https://gitfacet.com/sign-in | grep -iE '^(HTTP|x-railway)'  # 200, no x-railway-fallback
+   curl -sI https://www.gitfacet.com | grep -iE '^(HTTP|location)'       # 301 to https://gitfacet.com/
    ```
 
-   `dig` shows Cloudflare addresses in both positions (the record is proxied). A
-   `404 Application not found` with `x-railway-fallback: true`, or a Cloudflare 52x error page,
-   means Railway does not route the name: roll back.
+   `dig` shows Cloudflare addresses in both positions (the record is proxied). A 404 with
+   `x-railway-fallback: true`, or a Cloudflare 52x error page, means Railway does not route the
+   name: roll back.
 
-3. **Rollback**: point the apex at Pages again. Expected plan: `0 to add, 2 to change,
-   0 to destroy`; the TXT record stays.
+6. **Rollback.** Expected plan: `0 to add, 1 to change, 0 to destroy` (only `landing-route`); the
+   TXT record and SSL `full` stay.
 
    ```bash
    gh workflow run infra-ci.yml --ref main -f apply=apex-bridge -f apex_mode=pages
    ```
 
-Plans on pull requests and pushes to `main` always use the default `railway`. After an apply with
-`pages` (rehearsal or rollback), they therefore show `2 to change` on purpose until the cutover.
+Plans on pull requests and pushes to `main` use the default `pages`. After the cutover they show
+`1 to change` (the apex back to Pages) on purpose: that plan is never applied without a dispatch.
 
-### Takeover by `envs/prod`
+#### Manual way back
 
-`envs/prod` declares the same apex, `www` and edge objects under its own addresses
-(`web-route`, `web-verify`, `web-www`, `module.edge`). Cloudflare accepts only one redirect ruleset
-per zone phase and one record per name and type, so prod must adopt the existing objects, never
-create a second copy. `envs/prod` must also keep the apex as this root leaves it (proxied CNAME,
-zone SSL mode `full`); its current code declares the apex DNS only with SSL `strict`, which would
-undo the cutover. Before the first prod apply:
+If the scripted rollback cannot run (for example the state database, hosted on Railway, is down):
 
-1. Note the identifiers: `tofu -chdir=infra/envs/apex-bridge output` (`dns_records`,
-   `redirect_ruleset_id`).
-2. In `envs/apex-bridge/main.tf`, replace `module "dns"` and `module "edge"` with the blocks
-   below (and drop the outputs that read them), then apply `apex-bridge`: the plan must only forget objects (`0 to destroy`). The Pages
-   project can be forgotten the same way, or deleted by hand once the rollback path is no longer
-   needed.
+1. In the Cloudflare dashboard, zone `gitfacet.com` → DNS → Records, edit the CNAME record of
+   `gitfacet.com`: target `gitfacet-site.pages.dev`, proxy status **Proxied** (orange cloud).
+   Leave the `_railway-verify` TXT record and the SSL mode as they are.
+2. Once the state database is back, align the code with reality:
 
-   ```hcl
-   removed {
-     from = module.dns
-     lifecycle { destroy = false }
-   }
-   removed {
-     from = module.edge
-     lifecycle { destroy = false }
-   }
-   ```
-3. In `envs/prod`, add `import` blocks for the adopted objects (Cloudflare provider v5 import
-   identifiers), and run the first prod plan: it must show imports and in-place updates only (new
-   Railway target and verification value), no creation of these names and no destroy.
-
-   ```hcl
-   import {
-     to = module.dns.cloudflare_dns_record.record["web-route"]   # former landing-route
-     id = "${var.cloudflare_zone_id}/<landing-route id>"
-   }
-   import {
-     to = module.dns.cloudflare_dns_record.record["web-verify"]  # former landing-verify
-     id = "${var.cloudflare_zone_id}/<landing-verify id>"
-   }
-   import {
-     to = module.dns.cloudflare_dns_record.record["web-www"]     # former landing-www
-     id = "${var.cloudflare_zone_id}/<landing-www id>"
-   }
-   import {
-     to = module.edge.cloudflare_ruleset.www_redirect
-     id = "zones/${var.cloudflare_zone_id}/<redirect_ruleset_id>"
-   }
-   import {
-     for_each = toset(["ssl", "always_use_https", "min_tls_version"])
-     to       = module.edge.cloudflare_zone_setting.this[each.key]
-     id       = "${var.cloudflare_zone_id}/${each.key}"
-   }
+   ```bash
+   gh workflow run infra-ci.yml --ref main -f apply=apex-bridge -f apex_mode=pages
    ```
 
-4. Once prod is applied, delete `envs/apex-bridge` and its `infra-ci.yml` entries (matrix,
-   `apply-apex-bridge` job, dispatch option).
+   Its plan must show no change. Any change in it means something else differs: read it before
+   letting another apply run.
 
 ### Migration from GoDaddy
 
