@@ -1,8 +1,9 @@
 # Declarative infrastructure checks (infra/). Blueprint §7.1, specification §8.1.
 #
 # - verify (static, Trivy, dry run): no secrets, single runner, on every pull request.
-# - plan (oss-demo, staging, prod): with secrets; never for a PR from an external fork.
-#   Posts/updates one plan summary comment per root.
+# - plan (oss-demo, staging, prod): with secrets; on pull requests (never from an external fork)
+#   and manual runs. Posts/updates one plan summary comment per root. Not re-run on the push to
+#   main: the pull request plan already covered it, and cd-saas plans again when it applies.
 # - apply-oss-demo: manual dispatch on main only with input apply = oss-demo. staging and prod
 #   are applied via cd-saas.yml.
 #
@@ -31,7 +32,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: infra-ci-${{ github.ref }}
+  group: infra-ci-${{ github.event_name }}-${{ github.ref }}
+  # Pull requests only: a cancelled push run on main would not run again until the next infra/
+  # change (the push trigger is filtered on infra/).
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -86,8 +89,10 @@ jobs:
 
   plan:
     needs: [verify]
-    # Secrets are unavailable for pull requests from external forks.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Secrets are unavailable for pull requests from external forks. Not on push (see header).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -117,6 +122,8 @@ jobs:
       TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
       TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
       TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
+      # Read by envs/staging only (same value as cd-saas.yml), so the plan matches the deployment.
+      TF_VAR_e2e_tenants_enabled: ${{ vars.STAGING_E2E_ENABLED == 'true' || vars.STAGING_E2E_TENANTS_ENABLED == 'true' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

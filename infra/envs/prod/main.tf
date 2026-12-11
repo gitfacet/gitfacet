@@ -25,9 +25,20 @@ module "clerk" {
   e2e_tenants              = {}
 }
 
+# Clerk DNS records, in their own module instance: they depend on nothing from Railway, so
+# cd-saas.yml creates them first (tofu apply -target=module.dns_clerk), waits until the issuer
+# answers, and only then deploys the gateway, whose /ready health check needs the issuer.
+module "dns_clerk" {
+  source  = "../../modules/dns"
+  zone_id = var.cloudflare_zone_id
+  zone    = var.zone
+  records = var.clerk_dns_records
+}
+
 module "railway" {
   source             = "../../modules/railway"
   providers          = { railway = railway, railwayc = railwayc }
+  depends_on         = [module.dns_clerk]
   environment_id     = railway_environment.production.id
   gateway_image      = var.gateway_image
   web_image          = var.web_image
@@ -76,7 +87,7 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  records = merge(module.railway.dns_records, var.clerk_dns_records, {
+  records = merge(module.railway.dns_records, {
     "web-www" = { name = "www", type = "AAAA", data = "100::", ttl = 1, proxied = true }
   })
 }
