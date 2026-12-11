@@ -1,15 +1,14 @@
-# CD step 3: continuous deployment to Railway strictly from the standalone distributable directory
-# `dist/release/`. Runs after a successful `cd-e2e-live` (chained from `cd-dist` on `main`), or
-# manually via `workflow_dispatch` from `main`: a manual deploy redeploys the `dist/release`
-# already on `main` without re-assembling anything. No image is published to or pulled from any
-# public registry. Setup and secrets: dist/railway/README.md.
+# CD step 3: continuous deployment of the open-source demo from the standalone distributable
+# directory `dist/release/`. Runs after a successful `cd-e2e-live` (chained from `cd-dist` on
+# `main`), or manually via `workflow_dispatch` from `main`: a manual deploy redeploys the
+# `dist/release` already on `main` without re-assembling anything. Setup: dist/railway/README.md.
 #
-# Railway token (either option):
-# - RAILWAY_API_TOKEN ("Git Facet" workspace): IDs looked up by name via
-#   infra/scripts/railway-ids.sh if present (project: variable RAILWAY_PROJECT_NAME, default
-#   gitfacet-oss-demo; environment production; service gateway);
-# - otherwise RAILWAY_TOKEN (project token) with RAILWAY_SERVICE_ID and RAILWAY_ENVIRONMENT_ID.
-# Without either: posts a notice and succeeds without deploying.
+# - build (GitHub environment production): builds the image of `dist/release/Dockerfile`, pushes it
+#   to the PRIVATE registry image ghcr.io/gitfacet/gitfacet-gateway-oss and checks that an
+#   anonymous pull is refused (infra/scripts/ghcr-assert-private.sh).
+# - deploy (no GitHub environment, so the repository-level Clerk key of the demo is used, as in
+#   infra-ci apply-oss-demo): `tofu apply -var gateway_image=<image by digest>` on infra/envs/oss-demo.
+#   OpenTofu waits for the Railway deployment to be healthy (/ready) and fails otherwise.
 #
 # After a successful deployment started by the chain (not by a manual run), an artifact
 # `deployed-release-<source commit>` records which release passed cd-e2e-live and reached Railway;
@@ -24,11 +23,6 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
-    inputs:
-      message:
-        description: "Railway deployment message"
-        required: false
-        default: ""
 
 permissions:
   actions: read
@@ -74,7 +68,7 @@ jobs:
             echo "::notice::No new release from cd-e2e-live: nothing to deploy."
           fi
 
-  deploy:
+  build:
     needs: [scope]
     if: >-
       needs.scope.outputs.ship == 'true' && (
@@ -84,13 +78,20 @@ jobs:
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment: production
     permissions:
       actions: read
       contents: read
+      packages: write
+    outputs:
+      gateway_image: ${{ steps.push.outputs.gateway_image }}
+      source_commit: ${{ steps.source.outputs.source_commit }}
+    env:
+      GATEWAY_REPO: gitfacet/gitfacet-gateway-oss
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
-      - name: Check out repository (Railway scripts, dist/release from main)
+      - name: Check out repository (scripts, dist/release from main)
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -130,76 +131,97 @@ jobs:
             echo "::warning::dist/release on main is missing DIST_SHA256SUMS (published before batch A)"
           fi
           echo "dir=$src" >>"$GITHUB_OUTPUT"
+          echo "source_commit=$(sed -n 's/^source_commit=//p' "$src/DIST_MANIFEST.txt" | head -n 1)" >>"$GITHUB_OUTPUT"
 
-      - name: Deploy dist/release to Railway
-        id: deploy
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build open-source gateway image from dist/release
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ steps.source.outputs.dir }}
+          file: ${{ steps.source.outputs.dir }}/Dockerfile
+          push: false
+          load: true
+          tags: ghcr.io/${{ env.GATEWAY_REPO }}:${{ env.SHA }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=gitfacet-gateway-oss
+          cache-to: type=gha,mode=max,scope=gitfacet-gateway-oss
+      - name: Push to ghcr.io and record digest
+        id: push
         env:
-          API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
-          PROJECT_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-          SECRET_SERVICE_ID: ${{ secrets.RAILWAY_SERVICE_ID }}
-          SECRET_ENVIRONMENT_ID: ${{ secrets.RAILWAY_ENVIRONMENT_ID }}
-          PROJECT_NAME: ${{ vars.RAILWAY_PROJECT_NAME || 'gitfacet-oss-demo' }}
-          INPUT_MESSAGE: ${{ inputs.message }}
-          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
-          DEPLOY_DIR: ${{ steps.source.outputs.dir }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          commit_sha="${RUN_SHA:-$GITHUB_SHA}"
-          msg="${INPUT_MESSAGE:-CI deploy ${commit_sha:0:7}}"
-          if [ -n "$API_TOKEN" ] && [ -f infra/scripts/railway-ids.sh ]; then
-            # Empty GITHUB_ENV: keep IDs scoped to this step, not the whole job environment.
-            ids_rc=0
-            ids=$(RAILWAY_API_TOKEN="$API_TOKEN" GITHUB_ENV='' bash infra/scripts/railway-ids.sh "$PROJECT_NAME" production gateway) || ids_rc=$?
-            if [ "$ids_rc" -eq 4 ]; then
-              echo "::notice::Project $PROJECT_NAME not found in workspace Git Facet: run infra-ci (apply=oss-demo) to bootstrap it"
-              exit 0
-            elif [ "$ids_rc" -ne 0 ]; then
-              exit "$ids_rc"
-            fi
-            project_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_PROJECT_ID=//p')
-            environment_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_ENVIRONMENT_ID=//p')
-            service_id=$(printf '%s\n' "$ids" | sed -n 's/^RAILWAY_SERVICE_ID=//p')
-            set -- --project "$project_id"
-            token_name=RAILWAY_API_TOKEN token="$API_TOKEN"
-          elif [ -n "$PROJECT_TOKEN" ] && [ -n "$SECRET_SERVICE_ID" ] && [ -n "$SECRET_ENVIRONMENT_ID" ]; then
-            environment_id="$SECRET_ENVIRONMENT_ID" service_id="$SECRET_SERVICE_ID"
-            set --
-            token_name=RAILWAY_TOKEN token="$PROJECT_TOKEN"
-          else
-            echo "::notice::Railway deployment skipped: RAILWAY_API_TOKEN (with infra/scripts/railway-ids.sh) or RAILWAY_TOKEN + RAILWAY_SERVICE_ID + RAILWAY_ENVIRONMENT_ID required (see dist/railway/README.md)."
-            exit 0
-          fi
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          gw="ghcr.io/$GATEWAY_REPO:$SHA"
+          docker push "$gw"
+          gw_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$gw")
+          echo "gateway_image=$gw_ref" >> "$GITHUB_OUTPUT"
+          echo "gateway (oss): $gw_ref"
+      - name: Assert image is private
+        env:
+          GW_REF: ${{ steps.push.outputs.gateway_image }}
+        run: bash infra/scripts/ghcr-assert-private.sh "$GATEWAY_REPO" "${GW_REF#*@}"
+      - name: Log out of registry
+        if: always()
+        run: docker logout ghcr.io || true
 
-          # Exact Railway CLI version, official binary verified by SHA-256 (the @railway/cli npm
-          # package downloads this same binary via an unverified install script).
-          railway_version=5.75.0
-          railway_sha256=ba5d9fb5dce1c59789f4216e6b754becd75025ed740388452be55aae83720400
-          curl -fsSL -o "$RUNNER_TEMP/railway.tgz" \
-            "https://github.com/railwayapp/cli/releases/download/v${railway_version}/railway-v${railway_version}-x86_64-unknown-linux-musl.tar.gz"
-          echo "$railway_sha256  $RUNNER_TEMP/railway.tgz" | sha256sum --strict -c -
-          tar -xzf "$RUNNER_TEMP/railway.tgz" -C "$RUNNER_TEMP" railway
-          railway="$RUNNER_TEMP/railway"
-
-          # Export only one token, under the variable name expected by the CLI.
-          # With --ci, the CLI streams the build logs, then waits for the deployment's final
-          # status: it prints "Deploy complete" and exits 0 on SUCCESS (deployment live, after the
-          # /ready healthcheck of railway.toml), exits 1 on FAILED or CRASHED (src/commands/up.rs
-          # of railwayapp/cli at this version). It can also return 0 if the status stream ends
-          # without a final status, so success is taken from that line, not the exit code alone.
-          up_log="$RUNNER_TEMP/railway-up.log"
-          env "$token_name=$token" "$railway" up --ci \
-            --path-as-root \
-            "$@" \
-            --service "$service_id" \
-            --environment "$environment_id" \
-            --message "$msg" \
-            "$DEPLOY_DIR" 2>&1 | tee "$up_log"
-          if ! grep -q 'Deploy complete' "$up_log"; then
-            echo "::error::railway up ended without reporting a successful deployment: status unknown."
-            exit 1
-          fi
-          echo "::notice::Railway deployment complete from dist/release: $msg"
-          echo "deployed=true" >>"$GITHUB_OUTPUT"
+  deploy:
+    needs: [scope, build]
+    if: >-
+      needs.scope.outputs.ship == 'true' && (
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: tofu-apply-oss-demo
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+      CLERK_DNS_RECORDS: ${{ vars.DEMO_CLERK_DNS_RECORDS }}
+      OIDC_ISSUER: ${{ vars.DEMO_OIDC_ISSUER }}
+      INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
+      GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+      GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
+      TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
+      TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
+      TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
+      TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - name: Tool versions
+        id: tofu_ver
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
+          tofu_wrapper: false
+      - name: State database
+        run: bash infra/bootstrap/create-tfstate-db.sh
+      # OpenTofu waits for the Railway deployment (wait_for_deployment) and fails if it does not
+      # become healthy: the previous deployment then keeps serving.
+      - name: tofu apply oss-demo with the new image
+        id: deploy
+        env:
+          GW: ${{ needs.build.outputs.gateway_image }}
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          tofu -chdir=infra/envs/oss-demo init -input=false
+          tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color -var "gateway_image=$GW"
+          echo "::notice::Demo deployed from dist/release: $GW"
 
       # Marker read by cd-dist: the release with this source commit passed cd-e2e-live and reached
       # Railway. Only written after a successful deployment started by the chain (workflow_run):
@@ -208,18 +230,17 @@ jobs:
       # rebuilds.
       - name: Record deployed release
         id: marker
-        if: github.event_name == 'workflow_run' && steps.deploy.outputs.deployed == 'true'
+        if: github.event_name == 'workflow_run' && steps.deploy.outcome == 'success'
         env:
-          DEPLOY_DIR: ${{ steps.source.outputs.dir }}
+          COMMIT: ${{ needs.build.outputs.source_commit }}
         run: |
           set -euo pipefail
-          commit=$(sed -n 's/^source_commit=//p' "$DEPLOY_DIR/DIST_MANIFEST.txt" | head -n 1)
-          if ! printf '%s' "$commit" | grep -Eqx '[0-9a-f]{40}'; then
-            echo "::warning::No source commit in $DEPLOY_DIR/DIST_MANIFEST.txt: deployment not recorded (cd-dist will rebuild next time)."
+          if ! printf '%s' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'; then
+            echo "::warning::No source commit in DIST_MANIFEST.txt: deployment not recorded (cd-dist will rebuild next time)."
             exit 0
           fi
-          printf 'source_commit=%s\n' "$commit" >"$RUNNER_TEMP/deployed-release.txt"
-          echo "name=deployed-release-$commit" >>"$GITHUB_OUTPUT"
+          printf 'source_commit=%s\n' "$COMMIT" >"$RUNNER_TEMP/deployed-release.txt"
+          echo "name=deployed-release-$COMMIT" >>"$GITHUB_OUTPUT"
 
       - name: Upload deployed release marker
         if: steps.marker.outputs.name != ''

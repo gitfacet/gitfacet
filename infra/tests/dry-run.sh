@@ -10,6 +10,7 @@
 # Step 10: Cloudflare invariants of the workflows and scripts (no GoDaddy left).
 # Step 16: infra/bootstrap/clerk-instance.sh against the mock Clerk Platform API, fake clerk and gh.
 # Step 19: railway-inventory.sh against the mock, and infra-ci.yml inventory gating.
+# Step 20: demo deployment path: oss-demo planned with the image, cd-railway.yml build then apply.
 # Step 7 (Postgres migrations): delegated to web/scripts/test-migrations.sh, owned by the web
 # package (web/db/migrate.mjs, embedded in web/Dockerfile). Run if the script exists and
 # DRY_RUN_SKIP_DOCKER != 1; skipped with a notice otherwise.
@@ -2393,6 +2394,105 @@ PY3
   ) || inv_gating="evaluator crashed: $inv_gating"
   check "infra-ci.yml: inventory only on its manual dispatch, which runs nothing else (9 scenarios)" test "$inv_gating" = ok
   if [[ $inv_gating != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$inv_gating"; fi
+fi
+
+# ---------------------------------------------------------------- 20. demo deployment
+# The open-source demo runs the private image built from dist/release by cd-railway.yml and is
+# deployed by `tofu apply` on envs/oss-demo, never by the Railway CLI. Planned on a copy of the root
+# (local state, no refresh, no request): image source with registry credentials, wait for a healthy
+# deployment, no setting Railway drops (build, restart_policy_max_retries), and GITHUB_TOKEN kept as
+# set in Railway until DEMO_GITHUB_TOKEN exists, then managed without its value in the plan.
+echo "== 20. demo deployment: private image applied by OpenTofu"
+demo=$work/oss-demo
+mkdir -p "$demo"
+for f in "$root/infra/envs/oss-demo"/*.tf; do
+  [[ $(basename "$f") == backend.tf ]] && continue
+  sed "s#\"../../modules/#\"$root/infra/modules/#" "$f" >"$demo/$(basename "$f")"
+done
+cp "$root/infra/envs/oss-demo/.terraform.lock.hcl" "$demo/"
+demo_image=ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:3333333333333333333333333333333333333333333333333333333333333333
+jq -n --arg cf "$CLOUDFLARE_API_URL" --arg img "$demo_image" '{
+  cloudflare_api_url: $cf, cloudflare_api_token: "dry-run-token-0000000000000000000000000000",
+  cloudflare_zone_id: "0123456789abcdef0123456789abcdef", railway_token: "dry-run", manage_github: false,
+  demo_github_repo: "gitfacet/demo", gateway_image: $img,
+  ghcr_pull_username: "dry-run-user", ghcr_pull_token: "dry-run-pull"}' >"$demo/dry.tfvars.json"
+dt() { CLERK_API_KEY=sk_test_dry_run "$tofu_bin" -chdir="$demo" "$@" -no-color >>"$work/tofu.log" 2>&1; }
+check "oss-demo: tofu init (local state)" dt init -input=false -lockfile=readonly
+n=$(ncalls)
+check "oss-demo: plan without DEMO_GITHUB_TOKEN" dt plan -refresh=false -input=false -var-file=dry.tfvars.json -out=keep.plan
+check "oss-demo: plan with DEMO_GITHUB_TOKEN" dt plan -refresh=false -input=false -var-file=dry.tfvars.json \
+  -var demo_github_token=ghp_canary_demo_7c1e -out=managed.plan
+check "oss-demo: planning sends no request" test "$(ncalls)" = "$n"
+gateway_after() { CLERK_API_KEY=sk_test_dry_run "$tofu_bin" -chdir="$demo" show -json "$1" 2>>"$work/tofu.log" |
+  jq -c '.resource_changes[] | select(.address == "railway_service.gateway") | .change.after'; }
+keep=$(gateway_after keep.plan)
+managed=$(gateway_after managed.plan)
+check "oss-demo: gateway runs the image given by cd-railway, pulled with the GHCR credentials" test "$(jq -c \
+  '[.source.image.image, .source.empty, .source.github, .deploy.registry_credentials]' <<<"$keep")" = \
+  "[\"$demo_image\",null,null,{\"password\":\"dry-run-pull\",\"username\":\"dry-run-user\"}]"
+check "oss-demo: apply waits for a healthy deployment (/ready)" test "$(jq -c \
+  '[.wait_for_deployment.timeout, .deploy.healthcheck_path, .deploy.restart_policy_type]' <<<"$keep")" = '["15m","/ready","ON_FAILURE"]'
+check "oss-demo: no setting Railway drops (build, restart_policy_max_retries)" test "$(jq -c \
+  '[.build, .deploy.restart_policy_max_retries]' <<<"$keep")" = '[null,null]'
+check "oss-demo: without DEMO_GITHUB_TOKEN, GITHUB_TOKEN is preserved as set in Railway" \
+  test "$(jq -c '.preserve_variables' <<<"$keep")" = '["GITHUB_TOKEN"]'
+check "oss-demo: with DEMO_GITHUB_TOKEN, nothing is preserved" test "$(jq -c '.preserve_variables' <<<"$managed")" = '[]'
+# shellcheck disable=SC2016 # $1 and $2 of the child shell
+check "oss-demo: the token never shows in the plan text" bash -c '! CLERK_API_KEY=x "$1" -chdir="$2" show -no-color managed.plan 2>&1 | grep -Fq ghp_canary_demo_7c1e' _ "$tofu_bin" "$demo"
+if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
+  echo "SKIP   cd-railway.yml demo deployment: neither PyYAML nor ruby available to read YAML"
+else
+  demo_wf=$(python3 - "$wf/cd-railway.yml" "$wf/infra-ci.yml" <<'PY4'
+import json, subprocess, sys
+
+def load(path):
+    try:  # same fallback as tests/ci/verify-dist-and-workflows.sh
+        import yaml
+        return yaml.safe_load(open(path, encoding="utf-8"))
+    except ImportError:
+        return json.loads(subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path], text=True))
+
+text = open(sys.argv[1], encoding="utf-8").read()
+cd, ci = load(sys.argv[1]), load(sys.argv[2])
+failures = []
+for needle in ("railway up", "releases/download", "RAILWAY_TOKEN", "RAILWAY_PROJECT_ID",
+               "RAILWAY_SERVICE_ID", "RAILWAY_ENVIRONMENT_ID", "railway-ids.sh"):
+    if needle in text:
+        failures.append("cd-railway.yml still mentions " + needle)
+build, deploy = cd["jobs"]["build"], cd["jobs"]["deploy"]
+runs = lambda job: "\n".join(str(s.get("run", "")) for s in job["steps"])
+if build.get("permissions", {}).get("packages") != "write" or "packages" in deploy.get("permissions", {}):
+    failures.append("packages: write on build only")
+if build.get("env", {}).get("GATEWAY_REPO") != "gitfacet/gitfacet-gateway-oss":
+    failures.append("build: image ghcr.io/gitfacet/gitfacet-gateway-oss")
+push = runs(build).find("docker push")
+private = runs(build).find('ghcr-assert-private.sh "$GATEWAY_REPO"')
+if push < 0 or private < push:
+    failures.append("build: image pushed, then checked private")
+if "environment" in deploy:
+    failures.append("deploy: no GitHub environment (its Clerk key would not be the demo's)")
+if "build" not in deploy.get("needs", []):
+    failures.append("deploy: needs build")
+apply = [s for s in deploy["steps"] if s.get("id") == "deploy"]
+if not apply or 'tofu -chdir=infra/envs/oss-demo apply' not in apply[0]["run"] or \
+        '-var "gateway_image=$GW"' not in apply[0]["run"] or \
+        apply[0].get("env", {}).get("GW") != "${{ needs.build.outputs.gateway_image }}":
+    failures.append("deploy: tofu apply oss-demo with the image built by build")
+env = deploy.get("env", {})
+for k in ("GHCR_PULL_TOKEN", "GHCR_PULL_USERNAME", "TF_VAR_demo_github_token", "RAILWAY_API_TOKEN"):
+    if k not in env:
+        failures.append("deploy: env lacks " + k)
+plan = "\n".join(str(s.get("run", "")) for s in ci["jobs"]["plan"]["steps"])
+if "output -raw deployed_image" not in plan or "gitfacet-gateway-oss:bootstrap" not in plan:
+    failures.append("infra-ci plan: oss-demo planned with the deployed image")
+if "output -raw deployed_image" not in runs(ci["jobs"]["apply-oss-demo"]):
+    failures.append("infra-ci apply-oss-demo: keeps the deployed image")
+print("\n".join(failures) if failures else "ok")
+PY4
+  ) || demo_wf="evaluator crashed: $demo_wf"
+  check "cd-railway.yml: private image pushed and checked, then tofu apply on oss-demo; no Railway CLI or legacy secret" test "$demo_wf" = ok
+  if [[ $demo_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$demo_wf"; fi
 fi
 
 # ---------------------------------------------------------------- 7. migrations

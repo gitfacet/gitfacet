@@ -6,10 +6,10 @@
 #   the push to main: the pull request plan already covered it, and cd-saas plans again when it
 #   applies.
 # - apply-oss-demo, apply-apex-bridge: manual dispatch on main only with input apply = oss-demo or
-#   apply = apex-bridge. apex_mode (keep by default = the recorded position, pages or railway)
-#   steers the apex-bridge plan and apply: cutover and rollback of the gitfacet.com apex
-#   (infra/README.md). staging and prod are applied
-#   via cd-saas.yml.
+#   apply = apex-bridge. apply-oss-demo keeps the demo image last deployed by cd-railway.yml.
+#   apex_mode (keep by default = the recorded position, pages or railway) steers the apex-bridge
+#   plan and apply: cutover and rollback of the gitfacet.com apex (infra/README.md). staging and
+#   prod are applied via cd-saas.yml.
 # - inventory: manual dispatch with input inventory = true; read-only listing of the Railway
 #   workspace (infra/scripts/railway-inventory.sh). Only this job runs on such a dispatch.
 #
@@ -144,6 +144,7 @@ jobs:
       # plan environments hold it as a variable, so the plan shows no change on GITHUB_APP_SLUG.
       GH_APP_SLUG: ${{ vars.GH_APP_SLUG }}
       TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
+      TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
       TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
       TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
       # Read by envs/staging only (same value as cd-saas.yml), so the plan matches the deployment.
@@ -221,6 +222,13 @@ jobs:
                 '{id: "plan", slug: $slug, private_key: "plan", webhook_secret: "plan", client_id: "plan", client_secret: "plan"}')
               export TF_VAR_github_app
             fi
+          fi
+          if [[ "$ROOT" == oss-demo ]]; then
+            # Gateway image applied by cd-railway, or a placeholder before its first run.
+            gw=$(tofu -chdir="$dir" output -raw deployed_image 2>/dev/null || true)
+            args+=(-var "gateway_image=${gw:-ghcr.io/gitfacet/gitfacet-gateway-oss:bootstrap}")
+          fi
+          if [[ "$ROOT" != apex-bridge ]]; then
             if [[ -z "${TF_VAR_ghcr_pull_username:-}" ]]; then
               export TF_VAR_ghcr_pull_username='plan'
             fi
@@ -278,7 +286,10 @@ jobs:
       CLERK_DNS_RECORDS: ${{ vars.DEMO_CLERK_DNS_RECORDS }}
       OIDC_ISSUER: ${{ vars.DEMO_OIDC_ISSUER }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
+      GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+      GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
       TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
+      TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
       TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
       TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
     steps:
@@ -298,7 +309,9 @@ jobs:
           set -euo pipefail
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/oss-demo init -input=false
-          tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color
+          # Keeps the gateway image last applied by cd-railway (cd-railway deploys new images).
+          gw=$(tofu -chdir=infra/envs/oss-demo output -raw deployed_image)
+          tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color -var "gateway_image=$gw"
 
   apply-apex-bridge:
     needs: [verify]

@@ -8,7 +8,7 @@
 #    - cd-dist: read-only workflow, read-only package job (persist-credentials: false), publish job
 #      alone has write permission and executes no repo script, include-hidden-files: true
 #    - cd-dist and cd-railway: triggered via workflow_run only after a push to main on this repo;
-#      cd-railway in production environment, checksums verified (sha256sum -c)
+#      cd-railway build job in production environment, checksums verified (sha256sum -c)
 #    - no Docker build pushes to a public registry (push: true forbidden)
 #    - ci.yml: single `ci` job (one runner) with rust-toolchain, security gates (cargo audit/deny,
 #      npm audit, trivy, actionlint, zizmor), test suites on the image built once, SBOM and public
@@ -124,19 +124,25 @@ assert "DIST_SHA256SUMS" in pkg_text, "cd-dist:package must produce DIST_SHA256S
 up_steps = [s for s in package["steps"] if str(s.get("uses") or "").startswith("actions/upload-artifact")]
 assert up_steps and (up_steps[0].get("with") or {}).get("include-hidden-files") is True
 
-# cd-railway: chained after cd-e2e-live, same branch/repo guards, production environment,
-# checksums verified, no re-assembly.
+# cd-railway: chained after cd-e2e-live, same branch/repo guards; build (production environment)
+# verifies checksums without re-assembly and builds the image, deploy applies it with OpenTofu.
 cd_railway_wf = workflows["cd-railway.yml"]
 wr_on = cd_railway_wf.get("on", cd_railway_wf.get(True, {})).get("workflow_run") or {}
 assert wr_on.get("workflows") == ["cd-e2e-live"], f"cd-railway must follow cd-e2e-live: {wr_on}"
+build = cd_railway_wf["jobs"]["build"]
 deploy = cd_railway_wf["jobs"]["deploy"]
+guarded("cd-railway.yml", "build", build)
 guarded("cd-railway.yml", "deploy", deploy)
 guarded("cd-e2e-live.yml", "live", workflows["cd-e2e-live.yml"]["jobs"]["live"])
 guarded("cd-saas.yml", "gate", workflows["cd-saas.yml"]["jobs"]["gate"])
-assert deploy.get("environment") == "production", "cd-railway:deploy production environment"
+assert build.get("environment") == "production", "cd-railway:build production environment"
+build_runs = " ".join(str(s.get("run") or "") for s in build["steps"])
+assert "sha256sum" in build_runs and "-c DIST_SHA256SUMS" in build_runs, "cd-railway: sha256sum -c"
+assert "assemble.sh" not in build_runs, "cd-railway: no re-assembly"
+assert "needs.scope.outputs.ship == 'true'" in " ".join(str(deploy.get("if") or "").split()), (
+    "cd-railway:deploy must run only for a new release"
+)
 deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
-assert "sha256sum" in deploy_runs and "-c DIST_SHA256SUMS" in deploy_runs, "cd-railway: sha256sum -c"
-assert "assemble.sh" not in deploy_runs, "cd-railway: no re-assembly"
 
 # ci.yml: single `ci` job on one runner, Rust toolchain for test suites, blocking security gates.
 ci_jobs = workflows["ci.yml"]["jobs"]
@@ -183,7 +189,7 @@ assert package.get("outputs", {}).get("changed"), "cd-dist:package must output c
 assert "needs.package.outputs.changed == 'true'" in " ".join(str(publish.get("if") or "").split()), (
     "cd-dist:publish only for a new release"
 )
-for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-railway.yml", "deploy"), ("cd-public-pr.yml", "prepare")):
+for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-railway.yml", "build"), ("cd-public-pr.yml", "prepare")):
     job = workflows[wf_name]["jobs"][job_id]
     assert job.get("needs") in ("scope", ["scope"]), f"{wf_name}:{job_id} needs scope"
     assert "needs.scope.outputs.ship == 'true'" in " ".join(str(job.get("if") or "").split()), (
@@ -202,14 +208,18 @@ assert marker and "deployed-release" in str(marker[0].get("if") or "") + str(mar
     "cd-railway:deploy must record the deployed release"
 )
 # The marker vouches for a release that passed cd-e2e-live: never from a manual run (it deploys the
-# dist/release on main, published before cd-e2e-live), and only once Railway reported success.
+# dist/release on main, published before cd-e2e-live), and only once the apply succeeded (OpenTofu
+# waits for the Railway deployment to be healthy).
 record = [s for s in deploy["steps"] if s.get("id") == "marker"]
 assert record and "github.event_name == 'workflow_run'" in str(record[0].get("if") or ""), (
     "cd-railway: deployed-release marker only for chained (workflow_run) deployments"
 )
 deploy_step = [s for s in deploy["steps"] if s.get("id") == "deploy"]
-assert deploy_step and "grep -q 'Deploy complete'" in str(deploy_step[0].get("run") or ""), (
-    "cd-railway: deployed=true only after Railway reports a successful deployment"
+assert deploy_step and "tofu -chdir=infra/envs/oss-demo apply" in str(deploy_step[0].get("run") or ""), (
+    "cd-railway:deploy must apply infra/envs/oss-demo"
+)
+assert "steps.deploy.outcome == 'success'" in str(record[0].get("if") or ""), (
+    "cd-railway: marker only after a successful apply"
 )
 # The merge shortcut of ci.yml needs each pull_request run to name its base branch in a step.
 ci_steps = workflows["ci.yml"]["jobs"]["ci"]["steps"]
