@@ -384,6 +384,17 @@ case "${1:-}" in
     fi
     exit "$rc"
     ;;
+  # What ci.yml's Plan step records about dist/release for a pull request (HEAD: the merge of the
+  # pull request into its base, HEAD^1): nothing when the pull request leaves it unchanged (the
+  # release commits of cd-dist arrive through the base), else its tree, or `deleted`. Without a
+  # merge commit (no base to compare with), counted as changed.
+  # Optional argument: the repository (default: this one).
+  dist-release-edit)
+    r=${2:-.}
+    if ! git -C "$r" rev-parse -q --verify HEAD^2 >/dev/null || ! git -C "$r" diff --quiet HEAD^1 HEAD -- dist/release; then
+      git -C "$r" rev-parse -q --verify HEAD:dist/release || echo deleted
+    fi
+    ;;
   needs)
     shift
     for t in "$@"; do needs "$t"; done | tr ' ' '\n' | sed '/^$/d' | sort -u

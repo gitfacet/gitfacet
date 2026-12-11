@@ -160,7 +160,20 @@ Cold builds (not in the table, `server/` changed): SaaS image about 800 s, expor
 
 With every task at once, the peak memory added was 1.35 GB: memory is not the limit on 8 GB.
 The load suite passed with its thresholds unchanged in every parallel run (same expected failures,
-same passes as alone).
+same passes as alone). Its timing limits on passing cases, against the values measured alone
+(main, run 48821091455) and in parallel runs:
+
+| case | limit | alone | parallel (4 runs) |
+|---|---|---|---|
+| K1 propagation | 10 s | 3.0 s | 3.1 to 3.5 s |
+| L1 no-op after new commits | 1.25 x before + 0.2 s | 1.91 s (limit 2.59 s) | 1.95 to 2.28 s (limits 2.6 to 3.1 s) |
+| L1 first read after new commits | before + 5 s | 3.5 s (limit 6.9 s) | 3.7 to 6.1 s (limits 6.9 to 7.3 s) |
+| N1 first clone of a wide view | 30 s | 4.7 s | 4.7 to 8.2 s |
+
+L1's first read is the closest to its limit (6.1 s for 7.3 s in a run where every task was
+rebuilt, `server/` and both images included). If it fails a run that does not touch the gateway,
+running `e2e-load` alone after the builds (a `compute` slot for the whole task) removes the
+contention, at the cost of about 7 minutes on runs that rebuild.
 
 ## Switching to another machine
 
@@ -215,8 +228,10 @@ To go back to GitHub's machines, delete the variable.
 - **Result cache imported from a pull request.** Tasks run the pull request's code in the
   directory that holds the result cache, and the `turbo-cache` artifact is built from that
   directory. Someone with write access to the repository could therefore make a pull request
-  that writes a fake success there, which `main` then reuses after the merge instead of running
-  the task. The import only takes a successful `pull_request` run on the merged pull request's
+  that writes a fake success there, which the push run of that merge on `main` then reuses
+  instead of running the task. Imported entries serve that run only: they are removed before
+  `main` saves its cache, so later runs on `main` and pull requests (which read `main`'s cache)
+  never reuse them. The import only takes a successful `pull_request` run on the merged pull request's
   last commit, in this repository (fork pull requests are disabled). To turn it off: repository
   variable `GITFACET_CI_IMPORT_PR_CACHE` = `false` (Settings → Secrets and variables → Actions →
   Variables); every merge then runs its tasks again on `main`.

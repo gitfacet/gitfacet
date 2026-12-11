@@ -149,7 +149,14 @@ jobs:
               rm -rf "$RUNNER_TEMP/pr-cache"
               if gh run download "$run" -R "$REPO" -n turbo-cache -D "$RUNNER_TEMP/pr-cache" >/dev/null 2>&1; then
                 n=$(find "$RUNNER_TEMP/pr-cache" -type f | wc -l)
-                cp -n "$RUNNER_TEMP"/pr-cache/* .turbo/cache/ 2>/dev/null || true
+                # Entries main does not already hold, listed so that they are not saved into
+                # main's cache at the end (they serve this run only).
+                for f in "$RUNNER_TEMP"/pr-cache/*; do
+                  b=${f##*/}
+                  if [ ! -e ".turbo/cache/$b" ]; then
+                    cp "$f" ".turbo/cache/$b" && echo "$b" >>"$RUNNER_TEMP/turbo-imported"
+                  fi
+                done
                 echo "imported $n cache files from pull request run $run (head $head)" | tee -a "$GITHUB_STEP_SUMMARY"
                 break 2
               fi
@@ -174,11 +181,7 @@ jobs:
           # e2e-security, e2e-load, image-scan, through this variable in turbo.json), as the change
           # detection this replaced did. HEAD is the merge of the pull request into its base (HEAD^1).
           edit=""
-          if [ "$EVENT_NAME" = pull_request ]; then
-            if ! git rev-parse -q --verify HEAD^2 >/dev/null || ! git diff --quiet HEAD^1 HEAD -- dist/release; then
-              edit=$(git rev-parse HEAD:dist/release)
-            fi
-          fi
+          if [ "$EVENT_NAME" = pull_request ]; then edit=$(bash tests/ci/tasks.sh dist-release-edit); fi
           export GITFACET_DIST_RELEASE_EDIT=$edit
           echo "GITFACET_DIST_RELEASE_EDIT=$edit" >>"$GITHUB_ENV"
           if [ -n "$edit" ]; then echo "dist/release changed by this pull request: distribution checks run"; fi
@@ -287,6 +290,12 @@ jobs:
         if: always() && steps.plan.outcome == 'success'
         run: |
           find .turbo/cache -type f -mtime +14 -delete 2>/dev/null || true
+          # Entries imported from a merged pull request served this run only: not saved for later
+          # runs, so main's cache (also read by every pull request) holds only results computed
+          # on main.
+          if [ -f "$RUNNER_TEMP/turbo-imported" ]; then
+            while IFS= read -r b; do rm -f ".turbo/cache/$b"; done <"$RUNNER_TEMP/turbo-imported"
+          fi
           mkdir -p "$RUNNER_TEMP/turbo-export"
           # This run's results only, for the push of the merge (see above).
           for h in $(jq -r '.tasks[].hash' .ci-out/plan.json); do
