@@ -97,12 +97,22 @@ When the author's commit does not start from the tip of its view at X, or the up
 - **THEN** the served head is already X', and bob's immediate new push is checked at X'
 
 ### Requirement: Pushes queued per repository
-The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served, each starting at the head written by the previous one. A push MUST wait for its turn instead of being refused, within `GITACL_MAX_CONCURRENT_PUSHES` pushes in flight (default 8, waiting included) and `GITACL_PUSH_QUEUE_SECS` of wait (default 60).
+The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served. A push's base X SHALL be the head checked upstream when it takes the write lock. A push MUST wait for its turn instead of being refused, within `GITACL_MAX_CONCURRENT_PUSHES` pushes in flight (default 8, waiting included) and `GITACL_PUSH_QUEUE_SECS` of wait (default 60); beyond, 503 with `Retry-After`.
 
 #### Scenario: two simultaneous pushes on folders invisible to each other
 - **GIVEN** u01 and u03 do not see each other's folders
 - **WHEN** they push at the same time
 - **THEN** both pushes are accepted, one after the other, and neither gets `fetch first`
+
+#### Scenario: outside write during the wait in the queue
+- **GIVEN** u01's push waits in the queue, and a commit in a folder u01 does not see is written directly on GitHub meanwhile
+- **WHEN** u01's push takes the write lock
+- **THEN** it is checked and rebuilt on the new head and accepted, without `fetch first`
+
+#### Scenario: more than six pushes in a minute
+- **GIVEN** six pushes on the repository were written in the last minute
+- **WHEN** a seventh arrives
+- **THEN** it goes through the queue like any push, is written if accepted, and the log carries `ALERT envelope` for the push rate
 
 #### Scenario: too many pushes
 - **GIVEN** 8 pushes are in flight on the instance

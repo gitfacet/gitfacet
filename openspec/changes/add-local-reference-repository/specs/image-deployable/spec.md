@@ -64,12 +64,12 @@ The maintenance of the reference repository (repack, pruning of unreachable obje
 ## ADDED Requirements
 
 ### Requirement: Readiness conditions
-The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, as found by the last head check of an action if it is less than 10 s old, otherwise by one head check shared with actions, bounded by 2 s.
+The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream contains `main`, per an action's head check less than `GITACL_READY_CHECK_SECS` old (default 10), else one shared check bounded by `GITACL_HEAD_CHECK_SECS`.
 
 #### Scenario: main missing upstream
 - **GIVEN** the upstream repository answers with the upstream token but no longer contains `main`
 - **WHEN** the platform calls `/ready`
-- **THEN** the response is HTTP 503 with an empty body, from the last head check if it is less than 10 s old, otherwise from a new shared check
+- **THEN** the response is HTTP 503 with an empty body, from the last head check if it is less than `GITACL_READY_CHECK_SECS` old, otherwise from a new shared check
 
 #### Scenario: josh-proxy not hardened
 - **GIVEN** josh-proxy answers locally without one of its three hardened settings

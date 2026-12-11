@@ -40,7 +40,7 @@ The served head SHALL switch from X to a new head X' only once X' is in the refe
 - **THEN** he is served at X' without any rules load
 
 ### Requirement: Head check on every action
-For each new action (each Git request), the gateway SHALL read the head of `main` upstream by the Git protocol, through a check started after the action arrived. One check MAY be in flight per repository; actions arriving meanwhile SHALL share the next one. If the head moved, the gateway SHALL fetch only the missing objects. No action MUST be served at a head older than the one its check announced.
+Each Git request that serves repository data SHALL start with one head check of `main` upstream by the Git protocol (one or two HTTP requests, task 3.2b), started after the request arrived (for a push, when it takes the write lock); simultaneous requests SHALL share the next check, one in flight per repository. If the head moved, only missing objects SHALL be fetched. No request MUST be served at a head older than its check announced.
 
 #### Scenario: right removed directly upstream
 - **GIVEN** julien reads `rh/` and an administrator removes this right directly on GitHub (emergency procedure)
@@ -52,8 +52,25 @@ For each new action (each Git request), the gateway SHALL read the head of `main
 - **WHEN** 20 identities run `git ls-remote` at the same time
 - **THEN** the upstream repository receives at most two head checks and no other request
 
+### Requirement: Upload served under the rights of its check
+A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the head its own check announced still allow it: same head, or no permission file changed since the advertisement's head, served; otherwise the view is recomputed at the new head and a request for objects no longer in it MUST be refused with a retryable error. Only the advertised view tip MAY be requested; any other identifier MUST be refused.
+
+#### Scenario: right removed between the advertisement and the transfer
+- **GIVEN** julien's `git fetch` received the advertisement of his view with `rh/` at X
+- **WHEN** his right on `rh/` is removed directly on GitHub before his pack request
+- **THEN** the pack request gets HTTP 503 with `git-acl: vue modifiée, relancez la commande`, nothing of `rh/` is sent, and his next `git fetch` gets the view without `rh/`
+
+#### Scenario: new head without permission change before the transfer
+- **GIVEN** julien received the advertisement at X, then a commit that changes no permission file becomes the head
+- **WHEN** his pack request arrives
+- **THEN** the pack is served
+
+#### Scenario: object requested by identifier
+- **WHEN** bob requests an object identifier that is not the view tip advertised to him
+- **THEN** the request is refused and nothing is sent
+
 ### Requirement: Rules of a new head that cannot be loaded
-An action whose check announced a new head X' whose rules must be loaded SHALL wait for that load at most `GITACL_RULES_FAIL_SECS` (default 15), then get 503 with a generic message; it MUST never be served with the rules of X. If the load failed, `/ready` SHALL answer 503 and the log carry an alert without paths. Service SHALL resume by itself once a head whose rules load is served.
+An action whose check announced a new head X' SHALL wait for the fetch of X' and, if a permission file changed, the load of its rules, at most `GITACL_RULES_FAIL_SECS` (default 15) in all, then get 503 with a generic message; it MUST never be served with the rules of X. If the load failed, `/ready` SHALL answer 503 and the log carry an alert without paths. Service SHALL resume by itself once a head whose rules load is served.
 
 #### Scenario: invalid permission file written directly on GitHub
 - **GIVEN** a commit with a broken `dev/.permissions` is written directly on GitHub (new head X')
@@ -71,12 +88,12 @@ An action whose check announced a new head X' whose rules must be loaded SHALL w
 - **THEN** the next action loads the rules of X'', reads and pushes are served again at X'' without restart, and `/ready` answers 200
 
 ### Requirement: No-op reads with one upstream check and no josh call
-A no-op command SHALL cause exactly one upstream request per action, its head check (shared when actions are simultaneous), and be answered from the advertisement of the view at `(head, filter)`, cached because it never changes. It MUST cause no request to josh-proxy once the view at that head has been advertised once.
+A no-op command SHALL make one head check per Git request that serves repository data, shared when requests are simultaneous, and be answered from the advertisement of the view at `(head, filter)`, cached because it never changes. It MUST cause no request to josh-proxy once the view at that head has been advertised once.
 
 #### Scenario: repeated no-op commands
 - **GIVEN** u01 has an up-to-date clone and the upstream answers in 150 ms per request
 - **WHEN** u01 runs `git ls-remote` three times and `git fetch` three times
-- **THEN** each command makes exactly one head check upstream per Git request and none to josh-proxy, and the median duration is at most 0.6 s
+- **THEN** each command makes one head check and no request to josh-proxy, and the median duration is at most 0.6 s (proposed, to confirm by task 3.10)
 
 ### Requirement: josh-proxy reads the reference repository
 In the all-in-one image, josh-proxy's upstream SHALL be an internal Git service of the gateway that serves the reference repository for reading only (`upload-pack`), listens on the container's local interface only, and requires a secret generated at each start, held in memory only. josh-proxy MUST NOT receive the upstream token and MUST NOT reach the upstream repository.
@@ -98,11 +115,21 @@ The temporary repository that receives a push MUST NOT borrow objects from the r
 - **THEN** the push is refused for an incomplete pack, and nothing is written
 
 ### Requirement: Upstream outage
-When the head check fails (upstream unreachable, timeout, refused token), the action MUST be refused at once with HTTP 503, `Retry-After: 30` and the fixed message `git-acl: GitHub injoignable, réessayez dans 30 s`, without retry by the gateway and without serving any older head. Service SHALL resume at the first successful check, without restart.
+A head check MUST end within `GITACL_HEAD_CHECK_SECS` (default 3). When it fails or times out, the action MUST be refused at once with HTTP 503, `Retry-After: 30` and `git-acl: GitHub injoignable, réessayez dans 30 s`, without retry and without serving an older head. Exception: the read-back after a write ends in "push outcome unknown" (`controle-push`), never a refusal. Service SHALL resume at the first successful check.
 
 #### Scenario: GitHub unreachable for two minutes
 - **WHEN** the upstream stops answering for 2 min
 - **THEN** every read and push in that time gets HTTP 503 with `Retry-After: 30` and the fixed message, nothing is written, and the first action after GitHub is back is served normally
+
+#### Scenario: GitHub stops answering without closing the connection
+- **GIVEN** the upstream accepts connections but never answers
+- **WHEN** bob runs `git fetch`
+- **THEN** he gets HTTP 503 with the fixed message in under 4 s
+
+#### Scenario: outage right after a write
+- **GIVEN** GitHub received bob's write, then stops answering before the read-back
+- **WHEN** the gateway cannot read the head back
+- **THEN** bob's `git push` ends with `push outcome unknown`, not a refusal
 
 ### Requirement: Synchronization after an accepted push
 When the upstream repository accepts a push written by the gateway, the gateway SHALL update the reference repository to the written commit C, load the rules of C and switch the served head to C **before** answering the client. A right removed by that push therefore applies to the next request. If the rules of C cannot be loaded, the push MUST still be announced accepted, since it is on the upstream, and the served head follows "Rules of a new head that cannot be loaded".
@@ -120,30 +147,46 @@ The gateway SHALL log one line per synchronization (heads before and after, caus
 - **THEN** the next action's check logs a synchronization line with the cause `action`, the two heads and the duration, and no path
 
 ### Requirement: Performance guaranteed within a declared envelope
-The reference repository SHALL always be on, in every image. Within the declared envelope (repository size, file count, identities, simultaneous clients, push rhythm, disk and memory per repository), the gateway SHALL meet its declared budgets: no-op command median at most 0.6 s with 150 ms per upstream request, 20 simultaneous no-op reads within 2 s, accepted push p95 at most 15 s, start at most 3 min.
+The reference repository SHALL always be on, in every image. Within the declared envelope (repository size, files, identities, clients, push rhythm, disk and memory per repository), the gateway SHALL meet its declared budgets. Values proposed, to confirm by task 3.10: no-op median at most 0.6 s at 150 ms per upstream request, 20 simultaneous no-op reads within 2 s, accepted push p95 at most 15 s excluding the wait in the queue, ready at most 3 min after start.
 
 #### Scenario: no-op budget inside the envelope
 - **GIVEN** a repository of 1.3 GiB and 155,000 files and an upstream answering in 150 ms per request
 - **WHEN** u01 runs `git ls-remote` ten times
-- **THEN** the median duration is at most 0.6 s
+- **THEN** the median duration is at most the proposed budget of 0.6 s
 
 #### Scenario: simultaneous reads inside the envelope
 - **WHEN** 20 identities run `git ls-remote` at the same time against that repository
-- **THEN** all succeed within 2 s
+- **THEN** all succeed within the proposed budget of 2 s
 
-### Requirement: Behavior outside the envelope
-Outside the envelope the gateway MUST NOT degrade silently: a repository above the size or file limit, or without enough free disk, MUST NOT be served (503 with a fixed message, alert in the log with the value and the limit), without affecting the other repositories; load above the ceilings MUST be refused in under 1 s with 503 and `Retry-After`. Reference repositories of different workspaces MUST NOT share objects.
-
-#### Scenario: repository too large
-- **GIVEN** an envelope limit of 2 GiB and a repository of 2.5 GiB
-- **WHEN** the instance activates it
-- **THEN** its requests get 503 with the fixed message and the log carries `ALERT envelope` with 2.5 GiB and 2 GiB
+### Requirement: Resource threshold
+A repository for which the instance lacks the disk (2 × size + 2 GiB) or the memory to hold its reference repository MUST NOT be served: its requests get 503 with `git-acl: capacité de l'instance atteinte pour ce dépôt`, the log carries `ALERT capacity` with the needed and free amounts, and the other repositories keep being served.
 
 #### Scenario: no room for a new repository
 - **GIVEN** a hosted instance whose free disk is below 2 × size + 2 GiB for a new workspace's repository
 - **WHEN** that workspace is activated
 - **THEN** its requests get 503, the log carries `ALERT capacity`, and the other workspaces keep being served
 
+#### Scenario: memory short
+- **GIVEN** the instance's memory cannot hold the rules and caches of one more repository
+- **WHEN** that repository is activated
+- **THEN** it is not served, with the same 503 and `ALERT capacity`
+
+### Requirement: Guarantee threshold
+A repository or a load outside the declared envelope while resources suffice SHALL keep being served, the budgets no longer applying: the log carries `ALERT envelope` with the value and the limit (at most hourly), the state is readable by the operator on `GET /status` (authenticated, super-admins), and each push prints `remote: git-acl: dépôt hors de l'enveloppe déclarée : durées non garanties`.
+
+#### Scenario: repository larger than the envelope
+- **GIVEN** an envelope limit of 2 GiB, a repository of 2.5 GiB and enough disk and memory
+- **WHEN** bob fetches then pushes
+- **THEN** both succeed, his push prints the fixed warning line, and the log carries `ALERT envelope` with 2.5 GiB and 2 GiB
+
 #### Scenario: load above the ceiling
-- **WHEN** more requests arrive than `GITACL_MAX_CONNECTIONS` allows
-- **THEN** the extra ones get 503 with `Retry-After` in under 1 s, and the others keep their budgets
+- **WHEN** more Git requests are in flight than `GITACL_MAX_CONNECTIONS` (default 100, the envelope's client count)
+- **THEN** the extra ones get 503 with `Retry-After` in under 1 s, and the others are served
+
+### Requirement: Workspace isolation
+Each workspace SHALL have its own reference repository, filled and updated only with that workspace's upstream token, sharing no object with another one. No request routed for one workspace MUST reach another workspace's reference repository.
+
+#### Scenario: two workspaces
+- **GIVEN** workspaces A and B on one hosted instance, and an object identifier that exists only in B
+- **WHEN** a member of A requests it, directly or through josh-proxy's route for A
+- **THEN** the request is refused and nothing of B is sent
