@@ -394,26 +394,59 @@ synthetic() { # <address> <actions JSON> [before JSON] [after JSON]: a one-chang
     '{format_version: "1.2", resource_changes: [{address: $a, mode: "managed", change: {actions: $act, before: $b, after: $af}}]}'
 }
 guard_on() { printf '%s' "$1" >"$work/guard-synthetic.json" && guard "$work/guard-synthetic.json"; } # <document>
+refused_by_guard() { # <document>: refused with the guard's own exit code 1 (not a jq crash)
+  local rc=0
+  guard_on "$1" || rc=$?
+  [[ $rc == 1 ]]
+}
 apex_before='{"name": "dryrun.test", "type": "CNAME", "content": "gitfacet-site.pages.dev", "proxied": true}'
 apex_after() { jq -c ". + $1" <<<"$apex_before"; } # <changes JSON>
 check "guard: accepts the apex moved in place" guard_on "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"content": "web1234.up.railway.app"}')")"
-check "guard: accepts the TXT created" guard_on "$(synthetic "$verify" '["create"]' null '{"type": "TXT", "content": "railway-verify=abc"}')"
+txt_after='{"name": "_railway-verify.dryrun.test", "type": "TXT", "content": "railway-verify=abc"}'
+txt_with() { jq -c ". + $1" <<<"$txt_after"; } # <changes JSON>
+check "guard: accepts the TXT created" guard_on "$(synthetic "$verify" '["create"]' null "$txt_after")"
+check "guard: accepts the TXT value updated" guard_on "$(synthetic "$verify" '["update"]' "$(txt_with '{"content": "old"}')" "$txt_after")"
 check "guard: accepts SSL set to full" guard_on "$(synthetic "$ssl" '["update"]' '{"value": "strict"}' '{"value": "full"}')"
 for doc in '' '{}' 'null' '{"format_version": "1.2", "resource_changes": null}' '{"resource_changes": []}' \
-  '{"format_version": "1.2", "resource_changes": [], "errored": true}'; do
-  check "guard: refuses the document '${doc:-<empty>}'" fails guard_on "$doc"
+  '{"format_version": "1.2", "resource_changes": [], "errored": true}' \
+  '{"format_version": "1.2", "resource_changes": [], "errored": "true"}'; do
+  check "guard: refuses the document '${doc:-<empty>}'" refused_by_guard "$doc"
 done
-check "guard: refuses a replace of the apex record" fails guard_on "$(synthetic "$route" '["delete", "create"]' "$apex_before" "$apex_before")"
-check "guard: refuses a forget of the apex record" fails guard_on "$(synthetic "$route" '["forget"]' "$apex_before" null)"
-check "guard: refuses a create of the apex record" fails guard_on "$(synthetic "$route" '["create"]' null "$apex_before")"
-check "guard: refuses an apex update that renames it" fails guard_on "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"name": "x.dryrun.test"}')")"
-check "guard: refuses an apex update to type A" fails guard_on "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"type": "A"}')")"
-check "guard: refuses an apex update to DNS only" fails guard_on "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"proxied": false}')")"
-check "guard: refuses SSL set to off" fails guard_on "$(synthetic "$ssl" '["update"]' '{"value": "full"}' '{"value": "off"}')"
-check "guard: refuses an empty TXT value" fails guard_on "$(synthetic "$verify" '["create"]' null '{"type": "TXT", "content": ""}')"
-check "guard: refuses a delete of the TXT record" fails guard_on "$(synthetic "$verify" '["delete"]' '{"type": "TXT", "content": "x"}' null)"
-check "guard: refuses an update of www" fails guard_on "$(synthetic 'module.dns.cloudflare_dns_record.record["landing-www"]' '["update"]' '{}' '{}')"
-check "guard: refuses a change to the redirect ruleset" fails guard_on "$(synthetic 'module.edge.cloudflare_ruleset.www_redirect' '["update"]' '{}' '{}')"
+check "guard: refuses a replace of the apex record" refused_by_guard "$(synthetic "$route" '["delete", "create"]' "$apex_before" "$apex_before")"
+check "guard: refuses a forget of the apex record" refused_by_guard "$(synthetic "$route" '["forget"]' "$apex_before" null)"
+check "guard: refuses a create of the apex record" refused_by_guard "$(synthetic "$route" '["create"]' null "$apex_before")"
+check "guard: refuses an apex update that renames it" refused_by_guard "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"name": "x.dryrun.test"}')")"
+check "guard: refuses an apex update to type A" refused_by_guard "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"type": "A"}')")"
+check "guard: refuses an apex update to DNS only" refused_by_guard "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"proxied": false}')")"
+check "guard: refuses SSL set to off" refused_by_guard "$(synthetic "$ssl" '["update"]' '{"value": "full"}' '{"value": "off"}')"
+check "guard: refuses an empty TXT value" refused_by_guard "$(synthetic "$verify" '["create"]' null "$(txt_with '{"content": ""}')")"
+check "guard: refuses an apex update with an empty target" \
+  refused_by_guard "$(synthetic "$route" '["update"]' "$apex_before" "$(apex_after '{"content": ""}')")"
+check "guard: refuses a TXT record named as the apex" refused_by_guard "$(synthetic "$verify" '["create"]' null "$(txt_with '{"name": "dryrun.test"}')")"
+check "guard: refuses a TXT update that renames it" \
+  refused_by_guard "$(synthetic "$verify" '["update"]' "$txt_after" "$(txt_with '{"name": "_railway-verify.other.dryrun.test"}')")"
+check "guard: refuses a TXT record of another type" refused_by_guard "$(synthetic "$verify" '["create"]' null "$(txt_with '{"type": "CNAME"}')")"
+check "guard: refuses a no-op import outside the allow-list" refused_by_guard "$(jq -n \
+  '{format_version: "1.2", resource_changes: [{address: "module.dns.cloudflare_dns_record.record[\"landing-www\"]", mode: "managed",
+    change: {actions: ["no-op"], importing: {id: "0123"}, before: {}, after: {}}}]}')"
+refused_because() { # <reason> <document>: refused with exit code 1, stating that reason
+  local rc=0
+  printf '%s' "$2" >"$work/guard-synthetic.json"
+  bash "$root/infra/scripts/apex-plan-guard.sh" "$work/guard-synthetic.json" 2>"$work/guard-reason.log" >/dev/null || rc=$?
+  cat "$work/guard-reason.log" >>"$work/tofu.log"
+  [[ $rc == 1 ]] && grep -Fq "$1" "$work/guard-reason.log"
+}
+check "guard: an entry without change object -> refused, says so" \
+  refused_because 'refused (no change object)' '{"format_version": "1.2", "resource_changes": [{"address": "x"}]}'
+check "guard: actions given as text -> refused, says so" refused_because 'refused (actions is not a list of names)' \
+  '{"format_version": "1.2", "resource_changes": [{"address": "x", "change": {"actions": "update"}}]}'
+check "guard: empty actions -> refused, says so" refused_because 'refused (actions is not a list of names)' \
+  '{"format_version": "1.2", "resource_changes": [{"address": "x", "change": {"actions": []}}]}'
+check "guard: entries that are not objects -> refused, says so" refused_because 'refused (not a resource change object)' \
+  '{"format_version": "1.2", "resource_changes": ["x", 3, null]}'
+check "guard: refuses a delete of the TXT record" refused_by_guard "$(synthetic "$verify" '["delete"]' '{"type": "TXT", "content": "x"}' null)"
+check "guard: refuses an update of www" refused_by_guard "$(synthetic 'module.dns.cloudflare_dns_record.record["landing-www"]' '["update"]' '{}' '{}')"
+check "guard: refuses a change to the redirect ruleset" refused_by_guard "$(synthetic 'module.edge.cloudflare_ruleset.www_redirect' '["update"]' '{}' '{}')"
 
 # apex-position.sh on states that do not exist: nothing (local backend) or the empty document the
 # pg backend prints (stub tofu below, real Postgres further down).
@@ -1021,7 +1054,7 @@ apex_bridge_probe_before_plan() {
     grep -Fq 'no go, nothing applied' <<<"$body"
 }
 check "infra-ci.yml: apply-apex-bridge condition (main + dispatch; pages despite a failed verify)" apex_bridge_apply_condition
-check "infra-ci.yml: apex_mode dispatch input (default pages) read by apply-apex-bridge only" apex_mode_dispatch_only
+check "infra-ci.yml: apex_mode dispatch input (default keep) read by the apex-bridge plan and apply only" apex_mode_dispatch_only
 check "infra-ci.yml: plan guard runs between plan and apply" apex_bridge_guard_before_apply
 check "infra-ci.yml: go / no-go probe runs before a railway plan and stops on no go" apex_bridge_probe_before_plan
 # verify-production: reading the apex position never fails the job (rollback-production runs on its

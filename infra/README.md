@@ -232,6 +232,8 @@ reads the position from the apex-bridge state (`apex-position.sh`, three attempt
 - position unknown (state database unreadable): the public front is checked as for `railway`,
   but a failure is only a warning. A rollback must follow a proven breakage of the deployment,
   not an unreadable state, and with the position unknown a failure cannot be pinned on it.
+  Accepted trade-off: if the state database stays unreadable after three attempts while the apex
+  really points at Railway and the front is broken, the job only warns and does not roll back.
 
 #### Sequence
 
@@ -326,6 +328,26 @@ database of this root. If that is down (it is hosted on Railway):
 
    Its plan must show no change. Any change in it means something else differs: read it before
    letting another apply run.
+
+#### When the guard refuses the way back
+
+The plan guard refuses the whole plan as soon as one change falls outside its list. So an
+unrelated drift (for example `www` or the redirect rule edited in the Cloudflare dashboard, which
+the plan then wants to put back) also blocks `apex_mode=pages`. The job summary then shows
+"Plan guard: refused" with the drifting resources. What to do, in this order, by the person running
+the rollback (they need access to the Cloudflare dashboard of the zone):
+
+1. Send visitors back first: step 1 of the manual way back above (apex CNAME to
+   `gitfacet-site.pages.dev`, proxied), in the dashboard.
+2. Read the refused plan in the job summary: each refused line names a resource and the change
+   OpenTofu wants to make to it.
+3. Undo each of those drifts in the dashboard so that the zone matches the code again (`www`:
+   `AAAA 100::`, proxied; the redirect rule: as described in `modules/site-edge`). If the drift is
+   in fact wanted, change the code instead, through a reviewed pull request, before going on.
+4. Dispatch `apex_mode=pages` again. Its plan must show no change, or only the apex record.
+
+The guard is never bypassed: not by editing `apex-plan-guard.sh` on a branch, not by applying by
+hand. Changing it is a code change like any other, reviewed and merged to `main` first.
 
 ### Migration from GoDaddy
 
