@@ -9,12 +9,12 @@ A `POST git-receive-pack` SHALL go through the push rate limit, then take a push
 - **THEN** each gets HTTP 503 with `Retry-After: 15` in less than 1 s, without any tip read, and the holding push succeeds
 
 ### Requirement: Push rate limit per identity
-Per workspace and identity (issuer and subject), at most `GITACL_PUSHES_PER_MINUTE` push requests SHALL be admitted per sliding minute (default 6, unlimited with `dev` unless set). Git's pre-flight request (declared length 4) is checked but not counted. Beyond the limit, the request MUST be refused with HTTP 429 and `Retry-After` set to the seconds until a slot frees, without taking a permit.
+Per workspace and identity (issuer and subject), at most `GITACL_PUSHES_PER_MINUTE` push requests SHALL be admitted per sliding minute (default 6, unlimited with `dev` unless set). Only push requests are counted; the push advertisement and Git's pre-flight request (declared length 4) are checked, not counted. Beyond the limit, the request MUST be refused with HTTP 429 and `Retry-After` set to the seconds until a slot frees, without taking a permit.
 
 #### Scenario: rate limit before the permit
 - **GIVEN** `GITACL_PUSHES_PER_MINUTE=1` and bob, who pushed once in the last minute
 - **WHEN** bob pushes again, then alice pushes
-- **THEN** bob gets HTTP 429 with a `Retry-After` between 1 and 60 without taking a permit, and alice's push is processed
+- **THEN** bob gets HTTP 429 with a `Retry-After` between 1 and 60 without taking a permit, git shows him the `rate-limit` refusal line, and alice's push is processed
 
 ### Requirement: Push permit refusal
 At most `GITACL_MAX_CONCURRENT_PUSHES` pushes SHALL be processed at the same time. Beyond, the request MUST be refused with HTTP 503 and `Retry-After: 15`.

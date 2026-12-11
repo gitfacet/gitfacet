@@ -11,7 +11,7 @@
 
 ## 2. Push admission (#81)
 
-- [x] 2.1 `App::admit_push` in `handle`, before josh lease, name lookup, tip and body: rate limit (keyed by issuer and subject, pre-flight not counted, 429 + `Retry-After`) then permit (503 + `Retry-After: 15`)
+- [x] 2.1 `App::admit_push` in `handle`, before josh lease, name lookup, tip and body: rate limit (keyed by issuer and subject, counted on the push request only, also checked on the push advertisement so that git prints the `rate-limit` line, 429 + `Retry-After`) then permit (503 + `Retry-After: 15`)
 - [x] 2.2 Write-permission check of `receive` from the rules at the tip already in memory
 - [x] 2.3 Unit tests: refusal without any tip read; rate limit checked before the permit, per identity, pre-flight not counted
 

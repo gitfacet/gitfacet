@@ -66,7 +66,7 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
 | `GITACL_MAX_PUSH_BYTES` | `268435456` (256 MiB) | Maximum size of a push request, counted while reading (`413` as soon as exceeded). Without write access, the body is rejected past 4 MiB. |
 | `GITACL_MAX_CONCURRENT_PUSHES` | `2` | Pushes processed concurrently; beyond this, `503` with `Retry-After: 15`, answered before any read of the tip, the rules or the body. |
 | `GITACL_MAX_CONNECTIONS` | `256` | Maximum concurrent in-flight requests. |
-| `GITACL_PUSHES_PER_MINUTE` | `6` | Push requests per identity per minute, checked before taking a push permit; beyond this, `429` with `Retry-After` (seconds until a slot frees). Git's `0000` pre-flight request is checked but not counted. Inactive in `dev`. |
+| `GITACL_PUSHES_PER_MINUTE` | `6` | Push requests per identity per minute, checked before taking a push permit; beyond this, `429` with `Retry-After` (seconds until a slot frees). The push advertisement (`GET info/refs?service=git-receive-pack`, whose refusal git prints as the `rate-limit` line) and Git's `0000` pre-flight request are checked but not counted. Inactive in `dev`. |
 | `GITACL_GIT_TIMEOUT_SECS` | `120` | Maximum duration of a `git` command spawned by the gateway (terminated past this). |
 | `GITACL_UPSTREAM_TIMEOUT_SECS` | `60` | Maximum inactivity of a josh call (read aborted past this). |
 | `GITACL_DRAIN_SECS` | `30` | On SIGTERM or SIGINT: new connections refused at once, requests in flight finish for at most this long (1 to 3600), then exit code 0. In the image, josh-proxy is stopped after the gateway. The host's delay before a forced kill must be at least this plus a few seconds (Railway `drainingSeconds`, Docker `stop_grace_period`). |

@@ -10,7 +10,7 @@ Two defects found by the stress test of December 11, 2026 are fixed here (lot 1 
 ## What Changes
 
 - **Shutdown**: on SIGTERM or SIGINT the gateway refuses new connections at once, lets requests in flight finish for at most `GITACL_DRAIN_SECS` (default 30 s, 1 to 3600), then exits with code 0. In the all-in-one image, josh-proxy is stopped only after the gateway has exited. The host's delay before a forced kill must be at least that long: the Railway template sets `drainingSeconds = 40`, `dist/docker-compose.yml` sets `stop_grace_period: 40s`.
-- **Push admission**: right after the identity and the workspace are known, before josh-proxy, the identity's name in the rules, the tip and the body: (1) per-identity rate limit (`GITACL_PUSHES_PER_MINUTE`), now answered `429` with `Retry-After`; (2) push permit, `503` with `Retry-After: 15` (was 5). The write-permission check that sizes the body read uses the rules at the tip already in memory.
+- **Push admission**: right after the identity and the workspace are known, before josh-proxy, the identity's name in the rules, the tip and the body: (1) per-identity rate limit (`GITACL_PUSHES_PER_MINUTE`), now answered `429` with `Retry-After` and also checked (not counted) on the push advertisement; (2) push permit, `503` with `Retry-After: 15` (was 5). The write-permission check that sizes the body read uses the rules at the tip already in memory.
 - **`/ready`**: answered from memory. Network checks run in a single background refresh; a probe waits for it at most 0.4 s when a recent success is known (5 s otherwise), then answers from the last refresh, the last successful tip read by requests and the in-memory rules cache.
 
 ## Capabilities
@@ -26,5 +26,5 @@ Related: `openspec/changes/add-load-robustness-requirements/` ([NEW] "Graceful s
 
 - Code: `dist/entrypoint.sh`; `server/crates/gateway/src/{lib.rs,config.rs,limits.rs,proxy.rs,push.rs,readiness.rs}`; `server/crates/core/src/acl_store.rs` (`cached_rules`, read-only accessor).
 - Configuration: new `GITACL_DRAIN_SECS`; `dist/railway/railway.toml` `drainingSeconds = 40`; `dist/docker-compose.yml` `stop_grace_period: 40s`.
-- Client-visible: an extra push gets `Retry-After: 15` instead of 5; a push over the per-identity rate limit gets HTTP `429` (git prints `RPC failed; HTTP 429`) instead of the `rate-limit` refusal line, because it is now refused before the body is read.
+- Client-visible: an extra push gets `Retry-After: 15` instead of 5; a push over the per-identity rate limit is refused at its first request (the advertisement) with HTTP `429`; git prints the same `rate-limit` refusal line as before.
 - Security: no check removed or weakened; the rate limit now also bounds how often an identity can take a push permit, including an identity without write access (see `design.md`).
