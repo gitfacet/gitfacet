@@ -10,7 +10,7 @@ import { gatewayUrl, githubApiUrl, githubWebUrl } from "@/lib/server/env";
 import { tokens } from "@/lib/server/github-token";
 import { findOrgRepo } from "@/lib/server/repo-access";
 import { workspaceAccess } from "@/lib/server/workspace";
-import { replicaName, workspacePath } from "@/lib/workspace-paths";
+import { readerPath, replicaName, workspacePath } from "@/lib/workspace-paths";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import Explorer from "@/app/explorer";
 import { directoryName } from "@/lib/acl";
@@ -56,7 +56,7 @@ export default async function ReplicaPage({
         <Explorer
           model={data.model}
           sha={data.sha}
-          repo={{ owner: o, name: n, url: `${githubWebUrl()}/${record.githubRepo}`, rawBase: `/api/org/repos/${record.id}/raw`, permissionsUrl: `/api/org/repos/${record.id}/permissions` }}
+          repo={{ owner: o, name: n, url: `${githubWebUrl()}/${record.githubRepo}`, readerBase: readerPath(workspace.slug, record.githubRepo), permissionsUrl: `/api/org/repos/${record.id}/permissions` }}
           initialPath={sp.path ?? ""}
           initialAs={sp.as ?? ""}
           initialView={sp.view ?? ""}

@@ -65,6 +65,12 @@ export function replicaPath(slug: string, githubRepo: string): string {
   return `${workspacePath(slug)}/gh/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
 }
 
+/** Read-only reader of a replica, at repository path `path` ("" for its root). */
+export function readerPath(slug: string, githubRepo: string, path = ""): string {
+  const tail = path ? `/${path.split("/").map(encodeURIComponent).join("/")}` : "";
+  return `${replicaPath(slug, githubRepo)}/read${tail}`;
+}
+
 /** Query string to carry over a redirect, keeping only the given keys. */
 export function keepQuery(params: Record<string, string | string[] | undefined>, keys: readonly string[]): string {
   const q = new URLSearchParams();

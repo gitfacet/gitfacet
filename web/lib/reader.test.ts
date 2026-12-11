@@ -1,0 +1,107 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { buildModel } from "./model.ts";
+import { canReadFile, findNode, isSafePath, pageTitle, parseInline, parseMarkdown, readmeOf, resolveRelative, visibleTree } from "./reader.ts";
+
+const FILES: Record<string, string> = {
+  ".org/users.yaml": "version: 2\nusers:\n  root:\n    admin: true\n",
+  ".org/groups/eng.yaml": "members:\n  - alice\n",
+  ".permissions": "version: 2\ngrants:\n  \"@eng\": read\n",
+  "README.md": "# Acme\n",
+  "hr/.permissions": "version: 2\ninherit: false\ngrants:\n  bob: read\nfiles:\n  shared.md:\n    grants:\n      alice: read\n",
+  "hr/salaries.md": "secret",
+  "hr/shared.md": "# Shared",
+  "dev/README.md": "# Dev",
+  "dev/stack.md": "stack",
+};
+const dirs = new Set(Object.keys(FILES).flatMap((p) => p.split("/").slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join("/"))));
+const model = await buildModel(
+  [...[...dirs].map((path) => ({ path, type: "dir" as const })), ...Object.keys(FILES).map((path) => ({ path, type: "file" as const }))],
+  async (p) => FILES[p],
+);
+
+test("visible tree hides what the user can't read and keeps the way to shared files", () => {
+  const tree = visibleTree(model, "alice");
+  const paths: string[] = [];
+  const walk = (n: typeof tree) => n.children?.forEach((c) => (paths.push(c.path), walk(c)));
+  walk(tree);
+  assert.ok(paths.includes("dev/stack.md"));
+  assert.ok(paths.includes("hr"), "hr is traversable");
+  assert.ok(paths.includes("hr/shared.md"));
+  assert.ok(!paths.includes("hr/salaries.md"));
+  assert.equal(findNode(tree, "hr/salaries.md"), null);
+  assert.equal(findNode(tree, "dev")?.children?.[0].path, "dev/README.md");
+  assert.equal(readmeOf(findNode(tree, "dev")!)?.path, "dev/README.md");
+});
+
+test("file rights come from the resolver", () => {
+  assert.equal(canReadFile(model, "alice", "hr/salaries.md"), false);
+  assert.equal(canReadFile(model, "alice", "hr/shared.md"), true);
+  assert.equal(canReadFile(model, "bob", "hr/salaries.md"), true);
+  assert.equal(canReadFile(model, "nobody", "README.md"), false);
+  assert.equal(canReadFile(model, "root", "hr/salaries.md"), true);
+});
+
+test("paths and relative links", () => {
+  assert.equal(isSafePath("a/../b"), false);
+  assert.equal(isSafePath("a//b"), false);
+  assert.equal(isSafePath("a/b.md"), true);
+  assert.equal(resolveRelative("dev/stack.md", "../hr/shared.md#top"), "hr/shared.md");
+  assert.equal(resolveRelative("README.md", "../x.md"), null);
+  assert.equal(resolveRelative("dev/a.md", "/hr/my%20file.md"), "hr/my file.md");
+});
+
+test("page titles", () => {
+  assert.equal(pageTitle("dev/stack.md", "---\ntitle: x\n---\n# The stack\n"), "The stack");
+  assert.equal(pageTitle("dev/stack.md", "no heading"), "stack");
+  assert.equal(pageTitle("src/main.rs"), "main.rs");
+});
+
+test("markdown blocks", () => {
+  const md = [
+    "# Title",
+    "",
+    "Intro **bold** and `code`.",
+    "",
+    "- [x] done",
+    "- todo",
+    "  - nested",
+    "",
+    "1. one",
+    "2. two",
+    "",
+    "> quoted",
+    "",
+    "| a | b |",
+    "|:--|--:|",
+    "| 1 | 2 |",
+    "",
+    "```ts",
+    "const x = 1;",
+    "```",
+    "---",
+    "<script>alert(1)</script>",
+  ].join("\n");
+  const blocks = parseMarkdown(md);
+  assert.deepEqual(blocks.map((b) => b.t), ["heading", "p", "list", "list", "quote", "table", "code", "hr", "p"]);
+  const list = blocks[2] as Extract<(typeof blocks)[number], { t: "list" }>;
+  assert.equal(list.items[0].task, true);
+  assert.equal(list.items[1].c[1].t, "list");
+  const table = blocks[5] as Extract<(typeof blocks)[number], { t: "table" }>;
+  assert.deepEqual(table.align, ["left", "right"]);
+  assert.deepEqual((blocks[8] as { c: unknown }).c, [{ t: "text", v: "<script>alert(1)</script>" }]);
+});
+
+test("markdown inline", () => {
+  assert.deepEqual(parseInline("a [link](./b.md) snake_case_name *em*"), [
+    { t: "text", v: "a " },
+    { t: "link", href: "./b.md", c: [{ t: "text", v: "link" }] },
+    { t: "text", v: " snake_case_name " },
+    { t: "em", c: [{ t: "text", v: "em" }] },
+  ]);
+  assert.deepEqual(parseInline("see https://x.dev/a."), [
+    { t: "text", v: "see " },
+    { t: "link", href: "https://x.dev/a", c: [{ t: "text", v: "https://x.dev/a" }] },
+    { t: "text", v: "." },
+  ]);
+});

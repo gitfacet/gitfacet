@@ -2,7 +2,7 @@
 
 Status: December 9, 2026, audited commit `e22268e`. Method: full reading of the code (`server/`, `cli/`, `dist/`, `.github/workflows/`, `web/`, `tests/`), plus two measurements on the pinned josh-proxy image. No test suite was run.
 
-**28 findings: 2 critical, 8 high, 14 medium, 4 low.** Status of the Wave 2 fixes (gateway, distribution and CI batch): see "Status of the fixes" below. Context: [`threat-model.md`](threat-model.md). Detailed fixes: [`remediation-plan.md`](remediation-plan.md).
+**29 findings: 3 critical, 8 high, 14 medium, 4 low.** SEC-29 was found after the audit, on December 11, 2026 (see below). Status of the Wave 2 fixes (gateway, distribution and CI batch): see "Status of the fixes" below. Context: [`threat-model.md`](threat-model.md). Detailed fixes: [`remediation-plan.md`](remediation-plan.md).
 
 ## How to read
 
@@ -42,6 +42,7 @@ Status: December 9, 2026, audited commit `e22268e`. Method: full reading of the 
 | SEC-26 | LOW | confirmed | Gateway: miscellaneous | Gateway |
 | SEC-27 | LOW | confirmed | `gfct` CLI: files, local callback, token checks | CLI |
 | SEC-28 | LOW | confirmed | Distribution and dependencies: miscellaneous | Distribution, CI |
+| SEC-29 | CRITICAL | confirmed | Web: any workspace member could read every file of a private repository (rights checked in the browser only) | Web |
 
 ## Status of the fixes
 
@@ -53,6 +54,7 @@ Update: December 9, 2026, branch `t3/wave2a-security-hardening` (batches A, B1�
 | Fixed on the gateway side (1 h lifetime, `nbf`); the CLI part remains | SEC-08 → batch D |
 | Outside this batch | SEC-07, 24 (web, batch E); SEC-27 (CLI, batch D: `T-CLI-01` displays a non-blocking note for the folder in 0700 as long as batch D is not merged) |
 | Design requirements, without code in Wave 2 | SEC-09, 10 (the limits already take a key extensible to the tenant) |
+| Fixed on December 11, 2026 (route removed), found after the audit | SEC-29 |
 
 Leaks found by the suite during the fix, fixed in the same batch:
 
@@ -122,6 +124,20 @@ To be preserved; the security tests must prove it and prevent any regression.
   2. With `OIDC_ORG_ID` without `ORG_DOMAIN`: explicit warning about collisions; recommend both.
   3. Log the full email and the `sub` (stable identifier of the user at the issuer) at each authentication, for investigation.
   4. SaaS: the identity becomes (tenant, `sub`) or (tenant, full email). To be settled in the follow-up of ADR-006, point 5.
+
+### SEC-29 — Web: any workspace member could read every file of a private repository (rights checked in the browser only)
+
+- **Severity:** CRITICAL. **Confidence:** confirmed by reading. Found on December 11, 2026, after this audit: the route was added in `da45ce0` (December 9, 2026), after the audited commit `e22268e`.
+- **Where:** `web/app/api/org/repos/[id]/raw/route.ts` (removed); its only caller was the `FilePreview` card of [explorer.tsx](../../web/app/explorer.tsx).
+- **Defect.** `GET /api/org/repos/<id>/raw?sha=<commit>&path=<file>` read any file with the installation token and returned its text. The server only checked that the caller belonged to the workspace that owns the repository, and that the repository was enabled. It never resolved the caller's rights in `.permissions`. The only rights check (`canRead`) ran in the explorer, in the browser, and only decided whether to *show* the preview card.
+- **Scenario.**
+  1. A workspace member with no rights on `hr/` opens the repository page. The explorer receives the full tree, so the path `hr/salary-grid.md` is known (names are shown by design).
+  2. They call `/api/org/repos/<id>/raw?sha=<head>&path=hr/salary-grid.md` from the browser console or with their session cookie.
+  3. The server answers with the file. The same works for every file, `.org/` included.
+- **Impact.** Any member of a workspace reads all of a private repository, bypassing the product's core promise: you only receive what your rights let you read. It is the same exposure as a clone without filtering, for anyone with a seat.
+- **Fix (done).** The route and the `FilePreview` card are removed. File contents are now only served by the read-only reader (`/<workspace>/gh/<owner>/<repo>/read/...`), which renders on the server and calls `canReadFile` (the same `resolve` as the gateway) for the signed-in person before fetching any file from GitHub. A file that is hidden and a file that does not exist get the same answer. The explorer links to the reader instead of previewing.
+- **Rule, so it does not happen again.** A permission check in the browser is display only. Every server route or server component that returns repository content (file text, a tree, a diff, a search result) resolves the **caller's own** rights on the server, for the exact path, before reading the content from GitHub. "View as" or admin views never widen what the server returns. A new route of this kind needs a test showing that a member without rights gets nothing.
+- **Still open (not content, lower severity).** The explorer sends every member the full tree and the text of all `.permissions` files, so the names of hidden files and the rules are visible to everyone in the workspace. This is the current design ("names stay visible"); whether it should be filtered like the gateway does (SEC-25 covers hidden folder names in logs) is to be decided.
 
 ---
 

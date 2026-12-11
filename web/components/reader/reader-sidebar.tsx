@@ -1,0 +1,157 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import { BookOpen, ChevronRight, FileCode, FileText, Folder, Lock } from "lucide-react";
+import type { ReaderNode } from "@/lib/reader";
+import { cn } from "@/lib/utils";
+
+const isDoc = (name: string) => /\.(md|markdown|mdx|txt)$/i.test(name);
+
+/** Repository path shown by the current URL, below `base` (".../read"). */
+function currentPath(pathname: string, base: string): string {
+  if (!pathname.startsWith(base)) return "";
+  return pathname
+    .slice(base.length)
+    .split("/")
+    .filter(Boolean)
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    })
+    .join("/");
+}
+
+const ancestors = (path: string) => path.split("/").map((_, i, a) => a.slice(0, i + 1).join("/"));
+
+export function NodeIcon({ node, open, className }: { node: ReaderNode; open?: boolean; className?: string }) {
+  if (node.type === "dir") return <Folder className={cn(className, open && "fill-current/10")} />;
+  return isDoc(node.name) ? <FileText className={className} /> : <FileCode className={className} />;
+}
+
+function Row({ node, depth, base, current, open, toggle }: {
+  node: ReaderNode;
+  depth: number;
+  base: string;
+  current: string;
+  open: Set<string>;
+  toggle: (path: string) => void;
+}) {
+  const isOpen = open.has(node.path);
+  const active = current === node.path;
+  const href = `${base}/${node.path.split("/").map(encodeURIComponent).join("/")}`;
+  return (
+    <li>
+      <div
+        className={cn(
+          "group flex h-[30px] items-center gap-1 rounded-md pr-2 text-sm text-foreground/75 transition-colors hover:bg-foreground/[0.055]",
+          active && "bg-foreground/[0.07] font-medium text-foreground",
+        )}
+        style={{ paddingLeft: 4 + depth * 14 }}
+      >
+        {node.type === "dir" ? (
+          <button
+            type="button"
+            onClick={() => toggle(node.path)}
+            aria-label={isOpen ? `Collapse ${node.name}` : `Expand ${node.name}`}
+            aria-expanded={isOpen}
+            className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-foreground/10"
+          >
+            <ChevronRight className={cn("size-3.5 transition-transform", isOpen && "rotate-90")} />
+          </button>
+        ) : (
+          <span className="size-5 shrink-0" />
+        )}
+        <Link
+          href={href}
+          onClick={() => node.type === "dir" && !isOpen && toggle(node.path)}
+          className="flex min-w-0 flex-1 items-center gap-2 py-1"
+          aria-current={active ? "page" : undefined}
+        >
+          <NodeIcon node={node} open={isOpen} className="size-4 shrink-0 text-muted-foreground" />
+          <span className="truncate">{node.name}</span>
+        </Link>
+      </div>
+      {node.type === "dir" && isOpen && (
+        <ul>
+          {node.children!.length === 0 ? (
+            <li className="py-1 text-xs text-muted-foreground" style={{ paddingLeft: 30 + (depth + 1) * 14 }}>
+              No pages inside
+            </li>
+          ) : (
+            node.children!.map((c) => <Row key={c.path} node={c} depth={depth + 1} base={base} current={current} open={open} toggle={toggle} />)
+          )}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, me }: {
+  tree: ReaderNode;
+  base: string;
+  title: string;
+  workspace: string;
+  workspaceHref: string;
+  me: string | null;
+}) {
+  const pathname = usePathname();
+  const current = currentPath(pathname, base);
+  const [open, setOpen] = useState<Set<string>>(() => new Set(current ? ancestors(current) : []));
+
+  // Opening a page from a link in the content unfolds the way to it.
+  useEffect(() => {
+    if (!current) return;
+    setOpen((prev) => {
+      const missing = ancestors(current).filter((p) => !prev.has(p));
+      return missing.length ? new Set([...prev, ...missing]) : prev;
+    });
+  }, [current]);
+
+  const toggle = (path: string) =>
+    setOpen((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+
+  return (
+    <aside className="sticky top-0 hidden h-[calc(100dvh-49px)] w-64 shrink-0 flex-col border-r bg-muted/40 md:flex">
+      <div className="px-3 pt-3 pb-2">
+        <Link href={workspaceHref} className="block truncate px-2 text-xs text-muted-foreground hover:text-foreground">
+          {workspace}
+        </Link>
+        <Link
+          href={base}
+          className={cn(
+            "mt-1 flex items-center gap-2 rounded-md px-2 py-1.5 text-sm font-semibold hover:bg-foreground/[0.055]",
+            current === "" && "bg-foreground/[0.07]",
+          )}
+        >
+          <BookOpen className="size-4 shrink-0" />
+          <span className="truncate">{title}</span>
+        </Link>
+      </div>
+      <nav aria-label="Pages" className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+        {tree.children!.length === 0 ? (
+          <p className="px-3 py-2 text-xs text-muted-foreground">Nothing you can read here.</p>
+        ) : (
+          <ul>
+            {tree.children!.map((c) => (
+              <Row key={c.path} node={c} depth={0} base={base} current={current} open={open} toggle={toggle} />
+            ))}
+          </ul>
+        )}
+      </nav>
+      <div className="flex items-center gap-2 border-t px-4 py-3 text-xs text-muted-foreground">
+        <Lock className="size-3.5 shrink-0" />
+        <span className="truncate">{me ? <>Read-only · your rights as <span className="font-medium text-foreground/80">{me}</span></> : "Read-only"}</span>
+      </div>
+    </aside>
+  );
+}

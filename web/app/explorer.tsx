@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
   ExternalLink,
@@ -62,9 +63,10 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 
-// `rawBase`: server route that reads a file with the installation token (private repos).
+// `readerBase`: read-only reader of the repository. File contents are only ever shown there, rendered
+// on the server after checking the signed-in person's own rights (never fetched from this client).
 // `permissionsUrl`: server route that saves a folder's access as a commit (absent: read-only).
-type RepoInfo = { owner: string; name: string; url: string; rawBase?: string; permissionsUrl?: string };
+type RepoInfo = { owner: string; name: string; url: string; readerBase?: string; permissionsUrl?: string };
 type VisMap = ReturnType<typeof visibilityMap> | null;
 
 const ADMIN_VIEW = "__admin__";
@@ -1265,7 +1267,6 @@ function Details({
     .map((u) => ({ user: u, ...resolve(model, u, path, type) }))
     .sort((a, b) => RANK[b.role] - RANK[a.role] || a.user.localeCompare(b.user));
   const me = viewAs ? resolve(model, viewAs, path, type) : null;
-  const canRead = !viewAs || (visRole?.role ?? "none") !== "none";
   const parts = path ? path.split("/") : [];
   const withAccess = audience.filter((a) => a.role !== "none").length;
 
@@ -1479,42 +1480,15 @@ function Details({
         </CardContent>
       </Card>
 
-      {type === "file" && canRead && <FilePreview
-          url={
-            repo.rawBase
-              ? `${repo.rawBase}?${new URLSearchParams({ sha, path })}`
-              : `https://raw.githubusercontent.com/${repo.owner}/${repo.name}/${sha}/${path}`
-          }
-        />}
+      {type === "file" && repo.readerBase && (
+        <a
+          href={`${repo.readerBase}/${path.split("/").map(encodeURIComponent).join("/")}`}
+          className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground hover:underline"
+        >
+          <BookOpen className="size-4" />
+          Open in the reader (with your own rights)
+        </a>
+      )}
     </div>
-  );
-}
-
-function FilePreview({ url }: { url: string }) {
-  const [text, setText] = useState<string | null>(null);
-  useEffect(() => {
-    let alive = true;
-    setText(null);
-    fetch(url)
-      .then((r) => (r.ok ? r.text() : `Error ${r.status}`))
-      .then((t) => alive && setText(t))
-      .catch((e) => alive && setText(String(e)));
-    return () => {
-      alive = false;
-    };
-  }, [url]);
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <FileText className="size-4 text-muted-foreground" /> Contenu
-        </CardTitle>
-      </CardHeader>
-      <CardContent>
-        <pre className="max-h-[28rem] overflow-auto rounded-lg bg-muted/50 p-4 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap">
-          {text ?? "Chargement…"}
-        </pre>
-      </CardContent>
-    </Card>
   );
 }

@@ -1,10 +1,10 @@
 import Link from "next/link";
-import { ExternalLink, FolderGit2, GitBranch, Globe, Lock, Plus } from "lucide-react";
+import { BookOpen, ExternalLink, FolderGit2, GitBranch, Globe, Lock, Plus } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { OrgView } from "@/lib/org";
-import { replicaName, replicaPath } from "@/lib/workspace-paths";
+import { readerPath, replicaName, replicaPath } from "@/lib/workspace-paths";
 import { InstallationActions, RepoToggle } from "./actions";
 
 export type Flash = { kind: "ok" | "info" | "error"; text: string } | null;
@@ -133,6 +133,16 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                           {!r.enabled && <span>Not served</span>}
                         </div>
                       </div>
+                      {view.workspace && r.enabled && (
+                        <Link
+                          href={readerPath(view.workspace.slug, r.githubRepo)}
+                          aria-label={`Read ${r.githubRepo}`}
+                          title="Read the repository"
+                          className={buttonVariants({ variant: "ghost", size: "icon" })}
+                        >
+                          <BookOpen />
+                        </Link>
+                      )}
                       {admin && <RepoToggle repoId={r.id} enabled={r.enabled} name={r.githubRepo} />}
                     </li>
                   ))}
