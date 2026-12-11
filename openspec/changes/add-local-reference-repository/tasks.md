@@ -2,7 +2,7 @@
 
 Each batch is one pull request with its own change (or the matching part of this one), and removes from `tests/e2e/load/known-failures.tsv` (#87) the lines of the scenarios it turns green. Sizes: small ≤ 1 day, medium 2-3 days, large 4-5 days.
 
-**Dependency:** the test tasks and measures below (A1, B1, C1, D1, E1-E5, F1, F2, G1, I1, K1, R-RIGHTS, `known-failures.tsv`) rely on the load suite of pull request #87, still open: `tests/e2e/load/` does not exist on `main`. #87 must be merged first, or each batch carries the scenarios it needs.
+**Dependency:** the test tasks and measures below (A1, B1, C1, D1, E1-E5, F1, F2, G1, I1, K1, R-RIGHTS, `known-failures.tsv`) rely on the load suite of pull request #87, merged into `main` (`04b099f0`): `tests/e2e/load/` is available to every batch.
 
 ## 0. Decisions
 
