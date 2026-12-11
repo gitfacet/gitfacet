@@ -20,7 +20,7 @@ jobs:
     # is reserved for branches in this repository until a separate reviewed
     # intake for external contributions is added.
     if: github.event.pull_request.head.repo.full_name == github.repository
-    uses: gitfacet/gitfacet/.github/workflows/ai-review-trusted.yml@95b591a007197991e296201113031cc85cccd237 # trusted reviewer revision
+    uses: gitfacet/gitfacet/.github/workflows/ai-review-trusted.yml@106208a752858fee7f8a3acaf91d0a0396731adf # trusted reviewer revision
     with:
       pull_request_number: ${{ github.event.pull_request.number }}
       base_sha: ${{ github.event.pull_request.base.sha }}
