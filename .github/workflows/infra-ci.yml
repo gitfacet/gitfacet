@@ -111,8 +111,10 @@ jobs:
       fail-fast: false
       matrix:
         root: [oss-demo, apex-bridge, staging, prod]
-    # prod reads production Clerk keys from an environment without human approval.
-    environment: ${{ matrix.root == 'prod' && 'production-plan' || '' }}
+    # staging and prod read their own Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS from an
+    # environment without human approval, filled by infra/bootstrap/clerk-instance.sh apply. Without
+    # one, the repository-level Clerk keys (another instance) would be planned against.
+    environment: ${{ matrix.root == 'prod' && 'production-plan' || matrix.root == 'staging' && 'staging-plan' || '' }}
     concurrency:
       group: tofu-plan-${{ matrix.root }}-${{ github.ref }}
       cancel-in-progress: false
@@ -170,6 +172,11 @@ jobs:
             exit "$rc"
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
+      - name: Clerk settings belong to the staging instance
+        if: steps.tfstate.outputs.skip != 'true' && matrix.root == 'staging'
+        env:
+          CLERK_GITHUB_ENVIRONMENT: staging-plan
+        run: bash infra/scripts/assert-clerk-config.sh staging
       - name: tofu plan
         id: plan
         if: steps.tfstate.outputs.skip != 'true'

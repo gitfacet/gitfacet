@@ -8,7 +8,7 @@
 set -euo pipefail
 records=${CLERK_DNS_RECORDS:-}
 fail() {
-  local msg="CLERK_DNS_RECORDS $1. Set the repository variable CLERK_DNS_RECORDS to the Clerk DNS records of this instance (Clerk dashboard, Domains page), as a JSON object {\"<key>\": {\"name\": ..., \"type\": \"CNAME\", \"data\": ...}}; see infra/README.md."
+  local msg="CLERK_DNS_RECORDS $1. Publish it with bash infra/bootstrap/clerk-instance.sh apply <env> (it writes the Clerk DNS records of the instance to the GitHub environment), as a JSON object {\"<key>\": {\"name\": ..., \"type\": \"CNAME\", \"data\": ...}}; see infra/README.md."
   if [[ -n ${GITHUB_ACTIONS:-} ]]; then
     echo "::error title=Clerk DNS records missing::$msg"
   else

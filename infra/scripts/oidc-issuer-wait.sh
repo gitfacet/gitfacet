@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# oidc-issuer-wait.sh <issuer> [<seconds>]
+# oidc-issuer-wait.sh <issuer> [<seconds>] [<env>]
 # Waits until <issuer>/.well-known/openid-configuration answers 200 with a JSON document whose
 # "issuer" equals <issuer> exactly and whose https "jwks_uri" answers 200 too. That is what the
 # SaaS gateway needs before its /ready endpoint (the Railway health check) can succeed.
@@ -7,17 +7,24 @@
 # issuer must then match it character for character: tokens carry the advertised value in "iss"
 # and the gateway checks "iss" against its configured issuer, so an advertised trailing slash
 # would let /ready pass while every token is refused.
-# Default wait: 300 seconds, polled every OIDC_WAIT_INTERVAL seconds (default 15).
+# Default wait: 300 seconds, polled every OIDC_WAIT_INTERVAL seconds (default 15). <env> (staging,
+# production) only completes the timeout message with the bootstrap command to run.
 # Exit 0 when ready, 1 on timeout (with resume instructions), 64 on bad usage.
 # Reads no secret and sends no credential.
 set -euo pipefail
-if (($# < 1 || $# > 2)) || [[ -z $1 ]]; then
-  echo "usage: oidc-issuer-wait.sh <issuer> [<seconds>]" >&2
+if (($# < 1 || $# > 3)) || [[ -z $1 ]]; then
+  echo "usage: oidc-issuer-wait.sh <issuer> [<seconds>] [<env>]" >&2
   exit 64
 fi
 issuer=$1
 while [[ $issuer == */ ]]; do issuer=${issuer%/}; done
 timeout_s=${2:-300}
+env_name=${3:-}
+if [[ -n $env_name && ! $env_name =~ ^[a-z0-9-]+$ ]]; then
+  echo "oidc-issuer-wait: invalid <env>: $env_name" >&2
+  exit 64
+fi
+env_name=${env_name:-<env>}
 interval=${OIDC_WAIT_INTERVAL:-15}
 if ! [[ $timeout_s =~ ^[0-9]{1,6}$ && $interval =~ ^[0-9]{1,6}$ ]] || ((10#$interval == 0)); then
   echo "oidc-issuer-wait: <seconds> and OIDC_WAIT_INTERVAL must be whole numbers (interval > 0)" >&2
@@ -73,8 +80,8 @@ if [[ -n ${GITHUB_RUN_ID:-} && -n ${GITHUB_REPOSITORY:-} ]]; then
   resume="gh run rerun $GITHUB_RUN_ID --failed --repo $GITHUB_REPOSITORY"
 fi
 msg="The OIDC issuer $issuer did not answer within ${timeout_s}s, so the gateway was NOT deployed (its /ready health check needs the issuer). \
-The Clerk DNS records are in place. Wait until Clerk has verified the domain and issued its certificate \
-(Clerk dashboard, Domains page; or 'clerk deploy status --wait'), check that $url answers, then resume with: $resume"
+The Clerk DNS records are in place. Have Clerk verify the domain and issue its certificates with \
+'bash infra/bootstrap/clerk-instance.sh verify $env_name' (from a machine logged in to Clerk), then resume with: $resume"
 if [[ -n ${GITHUB_ACTIONS:-} ]]; then
   echo "::error title=OIDC issuer not ready::$msg"
 else
