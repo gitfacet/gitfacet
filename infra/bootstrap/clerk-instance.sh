@@ -392,7 +392,7 @@ plan_env() {
 }
 
 publish() {
-  local c g kind name value
+  local c g kind name value policies
   local stress_policy_done=0
   for c in "${changes[@]}"; do
     IFS=: read -r g kind name <<<"$c"
@@ -413,8 +413,11 @@ publish() {
             -F 'deployment_branch_policy[protected_branches]=false' \
             -F 'deployment_branch_policy[custom_branch_policies]=true' \
             --silent || die "could not restrict the GitHub environment stress to main"
-          gh api -X POST "repos/$repo/environments/stress/deployment-branch-policies" \
-            -f name=main -f type=branch --silent || die "could not create the main deployment branch policy for stress"
+          policies=$(gh api "repos/$repo/environments/stress/deployment-branch-policies") || die "could not list the deployment branch policies for stress"
+          if ! jq -e 'any(.branch_policies[]?; .name == "main")' <<<"$policies" >/dev/null; then
+            gh api -X POST "repos/$repo/environments/stress/deployment-branch-policies" \
+              -f name=main -f type=branch --silent || die "could not create the main deployment branch policy for stress"
+          fi
           stress_policy_done=1
           log "  GitHub stress: deployment branch policy restricted to main"
         fi

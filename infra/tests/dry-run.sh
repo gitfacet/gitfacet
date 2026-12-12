@@ -1813,10 +1813,18 @@ def opt(name):
 def save(): json.dump(st, open(p, "w"), indent=1)
 if a[0] == "api":
     path = [x for x in a[1:] if x.startswith("repos/")][0]
-    env = path.rsplit("/", 1)[1]
+    parts = path.split("/")
+    env = parts[parts.index("environments") + 1]
     if "-X" in a and opt("-X") == "PUT":
-        st.setdefault(env, {"variables": {}, "secrets": {}}); save(); sys.exit(0)
+        st.setdefault(env, {"variables": {}, "secrets": {}, "branch_policies": []}); save(); sys.exit(0)
+    if path.endswith("/deployment-branch-policies") and not ("-X" in a):
+        print(json.dumps({"branch_policies": st.get(env, {}).get("branch_policies", [])})); sys.exit(0)
     if "-X" in a and opt("-X") == "POST" and path.endswith("/deployment-branch-policies"):
+        policy = {"name": opt("-f").split("=", 1)[1], "type": a[a.index("-f") + 3].split("=", 1)[1]}
+        policies = st.setdefault(env, {}).setdefault("branch_policies", [])
+        if any(p["name"] == policy["name"] for p in policies):
+            print("gh: deployment branch policy already exists (HTTP 422)", file=sys.stderr); sys.exit(1)
+        policies.append(policy); save()
         sys.exit(0)
     if env not in st:
         print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
@@ -1858,7 +1866,7 @@ ci_seed() { # [extra apps JSON array]
                   publishable_key: "pk_test_ZmxlZXQtbGxhbWEtNTU3Ni5jbGVyay5hY2NvdW50cy5kZXYk", secret_key: "sk_test_MOCKSECRETmyapp"}]}
   ] + $extra)}' >"$pf"
   echo '{}' >"$flags"
-  echo '{"staging": {"variables": {}, "secrets": {}}, "production": {"variables": {}, "secrets": {}}}' >"$ci_state"
+  echo '{"staging": {"variables": {}, "secrets": {}, "branch_policies": []}, "production": {"variables": {}, "secrets": {}, "branch_policies": []}}' >"$ci_state"
   ci_log_reset
 }
 ci_log_reset() { # keeps every fake gh call of the section in $ci_log_all for the final checks
@@ -2634,6 +2642,13 @@ stress_published() {
     ! grep -q loadtest "$ci_log"
 }
 check "clerk-instance.sh apply stress: creates the GitHub environment stress, publishes its keys and OIDC_ISSUER" stress_published
+ci_log_reset
+n=$(ncalls)
+ci apply stress --rewrite-secrets
+check "clerk-instance.sh apply stress --rewrite-secrets: succeeds and rewrites both keys (rc=$ci_rc)" \
+  test "$ci_rc:$(grep -c '^secret set ' "$ci_log")" = 0:2
+check "clerk-instance.sh stress policy POST is sent only once across two applies" \
+  test "$(grep -h -c 'api -X POST repos/gitfacet/gitfacet/environments/stress/deployment-branch-policies' "$ci_log_all" "$ci_log" | awk -F: '{s+=$2} END{print s+0}')" = 1
 clerk_map=1
 check "assert-clerk-config.sh: stress with a development instance's keys and issuer accepted" \
   test "$(clerk_cfg stress "$pk_dev" sk_test_dryrun https://example-dev-1234.clerk.accounts.dev)" = 0
