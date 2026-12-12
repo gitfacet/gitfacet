@@ -40,8 +40,8 @@ pub const READY_WAIT_UNKNOWN: Duration = Duration::from_secs(5);
 /// Longest duration of one refresh: past it, the refresh is cancelled and recorded as failed,
 /// so that a hung network call cannot leave it running forever.
 pub const READY_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
-/// Probes answered at once: `/ready` is public and outside the request limit, so beyond this
-/// a probe gets 503 "not ready" at once instead of waiting.
+/// Probes allowed to wait for the background refresh. Further probes answer from the last known
+/// state without waiting, so a public flood cannot make a healthy instance fail its host check.
 pub const READY_MAX_PROBES: usize = 16;
 
 /// Outcome of one refresh.

@@ -95,7 +95,7 @@ where
                         (axum::http::header::CACHE_CONTROL, "no-store, private"),
                         (axum::http::header::VARY, "Authorization"),
                     ],
-                    "ok\n",
+                    axum::body::Body::empty(),
                 )
             }),
         )

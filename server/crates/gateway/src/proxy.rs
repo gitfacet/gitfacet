@@ -515,10 +515,34 @@ where
     /// run in a single background refresh, which a probe waits for at most
     /// `READY_WAIT` (recent success known) or `READY_WAIT_UNKNOWN` (SEC-15, #81).
     pub(crate) async fn ready(self: &Arc<Self>) -> Response<Body> {
-        let not_ready = |why: &str| text(StatusCode::SERVICE_UNAVAILABLE, why);
-        // Bounded number of probes in progress: beyond it, "not ready" at once.
+        let not_ready = |why: &str| {
+            // The reason is useful to operators, but the public probe body must not disclose
+            // which dependency is unavailable. Keep the response status-only and log a fixed
+            // reason class instead.
+            tracing::warn!(reason = why, "/ready: service unavailable");
+            no_store(
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let ready = || {
+            no_store(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        // Bound concurrent probes. If all slots are occupied, answer from the last known state
+        // rather than letting a public probe flood make a healthy instance fail its host check.
         let Ok(_probe) = self.readiness.probes.try_acquire() else {
-            return not_ready("not ready");
+            let (last, tip, tip_read) = self.ready_state();
+            return match readiness::answer(last.as_ref(), tip, tip_read, Instant::now()) {
+                Ok(()) => ready(),
+                Err(why) => not_ready(why),
+            };
         };
         if !self.gw.josh.is_ready().await {
             return not_ready("not ready");
@@ -554,7 +578,7 @@ where
             }
         };
         match outcome {
-            Ok(()) => text(StatusCode::OK, "ok"),
+            Ok(()) => ready(),
             Err(why) => not_ready(why),
         }
     }
@@ -597,8 +621,8 @@ where
                     outcome: Ok(()),
                 }
             }
-            Err(e) => {
-                tracing::warn!("/ready: tenants unavailable: {e:?}");
+            Err(_e) => {
+                tracing::warn!("/ready: tenants unavailable");
                 return failed("tenants unavailable");
             }
         };
@@ -1909,7 +1933,9 @@ mod tests {
             upload_req(&app, "etienne", HBAD, false).await.0,
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(ready().await, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, body) = call(&app, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.is_empty());
         set_head(&app, H2);
         assert_eq!(ready().await, StatusCode::OK);
         assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
@@ -2193,7 +2219,8 @@ mod tests {
         assert_eq!(head_reads(&app), reads);
     }
 
-    /// At most READY_MAX_PROBES probes in progress: beyond, "not ready" at once.
+    /// At most READY_MAX_PROBES probes wait for a refresh. Further probes use the last known
+    /// state, so a public flood cannot make a healthy instance fail its host check.
     #[tokio::test]
     async fn ready_probes_are_bounded() {
         let (app, _) = gateway(false).await;
@@ -2206,11 +2233,25 @@ mod tests {
             .unwrap();
         let started = Instant::now();
         let (status, body) = call(&app, get("/ready", None)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body, b"not ready\n");
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
         assert!(started.elapsed() < Duration::from_millis(100));
         drop(held);
-        assert_eq!(call(&app, get("/ready", None)).await.0, StatusCode::OK);
+
+        // Without a cached success, saturation still fails fast and remains status-only.
+        let (cold, _) = gateway(false).await;
+        let cold_held = cold
+            .readiness
+            .probes
+            .try_acquire_many(readiness::READY_MAX_PROBES as u32)
+            .unwrap();
+        let (status, body) = call(&cold, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.is_empty());
+        drop(cold_held);
+        let (status, body) = call(&app, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
     }
 
     #[tokio::test]

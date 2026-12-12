@@ -16,7 +16,7 @@
 ## ADDED Requirements
 
 ### Requirement: Public probe endpoints
-The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. At most 16 `/ready` probes SHALL be in progress at once; beyond, a probe MUST get HTTP 503 at once.
+The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. At most 16 `/ready` probes SHALL wait for a refresh at once. Beyond that, a probe MUST be answered from the last known state without waiting; when no fresh successful state exists, it gets HTTP 503 at once.
 
 #### Scenario: probe without credentials
 - **WHEN** the platform calls `/ready` or `/healthz` without credentials
@@ -25,7 +25,7 @@ The host's probes do not send credentials: `/ready` and `/healthz` are therefore
 #### Scenario: probe flood
 - **GIVEN** 16 `/ready` probes in progress
 - **WHEN** another probe arrives
-- **THEN** it gets HTTP 503 at once
+- **THEN** it gets the last known status at once, without waiting for a refresh
 
 ### Requirement: Readiness answered from memory
 With a fixed repository, the checks of `GET /ready` that need the network SHALL run in a single background refresh, started when the last one is older than 5 s, failed, or checked another tip than the one requests see. A probe MUST NOT wait for it more than 0.4 s when a successful tip read less than 60 s old is known, 5 s otherwise. `/ready` MUST answer 503 when the last refresh failed, when no successful tip read is less than 60 s old, or when the rules at the tip seen by requests are invalid.
