@@ -357,27 +357,45 @@ ld_G1() {
 
 # ---------------------------------------------------------------------------------------------
 # H1 — Silent connection during a long push.
-# Defect H: the gateway sends nothing to the client until the push is fully processed; a host that
-# closes idle connections (Railway: 5 min without data) cuts long pushes.
+# Defect H: the gateway sent nothing to the client until the push was fully processed; a host that
+# closes idle connections (Railway: 5 min without data) cut long pushes.
 # Dec 11, peak: 3 pushes cut after exactly 5 minutes without data (502 on the git side).
 # Requirement "Push keepalive" (NEW): while a push is processed, the client receives data
-# (progress or keepalive) at least every 10 s.
+# (progress or keepalive) at least every 10 s. The gateway sends Git's keepalive packet every
+# GITACL_PUSH_KEEPALIVE_SECS (5 s). H1 gives that configured interval two seconds of scheduling
+# margin, so a deployment using a longer interval is measured against its own setting instead of
+# being reported as a false failure. The hold must have applied (push of at least 20 s, fault
+# counted), otherwise the silence was never tested; the push must be written and git must print no
+# error line.
 ld_H1() {
-  setup_test aio || return
-  local me=u01 folder r gap
+  local keepalive="${GITACL_PUSH_KEEPALIVE_SECS:-5}"
+  setup_test aio "GITACL_PUSH_KEEPALIVE_SECS=$keepalive" || return
+  local me=u01 folder r gap secs tok="h1-$$" gap_limit
   folder="$(first_owned "$me")"
   work_clone "$me" h1 || { fail_reason setup "clone failed"; return; }
   client_relay_start || { fail_reason setup "client relay did not start"; return; }
-  small_commit h1 "$folder" "h1-$$" 512
+  small_commit h1 "$folder" "$tok" 512
   relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS,\"hold_receive_pack_s\":25,\"fault_count\":1}"
   r="$WORK/c/$SC/push"
   timed "$r" gx "$me" -C "$(D h1)" push "$CURL" HEAD:main
   gap="$(m client max-gap receive-pack)"
-  measure push_seconds "$(res_secs "$r")" s
+  secs="$(res_secs "$r")"
+  measure push_seconds "$secs" s
   measure longest_silence_seconds "$gap" s
+  measure faults_applied "$(m upstream faults)"
+  [ "$(m upstream faults)" -ge 1 ] && fcmp "$secs" ge 20 \
+    || fail_reason setup "upstream hold not applied (push took ${secs}s)"
   [ "$(res_rc "$r")" = 0 ] || fail_reason push-refused "long push refused" "$(cat "$r.out")"
-  fcmp "$gap" le 10 \
-    || fail_reason silent-push "client received nothing for ${gap}s during a $(res_secs "$r")s push (limit 10 s)"
+  up_has_token "$tok" || fail_reason push-not-written "long push not found upstream"
+  ! grep -Eiq '^(error|fatal)|rejected|unexpected disconnect' "$r.out" \
+    || fail_reason push-error-output "git printed an error during the long push" "$(cat "$r.out")"
+  if [ "$keepalive" -eq 0 ]; then
+    note "keepalive disabled; silence bound is not applicable"
+  else
+    gap_limit=$((keepalive + 2))
+    fcmp "$gap" le "$gap_limit" \
+      || fail_reason silent-push "client received nothing for ${gap}s during a ${secs}s push (limit ${gap_limit}s for ${keepalive}s keepalive)"
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------

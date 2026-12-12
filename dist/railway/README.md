@@ -51,7 +51,7 @@ Fine-tuning (rarely needed): `GITACL_BRANCH` (rules branch, default `main`),
 `JOSH_INTERNAL_PORT` (local josh port, default 18000, must differ from `PORT`),
 `RUST_LOG` (log level, default `info`), limits `GITACL_MAX_PUSH_BYTES`,
 `GITACL_MAX_CONCURRENT_PUSHES`, `GITACL_PUSHES_PER_MINUTE`, `GITACL_GIT_TIMEOUT_SECS`,
-`GITACL_DRAIN_SECS`. Full list in `server/README.md`.
+`GITACL_DRAIN_SECS`, `GITACL_PUSH_KEEPALIVE_SECS` (keepalive during a long push, default 5 s). Full list in `server/README.md`.
 
 Stopping and redeploying: on SIGTERM the gateway stops accepting connections, lets the requests
 in flight finish for at most `GITACL_DRAIN_SECS` (default 30 s), exits, and only then is

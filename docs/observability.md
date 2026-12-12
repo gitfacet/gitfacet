@@ -96,7 +96,7 @@ Root span attributes:
 | Attribute | Values |
 |---|---|
 | `operation` | `advertise`, `upload`, `receive_advertise`, `receive_pack`, `discovery`, `not_found` (see below) |
-| `outcome` | How the request ended. From the status: `ok` (1xx–3xx), `refused` (4xx), `error` (5xx); but a response body that did not reach its end overrides it: `aborted` (body dropped before its end, client gone) or `error` (stream failed). `aborted` also covers a request cancelled before any response (no status attributes then). |
+| `outcome` | How the request ended. From the status: `ok` (1xx–3xx), `refused` (4xx), `error` (5xx); a push whose error is reported in the Git status after keepalive packets keeps the outcome of that error's status (`error` or `refused`) while its status class is `2xx`; a response body that did not reach its end overrides it: `aborted` (body dropped before its end, client gone) or `error` (stream failed). `aborted` also covers a request cancelled before any response (no status attributes then). |
 | `http.status_class` | `1xx` … `5xx` |
 | `http.response.status_code` | integer |
 | `bytes_in` | request body bytes read (integer) |
@@ -144,8 +144,8 @@ Child spans; each has `phase` (same as its name) and `outcome` (`ok`, `refused`,
 | `josh.advertisement` | pinned advertisement read from josh | |
 | `request.body` | reading the client's request body | |
 | `josh.upload` | upload-pack request to josh, until josh's response headers | |
-| `push.receive` | the whole `POST git-receive-pack` handling | |
-| `push.run` | push validation and upstream write | |
+| `push.receive` | the whole `POST git-receive-pack` handling; for a push answered with keepalive packets, until its final status is sent (or `aborted` if the response is dropped first) | |
+| `push.run` | push validation and upstream write (recorded from the processing task when keepalives are sent) | |
 | `push.replay` | replay of the pushed commits onto the full tree | |
 | `response.stream` | sending the response body, from the handler's return to the last byte (or drop) | |
 
