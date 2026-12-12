@@ -1,5 +1,5 @@
 b0f66c69c09b1f771f70bec75427481e97d51346bab2fefaa46ca136b8dba7ec  ./.dockerignore
-67e1e1734b3654708c1f977223e5f651d873a84d9beeb65e15ad309def37fe21  ./DIST_MANIFEST.txt
+e7a0dcb4cf3695338dcb7140e42d826b91023e3fbb926b7790e6738182df63f0  ./DIST_MANIFEST.txt
 ddbe49ef2903810d0d76d17b5b50834dc1894c12f7ea692d4a24a93b9bd75225  ./Dockerfile
 20910037ec284da8bed19b0ed1eff5677854e6a7867b2e398faaa6168d361881  ./README.md
 5b0b6360e9c3fb862c1b6a2865d70a32e0b5c4a1e552da98ad4d8818cc88c440  ./docker-compose.yml
@@ -61,7 +61,7 @@ d5d50d5a1774820bed25a9eb9f2cd808d1c783319e910ea410ab35bdd2a78dc8  ./server/crate
 bd1ce13da93af27794656d6e2baeef6345536f009639252d01e347ceaeb0aeb6  ./server/crates/gateway/src/proxy.rs
 7d7e7314f7fe84a9c36998e37b375dc26d1fa459e54ee5ee4ddf1a172e64b4a6  ./server/crates/gateway/src/push.rs
 87d608252ad7a9bdc1ee208dd996616bcfd4fba05de52cfddfc50b959d1019cf  ./server/crates/gateway/src/static_josh.rs
-d84935f7b1ecc16aa45019103cc7dfb0f59e8e6d344069c3fddd02972e931b4d  ./server/crates/gateway/src/telemetry.rs
+1c4be54f773da2d8727b4afd6ed6c803612f0f77b7db82644c15c40e539e0a9a  ./server/crates/gateway/src/telemetry.rs
 243f1d4c069e31bbd36ec85701fdd267e7652eab7bebe5e527def1bb979f7f0e  ./server/crates/saas/Cargo.toml
 71140c8be500d6b9de95448fc9c7457b25ae8f6ced36e1bda35826f895aa9880  ./server/crates/saas/src/main.rs
 3dd9a8c77409bfdaadb0b75b3c8aaac940c89e3398b139327d7f0bba2e6edd9d  ./server/modules/identity-dev/Cargo.toml
