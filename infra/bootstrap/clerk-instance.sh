@@ -393,6 +393,7 @@ plan_env() {
 
 publish() {
   local c g kind name value
+  local stress_policy_done=0
   for c in "${changes[@]}"; do
     IFS=: read -r g kind name <<<"$c"
     case $kind in
@@ -407,6 +408,16 @@ publish() {
         log "  GitHub $g: variable $name set"
         ;;
       secret)
+        if [[ $g == stress && $stress_policy_done == 0 ]]; then
+          gh api -X PUT "repos/$repo/environments/stress" \
+            -F 'deployment_branch_policy[protected_branches]=false' \
+            -F 'deployment_branch_policy[custom_branch_policies]=true' \
+            --silent || die "could not restrict the GitHub environment stress to main"
+          gh api -X POST "repos/$repo/environments/stress/deployment-branch-policies" \
+            -f name=main -f type=branch --silent || die "could not create the main deployment branch policy for stress"
+          stress_policy_done=1
+          log "  GitHub stress: deployment branch policy restricted to main"
+        fi
         value=$inst_sk
         [[ $name == CLERK_SECRET_KEY ]] || value=$inst_pk
         printf '%s' "$value" | gh secret set "$name" --env "$g" -R "$repo" >/dev/null || die "could not set the secret $name of $g"

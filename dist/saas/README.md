@@ -81,7 +81,7 @@ message naming the variable, never printing any secret.
 | `JOSH_POOL_MAX_WORKERS` | 4 | maximum concurrent `josh-proxy` processes (1 to 64) |
 | `JOSH_POOL_CACHE_DIR` | `/cache/josh` | one subdirectory per workspace |
 | `JOSH_POOL_IDLE_SECS` | 600 | idle time before stopping a `josh-proxy` (directory remains) |
-| `JOSH_POOL_BASE_PORT` | 18000 | start of the 64-port local range for `josh-proxy`; keep the range below 32768: above, Linux uses ports for outgoing connections and the readiness probe can connect to itself |
+| `JOSH_POOL_BASE_PORT` | 18000 | recommended start of the 64-port local range for `josh-proxy`; keeping it below 32768 avoids overlap with Linux's usual ephemeral range and self-connects in the readiness probe. The ephemeral range is an operating-system setting. |
 | `JOSH_POOL_DISK_HIGH_PCT`, `_LOW_PCT`, `_CRITICAL_PCT` | 80, 60, 95 | evict oldest caches between high and low thresholds; above critical, refuse new workspaces |
 | `JOSH_POOL_SPAWN_TIMEOUT_SECS`, `_ACQUIRE_TIMEOUT_SECS`, `_STOP_GRACE_SECS` | 30, 20, 10 | spawn, slot-wait, and shutdown timeouts |
 | `JOSH_REMOTE` | `https://github.com` | upstream for `josh-proxy` |

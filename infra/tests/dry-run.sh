@@ -1816,6 +1816,8 @@ if a[0] == "api":
     env = path.rsplit("/", 1)[1]
     if "-X" in a and opt("-X") == "PUT":
         st.setdefault(env, {"variables": {}, "secrets": {}}); save(); sys.exit(0)
+    if "-X" in a and opt("-X") == "POST" and path.endswith("/deployment-branch-policies"):
+        sys.exit(0)
     if env not in st:
         print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
     print(env); sys.exit(0)
@@ -2628,6 +2630,7 @@ stress_published() {
   jq -e '.stress | .secrets.CLERK_SECRET_KEY.kind == "sk_test_" and .secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY != null
     and (.variables.OIDC_ISSUER | test("^https://[a-z0-9-]+\\.clerk\\.accounts\\.dev$"))' "$ci_state" >/dev/null &&
     grep -qx 'api -X PUT repos/gitfacet/gitfacet/environments/stress --silent' "$ci_log" &&
+    awk '/api -X PUT repos\/gitfacet\/gitfacet\/environments\/stress --silent/{p=NR} /secret set CLERK_SECRET_KEY/{s=NR} END{exit !(p && s && p < s)}' "$ci_log" &&
     ! grep -q loadtest "$ci_log"
 }
 check "clerk-instance.sh apply stress: creates the GitHub environment stress, publishes its keys and OIDC_ISSUER" stress_published
