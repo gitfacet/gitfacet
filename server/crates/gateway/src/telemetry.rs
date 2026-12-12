@@ -686,19 +686,70 @@ fn check_endpoint(endpoint: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Installs `subscriber` as the current thread's default, for tests that capture log lines.
-///
-/// `tracing` caches, per log statement, whether any subscriber listens. While a single
-/// subscriber is alive it asks only the calling thread's default, so a statement first reached
-/// on another test's thread (no subscriber there) stays cached as disabled, and the capturing
-/// test sees nothing. A second, permanent subscriber makes the cache consult every live one.
 #[cfg(test)]
-pub(crate) fn capture_logs(
-    subscriber: impl tracing::Subscriber + Send + Sync + 'static,
-) -> tracing::subscriber::DefaultGuard {
-    static KEEPER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    KEEPER.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::Registry::default()));
-    tracing::subscriber::set_default(subscriber)
+pub(crate) use log_capture::{capture_logs, CaptureGuard};
+
+/// Log capture for tests, through one global subscriber.
+///
+/// A per-test scoped subscriber (`set_default`) loses events under parallel tests: `tracing`
+/// caches each callsite's interest and the global max level, and while only one dispatcher is
+/// registered it recomputes them from whichever thread does the rebuild, so a thread without a
+/// subscriber can switch the test's events off. One global subscriber, installed once and never
+/// dropped, keeps them enabled everywhere and hands each event to the current thread's capture.
+#[cfg(test)]
+mod log_capture {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The capture installed on this thread, if any.
+        static CAPTURE: RefCell<Option<tracing::Dispatch>> = const { RefCell::new(None) };
+    }
+
+    /// Global subscriber layer that hands each event to the current thread's capture.
+    struct ToCurrentThread;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ToCurrentThread {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            CAPTURE.with(|c| {
+                if let Some(capture) = c.borrow().as_ref() {
+                    if capture.enabled(event.metadata()) {
+                        capture.event(event);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Restores the current thread's previous capture (usually none) when dropped.
+    pub(crate) struct CaptureGuard(Option<tracing::Dispatch>);
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CAPTURE.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+
+    /// Sends the current thread's `tracing` events to `subscriber` until the guard is dropped,
+    /// for tests that capture log lines.
+    pub(crate) fn capture_logs(
+        subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+    ) -> CaptureGuard {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::layer::SubscriberExt::with(
+                tracing_subscriber::Registry::default(),
+                ToCurrentThread,
+            ))
+            .expect("no other global tracing subscriber in the gateway's unit tests")
+        });
+        let previous = CAPTURE.with(|c| c.borrow_mut().replace(tracing::Dispatch::new(subscriber)));
+        CaptureGuard(previous)
+    }
 }
 
 /// Exporter to `endpoint` with every span exported and no compression (tests and examples).
@@ -1504,6 +1555,12 @@ mod tests {
             event: &tracing::Event<'_>,
             _: tracing_subscriber::layer::Context<'_, S>,
         ) {
+            self.record(event);
+        }
+    }
+
+    impl Logs {
+        fn record(&self, event: &tracing::Event<'_>) {
             struct V(String);
             impl tracing::field::Visit for V {
                 fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
@@ -1514,10 +1571,8 @@ mod tests {
             event.record(&mut v);
             self.0.lock().unwrap().push(v.0);
         }
-    }
 
-    impl Logs {
-        fn install(&self) -> tracing::subscriber::DefaultGuard {
+        fn install(&self) -> CaptureGuard {
             capture_logs(tracing_subscriber::layer::SubscriberExt::with(
                 tracing_subscriber::Registry::default(),
                 self.clone(),

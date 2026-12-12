@@ -7,7 +7,7 @@
 Until now, a person's name in the rules came from their email: `etienne@acme.test` became `etienne`. The email is not a safe identity key:
 
 - it changes (change of name, of domain) and an abandoned address can be reassigned to someone else, who would then inherit the permissions;
-- without `ORG_DOMAIN`, `etienne@acme.test` and `etienne@gmail.com` give the same name.
+- without `ORG_DOMAIN`, `etienne@acme.test` and `etienne@example.test` give the same name.
 
 OpenID Connect, on the contrary, guarantees a `sub` claim in every identity token: unique at the issuer and never reassigned. The real key is the (`iss`, `sub`) pair: the same account has another `sub` at another issuer (Clerk development or production instance, Google…). Some providers even return a different `sub` per OAuth client ("pairwise identifiers"); Clerk and Google do not.
 

@@ -62,9 +62,14 @@ impl Drop for Fixture {
 }
 
 /// Block of free ports (first free port found on the system, plus the following ones).
+///
+/// The block stays below 32768, where Linux's ephemeral port range starts: inside that range, the
+/// pool's readiness probe (`connect` to the worker port) can pick the destination port as its own
+/// source port and connect to itself before the fake `josh-proxy` listens, so a lease would return
+/// before the process has started.
 fn free_base(n: u16) -> u16 {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let start = 20_000 + (std::process::id() as usize * 37) % 15_000;
+    let start = 20_000 + (std::process::id() as usize * 37) % 10_000;
     for _ in 0..200 {
         let base = (start + NEXT.fetch_add(8, Ordering::SeqCst)) as u16;
         if (0..n).all(|i| port_free(base + i)) {

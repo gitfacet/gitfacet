@@ -14,7 +14,8 @@
 #   makes the staging apply create the E2E test tenants in Clerk (TF_VAR_e2e_tenants_enabled);
 #   STAGING_E2E_TENANTS_ENABLED == "true" creates them alone, before the E2E is switched on.
 # - PROD_INFRA_ENABLED == "true": production may be built, published and deployed, and only
-#   after e2e-staging SUCCEEDED in the same run (a skipped E2E never counts). infra-ci.yml reads
+#   after smoke-staging SUCCEEDED in the same run and e2e-staging either SUCCEEDED or was skipped
+#   because STAGING_E2E_ENABLED != "true" (a failed or cancelled E2E blocks it). infra-ci.yml reads
 #   the same variable to allow the prod plan. deploy-production also refuses a commit that is no
 #   longer the head of main, dist release commits aside (re-run of an old run), and images that
 #   staging no longer runs (re-run of failed jobs after rollback-staging). Before building or
@@ -504,9 +505,11 @@ jobs:
             -var "gateway_image=$GW" -var "web_image=$WEB"
           echo "::warning::Staging rolled back to $GW and $WEB"
 
-  # Builds, publishes and deploys production. Runs only when BOTH the two-tenant E2E succeeded in
-  # this run (skipped does not count) AND repository variable PROD_INFRA_ENABLED is "true".
-  # A manual dispatch with target = production therefore deploys nothing: it has no E2E.
+  # Builds, publishes and deploys production. Runs only when repository variable
+  # PROD_INFRA_ENABLED is "true", smoke-staging succeeded in this run, and the two-tenant E2E
+  # either succeeded or was skipped because STAGING_E2E_ENABLED is not "true" (its prerequisites,
+  # infra/README.md section 7, are not met yet). A failed or cancelled E2E blocks production.
+  # Only a run triggered by ci on main deploys production: a manual dispatch deploys nothing.
   # Its first step stops the job when the commit is no longer the head of main, apart from the
   # dist release commits cd-dist.yml pushes (a re-run of an old run, possible for 30 days, would
   # otherwise ship an older commit). Before anything is built, it also stops when staging no
@@ -514,11 +517,13 @@ jobs:
   # No human approval: the GitHub "production" environment has no protection rule (required
   # reviewers are not available for a private repository on the current plan).
   deploy-production:
-    needs: [gate, deploy-staging, e2e-staging]
+    needs: [gate, deploy-staging, smoke-staging, e2e-staging]
     if: >-
       !cancelled() && needs.gate.outputs.enabled == 'true' &&
       github.event_name == 'workflow_run' &&
-      needs.e2e-staging.result == 'success' &&
+      needs.smoke-staging.result == 'success' &&
+      (needs.e2e-staging.result == 'success' ||
+      (needs.e2e-staging.result == 'skipped' && vars.STAGING_E2E_ENABLED != 'true')) &&
       vars.PROD_INFRA_ENABLED == 'true'
     runs-on: ubuntu-latest
     # Same waits as deploy-staging (about 100 minutes at worst), plus the production web image
@@ -697,11 +702,46 @@ jobs:
           persist-credentials: false
       - name: Gateway smoke check (read-only)
         run: bash tests/e2e/smoke-deployed.sh https://git.gitfacet.com https://clerk.gitfacet.com
-      - name: Web app smoke check
+      # The apex gitfacet.com only serves production once envs/apex-bridge points it at Railway
+      # (apex_mode = railway); before that it is still the former Pages site. Reading the position
+      # must never fail this job: rollback-production runs when it fails, and a rollback must
+      # follow a proven breakage, not an unreadable state. So the three steps below continue on
+      # error, and an unknown position makes the web check a warning only
+      # (infra/scripts/verify-production-web.sh).
+      - name: Tool versions
+        id: apex_tofu
+        continue-on-error: true
+        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        continue-on-error: true
+        with:
+          tofu_version: ${{ steps.apex_tofu.outputs.opentofu }}
+          tofu_wrapper: false
+      - name: Apex position (apex-bridge and prod states, read-only)
+        id: apex
+        continue-on-error: true
+        env:
+          RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
         run: |
           set -euo pipefail
-          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 https://gitfacet.com/sign-in)
-          [[ "$code" == 200 ]] || { echo "::error::https://gitfacet.com/sign-in: HTTP $code"; exit 1; }
+          for attempt in 1 2 3; do
+            if bash infra/bootstrap/create-tfstate-db.sh --print-only &&
+              PG_CONN_STR=$(sed -n 's/^PG_CONN_STR=//p' "$GITHUB_ENV" | tail -n 1) &&
+              PG_CONN_STR=$PG_CONN_STR bash infra/scripts/apex-position.sh; then
+              exit 0
+            fi
+            echo "::warning::apex position not read (attempt $attempt of 3)"
+            sleep $((attempt * 10))
+          done
+          exit 1
+      - name: Web app smoke check
+        env:
+          # Empty when the position could not be read: the check then only warns.
+          APEX_MODE: ${{ steps.apex.outcome == 'success' && steps.apex.outputs.apex_mode || '' }}
+          RAILWAY_TARGET: ${{ steps.apex.outputs.railway_target }}
+          VERIFICATION_NAME: ${{ steps.apex.outputs.verification_name }}
+          VERIFICATION_VALUE: ${{ steps.apex.outputs.verification_value }}
+        run: bash infra/scripts/verify-production-web.sh
 
   rollback-production:
     needs: [gate, deploy-production, verify-production]
