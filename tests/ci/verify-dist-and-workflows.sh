@@ -328,10 +328,14 @@ assert "/usr/bin/gzip -c \"$REVIEW_SOURCE/review.py\"" in stage_run
 assert "/usr/bin/gzip -c \"$REVIEW_SOURCE/review-agent.md\"" in stage_run
 assert "/usr/bin/base64 -w0" in stage_run
 assert stage_step.get("if") == "github.event_name == 'pull_request'"
+assert start_step.get("id") == "ai-review-start"
 start_run = str(start_step.get("run") or "")
 assert "/usr/bin/base64 --decode" in start_run and "/usr/bin/gzip --decompress" in start_run
 assert "/usr/bin/python3 -I \"$REVIEW_SOURCE/review.py\" start --work \"$REVIEW_WORK\" --prompt \"$REVIEW_SOURCE/review-agent.md\"" in start_run
 assert "write_start_error" in start_run
+assert "/usr/bin/openssl genrsa 2048" in start_run
+assert "review_result_public_key" in start_run
+assert 'REVIEW_RESULT_PRIVATE_KEY="$review_private_key_b64"' in start_run
 assert "start_failed=0" in start_run and 'if [ "$start_failed" -ne 0 ]; then' in start_run
 assert "exit 0" in start_run
 assert start_step.get("if") == "github.event_name == 'pull_request'", start_step.get("if")
@@ -346,13 +350,14 @@ assert "git show" not in publish_run and "git cat-file" not in publish_run, (
 assert "REVIEW_SOURCE" not in publish_run, "ai-review: publish must not use the staged source path"
 assert "/usr/bin/env -i" in publish_run
 assert "/usr/bin/setsid /usr/bin/env -i" in publish_run
+assert 'REVIEW_RESULT_PUBLIC_KEY="$REVIEW_RESULT_PUBLIC_KEY"' in publish_run
 assert "[ -x /usr/bin/setsid ]" in publish_run
 assert "report_source_error" in publish_run
 assert "could not decode the trusted reviewer captured before CI tasks" in publish_run
-assert "could not decode the trusted review prompt captured before CI tasks" in publish_run
 assert "REVIEW_SOURCE" not in (publish_step.get("env") or {})
+assert "trusted_prompt" not in publish_run and "TRUSTED_REVIEW_AGENT_GZIP_B64" not in publish_run
 assert set((publish_step.get("env") or {})) == {
-    "GH_TOKEN", "REVIEW_WORK", "TRUSTED_REVIEW_GZIP_B64", "TRUSTED_REVIEW_AGENT_GZIP_B64", "PATH",
+    "GH_TOKEN", "REVIEW_WORK", "TRUSTED_REVIEW_GZIP_B64", "REVIEW_RESULT_PUBLIC_KEY", "PATH",
     "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_PAGER", "GITHUB_EVENT_PATH", "BASH_ENV", "ENV",
     "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"
 }, publish_step.get("env")
@@ -364,6 +369,9 @@ assert (publish_step.get("env") or {}).get("LD_LIBRARY_PATH") == ""
 assert (publish_step.get("env") or {}).get("PYTHONPATH") == ""
 assert (publish_step.get("env") or {}).get("PYTHONHOME") == ""
 assert (publish_step.get("env") or {}).get("PYTHONSTARTUP") == "/dev/null"
+assert (publish_step.get("env") or {}).get("REVIEW_RESULT_PUBLIC_KEY") == (
+    "${{ steps.ai-review-start.outputs.review_result_public_key }}"
+)
 publish_if = " ".join(str(publish_step.get("if") or "").split())
 assert "!cancelled()" in publish_if and "github.event_name == 'pull_request'" in publish_if, publish_if
 assert stage_step.get("env", {}).get("REVIEW_BASE_SHA") == "${{ github.event.pull_request.base.sha }}"
@@ -374,13 +382,12 @@ assert start_step.get("env", {}).get("TRUSTED_REVIEW_GZIP_B64") == (
 assert start_step.get("env", {}).get("TRUSTED_REVIEW_AGENT_GZIP_B64") == (
     "${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}"
 )
+assert "REVIEW_RESULT_PRIVATE_KEY" not in (start_step.get("env") or {})
 assert start_step.get("env", {}).get("REVIEW_WORK") == "${{ runner.temp }}/ai-review"
 assert publish_step.get("env", {}).get("TRUSTED_REVIEW_GZIP_B64") == (
     "${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}"
 )
-assert publish_step.get("env", {}).get("TRUSTED_REVIEW_AGENT_GZIP_B64") == (
-    "${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}"
-)
+assert "TRUSTED_REVIEW_AGENT_GZIP_B64" not in (publish_step.get("env") or {})
 assert publish_step.get("env", {}).get("REVIEW_WORK") == "${{ runner.temp }}/ai-review"
 
 # A corrupt runner output must become reviewer state and leave the step successful, so the task
@@ -403,6 +410,7 @@ start_env = {
     "TRUSTED_REVIEW_GZIP_B64": "not-base64",
     "TRUSTED_REVIEW_AGENT_GZIP_B64": "not-base64",
     "GITHUB_EVENT_PATH": str(event),
+    "GITHUB_OUTPUT": str(start_probe / "output"),
     "OPENROUTER_API_KEY": "test-only",
 }
 probe = subprocess.run(["bash", "-c", start_run], env=start_env, capture_output=True, text=True)
@@ -417,6 +425,10 @@ assert "REVIEW_BOOTSTRAP" in review_source_text and "TRUSTED_SOURCE_ENV" in revi
 assert "str(Path(__file__).resolve()), MATCH_COMMAND" not in review_source_text
 assert 'str(Path(__file__).resolve()), "review"' not in review_source_text
 assert "TRUSTED_PROMPT_ENV" in review_source_text and "decode_snapshot(prompt_snapshot" in review_source_text
+assert "RESULT_PRIVATE_ENV" in review_source_text and "RESULT_PUBLIC_ENV" in review_source_text
+assert "_openssl_sign" in review_source_text and "_openssl_verify" in review_source_text
+assert '"-keyform", "DER"' in review_source_text, "ai-review: RSA verification must parse the captured DER public key"
+assert "result.sig" in review_source_text
 
 # The runner output is well below GitHub's 1 MiB per-job output budget. Keep this assertion close
 # to the workflow contract so a future reviewer growth cannot silently truncate the snapshot.

@@ -47,9 +47,14 @@ reviewer take effect after they are merged and are then reviewed by the previous
    back to the model with the error and the valid line ranges, twice at most. There is no limit on
    the number of findings or on text length.
 3. **Publish (last step).** After the pull-request tasks have finished, the workflow reads the
-   trusted reviewer and prompt captured by the runner before the pull-request tasks ran and pipes
-   the reviewer directly to an isolated system Python interpreter. It never consults the task-writable
-   Git object store or rewrites the file used by the still-running model loop. It uses absolute system
+   trusted reviewer captured by the runner before the pull-request tasks ran and pipes the reviewer
+   directly to an isolated system Python interpreter. The model result is accompanied by an
+   asymmetric signature made with a private key generated in the start step. The private key reaches
+   the model only on its standard input. Publish receives only the public key through a step output,
+   never through a task environment.
+   Publish verifies that signature before using `result.json`, so a task rewrite becomes an incomplete
+   review. It never consults the task-writable Git object store or rewrites the file used by the
+   still-running model loop. It uses absolute system
    binaries, a fixed system `PATH`, startup files disabled and a minimal publish environment, so
    task changes to `GITHUB_PATH`, `BASH_ENV` or dynamic-library preload variables cannot choose the
    decoders or interpreter. If source decoding fails, the step writes an explicit incomplete-review

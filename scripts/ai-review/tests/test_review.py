@@ -290,6 +290,26 @@ class TextSafetyTests(unittest.TestCase):
         self.assertEqual(child.wait(timeout=10), 0)
         result = review.read_json(work / "result.json")
         self.assertEqual(result["cause"], "no OpenRouter key reached the review process")
+        signed_work = Path(marker_dir.name) / "signed"
+        signed_work.mkdir()
+        signed_result = {"status": "complete", "verdict": "no_blockers"}
+        private_key = subprocess.check_output(["/usr/bin/openssl", "genrsa", "2048"], stderr=subprocess.DEVNULL)
+        signing_key = base64.b64encode(private_key).decode("ascii")
+        public_key = subprocess.check_output(
+            ["/usr/bin/openssl", "rsa", "-pubout", "-outform", "DER"], input=private_key,
+            stderr=subprocess.DEVNULL,
+        )
+        public_key_b64 = base64.b64encode(public_key).decode("ascii")
+        review.write_json(signed_work / "result.json", signed_result)
+        review.write_result_signature(signed_work / "result.json", signed_result, signing_key)
+        signed_state = {"deadline": time.time() + 10, "pid": 0, "model": "m"}
+        with mock.patch.dict(os.environ, {review.RESULT_PUBLIC_ENV: public_key_b64}):
+            self.assertEqual(review.wait_for_result(signed_work, signed_state), signed_result)
+            signed_result["verdict"] = "needs_attention"
+            review.write_json(signed_work / "result.json", signed_result)
+            invalid = review.wait_for_result(signed_work, signed_state)
+        self.assertEqual(invalid["status"], "incomplete")
+        self.assertEqual(invalid["cause"], "the reviewer result signature is invalid")
 
 
 class PublicationFormatTests(unittest.TestCase):

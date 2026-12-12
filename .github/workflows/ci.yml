@@ -123,6 +123,7 @@ jobs:
       # standard input and a cleaned environment. Never fails. Its result is published by the last
       # step of this job.
       - name: ai-review — start in the background
+        id: ai-review-start
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -165,22 +166,41 @@ jobs:
           PY
           }
           start_failed=0
+          review_private_key_b64=""
+          review_public_key_b64=""
+          if ! review_private_key_b64=$(
+            /usr/bin/openssl genrsa 2048 2>/dev/null | /usr/bin/base64 -w0
+          ); then
+            write_start_error "could not generate the reviewer result signing key"
+            start_failed=1
+          elif ! review_public_key_b64=$(
+            /usr/bin/printf '%s' "$review_private_key_b64" |
+              /usr/bin/base64 --decode |
+              /usr/bin/openssl rsa -pubout -outform DER 2>/dev/null |
+              /usr/bin/base64 -w0
+          ); then
+            write_start_error "could not derive the reviewer result verification key"
+            start_failed=1
+          else
+            printf 'review_result_public_key=%s\n' "$review_public_key_b64" >>"$GITHUB_OUTPUT"
+          fi
           # Decode the runner-retained outputs immediately before starting the trusted process.
           # The process is fully exec'd before this step returns and pull-request tasks begin.
-          if ! /usr/bin/printf '%s' "$TRUSTED_REVIEW_GZIP_B64" |
+          if [ "$start_failed" -eq 0 ] && ! /usr/bin/printf '%s' "$TRUSTED_REVIEW_GZIP_B64" |
             /usr/bin/base64 --decode |
             /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review.py"; then
             write_start_error "could not decode the trusted reviewer captured before CI tasks"
             start_failed=1
-          elif ! /usr/bin/printf '%s' "$TRUSTED_REVIEW_AGENT_GZIP_B64" |
+          elif [ "$start_failed" -eq 0 ] && ! /usr/bin/printf '%s' "$TRUSTED_REVIEW_AGENT_GZIP_B64" |
             /usr/bin/base64 --decode |
             /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review-agent.md"; then
             write_start_error "could not decode the trusted review prompt captured before CI tasks"
             start_failed=1
-          elif ! chmod 755 "$REVIEW_SOURCE/review.py"; then
+          elif [ "$start_failed" -eq 0 ] && ! chmod 755 "$REVIEW_SOURCE/review.py"; then
             write_start_error "could not prepare the trusted reviewer before CI tasks"
             start_failed=1
-          elif ! /usr/bin/python3 -I "$REVIEW_SOURCE/review.py" start --work "$REVIEW_WORK" --prompt "$REVIEW_SOURCE/review-agent.md"; then
+          elif [ "$start_failed" -eq 0 ] && ! REVIEW_RESULT_PRIVATE_KEY="$review_private_key_b64" \
+            /usr/bin/python3 -I "$REVIEW_SOURCE/review.py" start --work "$REVIEW_WORK" --prompt "$REVIEW_SOURCE/review-agent.md"; then
             write_start_error "the trusted reviewer could not start before CI tasks"
             start_failed=1
           fi
@@ -459,7 +479,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REVIEW_WORK: ${{ runner.temp }}/ai-review
           TRUSTED_REVIEW_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}
-          TRUSTED_REVIEW_AGENT_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}
+          REVIEW_RESULT_PUBLIC_KEY: ${{ steps.ai-review-start.outputs.review_result_public_key }}
           # Tasks can append to GITHUB_PATH. Keep publish on system binaries and do not reuse a
           # file that the still-running model process may execute for regex searches.
           PATH: /usr/bin:/bin
@@ -503,15 +523,7 @@ jobs:
           ); then
             report_source_error "could not decode the trusted reviewer captured before CI tasks"
           fi
-          if ! trusted_prompt=$(
-            /usr/bin/printf '%s' "$TRUSTED_REVIEW_AGENT_GZIP_B64" |
-              /usr/bin/base64 --decode |
-              /usr/bin/gzip --decompress
-          ); then
-            report_source_error "could not decode the trusted review prompt captured before CI tasks"
-          fi
           [ -n "$trusted_review" ] || report_source_error "captured reviewer source is empty"
-          [ -n "$trusted_prompt" ] || report_source_error "captured review prompt is empty"
           printf '%s\n' "$trusted_review" | /usr/bin/setsid /usr/bin/env -i \
             PATH=/usr/bin:/bin LANG="${LANG:-C.UTF-8}" \
             GH_TOKEN="$GH_TOKEN" \
@@ -519,4 +531,5 @@ jobs:
             GITHUB_GRAPHQL_URL=https://api.github.com/graphql \
             GITHUB_EVENT_PATH="$GITHUB_EVENT_PATH" \
             GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" \
+            REVIEW_RESULT_PUBLIC_KEY="$REVIEW_RESULT_PUBLIC_KEY" \
             /usr/bin/python3 -I - publish --work "$REVIEW_WORK"

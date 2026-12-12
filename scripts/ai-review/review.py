@@ -39,6 +39,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import urllib.error
@@ -69,6 +70,8 @@ NOT_TESTS = "This failure comes from the AI reviewer, not from the tests."
 # can execute the same decoded module without reopening the staged path.
 TRUSTED_SOURCE_ENV = "TRUSTED_REVIEW_GZIP_B64"
 TRUSTED_PROMPT_ENV = "TRUSTED_REVIEW_AGENT_GZIP_B64"
+RESULT_PRIVATE_ENV = "REVIEW_RESULT_PRIVATE_KEY"
+RESULT_PUBLIC_ENV = "REVIEW_RESULT_PUBLIC_KEY"
 CHILD_ENV_ALLOW = (
     "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", TRUSTED_SOURCE_ENV,
 )
@@ -1312,6 +1315,60 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def canonical_json(data: Any) -> bytes:
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _openssl_sign(data: bytes, private_key_b64: str) -> str:
+    try:
+        private_key = base64.b64decode(private_key_b64, validate=True)
+    except (ValueError, UnicodeError):
+        raise ReviewFailure("the reviewer signing key is invalid") from None
+    with tempfile.TemporaryFile() as key_file:
+        key_file.write(private_key)
+        key_file.flush()
+        key_file.seek(0)
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{key_file.fileno()}"],
+                input=data, capture_output=True, pass_fds=(key_file.fileno(),), timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ReviewFailure("the reviewer result could not be signed") from None
+    if proc.returncode != 0:
+        raise ReviewFailure("the reviewer result could not be signed")
+    return base64.b64encode(proc.stdout).decode("ascii")
+
+
+def write_result_signature(path: Path, result: Any, private_key_b64: str) -> None:
+    path.with_name("result.sig").write_text(
+        _openssl_sign(canonical_json(result), private_key_b64) + "\n", encoding="ascii"
+    )
+
+
+def _openssl_verify(data: bytes, signature_b64: str, public_key_b64: str) -> bool:
+    try:
+        public_key = base64.b64decode(public_key_b64, validate=True)
+        signature = base64.b64decode(signature_b64, validate=True)
+    except (ValueError, UnicodeError):
+        return False
+    with tempfile.NamedTemporaryFile() as public_file, tempfile.NamedTemporaryFile() as signature_file:
+        public_file.write(public_key)
+        public_file.flush()
+        signature_file.write(signature)
+        signature_file.flush()
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/openssl", "dgst", "-sha256", "-verify", public_file.name,
+                 "-keyform", "DER",
+                 "-signature", signature_file.name],
+                input=data, capture_output=True, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return proc.returncode == 0
+
+
 def _git(repo: Path, *args: str, input: bytes | None = None) -> bytes:
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -1698,6 +1755,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     agent: ReviewAgent | None = None
     try:
         key = sys.stdin.readline().strip()
+        result_private_key = sys.stdin.readline().strip()
         state = read_json(work / "state.json")
         result["model"] = state.get("model")
         if not key:
@@ -1764,6 +1822,8 @@ def cmd_review(args: argparse.Namespace) -> int:
         result["seconds"] = round(time.time() - started, 1)
         try:
             write_json(work / "result.json", result)
+            if result_private_key:
+                write_result_signature(work / "result.json", result, result_private_key)
         except OSError as exc:
             print(f"cannot write result.json: {exc}", file=sys.stderr)
     print(f"review finished: {result.get('status')} in {result['seconds']} s", flush=True)
@@ -1793,7 +1853,7 @@ def decode_snapshot(value: str, label: str) -> str:
         raise ReviewFailure(f"the trusted {label} snapshot could not be decoded") from None
 
 
-def spawn_review(work: Path, state: dict[str, Any], key: str) -> subprocess.Popen:
+def spawn_review(work: Path, state: dict[str, Any], key: str, result_private_key: str = "") -> subprocess.Popen:
     """Start the model loop in its own session, with a cleaned environment and the key on stdin."""
 
     launched = time.time()
@@ -1811,6 +1871,7 @@ def spawn_review(work: Path, state: dict[str, Any], key: str) -> subprocess.Pope
         )
     assert proc.stdin is not None
     proc.stdin.write((key + "\n").encode("utf-8"))
+    proc.stdin.write((result_private_key + "\n").encode("utf-8"))
     proc.stdin.close()
     state["pid"] = proc.pid
     write_json(work / "state.json", state)
@@ -1825,6 +1886,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     try:
         key = os.environ.pop("OPENROUTER_API_KEY", "").strip()
+        result_private_key = os.environ.pop(RESULT_PRIVATE_ENV, "").strip()
         work = Path(args.work)
         work.mkdir(parents=True, exist_ok=True)
         for stale in ("result.json", "state.json", "review.log"):
@@ -1832,7 +1894,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         state = prepare(args, has_key=bool(key))
         if state["status"] == "ready":
             try:
-                _CHILDREN.append(spawn_review(work, state, key))
+                _CHILDREN.append(spawn_review(work, state, key, result_private_key))
             except Exception as exc:  # noqa: BLE001
                 state = {**state, "status": "error", "message": f"could not start the review process ({type(exc).__name__})"}
         write_json(work / "state.json", state)
@@ -1857,20 +1919,42 @@ def _process_alive(pid: Any) -> bool:
 
 
 def wait_for_result(work: Path, state: dict[str, Any], sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
-    """Wait for result.json, never beyond the review deadline; then stop the loop if it still runs."""
+    """Wait for a signed result.json, never beyond the deadline; then stop the loop if needed."""
 
     path = work / "result.json"
+    signature_path = work / "result.sig"
+    signing = RESULT_PUBLIC_ENV in os.environ
     deadline = float(state.get("deadline") or 0)
     pid = state.get("pid")
     gone_since: float | None = None
-    while not path.exists() and time.time() < deadline:
+    def ready() -> bool:
+        return path.exists() and (not signing or signature_path.exists())
+
+    while not ready() and time.time() < deadline:
         if not _process_alive(pid):
             gone_since = gone_since or time.time()
             if time.time() - gone_since > 3:
                 break
         sleep(1)
     if path.exists():
-        return read_json(path)
+        try:
+            result = read_json(path)
+        except (OSError, ValueError):
+            return {"status": "incomplete", "model": state.get("model"),
+                    "cause": "the reviewer result was not valid JSON"}
+        if not signing:
+            return result
+        if not signature_path.exists():
+            return {"status": "incomplete", "model": state.get("model"),
+                    "cause": "the reviewer result signature is missing"}
+        try:
+            actual = signature_path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            actual = ""
+        if not _openssl_verify(canonical_json(result), actual, os.environ.get(RESULT_PUBLIC_ENV, "")):
+            return {"status": "incomplete", "model": state.get("model"),
+                    "cause": "the reviewer result signature is invalid"}
+        return result
     if _process_alive(pid):
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
