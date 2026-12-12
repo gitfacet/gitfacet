@@ -18,7 +18,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 |---|---|
 | `versions.tofu.env` | OpenTofu and Trivy (config scan) versions read by workflows |
 | `bootstrap/create-tfstate-db.sh` | Creates the Postgres state database if needed and outputs its connection string |
-| `modules/railway` | SaaS web app, gateway, Postgres, and cache inside a Railway environment |
+| `modules/railway` | SaaS web app, gateway, Postgres, and cache inside a Railway environment; `domain_mode` = `custom` (our domains, DNS records) or `railway` (`*.up.railway.app`), optional `gateway_memory_bytes` |
 | `modules/dns` | DNS records in the Cloudflare zone (`cloudflare/cloudflare` v5), DNS only unless `proxied = true` |
 | `modules/site-edge` | Cloudflare edge for the unified public domain: 301 from `www` to the apex (Single Redirect rule) and zone TLS settings |
 | `modules/clerk` | OAuth client for the `gfct` CLI, Git JWT template, test organizations |
@@ -26,6 +26,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
 | `envs/apex-bridge` | Public apex `gitfacet.com`: switch between Cloudflare Pages and the production web service, `www` redirect and zone settings (§4) |
 | `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, staging and production |
+| `envs/stress` | Load-test environment `gitfacet-stress`: gateway only during a `stress.yml` run (§9) |
 | `scripts/` | Railway and Clerk API calls that providers do not support natively |
 | `github-app/` | GitHub App manifest (locked) and creation script |
 | `tests/` | Mock services and dry run (`dry-run.sh`) |
@@ -72,6 +73,7 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
+| `DEMO_GITHUB_TOKEN` (optional secret) | `TF_VAR_demo_github_token`, set directly by `infra-ci.yml` and `cd-railway.yml` (`envs/oss-demo` only): the demo's `GITHUB_TOKEN`; absent → the value set in Railway is kept |
 | `GH_APP_ID`, `GH_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets; GitHub Actions forbids secret names starting with `GITHUB_`) | `TF_VAR_github_app` (JSON object) |
 
 `infra/github-app/create-app.sh <staging|production>` creates the GitHub App and writes these six
@@ -357,20 +359,32 @@ those records without contacting GoDaddy. OpenTofu still needs the token-less `r
 that state migration is pending. Remove each root's `removed` block, stub, and lock-file entry after
 its state has migrated.
 
-## 5. Migration from `gitfacet-demo`
+## 5. Open-source demo deployment
 
-The demo moves from the old personal project `gitfacet-demo` to `gitfacet-oss-demo`, described by
-`envs/oss-demo`:
+`envs/oss-demo` describes the whole demo (`gitfacet-oss-demo`, `demo.gitfacet.com`). Its gateway
+runs the private image `ghcr.io/gitfacet/gitfacet-gateway-oss`, built from `dist/release/`:
 
-1. Trigger `infra-ci` manually on `main` with input `apply: oss-demo`: project, empty service,
-   OAuth client, domain, and DNS are created; the old demo is untouched.
-2. Set `GITHUB_TOKEN` manually on the new service (it is listed in `preserve_variables`), and set
-   `DEMO_GITHUB_REPO` plus `DEMO_OIDC_ORG_ID` or `DEMO_ORG_DOMAIN`.
-3. Merge the update switching `cd-railway.yml` onto `infra/scripts/railway-ids.sh` (security
-   package): the next deployment targets the new project.
-4. After acceptance testing and two successful deployments, work through the cleanup checklist in
-   §4.4 of the master blueprint (old `RAILWAY_TOKEN`, `RAILWAY_SERVICE_ID`,
-   `RAILWAY_ENVIRONMENT_ID` secrets, old Clerk client, old project).
+1. `cd-railway.yml` (after `cd-e2e-live` on `main`, or a manual run on `main`) builds the image,
+   pushes it, checks that an anonymous pull is refused (`scripts/ghcr-assert-private.sh`), then runs
+   `tofu apply -var gateway_image=<image by digest>` on `envs/oss-demo`. OpenTofu waits for the
+   Railway deployment to answer `/ready` (`wait_for_deployment`) and fails the job otherwise; the
+   previous deployment keeps serving.
+2. `infra-ci` plans and applies (`apply: oss-demo`) with the image last applied, read from the
+   state output `deployed_image` (a `:bootstrap` placeholder in the plan before the first
+   deployment). A manual apply never changes the image, and only works once `cd-railway` has
+   deployed the demo once (it reads `deployed_image`).
+3. `GITHUB_TOKEN` of the demo: while the `DEMO_GITHUB_TOKEN` secret is absent, the value set in
+   Railway is kept (`preserve_variables`); once it exists, OpenTofu sends it as a write-only secret
+   variable and preserves nothing.
+
+The Railway command-line tool is no longer used. The old secrets `RAILWAY_TOKEN`,
+`RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` and `RAILWAY_PROJECT_ID` are read by no workflow;
+deleting them, the old Clerk client and the old `gitfacet-demo` project follows §4.4 of the master
+blueprint.
+
+Read-only inventory of the workspace (projects, services, image or repository sources, Railway and
+custom domains, latest deployment, volumes; never a variable): run `infra-ci` manually with
+`inventory: true` (`scripts/railway-inventory.sh`); the tables land in the job summary.
 
 ## 6. Local Checks
 
@@ -549,11 +563,13 @@ issuer, and an anonymous git request refused with 401 (`tests/e2e/smoke-deployed
 
 The GitHub `production` environment has no protection rule: required reviewers are not available
 for a private repository on the current plan. Nothing that builds, publishes, or deploys for
-production runs unless **both** `e2e-staging` succeeded in the same run (skipped does not count)
-**and** the repository variable `PROD_INFRA_ENABLED` is `true`; `rollback-production` also
+production runs unless the repository variable `PROD_INFRA_ENABLED` is `true` **and**, in the same
+run, `smoke-staging` succeeded **and** `e2e-staging` either succeeded or was skipped because
+`STAGING_E2E_ENABLED` is not `true` (its prerequisites above are not met yet). A failed or
+cancelled `e2e-staging` blocks production. `rollback-production` also
 requires the variable. `infra-ci` reads the same variable to allow the prod plan, so a single switch
 says "production is managed". A manual `cd-saas` dispatch with `target: production` deploys
-nothing, since that run has no E2E. `deploy-production` first checks that the commit is still the
+nothing: only a run triggered by `ci` on `main` deploys production. `deploy-production` first checks that the commit is still the
 head of `main` (`infra/scripts/assert-main-head.sh`) and stops before building anything otherwise,
 so re-running an old run (possible for 30 days) never ships an older commit. Jobs that deploy use
 `!cancelled()`, so cancelling a run stops them; only the rollback jobs keep `always()`.
@@ -610,3 +626,44 @@ in the linked project (purge is per service; it reaches every edge location in a
 and apply (or `TF_VAR_web_cdn_enabled=false` for a local plan). The module then sends
 `enabled = false`; removing the block would leave Railway's setting as it was. The change applies
 without a redeploy.
+
+## 9. Load-Test Environment (`envs/stress`, `stress.yml`)
+
+A load-test run deploys the open-source gateway built from `dist/` at the dispatched commit into
+its own Railway project, `gitfacet-stress`, in front of a GitHub repository that holds only the
+synthetic dataset of `tests/e2e/load/gen-repo.py`, runs `tests/e2e/load/remote.sh` against it
+from the GitHub runner, and turns the gateway off again. `.github/workflows/stress.yml` is the
+only thing that applies this root, on manual dispatch from `main`.
+
+- **Own everything.** Its own Railway project (never staging, production or the demo), its own
+  state schema (`stress`), its own Clerk application `gitfacet-stress` (development instance,
+  `bootstrap/clerk-instances.json`) and its own GitHub environment `stress`.
+- **Nothing between runs.** `active = false` keeps only the empty project, the Clerk OAuth client,
+  JWT template and test accounts, none of which costs anything. A run applies `active = true` (one
+  gateway, 4 GiB, 4 vCPU, `https://gitfacet-stress-gateway.up.railway.app`), then `active =
+  false` in a step that runs even when the suite fails or the run is cancelled, after
+  `scripts/stress-teardown-guard.sh` checked that the plan only removes the gateway and its
+  address. No workflow runs `tofu destroy`; the project has `prevent_destroy`.
+- **Synthetic data only.** Test accounts are `<identity>@stress.gitfacet.test`; the repository
+  `gitfacet/stress-fixture` is force-reset at the start of each run.
+- **Results.** `results.md` and `measures.tsv` are uploaded as the `stress-<profile>` artifact and
+  shown in the job summary, with the commit and image digest.
+
+**One-time setup**, in this order:
+
+1. Clerk application: set `"enabled": true` on the `stress` entry of
+   `bootstrap/clerk-instances.json` (pull request), then run
+   `bash infra/bootstrap/clerk-instance.sh apply stress` (logged-in `clerk` tool or
+   `CLERK_PLATFORM_API_KEY`, and `gh` with admin rights on the repository). It creates
+   `gitfacet-stress` with a development instance, creates the GitHub environment `stress` and
+   writes its secrets `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and its variable
+   `OIDC_ISSUER`.
+2. Synthetic repository: `gh repo create gitfacet/stress-fixture --private`.
+3. Its token: a fine-grained personal access token limited to `gitfacet/stress-fixture`, with
+   Contents read and write (GitHub has no API to create one: in a browser), stored with
+   `gh secret set STRESS_FIXTURE_TOKEN --env stress -R gitfacet/gitfacet` (value on standard
+   input).
+4. First run: `gh workflow run stress.yml --ref main -f profile=small`, then `-f profile=large`.
+
+`RAILWAY_API_TOKEN`, `GHCR_PULL_TOKEN` and `GHCR_PULL_USERNAME` are the repository-level values
+already used by the demo; the `stress` state schema is created by the first `tofu init`.

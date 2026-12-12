@@ -151,6 +151,7 @@ async fn main() -> Result<()> {
         policy,
         josh,
         http,
+        telemetry: gitacl_gateway::Telemetry::from_env(),
     })
     .await
 }

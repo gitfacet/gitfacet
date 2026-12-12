@@ -1964,7 +1964,7 @@ mod tests {
     /// Log lines written while the returned guard lives (current thread).
     fn capture_logs() -> (
         std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        tracing::subscriber::DefaultGuard,
+        crate::telemetry::CaptureGuard,
     ) {
         #[derive(Clone)]
         struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
