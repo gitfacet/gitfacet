@@ -26,15 +26,19 @@ reviewer take effect after they are merged and are then reviewed by the previous
    next task step can run. It then reads the `pull_request` event, computes the diff from the merge
    base to the head, and writes the head's files into
    `$RUNNER_TEMP/ai-review/head` straight from Git objects (no checkout, filter or hook; symbolic
-   links and submodules skipped). The job's working directory, a merge commit that later steps
-   modify, is never read. Git attributes come from the merge base, so a pull request cannot hide
+   links and submodules skipped). Before the child starts, it also passes an unlinked, read-only
+   archive of `state.json`, `pr.diff`, the prompt inputs and the materialized head through an
+   inherited file descriptor. The model and its tools read that archive snapshot, never the
+   task-writable files after tasks begin. The job's working directory, a merge commit that later
+   steps modify, is never read. Git attributes come from the merge base, so a pull request cannot hide
    its content with `-diff` in `.gitattributes`. Repository instructions (`AGENTS.md`,
    `CLAUDE.md`) are read from the merge base too. It then starts the model loop as a background
    process in its own session. If either runner output is malformed, the step records an explicit
    reviewer error and exits successfully so the CI tasks still run. The final publish step reports
    that cause after the tasks finish. Otherwise, the child decodes the runner-captured reviewer source and prompt
    from its environment, so neither the model loop nor its timeout-limited regular-expression
-   worker reopens the staged path after tasks begin. The key is sent on standard input and the
+   worker reopens the staged path after tasks begin. The regular-expression worker receives file
+   contents from the same snapshot. The key is sent on standard input and the
    child environment has only `PATH`, `HOME`, locale variables and the opaque source snapshot:
    no GitHub token and no OpenRouter key.
 2. **Model loop (in parallel with the tests).** The model receives the description, the
@@ -52,8 +56,9 @@ reviewer take effect after they are merged and are then reviewed by the previous
    asymmetric signature made with a private key generated in the start step. The private key reaches
    the model only on its standard input. Publish receives only the public key through a step output,
    never through a task environment.
-   Publish verifies that signature before using `result.json`, so a task rewrite becomes an incomplete
-   review. It never consults the task-writable Git object store or rewrites the file used by the
+   Publish verifies that signature and the trusted repository, pull-request and head identity before
+   using `result.json`, so a task rewrite or replay becomes an incomplete review. It reconstructs
+   launch state from runner-retained step outputs rather than the task-writable `state.json`. It never consults the task-writable Git object store or rewrites the file used by the
    still-running model loop. It uses absolute system
    binaries, a fixed system `PATH`, startup files disabled and a minimal publish environment, so
    task changes to `GITHUB_PATH`, `BASH_ENV` or dynamic-library preload variables cannot choose the

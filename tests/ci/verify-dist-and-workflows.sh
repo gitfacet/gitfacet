@@ -324,6 +324,7 @@ assert '/usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py"' in sta
 assert '/usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md"' in stage_run
 assert "review_py_gzip_b64<<AI_REVIEW_SOURCE" in stage_run
 assert "review_agent_gzip_b64<<AI_REVIEW_PROMPT" in stage_run
+assert "review_repo=" in stage_run and "review_pr=" in stage_run and "review_head=" in stage_run
 assert "/usr/bin/gzip -c \"$REVIEW_SOURCE/review.py\"" in stage_run
 assert "/usr/bin/gzip -c \"$REVIEW_SOURCE/review-agent.md\"" in stage_run
 assert "/usr/bin/base64 -w0" in stage_run
@@ -336,7 +337,8 @@ assert "write_start_error" in start_run
 assert "/usr/bin/openssl genrsa 2048" in start_run
 assert "review_result_public_key" in start_run
 assert 'REVIEW_RESULT_PRIVATE_KEY="$review_private_key_b64"' in start_run
-assert "start_failed=0" in start_run and 'if [ "$start_failed" -ne 0 ]; then' in start_run
+assert "emit_review_output review_status" in start_run and "emit_review_output review_deadline" in start_run and "emit_review_output review_pid" in start_run
+assert "start_failed=0" in start_run and '[ "$start_failed" -eq 0 ] && !' in start_run
 assert "exit 0" in start_run
 assert start_step.get("if") == "github.event_name == 'pull_request'", start_step.get("if")
 publish_run = str(publish_step.get("run") or "")
@@ -348,16 +350,23 @@ assert "git show" not in publish_run and "git cat-file" not in publish_run, (
     "ai-review: publish must not read the task-writable Git store"
 )
 assert "REVIEW_SOURCE" not in publish_run, "ai-review: publish must not use the staged source path"
+assert "state.json" not in publish_run, "ai-review: publish must not trust task-writable state.json"
 assert "/usr/bin/env -i" in publish_run
 assert "/usr/bin/setsid /usr/bin/env -i" in publish_run
 assert 'REVIEW_RESULT_PUBLIC_KEY="$REVIEW_RESULT_PUBLIC_KEY"' in publish_run
 assert "[ -x /usr/bin/setsid ]" in publish_run
 assert "report_source_error" in publish_run
 assert "could not decode the trusted reviewer captured before CI tasks" in publish_run
+assert "TRUSTED_REVIEW_STATUS" in (publish_step.get("env") or {}) and "TRUSTED_REVIEW_HEAD" in (publish_step.get("env") or {})
+for trusted_name in ("REPO", "PR", "HEAD", "STATUS", "SKIP", "MESSAGE", "DEADLINE", "PID", "MODEL", "MAX_SECONDS"):
+    assert f'TRUSTED_REVIEW_{trusted_name}="$TRUSTED_REVIEW_{trusted_name}"' in publish_run
 assert "REVIEW_SOURCE" not in (publish_step.get("env") or {})
 assert "trusted_prompt" not in publish_run and "TRUSTED_REVIEW_AGENT_GZIP_B64" not in publish_run
 assert set((publish_step.get("env") or {})) == {
-    "GH_TOKEN", "REVIEW_WORK", "TRUSTED_REVIEW_GZIP_B64", "REVIEW_RESULT_PUBLIC_KEY", "PATH",
+    "GH_TOKEN", "REVIEW_WORK", "TRUSTED_REVIEW_GZIP_B64", "TRUSTED_REVIEW_REPO", "TRUSTED_REVIEW_PR",
+    "TRUSTED_REVIEW_HEAD", "TRUSTED_REVIEW_STATUS", "TRUSTED_REVIEW_SKIP", "TRUSTED_REVIEW_MESSAGE",
+    "TRUSTED_REVIEW_DEADLINE", "TRUSTED_REVIEW_PID", "TRUSTED_REVIEW_MODEL", "TRUSTED_REVIEW_MAX_SECONDS",
+    "REVIEW_RESULT_PUBLIC_KEY", "PATH",
     "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_PAGER", "GITHUB_EVENT_PATH", "BASH_ENV", "ENV",
     "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"
 }, publish_step.get("env")
@@ -372,6 +381,17 @@ assert (publish_step.get("env") or {}).get("PYTHONSTARTUP") == "/dev/null"
 assert (publish_step.get("env") or {}).get("REVIEW_RESULT_PUBLIC_KEY") == (
     "${{ steps.ai-review-start.outputs.review_result_public_key }}"
 )
+for output_name, env_name in {
+    "review_repo": "TRUSTED_REVIEW_REPO", "review_pr": "TRUSTED_REVIEW_PR", "review_head": "TRUSTED_REVIEW_HEAD",
+}.items():
+    assert (publish_step.get("env") or {}).get(env_name) == f"${{{{ steps.ai-review-stage.outputs.{output_name} }}}}"
+for output_name, env_name in {
+    "review_status": "TRUSTED_REVIEW_STATUS", "review_skip": "TRUSTED_REVIEW_SKIP",
+    "review_message": "TRUSTED_REVIEW_MESSAGE", "review_deadline": "TRUSTED_REVIEW_DEADLINE",
+    "review_pid": "TRUSTED_REVIEW_PID", "review_model": "TRUSTED_REVIEW_MODEL",
+    "review_max_seconds": "TRUSTED_REVIEW_MAX_SECONDS",
+}.items():
+    assert (publish_step.get("env") or {}).get(env_name) == f"${{{{ steps.ai-review-start.outputs.{output_name} }}}}"
 publish_if = " ".join(str(publish_step.get("if") or "").split())
 assert "!cancelled()" in publish_if and "github.event_name == 'pull_request'" in publish_if, publish_if
 assert stage_step.get("env", {}).get("REVIEW_BASE_SHA") == "${{ github.event.pull_request.base.sha }}"
@@ -434,7 +454,15 @@ assert "result.sig" in review_source_text
 # to the workflow contract so a future reviewer growth cannot silently truncate the snapshot.
 review_source_bytes = pathlib.Path("scripts/ai-review/review.py").read_bytes()
 review_prompt_bytes = pathlib.Path("scripts/ai-review/review-agent.md").read_bytes()
-snapshot_size = sum(len(base64.b64encode(gzip.compress(data))) for data in (review_source_bytes, review_prompt_bytes))
+snapshot_values = [base64.b64encode(gzip.compress(data)) for data in (review_source_bytes, review_prompt_bytes)]
+snapshot_size = sum(len(value) for value in snapshot_values)
+# GitHub stores each output in the job output file, then injects it as one environment string into
+# start/publish. Keep every value below Linux's 128 KiB MAX_ARG_STRLEN with ample margin, as well
+# as keeping the combined job output below GitHub's 1 MiB budget.
+assert all(len(value) < 120_000 for value in snapshot_values), (
+    f"ai-review: an immutable environment snapshot exceeds the safe 120 KiB limit "
+    f"({[len(value) for value in snapshot_values]})"
+)
 assert snapshot_size < 1_000_000, f"ai-review: immutable source outputs exceed 1 MiB ({snapshot_size} bytes)"
 
 # The publish source is a runner output captured before tasks. Replacing the loose Git object after

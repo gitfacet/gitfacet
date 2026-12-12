@@ -173,6 +173,39 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(review.ToolError):
             self.ws.search("(", regex=True)
 
+    def test_snapshot_workspace_survives_source_rewrite(self):
+        trusted = {"src/main.rs": b"trusted line\n", "README.md": b"trusted readme\n"}
+        snapshot = review.SnapshotWorkspace(trusted)
+        # The live checkout can be rewritten by a pull-request task, but the model's workspace
+        # holds bytes captured before that task and does not consult the rewritten path.
+        (self.ws.root / "src" / "main.rs").write_text("forged line\n")
+        self.assertIn("trusted line", snapshot.read_file("src/main.rs"))
+        self.assertIn("src/main.rs:1: trusted line", snapshot.search("trusted"))
+        self.assertIn("src/main.rs:1: trusted line", snapshot.search("^trusted line$", regex=True))
+
+    def test_snapshot_archive_is_read_only_and_survives_work_rewrite(self):
+        work = Path(self.tmp.name) / "review-work"
+        (work / "head").mkdir(parents=True)
+        (work / "state.json").write_text('{"status":"ready"}\n')
+        (work / "pr.diff").write_text("trusted diff\n")
+        (work / "instructions.md").write_text("trusted instructions\n")
+        (work / "pr.json").write_text('{"number":7}\n')
+        (work / "threads.json").write_text("[]\n")
+        (work / "head" / "code.py").write_text("trusted code\n")
+        archive = review._snapshot_archive(work)
+        (work / "state.json").write_text('{"status":"forged"}\n')
+        (work / "pr.diff").write_text("forged diff\n")
+        (work / "head" / "code.py").write_text("forged code\n")
+        fd = os.dup(archive.fileno())
+        archive.close()
+        with mock.patch.dict(os.environ, {review.TRUSTED_SNAPSHOT_FD_ENV: str(fd)}):
+            snapshot = review.load_snapshot_fd()
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot["state.json"], b'{"status":"ready"}\n')
+        self.assertEqual(snapshot["pr.diff"], b"trusted diff\n")
+        self.assertEqual(snapshot["head/code.py"], b"trusted code\n")
+
 
     def test_lines_are_split_like_git(self):
         (self.ws.root / "odd.txt").write_text("one\x0ctwo\vx\nthree\u2028four\x1cy\nfive\r\n", encoding="utf-8")
@@ -292,7 +325,9 @@ class TextSafetyTests(unittest.TestCase):
         self.assertEqual(result["cause"], "no OpenRouter key reached the review process")
         signed_work = Path(marker_dir.name) / "signed"
         signed_work.mkdir()
-        signed_result = {"status": "complete", "verdict": "no_blockers"}
+        signed_result = {
+            "status": "complete", "verdict": "no_blockers", "repo": "owner/repo", "pr": 7, "head": "a" * 40,
+        }
         private_key = subprocess.check_output(["/usr/bin/openssl", "genrsa", "2048"], stderr=subprocess.DEVNULL)
         signing_key = base64.b64encode(private_key).decode("ascii")
         public_key = subprocess.check_output(
@@ -304,7 +339,13 @@ class TextSafetyTests(unittest.TestCase):
         review.write_result_signature(signed_work / "result.json", signed_result, signing_key)
         signed_state = {"deadline": time.time() + 10, "pid": 0, "model": "m"}
         with mock.patch.dict(os.environ, {review.RESULT_PUBLIC_ENV: public_key_b64}):
-            self.assertEqual(review.wait_for_result(signed_work, signed_state), signed_result)
+            self.assertEqual(
+                review.wait_for_result(
+                    signed_work, signed_state,
+                    expected_identity={"repo": "owner/repo", "pr": 7, "head": "a" * 40},
+                ),
+                signed_result,
+            )
             signed_result["verdict"] = "needs_attention"
             review.write_json(signed_work / "result.json", signed_result)
             invalid = review.wait_for_result(signed_work, signed_state)
@@ -349,6 +390,25 @@ class PublicationFormatTests(unittest.TestCase):
         self.assertIn("No complete review was produced: OpenRouter credit exhausted (HTTP 402).", summary)
         self.assertIn("Unpublished agent draft", summary)
         self.assertEqual(payload["comments"], [])
+
+    def test_publish_state_comes_from_trusted_step_outputs(self):
+        with mock.patch.dict(os.environ, {
+            "TRUSTED_REVIEW_STATUS": "ready",
+            "TRUSTED_REVIEW_REPO": "owner/repo",
+            "TRUSTED_REVIEW_PR": "7",
+            "TRUSTED_REVIEW_HEAD": "a" * 40,
+            "TRUSTED_REVIEW_DEADLINE": "123.5",
+            "TRUSTED_REVIEW_PID": "42",
+            "TRUSTED_REVIEW_MODEL": "trusted-model",
+            "TRUSTED_REVIEW_MAX_SECONDS": "600",
+        }, clear=False):
+            state = review.trusted_publish_state()
+        self.assertEqual(state["repo"], "owner/repo")
+        self.assertEqual(state["pr"], 7)
+        self.assertEqual(state["head"], "a" * 40)
+        self.assertEqual(state["deadline"], 123.5)
+        self.assertEqual(state["pid"], 42)
+        self.assertEqual(state["budget"]["max_seconds"], 600)
 
 
 # ----------------------------------------------------------------------------------------------

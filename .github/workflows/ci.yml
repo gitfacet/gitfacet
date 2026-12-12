@@ -96,6 +96,9 @@ jobs:
         env:
           REVIEW_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
+          TRUSTED_REVIEW_REPO: ${{ github.repository }}
+          TRUSTED_REVIEW_PR: ${{ github.event.pull_request.number }}
+          TRUSTED_REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           /usr/bin/git cat-file -e "$REVIEW_BASE_SHA^{commit}"
@@ -108,6 +111,9 @@ jobs:
           # Keep the publish source out of the runner filesystem and pass only compressed, opaque
           # data to the final step. This output is deliberately not printed in the job log.
           {
+            printf 'review_repo=%s\n' "$TRUSTED_REVIEW_REPO"
+            printf 'review_pr=%s\n' "$TRUSTED_REVIEW_PR"
+            printf 'review_head=%s\n' "$TRUSTED_REVIEW_HEAD"
             echo 'review_py_gzip_b64<<AI_REVIEW_SOURCE'
             /usr/bin/gzip -c "$REVIEW_SOURCE/review.py" | /usr/bin/base64 -w0
             echo
@@ -206,9 +212,26 @@ jobs:
           fi
           # Reviewer startup is advisory to the test pipeline. The publish step reports this
           # state after all tasks have run, so a malformed output cannot skip or hide test results.
-          if [ "$start_failed" -ne 0 ]; then
-            exit 0
+          # The runner retains these values as step outputs before any pull-request task runs.
+          # Publish uses them instead of trusting the task-writable state.json file.
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            emit_review_output() {
+              local output_name="$1" state_name="$2" value
+              value=$(/usr/bin/jq -r --arg name "$state_name" '.[$name] // empty' "$REVIEW_WORK/state.json" 2>/dev/null || true)
+              value=${value//$'\r'/ }
+              value=${value//$'\n'/ }
+              printf '%s=%s\n' "$output_name" "$value" >>"$GITHUB_OUTPUT"
+            }
+            emit_review_output review_status status
+            emit_review_output review_skip skip
+            emit_review_output review_message message
+            emit_review_output review_deadline deadline
+            emit_review_output review_pid pid
+            emit_review_output review_model model
+            review_max_seconds=$(/usr/bin/jq -r '.budget.max_seconds // empty' "$REVIEW_WORK/state.json" 2>/dev/null || true)
+            printf 'review_max_seconds=%s\n' "$review_max_seconds" >>"$GITHUB_OUTPUT"
           fi
+          exit 0
 
       - name: Machine
         run: |
@@ -479,6 +502,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REVIEW_WORK: ${{ runner.temp }}/ai-review
           TRUSTED_REVIEW_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}
+          TRUSTED_REVIEW_REPO: ${{ steps.ai-review-stage.outputs.review_repo }}
+          TRUSTED_REVIEW_PR: ${{ steps.ai-review-stage.outputs.review_pr }}
+          TRUSTED_REVIEW_HEAD: ${{ steps.ai-review-stage.outputs.review_head }}
+          TRUSTED_REVIEW_STATUS: ${{ steps.ai-review-start.outputs.review_status }}
+          TRUSTED_REVIEW_SKIP: ${{ steps.ai-review-start.outputs.review_skip }}
+          TRUSTED_REVIEW_MESSAGE: ${{ steps.ai-review-start.outputs.review_message }}
+          TRUSTED_REVIEW_DEADLINE: ${{ steps.ai-review-start.outputs.review_deadline }}
+          TRUSTED_REVIEW_PID: ${{ steps.ai-review-start.outputs.review_pid }}
+          TRUSTED_REVIEW_MODEL: ${{ steps.ai-review-start.outputs.review_model }}
+          TRUSTED_REVIEW_MAX_SECONDS: ${{ steps.ai-review-start.outputs.review_max_seconds }}
           REVIEW_RESULT_PUBLIC_KEY: ${{ steps.ai-review-start.outputs.review_result_public_key }}
           # Tasks can append to GITHUB_PATH. Keep publish on system binaries and do not reuse a
           # file that the still-running model process may execute for regex searches.
@@ -531,5 +564,15 @@ jobs:
             GITHUB_GRAPHQL_URL=https://api.github.com/graphql \
             GITHUB_EVENT_PATH="$GITHUB_EVENT_PATH" \
             GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" \
+            TRUSTED_REVIEW_REPO="$TRUSTED_REVIEW_REPO" \
+            TRUSTED_REVIEW_PR="$TRUSTED_REVIEW_PR" \
+            TRUSTED_REVIEW_HEAD="$TRUSTED_REVIEW_HEAD" \
+            TRUSTED_REVIEW_STATUS="$TRUSTED_REVIEW_STATUS" \
+            TRUSTED_REVIEW_SKIP="$TRUSTED_REVIEW_SKIP" \
+            TRUSTED_REVIEW_MESSAGE="$TRUSTED_REVIEW_MESSAGE" \
+            TRUSTED_REVIEW_DEADLINE="$TRUSTED_REVIEW_DEADLINE" \
+            TRUSTED_REVIEW_PID="$TRUSTED_REVIEW_PID" \
+            TRUSTED_REVIEW_MODEL="$TRUSTED_REVIEW_MODEL" \
+            TRUSTED_REVIEW_MAX_SECONDS="$TRUSTED_REVIEW_MAX_SECONDS" \
             REVIEW_RESULT_PUBLIC_KEY="$REVIEW_RESULT_PUBLIC_KEY" \
             /usr/bin/python3 -I - publish --work "$REVIEW_WORK"
