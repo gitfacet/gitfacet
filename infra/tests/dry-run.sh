@@ -2626,7 +2626,6 @@ check "clerk-instances.json: stress = gitfacet-stress, development instance, env
   .environments.stress == {enabled: true, application: "gitfacet-stress", domain: null, instance: "development", github_environments: ["stress"]}' \
   "$root/infra/bootstrap/clerk-instances.json"
 ci_seed
-n=$(ncalls)
 ci check stress
 check "clerk-instance.sh check stress, nothing exists: exit 2 'would change', no write (rc=$ci_rc)" \
   test "$ci_rc:$(platform_writes_since "$n"):$(gh_writes)" = 2:0:0
@@ -2648,7 +2647,7 @@ ci apply stress --rewrite-secrets
 check "clerk-instance.sh apply stress --rewrite-secrets: succeeds and rewrites both keys (rc=$ci_rc)" \
   test "$ci_rc:$(grep -c '^secret set ' "$ci_log")" = 0:2
 check "clerk-instance.sh stress policy POST is sent only once across two applies" \
-  test "$(grep -h -c 'api -X POST repos/gitfacet/gitfacet/environments/stress/deployment-branch-policies' "$ci_log_all" "$ci_log" | awk -F: '{s+=$2} END{print s+0}')" = 1
+  test "$(cat "$ci_log_all" "$ci_log" | grep -c 'api -X POST repos/gitfacet/gitfacet/environments/stress/deployment-branch-policies')" = 1
 clerk_map=1
 check "assert-clerk-config.sh: stress with a development instance's keys and issuer accepted" \
   test "$(clerk_cfg stress "$pk_dev" sk_test_dryrun https://example-dev-1234.clerk.accounts.dev)" = 0
