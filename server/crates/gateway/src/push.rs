@@ -949,6 +949,17 @@ impl Finished {
         }
     }
 
+    /// A Git status can carry a refusal or an unknown write outcome while the HTTP response is
+    /// still 200. Keep telemetry aligned with the status rather than classifying every report as
+    /// an HTTP success.
+    fn report_outcome(status: Result<(), &'static str>) -> PhaseOutcome {
+        match status {
+            Ok(()) => PhaseOutcome::Ok,
+            Err(UNKNOWN_REASON) => PhaseOutcome::Error,
+            Err(_) => PhaseOutcome::Refused,
+        }
+    }
+
     async fn http(resp: Response<Body>) -> Self {
         let (parts, body) = resp.into_parts();
         let body = axum::body::to_bytes(body, 64 << 10)
@@ -960,7 +971,10 @@ impl Finished {
     /// The whole response, as before keepalive packets existed.
     fn response(self, outcome: &Outcome) -> Response<Body> {
         match self {
-            Finished::Report { messages, status } => outcome.reply(&messages, status),
+            Finished::Report { messages, status } => {
+                telemetry::carry().set_outcome(Self::report_outcome(status));
+                outcome.reply(&messages, status)
+            }
             Finished::Http { parts, body } => Response::from_parts(parts, Body::from(body)),
             Finished::Failed => {
                 telemetry::carry().set_outcome(PhaseOutcome::Error);
@@ -978,9 +992,10 @@ impl Finished {
     /// not ask for a status report, a fatal error on band 3. Never a success.
     fn streamed(self, outcome: &Outcome) -> (Vec<u8>, PhaseOutcome) {
         match self {
-            Finished::Report { messages, status } => {
-                (outcome.result(&messages, status), PhaseOutcome::Ok)
-            }
+            Finished::Report { messages, status } => (
+                outcome.result(&messages, status),
+                Self::report_outcome(status),
+            ),
             Finished::Failed => (
                 outcome.result(&[OUTCOME_UNKNOWN.to_string()], Err(UNKNOWN_REASON)),
                 PhaseOutcome::Error,
@@ -2556,6 +2571,22 @@ mod tests {
         assert_eq!(band2, vec![OUTCOME_UNKNOWN.to_string()]);
     }
 
+    #[test]
+    fn streamed_git_reports_have_truthful_phase_outcomes() {
+        let outcome = main_outcome(true);
+        let (_, accepted) = Finished::Report {
+            messages: vec![],
+            status: Ok(()),
+        }
+        .streamed(&outcome);
+        let (_, refused) = Finished::refused(&[Refusal::new("refs/heads/main", Code::FastForward)])
+            .streamed(&outcome);
+        let (_, unknown) = Finished::unknown().streamed(&outcome);
+        assert_eq!(accepted, PhaseOutcome::Ok);
+        assert_eq!(refused, PhaseOutcome::Refused);
+        assert_eq!(unknown, PhaseOutcome::Error);
+    }
+
     /// The keepalive packet is the one Git sends: an empty packet on band 1.
     #[test]
     fn keepalive_packet_is_gits() {
@@ -2844,7 +2875,10 @@ mod tests {
                         let req = pktline::parse_receive_request(&body).unwrap();
                         let outcome = Outcome {
                             sideband: req.has_cap("side-band-64k"),
-                            report: req.has_cap("report-status"),
+                            // The no-report mode emulates a client/server negotiation without
+                            // `report-status`, so the fatal side-band path is exercised by a real
+                            // git client as well as by the packet-level test.
+                            report: req.has_cap("report-status") && mode != "no-report",
                             refs: req.commands.iter().map(|c| c.name.clone()).collect(),
                         };
                         let cut_it = mode == "cut";
@@ -2855,7 +2889,9 @@ mod tests {
                                     messages: vec![],
                                     status: Ok(()),
                                 },
-                                "error" => Finished::http(crate::proxy::bad_gateway()).await,
+                                "error" | "no-report" => {
+                                    Finished::http(crate::proxy::bad_gateway()).await
+                                }
                                 _ => {
                                     // Never ends: the response is cut below.
                                     tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -2913,6 +2949,13 @@ mod tests {
         assert_eq!(failed.status.code(), Some(1), "{err}");
         assert!(
             err.contains("! [remote rejected] HEAD -> main (git-acl: Git server unavailable)"),
+            "{err}"
+        );
+        let no_report = push("no-report", dir.clone()).await.unwrap();
+        let err = String::from_utf8_lossy(&no_report.stderr).to_string();
+        assert_eq!(no_report.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("fatal") && err.contains("git-acl: Git server unavailable"),
             "{err}"
         );
         let cut = push("cut", dir.clone()).await.unwrap();
