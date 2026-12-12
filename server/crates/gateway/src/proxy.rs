@@ -549,6 +549,7 @@ where
         }
         let now = Instant::now();
         let (last, tip, tip_read) = self.ready_state();
+        let previous_refresh_at = last.as_ref().map(|p| p.at);
         let plan = readiness::plan(last.as_ref(), tip, tip_read, now);
         // Registered before the refresh starts, so that its end cannot be missed.
         let done = self.readiness.done.notified();
@@ -574,7 +575,20 @@ where
                 let wait = readiness::wait_for(last.as_ref(), tip, tip_read, now);
                 let _ = tokio::time::timeout(wait, done).await;
                 let (last, tip, tip_read) = self.ready_state();
-                readiness::answer(last.as_ref(), tip, tip_read, Instant::now())
+                // A successful multi-tenant refresh has no repository tip to cache. It is
+                // valid for this probe because it completed during the wait, but it must not
+                // be accepted by `answer` on a later saturated probe. The refresh timestamp
+                // distinguishes that fresh result from the previous tip-less success.
+                let fresh_tipless_success = last.as_ref().is_some_and(|p| {
+                    p.tip.is_none()
+                        && p.outcome.is_ok()
+                        && previous_refresh_at.is_none_or(|at| p.at > at)
+                });
+                if fresh_tipless_success {
+                    Ok(())
+                } else {
+                    readiness::answer(last.as_ref(), tip, tip_read, Instant::now())
+                }
             }
         };
         match outcome {

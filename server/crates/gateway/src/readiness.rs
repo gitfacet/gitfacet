@@ -90,6 +90,12 @@ pub fn answer(
         return Err("not ready");
     };
     p.outcome?;
+    // A tip-less success is produced by the multi-tenant control-plane probe. It cannot
+    // establish that any repository is still reachable, so it must never be reused by a
+    // saturated public probe. Multi-tenant probes wait for a fresh refresh instead.
+    if p.tip.is_none() {
+        return Err("not ready");
+    }
     if age(p, tip_read, now) >= READY_MAX_AGE {
         return Err("not ready");
     }
@@ -329,6 +335,7 @@ mod tests {
             wait_for(Some(&last), Tip::Same, None, now),
             READY_WAIT_UNKNOWN
         );
+        assert_eq!(answer(Some(&last), Tip::Same, None, now), Err("not ready"));
     }
 
     #[test]
