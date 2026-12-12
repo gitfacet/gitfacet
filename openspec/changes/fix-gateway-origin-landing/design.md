@@ -7,10 +7,11 @@ constant, repository-neutral response without authentication or module calls. Al
 including Git requests with no repository component, keep the existing route and authentication
 behavior. Telemetry classifies the two landing methods as `probe`.
 
-The handler returns the same representation for `GET` and `HEAD`. Hyper suppresses the body for
-`HEAD` during HTTP framing while retaining the `GET` representation's `Content-Length`. The handler
-test covers the shared response, while the deployed smoke check verifies the wire-level status with
-`curl -I`.
+The handler returns the same representation for `GET` and `HEAD` and declares its representation
+length explicitly. Hyper suppresses the body for `HEAD` during HTTP framing while retaining the
+`GET` representation's `Content-Length`. The handler test covers the shared response, and a real
+HTTP test covers the wire-level headers and empty HEAD body. The deployed smoke check also verifies
+the wire-level status with `curl -I`.
 
 ## Deployment compatibility
 

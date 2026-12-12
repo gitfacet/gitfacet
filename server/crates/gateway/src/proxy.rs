@@ -130,11 +130,13 @@ pub(crate) fn no_store(mut r: Response<Body>) -> Response<Body> {
 }
 
 pub(crate) fn text(status: StatusCode, msg: &str) -> Response<Body> {
+    let body = format!("{msg}\n");
     no_store(
         Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::from(format!("{msg}\n")))
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(Body::from(body))
             .unwrap(),
     )
 }
@@ -1652,6 +1654,30 @@ mod tests {
         assert_eq!(body, format!("{LANDING}\n").as_bytes());
         assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
         assert!(seen.lock().unwrap().is_empty());
+
+        // Exercise the real HTTP framing too. `handle` returns the representation body for both
+        // methods, while hyper must suppress the HEAD bytes and retain GET's Content-Length.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = crate::router(app);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().build().unwrap();
+        let get = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(get.status(), reqwest::StatusCode::OK);
+        let get_length = get.headers().get("content-length").cloned();
+        let expected_length = (LANDING.len() + 1).to_string();
+        assert_eq!(
+            get_length.as_ref().and_then(|v| v.to_str().ok()),
+            Some(expected_length.as_str())
+        );
+        assert_eq!(
+            get.bytes().await.unwrap().as_ref(),
+            format!("{LANDING}\n").as_bytes()
+        );
+        let head = client.head(format!("{base}/")).send().await.unwrap();
+        assert_eq!(head.status(), reqwest::StatusCode::OK);
+        assert_eq!(head.headers().get("content-length"), get_length.as_ref());
+        assert!(head.bytes().await.unwrap().is_empty());
     }
 
     #[tokio::test]

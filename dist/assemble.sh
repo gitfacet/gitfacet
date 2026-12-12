@@ -100,13 +100,10 @@ if [ -z "$source_commit" ]; then
   source_commit=$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || printf 'unknown')
 fi
 # Release capability consumed by cd-railway. Keep it in the checksummed manifest so a chained
-# deploy cannot silently enable the landing smoke assertion for an older image.
-landing_route=false
-if grep -Fq 'pub const LANDING: &str = "GitFacet Git gateway";' \
-    "$repo_root/server/crates/gateway/src/proxy.rs" && \
-   grep -Fq 'Method::GET | &Method::HEAD' "$repo_root/server/crates/gateway/src/proxy.rs"; then
-  landing_route=true
-fi
+# deploy cannot silently enable the landing smoke assertion for an older image. The presence of
+# this assignment in the assembler is the capability marker. Inspecting handler source here would
+# duplicate implementation details and could silently turn the smoke assertion off after a refactor.
+landing_route=true
 {
   printf 'package=git-acl-dist\n'
   printf 'source_commit=%s\n' "$source_commit"
