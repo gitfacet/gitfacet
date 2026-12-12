@@ -38,6 +38,9 @@ resource "railway_service" "gateway" {
     # so setting restart_policy_max_retries = 10 showed a change in every plan.
     restart_policy_type = "ON_FAILURE"
   }
+  # Railway keeps the builder the service had when it was built from the Dockerfile and ignores it
+  # for an image source: without it every plan proposes DOCKERFILE -> null.
+  build = { builder = "DOCKERFILE" }
   variables = merge({
     IDENTITY_PROVIDER      = "oidc"
     OIDC_ISSUER            = var.oidc_issuer

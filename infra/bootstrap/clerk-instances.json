@@ -22,7 +22,7 @@
       "github_environments": ["e2e"]
     },
     "stress": {
-      "enabled": false,
+      "enabled": true,
       "application": "gitfacet-stress",
       "domain": null,
       "instance": "development",

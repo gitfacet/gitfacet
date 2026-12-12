@@ -649,15 +649,14 @@ only thing that applies this root, on manual dispatch from `main`.
 - **Results.** `results.md` and `measures.tsv` are uploaded as the `stress-<profile>` artifact and
   shown in the job summary, with the commit and image digest.
 
-**One-time setup**, in this order:
+**One-time setup**:
 
-1. Clerk application: set `"enabled": true` on the `stress` entry of
-   `bootstrap/clerk-instances.json` (pull request), then run
+1. Clerk application: the `stress` entry of `bootstrap/clerk-instances.json` is enabled; run
    `bash infra/bootstrap/clerk-instance.sh apply stress` (logged-in `clerk` tool or
    `CLERK_PLATFORM_API_KEY`, and `gh` with admin rights on the repository). It creates
-   `gitfacet-stress` with a development instance, creates the GitHub environment `stress` and
-   writes its secrets `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and its variable
-   `OIDC_ISSUER`.
+   `gitfacet-stress` with a development instance. Before writing any keys, the script creates the
+   GitHub environment `stress` and restricts deployments to `main`. It stops if GitHub rejects that
+   policy. It then writes the Clerk secrets and `OIDC_ISSUER`.
 2. Synthetic repository: `gh repo create gitfacet/stress-fixture --private`.
 3. Its token: a fine-grained personal access token limited to `gitfacet/stress-fixture`, with
    Contents read and write (GitHub has no API to create one: in a browser), stored with

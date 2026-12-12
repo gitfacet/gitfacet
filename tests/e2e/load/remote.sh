@@ -96,13 +96,15 @@ ids_cycle() { # ids_cycle <n>: n identities, cycling over u01..uNN
   while [ "$i" -lt "$1" ]; do echo "${ids[$((i % ${#ids[@]}))]}"; i=$((i + 1)); done
 }
 
-# R0 — Cold start: first read of a fresh gateway (josh fetches the whole repository), then a
-# full clone of one identity's view (N1 in run-load.sh).
+# R0 — First read after deployment, then a full clone of one identity's view. Not a cold start:
+# Railway's health check already called /ready, which made josh fetch the repository and the
+# gateway read the rules at the tip. The cold start (restart, then first read) is N1 in
+# run-load.sh.
 rs_R0() {
   start_scenario || return
   local r="$WORK/c/$SC/first"
   timed "$r" gx admin ls-remote "$URL"
-  measure cold_first_read_seconds "$(res_secs "$r")" s
+  measure first_read_after_deploy_seconds "$(res_secs "$r")" s
   [ "$(res_rc "$r")" = 0 ] || { fail_reason read-failed "first read failed" "$(cat "$r.out")"; return; }
   timed "$WORK/c/$SC/clone" work_clone u01 r0
   measure view_clone_seconds "$(res_secs "$WORK/c/$SC/clone")" s
