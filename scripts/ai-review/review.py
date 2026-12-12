@@ -17,9 +17,9 @@ Subcommands:
 - ``run``: ``start`` then ``publish``, in the foreground (local runs; ``--dry-run`` publishes
   nothing).
 
-The script and its prompt come from the pull-request checkout: a pull request reviews itself with
-its own version of the reviewer. Everything from the pull request (files, diff, title,
-description, review threads) and everything the model returns is untrusted data.
+The workflow stages this script and its prompt from the pull request's base commit before exposing
+the key. Everything from the pull request (files, diff, title, description, review threads) and
+everything the model returns is untrusted data.
 
 Standard library only.
 """
@@ -33,6 +33,7 @@ import json
 import os
 import re
 import signal
+import shutil
 import stat
 import subprocess
 import sys
@@ -1753,6 +1754,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         work.mkdir(parents=True, exist_ok=True)
         for stale in ("result.json", "state.json", "review.log"):
             (work / stale).unlink(missing_ok=True)
+        # A local --dry-run may reuse --work for another head. Remove the complete materialized
+        # tree first, otherwise files deleted by the new head remain visible to model tools.
+        shutil.rmtree(work / "head", ignore_errors=True)
         state = prepare(args, has_key=bool(key))
         if state["status"] == "ready":
             try:

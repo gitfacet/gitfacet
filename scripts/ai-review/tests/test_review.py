@@ -875,6 +875,17 @@ class CommandTests(unittest.TestCase):
         rc, out = self.run_main(["publish", "--dry-run", *self.args()], self.env())
         self.assertEqual(rc, 1)
 
+    def test_start_clears_stale_materialized_tree(self):
+        stale = self.work / "head" / "deleted-in-new-head.txt"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("old head\n")
+        with mock.patch.object(review, "spawn_review", return_value=None):
+            rc, _ = self.run_main(["start", *self.args()], self.env(OPENROUTER_API_KEY="k"))
+        review._CHILDREN.clear()
+        self.assertEqual(rc, 0)
+        self.assertFalse(stale.exists())
+        self.assertEqual((self.work / "head" / "server" / "acl.rs").read_text(), "fn a() {}\nfn leak() {}\n")
+
 
 if __name__ == "__main__":
     unittest.main()
