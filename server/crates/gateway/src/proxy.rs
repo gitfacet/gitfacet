@@ -1238,6 +1238,8 @@ mod tests {
         head_reads: AtomicUsize,
         /// Delay of every tip read, in milliseconds (a slow upstream).
         head_delay_ms: std::sync::atomic::AtomicU64,
+        /// Every tip read panics after its delay (a bug in the processing).
+        head_panic: AtomicBool,
     }
     fn rules(rh: &str) -> Vec<(String, String)> {
         vec![
@@ -1262,6 +1264,9 @@ mod tests {
             let delay = self.head_delay_ms.load(Ordering::SeqCst);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if self.head_panic.load(Ordering::SeqCst) {
+                panic!("tip read failed: upstream text");
             }
             Ok(self.head.lock().unwrap().clone())
         }
@@ -1530,6 +1535,7 @@ mod tests {
                 head: Mutex::new(H1.into()),
                 head_reads: AtomicUsize::new(0),
                 head_delay_ms: Default::default(),
+                head_panic: Default::default(),
             }),
             josh: StaticJosh::new(
                 josh,
@@ -3110,6 +3116,72 @@ mod tests {
             let run = phases("push.run", req);
             assert_eq!(run.len(), 1, "{run:?}");
             assert_eq!(run[0].0, "error");
+        }
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// #85: a streamed push whose processing panics is counted as a failure, never as a
+    /// success: `error` on `push.run`, on `push.receive` and on the request (status class
+    /// `2xx`), and the client gets "push outcome unknown". The panic is logged with fixed text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streamed_push_panic_is_counted_as_an_error() {
+        let state = private_state_dir("keepalive-panic");
+        let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let telemetry = crate::Telemetry::with_exporters(spans.clone(), metrics.clone());
+        let mut cfg = test_cfg();
+        cfg.state_dir = state.clone();
+        cfg.push_keepalive_secs = 1;
+        cfg.prepare_state_dir().unwrap();
+        let (app, _, _) = gateway_cfg(false, Who::default(), cfg, telemetry).await;
+        check(&app).await.unwrap();
+        assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
+        let src = app.gw.policy.source();
+        src.head_delay_ms.store(1200, Ordering::SeqCst);
+        src.head_panic.store(true, Ordering::SeqCst);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let router = crate::router(app.clone());
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let (parts, body) = failing_push("report-status side-band-64k").into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let r = reqwest::Client::new()
+            .post(format!("{base}{}", parts.uri))
+            .headers(parts.headers)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = r.bytes().await.unwrap();
+        assert!(body.starts_with(crate::push::KEEPALIVE));
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("push outcome unknown"), "{text}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        app.gw.telemetry.flush();
+        let finished = spans.get_finished_spans().unwrap();
+        let attr = |s: &opentelemetry_sdk::trace::SpanData, k: &str| {
+            s.attributes
+                .iter()
+                .find(|a| a.key.as_str() == k)
+                .map(|a| a.value.to_string())
+        };
+        let push = finished
+            .iter()
+            .find(|s| {
+                s.name == "gateway.request"
+                    && attr(s, "operation").as_deref() == Some("receive_pack")
+            })
+            .expect("push request span");
+        assert_eq!(attr(push, "outcome").as_deref(), Some("error"));
+        assert_eq!(attr(push, "http.status_class").as_deref(), Some("2xx"));
+        for phase in ["push.receive", "push.run"] {
+            let got: Vec<_> = finished
+                .iter()
+                .filter(|s| s.name == phase && s.parent_span_id == push.span_context.span_id())
+                .map(|s| attr(s, "outcome").unwrap_or_default())
+                .collect();
+            assert_eq!(got, vec!["error".to_string()], "{phase}");
         }
         let _ = std::fs::remove_dir_all(&state);
     }

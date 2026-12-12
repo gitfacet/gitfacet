@@ -458,17 +458,21 @@ where
     ) -> Finished {
         let pushed = telemetry::timed(
             Phase::PushRun,
-            self.run_push(s, user, command, work, pack),
+            CatchPanic(Box::pin(self.run_push(s, user, command, work, pack))),
             |r| match r {
-                Ok(Verdict::Accepted { .. }) => PhaseOutcome::Ok,
-                Ok(Verdict::Refused(_)) => PhaseOutcome::Refused,
+                Ok(Ok(Verdict::Accepted { .. })) => PhaseOutcome::Ok,
+                Ok(Ok(Verdict::Refused(_))) => PhaseOutcome::Refused,
                 // Write attempted, outcome not established (#83): a failure, never a refusal.
-                Ok(Verdict::Unknown) => PhaseOutcome::Error,
-                Ok(Verdict::Http(resp)) => PhaseOutcome::of_status(resp.status()),
+                Ok(Ok(Verdict::Unknown)) => PhaseOutcome::Error,
+                Ok(Ok(Verdict::Http(resp))) => PhaseOutcome::of_status(resp.status()),
+                Ok(Err(_)) => PhaseOutcome::Error,
+                // A panic is a failure too (#85): recorded, then carried on to the caller
+                // ([`PushTask`] logs it), without running the panic hook a second time.
                 Err(_) => PhaseOutcome::Error,
             },
         )
         .await;
+        let pushed = pushed.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         match pushed {
             Ok(Verdict::Accepted { head, new, note }) => {
                 tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepted");
@@ -704,8 +708,13 @@ where
         // Full output kept for the decision (#83) and debug logs, never sent to the client. A
         // failed or interrupted call (timeout, josh gone) is a write attempt too: the upstream
         // may have applied it. `--porcelain`: one machine-readable status line per ref.
-        // From here, a streamed push runs to its outcome even if its client leaves (#85).
-        write_starting();
+        // From here, a streamed push runs to its outcome even if its client leaves (#85); a push
+        // whose response was dropped just before stops here, nothing written: its task is being
+        // aborted, which takes effect at this await (nothing recorded, as for any cancellation).
+        if !write_starting() {
+            tracing::info!(%user, tenant = %s.tenant.id, "push cancelled before the upstream write: nothing written");
+            return std::future::pending().await;
+        }
         let write = match work
             .output(&["push", "--porcelain", "--no-verify", &upstream, &target])
             .await
@@ -1012,22 +1021,32 @@ fn relayable(body: &[u8]) -> &str {
 }
 
 tokio::task_local! {
-    /// Set by [`write_starting`] in a push processing task ([`PushTask`]).
-    static WRITE_STARTED: Arc<PushTaskState>;
+    /// State of the current push processing task ([`PushTask`]), read by [`write_starting`].
+    static PUSH_TASK: Arc<std::sync::atomic::AtomicU8>;
 }
 
-/// Marks the start of the upstream write in the current push processing task, if any: from
-/// then on, dropping its response no longer aborts it (#85).
-fn write_starting() {
-    let _ = WRITE_STARTED.try_with(|st| st.writing.store(true, Ordering::SeqCst));
-}
+/// [`PushTask`] states, one atomic value changed by compare-and-swap only: `PENDING` (checking
+/// the push) → `WRITING` (upstream write started, [`write_starting`]) or `CANCELLED` (response
+/// dropped before, task aborted); `WRITING` → `DETACHED` (response dropped during the write);
+/// any but `CANCELLED` → `DONE` (task ended). The write starts only from `WRITING`, the abort only from
+/// `CANCELLED`: never both.
+const PENDING: u8 = 0;
+const WRITING: u8 = 1;
+const CANCELLED: u8 = 2;
+const DETACHED: u8 = 3;
+const DONE: u8 = 4;
 
-#[derive(Default)]
-struct PushTaskState {
-    /// The upstream write has started.
-    writing: std::sync::atomic::AtomicBool,
-    /// The response was dropped while the task ran on.
-    detached: std::sync::atomic::AtomicBool,
+/// Called just before the upstream write. `false`: the response was dropped and the task is
+/// being aborted, so the write must not start. Outside a [`PushTask`] (no keepalive), `true`.
+fn write_starting() -> bool {
+    PUSH_TASK
+        .try_with(|st| {
+            match st.compare_exchange(PENDING, WRITING, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => true,
+                Err(now) => now != CANCELLED,
+            }
+        })
+        .unwrap_or(true)
 }
 
 /// Push processing in its own task (#85). A task that panicked or was cancelled gives
@@ -1038,10 +1057,11 @@ struct PushTaskState {
 /// the task is left to finish (write, then read-back, within their existing time limits, push
 /// permit held until then) and logs its outcome with fixed text: aborting it then would kill
 /// the local `git push` to josh-proxy, which may still complete the write upstream, and leave
-/// no trace of what happened. The shutdown drain waits for it within `GITACL_DRAIN_SECS`.
+/// no trace of what happened. The shutdown drain waits for it within `GITACL_DRAIN_SECS`. The
+/// choice between the two is one compare-and-swap on the task's state (see [`PENDING`]).
 struct PushTask {
     handle: tokio::task::JoinHandle<Finished>,
-    state: Arc<PushTaskState>,
+    state: Arc<std::sync::atomic::AtomicU8>,
     tenant: String,
 }
 
@@ -1050,13 +1070,34 @@ impl PushTask {
     where
         F: Future<Output = Finished> + Send + 'static,
     {
-        let state = Arc::new(PushTaskState::default());
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(PENDING));
         let st = Arc::clone(&state);
         let tenant = tenant.to_string();
         let t = tenant.clone();
-        let handle = tokio::spawn(WRITE_STARTED.scope(Arc::clone(&state), async move {
-            let done = fut.await;
-            if st.detached.load(Ordering::SeqCst) {
+        let handle = tokio::spawn(PUSH_TASK.scope(Arc::clone(&state), async move {
+            // A panic is caught here, inside the task, so that its fixed line is written even
+            // when nobody awaits the result any more (response dropped during the write). Its
+            // future, and the push permit it holds, are dropped with `CatchPanic`. The panic's
+            // message never reaches the logs (only the process's panic hook prints it).
+            let done = match CatchPanic(Box::pin(fut)).await {
+                Ok(d) => d,
+                Err(_) => {
+                    tracing::error!(tenant = %t, "push processing task failed: outcome unknown");
+                    Finished::Failed
+                }
+            };
+            // `CANCELLED` stays: the task ended on its own before the abort reached it.
+            let mut v = st.load(Ordering::SeqCst);
+            let detached = loop {
+                if v == CANCELLED {
+                    break false;
+                }
+                match st.compare_exchange(v, DONE, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break v == DETACHED,
+                    Err(now) => v = now,
+                }
+            };
+            if detached {
                 tracing::info!(
                     tenant = %t,
                     outcome = done.label(),
@@ -1081,10 +1122,29 @@ impl PushTask {
     }
 }
 
+/// `fut`'s output, or the payload of the panic that polling it raised (the panic itself is
+/// reported by the process's panic hook, as for any other task). The future is not polled again
+/// after a panic.
+struct CatchPanic<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for CatchPanic<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let inner = self.0.as_mut();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(p) => p.map(Ok),
+            Err(panic) => Poll::Ready(Err(panic)),
+        }
+    }
+}
+
 impl Future for PushTask {
     type Output = Finished;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Finished> {
+        // A panic was already caught and logged inside the task: an error here is a
+        // cancellation (runtime shutting down).
         Pin::new(&mut self.handle).poll(cx).map(|r| {
             r.unwrap_or_else(|_| {
                 tracing::error!("push processing task failed: outcome unknown");
@@ -1096,17 +1156,18 @@ impl Future for PushTask {
 
 impl Drop for PushTask {
     fn drop(&mut self) {
-        if self.handle.is_finished() {
-            return;
-        }
-        if self.state.writing.load(Ordering::SeqCst) {
-            self.state.detached.store(true, Ordering::SeqCst);
+        let cas = |from, to| {
+            self.state
+                .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        };
+        if cas(PENDING, CANCELLED) {
+            self.handle.abort();
+        } else if cas(WRITING, DETACHED) {
             tracing::info!(
                 tenant = %self.tenant,
                 "push response dropped after the upstream write started: processing continues to its outcome"
             );
-        } else {
-            self.handle.abort();
         }
     }
 }
@@ -2593,6 +2654,139 @@ mod tests {
                 && l.contains("outcome=\"accepted\""),
             "{l}"
         );
+    }
+
+    /// Sets its flag when dropped: the end of a task's future (completed or aborted).
+    struct Gone(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Yields until `flag` is set (at most about 5 s).
+    async fn until(flag: &std::sync::atomic::AtomicBool) {
+        for _ in 0..500 {
+            if flag.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never set");
+    }
+
+    /// #85: the response dropped at the very instant the upstream write starts. The task drops
+    /// its own handle from inside its poll, so the drop happens while the task is running and
+    /// cannot be stopped by the abort yet, exactly between its last check and the write call;
+    /// then the other order. One decision only: either the cancellation wins and the write is
+    /// never called, or the write wins and the task runs to its end and logs its outcome.
+    /// Never a write then an abort, never neither.
+    #[tokio::test]
+    async fn response_dropped_as_the_write_starts_one_side_wins() {
+        for drop_first in [true, false] {
+            let (buf, _g) = capture_logs();
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = slots.clone().try_acquire_owned().unwrap();
+            let handle: Arc<std::sync::Mutex<Option<PushTask>>> = Arc::default();
+            let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (h, g, w, e) = (handle.clone(), gone.clone(), wrote.clone(), ended.clone());
+            let task = PushTask::spawn_in("t1", async move {
+                let _permit = permit;
+                let _gone = Gone(g);
+                // Client gone now, from this very poll: the abort cannot land before the next
+                // await.
+                let leave = || drop(h.lock().unwrap().take());
+                if drop_first {
+                    leave();
+                }
+                // Same decision as `run_push` just before the write call.
+                if !write_starting() {
+                    return std::future::pending().await;
+                }
+                w.store(true, Ordering::SeqCst);
+                if !drop_first {
+                    leave();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                e.store(true, Ordering::SeqCst);
+                Finished::Report {
+                    messages: vec![],
+                    status: Ok(()),
+                }
+            });
+            *handle.lock().unwrap() = Some(task);
+            until(&gone).await;
+            let l = logs(&buf);
+            if drop_first {
+                assert!(
+                    !wrote.load(Ordering::SeqCst),
+                    "write called after the abort: {l}"
+                );
+            } else {
+                assert!(wrote.load(Ordering::SeqCst));
+                assert!(ended.load(Ordering::SeqCst), "write aborted midway: {l}");
+                assert!(
+                    l.contains("push finished after its response was dropped")
+                        && l.contains("tenant=t1")
+                        && l.contains("outcome=\"accepted\""),
+                    "{l}"
+                );
+            }
+            until_permit(&slots).await;
+        }
+    }
+
+    async fn until_permit(slots: &tokio::sync::Semaphore) {
+        for _ in 0..500 {
+            if slots.available_permits() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("permit never released");
+    }
+
+    /// #85: a processing task that panics after its response was dropped during the write is
+    /// logged with fixed text and the workspace (the panic message never reaches the logs), its
+    /// end line says `outcome="unknown"`, and its permit comes back.
+    #[tokio::test]
+    async fn detached_task_panic_is_logged_and_releases_its_permit() {
+        let (buf, _g) = capture_logs();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let (writing_tx, writing_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = PushTask::spawn_in("t1", async move {
+            let _permit = permit;
+            write_starting();
+            let _ = writing_tx.send(());
+            let _ = go_rx.await;
+            panic!("boom from upstream text");
+        });
+        writing_rx.await.unwrap();
+        drop(task);
+        go_tx.send(()).unwrap();
+        until_permit(&slots).await;
+        let l = logs(&buf);
+        let failed = l
+            .lines()
+            .find(|x| x.contains("push processing task failed: outcome unknown"))
+            .unwrap_or_else(|| panic!("{l}"));
+        assert!(
+            failed.contains("ERROR") && failed.contains("tenant=t1"),
+            "{failed}"
+        );
+        let end = l
+            .lines()
+            .find(|x| x.contains("push finished after its response was dropped"))
+            .unwrap_or_else(|| panic!("{l}"));
+        assert!(
+            end.contains("tenant=t1") && end.contains("outcome=\"unknown\""),
+            "{end}"
+        );
+        assert!(!l.contains("boom"), "{l}");
     }
 
     /// A real `git push` over HTTP through a streamed response: the keepalive packets are

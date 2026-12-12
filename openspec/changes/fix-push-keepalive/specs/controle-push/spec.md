@@ -74,7 +74,7 @@ The keepalive MUST NOT add any wait, retry or deadline to a push, and the push p
 - **THEN** keepalives are sent until that deadline, then the stream is cut and `git push` fails
 
 ### Requirement: Client gone during a streamed push
-When a streamed push response is dropped (client gone, end of the shutdown drain) before the upstream write has started, the processing MUST stop as a dropped request did before this change. Once the write has started, the processing SHALL run to its outcome (write, then read-back of `main`) within its existing time limits, keep its push permit until then, and log the outcome with fixed text and the workspace identifier.
+When a streamed push response is dropped (client gone, end of the shutdown drain) before the upstream write has started, the processing MUST stop as a dropped request did before this change. Once the write has started, the processing SHALL run to its outcome (write, then read-back of `main`) within its existing time limits, keep its push permit until then, and log the outcome with fixed text and the workspace identifier. The choice between the two MUST be a single atomic decision: a dropped response and the start of the write never both take effect, and one of them always does. A processing that fails (panic) MUST be logged with fixed text and the workspace identifier, never with the panic's message, and counted as an error.
 
 #### Scenario: client gone before the write
 - **GIVEN** a push response that started with keepalives, still checking the push
@@ -85,3 +85,13 @@ When a streamed push response is dropped (client gone, end of the shutdown drain
 - **GIVEN** a push response that started with keepalives, whose upstream write has started
 - **WHEN** the client closes the connection
 - **THEN** the processing goes on to its outcome, logs `push finished after its response was dropped` with the workspace and the outcome (`accepted`, `refused`, `unknown` or `error`), then releases its push permit
+
+#### Scenario: client gone at the instant the write starts
+- **GIVEN** a push response that started with keepalives, whose processing is about to start the upstream write
+- **WHEN** the client closes the connection at that same instant
+- **THEN** either the write is never started and the processing stops, or the write starts and the processing goes on to its logged outcome; never a write followed by an abort
+
+#### Scenario: processing fails after the client left
+- **GIVEN** a push response dropped after its upstream write started
+- **WHEN** the processing panics
+- **THEN** it logs `push processing task failed: outcome unknown` with the workspace, then `push finished after its response was dropped` with outcome `unknown`, releases its push permit, and `push.run` is recorded as `error`

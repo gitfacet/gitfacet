@@ -19,6 +19,8 @@
 - [x] 2.7 Load scenario H1 hardened (longest silence at most 7 s, push held at least 20 s by the upstream, no error line) and removed from `tests/e2e/load/known-failures.tsv`; fails on the base without this change
 - [x] 2.8 Client gone after the upstream write started: run to the outcome, logged (`dropped_response_after_the_write_started_runs_to_its_outcome`); whole push cancelled by hyper when its client leaves (`whole_push_is_cancelled_when_its_client_leaves`); drain waits for push permits
 - [x] 2.9 Failed processing task counted as an error (`Finished::Failed`)
+- [x] 2.10 Client gone at the instant the write starts: one atomic decision, write never called after the abort, or run to the logged outcome (`response_dropped_as_the_write_starts_one_side_wins`, deterministic: the task drops its own response mid-poll)
+- [x] 2.11 Panic after the client left: fixed log lines with the workspace, no panic text, permit released (`detached_task_panic_is_logged_and_releases_its_permit`); streamed push panic counted as `error` on `push.run`, `push.receive` and the request (`streamed_push_panic_is_counted_as_an_error`)
 
 ## 3. Documentation
 
