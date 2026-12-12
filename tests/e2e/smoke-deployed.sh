@@ -30,7 +30,10 @@ curl_opts=(-sS --max-time 20 --proto '=https,http')
 attempt() {
   local code body
   if [[ $expect_landing == 1 || $expect_landing == true ]]; then
-    body=$(curl "${curl_opts[@]}" -f "$url/") || { echo "  /: connection or certificate failure"; return 1; }
+    body=$(curl "${curl_opts[@]}" -w $'\n%{http_code}' "$url/") || { echo "  /: connection or certificate failure"; return 1; }
+    code=${body##*$'\n'}
+    body=${body%$'\n'*}
+    [[ $code == 200 ]] || { echo "  /: HTTP $code"; return 1; }
     grep -Fxq 'GitFacet Git gateway' <<<"$body" || { echo "  /: unexpected gateway landing response"; return 1; }
     code=$(curl "${curl_opts[@]}" -I -o /dev/null -w '%{http_code}' "$url/") || { echo "  HEAD /: connection or certificate failure"; return 1; }
     [[ $code == 200 ]] || { echo "  HEAD /: HTTP $code"; return 1; }

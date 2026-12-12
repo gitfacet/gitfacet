@@ -87,6 +87,7 @@ jobs:
     outputs:
       gateway_image: ${{ steps.push.outputs.gateway_image }}
       source_commit: ${{ steps.source.outputs.source_commit }}
+      landing_route: ${{ steps.source.outputs.landing_route }}
     env:
       GATEWAY_REPO: gitfacet/gitfacet-gateway-oss
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -130,8 +131,16 @@ jobs:
           else
             echo "::warning::dist/release on main is missing DIST_SHA256SUMS (published before batch A)"
           fi
-          echo "dir=$src" >>"$GITHUB_OUTPUT"
-          echo "source_commit=$(sed -n 's/^source_commit=//p' "$src/DIST_MANIFEST.txt" | head -n 1)" >>"$GITHUB_OUTPUT"
+          landing_route=false
+          if grep -Fq 'pub const LANDING: &str = "GitFacet Git gateway";' \
+              "$src/server/crates/gateway/src/proxy.rs"; then
+            landing_route=true
+          fi
+          {
+            echo "dir=$src"
+            echo "source_commit=$(sed -n 's/^source_commit=//p' "$src/DIST_MANIFEST.txt" | head -n 1)"
+            echo "landing_route=$landing_route"
+          } >>"$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build open-source gateway image from dist/release
@@ -227,9 +236,9 @@ jobs:
       - name: Smoke-test the demo gateway
         env:
           SMOKE_TIMEOUT: "300"
-          # workflow_run deploys the freshly tested dist-release artifact. A manual dispatch
-          # redeploys the snapshot already on main, which may predate the landing route.
-          SMOKE_EXPECT_LANDING: ${{ github.event_name == 'workflow_run' }}
+          # Enable only when the verified artifact actually contains the landing route. This
+          # remains false for a stale chained artifact or a manual redeploy of an older snapshot.
+          SMOKE_EXPECT_LANDING: ${{ needs.build.outputs.landing_route }}
           SMOKE_EXPECTED_ISSUER: ${{ vars.DEMO_OIDC_ISSUER }}
         run: bash tests/e2e/smoke-deployed.sh https://demo.gitfacet.com
 

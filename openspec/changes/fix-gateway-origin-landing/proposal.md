@@ -22,7 +22,7 @@ body handling.
   release, while `workflow_dispatch` explicitly allows the legacy 404 until `dist/release` is
   regenerated.
 - Document the public route and its security boundary in the image specification, server README,
-  and observability guide.
+  observability guide, and security exposure table.
 
 ## Scope and compatibility
 
