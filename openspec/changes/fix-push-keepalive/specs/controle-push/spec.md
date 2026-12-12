@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Push keepalive interval
-Once the body of a push is fully received and the client negotiated side-band, if its processing lasts longer than `GITACL_PUSH_KEEPALIVE_SECS` (default 5; 0 disables), the gateway SHALL start an HTTP 200 response and send Git's empty side-band packet `0005\x01` at once and then at each interval, until the final status. The packet MUST carry no data. Any value from 1 to 10 meets `load-robustness` "Push keepalive" (data at least every 10 s).
+Once the body of a push is fully received and the client negotiated side-band, if its processing lasts longer than `GITACL_PUSH_KEEPALIVE_SECS` (default 5; 0 disables), the gateway SHALL start an HTTP 200 response and send Git's empty side-band packet `0005\x01` at once and then at each interval, until the final status. The packet MUST carry no data. Any value from 1 to 8 meets `load-robustness` "Push keepalive" (data at least every 10 s), leaving two seconds for timer scheduling.
 
 #### Scenario: long push with the default setting (H1)
 - **GIVEN** the default setting and an upstream that holds its answer to the write for 25 s

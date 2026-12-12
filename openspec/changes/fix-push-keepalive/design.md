@@ -67,7 +67,7 @@ The task re-enters the request's telemetry context (`telemetry::carry`), so `pus
 
 ### 5. Setting and the 10 s guarantee
 
-`GITACL_PUSH_KEEPALIVE_SECS`, default 5 as in Git; 0 disables (the behaviour before this change); at most 10. The configuration rejects larger values so every enabled interval preserves the client-visible guarantee of data at least every 10 s from `load-robustness` "Push keepalive" (`add-load-robustness-requirements`). This change's requirement is named "Push keepalive interval" so that the two do not collide once archived. Load scenario H1 checks at most 7 s of silence: with the default, a packet every 5 s plus scheduling margin. Task 3.8 of `add-load-robustness-requirements` is checked.
+`GITACL_PUSH_KEEPALIVE_SECS`, default 5 as in Git; 0 disables (the behaviour before this change); at most 8. The configuration rejects larger values, leaving two seconds of timer scheduling margin while preserving the client-visible guarantee of data at least every 10 s from `load-robustness` "Push keepalive" (`add-load-robustness-requirements`). This change's requirement is named "Push keepalive interval" so that the two do not collide once archived. Load scenario H1 checks at most 7 s of silence with the default, including its scheduling margin. Task 3.8 of `add-load-robustness-requirements` is checked.
 
 ### 6. Requirements that impose an HTTP code
 

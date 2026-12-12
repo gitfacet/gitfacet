@@ -21,8 +21,9 @@ pub const MAX_DRAIN_SECS: u64 = 30;
 /// Default interval of the keepalive packets sent while a push is processed: 5 s, the default
 /// of Git's own `receive.keepAlive` (#85).
 pub const DEFAULT_PUSH_KEEPALIVE_SECS: u64 = 5;
-/// Maximum interval that preserves the load-robustness guarantee of data at least every 10 s.
-pub const MAX_PUSH_KEEPALIVE_SECS: u64 = 10;
+/// Maximum interval that preserves the load-robustness guarantee with two seconds of scheduling
+/// margin before the 10 s silence bound.
+pub const MAX_PUSH_KEEPALIVE_SECS: u64 = 8;
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -43,7 +44,7 @@ pub struct GatewayConfig {
     /// connections and lets requests in flight finish for at most this long, then exits.
     /// The host's delay before a forced stop must be at least as long.
     pub drain_secs: u64,
-    /// `GITACL_PUSH_KEEPALIVE_SECS` (default 5, 0 disables, at most 10): once a push body is
+    /// `GITACL_PUSH_KEEPALIVE_SECS` (default 5, 0 disables, at most 8): once a push body is
     /// received, a client that negotiated `side-band-64k` gets Git's keepalive packet after
     /// this many seconds without data, and then at that interval, until the push result (#85).
     pub push_keepalive_secs: u64,
@@ -183,12 +184,12 @@ mod tests {
         assert_eq!(d.push_keepalive(), Some(std::time::Duration::from_secs(5)));
         let off = cfg(&[("GITACL_PUSH_KEEPALIVE_SECS", "0")]).unwrap();
         assert_eq!(off.push_keepalive(), None);
-        let c = cfg(&[("GITACL_PUSH_KEEPALIVE_SECS", "10")]).unwrap();
+        let c = cfg(&[("GITACL_PUSH_KEEPALIVE_SECS", "8")]).unwrap();
         assert_eq!(
             c.push_keepalive(),
             Some(std::time::Duration::from_secs(MAX_PUSH_KEEPALIVE_SECS))
         );
-        for bad in ["-1", "11", "3600", "five", "1.5"] {
+        for bad in ["-1", "9", "10", "3600", "five", "1.5"] {
             assert!(
                 cfg(&[("GITACL_PUSH_KEEPALIVE_SECS", bad)]).is_err(),
                 "{bad}"

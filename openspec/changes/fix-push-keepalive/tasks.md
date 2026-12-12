@@ -2,7 +2,7 @@
 
 ## 1. Keepalive (#85)
 
-- [x] 1.1 `GITACL_PUSH_KEEPALIVE_SECS` (default 5, 0 to 10, 0 disables) in `GatewayConfig`, unit test `push_keepalive_interval`
+- [x] 1.1 `GITACL_PUSH_KEEPALIVE_SECS` (default 5, 0 to 8, 0 disables) in `GatewayConfig`, unit test `push_keepalive_interval`
 - [x] 1.2 `receive`: processing in its own task holding the push permit and the session (`PushTask`, aborted on drop), raced against the interval from the end of the body read; inline as before without side-band or with 0
 - [x] 1.3 Streamed response (`Streamed`): HTTP 200, `0005\x01` at once then at each interval, then the final bytes
 - [x] 1.4 Errors after the start rendered as a failed Git status (`Finished::streamed`, `relayable`): fixed `git-acl: ` line or the fallback, band 3 without `report-status`; task failure gives "push outcome unknown"
