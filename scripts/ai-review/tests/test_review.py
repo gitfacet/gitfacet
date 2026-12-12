@@ -288,6 +288,22 @@ class PublicationFormatTests(unittest.TestCase):
 # Fake servers
 
 
+def review_sleeps(recorded: list[float]):
+    """Replacement for time.sleep: records the waits of review.py and returns at once; any other
+    caller sleeps for real. time.sleep is one function for the whole process, and review.py's
+    `run` reaps its model loop with Popen.wait(timeout=...), which polls with time.sleep(<= 0.05)
+    while the child is still alive: recorded, those polls would mix with the retry waits under test."""
+    real_sleep = time.sleep
+
+    def sleep(seconds: float) -> None:
+        if sys._getframe(1).f_globals is vars(review):
+            recorded.append(seconds)
+        else:
+            real_sleep(seconds)
+
+    return sleep
+
+
 class FakeServer:
     """Replays scripted responses. Each step is (status, body, headers) or a callable(request body).
 
@@ -762,7 +778,7 @@ class CommandTests(unittest.TestCase):
 
         gh.server.router = failing
         sleeps: list[float] = []
-        with mock.patch.object(review.time, "sleep", sleeps.append):
+        with mock.patch.object(review.time, "sleep", review_sleeps(sleeps)):
             rc, out = self.run_main(["run", *self.args()], self.gh_env(model, gh))
         self.assertEqual(rc, 1)
         self.assertEqual(len(gh.posted_reviews), 3)  # three tries with a growing wait
