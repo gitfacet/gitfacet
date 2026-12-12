@@ -9,9 +9,11 @@ pub mod limits;
 pub mod pktline;
 pub mod proxy;
 pub mod push;
+pub mod readiness;
 pub mod static_josh;
 pub mod telemetry;
 
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,9 +47,11 @@ pub fn http_client(cfg: &GatewayConfig) -> Result<reqwest::Client> {
         .build()?)
 }
 
-/// Gateway router: `/healthz` exempt from limits (liveness probe), everything else under
-/// the in-flight request limit (SEC-05). When telemetry is enabled, its middleware wraps the
-/// limit, so that waiting for a slot is measured; it changes nothing a client sees.
+/// Gateway router: `/healthz` (liveness) and `/ready` (readiness, answered from memory) exempt
+/// from limits, so that the host's probes are answered while requests fill the in-flight
+/// request limit (SEC-05); everything else under that limit. When telemetry is enabled, its
+/// middleware wraps the limit, so that waiting for a slot is measured; it changes nothing a
+/// client sees.
 pub fn router<T, I, P, J>(app: Arc<App<T, I, P, J>>) -> axum::Router
 where
     T: TenantResolver + 'static,
@@ -56,6 +60,7 @@ where
     J: JoshRuntime + 'static,
 {
     let max = app.gw.cfg.limits.max_connections;
+    let probes = app.clone();
     let limited = axum::Router::new()
         .fallback(
             |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, J>>>,
@@ -66,13 +71,20 @@ where
         )
         .layer(tower::limit::GlobalConcurrencyLimitLayer::new(max))
         .with_state(app.clone());
-    let limited = if app.gw.telemetry.is_enabled() {
-        limited.layer(axum::middleware::from_fn_with_state(
-            app.gw.telemetry.clone(),
-            telemetry::middleware,
-        ))
+    // `/ready` is answered from memory, outside the limit, and still counted by telemetry.
+    let ready = axum::Router::new().route(
+        "/ready",
+        axum::routing::any(move || {
+            let app = probes.clone();
+            async move { app.ready().await }
+        }),
+    );
+    let (limited, ready) = if app.gw.telemetry.is_enabled() {
+        let traced =
+            axum::middleware::from_fn_with_state(app.gw.telemetry.clone(), telemetry::middleware);
+        (limited.layer(traced.clone()), ready.layer(traced))
     } else {
-        limited
+        (limited, ready)
     };
     axum::Router::new()
         .route(
@@ -83,14 +95,21 @@ where
                         (axum::http::header::CACHE_CONTROL, "no-store, private"),
                         (axum::http::header::VARY, "Authorization"),
                     ],
-                    "ok\n",
+                    axum::body::Body::empty(),
                 )
             }),
         )
+        .merge(ready)
         .merge(limited)
 }
 
 /// Listens, serves, shuts down gracefully on SIGINT and SIGTERM, then calls `josh.shutdown()`.
+///
+/// Shutdown: on the first signal the listener is closed (new connections are refused) and the
+/// requests in flight may finish for at most `GITACL_DRAIN_SECS`; past that delay the remaining
+/// connections are dropped. Either way the function returns `Ok` (exit code 0). In the
+/// all-in-one image, `dist/entrypoint.sh` stops josh-proxy only after this process has exited,
+/// so the requests drained here can still reach it.
 ///
 /// Before listening: prepares private state dir (removes push leftovers), configures max
 /// duration of `git` commands. Background task: probes josh hardening on the fixed repository
@@ -120,12 +139,48 @@ where
         josh = app.gw.josh.name(),
         "git-acl ready"
     );
-    axum::serve(listener, router(app.clone()))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let drain = Duration::from_secs(app.gw.cfg.drain_secs);
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, router(app.clone())).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = stopping.send(());
+    });
+    drain_bounded(server.into_future(), stopped, drain).await?;
     app.gw.telemetry.shutdown().await;
     app.gw.josh.shutdown().await;
     Ok(())
+}
+
+/// Runs `server` until it ends by itself; once `stopping` fires (shutdown requested), waits at
+/// most `drain` for it to finish draining, then drops it with whatever is still in flight.
+async fn drain_bounded<F>(
+    server: F,
+    stopping: tokio::sync::oneshot::Receiver<()>,
+    drain: Duration,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    tokio::pin!(server);
+    let deadline = async {
+        // A dropped sender means the server ended without a signal: the select below has
+        // already returned the server's result.
+        if stopping.await.is_ok() {
+            tokio::time::sleep(drain).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        r = &mut server => r,
+        _ = deadline => {
+            tracing::warn!(
+                drain_secs = drain.as_secs(),
+                "shutdown: requests still in flight after the drain delay (GITACL_DRAIN_SECS); dropping them"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Graceful shutdown on SIGTERM (container) or SIGINT (terminal).
@@ -142,5 +197,93 @@ async fn shutdown_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term => {}
     }
-    tracing::info!("shutdown requested: draining in-flight requests");
+    tracing::info!("shutdown requested: refusing new connections, draining in-flight requests");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A push cannot pass for Git's pre-flight request (`Content-Length: 4`, admitted without
+    /// a push permit): with `Transfer-Encoding: chunked` too, the server either refuses the
+    /// request or drops the declared length before the handler sees it (#81).
+    #[tokio::test]
+    async fn chunked_body_never_keeps_a_declared_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(|req: axum::extract::Request| async move {
+                let declared = req
+                    .headers()
+                    .get(axum::http::header::CONTENT_LENGTH)
+                    .cloned();
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                format!("declared={declared:?} read={}", body.len())
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\na\r\n0000000000\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        let status = out.split(' ').nth(1).unwrap_or("");
+        assert!(
+            status == "400" || (status == "200" && out.contains("declared=None read=10")),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_requests_in_flight() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Server that needs 50 ms to drain after the signal: ends well within a 5 s drain.
+        let server = async move {
+            let _ = tx.send(());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(())
+        };
+        let t0 = std::time::Instant::now();
+        drain_bounded(server, rx, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(50) && took < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn drain_is_bounded() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // A request that never ends: dropped after the drain delay.
+        let server = async move {
+            let _ = tx.send(());
+            std::future::pending::<std::io::Result<()>>().await
+        };
+        let t0 = std::time::Instant::now();
+        drain_bounded(server, rx, Duration::from_millis(200))
+            .await
+            .unwrap();
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn server_error_without_signal_is_returned() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = async move {
+            drop(tx);
+            Err(std::io::Error::other("listener failed"))
+        };
+        assert!(drain_bounded(server, rx, Duration::from_secs(30))
+            .await
+            .is_err());
+    }
 }

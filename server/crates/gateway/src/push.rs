@@ -44,21 +44,25 @@ use acl::push_policy::{
 };
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
-use axum::http::{header, Request, Response, StatusCode};
+use axum::http::{header, HeaderMap, Request, Response, StatusCode};
 use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
-    mask_credentials, private_dir, IdentityProvider, JoshRuntime, PolicyStore, RepoSession, Secret,
-    TenantResolver,
+    mask_credentials, private_dir, AuthenticatedIdentity, IdentityProvider, JoshRuntime,
+    PolicyStore, RepoSession, Secret, TenantContext, TenantResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::OwnedSemaphorePermit;
 
+use crate::limits::PUSH_RETRY_AFTER_SECS;
 use crate::pktline;
 use crate::proxy::{bad_gateway, no_store, text, App};
 use crate::telemetry::{self, Phase, PhaseOutcome};
 
 /// Identity josh filter: the upstream repository as-is.
 const UNFILTERED: &str = ":/";
+/// Declared length of Git's pre-flight request (body `0000`).
+const PREFLIGHT_LEN: u64 = 4;
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
 /// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
@@ -89,10 +93,10 @@ const ANCESTRY_MAX_BYTES: u64 = 50 << 20;
 
 impl<T, I, P, J> App<T, I, P, J>
 where
-    T: TenantResolver,
-    I: IdentityProvider,
-    P: PolicyStore,
-    J: JoshRuntime,
+    T: TenantResolver + 'static,
+    I: IdentityProvider + 'static,
+    P: PolicyStore + 'static,
+    J: JoshRuntime + 'static,
 {
     /// `GET info/refs?service=git-receive-pack`.
     pub(crate) async fn receive_advertise(&self, s: &RepoSession, user: &str) -> Response<Body> {
@@ -124,13 +128,86 @@ where
         )
     }
 
-    /// `POST git-receive-pack`.
+    /// Admission of a push (#81), called by [`App::handle`] as soon as the identity and the
+    /// workspace are known: before josh-proxy, the tip read and the body, so that an extra push
+    /// is refused at once and never waits behind a read. In this order:
+    ///
+    /// 1. Directory, **from memory only**: if the rules at the tip last read are in the cache
+    ///    and the identity is absent from `.org/users.yaml`, the same `403` as [`App::person`],
+    ///    before any limit or permit. If they are not in memory, nothing is loaded here: the
+    ///    request continues and [`App::person`] checks it after the josh lease, as before.
+    /// 2. Rate limit per workspace and identity (SEC-10, SEC-15), keyed by the authenticated
+    ///    subject: `429` with `Retry-After` and the `rate-limit` refusal line. A push request is
+    ///    checked here, but counted only after its body and commands have been accepted; the
+    ///    advertisement (`GET info/refs`, first request of every push, whose error body git
+    ///    prints) and Git's `0000` pre-flight request (declared length 4) are checked, not
+    ///    counted. A saturated push permit therefore never burns the identity's quota.
+    /// 3. Push permit (`GITACL_MAX_CONCURRENT_PUSHES`), for a push request only, never for the
+    ///    advertisement nor the pre-flight request (which only checks access, and whose body
+    ///    `receive` then caps at 4 bytes): `503` with `Retry-After: 15`. It is held until the
+    ///    push response is built.
+    pub(crate) fn admit_push(
+        &self,
+        tenant: &TenantContext,
+        identity: &AuthenticatedIdentity,
+        headers: &HeaderMap,
+        post: bool,
+    ) -> Result<Option<(OwnedSemaphorePermit, String)>, Response<Body>> {
+        let repo = tenant.cache_key();
+        let known = self.last_head.lock().unwrap().get(&repo);
+        if let Some((head, _)) = known {
+            if let Some(Ok(acl)) = self.gw.policy.cached_rules(&repo, &head) {
+                Self::name_in(&acl, identity)?;
+            }
+        }
+        let declared = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let preflight = post && declared == Some(PREFLIGHT_LEN);
+        let key = format!(
+            "{}\u{0}{}\u{0}{}",
+            tenant.id,
+            identity.issuer.as_deref().unwrap_or(""),
+            identity.external_subject
+        );
+        if let Err(wait) = self.limits.check_push(&key) {
+            tracing::info!(user = %identity.person, "push refused: rate limit");
+            let branch_ref = format!("refs/heads/{}", tenant.branch);
+            return Err(retry_later(
+                StatusCode::TOO_MANY_REQUESTS,
+                &Refusal::with(branch_ref, Code::RateLimit, TOO_MANY).line(),
+                wait.as_secs().max(1),
+            ));
+        }
+        if !post || preflight {
+            return Ok(None);
+        }
+        let permit = self.limits.try_push().ok_or_else(|| {
+            tracing::info!(user = %identity.person, "push refused: too many concurrent pushes");
+            retry_later(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "git-acl: too many pushes in progress, try again",
+                PUSH_RETRY_AFTER_SECS,
+            )
+        })?;
+        Ok(Some((permit, key)))
+    }
+
+    /// `POST git-receive-pack`, admitted by [`App::admit_push`]: with a permit (`permit`), or
+    /// without one for Git's pre-flight request, whose body is then capped at 4 bytes and must
+    /// be exactly `0000` (a request declaring 4 bytes cannot carry a push).
     pub(crate) async fn receive(
         &self,
         s: &RepoSession,
         user: &str,
         req: Request<Body>,
+        admission: Option<(OwnedSemaphorePermit, String)>,
     ) -> Response<Body> {
+        let (permit, rate_key) = admission
+            .map(|(permit, key)| (Some(permit), Some(key)))
+            .unwrap_or((None, None));
+        let preflight_only = permit.is_none();
         let app = self;
         let branch_ref = format!("refs/heads/{}", s.tenant.branch);
         let limit = app
@@ -159,25 +236,17 @@ where
             Some("gzip") | Some("x-gzip") => true,
             Some(_) => return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request"),
         };
-        // (b) Write permission at H, before reading the body.
-        let head = match app.current_head(s).await {
-            Ok(h) => h,
+        if preflight_only {
+            // Git's pre-flight request, admitted without a permit: read in memory (at most
+            // 4 bytes), no working directory and no git process (#81).
+            return preflight(user, body, gzip).await;
+        }
+        // (b) Write permission, before reading the body: rules at the tip last read (already
+        // in memory: the identity's name was resolved from them, `App::person`). It only sizes
+        // the body read; the push itself is checked at a tip read afterwards (step 2).
+        let may_write = match app.may_write_somewhere(s, user).await {
+            Ok(w) => w,
             Err(r) => return r,
-        };
-        let may_write = match app.gw.policy.rules_at(s, &head).await {
-            Ok(acl) => acl.may_write_somewhere(user),
-            Err(e) => return app.rules_failure(s, user, &e).await,
-        };
-        // (c) Processing permit, non-blocking.
-        let Some(_permit) = app.limits.try_push() else {
-            tracing::info!(%user, "push refused: too many concurrent pushes");
-            let mut r = text(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "git-acl: too many pushes in progress, try again",
-            );
-            r.headers_mut()
-                .insert(header::RETRY_AFTER, "5".parse().unwrap());
-            return r;
         };
         let work = match Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await {
             Ok(w) => w,
@@ -258,17 +327,8 @@ where
             }
         };
         if head_bytes.as_slice() == b"0000" && total == 4 {
-            // Git pre-flight probe before a large push ("0000" body): checks access only.
-            return no_store(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(
-                        header::CONTENT_TYPE,
-                        "application/x-git-receive-pack-result",
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            );
+            // Git pre-flight probe sent without a declared length: checks access only.
+            return preflight_ok();
         }
         let request = match pktline::parse_receive_request(&head_bytes) {
             Ok(r) => r,
@@ -316,15 +376,17 @@ where
             // Two commands targeting the same ref.
             return outcome.respond(&[Refusal::new(branch_ref, Code::Branch)]);
         }
-        // Per-workspace and per-identity rate limit (SEC-10, SEC-15), checked before git work.
-        if !app
-            .limits
-            .allow_push(&format!("{}\u{0}{user}", s.tenant.id))
-        {
-            tracing::info!(%user, "push refused: rate limit");
-            return outcome.respond(&[Refusal::with(branch_ref, Code::RateLimit, TOO_MANY)]);
+        // Count only a push whose body and command have passed the cheap checks above. The
+        // admission check was deliberately non-recording, so a saturated permit or malformed
+        // body cannot consume the identity's minute quota. A concurrent push may win the race
+        // between the check and this recording step, in which case this push is refused before
+        // any upstream write and the permit is released with the response.
+        if let Some(key) = rate_key {
+            if let Err(_wait) = app.limits.allow_push(&key) {
+                tracing::info!(%user, "push refused: rate limit");
+                return outcome.respond(&[Refusal::with(branch_ref, Code::RateLimit, TOO_MANY)]);
+            }
         }
-
         let pushed = telemetry::timed(
             Phase::PushRun,
             app.run_push(s, user, &command, work, &pack),
@@ -357,6 +419,23 @@ where
                 tracing::error!(%user, "push failed: {e:#}");
                 bad_gateway()
             }
+        }
+    }
+
+    /// Whether `user` may write somewhere, from the rules at the tip last read (memory), or
+    /// at a tip read now when none is known yet.
+    async fn may_write_somewhere(
+        &self,
+        s: &RepoSession,
+        user: &str,
+    ) -> Result<bool, Response<Body>> {
+        let head = match self.known_head(s) {
+            Some(h) => h,
+            None => self.current_head(s).await?,
+        };
+        match self.gw.policy.rules_at(s, &head).await {
+            Ok(acl) => Ok(acl.may_write_somewhere(user)),
+            Err(e) => Err(self.rules_failure(s, user, &e).await),
         }
     }
 
@@ -735,6 +814,13 @@ const NO_WRITE_BODY_CAP: u64 = 4 << 20;
 const BAD_PACK: &str = "incomplete pack or invalid Git object";
 const TOO_MANY: &str = "too many pushes, retry in one minute";
 
+/// Refusal to retry later: `status` with `Retry-After: <secs>`.
+fn retry_later(status: StatusCode, msg: &str, secs: u64) -> Response<Body> {
+    let mut r = text(status, msg);
+    r.headers_mut().insert(header::RETRY_AFTER, secs.into());
+    r
+}
+
 /// Log-safe summary of an upstream write refusal: only the "response status" lines added by
 /// josh, without the upstream response body (free-form, potentially sensitive text).
 fn upstream_summary(err: &str) -> String {
@@ -765,6 +851,76 @@ impl PackFile {
         let mut f = std::fs::File::open(&self.path)?;
         f.seek(SeekFrom::Start(self.offset))?;
         Ok(f)
+    }
+}
+
+/// Answer to Git's pre-flight request (`0000` body): access checked, nothing else done.
+fn preflight_ok() -> Response<Body> {
+    no_store(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-result",
+            )
+            .body(Body::empty())
+            .unwrap(),
+    )
+}
+
+/// Git's pre-flight request, admitted without a permit (declared `Content-Length: 4`): the
+/// body is read in memory, at most 4 bytes within [`BODY_IDLE`], and must be exactly `0000`.
+/// Anything else (longer, other bytes, compressed, too slow) is refused 400.
+async fn preflight(user: &str, body: Body, gzip: bool) -> Response<Body> {
+    use http_body_util::BodyExt;
+    let unreadable = || text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
+    if gzip {
+        tracing::info!(%user, "push refused: compressed pre-flight request");
+        return unreadable();
+    }
+    let read = async {
+        let mut body = body;
+        let mut buf = Vec::with_capacity(PREFLIGHT_LEN as usize);
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| BodyError::Io(e.to_string()))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            telemetry::add_bytes_in(data.len() as u64);
+            if buf.len() + data.len() > PREFLIGHT_LEN as usize {
+                return Err(BodyError::TooBig);
+            }
+            buf.extend_from_slice(&data);
+        }
+        Ok(buf)
+    };
+    let read = telemetry::timed(
+        Phase::RequestBody,
+        async {
+            tokio::time::timeout(BODY_IDLE, read)
+                .await
+                .unwrap_or_else(|_| Err(BodyError::Io("idle body".into())))
+        },
+        |r| match r {
+            Ok(_) => PhaseOutcome::Ok,
+            Err(_) => PhaseOutcome::Refused,
+        },
+    )
+    .await;
+    match read {
+        Ok(b) if b == b"0000" => preflight_ok(),
+        Ok(_) => {
+            tracing::info!(%user, "push refused: not a pre-flight request");
+            unreadable()
+        }
+        Err(BodyError::TooBig) => {
+            tracing::info!(%user, "push refused: body longer than its pre-flight declaration");
+            unreadable()
+        }
+        Err(BodyError::Io(e)) => {
+            tracing::info!(%user, "pre-flight request interrupted: {e}");
+            unreadable()
+        }
     }
 }
 

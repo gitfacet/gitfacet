@@ -100,7 +100,7 @@ pub enum Operation {
     ReceiveAdvertise,
     /// `POST …/git-receive-pack` (the push itself).
     ReceivePack,
-    /// `/ready` (`/healthz` is a separate route that never reaches telemetry).
+    /// `/` and `/ready` (`/healthz` is a separate route that never reaches telemetry).
     Probe,
     /// OAuth protected-resource discovery document.
     Discovery,
@@ -113,10 +113,13 @@ impl Operation {
     /// Classifies a request from its method and URI, reading nothing else. The URI is only
     /// matched against the gateway's routes; no part of it is kept.
     pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Operation {
-        match path {
-            "/ready" | "/healthz" => return Operation::Probe,
-            PROTECTED_RESOURCE_PATH => return Operation::Discovery,
-            _ => {}
+        if matches!(path, "/ready" | "/healthz")
+            || (path == "/" && matches!(method, &Method::GET | &Method::HEAD))
+        {
+            return Operation::Probe;
+        }
+        if path == PROTECTED_RESOURCE_PATH {
+            return Operation::Discovery;
         }
         match parse_git_path(path).map(|(_, suffix)| route(method, suffix, query)) {
             Some(Route::Advertise) => Operation::Advertise,
@@ -684,6 +687,72 @@ fn check_endpoint(endpoint: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) use log_capture::{capture_logs, CaptureGuard};
+
+/// Log capture for tests, through one global subscriber.
+///
+/// A per-test scoped subscriber (`set_default`) loses events under parallel tests: `tracing`
+/// caches each callsite's interest and the global max level, and while only one dispatcher is
+/// registered it recomputes them from whichever thread does the rebuild, so a thread without a
+/// subscriber can switch the test's events off. One global subscriber, installed once and never
+/// dropped, keeps them enabled everywhere and hands each event to the current thread's capture.
+#[cfg(test)]
+mod log_capture {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The capture installed on this thread, if any.
+        static CAPTURE: RefCell<Option<tracing::Dispatch>> = const { RefCell::new(None) };
+    }
+
+    /// Global subscriber layer that hands each event to the current thread's capture.
+    struct ToCurrentThread;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ToCurrentThread {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            CAPTURE.with(|c| {
+                if let Some(capture) = c.borrow().as_ref() {
+                    if capture.enabled(event.metadata()) {
+                        capture.event(event);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Restores the current thread's previous capture (usually none) when dropped.
+    pub(crate) struct CaptureGuard(Option<tracing::Dispatch>);
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CAPTURE.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+
+    /// Sends the current thread's `tracing` events to `subscriber` until the guard is dropped,
+    /// for tests that capture log lines.
+    pub(crate) fn capture_logs(
+        subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+    ) -> CaptureGuard {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::layer::SubscriberExt::with(
+                tracing_subscriber::Registry::default(),
+                ToCurrentThread,
+            ))
+            .expect("no other global tracing subscriber in the gateway's unit tests")
+        });
+        let previous = CAPTURE.with(|c| c.borrow_mut().replace(tracing::Dispatch::new(subscriber)));
+        CaptureGuard(previous)
+    }
 }
 
 /// Exporter to `endpoint` with every span exported and no compression (tests and examples).
@@ -1440,6 +1509,9 @@ mod tests {
         );
         assert_eq!(c(&get, "/ready", None), Operation::Probe);
         assert_eq!(c(&get, "/healthz", None), Operation::Probe);
+        assert_eq!(c(&get, "/", None), Operation::Probe);
+        assert_eq!(c(&Method::HEAD, "/", None), Operation::Probe);
+        assert_eq!(c(&post, "/", None), Operation::NotFound);
         assert_eq!(c(&get, PROTECTED_RESOURCE_PATH, None), Operation::Discovery);
         assert_eq!(c(&get, "/x", None), Operation::NotFound);
         assert_eq!(
@@ -1483,40 +1555,13 @@ mod tests {
     #[derive(Clone, Default)]
     struct Logs(Arc<std::sync::Mutex<Vec<String>>>);
 
-    thread_local! {
-        /// The capture installed on this thread, if any.
-        static CAPTURE: std::cell::RefCell<Option<Logs>> = const { std::cell::RefCell::new(None) };
-    }
-
-    /// Global subscriber layer that hands each event to the current thread's [`Logs`].
-    ///
-    /// A per-test scoped subscriber (`set_default`) loses events under parallel tests:
-    /// `tracing` caches each callsite's interest and the global max level, and while only one
-    /// dispatcher is registered it recomputes them from whichever thread does the rebuild, so a
-    /// thread without a subscriber can switch the test's events off. One global subscriber,
-    /// installed once and never dropped, keeps them enabled everywhere.
-    struct ToCurrentThread;
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ToCurrentThread {
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logs {
         fn on_event(
             &self,
             event: &tracing::Event<'_>,
             _: tracing_subscriber::layer::Context<'_, S>,
         ) {
-            CAPTURE.with(|c| {
-                if let Some(logs) = c.borrow().as_ref() {
-                    logs.record(event);
-                }
-            });
-        }
-    }
-
-    /// Stops the capture of the current thread when dropped.
-    struct CaptureGuard;
-
-    impl Drop for CaptureGuard {
-        fn drop(&mut self) {
-            CAPTURE.with(|c| c.borrow_mut().take());
+            self.record(event);
         }
     }
 
@@ -1534,18 +1579,10 @@ mod tests {
         }
 
         fn install(&self) -> CaptureGuard {
-            static GLOBAL: std::sync::Once = std::sync::Once::new();
-            GLOBAL.call_once(|| {
-                tracing::subscriber::set_global_default(
-                    tracing_subscriber::layer::SubscriberExt::with(
-                        tracing_subscriber::Registry::default(),
-                        ToCurrentThread,
-                    ),
-                )
-                .expect("no other global tracing subscriber in the gateway's unit tests")
-            });
-            CAPTURE.with(|c| *c.borrow_mut() = Some(self.clone()));
-            CaptureGuard
+            capture_logs(tracing_subscriber::layer::SubscriberExt::with(
+                tracing_subscriber::Registry::default(),
+                self.clone(),
+            ))
         }
 
         fn take(&self) -> Vec<String> {

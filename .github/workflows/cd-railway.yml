@@ -87,6 +87,7 @@ jobs:
     outputs:
       gateway_image: ${{ steps.push.outputs.gateway_image }}
       source_commit: ${{ steps.source.outputs.source_commit }}
+      landing_route: ${{ steps.source.outputs.landing_route }}
     env:
       GATEWAY_REPO: gitfacet/gitfacet-gateway-oss
       SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -130,8 +131,39 @@ jobs:
           else
             echo "::warning::dist/release on main is missing DIST_SHA256SUMS (published before batch A)"
           fi
-          echo "dir=$src" >>"$GITHUB_OUTPUT"
-          echo "source_commit=$(sed -n 's/^source_commit=//p' "$src/DIST_MANIFEST.txt" | head -n 1)" >>"$GITHUB_OUTPUT"
+          manifest="$src/DIST_MANIFEST.txt"
+          if [ ! -f "$manifest" ]; then
+            echo "::error::dist-release manifest is missing: $manifest"
+            exit 1
+          fi
+          landing_route=$(sed -n 's/^landing_route=//p' "$manifest" | head -n 1)
+          case "$landing_route" in
+            true) ;;
+            false)
+              if [ "$EVENT" = workflow_run ]; then
+                echo "::error::fresh cd-e2e-live artifact predates the GET/HEAD landing route"
+                exit 1
+              fi
+              echo "::notice::manual deployment uses a release predating the landing route"
+              ;;
+            '')
+              if [ "$EVENT" = workflow_run ]; then
+                echo "::error::fresh cd-e2e-live artifact has no landing_route capability"
+                exit 1
+              fi
+              landing_route=false
+              echo "::notice::manual deployment uses a legacy manifest without landing_route"
+              ;;
+            *)
+              echo "::error::invalid landing_route capability in $manifest"
+              exit 1
+              ;;
+          esac
+          {
+            echo "dir=$src"
+            echo "source_commit=$(sed -n 's/^source_commit=//p' "$src/DIST_MANIFEST.txt" | head -n 1)"
+            echo "landing_route=$landing_route"
+          } >>"$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build open-source gateway image from dist/release
@@ -223,6 +255,15 @@ jobs:
           tofu -chdir=infra/envs/oss-demo init -input=false
           tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color -var "gateway_image=$GW"
           echo "::notice::Demo deployed from dist/release: $GW"
+
+      - name: Smoke-test the demo gateway
+        env:
+          SMOKE_TIMEOUT: "300"
+          # Enable only when the verified artifact actually contains the landing route. This
+          # remains false for a stale chained artifact or a manual redeploy of an older snapshot.
+          SMOKE_EXPECT_LANDING: ${{ needs.build.outputs.landing_route }}
+          SMOKE_EXPECTED_ISSUER: ${{ vars.DEMO_OIDC_ISSUER }}
+        run: bash tests/e2e/smoke-deployed.sh https://demo.gitfacet.com
 
       # Marker read by cd-dist: the release with this source commit passed cd-e2e-live and reached
       # Railway. Only written after a successful deployment started by the chain (workflow_run):

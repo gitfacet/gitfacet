@@ -113,10 +113,11 @@ Rule: the code of a PR is never executed by a workflow that holds a write right 
 | `GET /<repository>.git/info/refs?service=git-upload-pack` and `git-receive-pack` | Basic (identity token as password) | Internet | SEC-02, 08, 11 |
 | `POST /<repository>.git/git-upload-pack` | Basic | Internet | SEC-05, 13 |
 | `POST /<repository>.git/git-receive-pack` | Basic | Internet | SEC-03, 04, 14, 15 |
+| `GET /`, `HEAD /` (gateway origin) | None | Internet | — |
 | `GET /healthz` | None | Internet | — |
 | `GET /ready` | None; triggers a call to josh | Internet | SEC-12 |
 | `GET /.well-known/oauth-protected-resource` | None; publishes the issuer and the CLI client | Internet | SEC-26 |
-| Any other path | 404 before authentication | Internet | SEC-11 |
+| Any other gateway path | 404 before authentication | Internet | SEC-11 |
 | josh-proxy, port 18000 | The upstream's, relayed | Container network | SEC-16 |
 | `POST /api/internal/repo-token` (web) | Shared secret in a header | Internet | SEC-07 |
 | Web pages (`/`, `/git-token`) | Clerk session, page by page | Internet | SEC-24 |

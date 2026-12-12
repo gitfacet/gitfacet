@@ -65,16 +65,14 @@ impl LimitsConfig {
 /// Maximum identities tracked by the rate limiter.
 const RATE_KEYS: usize = 4096;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
-/// Cache TTL for `/ready`.
-pub const READY_TTL: Duration = Duration::from_secs(5);
+/// `Retry-After` (seconds) of a push refused because every push permit is taken: about the
+/// time a one-commit push takes once the upstream answers normally.
+pub const PUSH_RETRY_AFTER_SECS: u64 = 15;
 
 pub struct Limits {
     pub cfg: LimitsConfig,
     pushes: Arc<Semaphore>,
     rate: Mutex<HashMap<String, VecDeque<Instant>>>,
-    /// Last `/ready` success `(timestamp, repo, head)`; lock is held during the probe (one
-    /// at a time).
-    pub ready: tokio::sync::Mutex<Option<(Instant, gitacl_core::RepoKey, String)>>,
 }
 
 impl Limits {
@@ -83,7 +81,6 @@ impl Limits {
             cfg,
             pushes: Arc::new(Semaphore::new(cfg.max_concurrent_pushes)),
             rate: Mutex::new(HashMap::new()),
-            ready: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -92,12 +89,24 @@ impl Limits {
         self.pushes.clone().try_acquire_owned().ok()
     }
 
-    /// Sliding one-minute window per key; `false`: limit reached (not recorded).
-    pub fn allow_push(&self, key: &str) -> bool {
-        self.allow_at(key, Instant::now())
+    /// Push permits currently free.
+    pub fn available_pushes(&self) -> usize {
+        self.pushes.available_permits()
     }
 
-    fn allow_at(&self, key: &str, now: Instant) -> bool {
+    /// Sliding one-minute window per key: records one push attempt, or returns how long to
+    /// wait before the next one is allowed (limit reached, nothing recorded).
+    pub fn allow_push(&self, key: &str) -> Result<(), Duration> {
+        self.allow_at(key, Instant::now(), true)
+    }
+
+    /// Same check as [`Limits::allow_push`] without recording an attempt (Git's `0000`
+    /// pre-flight request before a large push, which is followed by the push itself).
+    pub fn check_push(&self, key: &str) -> Result<(), Duration> {
+        self.allow_at(key, Instant::now(), false)
+    }
+
+    fn allow_at(&self, key: &str, now: Instant, record: bool) -> Result<(), Duration> {
         let max = self.cfg.pushes_per_minute;
         let mut table = self.rate.lock().unwrap();
         if !table.contains_key(key) && table.len() >= RATE_KEYS {
@@ -124,10 +133,14 @@ impl Limits {
             q.pop_front();
         }
         if q.len() >= max {
-            return false;
+            // The oldest attempt leaves the window first.
+            let oldest = q.front().copied().unwrap_or(now);
+            return Err(RATE_WINDOW.saturating_sub(now.duration_since(oldest)));
         }
-        q.push_back(now);
-        true
+        if record {
+            q.push_back(now);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -165,17 +178,55 @@ mod tests {
     }
 
     #[test]
+    fn checking_without_recording_preserves_the_quota() {
+        let l = Limits::new(LimitsConfig {
+            max_concurrent_pushes: 1,
+            pushes_per_minute: 1,
+            ..Default::default()
+        });
+        let held = l.try_push().unwrap();
+        assert!(l.check_push("tenant\0subject").is_ok());
+        assert!(l.try_push().is_none());
+        drop(held);
+        // Admission may reject a saturated permit after the non-recording check. The later
+        // body/command stage must still be able to record the first real push.
+        assert!(l.allow_push("tenant\0subject").is_ok());
+        assert!(l.check_push("tenant\0subject").is_err());
+    }
+
+    #[test]
     fn rate_is_per_key_and_sliding() {
         let l = Limits::new(LimitsConfig {
             pushes_per_minute: 2,
             ..LimitsConfig::default()
         });
         let t0 = Instant::now();
-        assert!(l.allow_at("bob", t0));
-        assert!(l.allow_at("bob", t0));
-        assert!(!l.allow_at("bob", t0 + Duration::from_secs(10)));
-        assert!(l.allow_at("alice", t0));
-        assert!(l.allow_at("bob", t0 + Duration::from_secs(61)));
+        assert!(l.allow_at("bob", t0, true).is_ok());
+        assert!(l.allow_at("bob", t0, true).is_ok());
+        assert_eq!(
+            l.allow_at("bob", t0 + Duration::from_secs(10), true),
+            Err(Duration::from_secs(50))
+        );
+        assert!(l.allow_at("alice", t0, true).is_ok());
+        assert!(l
+            .allow_at("bob", t0 + Duration::from_secs(61), true)
+            .is_ok());
+    }
+
+    #[test]
+    fn rate_check_does_not_record() {
+        let l = Limits::new(LimitsConfig {
+            pushes_per_minute: 1,
+            ..LimitsConfig::default()
+        });
+        let t0 = Instant::now();
+        // Pre-flight probes: checked, never counted.
+        for _ in 0..5 {
+            assert!(l.allow_at("bob", t0, false).is_ok());
+        }
+        assert!(l.allow_at("bob", t0, true).is_ok());
+        assert!(l.allow_at("bob", t0, false).is_err());
+        assert!(l.allow_at("bob", t0, true).is_err());
     }
 
     #[test]
@@ -183,7 +234,7 @@ mod tests {
         let l = Limits::new(LimitsConfig::default());
         let t0 = Instant::now();
         for i in 0..(RATE_KEYS + 50) {
-            assert!(l.allow_at(&format!("u{i}"), t0));
+            assert!(l.allow_at(&format!("u{i}"), t0, true).is_ok());
         }
         assert!(l.tracked() <= RATE_KEYS);
     }
