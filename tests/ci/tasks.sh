@@ -226,6 +226,7 @@ task_dist-checks() {
   shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
   rm -rf "$OUT/dist-standalone"
   ./dist/assemble.sh "$OUT/dist-standalone"
+  grep -qx 'landing_route=true' "$OUT/dist-standalone/DIST_MANIFEST.txt"
   docker compose -f dist/docker-compose.yml config -q
   docker compose -f dist/docker-compose.yml --profile compose config -q
   docker compose -f "$OUT/dist-standalone/docker-compose.yml" config -q
