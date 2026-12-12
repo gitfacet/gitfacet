@@ -734,7 +734,7 @@ mod tests {
         let mut h = Header::new(alg);
         h.kid = Some("k1".into());
         let key = match alg {
-            Algorithm::HS256 => EncodingKey::from_secret(pem),
+            Algorithm::HS256 => EncodingKey::from_secret(pem).unwrap(),
             _ => EncodingKey::from_rsa_pem(pem).unwrap(),
         };
         encode(&h, claims, &key).unwrap()
