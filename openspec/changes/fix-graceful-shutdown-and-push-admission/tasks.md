@@ -24,7 +24,7 @@
 - [x] 3.2 `AclStore::cached_rules` (memory only), `last_head` records the time of each successful tip read
 - [x] 3.3 Load scenario D1: `ready-slow` and `refusal-slow` gone; D1 stays listed with `reads-slow-under-push-load` only (read-path lots 3 and 4)
 - [x] 3.4 Background refresh bounded at 30 s (`hung_refresh_is_recorded_as_failed_and_can_restart`); `/ready` outside `GITACL_MAX_CONNECTIONS` (`ready_is_outside_the_connection_limit`)
-- [x] 3.5 At most 16 `/ready` probes at once, beyond 503 at once (`ready_probes_are_bounded`); josh's pack count reused for 1 s (`pack_count_is_reused_for_one_second`)
+- [x] 3.5 At most 16 `/ready` probes wait for a refresh; saturated probes use the in-memory state (`ready_probes_are_bounded`), returning 200 for a recent healthy state and 503 for a cold or stale state; josh's pack count is reused for 1 s (`pack_count_is_reused_for_one_second`)
 
 ## 4. Verification
 

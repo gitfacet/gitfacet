@@ -8,7 +8,7 @@ Measured with the load suite (`tests/e2e/run-load.sh`, quick profile, upstream l
 |---|---|---|
 | G1: read in flight at SIGTERM | fails after 2.1 s (josh-proxy killed) | succeeds in 12.2 s, new request refused (connection refused), exit 0 |
 | D1: extra push refused | p50 7.7 s, max 10.7 s | p50 0.00 s, max 0.00 s, 503 + `Retry-After` |
-| D1: `/ready` during saturation | up to 10.7 s | at most 0.41 s, always 200 |
+| D1: `/ready` during saturation | up to 10.7 s | at most 0.41 s; 200 while a recent healthy state is known, otherwise 503 |
 | D1: reads during saturation | up to 15.3 s | up to ~4 s (budget 3 s: read-path lots) |
 
 ## Technical choices
@@ -43,7 +43,9 @@ Security. No check moves after a write or disappears: the push is still checked 
 
 The network checks (identity provider, tenant resolver, josh lease and hardening, tip, rules at the tip) move to a background refresh (`readiness.rs`), at most one at a time, started by a probe when the last refresh is older than 5 s, failed, or describes another tip than the one requests see. The refresh runs in its own task, for at most 30 s (`READY_REFRESH_TIMEOUT`): past it, it is cancelled and recorded as failed; a panic abandons it. Neither can leave it marked running.
 
-`/ready` and `/healthz` are outside the in-flight request limit (`GITACL_MAX_CONNECTIONS`), as the study in pull request #90 requires: `/ready` no longer makes network calls in the probe, and the host's probe is answered while requests fill the limit (unit test `ready_is_outside_the_connection_limit`). Since it is public and outside that limit, it has its own bounds: at most 16 probes in progress (`READY_MAX_PROBES`; beyond, 503 "not ready" at once, unit test `ready_probes_are_bounded`), and the pack count of josh-proxy's internal repo, read from its directory on each probe, is reused for 1 s (`PACK_COUNT_TTL`, unit test `pack_count_is_reused_for_one_second`).
+`/ready` and `/healthz` are outside the in-flight request limit (`GITACL_MAX_CONNECTIONS`), as the study in pull request #90 requires: `/ready` no longer makes network calls in the probe, and the host's probe is answered while requests fill the limit (unit test `ready_is_outside_the_connection_limit`). Since it is public and outside that limit, it has its own bounds: at most 16 probes in progress (`READY_MAX_PROBES`; beyond, the probe answers from memory without waiting, unit test `ready_probes_are_bounded`), and the pack count of josh-proxy's internal repo, read from its directory on each probe, is reused for 1 s (`PACK_COUNT_TTL`, unit test `pack_count_is_reused_for_one_second`).
+
+When all 16 probe slots are occupied, an additional probe answers immediately from the in-memory state. A recent successful state returns 200, so a healthy instance stays ready during a probe flood. A cold, stale, failed, or invalid state has no successful state to reuse and returns 503 immediately. This fail-closed fallback preserves the readiness contract while keeping the public endpoint bounded.
 
 The meaning is unchanged (200 only if the instance can serve): a probe answers 200 only if josh-proxy is hardened and usable (checked locally on every probe, as before), the last refresh succeeded, a successful tip read happened less than 60 s ago (by the refresh or by any request, `last_head` now records when), and the rules at the tip requests last saw are not known to be invalid (`AclStore::cached_rules`, memory only). A failure is never trusted: it always triggers a refresh, so recovery is seen on the next probe.
 
@@ -53,7 +55,7 @@ Without a fixed repository (SaaS image), no request-side tip read can confirm th
 
 Reuse delay: 60 s here, against 10 s (`GITACL_READY_CHECK_SECS`) in the study of pull request #90; the value is kept for this change and will be replaced by that setting in lot R1.
 
-Known gap, older than this change: `/ready` answers with a short fixed body (`ok`, `not ready`, or a reason class such as `rules unavailable`), while the `image-deployable` spec asks for an empty body. Not changed here (out of scope, and hosts only read the status code); the spec is not relaxed either, so the gap stays visible for a later fix.
+`/ready` and `/healthz` return empty bodies for both success and failure. Fixed reason classes remain in the logs for operators and are never exposed through the public probe body.
 
 - Rejected: periodic background polling. It would add upstream operations when nobody probes (the load suite counts them per command: A1, L1) and cost GitHub calls on idle instances.
 - Rejected: strict "answer the last result, never wait". At cold start and after an outage, `/ready` would lag one probe behind reality; Railway probes repeatedly so it would converge, but the e2e suites' one-shot checks (scenarios 02 and 03) would become flaky.

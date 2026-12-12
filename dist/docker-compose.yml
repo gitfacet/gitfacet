@@ -115,6 +115,8 @@ services:
       GITACL_JOSH_URL: http://josh:8000
     ports:
       - "127.0.0.1:8081:8080"
+    # Keep the host alive for the gateway drain before Docker can force-kill it.
+    stop_grace_period: 40s
     networks: [josh-internal, default]
     depends_on:
       - josh

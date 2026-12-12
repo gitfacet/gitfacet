@@ -26,6 +26,7 @@ The host's probes do not send credentials: `/ready` and `/healthz` are therefore
 - **GIVEN** 16 `/ready` probes in progress
 - **WHEN** another probe arrives
 - **THEN** it gets the last known status at once, without waiting for a refresh
+- **AND** if no fresh successful state exists, that status is HTTP 503 with an empty body
 
 ### Requirement: Readiness answered from memory
 With a fixed repository, the checks of `GET /ready` that need the network SHALL run in a single background refresh, started when the last one is older than 5 s, failed, or checked another tip than the one requests see. A probe MUST NOT wait for it more than 0.4 s when a successful tip read less than 60 s old is known, 5 s otherwise. `/ready` MUST answer 503 when the last refresh failed, when no successful tip read is less than 60 s old, or when the rules at the tip seen by requests are invalid.
