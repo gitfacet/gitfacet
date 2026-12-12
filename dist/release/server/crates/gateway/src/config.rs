@@ -18,6 +18,12 @@ pub const DEFAULT_DRAIN_SECS: u64 = 30;
 /// The all-in-one image gives the gateway 40 seconds before a forced kill. The entrypoint keeps
 /// up to 5 seconds for stopping josh-proxy after the gateway drains, so leave a further margin.
 pub const MAX_DRAIN_SECS: u64 = 30;
+/// Default interval of the keepalive packets sent while a push is processed: 5 s, the default
+/// of Git's own `receive.keepAlive` (#85).
+pub const DEFAULT_PUSH_KEEPALIVE_SECS: u64 = 5;
+/// Maximum interval that preserves the load-robustness guarantee with two seconds of scheduling
+/// margin before the 10 s silence bound.
+pub const MAX_PUSH_KEEPALIVE_SECS: u64 = 8;
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -38,6 +44,10 @@ pub struct GatewayConfig {
     /// connections and lets requests in flight finish for at most this long, then exits.
     /// The host's delay before a forced stop must be at least as long.
     pub drain_secs: u64,
+    /// `GITACL_PUSH_KEEPALIVE_SECS` (default 5, 0 disables, at most 8): once a push body is
+    /// received, a client that negotiated `side-band-64k` gets Git's keepalive packet after
+    /// this many seconds without data, and then at that interval, until the push result (#85).
+    pub push_keepalive_secs: u64,
 }
 
 impl GatewayConfig {
@@ -82,7 +92,22 @@ impl GatewayConfig {
                     ),
                 },
             },
+            push_keepalive_secs: match var("GITACL_PUSH_KEEPALIVE_SECS") {
+                None => DEFAULT_PUSH_KEEPALIVE_SECS,
+                Some(v) => match v.trim().parse::<u64>() {
+                    Ok(n) if n <= MAX_PUSH_KEEPALIVE_SECS => n,
+                    _ => bail!(
+                        "invalid GITACL_PUSH_KEEPALIVE_SECS: {v:?} (0 to {MAX_PUSH_KEEPALIVE_SECS} seconds expected, 0 disables)"
+                    ),
+                },
+            },
         })
+    }
+
+    /// Interval of the push keepalive packets, `None` when disabled (`0`).
+    pub fn push_keepalive(&self) -> Option<std::time::Duration> {
+        (self.push_keepalive_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.push_keepalive_secs))
     }
 
     /// Private state directory (SEC-20): created or tightened to 0700, refused if it is a
@@ -150,6 +175,26 @@ mod tests {
         assert!(cfg(&[("GITACL_MAX_FILE_BYTES", "-1")]).is_err());
         assert!(cfg(&[("GITACL_MAX_PUSH_BYTES", "0")]).is_err());
         assert!(cfg(&[("GITACL_PUSHES_PER_MINUTE", "0")]).is_err());
+    }
+
+    #[test]
+    fn push_keepalive_interval() {
+        let d = cfg(&[]).unwrap();
+        assert_eq!(d.push_keepalive_secs, DEFAULT_PUSH_KEEPALIVE_SECS);
+        assert_eq!(d.push_keepalive(), Some(std::time::Duration::from_secs(5)));
+        let off = cfg(&[("GITACL_PUSH_KEEPALIVE_SECS", "0")]).unwrap();
+        assert_eq!(off.push_keepalive(), None);
+        let c = cfg(&[("GITACL_PUSH_KEEPALIVE_SECS", "8")]).unwrap();
+        assert_eq!(
+            c.push_keepalive(),
+            Some(std::time::Duration::from_secs(MAX_PUSH_KEEPALIVE_SECS))
+        );
+        for bad in ["-1", "9", "10", "3600", "five", "1.5"] {
+            assert!(
+                cfg(&[("GITACL_PUSH_KEEPALIVE_SECS", bad)]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -145,7 +145,18 @@ where
         shutdown_signal().await;
         let _ = stopping.send(());
     });
-    drain_bounded(server.into_future(), stopped, drain).await?;
+    // A push whose client left after its upstream write started runs on without a connection
+    // (#85, `push::PushTask`): the drain also waits for every push permit to come back.
+    let pushes = app.clone();
+    let server = async move {
+        server.into_future().await?;
+        let all = pushes.limits.cfg.max_concurrent_pushes;
+        while pushes.limits.available_pushes() < all {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    };
+    drain_bounded(server, stopped, drain).await?;
     app.gw.telemetry.shutdown().await;
     app.gw.josh.shutdown().await;
     Ok(())
