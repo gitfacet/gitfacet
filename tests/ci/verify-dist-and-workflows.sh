@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # CI/CD & dist/ packaging regression checks:
-# 1. Shell syntax + shellcheck on dist/entrypoint.sh and dist/assemble.sh.
+# 1. Shell syntax + shellcheck on dist/entrypoint.sh and dist/assemble.sh; every pin of
+#    dist/versions.env is the default ARG of dist/Dockerfile and dist/Dockerfile.saas.
 # 2. GitHub Actions workflow YAML invariants (docs/security/remediation-plan.md, A4 and § 9):
 #    - every `uses:` is pinned to a 40-character commit SHA
 #    - no `npm install -g` without an exact version
@@ -40,6 +41,18 @@ sh -n dist/entrypoint.sh dist/assemble.sh
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck -s sh dist/entrypoint.sh dist/assemble.sh
 fi
+
+echo "=== 1b. Pinned versions: dist/versions.env = default ARGs of both Dockerfiles ==="
+python3 - <<'PY'
+import pathlib, re
+pins = dict(l.split("=", 1) for l in pathlib.Path("dist/versions.env").read_text().splitlines()
+            if l.strip() and not l.lstrip().startswith("#"))
+for f in ("dist/Dockerfile", "dist/Dockerfile.saas"):
+    args = dict(re.findall(r"^ARG ([A-Z_]+)=(\S*)$", pathlib.Path(f).read_text(), re.M))
+    for k, v in pins.items():
+        assert args.get(k) == v, f"{f}: ARG {k}={args.get(k)} but dist/versions.env has {v}"
+print("versions OK:", ", ".join(sorted(pins)))
+PY
 
 echo "=== 2. GitHub Actions workflow invariants ==="
 if command -v actionlint >/dev/null 2>&1; then
@@ -282,9 +295,9 @@ assert deploy_step and "tofu -chdir=infra/envs/oss-demo apply" in str(deploy_ste
 assert "steps.deploy.outcome == 'success'" in str(record[0].get("if") or ""), (
     "cd-railway: marker only after a successful apply"
 )
-# AI reviewer (docs/ai-reviewer.md): two one-line steps of the ci job. The start step comes right
-# after checkout and is the only place the OpenRouter key appears; the publish step is the last step
-# and holds only the GitHub token. No separate reviewer workflow.
+# AI reviewer (docs/ai-reviewer.md): the trusted source is staged from the base commit, then the
+# start step is the only place the OpenRouter key appears; the publish step is the last step and
+# holds only the GitHub token. All three steps stay in the main ci job. No separate reviewer workflow.
 assert not [n for n in workflows if n.startswith("ai-review")], "ai-review: no separate workflow"
 ci_wf = workflows["ci.yml"]
 ci_job = ci_wf["jobs"]["ci"]
@@ -294,16 +307,22 @@ assert KEY not in json.dumps(ci_wf.get("env") or {}) and KEY not in json.dumps(c
     "ai-review: the OpenRouter key never at workflow or job level"
 )
 key_steps = [i for i, s in enumerate(ci_steps) if KEY in json.dumps(s)]
-assert key_steps == [1], f"ai-review: the key must appear in the step right after checkout only: {key_steps}"
-start_step, publish_step = ci_steps[1], ci_steps[-1]
+assert key_steps == [2], f"ai-review: the key must appear in the start step only: {key_steps}"
+stage_step, start_step, publish_step = ci_steps[1], ci_steps[2], ci_steps[-1]
 assert str(ci_steps[0].get("uses") or "").startswith("actions/checkout"), "ci.yml: checkout first"
-assert start_step.get("run") == "python3 -I scripts/ai-review/review.py start", start_step.get("run")
+assert stage_step.get("name") == "ai-review — stage trusted implementation"
+stage_run = str(stage_step.get("run") or "")
+assert 'git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py"' in stage_run
+assert 'git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md"' in stage_run
+assert stage_step.get("if") == "github.event_name == 'pull_request'"
+assert start_step.get("run") == 'python3 -I "$REVIEW_SOURCE/review.py" start --prompt "$REVIEW_SOURCE/review-agent.md"', start_step.get("run")
 assert start_step.get("if") == "github.event_name == 'pull_request'", start_step.get("if")
-assert publish_step.get("run") == "python3 -I scripts/ai-review/review.py publish", "ai-review: publish is the last step"
-assert set((publish_step.get("env") or {})) == {"GH_TOKEN"}, publish_step.get("env")
+assert publish_step.get("run") == 'python3 -I "$REVIEW_SOURCE/review.py" publish', "ai-review: publish is the last step"
+assert set((publish_step.get("env") or {})) == {"GH_TOKEN", "REVIEW_SOURCE"}, publish_step.get("env")
 publish_if = " ".join(str(publish_step.get("if") or "").split())
 assert "!cancelled()" in publish_if and "github.event_name == 'pull_request'" in publish_if, publish_if
-assert sum("scripts/ai-review/review.py" in str(s.get("run") or "") for s in ci_steps) == 2, "ai-review: exactly two steps"
+assert stage_step.get("env", {}).get("REVIEW_BASE_SHA") == "${{ github.event.pull_request.base.sha }}"
+assert "REVIEW_SOURCE" in (start_step.get("env") or {})
 
 # Behaviour of the detection scripts is checked below on a scratch repository.
 out = pathlib.Path(os.environ["WF_SCRIPTS"])

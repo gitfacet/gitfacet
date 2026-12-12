@@ -86,6 +86,24 @@ jobs:
           # Full history: the AI reviewer diffs the pull request against its merge base.
           fetch-depth: 0
 
+      # The job checks out the pull-request merge commit for the tests. Extract the reviewer from
+      # the pull request's base commit before any secret is exposed, so a pull request cannot
+      # replace the reviewer implementation or prompt with its own files. The source is data read
+      # from Git objects; no pull-request code is run here.
+      - name: ai-review — stage trusted implementation
+        if: github.event_name == 'pull_request'
+        env:
+          REVIEW_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
+        run: |
+          set -euo pipefail
+          git cat-file -e "$REVIEW_BASE_SHA^{commit}"
+          rm -rf "$REVIEW_SOURCE"
+          mkdir -p "$REVIEW_SOURCE"
+          git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py" >"$REVIEW_SOURCE/review.py"
+          git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md" >"$REVIEW_SOURCE/review-agent.md"
+          chmod 755 "$REVIEW_SOURCE/review.py"
+
       # AI reviewer (docs/ai-reviewer.md), first half: prepares the pull request as data (diff and
       # head files read from Git objects), then starts the model in the background with the key on
       # standard input and a cleaned environment. Never fails. Its result is published by the last
@@ -95,11 +113,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
           GITFACET_REVIEW_MODEL: ${{ vars.GITFACET_REVIEW_MODEL }}
           GITFACET_REVIEW_REASONING_EFFORT: ${{ vars.GITFACET_REVIEW_REASONING_EFFORT }}
           GITFACET_REVIEW_PROVIDERS: ${{ vars.GITFACET_REVIEW_PROVIDERS }}
           GITFACET_REVIEW_MAX_SECONDS: ${{ vars.GITFACET_REVIEW_MAX_SECONDS }}
-        run: python3 -I scripts/ai-review/review.py start
+        run: python3 -I "$REVIEW_SOURCE/review.py" start --prompt "$REVIEW_SOURCE/review-agent.md"
 
       - name: Machine
         run: |
@@ -368,4 +387,5 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I scripts/ai-review/review.py publish
+          REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
+        run: python3 -I "$REVIEW_SOURCE/review.py" publish

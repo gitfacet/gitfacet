@@ -107,7 +107,9 @@ What would compete for the CPU goes through a **compute queue** (`compute <prior
 built once per run and reused: the gateway and CLI binaries, the distributable image
 (`git-acl-dist:ci`, used by `dist-checks`, `e2e-security`, `e2e-load`, `image-scan`, `sbom`),
 the export image. Docker images use BuildKit's layer cache in the GitHub Actions cache, so an
-unchanged Rust build inside an image is not compiled again.
+unchanged Rust build inside an image is not compiled again. Both Dockerfiles compile the Rust
+dependencies in their own layer (cargo-chef, keyed on the Cargo manifests and lock file), so a
+change to `server/` sources recompiles only the workspace crates, not the dependencies.
 
 Isolation between suites that run together:
 
@@ -297,13 +299,15 @@ To go back to GitHub's machines, delete the variable.
 
 ## AI reviewer
 
-The AI reviewer ([`docs/ai-reviewer.md`](ai-reviewer.md)) is not a Turborepo task: it is two steps
-of the same job, around the tasks. Right after checkout, `review.py start` prepares the pull request
-and starts the model in the background (its own process session, so stopping a task never reaches
-it); the OpenRouter key is given to this step only, never to the *Run tasks* step, so the test
-suites never see it. The last step, `review.py publish`, waits for the review within its time limit
-and publishes it; it runs after the tasks, also when they failed, and its failure is the reviewer's,
-not the tests'. Its unit tests (`scripts/ai-review/tests`) run in the `workflow-lint` task.
+The AI reviewer ([`docs/ai-reviewer.md`](ai-reviewer.md)) is not a Turborepo task: it stages its
+trusted implementation from the pull request's base commit, then runs `review.py start` and
+`review.py publish` in the same job around the tasks. Right after checkout, the trusted
+`review.py start` prepares the pull request and starts the model in the background (its own
+process session, so stopping a task never reaches it); the OpenRouter key is given to this step
+only, never to the *Run tasks* step, so the test suites never see it. The last step,
+`review.py publish`, waits for the review within its time limit and publishes it; it runs after
+the tasks, also when they failed, and its failure is the reviewer's, not the tests'. Its unit tests
+(`scripts/ai-review/tests`) run in the `workflow-lint` task.
 
 On a pull request, the job therefore lasts at least as long as the review: when the tasks come from
 the cache or only a few run, the wait in the publish step sets the duration.

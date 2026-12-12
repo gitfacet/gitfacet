@@ -6,18 +6,22 @@ comment and one `COMMENT` review per commit. It never approves and never request
 
 | File | Role |
 |---|---|
-| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Two one-line steps of the `ci` job: `start` right after checkout, `publish` last |
+| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Stages the base reviewer, then runs `start` and `publish` in the `ci` job |
 | [`scripts/ai-review/review.py`](../scripts/ai-review/review.py) | Standard-library Python: preparation, model loop, OpenRouter client, GitHub publication |
 | [`scripts/ai-review/review-agent.md`](../scripts/ai-review/review-agent.md) | Versioned system prompt with GitFacet's review priorities |
 | [`scripts/ai-review/tests/`](../scripts/ai-review/tests/) | Unit tests against a scratch repository and fake OpenRouter and GitHub servers, run by `tests/ci/verify-dist-and-workflows.sh` |
 
-The script and prompt come from the pull-request checkout: a pull request that changes the
-reviewer is reviewed by its own version.
+The job checks out the pull-request merge commit for the tests, but stages `review.py` and
+`review-agent.md` from the pull request's base commit before exposing the key. A pull request
+therefore cannot replace the reviewer implementation or prompt with its own files. Changes to the
+reviewer take effect after they are merged and are then reviewed by the previous trusted version.
 
 ## How it works
 
-1. **Start (right after checkout, never fails).** `review.py start` reads the `pull_request`
-   event, computes the diff from the merge base to the head, and writes the head's files into
+1. **Stage and start (right after checkout, never fails).** A shell step extracts the reviewer
+   implementation and prompt from the base commit with `git show`, without executing files from
+   the pull request. The trusted `review.py start` then reads the `pull_request` event, computes
+   the diff from the merge base to the head, and writes the head's files into
    `$RUNNER_TEMP/ai-review/head` straight from Git objects (no checkout, filter or hook; symbolic
    links and submodules skipped). The job's working directory, a merge commit that later steps
    modify, is never read. Git attributes come from the merge base, so a pull request cannot hide
@@ -159,15 +163,14 @@ up to the time limit (10 minutes, $0.06 on a GitHub-hosted runner).
 ## Threat model
 
 - The `ci` job runs pull-request code and its dependencies (build scripts, tests, npm packages).
-  That code can read `OPENROUTER_API_KEY` (from the start step's environment or the process
-  memory while it runs) and use the job's `pull-requests: write` token. Anyone who can push a
-  branch to this repository can also change `ci.yml` itself.
-- Mitigations: forks are disabled on this repository, so only collaborators reach the secret;
-  the key is dedicated and capped; the token cannot push code (`contents: read`); the reviewer
-  only posts `COMMENT` reviews, never approvals.
-- The key is limited to the start step and the model process (passed on standard input, never
-  in that process's environment); `tests/ci/verify-dist-and-workflows.sh` checks that it appears
-  in the start step only.
+  Those task steps do not receive `OPENROUTER_API_KEY` or `GH_TOKEN`. The trusted reviewer
+  source is staged from the base commit before the key is exposed.
+- A same-repository collaborator can still change `ci.yml` itself. Forks are disabled, so only
+  collaborators reach the secret. The key is dedicated and capped, the token cannot push code
+  (`contents: read`), and the reviewer only posts `COMMENT` reviews, never approvals.
+- The key is limited to the trusted start step and the model process (passed on standard input,
+  never in that process's environment); `tests/ci/verify-dist-and-workflows.sh` checks that it
+  appears in the start step only.
 - The `pull-requests: write` permission is set on the whole `ci` job: every step and every
   third-party action of the job receives a token that can comment on and review pull requests,
   including on `push` and manual runs where the reviewer does not run. Only the start and publish

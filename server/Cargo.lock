@@ -399,6 +399,7 @@ dependencies = [
  "gitacl-upstream-local-git",
  "http-body",
  "http-body-util",
+ "libc",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",
