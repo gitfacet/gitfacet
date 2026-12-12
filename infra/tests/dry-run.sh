@@ -2630,7 +2630,7 @@ stress_published() {
   jq -e '.stress | .secrets.CLERK_SECRET_KEY.kind == "sk_test_" and .secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY != null
     and (.variables.OIDC_ISSUER | test("^https://[a-z0-9-]+\\.clerk\\.accounts\\.dev$"))' "$ci_state" >/dev/null &&
     grep -qx 'api -X PUT repos/gitfacet/gitfacet/environments/stress --silent' "$ci_log" &&
-    awk '/api -X PUT repos\/gitfacet\/gitfacet\/environments\/stress --silent/{p=NR} /secret set CLERK_SECRET_KEY/{s=NR} END{exit !(p && s && p < s)}' "$ci_log" &&
+    awk '/api -X PUT repos\/gitfacet\/gitfacet\/environments\/stress .*deployment_branch_policy\[custom_branch_policies\]=true/{p=NR} /api -X POST repos\/gitfacet\/gitfacet\/environments\/stress\/deployment-branch-policies .*name=main .*type=branch/{b=NR} /secret set CLERK_SECRET_KEY/{s=NR} END{exit !(p && b && s && p < s && b < s)}' "$ci_log" &&
     ! grep -q loadtest "$ci_log"
 }
 check "clerk-instance.sh apply stress: creates the GitHub environment stress, publishes its keys and OIDC_ISSUER" stress_published
