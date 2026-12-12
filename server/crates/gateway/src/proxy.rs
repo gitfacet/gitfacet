@@ -428,8 +428,7 @@ where
                 // its response ends (`push.rs`), not when the handler returns.
                 telemetry::timed_response(
                     Phase::PushReceive,
-                    self.receive(&session, &user, req, admission),
-                    of_response,
+                    self.receive(session, &user, req, admission),
                 )
                 .await
             }
