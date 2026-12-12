@@ -244,7 +244,7 @@ where
             // Liveness (process responds); readiness to serve is `/ready`.
             return text(StatusCode::OK, "ok");
         }
-        if path == "/" && req.method() == Method::GET {
+        if path == "/" && matches!(req.method(), &Method::GET | &Method::HEAD) {
             return text(StatusCode::OK, LANDING);
         }
         if path == PROTECTED_RESOURCE_PATH && req.method() == Method::GET {
@@ -1643,6 +1643,9 @@ mod tests {
     async fn gateway_origin_is_a_public_landing_response() {
         let (app, seen) = gateway(false).await;
         let (st, body) = call(&app, get("/", None)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, format!("{LANDING}\n").as_bytes());
+        let (st, body) = call(&app, Request::head("/").body(Body::empty()).unwrap()).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body, format!("{LANDING}\n").as_bytes());
         assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);

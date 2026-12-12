@@ -119,7 +119,7 @@ path is never recorded.
 | `upload` | `POST …/git-upload-pack` (the objects of a clone or fetch) |
 | `receive_advertise` | `GET …/info/refs?service=git-receive-pack` (first request of a push) |
 | `receive_pack` | `POST …/git-receive-pack` (the push) |
-| `probe` | `/ready` (metrics counter only) |
+| `probe` | `GET` or `HEAD /`, and `/ready` (metrics counter only) |
 | `discovery` | `/.well-known/oauth-protected-resource` |
 | `not_found` | anything else: answered 404, or 414 when the URI is too long |
 
