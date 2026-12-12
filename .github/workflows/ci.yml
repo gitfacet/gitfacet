@@ -137,16 +137,58 @@ jobs:
           GITFACET_REVIEW_MAX_SECONDS: ${{ vars.GITFACET_REVIEW_MAX_SECONDS }}
         run: |
           set -euo pipefail
+          mkdir -p "$REVIEW_WORK"
+          write_start_error() {
+            local message="$1"
+            /usr/bin/python3 -I - "$REVIEW_WORK/state.json" "$GITHUB_EVENT_PATH" "$message" <<'PY' || true
+          import json
+          import pathlib
+          import sys
+
+          state_path = pathlib.Path(sys.argv[1])
+          event_path = pathlib.Path(sys.argv[2])
+          message = sys.argv[3]
+          state = {"status": "error", "message": message}
+          try:
+              event = json.loads(event_path.read_text(encoding="utf-8"))
+              pr = event.get("pull_request") or {}
+              state.update({
+                  "repo": (event.get("repository") or {}).get("full_name"),
+                  "pr": pr.get("number"),
+                  "head": (pr.get("head") or {}).get("sha"),
+                  "base": (pr.get("base") or {}).get("sha"),
+              })
+          except (OSError, ValueError, TypeError):
+              pass
+          state_path.parent.mkdir(parents=True, exist_ok=True)
+          state_path.write_text(json.dumps(state), encoding="utf-8")
+          PY
+          }
+          start_failed=0
           # Decode the runner-retained outputs immediately before starting the trusted process.
           # The process is fully exec'd before this step returns and pull-request tasks begin.
-          /usr/bin/printf '%s' "$TRUSTED_REVIEW_GZIP_B64" |
+          if ! /usr/bin/printf '%s' "$TRUSTED_REVIEW_GZIP_B64" |
             /usr/bin/base64 --decode |
-            /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review.py"
-          /usr/bin/printf '%s' "$TRUSTED_REVIEW_AGENT_GZIP_B64" |
+            /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review.py"; then
+            write_start_error "could not decode the trusted reviewer captured before CI tasks"
+            start_failed=1
+          elif ! /usr/bin/printf '%s' "$TRUSTED_REVIEW_AGENT_GZIP_B64" |
             /usr/bin/base64 --decode |
-            /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review-agent.md"
-          chmod 755 "$REVIEW_SOURCE/review.py"
-          /usr/bin/python3 -I "$REVIEW_SOURCE/review.py" start --work "$REVIEW_WORK" --prompt "$REVIEW_SOURCE/review-agent.md"
+            /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review-agent.md"; then
+            write_start_error "could not decode the trusted review prompt captured before CI tasks"
+            start_failed=1
+          elif ! chmod 755 "$REVIEW_SOURCE/review.py"; then
+            write_start_error "could not prepare the trusted reviewer before CI tasks"
+            start_failed=1
+          elif ! /usr/bin/python3 -I "$REVIEW_SOURCE/review.py" start --work "$REVIEW_WORK" --prompt "$REVIEW_SOURCE/review-agent.md"; then
+            write_start_error "the trusted reviewer could not start before CI tasks"
+            start_failed=1
+          fi
+          # Reviewer startup is advisory to the test pipeline. The publish step reports this
+          # state after all tasks have run, so a malformed output cannot skip or hide test results.
+          if [ "$start_failed" -ne 0 ]; then
+            exit 0
+          fi
 
       - name: Machine
         run: |
@@ -425,6 +467,14 @@ jobs:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_PAGER: cat
           GITHUB_EVENT_PATH: ${{ github.event_path }}
+          # Do not source task-provided startup files or load task-provided libraries in this shell.
+          BASH_ENV: /dev/null
+          ENV: /dev/null
+          LD_PRELOAD: ""
+          LD_LIBRARY_PATH: ""
+          PYTHONPATH: ""
+          PYTHONHOME: ""
+          PYTHONSTARTUP: /dev/null
         run: |
           set -euo pipefail
           report_source_error() {

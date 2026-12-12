@@ -30,7 +30,9 @@ reviewer take effect after they are merged and are then reviewed by the previous
    modify, is never read. Git attributes come from the merge base, so a pull request cannot hide
    its content with `-diff` in `.gitattributes`. Repository instructions (`AGENTS.md`,
    `CLAUDE.md`) are read from the merge base too. It then starts the model loop as a background
-   process in its own session. The child decodes the runner-captured reviewer source and prompt
+   process in its own session. If either runner output is malformed, the step records an explicit
+   reviewer error and exits successfully so the CI tasks still run. The final publish step reports
+   that cause after the tasks finish. Otherwise, the child decodes the runner-captured reviewer source and prompt
    from its environment, so neither the model loop nor its timeout-limited regular-expression
    worker reopens the staged path after tasks begin. The key is sent on standard input and the
    child environment has only `PATH`, `HOME`, locale variables and the opaque source snapshot:
@@ -48,9 +50,10 @@ reviewer take effect after they are merged and are then reviewed by the previous
    trusted reviewer and prompt captured by the runner before the pull-request tasks ran and pipes
    the reviewer directly to an isolated system Python interpreter. It never consults the task-writable
    Git object store or rewrites the file used by the still-running model loop. It uses absolute system
-   binaries, a fixed system `PATH` and a minimal publish environment, so task changes to `GITHUB_PATH`
-   cannot choose the decoders or interpreter. If source decoding fails, the step writes an explicit
-   incomplete-review annotation and job summary. The command waits for the result, never
+   binaries, a fixed system `PATH`, startup files disabled and a minimal publish environment, so
+   task changes to `GITHUB_PATH`, `BASH_ENV` or dynamic-library preload variables cannot choose the
+   decoders or interpreter. If source decoding fails, the step writes an explicit incomplete-review
+   annotation and job summary. The command waits for the result, never
    beyond the time limit counted from the launch (it then stops the loop). It stops without
    publishing if the pull request has moved to a newer commit. Otherwise it rewrites the single
    summary comment and posts one
@@ -73,6 +76,7 @@ numbers split on `\n` only, as Git and GitHub do.
 | Case | `ci` job | Published |
 |---|---|---|
 | Complete review, with or without findings | green | summary + review |
+| Reviewer snapshot or startup failure | red after the task suite completes | summary "⚠️ Review incomplete — human review required" with the cause |
 | Review incomplete: model or provider down, rate limit, credit exhausted (402), key rejected (401), time limit, output still invalid after two corrections, anchor refused by GitHub (422), or the model reports incomplete coverage | red, last step only | summary + review "⚠️ Review incomplete — human review required" with the cause |
 | Review impossible to post after three tries (GitHub API error) | red, last step only | summary rewritten as "⚠️ Review incomplete — human review required" with the cause, no review |
 | `OPENROUTER_API_KEY` secret missing for a human's pull request | red, last step only | nothing |

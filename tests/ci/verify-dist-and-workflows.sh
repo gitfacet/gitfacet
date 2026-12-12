@@ -331,6 +331,9 @@ assert stage_step.get("if") == "github.event_name == 'pull_request'"
 start_run = str(start_step.get("run") or "")
 assert "/usr/bin/base64 --decode" in start_run and "/usr/bin/gzip --decompress" in start_run
 assert "/usr/bin/python3 -I \"$REVIEW_SOURCE/review.py\" start --work \"$REVIEW_WORK\" --prompt \"$REVIEW_SOURCE/review-agent.md\"" in start_run
+assert "write_start_error" in start_run
+assert "start_failed=0" in start_run and 'if [ "$start_failed" -ne 0 ]; then' in start_run
+assert "exit 0" in start_run
 assert start_step.get("if") == "github.event_name == 'pull_request'", start_step.get("if")
 publish_run = str(publish_step.get("run") or "")
 decode_source = publish_run.index("/usr/bin/base64 --decode")
@@ -350,9 +353,17 @@ assert "could not decode the trusted review prompt captured before CI tasks" in 
 assert "REVIEW_SOURCE" not in (publish_step.get("env") or {})
 assert set((publish_step.get("env") or {})) == {
     "GH_TOKEN", "REVIEW_WORK", "TRUSTED_REVIEW_GZIP_B64", "TRUSTED_REVIEW_AGENT_GZIP_B64", "PATH",
-    "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_PAGER", "GITHUB_EVENT_PATH"
+    "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_PAGER", "GITHUB_EVENT_PATH", "BASH_ENV", "ENV",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"
 }, publish_step.get("env")
 assert (publish_step.get("env") or {}).get("PATH") == "/usr/bin:/bin"
+assert (publish_step.get("env") or {}).get("BASH_ENV") == "/dev/null"
+assert (publish_step.get("env") or {}).get("ENV") == "/dev/null"
+assert (publish_step.get("env") or {}).get("LD_PRELOAD") == ""
+assert (publish_step.get("env") or {}).get("LD_LIBRARY_PATH") == ""
+assert (publish_step.get("env") or {}).get("PYTHONPATH") == ""
+assert (publish_step.get("env") or {}).get("PYTHONHOME") == ""
+assert (publish_step.get("env") or {}).get("PYTHONSTARTUP") == "/dev/null"
 publish_if = " ".join(str(publish_step.get("if") or "").split())
 assert "!cancelled()" in publish_if and "github.event_name == 'pull_request'" in publish_if, publish_if
 assert stage_step.get("env", {}).get("REVIEW_BASE_SHA") == "${{ github.event.pull_request.base.sha }}"
@@ -371,6 +382,35 @@ assert publish_step.get("env", {}).get("TRUSTED_REVIEW_AGENT_GZIP_B64") == (
     "${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}"
 )
 assert publish_step.get("env", {}).get("REVIEW_WORK") == "${{ runner.temp }}/ai-review"
+
+# A corrupt runner output must become reviewer state and leave the step successful, so the task
+# suite still runs and the final publish step can report the explicit cause.
+print("=== 2e. Reviewer start decode failure is fail-open for the task suite ===")
+start_probe = pathlib.Path(os.environ["WF_SCRIPTS"]) / "start-decode-failure"
+start_probe.mkdir()
+(start_probe / "source").mkdir()
+event = start_probe / "event.json"
+event.write_text(json.dumps({
+    "repository": {"full_name": "owner/repo"},
+    "pull_request": {"number": 7, "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40}},
+}), encoding="utf-8")
+start_work = start_probe / "work"
+start_env = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": str(start_probe),
+    "REVIEW_SOURCE": str(start_probe / "source"),
+    "REVIEW_WORK": str(start_work),
+    "TRUSTED_REVIEW_GZIP_B64": "not-base64",
+    "TRUSTED_REVIEW_AGENT_GZIP_B64": "not-base64",
+    "GITHUB_EVENT_PATH": str(event),
+    "OPENROUTER_API_KEY": "test-only",
+}
+probe = subprocess.run(["bash", "-c", start_run], env=start_env, capture_output=True, text=True)
+assert probe.returncode == 0, probe.stderr
+failed_state = json.loads((start_work / "state.json").read_text(encoding="utf-8"))
+assert failed_state["status"] == "error", failed_state
+assert failed_state["message"] == "could not decode the trusted reviewer captured before CI tasks", failed_state
+assert failed_state["repo"] == "owner/repo" and failed_state["pr"] == 7, failed_state
 
 review_source_text = pathlib.Path("scripts/ai-review/review.py").read_text(encoding="utf-8")
 assert "REVIEW_BOOTSTRAP" in review_source_text and "TRUSTED_SOURCE_ENV" in review_source_text
