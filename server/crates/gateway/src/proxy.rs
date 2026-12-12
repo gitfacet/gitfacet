@@ -2927,9 +2927,20 @@ mod tests {
         }
         // Let the server finish ending the streamed responses.
         tokio::time::sleep(Duration::from_millis(100)).await;
+        // The telemetry module logs nothing on the paths above: a setting carrying the marker is
+        // refused, on this thread, with a telemetry log line, so the log check below is shown to
+        // see that module's lines (same capture, same filter).
+        let refused = crate::Telemetry::from_lookup(|name| {
+            (name == "OTEL_EXPORTER_OTLP_ENDPOINT").then(|| mark("https://MARK.example/?MARK_q=1"))
+        });
+        assert!(!refused.is_enabled());
 
         let (spans_txt, metrics_txt) = exported(&app, &spans, &metrics);
         let logs_txt = logs.0.lock().unwrap().clone();
+        assert!(
+            logs_txt.contains("telemetry export disabled"),
+            "the telemetry log capture saw no line: {logs_txt:?}"
+        );
         // The test sees real telemetry: not a vacuous pass.
         for expected in [
             "gateway.request",
