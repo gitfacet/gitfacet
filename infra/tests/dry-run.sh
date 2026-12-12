@@ -2626,6 +2626,7 @@ check "clerk-instances.json: stress = gitfacet-stress, development instance, env
   .environments.stress == {enabled: true, application: "gitfacet-stress", domain: null, instance: "development", github_environments: ["stress"]}' \
   "$root/infra/bootstrap/clerk-instances.json"
 ci_seed
+n=$(ncalls)
 ci check stress
 check "clerk-instance.sh check stress, nothing exists: exit 2 'would change', no write (rc=$ci_rc)" \
   test "$ci_rc:$(platform_writes_since "$n"):$(gh_writes)" = 2:0:0
@@ -2642,7 +2643,6 @@ stress_published() {
 }
 check "clerk-instance.sh apply stress: creates the GitHub environment stress, publishes its keys and OIDC_ISSUER" stress_published
 ci_log_reset
-n=$(ncalls)
 ci apply stress --rewrite-secrets
 check "clerk-instance.sh apply stress --rewrite-secrets: succeeds and rewrites both keys (rc=$ci_rc)" \
   test "$ci_rc:$(grep -c '^secret set ' "$ci_log")" = 0:2
