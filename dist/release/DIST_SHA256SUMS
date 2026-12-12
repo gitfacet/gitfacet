@@ -1,6 +1,6 @@
 b0f66c69c09b1f771f70bec75427481e97d51346bab2fefaa46ca136b8dba7ec  ./.dockerignore
-3cc0f2a83a5d651fa36ed1e0bb1cdcd44c0d8ffeaa9d382123229d821930a7fa  ./DIST_MANIFEST.txt
-ddbe49ef2903810d0d76d17b5b50834dc1894c12f7ea692d4a24a93b9bd75225  ./Dockerfile
+445576db5b272a45a47530f6712914b2d7f29e89ea5da7d42c7cff17503f27ef  ./DIST_MANIFEST.txt
+cbc51fbb9163be0b1805002764adb0a50c58b0403ec2c2f80cbf863db7b59f6a  ./Dockerfile
 20910037ec284da8bed19b0ed1eff5677854e6a7867b2e398faaa6168d361881  ./README.md
 5b0b6360e9c3fb862c1b6a2865d70a32e0b5c4a1e552da98ad4d8818cc88c440  ./docker-compose.yml
 42b4c5e3573e6a6c243f650e816411bdf6a2b5abdbd955ae1fde3952e9f2a748  ./entrypoint.sh
@@ -82,4 +82,4 @@ b7818a34feb726bdfed1505aec968edf68670d6e0291a7fe98e2c160a539503a  ./server/modul
 bfdb3f152312c532deba4c37243436c54559c83330649e433353c82865f921b4  ./server/modules/upstream-github/src/lib.rs
 a81e3b2f9ccbe66a7a0f3f89009c6e3b28d47edc6403bfa016e93d3cac32c42a  ./server/modules/upstream-local-git/Cargo.toml
 682f4bbd97790a7c04d7ea31d32d1c776077dae10c3b83f43327ab24e09e6837  ./server/modules/upstream-local-git/src/lib.rs
-6d78b4a849d3c4630ed93c5395921b4c6ef659f6a8c43f10c8856a3f74d67b40  ./versions.env
+2decee8d5b0bf2abb27b89711867f12c2db4e3c932bcf8895d0c87e501e02799  ./versions.env
