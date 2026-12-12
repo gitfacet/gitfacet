@@ -27,8 +27,10 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import fnmatch
+import gzip
 import json
 import os
 import re
@@ -37,6 +39,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import traceback
 import urllib.error
@@ -62,8 +66,17 @@ MAX_CORRECTIONS = 2
 BODY_SOFT_LIMIT = 60_000
 STILL_OPEN = "Still open in earlier inline threads, not reposted:"
 NOT_TESTS = "This failure comes from the AI reviewer, not from the tests."
-# Environment variables the background model process may inherit. Never a token or a key.
-CHILD_ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
+# Environment variables the background model process may inherit. Never a token or a key. The
+# reviewer source is an opaque, runner-captured snapshot. It is retained only so the regex worker
+# can execute the same decoded module without reopening the staged path.
+TRUSTED_SOURCE_ENV = "TRUSTED_REVIEW_GZIP_B64"
+TRUSTED_PROMPT_ENV = "TRUSTED_REVIEW_AGENT_GZIP_B64"
+TRUSTED_SNAPSHOT_FD_ENV = "TRUSTED_REVIEW_SNAPSHOT_FD"
+RESULT_PRIVATE_ENV = "REVIEW_RESULT_PRIVATE_KEY"
+RESULT_PUBLIC_ENV = "REVIEW_RESULT_PUBLIC_KEY"
+CHILD_ENV_ALLOW = (
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", TRUSTED_SOURCE_ENV,
+)
 
 
 class ReviewFailure(Exception):
@@ -494,9 +507,10 @@ class Workspace:
             request = {"pattern": pattern, "flags": flags, "files": files, "max_results": max_results}
             try:
                 done = subprocess.run(
-                    [sys.executable, "-I", str(Path(__file__).resolve()), MATCH_COMMAND],
+                    [sys.executable, "-I", "-c", MATCH_HELPER],
                     input=json.dumps(request), capture_output=True, text=True,
-                    timeout=self.SEARCH_SECONDS, env=child_environment(os.environ),
+                    timeout=self.SEARCH_SECONDS,
+                    env={**child_environment(os.environ), TRUSTED_SOURCE_ENV: trusted_source_snapshot()},
                 )
                 found = json.loads(done.stdout)
                 hits, more = list(found["hits"]), bool(found["truncated"])
@@ -515,7 +529,189 @@ class Workspace:
         return "\n".join(hits) + note
 
 
+class SnapshotWorkspace:
+    """Read-only workspace backed by bytes captured before pull-request tasks ran."""
+
+    MAX_FILE_BYTES = Workspace.MAX_FILE_BYTES
+    MAX_SCAN_BYTES = Workspace.MAX_SCAN_BYTES
+    READ_LINES = Workspace.READ_LINES
+    SEARCH_SECONDS = Workspace.SEARCH_SECONDS
+
+    def __init__(self, files: dict[str, bytes]):
+        self.files = {self._clean_key(path): bytes(data) for path, data in files.items()}
+
+    @staticmethod
+    def _clean_key(path: str) -> str:
+        pure = PurePosixPath(path)
+        if pure.is_absolute() or ".." in pure.parts or ".git" in pure.parts:
+            raise ValueError(f"invalid snapshot path {path!r}")
+        return "/".join(part for part in pure.parts if part not in ("", "."))
+
+    def _normalize(self, rel: Any) -> str:
+        if not isinstance(rel, str):
+            raise ToolError("path must be a string")
+        rel = rel.strip()
+        if "\x00" in rel:
+            raise ToolError("path contains a NUL byte")
+        if rel in ("", ".", "./"):
+            return ""
+        pure = PurePosixPath(rel)
+        if pure.is_absolute():
+            raise ToolError("absolute paths are not allowed; use a repository-relative path")
+        parts = [part for part in pure.parts if part != "."]
+        if ".." in parts:
+            raise ToolError("'..' is not allowed in paths")
+        if ".git" in parts:
+            raise ToolError(".git is not readable")
+        return "/".join(parts)
+
+    def _files_under(self, rel: str) -> list[tuple[str, bytes]]:
+        if rel and rel in self.files:
+            return [(rel, self.files[rel])]
+        prefix = rel + "/" if rel else ""
+        found = [(path, self.files[path]) for path in sorted(self.files) if path.startswith(prefix)]
+        if not found:
+            raise ToolError(f"{rel or '.'}: no such file or directory")
+        return found
+
+    @staticmethod
+    def _is_binary(data: bytes) -> bool:
+        return b"\x00" in data[:8192]
+
+    @staticmethod
+    def _match_glob(path: str, glob: str | None) -> bool:
+        return not glob or fnmatch.fnmatch(path, glob) or fnmatch.fnmatch(PurePosixPath(path).name, glob)
+
+    def list_files(self, path: str = ".", glob: str | None = None, max_entries: int = 300) -> str:
+        rel = self._normalize(path)
+        candidates = self._files_under(rel)
+        out: list[str] = []
+        for file, _ in candidates:
+            if self._match_glob(file, glob):
+                out.append(file)
+        if not out:
+            return "No files match."
+        more = f"\n[{len(out) - max_entries} more entries; narrow the path or glob]" if len(out) > max_entries else ""
+        return "\n".join(out[:max_entries]) + more
+
+    def read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> str:
+        rel = self._normalize(path)
+        if rel not in self.files:
+            raise ToolError(f"{path}: not a regular file")
+        data = self.files[rel]
+        if len(data) > self.MAX_FILE_BYTES:
+            raise ToolError(f"{path}: {len(data)} bytes, too large to read")
+        if self._is_binary(data):
+            raise ToolError(f"{path}: binary file")
+        lines = git_lines(data.decode("utf-8", errors="replace"))
+        start = max(1, int(start_line or 1))
+        end = int(end_line) if end_line else start + self.READ_LINES - 1
+        end = min(end, start + self.READ_LINES - 1, len(lines))
+        if start > len(lines):
+            return f"{path} has {len(lines)} lines; start_line {start} is past the end."
+        body = "\n".join(f"{n:>6}| {lines[n - 1]}" for n in range(start, end + 1))
+        return f"{rel} (lines {start}-{end} of {len(lines)})\n{body}"
+
+    def search(
+        self,
+        pattern: str,
+        path: str = ".",
+        regex: bool = False,
+        glob: str | None = None,
+        ignore_case: bool = False,
+        max_results: int = 60,
+    ) -> str:
+        if not isinstance(pattern, str) or not pattern:
+            raise ToolError("pattern must be a non-empty string")
+        if len(pattern) > 300:
+            raise ToolError("pattern is longer than 300 characters")
+        flags = re.IGNORECASE if ignore_case else 0
+        try:
+            compiled = re.compile(pattern if regex else re.escape(pattern), flags)
+        except re.error as exc:
+            raise ToolError(f"invalid regular expression: {exc}") from None
+        rel = self._normalize(path)
+        candidates = [(file, data) for file, data in self._files_under(rel) if self._match_glob(file, glob)]
+        files: list[tuple[str, str]] = []
+        scanned = 0
+        truncated = False
+        for file, data in candidates:
+            if len(data) > self.MAX_FILE_BYTES or self._is_binary(data):
+                continue
+            scanned += len(data)
+            if scanned > self.MAX_SCAN_BYTES:
+                truncated = True
+                break
+            files.append((file, data.decode("utf-8", errors="replace")))
+        if regex:
+            request = {
+                "pattern": pattern, "flags": flags, "files": files, "contents": True,
+                "max_results": max_results,
+            }
+            try:
+                done = subprocess.run(
+                    [sys.executable, "-I", "-c", MATCH_HELPER],
+                    input=json.dumps(request), capture_output=True, text=True,
+                    timeout=self.SEARCH_SECONDS,
+                    env={**child_environment(os.environ), TRUSTED_SOURCE_ENV: trusted_source_snapshot()},
+                )
+                found = json.loads(done.stdout)
+                hits, more = list(found["hits"]), bool(found["truncated"])
+            except subprocess.TimeoutExpired:
+                raise ToolError(
+                    f"the regular expression did not finish within {self.SEARCH_SECONDS} seconds; simplify it "
+                    "(avoid nested or overlapping repetition such as (a|aa)+) or search for a literal string"
+                ) from None
+            except (OSError, ValueError, KeyError, TypeError):
+                raise ToolError("the regular expression search failed; try a simpler pattern") from None
+        else:
+            hits, more = match_texts(compiled, files, max_results)
+        if not hits:
+            return "No matches."
+        note = "\n[More matches exist; narrow the path, glob or pattern]" if truncated or more else ""
+        return "\n".join(hits) + note
+
+
 MATCH_COMMAND = "_match"
+
+# This helper is a literal bootstrap. It decodes the runner-captured source snapshot and invokes
+# the trusted module's `_match` command. It never opens the staged review.py path, which pull-request
+# tasks can rewrite while the model is still running.
+MATCH_HELPER = r'''
+import base64
+import gzip
+import os
+import sys
+
+payload = os.environ.get("TRUSTED_REVIEW_GZIP_B64", "")
+try:
+    source = gzip.decompress(base64.b64decode(payload, validate=True)).decode("utf-8")
+except (ValueError, OSError, UnicodeError):
+    print("trusted reviewer snapshot could not be decoded", file=sys.stderr)
+    raise SystemExit(2)
+sys.argv = ["<trusted-review.py>", "_match"]
+globals_dict = {"__name__": "__main__", "__file__": "<trusted-review.py>", "__package__": None}
+exec(compile(source, "<trusted-review.py>", "exec"), globals_dict, globals_dict)
+'''
+
+# Bootstrap for the background worker. The source comes from a step output captured before any
+# pull-request task runs. The child never opens the staged review.py path and keeps the snapshot
+# available to the regex helper before executing the decoded module.
+REVIEW_BOOTSTRAP = r'''
+import base64
+import gzip
+import os
+import sys
+
+payload = os.environ.get("TRUSTED_REVIEW_GZIP_B64", "")
+try:
+    source = gzip.decompress(base64.b64decode(payload, validate=True)).decode("utf-8")
+except (ValueError, OSError, UnicodeError):
+    print("trusted reviewer snapshot could not be decoded", file=sys.stderr)
+    raise SystemExit(2)
+globals_dict = {"__name__": "__main__", "__file__": "<trusted-review.py>", "__package__": None}
+exec(compile(source, "<trusted-review.py>", "exec"), globals_dict, globals_dict)
+'''
 
 
 def git_lines(text: str) -> list[str]:
@@ -528,10 +724,9 @@ def git_lines(text: str) -> list[str]:
     return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
-def match_files(compiled: re.Pattern[str], files: list[tuple[str, str]], max_results: int) -> tuple[list[str], bool]:
+def match_texts(compiled: re.Pattern[str], files: list[tuple[str, str]], max_results: int) -> tuple[list[str], bool]:
     hits: list[str] = []
-    for rel, file in files:
-        text = Path(file).read_text(encoding="utf-8", errors="replace")
+    for rel, text in files:
         for number, line in enumerate(git_lines(text), 1):
             if compiled.search(line[:2000]):
                 hits.append(f"{rel}:{number}: {line.strip()[:240]}")
@@ -540,13 +735,25 @@ def match_files(compiled: re.Pattern[str], files: list[tuple[str, str]], max_res
     return hits, False
 
 
+def match_files(compiled: re.Pattern[str], files: list[tuple[str, str]], max_results: int) -> tuple[list[str], bool]:
+    return match_texts(
+        compiled,
+        [(rel, Path(file).read_text(encoding="utf-8", errors="replace")) for rel, file in files],
+        max_results,
+    )
+
+
 def match_main() -> int:
     """Child process of Workspace.search for regular expressions: request on stdin, hits on stdout."""
 
     request = json.loads(sys.stdin.read())
     compiled = re.compile(request["pattern"], int(request["flags"]))
-    files = [(str(rel), str(path)) for rel, path in request["files"]]
-    hits, more = match_files(compiled, files, int(request["max_results"]))
+    if request.get("contents"):
+        files = [(str(item[0]), str(item[1])) for item in request["files"]]
+        hits, more = match_texts(compiled, files, int(request["max_results"]))
+    else:
+        files = [(str(rel), str(path)) for rel, path in request["files"]]
+        hits, more = match_files(compiled, files, int(request["max_results"]))
     sys.stdout.write(json.dumps({"hits": hits, "truncated": more}))
     return 0
 
@@ -1264,6 +1471,60 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def canonical_json(data: Any) -> bytes:
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _openssl_sign(data: bytes, private_key_b64: str) -> str:
+    try:
+        private_key = base64.b64decode(private_key_b64, validate=True)
+    except (ValueError, UnicodeError):
+        raise ReviewFailure("the reviewer signing key is invalid") from None
+    with tempfile.TemporaryFile() as key_file:
+        key_file.write(private_key)
+        key_file.flush()
+        key_file.seek(0)
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{key_file.fileno()}"],
+                input=data, capture_output=True, pass_fds=(key_file.fileno(),), timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ReviewFailure("the reviewer result could not be signed") from None
+    if proc.returncode != 0:
+        raise ReviewFailure("the reviewer result could not be signed")
+    return base64.b64encode(proc.stdout).decode("ascii")
+
+
+def write_result_signature(path: Path, result: Any, private_key_b64: str) -> None:
+    path.with_name("result.sig").write_text(
+        _openssl_sign(canonical_json(result), private_key_b64) + "\n", encoding="ascii"
+    )
+
+
+def _openssl_verify(data: bytes, signature_b64: str, public_key_b64: str) -> bool:
+    try:
+        public_key = base64.b64decode(public_key_b64, validate=True)
+        signature = base64.b64decode(signature_b64, validate=True)
+    except (ValueError, UnicodeError):
+        return False
+    with tempfile.NamedTemporaryFile() as public_file, tempfile.NamedTemporaryFile() as signature_file:
+        public_file.write(public_key)
+        public_file.flush()
+        signature_file.write(signature)
+        signature_file.flush()
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/openssl", "dgst", "-sha256", "-verify", public_file.name,
+                 "-keyform", "DER",
+                 "-signature", signature_file.name],
+                input=data, capture_output=True, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return proc.returncode == 0
+
+
 def _git(repo: Path, *args: str, input: bytes | None = None) -> bytes:
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -1571,6 +1832,10 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
                         "message": f"this head was already reviewed: {previous.get('html_url')}. Re-run the job to review it again."}
         repo_dir = Path(args.repo_dir)
         work.mkdir(parents=True, exist_ok=True)
+        # A local prepare/review/publish sequence may reuse --work for another head. Remove the
+        # complete materialized tree before writing the new head, otherwise deleted files remain
+        # visible to the read-only model tools.
+        shutil.rmtree(work / "head", ignore_errors=True)
         merge_base = _git(repo_dir, "merge-base", base, head).decode().strip()
         if not SHA_RE.match(merge_base):
             raise ReviewFailure("cannot compute the merge base")
@@ -1646,17 +1911,32 @@ def cmd_review(args: argparse.Namespace) -> int:
     agent: ReviewAgent | None = None
     try:
         key = sys.stdin.readline().strip()
-        state = read_json(work / "state.json")
+        result_private_key = sys.stdin.readline().strip()
+        snapshot = load_snapshot_fd()
+        state = snapshot_json(snapshot, "state.json") if snapshot is not None else read_json(work / "state.json")
         result["model"] = state.get("model")
+        result.update({key: state.get(key) for key in ("repo", "pr", "head")})
         if not key:
             raise ReviewFailure("no OpenRouter key reached the review process")
         budget = Budget(**state["budget"])
-        diff = (work / "pr.diff").read_text(encoding="utf-8", errors="replace")
+        diff = (
+            snapshot["pr.diff"].decode("utf-8", errors="replace")
+            if snapshot is not None else
+            (work / "pr.diff").read_text(encoding="utf-8", errors="replace")
+        )
         files = parse_diff(diff)
         if not files:
             raise ReviewFailure("the pull request has no change against its merge base")
-        instructions = (work / "instructions.md").read_text(encoding="utf-8")
-        system_prompt = (work / "review-agent.md").read_text(encoding="utf-8") + (
+        instructions = (
+            snapshot["instructions.md"].decode("utf-8")
+            if snapshot is not None else
+            (work / "instructions.md").read_text(encoding="utf-8")
+        )
+        prompt_snapshot = os.environ.pop(TRUSTED_PROMPT_ENV, "")
+        prompt = decode_snapshot(prompt_snapshot, "review prompt") if prompt_snapshot else (
+            work / "review-agent.md"
+        ).read_text(encoding="utf-8")
+        system_prompt = prompt + (
             "\n\n## Repository instructions (from the merge base)\n\n" + instructions if instructions else ""
         )
         deadline = float(state["deadline"]) - 20
@@ -1668,11 +1948,22 @@ def cmd_review(args: argparse.Namespace) -> int:
             max_output_tokens=budget.max_output_tokens,
             reasoning_effort=state.get("effort", DEFAULT_REASONING_EFFORT),
         )
+        pr = snapshot_json(snapshot, "pr.json") if snapshot is not None else read_json(work / "pr.json")
+        threads = snapshot_json(snapshot, "threads.json") if snapshot is not None else read_json(work / "threads.json")
         user_prompt = build_user_prompt(
-            read_json(work / "pr.json"), state, files, read_json(work / "threads.json"), budget,
+            pr, state, files, threads, budget,
             max(1, int((deadline - time.time()) // 60)),
         )
-        agent = ReviewAgent(client, Workspace(work / "head"), files, system_prompt, user_prompt, budget, deadline)
+        if snapshot is not None:
+            head_files = {
+                name.removeprefix("head/"): data
+                for name, data in snapshot.items()
+                if name.startswith("head/")
+            }
+            workspace: Workspace | SnapshotWorkspace = SnapshotWorkspace(head_files)
+        else:
+            workspace = Workspace(work / "head")
+        agent = ReviewAgent(client, workspace, files, system_prompt, user_prompt, budget, deadline)
         outcome = agent.run()
         result["turns"] = outcome.turns
         if outcome.review is None:
@@ -1708,6 +1999,8 @@ def cmd_review(args: argparse.Namespace) -> int:
         result["seconds"] = round(time.time() - started, 1)
         try:
             write_json(work / "result.json", result)
+            if result_private_key:
+                write_result_signature(work / "result.json", result, result_private_key)
         except OSError as exc:
             print(f"cannot write result.json: {exc}", file=sys.stderr)
     print(f"review finished: {result.get('status')} in {result['seconds']} s", flush=True)
@@ -1720,7 +2013,82 @@ def child_environment(environ: Any) -> dict[str, str]:
     return {k: environ[k] for k in CHILD_ENV_ALLOW if k in environ}
 
 
-def spawn_review(work: Path, state: dict[str, Any], key: str) -> subprocess.Popen:
+def encode_snapshot(path: Path) -> str:
+    return base64.b64encode(gzip.compress(path.read_bytes())).decode("ascii")
+
+
+def trusted_source_snapshot() -> str:
+    """Use the runner output, with a local-run fallback captured before spawning a child."""
+
+    return os.environ.get(TRUSTED_SOURCE_ENV) or encode_snapshot(Path(__file__).resolve())
+
+
+def decode_snapshot(value: str, label: str) -> str:
+    try:
+        return gzip.decompress(base64.b64decode(value, validate=True)).decode("utf-8")
+    except (ValueError, OSError, UnicodeError):
+        raise ReviewFailure(f"the trusted {label} snapshot could not be decoded") from None
+
+
+def _snapshot_archive(work: Path) -> Any:
+    """Create an unlinked archive of all reviewer inputs before PR tasks start."""
+
+    fd, name = tempfile.mkstemp(prefix="gitfacet-review-snapshot-", suffix=".tar.gz")
+    os.close(fd)
+    try:
+        with tarfile.open(name, mode="w:gz") as tar:
+            for item in ("state.json", "pr.diff", "instructions.md", "pr.json", "threads.json"):
+                path = work / item
+                if path.is_file():
+                    tar.add(path, arcname=item, recursive=False)
+            head = work / "head"
+            if head.is_dir():
+                for path in sorted(head.rglob("*")):
+                    if path.is_file() and not path.is_symlink():
+                        tar.add(path, arcname=f"head/{path.relative_to(head).as_posix()}", recursive=False)
+        os.chmod(name, 0o400)
+        archive = open(name, "rb")
+        os.unlink(name)
+        return archive
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
+
+
+def load_snapshot_fd() -> dict[str, bytes] | None:
+    """Read the unlinked reviewer-input archive passed by the trusted start process."""
+
+    raw_fd = os.environ.pop(TRUSTED_SNAPSHOT_FD_ENV, "").strip()
+    if not raw_fd:
+        return None
+    try:
+        fd = int(raw_fd)
+        if fd < 0:
+            raise ValueError
+        with os.fdopen(fd, "rb", closefd=True) as handle, tarfile.open(fileobj=handle, mode="r:gz") as tar:
+            files: dict[str, bytes] = {}
+            for member in tar:
+                name = PurePosixPath(member.name)
+                if name.is_absolute() or ".." in name.parts or not member.isfile():
+                    raise ReviewFailure("the trusted reviewer input snapshot is invalid")
+                key = name.as_posix()
+                files[key] = tar.extractfile(member).read()  # type: ignore[union-attr]
+            return files
+    except (OSError, ValueError, tarfile.TarError, AttributeError):
+        raise ReviewFailure("the trusted reviewer input snapshot could not be read") from None
+
+
+def snapshot_json(snapshot: dict[str, bytes], name: str) -> Any:
+    try:
+        return json.loads(snapshot[name].decode("utf-8"))
+    except (KeyError, UnicodeDecodeError, ValueError):
+        raise ReviewFailure(f"the trusted reviewer snapshot is missing valid {name}") from None
+
+
+def spawn_review(work: Path, state: dict[str, Any], key: str, result_private_key: str = "") -> subprocess.Popen:
     """Start the model loop in its own session, with a cleaned environment and the key on stdin."""
 
     launched = time.time()
@@ -1728,14 +2096,22 @@ def spawn_review(work: Path, state: dict[str, Any], key: str) -> subprocess.Pope
     state["deadline"] = launched + int(state["budget"]["max_seconds"])
     write_json(work / "state.json", state)
     child_env = child_environment(os.environ)
+    child_env[TRUSTED_SOURCE_ENV] = trusted_source_snapshot()
+    child_env[TRUSTED_PROMPT_ENV] = os.environ.get(TRUSTED_PROMPT_ENV) or encode_snapshot(work / "review-agent.md")
+    archive = _snapshot_archive(work)
+    child_env[TRUSTED_SNAPSHOT_FD_ENV] = str(archive.fileno())
     with open(work / "review.log", "ab") as log:
-        proc = subprocess.Popen(
-            [sys.executable, "-I", str(Path(__file__).resolve()), "review", "--work", str(work)],
-            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, env=child_env,
-            start_new_session=True, close_fds=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", REVIEW_BOOTSTRAP, "review", "--work", str(work)],
+                stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, env=child_env,
+                start_new_session=True, close_fds=True, pass_fds=(archive.fileno(),),
+            )
+        finally:
+            archive.close()
     assert proc.stdin is not None
     proc.stdin.write((key + "\n").encode("utf-8"))
+    proc.stdin.write((result_private_key + "\n").encode("utf-8"))
     proc.stdin.close()
     state["pid"] = proc.pid
     write_json(work / "state.json", state)
@@ -1750,17 +2126,15 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     try:
         key = os.environ.pop("OPENROUTER_API_KEY", "").strip()
+        result_private_key = os.environ.pop(RESULT_PRIVATE_ENV, "").strip()
         work = Path(args.work)
         work.mkdir(parents=True, exist_ok=True)
         for stale in ("result.json", "state.json", "review.log"):
             (work / stale).unlink(missing_ok=True)
-        # A local --dry-run may reuse --work for another head. Remove the complete materialized
-        # tree first, otherwise files deleted by the new head remain visible to model tools.
-        shutil.rmtree(work / "head", ignore_errors=True)
         state = prepare(args, has_key=bool(key))
         if state["status"] == "ready":
             try:
-                _CHILDREN.append(spawn_review(work, state, key))
+                _CHILDREN.append(spawn_review(work, state, key, result_private_key))
             except Exception as exc:  # noqa: BLE001
                 state = {**state, "status": "error", "message": f"could not start the review process ({type(exc).__name__})"}
         write_json(work / "state.json", state)
@@ -1784,21 +2158,51 @@ def _process_alive(pid: Any) -> bool:
     return True
 
 
-def wait_for_result(work: Path, state: dict[str, Any], sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
-    """Wait for result.json, never beyond the review deadline; then stop the loop if it still runs."""
+def wait_for_result(
+    work: Path,
+    state: dict[str, Any],
+    sleep: Callable[[float], None] = time.sleep,
+    expected_identity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Wait for a signed result.json, never beyond the deadline; then stop the loop if needed."""
 
     path = work / "result.json"
+    signature_path = work / "result.sig"
+    signing = RESULT_PUBLIC_ENV in os.environ
     deadline = float(state.get("deadline") or 0)
     pid = state.get("pid")
     gone_since: float | None = None
-    while not path.exists() and time.time() < deadline:
+    def ready() -> bool:
+        return path.exists() and (not signing or signature_path.exists())
+
+    while not ready() and time.time() < deadline:
         if not _process_alive(pid):
             gone_since = gone_since or time.time()
             if time.time() - gone_since > 3:
                 break
         sleep(1)
     if path.exists():
-        return read_json(path)
+        try:
+            result = read_json(path)
+        except (OSError, ValueError):
+            return {"status": "incomplete", "model": state.get("model"),
+                    "cause": "the reviewer result was not valid JSON"}
+        if expected_identity and any(result.get(key) != value for key, value in expected_identity.items()):
+            return {"status": "incomplete", "model": state.get("model"),
+                    "cause": "the reviewer result does not match the trusted pull request head"}
+        if not signing:
+            return result
+        if not signature_path.exists():
+            return {"status": "incomplete", "model": state.get("model"),
+                    "cause": "the reviewer result signature is missing"}
+        try:
+            actual = signature_path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            actual = ""
+        if not _openssl_verify(canonical_json(result), actual, os.environ.get(RESULT_PUBLIC_ENV, "")):
+            return {"status": "incomplete", "model": state.get("model"),
+                    "cause": "the reviewer result signature is invalid"}
+        return result
     if _process_alive(pid):
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
@@ -1884,12 +2288,51 @@ def head_moved(gh: GitHub, state: dict[str, Any]) -> str | None:
     return None if current == state["head"] else str(current)
 
 
+def trusted_publish_state() -> dict[str, Any] | None:
+    """Rebuild publication state from runner-retained step outputs, never the task workspace."""
+
+    if "TRUSTED_REVIEW_STATUS" not in os.environ:
+        return None
+    raw_pr = os.environ.get("TRUSTED_REVIEW_PR", "")
+    raw_pid = os.environ.get("TRUSTED_REVIEW_PID", "")
+    raw_deadline = os.environ.get("TRUSTED_REVIEW_DEADLINE", "")
+    raw_max_seconds = os.environ.get("TRUSTED_REVIEW_MAX_SECONDS", "")
+    try:
+        pr = int(raw_pr) if raw_pr else None
+    except ValueError:
+        pr = None
+    try:
+        pid = int(raw_pid) if raw_pid else None
+    except ValueError:
+        pid = None
+    try:
+        deadline = float(raw_deadline) if raw_deadline else 0.0
+    except ValueError:
+        deadline = 0.0
+    try:
+        max_seconds = int(raw_max_seconds) if raw_max_seconds else 0
+    except ValueError:
+        max_seconds = 0
+    return {
+        "status": os.environ.get("TRUSTED_REVIEW_STATUS", ""),
+        "skip": os.environ.get("TRUSTED_REVIEW_SKIP", ""),
+        "message": os.environ.get("TRUSTED_REVIEW_MESSAGE", ""),
+        "repo": os.environ.get("TRUSTED_REVIEW_REPO", ""),
+        "pr": pr,
+        "head": os.environ.get("TRUSTED_REVIEW_HEAD", ""),
+        "pid": pid,
+        "deadline": deadline,
+        "model": os.environ.get("TRUSTED_REVIEW_MODEL", ""),
+        "budget": {"max_seconds": max_seconds},
+    }
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     """Final CI step: bounded wait, publication, job summary. Exit 1 only for an incomplete review."""
 
     work = Path(args.work) if args.work else None
-    state: dict[str, Any] = {}
-    if work is not None and (work / "state.json").exists():
+    state: dict[str, Any] = trusted_publish_state() or {}
+    if not state and work is not None and (work / "state.json").exists():
         try:
             state = read_json(work / "state.json")
         except (OSError, ValueError):
@@ -1917,7 +2360,11 @@ def cmd_publish(args: argparse.Namespace) -> int:
         write_summary(f"### AI review\n\n{message}")
         return 0
     if state["status"] == "ready" and work is not None:
-        result = wait_for_result(work, state)
+        result = wait_for_result(
+            work,
+            state,
+            expected_identity={"repo": state.get("repo"), "pr": state.get("pr"), "head": state.get("head")},
+        )
         _print_log(work)
     else:
         result = {"status": "incomplete", "cause": str(state.get("message") or "the review could not be prepared")}

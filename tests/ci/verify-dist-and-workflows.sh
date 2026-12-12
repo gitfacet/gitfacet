@@ -64,7 +64,7 @@ export WF_SCRIPTS
 trap 'rm -rf "$WF_SCRIPTS"' EXIT
 
 python3 - <<'PY'
-import fnmatch, glob, json, os, pathlib, subprocess
+import base64, fnmatch, glob, gzip, json, os, pathlib, subprocess, zlib
 
 def parse_yaml(path: str):
     try:
@@ -309,20 +309,195 @@ assert KEY not in json.dumps(ci_wf.get("env") or {}) and KEY not in json.dumps(c
 key_steps = [i for i, s in enumerate(ci_steps) if KEY in json.dumps(s)]
 assert key_steps == [2], f"ai-review: the key must appear in the start step only: {key_steps}"
 stage_step, start_step, publish_step = ci_steps[1], ci_steps[2], ci_steps[-1]
+stage_index = ci_steps.index(stage_step)
+start_index = ci_steps.index(start_step)
+tasks_index = next(i for i, s in enumerate(ci_steps) if s.get("name") == "Run tasks (Turborepo)")
+publish_index = ci_steps.index(publish_step)
+assert stage_index < start_index < tasks_index < publish_index, (
+    "ai-review: trusted start must finish before PR tasks, and publish must remain last"
+)
 assert str(ci_steps[0].get("uses") or "").startswith("actions/checkout"), "ci.yml: checkout first"
 assert stage_step.get("name") == "ai-review — stage trusted implementation"
+assert stage_step.get("id") == "ai-review-stage"
 stage_run = str(stage_step.get("run") or "")
-assert 'git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py"' in stage_run
-assert 'git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md"' in stage_run
+assert '/usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py"' in stage_run
+assert '/usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md"' in stage_run
+assert "review_py_gzip_b64<<AI_REVIEW_SOURCE" in stage_run
+assert "review_agent_gzip_b64<<AI_REVIEW_PROMPT" in stage_run
+assert "review_repo=" in stage_run and "review_pr=" in stage_run and "review_head=" in stage_run
+assert "/usr/bin/gzip -c \"$REVIEW_SOURCE/review.py\"" in stage_run
+assert "/usr/bin/gzip -c \"$REVIEW_SOURCE/review-agent.md\"" in stage_run
+assert "/usr/bin/base64 -w0" in stage_run
 assert stage_step.get("if") == "github.event_name == 'pull_request'"
-assert start_step.get("run") == 'python3 -I "$REVIEW_SOURCE/review.py" start --prompt "$REVIEW_SOURCE/review-agent.md"', start_step.get("run")
+assert start_step.get("id") == "ai-review-start"
+start_run = str(start_step.get("run") or "")
+assert "/usr/bin/base64 --decode" in start_run and "/usr/bin/gzip --decompress" in start_run
+assert "/usr/bin/python3 -I \"$REVIEW_SOURCE/review.py\" start --work \"$REVIEW_WORK\" --prompt \"$REVIEW_SOURCE/review-agent.md\"" in start_run
+assert "write_start_error" in start_run
+assert "/usr/bin/openssl genrsa 2048" in start_run
+assert "review_result_public_key" in start_run
+assert 'REVIEW_RESULT_PRIVATE_KEY="$review_private_key_b64"' in start_run
+assert "emit_review_output review_status" in start_run and "emit_review_output review_deadline" in start_run and "emit_review_output review_pid" in start_run
+assert "start_failed=0" in start_run and '[ "$start_failed" -eq 0 ] && !' in start_run
+assert "exit 0" in start_run
 assert start_step.get("if") == "github.event_name == 'pull_request'", start_step.get("if")
-assert publish_step.get("run") == 'python3 -I "$REVIEW_SOURCE/review.py" publish', "ai-review: publish is the last step"
-assert set((publish_step.get("env") or {})) == {"GH_TOKEN", "REVIEW_SOURCE"}, publish_step.get("env")
+publish_run = str(publish_step.get("run") or "")
+decode_source = publish_run.index("/usr/bin/base64 --decode")
+execute_publish = publish_run.index('printf \'%s\\n\' "$trusted_review" | /usr/bin/setsid /usr/bin/env -i')
+assert '/usr/bin/python3 -I - publish --work "$REVIEW_WORK"' in publish_run
+assert decode_source < execute_publish, "ai-review: publish decoding must precede execution"
+assert "git show" not in publish_run and "git cat-file" not in publish_run, (
+    "ai-review: publish must not read the task-writable Git store"
+)
+assert "REVIEW_SOURCE" not in publish_run, "ai-review: publish must not use the staged source path"
+assert "state.json" not in publish_run, "ai-review: publish must not trust task-writable state.json"
+assert "/usr/bin/env -i" in publish_run
+assert "/usr/bin/setsid /usr/bin/env -i" in publish_run
+assert 'REVIEW_RESULT_PUBLIC_KEY="$REVIEW_RESULT_PUBLIC_KEY"' in publish_run
+assert "[ -x /usr/bin/setsid ]" in publish_run
+assert "report_source_error" in publish_run
+assert "could not decode the trusted reviewer captured before CI tasks" in publish_run
+assert "TRUSTED_REVIEW_STATUS" in (publish_step.get("env") or {}) and "TRUSTED_REVIEW_HEAD" in (publish_step.get("env") or {})
+for trusted_name in ("REPO", "PR", "HEAD", "STATUS", "SKIP", "MESSAGE", "DEADLINE", "PID", "MODEL", "MAX_SECONDS"):
+    assert f'TRUSTED_REVIEW_{trusted_name}="$TRUSTED_REVIEW_{trusted_name}"' in publish_run
+assert "REVIEW_SOURCE" not in (publish_step.get("env") or {})
+assert "trusted_prompt" not in publish_run and "TRUSTED_REVIEW_AGENT_GZIP_B64" not in publish_run
+assert set((publish_step.get("env") or {})) == {
+    "GH_TOKEN", "REVIEW_WORK", "TRUSTED_REVIEW_GZIP_B64", "TRUSTED_REVIEW_REPO", "TRUSTED_REVIEW_PR",
+    "TRUSTED_REVIEW_HEAD", "TRUSTED_REVIEW_STATUS", "TRUSTED_REVIEW_SKIP", "TRUSTED_REVIEW_MESSAGE",
+    "TRUSTED_REVIEW_DEADLINE", "TRUSTED_REVIEW_PID", "TRUSTED_REVIEW_MODEL", "TRUSTED_REVIEW_MAX_SECONDS",
+    "REVIEW_RESULT_PUBLIC_KEY", "PATH",
+    "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_PAGER", "GITHUB_EVENT_PATH", "BASH_ENV", "ENV",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"
+}, publish_step.get("env")
+assert (publish_step.get("env") or {}).get("PATH") == "/usr/bin:/bin"
+assert (publish_step.get("env") or {}).get("BASH_ENV") == "/dev/null"
+assert (publish_step.get("env") or {}).get("ENV") == "/dev/null"
+assert (publish_step.get("env") or {}).get("LD_PRELOAD") == ""
+assert (publish_step.get("env") or {}).get("LD_LIBRARY_PATH") == ""
+assert (publish_step.get("env") or {}).get("PYTHONPATH") == ""
+assert (publish_step.get("env") or {}).get("PYTHONHOME") == ""
+assert (publish_step.get("env") or {}).get("PYTHONSTARTUP") == "/dev/null"
+assert (publish_step.get("env") or {}).get("REVIEW_RESULT_PUBLIC_KEY") == (
+    "${{ steps.ai-review-start.outputs.review_result_public_key }}"
+)
+for output_name, env_name in {
+    "review_repo": "TRUSTED_REVIEW_REPO", "review_pr": "TRUSTED_REVIEW_PR", "review_head": "TRUSTED_REVIEW_HEAD",
+}.items():
+    assert (publish_step.get("env") or {}).get(env_name) == f"${{{{ steps.ai-review-stage.outputs.{output_name} }}}}"
+for output_name, env_name in {
+    "review_status": "TRUSTED_REVIEW_STATUS", "review_skip": "TRUSTED_REVIEW_SKIP",
+    "review_message": "TRUSTED_REVIEW_MESSAGE", "review_deadline": "TRUSTED_REVIEW_DEADLINE",
+    "review_pid": "TRUSTED_REVIEW_PID", "review_model": "TRUSTED_REVIEW_MODEL",
+    "review_max_seconds": "TRUSTED_REVIEW_MAX_SECONDS",
+}.items():
+    assert (publish_step.get("env") or {}).get(env_name) == f"${{{{ steps.ai-review-start.outputs.{output_name} }}}}"
 publish_if = " ".join(str(publish_step.get("if") or "").split())
 assert "!cancelled()" in publish_if and "github.event_name == 'pull_request'" in publish_if, publish_if
 assert stage_step.get("env", {}).get("REVIEW_BASE_SHA") == "${{ github.event.pull_request.base.sha }}"
 assert "REVIEW_SOURCE" in (start_step.get("env") or {})
+assert start_step.get("env", {}).get("TRUSTED_REVIEW_GZIP_B64") == (
+    "${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}"
+)
+assert start_step.get("env", {}).get("TRUSTED_REVIEW_AGENT_GZIP_B64") == (
+    "${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}"
+)
+assert "REVIEW_RESULT_PRIVATE_KEY" not in (start_step.get("env") or {})
+assert start_step.get("env", {}).get("REVIEW_WORK") == "${{ runner.temp }}/ai-review"
+assert publish_step.get("env", {}).get("TRUSTED_REVIEW_GZIP_B64") == (
+    "${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}"
+)
+assert "TRUSTED_REVIEW_AGENT_GZIP_B64" not in (publish_step.get("env") or {})
+assert publish_step.get("env", {}).get("REVIEW_WORK") == "${{ runner.temp }}/ai-review"
+
+# A corrupt runner output must become reviewer state and leave the step successful, so the task
+# suite still runs and the final publish step can report the explicit cause.
+print("=== 2e. Reviewer start decode failure is fail-open for the task suite ===")
+start_probe = pathlib.Path(os.environ["WF_SCRIPTS"]) / "start-decode-failure"
+start_probe.mkdir()
+(start_probe / "source").mkdir()
+event = start_probe / "event.json"
+event.write_text(json.dumps({
+    "repository": {"full_name": "owner/repo"},
+    "pull_request": {"number": 7, "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40}},
+}), encoding="utf-8")
+start_work = start_probe / "work"
+start_env = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": str(start_probe),
+    "REVIEW_SOURCE": str(start_probe / "source"),
+    "REVIEW_WORK": str(start_work),
+    "TRUSTED_REVIEW_GZIP_B64": "not-base64",
+    "TRUSTED_REVIEW_AGENT_GZIP_B64": "not-base64",
+    "GITHUB_EVENT_PATH": str(event),
+    "GITHUB_OUTPUT": str(start_probe / "output"),
+    "OPENROUTER_API_KEY": "test-only",
+}
+probe = subprocess.run(["bash", "-c", start_run], env=start_env, capture_output=True, text=True)
+assert probe.returncode == 0, probe.stderr
+failed_state = json.loads((start_work / "state.json").read_text(encoding="utf-8"))
+assert failed_state["status"] == "error", failed_state
+assert failed_state["message"] == "could not decode the trusted reviewer captured before CI tasks", failed_state
+assert failed_state["repo"] == "owner/repo" and failed_state["pr"] == 7, failed_state
+
+review_source_text = pathlib.Path("scripts/ai-review/review.py").read_text(encoding="utf-8")
+assert "REVIEW_BOOTSTRAP" in review_source_text and "TRUSTED_SOURCE_ENV" in review_source_text
+assert "str(Path(__file__).resolve()), MATCH_COMMAND" not in review_source_text
+assert 'str(Path(__file__).resolve()), "review"' not in review_source_text
+assert "TRUSTED_PROMPT_ENV" in review_source_text and "decode_snapshot(prompt_snapshot" in review_source_text
+assert "RESULT_PRIVATE_ENV" in review_source_text and "RESULT_PUBLIC_ENV" in review_source_text
+assert "_openssl_sign" in review_source_text and "_openssl_verify" in review_source_text
+assert '"-keyform", "DER"' in review_source_text, "ai-review: RSA verification must parse the captured DER public key"
+assert "result.sig" in review_source_text
+
+# The runner output is well below GitHub's 1 MiB per-job output budget. Keep this assertion close
+# to the workflow contract so a future reviewer growth cannot silently truncate the snapshot.
+review_source_bytes = pathlib.Path("scripts/ai-review/review.py").read_bytes()
+review_prompt_bytes = pathlib.Path("scripts/ai-review/review-agent.md").read_bytes()
+snapshot_values = [base64.b64encode(gzip.compress(data)) for data in (review_source_bytes, review_prompt_bytes)]
+snapshot_size = sum(len(value) for value in snapshot_values)
+# GitHub stores each output in the job output file, then injects it as one environment string into
+# start/publish. Keep every value below Linux's 128 KiB MAX_ARG_STRLEN with ample margin, as well
+# as keeping the combined job output below GitHub's 1 MiB budget.
+assert all(len(value) < 120_000 for value in snapshot_values), (
+    f"ai-review: an immutable environment snapshot exceeds the safe 120 KiB limit "
+    f"({[len(value) for value in snapshot_values]})"
+)
+assert snapshot_size < 1_000_000, f"ai-review: immutable source outputs exceed 1 MiB ({snapshot_size} bytes)"
+
+# The publish source is a runner output captured before tasks. Replacing the loose Git object after
+# the capture must not change the bytes that the final step decodes. This is an executable proof
+# against the failure mode where `git show` is deferred until after pull-request tasks run.
+print("=== 2d. Trusted reviewer capture survives Git object-store tampering ===")
+falsify = pathlib.Path(os.environ["WF_SCRIPTS"]) / "falsify-review-store"
+subprocess.run(["git", "init", "-q", str(falsify)], check=True)
+subprocess.run(["git", "-C", str(falsify), "config", "user.email", "ci@example.invalid"], check=True)
+subprocess.run(["git", "-C", str(falsify), "config", "user.name", "CI test"], check=True)
+trusted_file = falsify / "review.py"
+trusted_file.write_text("trusted reviewer source\n", encoding="utf-8")
+trusted_prompt_file = falsify / "review-agent.md"
+trusted_prompt_file.write_text("trusted review prompt\n", encoding="utf-8")
+subprocess.run(["git", "-C", str(falsify), "add", "review.py", "review-agent.md"], check=True)
+subprocess.run(["git", "-C", str(falsify), "commit", "-qm", "trusted"], check=True)
+base = subprocess.check_output(["git", "-C", str(falsify), "rev-parse", "HEAD"], text=True).strip()
+blob = subprocess.check_output(["git", "-C", str(falsify), "rev-parse", "HEAD:review.py"], text=True).strip()
+prompt_blob = subprocess.check_output(["git", "-C", str(falsify), "rev-parse", "HEAD:review-agent.md"], text=True).strip()
+object_path = falsify / ".git" / "objects" / blob[:2] / blob[2:]
+captured = base64.b64encode(gzip.compress(trusted_file.read_bytes())).decode("ascii")
+captured_prompt = base64.b64encode(gzip.compress(trusted_prompt_file.read_bytes())).decode("ascii")
+object_path.unlink()
+object_path.write_bytes(zlib.compress(b"blob 14\x00forged source\n"))
+prompt_path = falsify / ".git" / "objects" / prompt_blob[:2] / prompt_blob[2:]
+prompt_path.unlink()
+prompt_path.write_bytes(zlib.compress(b"blob 14\x00forged prompt\n"))
+tampered = subprocess.check_output(["git", "-C", str(falsify), "show", f"{base}:review.py"], text=True)
+assert tampered == "forged source\n", tampered
+tampered_prompt = subprocess.check_output(["git", "-C", str(falsify), "show", f"{base}:review-agent.md"], text=True)
+assert tampered_prompt == "forged prompt\n", tampered_prompt
+published = gzip.decompress(base64.b64decode(captured)).decode("utf-8")
+assert published == "trusted reviewer source\n", published
+published_prompt = gzip.decompress(base64.b64decode(captured_prompt)).decode("utf-8")
+assert published_prompt == "trusted review prompt\n", published_prompt
 
 # Behaviour of the detection scripts is checked below on a scratch repository.
 out = pathlib.Path(os.environ["WF_SCRIPTS"])

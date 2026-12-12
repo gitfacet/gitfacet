@@ -20,15 +20,27 @@ reviewer take effect after they are merged and are then reviewed by the previous
 
 1. **Stage and start (right after checkout, never fails).** A shell step extracts the reviewer
    implementation and prompt from the base commit with `git show`, without executing files from
-   the pull request. The trusted `review.py start` then reads the `pull_request` event, computes
-   the diff from the merge base to the head, and writes the head's files into
+   the pull request. It also stores compressed, base64-encoded copies in runner step outputs before
+   any pull-request task runs. The start step decodes those outputs into its short-lived launch
+   path immediately before executing the trusted process. The process is fully started before the
+   next task step can run. It then reads the `pull_request` event, computes the diff from the merge
+   base to the head, and writes the head's files into
    `$RUNNER_TEMP/ai-review/head` straight from Git objects (no checkout, filter or hook; symbolic
-   links and submodules skipped). The job's working directory, a merge commit that later steps
-   modify, is never read. Git attributes come from the merge base, so a pull request cannot hide
+   links and submodules skipped). Before the child starts, it also passes an unlinked, read-only
+   archive of `state.json`, `pr.diff`, the prompt inputs and the materialized head through an
+   inherited file descriptor. The model and its tools read that archive snapshot, never the
+   task-writable files after tasks begin. The job's working directory, a merge commit that later
+   steps modify, is never read. Git attributes come from the merge base, so a pull request cannot hide
    its content with `-diff` in `.gitattributes`. Repository instructions (`AGENTS.md`,
    `CLAUDE.md`) are read from the merge base too. It then starts the model loop as a background
-   process in its own session, with the key on standard input and an environment reduced to
-   `PATH`, `HOME` and locale variables: no GitHub token, no key.
+   process in its own session. If either runner output is malformed, the step records an explicit
+   reviewer error and exits successfully so the CI tasks still run. The final publish step reports
+   that cause after the tasks finish. Otherwise, the child decodes the runner-captured reviewer source and prompt
+   from its environment, so neither the model loop nor its timeout-limited regular-expression
+   worker reopens the staged path after tasks begin. The regular-expression worker receives file
+   contents from the same snapshot. The key is sent on standard input and the
+   child environment has only `PATH`, `HOME`, locale variables and the opaque source snapshot:
+   no GitHub token and no OpenRouter key.
 2. **Model loop (in parallel with the tests).** The model receives the description, the
    unresolved review threads, the changed-file list and the diff (or only the list when the diff
    is over 120,000 characters). Every diff line and every file line it reads carries its head
@@ -38,12 +50,26 @@ reviewer take effect after they are merged and are then reviewed by the previous
    empty summary, finding without title or body, anchor that is not a commentable head line) goes
    back to the model with the error and the valid line ranges, twice at most. There is no limit on
    the number of findings or on text length.
-3. **Publish (last step).** `review.py publish` waits for the result, never beyond the time limit
-   counted from the launch (it then stops the loop). It stops without publishing if the pull
-   request has moved to a newer commit. Otherwise it rewrites the single summary comment and posts
-   one `COMMENT` review for the head commit with the inline findings on the right-hand side. A
-   finding whose path and title match an unresolved thread of the reviewer is not reposted; the
-   summary lists it under "Still open in earlier inline threads, not reposted:".
+3. **Publish (last step).** After the pull-request tasks have finished, the workflow reads the
+   trusted reviewer captured by the runner before the pull-request tasks ran and pipes the reviewer
+   directly to an isolated system Python interpreter. The model result is accompanied by an
+   asymmetric signature made with a private key generated in the start step. The private key reaches
+   the model only on its standard input. Publish receives only the public key through a step output,
+   never through a task environment.
+   Publish verifies that signature and the trusted repository, pull-request and head identity before
+   using `result.json`, so a task rewrite or replay becomes an incomplete review. It reconstructs
+   launch state from runner-retained step outputs rather than the task-writable `state.json`. It never consults the task-writable Git object store or rewrites the file used by the
+   still-running model loop. It uses absolute system
+   binaries, a fixed system `PATH`, startup files disabled and a minimal publish environment, so
+   task changes to `GITHUB_PATH`, `BASH_ENV` or dynamic-library preload variables cannot choose the
+   decoders or interpreter. If source decoding fails, the step writes an explicit incomplete-review
+   annotation and job summary. The command waits for the result, never
+   beyond the time limit counted from the launch (it then stops the loop). It stops without
+   publishing if the pull request has moved to a newer commit. Otherwise it rewrites the single
+   summary comment and posts one
+   `COMMENT` review for the head commit with the inline findings on the right-hand side. A finding
+   whose path and title match an unresolved thread of the reviewer is not reposted; the summary
+   lists it under "Still open in earlier inline threads, not reposted:".
 
 `@mentions` are neutralized and HTML comments and forged markers removed. OpenRouter keys
 (`sk-…`), bearer tokens and GitHub tokens (`ghp_…`, `ghs_…`, `github_pat_…`) are replaced by
@@ -60,6 +86,7 @@ numbers split on `\n` only, as Git and GitHub do.
 | Case | `ci` job | Published |
 |---|---|---|
 | Complete review, with or without findings | green | summary + review |
+| Reviewer snapshot or startup failure | red after the task suite completes | summary "⚠️ Review incomplete — human review required" with the cause |
 | Review incomplete: model or provider down, rate limit, credit exhausted (402), key rejected (401), time limit, output still invalid after two corrections, anchor refused by GitHub (422), or the model reports incomplete coverage | red, last step only | summary + review "⚠️ Review incomplete — human review required" with the cause |
 | Review impossible to post after three tries (GitHub API error) | red, last step only | summary rewritten as "⚠️ Review incomplete — human review required" with the cause, no review |
 | `OPENROUTER_API_KEY` secret missing for a human's pull request | red, last step only | nothing |

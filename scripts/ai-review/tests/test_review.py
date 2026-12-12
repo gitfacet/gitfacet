@@ -6,6 +6,8 @@ Run: python3 -m unittest discover -s scripts/ai-review/tests -v
 from __future__ import annotations
 
 import contextlib
+import base64
+import gzip
 import importlib.util
 import io
 import json
@@ -161,8 +163,48 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("src/main.rs:42: line 42", self.ws.search("line 42"))
         self.assertEqual(self.ws.search("secret"), "No matches.")  # symlink target never read
         self.assertIn("src/main.rs:7:", self.ws.search(r"^line 7$", regex=True))
+        # Regex workers receive the runner-captured source snapshot, so replacing the staged
+        # module path cannot make them execute pull-request code.
+        snapshot = base64.b64encode(gzip.compress(SCRIPT.read_bytes())).decode("ascii")
+        forged = self.tmp.name + "/forged-review.py"
+        Path(forged).write_text("raise SystemExit('forged')")
+        with mock.patch.dict(os.environ, {review.TRUSTED_SOURCE_ENV: snapshot}), mock.patch.object(review, "__file__", forged):
+            self.assertIn("src/main.rs:7:", self.ws.search(r"^line 7$", regex=True))
         with self.assertRaises(review.ToolError):
             self.ws.search("(", regex=True)
+
+    def test_snapshot_workspace_survives_source_rewrite(self):
+        trusted = {"src/main.rs": b"trusted line\n", "README.md": b"trusted readme\n"}
+        snapshot = review.SnapshotWorkspace(trusted)
+        # The live checkout can be rewritten by a pull-request task, but the model's workspace
+        # holds bytes captured before that task and does not consult the rewritten path.
+        (self.ws.root / "src" / "main.rs").write_text("forged line\n")
+        self.assertIn("trusted line", snapshot.read_file("src/main.rs"))
+        self.assertIn("src/main.rs:1: trusted line", snapshot.search("trusted"))
+        self.assertIn("src/main.rs:1: trusted line", snapshot.search("^trusted line$", regex=True))
+
+    def test_snapshot_archive_is_read_only_and_survives_work_rewrite(self):
+        work = Path(self.tmp.name) / "review-work"
+        (work / "head").mkdir(parents=True)
+        (work / "state.json").write_text('{"status":"ready"}\n')
+        (work / "pr.diff").write_text("trusted diff\n")
+        (work / "instructions.md").write_text("trusted instructions\n")
+        (work / "pr.json").write_text('{"number":7}\n')
+        (work / "threads.json").write_text("[]\n")
+        (work / "head" / "code.py").write_text("trusted code\n")
+        archive = review._snapshot_archive(work)
+        (work / "state.json").write_text('{"status":"forged"}\n')
+        (work / "pr.diff").write_text("forged diff\n")
+        (work / "head" / "code.py").write_text("forged code\n")
+        fd = os.dup(archive.fileno())
+        archive.close()
+        with mock.patch.dict(os.environ, {review.TRUSTED_SNAPSHOT_FD_ENV: str(fd)}):
+            snapshot = review.load_snapshot_fd()
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot["state.json"], b'{"status":"ready"}\n')
+        self.assertEqual(snapshot["pr.diff"], b"trusted diff\n")
+        self.assertEqual(snapshot["head/code.py"], b"trusted code\n")
 
 
     def test_lines_are_split_like_git(self):
@@ -243,6 +285,72 @@ class TextSafetyTests(unittest.TestCase):
         env = review.child_environment({"PATH": "/bin", "GH_TOKEN": "t", "GITHUB_TOKEN": "t", "OPENROUTER_API_KEY": "k",
                                         "ACTIONS_RUNTIME_TOKEN": "r", "HOME": "/h"})
         self.assertEqual(env, {"PATH": "/bin", "HOME": "/h"})
+        marker_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(marker_dir.cleanup)
+        marker = Path(marker_dir.name) / "snapshot-result"
+        forged = Path(marker_dir.name) / "review.py"
+        forged.write_text("raise SystemExit('forged')")
+        prompt_file = Path(marker_dir.name) / "review-agent.md"
+        prompt_file.write_text("rewritten prompt")
+        source = (
+            "import base64, gzip, os, pathlib, sys; "
+            "pathlib.Path(sys.argv[1]).write_text(gzip.decompress(base64.b64decode("
+            "os.environ['TRUSTED_REVIEW_AGENT_GZIP_B64'])).decode())"
+        )
+        payload = base64.b64encode(gzip.compress(source.encode("utf-8"))).decode("ascii")
+        prompt_payload = base64.b64encode(gzip.compress(b"snapshot prompt")).decode("ascii")
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-c", review.REVIEW_BOOTSTRAP, str(marker)],
+            env={"PATH": "/bin", review.TRUSTED_SOURCE_ENV: payload, review.TRUSTED_PROMPT_ENV: prompt_payload},
+        )
+        forged.write_text("raise SystemExit('rewritten after start')")
+        prompt_file.write_text("rewritten after start")
+        self.assertEqual(child.wait(timeout=5), 0)
+        self.assertEqual(marker.read_text(), "snapshot prompt")
+        work = Path(marker_dir.name) / "work"
+        work.mkdir()
+        (work / "review-agent.md").write_text("trusted prompt")
+        forged_source = Path(marker_dir.name) / "spawn-review.py"
+        forged_source.write_text("raise SystemExit('forged')")
+        state = {"budget": {"max_seconds": 5}}
+        snapshot = base64.b64encode(gzip.compress(SCRIPT.read_bytes())).decode("ascii")
+        with mock.patch.dict(os.environ, {
+            review.TRUSTED_SOURCE_ENV: snapshot,
+            review.TRUSTED_PROMPT_ENV: prompt_payload,
+        }), mock.patch.object(review, "__file__", str(forged_source)):
+            child = review.spawn_review(work, state, "")
+        forged_source.write_text("raise SystemExit('rewritten after start')")
+        self.assertEqual(child.wait(timeout=10), 0)
+        result = review.read_json(work / "result.json")
+        self.assertEqual(result["cause"], "no OpenRouter key reached the review process")
+        signed_work = Path(marker_dir.name) / "signed"
+        signed_work.mkdir()
+        signed_result = {
+            "status": "complete", "verdict": "no_blockers", "repo": "owner/repo", "pr": 7, "head": "a" * 40,
+        }
+        private_key = subprocess.check_output(["/usr/bin/openssl", "genrsa", "2048"], stderr=subprocess.DEVNULL)
+        signing_key = base64.b64encode(private_key).decode("ascii")
+        public_key = subprocess.check_output(
+            ["/usr/bin/openssl", "rsa", "-pubout", "-outform", "DER"], input=private_key,
+            stderr=subprocess.DEVNULL,
+        )
+        public_key_b64 = base64.b64encode(public_key).decode("ascii")
+        review.write_json(signed_work / "result.json", signed_result)
+        review.write_result_signature(signed_work / "result.json", signed_result, signing_key)
+        signed_state = {"deadline": time.time() + 10, "pid": 0, "model": "m"}
+        with mock.patch.dict(os.environ, {review.RESULT_PUBLIC_ENV: public_key_b64}):
+            self.assertEqual(
+                review.wait_for_result(
+                    signed_work, signed_state,
+                    expected_identity={"repo": "owner/repo", "pr": 7, "head": "a" * 40},
+                ),
+                signed_result,
+            )
+            signed_result["verdict"] = "needs_attention"
+            review.write_json(signed_work / "result.json", signed_result)
+            invalid = review.wait_for_result(signed_work, signed_state)
+        self.assertEqual(invalid["status"], "incomplete")
+        self.assertEqual(invalid["cause"], "the reviewer result signature is invalid")
 
 
 class PublicationFormatTests(unittest.TestCase):
@@ -282,6 +390,25 @@ class PublicationFormatTests(unittest.TestCase):
         self.assertIn("No complete review was produced: OpenRouter credit exhausted (HTTP 402).", summary)
         self.assertIn("Unpublished agent draft", summary)
         self.assertEqual(payload["comments"], [])
+
+    def test_publish_state_comes_from_trusted_step_outputs(self):
+        with mock.patch.dict(os.environ, {
+            "TRUSTED_REVIEW_STATUS": "ready",
+            "TRUSTED_REVIEW_REPO": "owner/repo",
+            "TRUSTED_REVIEW_PR": "7",
+            "TRUSTED_REVIEW_HEAD": "a" * 40,
+            "TRUSTED_REVIEW_DEADLINE": "123.5",
+            "TRUSTED_REVIEW_PID": "42",
+            "TRUSTED_REVIEW_MODEL": "trusted-model",
+            "TRUSTED_REVIEW_MAX_SECONDS": "600",
+        }, clear=False):
+            state = review.trusted_publish_state()
+        self.assertEqual(state["repo"], "owner/repo")
+        self.assertEqual(state["pr"], 7)
+        self.assertEqual(state["head"], "a" * 40)
+        self.assertEqual(state["deadline"], 123.5)
+        self.assertEqual(state["pid"], 42)
+        self.assertEqual(state["budget"]["max_seconds"], 600)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -875,13 +1002,11 @@ class CommandTests(unittest.TestCase):
         rc, out = self.run_main(["publish", "--dry-run", *self.args()], self.env())
         self.assertEqual(rc, 1)
 
-    def test_start_clears_stale_materialized_tree(self):
+    def test_prepare_clears_stale_materialized_tree(self):
         stale = self.work / "head" / "deleted-in-new-head.txt"
         stale.parent.mkdir(parents=True)
         stale.write_text("old head\n")
-        with mock.patch.object(review, "spawn_review", return_value=None):
-            rc, _ = self.run_main(["start", *self.args()], self.env(OPENROUTER_API_KEY="k"))
-        review._CHILDREN.clear()
+        rc, _ = self.run_main(["prepare", *self.args()], self.env(OPENROUTER_API_KEY="k"))
         self.assertEqual(rc, 0)
         self.assertFalse(stale.exists())
         self.assertEqual((self.work / "head" / "server" / "acl.rs").read_text(), "fn a() {}\nfn leak() {}\n")

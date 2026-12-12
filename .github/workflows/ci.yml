@@ -91,34 +91,147 @@ jobs:
       # replace the reviewer implementation or prompt with its own files. The source is data read
       # from Git objects; no pull-request code is run here.
       - name: ai-review — stage trusted implementation
+        id: ai-review-stage
         if: github.event_name == 'pull_request'
         env:
           REVIEW_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
+          TRUSTED_REVIEW_REPO: ${{ github.repository }}
+          TRUSTED_REVIEW_PR: ${{ github.event.pull_request.number }}
+          TRUSTED_REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          git cat-file -e "$REVIEW_BASE_SHA^{commit}"
+          /usr/bin/git cat-file -e "$REVIEW_BASE_SHA^{commit}"
           rm -rf "$REVIEW_SOURCE"
           mkdir -p "$REVIEW_SOURCE"
-          git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py" >"$REVIEW_SOURCE/review.py"
-          git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md" >"$REVIEW_SOURCE/review-agent.md"
+          /usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py" >"$REVIEW_SOURCE/review.py"
+          /usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md" >"$REVIEW_SOURCE/review-agent.md"
           chmod 755 "$REVIEW_SOURCE/review.py"
+          # GITHUB_OUTPUT is parsed and retained by the runner before any pull-request task runs.
+          # Keep the publish source out of the runner filesystem and pass only compressed, opaque
+          # data to the final step. This output is deliberately not printed in the job log.
+          {
+            printf 'review_repo=%s\n' "$TRUSTED_REVIEW_REPO"
+            printf 'review_pr=%s\n' "$TRUSTED_REVIEW_PR"
+            printf 'review_head=%s\n' "$TRUSTED_REVIEW_HEAD"
+            echo 'review_py_gzip_b64<<AI_REVIEW_SOURCE'
+            /usr/bin/gzip -c "$REVIEW_SOURCE/review.py" | /usr/bin/base64 -w0
+            echo
+            echo 'AI_REVIEW_SOURCE'
+            echo 'review_agent_gzip_b64<<AI_REVIEW_PROMPT'
+            /usr/bin/gzip -c "$REVIEW_SOURCE/review-agent.md" | /usr/bin/base64 -w0
+            echo
+            echo 'AI_REVIEW_PROMPT'
+          } >>"$GITHUB_OUTPUT"
 
       # AI reviewer (docs/ai-reviewer.md), first half: prepares the pull request as data (diff and
       # head files read from Git objects), then starts the model in the background with the key on
       # standard input and a cleaned environment. Never fails. Its result is published by the last
       # step of this job.
       - name: ai-review — start in the background
+        id: ai-review-start
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
+          REVIEW_WORK: ${{ runner.temp }}/ai-review
+          TRUSTED_REVIEW_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}
+          TRUSTED_REVIEW_AGENT_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}
           GITFACET_REVIEW_MODEL: ${{ vars.GITFACET_REVIEW_MODEL }}
           GITFACET_REVIEW_REASONING_EFFORT: ${{ vars.GITFACET_REVIEW_REASONING_EFFORT }}
           GITFACET_REVIEW_PROVIDERS: ${{ vars.GITFACET_REVIEW_PROVIDERS }}
           GITFACET_REVIEW_MAX_SECONDS: ${{ vars.GITFACET_REVIEW_MAX_SECONDS }}
-        run: python3 -I "$REVIEW_SOURCE/review.py" start --prompt "$REVIEW_SOURCE/review-agent.md"
+        run: |
+          set -euo pipefail
+          mkdir -p "$REVIEW_WORK"
+          write_start_error() {
+            local message="$1"
+            /usr/bin/python3 -I - "$REVIEW_WORK/state.json" "$GITHUB_EVENT_PATH" "$message" <<'PY' || true
+          import json
+          import pathlib
+          import sys
+
+          state_path = pathlib.Path(sys.argv[1])
+          event_path = pathlib.Path(sys.argv[2])
+          message = sys.argv[3]
+          state = {"status": "error", "message": message}
+          try:
+              event = json.loads(event_path.read_text(encoding="utf-8"))
+              pr = event.get("pull_request") or {}
+              state.update({
+                  "repo": (event.get("repository") or {}).get("full_name"),
+                  "pr": pr.get("number"),
+                  "head": (pr.get("head") or {}).get("sha"),
+                  "base": (pr.get("base") or {}).get("sha"),
+              })
+          except (OSError, ValueError, TypeError):
+              pass
+          state_path.parent.mkdir(parents=True, exist_ok=True)
+          state_path.write_text(json.dumps(state), encoding="utf-8")
+          PY
+          }
+          start_failed=0
+          review_private_key_b64=""
+          review_public_key_b64=""
+          if ! review_private_key_b64=$(
+            /usr/bin/openssl genrsa 2048 2>/dev/null | /usr/bin/base64 -w0
+          ); then
+            write_start_error "could not generate the reviewer result signing key"
+            start_failed=1
+          elif ! review_public_key_b64=$(
+            /usr/bin/printf '%s' "$review_private_key_b64" |
+              /usr/bin/base64 --decode |
+              /usr/bin/openssl rsa -pubout -outform DER 2>/dev/null |
+              /usr/bin/base64 -w0
+          ); then
+            write_start_error "could not derive the reviewer result verification key"
+            start_failed=1
+          else
+            printf 'review_result_public_key=%s\n' "$review_public_key_b64" >>"$GITHUB_OUTPUT"
+          fi
+          # Decode the runner-retained outputs immediately before starting the trusted process.
+          # The process is fully exec'd before this step returns and pull-request tasks begin.
+          if [ "$start_failed" -eq 0 ] && ! /usr/bin/printf '%s' "$TRUSTED_REVIEW_GZIP_B64" |
+            /usr/bin/base64 --decode |
+            /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review.py"; then
+            write_start_error "could not decode the trusted reviewer captured before CI tasks"
+            start_failed=1
+          elif [ "$start_failed" -eq 0 ] && ! /usr/bin/printf '%s' "$TRUSTED_REVIEW_AGENT_GZIP_B64" |
+            /usr/bin/base64 --decode |
+            /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review-agent.md"; then
+            write_start_error "could not decode the trusted review prompt captured before CI tasks"
+            start_failed=1
+          elif [ "$start_failed" -eq 0 ] && ! chmod 755 "$REVIEW_SOURCE/review.py"; then
+            write_start_error "could not prepare the trusted reviewer before CI tasks"
+            start_failed=1
+          elif [ "$start_failed" -eq 0 ] && ! REVIEW_RESULT_PRIVATE_KEY="$review_private_key_b64" \
+            /usr/bin/python3 -I "$REVIEW_SOURCE/review.py" start --work "$REVIEW_WORK" --prompt "$REVIEW_SOURCE/review-agent.md"; then
+            write_start_error "the trusted reviewer could not start before CI tasks"
+            start_failed=1
+          fi
+          # Reviewer startup is advisory to the test pipeline. The publish step reports this
+          # state after all tasks have run, so a malformed output cannot skip or hide test results.
+          # The runner retains these values as step outputs before any pull-request task runs.
+          # Publish uses them instead of trusting the task-writable state.json file.
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            emit_review_output() {
+              local output_name="$1" state_name="$2" value
+              value=$(/usr/bin/jq -r --arg name "$state_name" '.[$name] // empty' "$REVIEW_WORK/state.json" 2>/dev/null || true)
+              value=${value//$'\r'/ }
+              value=${value//$'\n'/ }
+              printf '%s=%s\n' "$output_name" "$value" >>"$GITHUB_OUTPUT"
+            }
+            emit_review_output review_status status
+            emit_review_output review_skip skip
+            emit_review_output review_message message
+            emit_review_output review_deadline deadline
+            emit_review_output review_pid pid
+            emit_review_output review_model model
+            review_max_seconds=$(/usr/bin/jq -r '.budget.max_seconds // empty' "$REVIEW_WORK/state.json" 2>/dev/null || true)
+            printf 'review_max_seconds=%s\n' "$review_max_seconds" >>"$GITHUB_OUTPUT"
+          fi
+          exit 0
 
       - name: Machine
         run: |
@@ -387,5 +500,79 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
-        run: python3 -I "$REVIEW_SOURCE/review.py" publish
+          REVIEW_WORK: ${{ runner.temp }}/ai-review
+          TRUSTED_REVIEW_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}
+          TRUSTED_REVIEW_REPO: ${{ steps.ai-review-stage.outputs.review_repo }}
+          TRUSTED_REVIEW_PR: ${{ steps.ai-review-stage.outputs.review_pr }}
+          TRUSTED_REVIEW_HEAD: ${{ steps.ai-review-stage.outputs.review_head }}
+          TRUSTED_REVIEW_STATUS: ${{ steps.ai-review-start.outputs.review_status }}
+          TRUSTED_REVIEW_SKIP: ${{ steps.ai-review-start.outputs.review_skip }}
+          TRUSTED_REVIEW_MESSAGE: ${{ steps.ai-review-start.outputs.review_message }}
+          TRUSTED_REVIEW_DEADLINE: ${{ steps.ai-review-start.outputs.review_deadline }}
+          TRUSTED_REVIEW_PID: ${{ steps.ai-review-start.outputs.review_pid }}
+          TRUSTED_REVIEW_MODEL: ${{ steps.ai-review-start.outputs.review_model }}
+          TRUSTED_REVIEW_MAX_SECONDS: ${{ steps.ai-review-start.outputs.review_max_seconds }}
+          REVIEW_RESULT_PUBLIC_KEY: ${{ steps.ai-review-start.outputs.review_result_public_key }}
+          # Tasks can append to GITHUB_PATH. Keep publish on system binaries and do not reuse a
+          # file that the still-running model process may execute for regex searches.
+          PATH: /usr/bin:/bin
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_PAGER: cat
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          # Do not source task-provided startup files or load task-provided libraries in this shell.
+          BASH_ENV: /dev/null
+          ENV: /dev/null
+          LD_PRELOAD: ""
+          LD_LIBRARY_PATH: ""
+          PYTHONPATH: ""
+          PYTHONHOME: ""
+          PYTHONSTARTUP: /dev/null
+        run: |
+          set -euo pipefail
+          report_source_error() {
+            local message="$1"
+            echo "::error title=ai-review::$message"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### AI review"
+                echo
+                echo "⚠️ Review incomplete — human review required"
+                echo
+                echo "$message"
+              } >>"$GITHUB_STEP_SUMMARY" || true
+            fi
+            exit 1
+          }
+          [ -x /usr/bin/setsid ] || report_source_error "runner does not provide /usr/bin/setsid"
+
+          # The runner retained this compressed source from the staging step before any
+          # pull-request task ran. Decode it without consulting the task-writable checkout or Git
+          # object store, so an attacker cannot replace the implementation after staging.
+          if ! trusted_review=$(
+            /usr/bin/printf '%s' "$TRUSTED_REVIEW_GZIP_B64" |
+              /usr/bin/base64 --decode |
+              /usr/bin/gzip --decompress
+          ); then
+            report_source_error "could not decode the trusted reviewer captured before CI tasks"
+          fi
+          [ -n "$trusted_review" ] || report_source_error "captured reviewer source is empty"
+          printf '%s\n' "$trusted_review" | /usr/bin/setsid /usr/bin/env -i \
+            PATH=/usr/bin:/bin LANG="${LANG:-C.UTF-8}" \
+            GH_TOKEN="$GH_TOKEN" \
+            GITHUB_API_URL=https://api.github.com \
+            GITHUB_GRAPHQL_URL=https://api.github.com/graphql \
+            GITHUB_EVENT_PATH="$GITHUB_EVENT_PATH" \
+            GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" \
+            TRUSTED_REVIEW_REPO="$TRUSTED_REVIEW_REPO" \
+            TRUSTED_REVIEW_PR="$TRUSTED_REVIEW_PR" \
+            TRUSTED_REVIEW_HEAD="$TRUSTED_REVIEW_HEAD" \
+            TRUSTED_REVIEW_STATUS="$TRUSTED_REVIEW_STATUS" \
+            TRUSTED_REVIEW_SKIP="$TRUSTED_REVIEW_SKIP" \
+            TRUSTED_REVIEW_MESSAGE="$TRUSTED_REVIEW_MESSAGE" \
+            TRUSTED_REVIEW_DEADLINE="$TRUSTED_REVIEW_DEADLINE" \
+            TRUSTED_REVIEW_PID="$TRUSTED_REVIEW_PID" \
+            TRUSTED_REVIEW_MODEL="$TRUSTED_REVIEW_MODEL" \
+            TRUSTED_REVIEW_MAX_SECONDS="$TRUSTED_REVIEW_MAX_SECONDS" \
+            REVIEW_RESULT_PUBLIC_KEY="$REVIEW_RESULT_PUBLIC_KEY" \
+            /usr/bin/python3 -I - publish --work "$REVIEW_WORK"
