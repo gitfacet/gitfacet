@@ -38,14 +38,18 @@ reviewer take effect after they are merged and are then reviewed by the previous
    empty summary, finding without title or body, anchor that is not a commentable head line) goes
    back to the model with the error and the valid line ranges, twice at most. There is no limit on
    the number of findings or on text length.
-3. **Publish (last step).** The workflow re-extracts the reviewer and prompt from the base commit
-   immediately before executing `review.py publish`, after the pull-request tasks have finished.
-   The command waits for the result, never beyond the time limit counted from the launch (it then
-   stops the loop). It stops without publishing if the pull request has moved to a newer commit.
-   Otherwise it rewrites the single summary comment and posts one `COMMENT` review for the head
-   commit with the inline findings on the right-hand side. A finding whose path and title match an
-   unresolved thread of the reviewer is not reposted; the summary lists it under "Still open in
-   earlier inline threads, not reposted:".
+3. **Publish (last step).** After the pull-request tasks have finished, the workflow reads the
+   trusted reviewer from the base Git object and pipes it directly to an isolated system Python
+   interpreter. It never rewrites the file used by the still-running model loop, uses absolute
+   system binaries, a fixed system `PATH` and a minimal publish environment, so task changes to
+   `GITHUB_PATH` cannot choose the extractor or interpreter. If extraction fails, the step writes
+   an explicit incomplete-review annotation and job summary. The command waits for the result, never
+   beyond the time limit counted from the launch (it then stops the loop). It stops without
+   publishing if the pull request has moved to a newer commit. Otherwise it rewrites the single
+   summary comment and posts one
+   `COMMENT` review for the head commit with the inline findings on the right-hand side. A finding
+   whose path and title match an unresolved thread of the reviewer is not reposted; the summary
+   lists it under "Still open in earlier inline threads, not reposted:".
 
 `@mentions` are neutralized and HTML comments and forged markers removed. OpenRouter keys
 (`sk-…`), bearer tokens and GitHub tokens (`ghp_…`, `ghs_…`, `github_pat_…`) are replaced by

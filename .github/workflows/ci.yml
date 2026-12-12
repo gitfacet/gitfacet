@@ -114,11 +114,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
+          REVIEW_WORK: ${{ runner.temp }}/ai-review
           GITFACET_REVIEW_MODEL: ${{ vars.GITFACET_REVIEW_MODEL }}
           GITFACET_REVIEW_REASONING_EFFORT: ${{ vars.GITFACET_REVIEW_REASONING_EFFORT }}
           GITFACET_REVIEW_PROVIDERS: ${{ vars.GITFACET_REVIEW_PROVIDERS }}
           GITFACET_REVIEW_MAX_SECONDS: ${{ vars.GITFACET_REVIEW_MAX_SECONDS }}
-        run: python3 -I "$REVIEW_SOURCE/review.py" start --prompt "$REVIEW_SOURCE/review-agent.md"
+        run: python3 -I "$REVIEW_SOURCE/review.py" start --work "$REVIEW_WORK" --prompt "$REVIEW_SOURCE/review-agent.md"
 
       - name: Machine
         run: |
@@ -388,12 +389,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
+          REVIEW_WORK: ${{ runner.temp }}/ai-review
+          # Tasks can append to GITHUB_PATH. Keep publish on system binaries and do not reuse a
+          # file that the still-running model process may execute for regex searches.
+          PATH: /usr/bin:/bin
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_PAGER: cat
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
         run: |
           set -euo pipefail
-          # Tasks from the pull request ran between start and publish. Re-extract the trusted
-          # implementation immediately before executing it, so those tasks cannot replace it.
-          git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py" >"$REVIEW_SOURCE/review.py"
-          git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md" >"$REVIEW_SOURCE/review-agent.md"
-          chmod 755 "$REVIEW_SOURCE/review.py"
-          python3 -I "$REVIEW_SOURCE/review.py" publish
+          report_source_error() {
+            local message="$1"
+            echo "::error title=ai-review::$message"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### AI review"
+                echo
+                echo "⚠️ Review incomplete — human review required"
+                echo
+                echo "$message"
+              } >>"$GITHUB_STEP_SUMMARY" || true
+            fi
+            exit 1
+          }
+          [ -x /usr/bin/setsid ] || report_source_error "runner does not provide /usr/bin/setsid"
+
+          # Tasks from the pull request ran between start and publish. Read the trusted reviewer
+          # directly from the base Git object and pipe it to Python, so task code cannot replace
+          # the source used by the model loop or race a file that publish re-executes.
+          if ! trusted_review=$(/usr/bin/git --no-pager show "$REVIEW_BASE_SHA:scripts/ai-review/review.py"); then
+            report_source_error "could not extract the trusted reviewer from the base commit"
+          fi
+          printf '%s\n' "$trusted_review" | /usr/bin/setsid /usr/bin/env -i \
+            PATH=/usr/bin:/bin LANG="${LANG:-C.UTF-8}" \
+            GH_TOKEN="$GH_TOKEN" \
+            GITHUB_API_URL=https://api.github.com \
+            GITHUB_GRAPHQL_URL=https://api.github.com/graphql \
+            GITHUB_EVENT_PATH="$GITHUB_EVENT_PATH" \
+            GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" \
+            /usr/bin/python3 -I - publish --work "$REVIEW_WORK"
