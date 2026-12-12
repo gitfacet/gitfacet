@@ -44,7 +44,7 @@ const MAX_URI_LEN: usize = 8 * 1024;
 pub const NOT_FOUND: &str = "git-acl: not found";
 /// Public response for the gateway origin. It deliberately contains no repository or identity
 /// information. Git clients use the repository URL below this origin, while a browser or a
-/// mistaken bare-origin clone gets a useful answer instead of an opaque route error.
+/// mistaken request to the bare origin gets a useful answer instead of an opaque route error.
 pub const LANDING: &str = "GitFacet Git gateway";
 /// 404 response for an unknown or unauthorized repository, identical in all cases.
 pub const UNKNOWN_REPO: &str = "git-acl: repository not found or access denied";
@@ -245,7 +245,11 @@ where
             return text(StatusCode::OK, "ok");
         }
         if path == "/" && matches!(req.method(), &Method::GET | &Method::HEAD) {
-            return text(StatusCode::OK, LANDING);
+            let mut response = text(StatusCode::OK, LANDING);
+            if req.method() == Method::HEAD {
+                *response.body_mut() = Body::empty();
+            }
+            return response;
         }
         if path == PROTECTED_RESOURCE_PATH && req.method() == Method::GET {
             return self.protected_resource();
@@ -1647,7 +1651,7 @@ mod tests {
         assert_eq!(body, format!("{LANDING}\n").as_bytes());
         let (st, body) = call(&app, Request::head("/").body(Body::empty()).unwrap()).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(body, format!("{LANDING}\n").as_bytes());
+        assert!(body.is_empty());
         assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
         assert!(seen.lock().unwrap().is_empty());
     }

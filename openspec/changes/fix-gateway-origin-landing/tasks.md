@@ -1,0 +1,11 @@
+# Tasks
+
+## Implementation
+
+- [x] Add a public `GET /` and `HEAD /` landing response before Git path parsing.
+- [x] Classify `GET /` and `HEAD /` as telemetry probes and add unit coverage.
+- [x] Extend the deployed smoke check to validate the landing response and `HEAD /` on fresh
+  chained releases.
+- [x] Skip only the landing assertion for manual redeploys of an older `dist/release` snapshot.
+- [x] Update the image specification, server README, and observability documentation.
+- [x] Remove wording that suggests a bare-origin Git clone receives the landing response.

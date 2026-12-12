@@ -2,7 +2,8 @@
 # smoke-deployed.sh <url> [<expected issuer>] [<expected client>]
 # Secret-free check of a deployed gateway. Retries up to SMOKE_TIMEOUT seconds
 # (default 600: DNS and TLS certificate provisioning can take time):
-#   1. GET / and HEAD /, /healthz and /ready: 200, with the gateway landing response at /;
+#   1. when SMOKE_EXPECT_LANDING is enabled, GET / and HEAD / return the landing response;
+#      all runs also require /healthz and /ready to return 200;
 #   2. /.well-known/oauth-protected-resource: valid JSON mentioning expected issuer and client;
 #   3. anonymous git ls-remote: auth refusal (401), never any content;
 #   4. valid certificate for the requested hostname (curl without -k).
@@ -11,6 +12,11 @@ set -euo pipefail
 url=${1:-${SMOKE_URL:-}}
 issuer=${2:-${SMOKE_EXPECTED_ISSUER:-}}
 client=${3:-${SMOKE_EXPECTED_CLIENT_ID:-}}
+expect_landing=${SMOKE_EXPECT_LANDING:-0}
+case "$expect_landing" in
+  0|1|false|true) ;;
+  *) echo "invalid SMOKE_EXPECT_LANDING=$expect_landing (use 0/false or 1/true)" >&2; exit 2 ;;
+esac
 if [[ -z $url ]]; then
   echo "SKIP smoke-deployed: no URL (argument or SMOKE_URL)"
   exit 0
@@ -23,10 +29,12 @@ curl_opts=(-sS --max-time 20 --proto '=https,http')
 
 attempt() {
   local code body
-  body=$(curl "${curl_opts[@]}" -f "$url/") || { echo "  /: connection or certificate failure"; return 1; }
-  grep -Fxq 'GitFacet Git gateway' <<<"$body" || { echo "  /: unexpected gateway landing response"; return 1; }
-  code=$(curl "${curl_opts[@]}" -I -o /dev/null -w '%{http_code}' "$url/") || { echo "  HEAD /: connection or certificate failure"; return 1; }
-  [[ $code == 200 ]] || { echo "  HEAD /: HTTP $code"; return 1; }
+  if [[ $expect_landing == 1 || $expect_landing == true ]]; then
+    body=$(curl "${curl_opts[@]}" -f "$url/") || { echo "  /: connection or certificate failure"; return 1; }
+    grep -Fxq 'GitFacet Git gateway' <<<"$body" || { echo "  /: unexpected gateway landing response"; return 1; }
+    code=$(curl "${curl_opts[@]}" -I -o /dev/null -w '%{http_code}' "$url/") || { echo "  HEAD /: connection or certificate failure"; return 1; }
+    [[ $code == 200 ]] || { echo "  HEAD /: HTTP $code"; return 1; }
+  fi
   for p in /healthz /ready; do
     code=$(curl "${curl_opts[@]}" -o /dev/null -w '%{http_code}' "$url$p") || { echo "  $p: connection or certificate failure"; return 1; }
     [[ $code == 200 ]] || { echo "  $p: HTTP $code"; return 1; }

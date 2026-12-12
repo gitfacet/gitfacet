@@ -227,6 +227,9 @@ jobs:
       - name: Smoke-test the demo gateway
         env:
           SMOKE_TIMEOUT: "300"
+          # workflow_run deploys the freshly tested dist-release artifact. A manual dispatch
+          # redeploys the snapshot already on main, which may predate the landing route.
+          SMOKE_EXPECT_LANDING: ${{ github.event_name == 'workflow_run' }}
           SMOKE_EXPECTED_ISSUER: ${{ vars.DEMO_OIDC_ISSUER }}
         run: bash tests/e2e/smoke-deployed.sh https://demo.gitfacet.com
 
