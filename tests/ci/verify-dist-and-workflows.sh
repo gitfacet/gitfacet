@@ -9,7 +9,7 @@
 #    - cd-dist: read-only workflow, read-only package job (persist-credentials: false), publish job
 #      alone has write permission and executes no repo script, include-hidden-files: true
 #    - cd-dist and cd-railway: triggered via workflow_run only after a push to main on this repo;
-#      cd-railway in production environment, checksums verified (sha256sum -c)
+#      cd-railway build job in production environment, checksums verified (sha256sum -c)
 #    - no Docker build pushes to a public registry (push: true forbidden)
 #    - ci.yml: single `ci` job (one runner, `runs-on` from the GITFACET_CI_RUNNER variable) with
 #      rust-toolchain, running every task of tests/ci/tasks.sh through Turborepo; the tasks hold the
@@ -83,6 +83,13 @@ assert {"ci.yml", "cd-dist.yml", "cd-railway.yml"}.issubset(workflows.keys()), w
 
 import re
 
+# A workflow started by workflow_run after another workflow_run-started one (cd-e2e-live, cd-railway,
+# cd-public-pr) only gets read access to the Actions cache: `cache-to` fails its build.
+wr = {wf.get("name"): ((wf.get("on", wf.get(True)) or {}).get("workflow_run") or {}).get("workflows") or [] for wf in workflows.values()}
+for name, wf in workflows.items():
+    if any(wr.get(up) for up in wr.get(wf.get("name"), [])):
+        assert "cache-to:" not in pathlib.Path(".github/workflows", name).read_text(encoding="utf-8"), f"{name}: chained workflow_run cannot write the Actions cache"
+
 SHA = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 for name, wf in workflows.items():
     perms = wf.get("permissions") or {}
@@ -141,19 +148,25 @@ assert "DIST_SHA256SUMS" in pkg_text, "cd-dist:package must produce DIST_SHA256S
 up_steps = [s for s in package["steps"] if str(s.get("uses") or "").startswith("actions/upload-artifact")]
 assert up_steps and (up_steps[0].get("with") or {}).get("include-hidden-files") is True
 
-# cd-railway: chained after cd-e2e-live, same branch/repo guards, production environment,
-# checksums verified, no re-assembly.
+# cd-railway: chained after cd-e2e-live, same branch/repo guards; build (production environment)
+# verifies checksums without re-assembly and builds the image, deploy applies it with OpenTofu.
 cd_railway_wf = workflows["cd-railway.yml"]
 wr_on = cd_railway_wf.get("on", cd_railway_wf.get(True, {})).get("workflow_run") or {}
 assert wr_on.get("workflows") == ["cd-e2e-live"], f"cd-railway must follow cd-e2e-live: {wr_on}"
+build = cd_railway_wf["jobs"]["build"]
 deploy = cd_railway_wf["jobs"]["deploy"]
+guarded("cd-railway.yml", "build", build)
 guarded("cd-railway.yml", "deploy", deploy)
 guarded("cd-e2e-live.yml", "live", workflows["cd-e2e-live.yml"]["jobs"]["live"])
 guarded("cd-saas.yml", "gate", workflows["cd-saas.yml"]["jobs"]["gate"])
-assert deploy.get("environment") == "production", "cd-railway:deploy production environment"
+assert build.get("environment") == "production", "cd-railway:build production environment"
+build_runs = " ".join(str(s.get("run") or "") for s in build["steps"])
+assert "sha256sum" in build_runs and "-c DIST_SHA256SUMS" in build_runs, "cd-railway: sha256sum -c"
+assert "assemble.sh" not in build_runs, "cd-railway: no re-assembly"
+assert "needs.scope.outputs.ship == 'true'" in " ".join(str(deploy.get("if") or "").split()), (
+    "cd-railway:deploy must run only for a new release"
+)
 deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
-assert "sha256sum" in deploy_runs and "-c DIST_SHA256SUMS" in deploy_runs, "cd-railway: sha256sum -c"
-assert "assemble.sh" not in deploy_runs, "cd-railway: no re-assembly"
 
 # ci.yml: single `ci` job on one runner, Rust toolchain for test suites, blocking security gates.
 ci_jobs = workflows["ci.yml"]["jobs"]
@@ -201,6 +214,27 @@ for t, cfg in turbo_tasks.items():
         )
         if v in cfg.get("passThroughEnv", []):
             assert owner.setdefault(v, t) == t, f"turbo.json: {v} passed to both {owner[v]} and {t}"
+# Plan and run: the job compares their hashes, exports this run's entries by the run's hashes,
+# re-runs published tasks rather than taking them from an imported pull request cache, and checks
+# the lockfiles for install scripts before the first install.
+step_runs = [str(s.get("run") or "") for s in ci_steps]
+idx = lambda needle: next((i for i, r in enumerate(step_runs) if needle in r), None)
+assert idx("plan-check.sh check") is not None and idx("plan-check.sh check") > idx("turbo run \"${tasks[@]}\""), (
+    "ci.yml:ci: Plan and run hashes compared after the run"
+)
+assert idx("plan-check.sh export") is not None and ".ci-out/plan.json" not in step_runs[idx("plan-check.sh export")], (
+    "ci.yml:ci: export by the run's hashes"
+)
+assert "tests/ci/tasks.sh published" in step_runs[idx("--dry=json")] and "turbo-imported" in step_runs[idx("--dry=json")], (
+    "ci.yml:ci: Plan re-runs published tasks imported from a pull request"
+)
+assert idx("tasks.sh install-scripts") is not None and idx("tasks.sh install-scripts") < idx("npm ci"), (
+    "ci.yml:ci: lockfiles checked for install scripts before the first install"
+)
+published = subprocess.check_output(["bash", "tests/ci/tasks.sh", "published"], text=True).split()
+assert "sbom" in published, "tests/ci/tasks.sh: sbom is published (release artifact)"
+lockfiles = set(subprocess.check_output(["git", "ls-files", "*package-lock.json", "package-lock.json"], text=True).split())
+assert all(f in tasks_text for f in lockfiles), f"tests/ci/tasks.sh LOCKFILES must list {sorted(lockfiles)}"
 ci_runs = ci_runs + " " + tasks_text
 assert any(u.startswith("dtolnay/rust-toolchain") for u in ci_uses), "ci.yml:ci must install dtolnay/rust-toolchain"
 for s in ci_steps:
@@ -229,7 +263,7 @@ assert package.get("outputs", {}).get("changed"), "cd-dist:package must output c
 assert "needs.package.outputs.changed == 'true'" in " ".join(str(publish.get("if") or "").split()), (
     "cd-dist:publish only for a new release"
 )
-for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-railway.yml", "deploy"), ("cd-public-pr.yml", "prepare")):
+for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-railway.yml", "build"), ("cd-public-pr.yml", "prepare")):
     job = workflows[wf_name]["jobs"][job_id]
     assert job.get("needs") in ("scope", ["scope"]), f"{wf_name}:{job_id} needs scope"
     assert "needs.scope.outputs.ship == 'true'" in " ".join(str(job.get("if") or "").split()), (
@@ -248,14 +282,18 @@ assert marker and "deployed-release" in str(marker[0].get("if") or "") + str(mar
     "cd-railway:deploy must record the deployed release"
 )
 # The marker vouches for a release that passed cd-e2e-live: never from a manual run (it deploys the
-# dist/release on main, published before cd-e2e-live), and only once Railway reported success.
+# dist/release on main, published before cd-e2e-live), and only once the apply succeeded (OpenTofu
+# waits for the Railway deployment to be healthy).
 record = [s for s in deploy["steps"] if s.get("id") == "marker"]
 assert record and "github.event_name == 'workflow_run'" in str(record[0].get("if") or ""), (
     "cd-railway: deployed-release marker only for chained (workflow_run) deployments"
 )
 deploy_step = [s for s in deploy["steps"] if s.get("id") == "deploy"]
-assert deploy_step and "grep -q 'Deploy complete'" in str(deploy_step[0].get("run") or ""), (
-    "cd-railway: deployed=true only after Railway reports a successful deployment"
+assert deploy_step and "tofu -chdir=infra/envs/oss-demo apply" in str(deploy_step[0].get("run") or ""), (
+    "cd-railway:deploy must apply infra/envs/oss-demo"
+)
+assert "steps.deploy.outcome == 'success'" in str(record[0].get("if") or ""), (
+    "cd-railway: marker only after a successful apply"
 )
 # AI reviewer (docs/ai-reviewer.md): two one-line steps of the ci job. The start step comes right
 # after checkout and is the only place the OpenRouter key appears; the publish step is the last step

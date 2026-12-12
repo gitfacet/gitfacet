@@ -35,6 +35,15 @@ shellcheck awk sed find pipx sudo flock"
 # docs/ci.md, "Adding a task that calls an outside service".
 UNCACHED_TASKS=""
 
+# Tasks whose output leaves CI (uploaded as a release artifact, published or deployed): on a push to
+# main they always run there, never answered from the cache imported from the merged pull request
+# (ci.yml, Plan step).
+PUBLISHED_TASKS="sbom"
+
+# Lockfiles installed by CI (`npm ci --ignore-scripts` everywhere): a package that declares an
+# install script fails the run by name (`install-scripts`), so that one is never added unnoticed.
+LOCKFILES="package-lock.json web/package-lock.json tests/idp/package-lock.json"
+
 # Tasks whose failure is reported (warning, step summary) without failing the run: a space-separated
 # list, set in ci.yml (CI_NONBLOCKING_TASKS). Honoured only for UNCACHED_TASKS: a test suite's
 # failure always fails the run.
@@ -266,13 +275,22 @@ task_sbom() {
 # The export's own build directory starts as a copy of the main ones (server/target, cli/target,
 # restored by the Rust cache and filled by server-rust and cli-rust): the dependencies are already
 # compiled, only the export's crates are built. A copy, not the same directory: the export's
-# binaries must not replace the ones the end-to-end suites run.
+# binaries must not replace the ones the end-to-end suites run. The copy holds cargo's own build
+# lock (target/debug/.cargo-lock, flock), so it never reads a directory that server-rust or
+# cli-rust is writing; a copy taken before their build is only older, and cargo's fingerprints
+# rebuild what changed.
 public_verify() {
   local exp=$1 tgt=$2 c
   rm -rf "$tgt"
   for c in server cli; do
     mkdir -p "$tgt/$c"
-    if [ -d "$c/target/debug" ]; then cp -a "$c/target/debug" "$tgt/$c/"; fi
+    if [ -d "$c/target/debug" ]; then
+      if command -v flock >/dev/null 2>&1; then
+        flock "$c/target/debug/.cargo-lock" cp -a "$c/target/debug" "$tgt/$c/"
+      else
+        cp -a "$c/target/debug" "$tgt/$c/"
+      fi
+    fi
   done
   echo "export build directory seeded: $(du -sh "$tgt" | cut -f1), $(df -h "$tgt" | awk 'NR == 2 {print $4}') free"
   PUBLIC_EXPORT_IMAGE=gitfacet-server-public:ci VERIFY_PUBLIC_TARGET_DIR="$tgt" \
@@ -417,6 +435,22 @@ case "${1:-}" in
     # shellcheck disable=SC2086 # the list, split on purpose
     echo "machine prerequisites present: $(printf "%s " $PREREQS)docker-compose docker-buildx python3-yaml passwordless-sudo"
     ;;
+  published)
+    printf '%s\n' "$PUBLISHED_TASKS"
+    ;;
+  # Optional argument: the repository (default: this one).
+  install-scripts)
+    r=${2:-.}
+    found=$(for f in $LOCKFILES; do
+      jq -r --arg f "$f" '.packages // {} | to_entries[] | select(.value.hasInstallScript == true) | "\($f): \(.key)"' "$r/$f"
+    done)
+    if [ -n "$found" ]; then
+      echo "::error title=Package with an install script::$(printf '%s' "$found" | tr '\n' ' ')- CI installs with --ignore-scripts, so this package would be installed without the script it declares. Review it, then replace it or document the exception in docs/ci.md."
+      printf '%s\n' "$found" >&2
+      exit 1
+    fi
+    echo "no package with an install script in: $LOCKFILES"
+    ;;
   uncached)
     printf '%s\n' "$UNCACHED_TASKS"
     ;;
@@ -424,7 +458,7 @@ case "${1:-}" in
     printf '%s\n' "$TASKS" | tr -s ' \n' ' ' | sed 's/ $//'; echo
     ;;
   *)
-    echo "usage: $0 run <task> | needs <task>... | list | uncached | prereqs" >&2
+    echo "usage: $0 run <task> | needs <task>... | list | uncached | published | install-scripts [repo] | prereqs | dist-release-edit [repo]" >&2
     exit 2
     ;;
 esac

@@ -101,3 +101,26 @@ variable "oidc_max_lifetime_secs" {
   type        = string
   default     = "86400"
 }
+
+variable "gateway_image" {
+  description = "Open-source gateway image built from dist/release, pinned by digest (ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:…)."
+  type        = string
+}
+
+variable "ghcr_pull_username" {
+  description = "GitHub account owning the token used to pull private images (repository variable GHCR_PULL_USERNAME)."
+  type        = string
+}
+
+variable "ghcr_pull_token" {
+  description = "Classic read:packages token used to pull private images (secret GHCR_PULL_TOKEN)."
+  type        = string
+  sensitive   = true
+}
+
+variable "demo_github_token" {
+  description = "GITHUB_TOKEN of the demo gateway (secret DEMO_GITHUB_TOKEN). Empty = keep the value set in Railway."
+  type        = string
+  sensitive   = true
+  default     = ""
+}

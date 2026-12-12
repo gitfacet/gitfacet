@@ -35,7 +35,7 @@ The building block SHALL return, in addition to the computed identifier, the tok
 
 #### Scenario: same local email, other account
 - **GIVEN** the directory links `etienne` to the `sub` `user_1` of the gateway's issuer
-- **WHEN** a valid token of `etienne@gmail.com` with the `sub` `user_7` clones the repository
+- **WHEN** a valid token of `etienne@example.test` with the `sub` `user_7` clones the repository
 - **THEN** the gateway answers HTTP 403 "identité non reconnue" ("identity not recognized")
 
 #### Scenario: email change

@@ -102,6 +102,8 @@ resource "railway_service" "gateway" {
     # ON_FAILURE with Railway's default of 10 retries: Railway stores the default as no value,
     # so setting restart_policy_max_retries = 10 showed a change in every plan.
     restart_policy_type = "ON_FAILURE"
+    # null (the default) leaves Railway's plan limits as they are.
+    limit_override = var.gateway_memory_bytes == null ? null : { memory_bytes = var.gateway_memory_bytes }
   }
   variables                = local.gateway_variables
   secret_variables         = local.gateway_secret_variables
@@ -114,12 +116,18 @@ resource "railway_service" "gateway" {
   depends_on          = [railway_service.web]
 }
 
+# domain_mode "custom": our own domains, whose DNS records the dns module publishes. "railway":
+# fixed *.up.railway.app addresses, no DNS and no Cloudflare. `lifecycle.enabled` (not count)
+# keeps the addresses of the custom domains unchanged, so existing roots plan no change.
 resource "railway_custom_domain" "web" {
   provider       = railwayc
   domain         = var.web_domain
   environment_id = var.environment_id
   service_id     = railway_service.web.railway_id
   target_port    = 3000
+  lifecycle {
+    enabled = var.domain_mode == "custom"
+  }
 }
 
 resource "railway_custom_domain" "gateway" {
@@ -128,4 +136,29 @@ resource "railway_custom_domain" "gateway" {
   environment_id = var.environment_id
   service_id     = railway_service.gateway.railway_id
   target_port    = 8080
+  lifecycle {
+    enabled = var.domain_mode == "custom"
+  }
+}
+
+resource "railway_service_domain" "web" {
+  provider       = railwayc
+  subdomain      = var.web_domain
+  environment_id = var.environment_id
+  service_id     = railway_service.web.railway_id
+  target_port    = 3000
+  lifecycle {
+    enabled = var.domain_mode == "railway"
+  }
+}
+
+resource "railway_service_domain" "gateway" {
+  provider       = railwayc
+  subdomain      = var.gateway_domain
+  environment_id = var.environment_id
+  service_id     = railway_service.gateway.railway_id
+  target_port    = 8080
+  lifecycle {
+    enabled = var.domain_mode == "railway"
+  }
 }

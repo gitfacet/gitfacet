@@ -21,3 +21,8 @@ output "public_url" {
 output "dns_records" {
   value = module.dns.record_ids
 }
+
+output "deployed_image" {
+  description = "Applied gateway image, read back by infra-ci for plans and manual applies."
+  value       = railway_service.gateway.source.image.image
+}

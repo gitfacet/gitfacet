@@ -51,6 +51,47 @@ base="$(hashes)"
 echo "ok  stable hashes for $(printf '%s\n' "$base" | wc -l | tr -d ' ') tasks"
 
 fails=0
+
+# Files Git ignores (build output, dependencies, suite work directories, local secrets) are not
+# task inputs: one probe per pattern of every .gitignore, each confirmed ignored by Git, changes no
+# hash. Root patterns are probed in every top-level source directory.
+probes=$(cd "$scratch" && python3 - <<'PY'
+import pathlib, subprocess
+files = subprocess.check_output(["git", "ls-files", "*.gitignore", ".gitignore"], text=True).split()
+roots = ["server", "cli", "web", "dist", "infra", "tests/e2e", "tests/phase0", "tests/idp", "scripts"]
+out = set()
+for f in files:
+    base = str(pathlib.Path(f).parent)
+    for line in pathlib.Path(f).read_text().splitlines():
+        p = line.strip()
+        if not p or p.startswith("#") or p.startswith("!"):
+            continue
+        anchored = p.startswith("/") or "/" in p.rstrip("/")
+        p = p.strip("/")
+        is_dir = line.rstrip().endswith("/") or ("*" not in p and "." not in p[1:])
+        name = p.replace("*", "x")
+        rel = f"{name}/verify-task-graph-probe" if is_dir else name
+        dirs = [base] if (base != "." or anchored) else roots + ["."]
+        for d in dirs:
+            path = rel if d == "." else f"{d}/{rel}"
+            if path.split("/")[0] == "node_modules":  # the scratch copy links the real one
+                continue
+            out.add(path)
+print("\n".join(sorted(out)))
+PY
+)
+# Usual names under web/.env* (web/.env.example, kept by Git, stays an input: case "web example").
+probes="$probes web/.env.local web/.env.production.local"
+for p in $probes; do
+  mkdir -p "$scratch/$(dirname "$p")" && printf 'probe\n' >"$scratch/$p"
+  g check-ignore -q -- "$p" || { echo "FAIL ignored files: probe $p is not ignored by Git" >&2; fails=$((fails + 1)); }
+done
+now="$(hashes)"
+changed="$(join <(printf '%s\n' "$base") <(printf '%s\n' "$now") | awk '$2 != $3 {print $1}' | tr '\n' ' ')"
+for p in $probes; do rm -f "$scratch/$p"; done
+if [ -n "$changed" ]; then echo "FAIL ignored files change task hashes: $changed" >&2; fails=$((fails + 1))
+else echo "ok  $(printf '%s\n' $probes | wc -l | tr -d ' ') files in Git-ignored places: no hash changes"; fi
+
 # check LABEL "FILE..." "TASKS THAT MUST RE-RUN" ["TASKS THAT MUST NOT"|all]
 check() {
   local label=$1 files=$2 must=$3 mustnot=${4:-} f now changed t
@@ -96,6 +137,7 @@ check "dist/Dockerfile" dist/Dockerfile "dist-checks e2e-security e2e-load image
 check "SaaS image" dist/Dockerfile.saas "e2e-multitenant dist-checks workflow-lint" "web idp"
 check "load suite" tests/e2e/load/cases.sh "e2e-load server-rust" "web idp e2e-phase0 image-scan"
 check "web" web/package.json "web sbom" "$RUST_TASKS e2e-phase0 idp workflow-lint"
+check "web example environment" web/.env.example "web" "$RUST_TASKS e2e-phase0 idp workflow-lint"
 check "test identity provider" tests/idp/run.sh "idp" "$RUST_TASKS web e2e-phase0"
 check "infra" infra/README.md "workflow-lint" "$RUST_TASKS web idp"
 check "another workflow" .github/workflows/load.yml "workflow-lint" "$RUST_TASKS web idp"
@@ -136,6 +178,22 @@ e checkout -q --detach main
 got=$(bash "$REPO_ROOT/tests/ci/tasks.sh" dist-release-edit "$edit_repo")
 if [ "$got" = "$(e rev-parse HEAD:dist/release)" ]; then echo "ok  Plan, no merge commit: $got"
 else echo "FAIL Plan, no merge commit: got '$got'"; fails=$((fails + 1)); fi
+
+# Lockfiles: a package with an install script fails the check, by lockfile and name (CI installs
+# with --ignore-scripts). Checked on each lockfile of a scratch copy.
+for lf in package-lock.json web/package-lock.json tests/idp/package-lock.json; do
+  lock="$WORK/lock"
+  rm -rf "$lock" && mkdir -p "$lock/web" "$lock/tests/idp"
+  for f in package-lock.json web/package-lock.json tests/idp/package-lock.json; do cp "$scratch/$f" "$lock/$f"; done
+  jq '.packages["node_modules/verify-probe"] = {"version": "1.0.0", "hasInstallScript": true}' "$scratch/$lf" >"$lock/$lf"
+  if out=$(bash "$REPO_ROOT/tests/ci/tasks.sh" install-scripts "$lock" 2>&1); then
+    echo "FAIL install scripts: not detected in $lf" >&2; fails=$((fails + 1))
+  elif ! grep -qF "$lf: node_modules/verify-probe" <<<"$out"; then
+    echo "FAIL install scripts: $lf not named in: $out" >&2; fails=$((fails + 1))
+  else echo "ok  install script in $lf: fails, named"; fi
+done
+if bash "$REPO_ROOT/tests/ci/tasks.sh" install-scripts "$scratch" >/dev/null; then echo "ok  lockfiles: no install script"
+else echo "FAIL lockfiles: install script found" >&2; fails=$((fails + 1)); fi
 
 [ "$fails" -eq 0 ] || { echo "verify-task-graph: $fails failure(s)" >&2; exit 1; }
 echo "verify-task-graph: OK"

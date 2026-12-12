@@ -1,8 +1,9 @@
 # Deploying git-acl on Railway
 
-Railway builds and runs the standalone distributable folder `dist/release/` in all-in-one
+The demo runs the image of the standalone distributable folder `dist/release/` in all-in-one
 mode: a single container holds hardened josh-proxy (listening locally on port 18000) and the
-gateway, listening on Railway's `PORT`. No public image is published.
+gateway, listening on Railway's `PORT`. The image is published only to the private registry image
+`ghcr.io/gitfacet/gitfacet-gateway-oss`; no public image is published.
 
 3-stage CI/CD pipeline:
 
@@ -14,17 +15,22 @@ gateway, listening on Railway's `PORT`. No public image is published.
    `railway.toml`, `versions.env`, `docker-compose.yml`, `git-acl.example.env`,
    `DIST_MANIFEST.txt`), verifies its Docker build, publishes the `dist-release` artifact, and
    syncs `dist/release/` on `main` (simulating the private release repository).
-3. **CD stage 2 (`.github/workflows/cd-railway.yml`)**: after `cd-dist` succeeds on `main`
-   (or manually via `workflow_dispatch`), deploys **only** that standalone folder to Railway
-   via `railway up --ci --path-as-root ... dist/release`.
+3. **CD stage 2 (`.github/workflows/cd-railway.yml`)**: after `cd-e2e-live` succeeds on `main`
+   (or manually via `workflow_dispatch`), builds the image of **only** that standalone folder,
+   pushes it to `ghcr.io/gitfacet/gitfacet-gateway-oss`, checks that an anonymous pull is
+   refused (`infra/scripts/ghcr-assert-private.sh`), then runs
+   `tofu apply -var gateway_image=<image by digest>` on `infra/envs/oss-demo`. OpenTofu waits for
+   the Railway deployment to answer `/ready` and fails the job otherwise.
 
-## 1. Create the service
+## 1. The demo service
 
-1. New Railway service attached to the project, with `dockerfilePath = "Dockerfile"` (at the
-   root of the standalone `dist/release/` folder; no external registry credentials required).
-2. **Healthcheck**: `/ready` (60 s timeout, `restartPolicyType = "ON_FAILURE"`), already set
-   in `dist/release/railway.toml` generated from `dist/railway/railway.toml`.
-3. Expose the service on a public domain (Settings -> Networking); Railway provides `PORT`.
+The demo's project, service, variables, domain and DNS are declared in `infra/envs/oss-demo`
+(OpenTofu): nothing is set by hand in Railway. The service takes its source from the image above,
+pulled with the registry credentials `GHCR_PULL_USERNAME` (repository variable) and
+`GHCR_PULL_TOKEN` (secret), with the `/ready` healthcheck (60 s timeout, restart on failure).
+
+To run `dist/release/` on your own Railway service instead, `dist/release/railway.toml` builds
+`Dockerfile` with the same healthcheck.
 
 ## 2. Service variables
 
@@ -38,7 +44,7 @@ gateway, listening on Railway's `PORT`. No public image is published.
 | `OIDC_ORG_ID` | one of the two | Clerk: only accept tokens for this organization. Without `ORG_DOMAIN` or `OIDC_ORG_ID`, the gateway refuses to start. |
 | `PUBLIC_URL` | yes | Public URL of the gateway (e.g. `https://git-acl.up.railway.app`), advertised to the CLI. |
 | `GITHUB_REPO` or `GITACL_REPO` | yes | Protected repository, `owner/repo` (a full GitHub URL is also accepted). |
-| `GITHUB_TOKEN` or `GITACL_UPSTREAM_TOKEN` | yes if private repo or push | Service token on that repository with read access (and `contents: write` to allow `git push` upstream). |
+| `GITHUB_TOKEN` or `GITACL_UPSTREAM_TOKEN` | yes if private repo or push | Service token on that repository with read access (and `contents: write` to allow `git push` upstream). Demo: from the `DEMO_GITHUB_TOKEN` secret; while that secret is absent, the value set in Railway is kept. |
 | `JOSH_REMOTE` | no | josh-proxy upstream, default `https://github.com`. |
 
 Fine-tuning (rarely needed): `GITACL_BRANCH` (rules branch, default `main`),
@@ -60,7 +66,7 @@ by user `git` (UID 2001).
   `/tmp`, all Linux capabilities dropped, `no-new-privileges`, process and memory limits. For a
   large repository, mount a named volume on `/tmp/josh-data`.
 - The `dist-release` artifact includes `DIST_SHA256SUMS`; `cd-railway` verifies every checksum
-  before deploying and never re-assembles anything.
+  before building the image and never re-assembles anything.
 
 ## 3. Healthcheck: `/ready` rather than `/healthz`
 
@@ -73,25 +79,25 @@ by user `git` (UID 2001).
   rollout readiness, hence `/ready`.
 
 If either the gateway or josh-proxy exits, the container exits with an error and Railway
-restarts it (`ON_FAILURE`, 10 retries).
+restarts it (`ON_FAILURE`, Railway's default of 10 retries).
 
-## 4. GitHub Actions secrets
+## 4. GitHub Actions secrets and variables
 
-Create in the repository (Settings -> Secrets and variables -> Actions):
-
-| Secret | Used by | Role |
+| Name | Kind | Role |
 |---|---|---|
-| `RAILWAY_API_TOKEN` | `cd-railway.yml` | Workspace token: IDs are resolved by name (`RAILWAY_PROJECT_NAME` variable, default `gitfacet-oss-demo`). Takes precedence over the next three. |
-| `RAILWAY_TOKEN` | `cd-railway.yml` | Railway Project Token (used by `railway up --ci`). |
-| `RAILWAY_SERVICE_ID` | `cd-railway.yml` | Service ID (Service Settings, or `Ctrl/Cmd+K` -> "Copy Service ID"). |
-| `RAILWAY_ENVIRONMENT_ID` | `cd-railway.yml` | Environment ID (e.g. `production`). |
+| `RAILWAY_API_TOKEN` | secret | "Git Facet" workspace token, read by OpenTofu (and the state database). |
+| `GHCR_PULL_USERNAME`, `GHCR_PULL_TOKEN` | variable, secret | Account and classic `read:packages` token Railway uses to pull the private image. |
+| `DEMO_GITHUB_TOKEN` | secret (optional) | The demo gateway's `GITHUB_TOKEN`. Absent: the value set in Railway is kept as is. |
+| `CLOUDFLARE_API_TOKEN`, `CLERK_SECRET_KEY`, `DEMO_*` | secrets, variables | Same as the `apply-oss-demo` job of `infra-ci.yml` (`infra/README.md`). |
 
-Secrets live in the GitHub `production` environment (the `deploy` job targets it, so manual
-approval can be required). Without `RAILWAY_API_TOKEN` or the other three, `cd-railway.yml`
-prints a notice and exits successfully without deploying.
+The `build` job (pushes the image, needs `packages: write`) targets the GitHub `production`
+environment; the `deploy` job (`tofu apply`) targets none, so it reads the repository-level Clerk
+key of the demo, like `infra-ci`.
 
 ## 5. Manual deployment
 
 - **Rebuild and publish `dist/release/`**: Actions -> `cd-dist` -> Run workflow (from `main` only).
 - **Deploy `dist/release/` to Railway**: Actions -> `cd-railway` -> Run workflow, from `main`
-  only (with an optional deployment `message`).
+  only.
+- **Go back to an earlier image**: `infra-ci` keeps the image recorded in the state; revert the
+  change on `main` and let the chain deploy again.

@@ -2,14 +2,18 @@
 #
 # - verify (static, Trivy, dry run): no secrets, single runner, on every pull request.
 # - plan (oss-demo, apex-bridge, staging, prod): with secrets; on pull requests (never from an
-#   external fork) and manual runs. Posts/updates one plan summary comment per root. Not re-run on
+#   external fork) and manual runs. infra/envs/stress is validated and dry-run planned by verify,
+#   but not planned here: its Clerk keys live only in the GitHub environment "stress", applied by
+#   stress.yml alone. Posts/updates one plan summary comment per root. Not re-run on
 #   the push to main: the pull request plan already covered it, and cd-saas plans again when it
 #   applies.
 # - apply-oss-demo, apply-apex-bridge: manual dispatch on main only with input apply = oss-demo or
-#   apply = apex-bridge. apex_mode (keep by default = the recorded position, pages or railway)
-#   steers the apex-bridge plan and apply: cutover and rollback of the gitfacet.com apex
-#   (infra/README.md). staging and prod are applied
-#   via cd-saas.yml.
+#   apply = apex-bridge. apply-oss-demo keeps the demo image last deployed by cd-railway.yml.
+#   apex_mode (keep by default = the recorded position, pages or railway) steers the apex-bridge
+#   plan and apply: cutover and rollback of the gitfacet.com apex (infra/README.md). staging and
+#   prod are applied via cd-saas.yml.
+# - inventory: manual dispatch with input inventory = true; read-only listing of the Railway
+#   workspace (infra/scripts/railway-inventory.sh). Only this job runs on such a dispatch.
 #
 # Every `uses:` is pinned to the exact 40-character commit SHA of the tag noted in comments.
 name: infra-ci
@@ -19,6 +23,8 @@ on:
     paths:
       - "infra/**"
       - ".github/workflows/infra-ci.yml"
+      - ".github/workflows/stress.yml"
+      - "tests/e2e/load/remote.sh"
   push:
     branches: [main]
     paths:
@@ -36,6 +42,10 @@ on:
         type: choice
         options: [keep, pages, railway]
         default: keep
+      inventory:
+        description: "Only list the Railway workspace (read-only); skips every other job"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -49,6 +59,8 @@ concurrency:
 jobs:
   # Secret-free checks on a single runner: static validation, Trivy scan, dry run.
   verify:
+    # plan and apply-oss-demo need verify, so an inventory dispatch skips them too.
+    if: github.event_name != 'workflow_dispatch' || !inputs.inventory
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -66,7 +78,8 @@ jobs:
       - name: Validate every root (no remote state, no secrets)
         run: |
           set -euo pipefail
-          for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
+          for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/envs/stress \
+            infra/tests/dns-fixture infra/tests/railway-fixture; do
             echo "::group::$r"
             tofu -chdir="$r" init -backend=false -input=false >/dev/null
             tofu -chdir="$r" validate
@@ -76,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t scripts < <(find infra -name '*.sh' -type f | sort)
-          scripts+=(tests/e2e/smoke-deployed.sh tests/e2e/run-saas-tenants.sh)
+          scripts+=(tests/e2e/smoke-deployed.sh tests/e2e/run-saas-tenants.sh tests/e2e/load/remote.sh)
           for s in "${scripts[@]}"; do bash -n "$s"; done
           shellcheck "${scripts[@]}"
       - name: Mock services (Python)
@@ -136,6 +149,7 @@ jobs:
       # plan environments hold it as a variable, so the plan shows no change on GITHUB_APP_SLUG.
       GH_APP_SLUG: ${{ vars.GH_APP_SLUG }}
       TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
+      TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
       TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
       TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
       # Read by envs/staging only (same value as cd-saas.yml), so the plan matches the deployment.
@@ -213,6 +227,13 @@ jobs:
                 '{id: "plan", slug: $slug, private_key: "plan", webhook_secret: "plan", client_id: "plan", client_secret: "plan"}')
               export TF_VAR_github_app
             fi
+          fi
+          if [[ "$ROOT" == oss-demo ]]; then
+            # Gateway image applied by cd-railway, or a placeholder before its first run.
+            gw=$(tofu -chdir="$dir" output -raw deployed_image 2>/dev/null || true)
+            args+=(-var "gateway_image=${gw:-ghcr.io/gitfacet/gitfacet-gateway-oss:bootstrap}")
+          fi
+          if [[ "$ROOT" != apex-bridge ]]; then
             if [[ -z "${TF_VAR_ghcr_pull_username:-}" ]]; then
               export TF_VAR_ghcr_pull_username='plan'
             fi
@@ -270,7 +291,10 @@ jobs:
       CLERK_DNS_RECORDS: ${{ vars.DEMO_CLERK_DNS_RECORDS }}
       OIDC_ISSUER: ${{ vars.DEMO_OIDC_ISSUER }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
+      GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+      GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
       TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
+      TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
       TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
       TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
     steps:
@@ -290,14 +314,16 @@ jobs:
           set -euo pipefail
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/oss-demo init -input=false
-          tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color
+          # Keeps the gateway image last applied by cd-railway (cd-railway deploys new images).
+          gw=$(tofu -chdir=infra/envs/oss-demo output -raw deployed_image)
+          tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color -var "gateway_image=$gw"
 
   apply-apex-bridge:
     needs: [verify]
     # A rollback to pages must not be blocked by an unrelated verify failure (the plan guard below
     # still protects it); pointing the apex at Railway requires a green verify.
     if: >-
-      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' &&
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' && !inputs.inventory &&
       github.ref == 'refs/heads/main' &&
       (needs.verify.result == 'success' || inputs.apex_mode == 'pages')
     runs-on: ubuntu-latest
@@ -367,3 +393,19 @@ jobs:
           cat guard.log
           [[ $rc -eq 0 ]] || exit "$rc"
           tofu -chdir="$dir" apply -auto-approve -lock-timeout=10m -no-color apply.bin
+
+  # Read-only inventory of the Railway workspace, on manual dispatch only.
+  inventory:
+    if: github.event_name == 'workflow_dispatch' && inputs.inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Railway inventory (read-only)
+        run: bash infra/scripts/railway-inventory.sh

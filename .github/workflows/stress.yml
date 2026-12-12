@@ -1,0 +1,179 @@
+# Load test (stress) against a real deployment: the open-source gateway on Railway (project
+# gitfacet-stress, infra/envs/stress), in front of a GitHub repository holding only the synthetic
+# dataset of tests/e2e/load/gen-repo.py, identities signed in with Clerk test accounts of the
+# gitfacet-stress application. The local, container-only suite stays in load.yml.
+#
+# Manual dispatch from main only; never started by another workflow. One run:
+#   build   builds the gateway image from dist/ at this commit, pushes it to the private registry
+#           image ghcr.io/gitfacet/gitfacet-gateway-oss (tag stress-<commit>), checks it private.
+#   stress  (GitHub environment "stress", filled by infra/bootstrap/clerk-instance.sh apply stress)
+#           1. checks that the Clerk keys and issuer are those of gitfacet-stress;
+#           2. applies infra/envs/stress with active = false (project, Clerk objects, test
+#              accounts; also removes a gateway a previous run left behind);
+#           3. resets the synthetic repository and binds its identities to the test accounts;
+#           4. applies active = true (gateway, 4 GiB, fixed address), runs the suite
+#              (tests/e2e/load/remote.sh) and uploads the measures;
+#           5. once step 4 has started, even when it or the suite failed or the run was cancelled: applies
+#              active = false again, after stress-teardown-guard.sh checked that the plan only
+#              removes the run's gateway. Nothing keeps running between runs.
+# The root directory and its state schema (stress) are written here and in backend.tf, never
+# taken from an input.
+#
+# Every `uses:` is pinned to the exact 40-character commit SHA of the tag noted in comments.
+name: stress
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Dataset profile (large: ~1.2 GiB, >= 100,000 files, like Dec 11, 2026)"
+        type: choice
+        options: [large, small]
+        default: large
+
+permissions: {}
+
+concurrency:
+  group: stress
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      gateway_image: ${{ steps.push.outputs.gateway_image }}
+    env:
+      GATEWAY_REPO: gitfacet/gitfacet-gateway-oss
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Assemble standalone distributable directory
+        run: ./dist/assemble.sh "$RUNNER_TEMP/dist"
+      - name: Build open-source gateway image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ${{ runner.temp }}/dist
+          file: ${{ runner.temp }}/dist/Dockerfile
+          push: false
+          load: true
+          tags: ghcr.io/${{ env.GATEWAY_REPO }}:stress-${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=git-acl-dist
+      - name: Push to ghcr.io and record digest
+        id: push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          gw="ghcr.io/$GATEWAY_REPO:stress-$GITHUB_SHA"
+          docker push "$gw"
+          gw_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$gw")
+          echo "gateway_image=$gw_ref" >> "$GITHUB_OUTPUT"
+          echo "gateway (oss): $gw_ref"
+      - name: Assert image is private
+        env:
+          GW_REF: ${{ steps.push.outputs.gateway_image }}
+        run: bash infra/scripts/ghcr-assert-private.sh "$GATEWAY_REPO" "${GW_REF#*@}"
+      - name: Log out of registry
+        if: always()
+        run: docker logout ghcr.io || true
+
+  stress:
+    needs: [build]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    environment: stress
+    permissions:
+      contents: read
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      # Published to the environment "stress" by clerk-instance.sh apply stress: the gitfacet-stress
+      # application. The repository-level keys belong to another application; the first step
+      # refuses them.
+      CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
+      OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+      GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
+      # Read and write on the synthetic repository only.
+      STRESS_FIXTURE_TOKEN: ${{ secrets.STRESS_FIXTURE_TOKEN }}
+      TF_VAR_fixture_token: ${{ secrets.STRESS_FIXTURE_TOKEN }}
+      STRESS_REPO: gitfacet/stress-fixture
+      LOAD_PROFILE: ${{ inputs.profile }}
+      GW: ${{ needs.build.outputs.gateway_image }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Clerk keys and issuer belong to the gitfacet-stress application
+        env:
+          CLERK_GITHUB_ENVIRONMENT: stress
+        run: bash infra/scripts/assert-clerk-config.sh stress
+      - name: Tool versions
+        run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ env.OPENTOFU_VERSION }}
+          tofu_wrapper: false
+      - name: Free disk space (dataset and clones)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: State database
+        run: bash infra/bootstrap/create-tfstate-db.sh
+      - name: Project and test accounts, no gateway (active = false)
+        run: |
+          set -euo pipefail
+          echo "STRESS_USER_IDS=$RUNNER_TEMP/user-ids.json" >> "$GITHUB_ENV"
+          source infra/scripts/tofu-env.sh
+          tofu -chdir=infra/envs/stress init -input=false
+          tofu -chdir=infra/envs/stress apply -auto-approve -lock-timeout=10m -no-color -var active=false
+          tofu -chdir=infra/envs/stress output -json user_ids > "$RUNNER_TEMP/user-ids.json"
+      - name: Reset the synthetic repository
+        run: bash tests/e2e/load/remote.sh seed
+      - name: Gateway up (active = true)
+        id: up
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          tofu -chdir=infra/envs/stress apply -auto-approve -lock-timeout=10m -no-color \
+            -var active=true -var "gateway_image=$GW"
+      - name: Load suite against the gateway
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          STRESS_GATEWAY_URL=$(tofu -chdir=infra/envs/stress output -raw gateway_url)
+          CLERK_GIT_JWT_TEMPLATE=$(tofu -chdir=infra/envs/stress output -raw jwt_template)
+          STRESS_RUN_INFO="commit $GITHUB_SHA, image $GW, sizing: infra/envs/stress defaults"
+          export STRESS_GATEWAY_URL CLERK_GIT_JWT_TEMPLATE STRESS_RUN_INFO
+          bash tests/e2e/load/remote.sh run
+      - name: Upload measures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stress-${{ inputs.profile }}
+          path: |
+            tests/e2e/.work/load/measures.tsv
+            tests/e2e/.work/load/results.md
+          if-no-files-found: ignore
+      # Runs whenever "Gateway up" started, whatever happened after (failure, timeout, cancel).
+      - name: Gateway down (active = false), always
+        if: always() && steps.up.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          dir=infra/envs/stress
+          tofu -chdir="$dir" init -input=false >/dev/null
+          tofu -chdir="$dir" plan -input=false -lock-timeout=10m -no-color -var active=false -out=down.bin
+          tofu -chdir="$dir" show -json down.bin > down.json
+          bash infra/scripts/stress-teardown-guard.sh down.json
+          tofu -chdir="$dir" apply -auto-approve -lock-timeout=10m -no-color down.bin

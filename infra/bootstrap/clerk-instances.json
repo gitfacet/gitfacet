@@ -20,6 +20,13 @@
       "domain": null,
       "instance": "development",
       "github_environments": ["e2e"]
+    },
+    "stress": {
+      "enabled": false,
+      "application": "gitfacet-stress",
+      "domain": null,
+      "instance": "development",
+      "github_environments": ["stress"]
     }
   }
 }

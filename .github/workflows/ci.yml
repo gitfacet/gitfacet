@@ -50,6 +50,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Hashed into every task (turbo.json globalEnv): set or change the repository variable
+  # CI_CACHE_SALT to ignore every cached result from then on.
+  CI_CACHE_SALT: ${{ vars.CI_CACHE_SALT }}
   # Same Rust version as the image (dist/versions.env, RUST_TAG).
   RUST_TOOLCHAIN: 1.91.1
   # Exact security tool versions (captured 2026-12-09, published for at least 2 weeks).
@@ -112,6 +115,10 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "24"
+      # Every install runs with --ignore-scripts: a package that declares an install script would be
+      # installed without it. Fails by name so that one is never added unnoticed.
+      - name: Lockfiles — no package with an install script
+        run: bash tests/ci/tasks.sh install-scripts
       - name: Install Turborepo (root package-lock.json)
         run: npm ci --ignore-scripts --no-fund --no-audit
 
@@ -187,6 +194,23 @@ jobs:
           if [ -n "$edit" ]; then echo "dist/release changed by this pull request: distribution checks run"; fi
           # shellcheck disable=SC2086
           npx --no-install turbo run $tasks --dry=json >.ci-out/plan.json
+          # A task whose output leaves CI (tasks.sh published: the SBOM artifact) runs on main, never
+          # answered from the cache imported from the merged pull request.
+          if [ -s "$RUNNER_TEMP/turbo-imported" ]; then
+            dropped=""
+            for t in $(bash tests/ci/tasks.sh published); do
+              h=$(jq -r --arg t "$t" '.tasks[] | select((.taskId | sub("^//#"; "")) == $t) | .hash' .ci-out/plan.json)
+              if [ -n "$h" ] && grep -q "^$h" "$RUNNER_TEMP/turbo-imported"; then
+                rm -f .turbo/cache/"$h"*
+                dropped="$dropped $t"
+              fi
+            done
+            if [ -n "$dropped" ]; then
+              echo "imported from the pull request but published, so run again:$dropped"
+              # shellcheck disable=SC2086
+              npx --no-install turbo run $tasks --dry=json >.ci-out/plan.json
+            fi
+          fi
           if [ "$FULL_RUN" = true ]; then
             run=$tasks
           else
@@ -284,6 +308,22 @@ jobs:
         if: always() && steps.plan.outcome == 'success'
         run: bash tests/ci/report.sh >>"$GITHUB_STEP_SUMMARY"
 
+      # The run must have seen the inputs the Plan saw: same hash for every task, and the tasks
+      # announced as running are the ones that ran. Otherwise the cache (saved and exported below)
+      # would be keyed on something else.
+      - name: Plan and run agree
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' }}
+        env:
+          FULL_RUN: ${{ inputs.full_run || inputs.profile }}
+        run: |
+          if [ "$FULL_RUN" = true ]; then bash tests/ci/plan-check.sh check forced; else bash tests/ci/plan-check.sh check; fi
+
+      # This run's results, for the push of the merge (see "Reuse the results of the merged pull
+      # request"): one entry per task, by the hash the run used.
+      - name: Result cache for the merge — collect (pull requests)
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.plan.outcome == 'success' }}
+        run: bash tests/ci/plan-check.sh export "$RUNNER_TEMP/turbo-export"
+
       # Results of the tasks that passed, for later runs (old entries pruned: each task is
       # re-validated at least every 14 days).
       - name: Prune the result cache
@@ -296,12 +336,7 @@ jobs:
           if [ -f "$RUNNER_TEMP/turbo-imported" ]; then
             while IFS= read -r b; do rm -f ".turbo/cache/$b"; done <"$RUNNER_TEMP/turbo-imported"
           fi
-          mkdir -p "$RUNNER_TEMP/turbo-export"
-          # This run's results only, for the push of the merge (see above).
-          for h in $(jq -r '.tasks[].hash' .ci-out/plan.json); do
-            cp .turbo/cache/"$h"* "$RUNNER_TEMP/turbo-export/" 2>/dev/null || true
-          done
-          du -sh .turbo/cache "$RUNNER_TEMP/turbo-export" || true
+          du -sh .turbo/cache "$RUNNER_TEMP/turbo-export" 2>/dev/null || true
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         if: always() && steps.plan.outcome == 'success'
         with:
