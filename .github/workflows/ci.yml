@@ -91,18 +91,32 @@ jobs:
       # replace the reviewer implementation or prompt with its own files. The source is data read
       # from Git objects; no pull-request code is run here.
       - name: ai-review — stage trusted implementation
+        id: ai-review-stage
         if: github.event_name == 'pull_request'
         env:
           REVIEW_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
         run: |
           set -euo pipefail
-          git cat-file -e "$REVIEW_BASE_SHA^{commit}"
+          /usr/bin/git cat-file -e "$REVIEW_BASE_SHA^{commit}"
           rm -rf "$REVIEW_SOURCE"
           mkdir -p "$REVIEW_SOURCE"
-          git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py" >"$REVIEW_SOURCE/review.py"
-          git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md" >"$REVIEW_SOURCE/review-agent.md"
+          /usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py" >"$REVIEW_SOURCE/review.py"
+          /usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md" >"$REVIEW_SOURCE/review-agent.md"
           chmod 755 "$REVIEW_SOURCE/review.py"
+          # GITHUB_OUTPUT is parsed and retained by the runner before any pull-request task runs.
+          # Keep the publish source out of the runner filesystem and pass only compressed, opaque
+          # data to the final step. This output is deliberately not printed in the job log.
+          {
+            echo 'review_py_gzip_b64<<AI_REVIEW_SOURCE'
+            /usr/bin/gzip -c "$REVIEW_SOURCE/review.py" | /usr/bin/base64 -w0
+            echo
+            echo 'AI_REVIEW_SOURCE'
+            echo 'review_agent_gzip_b64<<AI_REVIEW_PROMPT'
+            /usr/bin/gzip -c "$REVIEW_SOURCE/review-agent.md" | /usr/bin/base64 -w0
+            echo
+            echo 'AI_REVIEW_PROMPT'
+          } >>"$GITHUB_OUTPUT"
 
       # AI reviewer (docs/ai-reviewer.md), first half: prepares the pull request as data (diff and
       # head files read from Git objects), then starts the model in the background with the key on
@@ -115,11 +129,24 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           REVIEW_SOURCE: ${{ runner.temp }}/gitfacet-ai-review-source
           REVIEW_WORK: ${{ runner.temp }}/ai-review
+          TRUSTED_REVIEW_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}
+          TRUSTED_REVIEW_AGENT_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}
           GITFACET_REVIEW_MODEL: ${{ vars.GITFACET_REVIEW_MODEL }}
           GITFACET_REVIEW_REASONING_EFFORT: ${{ vars.GITFACET_REVIEW_REASONING_EFFORT }}
           GITFACET_REVIEW_PROVIDERS: ${{ vars.GITFACET_REVIEW_PROVIDERS }}
           GITFACET_REVIEW_MAX_SECONDS: ${{ vars.GITFACET_REVIEW_MAX_SECONDS }}
-        run: python3 -I "$REVIEW_SOURCE/review.py" start --work "$REVIEW_WORK" --prompt "$REVIEW_SOURCE/review-agent.md"
+        run: |
+          set -euo pipefail
+          # Decode the runner-retained outputs immediately before starting the trusted process.
+          # The process is fully exec'd before this step returns and pull-request tasks begin.
+          /usr/bin/printf '%s' "$TRUSTED_REVIEW_GZIP_B64" |
+            /usr/bin/base64 --decode |
+            /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review.py"
+          /usr/bin/printf '%s' "$TRUSTED_REVIEW_AGENT_GZIP_B64" |
+            /usr/bin/base64 --decode |
+            /usr/bin/gzip --decompress >"$REVIEW_SOURCE/review-agent.md"
+          chmod 755 "$REVIEW_SOURCE/review.py"
+          /usr/bin/python3 -I "$REVIEW_SOURCE/review.py" start --work "$REVIEW_WORK" --prompt "$REVIEW_SOURCE/review-agent.md"
 
       - name: Machine
         run: |
@@ -388,8 +415,9 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          REVIEW_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           REVIEW_WORK: ${{ runner.temp }}/ai-review
+          TRUSTED_REVIEW_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}
+          TRUSTED_REVIEW_AGENT_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}
           # Tasks can append to GITHUB_PATH. Keep publish on system binaries and do not reuse a
           # file that the still-running model process may execute for regex searches.
           PATH: /usr/bin:/bin
@@ -415,12 +443,25 @@ jobs:
           }
           [ -x /usr/bin/setsid ] || report_source_error "runner does not provide /usr/bin/setsid"
 
-          # Tasks from the pull request ran between start and publish. Read the trusted reviewer
-          # directly from the base Git object and pipe it to Python, so task code cannot replace
-          # the source used by the model loop or race a file that publish re-executes.
-          if ! trusted_review=$(/usr/bin/git --no-pager show "$REVIEW_BASE_SHA:scripts/ai-review/review.py"); then
-            report_source_error "could not extract the trusted reviewer from the base commit"
+          # The runner retained this compressed source from the staging step before any
+          # pull-request task ran. Decode it without consulting the task-writable checkout or Git
+          # object store, so an attacker cannot replace the implementation after staging.
+          if ! trusted_review=$(
+            /usr/bin/printf '%s' "$TRUSTED_REVIEW_GZIP_B64" |
+              /usr/bin/base64 --decode |
+              /usr/bin/gzip --decompress
+          ); then
+            report_source_error "could not decode the trusted reviewer captured before CI tasks"
           fi
+          if ! trusted_prompt=$(
+            /usr/bin/printf '%s' "$TRUSTED_REVIEW_AGENT_GZIP_B64" |
+              /usr/bin/base64 --decode |
+              /usr/bin/gzip --decompress
+          ); then
+            report_source_error "could not decode the trusted review prompt captured before CI tasks"
+          fi
+          [ -n "$trusted_review" ] || report_source_error "captured reviewer source is empty"
+          [ -n "$trusted_prompt" ] || report_source_error "captured review prompt is empty"
           printf '%s\n' "$trusted_review" | /usr/bin/setsid /usr/bin/env -i \
             PATH=/usr/bin:/bin LANG="${LANG:-C.UTF-8}" \
             GH_TOKEN="$GH_TOKEN" \

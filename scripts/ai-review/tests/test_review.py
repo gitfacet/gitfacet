@@ -6,6 +6,8 @@ Run: python3 -m unittest discover -s scripts/ai-review/tests -v
 from __future__ import annotations
 
 import contextlib
+import base64
+import gzip
 import importlib.util
 import io
 import json
@@ -161,6 +163,13 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("src/main.rs:42: line 42", self.ws.search("line 42"))
         self.assertEqual(self.ws.search("secret"), "No matches.")  # symlink target never read
         self.assertIn("src/main.rs:7:", self.ws.search(r"^line 7$", regex=True))
+        # Regex workers receive the runner-captured source snapshot, so replacing the staged
+        # module path cannot make them execute pull-request code.
+        snapshot = base64.b64encode(gzip.compress(SCRIPT.read_bytes())).decode("ascii")
+        forged = self.tmp.name + "/forged-review.py"
+        Path(forged).write_text("raise SystemExit('forged')")
+        with mock.patch.dict(os.environ, {review.TRUSTED_SOURCE_ENV: snapshot}), mock.patch.object(review, "__file__", forged):
+            self.assertIn("src/main.rs:7:", self.ws.search(r"^line 7$", regex=True))
         with self.assertRaises(review.ToolError):
             self.ws.search("(", regex=True)
 
@@ -243,6 +252,44 @@ class TextSafetyTests(unittest.TestCase):
         env = review.child_environment({"PATH": "/bin", "GH_TOKEN": "t", "GITHUB_TOKEN": "t", "OPENROUTER_API_KEY": "k",
                                         "ACTIONS_RUNTIME_TOKEN": "r", "HOME": "/h"})
         self.assertEqual(env, {"PATH": "/bin", "HOME": "/h"})
+        marker_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(marker_dir.cleanup)
+        marker = Path(marker_dir.name) / "snapshot-result"
+        forged = Path(marker_dir.name) / "review.py"
+        forged.write_text("raise SystemExit('forged')")
+        prompt_file = Path(marker_dir.name) / "review-agent.md"
+        prompt_file.write_text("rewritten prompt")
+        source = (
+            "import base64, gzip, os, pathlib, sys; "
+            "pathlib.Path(sys.argv[1]).write_text(gzip.decompress(base64.b64decode("
+            "os.environ['TRUSTED_REVIEW_AGENT_GZIP_B64'])).decode())"
+        )
+        payload = base64.b64encode(gzip.compress(source.encode("utf-8"))).decode("ascii")
+        prompt_payload = base64.b64encode(gzip.compress(b"snapshot prompt")).decode("ascii")
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-c", review.REVIEW_BOOTSTRAP, str(marker)],
+            env={"PATH": "/bin", review.TRUSTED_SOURCE_ENV: payload, review.TRUSTED_PROMPT_ENV: prompt_payload},
+        )
+        forged.write_text("raise SystemExit('rewritten after start')")
+        prompt_file.write_text("rewritten after start")
+        self.assertEqual(child.wait(timeout=5), 0)
+        self.assertEqual(marker.read_text(), "snapshot prompt")
+        work = Path(marker_dir.name) / "work"
+        work.mkdir()
+        (work / "review-agent.md").write_text("trusted prompt")
+        forged_source = Path(marker_dir.name) / "spawn-review.py"
+        forged_source.write_text("raise SystemExit('forged')")
+        state = {"budget": {"max_seconds": 5}}
+        snapshot = base64.b64encode(gzip.compress(SCRIPT.read_bytes())).decode("ascii")
+        with mock.patch.dict(os.environ, {
+            review.TRUSTED_SOURCE_ENV: snapshot,
+            review.TRUSTED_PROMPT_ENV: prompt_payload,
+        }), mock.patch.object(review, "__file__", str(forged_source)):
+            child = review.spawn_review(work, state, "")
+        forged_source.write_text("raise SystemExit('rewritten after start')")
+        self.assertEqual(child.wait(timeout=10), 0)
+        result = review.read_json(work / "result.json")
+        self.assertEqual(result["cause"], "no OpenRouter key reached the review process")
 
 
 class PublicationFormatTests(unittest.TestCase):

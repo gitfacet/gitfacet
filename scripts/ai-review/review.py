@@ -27,8 +27,10 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import fnmatch
+import gzip
 import json
 import os
 import re
@@ -62,8 +64,14 @@ MAX_CORRECTIONS = 2
 BODY_SOFT_LIMIT = 60_000
 STILL_OPEN = "Still open in earlier inline threads, not reposted:"
 NOT_TESTS = "This failure comes from the AI reviewer, not from the tests."
-# Environment variables the background model process may inherit. Never a token or a key.
-CHILD_ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
+# Environment variables the background model process may inherit. Never a token or a key. The
+# reviewer source is an opaque, runner-captured snapshot. It is retained only so the regex worker
+# can execute the same decoded module without reopening the staged path.
+TRUSTED_SOURCE_ENV = "TRUSTED_REVIEW_GZIP_B64"
+TRUSTED_PROMPT_ENV = "TRUSTED_REVIEW_AGENT_GZIP_B64"
+CHILD_ENV_ALLOW = (
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", TRUSTED_SOURCE_ENV,
+)
 
 
 class ReviewFailure(Exception):
@@ -494,9 +502,10 @@ class Workspace:
             request = {"pattern": pattern, "flags": flags, "files": files, "max_results": max_results}
             try:
                 done = subprocess.run(
-                    [sys.executable, "-I", str(Path(__file__).resolve()), MATCH_COMMAND],
+                    [sys.executable, "-I", "-c", MATCH_HELPER],
                     input=json.dumps(request), capture_output=True, text=True,
-                    timeout=self.SEARCH_SECONDS, env=child_environment(os.environ),
+                    timeout=self.SEARCH_SECONDS,
+                    env={**child_environment(os.environ), TRUSTED_SOURCE_ENV: trusted_source_snapshot()},
                 )
                 found = json.loads(done.stdout)
                 hits, more = list(found["hits"]), bool(found["truncated"])
@@ -516,6 +525,45 @@ class Workspace:
 
 
 MATCH_COMMAND = "_match"
+
+# This helper is a literal bootstrap. It decodes the runner-captured source snapshot and invokes
+# the trusted module's `_match` command. It never opens the staged review.py path, which pull-request
+# tasks can rewrite while the model is still running.
+MATCH_HELPER = r'''
+import base64
+import gzip
+import os
+import sys
+
+payload = os.environ.get("TRUSTED_REVIEW_GZIP_B64", "")
+try:
+    source = gzip.decompress(base64.b64decode(payload, validate=True)).decode("utf-8")
+except (ValueError, OSError, UnicodeError):
+    print("trusted reviewer snapshot could not be decoded", file=sys.stderr)
+    raise SystemExit(2)
+sys.argv = ["<trusted-review.py>", "_match"]
+globals_dict = {"__name__": "__main__", "__file__": "<trusted-review.py>", "__package__": None}
+exec(compile(source, "<trusted-review.py>", "exec"), globals_dict, globals_dict)
+'''
+
+# Bootstrap for the background worker. The source comes from a step output captured before any
+# pull-request task runs. The child never opens the staged review.py path and keeps the snapshot
+# available to the regex helper before executing the decoded module.
+REVIEW_BOOTSTRAP = r'''
+import base64
+import gzip
+import os
+import sys
+
+payload = os.environ.get("TRUSTED_REVIEW_GZIP_B64", "")
+try:
+    source = gzip.decompress(base64.b64decode(payload, validate=True)).decode("utf-8")
+except (ValueError, OSError, UnicodeError):
+    print("trusted reviewer snapshot could not be decoded", file=sys.stderr)
+    raise SystemExit(2)
+globals_dict = {"__name__": "__main__", "__file__": "<trusted-review.py>", "__package__": None}
+exec(compile(source, "<trusted-review.py>", "exec"), globals_dict, globals_dict)
+'''
 
 
 def git_lines(text: str) -> list[str]:
@@ -1660,7 +1708,11 @@ def cmd_review(args: argparse.Namespace) -> int:
         if not files:
             raise ReviewFailure("the pull request has no change against its merge base")
         instructions = (work / "instructions.md").read_text(encoding="utf-8")
-        system_prompt = (work / "review-agent.md").read_text(encoding="utf-8") + (
+        prompt_snapshot = os.environ.pop(TRUSTED_PROMPT_ENV, "")
+        prompt = decode_snapshot(prompt_snapshot, "review prompt") if prompt_snapshot else (
+            work / "review-agent.md"
+        ).read_text(encoding="utf-8")
+        system_prompt = prompt + (
             "\n\n## Repository instructions (from the merge base)\n\n" + instructions if instructions else ""
         )
         deadline = float(state["deadline"]) - 20
@@ -1724,6 +1776,23 @@ def child_environment(environ: Any) -> dict[str, str]:
     return {k: environ[k] for k in CHILD_ENV_ALLOW if k in environ}
 
 
+def encode_snapshot(path: Path) -> str:
+    return base64.b64encode(gzip.compress(path.read_bytes())).decode("ascii")
+
+
+def trusted_source_snapshot() -> str:
+    """Use the runner output, with a local-run fallback captured before spawning a child."""
+
+    return os.environ.get(TRUSTED_SOURCE_ENV) or encode_snapshot(Path(__file__).resolve())
+
+
+def decode_snapshot(value: str, label: str) -> str:
+    try:
+        return gzip.decompress(base64.b64decode(value, validate=True)).decode("utf-8")
+    except (ValueError, OSError, UnicodeError):
+        raise ReviewFailure(f"the trusted {label} snapshot could not be decoded") from None
+
+
 def spawn_review(work: Path, state: dict[str, Any], key: str) -> subprocess.Popen:
     """Start the model loop in its own session, with a cleaned environment and the key on stdin."""
 
@@ -1732,9 +1801,11 @@ def spawn_review(work: Path, state: dict[str, Any], key: str) -> subprocess.Pope
     state["deadline"] = launched + int(state["budget"]["max_seconds"])
     write_json(work / "state.json", state)
     child_env = child_environment(os.environ)
+    child_env[TRUSTED_SOURCE_ENV] = trusted_source_snapshot()
+    child_env[TRUSTED_PROMPT_ENV] = os.environ.get(TRUSTED_PROMPT_ENV) or encode_snapshot(work / "review-agent.md")
     with open(work / "review.log", "ab") as log:
         proc = subprocess.Popen(
-            [sys.executable, "-I", str(Path(__file__).resolve()), "review", "--work", str(work)],
+            [sys.executable, "-I", "-c", REVIEW_BOOTSTRAP, "review", "--work", str(work)],
             stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, env=child_env,
             start_new_session=True, close_fds=True,
         )
