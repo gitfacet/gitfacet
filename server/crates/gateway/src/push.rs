@@ -996,7 +996,10 @@ impl Finished {
     /// A status report is sent unchanged. An error response cannot keep its HTTP status: its
     /// fixed message becomes the `ng` reason of every ref (`! [remote rejected] main -> main
     /// (<message>)`, `git push` exits with 1, as after an HTTP error), or, if the client did
-    /// not ask for a status report, a fatal error on band 3. Never a success.
+    /// not ask for a status report, a fatal error on band 3: `git push` exits with 1 too, but
+    /// without `report-status` it still prints the branch as updated and moves its
+    /// remote-tracking ref. A real Git client always asks for `report-status` when offered, so
+    /// it never takes that path.
     fn streamed(self, outcome: &Outcome) -> (Vec<u8>, PhaseOutcome) {
         match self {
             Finished::Report { messages, status } => (
