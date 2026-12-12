@@ -3122,7 +3122,9 @@ mod tests {
 
     /// #85: a streamed push whose processing panics is counted as a failure, never as a
     /// success: `error` on `push.run`, on `push.receive` and on the request (status class
-    /// `2xx`), and the client gets "push outcome unknown". The panic is logged with fixed text.
+    /// `2xx`), and the client gets "push outcome unknown". Its log lines are checked by
+    /// `push::tests::detached_task_panic_is_logged_and_releases_its_permit` (this runtime has
+    /// several threads, so the per-thread log capture would not see them here).
     #[tokio::test(flavor = "multi_thread")]
     async fn streamed_push_panic_is_counted_as_an_error() {
         let state = private_state_dir("keepalive-panic");
