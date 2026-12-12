@@ -539,7 +539,7 @@ where
         // rather than letting a public probe flood make a healthy instance fail its host check.
         let Ok(_probe) = self.readiness.probes.try_acquire() else {
             let (last, tip, tip_read) = self.ready_state();
-            return match readiness::answer(last.as_ref(), tip, tip_read, Instant::now()) {
+            return match readiness::answer_saturated(last.as_ref(), tip, tip_read, Instant::now()) {
                 Ok(()) => ready(),
                 Err(why) => not_ready(why),
             };

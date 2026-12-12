@@ -102,6 +102,33 @@ pub fn answer(
     Ok(())
 }
 
+/// Answer a probe that cannot wait for a refresh because all public probe slots are occupied.
+///
+/// A fixed repository can reuse a recent successful tip while a refresh is in flight. A
+/// multi-tenant success has no tip to bind it to a repository, so it is usable for this fallback
+/// only for the short refresh interval.
+pub fn answer_saturated(
+    last: Option<&Probe>,
+    tip: Tip,
+    tip_read: Option<Instant>,
+    now: Instant,
+) -> Result<(), &'static str> {
+    if tip == Tip::MovedInvalid {
+        return Err("rules unavailable");
+    }
+    let Some(p) = last else {
+        return Err("not ready");
+    };
+    if p.tip.is_none() {
+        p.outcome?;
+        if now.saturating_duration_since(p.at) >= READY_TTL {
+            return Err("not ready");
+        }
+        return Ok(());
+    }
+    answer(Some(p), tip, tip_read, now)
+}
+
 /// Age of the most recent successful tip read: the refresh's, or a request's on the same tip.
 fn age(p: &Probe, tip_read: Option<Instant>, now: Instant) -> Duration {
     let last = match tip_read {
@@ -336,6 +363,47 @@ mod tests {
             READY_WAIT_UNKNOWN
         );
         assert_eq!(answer(Some(&last), Tip::Same, None, now), Err("not ready"));
+    }
+
+    #[test]
+    fn saturated_multi_tenant_probe_uses_only_a_recent_idle_success() {
+        let t0 = Instant::now();
+        let last = Probe {
+            at: t0,
+            tip: None,
+            outcome: Ok(()),
+        };
+        assert_eq!(
+            answer_saturated(Some(&last), Tip::Same, None, t0 + S(1)),
+            Ok(())
+        );
+        assert_eq!(
+            answer_saturated(Some(&last), Tip::Same, None, t0 + S(6)),
+            Err("not ready")
+        );
+    }
+
+    #[test]
+    fn saturated_multi_tenant_probe_fails_closed_for_errors() {
+        let t0 = Instant::now();
+        let failed = Probe {
+            at: t0,
+            tip: None,
+            outcome: Err("control plane unavailable"),
+        };
+        assert_eq!(
+            answer_saturated(Some(&failed), Tip::Same, None, t0 + S(1)),
+            Err("control plane unavailable")
+        );
+        let last = Probe {
+            at: t0,
+            tip: None,
+            outcome: Ok(()),
+        };
+        assert_eq!(
+            answer_saturated(Some(&last), Tip::MovedInvalid, None, t0 + S(1)),
+            Err("rules unavailable")
+        );
     }
 
     #[test]

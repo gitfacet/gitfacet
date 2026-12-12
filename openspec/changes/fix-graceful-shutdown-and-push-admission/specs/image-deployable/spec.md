@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Readiness check endpoint
-`GET /ready` SHALL answer HTTP 200 only if: josh-proxy answers locally with the three hardened settings, with `oidc`, the issuer's discovery and keys are loaded, and the upstream repository answers with the upstream token and contains `main`. Otherwise HTTP 503. The details go into the log, without secrets. With a fixed repository, these checks MAY date from the last successful one, for at most 60 s; without one (multi-tenant), each answer comes from a check made for it.
+`GET /ready` SHALL answer HTTP 200 only if: josh-proxy answers locally with the three hardened settings, with `oidc`, the issuer's discovery and keys are loaded, and the upstream repository answers with the upstream token and contains `main`. Otherwise HTTP 503. The details go into the log, without secrets. With a fixed repository, these checks MAY date from the last successful one, for at most 60 s; without one (multi-tenant), each normal answer comes from a check made for it. The saturated public-probe fallback MAY reuse a tip-less successful control-plane check only while it is younger than `READY_TTL` (5 s).
 
 #### Scenario: upstream token revoked
 - **GIVEN** the upstream token has been revoked on GitHub
@@ -26,7 +26,7 @@ The host's probes do not send credentials: `/ready` and `/healthz` are therefore
 - **GIVEN** 16 `/ready` probes in progress
 - **WHEN** another probe arrives
 - **THEN** it gets the last known status at once, without waiting for a refresh
-- **AND** if no fresh successful state exists, that status is HTTP 503 with an empty body
+- **AND** if no fresh successful state exists, that status is HTTP 503 with an empty body. In multi-tenant mode, a tip-less success is fresh for this fallback only for `READY_TTL` (5 s).
 
 ### Requirement: Readiness answered from memory
 With a fixed repository, the checks of `GET /ready` that need the network SHALL run in a single background refresh, started when the last one is older than 5 s, failed, or checked another tip than the one requests see. A probe MUST NOT wait for it more than 0.4 s when a successful tip read less than 60 s old is known, 5 s otherwise. `/ready` MUST answer 503 when the last refresh failed, when no successful tip read is less than 60 s old, or when the rules at the tip seen by requests are invalid.
@@ -44,7 +44,7 @@ With a fixed repository, the checks of `GET /ready` that need the network SHALL 
 #### Scenario: control plane stopped (multi-tenant, M12)
 - **GIVEN** the SaaS image, without a fixed repository, answering `/ready` HTTP 200
 - **WHEN** the control plane stops and `/ready` is called once
-- **THEN** the call waits for a refresh (a success is never reused without a fixed repository) and answers HTTP 503
+- **THEN** the normal call waits for a refresh (a success is never reused without a fixed repository) and answers HTTP 503
 
 ### Requirement: Readiness refresh time limit
 A background refresh of `/ready` MUST end within 30 s: past that delay it SHALL be cancelled and recorded as failed, and the next probe starts a new one.
