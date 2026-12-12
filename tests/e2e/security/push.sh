@@ -143,3 +143,42 @@ sc_T_PUSH_08() {
   if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/ready")" = 200 ]; then ok; else ko "/ready during rate limit"; fi
   sec_stop rate
 }
+# Pre-flight requests (`Content-Length: 4`, `0000` body) only check access and never take a push
+# permit (#81): while a member (alice) holds stalled pre-flight requests, another member's push
+# passes. The held requests must have been admitted (no answer yet), not refused at once.
+sc_T_PUSH_09() {
+  local port pid answered
+  sec_gateway preflight GITACL_MAX_CONCURRENT_PUSHES=1 || { ko "preflight gateway"; return; }
+  port="$(cat "$WORK/port-preflight")"
+  local url="http://127.0.0.1:$port/private/depot.git"
+  rm -f "$WORK/preflight-answered"
+  # Three pre-flight requests of alice whose 4-byte body never arrives (held 25 s, under the
+  # 30 s idle limit). After 1.5 s, records how many already got an answer (expected: none).
+  python3 - "$port" "$WORK/preflight-answered" <<'PY' &
+import base64, select, socket, sys, time
+auth = base64.b64encode(b"alice:alice").decode()
+socks = []
+for _ in range(3):
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+    s.sendall((
+        "POST /private/depot.git/git-receive-pack HTTP/1.1\r\nHost: x\r\n"
+        f"Authorization: Basic {auth}\r\n"
+        "Content-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\n\r\n"
+    ).encode())
+    socks.append(s)
+time.sleep(1.5)
+ready, _, _ = select.select(socks, [], [], 0)
+with open(sys.argv[2], "w") as f:
+    f.write(str(len(ready)))
+time.sleep(23.5)
+PY
+  pid=$!
+  sleep 2
+  answered="$(cat "$WORK/preflight-answered" 2>/dev/null || echo missing)"
+  if [ "$answered" = 0 ]; then ok; else ko "pre-flight requests answered before their body: $answered"; fi
+  clone bob b "$url"
+  put b dev/preflight.md "x"; commit b "preflight"; push bob b
+  expect_rc0 "bob push while alice holds stalled pre-flight requests"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  sec_stop preflight
+}

@@ -88,8 +88,8 @@ of no-op call together (see [Overhead](#overhead)).
 ### Spans
 
 One root span per request, `gateway.request` (kind server), and one child span per phase that
-ran. `/ready` is only counted (no span, no duration). `/healthz` is a separate route outside the
-concurrency limit and outside telemetry: it is neither traced nor counted.
+ran. `/ready` is only counted (no span, no duration); like `/healthz`, it is outside the
+concurrency limit. `/healthz` is also outside telemetry: it is neither traced nor counted.
 
 Root span attributes:
 

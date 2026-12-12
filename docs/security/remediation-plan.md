@@ -424,6 +424,7 @@ The test data set of the core suite uses today `jeton-de-service-amont`: `start_
 | T-PUSH-06 | After an accepted push, a refused push and a push cut during sending (`curl --max-time 1` on a big body): list `<state_dir>/pushes/` | Empty in all three cases (after 2 s); permissions `0700` on `pushes/` | Red expected for the cut if leftovers remain (SEC-05) |
 | T-PUSH-07 | Kill the gateway (`kill -9`) during a push, leave a folder in `pushes/`, restart | `pushes/` empty after startup | Red expected (SEC-05) |
 | T-PUSH-08 | 20 valid pushes of `bob` in 30 s | The first ones pass, the following ones receive the "trop de pushs" (too many pushes) refusal; the other identities still push; `/ready` stays 200 | Red expected (SEC-15) |
+| T-PUSH-09 | `GITACL_MAX_CONCURRENT_PUSHES=1`; `alice` (a member) holds three Git pre-flight requests (`Content-Length: 4`, body never sent) for 25 s; meanwhile `bob` pushes | The held requests get no answer (admitted, waiting for their body) and `bob`'s push succeeds: a pre-flight request takes no push permit (#81) | Safeguard |
 
 #### JWT block — forged tokens (`oidc` gateway, fake issuer)
 

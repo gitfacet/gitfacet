@@ -50,8 +50,14 @@ To run `dist/release/` on your own Railway service instead, `dist/release/railwa
 Fine-tuning (rarely needed): `GITACL_BRANCH` (rules branch, default `main`),
 `JOSH_INTERNAL_PORT` (local josh port, default 18000, must differ from `PORT`),
 `RUST_LOG` (log level, default `info`), limits `GITACL_MAX_PUSH_BYTES`,
-`GITACL_MAX_CONCURRENT_PUSHES`, `GITACL_PUSHES_PER_MINUTE`, `GITACL_GIT_TIMEOUT_SECS`.
-Full list in `server/README.md`.
+`GITACL_MAX_CONCURRENT_PUSHES`, `GITACL_PUSHES_PER_MINUTE`, `GITACL_GIT_TIMEOUT_SECS`,
+`GITACL_DRAIN_SECS`. Full list in `server/README.md`.
+
+Stopping and redeploying: on SIGTERM the gateway stops accepting connections, lets the requests
+in flight finish for at most `GITACL_DRAIN_SECS` (default 30 s), exits, and only then is
+josh-proxy stopped. Railway's delay before a forced stop (`drainingSeconds` in `railway.toml`,
+"Draining seconds" in the service settings) must be at least `GITACL_DRAIN_SECS` plus a few
+seconds: the template sets 40. With Docker, use `docker stop -t 40` or `stop_grace_period: 40s`.
 
 Disk: josh-proxy's cache (`/tmp/josh-data`) and gateway state (`/tmp/git-acl`) are ephemeral;
 they rebuild at startup. If you mount a Railway volume to keep the cache, it must be writable

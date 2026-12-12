@@ -13,6 +13,11 @@ use crate::limits::LimitsConfig;
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 104_857_600;
 /// Default maximum push size: 256 MiB (SEC-04).
 pub const DEFAULT_MAX_PUSH_BYTES: u64 = 268_435_456;
+/// Default maximum drain on shutdown: 30 s.
+pub const DEFAULT_DRAIN_SECS: u64 = 30;
+/// The all-in-one image gives the gateway 40 seconds before a forced kill. The entrypoint keeps
+/// up to 5 seconds for stopping josh-proxy after the gateway drains, so leave a further margin.
+pub const MAX_DRAIN_SECS: u64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -29,6 +34,10 @@ pub struct GatewayConfig {
     pub max_push_bytes: u64,
     /// Resource limits (concurrent pushes, connections, timeouts, rate limit).
     pub limits: LimitsConfig,
+    /// `GITACL_DRAIN_SECS` (default 30): on SIGTERM or SIGINT, the gateway stops accepting
+    /// connections and lets requests in flight finish for at most this long, then exits.
+    /// The host's delay before a forced stop must be at least as long.
+    pub drain_secs: u64,
 }
 
 impl GatewayConfig {
@@ -64,6 +73,15 @@ impl GatewayConfig {
             max_file_bytes: bytes("GITACL_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES)?,
             max_push_bytes: bytes("GITACL_MAX_PUSH_BYTES", DEFAULT_MAX_PUSH_BYTES)?,
             limits: LimitsConfig::from_lookup(var)?,
+            drain_secs: match var("GITACL_DRAIN_SECS") {
+                None => DEFAULT_DRAIN_SECS,
+                Some(v) => match v.trim().parse::<u64>() {
+                    Ok(n) if (1..=MAX_DRAIN_SECS).contains(&n) => n,
+                    _ => bail!(
+                        "invalid GITACL_DRAIN_SECS: {v:?} (1 to {MAX_DRAIN_SECS} seconds expected)"
+                    ),
+                },
+            },
         })
     }
 
@@ -132,6 +150,15 @@ mod tests {
         assert!(cfg(&[("GITACL_MAX_FILE_BYTES", "-1")]).is_err());
         assert!(cfg(&[("GITACL_MAX_PUSH_BYTES", "0")]).is_err());
         assert!(cfg(&[("GITACL_PUSHES_PER_MINUTE", "0")]).is_err());
+    }
+
+    #[test]
+    fn drain_duration() {
+        assert_eq!(cfg(&[]).unwrap().drain_secs, DEFAULT_DRAIN_SECS);
+        assert_eq!(cfg(&[("GITACL_DRAIN_SECS", "30")]).unwrap().drain_secs, 30);
+        for bad in ["0", "-1", "x", "31", "3600"] {
+            assert!(cfg(&[("GITACL_DRAIN_SECS", bad)]).is_err(), "{bad}");
+        }
     }
 
     #[test]
