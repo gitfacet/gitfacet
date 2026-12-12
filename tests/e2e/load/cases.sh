@@ -282,7 +282,14 @@ ld_F1() {
   timed "$r" gx "$me" -C "$(D f1)" push origin HEAD:main
   measure faults_applied "$(m upstream faults)"
   [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "fault not applied"; return; }
+  # The relay applies the write before dropping its answer: without the commit upstream the
+  # scenario proves nothing.
+  up_has_token "$tok" || { fail_reason setup "commit not written upstream: fault not reproduced"; return; }
   push_outcome_invariant "$r" "$tok"
+  # The upstream tip is readable after the write: the push must be accepted, not "unknown".
+  [ "$(res_rc "$r")" = 0 ] \
+    || fail_reason not-accepted "commit written and tip readable but the push was not accepted" \
+      "$(grep -E 'git-acl|rejected|error|fatal' "$r.out")"
   if gw_logs | grep "ALERT: write accepted by josh" >/dev/null; then note "gateway logged the ALERT line"; fi
 }
 # F2: SIGTERM to the container while the upstream holds its answer to an applied write.
@@ -301,6 +308,7 @@ ld_F2() {
   sleep 1
   docker kill -s TERM "$GW_CONT" >/dev/null
   wait "$pid"
+  up_has_token "$tok" || { fail_reason setup "commit not written upstream: fault not reproduced"; return; }
   push_outcome_invariant "$r" "$tok"
 }
 
