@@ -317,12 +317,16 @@ assert 'git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md"' in stage_
 assert stage_step.get("if") == "github.event_name == 'pull_request'"
 assert start_step.get("run") == 'python3 -I "$REVIEW_SOURCE/review.py" start --prompt "$REVIEW_SOURCE/review-agent.md"', start_step.get("run")
 assert start_step.get("if") == "github.event_name == 'pull_request'", start_step.get("if")
-assert publish_step.get("run") == 'python3 -I "$REVIEW_SOURCE/review.py" publish', "ai-review: publish is the last step"
-assert set((publish_step.get("env") or {})) == {"GH_TOKEN", "REVIEW_SOURCE"}, publish_step.get("env")
+publish_run = str(publish_step.get("run") or "")
+assert 'git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py"' in publish_run
+assert 'git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md"' in publish_run
+assert 'python3 -I "$REVIEW_SOURCE/review.py" publish' in publish_run
+assert set((publish_step.get("env") or {})) == {"GH_TOKEN", "REVIEW_BASE_SHA", "REVIEW_SOURCE"}, publish_step.get("env")
 publish_if = " ".join(str(publish_step.get("if") or "").split())
 assert "!cancelled()" in publish_if and "github.event_name == 'pull_request'" in publish_if, publish_if
 assert stage_step.get("env", {}).get("REVIEW_BASE_SHA") == "${{ github.event.pull_request.base.sha }}"
 assert "REVIEW_SOURCE" in (start_step.get("env") or {})
+assert publish_step.get("env", {}).get("REVIEW_BASE_SHA") == "${{ github.event.pull_request.base.sha }}"
 
 # Behaviour of the detection scripts is checked below on a scratch repository.
 out = pathlib.Path(os.environ["WF_SCRIPTS"])

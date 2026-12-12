@@ -1571,6 +1571,10 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
                         "message": f"this head was already reviewed: {previous.get('html_url')}. Re-run the job to review it again."}
         repo_dir = Path(args.repo_dir)
         work.mkdir(parents=True, exist_ok=True)
+        # A local prepare/review/publish sequence may reuse --work for another head. Remove the
+        # complete materialized tree before writing the new head, otherwise deleted files remain
+        # visible to the read-only model tools.
+        shutil.rmtree(work / "head", ignore_errors=True)
         merge_base = _git(repo_dir, "merge-base", base, head).decode().strip()
         if not SHA_RE.match(merge_base):
             raise ReviewFailure("cannot compute the merge base")
@@ -1754,9 +1758,6 @@ def cmd_start(args: argparse.Namespace) -> int:
         work.mkdir(parents=True, exist_ok=True)
         for stale in ("result.json", "state.json", "review.log"):
             (work / stale).unlink(missing_ok=True)
-        # A local --dry-run may reuse --work for another head. Remove the complete materialized
-        # tree first, otherwise files deleted by the new head remain visible to model tools.
-        shutil.rmtree(work / "head", ignore_errors=True)
         state = prepare(args, has_key=bool(key))
         if state["status"] == "ready":
             try:
