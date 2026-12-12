@@ -2,7 +2,7 @@
 # smoke-deployed.sh <url> [<expected issuer>] [<expected client>]
 # Secret-free check of a deployed gateway. Retries up to SMOKE_TIMEOUT seconds
 # (default 600: DNS and TLS certificate provisioning can take time):
-#   1. GET /healthz and /ready: 200;
+#   1. GET /, /healthz and /ready: 200, with the gateway landing response at /;
 #   2. /.well-known/oauth-protected-resource: valid JSON mentioning expected issuer and client;
 #   3. anonymous git ls-remote: auth refusal (401), never any content;
 #   4. valid certificate for the requested hostname (curl without -k).
@@ -23,6 +23,8 @@ curl_opts=(-sS --max-time 20 --proto '=https,http')
 
 attempt() {
   local code body
+  body=$(curl "${curl_opts[@]}" -f "$url/") || { echo "  /: connection or certificate failure"; return 1; }
+  grep -Fxq 'GitFacet Git gateway' <<<"$body" || { echo "  /: unexpected gateway landing response"; return 1; }
   for p in /healthz /ready; do
     code=$(curl "${curl_opts[@]}" -o /dev/null -w '%{http_code}' "$url$p") || { echo "  $p: connection or certificate failure"; return 1; }
     [[ $code == 200 ]] || { echo "  $p: HTTP $code"; return 1; }

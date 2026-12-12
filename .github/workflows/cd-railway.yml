@@ -224,6 +224,12 @@ jobs:
           tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color -var "gateway_image=$GW"
           echo "::notice::Demo deployed from dist/release: $GW"
 
+      - name: Smoke-test the demo gateway
+        env:
+          SMOKE_TIMEOUT: "300"
+          SMOKE_EXPECTED_ISSUER: ${{ vars.DEMO_OIDC_ISSUER }}
+        run: bash tests/e2e/smoke-deployed.sh https://demo.gitfacet.com
+
       # Marker read by cd-dist: the release with this source commit passed cd-e2e-live and reached
       # Railway. Only written after a successful deployment started by the chain (workflow_run):
       # cd-dist publishes dist/release to main before cd-e2e-live runs, so a manual redeploy of

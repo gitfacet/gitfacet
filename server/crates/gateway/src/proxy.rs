@@ -42,6 +42,10 @@ const MAX_URI_LEN: usize = 8 * 1024;
 
 /// 404 response for an invalid path or unknown route (before authentication).
 pub const NOT_FOUND: &str = "git-acl: not found";
+/// Public response for the gateway origin. It deliberately contains no repository or identity
+/// information. Git clients use the repository URL below this origin, while a browser or a
+/// mistaken bare-origin clone gets a useful answer instead of an opaque route error.
+pub const LANDING: &str = "GitFacet Git gateway";
 /// 404 response for an unknown or unauthorized repository, identical in all cases.
 pub const UNKNOWN_REPO: &str = "git-acl: repository not found or access denied";
 /// 503 response when the tenant resolver is unreachable.
@@ -239,6 +243,9 @@ where
         if path == "/healthz" {
             // Liveness (process responds); readiness to serve is `/ready`.
             return text(StatusCode::OK, "ok");
+        }
+        if path == "/" && req.method() == Method::GET {
+            return text(StatusCode::OK, LANDING);
         }
         if path == PROTECTED_RESOURCE_PATH && req.method() == Method::GET {
             return self.protected_resource();
@@ -1621,7 +1628,6 @@ mod tests {
             "/private/%64epot.git/info/refs?service=git-upload-pack",
             "/private/depot.git/info/refs",
             "/private/depot.git/HEAD",
-            "/",
         ] {
             for authz in [None, Some(basic("claire"))] {
                 let (st, body) = call(&app, get(uri, authz.as_deref())).await;
@@ -1634,12 +1640,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_origin_is_a_public_landing_response() {
+        let (app, seen) = gateway(false).await;
+        let (st, body) = call(&app, get("/", None)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, format!("{LANDING}\n").as_bytes());
+        assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn every_response_is_private() {
         let (app, _) = gateway(false).await;
         check(&app).await.unwrap();
         for req in [
             get("/ready", None),
             get("/healthz", None),
+            get("/", None),
             get("/nope", None),
             get("/private/depot.git/info/refs?service=git-upload-pack", None),
             get(
