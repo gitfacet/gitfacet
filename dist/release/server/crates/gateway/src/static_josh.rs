@@ -27,7 +27,13 @@ pub struct StaticJosh {
     dir: Option<PathBuf>,
     hardening: Arc<AtomicU8>,
     maintenance: Arc<PackMaintenance>,
+    /// Last pack count of the internal repo and when it was taken (see [`PACK_COUNT_TTL`]).
+    packs_seen: std::sync::Mutex<Option<(std::time::Instant, usize)>>,
 }
+
+/// How long `/ready` reuses the pack count of josh's internal repo: `/ready` is public and
+/// outside the request limit, so a flood of probes reads the directory at most once per second.
+pub const PACK_COUNT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl StaticJosh {
     pub fn from_env(maintenance: Arc<PackMaintenance>) -> Result<Self> {
@@ -68,6 +74,21 @@ impl StaticJosh {
             dir,
             hardening: Arc::new(AtomicU8::new(gitacl_core::JOSH_UNKNOWN)),
             maintenance,
+            packs_seen: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Pack count of the internal repo at `now`, read again only when the last count is older
+    /// than [`PACK_COUNT_TTL`].
+    fn packs_at(&self, dir: &std::path::Path, now: std::time::Instant) -> usize {
+        let mut seen = self.packs_seen.lock().unwrap();
+        match *seen {
+            Some((at, n)) if now.saturating_duration_since(at) < PACK_COUNT_TTL => n,
+            _ => {
+                let n = pack_count(dir);
+                *seen = Some((now, n));
+                n
+            }
         }
     }
 
@@ -115,7 +136,7 @@ impl JoshRuntime for StaticJosh {
         }
         match &self.dir {
             Some(dir) => {
-                let packs = pack_count(dir);
+                let packs = self.packs_at(dir, std::time::Instant::now());
                 if packs >= self.maintenance.config().hard_packs {
                     tracing::warn!(packs, "josh internal repo too fragmented");
                     return false;
@@ -210,7 +231,28 @@ mod tests {
         for i in 0..MaintenanceConfig::default().hard_packs {
             std::fs::write(packs.join(format!("pack-{i}.pack")), b"").unwrap();
         }
+        // Counted again once the last count is older than PACK_COUNT_TTL.
+        let later = std::time::Instant::now() + PACK_COUNT_TTL;
+        assert_eq!(
+            j.packs_at(&dir, later),
+            MaintenanceConfig::default().hard_packs
+        );
         assert!(!j.is_ready().await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_count_is_reused_for_one_second() {
+        let dir = std::env::temp_dir().join(format!("git-acl-sj-ttl-{}", std::process::id()));
+        let packs = dir.join("overlay/objects/pack");
+        std::fs::create_dir_all(&packs).unwrap();
+        let j = StaticJosh::new("http://j".into(), Some(dir.clone()), m());
+        let t0 = std::time::Instant::now();
+        assert_eq!(j.packs_at(&dir, t0), 0);
+        std::fs::write(packs.join("pack-a.pack"), b"").unwrap();
+        // Within the delay: the directory is not read again.
+        assert_eq!(j.packs_at(&dir, t0 + PACK_COUNT_TTL / 2), 0);
+        assert_eq!(j.packs_at(&dir, t0 + PACK_COUNT_TTL), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,7 @@
 
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,9 @@ use gitacl_core::{
     TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };
 
-use crate::limits::{Limits, READY_TTL};
+use crate::limits::Limits;
 use crate::pktline::{self, PktError, UploadRequest};
+use crate::readiness::{self, Probe, Readiness, Tip};
 use crate::telemetry::{self, of_response, of_result, Phase, PhaseOutcome, RepoIds};
 use crate::Gateway;
 
@@ -29,7 +30,7 @@ use crate::Gateway;
 /// commit's rules.
 pub const ANNOUNCE_RETENTION: Duration = Duration::from_secs(300);
 const ANNOUNCES_KEPT: usize = 4096;
-/// Repositories whose last seen tip is remembered (`/ready` cache invalidation).
+/// Repositories whose last seen tip is remembered (`/ready`).
 const HEADS_KEPT: usize = 1024;
 /// Maximum uncompressed size of an upload-pack request (`want` and `have` list).
 const MAX_REQUEST_BODY: usize = 32 << 20;
@@ -46,6 +47,9 @@ pub const NOT_FOUND: &str = "git-acl: not found";
 pub const UNKNOWN_REPO: &str = "git-acl: repository not found or access denied";
 /// 503 response when the tenant resolver is unreachable.
 pub const TENANTS_UNAVAILABLE: &str = "git-acl: service unavailable";
+/// Refusal of an identity absent from `.org/users.yaml` (or whose name belongs to someone else).
+pub const ACCESS_DENIED: &str =
+    "git-acl: access denied: account not authorized for this repository";
 
 /// CLI discovery (RFC 9728): OIDC issuer and OAuth client for `gfct auth login`.
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
@@ -58,10 +62,13 @@ pub struct App<T, I, P, J> {
     pub gw: Gateway<T, I, P, J>,
     /// `(repo, identity, advertised SHA under refs/heads/<branch>)` → `(commit H, timestamp)`.
     announced: Mutex<Bounded<AnnounceKey, (String, Instant)>>,
-    /// Resource limits (concurrent pushes, rate limit, `/ready` cache).
+    /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
-    /// Last tip seen by a request, per repository: invalidates the `/ready` cache.
-    last_head: Mutex<Bounded<RepoKey, String>>,
+    /// Last tip successfully read, per repository, and when: identity names (`person`) and
+    /// `/ready`.
+    pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
+    /// `/ready` state: last background refresh (`readiness` module).
+    readiness: Readiness,
 }
 
 /// Client headers forwarded to Josh. Neither `Authorization`, `Git-Protocol` (josh is always
@@ -193,10 +200,10 @@ where
 
 impl<T, I, P, J> App<T, I, P, J>
 where
-    T: TenantResolver,
-    I: IdentityProvider,
-    P: PolicyStore,
-    J: JoshRuntime,
+    T: TenantResolver + 'static,
+    I: IdentityProvider + 'static,
+    P: PolicyStore + 'static,
+    J: JoshRuntime + 'static,
 {
     pub fn new(gw: Gateway<T, I, P, J>) -> Self {
         App {
@@ -204,6 +211,7 @@ where
             gw,
             announced: Mutex::new(Bounded::new(ANNOUNCES_KEPT)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
+            readiness: Readiness::default(),
         }
     }
 
@@ -225,7 +233,7 @@ where
     }
 
     /// Full request pipeline.
-    pub async fn handle(&self, req: Request<Body>) -> Response<Body> {
+    pub async fn handle(self: &Arc<Self>, req: Request<Body>) -> Response<Body> {
         let path = req.uri().path().to_string();
         let query = req.uri().query().map(str::to_string);
         if path.len() + query.as_deref().map_or(0, str::len) > MAX_URI_LEN {
@@ -332,8 +340,21 @@ where
             }
         };
 
-        // 4. Josh lease, hardening.
-        let op = if route == Route::ReceivePack {
+        // Push admission (#81): directory from memory, rate limit and push permit, before
+        // josh-proxy and any read.
+        let admission = if matches!(route, Route::ReceivePack | Route::ReceiveAdvertise) {
+            let post = route == Route::ReceivePack;
+            match self.admit_push(&resolution.tenant, &identity, req.headers(), post) {
+                Ok(p) => p,
+                Err(r) => return r,
+            }
+        } else {
+            None
+        };
+
+        // 4. Josh lease, hardening. Git's pre-flight request (admitted without a permit) writes
+        // nothing: a read lease, since the name lookup below may still read the rules.
+        let op = if route == Route::ReceivePack && admission.is_some() {
             JoshOp::Write
         } else {
             JoshOp::Read
@@ -396,7 +417,7 @@ where
             Route::ReceivePack => {
                 telemetry::timed(
                     Phase::PushReceive,
-                    self.receive(&session, &user, req),
+                    self.receive(&session, &user, req, admission),
                     of_response,
                 )
                 .await
@@ -415,13 +436,21 @@ where
     ) -> Result<String, Response<Body>> {
         let known = self.last_head.lock().unwrap().get(&s.cache_key());
         let head = match known {
-            Some(h) => h,
+            Some((h, _)) => h,
             None => self.current_head(s).await?,
         };
         let acl = match self.gw.policy.rules_at(s, &head).await {
             Ok(a) => a,
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
+        Self::name_in(&acl, identity)
+    }
+
+    /// Name of `identity` in already loaded rules (`.org/users.yaml`), or the 403 refusal.
+    pub(crate) fn name_in(
+        acl: &acl::Acl,
+        identity: &AuthenticatedIdentity,
+    ) -> Result<String, Response<Body>> {
         let claimed = acl::Claimed {
             issuer: identity.issuer.as_deref(),
             subject: &identity.external_subject,
@@ -437,17 +466,11 @@ where
             Ok(p) => Ok(p.name().to_string()),
             Err(acl::DirectoryError::Unlisted) => {
                 tracing::warn!(user = %identity.person, %sub, path = acl::USERS_PATH, "access denied: account absent from directory");
-                Err(text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: access denied: account not authorized for this repository",
-                ))
+                Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
             Err(acl::DirectoryError::NameTaken(name)) => {
                 tracing::warn!(user = %name, %sub, path = acl::USERS_PATH, "access denied: name already bound to another user");
-                Err(text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: access denied: account not authorized for this repository",
-                ))
+                Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
         }
     }
@@ -486,37 +509,140 @@ where
         )
     }
 
-    /// Readiness: identity ready, josh ready, tenants reachable; with a fixed repo
-    /// (single-tenant), hardening verified and tip rules readable. A success is cached for
-    /// `READY_TTL` while the tip seen by requests does not change; a failure is never cached.
-    /// Single concurrent probe (SEC-15).
-    async fn ready(&self) -> Response<Body> {
-        let not_ready = |why: &str| text(StatusCode::SERVICE_UNAVAILABLE, why);
+    /// Readiness: josh ready (checked locally on every probe), identity ready, tenants
+    /// reachable; with a fixed repo (single-tenant), hardening verified, tip read recently and
+    /// rules at that tip valid. Answered from memory (`readiness` module): the network checks
+    /// run in a single background refresh, which a probe waits for at most
+    /// `READY_WAIT` (recent success known) or `READY_WAIT_UNKNOWN` (SEC-15, #81).
+    pub(crate) async fn ready(self: &Arc<Self>) -> Response<Body> {
+        let not_ready = |why: &str| {
+            // The reason is useful to operators, but the public probe body must not disclose
+            // which dependency is unavailable. Keep the response status-only and log a fixed
+            // reason class instead.
+            tracing::warn!(reason = why, "/ready: service unavailable");
+            no_store(
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let ready = || {
+            no_store(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        // Bound concurrent probes. If all slots are occupied, answer from the last known state
+        // rather than letting a public probe flood make a healthy instance fail its host check.
+        let Ok(_probe) = self.readiness.probes.try_acquire() else {
+            let (last, tip, tip_read) = self.ready_state();
+            return match readiness::answer_saturated(last.as_ref(), tip, tip_read, Instant::now()) {
+                Ok(()) => ready(),
+                Err(why) => not_ready(why),
+            };
+        };
         if !self.gw.josh.is_ready().await {
             return not_ready("not ready");
         }
-        let mut cache = self.limits.ready.lock().await;
-        if let Some((at, key, head)) = cache.as_ref() {
-            let seen = self.last_head.lock().unwrap().get(key);
-            if at.elapsed() < READY_TTL && seen.as_deref().is_none_or(|s| s == head) {
-                return text(StatusCode::OK, "ok");
-            }
+        let now = Instant::now();
+        let (last, tip, tip_read) = self.ready_state();
+        let previous_refresh_at = last.as_ref().map(|p| p.at);
+        let plan = readiness::plan(last.as_ref(), tip, tip_read, now);
+        // Registered before the refresh starts, so that its end cannot be missed.
+        let done = self.readiness.done.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        if plan.refresh && self.readiness.try_start() {
+            let app = self.clone();
+            tokio::spawn(async move {
+                let probing = app.clone();
+                // Own task and time limit: neither a panic nor a hung network call can leave
+                // the refresh marked running.
+                app.readiness
+                    .refresh(
+                        async move { probing.probe_readiness().await },
+                        readiness::READY_REFRESH_TIMEOUT,
+                    )
+                    .await;
+            });
         }
-        *cache = None;
+        let outcome = match plan.now {
+            Some(o) => o,
+            None => {
+                let wait = readiness::wait_for(last.as_ref(), tip, tip_read, now);
+                let _ = tokio::time::timeout(wait, done).await;
+                let (last, tip, tip_read) = self.ready_state();
+                // A successful multi-tenant refresh has no repository tip to cache. It is
+                // valid for this probe because it completed during the wait, but it must not
+                // be accepted by `answer` on a later saturated probe. The refresh timestamp
+                // distinguishes that fresh result from the previous tip-less success.
+                let fresh_tipless_success = last.as_ref().is_some_and(|p| {
+                    p.tip.is_none()
+                        && p.outcome.is_ok()
+                        && previous_refresh_at.is_none_or(|at| p.at > at)
+                });
+                if fresh_tipless_success {
+                    Ok(())
+                } else {
+                    readiness::answer(last.as_ref(), tip, tip_read, Instant::now())
+                }
+            }
+        };
+        match outcome {
+            Ok(()) => ready(),
+            Err(why) => not_ready(why),
+        }
+    }
+
+    /// Last refresh, tip seen by requests compared to it, and when requests last read that tip.
+    /// Memory only: never reads josh nor waits on the rules loading lock.
+    fn ready_state(&self) -> (Option<Probe>, Tip, Option<Instant>) {
+        let last = self.readiness.last();
+        let Some((key, head)) = last.as_ref().and_then(|p| p.tip.clone()) else {
+            return (last, Tip::Same, None);
+        };
+        let seen = self.last_head.lock().unwrap().get(&key);
+        match seen {
+            None => (last, Tip::Same, None),
+            Some((h, at)) if h == head => (last, Tip::Same, Some(at)),
+            Some((h, at)) => match self.gw.policy.cached_rules(&key, &h) {
+                Some(Ok(_)) => (last, Tip::MovedValid, Some(at)),
+                Some(Err(_)) => (last, Tip::MovedInvalid, None),
+                None => (last, Tip::MovedUnknown, None),
+            },
+        }
+    }
+
+    /// Background refresh of `/ready`: the checks that need the network.
+    async fn probe_readiness(&self) -> Probe {
+        let failed = |why: &'static str| Probe {
+            at: Instant::now(),
+            tip: None,
+            outcome: Err(why),
+        };
         if !self.gw.identity.is_ready().await {
-            return not_ready("identity provider unavailable");
+            return failed("identity provider unavailable");
         }
         let resolution = match self.gw.tenants.probe().await {
             Ok(Some(r)) => r,
-            Ok(None) => return text(StatusCode::OK, "ok"),
-            Err(e) => {
-                tracing::warn!("/ready: tenants unavailable: {e:?}");
-                return not_ready("tenants unavailable");
+            Ok(None) => {
+                return Probe {
+                    at: Instant::now(),
+                    tip: None,
+                    outcome: Ok(()),
+                }
+            }
+            Err(_e) => {
+                tracing::warn!("/ready: tenants unavailable");
+                return failed("tenants unavailable");
             }
         };
         let lease = match self.gw.josh.lease(&resolution.tenant, JoshOp::Read).await {
             Ok(l) => l,
-            Err(_) => return not_ready("not ready"),
+            Err(_) => return failed("not ready"),
         };
         let session = RepoSession {
             tenant: resolution.tenant,
@@ -524,17 +650,20 @@ where
             josh: lease,
         };
         if session.josh.hardening.load(Ordering::SeqCst) != JOSH_HARDENED {
-            return not_ready("not ready");
+            return failed("not ready");
         }
         let head = match self.current_head(&session).await {
             Ok(h) => h,
-            Err(_) => return not_ready("rules unavailable"),
+            Err(_) => return failed("rules unavailable"),
         };
-        if self.gw.policy.rules_at(&session, &head).await.is_ok() {
-            *cache = Some((Instant::now(), session.cache_key(), head));
-            text(StatusCode::OK, "ok")
-        } else {
-            not_ready("rules unavailable")
+        let outcome = match self.gw.policy.rules_at(&session, &head).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err("rules unavailable"),
+        };
+        Probe {
+            at: Instant::now(),
+            tip: Some((session.cache_key(), head)),
+            outcome,
         }
     }
 
@@ -651,6 +780,15 @@ where
         self.gw.tenants.upstream_denied(&s.tenant).await;
     }
 
+    /// Tip last read for `s`'s repository (by any request), without reading it again.
+    pub(crate) fn known_head(&self, s: &RepoSession) -> Option<String> {
+        self.last_head
+            .lock()
+            .unwrap()
+            .get(&s.cache_key())
+            .map(|(h, _)| h)
+    }
+
     pub(crate) async fn current_head(&self, s: &RepoSession) -> Result<String, Response<Body>> {
         let head = telemetry::timed(Phase::Head, self.gw.policy.head(s), |r| {
             if r.is_ok() {
@@ -665,7 +803,7 @@ where
                 self.last_head
                     .lock()
                     .unwrap()
-                    .insert(s.cache_key(), head.clone());
+                    .insert(s.cache_key(), (head.clone(), Instant::now()));
                 Ok(head)
             }
             Err(e) => {
@@ -1086,6 +1224,7 @@ mod tests {
 
     struct Src {
         head: Mutex<String>,
+        head_reads: AtomicUsize,
     }
     fn rules(rh: &str) -> Vec<(String, String)> {
         vec![
@@ -1106,6 +1245,7 @@ mod tests {
     }
     impl PolicyStore for Src {
         async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
+            self.head_reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.head.lock().unwrap().clone())
         }
         async fn rules_files(
@@ -1342,6 +1482,7 @@ mod tests {
             max_file_bytes: crate::DEFAULT_MAX_FILE_BYTES,
             max_push_bytes: crate::DEFAULT_MAX_PUSH_BYTES,
             limits: Default::default(),
+            drain_secs: crate::config::DEFAULT_DRAIN_SECS,
         }
     }
 
@@ -1369,6 +1510,7 @@ mod tests {
             identity: who,
             policy: AclStore::with_source(Src {
                 head: Mutex::new(H1.into()),
+                head_reads: AtomicUsize::new(0),
             }),
             josh: StaticJosh::new(
                 josh,
@@ -1805,10 +1947,373 @@ mod tests {
             upload_req(&app, "etienne", HBAD, false).await.0,
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(ready().await, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, body) = call(&app, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.is_empty());
         set_head(&app, H2);
         assert_eq!(ready().await, StatusCode::OK);
         assert_eq!(info_refs(&app, "etienne").await.0, StatusCode::OK);
+    }
+
+    /// Gateway whose pushes can reach the body read: private state directory, given limits.
+    async fn push_gateway(limits: crate::LimitsConfig, tag: &str) -> Arc<TestApp> {
+        let mut cfg = test_cfg();
+        cfg.state_dir =
+            std::env::temp_dir().join(format!("git-acl-admission-{tag}-{}", std::process::id()));
+        cfg.limits = limits;
+        cfg.prepare_state_dir().unwrap();
+        let (app, _, _) =
+            gateway_cfg(false, Who::default(), cfg, crate::Telemetry::disabled()).await;
+        check(&app).await.unwrap();
+        // The identity's name is resolved at the tip: the tip is known from now on.
+        assert_eq!(info_refs(&app, "claire").await.0, StatusCode::OK);
+        app
+    }
+
+    /// `POST git-receive-pack` with a flush-only body (Git's pre-flight request when
+    /// `declared` is set, as Git does).
+    fn push_req(user: &str, declared: bool) -> Request<Body> {
+        push_req_as(&basic(user), declared)
+    }
+
+    fn push_req_as(authorization: &str, declared: bool) -> Request<Body> {
+        let mut r = Request::post("/private/depot.git/git-receive-pack")
+            .header("authorization", authorization)
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-request",
+            );
+        if declared {
+            r = r.header(header::CONTENT_LENGTH, "4");
+        }
+        r.body(Body::from("0000")).unwrap()
+    }
+
+    /// A parsed push command with an empty pack, used by admission tests that must reach the
+    /// post-body rate-limit accounting step.
+    fn push_command_req(user: &str) -> Request<Body> {
+        let mut body = Vec::new();
+        push_data(
+            &mut body,
+            format!("{H1} {H2} refs/heads/main\0report-status\n").as_bytes(),
+        );
+        push_flush(&mut body);
+        Request::post("/private/depot.git/git-receive-pack")
+            .header("authorization", basic(user))
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-request",
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn head_reads(app: &TestApp) -> usize {
+        app.gw.policy.source().head_reads.load(Ordering::SeqCst)
+    }
+
+    /// Git's pre-flight request creates no working directory and starts no git process: with
+    /// the push directory replaced by a file, it is still answered, byte for byte as before, while a
+    /// push request (which needs that directory for `git init`) fails.
+    #[tokio::test]
+    async fn preflight_creates_no_work_directory() {
+        let app = push_gateway(crate::LimitsConfig::default(), "preflight-nowork").await;
+        let pushes = app.gw.cfg.state_dir.join("pushes");
+        // Same answer as the pre-flight sent without a declared length (taken through the
+        // working directory, with a permit), recorded first.
+        let full = |r: Response<Body>| async move {
+            let (parts, body) = r.into_parts();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap().to_vec();
+            (parts.status, format!("{:?}", parts.headers), body)
+        };
+        let reference = full(respond(&app, push_req("claire", false)).await).await;
+        assert_eq!(reference.0, StatusCode::OK);
+        std::fs::remove_dir_all(&pushes).unwrap();
+        std::fs::write(&pushes, b"").unwrap();
+        let preflight = full(respond(&app, push_req("claire", true)).await).await;
+        assert_eq!(preflight, reference);
+        assert!(pushes.is_file());
+        // Control: a push request does need the directory, and fails without it.
+        assert_eq!(
+            call(&app, push_req("claire", false)).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn extra_push_is_refused_before_any_read() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                pushes_per_minute: 1,
+                ..Default::default()
+            },
+            "permit",
+        )
+        .await;
+        let held = app.limits.try_push().unwrap();
+        let reads = head_reads(&app);
+        let r = respond(&app, push_req("claire", false)).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "15");
+        // Refused without reading the tip (nor the rules: same tip, already in memory).
+        assert_eq!(head_reads(&app), reads);
+        drop(held);
+        // The saturated attempt did not consume the one-minute quota. The next request can
+        // therefore reach the body path instead of being turned into a 429.
+        let r = respond(&app, push_req("claire", false)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(head_reads(&app), reads);
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_push_does_not_consume_rate_limit() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                pushes_per_minute: 1,
+                ..Default::default()
+            },
+            "rate-malformed",
+        )
+        .await;
+        let malformed = Request::post("/private/depot.git/git-receive-pack")
+            .header("authorization", basic("claire"))
+            .header(header::CONTENT_ENCODING, "br")
+            .body(Body::from("not-a-push"))
+            .unwrap();
+        assert_eq!(call(&app, malformed).await.0, StatusCode::BAD_REQUEST);
+        // The malformed body was rejected before command validation and must not burn the one
+        // allowed push. The next validly framed request reaches processing instead of 429.
+        assert_ne!(
+            call(&app, push_command_req("claire")).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    /// Request body that never ends (a client that stalls).
+    struct Stalled;
+    impl futures_core::Stream for Stalled {
+        type Item = Result<axum::body::Bytes, std::io::Error>;
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_is_outside_the_connection_limit() {
+        use tower::ServiceExt;
+        let mut cfg = test_cfg();
+        cfg.limits.max_connections = 1;
+        let (app, _, _) =
+            gateway_cfg(false, Who::default(), cfg, crate::Telemetry::disabled()).await;
+        check(&app).await.unwrap();
+        let router = crate::router(app.clone());
+        // The only in-flight slot is held by a fetch whose body never arrives.
+        let stalled = Request::post("/private/depot.git/git-upload-pack")
+            .header("authorization", basic("claire"))
+            .body(Body::from_stream(Stalled))
+            .unwrap();
+        let held = tokio::spawn(router.clone().oneshot(stalled));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let read = get(
+            "/private/depot.git/info/refs?service=git-upload-pack",
+            Some(&basic("claire")),
+        );
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(300), router.clone().oneshot(read));
+        assert!(blocked.await.is_err(), "the slot should be taken");
+        for path in ["/ready", "/healthz"] {
+            let r = tokio::time::timeout(
+                Duration::from_secs(2),
+                router.clone().oneshot(get(path, None)),
+            )
+            .await
+            .expect(path)
+            .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+        }
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_identity_never_takes_a_push_slot() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                pushes_per_minute: 2,
+                ..Default::default()
+            },
+            "unknown",
+        )
+        .await;
+        let reads = head_reads(&app);
+        // Absent from `.org/users.yaml` (rules in memory): same 403 as for a read, refused
+        // before the limit and the permit, without any read.
+        for declared in [true, false, true, false] {
+            let zoe = basic_with("zoe", "oidc:user_z:zoe@gmail.com");
+            let (status, body) = call(&app, push_req_as(&zoe, declared)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(String::from_utf8_lossy(&body).trim_end(), ACCESS_DENIED);
+            assert_eq!(app.limits.available_pushes(), 1);
+        }
+        // Refused by the directory, not by the permit: 403 even while the permit is taken.
+        let held = app.limits.try_push().unwrap();
+        let zoe = basic_with("zoe", "oidc:user_z:zoe@gmail.com");
+        assert_eq!(
+            call(&app, push_req_as(&zoe, false)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        drop(held);
+        assert_eq!(head_reads(&app), reads);
+        // Members are unaffected: claire's limit and the permit are intact.
+        for _ in 0..2 {
+            assert_eq!(
+                call(&app, push_req("claire", false)).await.0,
+                StatusCode::OK
+            );
+        }
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn preflight_takes_no_push_slot() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                ..Default::default()
+            },
+            "preflight",
+        )
+        .await;
+        let held = app.limits.try_push().unwrap();
+        // Git's pre-flight request only checks access: answered while the permit is taken.
+        assert_eq!(call(&app, push_req("claire", true)).await.0, StatusCode::OK);
+        assert_eq!(app.limits.available_pushes(), 0);
+        // Declaring 4 bytes cannot carry a push: a longer body or another content is refused.
+        for body in ["0000000000", "0006a\n"] {
+            let r = Request::post("/private/depot.git/git-receive-pack")
+                .header("authorization", basic("claire"))
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(call(&app, r).await.0, StatusCode::BAD_REQUEST, "{body:?}");
+        }
+        // A push request still needs the permit.
+        assert_eq!(
+            call(&app, push_req("claire", false)).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_is_checked_before_the_permit() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                pushes_per_minute: 1,
+                ..Default::default()
+            },
+            "rate",
+        )
+        .await;
+        const ADV: &str = "/private/depot.git/info/refs?service=git-receive-pack";
+        let advertise = |user: &str| get(ADV, Some(&basic(user)));
+        // Advertisements and pre-flight requests are not counted.
+        for _ in 0..3 {
+            assert_ne!(
+                call(&app, advertise("claire")).await.0,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+            assert_eq!(call(&app, push_req("claire", true)).await.0, StatusCode::OK);
+        }
+        assert_ne!(
+            call(&app, push_command_req("claire")).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Limit reached: refused at once, the permit stays free for others.
+        for _ in 0..2 {
+            let r = respond(&app, push_command_req("claire")).await;
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+            let wait: u64 = r.headers()[header::RETRY_AFTER]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((1..=60).contains(&wait), "{wait}");
+        }
+        // Same refusal line as before admission moved. Git prints the body of a refused
+        // advertisement (first request of the next push), not that of a refused POST.
+        for req in [push_command_req("claire"), advertise("claire")] {
+            let (status, body) = call(&app, req).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains(": rate-limit: "), "{body}");
+        }
+        assert!(app.limits.try_push().is_some());
+        // Per identity: etienne is not limited by claire's pushes.
+        assert_ne!(
+            call(&app, push_command_req("etienne")).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn ready_answers_from_memory_while_josh_is_slow() {
+        let (app, _) = gateway(false).await;
+        check(&app).await.unwrap();
+        let ready = || async { call(&app, get("/ready", None)).await.0 };
+        assert_eq!(ready().await, StatusCode::OK);
+        // The last success is recent: answered without a new tip read.
+        let reads = head_reads(&app);
+        for _ in 0..20 {
+            assert_eq!(ready().await, StatusCode::OK);
+        }
+        assert_eq!(head_reads(&app), reads);
+    }
+
+    /// At most READY_MAX_PROBES probes wait for a refresh. Further probes use the last known
+    /// state, so a public flood cannot make a healthy instance fail its host check.
+    #[tokio::test]
+    async fn ready_probes_are_bounded() {
+        let (app, _) = gateway(false).await;
+        check(&app).await.unwrap();
+        assert_eq!(call(&app, get("/ready", None)).await.0, StatusCode::OK);
+        let held = app
+            .readiness
+            .probes
+            .try_acquire_many(readiness::READY_MAX_PROBES as u32)
+            .unwrap();
+        let started = Instant::now();
+        let (status, body) = call(&app, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(held);
+
+        // Without a cached success, saturation still fails fast and remains status-only.
+        let (cold, _) = gateway(false).await;
+        let cold_held = cold
+            .readiness
+            .probes
+            .try_acquire_many(readiness::READY_MAX_PROBES as u32)
+            .unwrap();
+        let (status, body) = call(&cold, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.is_empty());
+        drop(cold_held);
+        let (status, body) = call(&app, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
     }
 
     #[tokio::test]
@@ -2010,7 +2515,7 @@ mod tests {
     async fn telemetry_canary_never_leaves_the_process() {
         let logs = TelemetryLogs::default();
         let _log_guard =
-            tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+            crate::telemetry::capture_logs(tracing_subscriber::layer::SubscriberExt::with(
                 tracing_subscriber::Registry::default(),
                 logs.clone(),
             ));
@@ -2153,6 +2658,11 @@ mod tests {
             assert!(spans_txt.contains(expected), "span output lacks {expected}");
         }
         assert!(metrics_txt.contains("gitfacet.gateway.requests"));
+        // `/ready`, outside the concurrency limit, is still counted.
+        assert!(
+            metrics_txt.contains("\"probe\""),
+            "/ready not counted: {metrics_txt}"
+        );
         for (what, txt) in [
             ("spans", &spans_txt),
             ("metrics", &metrics_txt),
