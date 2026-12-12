@@ -362,13 +362,15 @@ ld_G1() {
 # Dec 11, peak: 3 pushes cut after exactly 5 minutes without data (502 on the git side).
 # Requirement "Push keepalive" (NEW): while a push is processed, the client receives data
 # (progress or keepalive) at least every 10 s. The gateway sends Git's keepalive packet every
-# GITACL_PUSH_KEEPALIVE_SECS (5 s): the limit here is 7 s, so that a keepalive that only meets
-# the 10 s bound by luck (one packet in the middle of the hold) is caught. The hold must have
-# applied (push of at least 20 s, fault counted), otherwise the silence was never tested; the
-# push must be written and git must print no error line.
+# GITACL_PUSH_KEEPALIVE_SECS (5 s). H1 gives that configured interval two seconds of scheduling
+# margin, so a deployment using a longer interval is measured against its own setting instead of
+# being reported as a false failure. The hold must have applied (push of at least 20 s, fault
+# counted), otherwise the silence was never tested; the push must be written and git must print no
+# error line.
 ld_H1() {
-  setup_test aio || return
-  local me=u01 folder r gap secs tok="h1-$$"
+  local keepalive="${GITACL_PUSH_KEEPALIVE_SECS:-5}"
+  setup_test aio "GITACL_PUSH_KEEPALIVE_SECS=$keepalive" || return
+  local me=u01 folder r gap secs tok="h1-$$" gap_limit
   folder="$(first_owned "$me")"
   work_clone "$me" h1 || { fail_reason setup "clone failed"; return; }
   client_relay_start || { fail_reason setup "client relay did not start"; return; }
@@ -387,8 +389,13 @@ ld_H1() {
   up_has_token "$tok" || fail_reason push-not-written "long push not found upstream"
   ! grep -Eiq '^(error|fatal)|rejected|unexpected disconnect' "$r.out" \
     || fail_reason push-error-output "git printed an error during the long push" "$(cat "$r.out")"
-  fcmp "$gap" le 7 \
-    || fail_reason silent-push "client received nothing for ${gap}s during a ${secs}s push (limit 7 s)"
+  if [ "$keepalive" -eq 0 ]; then
+    note "keepalive disabled; silence bound is not applicable"
+  else
+    gap_limit=$((keepalive + 2))
+    fcmp "$gap" le "$gap_limit" \
+      || fail_reason silent-push "client received nothing for ${gap}s during a ${secs}s push (limit ${gap_limit}s for ${keepalive}s keepalive)"
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------

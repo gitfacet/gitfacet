@@ -972,7 +972,14 @@ impl Finished {
     fn response(self, outcome: &Outcome) -> Response<Body> {
         match self {
             Finished::Report { messages, status } => {
-                telemetry::carry().set_outcome(Self::report_outcome(status));
+                // A whole response keeps the outcome derived from its HTTP status. A Git
+                // refusal is still an HTTP 200 response, so only the unknown-write marker
+                // needs to override the request outcome before the body is finished. Refusals
+                // are mapped to `refused` on `push.run`; the request itself remains `ok` as it
+                // did before keepalive support.
+                if matches!(status, Err(UNKNOWN_REASON)) {
+                    telemetry::carry().set_outcome(PhaseOutcome::Error);
+                }
                 outcome.reply(&messages, status)
             }
             Finished::Http { parts, body } => Response::from_parts(parts, Body::from(body)),
@@ -2585,6 +2592,50 @@ mod tests {
         assert_eq!(accepted, PhaseOutcome::Ok);
         assert_eq!(refused, PhaseOutcome::Refused);
         assert_eq!(unknown, PhaseOutcome::Error);
+    }
+
+    /// A fast Git refusal keeps the whole HTTP 200 response and therefore keeps the request
+    /// outcome derived from that status. An unknown write outcome still overrides it to `error`.
+    #[tokio::test]
+    async fn whole_git_refusal_keeps_http_request_outcome() {
+        let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let telemetry = crate::Telemetry::with_exporters(spans.clone(), metrics);
+        for status in [Ok(()), Err(NG_REASON), Err(UNKNOWN_REASON)] {
+            let trace = telemetry
+                .start(crate::telemetry::Operation::ReceivePack)
+                .expect("test telemetry is enabled");
+            let response = trace
+                .run(async move {
+                    Finished::Report {
+                        messages: Vec::new(),
+                        status,
+                    }
+                    .response(&main_outcome(true))
+                })
+                .await;
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+        }
+        telemetry.flush();
+        let outcome = |s: &opentelemetry_sdk::trace::SpanData| {
+            s.attributes
+                .iter()
+                .find(|a| a.key.as_str() == "outcome")
+                .map(|a| a.value.to_string())
+        };
+        let got: Vec<_> = spans
+            .get_finished_spans()
+            .unwrap()
+            .iter()
+            .filter(|s| s.name == "gateway.request")
+            .map(outcome)
+            .collect();
+        assert_eq!(
+            got,
+            vec![Some("ok".into()), Some("ok".into()), Some("error".into())]
+        );
     }
 
     /// The keepalive packet is the one Git sends: an empty packet on band 1.
