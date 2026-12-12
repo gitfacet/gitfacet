@@ -100,7 +100,7 @@ pub enum Operation {
     ReceiveAdvertise,
     /// `POST …/git-receive-pack` (the push itself).
     ReceivePack,
-    /// `/ready` (`/healthz` is a separate route that never reaches telemetry).
+    /// `/` and `/ready` (`/healthz` is a separate route that never reaches telemetry).
     Probe,
     /// OAuth protected-resource discovery document.
     Discovery,
@@ -113,10 +113,13 @@ impl Operation {
     /// Classifies a request from its method and URI, reading nothing else. The URI is only
     /// matched against the gateway's routes; no part of it is kept.
     pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Operation {
-        match path {
-            "/ready" | "/healthz" => return Operation::Probe,
-            PROTECTED_RESOURCE_PATH => return Operation::Discovery,
-            _ => {}
+        if matches!(path, "/ready" | "/healthz")
+            || (path == "/" && matches!(method, &Method::GET | &Method::HEAD))
+        {
+            return Operation::Probe;
+        }
+        if path == PROTECTED_RESOURCE_PATH {
+            return Operation::Discovery;
         }
         match parse_git_path(path).map(|(_, suffix)| route(method, suffix, query)) {
             Some(Route::Advertise) => Operation::Advertise,
@@ -1506,6 +1509,9 @@ mod tests {
         );
         assert_eq!(c(&get, "/ready", None), Operation::Probe);
         assert_eq!(c(&get, "/healthz", None), Operation::Probe);
+        assert_eq!(c(&get, "/", None), Operation::Probe);
+        assert_eq!(c(&Method::HEAD, "/", None), Operation::Probe);
+        assert_eq!(c(&post, "/", None), Operation::NotFound);
         assert_eq!(c(&get, PROTECTED_RESOURCE_PATH, None), Operation::Discovery);
         assert_eq!(c(&get, "/x", None), Operation::NotFound);
         assert_eq!(

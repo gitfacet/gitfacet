@@ -43,6 +43,10 @@ const MAX_URI_LEN: usize = 8 * 1024;
 
 /// 404 response for an invalid path or unknown route (before authentication).
 pub const NOT_FOUND: &str = "git-acl: not found";
+/// Public response for the gateway origin. It deliberately contains no repository or identity
+/// information. Git clients use the repository URL below this origin, while a browser or a
+/// mistaken request to the bare origin gets a useful answer instead of an opaque route error.
+pub const LANDING: &str = "GitFacet Git gateway";
 /// 404 response for an unknown or unauthorized repository, identical in all cases.
 pub const UNKNOWN_REPO: &str = "git-acl: repository not found or access denied";
 /// 503 response when the tenant resolver is unreachable.
@@ -133,11 +137,13 @@ pub(crate) fn no_store(mut r: Response<Body>) -> Response<Body> {
 }
 
 pub(crate) fn text(status: StatusCode, msg: &str) -> Response<Body> {
+    let body = format!("{msg}\n");
     no_store(
         Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::from(format!("{msg}\n")))
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(Body::from(body))
             .unwrap(),
     )
 }
@@ -247,6 +253,9 @@ where
         if path == "/healthz" {
             // Liveness (process responds); readiness to serve is `/ready`.
             return text(StatusCode::OK, "ok");
+        }
+        if path == "/" && matches!(req.method(), &Method::GET | &Method::HEAD) {
+            return text(StatusCode::OK, LANDING);
         }
         if path == PROTECTED_RESOURCE_PATH && req.method() == Method::GET {
             return self.protected_resource();
@@ -1763,7 +1772,6 @@ mod tests {
             "/private/%64epot.git/info/refs?service=git-upload-pack",
             "/private/depot.git/info/refs",
             "/private/depot.git/HEAD",
-            "/",
         ] {
             for authz in [None, Some(basic("claire"))] {
                 let (st, body) = call(&app, get(uri, authz.as_deref())).await;
@@ -1776,12 +1784,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_origin_is_a_public_landing_response() {
+        let (app, seen) = gateway(false).await;
+        let (st, body) = call(&app, get("/", None)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, format!("{LANDING}\n").as_bytes());
+        let (st, body) = call(&app, Request::head("/").body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::OK);
+        // `handle` is below HTTP framing. Hyper suppresses this body on the wire for HEAD while
+        // retaining the GET representation's Content-Length.
+        assert_eq!(body, format!("{LANDING}\n").as_bytes());
+        assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Exercise the real HTTP framing too. `handle` returns the representation body for both
+        // methods, while hyper must suppress the HEAD bytes and retain GET's Content-Length.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = crate::router(app);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().build().unwrap();
+        let get = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(get.status(), reqwest::StatusCode::OK);
+        let get_length = get.headers().get("content-length").cloned();
+        let expected_length = (LANDING.len() + 1).to_string();
+        assert_eq!(
+            get_length.as_ref().and_then(|v| v.to_str().ok()),
+            Some(expected_length.as_str())
+        );
+        assert_eq!(
+            get.bytes().await.unwrap().as_ref(),
+            format!("{LANDING}\n").as_bytes()
+        );
+        let head = client.head(format!("{base}/")).send().await.unwrap();
+        assert_eq!(head.status(), reqwest::StatusCode::OK);
+        assert_eq!(head.headers().get("content-length"), get_length.as_ref());
+        assert!(head.bytes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn every_response_is_private() {
         let (app, _) = gateway(false).await;
         check(&app).await.unwrap();
         for req in [
             get("/ready", None),
             get("/healthz", None),
+            get("/", None),
             get("/nope", None),
             get("/private/depot.git/info/refs?service=git-upload-pack", None),
             get(
