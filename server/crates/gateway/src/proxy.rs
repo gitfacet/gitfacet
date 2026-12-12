@@ -245,11 +245,7 @@ where
             return text(StatusCode::OK, "ok");
         }
         if path == "/" && matches!(req.method(), &Method::GET | &Method::HEAD) {
-            let mut response = text(StatusCode::OK, LANDING);
-            if req.method() == Method::HEAD {
-                *response.body_mut() = Body::empty();
-            }
-            return response;
+            return text(StatusCode::OK, LANDING);
         }
         if path == PROTECTED_RESOURCE_PATH && req.method() == Method::GET {
             return self.protected_resource();
@@ -1651,7 +1647,9 @@ mod tests {
         assert_eq!(body, format!("{LANDING}\n").as_bytes());
         let (st, body) = call(&app, Request::head("/").body(Body::empty()).unwrap()).await;
         assert_eq!(st, StatusCode::OK);
-        assert!(body.is_empty());
+        // `handle` is below HTTP framing. Hyper suppresses this body on the wire for HEAD while
+        // retaining the GET representation's Content-Length.
+        assert_eq!(body, format!("{LANDING}\n").as_bytes());
         assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
         assert!(seen.lock().unwrap().is_empty());
     }

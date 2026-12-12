@@ -131,11 +131,34 @@ jobs:
           else
             echo "::warning::dist/release on main is missing DIST_SHA256SUMS (published before batch A)"
           fi
-          landing_route=false
-          if grep -Fq 'pub const LANDING: &str = "GitFacet Git gateway";' \
-              "$src/server/crates/gateway/src/proxy.rs"; then
-            landing_route=true
+          manifest="$src/DIST_MANIFEST.txt"
+          if [ ! -f "$manifest" ]; then
+            echo "::error::dist-release manifest is missing: $manifest"
+            exit 1
           fi
+          landing_route=$(sed -n 's/^landing_route=//p' "$manifest" | head -n 1)
+          case "$landing_route" in
+            true) ;;
+            false)
+              if [ "$EVENT" = workflow_run ]; then
+                echo "::error::fresh cd-e2e-live artifact predates the GET/HEAD landing route"
+                exit 1
+              fi
+              echo "::notice::manual deployment uses a release predating the landing route"
+              ;;
+            '')
+              if [ "$EVENT" = workflow_run ]; then
+                echo "::error::fresh cd-e2e-live artifact has no landing_route capability"
+                exit 1
+              fi
+              landing_route=false
+              echo "::notice::manual deployment uses a legacy manifest without landing_route"
+              ;;
+            *)
+              echo "::error::invalid landing_route capability in $manifest"
+              exit 1
+              ;;
+          esac
           {
             echo "dir=$src"
             echo "source_commit=$(sed -n 's/^source_commit=//p' "$src/DIST_MANIFEST.txt" | head -n 1)"

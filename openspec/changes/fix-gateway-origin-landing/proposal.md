@@ -21,6 +21,8 @@ body handling.
   chained `workflow_run` path enables the landing assertion because it deploys the freshly tested
   release, while `workflow_dispatch` explicitly allows the legacy 404 until `dist/release` is
   regenerated.
+- Record the landing capability in the checksummed distributable manifest so the deploy gate uses
+  release metadata instead of a second source-code guess.
 - Document the public route and its security boundary in the image specification, server README,
   observability guide, and security exposure table.
 

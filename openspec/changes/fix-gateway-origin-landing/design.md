@@ -7,19 +7,20 @@ constant, repository-neutral response without authentication or module calls. Al
 including Git requests with no repository component, keep the existing route and authentication
 behavior. Telemetry classifies the two landing methods as `probe`.
 
-The handler explicitly removes the body for `HEAD` while preserving the landing status and headers.
-The handler test verifies that suppression, while the deployed smoke check verifies the wire-level
-status with `curl -I`.
+The handler returns the same representation for `GET` and `HEAD`. Hyper suppresses the body for
+`HEAD` during HTTP framing while retaining the `GET` representation's `Content-Length`. The handler
+test covers the shared response, while the deployed smoke check verifies the wire-level status with
+`curl -I`.
 
 ## Deployment compatibility
 
 `cd-railway` receives either a newly generated `dist-release` artifact through `workflow_run` or
-the snapshot already on `main` through `workflow_dispatch`. The build step verifies the artifact
-contents and exports `landing_route=true` only when the gateway source contains the landing
-implementation. The smoke script takes that output as `SMOKE_EXPECT_LANDING`, disabled by default
-for existing callers. A stale chained artifact and a manual redeploy therefore still validate
-readiness, discovery, authentication and TLS without claiming that an older image contains the
-landing route.
+the snapshot already on `main` through `workflow_dispatch`. `dist/assemble.sh` records the
+capability in the checksummed `DIST_MANIFEST.txt`, and the build step exports `landing_route` from
+that manifest. A chained artifact without the route fails explicitly, so it cannot silently skip the
+assertion. Manual redeploys emit an explicit notice and keep `landing_route=false` for an older
+snapshot. The smoke script takes that output as `SMOKE_EXPECT_LANDING`, disabled by default for
+existing callers, while readiness, discovery, authentication and TLS remain checked.
 
 ## Documentation
 
