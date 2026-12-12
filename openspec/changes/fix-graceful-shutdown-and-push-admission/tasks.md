@@ -2,7 +2,7 @@
 
 ## 1. Shutdown (#84)
 
-- [x] 1.1 `GITACL_DRAIN_SECS` (default 30, 1 to 3600) in `GatewayConfig`, with unit tests
+- [x] 1.1 `GITACL_DRAIN_SECS` (default 30, 1 to 30) in `GatewayConfig`, with unit tests and a bound matching the image's host grace period
 - [x] 1.2 Bounded drain in `serve` (`drain_bounded`), with unit tests (drain completes, drain bounded, server error returned)
 - [x] 1.3 `dist/entrypoint.sh`: TERM to the gateway, wait for its exit, then TERM to josh-proxy (KILL 5 s later); exit with the gateway's code, a child's own exit code kept when it exits alone
 - [x] 1.4 Host delay: `drainingSeconds = 40` (Railway template), `stop_grace_period: 40s` (compose), documentation in `server/README.md` and `dist/railway/README.md`

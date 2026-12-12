@@ -342,7 +342,7 @@ where
 
         // Push admission (#81): directory from memory, rate limit and push permit, before
         // josh-proxy and any read.
-        let permit = if matches!(route, Route::ReceivePack | Route::ReceiveAdvertise) {
+        let admission = if matches!(route, Route::ReceivePack | Route::ReceiveAdvertise) {
             let post = route == Route::ReceivePack;
             match self.admit_push(&resolution.tenant, &identity, req.headers(), post) {
                 Ok(p) => p,
@@ -354,7 +354,7 @@ where
 
         // 4. Josh lease, hardening. Git's pre-flight request (admitted without a permit) writes
         // nothing: a read lease, since the name lookup below may still read the rules.
-        let op = if route == Route::ReceivePack && permit.is_some() {
+        let op = if route == Route::ReceivePack && admission.is_some() {
             JoshOp::Write
         } else {
             JoshOp::Read
@@ -417,7 +417,7 @@ where
             Route::ReceivePack => {
                 telemetry::timed(
                     Phase::PushReceive,
-                    self.receive(&session, &user, req, permit),
+                    self.receive(&session, &user, req, admission),
                     of_response,
                 )
                 .await
@@ -1949,6 +1949,25 @@ mod tests {
         r.body(Body::from("0000")).unwrap()
     }
 
+    /// A parsed push command with an empty pack, used by admission tests that must reach the
+    /// post-body rate-limit accounting step.
+    fn push_command_req(user: &str) -> Request<Body> {
+        let mut body = Vec::new();
+        push_data(
+            &mut body,
+            format!("{H1} {H2} refs/heads/main\0report-status\n").as_bytes(),
+        );
+        push_flush(&mut body);
+        Request::post("/private/depot.git/git-receive-pack")
+            .header("authorization", basic(user))
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-request",
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }
+
     fn head_reads(app: &TestApp) -> usize {
         app.gw.policy.source().head_reads.load(Ordering::SeqCst)
     }
@@ -1987,6 +2006,7 @@ mod tests {
         let app = push_gateway(
             crate::LimitsConfig {
                 max_concurrent_pushes: 1,
+                pushes_per_minute: 1,
                 ..Default::default()
             },
             "permit",
@@ -2000,9 +2020,37 @@ mod tests {
         // Refused without reading the tip (nor the rules: same tip, already in memory).
         assert_eq!(head_reads(&app), reads);
         drop(held);
+        // The saturated attempt did not consume the one-minute quota. The next request can
+        // therefore reach the body path instead of being turned into a 429.
         let r = respond(&app, push_req("claire", false)).await;
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(head_reads(&app), reads);
+        let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
+    }
+
+    #[tokio::test]
+    async fn malformed_push_does_not_consume_rate_limit() {
+        let app = push_gateway(
+            crate::LimitsConfig {
+                max_concurrent_pushes: 1,
+                pushes_per_minute: 1,
+                ..Default::default()
+            },
+            "rate-malformed",
+        )
+        .await;
+        let malformed = Request::post("/private/depot.git/git-receive-pack")
+            .header("authorization", basic("claire"))
+            .header(header::CONTENT_ENCODING, "br")
+            .body(Body::from("not-a-push"))
+            .unwrap();
+        assert_eq!(call(&app, malformed).await.0, StatusCode::BAD_REQUEST);
+        // The malformed body was rejected before command validation and must not burn the one
+        // allowed push. The next validly framed request reaches processing instead of 429.
+        assert_ne!(
+            call(&app, push_command_req("claire")).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
         let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
     }
 
@@ -2147,13 +2195,13 @@ mod tests {
             );
             assert_eq!(call(&app, push_req("claire", true)).await.0, StatusCode::OK);
         }
-        assert_eq!(
-            call(&app, push_req("claire", false)).await.0,
-            StatusCode::OK
+        assert_ne!(
+            call(&app, push_command_req("claire")).await.0,
+            StatusCode::TOO_MANY_REQUESTS
         );
         // Limit reached: refused at once, the permit stays free for others.
-        for declared in [false, true] {
-            let r = respond(&app, push_req("claire", declared)).await;
+        for _ in 0..2 {
+            let r = respond(&app, push_command_req("claire")).await;
             assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
             let wait: u64 = r.headers()[header::RETRY_AFTER]
                 .to_str()
@@ -2164,7 +2212,7 @@ mod tests {
         }
         // Same refusal line as before admission moved. Git prints the body of a refused
         // advertisement (first request of the next push), not that of a refused POST.
-        for req in [push_req("claire", false), advertise("claire")] {
+        for req in [push_command_req("claire"), advertise("claire")] {
             let (status, body) = call(&app, req).await;
             assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
             let body = String::from_utf8_lossy(&body);
@@ -2172,9 +2220,9 @@ mod tests {
         }
         assert!(app.limits.try_push().is_some());
         // Per identity: etienne is not limited by claire's pushes.
-        assert_eq!(
-            call(&app, push_req("etienne", false)).await.0,
-            StatusCode::OK
+        assert_ne!(
+            call(&app, push_command_req("etienne")).await.0,
+            StatusCode::TOO_MANY_REQUESTS
         );
         let _ = std::fs::remove_dir_all(&app.gw.cfg.state_dir);
     }

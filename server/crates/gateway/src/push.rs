@@ -107,10 +107,11 @@ where
     ///    before any limit or permit. If they are not in memory, nothing is loaded here: the
     ///    request continues and [`App::person`] checks it after the josh lease, as before.
     /// 2. Rate limit per workspace and identity (SEC-10, SEC-15), keyed by the authenticated
-    ///    subject: `429` with `Retry-After` and the `rate-limit` refusal line. Only a push
-    ///    request is counted; the advertisement (`GET info/refs`, first request of every push,
-    ///    whose error body git prints) and Git's `0000` pre-flight request (declared length 4)
-    ///    are checked, not counted.
+    ///    subject: `429` with `Retry-After` and the `rate-limit` refusal line. A push request is
+    ///    checked here, but counted only after its body and commands have been accepted; the
+    ///    advertisement (`GET info/refs`, first request of every push, whose error body git
+    ///    prints) and Git's `0000` pre-flight request (declared length 4) are checked, not
+    ///    counted. A saturated push permit therefore never burns the identity's quota.
     /// 3. Push permit (`GITACL_MAX_CONCURRENT_PUSHES`), for a push request only, never for the
     ///    advertisement nor the pre-flight request (which only checks access, and whose body
     ///    `receive` then caps at 4 bytes): `503` with `Retry-After: 15`. It is held until the
@@ -121,7 +122,7 @@ where
         identity: &AuthenticatedIdentity,
         headers: &HeaderMap,
         post: bool,
-    ) -> Result<Option<OwnedSemaphorePermit>, Response<Body>> {
+    ) -> Result<Option<(OwnedSemaphorePermit, String)>, Response<Body>> {
         let repo = tenant.cache_key();
         let known = self.last_head.lock().unwrap().get(&repo);
         if let Some((head, _)) = known {
@@ -140,14 +141,8 @@ where
             identity.issuer.as_deref().unwrap_or(""),
             identity.external_subject
         );
-        let rate = if post && !preflight {
-            self.limits.allow_push(&key)
-        } else {
-            self.limits.check_push(&key)
-        };
-        if let Err(wait) = rate {
+        if let Err(wait) = self.limits.check_push(&key) {
             tracing::info!(user = %identity.person, "push refused: rate limit");
-            // Same refusal line as when the limit was checked after the body read.
             let branch_ref = format!("refs/heads/{}", tenant.branch);
             return Err(retry_later(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -166,7 +161,7 @@ where
                 PUSH_RETRY_AFTER_SECS,
             )
         })?;
-        Ok(Some(permit))
+        Ok(Some((permit, key)))
     }
 
     /// `POST git-receive-pack`, admitted by [`App::admit_push`]: with a permit (`permit`), or
@@ -177,8 +172,11 @@ where
         s: &RepoSession,
         user: &str,
         req: Request<Body>,
-        permit: Option<OwnedSemaphorePermit>,
+        admission: Option<(OwnedSemaphorePermit, String)>,
     ) -> Response<Body> {
+        let (permit, rate_key) = admission
+            .map(|(permit, key)| (Some(permit), Some(key)))
+            .unwrap_or((None, None));
         let preflight_only = permit.is_none();
         let app = self;
         let branch_ref = format!("refs/heads/{}", s.tenant.branch);
@@ -347,6 +345,17 @@ where
         if request.commands.len() != 1 {
             // Two commands targeting the same ref.
             return outcome.respond(&[Refusal::new(branch_ref, Code::Branch)]);
+        }
+        // Count only a push whose body and command have passed the cheap checks above. The
+        // admission check was deliberately non-recording, so a saturated permit or malformed
+        // body cannot consume the identity's minute quota. A concurrent push may win the race
+        // between the check and this recording step, in which case this push is refused before
+        // any upstream write and the permit is released with the response.
+        if let Some(key) = rate_key {
+            if let Err(_wait) = app.limits.allow_push(&key) {
+                tracing::info!(%user, "push refused: rate limit");
+                return outcome.respond(&[Refusal::with(branch_ref, Code::RateLimit, TOO_MANY)]);
+            }
         }
         let pushed = telemetry::timed(
             Phase::PushRun,

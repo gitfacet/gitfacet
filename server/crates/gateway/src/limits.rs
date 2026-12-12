@@ -178,6 +178,23 @@ mod tests {
     }
 
     #[test]
+    fn checking_without_recording_preserves_the_quota() {
+        let l = Limits::new(LimitsConfig {
+            max_concurrent_pushes: 1,
+            pushes_per_minute: 1,
+            ..Default::default()
+        });
+        let held = l.try_push().unwrap();
+        assert!(l.check_push("tenant\0subject").is_ok());
+        assert!(l.try_push().is_none());
+        drop(held);
+        // Admission may reject a saturated permit after the non-recording check. The later
+        // body/command stage must still be able to record the first real push.
+        assert!(l.allow_push("tenant\0subject").is_ok());
+        assert!(l.check_push("tenant\0subject").is_err());
+    }
+
+    #[test]
     fn rate_is_per_key_and_sliding() {
         let l = Limits::new(LimitsConfig {
             pushes_per_minute: 2,

@@ -54,7 +54,7 @@ A background refresh of `/ready` MUST end within 30 s: past that delay it SHALL 
 - **THEN** `/ready` answers HTTP 503 and the next probe starts a new refresh
 
 ### Requirement: Graceful shutdown
-On SIGTERM or SIGINT, the instance MUST refuse new connections at once and SHALL let the requests in flight finish for at most `GITACL_DRAIN_SECS` seconds (default 30, from 1 to 3600; any other value stops the startup), then exit with code 0. In the all-in-one image, josh-proxy MUST be stopped only after the gateway has exited.
+On SIGTERM or SIGINT, the instance MUST refuse new connections at once and SHALL let the requests in flight finish for at most `GITACL_DRAIN_SECS` seconds (default 30, from 1 to 30; any other value stops the startup), then exit with code 0. In the all-in-one image, josh-proxy MUST be stopped only after the gateway has exited.
 
 #### Scenario: read in flight during a restart (G1)
 - **GIVEN** a read in progress that needs about 12 s

@@ -15,6 +15,9 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 104_857_600;
 pub const DEFAULT_MAX_PUSH_BYTES: u64 = 268_435_456;
 /// Default maximum drain on shutdown: 30 s.
 pub const DEFAULT_DRAIN_SECS: u64 = 30;
+/// The all-in-one image gives the gateway 40 seconds before a forced kill. The entrypoint keeps
+/// up to 5 seconds for stopping josh-proxy after the gateway drains, so leave a further margin.
+pub const MAX_DRAIN_SECS: u64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -73,8 +76,10 @@ impl GatewayConfig {
             drain_secs: match var("GITACL_DRAIN_SECS") {
                 None => DEFAULT_DRAIN_SECS,
                 Some(v) => match v.trim().parse::<u64>() {
-                    Ok(n) if (1..=3600).contains(&n) => n,
-                    _ => bail!("invalid GITACL_DRAIN_SECS: {v:?} (1 to 3600 seconds expected)"),
+                    Ok(n) if (1..=MAX_DRAIN_SECS).contains(&n) => n,
+                    _ => bail!(
+                        "invalid GITACL_DRAIN_SECS: {v:?} (1 to {MAX_DRAIN_SECS} seconds expected)"
+                    ),
                 },
             },
         })
@@ -150,8 +155,8 @@ mod tests {
     #[test]
     fn drain_duration() {
         assert_eq!(cfg(&[]).unwrap().drain_secs, DEFAULT_DRAIN_SECS);
-        assert_eq!(cfg(&[("GITACL_DRAIN_SECS", "45")]).unwrap().drain_secs, 45);
-        for bad in ["0", "-1", "x", "3601"] {
+        assert_eq!(cfg(&[("GITACL_DRAIN_SECS", "30")]).unwrap().drain_secs, 30);
+        for bad in ["0", "-1", "x", "31", "3600"] {
             assert!(cfg(&[("GITACL_DRAIN_SECS", bad)]).is_err(), "{bad}");
         }
     }
