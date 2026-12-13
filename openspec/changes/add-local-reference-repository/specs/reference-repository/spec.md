@@ -44,7 +44,7 @@ The served head SHALL switch from X to a new head X' only once X' is in the refe
 - **THEN** he is served at X' without any rules load
 
 ### Requirement: Head check on every action
-Each Git request that serves repository data SHALL start with one head check of `main` upstream by the Git protocol (one or two HTTP requests, task 3.2b), started after the request arrived (for a push, when it takes the write lock); simultaneous requests SHALL share the next check, one in flight per repository. If the head moved, only missing objects SHALL be fetched. No request MUST be served at a head older than its check announced.
+Each Git request that serves repository data SHALL start with one head check of `main` upstream by the Git protocol (one or two HTTP requests, task 3.2b), started after the request arrived — specifically, a `git push` performs two head checks: one at arrival of `GET info/refs?service=git-receive-pack` to serve its push advertisement, and a second for `POST git-receive-pack` when it takes the per-repository write lock (establishing X for checks and replay); simultaneous requests SHALL share the next check, one in flight per repository. If the head moved, only missing objects SHALL be fetched. No request MUST be served at a head older than its check announced.
 
 #### Scenario: right removed directly upstream
 - **GIVEN** julien reads `rh/` and an administrator removes this right directly on GitHub (emergency procedure)
