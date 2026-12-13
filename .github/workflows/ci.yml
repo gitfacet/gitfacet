@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       profile:
-        description: Run tasks one at a time and record resource use
+        description: Run tasks one at a time per shard runner and record resource use
         type: boolean
         default: false
 

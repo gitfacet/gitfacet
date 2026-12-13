@@ -82,15 +82,21 @@ with an install script* (`tasks.sh install-scripts`) fails, naming the lockfile 
 declares one (`hasInstallScript`): such a package would be installed without the script it expects.
 Review it, then replace it or change this rule here.
 
-The cache (`.turbo/cache`) is kept between runs with `actions/cache` and is restored by the plan
-job. A pull request's cache is not readable from `main`, so a push to `main` may download the
-`turbo-cache` artifact of the merged pull request and merge entries whose hashes the plan validates.
-Published tasks (`sbom`) are always invalidated. Imported entries speed up that single merge run on
-`main` and are removed unconditionally before saving `main`'s `turbo-v1-*` cache, so pull-request
-entries never persist in `main`'s cache. Set `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the
-import. Fork pull requests are disabled in this repository and authors of repository pull requests
-already have write access, which is the trust model for this optimization. Entries older than 14
-days are pruned.
+The cache (`.turbo/cache`) is kept between runs with `actions/cache`. The `plan` job restores
+`.turbo/cache` solely to compute cache hits and misses and dispatches only cache-miss tasks to the
+shards. Shards do not restore `.turbo/cache` (avoiding mid-run races with concurrent pushes to
+`main` and relying on independent tasks with no `dependsOn`, enforced by
+[`verify-dist-and-workflows.sh`](../tests/ci/verify-dist-and-workflows.sh)). A pull request's
+cache is not readable from `main`, so a push to `main` may download the `turbo-cache` artifact of
+the merged pull request and merge entries whose hashes the plan validates. Published tasks (`sbom`)
+are always invalidated. Imported entries speed up that single merge run on `main`: the final `ci`
+job restores `.turbo/cache` directly (preserving entry `mtime`s for 14-day pruning), removes any
+`.ci-out/imported` entries on `push`, merges shard outputs, verifies `plan-check.sh check`, prunes
+entries older than 14 days, and saves `main`'s `turbo-v1-*` cache, so pull-request entries never
+persist in `main`'s cache. Set `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import. Fork
+pull requests are disabled in this repository and authors of repository pull requests already have
+write access, which is the trust model for this optimization. Entries older than 14 days are
+pruned.
 
 To run everything regardless of the cache: **Actions → ci → Run workflow** with *Run every task*
 checked (unchecked by default: a manual run then reuses the cache). To ignore every cached result
@@ -99,13 +105,15 @@ from now on, set or change the repository variable `CI_CACHE_SALT` (Settings →
 
 ## Parallel shards
 
-The `plan` job restores `.turbo/cache`, computes the exact dry-run JSON, and uploads a one-day
-plan artifact. `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`, and `shard-saas-public`
-start only when their task group contains a miss. `build-dist` assembles and builds
+The `plan` job restores `.turbo/cache`, computes the exact dry-run JSON, and uploads `.ci-out`
+(`ci-plan`). `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`, and `shard-saas-public`
+start only when their task group contains a miss and run only those planned misses without restoring
+`.turbo/cache` (every task is independent, with no `dependsOn`). `build-dist` assembles and builds
 `git-acl-dist:ci` once for the distribution and load shards, then uploads a one-day compressed
-Docker image. `shard-load` has two jobs with disjoint scenario sets. The final `ci` job merges the
-shard summaries and cache entries, runs `plan-check.sh`, and saves the result cache. Every task and
-every security gate remains blocking.
+Docker image. `shard-load` has two jobs with disjoint scenario sets. The final `ci` job restores
+`.turbo/cache`, removes any `.ci-out/imported` entries on `push`, merges shard summaries and cache
+entries, runs `plan-check.sh`, prunes entries older than 14 days, and saves the result cache. Every
+task and every security gate remains blocking.
 
 ## Parallel run inside a shard
 
@@ -137,9 +145,11 @@ suite keeps the step open.
 
 ## Measuring a task
 
-**Actions → ci → Run workflow** with *profile* checked runs the tasks one at a time and records,
-per task, its duration, the machine's CPU time during the task (containers included), the average
-number of busy cores, and the peak memory added ([`tests/ci/measure.sh`](../tests/ci/measure.sh)).
+**Actions → ci → Run workflow** with *profile* checked runs tasks one at a time within each shard
+(`--concurrency=1` on independent 2-core shard runners, so each task is measured alone on its own
+runner without contention from other tasks, while shards run in parallel) and records, per task, its
+duration, the machine's CPU time during the task (containers included), the average number of busy
+cores, and the peak memory added ([`tests/ci/measure.sh`](../tests/ci/measure.sh)).
 The job summary shows the tables (tasks, machine use, compute queue). Locally:
 
 ```sh
@@ -151,7 +161,8 @@ cat .ci-out/measures.tsv
 ## Measures
 
 Measured on GitHub's `ubuntu-latest` (private repository: 2 cores, 7.9 GB memory, 14 GB free
-disk), December 11, 2026.
+disk), December 11, 2026, on the earlier single-runner workflow (all tasks on one 2-core VM) before
+splitting execution across parallel shards.
 
 **Whole run** (job duration, setup included):
 

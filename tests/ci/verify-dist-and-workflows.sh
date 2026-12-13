@@ -242,6 +242,63 @@ for job_id, w in ci_plan_downloads:
     assert w.get("path") == ".ci-out", f"ci.yml:{job_id}: ci-plan must download into .ci-out (LCA stripping), got {w!r}"
 for t, cfg in turbo_tasks.items():
     assert not cfg.get("dependsOn"), f"turbo.json:{t}: sharded CI requires independent tasks (no dependsOn)"
+
+def step_indices(job, pred):
+    return [i for i, s in enumerate(job.get("steps") or []) if pred(s)]
+
+# plan ordering & strict shard partitioning
+p_install = step_indices(plan, lambda s: "tasks.sh install-scripts" in str(s.get("run") or ""))
+p_npm = step_indices(plan, lambda s: "npm ci --ignore-scripts" in str(s.get("run") or ""))
+p_restore = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/cache/restore"))
+p_import = step_indices(plan, lambda s: s.get("name") == "Import merged pull request cache")
+p_dry = step_indices(plan, lambda s: "--dry=json" in str(s.get("run") or ""))
+p_upload_plan = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
+assert p_install and p_npm and p_install[0] < p_npm[0], "ci.yml:plan: install-scripts must precede npm ci"
+assert p_restore and p_import and p_dry and p_upload_plan, "ci.yml:plan: missing cache/plan steps"
+assert p_restore[0] < p_import[0] < p_dry[0] < p_upload_plan[0], "ci.yml:plan: restore -> import -> dry-run -> upload order violated"
+
+plan_miss_steps = [s for s in (plan.get("steps") or []) if s.get("id") == "plan"]
+assert len(plan_miss_steps) == 1, "ci.yml:plan: missing plan id step"
+plan_miss_run = str(plan_miss_steps[0].get("run") or "")
+assert 'select(.cache.status != "HIT")' in plan_miss_run and "select_group" in plan_miss_run, "ci.yml:plan: must filter shard tasks to cache misses"
+assigned = ["e2e-load-1", "e2e-load-2"]
+for grp in ("fast", "host", "dist", "saas"):
+    m = re.search(rf'^{grp}="([^"]+)"$', plan_miss_run, re.M)
+    assert m, f"ci.yml:plan: missing {grp} shard task list"
+    assigned.extend(m.group(1).split())
+assert len(assigned) == len(set(assigned)), f"ci.yml:plan: duplicate tasks across shards: {assigned}"
+assert set(assigned) == set(all_tasks), f"ci.yml:plan: shard partition mismatch: diff={set(all_tasks) ^ set(assigned)}"
+
+# Task shard dependency & step ordering
+for job_id in ("shard-fast", "shard-e2e-host", "shard-dist", "shard-load", "shard-saas-public"):
+    j = ci_jobs[job_id]
+    needs = j.get("needs") if isinstance(j.get("needs"), list) else [j.get("needs")]
+    assert "plan" in needs, f"ci.yml:{job_id}: must need plan (install-scripts gate)"
+    s_dl = step_indices(j, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
+    s_env = step_indices(j, lambda s: "cat .ci-out/flags.env" in str(s.get("run") or ""))
+    s_run = step_indices(j, lambda s: "turbo run" in str(s.get("run") or ""))
+    s_pack = step_indices(j, lambda s: s.get("name") == "Pack shard outputs")
+    s_up = step_indices(j, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and str((s.get("with") or {}).get("name") or "").startswith("ci-shard-"))
+    assert s_dl and s_env and s_run and s_pack and s_up, f"ci.yml:{job_id}: missing shard lifecycle step"
+    assert s_dl[0] < s_env[0] < s_run[0] < s_pack[0] < s_up[0], f"ci.yml:{job_id}: shard step order violated"
+
+# Final ci job ordering
+ci_job = ci_jobs["ci"]
+c_dl_plan = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
+c_restore = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/cache/restore"))
+c_dl_shards = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("pattern") == "ci-shard-*")
+c_merge = step_indices(ci_job, lambda s: "merged.json" in str(s.get("run") or ""))
+c_check = step_indices(ci_job, lambda s: "plan-check.sh check" in str(s.get("run") or ""))
+c_prune = step_indices(ci_job, lambda s: "-mtime +14 -delete" in str(s.get("run") or ""))
+c_save = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/cache/save"))
+c_export = step_indices(ci_job, lambda s: "plan-check.sh export" in str(s.get("run") or ""))
+c_up_cache = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "turbo-cache")
+assert all([c_dl_plan, c_restore, c_dl_shards, c_merge, c_check, c_prune, c_save, c_export, c_up_cache]), "ci.yml:ci: missing final job step"
+assert c_dl_plan[0] < c_merge[0] and c_restore[0] < c_merge[0] and c_dl_shards[0] < c_merge[0], "ci.yml:ci: downloads/restore must precede merge"
+merge_run = str((ci_job["steps"][c_merge[0]]).get("run") or "")
+assert merge_run.index('rm -f ".turbo/cache/$entry"') < merge_run.index("cp -f {} .turbo/cache/"), "ci.yml:ci: imported PR entries must be purged before copying shard caches"
+assert c_merge[0] < c_check[0] < c_prune[0] < c_save[0], "ci.yml:ci: merge -> plan-check -> prune -> save order violated"
+assert c_check[0] < c_export[0] < c_up_cache[0], "ci.yml:ci: plan-check -> export -> upload turbo-cache order violated"
 # Endurance suite remains in the release deployment chain.
 # Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
 # live suite, so it gates every deployment.
