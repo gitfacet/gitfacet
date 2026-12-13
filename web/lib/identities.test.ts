@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { resolve } from "./acl.ts";
 import { applyChange, IdentityError, parseIdentities, parseRequest, type IdentityChange } from "./identities.ts";
 import { buildModel } from "./model.ts";
-import { clerkIssuer, createServiceAccount, mintServiceToken, removeIdentity, type MachineClient } from "./service-accounts.ts";
+import { clerkIssuer, createServiceAccount, mintServiceToken, removeIdentity, type MachineClient, type MachineOwnership } from "./service-accounts.ts";
 import { mayReadDirectory, saveIdentityChange, type IdentityDeps } from "./identities-save.ts";
 
 const LEGACY = "version: 2\n# Directory of people\nusers:\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    email: alice@acme.test\n";
@@ -157,6 +157,24 @@ function fakeMachines() {
   return { machines, log };
 }
 
+function fakeOwnership(opts: { owned?: boolean; failRegister?: boolean } = {}) {
+  const log: string[] = [];
+  const ownership: MachineOwnership = {
+    async register(id) {
+      log.push(`register ${id}`);
+      if (opts.failRegister) throw new Error("duplicate machine");
+    },
+    async owns(id) {
+      log.push(`owns ${id}`);
+      return opts.owned ?? true;
+    },
+    async unregister(id) {
+      log.push(`unregister ${id}`);
+    },
+  };
+  return { ownership, log };
+}
+
 const etienne = { sub: "user_e", emails: [] };
 const alice = { sub: "user_a", emails: ["alice@acme.test"] };
 const bob = { sub: "user_b", emails: [] };
@@ -192,52 +210,88 @@ test("a member without rights on the root doesn't see the directory", async () =
 test("creating a service account creates the machine, then commits it", async () => {
   const { deps, log } = fakeRepo(files);
   const { machines, log: mlog } = fakeMachines();
-  const out = await createServiceAccount(deps, machines, { name: "agent-bot", owner: "etienne", caller: etienne, label: "acme/brain:agent-bot", issuer: "https://clerk.acme.test" });
+  const ownership = fakeOwnership();
+  const out = await createServiceAccount(deps, machines, ownership.ownership, { name: "agent-bot", owner: "etienne", caller: etienne, label: "acme/brain:agent-bot", issuer: "https://clerk.acme.test" });
   assert.equal(out.ok, true);
   assert.equal(out.machineId, "mch_new");
   assert.deepEqual(mlog, ["create acme/brain:agent-bot"]);
+  assert.deepEqual(ownership.log, ["register mch_new"]);
   assert.deepEqual(log, ["commit on h1: .org/identities.yaml", "swap h1 -> c1"]);
 });
 
 test("no machine is created for a refused service account, and a failed commit deletes it", async () => {
   const refused = fakeMachines();
-  const out = await createServiceAccount(fakeRepo(files).deps, refused.machines, { name: "agent-bot", owner: "etienne", caller: alice, label: "x" });
+  const ownership = fakeOwnership();
+  const out = await createServiceAccount(fakeRepo(files).deps, refused.machines, ownership.ownership, { name: "agent-bot", owner: "etienne", caller: alice, label: "x" });
   assert.equal(!out.ok && out.status, 403);
-  const invalid = await createServiceAccount(fakeRepo(files).deps, refused.machines, { name: "bot", owner: "etienne", caller: etienne, label: "x" });
+  const invalid = await createServiceAccount(fakeRepo(files).deps, refused.machines, ownership.ownership, { name: "bot", owner: "etienne", caller: etienne, label: "x" });
   assert.equal(!invalid.ok && invalid.error, "invalid");
   assert.deepEqual(refused.log, []);
 
   const failing = fakeMachines();
-  const out2 = await createServiceAccount(fakeRepo(files, { failCommit: true }).deps, failing.machines, { name: "agent-bot", owner: "etienne", caller: etienne, label: "x" });
+  const failingOwnership = fakeOwnership();
+  const out2 = await createServiceAccount(fakeRepo(files, { failCommit: true }).deps, failing.machines, failingOwnership.ownership, { name: "agent-bot", owner: "etienne", caller: etienne, label: "x" });
   assert.equal(out2.ok, false);
   assert.deepEqual(failing.log, ["create x", "remove mch_new"]);
+  assert.deepEqual(failingOwnership.log, ["register mch_new", "unregister mch_new"]);
+});
+
+test("machine cleanup rolls back if ownership registration fails", async () => {
+  const machines = fakeMachines();
+  const ownership = fakeOwnership({ failRegister: true });
+  await assert.rejects(createServiceAccount(fakeRepo(files).deps, machines.machines, ownership.ownership, { name: "agent-bot", owner: "etienne", caller: etienne, label: "x" }));
+  assert.deepEqual(machines.log, ["create x", "remove mch_new"]);
+  assert.deepEqual(ownership.log, ["register mch_new"]);
 });
 
 test("removing a service account deletes its machine after the commit", async () => {
   const f = { ".org/identities.yaml": IDS.replace("owner: alice", "owner: etienne"), ".permissions": ROOT };
   const { deps, log } = fakeRepo(f);
   const { machines, log: mlog } = fakeMachines();
-  const out = await removeIdentity(deps, machines, { name: "agent-ci", caller: etienne });
+  const ownership = fakeOwnership();
+  const out = await removeIdentity(deps, machines, ownership.ownership, { name: "agent-ci", caller: etienne });
   assert.equal(out.ok, true);
   assert.deepEqual(log, ["commit on h1: .org/identities.yaml", "swap h1 -> c1"]);
   assert.deepEqual(mlog, ["remove mch_ci"]);
+  assert.deepEqual(ownership.log, ["owns mch_ci", "unregister mch_ci"]);
+});
+
+test("removeIdentity leaves Clerk and ownership untouched for an unowned machine", async () => {
+  const { deps } = fakeRepo(files);
+  const { machines, log } = fakeMachines();
+  const ownership = fakeOwnership({ owned: false });
+  const out = await removeIdentity(deps, machines, ownership.ownership, { name: "agent-ci", caller: etienne });
+  assert.equal(out.ok, true);
+  assert.deepEqual(log, []);
+  assert.deepEqual(ownership.log, ["owns mch_ci"]);
 });
 
 test("only the owner or a super-admin mints a token, with a bounded lifetime", async () => {
   const { deps } = fakeRepo(files);
   const { machines, log } = fakeMachines();
-  assert.deepEqual(await mintServiceToken(deps, machines, { name: "agent-ci", seconds: 3600, caller: alice }), { ok: true, token: "jwt", expiresAt: 1, name: "agent-ci" });
-  assert.equal((await mintServiceToken(deps, machines, { name: "agent-ci", seconds: 900, caller: etienne })).ok, true);
+  const ownership = fakeOwnership();
+  assert.deepEqual(await mintServiceToken(deps, machines, ownership.ownership, { name: "agent-ci", seconds: 3600, caller: alice }), { ok: true, token: "jwt", expiresAt: 1, name: "agent-ci" });
+  assert.equal((await mintServiceToken(deps, machines, ownership.ownership, { name: "agent-ci", seconds: 900, caller: etienne })).ok, true);
   // Not the owner: same answer as an unknown account. Not in the directory: forbidden.
-  const notOwner = await mintServiceToken(deps, machines, { name: "agent-ci", seconds: 3600, caller: bob });
+  const notOwner = await mintServiceToken(deps, machines, ownership.ownership, { name: "agent-ci", seconds: 3600, caller: bob });
   assert.equal(!notOwner.ok && notOwner.status, 404);
-  const outsider = await mintServiceToken(deps, machines, { name: "agent-ci", seconds: 3600, caller: stranger });
+  const outsider = await mintServiceToken(deps, machines, ownership.ownership, { name: "agent-ci", seconds: 3600, caller: stranger });
   assert.equal(!outsider.ok && outsider.status, 403);
-  const unknown = await mintServiceToken(deps, machines, { name: "agent-nope", seconds: 3600, caller: etienne });
+  const unknown = await mintServiceToken(deps, machines, ownership.ownership, { name: "agent-nope", seconds: 3600, caller: etienne });
   assert.equal(!unknown.ok && unknown.status, 404);
-  const tooLong = await mintServiceToken(deps, machines, { name: "agent-ci", seconds: 86400, caller: alice });
+  const tooLong = await mintServiceToken(deps, machines, ownership.ownership, { name: "agent-ci", seconds: 86400, caller: alice });
   assert.equal(!tooLong.ok && tooLong.status, 422);
   // A person is never a machine to mint for.
-  assert.equal((await mintServiceToken(deps, machines, { name: "alice", seconds: 3600, caller: etienne })).ok, false);
+  assert.equal((await mintServiceToken(deps, machines, ownership.ownership, { name: "alice", seconds: 3600, caller: etienne })).ok, false);
   assert.deepEqual(log, ["mint mch_ci 3600", "mint mch_ci 900"]);
+});
+
+test("mintServiceToken refuses an unowned machine without minting", async () => {
+  const { deps } = fakeRepo(files);
+  const { machines, log } = fakeMachines();
+  const ownership = fakeOwnership({ owned: false });
+  const out = await mintServiceToken(deps, machines, ownership.ownership, { name: "agent-ci", seconds: 3600, caller: etienne });
+  assert.deepEqual(out, { ok: false, status: 404, error: "not_found", message: "No service account agent-ci that you own." });
+  assert.deepEqual(log, []);
+  assert.deepEqual(ownership.log, ["owns mch_ci"]);
 });

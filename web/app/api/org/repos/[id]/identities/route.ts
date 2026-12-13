@@ -10,7 +10,7 @@ import { PUSH_FAILURE_TEXT } from "@/lib/permissions-edit";
 import { clerkIssuer, createServiceAccount, removeIdentity } from "@/lib/service-accounts";
 import { currentIdentity, currentSession, machineClient } from "@/lib/server/clerk";
 import { githubWebUrl } from "@/lib/server/env";
-import { fail, noStore, writableRepo } from "@/lib/server/repo-write";
+import { fail, noStore, serviceAccountOwnership, writableRepo } from "@/lib/server/repo-write";
 
 export const dynamic = "force-dynamic";
 
@@ -36,7 +36,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   try {
     const outcome =
       request.action === "add_service"
-        ? await createServiceAccount(deps, machineClient(), {
+        ? await createServiceAccount(deps, machineClient(), serviceAccountOwnership(repo), {
             name: request.name,
             owner: request.owner,
             caller,
@@ -44,7 +44,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             issuer: clerkIssuer({ OIDC_ISSUER: process.env.OIDC_ISSUER, NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }),
           })
         : request.action === "remove"
-          ? await removeIdentity(deps, machineClient(), { name: request.name, caller })
+          ? await removeIdentity(deps, machineClient(), serviceAccountOwnership(repo), { name: request.name, caller })
           : await saveIdentityChange(deps, { change: request, caller });
     if (!outcome.ok) {
       if (outcome.status >= 409 && outcome.error !== "exists" && outcome.error !== "in_use" && outcome.error !== "last_admin")

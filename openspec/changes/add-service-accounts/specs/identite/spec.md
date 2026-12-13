@@ -13,3 +13,11 @@ When `OIDC_MACHINE_TOKENS` is `on` (default), the `oidc` provider SHALL treat a 
 #### Scenario: machine not in the directory
 - **WHEN** a valid machine token with `sub: mch_9` arrives and no service entry has that `sub`
 - **THEN** the gateway answers HTTP 403
+
+### Requirement: SaaS machine ownership
+The SaaS control plane SHALL persist each machine id in `workspace_service_accounts` with its workspace and repository. A machine SHALL be eligible for repository-token resolution only when that row belongs to the requested active repository and workspace. Minting and deletion from the web app SHALL use the same binding and SHALL return the opaque not-found result for an unowned machine.
+
+#### Scenario: machine cannot cross tenants
+- **GIVEN** `mch_1` is registered for repository A in workspace A
+- **WHEN** workspace B declares `mch_1` in its identities directory
+- **THEN** minting, deletion, and repository-token resolution in workspace B refuse it without calling Clerk for that machine

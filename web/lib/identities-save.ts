@@ -22,6 +22,8 @@ export type IdentityDeps = {
   statusOf(err: unknown): number | null;
 };
 
+export type IdentityReadDeps = Pick<IdentityDeps, "loadHead" | "readText" | "statusOf">;
+
 export type Caller = { sub: string; emails: string[] };
 
 export type Failure = { ok: false; status: number; error: string; message: string };

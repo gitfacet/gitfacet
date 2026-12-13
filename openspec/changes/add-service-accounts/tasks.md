@@ -13,6 +13,7 @@
 - [x] 2.2 Directory edits with comments kept and in-commit rename; verify with `lib/identities.test.ts`
 - [x] 2.3 Routes: change identities (super-admin of the head), mint tokens (owner or super-admin); a caller without rights gets nothing
 - [x] 2.4 Team settings: identities card per repository, add person, add service account, remove, create token
+- [x] 2.5 Persist machine ownership per workspace and repository; use read-only GitHub tokens for token minting
 
 ## 3. Rollout
 

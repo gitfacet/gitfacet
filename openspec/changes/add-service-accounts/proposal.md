@@ -10,6 +10,7 @@ Agents need their own identity and rights to clone and push. Today the directory
 - Service accounts: `agent-<id>`, required `sub` (Clerk machine), optional `owner` (a person), no email, never admin, not in `@all`, no group membership, never granted `admin`.
 - The `oidc` identity provider accepts Clerk M2M JWTs (`sub` = `mch_…`) as machine identities, matched only against service accounts.
 - The web team settings list a repository's identities; super-admins add people and service accounts and remove identities, each change being one commit pushed with a compare-and-swap; owners (if any) and super-admins mint 15-minute or 1-hour tokens.
+- SaaS binds each Clerk machine to `(workspace_id, repo_id)` in `workspace_service_accounts`. Machine minting, deletion, and repository-token resolution require that binding, so a machine id cannot cross tenants.
 
 ## Capabilities
 

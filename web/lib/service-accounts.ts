@@ -17,6 +17,7 @@ import {
   type Caller,
   type Failure,
   type IdentityDeps,
+  type IdentityReadDeps,
   type SaveOutcome,
 } from "./identities-save.ts";
 
@@ -28,6 +29,12 @@ export interface MachineClient {
   mintJwt(machineId: string, seconds: number): Promise<{ token: string; expiresAt: number }>;
 }
 
+export interface MachineOwnership {
+  register(machineId: string): Promise<void>;
+  owns(machineId: string): Promise<boolean>;
+  unregister(machineId: string): Promise<void>;
+}
+
 /** Token lifetimes offered, in seconds. The gateway refuses tokens living longer than an hour. */
 export const TOKEN_TTLS = [900, 3600] as const;
 export const DEFAULT_TTL = 3600;
@@ -35,6 +42,7 @@ export const DEFAULT_TTL = 3600;
 export async function createServiceAccount(
   deps: IdentityDeps,
   machines: MachineClient,
+  ownership: MachineOwnership,
   req: { name: string; owner?: string; caller: Caller; label: string; issuer?: string },
 ): Promise<SaveOutcome & { machineId?: string }> {
   // Check everything on the current head before creating anything at Clerk.
@@ -51,14 +59,22 @@ export async function createServiceAccount(
   }
 
   const machineId = await machines.create(req.label);
-  let outcome: SaveOutcome;
   try {
-    outcome = await saveIdentityChange(deps, { change: change(req, machineId), caller: req.caller });
+    await ownership.register(machineId);
   } catch (err) {
     await machines.remove(machineId).catch(() => {});
     throw err;
   }
+  let outcome: SaveOutcome;
+  try {
+    outcome = await saveIdentityChange(deps, { change: change(req, machineId), caller: req.caller });
+  } catch (err) {
+    await ownership.unregister(machineId).catch(() => {});
+    await machines.remove(machineId).catch(() => {});
+    throw err;
+  }
   if (!outcome.ok) {
+    await ownership.unregister(machineId).catch(() => {});
     await machines.remove(machineId).catch(() => {});
     return outcome;
   }
@@ -73,6 +89,7 @@ function change(req: { name: string; owner?: string; issuer?: string }, sub: str
 export async function removeIdentity(
   deps: IdentityDeps,
   machines: MachineClient,
+  ownership: MachineOwnership,
   req: { name: string; caller: Caller },
 ): Promise<SaveOutcome> {
   let machineId: string | undefined;
@@ -84,16 +101,18 @@ export async function removeIdentity(
     return fromGitHubError(deps, err);
   }
   const outcome = await saveIdentityChange(deps, { change: { action: "remove", name: req.name }, caller: req.caller });
-  if (outcome.ok && machineId?.startsWith("mch_")) {
+  if (outcome.ok && machineId?.startsWith("mch_") && (await ownership.owns(machineId))) {
     // The directory no longer opens anything for it; the machine is only cleanup.
     await machines.remove(machineId).catch((err) => console.error("service account: machine not deleted:", (err as Error).message));
+    await ownership.unregister(machineId).catch((err) => console.error("service account: ownership not deleted:", (err as Error).message));
   }
   return outcome;
 }
 
 export async function mintServiceToken(
-  deps: IdentityDeps,
+  deps: IdentityReadDeps,
   machines: MachineClient,
+  ownership: MachineOwnership,
   req: { name: string; seconds: unknown; caller: Caller },
 ): Promise<{ ok: true; token: string; expiresAt: number; name: string } | Failure> {
   const seconds = typeof req.seconds === "number" && (TOKEN_TTLS as readonly number[]).includes(req.seconds) ? req.seconds : null;
@@ -106,6 +125,9 @@ export async function mintServiceToken(
     return fromGitHubError(deps, err);
   }
   if (!allowed.ok) return allowed;
+  if (!(await ownership.owns(allowed.machineId))) {
+    return { ok: false, status: 404, error: "not_found", message: `No service account ${req.name} that you own.` };
+  }
   const { token, expiresAt } = await machines.mintJwt(allowed.machineId, seconds);
   return { ok: true, token, expiresAt, name: req.name };
 }

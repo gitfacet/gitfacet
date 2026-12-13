@@ -36,10 +36,20 @@ async function directoryFor(repo: RepoRecord): Promise<Directory> {
     if (!caller || !mayReadDirectory(model, caller)) return { kind: "hidden" };
     const identities = await identitiesAt({ readText: (s, p) => rawText(src, s, p) }, sha, model);
     const { me, superAdmin } = callerIn(model, caller);
-    const list: PanelIdentity[] = identities.map((i) =>
-      i.type === "service"
-        ? { name: i.name, type: "service", admin: false, bound: !!i.sub, owner: i.owner, machineId: i.sub }
-        : { name: i.name, type: "user", admin: i.admin, bound: !!i.sub, email: i.email },
+    const list: PanelIdentity[] = await Promise.all(
+      identities.map(async (i) =>
+        i.type === "service"
+          ? {
+              name: i.name,
+              type: "service",
+              admin: false,
+              bound: !!i.sub,
+              owner: i.owner,
+              machineId: i.sub,
+              machineRegistered: i.sub ? await store.ownsServiceAccount({ machineId: i.sub, workspaceId: repo.workspaceId, repoId: repo.id }) : false,
+            }
+          : { name: i.name, type: "user", admin: i.admin, bound: !!i.sub, email: i.email },
+      ),
     );
     return { kind: "ok", props: { directoryPath: model.org.directoryPath ?? null, identities: list, me, superAdmin } };
   } catch (err) {

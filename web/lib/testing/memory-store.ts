@@ -6,13 +6,14 @@ export type MemoryState = {
   workspaces: WorkspaceRow[];
   installations: InstallationRow[];
   repos: RepoRecord[];
+  serviceAccounts: { machineId: string; workspaceId: string; repoId: string }[];
   deliveries: Set<string>;
   writes: number;
   calls: Record<string, number>;
 };
 
 export function memoryState(): MemoryState {
-  return { workspaces: [], installations: [], repos: [], deliveries: new Set(), writes: 0, calls: {} };
+  return { workspaces: [], installations: [], repos: [], serviceAccounts: [], deliveries: new Set(), writes: 0, calls: {} };
 }
 
 export function memoryStore(s: MemoryState = memoryState()): Store & { state: MemoryState } {
@@ -140,6 +141,21 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
       write();
       const r = s.repos.find((x) => x.id === id);
       if (r) r.enabled = enabled;
+    },
+    async registerServiceAccount(input) {
+      count("registerServiceAccount");
+      if (s.serviceAccounts.some((x) => x.machineId === input.machineId)) throw new Error("machine already registered");
+      s.serviceAccounts.push({ ...input });
+      write();
+    },
+    async ownsServiceAccount(input) {
+      count("ownsServiceAccount");
+      return s.serviceAccounts.some((x) => x.machineId === input.machineId && x.workspaceId === input.workspaceId && x.repoId === input.repoId);
+    },
+    async unregisterServiceAccount(input) {
+      count("unregisterServiceAccount");
+      s.serviceAccounts = s.serviceAccounts.filter((x) => !(x.machineId === input.machineId && x.workspaceId === input.workspaceId && x.repoId === input.repoId));
+      write();
     },
     async recordDelivery(id) {
       if (s.deliveries.has(id)) return false;

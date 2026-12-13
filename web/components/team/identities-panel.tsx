@@ -14,6 +14,7 @@ export type PanelIdentity = {
   bound: boolean;
   owner?: string;
   machineId?: string;
+  machineRegistered?: boolean;
 };
 
 type Props = {
@@ -94,7 +95,7 @@ export function IdentitiesPanel(props: Props) {
       <ul className="divide-y rounded-lg border">
         {identities.length === 0 && <li className="px-3 py-2.5 text-sm text-muted-foreground">No identities yet.</li>}
         {identities.map((i) => {
-          const canMint = i.type === "service" && (superAdmin || i.owner === me);
+          const canMint = i.type === "service" && i.machineRegistered !== false && (superAdmin || i.owner === me);
           return (
             <li key={i.name} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
               <span className="flex size-8 items-center justify-center rounded-full bg-muted text-muted-foreground">
@@ -107,7 +108,7 @@ export function IdentitiesPanel(props: Props) {
                 </p>
                 <p className="truncate text-xs text-muted-foreground">
                   {i.type === "service"
-                    ? `Service account · ${i.owner ? `owned by ${i.owner}` : "no owner"}${i.machineId ? ` · ${i.machineId}` : ""}`
+                    ? `Service account · ${i.owner ? `owned by ${i.owner}` : "no owner"}${i.machineId ? ` · ${i.machineId}` : ""}${i.machineRegistered === false ? " · unavailable for this repository" : ""}`
                     : `${i.email ?? "no email"} · ${i.bound ? "signed in" : "not signed in yet"}`}
                 </p>
               </div>

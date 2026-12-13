@@ -6,7 +6,7 @@ import { checkOrigin } from "@/lib/org";
 import { PUSH_FAILURE_TEXT } from "@/lib/permissions-edit";
 import { mintServiceToken } from "@/lib/service-accounts";
 import { currentIdentity, currentSession, machineClient } from "@/lib/server/clerk";
-import { fail, noStore, writableRepo } from "@/lib/server/repo-write";
+import { fail, noStore, readableRepo, serviceAccountOwnership } from "@/lib/server/repo-write";
 
 export const dynamic = "force-dynamic";
 
@@ -20,11 +20,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (!session?.orgId) return fail(404, "not_found", "Not found");
   const caller = await currentIdentity();
   if (!caller) return fail(401, "unauthenticated", "Sign in again.");
-  const target = await writableRepo(session.orgId, id);
+  const target = await readableRepo(session.orgId, id);
   if (target instanceof Response) return target;
 
   try {
-    const out = await mintServiceToken(target.deps, machineClient(), { name: body.name, seconds: body.seconds, caller });
+    const out = await mintServiceToken(target.deps, machineClient(), serviceAccountOwnership(target.repo), { name: body.name, seconds: body.seconds, caller });
     if (!out.ok) return fail(out.status, out.error, out.message);
     return noStore({ token: out.token, expiresAt: out.expiresAt, name: out.name });
   } catch (err) {

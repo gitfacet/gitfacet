@@ -1,12 +1,14 @@
 import "server-only";
 import { InstallationTokenError } from "@/lib/github-app";
 import { compareAndSwapBranch, createCommitFiles, GitHubWriteError, headSha, loadRepo, rawText, type RepoSource } from "@/lib/github";
-import type { IdentityDeps } from "@/lib/identities-save";
+import type { IdentityDeps, IdentityReadDeps } from "@/lib/identities-save";
+import type { MachineOwnership } from "@/lib/service-accounts";
 import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
 import type { RepoRecord } from "@/lib/store";
 import { githubApiUrl } from "./env";
 import { tokens } from "./github-token";
 import { findOrgRepoById } from "./repo-access";
+import { store } from "./store";
 
 export const noStore = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store, private" } });
 export const fail = (status: number, error: string, message: string) => noStore({ error, message }, status);
@@ -36,6 +38,38 @@ export async function writableRepo(orgId: string, id: string): Promise<{ repo: R
       headSha: () => headSha(src),
       createCommit: (parent, change) => createCommitFiles(src, parent, change),
       compareAndSwap: (before, after) => compareAndSwapBranch(src, before, after),
+      statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
+    },
+  };
+}
+
+export function serviceAccountOwnership(repo: RepoRecord): MachineOwnership {
+  const key = { workspaceId: repo.workspaceId, repoId: repo.id };
+  return {
+    register: (machineId) => store.registerServiceAccount({ ...key, machineId }),
+    owns: (machineId) => store.ownsServiceAccount({ ...key, machineId }),
+    unregister: (machineId) => store.unregisterServiceAccount({ ...key, machineId }),
+  };
+}
+
+/** A repository reader for identity-token minting. It has no GitHub write operations. */
+export async function readableRepo(orgId: string, id: string): Promise<{ repo: RepoRecord; deps: IdentityReadDeps } | Response> {
+  const repo = await findOrgRepoById(orgId, id).catch(() => null);
+  if (!repo || !repo.enabled) return fail(404, "not_found", "Not found");
+  let src: RepoSource;
+  try {
+    const token = await tokens().readToken(repo);
+    const [owner, name] = repo.githubRepo.split("/");
+    src = { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token };
+  } catch (err) {
+    console.error("repo read: token:", (err as Error).message);
+    return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
+  }
+  return {
+    repo,
+    deps: {
+      loadHead: () => loadRepo(src),
+      readText: (sha, path) => rawText(src, sha, path),
       statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
     },
   };
