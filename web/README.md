@@ -41,6 +41,8 @@ The web repository URL can also be used directly with `git clone`. Its initial `
 | `GITHUB_STATE_SECRET` | yes | signing key for installation `state` and chooser cookie, at least 32 bytes |
 | `GITHUB_API_URL`, `GITHUB_WEB_URL` | no | defaults `https://api.github.com`, `https://github.com` |
 | `GITFACET_MIGRATE_ON_START` | no | `1` by default; `0` skips migrations on container startup |
+| `MCP_CONNECTOR_ENABLED` | no | Set to `1` or `true` to expose the read-only MCP connector and OAuth metadata routes. Unset or any other value keeps them at 404. |
+| `CLERK_ISSUER` | no | Clerk OAuth issuer used in protected-resource metadata. If unset, the configured Clerk frontend API value is used. |
 
 A missing required variable stops the affected route with 503 and an error line naming the variable, never its value.
 
@@ -66,9 +68,13 @@ The reference manifest is `infra/github-app/manifest.json`.
 - The ID token used by `gfct` carries `sub = user_...`: this is the identifier the gateway sends in `user_id`.
 - Custom Frontend API domain (production): build the image with the production publishable key so CSP allows it.
 
+### MCP connector OAuth application
+
+In the Clerk Dashboard, create or enable the OAuth application for the web environment. Enable Client ID Metadata Documents and Dynamic Client Registration so MCP clients such as Claude can register themselves. Set the application consent name to GitFacet and add the connector origin and callback URLs requested by the client. Repeat this in staging and production. Set `MCP_CONNECTOR_ENABLED=1` only after the application is configured. The protected-resource metadata endpoint is `/.well-known/oauth-protected-resource/<workspace>/mcp` and advertises this Clerk issuer.
+
 ## Security
 
-- All pages and routes go through Clerk and require a session, except sign-in and sign-up. Excluded from Clerk, each with its own auth: `/api/internal/*` (shared secret), `/api/github/webhook` (signature), `/api/health` (public).
+- All pages and routes go through Clerk and require a session, except sign-in and sign-up. Excluded from Clerk, each with its own auth: `/api/internal/*` (shared secret), `/api/github/webhook` (signature), `/api/health` (public), `/.well-known/oauth-protected-resource/<workspace>/mcp` (public OAuth metadata, gated by `MCP_CONNECTOR_ENABLED`), `/<workspace>/mcp` (Clerk OAuth bearer token, gated by `MCP_CONNECTOR_ENABLED`).
 - Headers on all responses: `Strict-Transport-Security`, Clerk-compatible Content-Security-Policy, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`.
 - Installation: signed `state` (HMAC) bound to the user and a cookie, proof that the installation belongs to the user's GitHub installations, proof of GitHub account admin, Clerk role re-verified. A webhook never binds anything.
 - Installation tokens: scoped to a single repository, kept in RAM only (50 minutes max), never stored in DB, on disk, or in logs.

@@ -19,6 +19,7 @@ const SECTIONS = [
   { id: "recipes", label: "Recipes" },
   { id: "rules", label: "Format rules and limits" },
   { id: "llm", label: "For AI assistants" },
+  { id: "connect-claude", label: "Connect Claude" },
 ];
 
 function H2({ id, children }: { id: string; children: React.ReactNode }) {
@@ -100,6 +101,21 @@ export default function DocsPage() {
             Rules are read from the latest commit on <Code>main</Code>. Change them by committing on GitHub; GitFacet applies the new rules
             on the next clone or fetch.
           </Note>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="connect-claude">Connect Claude</H2>
+          <p>
+            Claude can read the same filtered repository view as a GitFacet clone through the read-only MCP connector. Add
+            <Code>{"https://<your-web-host>/<workspace>/mcp"}</Code> as a custom connector, then complete the Clerk sign-in and consent
+            screens. Access is checked again on every call, so removing a person from the workspace takes effect immediately.
+          </p>
+          <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes GitHub.</Note>
+          <p>
+            The connector exposes <Code>whoami</Code>, <Code>list_files</Code>, <Code>read_file</Code>, <Code>search</Code> and
+            <Code>explain_access</Code>. Results come from the latest <Code>main</Code> commit and follow the repository&apos;s
+            <Code>.permissions</Code> rules.
+          </p>
         </section>
 
         <section className="space-y-4">

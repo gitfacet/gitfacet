@@ -62,6 +62,8 @@ export type EntryType = "file" | "dir";
 export interface Entry {
   path: string; // "" = root
   type: EntryType;
+  size?: number;
+  sha?: string;
 }
 
 export interface RepoModel {
@@ -100,6 +102,10 @@ export function dirChain(path: string, type: EntryType): string[] {
 }
 
 function matches(rule: GrantRule, user: string, org: Org) {
+  // @all is a built-in group in the Rust ACL engine. An empty user is the
+  // sentinel used for a person absent from .org/users.yaml and must never
+  // receive this grant.
+  if (rule.principal === "@all") return user.length > 0;
   if (rule.principal.startsWith("@")) return org.groups[rule.principal.slice(1)]?.includes(user) ?? false;
   return rule.principal === user;
 }

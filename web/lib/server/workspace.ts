@@ -1,5 +1,6 @@
 import "server-only";
 import { auth } from "@clerk/nextjs/server";
+import { workspaceMembership as workspaceMembershipCore } from "@/lib/mcp";
 import type { WorkspaceRow } from "@/lib/store";
 import { listUserOrgIds } from "./clerk";
 import { store } from "./store";
@@ -11,6 +12,14 @@ export type WorkspaceAccess =
   | { kind: "switch"; workspace: WorkspaceRow }
   /** Unknown slug, or a workspace the user is not a member of (same answer: no existence leak). */
   | { kind: "none" };
+
+/** Session-free membership lookup used by bearer-authenticated connectors. */
+export async function workspaceMembership(userId: string, slug: string): Promise<WorkspaceRow | null> {
+  return workspaceMembershipCore(userId, slug, {
+    getWorkspaceBySlug: (s) => store.getWorkspaceBySlug(s),
+    listUserOrgIds,
+  });
+}
 
 /** Resolves the `/<slug>` segment of a workspace URL for the signed-in user. */
 export async function workspaceAccess(slug: string): Promise<WorkspaceAccess> {

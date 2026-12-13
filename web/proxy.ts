@@ -24,9 +24,13 @@ export default clerkMiddleware(async (auth, req) => {
 //   this list against public/;
 // - api/internal: shared secret with the gateway (INTERNAL_API_SECRET);
 // - api/github/webhook: GitHub HMAC signature;
-// - api/health: public, Railway and gateway health check.
+// - api/health: public, Railway and gateway health check;
+// - .well-known/oauth-protected-resource/<workspace>/mcp and /<workspace>/mcp:
+//   MCP OAuth discovery (RFC 9728) and bearer-authenticated MCP connector (self-authenticating).
+//   Reserved app/platform top-level segments (from RESERVED_WORKSPACE_SLUGS) are excluded so
+//   paths like /api/mcp or /settings/mcp never bypass Clerk.
 // Never exclude by file extension: reader URLs (/<workspace>/gh/<owner>/<repo>/read/<path>) and
 // repository names (next.js) end in ".js", ".png", ".csv"... and must go through Clerk.
 export const config = {
-  matcher: ["/((?!_next/|api/internal(?:/|$)|api/github/webhook(?:/|$)|api/health(?:/|$)).*)"],
+  matcher: ["/((?!_next/|api/internal(?:/|$)|api/github/webhook(?:/|$)|api/health(?:/|$)|\\.well-known/oauth-protected-resource/(?!(?:api|home|docs|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|brand|settings|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$|(?!(?:api|home|docs|team|onboarding|connect|repos|sign-in|sign-up|sso-callback|llms-txt|brand|settings|new|gh|favicon-ico|robots-txt|sitemap-xml|product|security|compare|manifesto|pricing|customers|about|blog|company|legal|privacy|terms|solutions|changelog|healthz|ready|well-known|admin|login|static|git|www|next)/)[A-Za-z0-9][A-Za-z0-9-]{0,62}/mcp/?$).*)"],
 };

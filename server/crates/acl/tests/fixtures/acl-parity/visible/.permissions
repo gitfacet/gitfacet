@@ -1,0 +1,9 @@
+version: 2
+inherit: false
+grants:
+  "@team": write
+files:
+  secret.md:
+    inherit: false
+    grants:
+      alice: admin
