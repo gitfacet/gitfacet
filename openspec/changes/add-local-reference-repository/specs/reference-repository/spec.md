@@ -1,3 +1,7 @@
+## Purpose
+
+Defines the gateway's local bare reference repository, shared upstream `ls-refs` head checks, atomic served-head switching tied to permission-rules loading, the loopback read-only Git service used by `josh-proxy`, upstream outage and envelope thresholds, and per-workspace isolation.
+
 ## ADDED Requirements
 
 ### Requirement: One commit per operation

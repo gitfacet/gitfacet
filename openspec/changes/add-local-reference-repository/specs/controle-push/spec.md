@@ -42,7 +42,7 @@ Each push is tied to one commit X of `main` (`reference-repository` capability, 
 - **AND** no object from claire's push is written
 
 ### Requirement: Push result read back from the upstream repository
-After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone: succeeded if the head is the written commit or descends from it; refused with the code `amont` only if the write failed and the head provably cannot contain it (an upstream refusal is only GitHub's status line for `main`); otherwise a failed status with the line `push outcome unknown`, never a refusal.
+After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone: succeeded if the head is the written commit or descends from it; refused (`fetch first` per "Standard refusal when main moved" when GitHub's status line refuses `main` due to a moved head or stale `--force-with-lease` (`non-fast-forward` / `stale info`), or code `amont` for any other GitHub status line refusing `main` such as a branch rule or hook) only if the write failed and the head provably cannot contain it (an upstream refusal is only GitHub's status line for `main`); otherwise a failed status with the line `push outcome unknown`, never a refusal.
 
 #### Scenario: push written despite a failure reported by josh (19)
 - **GIVEN** the upstream applied bob's write and the write call then reported a failure or lost its answer (name kept from #89: the write no longer goes through josh-proxy)
@@ -110,7 +110,7 @@ After each write attempt, the gateway MUST read back the head of `main` upstream
 - **THEN** carole's `git push` succeeds, and the served head follows "Rules of a new head that cannot be loaded" (`reference-repository` capability)
 
 ### Requirement: Upstream repository refusal
-On GitHub's status line refusing `main` (GitHub rule), or GitHub refusing the service token before any pack is sent, the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. Any other failed write follows the read-back table. No partial commit MUST remain written; the refusal text is never relayed.
+When GitHub's status line refuses `main` for a reason other than a moved head or stale conditional lease (such as a protected-branch or hook rule), or GitHub refuses the service token before any pack is sent (`401`/`403`), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. If GitHub's status line refuses `main` because `main` moved or the `--force-with-lease` value is stale (`non-fast-forward` / `stale info`), "Standard refusal when main moved" takes precedence (`fetch first`, subject to positive read-back precedence). Any other failed write follows the read-back table. No partial commit MUST remain written; the refusal text is never relayed.
 
 #### Scenario: GitHub rule that refuses
 - **GIVEN** a GitHub rule refuses writes on `main` during a maintenance
