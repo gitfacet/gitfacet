@@ -50,8 +50,11 @@ test("rejects a case-insensitive username collision and unsafe YAML values", () 
 test("preserves an existing permissions file and gives invalid directories an exact agent prompt", () => {
   const files = planBootstrapFiles({ status: "needs_bootstrap", hasPermissions: true, permissionsText: "version: 2\ngrants: {}\n", identity: { sub: "u" }, issuerUrl: "https://issuer.example/", username: "alice" });
   assert.deepEqual(files.map((f) => f.path), [".org/users.yaml"]);
-  const prompt = buildBootstrapAgentPrompt({ owner: "acme", name: "brain", branch: "main", gatewayCloneUrl: "https://git.example/acme/gh/acme/brain.git", identity: { sub: "u" }, issuerUrl: "https://issuer.example", username: "alice", usersYaml: "invalid", permissionsYaml: null });
+  const prompt = buildBootstrapAgentPrompt({ owner: "acme", name: "brain", branch: "main", gatewayCloneUrl: "https://git.example/acme/gh/acme/brain.git", identity: { sub: "u" }, issuerUrl: "https://issuer.example", username: "alice", usersYaml: "BROKEN_RAW_YAML", permissionsYaml: null, invalidDirectory: true });
   assert.match(prompt, /https:\/\/git\.example\/acme\/gh\/acme\/brain\.git/);
+  assert.match(prompt, /Repair it to version: 2/);
+  assert.match(prompt, /version: 2/);
+  assert.ok(!prompt.includes("BROKEN_RAW_YAML"));
   assert.match(prompt, /Preserve every existing user/);
 });
 

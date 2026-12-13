@@ -270,8 +270,15 @@ export function buildBootstrapAgentPrompt(input: {
   username: string;
   usersYaml: string;
   permissionsYaml?: string | null;
+  invalidDirectory?: boolean;
 }): string {
   const email = input.identity.email ?? input.identity.emails?.[0] ?? input.identity.verifiedEmails?.[0] ?? "(none)";
+  const usersYaml = input.invalidDirectory
+    ? renderUsers(null, input.identity, input.issuerUrl, input.username)
+    : input.usersYaml;
+  const usersInstruction = input.invalidDirectory
+    ? "The existing .org/users.yaml has YAML or version/schema errors. Repair it to version: 2, keep any valid existing users and admins, and ensure this signed-in admin entry is present:"
+    : "Create or update .org/users.yaml with this exact content:";
   return [
     "Initialize GitFacet access in this repository.",
     `Repository: ${input.owner}/${input.name}`,
@@ -284,9 +291,9 @@ export function buildBootstrapAgentPrompt(input: {
     `email: ${email}`,
     `username: ${input.username}`,
     "",
-    "Create or update .org/users.yaml with this exact content:",
+    usersInstruction,
     "```yaml",
-    input.usersYaml.trimEnd(),
+    usersYaml.trimEnd(),
     "```",
     ...(input.permissionsYaml ? ["", "Create .permissions only when it is missing with this exact content:", "```yaml", input.permissionsYaml.trimEnd(), "```"] : []),
     "",

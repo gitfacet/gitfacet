@@ -38,9 +38,9 @@ async function inspect(ctx: BootstrapContext, username?: string): Promise<Bootst
   const files = result.status === "ready" || result.status === "invalid_directory" ? [] : planBootstrapFiles({ status: result.status, usersText, hasPermissions: permissionsText !== null, identity: { sub: ctx.identity.sub, emails: ctx.identity.emails }, issuerUrl, username: memberName, isEmptyRepo: !sha });
   const workspace = await store.getWorkspaceByOrg(ctx.session.orgId!);
   const gatewayCloneUrl = workspace ? `${gatewayUrl()}/${replicaName(workspace.slug, ctx.repo.githubRepo)}.git` : `${gatewayUrl()}/${ctx.repo.githubRepo}.git`;
-  const usersYaml = files.find((f) => f.path === ".org/users.yaml")?.text ?? usersText ?? "";
+  const usersYaml = result.status === "invalid_directory" ? "" : (files.find((f) => f.path === ".org/users.yaml")?.text ?? usersText ?? "");
   const permissionsYaml = files.find((f) => f.path === ".permissions")?.text ?? null;
-  const agentPrompt = buildBootstrapAgentPrompt({ owner: ctx.src.owner, name: ctx.src.name, branch: ctx.src.branch, gatewayCloneUrl, identity: { sub: ctx.identity.sub, emails: ctx.identity.emails }, issuerUrl, username: memberName, usersYaml, permissionsYaml });
+  const agentPrompt = buildBootstrapAgentPrompt({ owner: ctx.src.owner, name: ctx.src.name, branch: ctx.src.branch, gatewayCloneUrl, identity: { sub: ctx.identity.sub, emails: ctx.identity.emails }, issuerUrl, username: memberName, usersYaml, permissionsYaml, invalidDirectory: result.status === "invalid_directory" });
   return { ...result, sha, username: memberName, proposedFiles: files, commitMessage: `chore(onboarding): initialize GitFacet access for ${memberName}`, agentPrompt };
 }
 
@@ -53,7 +53,9 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     const i = await inspect(c, rawUsername);
     return json({ status: i.status, branch: c.repo.defaultBranch, memberName: i.memberName ?? i.username, isAdmin: i.isAdmin, hasRootPermissions: i.hasRootPermissions, canDirectCommit: i.status === "empty_repo" || i.status === "needs_bootstrap" || i.status === "needs_member", proposedFiles: i.proposedFiles, commitMessage: i.commitMessage, agentPrompt: i.agentPrompt });
   } catch (err) {
-    if (err instanceof BootstrapError && err.code === "issuer_missing") return fail(503, "unavailable", err.message);
+    if (err instanceof BootstrapError) {
+      return fail(err.code === "username_taken" ? 409 : 503, err.code === "username_taken" ? err.code : "unavailable", err.message);
+    }
     console.error("bootstrap GET:", (err as Error).message);
     return fail(503, "unavailable");
   }
