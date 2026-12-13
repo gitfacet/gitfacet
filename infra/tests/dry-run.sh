@@ -1451,8 +1451,8 @@ targeted, waited, applied = index("-target=module.dns_clerk"), index("oidc-issue
 if not (0 <= checked < targeted < waited < applied):
     failures.append("deploy-staging: CLERK_DNS_RECORDS check, Clerk targeted apply, issuer wait, then full apply, in that order")
 for j in ("deploy-staging", "deploy-production"):
-    if int(jobs[j].get("timeout-minutes", 0)) < 120:
-        failures.append("%s: timeout-minutes below 120 (lock waits, 15-minute issuer wait, untaint, two 15-minute health checks)" % j)
+    if int(jobs[j].get("timeout-minutes", 0)) < 180:
+        failures.append("%s: timeout-minutes below 180 (lock waits, 15-minute issuer wait, untaint, two 15-minute health checks, plus optional Phase 1 initial bootstrap apply)" % j)
 prod_steps = jobs["deploy-production"]["steps"]
 prod_text = [s.get("name", "") + "\n" + s.get("run", "") + "\n" + str(s.get("uses", "")) for s in prod_steps]
 head_i = next((i for i, t in enumerate(prod_text) if "assert-main-head.sh" in t), -1)
@@ -1760,7 +1760,7 @@ prepare_fixture() {
   printf '%s\n' "$3" >"$work/mock/railway_orphans.json"
 }
 orphan_fixture() {
-  jq -n '{id:"p-bootstrap", services:{edges:[{node:{id:"s-web",name:"web"}},{node:{id:"s-gateway",name:"gateway"}},{node:{id:"s-postgres",name:"postgres"}}]}, volumes:{edges:[{node:{id:"v-josh",name:"josh-cache"}},{node:{id:"v-post",name:"postgres-volume"}},{node:{id:"v-att",name:"attached"}}]}, environments:{edges:[{node:{id:"e-prod",serviceInstances:{edges:[{node:{serviceId:"s-postgres"}}]},volumeInstances:{edges:[{node:{volumeId:"v-att",serviceId:"s-postgres"}}]}}}]}}'
+  jq -n '{id:"p-bootstrap", services:{edges:[{node:{id:"s-web",name:"web"}},{node:{id:"s-gateway",name:"gateway"}},{node:{id:"s-postgres",name:"postgres"}}]}, volumes:{edges:[{node:{id:"v-josh",name:"josh-cache"}},{node:{id:"v-josh-att",name:"josh-cache"}},{node:{id:"v-post",name:"postgres-volume"}},{node:{id:"v-att",name:"attached"}}]}, environments:{edges:[{node:{id:"e-prod",serviceInstances:{edges:[{node:{serviceId:"s-postgres"}}]},volumeInstances:{edges:[{node:{volumeId:"v-josh-att",serviceId:"s-postgres"}},{node:{volumeId:"v-att",serviceId:"s-postgres"}}]}}}]}}'
 }
 fixture=$(orphan_fixture)
 n=$(ncalls)
@@ -1770,8 +1770,8 @@ check "bootstrap steady state fast-path: no GraphQL and no Phase 1 apply" test "
 n=$(ncalls)
 prepare_fixture $'module.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$fixture"
 TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
-check "staging recovery: only unattached josh-cache deleted, no Phase 1" \
-  test "$(jq -r '[.volumes.edges[].node.name] | join(",")' "$work/mock/railway_orphans.json")" = "postgres-volume,attached" -a ! -s "$FAKE_APPLY_LOG"
+check "staging recovery: only unattached josh-cache deleted, attached josh-cache kept, no Phase 1" \
+  test "$(jq -r '[.volumes.edges[].node.id] | join(",")' "$work/mock/railway_orphans.json")" = "v-josh-att,v-post,v-att" -a ! -s "$FAKE_APPLY_LOG"
 n=$(ncalls)
 prod_fixture=$(jq 'del(.services.edges[] | select(.node.name == "gateway"))' <<<"$fixture")
 prepare_fixture module.railway.railway_volume.josh_cache p-bootstrap "$prod_fixture"
@@ -1860,7 +1860,8 @@ TOFU=$fake_bin/prepare-tofu FAKE_PROJECT_ID='' \
   bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/prod >"$work/orphan-logs.out" 2>&1
 orphan_logs_showed_stubs() {
   grep -Fq "service web (s-web): zero service instances" "$work/orphan-logs.out" &&
-    grep -Fq "volume josh-cache (v-josh): unattached" "$work/orphan-logs.out"
+    grep -Fq "volume josh-cache (v-josh): unattached" "$work/orphan-logs.out" &&
+    ! grep -Fq "v-josh-att" "$work/orphan-logs.out"
 }
 check "empty-state deploy logs: orphan diagnostic fallback uses show -json" \
   orphan_logs_showed_stubs

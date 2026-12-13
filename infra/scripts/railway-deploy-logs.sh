@@ -15,10 +15,12 @@
 # (infra/envs/staging) counts as staging; every other root, infra/envs/prod included, is treated as
 # production.
 #
-# Reads only deployments and their logs through Railway's public API (railway-gql.sh and
-# railway-deployments.sh, the job's RAILWAY_API_TOKEN): no variable is ever requested. At most
-# <lines> (default 100) lines per log. Never fails the job: every error is reported as a warning
-# and the script exits 0.
+# Queries deployments and logs through Railway's public API (railway-gql.sh and
+# railway-deployments.sh, the job's RAILWAY_API_TOKEN); when OpenTofu state holds no Railway
+# service yet, runs a secret-free ProjectOrphans query (project services, volumes, and
+# environments) to report unattached volumes or zero-instance stubs. No variable is ever
+# requested. At most <lines> (default 100) lines per log. Never fails the job: every error is
+# reported as a warning and the script exits 0.
 set -uo pipefail
 dir=${1:?usage: railway-deploy-logs.sh <tofu root dir> [lines]}
 lines=${2:-100}

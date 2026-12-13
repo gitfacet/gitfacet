@@ -493,7 +493,8 @@ runs from a logged-in machine.
   other status (`CRASHED` after serving traffic…) they can hold customer data, so in production
   the step prints only the deployment id and status, and in staging the logs. The environment is
   the root's folder name: only `infra/envs/staging` counts as staging. It asks Railway only for
-  deployments and logs, never for variables, and never fails the job.
+  deployments and logs — plus a secret-free `ProjectOrphans` query of services, volumes, and
+  environments when OpenTofu state holds no service yet — never for variables, and never fails the job.
 - **A failed first deployment is updated on the next run, not replaced.** `lachieh/railway` saves
   a new service in the state before waiting for its first deployment, so when that deployment
   fails OpenTofu marks the service tainted. Replacing it would fail at plan ("Railway resource
