@@ -184,6 +184,7 @@ for job_id, job in ci_jobs.items():
 for job_id in ("shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas-public"):
     assert "needs.plan.outputs" in str(ci_jobs[job_id].get("if") or ""), f"ci.yml:{job_id}: conditional flag"
     assert ci_jobs[job_id].get("timeout-minutes") == (35 if job_id == "shard-e2e-host" else 30)
+assert ci_jobs["ai-review"].get("timeout-minutes") == 60, "ci.yml:ai-review: timeout headroom for GITFACET_REVIEW_MAX_SECONDS"
 assert ci_jobs["ci"].get("name") == "ci" and ci_jobs["ci"].get("if") == "always()"
 assert set(ci_jobs["ci"].get("needs") or []) == expected - {"ci"}
 assert ci_jobs["ci"].get("permissions") == {"contents": "read"}

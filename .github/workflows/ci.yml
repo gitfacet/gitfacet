@@ -175,7 +175,7 @@ jobs:
     name: ai-review
     if: github.event_name == 'pull_request'
     runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: write

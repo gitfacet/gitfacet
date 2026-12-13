@@ -365,8 +365,9 @@ build, uses almost no CPU, and so does not lengthen the run unless it is the lon
    result. To make it non-blocking, add its name to `CI_NONBLOCKING_TASKS` in the *Run tasks*
    step: a failure then becomes a warning in the job summary and the job stays green (honoured
    only for `UNCACHED_TASKS`; a test suite's failure always fails the job).
-6. **Duration.** The job has `timeout-minutes: 60`; a task that may take up to about 55 minutes
-   leaves little margin after setup and may need a higher limit.
+6. **Duration.** The isolated `ai-review` job has `timeout-minutes: 60` (task shards use 30–35
+   minutes); a task or reviewer budget approaching its job's timeout leaves little margin after
+   setup and may need a higher limit.
 
 **Limit of the filtering.** Turborepo's filtering keeps the key out of the suites' environment; it
 is not a security boundary. Every task runs as the same user on the same machine, so code from
