@@ -552,7 +552,26 @@ assert "gate" in cd_saas_jobs, "cd-saas.yml: missing gate job"
 saas_gate_step = [s for s in cd_saas_jobs["gate"]["steps"] if s.get("id") == "gate"]
 assert saas_gate_step, "cd-saas.yml:gate gate step"
 saas_gate_run = str(saas_gate_step[0]["run"])
-assert "per_page=100&page=" in saas_gate_run, "cd-saas.yml:gate must paginate workflow runs"
+assert "actions/artifacts?name=" in saas_gate_run, "cd-saas.yml:gate must query deployed marker artifacts"
+assert "deployed-saas-production" in saas_gate_run and "deployed-saas-staging" in saas_gate_run, "cd-saas.yml:gate must check staging and production markers"
+assert '.path == ".github/workflows/cd-saas.yml"' in saas_gate_run, "cd-saas.yml:gate must verify cd-saas workflow provenance"
+assert "/jobs" not in saas_gate_run, "cd-saas.yml:gate must avoid N+1 /jobs scans"
+for job_id, marker_name in (("smoke-staging", "deployed-saas-staging"), ("verify-production", "deployed-saas-production")):
+    job = cd_saas_jobs[job_id]
+    needs = job.get("needs") if isinstance(job.get("needs"), list) else [job.get("needs")]
+    assert "gate" in needs, f"cd-saas.yml:{job_id}: must need gate to access needs.gate.outputs.sha"
+    steps = job.get("steps") or []
+    m_idx = [i for i, s in enumerate(steps) if s.get("id") == "marker"]
+    u_idx = [i for i, s in enumerate(steps) if str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == marker_name]
+    assert m_idx and u_idx and m_idx[0] < u_idx[0], f"cd-saas.yml:{job_id}: missing marker record/upload steps"
+    m_step, u_step = steps[m_idx[0]], steps[u_idx[0]]
+    assert m_step.get("continue-on-error") is True, f"cd-saas.yml:{job_id}: marker record must not trigger rollback on failure"
+    assert m_step.get("if") == "github.event_name == 'workflow_run'"
+    assert (m_step.get("env") or {}).get("SHA") == "${{ needs.gate.outputs.sha }}"
+    assert u_step.get("continue-on-error") is True, f"cd-saas.yml:{job_id}: marker upload must not trigger rollback on failure"
+    u_if = " ".join(str(u_step.get("if") or "").split())
+    assert "github.event_name == 'workflow_run'" in u_if and "steps.marker.outputs.recorded == 'true'" in u_if
+    assert (u_step.get("with") or {}).get("if-no-files-found") == "error"
 assert "needs.gate.outputs.changed == 'true'" in " ".join(str(cd_saas_jobs["build"].get("if") or "").split())
 assert "needs.gate.outputs.changed == 'true'" in " ".join(str(cd_saas_jobs["deploy-staging"].get("if") or "").split())
 assert "needs.smoke-staging.result == 'success'" in " ".join(str(cd_saas_jobs["deploy-production"].get("if") or "").split())
@@ -624,34 +643,55 @@ expect "cd-dist: re-run of an older commit" "$(STUB_RAILWAY_RUNS='9 success\n' S
 : "$rel"
 
 echo "=== 2b2. SaaS gate scope (extracted script, stubbed gh) ==="
-mkdir -p "$WF_SCRIPTS/saas-bin"
+saas_dep="1111111111111111111111111111111111111111"
+saas_head="2222222222222222222222222222222222222222"
+saas_alt_sha="3333333333333333333333333333333333333333"
+mkdir -p "$WF_SCRIPTS/saas-bin" "$WF_SCRIPTS/saas-zips"
+python3 - "$WF_SCRIPTS/saas-zips" "$saas_dep" <<'PY'
+import pathlib, sys, zipfile
+
+zdir = pathlib.Path(sys.argv[1])
+dep = sys.argv[2]
+for name, filename, body in (
+    ("dep.zip", "deployed-saas.txt", f"source_commit={dep}\n"),
+    ("bad.zip", "deployed-saas.txt", "source_commit=notasha\n"),
+    ("wrongfile.zip", "other.txt", f"source_commit={dep}\n"),
+):
+    with zipfile.ZipFile(zdir / name, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(filename, body)
+PY
+
 cat >"$WF_SCRIPTS/saas-bin/gh" <<'SAAS_STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 [ "${STUB_FAIL:-0}" = 1 ] && { echo "stub gh: API error" >&2; exit 1; }
 url="${2:-}"
+default_empty='{"artifacts":[]}'
 case "$url" in
-  *"&page=1")
-    printf '%s\n' "${STUB_RUNS_PAGE1:?}"
+  *"actions/artifacts?name=deployed-saas-production"*)
+    printf '%s\n' "${STUB_ARTIFACTS_PROD:-$default_empty}"
     ;;
-  *"&page=2")
-    default_runs='{"workflow_runs":[]}'
-    printf '%s\n' "${STUB_RUNS_PAGE2:-$default_runs}"
+  *"actions/artifacts?name=deployed-saas-staging"*)
+    printf '%s\n' "${STUB_ARTIFACTS_STAGING:-$default_empty}"
     ;;
-  *"&page="*)
-    printf '{"workflow_runs":[]}\n'
+  *"actions/runs/101")
+    printf '%s\n' "${STUB_RUN_101:?}"
     ;;
-  *actions/runs/101/jobs*)
-    printf '%s\n' "${STUB_JOBS_101:?}"
+  *"actions/runs/102")
+    printf '%s\n' "${STUB_RUN_102:?}"
     ;;
-  *actions/runs/102/jobs*)
-    printf '%s\n' "${STUB_JOBS_102:?}"
+  *"actions/artifacts/501/zip")
+    cat "${STUB_ZIP_501:?}"
     ;;
-  *actions/runs/201/jobs*)
-    printf '%s\n' "${STUB_JOBS_201:?}"
+  *"actions/artifacts/502/zip")
+    cat "${STUB_ZIP_502:?}"
     ;;
   *compare/*)
     [ "${STUB_FAIL_COMPARE:-0}" = 1 ] && { echo "stub gh: compare error" >&2; exit 1; }
+    if [ -n "${STUB_EXPECT_COMPARE:-}" ] && [ "$url" != "$STUB_EXPECT_COMPARE" ]; then
+      echo "stub gh: unexpected compare URL $url (expected $STUB_EXPECT_COMPARE)" >&2
+      exit 1
+    fi
     printf '%s\n' "${STUB_COMPARE:?}"
     ;;
   *)
@@ -662,68 +702,95 @@ esac
 SAAS_STUB
 chmod +x "$WF_SCRIPTS/saas-bin/gh"
 
-saas_dep="1111111111111111111111111111111111111111"
-saas_head="2222222222222222222222222222222222222222"
-saas_skip_sha="3333333333333333333333333333333333333333"
-saas_runs_one='{"workflow_runs":[{"id":101,"head_sha":"'"$saas_dep"'","created_at":"2026-12-13T10:00:00Z"}]}'
-saas_jobs_prod_ok='{"jobs":[{"name":"deploy-production","conclusion":"success"}]}'
-saas_jobs_staging_ok='{"jobs":[{"name":"deploy-staging","conclusion":"success"},{"name":"deploy-production","conclusion":"skipped"}]}'
-saas_jobs_skipped='{"jobs":[{"name":"deploy-staging","conclusion":"skipped"},{"name":"deploy-production","conclusion":"skipped"}]}'
+saas_art_501='{"artifacts":[{"id":501,"name":"deployed-saas-production","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T10:00:00Z","workflow_run":{"id":101,"head_branch":"main","repository_id":1,"head_repository_id":1}}]}'
+saas_art_stg_501='{"artifacts":[{"id":501,"name":"deployed-saas-staging","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T10:00:00Z","workflow_run":{"id":101,"head_branch":"main","repository_id":1,"head_repository_id":1}}]}'
+saas_art_502_501='{"artifacts":[{"id":502,"name":"deployed-saas-production","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T11:00:00Z","workflow_run":{"id":102,"head_branch":"main","repository_id":1,"head_repository_id":1}},{"id":501,"name":"deployed-saas-production","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T10:00:00Z","workflow_run":{"id":101,"head_branch":"main","repository_id":1,"head_repository_id":1}}]}'
+saas_art_502_only='{"artifacts":[{"id":502,"name":"deployed-saas-production","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T11:00:00Z","workflow_run":{"id":102,"head_branch":"main","repository_id":1,"head_repository_id":1}}]}'
+
+saas_run_valid='{"id":101,"path":".github/workflows/cd-saas.yml","event":"workflow_run","head_branch":"main","conclusion":"success","head_sha":"'"$saas_dep"'","repository":{"id":1},"head_repository":{"id":1}}'
+saas_run_moved_head='{"id":101,"path":".github/workflows/cd-saas.yml","event":"workflow_run","head_branch":"main","conclusion":"success","head_sha":"'"$saas_head"'","repository":{"id":1},"head_repository":{"id":1}}'
+saas_run_spoof_wf='{"id":102,"path":".github/workflows/ci.yml","event":"workflow_run","head_branch":"main","conclusion":"success","head_sha":"'"$saas_alt_sha"'","repository":{"id":1},"head_repository":{"id":1}}'
+saas_run_failed='{"id":102,"path":".github/workflows/cd-saas.yml","event":"workflow_run","head_branch":"main","conclusion":"failure","head_sha":"'"$saas_alt_sha"'","repository":{"id":1},"head_repository":{"id":1}}'
+saas_run_dispatch='{"id":102,"path":".github/workflows/cd-saas.yml","event":"workflow_dispatch","head_branch":"main","conclusion":"success","head_sha":"'"$saas_alt_sha"'","repository":{"id":1},"head_repository":{"id":1}}'
+
+saas_dep_zip="$WF_SCRIPTS/saas-zips/dep.zip"
+saas_bad_zip="$WF_SCRIPTS/saas-zips/bad.zip"
+saas_wrongfile_zip="$WF_SCRIPTS/saas-zips/wrongfile.zip"
 
 saas_gate() {
   local o
   o=$(env PATH="$WF_SCRIPTS/saas-bin:$PATH" ENABLED=true EVENT_NAME=workflow_run \
     SHA="${SAAS_TEST_SHA:-$saas_head}" GH_TOKEN=x REPO=o/r \
     PROD_INFRA_ENABLED="${SAAS_TEST_PROD:-true}" GITHUB_OUTPUT=/dev/stdout \
+    STUB_ZIP_501="${STUB_ZIP_501:-$saas_dep_zip}" \
     bash "$WF_SCRIPTS/cd-saas-gate.sh" 2>&1)
   printf '%s\n' "$o" | grep -E '^changed=' | tail -n 1
 }
 
 cmp_docs='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"openspec/specs/x.md"},{"filename":"dist/release/DIST_MANIFEST.txt"},{"filename":".agents/skills/s/SKILL.md"}]}'
 expect "cd-saas: docs/openspec/dist-release only" \
-  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
 
 cmp_runtime='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"web/app/page.tsx"}]}'
 expect "cd-saas: runtime path changed" \
-  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_runtime" saas_gate)" changed=true
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_runtime" saas_gate)" changed=true
 
 cmp_unknown='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"new-service/main.rs"}]}'
 expect "cd-saas: unknown path fails closed" \
-  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_unknown" saas_gate)" changed=true
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_unknown" saas_gate)" changed=true
 
 cmp_rename='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/moved.md","previous_filename":"server/src/main.rs"}]}'
 expect "cd-saas: rename from runtime fails closed" \
-  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_rename" saas_gate)" changed=true
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_rename" saas_gate)" changed=true
 
-runs_p1='{"workflow_runs":[{"id":101,"head_sha":"'"$saas_skip_sha"'","created_at":"2026-12-13T12:00:00Z"},{"id":102,"head_sha":"'"$saas_skip_sha"'","created_at":"2026-12-13T11:00:00Z"}]}'
-runs_p2='{"workflow_runs":[{"id":201,"head_sha":"'"$saas_dep"'","created_at":"2026-12-13T09:00:00Z"}]}'
-expect "cd-saas: docs streak finds deployed SHA on page 2" \
-  "$(STUB_RUNS_PAGE1="$runs_p1" STUB_RUNS_PAGE2="$runs_p2" STUB_JOBS_101="$saas_jobs_skipped" STUB_JOBS_102="$saas_jobs_skipped" STUB_JOBS_201="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+expect "cd-saas: marker source_commit beats run head_sha when main moved" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_moved_head" STUB_EXPECT_COMPARE="repos/o/r/compare/$saas_dep...$saas_head" STUB_COMPARE="$cmp_runtime" saas_gate)" changed=true
+
+expect "cd-saas: spoofed workflow artifact skipped in favor of valid marker" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_502_501" STUB_RUN_102="$saas_run_spoof_wf" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+
+expect "cd-saas: only spoofed workflow artifact fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_502_only" STUB_RUN_102="$saas_run_spoof_wf" saas_gate)" changed=true
+
+expect "cd-saas: failed cd-saas run marker fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_502_only" STUB_RUN_102="$saas_run_failed" saas_gate)" changed=true
+
+expect "cd-saas: manual workflow_dispatch run marker fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_502_only" STUB_RUN_102="$saas_run_dispatch" saas_gate)" changed=true
+
+expect "cd-saas: no marker yet fails closed" \
+  "$(saas_gate)" changed=true
+
+expect "cd-saas: malformed marker zip fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_ZIP_501="$saas_bad_zip" saas_gate)" changed=true
+
+expect "cd-saas: wrong filename in marker zip fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_ZIP_501="$saas_wrongfile_zip" saas_gate)" changed=true
 
 cmp_300=$(python3 -c 'import json; print(json.dumps({"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/a.md"}]*300}))')
 expect "cd-saas: truncated compare fails closed" \
-  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_300" saas_gate)" changed=true
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_300" saas_gate)" changed=true
 
 cmp_null_files='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":null}'
 expect "cd-saas: missing files list (null) fails closed" \
-  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_null_files" saas_gate)" changed=true
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_null_files" saas_gate)" changed=true
 
 cmp_empty_files='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[]}'
 expect "cd-saas: empty files list with ahead_by=1 fails closed" \
-  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_empty_files" saas_gate)" changed=true
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_empty_files" saas_gate)" changed=true
 
 cmp_ahead_mismatch='{"status":"ahead","behind_by":0,"ahead_by":2,"commits":[{}],"files":[{"filename":"docs/ci.md"}]}'
 expect "cd-saas: ahead_by mismatch fails closed" \
-  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_ahead_mismatch" saas_gate)" changed=true
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_ahead_mismatch" saas_gate)" changed=true
 
 expect "cd-saas: api error fails closed" \
   "$(STUB_FAIL=1 saas_gate)" changed=true
 
 expect "cd-saas: head equals deployed SHA" \
-  "$(SAAS_TEST_SHA="$saas_dep" STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" saas_gate)" changed=false
+  "$(SAAS_TEST_SHA="$saas_dep" STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" saas_gate)" changed=false
 
-expect "cd-saas: staging-only required job skips docs" \
-  "$(SAAS_TEST_PROD=false STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_staging_ok" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+expect "cd-saas: staging-only marker skips docs" \
+  "$(SAAS_TEST_PROD=false STUB_ARTIFACTS_STAGING="$saas_art_stg_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
 
 echo "=== 2b3. Promoted PR cache content validation ==="
 python3 - "$WF_SCRIPTS/promote-repo" <<'PY'

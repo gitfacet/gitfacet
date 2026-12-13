@@ -126,41 +126,68 @@ jobs:
           fi
           changed=true
           if [[ "$EVENT_NAME" == workflow_run ]]; then
-            # workflow_run has no path filter. Compare with the most recent commit whose required
-            # deployment job succeeded. This preserves a code deployment when documentation was
-            # merged after a failed production attempt. Any API uncertainty is fail-closed.
+            # workflow_run has no path filter. Compare with the commit recorded by the most recent
+            # verified cd-saas deployment marker artifact (production when PROD_INFRA_ENABLED is
+            # true, else staging). The marker stores needs.gate.outputs.sha (the triggering CI
+            # commit actually deployed, not the workflow_run's own head_sha) and is verified against
+            # its producing cd-saas workflow_run on main. Any API uncertainty fails closed.
             fail_closed() {
               echo "::warning::$1"
               echo "changed=true" >> "$GITHUB_OUTPUT"
               exit 0
             }
             if [[ "$PROD_INFRA_ENABLED" == true ]]; then
-              required_job=deploy-production
+              marker_name=deployed-saas-production
             else
-              required_job=deploy-staging
+              marker_name=deployed-saas-staging
             fi
+            marker_zip=""
+            trap 'rm -f "${marker_zip:-}"' EXIT
+            artifacts_json=$(gh api "repos/$REPO/actions/artifacts?name=$marker_name&per_page=10") || \
+              fail_closed "Could not list $marker_name artifacts"
             base_sha=""
-            for page in 1 2 3 4 5; do
-              runs_json=$(gh api "repos/$REPO/actions/workflows/cd-saas.yml/runs?branch=main&event=workflow_run&status=success&per_page=100&page=$page") || \
-                fail_closed "Could not inspect successful cd-saas runs (page $page)"
-              page_count=$(jq -r '(.workflow_runs // []) | length' <<<"$runs_json")
-              [[ "$page_count" =~ ^[0-9]+$ ]] || fail_closed "Malformed runs count on page $page"
-              [[ "$page_count" -eq 0 ]] && break
-              while IFS=$'\t' read -r run_id run_sha; do
-                [[ -n "$run_id" && -n "$run_sha" ]] || continue
-                jobs_json=$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100") || \
-                  fail_closed "Could not inspect jobs for successful cd-saas run $run_id"
-                if jq -e --arg job "$required_job" \
-                  '[.jobs[] | select(.name == $job and .conclusion == "success")] | length > 0' \
-                  <<<"$jobs_json" >/dev/null; then
-                  base_sha=$run_sha
-                  break
-                fi
-              done < <(jq -r '.workflow_runs | sort_by(.created_at) | reverse | .[] | [.id, .head_sha] | @tsv' <<<"$runs_json")
-              [[ -n "$base_sha" ]] && break
-            done
+            while IFS=$'\t' read -r artifact_id run_id; do
+              [[ "$artifact_id" =~ ^[0-9]+$ && "$run_id" =~ ^[0-9]+$ ]] || continue
+              run_json=$(gh api "repos/$REPO/actions/runs/$run_id") || \
+                fail_closed "Could not inspect cd-saas run $run_id for $marker_name"
+              if ! jq -e '.path == ".github/workflows/cd-saas.yml" and .event == "workflow_run" and .head_branch == "main" and .conclusion == "success" and (.repository.id != null) and (.repository.id == .head_repository.id)' \
+                <<<"$run_json" >/dev/null; then
+                continue
+              fi
+              marker_zip=$(mktemp)
+              if ! gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > "$marker_zip"; then
+                rm -f "$marker_zip"
+                marker_zip=""
+                fail_closed "Could not download $marker_name artifact $artifact_id"
+              fi
+              if ! base_sha=$(python3 - "$marker_zip" <<'PY'
+          import re
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              info = zf.getinfo("deployed-saas.txt")
+              if info.file_size > 4096:
+                  raise ValueError(f"marker too large: {info.file_size}")
+              text = zf.read(info).decode("utf-8")
+          m = re.fullmatch(r"source_commit=([0-9a-f]{40})\n?", text)
+          if not m:
+              raise ValueError(f"unexpected marker content: {text!r}")
+          print(m.group(1))
+          PY
+              ); then
+                rm -f "$marker_zip"
+                marker_zip=""
+                fail_closed "Malformed $marker_name artifact $artifact_id"
+              fi
+              rm -f "$marker_zip"
+              marker_zip=""
+              [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || \
+                fail_closed "Malformed $marker_name artifact $artifact_id"
+              break
+            done < <(jq --arg name "$marker_name" -r '[(.artifacts // [])[] | select(.expired != true and .name == $name and ((.size_in_bytes // 0) <= 65536) and (.workflow_run.id != null) and (.workflow_run.head_branch == "main") and (.workflow_run.repository_id != null) and (.workflow_run.repository_id == .workflow_run.head_repository_id))] | sort_by(.created_at) | reverse | .[] | [.id, .workflow_run.id] | @tsv' <<<"$artifacts_json")
             [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || \
-              fail_closed "No successful $required_job deployment SHA was found"
+              fail_closed "No verified $marker_name deployment marker was found"
             if [[ "$base_sha" == "$SHA" ]]; then
               changed=false
               echo "::notice::Commit $SHA is already deployed successfully: skipping SaaS deployment."
@@ -521,6 +548,29 @@ jobs:
           [[ "$code" == 200 ]] || { echo "::error::$WEB_URL/sign-in: HTTP $code"; exit 1; }
       - name: Gateway smoke check (/healthz, /ready, issuer in metadata, anonymous git refused)
         run: bash tests/e2e/smoke-deployed.sh "$GATEWAY_URL" "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" "$GFCT_CLIENT_ID"
+      # Record the deployed CI commit after staging smoke succeeds so gate can compare O(1) without
+      # confusing workflow_run.head_sha with needs.gate.outputs.sha. Non-fatal on artifact outages so
+      # a transient GitHub API hiccup never marks smoke-staging failed and triggers rollback-staging.
+      - name: Record deployed SaaS staging commit
+        id: marker
+        if: github.event_name == 'workflow_run'
+        continue-on-error: true
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::warning::Unexpected deployed SHA: $SHA"; exit 1; }
+          printf 'source_commit=%s\n' "$SHA" > "$RUNNER_TEMP/deployed-saas.txt"
+          echo "recorded=true" >> "$GITHUB_OUTPUT"
+      - name: Upload deployed SaaS staging marker
+        if: github.event_name == 'workflow_run' && steps.marker.outputs.recorded == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deployed-saas-staging
+          path: ${{ runner.temp }}/deployed-saas.txt
+          retention-days: 90
+          if-no-files-found: error
 
   # Two-tenant E2E. Off until repository variable STAGING_E2E_ENABLED is "true": its prerequisites
   # (GitHub App installations, web database rows, token minting) are listed in infra/README.md.
@@ -822,7 +872,7 @@ jobs:
         run: bash infra/scripts/railway-deploy-logs.sh infra/envs/prod 100
 
   verify-production:
-    needs: [deploy-production]
+    needs: [gate, deploy-production]
     if: "!cancelled() && needs.deploy-production.result == 'success'"
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -873,6 +923,28 @@ jobs:
           VERIFICATION_NAME: ${{ steps.apex.outputs.verification_name }}
           VERIFICATION_VALUE: ${{ steps.apex.outputs.verification_value }}
         run: bash infra/scripts/verify-production-web.sh
+      # Record the deployed CI commit after production verification succeeds. Non-fatal on artifact
+      # outages so a transient GitHub API hiccup never triggers rollback-production.
+      - name: Record deployed SaaS production commit
+        id: marker
+        if: github.event_name == 'workflow_run'
+        continue-on-error: true
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::warning::Unexpected deployed SHA: $SHA"; exit 1; }
+          printf 'source_commit=%s\n' "$SHA" > "$RUNNER_TEMP/deployed-saas.txt"
+          echo "recorded=true" >> "$GITHUB_OUTPUT"
+      - name: Upload deployed SaaS production marker
+        if: github.event_name == 'workflow_run' && steps.marker.outputs.recorded == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deployed-saas-production
+          path: ${{ runner.temp }}/deployed-saas.txt
+          retention-days: 90
+          if-no-files-found: error
 
   rollback-production:
     needs: [gate, deploy-production, verify-production]

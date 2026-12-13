@@ -29,8 +29,9 @@ entries (`.turbo/turbo-*.log` regular files only, bounded size, no symlinks or w
 promoted entries cannot write workspace/artifact files on replay. `strict` limits PR imports to
 the merge run so only post-merge `main` executions persist, while `false` disables import. The Rust cache steps now use the shared
 `rust-server-cli` key, removing five duplicated `v0` cache families and allowing `cd-public-pr`
-to hit the same Cargo cache. `cd-saas` compares from the last SHA whose required deployment job
-succeeded before allocating image-build and deployment jobs. `cd-public-pr` restores Cargo
+to hit the same Cargo cache. `cd-saas` checks the latest verified deployed-commit artifact marker
+(`deployed-saas-production` when `PROD_INFRA_ENABLED=true`, else `deployed-saas-staging`) in O(1)
+API calls before allocating image-build and deployment jobs. `cd-public-pr` restores Cargo
 targets, seeds `VERIFY_PUBLIC_TARGET_DIR`, and builds its export image through BuildKit with a
 read-only layer cache.
 No external provider, long-lived credential, or deployment contract is changed.
@@ -71,7 +72,7 @@ cached. A fully cached run took 1.2 minutes. The one-task profile identified `e2
 | `cd-dist.yml` | Assembles `dist/release` and builds a release image for smoke testing. | Writes the `git-acl-dist` GHA BuildKit scope and uploads the distributable artifact. | This is the first release-image build in the chain. |
 | `cd-e2e-live.yml` | Downloads the same `dist-release` artifact, builds the release image again, and separately compiles the `gfct` CLI. | Reads the `git-acl-dist` scope. It does not promote the image digest from `cd-dist`. | Rust and Docker setup are repeated after the artifact boundary. |
 | `cd-railway.yml` | Downloads the `dist-release` artifact and builds the same release image again before pushing the OSS image. | Reads the `git-acl-dist` scope only. | A second post-test release-image rebuild adds minutes and registry transfer. |
-| `cd-saas.yml` | Selects the last successful required deployment SHA, compares the full range to the triggering SHA, then builds the SaaS gateway and a staging Next image. The production job builds the Next image again because its Clerk public build argument is different. | Separate GHA BuildKit scopes for gateway and web. Images are pushed by tag and consumed by digest. | The 518 s SaaS build in run `49165168766` happens before production's stale-head refusal. |
+| `cd-saas.yml` | Looks up the newest verified deployed-commit artifact marker (`deployed-saas-production` / `deployed-saas-staging`), compares the full range to the triggering SHA, then builds the SaaS gateway and a staging Next image. The production job builds the Next image again because its Clerk public build argument is different. | Separate GHA BuildKit scopes for gateway and web. Images are pushed by tag and consumed by digest. | The 518 s SaaS build in run `49165168766` happens before production's stale-head refusal. |
 | `cd-public-pr.yml` | Reassembles the public tree, runs all-features Rust checks, builds an export image, and scans it. | Before this branch, no Cargo cache and no prebuilt BuildKit image were supplied. This branch restores both read-only. | The export verification job took 808 s in run `49165969794`. |
 | Public `publish.yml` | Rebuilds the public image for `linux/amd64` and `linux/arm64` with `no-cache: true`. | No cache is intentionally allowed in the public release job. | A verified private export is built again as a multi-arch public release. |
 
@@ -117,12 +118,18 @@ The recorded Plan for PR #90 `df21c376` was 4 HIT and 13 MISS, selecting `build-
 The run built the gateway and staging web image for 518 s, deployed staging for 189 s, and passed
 smoke tests. `infra/scripts/assert-main-head.sh` then found that `main` had advanced from
 `00fdc03d` to `1d4308f0` with non-release changes. The production job failed before its production
-image build or apply. The corrected gate paginates successful `cd-saas` runs on `main`
-(`per_page=100`, up to 5 pages / 500 runs) to find the latest SHA whose `deploy-production` (when
-`PROD_INFRA_ENABLED` is true) or `deploy-staging` succeeded, so long streaks of skipped docs merges
-cannot push the last real deployment out of the lookup window. It then compares that deployed SHA
-with the triggering SHA, checking status, ancestry, commit counts (`files | type == "array"`, `commits | type == "array"`, `ahead_by == (commits | length)`, non-empty `files`), and both current and
-previous names for renames against an explicit non-runtime skip list (`docs/*`, `openspec/*`,
+image build or apply. To prevent `workflow_run` from confusing a newer `main` head (`run.head_sha`)
+with the triggering `ci` commit actually deployed (`needs.gate.outputs.sha`), `smoke-staging`
+uploads `deployed-saas-staging` and `verify-production` uploads `deployed-saas-production` (exact
+`source_commit=<sha>`, marked `continue-on-error: true` so transient Artifacts API hiccups never
+trigger rollback). The corrected `gate` performs an O(1) lookup via `actions/artifacts?name=...`
+and verifies the producing run via `actions/runs/<id>` (`.path == ".github/workflows/cd-saas.yml"`,
+`event == "workflow_run"`, `head_branch == "main"`, `conclusion == "success"`, same repository)
+with zero N+1 `/jobs` scans, so long streaks of skipped docs merges cannot time out the gate or
+push the last deployment out of scope. It then compares that verified deployed SHA with the
+triggering SHA, checking status, ancestry, commit counts (`files | type == "array"`,
+`commits | type == "array"`, `ahead_by == (commits | length)`, non-empty `files`), and both current
+and previous names for renames against an explicit non-runtime skip list (`docs/*`, `openspec/*`,
 `dist/release/*`, root markdown/license docs, and agent config dirs): any path outside that skip
 list, or any missing/ambiguous API result, fails closed (`changed=true`). This preserves a pending
 code deployment when a docs-only merge follows a failed production attempt and prevents future
@@ -213,9 +220,9 @@ repository's Rust, Docker, and Next workloads before migration.
    shards in `ci.yml` (writing only from `shard-fast` on `refs/heads/main` when Rust compiles)
    and reuse that shared cache read-only in `cd-public-pr.yml` (`VERIFY_PUBLIC_TARGET_DIR`),
    eliminating 5× duplicated `v0` cache entries and speeding up public export checks.
-3. Use the `cd-saas` deployed-SHA range gate. Documentation and OpenSpec-only pushes do not allocate
-   image-build, staging, smoke, E2E, production, or rollback runners. The aggregate `ci` check
-   remains intact.
+3. Use the `cd-saas` O(1) verified deployed-commit artifact marker gate (`deployed-saas-production` /
+   `deployed-saas-staging`). Documentation and OpenSpec-only pushes do not allocate image-build,
+   staging, smoke, E2E, production, or rollback runners. The aggregate `ci` check remains intact.
 4. Keep BuildKit cache scopes stable and read-only in `cd-public-pr` (and existing chained CD
    workflows), prune old entries, and monitor the cache API total weekly; cross-workflow immutable
    digest promotion across `cd-dist`/`cd-e2e-live`/`cd-railway`/`cd-saas` stays deferred to Tier 2.
