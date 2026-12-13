@@ -363,45 +363,6 @@
         "GITFACET_DIST_RELEASE_EDIT"
       ]
     },
-    "e2e-load": {
-      "inputs": [
-        "server/**",
-        "cli/**",
-        "tests/e2e/**",
-        "tests/phase0/**",
-        "deny.toml",
-        "dist/**",
-        "tests/ci/**",
-        ".trivyignore*",
-        "!dist/release/**",
-        "!**/target/**",
-        "!**/node_modules/**",
-        "!**/.work/**",
-        "!tests/e2e/.cache/**",
-        "!**/__pycache__/**",
-        "!**/*.pyc",
-        "!web/.next/**",
-        "!web/.vercel/**",
-        "!web/.clerk/**",
-        "!web/next-env.d.ts",
-        "!**/*.tsbuildinfo",
-        "!web/.env",
-        "!web/.env[!.]*",
-        "!web/.env.[!e]*",
-        "!**/*.local.env",
-        "!**/.terraform/**",
-        "!**/*.tfplan",
-        "!**/plan.bin",
-        "!**/*.tfstate",
-        "!**/*.tfstate.backup",
-        "!**/.ci-out/**",
-        "!**/.turbo/**"
-      ],
-      "outputs": [],
-      "env": [
-        "GITFACET_DIST_RELEASE_EDIT"
-      ]
-    },
     "image-scan": {
       "inputs": [
         "dist/**",
@@ -674,6 +635,123 @@
         "!**/.turbo/**"
       ],
       "outputs": []
+    },
+    "e2e-load-1": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**",
+        "!**/target/**",
+        "!**/node_modules/**",
+        "!**/.work/**",
+        "!tests/e2e/.cache/**",
+        "!**/__pycache__/**",
+        "!**/*.pyc",
+        "!web/.next/**",
+        "!web/.vercel/**",
+        "!web/.clerk/**",
+        "!web/next-env.d.ts",
+        "!**/*.tsbuildinfo",
+        "!web/.env",
+        "!web/.env[!.]*",
+        "!web/.env.[!e]*",
+        "!**/*.local.env",
+        "!**/.terraform/**",
+        "!**/*.tfplan",
+        "!**/plan.bin",
+        "!**/*.tfstate",
+        "!**/*.tfstate.backup",
+        "!**/.ci-out/**",
+        "!**/.turbo/**"
+      ],
+      "outputs": [],
+      "env": [
+        "GITFACET_DIST_RELEASE_EDIT"
+      ]
+    },
+    "e2e-load-2": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**",
+        "!**/target/**",
+        "!**/node_modules/**",
+        "!**/.work/**",
+        "!tests/e2e/.cache/**",
+        "!**/__pycache__/**",
+        "!**/*.pyc",
+        "!web/.next/**",
+        "!web/.vercel/**",
+        "!web/.clerk/**",
+        "!web/next-env.d.ts",
+        "!**/*.tsbuildinfo",
+        "!web/.env",
+        "!web/.env[!.]*",
+        "!web/.env.[!e]*",
+        "!**/*.local.env",
+        "!**/.terraform/**",
+        "!**/*.tfplan",
+        "!**/plan.bin",
+        "!**/*.tfstate",
+        "!**/*.tfstate.backup",
+        "!**/.ci-out/**",
+        "!**/.turbo/**"
+      ],
+      "outputs": [],
+      "env": [
+        "GITFACET_DIST_RELEASE_EDIT"
+      ]
+    },
+    "e2e-load": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**",
+        "!**/target/**",
+        "!**/node_modules/**",
+        "!**/.work/**",
+        "!tests/e2e/.cache/**",
+        "!**/__pycache__/**",
+        "!**/*.pyc",
+        "!web/.next/**",
+        "!web/.vercel/**",
+        "!web/.clerk/**",
+        "!web/next-env.d.ts",
+        "!**/*.tsbuildinfo",
+        "!web/.env",
+        "!web/.env[!.]*",
+        "!web/.env.[!e]*",
+        "!**/*.local.env",
+        "!**/.terraform/**",
+        "!**/*.tfplan",
+        "!**/plan.bin",
+        "!**/*.tfstate",
+        "!**/*.tfstate.backup",
+        "!**/.ci-out/**",
+        "!**/.turbo/**"
+      ],
+      "outputs": [],
+      "env": [
+        "GITFACET_DIST_RELEASE_EDIT"
+      ]
     }
   }
 }

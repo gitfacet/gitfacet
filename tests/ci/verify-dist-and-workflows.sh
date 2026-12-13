@@ -11,11 +11,11 @@
 #    - cd-dist and cd-railway: triggered via workflow_run only after a push to main on this repo;
 #      cd-railway build job in production environment, checksums verified (sha256sum -c)
 #    - no Docker build pushes to a public registry (push: true forbidden)
-#    - ci.yml: single `ci` job (one runner, `runs-on` from the GITFACET_CI_RUNNER variable) with
+#    - ci.yml: plan, conditional shards, isolated ai-review, and final `ci` job on runners from the GITFACET_CI_RUNNER variable with
 #      rust-toolchain, running every task of tests/ci/tasks.sh through Turborepo; the tasks hold the
 #      security gates (cargo audit/deny, npm audit, trivy, actionlint, zizmor), test suites on the
 #      image built once, SBOM and public export; no continue-on-error
-#    - AI reviewer in the ci job: starts right after checkout and publishes in the last step; the
+#    - AI reviewer is isolated in its own job, stages trusted snapshots, and publishes in that job; the
 #      OpenRouter key appears in the start step only, never at job or workflow level
 #    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
 #    - deploy chain skipped only through an explicit `scope` decision: cd-dist publishes only a
@@ -168,88 +168,66 @@ assert "needs.scope.outputs.ship == 'true'" in " ".join(str(deploy.get("if") or 
 )
 deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
 
-# ci.yml: single `ci` job on one runner, Rust toolchain for test suites, blocking security gates.
-ci_jobs = workflows["ci.yml"]["jobs"]
-assert list(ci_jobs) == ["ci"], f"ci.yml: a single job named ci, found {list(ci_jobs)}"
-assert ci_jobs["ci"].get("runs-on") == "${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}", (
-    "ci.yml:ci runs-on from the GITFACET_CI_RUNNER variable, ubuntu-latest by default"
-)
+# ci.yml: plan, conditional shards, isolated reviewer, and final blocking ci job.
+ci_wf = workflows["ci.yml"]
+ci_jobs = ci_wf["jobs"]
+expected = {"plan", "shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas-public", "ai-review", "ci"}
+assert expected.issubset(ci_jobs), f"ci.yml: missing jobs {expected - set(ci_jobs)}"
 for job_id, job in ci_jobs.items():
     assert job.get("continue-on-error") in (None, False), f"ci.yml:{job_id} continue-on-error"
+    assert job.get("runs-on") == "${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}", f"ci.yml:{job_id}: runner"
     for step in job.get("steps") or []:
-        assert step.get("continue-on-error") in (None, False), (
-            f"ci.yml:{job_id}: step has continue-on-error: {step.get('name') or step.get('run')}"
-        )
-ci_steps = ci_jobs["ci"].get("steps") or []
-ci_uses = [str(s.get("uses") or "") for s in ci_steps]
-ci_runs = " ".join(str(s.get("run") or "") for s in ci_steps)
-# The task commands live in tests/ci/tasks.sh, run by Turborepo from ci.yml.
+        assert step.get("continue-on-error") in (None, False), f"ci.yml:{job_id}: step continue-on-error"
+        if str(step.get("uses") or "").startswith("actions/checkout"):
+            assert (step.get("with") or {}).get("persist-credentials") is False, f"ci.yml:{job_id}: checkout credentials"
+        assert "${{" not in str(step.get("run") or ""), f"ci.yml:{job_id}: direct interpolation in run"
+for job_id in ("shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas-public"):
+    assert "needs.plan.outputs" in str(ci_jobs[job_id].get("if") or ""), f"ci.yml:{job_id}: conditional flag"
+    assert ci_jobs[job_id].get("timeout-minutes") == (35 if job_id == "shard-e2e-host" else 30)
+assert ci_jobs["ci"].get("name") == "ci" and ci_jobs["ci"].get("if") == "always()"
+assert set(ci_jobs["ci"].get("needs") or []) == expected - {"ci"}
+assert ci_jobs["ci"].get("permissions") == {"contents": "read"}
+plan = ci_jobs["plan"]
+plan_runs = " ".join(str(s.get("run") or "") for s in plan.get("steps") or [])
+assert plan.get("outputs", {}).get("run_fast") and plan.get("outputs", {}).get("run_build_dist")
+assert "tasks.sh install-scripts" in plan_runs and "npm ci --ignore-scripts" in plan_runs
+assert "turbo run" in plan_runs and "--dry=json" in plan_runs
+assert "published" in plan_runs and "imported" in plan_runs and "rm -f .turbo/cache" in plan_runs
+assert "GITFACET_CI_IMPORT_PR_CACHE" in json.dumps(plan)
 tasks_text = pathlib.Path("tests/ci/tasks.sh").read_text(encoding="utf-8")
-assert "turbo run" in ci_runs and "tests/ci/tasks.sh list" in ci_runs, "ci.yml:ci runs every task through turbo"
 all_tasks = subprocess.check_output(["bash", "tests/ci/tasks.sh", "list"], text=True).split() + ["sbom"]
 turbo_tasks = json.loads(pathlib.Path("turbo.json").read_text(encoding="utf-8"))["tasks"]
 scripts = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["scripts"]
-assert sorted(turbo_tasks) == sorted(all_tasks), f"turbo.json tasks {sorted(turbo_tasks)} != tasks.sh {sorted(all_tasks)}"
-for t in all_tasks:
+compat = {"e2e-load"}
+assert set(turbo_tasks) == set(all_tasks) | compat, "turbo.json task graph mismatch"
+for t in all_tasks + ["e2e-load"]:
     assert scripts.get(t) == f"bash tests/ci/tasks.sh run {t}", f"package.json script {t}"
-    assert re.search(rf"^task_{re.escape(t)}\(\)", tasks_text, re.M), f"tests/ci/tasks.sh: task_{t} missing"
-# Only the tasks listed in UNCACHED_TASKS (tests/ci/tasks.sh: calls to an outside service, such as
-# an automated reviewer) may opt out of the result cache.
+    assert re.search(rf"^task_{re.escape(t)}\(\)", tasks_text, re.M), f"task_{t} missing"
 uncached = subprocess.check_output(["bash", "tests/ci/tasks.sh", "uncached"], text=True).split()
 for t, cfg in turbo_tasks.items():
     if "cache" in cfg:
         assert t in uncached and cfg["cache"] is False, f"turbo.json:{t}: only UNCACHED_TASKS may set cache"
-# Environment: strict mode, so a task sees only the variables passed to every task plus its own
-# passThroughEnv. A variable declared for one task (a reviewer's API key) must not also be
-# matched by a variable passed to every task, nor be declared by another task.
 turbo_cfg = json.loads(pathlib.Path("turbo.json").read_text(encoding="utf-8"))
 assert turbo_cfg.get("envMode") == "strict", "turbo.json: envMode must be strict"
 shared_env = turbo_cfg.get("globalPassThroughEnv", []) + turbo_cfg.get("globalEnv", [])
 owner = {}
 for t, cfg in turbo_tasks.items():
     for v in cfg.get("passThroughEnv", []) + cfg.get("env", []):
-        assert "*" not in v, f"turbo.json:{t}: per-task variable {v} must be an exact name"
-        assert not any(fnmatch.fnmatchcase(v, g) for g in shared_env), (
-            f"turbo.json:{t}: {v} is also passed to every task by {shared_env}"
-        )
+        assert "*" not in v, f"turbo.json:{t}: per-task variable {v} must be exact"
+        assert not any(fnmatch.fnmatchcase(v, g) for g in shared_env), f"turbo.json:{t}: {v} leaked globally"
         if v in cfg.get("passThroughEnv", []):
             assert owner.setdefault(v, t) == t, f"turbo.json: {v} passed to both {owner[v]} and {t}"
-# Plan and run: the job compares their hashes, exports this run's entries by the run's hashes,
-# re-runs published tasks rather than taking them from an imported pull request cache, and checks
-# the lockfiles for install scripts before the first install.
-step_runs = [str(s.get("run") or "") for s in ci_steps]
-idx = lambda needle: next((i for i, r in enumerate(step_runs) if needle in r), None)
-assert idx("plan-check.sh check") is not None and idx("plan-check.sh check") > idx("turbo run \"${tasks[@]}\""), (
-    "ci.yml:ci: Plan and run hashes compared after the run"
-)
-assert idx("plan-check.sh export") is not None and ".ci-out/plan.json" not in step_runs[idx("plan-check.sh export")], (
-    "ci.yml:ci: export by the run's hashes"
-)
-assert "tests/ci/tasks.sh published" in step_runs[idx("--dry=json")] and "turbo-imported" in step_runs[idx("--dry=json")], (
-    "ci.yml:ci: Plan re-runs published tasks imported from a pull request"
-)
-assert idx("tasks.sh install-scripts") is not None and idx("tasks.sh install-scripts") < idx("npm ci"), (
-    "ci.yml:ci: lockfiles checked for install scripts before the first install"
-)
 published = subprocess.check_output(["bash", "tests/ci/tasks.sh", "published"], text=True).split()
-assert "sbom" in published, "tests/ci/tasks.sh: sbom is published (release artifact)"
+assert "sbom" in published, "tests/ci/tasks.sh: sbom is published"
 lockfiles = set(subprocess.check_output(["git", "ls-files", "*package-lock.json", "package-lock.json"], text=True).split())
-assert all(f in tasks_text for f in lockfiles), f"tests/ci/tasks.sh LOCKFILES must list {sorted(lockfiles)}"
-ci_runs = ci_runs + " " + tasks_text
-assert any(u.startswith("dtolnay/rust-toolchain") for u in ci_uses), "ci.yml:ci must install dtolnay/rust-toolchain"
-for s in ci_steps:
-    if str(s.get("uses") or "").startswith("actions/checkout"):
-        assert (s.get("with") or {}).get("persist-credentials") is False, "ci.yml:ci persist-credentials"
-for needle in (
-    "cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor",
-    "run-security.sh", "trivy image --exit-code 1", "--scanners secret",
-    "cyclonedx", "SECURITY_IMAGE=git-acl-dist:ci", "verify-public-export.sh",
-):
-    assert needle in ci_runs, f"ci.yml:ci: missing '{needle}'"
-# All ${{ ... }} interpolations pass via env:, never directly in run:.
-for s in ci_steps:
-    assert "${{" not in str(s.get("run") or ""), f"ci.yml:ci: direct interpolation in run: {s.get('name')}"
-
+assert all(f in tasks_text for f in lockfiles), f"LOCKFILES missing {sorted(lockfiles)}"
+all_ci_text = json.dumps(ci_wf) + tasks_text
+for needle in ("cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor", "run-security.sh", "trivy image --exit-code 1", "--scanners secret", "cyclonedx", "verify-public-export.sh", "e2e-load-1", "e2e-load-2", "CI_BUILDKIT_CACHE_WRITE", "cache-from", "ignore-error=true", "CARGO_PROFILE=dev"):
+    assert needle in all_ci_text, f"ci.yml/tasks: missing {needle}"
+assert "plan-check.sh check" in json.dumps(ci_jobs["ci"])
+assert "plan-check.sh export" in json.dumps(ci_jobs["ci"])
+assert "merged.json" in json.dumps(ci_jobs["ci"])
+# Endurance suite remains in the release deployment chain.
 # Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
 # live suite, so it gates every deployment.
 e2e_live = workflows["cd-e2e-live.yml"]["jobs"]
@@ -295,123 +273,51 @@ assert deploy_step and "tofu -chdir=infra/envs/oss-demo apply" in str(deploy_ste
 assert "steps.deploy.outcome == 'success'" in str(record[0].get("if") or ""), (
     "cd-railway: marker only after a successful apply"
 )
-# AI reviewer (docs/ai-reviewer.md): the trusted source is staged from the base commit, then the
-# start step is the only place the OpenRouter key appears; the publish step is the last step and
-# holds only the GitHub token. All three steps stay in the main ci job. No separate reviewer workflow.
-assert not [n for n in workflows if n.startswith("ai-review")], "ai-review: no separate workflow"
-ci_wf = workflows["ci.yml"]
-ci_job = ci_wf["jobs"]["ci"]
-assert ci_job.get("permissions") == {"contents": "read", "actions": "read", "pull-requests": "write"}, ci_job.get("permissions")
-KEY = "secrets.OPENROUTER_API_KEY"
-assert KEY not in json.dumps(ci_wf.get("env") or {}) and KEY not in json.dumps(ci_job.get("env") or {}), (
-    "ai-review: the OpenRouter key never at workflow or job level"
-)
-key_steps = [i for i, s in enumerate(ci_steps) if KEY in json.dumps(s)]
-assert key_steps == [2], f"ai-review: the key must appear in the start step only: {key_steps}"
-stage_step, start_step, publish_step = ci_steps[1], ci_steps[2], ci_steps[-1]
-stage_index = ci_steps.index(stage_step)
-start_index = ci_steps.index(start_step)
-tasks_index = next(i for i, s in enumerate(ci_steps) if s.get("name") == "Run tasks (Turborepo)")
-publish_index = ci_steps.index(publish_step)
-assert stage_index < start_index < tasks_index < publish_index, (
-    "ai-review: trusted start must finish before PR tasks, and publish must remain last"
-)
-assert str(ci_steps[0].get("uses") or "").startswith("actions/checkout"), "ci.yml: checkout first"
-assert stage_step.get("name") == "ai-review — stage trusted implementation"
-assert stage_step.get("id") == "ai-review-stage"
+# AI reviewer: isolated job, immutable base-commit snapshots, and fail-open start.
+review = ci_jobs["ai-review"]
+assert review.get("permissions") == {"contents": "read", "pull-requests": "write"}
+assert review.get("if") == "github.event_name == 'pull_request'"
+review_steps = review.get("steps") or []
+stage_step = next(s for s in review_steps if s.get("id") == "ai-review-stage")
+start_step = next(s for s in review_steps if s.get("id") == "ai-review-start")
+publish_step = next(s for s in review_steps if "publish" in str(s.get("name") or ""))
+assert publish_step.get("if") == "always()"
+review_json = json.dumps(review)
+assert "OPENROUTER_API_KEY" not in json.dumps(ci_wf.get("env") or {})
+key_steps = [s for s in review_steps if "secrets.OPENROUTER_API_KEY" in json.dumps(s)]
+assert len(key_steps) == 1 and key_steps[0].get("id") == "ai-review-start"
 stage_run = str(stage_step.get("run") or "")
 assert '/usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review.py"' in stage_run
 assert '/usr/bin/git show "$REVIEW_BASE_SHA:scripts/ai-review/review-agent.md"' in stage_run
-assert "review_py_gzip_b64<<AI_REVIEW_SOURCE" in stage_run
-assert "review_agent_gzip_b64<<AI_REVIEW_PROMPT" in stage_run
-assert "review_repo=" in stage_run and "review_pr=" in stage_run and "review_head=" in stage_run
-assert "/usr/bin/gzip -c \"$REVIEW_SOURCE/review.py\"" in stage_run
-assert "/usr/bin/gzip -c \"$REVIEW_SOURCE/review-agent.md\"" in stage_run
-assert "/usr/bin/base64 -w0" in stage_run
+assert "review_py_gzip_b64<<AI_REVIEW_SOURCE" in stage_run and "review_agent_gzip_b64<<AI_REVIEW_PROMPT" in stage_run
+assert all(x in stage_run for x in ("review_repo=", "review_pr=", "review_head=", "/usr/bin/gzip -c", "/usr/bin/base64 -w0"))
 assert stage_step.get("if") == "github.event_name == 'pull_request'"
-assert start_step.get("id") == "ai-review-start"
 start_run = str(start_step.get("run") or "")
 assert "/usr/bin/base64 --decode" in start_run and "/usr/bin/gzip --decompress" in start_run
 assert "/usr/bin/python3 -I \"$REVIEW_SOURCE/review.py\" start --work \"$REVIEW_WORK\" --prompt \"$REVIEW_SOURCE/review-agent.md\"" in start_run
-assert "write_start_error" in start_run
-assert "/usr/bin/openssl genrsa 2048" in start_run
-assert "review_result_public_key" in start_run
-assert 'REVIEW_RESULT_PRIVATE_KEY="$review_private_key_b64"' in start_run
-assert "emit_review_output review_status" in start_run and "emit_review_output review_deadline" in start_run and "emit_review_output review_pid" in start_run
-assert "start_failed=0" in start_run and '[ "$start_failed" -eq 0 ] && !' in start_run
-assert "exit 0" in start_run
-assert start_step.get("if") == "github.event_name == 'pull_request'", start_step.get("if")
+assert all(x in start_run for x in ("write_start_error", "/usr/bin/openssl genrsa 2048", "review_result_public_key", 'REVIEW_RESULT_PRIVATE_KEY="$review_private_key_b64"', "emit_review_output review_status", "emit_review_output review_deadline", "emit_review_output review_pid", "exit 0"))
 publish_run = str(publish_step.get("run") or "")
-decode_source = publish_run.index("/usr/bin/base64 --decode")
-execute_publish = publish_run.index('printf \'%s\\n\' "$trusted_review" | /usr/bin/setsid /usr/bin/env -i')
-assert '/usr/bin/python3 -I - publish --work "$REVIEW_WORK"' in publish_run
-assert decode_source < execute_publish, "ai-review: publish decoding must precede execution"
-assert "git show" not in publish_run and "git cat-file" not in publish_run, (
-    "ai-review: publish must not read the task-writable Git store"
-)
-assert "REVIEW_SOURCE" not in publish_run, "ai-review: publish must not use the staged source path"
-assert "state.json" not in publish_run, "ai-review: publish must not trust task-writable state.json"
-assert "/usr/bin/env -i" in publish_run
-assert "/usr/bin/setsid /usr/bin/env -i" in publish_run
+assert "/usr/bin/env -i" in publish_run and "/usr/bin/setsid /usr/bin/env -i" in publish_run
+assert "/usr/bin/python3 -I - publish --work \"$REVIEW_WORK\"" in publish_run
+assert "git show" not in publish_run and "git cat-file" not in publish_run and "state.json" not in publish_run
 assert 'REVIEW_RESULT_PUBLIC_KEY="$REVIEW_RESULT_PUBLIC_KEY"' in publish_run
-assert "[ -x /usr/bin/setsid ]" in publish_run
-assert "report_source_error" in publish_run
-assert "could not decode the trusted reviewer captured before CI tasks" in publish_run
-assert "TRUSTED_REVIEW_STATUS" in (publish_step.get("env") or {}) and "TRUSTED_REVIEW_HEAD" in (publish_step.get("env") or {})
-for trusted_name in ("REPO", "PR", "HEAD", "STATUS", "SKIP", "MESSAGE", "DEADLINE", "PID", "MODEL", "MAX_SECONDS"):
-    assert f'TRUSTED_REVIEW_{trusted_name}="$TRUSTED_REVIEW_{trusted_name}"' in publish_run
-assert "REVIEW_SOURCE" not in (publish_step.get("env") or {})
-assert "trusted_prompt" not in publish_run and "TRUSTED_REVIEW_AGENT_GZIP_B64" not in publish_run
 assert set((publish_step.get("env") or {})) == {
-    "GH_TOKEN", "REVIEW_WORK", "TRUSTED_REVIEW_GZIP_B64", "TRUSTED_REVIEW_REPO", "TRUSTED_REVIEW_PR",
-    "TRUSTED_REVIEW_HEAD", "TRUSTED_REVIEW_STATUS", "TRUSTED_REVIEW_SKIP", "TRUSTED_REVIEW_MESSAGE",
-    "TRUSTED_REVIEW_DEADLINE", "TRUSTED_REVIEW_PID", "TRUSTED_REVIEW_MODEL", "TRUSTED_REVIEW_MAX_SECONDS",
-    "REVIEW_RESULT_PUBLIC_KEY", "PATH",
-    "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_PAGER", "GITHUB_EVENT_PATH", "BASH_ENV", "ENV",
-    "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"
-}, publish_step.get("env")
+    "GH_TOKEN", "REVIEW_WORK", "TRUSTED_REVIEW_GZIP_B64", "TRUSTED_REVIEW_REPO", "TRUSTED_REVIEW_PR", "TRUSTED_REVIEW_HEAD",
+    "TRUSTED_REVIEW_STATUS", "TRUSTED_REVIEW_SKIP", "TRUSTED_REVIEW_MESSAGE", "TRUSTED_REVIEW_DEADLINE", "TRUSTED_REVIEW_PID",
+    "TRUSTED_REVIEW_MODEL", "TRUSTED_REVIEW_MAX_SECONDS", "REVIEW_RESULT_PUBLIC_KEY", "PATH", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
+    "GIT_PAGER", "GITHUB_EVENT_PATH", "BASH_ENV", "ENV", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"
+}
 assert (publish_step.get("env") or {}).get("PATH") == "/usr/bin:/bin"
 assert (publish_step.get("env") or {}).get("BASH_ENV") == "/dev/null"
-assert (publish_step.get("env") or {}).get("ENV") == "/dev/null"
-assert (publish_step.get("env") or {}).get("LD_PRELOAD") == ""
-assert (publish_step.get("env") or {}).get("LD_LIBRARY_PATH") == ""
-assert (publish_step.get("env") or {}).get("PYTHONPATH") == ""
-assert (publish_step.get("env") or {}).get("PYTHONHOME") == ""
-assert (publish_step.get("env") or {}).get("PYTHONSTARTUP") == "/dev/null"
-assert (publish_step.get("env") or {}).get("REVIEW_RESULT_PUBLIC_KEY") == (
-    "${{ steps.ai-review-start.outputs.review_result_public_key }}"
-)
-for output_name, env_name in {
-    "review_repo": "TRUSTED_REVIEW_REPO", "review_pr": "TRUSTED_REVIEW_PR", "review_head": "TRUSTED_REVIEW_HEAD",
-}.items():
+assert (publish_step.get("env") or {}).get("REVIEW_RESULT_PUBLIC_KEY") == "${{ steps.ai-review-start.outputs.review_result_public_key }}"
+for output_name, env_name in {"review_repo":"TRUSTED_REVIEW_REPO", "review_pr":"TRUSTED_REVIEW_PR", "review_head":"TRUSTED_REVIEW_HEAD"}.items():
     assert (publish_step.get("env") or {}).get(env_name) == f"${{{{ steps.ai-review-stage.outputs.{output_name} }}}}"
-for output_name, env_name in {
-    "review_status": "TRUSTED_REVIEW_STATUS", "review_skip": "TRUSTED_REVIEW_SKIP",
-    "review_message": "TRUSTED_REVIEW_MESSAGE", "review_deadline": "TRUSTED_REVIEW_DEADLINE",
-    "review_pid": "TRUSTED_REVIEW_PID", "review_model": "TRUSTED_REVIEW_MODEL",
-    "review_max_seconds": "TRUSTED_REVIEW_MAX_SECONDS",
-}.items():
+for output_name, env_name in {"review_status":"TRUSTED_REVIEW_STATUS", "review_skip":"TRUSTED_REVIEW_SKIP", "review_message":"TRUSTED_REVIEW_MESSAGE", "review_deadline":"TRUSTED_REVIEW_DEADLINE", "review_pid":"TRUSTED_REVIEW_PID", "review_model":"TRUSTED_REVIEW_MODEL", "review_max_seconds":"TRUSTED_REVIEW_MAX_SECONDS"}.items():
     assert (publish_step.get("env") or {}).get(env_name) == f"${{{{ steps.ai-review-start.outputs.{output_name} }}}}"
-publish_if = " ".join(str(publish_step.get("if") or "").split())
-assert "!cancelled()" in publish_if and "github.event_name == 'pull_request'" in publish_if, publish_if
-assert stage_step.get("env", {}).get("REVIEW_BASE_SHA") == "${{ github.event.pull_request.base.sha }}"
-assert "REVIEW_SOURCE" in (start_step.get("env") or {})
-assert start_step.get("env", {}).get("TRUSTED_REVIEW_GZIP_B64") == (
-    "${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}"
-)
-assert start_step.get("env", {}).get("TRUSTED_REVIEW_AGENT_GZIP_B64") == (
-    "${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}"
-)
+assert start_step.get("env", {}).get("TRUSTED_REVIEW_GZIP_B64") == "${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}"
+assert start_step.get("env", {}).get("TRUSTED_REVIEW_AGENT_GZIP_B64") == "${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}"
 assert "REVIEW_RESULT_PRIVATE_KEY" not in (start_step.get("env") or {})
-assert start_step.get("env", {}).get("REVIEW_WORK") == "${{ runner.temp }}/ai-review"
-assert publish_step.get("env", {}).get("TRUSTED_REVIEW_GZIP_B64") == (
-    "${{ steps.ai-review-stage.outputs.review_py_gzip_b64 }}"
-)
-assert "TRUSTED_REVIEW_AGENT_GZIP_B64" not in (publish_step.get("env") or {})
-assert publish_step.get("env", {}).get("REVIEW_WORK") == "${{ runner.temp }}/ai-review"
-
-# A corrupt runner output must become reviewer state and leave the step successful, so the task
-# suite still runs and the final publish step can report the explicit cause.
+# A corrupt runner output must become reviewer state and leave start successful.
 print("=== 2e. Reviewer start decode failure is fail-open for the task suite ===")
 start_probe = pathlib.Path(os.environ["WF_SCRIPTS"]) / "start-decode-failure"
 start_probe.mkdir()

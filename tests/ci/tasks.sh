@@ -22,7 +22,7 @@ mkdir -p "$OUT/locks"
 
 # Every task of a full run (pull request); `sbom` is added on pushes to main.
 TASKS="server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
-e2e-security e2e-load image-scan public-export public-sync workflow-lint web idp"
+e2e-security e2e-load-1 e2e-load-2 image-scan public-export public-sync workflow-lint web idp"
 
 # Commands the tasks expect on the machine (GitHub's ubuntu-latest has them all). The workflow
 # installs the rest itself (Node, Rust, cargo tools, Trivy, actionlint, zizmor, buildx); `prereqs`
@@ -129,8 +129,11 @@ docker_build() {
   local prio=$1 scope=$2
   shift 2
   if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && docker buildx version >/dev/null 2>&1; then
-    compute "$prio" docker buildx build --load --progress plain \
-      --cache-from "type=gha,scope=$scope" --cache-to "type=gha,mode=max,scope=$scope" "$@"
+    local cache_args=(--cache-from "type=gha,scope=$scope")
+    if [ "${CI_BUILDKIT_CACHE_WRITE:-0}" = 1 ]; then
+      cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=$scope")
+    fi
+    compute "$prio" docker buildx build --load --progress plain "${cache_args[@]}" "$@"
   else
     compute "$prio" docker build "$@"
   fi
@@ -158,6 +161,10 @@ dist_image() {
 }
 dist_image_unlocked() {
   local stamp="${CI_IMAGE_STAMP:-}"
+  if docker image inspect "$DIST_IMAGE" >/dev/null 2>&1; then
+    echo "image $DIST_IMAGE already available"
+    return 0
+  fi
   if [ -n "$stamp" ] && [ -f "$OUT/image-$DIST_IMAGE.$stamp" ] && docker image inspect "$DIST_IMAGE" >/dev/null 2>&1; then
     return 0
   fi
@@ -214,7 +221,7 @@ task_e2e-oidc() {
 # SaaS image (dist/Dockerfile.saas, identity-dev feature), the same build the suite would run
 # itself: removed afterward.
 task_e2e-multitenant() {
-  docker_build 3 gitfacet-saas-e2e -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev \
+  docker_build 3 gitfacet-saas-e2e -f dist/Dockerfile.saas --build-arg CARGO_PROFILE=dev --build-arg CARGO_FEATURES=identity-dev \
     -t gitfacet-saas:e2e .
   MULTITENANT_IMAGE=gitfacet-saas:e2e bash tests/e2e/run-multitenant-e2e.sh
   docker image rm -f gitfacet-saas:e2e >/dev/null 2>&1 || true
@@ -246,6 +253,14 @@ task_e2e-security() {
 task_e2e-load() {
   dist_image
   LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh
+}
+task_e2e-load-1() {
+  dist_image
+  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh A1 B1 C1 D1 E1 F1 F2
+}
+task_e2e-load-2() {
+  dist_image
+  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh G1 H1 J1 K1 L1 M1 N1
 }
 # security-image: fixable vulnerabilities and secrets in the image.
 task_image-scan() {
@@ -364,7 +379,7 @@ needs() {
     rust-deps) echo rust cargo-tools ;;
     e2e-phase0 | e2e-multitenant | public-sync) echo docker ;;
     dist-checks) echo rust buildx scanners ;;
-    e2e-security | e2e-load) echo rust buildx ;;
+    e2e-security | e2e-load | e2e-load-1 | e2e-load-2) echo rust buildx ;;
     image-scan) echo buildx scanners ;;
     sbom) echo rust cargo-tools buildx scanners node ;;
     public-export) echo rust buildx scanners ;;
