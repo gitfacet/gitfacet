@@ -10,10 +10,6 @@ license = "MIT"
 debug = "line-tables-only"
 incremental = false
 
-[profile.test]
-debug = "line-tables-only"
-incremental = false
-
 [profile.dev.package."*"]
 debug = 0
 

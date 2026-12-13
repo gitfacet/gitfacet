@@ -9,10 +9,6 @@ description = "gfct: GitFacet CLI — OIDC login to a gateway and git credential
 debug = "line-tables-only"
 incremental = false
 
-[profile.test]
-debug = "line-tables-only"
-incremental = false
-
 [profile.dev.package."*"]
 debug = 0
 

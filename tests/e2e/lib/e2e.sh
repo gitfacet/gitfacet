@@ -5,11 +5,9 @@
 
 E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Working directories under the suite directory (therefore inside $HOME), ignored by Git.
-mkdir -p "$E2E_DIR/.work"
-# Opt-in marker for external/host worktree cleanup tools; in-repo cleanup uses tests/e2e/run.sh down.
-if [ ! -f "$E2E_DIR/.work/.storage-generated" ]; then
-  printf 'version=1\ngenerator=tests/e2e/lib/e2e.sh\n' > "$E2E_DIR/.work/.storage-generated"
-fi
+# shellcheck disable=SC1091
+. "$E2E_DIR/lib/work_marker.sh"
+ensure_e2e_work_marker "$E2E_DIR/.work"
 export TMPDIR="$E2E_DIR/.work"
 # shellcheck disable=SC1091
 . "$E2E_DIR/../phase0/lib/common.sh"

@@ -36,6 +36,11 @@ for bin in docker git curl python3; do
 done
 
 rm -rf "$WORK"
+# shellcheck disable=SC1091
+. "$HERE/lib/work_marker.sh"
+case "$WORK" in
+  "$HERE/.work"|"$HERE/.work"/*) ensure_e2e_work_marker "$HERE/.work" ;;
+esac
 mkdir -p "$WORK/auth" "$WORK/state" "$WORK/client"
 WORK="$(cd "$WORK" && pwd)"
 export MT_WORK="$WORK"
