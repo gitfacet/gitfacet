@@ -193,34 +193,33 @@ up to the time limit (10 minutes, $0.06 on a GitHub-hosted runner).
 
 ## Threat model
 
-- The `ci` job runs pull-request code and its dependencies (build scripts, tests, npm packages).
-  Those task steps do not receive `OPENROUTER_API_KEY` or `GH_TOKEN`. The trusted reviewer
-  source is staged from the base commit before the key is exposed.
+- Test and build shards run pull-request code and its dependencies (build scripts, tests, npm
+  packages) in separate jobs that never receive `OPENROUTER_API_KEY` or `pull-requests: write`.
+- The reviewer runs in its own isolated `ai-review` job on pull requests only: no pull-request
+  test or build runs on that runner, and its `review.py` and `review-agent.md` sources are staged
+  from the base commit via `/usr/bin/git show` before exposing secrets.
 - A same-repository collaborator can still change `ci.yml` itself. Forks are disabled, so only
   collaborators reach the secret. The key is dedicated and capped, the token cannot push code
   (`contents: read`), and the reviewer only posts `COMMENT` reviews, never approvals.
-- The key is limited to the trusted start step and the model process (passed on standard input,
-  never in that process's environment); `tests/ci/verify-dist-and-workflows.sh` checks that it
-  appears in the start step only.
-- The `pull-requests: write` permission is set on the whole `ci` job: every step and every
-  third-party action of the job receives a token that can comment on and review pull requests,
-  including on `push` and manual runs where the reviewer does not run. Only the start and publish
-  steps use it on purpose.
+- `OPENROUTER_API_KEY` is limited to the `ai-review — start in the background` step and passed to the
+  model process on standard input (never in that process's environment);
+  `tests/ci/verify-dist-and-workflows.sh` checks that it appears only in that step of the isolated
+  `ai-review` job.
+- The `pull-requests: write` permission is scoped to the `ai-review` job only; all shards and the
+  final `ci` aggregator keep `contents: read`.
 - The repository setting "Allow GitHub Actions to create and approve pull requests" is off
   (`can_approve_pull_request_reviews: false`), so even code that misuses the token cannot approve
   a pull request.
 - The model reads untrusted text. Its tools cannot write or execute anything, and its output is
   validated and neutralized before publication. A prompt injection can at worst produce a
   misleading review.
-- Alternative: a separate job that never runs pull-request code would isolate the key and the
-  write token, at the cost of a second runner billed for the whole review.
 
 ## Differences from Themis' deep review
 
 Behaviour follows Themis' deep review wherever no decision was taken here. Deliberate
 differences:
 
-- Runs inside the `ci` job instead of its own workflow and job.
+- Runs in its own isolated `ai-review` job inside `ci.yml` instead of its own separate workflow.
 - A standard-library Python loop with read-only tools instead of the Pi coding agent with a
   shell.
 - Strict zero-data-retention routing; Themis allows data collection and pins its providers.

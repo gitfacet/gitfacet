@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Markdown report of the last Turborepo run (.turbo/runs/*.json, written by --summarize) and of
-# the measures of tests/ci/measure.sh (.ci-out/measures.tsv): what ran, what came from the cache,
-# how long each task took, and how the machine was used. Used for the CI step summary.
+# Markdown report of the merged Turborepo shard run (.turbo/runs/merged.json) or the latest local
+# run, plus measures from tests/ci/measure.sh. It reports what ran, cache hits, duration, and use.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -9,7 +8,9 @@ REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$REPO_ROOT" || exit 1
 
 # shellcheck disable=SC2012 # newest run summary (generated names, no spaces)
-summary=$(ls -t .turbo/runs/*.json 2>/dev/null | head -n 1)
+summary=${CI_MERGED_RUN:-}
+# shellcheck disable=SC2012 # newest run summary (generated names, no spaces)
+[ -n "$summary" ] || summary=$(ls -t .turbo/runs/*.json 2>/dev/null | head -n 1)
 if [ -n "$summary" ]; then
   python3 - "$summary" <<'PY'
 import json, sys

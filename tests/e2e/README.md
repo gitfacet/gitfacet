@@ -218,7 +218,7 @@ Each failure prints `FAIL[<reason>]` with the measured value and its bound; meas
   measurement and the requirement; add the ID to `SMALL` or `LARGE` in `run-load.sh`; if it
   reproduces an open defect, add its line to `known-failures.tsv` with the issue.
 
-In CI, the quick profile is the `e2e-load` task of `ci.yml` (see [`docs/ci.md`](../../docs/ci.md));
+In CI, the quick profile is split across the `e2e-load-1` and `e2e-load-2` tasks of `ci.yml` (see [`docs/ci.md`](../../docs/ci.md));
 the large profile is the manual workflow `load.yml` (profile and scenario inputs).
 
 ## Files

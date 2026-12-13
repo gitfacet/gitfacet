@@ -1,46 +1,23 @@
-# Continuous integration: Rust formatting, linting, and tests (server/, cli/), end-to-end suites
-# (tests/), distributable image build (dist/, never published), and security gates
-# (docs/security/remediation-plan.md § 9): all blocking, none with continue-on-error.
-#
-# One `ci` job on one machine. The tasks are defined in tests/ci/tasks.sh and orchestrated by
-# Turborepo (turbo.json): every task starts at once (most suites wait on containers and network);
-# CPU-heavy steps (Rust compilation, image builds) run one at a time, each result shared by the
-# suites that need it. A task runs only when the content of its inputs changed: its result is
-# otherwise taken from the cache of an earlier run (GitHub Actions cache, no outside service).
-# See docs/ci.md, including how to switch to a larger machine (GITFACET_CI_RUNNER variable).
-#
-# Actions minutes (private repository, paid minutes):
-# - tools are installed only for the tasks that actually run (cache misses);
-# - a push to main restores the result cache of main and, for a merged pull request, the results
-#   of that pull request's run: a merge commit whose tree was already tested re-runs nothing
-#   (results are matched on input content, never on commit names);
-# - a cancelled or failed run caches only the tasks that passed: the rest runs again next time;
-# - the josh endurance suite runs in cd-e2e-live (before any deployment), not here;
-# - the SBOM is generated on pushes to main only.
-#
-# Actions pinned by 40-character commit SHA; tools pinned to exact versions.
 name: ci
 
 on:
   pull_request:
   push:
     branches: [main]
-    paths-ignore:
-      - "dist/release/**"
+    paths-ignore: ["dist/release/**"]
   workflow_dispatch:
     inputs:
       full_run:
-        description: "Run every task, ignoring cached results"
+        description: Run every task, ignoring cached results
         type: boolean
         default: false
       profile:
-        description: "Run tasks one at a time and record CPU time and memory per task (slow)"
+        description: Run tasks one at a time per shard runner and record resource use
         type: boolean
         default: false
 
 permissions:
   contents: read
-  # Reading the merged pull request's run and downloading its result cache (push to main).
   actions: read
   pull-requests: read
 
@@ -50,46 +27,171 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Hashed into every task (turbo.json globalEnv): set or change the repository variable
-  # CI_CACHE_SALT to ignore every cached result from then on.
   CI_CACHE_SALT: ${{ vars.CI_CACHE_SALT }}
-  # Same Rust version as the image (dist/versions.env, RUST_TAG).
   RUST_TOOLCHAIN: 1.91.1
-  # Exact security tool versions (captured 2026-12-09, published for at least 2 weeks).
   TRIVY_VERSION: 0.76.2
   TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
   ACTIONLINT_VERSION: 1.7.12
   ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
   ZIZMOR_VERSION: 1.33.1
-  # Turborepo: no telemetry, no update check.
   TURBO_TELEMETRY_DISABLED: "1"
   DO_NOT_TRACK: "1"
   TURBO_NO_UPDATE_NOTIFIER: "1"
 
 jobs:
-  ci:
-    name: ci
-    # Machine: repository variable GITFACET_CI_RUNNER (a runner label, e.g. of a faster provider),
-    # GitHub's ubuntu-latest when unset. See docs/ci.md.
+  plan:
+    name: plan
     runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 60
-    # Every step of this job runs pull-request code, which can use this token too: it cannot push
-    # code (contents: read), and forks are disabled on this repository.
+    timeout-minutes: 15
     permissions:
-      contents: read # checkout
-      actions: read # a push to main reuses the result cache of the merged pull request's run
-      pull-requests: write # the AI reviewer's last step publishes its review (docs/ai-reviewer.md)
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      full_run: ${{ steps.plan.outputs.full_run }}
+      profile_run: ${{ steps.plan.outputs.profile_run }}
+      run_fast: ${{ steps.plan.outputs.run_fast }}
+      run_e2e_host: ${{ steps.plan.outputs.run_e2e_host }}
+      run_build_dist: ${{ steps.plan.outputs.run_build_dist }}
+      run_dist: ${{ steps.plan.outputs.run_dist }}
+      run_load: ${{ steps.plan.outputs.run_load }}
+      load_parts: ${{ steps.plan.outputs.load_parts }}
+      run_saas: ${{ steps.plan.outputs.run_saas }}
+      run_public: ${{ steps.plan.outputs.run_public }}
+      fast_tasks: ${{ steps.plan.outputs.fast_tasks }}
+      e2e_host_tasks: ${{ steps.plan.outputs.e2e_host_tasks }}
+      dist_tasks: ${{ steps.plan.outputs.dist_tasks }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # Full history: the AI reviewer diffs the pull request against its merge base.
           fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Lockfiles — no package with an install script
+        run: bash tests/ci/tasks.sh install-scripts
+      - name: Install Turborepo
+        run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .turbo/cache
+          key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: turbo-v1-
+      - name: Import merged pull request cache
+        if: github.event_name == 'push' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p .turbo/cache .ci-out
+          heads=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq ".[] | select(.base.ref == \"main\" and .merged_at != null and .head.repo.full_name == \"$REPO\") | .head.sha" 2>/dev/null | sort -u || true)
+          for head in $heads; do
+            runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&status=success&per_page=5" --jq ".workflow_runs[] | select(.head_repository.full_name == \"$REPO\" and .conclusion == \"success\" and .head_sha == \"$head\") | .id" 2>/dev/null || true)
+            for run in $runs; do
+              rm -rf "$RUNNER_TEMP/pr-cache"
+              if gh run download "$run" -R "$REPO" -n turbo-cache -D "$RUNNER_TEMP/pr-cache" >/dev/null 2>&1; then
+                touch .ci-out/imported
+                for f in "$RUNNER_TEMP"/pr-cache/*; do
+                  [ -f "$f" ] || continue
+                  b=${f##*/}
+                  if [ ! -e ".turbo/cache/$b" ]; then cp "$f" ".turbo/cache/$b"; printf '%s\n' "$b" >>.ci-out/imported; fi
+                done
+                break 2
+              fi
+            done
+          done
+      - name: Plan cache misses
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_INPUT: ${{ inputs.full_run || inputs.profile }}
+          PROFILE_INPUT: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          tasks=$(bash tests/ci/tasks.sh list | tr '\n' ' ')
+          if [ "$EVENT_NAME" != pull_request ]; then tasks="$tasks sbom"; fi
+          mkdir -p .ci-out
+          : >.ci-out/imported-hashes
+          edit=""
+          if [ "$EVENT_NAME" = pull_request ]; then edit=$(bash tests/ci/tasks.sh dist-release-edit); fi
+          export GITFACET_DIST_RELEASE_EDIT="$edit"
+          read -ra task_array <<<"$tasks"
+          npx --no-install turbo run "${task_array[@]}" --dry=json >.ci-out/plan.json
+          if [ -s .ci-out/imported ]; then
+            sed -E 's/[-.].*$//' .ci-out/imported | sort -u >.ci-out/imported-hashes
+            for t in $(bash tests/ci/tasks.sh published); do
+              h=$(jq -r --arg t "$t" '.tasks[] | select((.taskId | sub("^//#"; "")) == $t) | .hash' .ci-out/plan.json)
+              if [ -n "$h" ]; then
+                rm -f .turbo/cache/"$h"*
+                { grep -vxF "$h" .ci-out/imported-hashes || true; } >.ci-out/imported-hashes.tmp && mv .ci-out/imported-hashes.tmp .ci-out/imported-hashes
+              fi
+            done
+            read -ra task_array <<<"$tasks"
+            npx --no-install turbo run "${task_array[@]}" --dry=json >.ci-out/plan.json
+          fi
+          full=false
+          [ "$FULL_INPUT" = true ] && full=true
+          profile=false
+          [ "$PROFILE_INPUT" = true ] && profile=true
+          run=$(jq -r '.tasks[] | select(.cache.status != "HIT") | .taskId | sub("^//#"; "")' .ci-out/plan.json | tr '\n' ' ')
+          [ "$full" = true ] && run="$tasks"
+          has() { case " $run " in *" $1 "*) return 0;; esac; return 1; }
+          fast="server-rust cli-rust rust-deps workflow-lint web idp public-sync"
+          host="e2e-phase0 e2e-core e2e-oidc"
+          dist="dist-checks e2e-security image-scan sbom"
+          saas="e2e-multitenant"
+          public="public-export"
+          select_group() { local group="$1" t out=""; for t in $group; do has "$t" && out="$out $t"; done; printf '%s' "${out# }"; }
+          fast_run=$(select_group "$fast"); host_run=$(select_group "$host"); dist_run=$(select_group "$dist")
+          flag_group() { local group="$1" t; for t in $group; do has "$t" && return 0; done; return 1; }
+          run_fast=false; flag_group "$fast" && run_fast=true
+          run_host=false; flag_group "$host" && run_host=true
+          run_dist=false; flag_group "$dist" && run_dist=true
+          run_load=false; (has e2e-load-1 || has e2e-load-2) && run_load=true
+          load_parts="[1,2]"
+          if has e2e-load-1 && ! has e2e-load-2; then load_parts="[1]"; elif ! has e2e-load-1 && has e2e-load-2; then load_parts="[2]"; fi
+          run_saas=false; flag_group "$saas" && run_saas=true
+          run_public=false; flag_group "$public" && run_public=true
+          build=false; { [ "$run_dist" = true ] || [ "$run_load" = true ]; } && build=true
+          {
+            echo "full_run=$full"
+            echo "profile_run=$profile"
+            echo "run_fast=$run_fast"; echo "run_e2e_host=$run_host"; echo "run_build_dist=$build"
+            echo "run_dist=$run_dist"; echo "run_load=$run_load"; echo "load_parts=$load_parts"
+            echo "run_saas=$run_saas"; echo "run_public=$run_public"
+            echo "fast_tasks=$fast_run"; echo "e2e_host_tasks=$host_run"; echo "dist_tasks=$dist_run"
+          } >>"$GITHUB_OUTPUT"
+          printf 'tasks=%s\nrun=%s\nGITFACET_DIST_RELEASE_EDIT=%s\n' "$tasks" "$run" "$edit" >.ci-out/flags.env
+          jq -r '.tasks[] | "| \(.taskId | sub("^//#"; "")) | \(if .cache.status == "HIT" then "HIT" else "MISS" end) |"' .ci-out/plan.json >.ci-out/plan-table
+          { echo "### CI plan"; echo; cat .ci-out/plan-table; } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-plan
+          path: |
+            .ci-out/plan.json
+            .ci-out/flags.env
+            .ci-out/imported-hashes
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: warn
 
-      # The job checks out the pull-request merge commit for the tests. Extract the reviewer from
-      # the pull request's base commit before any secret is exposed, so a pull request cannot
-      # replace the reviewer implementation or prompt with its own files. The source is data read
-      # from Git objects; no pull-request code is run here.
+  ai-review:
+    name: ai-review
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: ai-review — stage trusted implementation
         id: ai-review-stage
         if: github.event_name == 'pull_request'
@@ -233,265 +335,6 @@ jobs:
           fi
           exit 0
 
-      - name: Machine
-        run: |
-          {
-            echo "### Machine"
-            echo
-            echo "runner \`${RUNNER_NAME:-?}\`, $(nproc) cores, $(free -m | awk '/^Mem:/ {print $2}') MiB memory, $(df -h / | awk 'NR == 2 {print $4}') free disk"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          # Commands the tasks expect on the machine: fail here, by name, rather than in a task.
-          bash tests/ci/tasks.sh prereqs
-
-      # Node 24 satisfies the root package.json (Turborepo), web/ and tests/idp/.
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
-      # Every install runs with --ignore-scripts: a package that declares an install script would be
-      # installed without it. Fails by name so that one is never added unnoticed.
-      - name: Lockfiles — no package with an install script
-        run: bash tests/ci/tasks.sh install-scripts
-      - name: Install Turborepo (root package-lock.json)
-        run: npm ci --ignore-scripts --no-fund --no-audit
-
-      # Task results of earlier runs: this branch's latest, else the base branch's (main).
-      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: .turbo/cache
-          key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: turbo-v1-
-
-      # A pull request's cache is not visible from main: the results of the merged pull request
-      # are taken from its run's artifact. Only pull requests from this repository, merged into
-      # main with this commit; a result is used only if its inputs are identical. Any error: the
-      # tasks simply run.
-      # Only from a successful pull_request run on the last commit of the merged pull request (same
-      # repository). Off when the repository variable GITFACET_CI_IMPORT_PR_CACHE is `false`: see
-      # docs/ci.md, "Limits", for what this trusts.
-      - name: Reuse the results of the merged pull request
-        if: github.event_name == 'push' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -uo pipefail
-          mkdir -p .turbo/cache
-          heads=$(gh api "repos/$REPO/commits/$SHA/pulls" \
-            --jq ".[] | select(.base.ref == \"main\" and .merged_at != null and .head.repo.full_name == \$ENV.REPO) | .head.sha" \
-            2>/dev/null | sort -u) || heads=""
-          for head in $heads; do
-            export HEAD="$head"
-            runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&status=success&per_page=5" \
-              --jq ".workflow_runs[] | select(.head_repository.full_name == \$ENV.REPO and .conclusion == \"success\" and .head_sha == \$ENV.HEAD) | .id" 2>/dev/null) || continue
-            for run in $runs; do
-              rm -rf "$RUNNER_TEMP/pr-cache"
-              if gh run download "$run" -R "$REPO" -n turbo-cache -D "$RUNNER_TEMP/pr-cache" >/dev/null 2>&1; then
-                n=$(find "$RUNNER_TEMP/pr-cache" -type f | wc -l)
-                # Entries main does not already hold, listed so that they are not saved into
-                # main's cache at the end (they serve this run only).
-                for f in "$RUNNER_TEMP"/pr-cache/*; do
-                  b=${f##*/}
-                  if [ ! -e ".turbo/cache/$b" ]; then
-                    cp "$f" ".turbo/cache/$b" && echo "$b" >>"$RUNNER_TEMP/turbo-imported"
-                  fi
-                done
-                echo "imported $n cache files from pull request run $run (head $head)" | tee -a "$GITHUB_STEP_SUMMARY"
-                break 2
-              fi
-            done
-          done
-          true
-
-      # Which tasks miss the cache, and the tools they need (tests/ci/tasks.sh needs).
-      - name: Plan
-        id: plan
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          FULL_RUN: ${{ inputs.full_run || inputs.profile }}
-        run: |
-          set -euo pipefail
-          tasks=$(bash tests/ci/tasks.sh list | tr -s ' \n' ' ')
-          # SBOM: release inventory, generated for main (and manual runs), not for pull requests.
-          if [ "$EVENT_NAME" != pull_request ]; then tasks="$tasks sbom"; fi
-          mkdir -p .ci-out
-          # dist/release is regenerated by cd-dist after every merge: that alone re-runs nothing. A
-          # pull request that changes it by hand re-runs the distribution checks (dist-checks,
-          # e2e-security, e2e-load, image-scan, through this variable in turbo.json), as the change
-          # detection this replaced did. HEAD is the merge of the pull request into its base (HEAD^1).
-          edit=""
-          if [ "$EVENT_NAME" = pull_request ]; then edit=$(bash tests/ci/tasks.sh dist-release-edit); fi
-          export GITFACET_DIST_RELEASE_EDIT=$edit
-          echo "GITFACET_DIST_RELEASE_EDIT=$edit" >>"$GITHUB_ENV"
-          if [ -n "$edit" ]; then echo "dist/release changed by this pull request: distribution checks run"; fi
-          # shellcheck disable=SC2086
-          npx --no-install turbo run $tasks --dry=json >.ci-out/plan.json
-          # A task whose output leaves CI (tasks.sh published: the SBOM artifact) runs on main, never
-          # answered from the cache imported from the merged pull request.
-          if [ -s "$RUNNER_TEMP/turbo-imported" ]; then
-            dropped=""
-            for t in $(bash tests/ci/tasks.sh published); do
-              h=$(jq -r --arg t "$t" '.tasks[] | select((.taskId | sub("^//#"; "")) == $t) | .hash' .ci-out/plan.json)
-              if [ -n "$h" ] && grep -q "^$h" "$RUNNER_TEMP/turbo-imported"; then
-                rm -f .turbo/cache/"$h"*
-                dropped="$dropped $t"
-              fi
-            done
-            if [ -n "$dropped" ]; then
-              echo "imported from the pull request but published, so run again:$dropped"
-              # shellcheck disable=SC2086
-              npx --no-install turbo run $tasks --dry=json >.ci-out/plan.json
-            fi
-          fi
-          if [ "$FULL_RUN" = true ]; then
-            run=$tasks
-          else
-            run=$(jq -r '.tasks[] | select(.cache.status != "HIT") | .taskId | sub("^//#"; "")' .ci-out/plan.json | tr -s ' \n' ' ')
-          fi
-          # shellcheck disable=SC2086
-          need=$(bash tests/ci/tasks.sh needs $run | tr '\n' ' ')
-          {
-            echo "tasks=$tasks"
-            echo "run=$run"
-            for t in rust cargo-tools scanners buildx node docker; do
-              case " $need " in *" $t "*) echo "$t=true" ;; *) echo "$t=false" ;; esac
-            done
-          } | tee -a "$GITHUB_OUTPUT"
-          {
-            echo "### CI plan ($EVENT_NAME)"
-            echo
-            echo "| task | cached result |"
-            echo "|---|---|"
-            jq -r '.tasks[] | "| \(.taskId | sub("^//#"; "")) | \(if .cache.status == "HIT" then "yes" else "no: runs" end) |"' .ci-out/plan.json
-            echo
-            echo "Tools needed: ${need:-none}"
-          } >>"$GITHUB_STEP_SUMMARY"
-
-      # --- Tools, installed only for the tasks that run. ---
-      # In the background: deletion takes about a minute and the space is only needed later, by
-      # the Docker image builds. The runner reaps leftover processes when the job ends.
-      - name: Free disk space (Rust builds and Docker images)
-        if: steps.plan.outputs.rust == 'true' || steps.plan.outputs.buildx == 'true' || steps.plan.outputs.docker == 'true'
-        run: |
-          nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
-          df -h /
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        if: steps.plan.outputs.rust == 'true' || steps.plan.outputs.cargo-tools == 'true'
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.plan.outputs.rust == 'true'
-        with:
-          workspaces: |
-            server
-            cli
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        if: steps.plan.outputs.cargo-tools == 'true'
-        with:
-          tool: cargo-audit@0.23.0,cargo-deny@0.22.1,cargo-cyclonedx@0.5.10
-      - name: Install trivy, actionlint, and zizmor (exact versions, verified checksums)
-        if: steps.plan.outputs.scanners == 'true'
-        run: |
-          set -euo pipefail
-          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
-          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
-          pipx install "zizmor==${ZIZMOR_VERSION}"
-          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      # Image builds keep their layer cache in the GitHub Actions cache (docker buildx, type=gha):
-      # the runtime action exposes the cache endpoint to tests/ci/tasks.sh.
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.plan.outputs.buildx == 'true'
-      - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
-        if: steps.plan.outputs.buildx == 'true'
-
-      # --- Every task: server, cli, rust-deps, e2e suites, image, security, public export,
-      # workflows, web (tests/ci/tasks.sh list). ---
-      - name: Run tasks (Turborepo)
-        env:
-          TASKS: ${{ steps.plan.outputs.tasks }}
-          FULL_RUN: ${{ inputs.full_run || inputs.profile }}
-          PROFILE: ${{ inputs.profile }}
-          CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
-          # Tasks whose failure only warns (only tasks of UNCACHED_TASKS in tests/ci/tasks.sh).
-          CI_NONBLOCKING_TASKS: ""
-        run: |
-          set -euo pipefail
-          read -ra tasks <<<"$TASKS"
-          # --continue: a failing task stops neither the others nor hides their results.
-          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
-          if [ "$FULL_RUN" = true ]; then args+=(--force); fi
-          if [ "$PROFILE" = true ]; then
-            # One task at a time, each measured (tests/ci/measure.sh): CPU time and peak memory.
-            export CI_MEASURE=1
-            args+=(--concurrency=1)
-          else
-            # Every task at once, whatever the number of cores (see tests/ci/tasks.sh).
-            args+=(--concurrency="$(( ${#tasks[@]} + 1 ))")
-          fi
-          bash tests/ci/measure.sh all-tasks npx --no-install turbo run "${tasks[@]}" "${args[@]}"
-
-      - name: Task report
-        if: always() && steps.plan.outcome == 'success'
-        run: bash tests/ci/report.sh >>"$GITHUB_STEP_SUMMARY"
-
-      # The run must have seen the inputs the Plan saw: same hash for every task, and the tasks
-      # announced as running are the ones that ran. Otherwise the cache (saved and exported below)
-      # would be keyed on something else.
-      - name: Plan and run agree
-        if: ${{ !cancelled() && steps.plan.outcome == 'success' }}
-        env:
-          FULL_RUN: ${{ inputs.full_run || inputs.profile }}
-        run: |
-          if [ "$FULL_RUN" = true ]; then bash tests/ci/plan-check.sh check forced; else bash tests/ci/plan-check.sh check; fi
-
-      # This run's results, for the push of the merge (see "Reuse the results of the merged pull
-      # request"): one entry per task, by the hash the run used.
-      - name: Result cache for the merge — collect (pull requests)
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.plan.outcome == 'success' }}
-        run: bash tests/ci/plan-check.sh export "$RUNNER_TEMP/turbo-export"
-
-      # Results of the tasks that passed, for later runs (old entries pruned: each task is
-      # re-validated at least every 14 days).
-      - name: Prune the result cache
-        if: always() && steps.plan.outcome == 'success'
-        run: |
-          find .turbo/cache -type f -mtime +14 -delete 2>/dev/null || true
-          # Entries imported from a merged pull request served this run only: not saved for later
-          # runs, so main's cache (also read by every pull request) holds only results computed
-          # on main.
-          if [ -f "$RUNNER_TEMP/turbo-imported" ]; then
-            while IFS= read -r b; do rm -f ".turbo/cache/$b"; done <"$RUNNER_TEMP/turbo-imported"
-          fi
-          du -sh .turbo/cache "$RUNNER_TEMP/turbo-export" 2>/dev/null || true
-      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        if: always() && steps.plan.outcome == 'success'
-        with:
-          path: .turbo/cache
-          key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Result cache for the merge (pull requests)
-        if: always() && github.event_name == 'pull_request' && steps.plan.outcome == 'success'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: turbo-cache
-          path: ${{ runner.temp }}/turbo-export
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: sbom — upload artifact
-        if: github.event_name != 'pull_request' && hashFiles('.ci-out/sbom/*.cdx.json') != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sbom
-          path: .ci-out/sbom
-          include-hidden-files: true
-          retention-days: 90
-
       # AI reviewer, second half: waits for the model (never beyond its time limit), then publishes
       # one summary comment and one COMMENT review for the head commit. Fails only when the review
       # is incomplete or could not be published: that failure comes from the reviewer, not from the
@@ -576,3 +419,595 @@ jobs:
             TRUSTED_REVIEW_MAX_SECONDS="$TRUSTED_REVIEW_MAX_SECONDS" \
             REVIEW_RESULT_PUBLIC_KEY="$REVIEW_RESULT_PUBLIC_KEY" \
             /usr/bin/python3 -I - publish --work "$REVIEW_WORK"
+
+  shard-fast:
+    name: shard-fast
+    needs: plan
+    if: needs.plan.outputs.run_fast == 'true' || needs.plan.outputs.full_run == 'true'
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions: { contents: read }
+    env:
+      TASKS: ${{ needs.plan.outputs.fast_tasks }}
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
+      PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
+      CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24", cache: npm }
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with: { name: ci-plan, path: .ci-out }
+      - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: contains(needs.plan.outputs.fast_tasks, 'server-rust') || contains(needs.plan.outputs.fast_tasks, 'cli-rust') || contains(needs.plan.outputs.fast_tasks, 'rust-deps') || needs.plan.outputs.full_run == 'true'
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: contains(needs.plan.outputs.fast_tasks, 'server-rust') || contains(needs.plan.outputs.fast_tasks, 'cli-rust') || contains(needs.plan.outputs.fast_tasks, 'rust-deps') || needs.plan.outputs.full_run == 'true'
+        with:
+          workspaces: |
+            server
+            cli
+          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        if: contains(needs.plan.outputs.fast_tasks, 'rust-deps')
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.1,cargo-cyclonedx@0.5.10
+      - name: Install fast-shard scanners
+        if: contains(needs.plan.outputs.fast_tasks, 'workflow-lint')
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
+          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
+          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
+          pipx install "zizmor==${ZIZMOR_VERSION}"
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - run: bash tests/ci/tasks.sh prereqs
+      - name: Run fast shard
+        run: |
+          set -euo pipefail
+          read -ra task_array <<<"$TASKS"
+          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
+          [ "$FULL_RUN" = true ] && args+=(--force)
+          [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
+          npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ci-shard-fast
+          path: .ci-out/shard-out
+          include-hidden-files: true
+          retention-days: 1
+
+  shard-e2e-host:
+    name: shard-e2e-host
+    needs: plan
+    if: needs.plan.outputs.run_e2e_host == 'true' || needs.plan.outputs.full_run == 'true'
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 35
+    permissions: { contents: read }
+    env:
+      TASKS: ${{ needs.plan.outputs.e2e_host_tasks }}
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
+      PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
+      CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24", cache: npm }
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with: { name: ci-plan, path: .ci-out }
+      - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            server
+            cli
+          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+      - run: bash tests/ci/tasks.sh prereqs
+      - run: |
+          set -euo pipefail
+          read -ra task_array <<<"$TASKS"
+          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
+          [ "$FULL_RUN" = true ] && args+=(--force)
+          [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
+          npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ci-shard-e2e-host
+          path: .ci-out/shard-out
+          include-hidden-files: true
+          retention-days: 1
+
+  build-dist:
+    name: build-dist
+    needs: plan
+    if: needs.plan.outputs.run_build_dist == 'true' || needs.plan.outputs.full_run == 'true'
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions: { contents: read }
+    env:
+      CI_BUILDKIT_CACHE_WRITE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+      - name: Assemble and build distributable image
+        run: |
+          set -euo pipefail
+          rm -rf .ci-out/dist
+          ./dist/assemble.sh .ci-out/dist
+          cache_args=(--cache-from "type=gha,scope=git-acl-dist")
+          if [ "${CI_BUILDKIT_CACHE_WRITE:-0}" = 1 ]; then cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=git-acl-dist"); fi
+          docker buildx build --load --progress plain "${cache_args[@]}" -t git-acl-dist:ci .ci-out/dist
+          docker save git-acl-dist:ci | gzip -1 >"$RUNNER_TEMP/git-acl-dist.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-dist-image
+          path: ${{ runner.temp }}/git-acl-dist.tar.gz
+          retention-days: 1
+
+  shard-dist:
+    name: shard-dist
+    needs: [plan, build-dist]
+    if: (needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.full_run == 'true') && (needs.build-dist.result == 'success' || needs.build-dist.result == 'skipped')
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions: { contents: read }
+    env:
+      TASKS: ${{ needs.plan.outputs.dist_tasks }}
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
+      PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
+      CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
+      CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24", cache: npm }
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with: { name: ci-plan, path: .ci-out }
+      - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with:
+          name: ci-dist-image
+          path: ${{ runner.temp }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            server
+            cli
+          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        if: contains(needs.plan.outputs.dist_tasks, 'sbom')
+        with:
+          tool: cargo-cyclonedx@0.5.10
+      - name: Install distribution scanners
+        if: contains(needs.plan.outputs.dist_tasks, 'dist-checks') || contains(needs.plan.outputs.dist_tasks, 'image-scan') || contains(needs.plan.outputs.dist_tasks, 'sbom')
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
+          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
+          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - run: |
+          set -euo pipefail
+          gzip -dc "$RUNNER_TEMP/git-acl-dist.tar.gz" | docker load
+          mkdir -p .ci-out
+          : >".ci-out/image-git-acl-dist:ci.${CI_IMAGE_STAMP}"
+      - run: bash tests/ci/tasks.sh prereqs
+      - run: |
+          set -euo pipefail
+          read -ra task_array <<<"$TASKS"
+          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
+          [ "$FULL_RUN" = true ] && args+=(--force)
+          [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
+          npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ci-shard-dist
+          path: .ci-out/shard-out
+          include-hidden-files: true
+          retention-days: 1
+
+  shard-load:
+    name: shard-load-${{ matrix.part }}
+    needs: [plan, build-dist]
+    if: (needs.plan.outputs.run_load == 'true' || needs.plan.outputs.full_run == 'true') && (needs.build-dist.result == 'success' || needs.build-dist.result == 'skipped')
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.plan.outputs.load_parts || '[1,2]') }}
+    env:
+      TASKS: e2e-load-${{ matrix.part }}
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
+      PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
+      CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
+      CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24", cache: npm }
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with: { name: ci-plan, path: .ci-out }
+      - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with:
+          name: ci-dist-image
+          path: ${{ runner.temp }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            server
+            cli
+          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - run: |
+          set -euo pipefail
+          gzip -dc "$RUNNER_TEMP/git-acl-dist.tar.gz" | docker load
+          mkdir -p .ci-out
+          : >".ci-out/image-git-acl-dist:ci.${CI_IMAGE_STAMP}"
+      - run: bash tests/ci/tasks.sh prereqs
+      - run: |
+          set -euo pipefail
+          read -ra task_array <<<"$TASKS"
+          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
+          [ "$FULL_RUN" = true ] && args+=(--force)
+          [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
+          npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ci-shard-load-${{ matrix.part }}
+          path: .ci-out/shard-out
+          include-hidden-files: true
+          retention-days: 1
+
+  shard-saas:
+    name: shard-saas
+    needs: plan
+    if: needs.plan.outputs.run_saas == 'true' || needs.plan.outputs.full_run == 'true'
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions: { contents: read }
+    env:
+      TASKS: e2e-multitenant
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
+      PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
+      CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
+      CI_BUILDKIT_CACHE_WRITE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24", cache: npm }
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with: { name: ci-plan, path: .ci-out }
+      - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+      - run: bash tests/ci/tasks.sh prereqs
+      - run: |
+          set -euo pipefail
+          read -ra task_array <<<"$TASKS"
+          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
+          [ "$FULL_RUN" = true ] && args+=(--force)
+          [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
+          npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ci-shard-saas
+          path: .ci-out/shard-out
+          include-hidden-files: true
+          retention-days: 1
+
+  shard-public:
+    name: shard-public
+    needs: plan
+    if: needs.plan.outputs.run_public == 'true' || needs.plan.outputs.full_run == 'true'
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions: { contents: read }
+    env:
+      TASKS: public-export
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
+      PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
+      CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
+      CI_BUILDKIT_CACHE_WRITE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24", cache: npm }
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with: { name: ci-plan, path: .ci-out }
+      - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            server
+            cli
+          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+      - name: Install public-export scanner
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+      - run: bash tests/ci/tasks.sh prereqs
+      - run: |
+          set -euo pipefail
+          read -ra task_array <<<"$TASKS"
+          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
+          [ "$FULL_RUN" = true ] && args+=(--force)
+          [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
+          npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ci-shard-public
+          path: .ci-out/shard-out
+          include-hidden-files: true
+          retention-days: 1
+
+  ci:
+    name: ci
+    needs: [plan, shard-fast, shard-e2e-host, build-dist, shard-dist, shard-load, shard-saas, shard-public, ai-review]
+    if: always()
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PLAN_RESULT: ${{ needs.plan.result }}
+      FAST_RESULT: ${{ needs.shard-fast.result }}
+      HOST_RESULT: ${{ needs.shard-e2e-host.result }}
+      BUILD_RESULT: ${{ needs.build-dist.result }}
+      DIST_RESULT: ${{ needs.shard-dist.result }}
+      LOAD_RESULT: ${{ needs.shard-load.result }}
+      SAAS_RESULT: ${{ needs.shard-saas.result }}
+      PUBLIC_RESULT: ${{ needs.shard-public.result }}
+      AI_RESULT: ${{ needs.ai-review.result }}
+      EVENT_NAME: ${{ github.event_name }}
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
+      CI_MERGED_RUN: .turbo/runs/merged.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24", cache: npm }
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with: { name: ci-plan, path: .ci-out }
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .turbo/cache
+          key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: turbo-v1-
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        if: needs.plan.outputs.run_fast == 'true' || needs.plan.outputs.run_e2e_host == 'true' || needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.run_load == 'true' || needs.plan.outputs.run_saas == 'true' || needs.plan.outputs.run_public == 'true' || needs.plan.outputs.full_run == 'true'
+        with: { pattern: ci-shard-*, path: .ci-shards, merge-multiple: false }
+      - name: Validate shard results and merge caches
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out .turbo/cache .turbo/runs
+          find .ci-shards -type f -name 'measures.tsv' -exec cat {} + >.ci-out/measures.tsv 2>/dev/null || true
+          find .ci-shards -type f -name 'compute.tsv' -exec cat {} + >.ci-out/compute.tsv 2>/dev/null || true
+          # PR-imported entries stay inside plan's workspace: ci restores main's turbo-v1-* cache
+          # directly and shards pack only freshly executed cache-MISS outputs.
+          find .ci-shards -type f -path '*/cache/*' -exec cp -f {} .turbo/cache/ \; 2>/dev/null || true
+          find .ci-shards -type f -name '*.json' -path '*/runs/*' -exec cp {} .turbo/runs/ \; 2>/dev/null || true
+          python3 - .ci-out/plan.json .turbo/runs/merged.json .turbo/runs "$FULL_RUN" "$EVENT_NAME" .ci-out/imported-hashes .ci-out/missing-tasks <<'PY'
+          import json, pathlib, sys
+          plan = json.loads(pathlib.Path(sys.argv[1]).read_text())["tasks"]
+          runs_dir = pathlib.Path(sys.argv[3])
+          full_run = sys.argv[4] == "true"
+          event_name = sys.argv[5]
+          imported_path = pathlib.Path(sys.argv[6])
+          imported_hashes = set(imported_path.read_text().splitlines()) if imported_path.is_file() else set()
+          missing_out = pathlib.Path(sys.argv[7])
+          cache_dir = pathlib.Path(".turbo/cache")
+          by = {}
+          for p in sorted(runs_dir.glob("*.json")):
+              if p.name == "merged.json":
+                  continue
+              for t in json.loads(p.read_text()).get("tasks", []):
+                  by[t["taskId"].split("#")[-1]] = t
+          tasks = []
+          missing = []
+          for p in plan:
+              n = p["taskId"].split("#")[-1]
+              t = by.get(n)
+              if t is None:
+                  planned_hit = (not full_run) and (p.get("cache") or {}).get("status") == "HIT"
+                  h = p["hash"]
+                  has_local_cache = any(cache_dir.glob(f"{h}*"))
+                  has_imported_cache = event_name == "push" and (h in imported_hashes)
+                  if planned_hit and (has_local_cache or has_imported_cache):
+                      t = {"taskId": p["taskId"], "hash": h, "cache": {"status": "HIT"}, "execution": {}}
+                  else:
+                      missing.append(n)
+                      t = {"taskId": p["taskId"], "hash": h, "cache": {"status": "MISS"}, "execution": {}}
+              tasks.append(t)
+          pathlib.Path(sys.argv[2]).write_text(json.dumps({"tasks": tasks}))
+          missing_out.write_text("\n".join(missing) + ("\n" if missing else ""))
+          PY
+          test "$PLAN_RESULT" = success
+          for result in "$FAST_RESULT" "$HOST_RESULT" "$BUILD_RESULT" "$DIST_RESULT" "$LOAD_RESULT" "$SAAS_RESULT" "$PUBLIC_RESULT"; do
+            case "$result" in success|skipped) ;; *) echo "required shard failed: $result" >&2; exit 1;; esac
+          done
+          if [ "$EVENT_NAME" = pull_request ] && [ "$AI_RESULT" != success ]; then echo "AI review failed" >&2; exit 1; fi
+          if [ -s .ci-out/missing-tasks ]; then
+            echo "::error title=Missing shard results::planned task(s) missing shard execution or cache proof: $(tr '\n' ' ' <.ci-out/missing-tasks)" >&2
+            exit 1
+          fi
+      - name: Plan and run agree
+        run: |
+          if [ "$FULL_RUN" = true ]; then
+            bash tests/ci/plan-check.sh check forced
+          else
+            bash tests/ci/plan-check.sh check
+          fi
+      - name: Materialize SBOM from result cache
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          status=$(npx --no-install turbo run sbom --dry=json | jq -r '.tasks[0].cache.status // empty')
+          if [ "$status" != HIT ]; then
+            echo "::error title=SBOM::sbom cache entry missing in final ci job (status=${status:-none})" >&2
+            exit 1
+          fi
+          npx --no-install turbo run sbom
+          for f in sbom-image sbom-server sbom-cli sbom-web; do
+            test -s ".ci-out/sbom/$f.cdx.json" || { echo "::error title=SBOM::.ci-out/sbom/$f.cdx.json missing or empty" >&2; exit 1; }
+          done
+      - name: Upload SBOM artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: .ci-out/sbom
+          include-hidden-files: true
+          retention-days: 90
+          if-no-files-found: error
+      - name: Prune the result cache
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        run: find .turbo/cache -type f -mtime +14 -delete 2>/dev/null || true
+      - name: Save main result cache
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .turbo/cache
+          key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Export pull request result cache
+        if: github.event_name == 'pull_request'
+        run: bash tests/ci/plan-check.sh export "$RUNNER_TEMP/turbo-export"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: turbo-cache
+          path: ${{ runner.temp }}/turbo-export
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Summary
+        if: always()
+        run: bash tests/ci/report.sh >>"$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Compares ci.yml's Plan (.ci-out/plan.json, a dry run) with the run that followed (the newest
-# .turbo/runs/*.json, written by --summarize), then exports this run's cache entries.
+# Compares ci.yml's Plan (.ci-out/plan.json, a dry run) with the merged run summary assembled by
+# the final ci job from shard summaries (or the newest summary for local runs), then exports this
+# run's cache entries.
 #   check:       every task has the same hash in both, and the tasks the Plan announced as running
 #                are the ones that ran. Otherwise the cache would be keyed on inputs the Plan did
 #                not see (a file created between the two, an environment difference): fails, naming
@@ -15,7 +16,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE/../.."
 
 # shellcheck disable=SC2012 # newest run summary (generated names, no spaces)
-summary=$(ls -t .turbo/runs/*.json 2>/dev/null | head -n 1)
+summary=${CI_MERGED_RUN:-}
+# shellcheck disable=SC2012 # newest run summary (generated names, no spaces)
+[ -n "$summary" ] || summary=$(ls -t .turbo/runs/*.json 2>/dev/null | head -n 1)
 [ -n "$summary" ] || { echo "::error title=Plan check::no Turborepo run summary in .turbo/runs" >&2; exit 1; }
 [ -s .ci-out/plan.json ] || { echo "::error title=Plan check::no .ci-out/plan.json (Plan step)" >&2; exit 1; }
 

@@ -31,14 +31,16 @@ COPY --from=plan /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked -p gitfacet-saas ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
     --recipe-path recipe.json
 COPY server/ ./
-RUN cargo build --release --locked -p gitfacet-saas ${CARGO_FEATURES:+--features "$CARGO_FEATURES"}
+RUN cargo build --release --locked -p gitfacet-saas ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
+ && install -D -m 0755 target/release/gitfacet-saas /out/gitfacet-saas \
+ && rm -rf /src/target
 
 # --- Runtime: official josh-proxy image (Alpine 3.22, git in /opt/git-install/bin;
 # user git, UID/GID 2001). Its s6 supervisor is not used: the gateway spawns josh-proxy
 # instances itself. ---
 FROM joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
 
-COPY --from=build --chmod=0755 /src/target/release/gitfacet-saas /usr/local/bin/gitfacet-saas
+COPY --from=build --chmod=0755 /out/gitfacet-saas /usr/local/bin/gitfacet-saas
 COPY --chmod=0755 dist/saas/entrypoint.sh /usr/local/bin/entrypoint.sh
 # Upgrade Alpine packages (CVEs fixed since the josh image was published);
 # su-exec to drop root after preparing the volume (the josh image only has busybox setpriv,
