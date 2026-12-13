@@ -41,7 +41,7 @@ The specialization is declarative configuration around one pinned image.
 | Identity | `IDENTITY_PROVIDER=oidc` and Google issuer |
 | Josh | `JoshPool` with `JOSH_POOL_MAX_WORKERS=1` after #68 |
 | State | No database. Rules are read from the upstream repository at the served head |
-| Cache | Railway persistent volume at `/cache/josh` (once #68 switches the generic image from `/tmp/josh-data` to `JoshPool`) or Cloud Run writable `/tmp` |
+| Cache | Railway persistent volume at `/cache/josh` (requires #68 + single-replica deploy and updating `openspec/specs/image-deployable/spec.md`, whose pre-#68 OSS rule expects stateless multi-instance scaling) or Cloud Run writable `/tmp` |
 | Secrets | Platform secret store only. Never in the image, repository or workflow logs |
 | Core | Unmodified OSS gateway and CLI modules |
 
@@ -275,7 +275,7 @@ curl -sS -D - -o /dev/null -u "gitfacet:$AGENT_TOKEN" \
   "$PUBLIC_URL/${REPO}.git/info/refs?service=git-upload-pack"
 ```
 
-During the outage, `/ready` and an authorized Git request return 503 without `WWW-Authenticate`. After restoration, wait for `/ready` 200 and repeat fetch. Do not erase a saved CLI credential on 503.
+During an issuer or josh-lease outage, `/ready` and an authorized Git request return 503 without `WWW-Authenticate`; when the `josh-proxy` backend itself is unreachable (including behind `StaticJosh` or an active lease), `/ready` returns 503 while proxied Git requests return 502 without `WWW-Authenticate`. Neither 503 nor 502 causes the CLI credential helper to `erase` saved credentials. After restoration, wait for `/ready` 200 and repeat fetch.
 
 ### 8.5 josh-proxy isolation
 
