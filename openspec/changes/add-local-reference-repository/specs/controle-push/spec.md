@@ -79,7 +79,7 @@ After each write attempt, the gateway MUST read back the head of `main` upstream
 - **WHEN** the gateway concludes the push from the positive read-back
 - **THEN** bob's push succeeds, the gateway logs an alert and sends the fixed warning, and no josh-proxy or GitHub text is relayed
 
-#### Scenario: josh-proxy unreachable during the write (#89)
+#### Scenario: direct upstream write disconnected without a status line (#89)
 - **GIVEN** the direct GitHub write loses its connection without a status line for `main`
 - **WHEN** the bounded read-back cannot prove that C landed
 - **THEN** bob's push ends with `push outcome unknown`, never `amont`, and no upstream text is relayed
@@ -102,12 +102,7 @@ After each write attempt, the gateway MUST read back the head of `main` upstream
 #### Scenario: service token refused before any upload
 - **GIVEN** GitHub answers 401 or 403 to the first request of the write (`GET info/refs?service=git-receive-pack`), so no pack was sent
 - **WHEN** the gateway decides the outcome
-- **THEN** bob's `git push` fails at once with the code `amont` and the fixed explanation, the token is renewed and an alert is logged, without waiting 10 s
-
-#### Scenario: service token refused by the upstream repository (#89)
-- **GIVEN** GitHub answers 401 or 403 before any pack is sent
-- **WHEN** the gateway decides the outcome
-- **THEN** the direct write is known to have sent no pack, so bob's push fails at once with `amont`, the token is renewed, an alert is logged, and no upstream text is relayed
+- **THEN** bob's `git push` fails at once with the code `amont` and the fixed explanation, the token is renewed and an alert is logged, without waiting 10 s, and no upstream text is relayed
 
 #### Scenario: accepted push whose rules cannot be loaded
 - **GIVEN** GitHub accepted carole's push C, and the rules of C fail to load
