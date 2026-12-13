@@ -94,5 +94,124 @@ fn switch_and_credential_profile_selection_are_scoped() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("username=work@example.test"));
+
+    // whoami --profile nonexistent fails non-zero in both text and JSON modes.
+    let missing_txt = run(&["auth", "whoami", "--profile", "nonexistent"], &d, &git);
+    assert!(!missing_txt.status.success());
+    let missing_json = run(
+        &["auth", "whoami", "--profile", "nonexistent", "--json"],
+        &d,
+        &git,
+    );
+    assert!(!missing_json.status.success());
+
+    // GF_PROFILE=nonexistent fails closed (empty stdout, warning on stderr).
+    let mut bad_cred = Command::new(env!("CARGO_BIN_EXE_gfct"))
+        .args(["auth", "git-credential", "get"])
+        .env("GF_CONFIG_DIR", &d)
+        .env("GF_PROFILE", "nonexistent")
+        .env("GIT_CONFIG_GLOBAL", &git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    bad_cred
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"protocol=https\nhost=git.test\n\n")
+        .unwrap();
+    let bad_out = bad_cred.wait_with_output().unwrap();
+    assert!(bad_out.status.success());
+    assert!(bad_out.stdout.is_empty());
+    assert!(!bad_out.stderr.is_empty());
+
+    // Configure global git credential helper for https://git.test, then test logout matrix.
+    let set_git = Command::new("git")
+        .args([
+            "config",
+            "--global",
+            "credential.https://git.test.helper",
+            "!'gfct' auth git-credential",
+        ])
+        .env("GIT_CONFIG_GLOBAL", &git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(set_git.success());
+
+    // Logout single profile: removes only `work`, keeps `personal` active, keeps git helper.
+    let out = run(
+        &[
+            "auth",
+            "logout",
+            "--url",
+            "https://git.test",
+            "--profile",
+            "work",
+        ],
+        &d,
+        &git,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let who = run(
+        &["auth", "whoami", "--url", "https://git.test", "--json"],
+        &d,
+        &git,
+    );
+    assert!(who.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&who.stdout).unwrap();
+    assert_eq!(v["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(v["hosts"][0]["profile"], "personal");
+    assert_eq!(v["hosts"][0]["active"], true);
+    let helper_still = Command::new("git")
+        .args([
+            "config",
+            "--global",
+            "--get-all",
+            "credential.https://git.test.helper",
+        ])
+        .env("GIT_CONFIG_GLOBAL", &git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(helper_still.status.success());
+
+    // Re-add second profile then logout with --url ... --all: removes origin and unsets git helper.
+    let two = json!({"hosts":{"https://git.test":{"active":"personal","profiles":{"work":host("work@example.test"),"personal":host("personal@example.test")}}}});
+    std::fs::write(d.join("hosts.json"), serde_json::to_vec(&two).unwrap()).unwrap();
+    let out = run(
+        &["auth", "logout", "--url", "https://git.test", "--all"],
+        &d,
+        &git,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let who_all = run(&["auth", "whoami", "--json"], &d, &git);
+    assert!(who_all.status.success());
+    let v_all: serde_json::Value = serde_json::from_slice(&who_all.stdout).unwrap();
+    assert_eq!(v_all["hosts"].as_array().unwrap().len(), 0);
+    let helper_gone = Command::new("git")
+        .args([
+            "config",
+            "--global",
+            "--get-all",
+            "credential.https://git.test.helper",
+        ])
+        .env("GIT_CONFIG_GLOBAL", &git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(!helper_gone.status.success());
+
     let _ = std::fs::remove_dir_all(d);
 }

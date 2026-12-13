@@ -28,7 +28,7 @@ pub struct LogoutArgs {
     pub url: Option<String>,
     #[arg(long, conflicts_with = "all")]
     pub profile: Option<String>,
-    #[arg(long, conflicts_with = "url")]
+    #[arg(long)]
     pub all: bool,
     #[arg(long)]
     pub skip_git_config: bool,
@@ -165,14 +165,14 @@ pub fn whoami(args: WhoamiArgs) -> Result<()> {
             hosts.push(summary(o, p, e.active.as_deref() == Some(p), h, now()));
         }
     }
+    if hosts.is_empty() && (selected.is_some() || args.profile.is_some()) {
+        bail!("not logged in to the requested gateway/profile");
+    }
     if args.json {
         println!("{}", serde_json::to_string(&WhoamiOutput { hosts })?);
         return Ok(());
     }
     if hosts.is_empty() {
-        if selected.is_some() {
-            bail!("not logged in to the requested gateway/profile")
-        }
         println!("No logged-in gateways.");
         return Ok(());
     }
@@ -293,19 +293,23 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
             bail!("invalid profile name")
         }
     }
-    let existed = store::config_dir()?.join("hosts.json").exists();
     let _lock = Store::lock()?;
     let mut st = Store::load()?;
+    let mut dirty = false;
     let mut unset = Vec::new();
     let mut notices = Vec::new();
     if args.all && args.url.is_none() {
-        unset.extend(st.hosts.keys().cloned());
-        st.hosts.clear()
+        if !st.hosts.is_empty() {
+            dirty = true;
+            unset.extend(st.hosts.keys().cloned());
+            st.hosts.clear();
+        }
     } else if args.all {
         let o = store::origin(args.url.as_deref().unwrap())?;
-        if st.hosts.remove(&o).is_some() || !existed {
-            unset.push(o);
+        if st.hosts.remove(&o).is_some() {
+            dirty = true;
         }
+        unset.push(o);
     } else {
         let o = if let Some(u) = args.url.as_deref() {
             store::origin(u)?
@@ -317,11 +321,19 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
                 if e.profiles.remove(p).is_none() {
                     bail!("profile {p} was not found for {o}")
                 }
-            } else if let Some(a) = e.active.clone() {
-                e.profiles.remove(&a);
+                dirty = true;
+            } else if let Some(target) = e
+                .active
+                .clone()
+                .or_else(|| e.profiles.keys().next().cloned())
+            {
+                if e.profiles.remove(&target).is_some() {
+                    dirty = true;
+                }
             }
             if e.profiles.is_empty() {
                 st.hosts.remove(&o);
+                dirty = true;
                 unset.push(o.clone())
             } else if e
                 .active
@@ -330,6 +342,7 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
             {
                 let n = e.profiles.keys().next().cloned().unwrap();
                 e.active = Some(n.clone());
+                dirty = true;
                 notices.push(format!("active profile for {o} is now {n}"));
             }
         } else if args.profile.is_none() {
@@ -341,11 +354,56 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
             unset_git_helper(o)?
         }
     }
-    if existed || !st.hosts.is_empty() || args.all {
+    if dirty {
         st.save()?
     }
     for n in notices {
         eprintln!("gfct: {n}")
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    #[test]
+    fn epoch_and_dates() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(rfc3339(-1), "1969-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn status_and_json_never_include_token_material() {
+        let current = now();
+        let payload = URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"iss":"https://idp.example","email":"alice@example","aud":"cli","exp":{}}}"#,
+            current + 60
+        ));
+        let id = format!("h.{payload}.s");
+        let host = Host {
+            issuer: "https://idp.example".into(),
+            client_id: "cli".into(),
+            client_secret: Some("client-secret".into()),
+            token_endpoint: "https://idp.example/token".into(),
+            id_token: Some(id.clone()),
+            refresh_token: Some("refresh-secret".into()),
+            email: None,
+        };
+        let out = serde_json::to_string(&summary(
+            "https://git.example",
+            "alice@example",
+            true,
+            &host,
+            current,
+        ))
+        .unwrap();
+        assert!(out.contains("expiring soon"));
+        assert!(!out.contains(&id));
+        assert!(!out.contains("refresh-secret"));
+        assert!(!out.contains("client-secret"));
+    }
 }
