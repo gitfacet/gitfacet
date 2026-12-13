@@ -5,6 +5,7 @@
 //! and configures `gfct` as git's credential helper for that host (similar to `gh auth login`).
 //! `gfct auth git-credential` is invoked by git, not manually.
 
+mod auth_status;
 mod credential;
 mod login;
 mod store;
@@ -33,6 +34,10 @@ enum Command {
 enum AuthCommand {
     /// Log in to a gateway via OIDC and configure git for its origin.
     Login(login::LoginArgs),
+    /// Show stored identities and token status.
+    Whoami(auth_status::WhoamiArgs),
+    /// Remove one or all stored identities.
+    Logout(auth_status::LogoutArgs),
     /// Git credential helper (invoked by git: get, store, erase).
     #[command(name = "git-credential", hide = true)]
     GitCredential {
@@ -46,6 +51,8 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Auth { command } => match command {
             AuthCommand::Login(args) => login::run(args),
+            AuthCommand::Whoami(args) => auth_status::whoami(args),
+            AuthCommand::Logout(args) => auth_status::logout(args),
             AuthCommand::GitCredential { operation } => credential::run(&operation),
         },
     };

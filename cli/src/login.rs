@@ -55,6 +55,9 @@ pub struct LoginArgs {
     /// Local port for the login callback (0: chosen by the OS).
     #[arg(long, default_value_t = 0)]
     pub callback_port: u16,
+    /// Use the RFC 8628 OIDC device authorization flow.
+    #[arg(long, conflicts_with = "callback_port")]
+    pub device: bool,
     /// Print the login URL without opening the browser.
     #[arg(long)]
     pub no_browser: bool,
@@ -80,6 +83,8 @@ struct Discovery {
     issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
+    #[serde(default)]
+    device_authorization_endpoint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -319,6 +324,9 @@ fn discovery(client: &reqwest::blocking::Client, issuer: &str) -> Result<Discove
         true,
     )?;
     endpoint_allowed(issuer, &d.token_endpoint, "token_endpoint", true)?;
+    if let Some(endpoint) = &d.device_authorization_endpoint {
+        endpoint_allowed(issuer, endpoint, "device_authorization_endpoint", true)?;
+    }
     Ok(d)
 }
 
@@ -353,6 +361,239 @@ fn token_request(
         });
     }
     serde_json::from_str(&body).context("unreadable issuer response")
+}
+
+#[derive(Deserialize)]
+struct DeviceAuthorizationResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    expires_in: u64,
+    interval: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct DeviceOAuthError {
+    error: String,
+    error_description: Option<String>,
+}
+
+fn device_error(error: &str, description: Option<&str>) -> anyhow::Error {
+    anyhow!(
+        "issuer error: {}{}",
+        sanitize(error),
+        description
+            .map(|d| format!(" ({})", sanitize(d)))
+            .unwrap_or_default()
+    )
+}
+
+fn device_interval(advertised: Option<u64>) -> Duration {
+    // The environment override is intentionally undocumented and exists for deterministic
+    // local tests. Production responses are clamped to RFC 8628's one-second minimum.
+    if let Ok(ms) = std::env::var("GFCT_DEVICE_POLL_INTERVAL_MS") {
+        if let Ok(ms) = ms.parse::<u64>() {
+            return Duration::from_millis(ms.max(1));
+        }
+    }
+    Duration::from_secs(advertised.unwrap_or(5).max(1))
+}
+
+fn device_authorization(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    scope: &str,
+) -> Result<DeviceAuthorizationResponse> {
+    check_https(endpoint, "device_authorization_endpoint")?;
+    let mut form = vec![("client_id", client_id), ("scope", scope)];
+    if let Some(secret) = client_secret {
+        form.push(("client_secret", secret));
+    }
+    let resp = client
+        .post(endpoint)
+        .form(&form)
+        .send()
+        .with_context(|| format!("issuer unreachable: {endpoint}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return match serde_json::from_str::<DeviceOAuthError>(&body) {
+            Ok(e) => Err(device_error(&e.error, e.error_description.as_deref())),
+            Err(_) => Err(anyhow!("issuer error: HTTP {status}")),
+        };
+    }
+    if let Ok(e) = serde_json::from_str::<DeviceOAuthError>(&body) {
+        if !e.error.is_empty() {
+            return Err(device_error(&e.error, e.error_description.as_deref()));
+        }
+    }
+    serde_json::from_str(&body).context("unreadable device authorization response")
+}
+
+fn poll_device_token(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    device_code: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    expires_in: u64,
+    interval: Duration,
+) -> Result<TokenResponse> {
+    let deadline = Instant::now() + Duration::from_secs(expires_in).min(LOGIN_TIMEOUT);
+    let mut interval = interval;
+    loop {
+        if Instant::now() >= deadline {
+            bail!("device authorization expired before sign-in completed");
+        }
+        let mut form = vec![
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", device_code),
+            ("client_id", client_id),
+        ];
+        if let Some(secret) = client_secret {
+            form.push(("client_secret", secret));
+        }
+        let resp = client
+            .post(endpoint)
+            .form(&form)
+            .send()
+            .with_context(|| format!("issuer unreachable: {endpoint}"))?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if status.is_success() {
+            if let Ok(e) = serde_json::from_str::<DeviceOAuthError>(&body) {
+                if !e.error.is_empty() {
+                    return Err(device_error(&e.error, e.error_description.as_deref()));
+                }
+            }
+            return serde_json::from_str(&body).context("unreadable issuer response");
+        }
+        let oauth = serde_json::from_str::<DeviceOAuthError>(&body).ok();
+        let error = oauth.as_ref().map(|e| e.error.as_str()).unwrap_or("");
+        match error {
+            "authorization_pending" => {}
+            "slow_down" => {
+                interval = interval.saturating_add(Duration::from_secs(5));
+            }
+            "access_denied" => bail!("device authorization denied"),
+            "expired_token" => bail!("device authorization expired"),
+            _ => {
+                return Err(match oauth {
+                    Some(e) => device_error(&e.error, e.error_description.as_deref()),
+                    None => anyhow!("issuer error: HTTP {status}"),
+                });
+            }
+        }
+        std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+fn run_device_flow(
+    args: &LoginArgs,
+    client: &reqwest::blocking::Client,
+    origin: &str,
+    issuer: &str,
+    client_id: &str,
+    client_secret: Option<String>,
+    disco: &Discovery,
+) -> Result<()> {
+    let endpoint = disco
+        .device_authorization_endpoint
+        .as_deref()
+        .context("issuer does not advertise device_authorization_endpoint")?;
+    let scope = if issuer == GOOGLE_ISSUER {
+        "openid email"
+    } else {
+        "openid email profile offline_access"
+    };
+    let device =
+        device_authorization(client, endpoint, client_id, client_secret.as_deref(), scope)?;
+    if device.expires_in == 0 {
+        bail!("issuer returned an invalid device authorization lifetime");
+    }
+    check_https(&device.verification_uri, "verification_uri")?;
+    let verification_uri = sanitize(&device.verification_uri);
+    let verification_complete = device
+        .verification_uri_complete
+        .as_deref()
+        .map(|uri| {
+            check_https(uri, "verification_uri_complete")?;
+            Ok::<_, anyhow::Error>(sanitize(uri))
+        })
+        .transpose()?;
+    eprintln!(
+        "To sign in to {}, enter code {} at {}",
+        sanitize(origin),
+        sanitize(&device.user_code),
+        verification_uri
+    );
+    if let Some(uri) = verification_complete.as_deref() {
+        eprintln!("Or open {}", uri);
+    }
+    if !args.no_browser {
+        let open = verification_complete
+            .as_deref()
+            .unwrap_or(&verification_uri);
+        if let Err(e) = open_browser(open) {
+            eprintln!(
+                "gfct: could not open browser ({})",
+                sanitize(&format!("{e:#}"))
+            );
+        }
+    }
+    let tokens = poll_device_token(
+        client,
+        &disco.token_endpoint,
+        &device.device_code,
+        client_id,
+        client_secret.as_deref(),
+        device.expires_in,
+        device_interval(device.interval),
+    )?;
+    let id_token = tokens
+        .id_token
+        .as_deref()
+        .context("issuer did not return an ID token (missing openid scope?)")?;
+    let claims = decode_claims(id_token)?;
+    validate_claims(&claims, &disco.issuer, client_id, None)?;
+    if tokens.refresh_token.is_none() {
+        eprintln!("gfct: no refresh token received; you will need to log in again when the token expires (at most 1 h)");
+    }
+    {
+        let _lock = Store::lock()?;
+        let mut st = Store::load()?;
+        st.hosts.insert(
+            origin.to_string(),
+            Host {
+                issuer: issuer.to_string(),
+                client_id: client_id.to_string(),
+                client_secret,
+                token_endpoint: disco.token_endpoint.clone(),
+                id_token: Some(id_token.to_string()),
+                refresh_token: tokens.refresh_token,
+                email: claims.email.clone(),
+            },
+        );
+        st.save()?;
+    }
+    if !args.skip_git_config {
+        configure_git(origin)?;
+    }
+    eprintln!(
+        "✓ Logged in to {}{}",
+        sanitize(origin),
+        claims
+            .email
+            .map(|e| format!(" as {}", sanitize(&e)))
+            .unwrap_or_default()
+    );
+    if !args.skip_git_config {
+        eprintln!("✓ git uses gfct for {} credentials", sanitize(origin));
+    }
+    Ok(())
 }
 
 /// Fresh ID token obtained using the refresh token.
@@ -398,15 +639,16 @@ pub fn refresh(host: &Host) -> Result<TokenResponse> {
 /// immediately fail (never block waiting for input that will never arrive).
 fn confirm_first_login(origin: &str, issuer: &str, yes: bool) -> Result<()> {
     eprintln!("First login to this gateway:");
-    eprintln!("  gateway : {origin}");
-    eprintln!("  issuer  : {issuer}");
+    eprintln!("  gateway : {}", sanitize(origin));
+    eprintln!("  issuer  : {}", sanitize(issuer));
     if yes {
         return Ok(());
     }
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         bail!(
-            "first login to {origin}: cannot confirm without a terminal; re-run with --yes if this is the right gateway"
+            "first login to {}: cannot confirm without a terminal; re-run with --yes if this is the right gateway",
+            sanitize(origin)
         );
     }
     eprint!("Continue? [y/N] ");
@@ -462,9 +704,37 @@ pub fn run(args: LoginArgs) -> Result<()> {
 
     let disco = discovery(&client, &issuer)?;
 
+    if args.device {
+        return run_device_flow(
+            &args,
+            &client,
+            &origin,
+            &issuer,
+            &client_id,
+            client_secret,
+            &disco,
+        );
+    }
+
     // 2. Browser sign-in, callback on loopback.
-    let listener =
-        TcpListener::bind(("127.0.0.1", args.callback_port)).context("local port unavailable")?;
+    let listener = match TcpListener::bind(("127.0.0.1", args.callback_port)) {
+        Ok(listener) => listener,
+        Err(e) if args.callback_port == 0 && disco.device_authorization_endpoint.is_some() => {
+            eprintln!(
+                "gfct: loopback callback unavailable ({e}); falling back to OIDC device flow"
+            );
+            return run_device_flow(
+                &args,
+                &client,
+                &origin,
+                &issuer,
+                &client_id,
+                client_secret,
+                &disco,
+            );
+        }
+        Err(e) => return Err(e).context("local port unavailable"),
+    };
     let redirect_uri = format!(
         "http://127.0.0.1:{}/callback",
         listener.local_addr()?.port()
@@ -491,11 +761,21 @@ pub fn run(args: LoginArgs) -> Result<()> {
             q.append_pair("scope", "openid email profile offline_access");
         }
     }
-    eprintln!("Logging in to {origin} via {issuer}");
+    eprintln!(
+        "Logging in to {} via {}",
+        sanitize(&origin),
+        sanitize(&issuer)
+    );
     eprintln!("Open this URL in your browser if it does not open automatically:\n\n  {auth}\n");
     if !args.no_browser {
         if let Err(e) = open_browser(auth.as_str()) {
-            eprintln!("gfct: could not open browser ({e:#})");
+            eprintln!(
+                "gfct: could not open browser ({})",
+                sanitize(&format!("{e:#}"))
+            );
+            if disco.device_authorization_endpoint.is_some() {
+                eprintln!("gfct: if browser login is unavailable, retry with --device");
+            }
         }
     }
     let code = wait_for_code(&listener, &state, LOGIN_TIMEOUT)?;
@@ -550,7 +830,7 @@ pub fn run(args: LoginArgs) -> Result<()> {
             .unwrap_or_default()
     );
     if !args.skip_git_config {
-        eprintln!("✓ git uses gfct for {origin} credentials");
+        eprintln!("✓ git uses gfct for {} credentials", sanitize(&origin));
     }
     Ok(())
 }
@@ -851,6 +1131,7 @@ mod tests {
             client_id: None,
             client_secret: None,
             callback_port: 0,
+            device: false,
             no_browser: true,
             skip_git_config: true,
             yes: true,
@@ -932,5 +1213,117 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let err = wait_for_code(&listener, "s", Duration::from_millis(200)).unwrap_err();
         assert!(format!("{err}").contains("timed out"));
+    }
+
+    fn one_shot_json(status: u16, body: serde_json::Value) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let body = body.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let reason = if status == 200 { "OK" } else { "Bad Request" };
+            write!(
+                stream,
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let client = http().unwrap();
+        let err = match poll_device_token(
+            &client,
+            &endpoint,
+            "device-code",
+            "gfct",
+            None,
+            5,
+            Duration::from_millis(1),
+        ) {
+            Ok(_) => panic!("device polling unexpectedly succeeded"),
+            Err(err) => err,
+        };
+        server.join().unwrap();
+        format!("{err:#}")
+    }
+
+    #[test]
+    fn device_denied_and_expired_errors_are_clean() {
+        assert_eq!(
+            one_shot_json(400, serde_json::json!({"error":"access_denied"})),
+            "device authorization denied"
+        );
+        assert_eq!(
+            one_shot_json(400, serde_json::json!({"error":"expired_token"})),
+            "device authorization expired"
+        );
+    }
+
+    #[test]
+    fn device_requires_endpoint_and_https_verification_uri() {
+        let args = LoginArgs {
+            url: "http://127.0.0.1:9".into(),
+            issuer: None,
+            client_id: None,
+            client_secret: None,
+            callback_port: 0,
+            device: true,
+            no_browser: true,
+            skip_git_config: true,
+            yes: true,
+        };
+        let disco = Discovery {
+            issuer: "http://127.0.0.1:9".into(),
+            authorization_endpoint: "http://127.0.0.1:9/authorize".into(),
+            token_endpoint: "http://127.0.0.1:9/token".into(),
+            device_authorization_endpoint: None,
+        };
+        let err = run_device_flow(
+            &args,
+            &http().unwrap(),
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            "gfct",
+            None,
+            &disco,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("device_authorization_endpoint"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = serde_json::json!({
+                "device_code":"device-code",
+                "user_code":"ABCD",
+                "verification_uri":"http://evil.example/verify",
+                "expires_in":30
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut bad_verification = disco;
+        bad_verification.device_authorization_endpoint = Some(endpoint);
+        let err = run_device_flow(
+            &args,
+            &http().unwrap(),
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            "gfct",
+            None,
+            &bad_verification,
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(format!("{err:#}").contains("verification_uri"));
     }
 }

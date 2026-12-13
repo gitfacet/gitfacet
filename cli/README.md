@@ -23,6 +23,32 @@ git clone https://git.acme.test/acme/brain.git
 
 `--url` also accepts a bare hostname (`git.acme.test`, implicit HTTPS) or a repository URL (path ignored). Plain `http` is accepted only on loopback (`localhost`, `127.0.0.1`).
 
+### Device authorization
+
+Use `--device` when the gateway's issuer supports RFC 8628 device authorization, for example on a workstation without a usable loopback browser callback.
+
+```bash
+gfct auth login --url https://git.acme.test --device
+```
+
+`gfct` prints a short user code and verification URL, then polls the issuer until the browser sign-in is complete. The optional `verification_uri_complete` is opened when available. `--no-browser` prints the instructions without launching a browser. If an ephemeral loopback callback cannot be bound, `gfct` automatically uses device authorization when the issuer advertises it.
+
+## Current identity and sign-out
+
+`whoami` reads the local `hosts.json` store without contacting the gateway. It reports the identity, issuer, OAuth client, token status, expiry, relative time, and refresh-token presence for every stored origin. Use `--url` to select one origin and `--json` for automation.
+
+```bash
+gfct auth whoami
+gfct auth whoami --url https://git.acme.test --json
+```
+
+Sign out from one origin or all origins. Logout is idempotent and removes the matching global git credential helper unless `--skip-git-config` is supplied.
+
+```bash
+gfct auth logout --url https://git.acme.test
+gfct auth logout --all
+```
+
 ## Credential Helper (`gfct auth git-credential`, invoked by git)
 
 - `get`: returns the token only if protocol, host, and port exactly match a stored gateway; refreshes automatically if expiring within 2 minutes. Without a valid refresh token, prints nothing to stdout and prompts to re-run `gfct auth login`.
