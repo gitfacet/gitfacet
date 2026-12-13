@@ -1848,6 +1848,68 @@ reject_delete_failed_closed() {
 }
 check "volumeDelete=false fails closed before Phase 1 apply" \
   reject_delete_failed_closed
+prepare_volume_arg_matches_tofu() {
+  python3 - "$root" <<'PY2'
+import json, pathlib, re, shlex, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+wf_path = root / ".github/workflows/cd-saas.yml"
+try:
+    import yaml
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", str(wf_path)], text=True))
+
+def hcl_block(text, pattern):
+    m = re.search(pattern, text)
+    assert m, f"block not found: {pattern}"
+    depth, in_str, esc = 0, False, False
+    for idx in range(m.end() - 1, len(text)):
+        ch = text[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[m.start():idx + 1]
+    raise AssertionError(f"unclosed block: {pattern}")
+
+vars_tf = (root / "infra/modules/railway/variables.tf").read_text(encoding="utf-8")
+var_block = hcl_block(vars_tf, r'variable\s+"josh_cache_volume_name"\s*\{')
+m_def = re.search(r'^\s*default\s*=\s*"([^"]+)"', var_block, re.M)
+assert m_def, "josh_cache_volume_name default not found"
+default_name = m_def.group(1)
+
+for job_name, env_dir in (("deploy-staging", "infra/envs/staging"), ("deploy-production", "infra/envs/prod")):
+    env_tf = (root / env_dir / "main.tf").read_text(encoding="utf-8")
+    mod_block = hcl_block(env_tf, r'module\s+"railway"\s*\{')
+    m_env = re.search(r'^\s*josh_cache_volume_name\s*=\s*"([^"]+)"', mod_block, re.M)
+    expected = m_env.group(1) if m_env else default_name
+    steps = wf["jobs"][job_name]["steps"]
+    prep_lines = [
+        line for s in steps for line in s.get("run", "").splitlines()
+        if "infra/scripts/railway-prepare-apply.sh" in line
+    ]
+    assert len(prep_lines) == 1, (job_name, prep_lines)
+    tokens = shlex.split(prep_lines[0])
+    idx = tokens.index("infra/scripts/railway-prepare-apply.sh")
+    assert len(tokens) > idx + 4, (job_name, tokens)
+    actual = tokens[idx + 4]
+    assert actual == expected and actual, (job_name, actual, expected)
+PY2
+}
+check "cd-saas.yml: railway-prepare-apply.sh volume argument matches OpenTofu josh_cache_volume_name" \
+  prepare_volume_arg_matches_tofu
 rollback_state_guard_behavior() {
   local prev_bin=$work/prev-bin prev_out=$work/prev.out
   mkdir -p "$prev_bin"

@@ -508,6 +508,10 @@ runs from a logged-in machine.
   and zero-instance `web` or `gateway` stubs left by a partial apply while verifying every delete
   mutation result. When `web` is absent it first creates the services with CDN disabled, then the
   workflow's normal apply enables the configured CDN. A complete state takes a no-op fast path.
+  After renaming a cache volume to bypass a 48-hour tombstone (such as the retired `josh-cache` in
+  `gitfacet-saas`), run `infra-ci.yml` with `inventory = true` once 48 hours have elapsed to
+  confirm Railway purged the old unattached volume, or delete it manually from the Railway dashboard
+  / via `volumeDelete` if it is still live so it does not continue billing.
 - **Variables checked against the code.** Dry-run step 16 (`infra/tests/service-env.py`) fails
   when a service lacks a variable its image requires, or sets one its image never reads. Both
   lists come from the code in `server/` and `web/`.
