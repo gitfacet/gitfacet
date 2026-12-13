@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Tool versions
@@ -155,7 +155,7 @@ jobs:
       # Read by envs/staging only (same value as cd-saas.yml), so the plan matches the deployment.
       TF_VAR_e2e_tenants_enabled: ${{ vars.STAGING_E2E_ENABLED == 'true' || vars.STAGING_E2E_TENANTS_ENABLED == 'true' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Tool versions
@@ -253,7 +253,7 @@ jobs:
           exit "$rc"
       - name: Pull request comment
         if: always() && github.event_name == 'pull_request' && steps.plan.outcome != 'skipped'
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           PLAN_RC: ${{ steps.plan.outputs.rc }}
         with:
@@ -298,7 +298,7 @@ jobs:
       TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
       TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Tool versions
@@ -339,7 +339,7 @@ jobs:
       TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
       APEX_DOMAIN: gitfacet.com
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Tool versions
@@ -404,7 +404,7 @@ jobs:
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Railway inventory (read-only)
