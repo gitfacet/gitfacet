@@ -9,6 +9,7 @@ import {
   BlobCache,
   createToolCaller,
   enabled,
+  isSafeRegex,
   MCP_TOOL_ANNOTATIONS,
   MCP_TOOL_NAMES,
   metadataResponse,
@@ -173,4 +174,37 @@ test("LRU cache, source failures, and byte limits", async () => {
   const unavailable = await failed("list_files", {}, workspace, identity);
   assert.equal(unavailable.isError, true);
   assert.equal(unavailable.content[0].text, "unavailable, try again");
+});
+
+test("search regex guard rejects ReDoS patterns and whoami isolates failing repos", async () => {
+  for (const bad of ["(a+)+$", "([a-z]+)*b", "(a|a)+$", "((a+))+", "(\\w+)\\1", "(?=a)", "a{101}", "a".repeat(201)]) {
+    assert.equal(isSafeRegex(bad), false, bad);
+  }
+  for (const good of ["foo|bar", "^##\\s+", "secret", "(foo|bar)"]) {
+    assert.equal(isSafeRegex(good), true, good);
+  }
+  const { caller } = harness();
+  for (const bad of ["(a+)+$", "([a-z]+)*b", "(?=a)", "a{101}"]) {
+    const res = await caller("search", { query: bad, regex: true }, workspace, identity);
+    assert.equal(res.isError, true, bad);
+  }
+  const okSearch = json(await caller("search", { query: "secret", regex: true }, workspace, identity));
+  assert.ok((okSearch.matches as unknown[]).length > 0);
+
+  const partial = createToolCaller({
+    listRepos: async () => [record, { ...record, id: "repo-2", githubRepo: "Acme/Broken" }],
+    loadRepo: async (r) => {
+      if (r.id === "repo-2") throw new Error("installation gone");
+      const built = await modelFor("alice");
+      return { record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: built.sha, model: built.model, me: built.me, visibility: visibilityMap(built.model, built.me) };
+    },
+    readFile: async () => "",
+  });
+  const who = await partial("whoami", {}, workspace, identity);
+  assert.equal(who.isError, undefined);
+  const body = json(who as { content: [{ text: string }] });
+  const repos = body.repositories as { repo: string; directory: string; access: string }[];
+  assert.equal(repos.length, 2);
+  assert.deepEqual(repos.find((r) => r.repo === "Acme/Brain")?.directory, "alice");
+  assert.equal(repos.find((r) => r.repo === "Acme/Broken")?.access, "unavailable");
 });
