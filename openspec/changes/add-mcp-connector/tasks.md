@@ -2,7 +2,7 @@
 
 ## 1. Session-free core
 
-- [ ] 1.1 Land the reader (`web/lib/reader.ts`, `web/lib/server/reader.ts` and its route) and verify `npm test` passes in `web/`
+- [x] 1.1 Land the reader (`web/lib/reader.ts`, `web/lib/server/reader.ts` and its route) and verify `npm test` passes in `web/`
 - [x] 1.2 Extract a core function taking an explicit identity, workspace slug and repository from `readerContext`, make the reader use it, and verify the reader tests and pages behave as before
 - [x] 1.3 Add a membership check by user identifier (no session) and verify with a unit test: member, non-member, unknown workspace give the expected results
 - [x] 1.4 Add a shared permission fixture suite run by both `web/lib/acl.ts` tests and the Rust `acl` crate tests, and verify both pass in CI

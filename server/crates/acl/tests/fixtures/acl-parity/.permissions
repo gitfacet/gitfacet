@@ -1,3 +1,4 @@
 version: 2
 grants:
   "@all": read
+  "@team": write

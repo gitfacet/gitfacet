@@ -83,7 +83,11 @@ nodeTest("ACL parity fixture: built-in @all and absent users", async () => {
   const entries = walk(fixture);
   const model = await buildModel(entries, async (p) => fs.readFileSync(path.join(fixture, p), "utf8"));
   assert.equal(resolve(model, "alice", "visible/readme.md", "file").role, "write");
+  assert.equal(resolve(model, "alice", "visible/secret.md", "file").role, "admin");
+  assert.equal(resolve(model, "bob", "visible/readme.md", "file").role, "none");
+  assert.equal(resolve(model, "admin", "visible/secret.md", "file").role, "admin");
   assert.equal(resolve(model, "mallory", "hidden.md", "file").role, "read");
+  assert.equal(resolve(model, "mallory", "visible/readme.md", "file").role, "none");
   assert.equal(resolve(model, "", "visible", "dir").role, "none");
   assert.equal(resolve(model, "", "hidden.md", "file").role, "none");
 });
