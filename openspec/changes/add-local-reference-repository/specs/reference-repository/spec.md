@@ -5,7 +5,11 @@ Defines the gateway's local bare reference repository, shared upstream `ls-refs`
 ## ADDED Requirements
 
 ### Requirement: One commit per operation
-Every operation SHALL be tied to exactly one commit X of `main`: the rights (rules, rights history, permission files, paths) MUST be computed at X, and the content served (read) or the base of the rebuilt commit (push) MUST be that same X. Rights computed at X MUST NOT be applied to content or to a base other than X. A rights decision is void as soon as the operation moves to another commit, and MUST be computed again there.
+Every operation SHALL be tied to one commit X of `main` per Git HTTP request so that rights decisions never lag behind served content or the write base:
+- For an advertisement (`GET info/refs`), the advertised view and its rights MUST both be computed at the head X announced by that request's upstream head check.
+- For a push (`POST git-receive-pack`), every check and the base of the rebuilt commit MUST both be computed at the head X checked upstream when acquiring the per-repository write lock.
+- For a pack transfer (`POST git-upload-pack`), the transfer MUST be authorized under the rights of its own head check X': if `X' == X` (the previously advertised head) or no permission file changed between X and X' (so effective rights at X' are identical to X), the advertised view at X MAY be served per `"Upload served under the rights of its check"`; if any permission file changed between X and X', rights computed at X are void and MUST be recomputed at X' (refusing any object no longer in the view at X' with retryable HTTP 503).
+Rights computed at X MUST NEVER be applied to content or a write base whose effective rights differ from X.
 
 #### Scenario: read served at the commit of its rights
 - **GIVEN** GitHub announces a new head X' to bob's action while the gateway still serves X

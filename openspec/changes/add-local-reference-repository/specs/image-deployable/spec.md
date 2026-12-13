@@ -56,10 +56,7 @@ With any provider, the gateway SHALL serve `GET /` and `HEAD /` with a public, r
 - **AND** `GET /ready` behaves as with `oidc`
 
 ### Requirement: Readiness check endpoint
-`GET /ready` SHALL answer HTTP 200 only if every condition of `"Readiness conditions"` holds; otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets. Preserving `#92` (`fix-graceful-shutdown-and-push-admission`), as modified in `"Readiness answered from memory"`, `"Readiness refresh time limit"`, and `"Readiness head check"`:
-- **Fixed-repository mode**: for the upstream condition, `/ready` reuses the last action head check if younger than `GITACL_READY_CHECK_SECS=10` (and served-head rules are valid), otherwise joins or triggers one shared head check bounded by `GITACL_HEAD_CHECK_SECS=3` (per `"Readiness answered from memory"` and `"Readiness refresh time limit"`).
-- **Multi-tenant mode (no fixed repository, SaaS)**: normal `/ready` calls MUST check the control plane directly and MUST NEVER reuse a tip-less control-plane success (`M12`); only the saturated public-probe fallback (beyond `#92`'s 16 concurrent `/ready` probes) MAY reuse a tip-less successful control-plane check while younger than `READY_TTL` (`5 s`).
-- **Probe flood cap (`"Public probe endpoints"`, `#92`)**: at most 16 `/ready` probes SHALL wait for a refresh/check at once; excess probes answer immediately from the last fresh known state, or HTTP 503 if none exists.
+`GET /ready` SHALL answer HTTP 200 only if every condition of `"Readiness conditions"` holds; otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets. Timing, freshness, connection-ceiling exclusion, and probe-cap rules are governed by `"Readiness answered from memory"`, `"Readiness refresh time limit"`, and `"Public probe endpoints"`.
 
 #### Scenario: upstream token revoked
 - **GIVEN** the upstream token has been revoked on GitHub
@@ -76,18 +73,20 @@ With any provider, the gateway SHALL serve `GET /` and `HEAD /` with a public, r
 - **WHEN** the platform calls `/ready` every 0.5 s
 - **THEN** each answer comes in less than 1 s (never queued behind pushes, and reusing the shared check)
 
-#### Scenario: control plane stopped (multi-tenant, M12)
-- **GIVEN** the SaaS image, without a fixed repository, answering `/ready` HTTP 200
-- **WHEN** the control plane stops and `/ready` is called once
-- **THEN** the normal call checks the control plane directly (never reusing a tip-less control-plane success) and answers HTTP 503
-
 ### Requirement: Readiness answered from memory
-With a fixed repository, `/ready` SHALL answer from memory (in under 1 s) using the last head check made by an action if it is younger than `GITACL_READY_CHECK_SECS` (default `10 s`) and the served-head rules are valid, and otherwise join or trigger one shared upstream head check bounded by `GITACL_HEAD_CHECK_SECS` (`3 s`), never queued behind `GITACL_MAX_CONNECTIONS` or the push lock (replacing `#92`'s 60 s tip-reuse window and 5 s background-refresh trigger). `/ready` MUST answer HTTP 503 when the last head check failed, when no successful head check is younger than `GITACL_READY_CHECK_SECS=10` and a fresh shared check fails or times out, or when the rules of the served head (or an announced newer head that fails within `GITACL_RULES_FAIL_SECS`) are invalid. Without a fixed repository (multi-tenant SaaS), normal `/ready` calls MUST check the control plane directly and MUST NEVER reuse a tip-less cached success (`M12`); only the saturated public-probe fallback (beyond `#92`'s 16 concurrent probes under `"Public probe endpoints"`) MAY reuse a tip-less successful control-plane check while younger than `READY_TTL` (`5 s`).
+`/ready` and `/healthz` MUST NOT count against `GITACL_MAX_CONNECTIONS` (nor queue behind it or the push lock), and `#92`'s 16-probe cap (`"Public probe endpoints"`) remains in force.
+- In **fixed-repository mode** (replacing `#92`'s 60 s tip-reuse window and 5 s background-refresh trigger), `/ready` SHALL answer from memory (in under 1 s) using the last head check made by an action if it is younger than `GITACL_READY_CHECK_SECS` (default `10 s`) and the served-head rules are valid, and otherwise join or trigger one shared upstream head check bounded by `"Readiness refresh time limit"`. `/ready` MUST answer HTTP 503 when the last head check failed, when no successful head check is younger than `GITACL_READY_CHECK_SECS=10` and a fresh shared check fails or times out, or when the rules of the served head (or an announced newer head that fails within `GITACL_RULES_FAIL_SECS`) are invalid.
+- In **multi-tenant mode** (no fixed repository, SaaS), normal `/ready` calls MUST check the control plane directly and MUST NEVER reuse a tip-less cached success (`M12`); only the saturated public-probe fallback (`> 16` concurrent probes under `"Public probe endpoints"`) MAY reuse a tip-less successful control-plane check while younger than `READY_TTL` (`5 s`).
 
 #### Scenario: readiness while every push permit is taken (D1)
 - **GIVEN** a ready fixed-repository instance whose push permits (`GITACL_MAX_CONCURRENT_PUSHES`) are occupied or blocked on an upstream write, with a successful action head check younger than `GITACL_READY_CHECK_SECS=10` (or a responsive upstream)
 - **WHEN** the platform probes `/ready` every 0.5 s for 15 s
 - **THEN** every probe answers HTTP 200 in less than 1 s without queuing behind pushes
+
+#### Scenario: probe at the connection ceiling
+- **GIVEN** as many Git requests are in flight as `GITACL_MAX_CONNECTIONS` allows, pushes waiting in the queue included, with a head check within `GITACL_READY_CHECK_SECS` (or a responsive upstream)
+- **WHEN** the platform calls `/ready`
+- **THEN** `/ready` is not blocked by the connection ceiling and answers in less than 1 s (and never more than `GITACL_HEAD_CHECK_SECS` plus local overhead if it triggers a fresh check during an upstream stall)
 
 #### Scenario: invalid rules then fix
 - **GIVEN** a commit with an invalid permission file at the head of `main`
@@ -100,7 +99,7 @@ With a fixed repository, `/ready` SHALL answer from memory (in under 1 s) using 
 - **THEN** the normal call checks the control plane directly (never reusing a tip-less control-plane success) and answers HTTP 503
 
 ### Requirement: Readiness refresh time limit
-In fixed-repository mode, each `/ready` upstream check SHALL join or trigger the shared head check bounded by `GITACL_HEAD_CHECK_SECS` (default `3 s`, connection and answer included, replacing `#92`'s 30 s background refresh timeout and 60 s stale-tip reuse): past `GITACL_HEAD_CHECK_SECS`, the check SHALL be cancelled and recorded as failed, `/ready` SHALL answer HTTP 503 (never returning HTTP 200 from a stale check older than `GITACL_READY_CHECK_SECS=10`), and the next probe or action starts a fresh check.
+In fixed-repository mode, each `/ready` upstream check SHALL join or trigger the shared head check bounded by `GITACL_HEAD_CHECK_SECS` (default `3 s`, connection and answer included, replacing `#92`'s 30 s background refresh timeout): past `GITACL_HEAD_CHECK_SECS`, the check SHALL be cancelled and recorded as failed, `/ready` SHALL answer HTTP 503, and the next probe or action starts a fresh check.
 
 #### Scenario: hung check
 - **GIVEN** an upstream that accepts connections and never answers, and no action head check younger than `GITACL_READY_CHECK_SECS=10`
@@ -143,7 +142,7 @@ With `oidc` only, the gateway SHALL also serve `GET /.well-known/oauth-protected
 - **THEN** the response is HTTP 200
 
 ### Requirement: Readiness conditions
-The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, per requirement "Readiness head check".
+The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, per requirements `"Readiness answered from memory"` and `"Readiness refresh time limit"`.
 
 #### Scenario: main missing upstream
 - **GIVEN** the upstream repository answers with the upstream token but no longer contains `main`
@@ -154,14 +153,6 @@ The conditions of `/ready` SHALL be: josh-proxy answers locally with the three h
 - **GIVEN** josh-proxy answers locally without one of its three hardened settings
 - **WHEN** the platform calls `/ready`
 - **THEN** the response is HTTP 503 with an empty body
-
-### Requirement: Readiness head check
-In **fixed-repository mode** (aligned with the modified `"Readiness answered from memory"` and `"Readiness refresh time limit"` requirements), `/ready` SHALL answer from memory (in under 1 s) using the last head check made by an action if it is less than 10 seconds old (`GITACL_READY_CHECK_SECS=10`), and otherwise join or trigger one head check shared with actions and bounded by `GITACL_HEAD_CHECK_SECS` (`3 s`), never queued behind `GITACL_MAX_CONNECTIONS` or the push lock. In **multi-tenant mode** (no fixed repository), normal `/ready` calls retain `#92`'s per-probe control-plane check (never backed by a tip-less cached success, with `READY_TTL=5 s` fallback allowed only when `> 16` concurrent `/ready` probes saturate `"Public probe endpoints"`). `/ready` and `/healthz` MUST NOT count against `GITACL_MAX_CONNECTIONS`, and `#92`'s 16-probe cap remains in force.
-
-#### Scenario: probe at the connection ceiling
-- **GIVEN** as many Git requests are in flight as `GITACL_MAX_CONNECTIONS` allows, pushes waiting in the queue included, with a head check within `GITACL_READY_CHECK_SECS` (or a responsive upstream)
-- **WHEN** the platform calls `/ready`
-- **THEN** `/ready` is not blocked by the connection ceiling and answers in less than 1 s (and never more than `GITACL_HEAD_CHECK_SECS` plus local overhead if it triggers a fresh check during an upstream stall)
 
 ### Requirement: Operator status
 `GET /status` SHALL list only the repositories of which the authenticated caller is a super-admin, each with its threshold states (`reference-repository`) and its own counters (requests in flight, pushes queued, checks per second, alerts). It MUST contain no path, file name, identity, key or whole-instance figure (those stay in the operator's log and alerts). A caller who is super-admin of none MUST get the same HTTP 404 as an unknown address.

@@ -197,7 +197,7 @@ The gateway SHALL write directly to the upstream with X, the commit of the right
 - **THEN** the gateway downloads nothing of the repository from the upstream, and sends only the new commit, its new trees and the new file
 
 ### Requirement: Pushes queued per repository
-The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served. A push's base X SHALL be the head checked upstream when it takes the write lock. A push MUST wait for its turn instead of being refused, within `GITACL_MAX_CONCURRENT_PUSHES` pushes in flight (default 8, waiting included) and `GITACL_PUSH_QUEUE_SECS` of wait (default 60). Beyond `GITACL_MAX_CONCURRENT_PUSHES`, a push SHALL be refused at once before reading its body with HTTP 503 and `Retry-After` in under 1 s; if waiting for the write lock exceeds `GITACL_PUSH_QUEUE_SECS`, the push SHALL abort before any upstream write with `git-acl: too many pushes queued: retry in 30 s` (HTTP 503 with `Retry-After: 30`, or a failed side-band Git status carrying that fixed line if `#85` keepalive already started the HTTP 200 response), never with the code `upstream`.
+The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served. A push's base X SHALL be the head checked upstream when it takes the write lock. A push MUST wait for its turn instead of being refused, within `GITACL_MAX_CONCURRENT_PUSHES` pushes in flight per repository (default 8, waiting included, replacing the current process-wide semaphore in `limits.rs` with per-repository permits so one workspace's push queue cannot exhaust another repository's permits; instance-wide load shedding remains governed by `GITACL_MAX_CONNECTIONS`) and `GITACL_PUSH_QUEUE_SECS` of wait (default 60). Beyond a repository's `GITACL_MAX_CONCURRENT_PUSHES` permits, a push SHALL be refused at once before reading its body with HTTP 503 and `Retry-After` in under 1 s; if waiting for the write lock exceeds `GITACL_PUSH_QUEUE_SECS`, the push SHALL abort before any upstream write with `git-acl: too many pushes queued: retry in 30 s` (HTTP 503 with `Retry-After: 30`, or a failed side-band Git status carrying that fixed line if `#85` keepalive already started the HTTP 200 response), never with the code `upstream`.
 
 #### Scenario: two simultaneous pushes on folders invisible to each other
 - **GIVEN** u01 and u03 do not see each other's folders
@@ -215,9 +215,10 @@ The gateway SHALL process the checks and the write of the pushes of one reposito
 - **THEN** it goes through the queue like any push, is written if accepted, and the log carries `ALERT envelope` for the push rate (a seventh push from the same identity in one minute is still refused at admission by the per-identity rate limiter)
 
 #### Scenario: too many pushes
-- **GIVEN** 8 pushes are in flight on the instance
-- **WHEN** a ninth arrives
+- **GIVEN** 8 pushes are in flight for a repository
+- **WHEN** a ninth arrives for that same repository
 - **THEN** it gets HTTP 503 with `Retry-After` in under 1 s, its body not read
+- **AND** on a hosted instance with another repository within `GITACL_MAX_CONNECTIONS`, pushes to that other repository still queue and succeed using its own per-repository permits
 
 #### Scenario: wait too long
 - **GIVEN** GitHub is so slow that bob's push waited 60 s for its turn
