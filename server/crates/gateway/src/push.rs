@@ -15,9 +15,10 @@
 //! 8. per-commit changes, oldest to newest, checked by `acl::push_policy::check_push`
 //!    (all-or-nothing);
 //! 9. write: each commit is replayed onto H's full tree (same author, dates, and message;
-//!    first parent H), then pushed to josh via its unfiltered URL pinned at H, service
-//!    credentials passed via environment, never any push option. Upstream only accepts a
-//!    fast-forward: if `main` moved since H, nothing is written. (Pushing into the filtered
+//!    first parent H), then pushed to josh via its unfiltered repository URL, with a
+//!    `--force-with-lease` for the exact upstream branch tip H. Service credentials are passed
+//!    via environment, never any push option. Josh forwards the lease atomically to upstream:
+//!    if `main` moved since H, nothing is written. (Pushing into the filtered
 //!    view would cause josh to attach the commit to the oldest upstream commit with the same
 //!    view, breaking every push after a commit invisible to the identity.)
 //! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip G
@@ -683,7 +684,12 @@ where
         // Keep the first repo alive: the second borrows its objects.
         let _first = work;
         let work = replay;
-        let upstream = git_url(&s.pinned_url(&head, UNFILTERED));
+        // Read H through its pinned, unfiltered view. The write uses Josh's unpinned repository
+        // URL because a pinned URL advertises a synthetic ref and therefore makes Git's exact
+        // `refs/heads/<branch>:<head>` lease appear stale even when upstream is still at H.
+        // Josh r26.08.28 forwards the lease from this unfiltered write to upstream atomically.
+        let read_upstream = git_url(&s.pinned_url(&head, UNFILTERED));
+        let write_upstream = git_url(&s.repo_url());
         let refspec = format!("+refs/heads/_{head}:refs/heads/upstream");
         work.run(&[
             "fetch",
@@ -691,7 +697,7 @@ where
             "--no-tags",
             "--no-write-fetch-head",
             "--depth=1",
-            &upstream,
+            &read_upstream,
             &refspec,
         ])
         .await
@@ -705,6 +711,10 @@ where
         })
         .await?;
         let target = format!("{tip}:refs/heads/{}", s.tenant.branch);
+        // Josh r26.08.28 forwards this exact lease to its upstream receive-pack. A stale lease
+        // is therefore an atomic proof that the upstream branch was not updated, even when the
+        // tip read back below is an older commit and cannot be related to H.
+        let lease_arg = force_with_lease(&s.tenant.branch, &head);
         // Full output kept for the decision (#83) and debug logs, never sent to the client. A
         // failed or interrupted call (timeout, josh gone) is a write attempt too: the upstream
         // may have applied it. `--porcelain`: one machine-readable status line per ref.
@@ -716,7 +726,14 @@ where
             return std::future::pending().await;
         }
         let write = match work
-            .output(&["push", "--porcelain", "--no-verify", &upstream, &target])
+            .output(&[
+                "push",
+                "--porcelain",
+                "--no-verify",
+                &lease_arg,
+                &write_upstream,
+                &target,
+            ])
             .await
         {
             Ok(o) => WriteCall::new(
@@ -1547,18 +1564,23 @@ struct WriteCall {
     refusal: Option<String>,
     /// Full error output: debug logs and token eviction only, never a proof or a client line.
     stderr: String,
+    /// Git rejected the exact `--force-with-lease` before Josh wrote upstream.
+    lease_conflict: bool,
 }
 
 impl WriteCall {
     fn new(ok: bool, stdout: &str, stderr: &str, branch: &str) -> Self {
+        let lease_conflict = !ok && lease_refusal(stdout, branch);
         WriteCall {
             ok,
             refusal: if ok {
                 None
             } else {
                 upstream_refusal(stdout, stderr, branch)
+                    .or_else(|| lease_conflict.then(|| "stale info".to_string()))
             },
             stderr: stderr.to_string(),
+            lease_conflict,
         }
     }
 
@@ -1568,6 +1590,7 @@ impl WriteCall {
             ok: false,
             refusal: None,
             stderr: String::new(),
+            lease_conflict: false,
         }
     }
 }
@@ -1609,6 +1632,27 @@ fn upstream_refusal(stdout: &str, stderr: &str, branch: &str) -> Option<String> 
     })
 }
 
+/// Whether Git rejected the exact expected-old-oid lease before the remote write. Josh emits the
+/// normal porcelain status line for this case, without an upstream status line to relay.
+fn lease_refusal(stdout: &str, branch: &str) -> bool {
+    let full = format!("refs/heads/{branch}");
+    stdout.lines().any(|line| {
+        let mut fields = line.split('\t');
+        fields.next() == Some("!")
+            && fields
+                .next()
+                .and_then(|refs| refs.rsplit_once(':'))
+                .is_some_and(|(_, dst)| dst == full)
+            && fields
+                .next()
+                .is_some_and(|status| status.trim() == "[rejected] (stale info)")
+    })
+}
+
+fn force_with_lease(branch: &str, head: &str) -> String {
+    format!("--force-with-lease=refs/heads/{branch}:{head}")
+}
+
 /// Final decision after a write attempt (#83).
 struct Concluded {
     outcome: PushOutcome,
@@ -1640,7 +1684,13 @@ where
     let answered = !write.ok && write.refusal.is_some();
     let (seen, after) =
         read_back_loop(read, relate, base, tip, write.ok, answered, tenant, budget).await;
-    let outcome = decide_outcome(write.ok, answered, seen);
+    // A stale-info status is emitted by git before Josh can write upstream. It is conclusive
+    // even if the subsequent tip read sees a rollback older than `base`.
+    let outcome = if write.lease_conflict {
+        PushOutcome::Refused { head_moved: true }
+    } else {
+        decide_outcome(write.ok, answered, seen)
+    };
     let failure = match outcome {
         PushOutcome::Refused { head_moved: true } => UpstreamFailure::Conflict,
         _ => write
@@ -3308,6 +3358,63 @@ mod tests {
         let cause = |err: &str| classify_upstream_failure(&r(OUT_REJECTED, err).unwrap(), false);
         assert_eq!(cause(ERR_CONFLICT), UpstreamFailure::Conflict);
         assert_eq!(cause(ERR_HOOK), UpstreamFailure::Rejected);
+    }
+
+    /// #91: Josh's receive-pack rejects a stale exact lease locally, so there is no upstream
+    /// status line to relay. That status is still conclusive and must never become "unknown",
+    /// including when the branch was rolled back below the commit on which rights were checked.
+    #[tokio::test]
+    async fn stale_lease_is_a_conclusive_upstream_conflict() {
+        assert_eq!(
+            force_with_lease("main", "0123456789012345678901234567890123456789"),
+            "--force-with-lease=refs/heads/main:0123456789012345678901234567890123456789"
+        );
+        let out = "To http://josh/private/depot.git\n\
+!\tnew:refs/heads/main\t[rejected] (stale info)\nDone\n";
+        assert!(lease_refusal(out, "main"));
+        assert!(!lease_refusal(
+            "!\tnew:refs/heads/dev\t[rejected] (stale info)\n",
+            "main"
+        ));
+        let write = WriteCall::new(false, out, "", "main");
+        assert_eq!(write.refusal.as_deref(), Some("stale info"));
+        assert!(write.lease_conflict);
+
+        // The read-back tip is an ancestor of H, so ancestry is deliberately unknown. The lease
+        // itself proves that the replayed commit was never written.
+        let (done, _, _) = concluded(
+            write,
+            vec![Some("ancestor"); 50],
+            Some(Observed::Unknown),
+            Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(done.outcome, PushOutcome::Refused { head_moved: true });
+        assert_eq!(done.failure, UpstreamFailure::Conflict);
+        assert_eq!(done.failure.explanation(), acl::push_policy::MAIN_MOVED);
+        assert!(!done.failure.explanation().contains("stale info"));
+    }
+
+    #[test]
+    fn lease_accepts_the_checked_tip_and_rejects_a_concurrent_advance() {
+        let accepted = WriteCall::new(true, OUT_OK, ERR_OK, "main");
+        assert!(!accepted.lease_conflict);
+        assert_eq!(
+            decide_outcome(true, false, Observed::Tip),
+            PushOutcome::Accepted
+        );
+
+        // The same CAS status is produced when main advances from H to Y. It is a refusal before
+        // the replayed commit can be written, regardless of whether Y is ahead or the branch was
+        // rolled back below H.
+        let advanced = WriteCall::new(
+            false,
+            "!\tnew:refs/heads/main\t[rejected] (stale info)\n",
+            "",
+            "main",
+        );
+        assert!(advanced.lease_conflict);
+        assert_eq!(advanced.refusal.as_deref(), Some("stale info"));
     }
 
     /// Scripted read-back: `reads` are returned in order (`None` = read error), then errors;
