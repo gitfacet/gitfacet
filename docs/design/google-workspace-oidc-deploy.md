@@ -12,7 +12,7 @@ Required prerequisites are:
 
 1. Issue #12's generic multi-architecture image is published and addressed by an immutable digest. Use a reference such as `ghcr.io/gitfacet/gitfacet-server@sha256:<immutable-digest>`. Until the public image is selected, the same contract can use the private release image `ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:<digest>`. A tag such as `latest` is never a deployment input.
 2. Issue #68 wires the single-tenant binary to `JoshPool` with `JOSH_POOL_MAX_WORKERS=1`. The current binary uses `StaticJosh`. The target name in issue #14, `StaticWorkspaceResolver`, corresponds to the current `SingleTenantResolver` in [`server/modules/tenant-single/src/lib.rs`](../../server/modules/tenant-single/src/lib.rs).
-3. The generic image has the OIDC provider, single-tenant resolver, GitHub upstream module, policy-josh and pool integration. It keeps hardened josh settings and a non-root runtime.
+3. Once #68 is complete, the generic image will combine the OIDC provider, single-tenant resolver, GitHub upstream module, policy-josh and `JoshPool` integration. It keeps hardened josh settings and a non-root runtime.
 4. The Google Workspace issuer, OAuth client, service-account behavior and a test Workspace are available for live smoke tests.
 
 ```text
@@ -41,7 +41,7 @@ The specialization is declarative configuration around one pinned image.
 | Identity | `IDENTITY_PROVIDER=oidc` and Google issuer |
 | Josh | `JoshPool` with `JOSH_POOL_MAX_WORKERS=1` after #68 |
 | State | No database. Rules are read from the upstream repository at the served head |
-| Cache | Railway persistent volume at `/cache/josh` or Cloud Run writable `/tmp` |
+| Cache | Railway persistent volume at `/cache/josh` (once #68 switches the generic image from `/tmp/josh-data` to `JoshPool`) or Cloud Run writable `/tmp` |
 | Secrets | Platform secret store only. Never in the image, repository or workflow logs |
 | Core | Unmodified OSS gateway and CLI modules |
 
@@ -79,7 +79,7 @@ The six Google-facing variables are `OIDC_ISSUER`, `ORG_DOMAIN`, `PUBLIC_URL`, `
 - `OIDC_MAX_LIFETIME_SECS` defaults to 3,600 seconds in the current OIDC module. Longer test lifetimes must be explicit and documented.
 - `OIDC_ORG_ID` is not used for Google Workspace and should remain unset.
 
-The current variable names and endpoint behavior are also documented in [`dist/git-acl.example.env`](../../dist/git-acl.example.env), [`dist/railway/README.md`](../../dist/railway/README.md), [`server/modules/identity-oidc/src/lib.rs`](../../server/modules/identity-oidc/src/lib.rs) and the canonical [`identite` specification](../../openspec/specs/identite/spec.md).
+The current variable names and endpoint behavior are implemented in [`server/modules/identity-oidc/src/lib.rs`](../../server/modules/identity-oidc/src/lib.rs) and documented in [`dist/git-acl.example.env`](../../dist/git-acl.example.env) and [`dist/railway/README.md`](../../dist/railway/README.md). Note that the canonical [`identite` specification](../../openspec/specs/identite/spec.md) still contains stale pre-ADR-013 wording (`OIDC_MAX_LIFETIME_SECS` default 86,400 s and `@all` fallback for unlisted identities) to sync in a follow-up.
 
 ### 3.2 RFC 9728 discovery
 
@@ -185,7 +185,7 @@ Pipeline invariants:
 | Dimension | Cloud Run on GCP | Railway |
 |---|---|---|
 | First request | Scale-to-zero adds cold start, image pull and josh cache rebuild. Set min instances to 1 for predictable latency. | Always-on service is warm. A restart rebuilds josh without a volume. |
-| Josh cache | Writable `/tmp` is ephemeral and memory-backed. Each instance starts empty. | A volume can persist `/cache/josh` between deployments and is already supported. |
+| Josh cache | Writable `/tmp` is ephemeral and memory-backed. Each instance starts empty. | A volume can persist `/cache/josh` between deployments once #68 switches the generic image from `/tmp/josh-data` to `JoshPool` (this volume pattern is already used by the SaaS image). |
 | Starting sizing | Begin at 1 vCPU and 2 GiB RAM for a small repository. Use 2 vCPU and 4 GiB for larger packs or concurrent pushes. Keep max instances at 1 initially. | Begin at 1 vCPU, 2 GiB RAM and a 10 GiB persistent cache volume. Increase after observation. |
 | TLS and domain | Google-managed certificate through domain mapping or HTTPS load balancer. DNS and certificate readiness are separate checks. | Railway custom domain and certificates fit the existing OpenTofu path. |
 | Secrets | Secret Manager and workload identity are natural GCP choices. | Railway variables and secrets fit the existing image and CD path. |

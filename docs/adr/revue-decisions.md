@@ -20,7 +20,7 @@ Status as of **December 13, 2026**. This is the coherence audit for issue #48. I
 | [ADR-005](ADR-005-authentification-duale.md) | Confirmed with one bounded gap. OIDC, dev safeguards, RFC 9728 discovery, PKCE login and the `gfct` credential helper are implemented. `gfct auth logout` and `whoami` are still absent. |
 | [ADR-011](ADR-011-annuaire-identites-oidc.md) | Its optional-directory and no-directory branches are superseded. The current code returns issuer, subject and verified email, then resolves through the required directory. |
 | [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md) | Confirmed. `.org/users.yaml` version 2 is required, `admin: true` supplies super-admins, `.org/admins.yaml` grants nothing, and invalid or deleted directories are refused. |
-| [ADR-013](ADR-013-strict-member-directory.md) | Confirmed. An authenticated OIDC identity absent from `.org/users.yaml` receives 403 even when a permission grants `@all`. `ORG_DOMAIN` and `OIDC_ORG_ID` are provider filters, not membership controls. |
+| [ADR-013](ADR-013-strict-member-directory.md) | Confirmed. An authenticated OIDC identity absent from `.org/users.yaml` receives 403 even when a permission grants `@all`. `ORG_DOMAIN` and `OIDC_ORG_ID` are provider filters, not membership controls. (`openspec/specs/identite/spec.md` still needs a follow-up sync for the pre-ADR-013 `@all` fallback and `OIDC_MAX_LIFETIME_SECS` default wording.) |
 
 ### 1.3 Deployment and security
 
