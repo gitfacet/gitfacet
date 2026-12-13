@@ -32,7 +32,6 @@ pub struct Host {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct HostEntry {
     #[serde(default)]
     pub active: Option<String>,
