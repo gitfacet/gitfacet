@@ -11,7 +11,7 @@ The deployment serves one fixed GitHub repository through the generic GitFacet g
 Required prerequisites are:
 
 1. Issue #12's generic multi-architecture image is published and addressed by an immutable digest. Use a reference such as `ghcr.io/gitfacet/gitfacet-server@sha256:<immutable-digest>`. Until the public image is selected, the same contract can use the private release image `ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:<digest>`. A tag such as `latest` is never a deployment input.
-2. Issue #68 wires the single-tenant binary to `JoshPool` with `JOSH_POOL_MAX_WORKERS=1`. The current binary uses `StaticJosh`. The target name in issue #14, `StaticTenantResolver`, corresponds to the current `SingleTenantResolver` in [`server/modules/tenant-single/src/lib.rs`](../../server/modules/tenant-single/src/lib.rs).
+2. Issue #68 wires the single-tenant binary to `JoshPool` with `JOSH_POOL_MAX_WORKERS=1`. The current binary uses `StaticJosh`. The target name in issue #14, `StaticWorkspaceResolver`, corresponds to the current `SingleTenantResolver` in [`server/modules/tenant-single/src/lib.rs`](../../server/modules/tenant-single/src/lib.rs).
 3. The generic image has the OIDC provider, single-tenant resolver, GitHub upstream module, policy-josh and pool integration. It keeps hardened josh settings and a non-root runtime.
 4. The Google Workspace issuer, OAuth client, service-account behavior and a test Workspace are available for live smoke tests.
 
@@ -37,7 +37,7 @@ The specialization is declarative configuration around one pinned image.
 | Concern | Deployment value |
 |---|---|
 | Image | One exact OCI digest promoted from staging to production |
-| Tenant | One fixed repository, current `SingleTenantResolver` / target `StaticTenantResolver` |
+| Tenant | One fixed repository, current `SingleTenantResolver` / target `StaticWorkspaceResolver` |
 | Identity | `IDENTITY_PROVIDER=oidc` and Google issuer |
 | Josh | `JoshPool` with `JOSH_POOL_MAX_WORKERS=1` after #68 |
 | State | No database. Rules are read from the upstream repository at the served head |
@@ -235,9 +235,9 @@ AGENT_TOKEN="$(gcloud auth print-identity-token \
   --audiences="$PUBLIC_URL" \
   --include-email)"
 test -n "$AGENT_TOKEN"
-curl --fail --silent --show-error \
+curl --fail --silent --show-error -o /dev/null -w '%{http_code}\n' \
   -u "gitfacet:$AGENT_TOKEN" \
-  "$PUBLIC_URL/healthz"
+  "$PUBLIC_URL/${REPO}.git/info/refs?service=git-upload-pack"
 ```
 
 Verify issuer, single audience, subject, verified service-account email and directory binding. Never print the token in CI logs.
@@ -300,7 +300,7 @@ measure() {
   end="$(python3 -c 'import time; print(time.monotonic())')"
   python3 - "$label" "$start" "$end" <<'PY'
 import sys
-print(f"{sys.argv[1]} {float(sys.argv[2])-float(sys.argv[1]):.3f}s")
+print(f"{sys.argv[1]} {float(sys.argv[3])-float(sys.argv[2]):.3f}s")
 PY
 }
 measure ready-cold curl --silent --show-error --fail "$PUBLIC_URL/ready"
