@@ -1,84 +1,81 @@
-# Decision review — GitFacet (ADR-001 to ADR-010)
+# Decision review — GitFacet (ADR-001 to ADR-013)
 
-Status as of December 10, 2026. This document summarizes all the decisions made, then lists what remains to be settled or done by a person. It can be copied as is into a "Decision review" GitHub issue. The details and rationale are in each record of [`docs/adr/`](README.md).
+Status as of **December 13, 2026**. This is the coherence audit for issue #48. It compares the accepted records with the current repository and separates implemented facts from decisions that still need a person. The canonical private repository is [`gitfacet/gitfacet`](https://github.com/gitfacet/gitfacet). Historical ADR files are intentionally left unchanged.
 
-## 1. Decisions made
-
-Ten records, grouped into five themes.
+## 1. Decisions and implementation status
 
 ### 1.1 Permissions and push control
 
-| Record | Main decision |
+| Record | Current finding |
 |---|---|
-| [ADR-001](ADR-001-modele-acl.md) | Permissions per folder only; `files:`, `push_mode`, `history_on_grant`, `owners` refused at push time; `@all` = any authenticated person; `.org/` reserved to super-admins; no `agent-*` accounts. |
-| [ADR-002](ADR-002-controle-push.md) | Push refusals without leaks (never a hidden path quoted), strict code priority, all or nothing, hidden subfolder preserved on deletion, a single `main` branch, linear history. |
-| [ADR-006](ADR-006-revue-pr1.md) | The 8 points of the PR #1 review: 6 settled, point 5 (identity format) remains open, point 6 (web interface) is settled by ADR-008. |
+| [ADR-001](ADR-001-modele-acl.md) | Confirmed. `server/crates/acl` has strict push-time validation for folder-only permissions, removed keys, built-in `@all`, reserved `.org/` names and the required version-2 directory. The parser retains compatibility reads for legacy states. |
+| [ADR-002](ADR-002-controle-push.md) | Confirmed in the gateway. `server/crates/gateway/src/push.rs` performs all-or-nothing validation and replay, keeps refusal paths opaque, preserves hidden subfolders on visible deletion and enforces a single linear `main` branch. The old sentence in ADR-002 saying that pushes are not built yet is historical text. |
+| [ADR-006](ADR-006-revue-pr1.md) | Points 1 to 4, 7 and 8 are implemented. Point 5's local-part-only identity decision is superseded by the required directory and strict membership in ADR-012 and ADR-013. Point 6 is implemented as separate `gateway` and `web` services. |
 
-### 1.2 Gateway architecture
+### 1.2 Modular gateway and identity
 
-| Record | Main decision |
+| Record | Current finding |
 |---|---|
-| [ADR-003](ADR-003-architecture-modulaire.md) | A core without input/output and pluggable modules, chosen at startup; the core never sees a token. |
-| [ADR-007](ADR-007-pipeline-multi-locataire.md) | Fixed order of a request: path → identity → repository → josh → permissions; an anonymous client receives `401` without the repository being looked up; josh maintenance per workspace. |
+| [ADR-003](ADR-003-architecture-modulaire.md) | Confirmed. `server/crates/core`, `server/modules/*` and the generic `Gateway` wiring are present. |
+| [ADR-005](ADR-005-authentification-duale.md) | Confirmed with one bounded gap. OIDC, dev safeguards, RFC 9728 discovery, PKCE login and the `gfct` credential helper are implemented. `gfct auth logout` and `whoami` are still absent. |
+| [ADR-011](ADR-011-annuaire-identites-oidc.md) | Its optional-directory and no-directory branches are superseded. The current code returns issuer, subject and verified email, then resolves through the required directory. |
+| [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md) | Confirmed. `.org/users.yaml` version 2 is required, `admin: true` supplies super-admins, `.org/admins.yaml` grants nothing, and invalid or deleted directories are refused. |
+| [ADR-013](ADR-013-strict-member-directory.md) | Confirmed. An authenticated OIDC identity absent from `.org/users.yaml` receives 403 even when a permission grants `@all`. `ORG_DOMAIN` and `OIDC_ORG_ID` are provider filters, not membership controls. |
 
-### 1.3 Identity
+### 1.3 Deployment and security
 
-| Record | Main decision |
+| Record | Current finding |
 |---|---|
-| [ADR-005](ADR-005-authentification-duale.md) | Two providers: `oidc` (production) and `dev` (test suites only, never implicit); sign-in through `gfct auth login` with PKCE; no sign-in page on the gateway. |
-| [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | OIDC closed by default (`ORG_DOMAIN` or `OIDC_ORG_ID` mandatory, except SaaS which delegates membership to `web`); 1 h tokens by default; hardened `gfct` CLI. |
+| [ADR-004](ADR-004-packaging-docker-railway.md) | Confirmed for the private Railway image and separate E2E path. The open-source publication exception is active through ADR-010. |
+| [ADR-007](ADR-007-pipeline-multi-locataire.md) | Confirmed for SaaS. `tenant-saas`, `JoshPool` and `gitfacet-saas` are wired in `server/crates/saas`. The OSS single-tenant binary still uses `StaticJosh`, so issue #68 remains open for `JoshPool(max_workers=1)`. |
+| [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md) | The OpenTofu roots, Railway project separation, Clerk modules, Cloudflare DNS modules, image-digest deployment and staging/production CD jobs are present. The accepted record's GoDaddy details are historical and are superseded by the current Cloudflare declarations. |
+| [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | Confirmed for the implemented hardening, CI gates and SaaS pool. Code and tests show 64 rotating slots, `--require-auth`, secret-free josh environments, non-root SaaS startup through `su-exec`, bounded pushes and protected internal routes. |
+| [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) | The implementation exists. `dist/assemble-public.sh`, `tests/ci/verify-public-export.sh`, `tests/ci/verify-public-sync.sh`, `.github/workflows/cd-public-pr.yml` and `cd-public-verify.yml` are present. The public repository [`gitfacet/gitfacet-server`](https://github.com/gitfacet/gitfacet-server) contains `ci.yml` and `publish.yml`; its latest publish run on December 13 succeeded. Human verification is still needed for the public release environment secret, registry visibility and an active `main` ruleset. The old ADR references to `eltonio450/git-acl` describe the historical source repository and are not live links to use today. |
 
-### 1.4 Deployment and infrastructure
+## 2. Issues and human actions
 
-| Record | Main decision |
-|---|---|
-| [ADR-004](ADR-004-packaging-docker-railway.md) | A generic image, deployed on Railway from `dist/release/`; separate hermetic E2E suite. The "no public image" point is replaced by ADR-010 for the open source image. |
-| [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md) | OpenTofu `1.13.11`, state in Postgres (`gitfacet-tfstate`), Railway space `Git Facet`; two Railway providers; GoDaddy v3 DNS; Clerk with a public CLI client and PKCE; SaaS as two services (`gateway` without access to Postgres or to the GitHub App key, `web`); demo `demo.gitfacet.com` in `gitfacet-oss-demo`; pipeline `ci → cd-dist → cd-e2e-live → cd-railway`; `cd-saas` deploys by exact image digest. |
-| [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) | Core and CLI published under the MIT license in `gitfacet/gitfacet-server` through a pull request reviewed by a person; public workflows without secrets on pull requests; publishing only on `main` or a tag, in the protected `release` environment. **Implementation planned.** |
-
-### 1.5 Security
-
-| Record | Main decision |
-|---|---|
-| [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | Fixes for the 28 audit findings: delivery pipeline protected against forks of the repository (`SEC-01`), pinned actions, push without hidden-object grafting (`SEC-03`), size, rate and timeout limits, protected internal route and double-proof GitHub App linking, blocking CI gates (suite of 75 attacks). Josh pool: 64 rotating ports, `--require-auth`, no process as root. |
-
-## 2. Open points and human actions
-
-Three issues and ten points of the SaaS plan. For each point, a default choice is applied in the meantime.
-
-### 2.1 Issues
-
-| Issue | Topic | What is needed | Blocks |
+| Issue | Status at the audit date | Confirmed or completed | Still requires a human |
 |---|---|---|---|
-| #25 | Root domain `gitfacet.com` | Choose: DNS zone at Cloudflare, or site on `www.gitfacet.com` (GoDaddy refuses a CNAME alias on the root). | Production site |
-| #26 | Trade-offs after the audit | Choose: format of identities in SaaS (`SEC-02`, O1); strengthened shared secret or signed request, or tokens issued by the gateway (`SEC-07`); link between commit author and identity (`SEC-26`); who can connect repositories (O2); minimal image or josh image under continuous scanning (`SEC-18`). The safe defaults are already in place. | Nothing: non-blocking points |
-| #27 | Production activation | Create the production Clerk instance and retrieve its keys and DNS records; create `GHCR_PULL_TOKEN`; create the GitHub App (staging then production) with `infra/github-app/create-app.sh`, after #25; set `SAAS_CD_ENABLED` to `true` and protect the `production` environment (human approval, depending on the GitHub plan); delete the old `gitfacet-demo` project after `demo.gitfacet.com` is validated. | SaaS go-live |
+| #25 | **Closed** | Cloudflare DNS and the current web edge solve the apex and `www.gitfacet.com` routing. The former GoDaddy CNAME limitation no longer blocks production. | None for the decision itself. Verify the live certificate and redirect after any production cutover. |
+| #26 | **Open, non-blocking** | SEC-02 is closed by ADR-013. O2 is implemented as Clerk `org:admin` only. O1 is represented by the directory's stable (`iss`, `sub`) binding and the current email-local-part default. | Choose the long-term proof for `/api/internal/repo-token` (SEC-07), retain or replace the Josh base image (SEC-18), and decide whether to bind commit author/committer to the authenticated identity or a `Pushed-By` trailer (SEC-26). |
+| #27 | **Open, production activation** | The isolated Railway workspace, `gitfacet-oss-demo`, demo domain, staging plans and `ci → cd-dist → cd-e2e-live → cd-railway` chain have been exercised. | Create and verify production Clerk, create the production GitHub App, provide `GHCR_PULL_TOKEN`, enable the production switch and reviewer gate, then retire the legacy `gitfacet-demo` resources. |
+| #14 | **Open, design delivered here** | This document defines the Google Workspace deployment and E2E runbook. | Antoine must select the target, confirm the image and sizing, and approve the service-account implementation gate before any `infra/**` or workflow code is written. |
+| #68 | **Open** | `JoshPool` and `JOSH_POOL_MAX_WORKERS` exist and are used by SaaS. | Wire the OSS single-tenant binary to the pool with max workers 1 and run the core, security, endurance and live E2E suites. |
 
-### 2.2 SaaS plan decisions (default choice applied)
+## 3. SaaS plan points O1 to O5
 
-| No. | Question | Default choice |
-|---|---|---|
-| O1 | Identifier of people in SaaS: part before `@` of the address, or Clerk user name? (takes over point 5 of ADR-006; tracked in #26) | Email address |
-| O2 | Who can connect repositories: administrators of the Clerk organization, or any member? (tracked in #26) | Administrators only |
-| O3 | SaaS modules shipped in the private distributable folder `dist/release/`? | Yes (excluded from the public repository, ADR-010) |
-| O4 | Isolate josh ports from the other Railway services? | Not in version 1; mitigated by `--require-auth` |
-| O5 | Erase the josh cache as soon as the GitHub App is uninstalled? | No: erased when the disk is cleaned up |
+| Point | Finding |
+|---|---|
+| O1 | Closed for access-control identity by ADR-013. Rules use readable names, while authorization is bound to (`iss`, `sub`) in `.org/users.yaml`; the current OIDC default derives the initial name from the verified email local part. A different display-name policy would be a product change, not an unresolved security invariant. |
+| O2 | Closed in code and tests. Repository connection and mutation routes require Clerk `org:admin`. |
+| O3 | Closed. `dist/release/` contains the SaaS crates and modules, while the public export excludes them. |
+| O4 | Remains an accepted version-1 risk. The pool rotates ports and uses `--require-auth`, but Railway private-network reachability is not a separate network boundary. |
+| O5 | Remains open. The pool cleans disk by thresholds and idle policy, but there is no verified GitHub App uninstall hook that erases a workspace cache immediately. |
 
-### 2.3 Facts to check in staging
+## 4. Verification items V1 to V5
 
-| No. | Assumed fact | Status |
-|---|---|---|
-| V1 | GitHub answers `GET /user/memberships/orgs/<login>` with the App's user token | To check; otherwise add the "Members: read" permission |
-| V2 | On installation, GitHub returns `code`, `state` and `installation_id` | To check; linking by choice covers the opposite case |
-| V3 | Only Railway's public entry adds `X-Forwarded-For` | Settled: check removed (Next.js adds this header itself); the shared secret remains the control |
-| V4 | The josh image contains a tool to leave `root` | Settled: no; `su-exec` installed in the SaaS image |
-| V5 | The josh mirror stays under 20 packs in endurance | To observe; measured by the endurance suite |
+| Point | Finding |
+|---|---|
+| V1 | The GitHub App membership call and fallback permission are implemented in the web control-plane code and tests. A real staging App response still needs to be recorded. |
+| V2 | The install callback validates signed state and the installation/account proofs. The exact live callback payload should still be captured once for staging. |
+| V3 | Closed. The forwarded-header check was removed because Next.js supplies the header; the constant-time shared-secret check remains. |
+| V4 | Closed. The SaaS image installs `su-exec`, hands the volume to UID 2001 and runs the binary as the `git` user. |
+| V5 | Not closed for staging. A local endurance note observed zero mirror pack files over 45 tours, but that is not a production endurance measurement. Record the pack count, disk thresholds and recovery behavior in staging. |
 
-### 2.4 Checklist
+## 5. Ready-to-post summary for issue #48
 
-- [ ] #25 — root domain
-- [ ] #26 — trade-offs after the audit
-- [ ] #27 — production activation
-- [ ] O1 to O5 — confirm or change the default choices
-- [ ] V1, V2, V5 — observe in staging
-- [ ] ADR-010 — create `gitfacet/gitfacet-server`, the `release` environment and the publishing tokens
+**Confirmed or closed**
+
+- ADR-001 through ADR-005, ADR-007 through ADR-009, ADR-011 through ADR-013 have matching implementation in the current source tree, with the bounded gaps listed above.
+- The modular crates, strict push validation, required `.org/users.yaml`, closed member allowlist, SaaS `JoshPool`, Railway/OpenTofu deployment and hardened CI are present.
+- `gfct auth login`, PKCE, RFC 9728 discovery and the credential helper work. `logout` and `whoami` are still future CLI commands.
+- ADR-010 is no longer merely planned. The public repository and export/sync/public workflows exist, and the latest public publish workflow run succeeded.
+- Issue #25 is closed through Cloudflare. O2, O3, V3 and V4 are closed. SEC-02 is closed by ADR-013.
+
+**Still requires a human decision or live proof**
+
+- #26 must settle SEC-07, SEC-18 and SEC-26.
+- #27 must complete production Clerk and GitHub App setup, GHCR pull credentials, reviewer protection, the production enablement switch and legacy-resource cleanup.
+- #68 must wire `JoshPool(max_workers=1)` into the OSS single-tenant image.
+- O4 and O5 remain accepted operational risks. V1, V2 and V5 need staging evidence.
+- Issue #14 needs Antoine's target and sizing decision, plus a code change that accepts Google service-account identities while preserving the Workspace-domain check for human accounts. The current `identity-oidc` code would reject a `*.gserviceaccount.com` email when `ORG_DOMAIN` is set, so the Google deployment must remain gated until that behavior is implemented and tested.
