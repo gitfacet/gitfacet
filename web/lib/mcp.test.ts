@@ -113,6 +113,21 @@ test("bearer wrapper accepts only OAuth tokens and separates 401 from 403", asyn
   assert.ok(unknown instanceof Response);
   assert.equal(unknown.status, 403);
   assert.deepEqual(await unknown.json(), { error: "no access" });
+  const verifyDown = await authenticateBearer(request, "acme", { verify: async () => { throw new Error("clerk timeout"); }, membership, emails: async () => [] });
+  assert.ok(verifyDown instanceof Response);
+  assert.equal(verifyDown.status, 503);
+  assert.equal(verifyDown.headers.get("WWW-Authenticate"), null);
+  assert.deepEqual(await verifyDown.json(), { error: "unavailable, try again" });
+  const dbDown = await authenticateBearer(request, "acme", { verify: async () => ({ tokenType: "oauth_token", userId: "user" }), membership: async () => { throw new Error("pg down"); }, emails: async () => [] });
+  assert.ok(dbDown instanceof Response);
+  assert.equal(dbDown.status, 503);
+  assert.equal(dbDown.headers.get("WWW-Authenticate"), null);
+  assert.deepEqual(await dbDown.json(), { error: "unavailable, try again" });
+  const emailsDown = await authenticateBearer(request, "acme", { verify: async () => ({ tokenType: "oauth_token", userId: "user" }), membership: async () => ({ ...workspace, clerkOrgId: "org_acme" }), emails: async () => { throw new Error("clerk users down"); } });
+  assert.ok(emailsDown instanceof Response);
+  assert.equal(emailsDown.status, 503);
+  assert.equal(emailsDown.headers.get("WWW-Authenticate"), null);
+  assert.deepEqual(await emailsDown.json(), { error: "unavailable, try again" });
 });
 
 test("read-only tools, repository selection, visibility, paging, search, and explanations", async () => {
@@ -195,19 +210,25 @@ test("LRU cache, source failures, and byte limits", async () => {
 });
 
 test("search regex guard rejects ReDoS patterns and whoami isolates failing repos", async () => {
-  for (const bad of ["(a+)+$", "([a-z]+)*b", "(a|a)+$", "((a+))+", "(\\w+)\\1", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b", "a".repeat(201)]) {
+  for (const bad of ["(a+)+$", "([a-z]+)*b", "(a|a)+$", "((a+))+", "(\\w+)\\1", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b", "a+a+z", "a+aa+z", ".*a.*b", "(a+)(a+)", "(a+)?a+", "a".repeat(201)]) {
     assert.equal(isSafeRegex(bad), false, bad);
   }
-  for (const good of ["foo|bar", "^##\\s+", "secret", "(foo|bar)"]) {
+  for (const good of ["foo|bar", "^##\\s+", "secret", "(foo|bar)", "\\d{4}-\\d{2}-\\d{2}", "\\d{1,2}/\\d{1,2}/\\d{2,4}", "\\w+\\s+\\w+", "\\w+@\\w+\\.\\w+", "^\\s*export\\s+(?:async\\s+)?function\\s+\\w+", "foo.*bar", "(foo|bar)\\s+\\w+", "\\S+\\s+\\S+"]) {
     assert.equal(isSafeRegex(good), true, good);
   }
   const { caller } = harness();
-  for (const bad of ["(a+)+$", "([a-z]+)*b", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b"]) {
+  for (const bad of ["(a+)+$", "([a-z]+)*b", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b", "a+a+z", ".*a.*b"]) {
     const res = await caller("search", { query: bad, regex: true }, workspace, identity);
     assert.equal(res.isError, true, bad);
   }
   const okSearch = json(await caller("search", { query: "secret", regex: true }, workspace, identity));
   assert.ok((okSearch.matches as unknown[]).length > 0);
+  const wordsSearch = await caller("search", { query: "\\w+\\s+\\w+", regex: true }, workspace, identity);
+  assert.equal(wordsSearch.isError, undefined);
+  assert.equal(Array.isArray(json(wordsSearch).matches), true);
+  const dateSearch = await caller("search", { query: "\\d{4}-\\d{2}-\\d{2}", regex: true }, workspace, identity);
+  assert.equal(dateSearch.isError, undefined);
+  assert.equal(Array.isArray(json(dateSearch).matches), true);
 
   const partial = createToolCaller({
     listRepos: async () => [record, { ...record, id: "repo-2", githubRepo: "Acme/Broken" }],
@@ -402,13 +423,18 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
   assert.equal(disabledRes.status, 404);
   assert.equal(metadataResponse(new Request("https://app.gitfacet.test/.well-known/oauth-protected-resource/acme/mcp"), "acme", envDisabled).status, 404);
 
-  // 2. Missing token, session token, and Clerk errors -> 401 with resource_metadata pointing to working metadata.
-  for (const token of [undefined, "tok-session", "tok-throw"]) {
+  // 2. Missing token or session token -> 401 with resource_metadata; auth/infra outage -> 503 without WWW-Authenticate.
+  for (const token of [undefined, "tok-session"]) {
     const res = await callRoute("acme", { token, body: { jsonrpc: "2.0", id: 1, method: "tools/list" } });
     assert.equal(res.status, 401);
     const wwwAuth = res.headers.get("WWW-Authenticate") ?? "";
     assert.match(wwwAuth, /resource_metadata="https:\/\/app\.gitfacet\.test\/\.well-known\/oauth-protected-resource\/acme\/mcp"/);
   }
+  const outageRes = await callRoute("acme", { token: "tok-throw", body: { jsonrpc: "2.0", id: 1, method: "tools/list" } });
+  assert.equal(outageRes.status, 503);
+  assert.equal(outageRes.headers.get("WWW-Authenticate"), null);
+  assert.deepEqual(await outageRes.json(), { error: "unavailable, try again" });
+
   const metaRes = metadataResponse(new Request("https://app.gitfacet.test/.well-known/oauth-protected-resource/acme/mcp"), "acme", envEnabled);
   assert.equal(metaRes.status, 200);
   assert.deepEqual(await metaRes.json(), {
@@ -416,6 +442,20 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
     authorization_servers: ["https://clerk.test"],
     bearer_methods_supported: ["header"],
   });
+
+  // Mixed-case workspace slug works identically on both metadata and connector routes.
+  const mixedMetaRes = metadataResponse(new Request("https://app.gitfacet.test/.well-known/oauth-protected-resource/Acme/mcp"), "Acme", envEnabled);
+  assert.equal(mixedMetaRes.status, 200);
+  const mixedInitRes = await callRoute("Acme", {
+    token: "tok-alice",
+    body: {
+      jsonrpc: "2.0",
+      id: 100,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test-client", version: "1.0.0" } },
+    },
+  });
+  assert.equal(mixedInitRes.status, 200);
 
   // 3. Non-member and unknown workspace -> identical 403 { error: "no access" }, zero repo loads.
   const nonMemberRes = await callRoute("acme", { token: "tok-outsider", body: { jsonrpc: "2.0", id: 1, method: "tools/list" } });

@@ -33,71 +33,289 @@ export type McpDeps = {
 const MAX_SEARCH_LINES_CHAR = 1000;
 const SEARCH_BUDGET_MS = 1000;
 
+type CharSet = { bits: [number, number, number, number]; nonAscii: number };
+
+const emptySet = (): CharSet => ({ bits: [0, 0, 0, 0], nonAscii: 0 });
+const allSet = (): CharSet => ({ bits: [~0, ~0, ~0, ~0], nonAscii: 3 });
+const cloneSet = (s: CharSet): CharSet => ({ bits: [s.bits[0], s.bits[1], s.bits[2], s.bits[3]], nonAscii: s.nonAscii });
+const invertSet = (s: CharSet): CharSet => ({ bits: [~s.bits[0], ~s.bits[1], ~s.bits[2], ~s.bits[3]], nonAscii: (~s.nonAscii) & 3 });
+const isEmptySet = (s: CharSet): boolean => (s.bits[0] | s.bits[1] | s.bits[2] | s.bits[3] | s.nonAscii) === 0;
+
+function unionInto(dst: CharSet, src: CharSet): void {
+  dst.bits[0] |= src.bits[0];
+  dst.bits[1] |= src.bits[1];
+  dst.bits[2] |= src.bits[2];
+  dst.bits[3] |= src.bits[3];
+  dst.nonAscii |= src.nonAscii;
+}
+
+function overlaps(a: CharSet, b: CharSet): boolean {
+  return ((a.bits[0] & b.bits[0]) | (a.bits[1] & b.bits[1]) | (a.bits[2] & b.bits[2]) | (a.bits[3] & b.bits[3]) | (a.nonAscii & b.nonAscii)) !== 0;
+}
+
+function sameSet(a: CharSet, b: CharSet): boolean {
+  return a.bits[0] === b.bits[0] && a.bits[1] === b.bits[1] && a.bits[2] === b.bits[2] && a.bits[3] === b.bits[3] && a.nonAscii === b.nonAscii;
+}
+
+function dedupePush(list: CharSet[], set: CharSet): void {
+  if (!list.some((s) => sameSet(s, set))) list.push(set);
+}
+
+function unionLists(a: CharSet[], b: CharSet[]): CharSet[] {
+  const out = [...a];
+  for (const s of b) dedupePush(out, s);
+  return out;
+}
+
+function addChar(set: CharSet, code: number): void {
+  if (code < 128) set.bits[code >>> 5] |= 1 << (code & 31);
+  else set.nonAscii |= /^\s$/.test(String.fromCodePoint(code)) ? 1 : 2;
+}
+
+function addRange(set: CharSet, from: number, to: number): void {
+  if (from > to) return;
+  const hi = Math.min(to, 127);
+  for (let c = from; c <= hi; c++) addChar(set, c);
+  if (to >= 128) set.nonAscii |= 3;
+}
+
+const makeSet = (fn: (s: CharSet) => void): CharSet => { const s = emptySet(); fn(s); return s; };
+const DIGIT_SET = makeSet((s) => addRange(s, 48, 57));
+const NOT_DIGIT_SET = invertSet(DIGIT_SET);
+const WORD_SET = makeSet((s) => { addRange(s, 48, 57); addRange(s, 65, 90); addChar(s, 95); addRange(s, 97, 122); });
+const NOT_WORD_SET = invertSet(WORD_SET);
+const SPACE_SET = makeSet((s) => { for (const c of [9, 10, 11, 12, 13, 32]) addChar(s, c); s.nonAscii = 1; });
+const NOT_SPACE_SET = invertSet(SPACE_SET);
+const DOT_SET = makeSet((s) => { s.bits = [~0, ~0, ~0, ~0]; s.bits[0] &= ~((1 << 10) | (1 << 13)); s.nonAscii = 3; });
+
+function parseEscapeAtom(pattern: string, i: number, inClass: boolean): { set: CharSet; singleCode?: number; nextIndex: number; anchor?: boolean; forbidden?: boolean } {
+  const next = pattern[i + 1];
+  if (!next) return { set: emptySet(), nextIndex: i, forbidden: true };
+  if (!inClass && ((next >= "1" && next <= "9") || next === "k")) return { set: emptySet(), nextIndex: i + 1, forbidden: true };
+  if (!inClass && (next === "b" || next === "B")) return { set: emptySet(), nextIndex: i + 1, anchor: true };
+  const s = emptySet();
+  if (next === "d") return { set: cloneSet(DIGIT_SET), nextIndex: i + 1 };
+  if (next === "D") return { set: cloneSet(NOT_DIGIT_SET), nextIndex: i + 1 };
+  if (next === "w") return { set: cloneSet(WORD_SET), nextIndex: i + 1 };
+  if (next === "W") return { set: cloneSet(NOT_WORD_SET), nextIndex: i + 1 };
+  if (next === "s") return { set: cloneSet(SPACE_SET), nextIndex: i + 1 };
+  if (next === "S") return { set: cloneSet(NOT_SPACE_SET), nextIndex: i + 1 };
+  const ctrl: Record<string, number> = { t: 9, n: 10, v: 11, f: 12, r: 13, "0": 0, b: 8 };
+  if (next in ctrl) { addChar(s, ctrl[next]); return { set: s, singleCode: ctrl[next], nextIndex: i + 1 }; }
+  if (next === "x") {
+    const m = /^[0-9a-fA-F]{2}/.exec(pattern.slice(i + 2));
+    if (m) { const code = parseInt(m[0], 16); addChar(s, code); return { set: s, singleCode: code, nextIndex: i + 3 }; }
+  }
+  if (next === "u") {
+    const brace = /^\{([0-9a-fA-F]+)\}/.exec(pattern.slice(i + 2));
+    if (brace) {
+      const code = parseInt(brace[1], 16);
+      if (code <= 0x10ffff) { addChar(s, code); return { set: s, singleCode: code, nextIndex: i + 1 + brace[0].length }; }
+    }
+    const hex = /^[0-9a-fA-F]{4}/.exec(pattern.slice(i + 2));
+    if (hex) { const code = parseInt(hex[0], 16); addChar(s, code); return { set: s, singleCode: code, nextIndex: i + 5 }; }
+  }
+  if (next === "p" || next === "P") {
+    const prop = /^\{[^}]+\}/.exec(pattern.slice(i + 2));
+    if (prop) return { set: allSet(), nextIndex: i + 1 + prop[0].length };
+  }
+  const code = next.codePointAt(0)!;
+  addChar(s, code);
+  return { set: s, singleCode: code, nextIndex: i + 1 };
+}
+
+function parseCharClass(pattern: string, start: number): { set: CharSet; nextIndex: number } | null {
+  let i = start + 1;
+  const negated = pattern[i] === "^";
+  if (negated) i++;
+  const set = emptySet();
+  while (i < pattern.length) {
+    if (pattern[i] === "]") return { set: negated ? invertSet(set) : set, nextIndex: i };
+    let first: { set: CharSet; singleCode?: number; nextIndex: number };
+    if (pattern[i] === "\\") {
+      const esc = parseEscapeAtom(pattern, i, true);
+      if (esc.forbidden) return null;
+      first = esc;
+    } else {
+      const code = pattern.codePointAt(i)!;
+      const single = emptySet();
+      addChar(single, code);
+      first = { set: single, singleCode: code, nextIndex: i };
+    }
+    const dash = first.nextIndex + 1;
+    if (pattern[dash] === "-" && dash + 1 < pattern.length && pattern[dash + 1] !== "]") {
+      let second: { set: CharSet; singleCode?: number; nextIndex: number };
+      if (pattern[dash + 1] === "\\") {
+        const esc = parseEscapeAtom(pattern, dash + 1, true);
+        if (esc.forbidden) return null;
+        second = esc;
+      } else {
+        const code = pattern.codePointAt(dash + 1)!;
+        const single = emptySet();
+        addChar(single, code);
+        second = { set: single, singleCode: code, nextIndex: dash + 1 };
+      }
+      if (first.singleCode !== undefined && second.singleCode !== undefined) {
+        if (first.singleCode > second.singleCode) return null;
+        addRange(set, first.singleCode, second.singleCode);
+      } else {
+        unionInto(set, first.set);
+        addChar(set, 45);
+        unionInto(set, second.set);
+      }
+      i = second.nextIndex + 1;
+    } else {
+      unionInto(set, first.set);
+      i = first.nextIndex + 1;
+    }
+  }
+  return null;
+}
+
+type Quant = { nextIndex: number; min: number; isVariable: boolean; isAnyQuantifier: boolean };
+
+function parseQuantifier(pattern: string, pos: number): Quant | null {
+  const ch = pattern[pos];
+  let end = pos;
+  let min = 1;
+  let isVariable = false;
+  let isAnyQuantifier = false;
+  if (ch === "*") {
+    min = 0; isVariable = true; isAnyQuantifier = true;
+  } else if (ch === "+") {
+    min = 1; isVariable = true; isAnyQuantifier = true;
+  } else if (ch === "?") {
+    min = 0; isVariable = false; isAnyQuantifier = true;
+  } else if (ch === "{") {
+    const m = /^\{\s*(\d+)(?:\s*,\s*(\d*))?\s*\}/.exec(pattern.slice(pos));
+    if (!m) return { nextIndex: pos - 1, min: 1, isVariable: false, isAnyQuantifier: false };
+    min = Number(m[1]);
+    if (min > 100) return null;
+    if (m[0].includes(",")) {
+      if (m[2] !== undefined && m[2] !== "") {
+        const max = Number(m[2]);
+        if (max > 100 || max < min) return null;
+        isVariable = max !== min;
+      } else {
+        isVariable = true;
+      }
+    }
+    isAnyQuantifier = true;
+    end = pos + m[0].length - 1;
+  } else {
+    return { nextIndex: pos - 1, min: 1, isVariable: false, isAnyQuantifier: false };
+  }
+  if (pattern[end + 1] === "?") end++;
+  return { nextIndex: end, min, isVariable, isAnyQuantifier };
+}
+
+type GroupFrame = {
+  hasQuantifier: boolean;
+  hasAlternation: boolean;
+  prevActive: CharSet[];
+  branchActive: CharSet[];
+  mergedActive: CharSet[];
+  chars: CharSet;
+};
+
 export function isSafeRegex(pattern: string): boolean {
   if (!pattern || pattern.length > 200) return false;
-  const stack: { hasQuantifier: boolean; hasAlternation: boolean }[] = [];
-  let quantifiers = 0;
-  let inClass = false;
-  let classStart = -1;
+  const frames: GroupFrame[] = [{ hasQuantifier: false, hasAlternation: false, prevActive: [], branchActive: [], mergedActive: [], chars: emptySet() }];
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
-    if (ch === "\\") {
+    const cur = frames[frames.length - 1];
+    if (ch === "^" || ch === "$") {
       const next = pattern[i + 1];
-      if (!next) return false;
-      if (!inClass && ((next >= "1" && next <= "9") || next === "k")) return false;
-      i++;
-      continue;
-    }
-    if (inClass) {
-      if (ch === "]" && i > classStart) inClass = false;
-      continue;
-    }
-    if (ch === "[") {
-      inClass = true;
-      classStart = i + 1;
-      if (pattern[i + 1] === "^") classStart = i + 2;
+      if (next === "*" || next === "+" || next === "?" || next === "{") return false;
       continue;
     }
     if (ch === "(") {
       if (pattern[i + 1] === "?") {
         const rest = pattern.slice(i);
         if (/^\(\?(?:=|!|<=|<!)/.test(rest)) return false;
+        if (rest.startsWith("(?:")) i += 2;
+        else {
+          const named = /^\(\?<[A-Za-z0-9_]+>/.exec(rest);
+          if (!named) return false;
+          i += named[0].length - 1;
+        }
       }
-      stack.push({ hasQuantifier: false, hasAlternation: false });
-      if (pattern[i + 1] === "?" && pattern[i + 2] === ":") i += 2;
+      frames.push({ hasQuantifier: false, hasAlternation: false, prevActive: [...cur.branchActive], branchActive: [...cur.branchActive], mergedActive: [], chars: emptySet() });
       continue;
     }
     if (ch === ")") {
-      const group = stack.pop();
-      if (!group) return false;
-      const next = pattern[i + 1];
-      const repeated = next === "*" || next === "+" || next === "{";
-      if (repeated && (group.hasQuantifier || group.hasAlternation)) return false;
-      if (stack.length > 0) {
-        const parent = stack[stack.length - 1];
-        if (group.hasQuantifier || repeated) parent.hasQuantifier = true;
+      if (frames.length <= 1) return false;
+      const group = frames.pop()!;
+      const groupActive = unionLists(group.mergedActive, group.branchActive);
+      const q = parseQuantifier(pattern, i + 1);
+      if (!q) return false;
+      i = q.nextIndex;
+      const parent = frames[frames.length - 1];
+      if (q.isVariable) {
+        if (group.hasQuantifier || group.hasAlternation || isEmptySet(group.chars)) return false;
+        if (group.prevActive.some((s) => overlaps(s, group.chars)) || groupActive.some((s) => overlaps(s, group.chars))) return false;
+        parent.branchActive = q.min >= 1 ? groupActive : unionLists(group.prevActive, groupActive);
+        dedupePush(parent.branchActive, cloneSet(group.chars));
+      } else if (q.min === 0) {
+        parent.branchActive = unionLists(group.prevActive, groupActive);
+      } else {
+        if (q.min > 1 && groupActive.some((s) => overlaps(s, group.chars))) return false;
+        parent.branchActive = groupActive;
+      }
+      if (frames.length > 1) {
+        if (group.hasQuantifier || q.isAnyQuantifier) parent.hasQuantifier = true;
         if (group.hasAlternation) parent.hasAlternation = true;
+        unionInto(parent.chars, group.chars);
       }
       continue;
     }
     if (ch === "|") {
-      if (stack.length > 0) stack[stack.length - 1].hasAlternation = true;
+      if (frames.length > 1) cur.hasAlternation = true;
+      cur.mergedActive = unionLists(cur.mergedActive, cur.branchActive);
+      cur.branchActive = [...cur.prevActive];
       continue;
     }
-    if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
-      let isRepeating = ch === "*" || ch === "+";
-      if (ch === "{") {
-        const m = /^\{\s*(\d+)(?:,\s*(\d*))?\s*\}/.exec(pattern.slice(i));
-        if (m) {
-          if (Number(m[1]) > 100 || (m[2] !== undefined && m[2] !== "" && Number(m[2]) > 100)) return false;
-          isRepeating = true;
-        }
+    if (ch === "*" || ch === "+" || ch === "?") return false;
+
+    let atomSet: CharSet;
+    let atomEnd = i;
+    if (ch === "\\") {
+      const esc = parseEscapeAtom(pattern, i, false);
+      if (esc.forbidden) return false;
+      atomEnd = esc.nextIndex;
+      if (esc.anchor) {
+        const next = pattern[atomEnd + 1];
+        if (next === "*" || next === "+" || next === "?" || next === "{") return false;
+        i = atomEnd;
+        continue;
       }
-      if (isRepeating && ++quantifiers > 2) return false;
-      if (stack.length > 0 && (isRepeating || ch === "?")) stack[stack.length - 1].hasQuantifier = true;
+      atomSet = esc.set;
+    } else if (ch === "[") {
+      const cls = parseCharClass(pattern, i);
+      if (!cls) return false;
+      atomSet = cls.set;
+      atomEnd = cls.nextIndex;
+    } else if (ch === ".") {
+      atomSet = cloneSet(DOT_SET);
+    } else {
+      atomSet = emptySet();
+      addChar(atomSet, ch.codePointAt(0)!);
+    }
+
+    const q = parseQuantifier(pattern, atomEnd + 1);
+    if (!q) return false;
+    i = q.nextIndex;
+    if (frames.length > 1) {
+      if (q.isAnyQuantifier) cur.hasQuantifier = true;
+      unionInto(cur.chars, atomSet);
+    }
+    if (q.min >= 1) cur.branchActive = cur.branchActive.filter((s) => overlaps(s, atomSet));
+    if (q.isVariable) {
+      if (cur.branchActive.some((s) => overlaps(s, atomSet))) return false;
+      dedupePush(cur.branchActive, atomSet);
     }
   }
-  return !inClass && stack.length === 0;
+  return frames.length === 1;
 }
 
 export const MCP_TOOL_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
@@ -145,6 +363,10 @@ export function noAccess(): Response {
   return Response.json({ error: "no access" }, { status: 403 });
 }
 
+export function authUnavailable(): Response {
+  return Response.json({ error: "unavailable, try again" }, { status: 503 });
+}
+
 export function metadataResponse(request: Request, workspace: string, env: NodeJS.ProcessEnv = process.env): Response {
   if (!enabled(env)) return new Response(null, { status: 404 });
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(workspace)) return new Response(null, { status: 404 });
@@ -176,14 +398,16 @@ export async function authenticateBearer<W extends McpWorkspace>(
     env?: NodeJS.ProcessEnv;
   },
 ): Promise<{ identity: McpIdentity; workspace: W } | Response> {
-  const verified = await deps.verify(request).catch(() => null);
+  let verified: { tokenType: string; userId: string } | null;
+  try { verified = await deps.verify(request); }
+  catch { return authUnavailable(); }
   if (!verified || verified.tokenType !== "oauth_token" || !verified.userId) return unauthorized(request, workspaceSlug, deps.env);
   let workspace: W | null;
   try { workspace = await deps.membership(verified.userId, workspaceSlug); }
-  catch { return unauthorized(request, workspaceSlug, deps.env); }
+  catch { return authUnavailable(); }
   if (!workspace) return noAccess();
   try { return { identity: { userId: verified.userId, emails: await deps.emails(verified.userId) }, workspace }; }
-  catch { return unauthorized(request, workspaceSlug, deps.env); }
+  catch { return authUnavailable(); }
 }
 
 export type McpClerkClient = {
@@ -230,7 +454,7 @@ export async function authenticateMcpRequest<W extends McpWorkspace>(
       },
     });
   } catch {
-    return unauthorized(request, workspaceSlug, deps.env);
+    return authUnavailable();
   }
 }
 
