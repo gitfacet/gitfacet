@@ -44,7 +44,11 @@ The served head SHALL switch from X to a new head X' only once X' is in the refe
 - **THEN** he is served at X' without any rules load
 
 ### Requirement: Head check on every action
-Each Git request that serves repository data SHALL start with one head check of `main` upstream by the Git protocol (one or two HTTP requests, task 3.2b), started after the request arrived — specifically, a `git push` performs two head checks: one at arrival of `GET info/refs?service=git-receive-pack` to serve its push advertisement, and a second for `POST git-receive-pack` when it takes the per-repository write lock (establishing X for checks and replay); simultaneous requests SHALL share the next check, one in flight per repository. If the head moved, only missing objects SHALL be fetched. No request MUST be served at a head older than its check announced.
+Each Git HTTP request that serves repository data SHALL start with one head check of `main` upstream by the Git protocol (one or two HTTP requests, task 3.2b), started after the request arrived — specifically:
+- `git ls-remote` and a no-change `git fetch` (whose client view is already up to date, so Git sends only `GET info/refs?service=git-upload-pack` and no `POST git-upload-pack`) perform **one** head check.
+- A `git fetch` that transfers objects sends `GET info/refs?service=git-upload-pack` and then `POST git-upload-pack`, performing **two** head checks (one at each Git HTTP request).
+- A `git push` performs **two** head checks: one at arrival of `GET info/refs?service=git-receive-pack` to serve its push advertisement, and a second for `POST git-receive-pack` when it takes the per-repository write lock (establishing `X` for checks and replay).
+Simultaneous requests SHALL share the next check, one in flight per repository. If the head moved, only missing objects SHALL be fetched. No request MUST be served at a head older than its check announced.
 
 #### Scenario: right removed directly upstream
 - **GIVEN** julien reads `rh/` and an administrator removes this right directly on GitHub (emergency procedure)
@@ -92,12 +96,12 @@ An action whose check announced a new head X' SHALL wait for the fetch of X' and
 - **THEN** the next action loads the rules of X'', reads and pushes are served again at X'' without restart, and `/ready` answers 200
 
 ### Requirement: No-op reads with one upstream check and no josh call
-A no-op command SHALL make one head check per Git request that serves repository data, shared when requests are simultaneous, and be answered from the advertisement of the view at `(head, filter)`, cached because it never changes. It MUST cause no request to josh-proxy once the view at that head has been advertised once.
+A no-op command (`git ls-remote`, or a no-change `git fetch` whose client view is already up to date so Git sends only `GET info/refs?service=git-upload-pack` and no `POST git-upload-pack`) makes one Git HTTP request serving repository data and therefore SHALL make **one** head check in all, shared when requests are simultaneous, and be answered from the advertisement of the view at `(head, filter)`, cached because it never changes. It MUST cause no request to josh-proxy once the view at that head has been advertised once.
 
 #### Scenario: repeated no-op commands
 - **GIVEN** u01 has an up-to-date clone and the upstream answers in 150 ms per request
 - **WHEN** u01 runs `git ls-remote` three times and `git fetch` three times
-- **THEN** each command makes one head check and no request to josh-proxy, and the median duration is at most 0.6 s (settled; task 3.10 verifies)
+- **THEN** each command sends only `GET info/refs?service=git-upload-pack`, makes one head check and no request to josh-proxy, and the median duration is at most 0.6 s (settled; task 3.10 verifies)
 
 ### Requirement: josh-proxy reads the reference repository
 In the all-in-one image, josh-proxy's upstream SHALL be an internal Git service of the gateway that serves each reference repository for reading only (`upload-pack`), listens on the container's local interface only, and requires a per-`(workspace, repository)` random secret generated at startup and held in memory only (`Authorization: Basic` forwarded through `josh-proxy --require-auth` per request, bound strictly to the requested repository path so one repository's credential cannot read another). josh-proxy MUST NOT receive the upstream token and MUST NOT reach the upstream repository.
