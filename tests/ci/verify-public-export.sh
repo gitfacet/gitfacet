@@ -339,6 +339,10 @@ scan_forbidden "publishable key pk_test_ / pk_live_" 'pk_(test|live)_[A-Za-z0-9]
 scan_forbidden "Clerk application or instance ID" 'app_3[A-Za-z0-9]{15,}|ins_3[A-Za-z0-9]{15,}'
 scan_forbidden "JWT" 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
 echo "No private paths, crates, symbols, secrets, or tokens in export"
+[ ! -e "$EXPORT_DIR/server/crates/gateway/src/telemetry_enabled.rs" ] || fail "enabled telemetry source leaked into public export"
+if grep -RIilE 'opentelemetry|OTEL_EXPORTER' "$EXPORT_DIR" >/dev/null; then
+  fail "OpenTelemetry dependency, source, or OTLP configuration leaked into public export"
+fi
 
 echo "=== 3. Manifest, Cargo workspace, dependency policy ==="
 [ -f "$EXPORT_DIR/PUBLIC_MANIFEST.json" ] || fail "PUBLIC_MANIFEST.json missing"
@@ -419,8 +423,8 @@ for crate_dir in server cli; do
     cd "$EXPORT_DIR/$crate_dir"
     export CARGO_TARGET_DIR="$TARGET_ROOT/$crate_dir"
     cargo fmt --check
-    cargo clippy --all-targets --locked -- -D warnings
-    cargo test --locked
+    cargo clippy --all-targets --all-features --locked -- -D warnings
+    cargo test --all-features --locked
   )
 done
 

@@ -26,6 +26,7 @@ COPY server/ ./
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build
+# gitfacet-saas enables the gateway's private `telemetry` dependency feature in its Cargo manifest.
 ARG CARGO_FEATURES=""
 COPY --from=plan /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked -p gitfacet-saas ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \

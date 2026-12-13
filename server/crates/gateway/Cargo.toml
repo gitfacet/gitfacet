@@ -17,6 +17,13 @@ required-features = ["tenant-single", "policy-josh"]
 [features]
 default = ["tenant-single", "policy-josh", "identity-dev", "identity-oidc",
            "upstream-github", "upstream-local-git"]
+# OpenTelemetry is private SaaS instrumentation and is intentionally absent from the OSS binary.
+telemetry = [
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry-http",
+]
 tenant-single      = ["dep:gitacl-tenant-single"]
 policy-josh        = ["dep:gitacl-policy-josh"]
 identity-dev       = ["dep:gitacl-identity-dev"]
@@ -47,10 +54,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sy
 tower = { version = "0.5", features = ["limit", "load-shed"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
-opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "gzip-http", "trace", "metrics"] }
-opentelemetry-http = { version = "0.33.1", default-features = false }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"], optional = true }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"], optional = true }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "gzip-http", "trace", "metrics"], optional = true }
+opentelemetry-http = { version = "0.33.1", default-features = false, optional = true }
 async-trait = "0.1"
 http-body = "1"
 

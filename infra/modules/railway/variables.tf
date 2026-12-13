@@ -45,6 +45,35 @@ variable "gateway_domain" {
   type        = string
 }
 
+variable "otel_exporter_otlp_endpoint" {
+  description = "Optional Grafana Cloud OTLP/HTTP endpoint for the SaaS gateway. Empty disables export."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "otel_exporter_otlp_headers" {
+  description = "Optional OTLP headers for the SaaS gateway, such as Grafana Cloud authorization. Never logged."
+  type        = string
+  sensitive   = true
+  default     = ""
+  nullable    = false
+}
+
+variable "otel_traces_sampler_arg" {
+  description = "Fraction of SaaS gateway traces to export."
+  type        = string
+  default     = "1"
+  nullable    = false
+}
+
+variable "otel_exporter_otlp_compression" {
+  description = "Compression for SaaS gateway OTLP exports."
+  type        = string
+  default     = "gzip"
+  nullable    = false
+}
+
 variable "gateway_variables" {
   description = "Non-secret variables for the gateway."
   type        = map(string)

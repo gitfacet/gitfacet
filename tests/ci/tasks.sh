@@ -179,8 +179,11 @@ task_server-rust() {
   cd server
   cargo fmt --check
   compute 4 cargo clippy --all-targets --locked -- -D warnings
+  compute 4 cargo clippy --all-targets --features telemetry --locked -- -D warnings
   compute 4 cargo test --locked --no-run
+  compute 4 cargo test --features telemetry --locked --no-run
   cargo test --locked
+  cargo test --features telemetry --locked
 }
 task_cli-rust() {
   cd cli

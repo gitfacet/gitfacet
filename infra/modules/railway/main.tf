@@ -50,9 +50,15 @@ locals {
     JOSH_POOL_CACHE_DIR   = "/cache/josh"
     # Read by Railway, not by the image: start as root so dist/saas/entrypoint.sh can hand the
     # volume (mounted as root) to user git before dropping privileges.
-    RAILWAY_RUN_UID = "0"
+    RAILWAY_RUN_UID                = "0"
+    OTEL_TRACES_SAMPLER_ARG        = var.otel_traces_sampler_arg
+    OTEL_EXPORTER_OTLP_COMPRESSION = var.otel_exporter_otlp_compression
+    }, var.otel_exporter_otlp_endpoint == "" ? {} : {
+    OTEL_EXPORTER_OTLP_ENDPOINT = var.otel_exporter_otlp_endpoint
   })
-  gateway_secret_variables = merge(var.gateway_secret_variables, {
+  gateway_secret_variables = merge(var.gateway_secret_variables, var.otel_exporter_otlp_headers == "" ? {} : {
+    OTEL_EXPORTER_OTLP_HEADERS = var.otel_exporter_otlp_headers
+    }, {
     INTERNAL_API_SECRET = random_password.internal_api_secret.result
   })
 }

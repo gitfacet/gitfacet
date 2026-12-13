@@ -1721,6 +1721,28 @@ for env in staging prod; do
     jq '.planned_values.outputs.variable_names.value' >"$dir/variable-names.json" 2>>"$work/tofu.log" || true
   check "$env: planned variable names match what the images require and read" \
     python3 "$root/infra/tests/service-env.py" "$dir/variable-names.json" "$root"
+  # Exercise the non-empty Grafana configuration as well as the default-empty path. The header
+  # is sensitive in OpenTofu, so the plan must succeed while redacting its base64 token.
+  otel_plan="$dir/otel.plan"
+  otel_output="$dir/otel-plan.out"
+  otel_token='dGVzdDp0b2tlbg=='
+  otel_rc=0
+  TF_VAR_otel_exporter_otlp_endpoint='https://otlp-gateway-prod-eu-west-2.grafana.net/otlp' \
+    TF_VAR_otel_exporter_otlp_headers="Authorization=Basic%20$otel_token" \
+    "$tofu_bin" -chdir="$dir" plan -refresh=false -input=false -target=module.railway \
+      -var-file=dry.tfvars.json -out="$otel_plan" -no-color >"$otel_output" 2>&1 || otel_rc=$?
+  check "$env: Grafana OTLP variables plan successfully with sensitive headers (rc=$otel_rc)" \
+    test "$otel_rc" = 0
+  "$tofu_bin" -chdir="$dir" show -json "$otel_plan" 2>>"$work/tofu.log" |
+    jq '.planned_values.outputs.variable_names.value' >"$dir/variable-names-otel.json" 2>>"$work/tofu.log" || true
+  check "$env: Grafana OTLP endpoint and headers appear in gateway variable names" jq -e \
+    '.gateway | index("OTEL_EXPORTER_OTLP_ENDPOINT") and index("OTEL_EXPORTER_OTLP_HEADERS")' \
+    "$dir/variable-names-otel.json"
+  check "$env: Grafana OTLP variable names pass service-env.py" \
+    python3 "$root/infra/tests/service-env.py" "$dir/variable-names-otel.json" "$root"
+  # shellcheck disable=SC2016 # expanded inside bash -c
+  check "$env: Grafana OTLP header token is absent from plan output" \
+    bash -c '! grep -Fq "$1" "$2"' _ "$otel_token" "$otel_output"
   # Negative control: the variable set of the failed first deployment.
   jq '.gateway |= (map(select(. != "GITFACET_CONTROL_URL")) + ["INTERNAL_API_URL"])' "$dir/variable-names.json" >"$dir/variable-names-old.json"
   python3 "$root/infra/tests/service-env.py" "$dir/variable-names-old.json" "$root" >/dev/null 2>"$dir/service-env.err" && rc=0 || rc=$?
