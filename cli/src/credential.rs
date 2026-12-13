@@ -66,9 +66,24 @@ fn protocol_safe(field: &str, value: &str) -> Result<()> {
 fn get(origin: &str, out: &mut impl Write) -> Result<()> {
     let _lock = Store::lock()?;
     let mut st = Store::load()?;
-    let Some(host) = st.hosts.get_mut(origin) else {
+    let Some(entry) = st.hosts.get_mut(origin) else {
         return Ok(());
     };
+    let requested = std::env::var("GF_PROFILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let profile = requested.clone().or_else(|| entry.active.clone());
+    let Some(profile) = profile else {
+        return Ok(());
+    };
+    if !entry.profiles.contains_key(&profile) {
+        if requested.is_some() {
+            eprintln!("gfct: GF_PROFILE={profile} is not configured for {origin}; refusing to use another profile");
+        }
+        return Ok(());
+    }
+    let host = entry.profiles.get_mut(&profile).expect("checked above");
     let fresh = |t: &str| {
         decode_claims(t)
             .ok()
@@ -101,7 +116,7 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
             }
         }
     };
-    let host = &st.hosts[origin];
+    let host = &st.hosts[origin].profiles[&profile];
     let username = host.email.as_deref().unwrap_or("gfct");
     protocol_safe("username", username)?;
     protocol_safe("password", &token)?;
@@ -113,7 +128,21 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
 fn erase(origin: &str, password: Option<&str>) -> Result<()> {
     let _lock = Store::lock()?;
     let mut st = Store::load()?;
-    let Some(host) = st.hosts.get_mut(origin) else {
+    let Some(entry) = st.hosts.get_mut(origin) else {
+        return Ok(());
+    };
+    let requested = std::env::var("GF_PROFILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let profile = requested.clone().or_else(|| entry.active.clone());
+    let Some(profile) = profile else {
+        return Ok(());
+    };
+    let Some(host) = entry.profiles.get_mut(&profile) else {
+        if requested.is_some() {
+            eprintln!("gfct: GF_PROFILE={profile} is not configured for {origin}; refusing to erase another profile");
+        }
         return Ok(());
     };
     // Only erase the rejected token (another process may have refreshed it in the meantime).
@@ -127,7 +156,7 @@ fn erase(origin: &str, password: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Host;
+    use crate::store::{Host, HostEntry};
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
 
@@ -147,16 +176,22 @@ mod tests {
         let dir = crate::store::tests::temp_config_dir("cred");
         std::env::set_var("GF_CONFIG_DIR", &dir);
         let mut st = Store::default();
+        let host = Host {
+            issuer: "https://idp.acme.test".into(),
+            client_id: "gfct".into(),
+            client_secret: None,
+            token_endpoint: "https://idp.acme.test/token".into(),
+            id_token: Some(jwt(now() + 3000)),
+            refresh_token: None,
+            email: Some("alice@acme.test".into()),
+        };
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert("alice@acme.test".into(), host);
         st.hosts.insert(
             "https://git.acme.test".into(),
-            Host {
-                issuer: "https://idp.acme.test".into(),
-                client_id: "gfct".into(),
-                client_secret: None,
-                token_endpoint: "https://idp.acme.test/token".into(),
-                id_token: Some(jwt(now() + 3000)),
-                refresh_token: None,
-                email: Some("alice@acme.test".into()),
+            HostEntry {
+                active: Some("alice@acme.test".into()),
+                profiles,
             },
         );
         st.save().unwrap();
@@ -203,16 +238,21 @@ mod tests {
 
             // erase with another token: nothing cleared; with matching token: cleared.
             erase("https://git.acme.test", Some("other")).unwrap();
-            assert!(Store::load().unwrap().hosts["https://git.acme.test"]
-                .id_token
-                .is_some());
-            let tok = Store::load().unwrap().hosts["https://git.acme.test"]
+            assert!(
+                Store::load().unwrap().hosts["https://git.acme.test"].profiles["alice@acme.test"]
+                    .id_token
+                    .is_some()
+            );
+            let tok = Store::load().unwrap().hosts["https://git.acme.test"].profiles
+                ["alice@acme.test"]
                 .id_token
                 .clone();
             erase("https://git.acme.test", tok.as_deref()).unwrap();
-            assert!(Store::load().unwrap().hosts["https://git.acme.test"]
-                .id_token
-                .is_none());
+            assert!(
+                Store::load().unwrap().hosts["https://git.acme.test"].profiles["alice@acme.test"]
+                    .id_token
+                    .is_none()
+            );
             let mut out = Vec::new();
             get("https://git.acme.test", &mut out).unwrap();
             assert!(out.is_empty());
@@ -269,7 +309,13 @@ mod tests {
 
         with_store(|| {
             let mut st = Store::load().unwrap();
-            let host = st.hosts.get_mut("https://git.acme.test").unwrap();
+            let host = st
+                .hosts
+                .get_mut("https://git.acme.test")
+                .unwrap()
+                .profiles
+                .get_mut("alice@acme.test")
+                .unwrap();
             let old_tok = host.id_token.clone().unwrap();
             host.issuer = issuer.clone();
             host.token_endpoint = format!("http://{addr}/oauth/token");
@@ -278,7 +324,8 @@ mod tests {
 
             // After 401, git calls erase: only id_token is cleared, refresh_token survives.
             erase("https://git.acme.test", Some(&old_tok)).unwrap();
-            let after_erase = &Store::load().unwrap().hosts["https://git.acme.test"];
+            let after_erase =
+                &Store::load().unwrap().hosts["https://git.acme.test"].profiles["alice@acme.test"];
             assert!(after_erase.id_token.is_none());
             assert_eq!(after_erase.refresh_token.as_deref(), Some("rt-init"));
 
@@ -288,7 +335,8 @@ mod tests {
             let s = String::from_utf8(out).unwrap();
             assert_eq!(s, format!("username=alice@acme.test\npassword={new_tok}\n"));
 
-            let after_get = &Store::load().unwrap().hosts["https://git.acme.test"];
+            let after_get =
+                &Store::load().unwrap().hosts["https://git.acme.test"].profiles["alice@acme.test"];
             assert_eq!(after_get.id_token.as_deref(), Some(new_tok.as_str()));
             assert_eq!(after_get.refresh_token.as_deref(), Some("rt-new"));
         });
@@ -305,7 +353,13 @@ mod tests {
         ] {
             with_store(|| {
                 let mut st = Store::load().unwrap();
-                st.hosts.get_mut("https://git.acme.test").unwrap().email = Some(bad_email.into());
+                st.hosts
+                    .get_mut("https://git.acme.test")
+                    .unwrap()
+                    .profiles
+                    .get_mut("alice@acme.test")
+                    .unwrap()
+                    .email = Some(bad_email.into());
                 st.save().unwrap();
                 let mut out = Vec::new();
                 assert!(get("https://git.acme.test", &mut out).is_err());
@@ -314,7 +368,13 @@ mod tests {
         }
         with_store(|| {
             let mut st = Store::load().unwrap();
-            let h = st.hosts.get_mut("https://git.acme.test").unwrap();
+            let h = st
+                .hosts
+                .get_mut("https://git.acme.test")
+                .unwrap()
+                .profiles
+                .get_mut("alice@acme.test")
+                .unwrap();
             h.id_token = Some(format!("{}\nprotocol=http", jwt(now() + 3000)));
             st.save().unwrap();
             let mut out = Vec::new();

@@ -101,3 +101,17 @@ The CLI client SHALL be a public client (without a confidential secret), with PK
 - **GIVEN** `OIDC_AUDIENCES` does not contain the identifier of the CLI client
 - **WHEN** alice signs in then runs `git fetch`
 - **THEN** the gateway refuses the token with HTTP 401
+
+## Multi-profile authentication
+
+Each gateway origin stores an `active` profile name and a `profiles` map. Legacy flat host records are migrated in memory to a profile named from the non-empty email claim, or `default`, and are written back in the multi-profile format with owner-only permissions.
+
+`auth login --profile NAME` validates a profile name and updates only that profile. Without the option, the profile name comes from the sanitized email claim or `default`. A successful login activates the selected profile while preserving sibling profiles.
+
+`auth switch` selects a gateway with `--url`, or automatically when exactly one gateway is stored. `--profile` and its `--user` alias select a profile by exact name or unique email. With two profiles and no profile option, the command toggles to the other profile. Three or more profiles require an interactive selection or an explicit profile in non-interactive use.
+
+`auth whoami` and `auth status` report every profile, its active flag, identity, issuer, client ID, token state, UTC expiry, relative expiry, and refresh-token presence. Token and client-secret values are never printed.
+
+`auth logout` accepts `--url`, `--profile`, or `--all`. Removing an active profile promotes a remaining profile. Git credential configuration is removed only when the final profile for an origin is removed, unless `--skip-git-config` is supplied. `--all` removes all profiles and all matching credential helpers.
+
+The credential helper honors a trimmed, non-empty `GF_PROFILE` value and uses only that profile. Unknown values fail closed. Without `GF_PROFILE`, it uses the active profile. Refresh and erase mutate only the selected profile.

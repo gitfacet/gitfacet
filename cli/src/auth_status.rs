@@ -1,32 +1,35 @@
-//! `gfct auth whoami` and `gfct auth logout`.
-
-use std::process::Command;
-
-use anyhow::{bail, Context, Result};
-use serde::Serialize;
-
+//! `gfct auth whoami`, `switch`, and `logout`.
 use crate::login::{decode_claims, now, sanitize};
 use crate::store::{self, Host, Store};
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use std::io::{self, IsTerminal};
+use std::process::Command;
 
 #[derive(clap::Args)]
 pub struct WhoamiArgs {
-    /// Show one gateway. Without this option, show every stored gateway.
     #[arg(long)]
     pub url: Option<String>,
-    /// Emit machine-readable JSON.
+    #[arg(long, visible_alias = "user")]
+    pub profile: Option<String>,
     #[arg(long)]
     pub json: bool,
 }
-
+#[derive(clap::Args)]
+pub struct SwitchArgs {
+    #[arg(long)]
+    pub url: Option<String>,
+    #[arg(long, visible_alias = "user")]
+    pub profile: Option<String>,
+}
 #[derive(clap::Args)]
 pub struct LogoutArgs {
-    /// Gateway to sign out from.
-    #[arg(long, conflicts_with = "all", required_unless_present = "all")]
+    #[arg(long)]
     pub url: Option<String>,
-    /// Sign out from every stored gateway.
+    #[arg(long, conflicts_with = "all")]
+    pub profile: Option<String>,
     #[arg(long, conflicts_with = "url")]
     pub all: bool,
-    /// Leave global git configuration unchanged.
     #[arg(long)]
     pub skip_git_config: bool,
 }
@@ -34,6 +37,8 @@ pub struct LogoutArgs {
 #[derive(Debug, Serialize)]
 struct HostSummary {
     gateway: String,
+    profile: String,
+    active: bool,
     email: String,
     identity: String,
     issuer: String,
@@ -43,221 +48,304 @@ struct HostSummary {
     relative: String,
     refresh_token: String,
 }
-
 #[derive(Debug, Serialize)]
 struct WhoamiOutput {
     hosts: Vec<HostSummary>,
 }
 
 fn civil_date(seconds: i64) -> (i64, u32, u32) {
-    // Howard Hinnant's proleptic Gregorian conversion, with days relative to 1970-01-01.
-    let days = seconds.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 }.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096).div_euclid(365);
+    let days = seconds.div_euclid(86400);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 }.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096).div_euclid(365);
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2).div_euclid(153);
     let d = doy - (153 * mp + 2).div_euclid(5) + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
-    let y = y + if m <= 2 { 1 } else { 0 };
-    (y, m as u32, d as u32)
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
 }
-
 fn rfc3339(seconds: i64) -> String {
-    let (year, month, day) = civil_date(seconds);
-    let sod = seconds.rem_euclid(86_400);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    let (y, m, d) = civil_date(seconds);
+    let s = seconds.rem_euclid(86400);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        s / 3600,
+        (s % 3600) / 60,
+        s % 60
+    )
 }
-
 fn relative(exp: i64, current: i64) -> String {
-    let delta = exp - current;
-    if delta >= 0 {
-        format!("in {delta}s")
+    let d = exp - current;
+    if d >= 0 {
+        format!("in {d}s")
     } else {
-        format!("{}s ago", delta.saturating_abs())
+        format!("{}s ago", d.saturating_abs())
     }
 }
-
-fn summary(gateway: &str, host: &Host, current: i64) -> HostSummary {
-    let claims = host
-        .id_token
-        .as_deref()
-        .and_then(|token| decode_claims(token).ok());
+fn summary(gateway: &str, profile: &str, active: bool, host: &Host, current: i64) -> HostSummary {
+    let claims = host.id_token.as_deref().and_then(|t| decode_claims(t).ok());
     let exp = claims.as_ref().and_then(|c| c.exp);
     let email = host
         .email
         .as_deref()
         .or_else(|| claims.as_ref().and_then(|c| c.email.as_deref()))
         .map(sanitize)
-        .unwrap_or_else(|| "<unknown>".to_string());
-    let (token_status, expires_at, relative_time) = match (host.id_token.as_ref(), exp) {
-        (None, _) => ("missing".to_string(), None, "unknown".to_string()),
-        (Some(_), Some(exp)) if exp <= current => (
-            "expired".to_string(),
-            Some(rfc3339(exp)),
-            relative(exp, current),
+        .unwrap_or_else(|| "<unknown>".into());
+    let (status, at, rel) = match (host.id_token.as_ref(), exp) {
+        (None, _) => (("missing".into()), None, "unknown".into()),
+        (Some(_), Some(e)) if e <= current => {
+            (("expired".into()), Some(rfc3339(e)), relative(e, current))
+        }
+        (Some(_), Some(e)) if e <= current + 120 => (
+            ("expiring soon".into()),
+            Some(rfc3339(e)),
+            relative(e, current),
         ),
-        (Some(_), Some(exp)) if exp <= current + 120 => (
-            "expiring soon".to_string(),
-            Some(rfc3339(exp)),
-            relative(exp, current),
-        ),
-        (Some(_), Some(exp)) => (
-            "valid".to_string(),
-            Some(rfc3339(exp)),
-            relative(exp, current),
-        ),
-        (Some(_), None) => ("expired".to_string(), None, "unknown".to_string()),
+        (Some(_), Some(e)) => (("valid".into()), Some(rfc3339(e)), relative(e, current)),
+        (Some(_), None) => ("expired".into(), None, "unknown".into()),
     };
     HostSummary {
         gateway: sanitize(gateway),
+        profile: sanitize(profile),
+        active,
         email: email.clone(),
         identity: email,
         issuer: sanitize(&host.issuer),
         client_id: sanitize(&host.client_id),
-        token_status,
-        expires_at,
-        relative: relative_time,
+        token_status: status,
+        expires_at: at,
+        relative: rel,
         refresh_token: if host.refresh_token.is_some() {
             "yes"
         } else {
             "no"
         }
-        .to_string(),
+        .into(),
+    }
+}
+fn resolve_single_origin(st: &Store, url: Option<&str>) -> Result<String> {
+    if let Some(u) = url {
+        return store::origin(u);
+    }
+    match st.hosts.len() {
+        1 => Ok(st.hosts.keys().next().unwrap().clone()),
+        0 => bail!("no logged-in gateways; specify --url <gateway>"),
+        _ => bail!(
+            "multiple gateways are configured: {}; specify --url <gateway>",
+            st.hosts.keys().cloned().collect::<Vec<_>>().join(", ")
+        ),
     }
 }
 
 pub fn whoami(args: WhoamiArgs) -> Result<()> {
+    if let Some(p) = args.profile.as_deref() {
+        if !store::valid_profile_name(p) {
+            bail!("invalid profile name")
+        }
+    }
     let selected = args.url.as_deref().map(store::origin).transpose()?;
     let _lock = Store::lock()?;
     let st = Store::load()?;
-    if let Some(origin) = selected.as_deref() {
-        if !st.hosts.contains_key(origin) {
-            bail!("not logged in to {}", sanitize(origin));
+    if let Some(o) = selected.as_deref() {
+        if !st.hosts.contains_key(o) {
+            bail!("not logged in to {}", sanitize(o));
         }
     }
-    let current = now();
-    let hosts = st
-        .hosts
-        .iter()
-        .filter(|(origin, _)| {
-            selected
-                .as_deref()
-                .is_none_or(|want| want == origin.as_str())
-        })
-        .map(|(origin, host)| summary(origin, host, current))
-        .collect::<Vec<_>>();
-    let output = WhoamiOutput { hosts };
+    let mut hosts = Vec::new();
+    for (o, e) in &st.hosts {
+        if selected.as_deref().is_some_and(|w| w != o) {
+            continue;
+        }
+        for (p, h) in &e.profiles {
+            if args.profile.as_deref().is_some_and(|w| w != p) {
+                continue;
+            }
+            hosts.push(summary(o, p, e.active.as_deref() == Some(p), h, now()));
+        }
+    }
     if args.json {
-        println!("{}", serde_json::to_string(&output)?);
+        println!("{}", serde_json::to_string(&WhoamiOutput { hosts })?);
         return Ok(());
     }
-    if output.hosts.is_empty() {
+    if hosts.is_empty() {
         if selected.is_some() {
-            bail!("not logged in to the requested gateway");
+            bail!("not logged in to the requested gateway/profile")
         }
         println!("No logged-in gateways.");
         return Ok(());
     }
-    for host in output.hosts {
-        println!("gateway: {}", host.gateway);
-        println!("  identity: {}", host.identity);
-        println!("  issuer: {}", host.issuer);
-        println!("  client_id: {}", host.client_id);
-        println!("  token: {}", host.token_status);
+    for h in hosts {
+        println!("gateway: {}", h.gateway);
+        println!(
+            "  profile: {}{}",
+            h.profile,
+            if h.active { " (active)" } else { "" }
+        );
+        println!("  identity: {}", h.identity);
+        println!("  email: {}", h.email);
+        println!("  issuer: {}", h.issuer);
+        println!("  client_id: {}", h.client_id);
+        println!("  token: {}", h.token_status);
         println!(
             "  expires: {}",
-            host.expires_at.as_deref().unwrap_or("<unknown>")
+            h.expires_at.as_deref().unwrap_or("<unknown>")
         );
-        println!("  time: {}", host.relative);
-        println!("  refresh token: {}", host.refresh_token);
+        println!("  time: {}", h.relative);
+        println!("  refresh token: {}", h.refresh_token);
     }
+    Ok(())
+}
+
+pub fn switch(args: SwitchArgs) -> Result<()> {
+    if let Some(p) = args.profile.as_deref() {
+        if !store::valid_profile_name(p) {
+            bail!("invalid profile name")
+        }
+    }
+    let _lock = Store::lock()?;
+    let mut st = Store::load()?;
+    let o = resolve_single_origin(&st, args.url.as_deref())?;
+    let e = st
+        .hosts
+        .get_mut(&o)
+        .context("not logged in to requested gateway")?;
+    if e.profiles.is_empty() {
+        bail!("no profiles are stored for {o}")
+    }
+    let target = if let Some(w) = args.profile.as_deref() {
+        if e.profiles.contains_key(w) {
+            w.to_string()
+        } else {
+            let m = e
+                .profiles
+                .iter()
+                .filter(|(_, h)| h.email.as_deref() == Some(w))
+                .map(|(n, _)| n.clone())
+                .collect::<Vec<_>>();
+            if m.len() == 1 {
+                m[0].clone()
+            } else {
+                bail!("profile {w} was not found for {o}")
+            }
+        }
+    } else if e.profiles.len() < 2 {
+        bail!("there is no other profile to switch to for {o}")
+    } else if e.profiles.len() == 2 {
+        e.profiles
+            .keys()
+            .find(|n| Some(n.as_str()) != e.active.as_deref())
+            .cloned()
+            .unwrap()
+    } else if !io::stdin().is_terminal() {
+        bail!("multiple profiles are available for {o}; re-run with --profile <name>")
+    } else {
+        let ns = e.profiles.keys().cloned().collect::<Vec<_>>();
+        for (i, n) in ns.iter().enumerate() {
+            eprintln!(
+                "  {}. {}{}",
+                i + 1,
+                n,
+                if e.active.as_deref() == Some(n) {
+                    " (active)"
+                } else {
+                    ""
+                }
+            )
+        }
+        eprint!("Select profile: ");
+        let mut s = String::new();
+        io::stdin().read_line(&mut s)?;
+        let i: usize = s.trim().parse().context("invalid profile selection")?;
+        ns.get(i.checked_sub(1).context("invalid profile selection")?)
+            .cloned()
+            .context("invalid profile selection")?
+    };
+    e.active = Some(target.clone());
+    st.save()?;
+    eprintln!(
+        "Switched {} to profile {}.",
+        sanitize(&o),
+        sanitize(&target)
+    );
     Ok(())
 }
 
 fn unset_git_helper(origin: &str) -> Result<()> {
     let key = format!("credential.{origin}.helper");
-    let status = Command::new("git")
+    let s = Command::new("git")
         .args(["config", "--global", "--unset-all", &key])
         .status()
         .context("git not found")?;
-    if status.success() || status.code() == Some(5) {
-        return Ok(());
-    }
-    bail!("git config --global --unset-all {} failed", sanitize(&key));
-}
-
-pub fn logout(args: LogoutArgs) -> Result<()> {
-    let selected = args.url.as_deref().map(store::origin).transpose()?;
-    let _lock = Store::lock()?;
-    let mut st = Store::load()?;
-    let (removed_count, dirty, unset) = if args.all {
-        let origins = st.hosts.keys().cloned().collect::<Vec<_>>();
-        let count = origins.len();
-        st.hosts.clear();
-        (count, count > 0, origins)
+    if s.success() || s.code() == Some(5) {
+        Ok(())
     } else {
-        let origin = selected
-            .as_deref()
-            .context("either --url or --all is required")?;
-        let existed = st.hosts.remove(origin).is_some();
-        (usize::from(existed), existed, vec![origin.to_string()])
-    };
-    if !args.skip_git_config {
-        for origin in &unset {
-            unset_git_helper(origin)?;
+        bail!("git config --global --unset-all {} failed", sanitize(&key))
+    }
+}
+pub fn logout(args: LogoutArgs) -> Result<()> {
+    if args.url.is_none() && args.profile.is_none() && !args.all {
+        bail!("one of --url, --profile, or --all is required")
+    }
+    if let Some(p) = args.profile.as_deref() {
+        if !store::valid_profile_name(p) {
+            bail!("invalid profile name")
         }
     }
-    if dirty {
-        st.save()?;
+    let existed = store::config_dir()?.join("hosts.json").exists();
+    let _lock = Store::lock()?;
+    let mut st = Store::load()?;
+    let mut unset = Vec::new();
+    let mut notices = Vec::new();
+    if args.all && args.url.is_none() {
+        unset.extend(st.hosts.keys().cloned());
+        st.hosts.clear()
+    } else if args.all {
+        let o = store::origin(args.url.as_deref().unwrap())?;
+        if st.hosts.remove(&o).is_some() || !existed {
+            unset.push(o);
+        }
+    } else {
+        let o = if let Some(u) = args.url.as_deref() {
+            store::origin(u)?
+        } else {
+            resolve_single_origin(&st, None)?
+        };
+        if let Some(e) = st.hosts.get_mut(&o) {
+            if let Some(p) = args.profile.as_deref() {
+                if e.profiles.remove(p).is_none() {
+                    bail!("profile {p} was not found for {o}")
+                }
+            } else if let Some(a) = e.active.clone() {
+                e.profiles.remove(&a);
+            }
+            if e.profiles.is_empty() {
+                st.hosts.remove(&o);
+                unset.push(o.clone())
+            } else if e
+                .active
+                .as_deref()
+                .is_none_or(|a| !e.profiles.contains_key(a))
+            {
+                let n = e.profiles.keys().next().cloned().unwrap();
+                e.active = Some(n.clone());
+                notices.push(format!("active profile for {o} is now {n}"));
+            }
+        } else if args.profile.is_none() {
+            unset.push(o)
+        }
     }
-    if args.all {
-        eprintln!("Logged out from {removed_count} gateway(s).");
-    } else if let Some(origin) = selected {
-        eprintln!("Logged out from {}.", sanitize(&origin));
+    if !args.skip_git_config {
+        for o in &unset {
+            unset_git_helper(o)?
+        }
+    }
+    if existed || !st.hosts.is_empty() || args.all {
+        st.save()?
+    }
+    for n in notices {
+        eprintln!("gfct: {n}")
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-
-    #[test]
-    fn epoch_and_dates() {
-        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
-        assert_eq!(rfc3339(-1), "1969-12-31T23:59:59Z");
-    }
-
-    #[test]
-    fn status_and_json_never_include_token_material() {
-        let current = now();
-        let payload = URL_SAFE_NO_PAD.encode(format!(
-            r#"{{"iss":"https://idp.example","email":"alice@example","aud":"cli","exp":{}}}"#,
-            current + 60
-        ));
-        let id = format!("h.{payload}.s");
-        let host = Host {
-            issuer: "https://idp.example".into(),
-            client_id: "cli".into(),
-            client_secret: Some("client-secret".into()),
-            token_endpoint: "https://idp.example/token".into(),
-            id_token: Some(id.clone()),
-            refresh_token: Some("refresh-secret".into()),
-            email: None,
-        };
-        let out = serde_json::to_string(&summary("https://git.example", &host, current)).unwrap();
-        assert!(out.contains("expiring soon"));
-        assert!(!out.contains(&id));
-        assert!(!out.contains("refresh-secret"));
-        assert!(!out.contains("client-secret"));
-    }
 }

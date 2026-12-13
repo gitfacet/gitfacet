@@ -23,7 +23,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::store::{self, Host, Store};
+use crate::store::{self, Host, HostEntry, Store};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -43,6 +43,9 @@ pub struct LoginArgs {
     /// Gateway URL (e.g. https://git.acme.test).
     #[arg(long)]
     pub url: String,
+    /// Named profile to activate for this gateway.
+    #[arg(long, short = 'p')]
+    pub profile: Option<String>,
     /// OIDC issuer, if the gateway does not advertise it.
     #[arg(long)]
     pub issuer: Option<String>,
@@ -67,6 +70,22 @@ pub struct LoginArgs {
     /// Accept a first login to this gateway without prompting (automation).
     #[arg(long, short = 'y')]
     pub yes: bool,
+}
+
+fn profile_name(explicit: Option<&str>, email: Option<&str>) -> Result<String> {
+    let name = explicit
+        .map(str::to_string)
+        .or_else(|| {
+            email
+                .map(sanitize)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "default".to_string());
+    if !store::valid_profile_name(&name) {
+        bail!("invalid profile name: must be 1..=64 characters with no whitespace or control characters")
+    }
+    Ok(name)
 }
 
 /// RFC 9728 metadata advertised by the gateway.
@@ -563,11 +582,16 @@ fn run_device_flow(
     if tokens.refresh_token.is_none() {
         eprintln!("gfct: no refresh token received; you will need to log in again when the token expires (at most 1 h)");
     }
+    let name = profile_name(args.profile.as_deref(), claims.email.as_deref())?;
     {
         let _lock = Store::lock()?;
         let mut st = Store::load()?;
-        st.hosts.insert(
-            origin.to_string(),
+        let entry = st
+            .hosts
+            .entry(origin.to_string())
+            .or_insert_with(HostEntry::default);
+        entry.profiles.insert(
+            name.clone(),
             Host {
                 issuer: issuer.to_string(),
                 client_id: client_id.to_string(),
@@ -578,14 +602,16 @@ fn run_device_flow(
                 email: claims.email.clone(),
             },
         );
+        entry.active = Some(name.clone());
         st.save()?;
     }
     if !args.skip_git_config {
         configure_git(origin)?;
     }
     eprintln!(
-        "✓ Logged in to {}{}",
+        "✓ Logged in to {} as profile {}{}",
         sanitize(origin),
+        sanitize(&name),
         claims
             .email
             .map(|e| format!(" as {}", sanitize(&e)))
@@ -664,6 +690,11 @@ fn confirm_first_login(origin: &str, issuer: &str, yes: bool) -> Result<()> {
 }
 
 pub fn run(args: LoginArgs) -> Result<()> {
+    if let Some(profile) = args.profile.as_deref() {
+        if !store::valid_profile_name(profile) {
+            bail!("invalid profile name: must be 1..=64 characters with no whitespace or control characters");
+        }
+    }
     let origin = store::origin(&args.url)?;
     let client = http()?;
 
@@ -801,12 +832,17 @@ pub fn run(args: LoginArgs) -> Result<()> {
     if tokens.refresh_token.is_none() {
         eprintln!("gfct: no refresh token received; you will need to log in again when the token expires (at most 1 h)");
     }
+    let name = profile_name(args.profile.as_deref(), claims.email.as_deref())?;
 
     {
         let _lock = Store::lock()?;
         let mut st = Store::load()?;
-        st.hosts.insert(
-            origin.clone(),
+        let entry = st
+            .hosts
+            .entry(origin.clone())
+            .or_insert_with(HostEntry::default);
+        entry.profiles.insert(
+            name.clone(),
             Host {
                 issuer,
                 client_id,
@@ -817,6 +853,7 @@ pub fn run(args: LoginArgs) -> Result<()> {
                 email: claims.email.clone(),
             },
         );
+        entry.active = Some(name.clone());
         st.save()?;
     }
 
@@ -824,7 +861,8 @@ pub fn run(args: LoginArgs) -> Result<()> {
         configure_git(&origin)?;
     }
     eprintln!(
-        "✓ Logged in to {origin}{}",
+        "✓ Logged in to {origin} as profile {}{}",
+        sanitize(&name),
         claims
             .email
             .map(|e| format!(" as {}", sanitize(&e)))
@@ -1128,6 +1166,7 @@ mod tests {
     fn t_cli_03_http_gateway_refused() {
         let err = run(LoginArgs {
             url: "http://example.test".into(),
+            profile: None,
             issuer: None,
             client_id: None,
             client_secret: None,
@@ -1265,6 +1304,7 @@ mod tests {
     fn device_requires_endpoint_and_https_verification_uri() {
         let args = LoginArgs {
             url: "http://127.0.0.1:9".into(),
+            profile: None,
             issuer: None,
             client_id: None,
             client_secret: None,
