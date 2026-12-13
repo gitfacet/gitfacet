@@ -21,7 +21,7 @@ export type ToolResult = { content: [{ type: "text"; text: string }]; isError?: 
 export type LogLine = { time: string; userId: string; workspace: string; repo: string; tool: string; target: string; sha: string; outcome: string };
 export type McpDeps = {
   listRepos: (workspace: McpWorkspace) => Promise<RepoRecord[]>;
-  loadRepo: (record: RepoRecord, identity: McpIdentity) => Promise<LoadedRepo>;
+  loadRepo: (record: RepoRecord, identity: McpIdentity, workspace: McpWorkspace) => Promise<LoadedRepo>;
   readFile: (ctx: LoadedRepo, entry: Entry) => Promise<string>;
   now?: () => string;
   log?: (line: LogLine) => void;
@@ -108,15 +108,22 @@ export function publicOrigin(request: Request, env: NodeJS.ProcessEnv = process.
   return env.APP_URL?.trim().replace(/\/+$/, "") || new URL(request.url).origin;
 }
 
+function normalizeIssuer(raw?: string): string {
+  const trimmed = raw?.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return /^[a-z0-9.-]+(?::\d+)?$/i.test(trimmed) ? `https://${trimmed}` : "";
+}
+
 export function issuer(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.CLERK_ISSUER) return env.CLERK_ISSUER;
-  if (env.NEXT_PUBLIC_CLERK_FRONTEND_API) return env.NEXT_PUBLIC_CLERK_FRONTEND_API;
-  if (env.CLERK_DOMAIN) return env.CLERK_DOMAIN;
+  for (const raw of [env.CLERK_ISSUER, env.NEXT_PUBLIC_CLERK_FRONTEND_API, env.CLERK_DOMAIN]) {
+    const normalized = normalizeIssuer(raw);
+    if (normalized) return normalized;
+  }
   const m = env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY?.match(/^pk_(?:test|live)_([A-Za-z0-9+/=_-]+)$/);
   if (m) {
     try {
-      const host = Buffer.from(m[1], "base64").toString("utf8").replace(/\$$/, "");
-      if (/^[a-z0-9.-]+$/i.test(host)) return `https://${host}`;
+      return normalizeIssuer(Buffer.from(m[1], "base64").toString("utf8").replace(/\$$/, ""));
     } catch { /* malformed publishable key is handled by Clerk elsewhere */ }
   }
   return "";
@@ -215,7 +222,7 @@ export function createToolCaller(deps: McpDeps) {
         let hasUnavailable = false;
         for (const record of repos) {
           try {
-            const loaded = await deps.loadRepo(record, identity);
+            const loaded = await deps.loadRepo(record, identity, workspace);
             out.push({ repo: record.githubRepo, head: loaded.sha, directory: loaded.me ?? "no access", groups: loaded.me ? Object.entries(loaded.model.org.groups).filter(([, members]) => members.includes(loaded.me!)).map(([name]) => `@${name}`) : [], access: loaded.me ? "directory" : "no access" });
           } catch {
             hasUnavailable = true;
@@ -229,7 +236,7 @@ export function createToolCaller(deps: McpDeps) {
       if (!requestedRepo && repos.length === 1) selected = repos[0];
       else if (requestedRepo) selected = repos.find((r) => r.githubRepo.toLowerCase() === requestedRepo.toLowerCase()) ?? null;
       if (!selected) { logCall(identity, workspace.slug, tool, target, requestedRepo ?? "", "", "error", deps); return repoNotFound(); }
-      ctx = await deps.loadRepo(selected, identity);
+      ctx = await deps.loadRepo(selected, identity, workspace);
       const base = { repo: selected.githubRepo, head: ctx.sha };
       let result: ToolResult | undefined;
       if (tool === "list_files") {
@@ -311,7 +318,10 @@ export function createToolCaller(deps: McpDeps) {
         else {
           const resolution = resolve(ctx.model, ctx.me ?? "", path, entry!.type);
           const superadmin = resolution.steps.find((s) => s.kind === "superadmin");
-          const grant = [...resolution.steps].reverse().find((s) => s.kind === "grant");
+          const grants = resolution.steps.filter((s) => s.kind === "grant");
+          const grant =
+            [...grants].reverse().find((s) => s.text.match(/"([^"]+)":\s+(read|write|admin)/)?.[2] === resolution.role)
+            ?? grants[grants.length - 1];
           const permissionVisible = grant && ctx.visibility.get(grant.source)?.vis === "full";
           result = textResult({ ...base, path, role: resolution.role, ...(superadmin ? { granted_by: { file: superadmin.source, line: superadmin.line, principal: "super-admin" } } : permissionVisible && grant ? { granted_by: { file: grant.source, line: grant.line, principal: grant.text.match(/"([^"]+)":\s+(?:read|write|admin)/)?.[1] } } : {}) });
         }

@@ -1,11 +1,9 @@
 import "server-only";
 import { clerkClient } from "@clerk/nextjs/server";
 import { authenticateBearer, BlobCache, createToolCaller, enabled, issuer, publicOrigin, protectedResourceUrl, unauthorized, type McpIdentity, type LoadedRepo } from "@/lib/mcp";
-import { loadRepo as githubLoadRepo, rawBlobText, rawText, type RepoSource } from "@/lib/github";
-import { directoryName, visibilityMap } from "@/lib/acl";
-import type { RepoRecord } from "@/lib/store";
-import { githubApiUrl } from "./env";
-import { tokens } from "./github-token";
+import { rawBlobText, rawText, type RepoSource } from "@/lib/github";
+import { visibilityMap } from "@/lib/acl";
+import { readerContextCore } from "./reader";
 import { store } from "./store";
 import { workspaceMembership } from "./workspace";
 
@@ -34,19 +32,18 @@ export async function authenticateMcp(request: Request, workspaceSlug: string) {
 }
 
 const blobCache = new BlobCache(100);
-function sourceFor(record: RepoRecord): RepoSource {
-  const [owner, name] = record.githubRepo.split("/");
-  return { apiUrl: githubApiUrl(), owner, name, branch: record.defaultBranch, token: "" };
-}
 
 const caller = createToolCaller({
   listRepos: (workspace) => store.listWorkspaceRepos(workspace.id),
-  async loadRepo(record, identity) {
-    const source = sourceFor(record);
-    source.token = await tokens().readToken(record);
-    const { sha, model } = await githubLoadRepo(source);
-    const me = directoryName(model.org, identity.userId, identity.emails);
-    return { record, source, sha, model, me, visibility: visibilityMap(model, me ?? "") } satisfies LoadedRepo;
+  async loadRepo(record, identity, workspace) {
+    const res = await readerContextCore(
+      { sub: identity.userId, emails: identity.emails },
+      workspace.slug,
+      record.githubRepo.toLowerCase(),
+      { workspace: { slug: workspace.slug, name: workspace.name }, record },
+    );
+    if (res.kind !== "ok") throw new Error(`repo ${res.kind}`);
+    return { record: res.record, source: res.source, sha: res.sha, model: res.model, me: res.me, visibility: visibilityMap(res.model, res.me ?? "") } satisfies LoadedRepo;
   },
   readFile: async (ctx, entry) => {
     const source = ctx.source as RepoSource;

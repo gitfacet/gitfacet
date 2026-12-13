@@ -10,6 +10,7 @@ import {
   createToolCaller,
   enabled,
   isSafeRegex,
+  issuer,
   MCP_TOOL_ANNOTATIONS,
   MCP_TOOL_NAMES,
   metadataResponse,
@@ -69,6 +70,8 @@ const json = (result: { content: [{ text: string }] }) => JSON.parse(result.cont
 test("feature flag and protected-resource metadata", () => {
   assert.equal(enabled({ MCP_CONNECTOR_ENABLED: "0" }), false);
   assert.equal(enabled({ MCP_CONNECTOR_ENABLED: "true" }), true);
+  assert.equal(issuer({ CLERK_DOMAIN: "clerk.example.com" }), "https://clerk.example.com");
+  assert.equal(issuer({ NEXT_PUBLIC_CLERK_FRONTEND_API: "https://clerk.example.com/" }), "https://clerk.example.com");
   process.env.APP_URL = "https://app.gitfacet.test/";
   const response = metadataResponse(new Request("http://0.0.0.0/.well-known/oauth-protected-resource/acme/mcp"), "acme", { MCP_CONNECTOR_ENABLED: "1", APP_URL: process.env.APP_URL, CLERK_ISSUER: "https://clerk.test" });
   assert.equal(response.status, 200);
@@ -207,4 +210,34 @@ test("search regex guard rejects ReDoS patterns and whoami isolates failing repo
   assert.equal(repos.length, 2);
   assert.deepEqual(repos.find((r) => r.repo === "Acme/Brain")?.directory, "alice");
   assert.equal(repos.find((r) => r.repo === "Acme/Broken")?.access, "unavailable");
+
+  // explain_access reports the grant matching the effective maxRole, not a weaker trailing grant.
+  const files: Record<string, string> = {
+    ".org/users.yaml": "version: 2\nusers:\n  alice:\n    iss: https://idp.test\n    sub: user_alice\n",
+    ".org/groups/team.yaml": "members:\n  - alice\n",
+    ".permissions": "version: 2\n",
+    "conflict/.permissions": "version: 2\ninherit: false\ngrants:\n  alice: admin\n  \"@team\": read\n",
+    "conflict/doc.md": "hello\n",
+  };
+  const model = await buildModel(
+    [
+      { path: ".org", type: "dir" },
+      { path: ".org/groups", type: "dir" },
+      { path: ".org/users.yaml", type: "file" },
+      { path: ".org/groups/team.yaml", type: "file" },
+      { path: ".permissions", type: "file" },
+      { path: "conflict", type: "dir" },
+      { path: "conflict/.permissions", type: "file" },
+      { path: "conflict/doc.md", type: "file" },
+    ],
+    async (p) => files[p],
+  );
+  const grantCaller = createToolCaller({
+    listRepos: async () => [record],
+    loadRepo: async (r) => ({ record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: "b".repeat(40), model, me: "alice", visibility: visibilityMap(model, "alice") }),
+    readFile: async (_ctx, entry) => files[entry.path] ?? "",
+  });
+  const granted = json(await grantCaller("explain_access", { path: "conflict/doc.md" }, workspace, identity));
+  assert.equal(granted.role, "admin");
+  assert.equal((granted.granted_by as { principal: string }).principal, "alice");
 });
