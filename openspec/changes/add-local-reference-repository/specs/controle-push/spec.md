@@ -42,7 +42,7 @@ Each push is tied to one commit X of `main` (`reference-repository` capability, 
 - **AND** no object from claire's push is written
 
 ### Requirement: Push result read back from the upstream repository
-After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone: succeeded if the head is the written commit or descends from it; refused (`fetch first` per "Standard refusal when main moved" when GitHub's status line refuses `main` due to a moved head or stale `--force-with-lease` (`non-fast-forward` / `stale info`), or code `amont` for any other GitHub status line refusing `main` such as a branch rule or hook) only if the write failed and the head provably cannot contain it (an upstream refusal is only GitHub's status line for `main`); otherwise a failed status with the line `push outcome unknown`, never a refusal.
+After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone: succeeded if the head is the written commit or descends from it; refused (`fetch first` per "Fast-forward only" when GitHub's status line refuses `main` due to a moved head or stale `--force-with-lease` (`non-fast-forward` / `stale info`), or code `amont` for any other GitHub status line refusing `main` such as a branch rule or hook) only if the write failed and the head provably cannot contain it (an upstream refusal is only GitHub's status line for `main`); otherwise a failed status with the line `push outcome unknown`, never a refusal.
 
 #### Scenario: push written despite a failure reported by josh (19)
 - **GIVEN** the upstream applied bob's write and the write call then reported a failure or lost its answer (name kept from #89: the write no longer goes through josh-proxy)
@@ -110,7 +110,7 @@ After each write attempt, the gateway MUST read back the head of `main` upstream
 - **THEN** carole's `git push` succeeds, and the served head follows "Rules of a new head that cannot be loaded" (`reference-repository` capability)
 
 ### Requirement: Upstream repository refusal
-When GitHub's status line refuses `main` for a reason other than a moved head or stale conditional lease (such as a protected-branch or hook rule), or GitHub refuses the service token before any pack is sent (`401`/`403`), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. If GitHub's status line refuses `main` because `main` moved or the `--force-with-lease` value is stale (`non-fast-forward` / `stale info`), "Standard refusal when main moved" takes precedence (`fetch first`, subject to positive read-back precedence). Any other failed write follows the read-back table. No partial commit MUST remain written; the refusal text is never relayed.
+When GitHub's status line refuses `main` for a reason other than a moved head or stale conditional lease (such as a protected-branch or hook rule), or GitHub refuses the service token before any pack is sent (`401`/`403`), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. If GitHub's status line refuses `main` because `main` moved or the `--force-with-lease` value is stale (`non-fast-forward` / `stale info`), "Fast-forward only" takes precedence (`fetch first`, subject to positive read-back precedence). Any other failed write follows the read-back table. No partial commit MUST remain written; the refusal text is never relayed.
 
 #### Scenario: GitHub rule that refuses
 - **GIVEN** a GitHub rule refuses writes on `main` during a maintenance
@@ -127,6 +127,29 @@ When GitHub's status line refuses `main` for a reason other than a moved head or
 - **GIVEN** bob's write fails with a refusal word in its output (for example `cannot lock ref`) but no GitHub status line refusing `main`
 - **WHEN** the gateway decides the outcome
 - **THEN** it follows the read-back table, never the code `amont` on that word alone
+
+### Requirement: Fast-forward only
+When the author's commit does not start from the tip of its view at X, a forced push (`--force`) is attempted, or the upstream refuses the write because `main` is no longer X, the gateway MUST refuse at once with Git's "fetch first" status: from its push advertisement when the client can see it before uploading, otherwise `ng refs/heads/main fetch first` with the fixed line `remote: git-acl: denied: refs/heads/main: fast-forward: run git pull --rebase and push again` (using the gateway's canonical `remote: git-acl: denied: <path>: <code>: <explanation>` refusal format and English `fast-forward` code from `server/crates/acl/src/push_policy.rs`), nothing from the upstream.
+
+#### Scenario: author's view behind before the upload
+- **GIVEN** u02's clone is behind its view because u01 wrote in `f-000/`, which u02 reads
+- **WHEN** u02 pushes
+- **THEN** git prints `! [rejected] main -> main (fetch first)` with its usual advice, before sending the pack
+
+#### Scenario: author's view moved while the push was queued
+- **GIVEN** u02's push waits behind u01's push on `f-000/`, which u02 reads
+- **WHEN** u01's push is accepted
+- **THEN** u02's `git push` fails with `! [remote rejected] main -> main (fetch first)` and the fixed line, and nothing of it is written
+
+#### Scenario: refusal answered after the update of the copy
+- **GIVEN** GitHub refused bob's write because `main` moved to X'
+- **WHEN** bob's `git push` returns the refusal
+- **THEN** the served head is already X', and bob's immediate new push is checked at X'
+
+#### Scenario: invisible commit arrived in the meantime (04)
+- **GIVEN** carole pushed a change of `rh/direction/grille-salaires.md` after bob's last `git pull`
+- **WHEN** bob pushes a commit on `dev/`
+- **THEN** the push is accepted, since the head of bob's view has not changed, and carole's commit is the parent of bob's commit in the upstream repository
 
 ## ADDED Requirements
 
@@ -147,24 +170,6 @@ The gateway SHALL write directly to the upstream with X, the commit of the right
 - **GIVEN** a repository of 1.2 GiB and u01 who adds a 1 KiB file
 - **WHEN** the push is written
 - **THEN** the gateway downloads nothing of the repository from the upstream, and sends only the new commit, its new trees and the new file
-
-### Requirement: Standard refusal when main moved
-When the author's commit does not start from the tip of its view at X, or the upstream refuses the write because `main` is no longer X, the gateway MUST refuse at once with Git's "fetch first" status: from its push advertisement when the client can see it before uploading, otherwise `ng refs/heads/main fetch first` with the fixed line `remote: git-acl: denied: refs/heads/main: fast-forward: run git pull --rebase and push again`, nothing from the upstream.
-
-#### Scenario: author's view behind before the upload
-- **GIVEN** u02's clone is behind its view because u01 wrote in `f-000/`, which u02 reads
-- **WHEN** u02 pushes
-- **THEN** git prints `! [rejected] main -> main (fetch first)` with its usual advice, before sending the pack
-
-#### Scenario: author's view moved while the push was queued
-- **GIVEN** u02's push waits behind u01's push on `f-000/`, which u02 reads
-- **WHEN** u01's push is accepted
-- **THEN** u02's `git push` fails with `! [remote rejected] main -> main (fetch first)` and the fixed line, and nothing of it is written
-
-#### Scenario: refusal answered after the update of the copy
-- **GIVEN** GitHub refused bob's write because `main` moved to X'
-- **WHEN** bob's `git push` returns the refusal
-- **THEN** the served head is already X', and bob's immediate new push is checked at X'
 
 ### Requirement: Pushes queued per repository
 The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served. A push's base X SHALL be the head checked upstream when it takes the write lock. A push MUST wait for its turn instead of being refused, within `GITACL_MAX_CONCURRENT_PUSHES` pushes in flight (default 8, waiting included) and `GITACL_PUSH_QUEUE_SECS` of wait (default 60). Beyond `GITACL_MAX_CONCURRENT_PUSHES`, a push SHALL be refused at once before reading its body with HTTP 503 and `Retry-After` in under 1 s; if waiting for the write lock exceeds `GITACL_PUSH_QUEUE_SECS`, the push SHALL abort before any upstream write with `git-acl: too many pushes queued: retry in 30 s` (HTTP 503 with `Retry-After: 30`, or a failed side-band Git status carrying that fixed line if `#85` keepalive already started the HTTP 200 response), never with the code `amont`.

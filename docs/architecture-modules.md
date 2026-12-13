@@ -19,7 +19,7 @@ git client ──HTTP──▶ gateway (server/crates/gateway)
 Target after `add-local-reference-repository`:
                      gateway ──head checks and writes──▶ GitHub
                         │
-                        └──internal read-only Git──▶ josh-proxy ──▶ reference repository
+                        └──reads──▶ josh-proxy ──upload-pack──▶ internal read-only Git ──▶ reference repository
 ```
 
 ## 1a. Current state (pass 2, batch A)
