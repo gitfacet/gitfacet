@@ -132,6 +132,9 @@ test("read-only tools, repository selection, visibility, paging, search, and exp
   const explanation = json(await caller("explain_access", { path: "visible/secret.md" }, workspace, identity));
   assert.equal(explanation.role, "admin");
   assert.equal((explanation.granted_by as { principal: string }).principal, "alice");
+  const groupExplanation = json(await caller("explain_access", { path: "visible/readme.md" }, workspace, identity));
+  assert.equal(groupExplanation.role, "write");
+  assert.equal((groupExplanation.granted_by as { principal: string }).principal, "@team");
   assert.equal((await hidden.caller("explain_access", { path: "visible" }, workspace, identity)).isError, true);
   assert.equal((await caller("explain_access", { path: "shared" }, workspace, identity)).isError, true);
   const absent = harness({ user: "" });
@@ -159,6 +162,7 @@ test("LRU cache, source failures, and byte limits", async () => {
   });
   const large = await synthetic.caller("read_file", { path: "large.txt" }, workspace, identity);
   assert.match(large.content[0].text, /exceeds 512 KiB/);
+  assert.equal(synthetic.fetched.includes("large.txt"), false);
   const binary = await synthetic.caller("read_file", { path: "binary.bin" }, workspace, identity);
   assert.match(binary.content[0].text, /binary file/);
   const capped = json(await synthetic.caller("search", { query: "needle" }, workspace, identity));

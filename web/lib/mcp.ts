@@ -181,10 +181,11 @@ export function createToolCaller(deps: McpDeps) {
         target = path;
         const entry = visibleTarget(ctx, path, "file");
         if (!entry) result = notFound();
+        else if ((entry.size ?? 0) > MAX_FILE_BYTES) result = textResult({ ...base, path, size: entry.size!, note: "file exceeds 512 KiB" });
         else {
           const text = await deps.readFile(ctx, entry);
           const bytes = Buffer.byteLength(text, "utf8");
-          if ((entry.size ?? 0) > MAX_FILE_BYTES || bytes > MAX_FILE_BYTES) result = textResult({ ...base, path, size: entry.size ?? bytes, note: "file exceeds 512 KiB" });
+          if (bytes > MAX_FILE_BYTES) result = textResult({ ...base, path, size: entry.size ?? bytes, note: "file exceeds 512 KiB" });
           else if (looksBinary(text)) result = textResult({ ...base, path, size: entry.size ?? bytes, note: "binary file" });
           else {
             const lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -234,7 +235,7 @@ export function createToolCaller(deps: McpDeps) {
           const superadmin = resolution.steps.find((s) => s.kind === "superadmin");
           const grant = [...resolution.steps].reverse().find((s) => s.kind === "grant");
           const permissionVisible = grant && ctx.visibility.get(grant.source)?.vis === "full";
-          result = textResult({ ...base, path, role: resolution.role, ...(superadmin ? { granted_by: { file: superadmin.source, line: superadmin.line, principal: "super-admin" } } : permissionVisible && grant ? { granted_by: { file: grant.source, line: grant.line, principal: grant.text.match(/"([^\"]+)":\s+(?:read|write|admin)\s*$/)?.[1] } } : {}) });
+          result = textResult({ ...base, path, role: resolution.role, ...(superadmin ? { granted_by: { file: superadmin.source, line: superadmin.line, principal: "super-admin" } } : permissionVisible && grant ? { granted_by: { file: grant.source, line: grant.line, principal: grant.text.match(/"([^"]+)":\s+(?:read|write|admin)/)?.[1] } } : {}) });
         }
       } else result = textResult("unknown tool", true);
       if (!result) result = errorUnavailable();
