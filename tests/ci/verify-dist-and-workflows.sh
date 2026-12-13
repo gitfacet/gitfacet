@@ -275,10 +275,11 @@ assert "steps.promote-cache.outputs.has_promoted == 'true'" in upload_if
 assert (upload_promoted.get("with") or {}).get("retention-days") == 1
 assert (upload_promoted.get("with") or {}).get("include-hidden-files") is True
 assert (upload_promoted.get("with") or {}).get("if-no-files-found") == "error"
+stage_env = plan["steps"][p_promote_stage[0]].get("env") or {}
+assert stage_env.get("BEFORE") == "${{ github.event.before }}" and stage_env.get("SHA") == "${{ github.sha }}"
 stage_run = str(plan["steps"][p_promote_stage[0]].get("run") or "")
-for needle in ("imported-hashes", "tasks.sh', 'published", "get('cache')", "status"):
+for needle in ('git diff --quiet "$BEFORE" "$SHA" -- .github/workflows/ci.yml turbo.json tests/ci/ package.json package-lock.json', "plan-check.sh stage-promoted .ci-out/promoted-cache"):
     assert needle in stage_run, f"ci.yml:plan: promotion missing {needle}"
-assert "shutil.copy2" in stage_run and "is_symlink" in stage_run
 assert "has_promoted_cache" in (plan.get("outputs") or {}), "ci.yml:plan: missing has_promoted_cache output"
 
 plan_miss_steps = [s for s in (plan.get("steps") or []) if s.get("id") == "plan"]
@@ -334,8 +335,10 @@ merge_run = str((ci_job["steps"][c_merge[0]]).get("run") or "")
 assert "Missing shard results" in merge_run and "imported-hashes" in merge_run, "ci.yml:ci: merge must verify shard execution or cache proof before marking HIT"
 assert c_merge[0] < c_check[0] < c_sbom_replay[0] < c_sbom_upload[0] < c_promote[0] < c_prune[0] < c_save[0], "ci.yml:ci: merge -> plan-check -> sbom replay/upload -> promote -> prune -> save order violated"
 promote_run = str(ci_job["steps"][c_promote[0]].get("run") or "")
-for needle in ("imported-hashes", "tasks.sh', 'published", "get('cache')", "status", "is_symlink", "shutil.copy2", "not destination.exists"):
-    assert needle in promote_run, f"ci.yml:ci: promotion missing {needle}"
+assert "plan-check.sh promote .ci-promoted" in promote_run, f"ci.yml:ci: unexpected promote run: {promote_run!r}"
+plan_check_text = pathlib.Path("tests/ci/plan-check.sh").read_text(encoding="utf-8")
+for needle in ("stage-promoted", "promote", "outputs", "turbo-[a-z0-9-]+\\.log", "zstd", "is_symlink", "shutil.copy2"):
+    assert needle in plan_check_text, f"tests/ci/plan-check.sh missing {needle}"
 assert "ci-plan-promoted-cache" not in json.dumps({k:v for k,v in ci_jobs.items() if k.startswith("shard-")}), "ci.yml: shards must not download promoted cache"
 assert c_check[0] < c_export[0] < c_up_cache[0], "ci.yml:ci: plan-check -> export -> upload turbo-cache order violated"
 for idx in (c_prune[0], c_save[0]):
@@ -676,19 +679,19 @@ saas_gate() {
   printf '%s\n' "$o" | grep -E '^changed=' | tail -n 1
 }
 
-cmp_docs='{"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"openspec/specs/x.md"},{"filename":"dist/release/DIST_MANIFEST.txt"},{"filename":".agents/skills/s/SKILL.md"}]}'
+cmp_docs='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"openspec/specs/x.md"},{"filename":"dist/release/DIST_MANIFEST.txt"},{"filename":".agents/skills/s/SKILL.md"}]}'
 expect "cd-saas: docs/openspec/dist-release only" \
   "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
 
-cmp_runtime='{"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"web/app/page.tsx"}]}'
+cmp_runtime='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"web/app/page.tsx"}]}'
 expect "cd-saas: runtime path changed" \
   "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_runtime" saas_gate)" changed=true
 
-cmp_unknown='{"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"new-service/main.rs"}]}'
+cmp_unknown='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"new-service/main.rs"}]}'
 expect "cd-saas: unknown path fails closed" \
   "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_unknown" saas_gate)" changed=true
 
-cmp_rename='{"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"docs/moved.md","previous_filename":"server/src/main.rs"}]}'
+cmp_rename='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/moved.md","previous_filename":"server/src/main.rs"}]}'
 expect "cd-saas: rename from runtime fails closed" \
   "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_rename" saas_gate)" changed=true
 
@@ -697,9 +700,21 @@ runs_p2='{"workflow_runs":[{"id":201,"head_sha":"'"$saas_dep"'","created_at":"20
 expect "cd-saas: docs streak finds deployed SHA on page 2" \
   "$(STUB_RUNS_PAGE1="$runs_p1" STUB_RUNS_PAGE2="$runs_p2" STUB_JOBS_101="$saas_jobs_skipped" STUB_JOBS_102="$saas_jobs_skipped" STUB_JOBS_201="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
 
-cmp_300=$(python3 -c 'import json; print(json.dumps({"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"docs/a.md"}]*300}))')
+cmp_300=$(python3 -c 'import json; print(json.dumps({"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/a.md"}]*300}))')
 expect "cd-saas: truncated compare fails closed" \
   "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_300" saas_gate)" changed=true
+
+cmp_null_files='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":null}'
+expect "cd-saas: missing files list (null) fails closed" \
+  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_null_files" saas_gate)" changed=true
+
+cmp_empty_files='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[]}'
+expect "cd-saas: empty files list with ahead_by=1 fails closed" \
+  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_empty_files" saas_gate)" changed=true
+
+cmp_ahead_mismatch='{"status":"ahead","behind_by":0,"ahead_by":2,"commits":[{}],"files":[{"filename":"docs/ci.md"}]}'
+expect "cd-saas: ahead_by mismatch fails closed" \
+  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_ahead_mismatch" saas_gate)" changed=true
 
 expect "cd-saas: api error fails closed" \
   "$(STUB_FAIL=1 saas_gate)" changed=true
@@ -709,6 +724,93 @@ expect "cd-saas: head equals deployed SHA" \
 
 expect "cd-saas: staging-only required job skips docs" \
   "$(SAAS_TEST_PROD=false STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_staging_ok" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+
+echo "=== 2b3. Promoted PR cache content validation ==="
+python3 - "$WF_SCRIPTS/promote-repo" <<'PY'
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tarfile
+
+root = pathlib.Path(os.sys.argv[1])
+shutil.rmtree(root, ignore_errors=True)
+(root / "tests" / "ci").mkdir(parents=True)
+(root / ".ci-out").mkdir()
+(root / ".turbo" / "cache").mkdir(parents=True)
+shutil.copy2("turbo.json", root / "turbo.json")
+shutil.copy2("tests/ci/tasks.sh", root / "tests" / "ci" / "tasks.sh")
+shutil.copy2("tests/ci/plan-check.sh", root / "tests" / "ci" / "plan-check.sh")
+
+h_web = "aaaa1111aaaa1111"
+h_keep = "bbbb2222bbbb2222"
+h_sbom = "cccc3333cccc3333"
+(root / ".ci-out" / "plan.json").write_text(json.dumps({
+    "tasks": [
+        {"taskId": "//#web", "hash": h_web, "cache": {"status": "HIT"}},
+        {"taskId": "//#idp", "hash": h_keep, "cache": {"status": "HIT"}},
+        {"taskId": "//#sbom", "hash": h_sbom, "cache": {"status": "HIT"}},
+    ]
+}), encoding="utf-8")
+(root / ".ci-out" / "imported-hashes").write_text(f"{h_web}\n{h_keep}\n{h_sbom}\n", encoding="utf-8")
+
+def write_entry(directory: pathlib.Path, h: str, tar_members: list[tuple[str, bytes, int]], manifest_files: dict | None = None, meta_hash: str | None = None):
+    if manifest_files is None:
+        manifest_files = {p: {"size": len(b), "mtime_nanos": 1, "mode": 420, "is_dir": False} for p, b, t in tar_members if t == tarfile.REGTYPE}
+    (directory / f"{h}-meta.json").write_text(json.dumps({"hash": meta_hash or h, "duration": 10}), encoding="utf-8")
+    (directory / f"{h}-manifest.json").write_text(json.dumps({"version": 1, "files": manifest_files, "order": list(manifest_files.keys())}), encoding="utf-8")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, data, kind in tar_members:
+            ti = tarfile.TarInfo(name=name)
+            ti.type = kind
+            if kind == tarfile.SYMTYPE:
+                ti.linkname = "/etc/passwd"
+            else:
+                ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data) if kind == tarfile.REGTYPE else None)
+    zst = subprocess.check_output(["zstd", "-q", "-c"], input=buf.getvalue())
+    (directory / f"{h}.tar.zst").write_bytes(zst)
+
+# 1. Valid log-only entry for outputs:[] HIT task -> staged and promoted; no-clobber preserves pre-existing h_keep.
+write_entry(root / ".turbo" / "cache", h_web, [(".turbo/turbo-web.log", b"ok\n", tarfile.REGTYPE)])
+write_entry(root / ".turbo" / "cache", h_keep, [(".turbo/turbo-idp.log", b"new-pr-idp\n", tarfile.REGTYPE)])
+write_entry(root / ".turbo" / "cache", h_sbom, [(".turbo/turbo-sbom.log", b"sbom\n", tarfile.REGTYPE)])
+res = subprocess.run(["bash", "tests/ci/plan-check.sh", "stage-promoted", ".ci-out/staged"], cwd=root, check=True, text=True, capture_output=True)
+assert res.stdout.strip() == "copied=2", res.stdout
+assert not (root / ".ci-out" / "staged" / f"{h_sbom}-meta.json").exists(), "sbom must never be staged"
+
+# Promote into a fresh cache containing an existing h_keep entry that must not be clobbered.
+shutil.rmtree(root / ".turbo" / "cache")
+(root / ".turbo" / "cache").mkdir(parents=True)
+(root / ".turbo" / "cache" / f"{h_keep}-meta.json").write_text("existing-main", encoding="utf-8")
+subprocess.run(["bash", "tests/ci/plan-check.sh", "promote", ".ci-out/staged"], cwd=root, check=True)
+for sfx in ("-meta.json", "-manifest.json", ".tar.zst"):
+    assert (root / ".turbo" / "cache" / f"{h_web}{sfx}").is_file()
+assert (root / ".turbo" / "cache" / f"{h_keep}-meta.json").read_text(encoding="utf-8") == "existing-main"
+print("ok  promoted-cache: valid log-only entry promoted, sbom excluded, no-clobber respected")
+
+def expect_promote_fail(label: str, prep):
+    shutil.rmtree(root / ".turbo" / "cache")
+    (root / ".turbo" / "cache").mkdir(parents=True)
+    src = root / ".ci-out" / "bad"
+    shutil.rmtree(src, ignore_errors=True)
+    src.mkdir(parents=True)
+    prep(src)
+    p = subprocess.run(["bash", "tests/ci/plan-check.sh", "promote", str(src)], cwd=root, text=True, capture_output=True)
+    assert p.returncode != 0, f"{label}: unexpectedly succeeded"
+    assert not any((root / ".turbo" / "cache").iterdir()), f"{label}: partial files copied on failure"
+    print(f"ok  promoted-cache: {label} rejected")
+
+expect_promote_fail("workspace file in tar.zst", lambda s: write_entry(s, h_web, [("server/evil.rs", b"bad", tarfile.REGTYPE)], {".turbo/turbo-web.log": {"is_dir": False}}))
+expect_promote_fail("symlink in tar.zst", lambda s: write_entry(s, h_web, [(".turbo/turbo-web.log", b"", tarfile.SYMTYPE)], {".turbo/turbo-web.log": {"is_dir": False}}))
+expect_promote_fail("non-log path in manifest", lambda s: write_entry(s, h_web, [(".turbo/turbo-web.log", b"ok", tarfile.REGTYPE)], {"server/evil.rs": {"is_dir": False}}))
+expect_promote_fail("wrong hash in meta.json", lambda s: write_entry(s, h_web, [(".turbo/turbo-web.log", b"ok", tarfile.REGTYPE)], meta_hash="deadbeefdeadbeef"))
+expect_promote_fail("stray filename", lambda s: (write_entry(s, h_web, [(".turbo/turbo-web.log", b"ok", tarfile.REGTYPE)]), (s / "evil.sh").write_text("rm -rf /")))
+expect_promote_fail("injected sbom entry", lambda s: write_entry(s, h_sbom, [(".turbo/turbo-sbom.log", b"sbom", tarfile.REGTYPE)]))
+PY
 
 rm -rf "$WF_SCRIPTS"
 trap - EXIT

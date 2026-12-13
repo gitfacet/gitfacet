@@ -91,13 +91,17 @@ cache is not readable from `main`, so a push to `main` may download the `turbo-c
 the merged pull request and merge entries whose hashes the plan validates. Published tasks (`sbom`)
 are always invalidated when PR cache entries are imported. Imported entries stay strictly inside
 `plan`'s ephemeral workspace (`ci-plan` uploads only `plan.json`, `flags.env`, and the 16-character
-hash IDs in `imported-hashes`, never `.turbo/cache`), so they speed up that single merge run
-without ever entering `main`'s cache. The final `ci` job restores `main`'s `.turbo/cache`
-directly (preserving entry `mtime`s for 14-day pruning), verifies that every unrun task has a
-matching cache entry in `.turbo/cache` or `imported-hashes` on `push` (failing on any missing shard
-execution or unbacked HIT), merges only shard MISS outputs, verifies `plan-check.sh check`, replays
-and uploads the `sbom` artifact on non-PR runs (even when `sbom` is a cache HIT), and prunes
+hash IDs in `imported-hashes`, never `.turbo/cache`), while `plan` separately stages validated
+log-only entries (when CI/task-graph definitions did not change between `github.event.before` and
+`github.sha`) for `outputs: []`, non-`published` tasks into `ci-plan-promoted-cache`. The final `ci`
+job restores `main`'s `.turbo/cache` directly (preserving entry `mtime`s for 14-day pruning),
+verifies that every unrun task has a matching cache entry in `.turbo/cache` or `imported-hashes` on
+`push` (failing on any missing shard execution or unbacked HIT), merges only shard MISS outputs,
+verifies `plan-check.sh check`, replays and uploads the `sbom` artifact on non-PR runs (even when
+`sbom` is a cache HIT), promotes validated log-only entries from `ci-plan-promoted-cache` via
+`plan-check.sh promote` (no-clobber, validating meta/manifest/tar.zst contents), and prunes
 entries older than 14 days and saves `main`'s `turbo-v1-*` cache only on `refs/heads/main`. Set
+`GITFACET_CI_IMPORT_PR_CACHE=strict` to validate the merge without promoting PR entries, or
 `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import. Fork pull requests are disabled in this
 repository and authors of repository pull requests already have write access, which is the trust
 model for this optimization. Entries older than 14 days are pruned.
@@ -288,10 +292,12 @@ To go back to GitHub's machines, delete the variable.
 
 - **Result cache imported from a pull request.** The plan imports only a successful `pull_request`
   artifact for the merged head from this repository, then validates every imported hash. Fork pull
-  requests are disabled and repository authors already have write access. By default, validated
-  imported entries for non-`published` tasks are staged and promoted into `main`'s `turbo-v1-*`
-  cache after the final checks and before the cache is saved. Set
-  `GITFACET_CI_IMPORT_PR_CACHE=strict` to run the merge import without persisting promoted entries,
+  requests are disabled and repository authors already have write access. By default, when CI workflow
+  and task-graph definitions did not change between `github.event.before` and `github.sha`,
+  `plan-check.sh` validates the `-meta.json`, `-manifest.json`, and `.tar.zst` payload (enforcing
+  `outputs: []`, non-`published`, and log-only contents with no symlinks or workspace files) before
+  staging and no-clobber promoting imported entries into `main`'s `turbo-v1-*` cache before save.
+  Set `GITFACET_CI_IMPORT_PR_CACHE=strict` to run the merge import without persisting promoted entries,
   or `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import entirely.
 - **SaaS multi-tenant E2E build profile.** `shard-saas` builds `dist/Dockerfile.saas` in `release`
   mode (with `identity-dev` for the hermetic test harness) on its own dedicated runner in parallel

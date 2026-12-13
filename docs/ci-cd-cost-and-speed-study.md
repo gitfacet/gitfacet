@@ -18,10 +18,12 @@ Separately, PR #141 run `49172081364` confirmed that the single `restore-keys: t
 restored `main`'s newest cache (`turbo-v1-49168424912-1`), while its 17 misses were expected because
 PR #141 modified `.github/workflows/ci.yml` (listed in `turbo.json` `globalDependencies`).
 
-This branch keeps the normal single Turborepo restore, imports only on a `main` push, and stages
-validated imported non-`published` entries. The `plan` job uploads that staged set separately and
-passes `has_promoted_cache` to `ci`; the final job downloads it only when eligible and promotes it
-with a no-clobber copy immediately before saving the `main` cache. `strict` validates the merge
+This branch keeps the normal single Turborepo restore, imports only on a `main` push, and promotes
+entries only when CI workflow/task-graph definitions did not change between `github.event.before` and
+`github.sha`. `plan-check.sh` enforces `outputs: []`, non-`published`, and validates `-meta.json`,
+`-manifest.json`, and decompressed `.tar.zst` archive entries (`.turbo/turbo-*.log` regular files
+only, bounded size, no symlinks or workspace files) before staging `ci-plan-promoted-cache` and
+running a no-clobber promote into `main`'s cache before save. `strict` validates the merge
 without persistence, while `false` disables import. The Rust cache steps now use the shared
 `rust-server-cli` key, removing five duplicated `v0` cache families and allowing `cd-public-pr`
 to hit the same Cargo cache. `cd-saas` compares from the last SHA whose required deployment job
@@ -92,9 +94,12 @@ incomplete `main` cache and had to re-run 13–15 tasks. Independently, live log
 `turbo-v1-49168424912-1` (its 17 misses were expected because PR #141 edited `.github/workflows/ci.yml`,
 which is in `turbo.json` `globalDependencies`), making the earlier second restore step dead code.
 
-The fix keeps only one restore in each of `plan` and `ci`, imports on a `main` push, and promotes eligible
-non-`published` imported files after validation and before the `main` cache save. Promotion uses
-`cp -p`/`copy2` to retain mtimes, a one-day separate artifact, and a no-clobber destination check.
+The fix keeps only one restore in each of `plan` and `ci`, imports on a `main` push, requires
+unchanged CI workflow/task-graph files between `github.event.before` and `github.sha`, and promotes
+eligible entries via `plan-check.sh` (`stage-promoted` / `promote`) after validating `-meta.json`,
+`-manifest.json`, and decompressed `.tar.zst` contents (log-only `.turbo/turbo-*.log` files for
+`outputs: []`, non-`published` tasks, no symlinks or workspace files). Promotion retains mtimes via
+`cp -p`/`copy2`, uses a one-day separate artifact, and skips existing files (`no-clobber`).
 `GITFACET_CI_IMPORT_PR_CACHE=strict` performs the import and validation but skips promotion, while
 `false` disables the import.
 
@@ -111,7 +116,7 @@ image build or apply. The corrected gate paginates successful `cd-saas` runs on 
 (`per_page=100`, up to 5 pages / 500 runs) to find the latest SHA whose `deploy-production` (when
 `PROD_INFRA_ENABLED` is true) or `deploy-staging` succeeded, so long streaks of skipped docs merges
 cannot push the last real deployment out of the lookup window. It then compares that deployed SHA
-with the triggering SHA, checking status, ancestry, commit count, file count, and both current and
+with the triggering SHA, checking status, ancestry, commit counts (`files | type == "array"`, `commits | type == "array"`, `ahead_by == (commits | length)`, non-empty `files`), and both current and
 previous names for renames against an explicit non-runtime skip list (`docs/*`, `openspec/*`,
 `dist/release/*`, root markdown/license docs, and agent config dirs): any path outside that skip
 list, or any missing/ambiguous API result, fails closed (`changed=true`). This preserves a pending
@@ -194,9 +199,10 @@ repository's Rust, Docker, and Next workloads before migration.
 
 ### Tier 0, free repository changes
 
-1. Keep the normal single Turborepo restore and promote validated non-`published` imported
-   entries from a same-repository merge into the `main` cache. `strict` and `false` modes preserve
-   explicit validation and disable controls without weakening fork isolation.
+1. Keep the normal single Turborepo restore and promote validated log-only imported entries
+   from a same-repository merge into `main`'s cache only when CI workflow/task-graph definitions did
+   not change and `plan-check.sh` verifies `-meta.json`, `-manifest.json`, and `.tar.zst` contents
+   for `outputs: []`, non-`published` tasks. `strict` and `false` preserve explicit controls.
 2. Deduplicate Cargo target caching with `shared-key: rust-server-cli` across all five Rust
    shards in `ci.yml` (writing only from `shard-fast` on `refs/heads/main` when Rust compiles)
    and reuse that shared cache read-only in `cd-public-pr.yml` (`VERIFY_PUBLIC_TARGET_DIR`),

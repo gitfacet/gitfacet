@@ -167,6 +167,9 @@ jobs:
             else
               compare_json=$(gh api "repos/$REPO/compare/$base_sha...$SHA") || \
                 fail_closed "Could not compare deployed $base_sha with $SHA"
+              jq -e '(.files | type) == "array" and (.commits | type) == "array" and (.ahead_by | type) == "number" and .ahead_by > 0 and .ahead_by == (.commits | length) and (.files | length) > 0' \
+                <<<"$compare_json" >/dev/null || \
+                fail_closed "Comparison commit or file list is missing, empty, or truncated for deployed $base_sha and $SHA"
               status=$(jq -r '.status // empty' <<<"$compare_json")
               behind_by=$(jq -r '.behind_by // -1' <<<"$compare_json")
               commit_count=$(jq -r '(.commits // []) | length' <<<"$compare_json")
