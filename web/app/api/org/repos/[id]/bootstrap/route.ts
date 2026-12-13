@@ -1,12 +1,12 @@
 import { compareAndSwapBranch, createMultiFileCommit, GitHubWriteError, seedEmptyRepoFiles, tryHeadSha, tryRawText, type RepoSource } from "@/lib/github";
-import { BootstrapError, buildBootstrapAgentPrompt, deriveDirectoryUsername, executeRepoBootstrap, inspectRepoBootstrap, planBootstrapFiles, validateDirectoryUsername, type BootstrapExecutionInspection } from "@/lib/onboarding-bootstrap";
+import { IDENTITIES_PATH, USERS_PATH } from "@/lib/identities";
+import { BootstrapError, buildBootstrapInspection, executeRepoBootstrap, validateDirectoryUsername, type BootstrapExecutionInspection } from "@/lib/onboarding-bootstrap";
 import { currentIdentity, currentSession, isOrgAdmin } from "@/lib/server/clerk";
 import { appOrigin } from "@/lib/server/http";
 import { githubApiUrl, githubWebUrl, gatewayUrl } from "@/lib/server/env";
 import { tokens } from "@/lib/server/github-token";
 import { findOrgRepoById } from "@/lib/server/repo-access";
 import { issuer } from "@/lib/clerk-issuer";
-import { parseDirectory } from "@/lib/parse";
 import { replicaName } from "@/lib/workspace-paths";
 import { store } from "@/lib/server/store";
 
@@ -31,17 +31,23 @@ async function inspect(ctx: BootstrapContext, username?: string): Promise<Bootst
   const issuerUrl = issuer();
   if (!issuerUrl) throw new BootstrapError("issuer_missing", "OIDC issuer is not configured.");
   const sha = await tryHeadSha(ctx.src);
-  const [usersText, permissionsText] = sha ? await Promise.all([tryRawText(ctx.src, sha, ".org/users.yaml"), tryRawText(ctx.src, sha, ".permissions")]) : [null, null];
-  const existing = usersText ? parseDirectory(usersText).map((e) => e.name) : [];
-  const memberName = username ?? deriveDirectoryUsername(ctx.identity.emails[0], existing);
-  const result = inspectRepoBootstrap({ hasUsersFile: usersText !== null, usersText, hasRootPermissions: permissionsText !== null, rootPermissionsText: permissionsText, identity: { sub: ctx.identity.sub, emails: ctx.identity.emails }, issuerUrl, isEmptyRepo: !sha });
-  const files = result.status === "ready" || result.status === "invalid_directory" ? [] : planBootstrapFiles({ status: result.status, usersText, hasPermissions: permissionsText !== null, identity: { sub: ctx.identity.sub, emails: ctx.identity.emails }, issuerUrl, username: memberName, isEmptyRepo: !sha });
+  const [identitiesText, usersText] = sha ? await Promise.all([tryRawText(ctx.src, sha, IDENTITIES_PATH), tryRawText(ctx.src, sha, USERS_PATH)]) : [null, null];
+  const permissionsText = sha && identitiesText === null && usersText === null ? await tryRawText(ctx.src, sha, ".permissions") : null;
   const workspace = await store.getWorkspaceByOrg(ctx.session.orgId!);
   const gatewayCloneUrl = workspace ? `${gatewayUrl()}/${replicaName(workspace.slug, ctx.repo.githubRepo)}.git` : `${gatewayUrl()}/${ctx.repo.githubRepo}.git`;
-  const usersYaml = result.status === "invalid_directory" ? "" : (files.find((f) => f.path === ".org/users.yaml")?.text ?? usersText ?? "");
-  const permissionsYaml = files.find((f) => f.path === ".permissions")?.text ?? null;
-  const agentPrompt = buildBootstrapAgentPrompt({ owner: ctx.src.owner, name: ctx.src.name, branch: ctx.src.branch, gatewayCloneUrl, identity: { sub: ctx.identity.sub, emails: ctx.identity.emails }, issuerUrl, username: memberName, usersYaml, permissionsYaml, invalidDirectory: result.status === "invalid_directory" });
-  return { ...result, sha, username: memberName, proposedFiles: files, commitMessage: `chore(onboarding): initialize GitFacet access for ${memberName}`, agentPrompt };
+  return buildBootstrapInspection({
+    owner: ctx.src.owner,
+    name: ctx.src.name,
+    branch: ctx.src.branch,
+    gatewayCloneUrl,
+    sha,
+    identitiesText,
+    usersText,
+    hasRootPermissions: sha && identitiesText === null && usersText === null ? permissionsText !== null : null,
+    identity: { sub: ctx.identity.sub, emails: ctx.identity.emails },
+    issuerUrl,
+    username,
+  });
 }
 
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
@@ -51,10 +57,21 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     const rawUsername = new URL(req.url).searchParams.get("username") ?? undefined;
     if (rawUsername !== undefined && validateDirectoryUsername(rawUsername)) return fail(400, "invalid_username", validateDirectoryUsername(rawUsername)!);
     const i = await inspect(c, rawUsername);
-    return json({ status: i.status, branch: c.repo.defaultBranch, memberName: i.memberName ?? i.username, isAdmin: i.isAdmin, hasRootPermissions: i.hasRootPermissions, canDirectCommit: i.status === "empty_repo" || i.status === "needs_bootstrap" || i.status === "needs_member", proposedFiles: i.proposedFiles, commitMessage: i.commitMessage, agentPrompt: i.agentPrompt });
+    return json({
+      status: i.status,
+      branch: c.repo.defaultBranch,
+      memberName: i.memberName ?? i.username,
+      isAdmin: i.isAdmin,
+      hasRootPermissions: i.hasRootPermissions,
+      directoryPath: i.directoryPath,
+      canDirectCommit: i.canDirectCommit,
+      proposedFiles: i.proposedFiles,
+      commitMessage: i.commitMessage,
+      agentPrompt: i.agentPrompt,
+    });
   } catch (err) {
     if (err instanceof BootstrapError) {
-      return fail(err.code === "username_taken" ? 409 : 503, err.code === "username_taken" ? err.code : "unavailable", err.message);
+      return fail(err.code === "forbidden" ? 403 : 503, err.code === "forbidden" ? err.code : "unavailable", err.message);
     }
     console.error("bootstrap GET:", (err as Error).message);
     return fail(503, "unavailable");

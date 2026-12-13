@@ -24,50 +24,58 @@ The onboarding UI MUST direct an administrator to GitHub's repository creation o
 
 ### Requirement: explicit bootstrap confirmation
 
-The UI MUST show the exact proposed files and MUST require an explicit confirmation before any bootstrap commit. It MUST show the branch and offer an agent prompt.
+When a repository has no existing directory (`empty_repo` or `needs_bootstrap`), the UI MUST show the exact proposed files and MUST require an explicit confirmation before any bootstrap commit. It MUST show the branch and offer an agent prompt.
 
 #### Scenario: existing repository needs bootstrap
 
-- **GIVEN** a repository has no `.org/users.yaml`
+- **GIVEN** a non-empty repository has neither `.org/identities.yaml` nor `.org/users.yaml`
 - **WHEN** the administrator confirms setup
-- **THEN** GitFacet writes a version 2 directory and creates `.permissions` only when it is absent
+- **THEN** GitFacet writes a canonical version 3 `.org/identities.yaml` directory and creates `.permissions` only when it is absent
 
 ### Requirement: directory safety
 
-Generated names MUST match `^[a-z0-9][a-z0-9._-]*$`, be at most 64 characters, and never start with `agent-`. Existing names MUST be avoided with `-2`, `-3`, and so on. Invalid or duplicate names MUST be rejected.
+Generated and validated names MUST match `^[a-z0-9][a-z0-9._-]*$`, be at most 64 characters, and reserve `agent-` for `type: service`. Directory validation MUST reject duplicate lowercased emails, duplicate `(iss, sub)` pairs, unknown fields, control characters in `sub`/`email`/`iss`, invalid `owner` references, and conflicting `.org/identities.yaml` + `.org/users.yaml` files. Self-validation MUST verify the generated directory passes every rule before any preview or commit.
 
-#### Scenario: unsafe email and collision
+#### Scenario: unsafe email and collision helper
 
-- **GIVEN** an email local part contains uppercase or punctuation and the base name is already present
+- **GIVEN** an email local part contains uppercase or punctuation and the base name is in a caller-supplied list
 - **WHEN** onboarding derives a username
 - **THEN** it returns a normalized valid name with a free numeric suffix
 
-### Requirement: status inspection
+### Requirement: status inspection and directory isolation
 
-Inspection MUST distinguish `ready`, `empty_repo`, `needs_bootstrap`, `needs_member`, and `invalid_directory`. Invalid YAML or schema MUST never be overwritten automatically.
+Inspection MUST distinguish `ready`, `empty_repo`, `needs_bootstrap`, `needs_member`, and `invalid_directory`, recognizing canonical `.org/identities.yaml` (version 3) and legacy `.org/users.yaml` (version 2). Invalid YAML, schema violations, or simultaneous `.org/identities.yaml` and `.org/users.yaml` MUST return `invalid_directory` and MUST never be overwritten automatically.
 
-#### Scenario: malformed directory
+Workspace `org:admin` roles MUST NEVER read, disclose, or mutate an existing repository directory. When an existing valid directory omits the signed-in caller (`needs_member`) or is malformed (`invalid_directory`), inspection MUST return `canDirectCommit: false`, `proposedFiles: []`, `hasRootPermissions: null`, and `directoryPath: null`, MUST derive the caller's username without consulting existing directory names (preventing a username-existence oracle), MUST NOT include existing directory data in any error or agent prompt, and `POST` MUST refuse direct commits (`403 forbidden` for `needs_member`, `422 invalid_directory` for `invalid_directory`).
 
-- **GIVEN** `.org/users.yaml` exists with YAML or version/schema errors
+#### Scenario: existing directory excludes workspace admin
+
+- **GIVEN** a repository already contains a valid `.org/identities.yaml` or `.org/users.yaml` that does not list the signed-in workspace admin
+- **WHEN** the workspace admin opens access setup or sends `POST /api/org/repos/[id]/bootstrap`
+- **THEN** inspection returns `needs_member` with `canDirectCommit: false`, no proposed files, no disclosed member names, a caller-only agent prompt, and `POST` refuses with `403 forbidden`
+
+#### Scenario: malformed or conflicting directory
+
+- **GIVEN** `.org/identities.yaml` or `.org/users.yaml` has YAML or version/schema errors, or both files exist together
 - **WHEN** the administrator opens access setup
-- **THEN** the status is `invalid_directory` and the agent prompt is offered
+- **THEN** the status is `invalid_directory` with `canDirectCommit: false` and the caller-only repair agent prompt is offered without leaking existing file contents
 
-### Requirement: preservation and atomicity
+### Requirement: atomicity
 
-For a valid directory missing the signed-in administrator, the implementation MUST preserve comments and every existing user while inserting only that administrator. For a repository with commits, all proposed files MUST be committed atomically from the inspected head and branch movement MUST use compare-and-swap. A zero-commit repository MUST be seeded through Contents API writes.
+For an uninitialized repository with commits, all proposed files MUST be committed atomically from the inspected head and branch movement MUST use compare-and-swap. A zero-commit repository MUST be seeded through Contents API writes.
 
-#### Scenario: concurrent branch movement
+#### Scenario: concurrent branch movement creates directory
 
-- **GIVEN** another commit moves the branch after inspection
-- **WHEN** bootstrap tries to swap the branch
-- **THEN** it retries from the new head and never overwrites the concurrent commit
+- **GIVEN** another commit adds a directory after inspection while bootstrap prepares a commit
+- **WHEN** bootstrap retries from the new head
+- **THEN** it detects `needs_member` on the new head, refuses with `403 forbidden`, and never overwrites the concurrent commit
 
 ### Requirement: authorization and no secret leakage
 
-Mutating routes MUST enforce exact origin, current session, Clerk organization-admin re-verification, repository ownership, and explicit confirmation. Installation tokens MUST be least privilege and MUST NOT be logged or returned.
+Mutating routes MUST enforce exact origin, current session, Clerk organization-admin re-verification, repository ownership, explicit confirmation, and repository-directory isolation. Installation tokens MUST be least privilege and MUST NOT be logged or returned.
 
 #### Scenario: protected branch
 
 - **GIVEN** GitHub refuses the direct branch update because the branch is protected
 - **WHEN** the administrator confirms setup
-- **THEN** no branch is overwritten and the UI surfaces the copy-pasteable agent prompt with pull-request guidance
+- **THEN** no branch is overwritten and the UI highlights the copy-pasteable agent prompt with pull-request guidance

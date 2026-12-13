@@ -1,10 +1,13 @@
-import { isMap, isScalar, parseDocument, type Document, type YAMLMap } from "yaml";
-import { directoryName, type DirectoryEntry, type Org } from "./acl.ts";
-import { parseAdmins, parseDirectory } from "./parse.ts";
+import { isMap, isScalar, parseDocument, type YAMLMap } from "yaml";
+import { IDENTITIES_PATH, IDENTITIES_VERSION, MAX_NAME, NAME_RE, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
 import { classifyPushFailure, PUSH_FAILURE_TEXT, type PushFailure } from "./permissions-edit.ts";
 
-const DIRECTORY_NAME = /^[a-z0-9][a-z0-9._-]*$/;
 const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+const IDENTITIES_ROOT_KEYS = new Set(["version", "identities"]);
+const USERS_ROOT_KEYS = new Set(["version", "users"]);
+const IDENTITIES_ENTRY_KEYS = new Set(["type", "admin", "iss", "sub", "email", "owner"]);
+const USERS_ENTRY_KEYS = new Set(["admin", "iss", "sub", "email"]);
 
 export type BootstrapIdentity = { sub: string; emails?: string[]; verifiedEmails?: string[]; email?: string | null };
 export type BootstrapStatus = "ready" | "empty_repo" | "needs_bootstrap" | "needs_member" | "invalid_directory";
@@ -13,16 +16,17 @@ export type RepoBootstrapInspection = {
   status: BootstrapStatus;
   memberName: string | null;
   isAdmin: boolean;
-  hasRootPermissions: boolean;
+  hasRootPermissions: boolean | null;
+  directoryPath: string | null;
   error?: string;
 };
 
 function cleanName(raw: string, fallback: string): string {
   let name = raw.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[._-]+/, "");
-  if (!name || name.startsWith("agent-")) name = fallback;
-  name = name.replace(/[^a-z0-9][^a-z0-9._-]*$/g, "").slice(0, 64);
-  if (!name || !/^[a-z0-9]/.test(name) || name.startsWith("agent-")) name = fallback;
-  return name.slice(0, 64);
+  if (!name || name.startsWith(SERVICE_PREFIX)) name = fallback;
+  name = name.replace(/[^a-z0-9][^a-z0-9._-]*$/g, "").slice(0, MAX_NAME);
+  if (!name || !/^[a-z0-9]/.test(name) || name.startsWith(SERVICE_PREFIX)) name = fallback;
+  return name.slice(0, MAX_NAME);
 }
 
 /** Derives a stable ACL identity and makes it unique against existing directory keys. */
@@ -32,7 +36,7 @@ export function deriveDirectoryUsername(email: string | null | undefined, existi
   if (!taken.has(base)) return base;
   for (let i = 2; i < 10000; i++) {
     const suffix = `-${i}`;
-    const candidate = `${base.slice(0, Math.max(1, 64 - suffix.length))}${suffix}`;
+    const candidate = `${base.slice(0, Math.max(1, MAX_NAME - suffix.length))}${suffix}`;
     if (!taken.has(candidate)) return candidate;
   }
   return `${base.slice(0, 62)}-x`;
@@ -40,9 +44,9 @@ export function deriveDirectoryUsername(email: string | null | undefined, existi
 
 /** Returns an error message, or null for a valid ACL directory username. */
 export function validateDirectoryUsername(name: string): string | null {
-  if (typeof name !== "string" || name.length < 1 || name.length > 64) return "Use 1–64 lowercase letters, digits, dots, dashes or underscores.";
-  if (!DIRECTORY_NAME.test(name)) return "Use lowercase letters, digits, dots, dashes or underscores, starting with a letter or digit.";
-  if (name.startsWith("agent-")) return "The agent- prefix is reserved.";
+  if (typeof name !== "string" || name.length < 1 || name.length > MAX_NAME) return "Use 1–64 lowercase letters, digits, dots, dashes or underscores.";
+  if (!NAME_RE.test(name)) return "Use lowercase letters, digits, dots, dashes or underscores, starting with a letter or digit.";
+  if (name.startsWith(SERVICE_PREFIX)) return "The agent- prefix is reserved.";
   return null;
 }
 
@@ -66,54 +70,183 @@ export function buildCreateRepoUrl(input: { webUrl: string; accountLogin: string
 }
 
 function identityEmails(identity: BootstrapIdentity): string[] {
-  return [...new Set([...(identity.emails ?? []), ...(identity.verifiedEmails ?? []), ...(identity.email ? [identity.email] : [])].filter(Boolean))];
+  return [...new Set([...(identity.emails ?? []), ...(identity.verifiedEmails ?? []), ...(identity.email ? [identity.email] : [])].map((e) => e.trim().toLowerCase()).filter(Boolean))];
 }
 
-function validDirectory(text: string): { entries: DirectoryEntry[]; admins: string[] } | null {
-  const doc = parseDocument(text);
-  if (doc.errors.length || !isMap(doc.contents)) return null;
-  const version = doc.get("version", true);
-  const users = doc.get("users", true);
-  if (!isScalar(version) || Number(version.value) !== 2 || !isMap(users)) return null;
-  for (const pair of users.items) {
-    if (!isScalar(pair.key) || !isMap(pair.value)) return null;
-    const name = String(pair.key.value);
-    const type = pair.value.get("type", true);
-    const isService = isScalar(type) && type.value === "service";
-    if (!isService && validateDirectoryUsername(name)) return null;
-    const sub = pair.value.get("sub", true);
-    const email = pair.value.get("email", true);
-    const admin = pair.value.get("admin", true);
-    if (sub !== undefined && !isScalar(sub)) return null;
-    if (email !== undefined && !isScalar(email)) return null;
-    if (admin !== undefined && !isScalar(admin)) return null;
-  }
-  return { entries: parseDirectory(text), admins: parseAdmins(text) };
+function normalizeIssuer(issuerUrl: string | null | undefined): string | undefined {
+  const trimmed = issuerUrl?.trim().replace(/\/+$/, "");
+  return trimmed ? trimmed : undefined;
 }
+
+function readOptionalString(map: YAMLMap, key: string): { ok: true; value: string | undefined } | { ok: false } {
+  if (!map.has(key)) return { ok: true, value: undefined };
+  const node = map.get(key, true);
+  if (!isScalar(node)) return { ok: false };
+  if (node.value === null || node.value === undefined) return { ok: true, value: undefined };
+  if (typeof node.value !== "string") return { ok: false };
+  const trimmed = node.value.trim();
+  return { ok: true, value: trimmed ? trimmed : undefined };
+}
+
+function readBoolean(map: YAMLMap, key: string, defaultValue = false): { ok: true; value: boolean } | { ok: false } {
+  if (!map.has(key)) return { ok: true, value: defaultValue };
+  const node = map.get(key, true);
+  if (!isScalar(node) || typeof node.value !== "boolean") return { ok: false };
+  return { ok: true, value: node.value };
+}
+
+/** Validates a directory document with the same rules as `server/crates/acl/src/parse.rs`. */
+function validDirectory(text: string, format: "identities" | "users"): { entries: Identity[]; admins: string[] } | null {
+  const doc = parseDocument(text, { uniqueKeys: true });
+  if (doc.errors.length > 0 || !isMap(doc.contents)) return null;
+
+  const expectedVersion = format === "identities" ? IDENTITIES_VERSION : 2;
+  const entriesKey = format === "identities" ? "identities" : "users";
+  const allowedRootKeys = format === "identities" ? IDENTITIES_ROOT_KEYS : USERS_ROOT_KEYS;
+  const allowedEntryKeys = format === "identities" ? IDENTITIES_ENTRY_KEYS : USERS_ENTRY_KEYS;
+
+  for (const pair of doc.contents.items) {
+    if (!isScalar(pair.key) || typeof pair.key.value !== "string" || !allowedRootKeys.has(pair.key.value)) return null;
+  }
+
+  const versionNode = doc.contents.get("version", true);
+  if (!isScalar(versionNode) || typeof versionNode.value !== "number" || versionNode.value !== expectedVersion) return null;
+
+  const entriesNode = doc.contents.get(entriesKey, true);
+  if (entriesNode !== undefined && !(isScalar(entriesNode) && entriesNode.value === null) && !isMap(entriesNode)) return null;
+  const rawItems = isMap(entriesNode) ? entriesNode.items : [];
+
+  const entries: Identity[] = [];
+  const byName = new Map<string, Identity>();
+  const subjects = new Map<string, Set<string>>();
+  const emails = new Set<string>();
+
+  for (const pair of rawItems) {
+    if (!isScalar(pair.key) || typeof pair.key.value !== "string" || !isMap(pair.value)) return null;
+    const name = pair.key.value;
+    if (name.length < 1 || name.length > MAX_NAME || name !== name.toLowerCase() || !NAME_RE.test(name)) return null;
+
+    for (const entryPair of pair.value.items) {
+      if (!isScalar(entryPair.key) || typeof entryPair.key.value !== "string" || !allowedEntryKeys.has(entryPair.key.value)) return null;
+    }
+
+    let type: Identity["type"] = "user";
+    if (format === "identities" && pair.value.has("type")) {
+      const typeNode = pair.value.get("type", true);
+      if (!isScalar(typeNode) || (typeNode.value !== "user" && typeNode.value !== "service")) return null;
+      type = typeNode.value;
+    }
+    const isService = type === "service";
+    if (isService !== name.startsWith(SERVICE_PREFIX)) return null;
+
+    const adminRes = readBoolean(pair.value, "admin", false);
+    const issRes = readOptionalString(pair.value, "iss");
+    const subRes = readOptionalString(pair.value, "sub");
+    const emailRes = readOptionalString(pair.value, "email");
+    const ownerRes = format === "identities" ? readOptionalString(pair.value, "owner") : { ok: true as const, value: undefined };
+    if (!adminRes.ok || !issRes.ok || !subRes.ok || !emailRes.ok || !ownerRes.ok) return null;
+
+    if ((issRes.value && CONTROL_CHARS.test(issRes.value)) || (subRes.value && CONTROL_CHARS.test(subRes.value)) || (emailRes.value && CONTROL_CHARS.test(emailRes.value))) {
+      return null;
+    }
+
+    const iss = normalizeIssuer(issRes.value);
+    const sub = subRes.value;
+    const email = emailRes.value?.toLowerCase();
+    const owner = ownerRes.value;
+    const admin = adminRes.value;
+
+    if (isService) {
+      if (!sub || email !== undefined || admin) return null;
+    } else {
+      if (owner !== undefined || (!sub && !email)) return null;
+    }
+
+    if (sub !== undefined && sub.length > 255) return null;
+    if (email !== undefined && !email.includes("@")) return null;
+
+    if (sub !== undefined) {
+      const issKey = iss ?? "";
+      const seenSubs = subjects.get(issKey) ?? new Set<string>();
+      if (seenSubs.has(sub)) return null;
+      seenSubs.add(sub);
+      subjects.set(issKey, seenSubs);
+    }
+    if (email !== undefined) {
+      if (emails.has(email)) return null;
+      emails.add(email);
+    }
+
+    const entry: Identity = {
+      name,
+      type,
+      admin,
+      ...(iss !== undefined ? { iss } : {}),
+      ...(sub !== undefined ? { sub } : {}),
+      ...(email !== undefined ? { email } : {}),
+      ...(owner !== undefined ? { owner } : {}),
+    };
+    entries.push(entry);
+    byName.set(name, entry);
+  }
+
+  for (const entry of entries) {
+    if (entry.owner !== undefined) {
+      const target = byName.get(entry.owner);
+      if (!target || target.type !== "user") return null;
+    }
+  }
+
+  return { entries, admins: entries.filter((e) => e.type === "user" && e.admin).map((e) => e.name) };
+}
+
+function matchDirectoryCaller(entries: Identity[], identity: BootstrapIdentity, issuerUrl?: string | null): Identity | null {
+  const normIss = normalizeIssuer(issuerUrl);
+  const issMatches = (e: Identity) => !e.iss || !normIss || e.iss === normIss;
+  const users = entries.filter((e) => e.type === "user");
+  const bySub = users.find((e) => e.sub === identity.sub && issMatches(e));
+  if (bySub) return bySub;
+  const emails = new Set(identityEmails(identity));
+  return users.find((e) => !e.sub && e.email && emails.has(e.email) && issMatches(e)) ?? null;
+}
+
+const INVALID_DIRECTORY_ERROR = "The repository has an invalid GitFacet directory. Fix it in Git before using GitFacet.";
 
 export function inspectRepoBootstrap(input: {
-  hasUsersFile: boolean;
+  identitiesText?: string | null;
   usersText?: string | null;
-  hasRootPermissions: boolean;
-  rootPermissionsText?: string | null;
+  hasRootPermissions: boolean | null;
   identity: BootstrapIdentity;
   issuerUrl?: string | null;
   isEmptyRepo: boolean;
 }): RepoBootstrapInspection {
-  if (input.isEmptyRepo) return { status: "empty_repo", memberName: null, isAdmin: true, hasRootPermissions: input.hasRootPermissions };
-  if (!input.hasUsersFile || input.usersText == null) return { status: "needs_bootstrap", memberName: null, isAdmin: true, hasRootPermissions: input.hasRootPermissions };
-  const parsed = validDirectory(input.usersText);
-  if (!parsed) return { status: "invalid_directory", memberName: null, isAdmin: false, hasRootPermissions: input.hasRootPermissions, error: "The repository has an invalid .org/users.yaml. Fix it in Git before bootstrapping." };
-  const org: Org = { admins: parsed.admins, groups: {}, directory: parsed.entries };
-  const memberName = directoryName(org, input.identity.sub, identityEmails(input.identity));
-  if (memberName) return { status: "ready", memberName, isAdmin: parsed.admins.includes(memberName), hasRootPermissions: input.hasRootPermissions };
-  return { status: "needs_member", memberName: null, isAdmin: false, hasRootPermissions: input.hasRootPermissions };
+  if (input.isEmptyRepo) {
+    return { status: "empty_repo", memberName: null, isAdmin: true, hasRootPermissions: false, directoryPath: null };
+  }
+  const hasIdentities = input.identitiesText != null;
+  const hasUsers = input.usersText != null;
+  if (!hasIdentities && !hasUsers) {
+    return { status: "needs_bootstrap", memberName: null, isAdmin: true, hasRootPermissions: input.hasRootPermissions, directoryPath: null };
+  }
+  if (hasIdentities && hasUsers) {
+    return { status: "invalid_directory", memberName: null, isAdmin: false, hasRootPermissions: null, directoryPath: null, error: INVALID_DIRECTORY_ERROR };
+  }
+  const directoryPath = hasIdentities ? IDENTITIES_PATH : USERS_PATH;
+  const parsed = validDirectory((hasIdentities ? input.identitiesText : input.usersText)!, hasIdentities ? "identities" : "users");
+  if (!parsed) {
+    return { status: "invalid_directory", memberName: null, isAdmin: false, hasRootPermissions: null, directoryPath: null, error: INVALID_DIRECTORY_ERROR };
+  }
+  const matched = matchDirectoryCaller(parsed.entries, input.identity, input.issuerUrl);
+  if (matched) {
+    return { status: "ready", memberName: matched.name, isAdmin: matched.admin, hasRootPermissions: null, directoryPath };
+  }
+  return { status: "needs_member", memberName: null, isAdmin: false, hasRootPermissions: null, directoryPath: null };
 }
 
 export type BootstrapFile = { path: string; text: string };
 
 export class BootstrapError extends Error {
-  code: "username_taken" | "issuer_missing";
+  code: "forbidden" | "issuer_missing";
   constructor(code: BootstrapError["code"], message: string) {
     super(message);
     this.name = "BootstrapError";
@@ -121,22 +254,20 @@ export class BootstrapError extends Error {
   }
 }
 
-function identityEntry(doc: Document, identity: BootstrapIdentity, issuerUrl: string, username: string, admin: boolean) {
-  const value: Record<string, unknown> = { admin, iss: issuerUrl.replace(/\/+$/, ""), sub: identity.sub };
-  const email = identity.email ?? identity.emails?.[0] ?? identity.verifiedEmails?.[0];
-  if (email) value.email = email;
-  return doc.createNode(value);
-}
+const FORBIDDEN_EXISTING_DIRECTORY = "This repository already has a GitFacet directory. Only a repository super-admin can add members; workspace roles never widen repository rights.";
 
-function renderUsers(existing: string | null | undefined, identity: BootstrapIdentity, issuerUrl: string, username: string): string {
-  const doc = parseDocument(existing?.trim() ? existing : "version: 2\nusers: {}\n");
-  if (!isMap(doc.contents)) doc.contents = doc.createNode({ version: 2, users: {} }) as unknown as typeof doc.contents;
+function renderIdentities(identity: BootstrapIdentity, issuerUrl: string, username: string, admin = true): string {
+  const doc = parseDocument(`version: ${IDENTITIES_VERSION}\nidentities: {}\n`);
   const root = doc.contents as YAMLMap;
-  root.set("version", 2);
-  const rawUsers: unknown = root.get("users", true);
-  const users: YAMLMap = isMap(rawUsers) ? rawUsers : (doc.createNode({}) as YAMLMap);
-  if (!isMap(rawUsers)) root.set("users", users);
-  users.set(username, identityEntry(doc, identity, issuerUrl, username, true));
+  root.set("version", IDENTITIES_VERSION);
+  const value: Record<string, unknown> = {};
+  if (admin) value.admin = true;
+  const normIss = normalizeIssuer(issuerUrl);
+  if (normIss) value.iss = normIss;
+  value.sub = identity.sub;
+  const email = (identity.email ?? identity.emails?.[0] ?? identity.verifiedEmails?.[0])?.trim().toLowerCase();
+  if (email) value.email = email;
+  root.set("identities", doc.createNode({ [username]: value }));
   return doc.toString({ lineWidth: 0 });
 }
 
@@ -148,19 +279,18 @@ function renderPermissions(): string {
   return doc.toString({ lineWidth: 0 });
 }
 
-function selfValidateUsers(text: string, identity: BootstrapIdentity, username: string): void {
-  if (!validDirectory(text)) throw new Error("Generated directory failed validation");
-  const entries = parseDirectory(text);
-  const admins = parseAdmins(text);
-  const org: Org = { admins, groups: {}, directory: entries };
-  if (directoryName(org, identity.sub, identityEmails(identity)) !== username || !admins.includes(username)) throw new Error("Generated directory failed validation");
+function selfValidateDirectory(text: string, identity: BootstrapIdentity, issuerUrl: string, username: string): void {
+  const parsed = validDirectory(text, "identities");
+  if (!parsed) throw new Error("Generated directory failed validation");
+  const matched = matchDirectoryCaller(parsed.entries, identity, issuerUrl);
+  if (!matched || matched.name !== username || !parsed.admins.includes(username)) {
+    throw new Error("Generated directory failed validation");
+  }
 }
 
 export function planBootstrapFiles(input: {
   status?: BootstrapStatus;
-  usersText?: string | null;
   hasPermissions?: boolean;
-  permissionsText?: string | null;
   identity: BootstrapIdentity;
   issuerUrl: string;
   username: string;
@@ -168,31 +298,142 @@ export function planBootstrapFiles(input: {
 }): BootstrapFile[] {
   if (!input.issuerUrl.trim()) throw new BootstrapError("issuer_missing", "OIDC issuer is not configured.");
   const status = input.status ?? (input.isEmptyRepo ? "empty_repo" : "needs_bootstrap");
+  if (status === "needs_member") throw new BootstrapError("forbidden", FORBIDDEN_EXISTING_DIRECTORY);
+  if (status === "invalid_directory" || status === "ready") throw new Error("Repository does not need bootstrap");
   const nameError = validateDirectoryUsername(input.username);
   if (nameError) throw new Error(nameError);
-  if (status === "invalid_directory" || status === "ready") throw new Error("Repository does not need bootstrap");
-  if (status === "needs_member") {
-    const existing = new Set((input.usersText ? parseDirectory(input.usersText) : []).map((e) => e.name.toLowerCase()));
-    if (existing.has(input.username.toLowerCase())) throw new BootstrapError("username_taken", `The directory username "${input.username}" is already in use.`);
-    const users = renderUsers(input.usersText, input.identity, input.issuerUrl, input.username);
-    selfValidateUsers(users, input.identity, input.username);
-    return [{ path: ".org/users.yaml", text: users }];
-  }
-  const users = renderUsers(null, input.identity, input.issuerUrl, input.username);
-  const files: BootstrapFile[] = [{ path: ".org/users.yaml", text: users }];
+
+  const identities = renderIdentities(input.identity, input.issuerUrl, input.username, true);
+  selfValidateDirectory(identities, input.identity, input.issuerUrl, input.username);
+
+  const files: BootstrapFile[] = [{ path: IDENTITIES_PATH, text: identities }];
   if (!input.hasPermissions) files.push({ path: ".permissions", text: renderPermissions() });
   if (status === "empty_repo" || input.isEmptyRepo) files.push({ path: "README.md", text: "# Memory repository\n\nThis repository is ready for your team memory.\n" });
-  selfValidateUsers(users, input.identity, input.username);
   return files;
 }
 
 export type BootstrapExecutionInspection = RepoBootstrapInspection & {
   sha: string | null;
   username: string;
+  canDirectCommit: boolean;
   proposedFiles: BootstrapFile[];
   commitMessage: string;
   agentPrompt: string;
 };
+
+export function buildBootstrapAgentPrompt(input: {
+  mode: "bootstrap" | "needs_member" | "invalid_directory";
+  owner: string;
+  name: string;
+  branch: string;
+  gatewayCloneUrl: string;
+  identity: BootstrapIdentity;
+  issuerUrl: string;
+  username: string;
+  identitiesYaml?: string | null;
+  permissionsYaml?: string | null;
+}): string {
+  const email = (input.identity.email ?? input.identity.emails?.[0] ?? input.identity.verifiedEmails?.[0])?.trim() || "(none)";
+  const normIss = normalizeIssuer(input.issuerUrl) ?? input.issuerUrl.trim();
+  const yamlSnippet = input.mode === "bootstrap"
+    ? (input.identitiesYaml ?? renderIdentities(input.identity, input.issuerUrl, input.username, true))
+    : renderIdentities(input.identity, input.issuerUrl, input.username, false);
+
+  let directoryInstruction: string;
+  if (input.mode === "bootstrap") {
+    directoryInstruction = `Create ${IDENTITIES_PATH} with this exact content:`;
+  } else if (input.mode === "needs_member") {
+    directoryInstruction = `This repository already has a GitFacet directory. Ask a repository super-admin to add your entry to ${IDENTITIES_PATH} (or open a pull request for them to review; if the repository still uses legacy ${USERS_PATH}, migrate it to ${IDENTITIES_PATH} version ${IDENTITIES_VERSION} and remove ${USERS_PATH}):`;
+  } else {
+    directoryInstruction = `The existing directory has YAML, version/schema, or conflicting-file errors. Repair ${IDENTITIES_PATH} to version: ${IDENTITIES_VERSION} (removing ${USERS_PATH} if both exist), preserve every valid existing identity and admin entry, and ensure this signed-in identity entry is present:`;
+  }
+
+  return [
+    input.mode === "needs_member" ? "Request or add your GitFacet identity in this repository." : "Initialize GitFacet access in this repository.",
+    `Repository: ${input.owner}/${input.name}`,
+    `Branch: ${input.branch}`,
+    `Gateway clone URL: ${input.gatewayCloneUrl}`,
+    "",
+    "The signed-in identity is exact and must be preserved:",
+    `iss: ${normIss}`,
+    `sub: ${input.identity.sub}`,
+    `email: ${email}`,
+    `username: ${input.username}`,
+    "",
+    directoryInstruction,
+    "```yaml",
+    yamlSnippet.trimEnd(),
+    "```",
+    ...(input.mode === "bootstrap" && input.permissionsYaml
+      ? ["", "Create .permissions only when it is missing with this exact content:", "```yaml", input.permissionsYaml.trimEnd(), "```"]
+      : []),
+    "",
+    "Preserve every existing identity and admin entry. Do not overwrite unrelated files. If you lack write rights or the branch is protected, use a pull request.",
+    "Verify with `gfct auth login`, then `git clone` the gateway URL and confirm your account can access the repository.",
+  ].join("\n");
+}
+
+export function buildBootstrapInspection(input: {
+  owner: string;
+  name: string;
+  branch: string;
+  gatewayCloneUrl: string;
+  sha: string | null;
+  identitiesText?: string | null;
+  usersText?: string | null;
+  hasRootPermissions: boolean | null;
+  identity: BootstrapIdentity;
+  issuerUrl: string;
+  username?: string;
+}): BootstrapExecutionInspection {
+  if (!input.issuerUrl.trim()) throw new BootstrapError("issuer_missing", "OIDC issuer is not configured.");
+  const memberName = input.username ?? deriveDirectoryUsername(input.identity.email ?? input.identity.emails?.[0] ?? input.identity.verifiedEmails?.[0]);
+  const result = inspectRepoBootstrap({
+    identitiesText: input.identitiesText,
+    usersText: input.usersText,
+    hasRootPermissions: input.hasRootPermissions,
+    identity: input.identity,
+    issuerUrl: input.issuerUrl,
+    isEmptyRepo: !input.sha,
+  });
+  const canDirectCommit = result.status === "empty_repo" || result.status === "needs_bootstrap";
+  const proposedFiles = canDirectCommit
+    ? planBootstrapFiles({
+        status: result.status,
+        hasPermissions: input.hasRootPermissions === true,
+        identity: input.identity,
+        issuerUrl: input.issuerUrl,
+        username: memberName,
+        isEmptyRepo: !input.sha,
+      })
+    : [];
+  const identitiesYaml = canDirectCommit ? proposedFiles.find((f) => f.path === IDENTITIES_PATH)?.text ?? null : null;
+  const permissionsYaml = canDirectCommit ? proposedFiles.find((f) => f.path === ".permissions")?.text ?? null : null;
+  const promptMode = result.status === "needs_member" ? "needs_member" : result.status === "invalid_directory" ? "invalid_directory" : "bootstrap";
+  const agentPrompt = result.status === "ready"
+    ? ""
+    : buildBootstrapAgentPrompt({
+        mode: promptMode,
+        owner: input.owner,
+        name: input.name,
+        branch: input.branch,
+        gatewayCloneUrl: input.gatewayCloneUrl,
+        identity: input.identity,
+        issuerUrl: input.issuerUrl,
+        username: memberName,
+        identitiesYaml,
+        permissionsYaml,
+      });
+  return {
+    ...result,
+    sha: input.sha,
+    username: result.memberName ?? memberName,
+    canDirectCommit,
+    proposedFiles,
+    commitMessage: canDirectCommit ? `chore(onboarding): initialize GitFacet access for ${memberName}` : "",
+    agentPrompt,
+  };
+}
 
 export type ExecuteRepoBootstrapRequest = {
   username?: string;
@@ -230,13 +471,21 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
     try {
       inspection = await deps.inspect(req.username);
     } catch (error) {
-      if (error instanceof BootstrapError) return error.code === "username_taken" ? { ok: false, status: 409, error: error.code, message: error.message } : { ok: false, status: 503, error: "unavailable", message: error.message };
+      if (error instanceof BootstrapError) {
+        return error.code === "forbidden"
+          ? { ok: false, status: 403, error: error.code, message: error.message }
+          : { ok: false, status: 503, error: "unavailable", message: error.message };
+      }
       const status = deps.statusOf?.(error) ?? null;
       if (status === null) throw error;
       return bootstrapFailure(status === 0 ? "unavailable" : status === 422 ? "protected" : classifyPushFailure(status, String((error as Error).message ?? "")));
     }
     if (inspection.status === "ready") return { ok: false, status: 409, error: "already_configured", message: "This repository is already configured for your account." };
-    if (inspection.status === "invalid_directory") return { ok: false, status: 422, error: "invalid_directory", message: inspection.error ?? "Fix .org/users.yaml in Git before bootstrapping." };
+    if (inspection.status === "needs_member") return { ok: false, status: 403, error: "forbidden", message: FORBIDDEN_EXISTING_DIRECTORY };
+    if (inspection.status === "invalid_directory") return { ok: false, status: 422, error: "invalid_directory", message: inspection.error ?? `Fix ${IDENTITIES_PATH} in Git before bootstrapping.` };
+    if (!inspection.canDirectCommit || inspection.proposedFiles.length === 0) {
+      return { ok: false, status: 403, error: "forbidden", message: FORBIDDEN_EXISTING_DIRECTORY };
+    }
     const author = req.authorEmail ? { name: inspection.username, email: req.authorEmail } : undefined;
     try {
       const commit = inspection.sha
@@ -253,52 +502,9 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
       const status = deps.statusOf?.(error) ?? null;
       if (status === null) throw error;
       const now = await deps.tryHeadSha().catch(() => null);
-      if (inspection.sha && now && now !== inspection.sha) continue;
+      if (now && now !== inspection.sha) continue;
       return bootstrapFailure(status === 0 ? "unavailable" : status === 422 ? "protected" : classifyPushFailure(status, String((error as Error).message ?? "")));
     }
   }
   return bootstrapFailure("moved");
 }
-
-export function buildBootstrapAgentPrompt(input: {
-  owner: string;
-  name: string;
-  branch: string;
-  gatewayCloneUrl: string;
-  identity: BootstrapIdentity;
-  issuerUrl: string;
-  username: string;
-  usersYaml: string;
-  permissionsYaml?: string | null;
-  invalidDirectory?: boolean;
-}): string {
-  const email = input.identity.email ?? input.identity.emails?.[0] ?? input.identity.verifiedEmails?.[0] ?? "(none)";
-  const usersYaml = input.invalidDirectory
-    ? renderUsers(null, input.identity, input.issuerUrl, input.username)
-    : input.usersYaml;
-  const usersInstruction = input.invalidDirectory
-    ? "The existing .org/users.yaml has YAML or version/schema errors. Repair it to version: 2, keep any valid existing users and admins, and ensure this signed-in admin entry is present:"
-    : "Create or update .org/users.yaml with this exact content:";
-  return [
-    "Initialize GitFacet access in this repository.",
-    `Repository: ${input.owner}/${input.name}`,
-    `Branch: ${input.branch}`,
-    `Gateway clone URL: ${input.gatewayCloneUrl}`,
-    "",
-    "The signed-in workspace admin identity is exact and must be preserved:",
-    `iss: ${input.issuerUrl}`,
-    `sub: ${input.identity.sub}`,
-    `email: ${email}`,
-    `username: ${input.username}`,
-    "",
-    usersInstruction,
-    "```yaml",
-    usersYaml.trimEnd(),
-    "```",
-    ...(input.permissionsYaml ? ["", "Create .permissions only when it is missing with this exact content:", "```yaml", input.permissionsYaml.trimEnd(), "```"] : []),
-    "",
-    "Preserve every existing user and admin entry. Do not overwrite unrelated files. If the branch is protected, use a pull request.",
-    "Verify with `gfct auth login`, then `git clone` the gateway URL and confirm the signed-in admin can access the repository.",
-  ].join("\n");
-}
-
