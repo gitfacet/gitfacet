@@ -544,6 +544,17 @@ scope_step = [s for s in package["steps"] if s.get("id") == "scope"]
 assert scope_step, "cd-dist:package scope step"
 (out / "cd-dist-scope.sh").write_text(str(scope_step[0]["run"]), encoding="utf-8")
 
+cd_saas_jobs = workflows["cd-saas.yml"]["jobs"]
+assert "gate" in cd_saas_jobs, "cd-saas.yml: missing gate job"
+saas_gate_step = [s for s in cd_saas_jobs["gate"]["steps"] if s.get("id") == "gate"]
+assert saas_gate_step, "cd-saas.yml:gate gate step"
+saas_gate_run = str(saas_gate_step[0]["run"])
+assert "per_page=100&page=" in saas_gate_run, "cd-saas.yml:gate must paginate workflow runs"
+assert "needs.gate.outputs.changed == 'true'" in " ".join(str(cd_saas_jobs["build"].get("if") or "").split())
+assert "needs.gate.outputs.changed == 'true'" in " ".join(str(cd_saas_jobs["deploy-staging"].get("if") or "").split())
+assert "needs.smoke-staging.result == 'success'" in " ".join(str(cd_saas_jobs["deploy-production"].get("if") or "").split())
+(out / "cd-saas-gate.sh").write_text(saas_gate_run, encoding="utf-8")
+
 print("Workflow invariants OK:", sorted(workflows.keys()))
 PY
 
@@ -608,6 +619,97 @@ expect "cd-dist: tests/phase0 change" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_AR
 # Finding 4: a re-run on a commit older than the release is refused.
 expect "cd-dist: re-run of an older commit" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$c0")" exit=1
 : "$rel"
+
+echo "=== 2b2. SaaS gate scope (extracted script, stubbed gh) ==="
+mkdir -p "$WF_SCRIPTS/saas-bin"
+cat >"$WF_SCRIPTS/saas-bin/gh" <<'SAAS_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "${STUB_FAIL:-0}" = 1 ] && { echo "stub gh: API error" >&2; exit 1; }
+url="${2:-}"
+case "$url" in
+  *"&page=1")
+    printf '%s\n' "${STUB_RUNS_PAGE1:?}"
+    ;;
+  *"&page=2")
+    default_runs='{"workflow_runs":[]}'
+    printf '%s\n' "${STUB_RUNS_PAGE2:-$default_runs}"
+    ;;
+  *"&page="*)
+    printf '{"workflow_runs":[]}\n'
+    ;;
+  *actions/runs/101/jobs*)
+    printf '%s\n' "${STUB_JOBS_101:?}"
+    ;;
+  *actions/runs/102/jobs*)
+    printf '%s\n' "${STUB_JOBS_102:?}"
+    ;;
+  *actions/runs/201/jobs*)
+    printf '%s\n' "${STUB_JOBS_201:?}"
+    ;;
+  *compare/*)
+    [ "${STUB_FAIL_COMPARE:-0}" = 1 ] && { echo "stub gh: compare error" >&2; exit 1; }
+    printf '%s\n' "${STUB_COMPARE:?}"
+    ;;
+  *)
+    echo "stub gh: unexpected call $*" >&2
+    exit 1
+    ;;
+esac
+SAAS_STUB
+chmod +x "$WF_SCRIPTS/saas-bin/gh"
+
+saas_dep="1111111111111111111111111111111111111111"
+saas_head="2222222222222222222222222222222222222222"
+saas_skip_sha="3333333333333333333333333333333333333333"
+saas_runs_one='{"workflow_runs":[{"id":101,"head_sha":"'"$saas_dep"'","created_at":"2026-12-13T10:00:00Z"}]}'
+saas_jobs_prod_ok='{"jobs":[{"name":"deploy-production","conclusion":"success"}]}'
+saas_jobs_staging_ok='{"jobs":[{"name":"deploy-staging","conclusion":"success"},{"name":"deploy-production","conclusion":"skipped"}]}'
+saas_jobs_skipped='{"jobs":[{"name":"deploy-staging","conclusion":"skipped"},{"name":"deploy-production","conclusion":"skipped"}]}'
+
+saas_gate() {
+  local o
+  o=$(env PATH="$WF_SCRIPTS/saas-bin:$PATH" ENABLED=true EVENT_NAME=workflow_run \
+    SHA="${SAAS_TEST_SHA:-$saas_head}" GH_TOKEN=x REPO=o/r \
+    PROD_INFRA_ENABLED="${SAAS_TEST_PROD:-true}" GITHUB_OUTPUT=/dev/stdout \
+    bash "$WF_SCRIPTS/cd-saas-gate.sh" 2>&1)
+  printf '%s\n' "$o" | grep -E '^changed=' | tail -n 1
+}
+
+cmp_docs='{"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"openspec/specs/x.md"},{"filename":"dist/release/DIST_MANIFEST.txt"},{"filename":".agents/skills/s/SKILL.md"}]}'
+expect "cd-saas: docs/openspec/dist-release only" \
+  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+
+cmp_runtime='{"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"web/app/page.tsx"}]}'
+expect "cd-saas: runtime path changed" \
+  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_runtime" saas_gate)" changed=true
+
+cmp_unknown='{"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"new-service/main.rs"}]}'
+expect "cd-saas: unknown path fails closed" \
+  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_unknown" saas_gate)" changed=true
+
+cmp_rename='{"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"docs/moved.md","previous_filename":"server/src/main.rs"}]}'
+expect "cd-saas: rename from runtime fails closed" \
+  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_rename" saas_gate)" changed=true
+
+runs_p1='{"workflow_runs":[{"id":101,"head_sha":"'"$saas_skip_sha"'","created_at":"2026-12-13T12:00:00Z"},{"id":102,"head_sha":"'"$saas_skip_sha"'","created_at":"2026-12-13T11:00:00Z"}]}'
+runs_p2='{"workflow_runs":[{"id":201,"head_sha":"'"$saas_dep"'","created_at":"2026-12-13T09:00:00Z"}]}'
+expect "cd-saas: docs streak finds deployed SHA on page 2" \
+  "$(STUB_RUNS_PAGE1="$runs_p1" STUB_RUNS_PAGE2="$runs_p2" STUB_JOBS_101="$saas_jobs_skipped" STUB_JOBS_102="$saas_jobs_skipped" STUB_JOBS_201="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+
+cmp_300=$(python3 -c 'import json; print(json.dumps({"status":"ahead","behind_by":0,"commits":[{}],"files":[{"filename":"docs/a.md"}]*300}))')
+expect "cd-saas: truncated compare fails closed" \
+  "$(STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" STUB_COMPARE="$cmp_300" saas_gate)" changed=true
+
+expect "cd-saas: api error fails closed" \
+  "$(STUB_FAIL=1 saas_gate)" changed=true
+
+expect "cd-saas: head equals deployed SHA" \
+  "$(SAAS_TEST_SHA="$saas_dep" STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_prod_ok" saas_gate)" changed=false
+
+expect "cd-saas: staging-only required job skips docs" \
+  "$(SAAS_TEST_PROD=false STUB_RUNS_PAGE1="$saas_runs_one" STUB_JOBS_101="$saas_jobs_staging_ok" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+
 rm -rf "$WF_SCRIPTS"
 trap - EXIT
 

@@ -107,12 +107,16 @@ The recorded Plan for PR #90 `df21c376` was 4 HIT and 13 MISS, selecting `build-
 The run built the gateway and staging web image for 518 s, deployed staging for 189 s, and passed
 smoke tests. `infra/scripts/assert-main-head.sh` then found that `main` had advanced from
 `00fdc03d` to `1d4308f0` with non-release changes. The production job failed before its production
-image build or apply. The corrected gate selects the latest successful `cd-saas` run on `main`,
-uses `deploy-production` when `PROD_INFRA_ENABLED` is true and `deploy-staging` otherwise, then
-compares that deployed SHA with the triggering SHA. It checks status, ancestry, commit count, file
-count, both current and previous names for renames, and ignores `dist/release/*`. A missing or
-ambiguous API result stays fail-closed. This preserves a pending code deployment when a docs-only
-merge follows a failed production attempt.
+image build or apply. The corrected gate paginates successful `cd-saas` runs on `main`
+(`per_page=100`, up to 5 pages / 500 runs) to find the latest SHA whose `deploy-production` (when
+`PROD_INFRA_ENABLED` is true) or `deploy-staging` succeeded, so long streaks of skipped docs merges
+cannot push the last real deployment out of the lookup window. It then compares that deployed SHA
+with the triggering SHA, checking status, ancestry, commit count, file count, and both current and
+previous names for renames against an explicit non-runtime skip list (`docs/*`, `openspec/*`,
+`dist/release/*`, root markdown/license docs, and agent config dirs): any path outside that skip
+list, or any missing/ambiguous API result, fails closed (`changed=true`). This preserves a pending
+code deployment when a docs-only merge follows a failed production attempt and prevents future
+runtime inputs from silently skipping deployment.
 
 ### `cd-public-pr` run `49165969794`
 

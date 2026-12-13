@@ -139,20 +139,26 @@ jobs:
             else
               required_job=deploy-staging
             fi
-            runs_json=$(gh api "repos/$REPO/actions/workflows/cd-saas.yml/runs?branch=main&event=workflow_run&status=success&per_page=10") || \
-              fail_closed "Could not inspect successful cd-saas runs"
             base_sha=""
-            while IFS=$'\t' read -r run_id run_sha; do
-              [[ -n "$run_id" && -n "$run_sha" ]] || continue
-              jobs_json=$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100") || \
-                fail_closed "Could not inspect jobs for successful cd-saas run $run_id"
-              if jq -e --arg job "$required_job" \
-                '[.jobs[] | select(.name == $job and .conclusion == "success")] | length > 0' \
-                <<<"$jobs_json" >/dev/null; then
-                base_sha=$run_sha
-                break
-              fi
-            done < <(jq -r '.workflow_runs | sort_by(.created_at) | reverse | .[] | [.id, .head_sha] | @tsv' <<<"$runs_json")
+            for page in 1 2 3 4 5; do
+              runs_json=$(gh api "repos/$REPO/actions/workflows/cd-saas.yml/runs?branch=main&event=workflow_run&status=success&per_page=100&page=$page") || \
+                fail_closed "Could not inspect successful cd-saas runs (page $page)"
+              page_count=$(jq -r '(.workflow_runs // []) | length' <<<"$runs_json")
+              [[ "$page_count" =~ ^[0-9]+$ ]] || fail_closed "Malformed runs count on page $page"
+              [[ "$page_count" -eq 0 ]] && break
+              while IFS=$'\t' read -r run_id run_sha; do
+                [[ -n "$run_id" && -n "$run_sha" ]] || continue
+                jobs_json=$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100") || \
+                  fail_closed "Could not inspect jobs for successful cd-saas run $run_id"
+                if jq -e --arg job "$required_job" \
+                  '[.jobs[] | select(.name == $job and .conclusion == "success")] | length > 0' \
+                  <<<"$jobs_json" >/dev/null; then
+                  base_sha=$run_sha
+                  break
+                fi
+              done < <(jq -r '.workflow_runs | sort_by(.created_at) | reverse | .[] | [.id, .head_sha] | @tsv' <<<"$runs_json")
+              [[ -n "$base_sha" ]] && break
+            done
             [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || \
               fail_closed "No successful $required_job deployment SHA was found"
             if [[ "$base_sha" == "$SHA" ]]; then
@@ -175,9 +181,11 @@ jobs:
               changed=false
               while IFS= read -r file; do
                 [[ -n "$file" ]] || continue
-                [[ "$file" == dist/release/* ]] && continue
                 case "$file" in
-                  server/*|cli/*|web/*|dist/*|infra/*|tests/e2e/*|tests/idp/*|package.json|package-lock.json|deny.toml|.github/workflows/cd-saas.yml)
+                  docs/*|openspec/*|dist/release/*|README.md|CLAUDE.md|LICENSE|SECURITY.md|CONTRIBUTING.md|CHANGELOG.md|.agents/*|.claude/*)
+                    continue
+                    ;;
+                  *)
                     changed=true
                     break
                     ;;
