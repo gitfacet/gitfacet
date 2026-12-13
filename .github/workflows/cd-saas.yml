@@ -548,12 +548,13 @@ jobs:
           [[ "$code" == 200 ]] || { echo "::error::$WEB_URL/sign-in: HTTP $code"; exit 1; }
       - name: Gateway smoke check (/healthz, /ready, issuer in metadata, anonymous git refused)
         run: bash tests/e2e/smoke-deployed.sh "$GATEWAY_URL" "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" "$GFCT_CLIENT_ID"
-      # Record the deployed CI commit after staging smoke succeeds so gate can compare O(1) without
-      # confusing workflow_run.head_sha with needs.gate.outputs.sha. Non-fatal on artifact outages so
-      # a transient GitHub API hiccup never marks smoke-staging failed and triggers rollback-staging.
+      # Record the deployed CI commit once staging can no longer roll back: only in smoke-staging
+      # when two-tenant E2E is disabled (e2e-staging is skipped); when STAGING_E2E_ENABLED is true,
+      # e2e-staging writes this marker after E2E succeeds. Non-fatal on artifact outages so a
+      # transient GitHub API hiccup never marks smoke-staging failed and triggers rollback-staging.
       - name: Record deployed SaaS staging commit
         id: marker
-        if: github.event_name == 'workflow_run'
+        if: success() && github.event_name == 'workflow_run' && vars.STAGING_E2E_ENABLED != 'true'
         continue-on-error: true
         env:
           SHA: ${{ needs.gate.outputs.sha }}
@@ -563,7 +564,7 @@ jobs:
           printf 'source_commit=%s\n' "$SHA" > "$RUNNER_TEMP/deployed-saas.txt"
           echo "recorded=true" >> "$GITHUB_OUTPUT"
       - name: Upload deployed SaaS staging marker
-        if: github.event_name == 'workflow_run' && steps.marker.outputs.recorded == 'true'
+        if: success() && github.event_name == 'workflow_run' && vars.STAGING_E2E_ENABLED != 'true' && steps.marker.outputs.recorded == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -598,6 +599,29 @@ jobs:
       - name: Reset test repositories
         if: always()
         run: bash tests/e2e/run-saas-tenants.sh --reset-only
+      # Record the deployed CI commit once two-tenant E2E and repository reset succeed, when
+      # rollback-staging can no longer run. Non-fatal on artifact outages so a transient GitHub API
+      # hiccup never marks e2e-staging failed and triggers rollback-staging.
+      - name: Record deployed SaaS staging commit
+        id: marker
+        if: success() && github.event_name == 'workflow_run'
+        continue-on-error: true
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::warning::Unexpected deployed SHA: $SHA"; exit 1; }
+          printf 'source_commit=%s\n' "$SHA" > "$RUNNER_TEMP/deployed-saas.txt"
+          echo "recorded=true" >> "$GITHUB_OUTPUT"
+      - name: Upload deployed SaaS staging marker
+        if: success() && github.event_name == 'workflow_run' && steps.marker.outputs.recorded == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deployed-saas-staging
+          path: ${{ runner.temp }}/deployed-saas.txt
+          retention-days: 90
+          if-no-files-found: error
 
   # Re-applies the previous digests when staging was changed and then failed. Not when
   # deploy-staging stopped before the Railway apply (for example while waiting for the issuer):
@@ -927,7 +951,7 @@ jobs:
       # outages so a transient GitHub API hiccup never triggers rollback-production.
       - name: Record deployed SaaS production commit
         id: marker
-        if: github.event_name == 'workflow_run'
+        if: success() && github.event_name == 'workflow_run'
         continue-on-error: true
         env:
           SHA: ${{ needs.gate.outputs.sha }}
@@ -937,7 +961,7 @@ jobs:
           printf 'source_commit=%s\n' "$SHA" > "$RUNNER_TEMP/deployed-saas.txt"
           echo "recorded=true" >> "$GITHUB_OUTPUT"
       - name: Upload deployed SaaS production marker
-        if: github.event_name == 'workflow_run' && steps.marker.outputs.recorded == 'true'
+        if: success() && github.event_name == 'workflow_run' && steps.marker.outputs.recorded == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

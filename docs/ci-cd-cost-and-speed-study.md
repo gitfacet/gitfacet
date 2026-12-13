@@ -119,10 +119,11 @@ The run built the gateway and staging web image for 518 s, deployed staging for 
 smoke tests. `infra/scripts/assert-main-head.sh` then found that `main` had advanced from
 `00fdc03d` to `1d4308f0` with non-release changes. The production job failed before its production
 image build or apply. To prevent `workflow_run` from confusing a newer `main` head (`run.head_sha`)
-with the triggering `ci` commit actually deployed (`needs.gate.outputs.sha`), `smoke-staging`
-uploads `deployed-saas-staging` and `verify-production` uploads `deployed-saas-production` (exact
-`source_commit=<sha>`, marked `continue-on-error: true` so transient Artifacts API hiccups never
-trigger rollback). The corrected `gate` performs an O(1) lookup via `actions/artifacts?name=...`
+with the triggering `ci` commit actually deployed (`needs.gate.outputs.sha`), `e2e-staging`
+uploads `deployed-saas-staging` when `STAGING_E2E_ENABLED == 'true'` (or `smoke-staging` does
+when `STAGING_E2E_ENABLED != 'true'`, so the marker is written only once staging can no longer
+roll back) and `verify-production` uploads `deployed-saas-production` (exact `source_commit=<sha>`,
+marked `continue-on-error: true` so transient Artifacts API hiccups never trigger rollback). The corrected `gate` performs an O(1) lookup via `actions/artifacts?name=...`
 and verifies the producing run via `actions/runs/<id>` (`.path == ".github/workflows/cd-saas.yml"`,
 `event == "workflow_run"`, `head_branch == "main"`, `conclusion == "success"`, same repository)
 with zero N+1 `/jobs` scans, so long streaks of skipped docs merges cannot time out the gate or

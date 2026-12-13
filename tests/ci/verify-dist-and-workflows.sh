@@ -556,7 +556,11 @@ assert "actions/artifacts?name=" in saas_gate_run, "cd-saas.yml:gate must query 
 assert "deployed-saas-production" in saas_gate_run and "deployed-saas-staging" in saas_gate_run, "cd-saas.yml:gate must check staging and production markers"
 assert '.path == ".github/workflows/cd-saas.yml"' in saas_gate_run, "cd-saas.yml:gate must verify cd-saas workflow provenance"
 assert "/jobs" not in saas_gate_run, "cd-saas.yml:gate must avoid N+1 /jobs scans"
-for job_id, marker_name in (("smoke-staging", "deployed-saas-staging"), ("verify-production", "deployed-saas-production")):
+for job_id, marker_name, require_no_e2e in (
+    ("smoke-staging", "deployed-saas-staging", True),
+    ("e2e-staging", "deployed-saas-staging", False),
+    ("verify-production", "deployed-saas-production", False),
+):
     job = cd_saas_jobs[job_id]
     needs = job.get("needs") if isinstance(job.get("needs"), list) else [job.get("needs")]
     assert "gate" in needs, f"cd-saas.yml:{job_id}: must need gate to access needs.gate.outputs.sha"
@@ -564,13 +568,19 @@ for job_id, marker_name in (("smoke-staging", "deployed-saas-staging"), ("verify
     m_idx = [i for i, s in enumerate(steps) if s.get("id") == "marker"]
     u_idx = [i for i, s in enumerate(steps) if str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == marker_name]
     assert m_idx and u_idx and m_idx[0] < u_idx[0], f"cd-saas.yml:{job_id}: missing marker record/upload steps"
+    if job_id == "e2e-staging":
+        reset_idx = [i for i, s in enumerate(steps) if s.get("name") == "Reset test repositories"]
+        assert reset_idx and reset_idx[0] < m_idx[0], "cd-saas.yml:e2e-staging: marker must run after Reset test repositories"
     m_step, u_step = steps[m_idx[0]], steps[u_idx[0]]
     assert m_step.get("continue-on-error") is True, f"cd-saas.yml:{job_id}: marker record must not trigger rollback on failure"
-    assert m_step.get("if") == "github.event_name == 'workflow_run'"
+    m_if = " ".join(str(m_step.get("if") or "").split())
+    assert "success()" in m_if and "github.event_name == 'workflow_run'" in m_if
     assert (m_step.get("env") or {}).get("SHA") == "${{ needs.gate.outputs.sha }}"
     assert u_step.get("continue-on-error") is True, f"cd-saas.yml:{job_id}: marker upload must not trigger rollback on failure"
     u_if = " ".join(str(u_step.get("if") or "").split())
-    assert "github.event_name == 'workflow_run'" in u_if and "steps.marker.outputs.recorded == 'true'" in u_if
+    assert "success()" in u_if and "github.event_name == 'workflow_run'" in u_if and "steps.marker.outputs.recorded == 'true'" in u_if
+    if require_no_e2e:
+        assert "vars.STAGING_E2E_ENABLED != 'true'" in m_if and "vars.STAGING_E2E_ENABLED != 'true'" in u_if
     assert (u_step.get("with") or {}).get("if-no-files-found") == "error"
 assert "needs.gate.outputs.changed == 'true'" in " ".join(str(cd_saas_jobs["build"].get("if") or "").split())
 assert "needs.gate.outputs.changed == 'true'" in " ".join(str(cd_saas_jobs["deploy-staging"].get("if") or "").split())
