@@ -27,7 +27,7 @@ The gateway SHALL keep, per served repository, a bare reference repository in it
 - **THEN** the reference repository and the served head follow the upstream head, and the log carries an alert line without paths
 
 ### Requirement: Served head advances only with its rules
-The served head SHALL switch from X to a new head X' only once X' is in the reference repository and its rules, rights history and paths are loaded; the switch MUST be atomic. A rules load SHALL happen only if a permission file (`format-permissions`: any `.permissions` file and any file under `.org/`) changed between X and X'. An action whose head check announced X' MUST wait for the switch and be served at X', never at X.
+The served head SHALL switch from X to a new head X' only once X' is in the reference repository and its rules, rights history and paths are loaded; the switch MUST be atomic. A rules load SHALL happen only if a permission file (any `.permissions` file and any file under `.org/`, deliberately wider than the subset validated by `format-permissions`) changed between X and X'. An action whose head check announced X' MUST wait for the switch and be served at X', never at X.
 
 #### Scenario: reads during the load of a new head
 - **GIVEN** the rules of a new head X' are being loaded
@@ -58,7 +58,7 @@ A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the he
 #### Scenario: right removed between the advertisement and the transfer
 - **GIVEN** julien's `git fetch` received the advertisement of his view with `rh/` at X
 - **WHEN** his right on `rh/` is removed directly on GitHub before his pack request
-- **THEN** the pack request gets HTTP 503 with `git-acl: vue modifiée, relancez la commande`, nothing of `rh/` is sent, and his next `git fetch` gets the view without `rh/`
+- **THEN** the pack request gets HTTP 503 with `git-acl: view changed, retry the command`, nothing of `rh/` is sent, and his next `git fetch` gets the view without `rh/`
 
 #### Scenario: new head without permission change before the transfer
 - **GIVEN** julien received the advertisement at X, then a commit that changes no permission file becomes the head
@@ -115,7 +115,7 @@ The temporary repository that receives a push MUST NOT borrow objects from the r
 - **THEN** the push is refused for an incomplete pack, and nothing is written
 
 ### Requirement: Upstream outage
-A head check MUST end within `GITACL_HEAD_CHECK_SECS=3`. When it fails or times out, every action waiting for a check MUST be refused at once, without starting its own, with HTTP 503, `Retry-After: 30` and `git-acl: GitHub injoignable, réessayez dans 30 s`, without serving an older head. Exception: the read-back after a write ends in "push outcome unknown" (`controle-push`), never a refusal. Service SHALL resume at the first successful check.
+A head check MUST end within `GITACL_HEAD_CHECK_SECS=3`. When it fails or times out, every action waiting for a check MUST be refused at once, without starting its own, with HTTP 503, `Retry-After: 30` and `git-acl: upstream unavailable, retry in 30 s`, without serving an older head. Exception: the read-back after a write ends in "push outcome unknown" (`controle-push`), never a refusal. Service SHALL resume at the first successful check.
 
 #### Scenario: GitHub unreachable for two minutes
 - **WHEN** the upstream stops answering for 2 min
@@ -159,7 +159,7 @@ The reference repository SHALL always be on, in every image. Stage 1 SHALL use o
 - **THEN** all succeed within the settled budget of 2 s
 
 ### Requirement: Resource threshold
-A repository for which the instance lacks, at start or when the repository is activated, the disk (2 × size + 2 GiB) or the memory to hold its reference repository MUST NOT be served: its requests get 503 with `git-acl: capacité de l'instance atteinte pour ce dépôt`, the log carries `ALERT capacity` with the needed and free amounts, and the other repositories keep being served.
+A repository for which the instance lacks, at start or when the repository is activated, the disk (2 × size + 2 GiB) or the memory to hold its reference repository MUST NOT be served: its requests get 503 with `git-acl: instance capacity reached for this repository`, the log carries `ALERT capacity` with the needed and free amounts, and the other repositories keep being served.
 
 #### Scenario: no room for a new repository
 - **GIVEN** a hosted instance whose free disk is below 2 × size + 2 GiB for a new workspace's repository
@@ -172,7 +172,7 @@ A repository for which the instance lacks, at start or when the repository is ac
 - **THEN** it is not served, with the same 503 and `ALERT capacity`
 
 ### Requirement: Guarantee threshold
-A repository or a load outside the declared envelope while resources suffice SHALL keep being served, the budgets no longer applying: the log carries `ALERT envelope` with the value and the limit (at most hourly), the state is readable on `GET /status` (`image-deployable` "Operator status"), and each push prints `remote: git-acl: dépôt hors de l'enveloppe déclarée : durées non garanties`.
+A repository or a load outside the declared envelope while resources suffice SHALL keep being served, the budgets no longer applying: the log carries `ALERT envelope` with the value and the limit (at most hourly), the state is readable on `GET /status` (`image-deployable` "Operator status"), and each push prints `remote: git-acl: repository outside the declared envelope: durations not guaranteed`.
 
 #### Scenario: repository larger than the envelope
 - **GIVEN** an envelope limit of 2 GiB, a repository of 2.5 GiB and enough disk and memory

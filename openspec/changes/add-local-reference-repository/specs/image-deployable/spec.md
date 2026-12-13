@@ -24,11 +24,21 @@ Stage 1 SHALL run as one vertically scaled Railway `gateway` attached to the per
 - **THEN** bob's commit is on `main` of the upstream repository and in the next clone
 
 ### Requirement: Served addresses
-With any provider, the gateway SHALL serve `GET /healthz` (not written yet: only `/ready` exists today), `GET /ready`, `GET /status` ("Operator status") and, for the repository, `GET /<repository>.git/info/refs?service=git-upload-pack` or `?service=git-receive-pack`, `POST /<repository>.git/git-upload-pack` and `POST /<repository>.git/git-receive-pack`, plus the address of "Discovery address with oidc". Any other address MUST receive HTTP 404 (under `/<repository>.git`, after authentication).
+With any provider, the gateway SHALL serve `GET /` and `HEAD /` with a public, repository-neutral landing response, `GET /healthz`, `GET /ready`, `GET /status` ("Operator status") and, for the repository, `GET /<repository>.git/info/refs?service=git-upload-pack` or `?service=git-receive-pack`, `POST /<repository>.git/git-upload-pack` and `POST /<repository>.git/git-receive-pack`, plus the address of "Discovery address with oidc". No web sign-in page is served: sign-in goes through the `gfct` CLI. Any other address MUST receive HTTP 404 (under `/<repository>.git`, after authentication).
 
 #### Scenario: unknown address
 - **WHEN** one calls `GET /admin` without credentials
 - **THEN** the response is HTTP 404
+
+#### Scenario: gateway origin landing response
+- **WHEN** one calls `GET /` without credentials
+- **THEN** the response is HTTP 200 with a repository-neutral GitFacet gateway message
+- **AND** no tenant, repository, identity or upstream detail is included
+
+#### Scenario: gateway origin HEAD probe
+- **WHEN** one calls `HEAD /` without credentials
+- **THEN** the response is HTTP 200 with the same headers as the landing response and no response body
+- **AND** no tenant, repository, identity or upstream detail is accessed
 
 #### Scenario: no discovery with dev
 - **GIVEN** the `dev` provider is active

@@ -162,7 +162,7 @@ The gateway SHALL write directly to the upstream with X, the commit of the right
 - **THEN** the gateway downloads nothing of the repository from the upstream, and sends only the new commit, its new trees and the new file
 
 ### Requirement: Standard refusal when main moved
-When the author's commit does not start from the tip of its view at X, or the upstream refuses the write because `main` is no longer X, the gateway MUST refuse at once with Git's "fetch first" status: from its push advertisement when the client can see it before uploading, otherwise `ng refs/heads/main fetch first` with the fixed line `remote: git-acl: refusé : refs/heads/main : avance-rapide : faites git pull --rebase puis poussez à nouveau`, nothing from the upstream.
+When the author's commit does not start from the tip of its view at X, or the upstream refuses the write because `main` is no longer X, the gateway MUST refuse at once with Git's "fetch first" status: from its push advertisement when the client can see it before uploading, otherwise `ng refs/heads/main fetch first` with the fixed line `remote: git-acl: denied: refs/heads/main: fast-forward: run git pull --rebase and push again`, nothing from the upstream.
 
 #### Scenario: author's view behind before the upload
 - **GIVEN** u02's clone is behind its view because u01 wrote in `f-000/`, which u02 reads
@@ -205,4 +205,4 @@ The gateway SHALL process the checks and the write of the pushes of one reposito
 #### Scenario: wait too long
 - **GIVEN** GitHub is so slow that bob's push waited 60 s for its turn
 - **WHEN** the wait ends
-- **THEN** bob's push is refused with the code `amont` and `trop de pushs en attente : réessayez dans 30 s`, and nothing is written
+- **THEN** bob's push is refused with the code `amont` and `too many pushes queued: retry in 30 s`, and nothing is written
