@@ -108,7 +108,44 @@ fn switch_and_credential_profile_selection_are_scoped() {
     std::fs::write(d.join("hosts.json"), serde_json::to_vec(&store).unwrap()).unwrap();
     let out = run(&["auth", "switch", "--url", "https://git.test"], &d, &git);
     assert!(out.status.success());
+
+    let who_switched = run(
+        &["auth", "whoami", "--url", "https://git.test", "--json"],
+        &d,
+        &git,
+    );
+    assert!(who_switched.status.success());
+    let switched: serde_json::Value = serde_json::from_slice(&who_switched.stdout).unwrap();
+    let hosts = switched["hosts"].as_array().unwrap();
+    assert_eq!(
+        hosts.iter().find(|h| h["profile"] == "personal").unwrap()["active"],
+        true
+    );
+    assert_eq!(
+        hosts.iter().find(|h| h["profile"] == "work").unwrap()["active"],
+        false
+    );
+
     use std::io::Write;
+    let mut active_cred = Command::new(env!("CARGO_BIN_EXE_gfct"))
+        .args(["auth", "git-credential", "get"])
+        .env("GF_CONFIG_DIR", &d)
+        .env("GIT_CONFIG_GLOBAL", &git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    active_cred
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"protocol=https\nhost=git.test\n\n")
+        .unwrap();
+    let active_out = active_cred.wait_with_output().unwrap();
+    assert!(active_out.status.success());
+    assert!(String::from_utf8_lossy(&active_out.stdout).contains("username=personal@example.test"));
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_gfct"))
         .args(["auth", "git-credential", "get"])
         .env("GF_CONFIG_DIR", &d)
@@ -246,6 +283,55 @@ fn switch_and_credential_profile_selection_are_scoped() {
         .output()
         .unwrap();
     assert!(!helper_gone.status.success());
+
+    // Three profiles: non-interactive switch requires --profile, and --profile switches active.
+    let three = json!({"hosts":{"https://git.test":{"active":"personal","profiles":{"work":host("work@example.test"),"personal":host("personal@example.test"),"staging":host("staging@example.test")}}}});
+    std::fs::write(d.join("hosts.json"), serde_json::to_vec(&three).unwrap()).unwrap();
+    let ambiguous = run(&["auth", "switch", "--url", "https://git.test"], &d, &git);
+    assert!(!ambiguous.status.success());
+    let explicit = run(
+        &[
+            "auth",
+            "switch",
+            "--url",
+            "https://git.test",
+            "--profile",
+            "staging",
+        ],
+        &d,
+        &git,
+    );
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    let who_three = run(
+        &["auth", "whoami", "--url", "https://git.test", "--json"],
+        &d,
+        &git,
+    );
+    assert!(who_three.status.success());
+    let v_three: serde_json::Value = serde_json::from_slice(&who_three.stdout).unwrap();
+    let hosts_three = v_three["hosts"].as_array().unwrap();
+    assert_eq!(
+        hosts_three
+            .iter()
+            .find(|h| h["profile"] == "staging")
+            .unwrap()["active"],
+        true
+    );
+    assert_eq!(
+        hosts_three
+            .iter()
+            .find(|h| h["profile"] == "personal")
+            .unwrap()["active"],
+        false
+    );
+    assert_eq!(
+        hosts_three.iter().find(|h| h["profile"] == "work").unwrap()["active"],
+        false
+    );
 
     let _ = std::fs::remove_dir_all(d);
 }
