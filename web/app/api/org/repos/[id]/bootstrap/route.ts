@@ -78,6 +78,10 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     if (err instanceof BootstrapError) {
       return fail(err.code === "forbidden" ? 403 : 503, err.code === "forbidden" ? err.code : "unavailable", err.message);
     }
+    if (err instanceof GitHubWriteError) {
+      if (err.status === 404) return fail(404, "not_found", PUSH_FAILURE_TEXT.not_found);
+      return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
+    }
     console.error("bootstrap GET:", (err as Error).message);
     return fail(503, "unavailable");
   }

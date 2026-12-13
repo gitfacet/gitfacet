@@ -3,6 +3,7 @@
 // by the caller, after verifying that the repository belongs to the active organization.
 // The model is cached in memory per (repo, commit): a commit is immutable.
 import type { Entry, RepoModel } from "./acl.ts";
+import { isDirectoryPath } from "./identities.ts";
 import { buildModel } from "./model.ts";
 
 export type RepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
@@ -33,12 +34,24 @@ export async function headSha(s: RepoSource): Promise<string> {
 
 /** Reads a branch head, returning null only for an empty/uninitialized repository. */
 export async function tryHeadSha(s: RepoSource): Promise<string | null> {
-  const res = await fetch(`${base(s)}/commits/${encodeURIComponent(s.branch)}`, {
-    headers: headers(s.token, "application/vnd.github.sha"),
-    cache: "no-store",
-  });
-  if (res.status === 404 || res.status === 409) return null;
-  if (!res.ok) throw new Error(`Unable to read branch ${s.branch} (${res.status})`);
+  let res: Response;
+  try {
+    res = await fetch(`${base(s)}/commits/${encodeURIComponent(s.branch)}`, {
+      headers: headers(s.token, "application/vnd.github.sha"),
+      cache: "no-store",
+    });
+  } catch (err) {
+    throw new GitHubWriteError(0, `GitHub unreachable: ${(err as Error).message}`);
+  }
+  if (res.status === 409) return null;
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { message?: string };
+    const message = typeof body.message === "string" ? body.message : "";
+    if (res.status === 404 || (res.status === 422 && /no commit found/i.test(message))) {
+      throw new GitHubWriteError(404, message || `Branch ${s.branch} not found`);
+    }
+    throw new GitHubWriteError(res.status, message || `Unable to read branch ${s.branch} (${res.status})`);
+  }
   const sha = (await res.text()).trim();
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Unexpected response from GitHub");
   return sha;
@@ -199,21 +212,27 @@ export async function createMultiFileCommit(
   return createCommitFiles(s, parent, { files, message, author });
 }
 
-/** Seeds files in a repository with no commits through the Contents API. */
+/** Seeds files in a repository with no commits through the Contents API, writing directory files last. */
 export async function seedEmptyRepoFiles(
   s: RepoSource,
   files: { path: string; text: string }[],
   message: string,
   author?: { name: string; email: string },
 ): Promise<{ sha: string }> {
+  const ordered = [...files.filter((f) => !isDirectoryPath(f.path)), ...files.filter((f) => isDirectoryPath(f.path))];
   let sha = "";
-  for (const file of files) {
-    const res = await fetch(`${base(s)}/contents/${file.path.split("/").map(encodeURIComponent).join("/")}`, {
-      method: "PUT",
-      headers: { ...headers(s.token), "Content-Type": "application/json" },
-      cache: "no-store",
-      body: JSON.stringify({ message, content: Buffer.from(file.text, "utf8").toString("base64"), branch: s.branch, ...(author ? { committer: author, author } : {}) }),
-    });
+  for (const file of ordered) {
+    let res: Response;
+    try {
+      res = await fetch(`${base(s)}/contents/${file.path.split("/").map(encodeURIComponent).join("/")}`, {
+        method: "PUT",
+        headers: { ...headers(s.token), "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify({ message, content: Buffer.from(file.text, "utf8").toString("base64"), branch: s.branch, ...(author ? { committer: author, author } : {}) }),
+      });
+    } catch (err) {
+      throw new GitHubWriteError(0, `GitHub unreachable: ${(err as Error).message}`);
+    }
     const body = (await res.json().catch(() => ({}))) as { commit?: { sha?: string }; message?: string };
     if (!res.ok || !body.commit?.sha) throw new GitHubWriteError(res.status, body.message ?? `GitHub answered ${res.status}`);
     sha = body.commit.sha;

@@ -1,6 +1,9 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseDocument } from "yaml";
+import { GitHubWriteError, seedEmptyRepoFiles, tryHeadSha } from "./github.ts";
 import { IDENTITIES_PATH } from "./identities.ts";
 import { BootstrapError, buildBootstrapAgentPrompt, buildBootstrapInspection, buildCreateRepoUrl, deriveDirectoryUsername, executeRepoBootstrap, existingAclProblems, inspectRepoBootstrap, planBootstrapFiles, validateDirectoryUsername, validateNewRepoName, type BootstrapExecutionInspection, type ExecuteRepoBootstrapDeps, type ExistingRepoAcl } from "./onboarding-bootstrap.ts";
 
@@ -363,4 +366,81 @@ test("executeRepoBootstrap handles statuses, empty repos, concurrent directory r
 
   const refused = await executeRepoBootstrap(deps({ createMultiFileCommit: async () => { throw Object.assign(new Error("forbidden"), { status: 403 }); }, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
   assert.equal(refused.error, "no_write");
+});
+
+test("tryHeadSha returns null only on 409 empty repository and throws 404 on missing branches", async () => {
+  let mode: "ok" | "empty" | "not_found" | "no_commit" = "ok";
+  const sha = "a".repeat(40);
+  const server = createServer((_req, res) => {
+    if (mode === "ok") {
+      res.writeHead(200, { "Content-Type": "text/plain" }).end(`${sha}\n`);
+    } else if (mode === "empty") {
+      res.writeHead(409, { "Content-Type": "application/json" }).end(JSON.stringify({ message: "Git Repository is empty." }));
+    } else if (mode === "not_found") {
+      res.writeHead(404, { "Content-Type": "application/json" }).end(JSON.stringify({ message: "Not Found" }));
+    } else {
+      res.writeHead(422, { "Content-Type": "application/json" }).end(JSON.stringify({ message: "No commit found for SHA: missing-branch" }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const src = { apiUrl: `http://127.0.0.1:${port}`, owner: "acme", name: "brain", branch: "main", token: "tok" };
+  try {
+    assert.equal(await tryHeadSha(src), sha);
+    mode = "empty";
+    assert.equal(await tryHeadSha(src), null);
+    mode = "not_found";
+    await assert.rejects(() => tryHeadSha(src), (err: unknown) => err instanceof GitHubWriteError && err.status === 404);
+    mode = "no_commit";
+    await assert.rejects(() => tryHeadSha(src), (err: unknown) => err instanceof GitHubWriteError && err.status === 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("seedEmptyRepoFiles writes directory files last so partial failure stays needs_bootstrap", async () => {
+  const written: string[] = [];
+  let failOnSecond = true;
+  const server = createServer((req, res) => {
+    const urlPath = (req.url ?? "").split("?")[0];
+    const rel = urlPath.replace(/^\/repos\/acme\/brain\/contents\//, "").split("/").map(decodeURIComponent).join("/");
+    if (failOnSecond && written.length === 1) {
+      res.writeHead(503, { "Content-Type": "application/json" }).end(JSON.stringify({ message: "Service Unavailable" }));
+      return;
+    }
+    written.push(rel);
+    res.writeHead(201, { "Content-Type": "application/json" }).end(JSON.stringify({ commit: { sha: "b".repeat(40) } }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const src = { apiUrl: `http://127.0.0.1:${port}`, owner: "acme", name: "brain", branch: "main", token: "tok" };
+  try {
+    const planned = planBootstrapFiles({
+      status: "empty_repo",
+      identity: { sub: "user_1", emails: ["alice@example.com"] },
+      issuerUrl: "https://issuer.example",
+      username: "alice",
+      isEmptyRepo: true,
+    });
+    assert.equal(planned[0].path, IDENTITIES_PATH);
+
+    await assert.rejects(() => seedEmptyRepoFiles(src, planned, "init"), (err: unknown) => err instanceof GitHubWriteError && err.status === 503);
+    assert.equal(written.includes(IDENTITIES_PATH), false);
+    const recheck = inspectRepoBootstrap({
+      identitiesText: null,
+      usersText: null,
+      hasRootPermissions: written.includes(".permissions"),
+      identity: { sub: "user_1", emails: ["alice@example.com"] },
+      issuerUrl: "https://issuer.example",
+      isEmptyRepo: false,
+    });
+    assert.equal(recheck.status, "needs_bootstrap");
+
+    written.length = 0;
+    failOnSecond = false;
+    await seedEmptyRepoFiles(src, planned, "init");
+    assert.deepEqual(written, [".permissions", "README.md", IDENTITIES_PATH]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
