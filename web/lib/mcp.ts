@@ -1,3 +1,6 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { z } from "zod";
 import { baseName, directoryName, resolve, visibilityMap, type Entry, type RepoModel } from "./acl.ts";
 import { isSafePath, looksBinary } from "./reader.ts";
 import type { RepoRecord, WorkspaceRow } from "./store.ts";
@@ -163,15 +166,103 @@ export async function workspaceMembership<W extends McpWorkspace>(userId: string
 }
 
 export type BearerVerifier = (request: Request) => Promise<{ tokenType: string; userId: string } | null>;
-export async function authenticateBearer<W extends McpWorkspace>(request: Request, workspaceSlug: string, deps: { verify: BearerVerifier; membership: (userId: string, slug: string) => Promise<W | null>; emails: (userId: string) => Promise<string[]> }): Promise<{ identity: McpIdentity; workspace: W } | Response> {
+export async function authenticateBearer<W extends McpWorkspace>(
+  request: Request,
+  workspaceSlug: string,
+  deps: {
+    verify: BearerVerifier;
+    membership: (userId: string, slug: string) => Promise<W | null>;
+    emails: (userId: string) => Promise<string[]>;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<{ identity: McpIdentity; workspace: W } | Response> {
   const verified = await deps.verify(request).catch(() => null);
-  if (!verified || verified.tokenType !== "oauth_token" || !verified.userId) return unauthorized(request, workspaceSlug);
+  if (!verified || verified.tokenType !== "oauth_token" || !verified.userId) return unauthorized(request, workspaceSlug, deps.env);
   let workspace: W | null;
   try { workspace = await deps.membership(verified.userId, workspaceSlug); }
-  catch { return unauthorized(request, workspaceSlug); }
+  catch { return unauthorized(request, workspaceSlug, deps.env); }
   if (!workspace) return noAccess();
   try { return { identity: { userId: verified.userId, emails: await deps.emails(verified.userId) }, workspace }; }
-  catch { return unauthorized(request, workspaceSlug); }
+  catch { return unauthorized(request, workspaceSlug, deps.env); }
+}
+
+export type McpClerkClient = {
+  authenticateRequest: (
+    request: Request,
+    options: { acceptsToken: "oauth_token" },
+  ) => Promise<{
+    isAuthenticated: boolean;
+    tokenType?: string | null;
+    toAuth: () => { userId?: string | null } | null;
+  }>;
+  users: {
+    getUser: (userId: string) => Promise<{
+      emailAddresses: { emailAddress: string; verification?: { status?: string | null } | null }[];
+    }>;
+  };
+};
+
+export async function authenticateMcpRequest<W extends McpWorkspace>(
+  request: Request,
+  workspaceSlug: string,
+  deps: {
+    getClerkClient: () => Promise<McpClerkClient>;
+    membership: (userId: string, slug: string) => Promise<W | null>;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<{ identity: McpIdentity; workspace: W } | Response> {
+  try {
+    const clerk = await deps.getClerkClient();
+    return await authenticateBearer(request, workspaceSlug, {
+      env: deps.env,
+      verify: async (req) => {
+        const state = await clerk.authenticateRequest(req, { acceptsToken: "oauth_token" });
+        if (!state.isAuthenticated || state.tokenType !== "oauth_token") return null;
+        const auth = state.toAuth();
+        return auth?.userId ? { tokenType: state.tokenType, userId: auth.userId } : null;
+      },
+      membership: deps.membership,
+      emails: async (userId) => {
+        const user = await clerk.users.getUser(userId);
+        return user.emailAddresses
+          .filter((e) => e.verification?.status === "verified")
+          .map((e) => e.emailAddress);
+      },
+    });
+  } catch {
+    return unauthorized(request, workspaceSlug, deps.env);
+  }
+}
+
+const commonSchema = { repo: z.string().optional() };
+
+export async function handleMcpRequest<W extends McpWorkspace>(
+  request: Request,
+  workspaceSlug: string,
+  deps: {
+    authenticate: (request: Request, slug: string) => Promise<{ identity: McpIdentity; workspace: W } | Response>;
+    callTool: (tool: string, args: Record<string, unknown>, workspace: W, identity: McpIdentity) => Promise<ToolResult>;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<Response> {
+  if (!enabled(deps.env)) return new Response(null, { status: 404 });
+  const access = await deps.authenticate(request, workspaceSlug);
+  if (access instanceof Response) return access;
+  const mcp = new McpServer({ name: "GitFacet", version: "1.0.0" });
+  // The callbacks intentionally re-check repository state on each call. The route is stateless.
+  mcp.registerTool("whoami", { description: MCP_TOOL_DESCRIPTIONS.whoami, annotations: MCP_TOOL_ANNOTATIONS }, async () =>
+    deps.callTool("whoami", {}, access.workspace, access.identity));
+  mcp.registerTool("list_files", { description: MCP_TOOL_DESCRIPTIONS.list_files, inputSchema: { ...commonSchema, path: z.string().optional(), depth: z.number().optional() }, annotations: MCP_TOOL_ANNOTATIONS }, async (args) =>
+    deps.callTool("list_files", args, access.workspace, access.identity));
+  mcp.registerTool("read_file", { description: MCP_TOOL_DESCRIPTIONS.read_file, inputSchema: { ...commonSchema, path: z.string().optional(), start_line: z.number().optional(), max_lines: z.number().optional() }, annotations: MCP_TOOL_ANNOTATIONS }, async (args) =>
+    deps.callTool("read_file", args, access.workspace, access.identity));
+  mcp.registerTool("search", { description: MCP_TOOL_DESCRIPTIONS.search, inputSchema: { ...commonSchema, query: z.string().optional(), path: z.string().optional(), regex: z.boolean().optional() }, annotations: MCP_TOOL_ANNOTATIONS }, async (args) =>
+    deps.callTool("search", args, access.workspace, access.identity));
+  mcp.registerTool("explain_access", { description: MCP_TOOL_DESCRIPTIONS.explain_access, inputSchema: { ...commonSchema, path: z.string().optional() }, annotations: MCP_TOOL_ANNOTATIONS }, async (args) =>
+    deps.callTool("explain_access", args, access.workspace, access.identity));
+  const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  await mcp.connect(transport);
+  return transport.handleRequest(request);
 }
 
 export const textResult = (value: unknown, isError = false): ToolResult => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...(isError ? { isError: true } : {}) });
@@ -220,17 +311,27 @@ export function createToolCaller(deps: McpDeps) {
       if (tool === "whoami") {
         const repos = (await deps.listRepos(workspace)).filter((r) => r.enabled);
         const out: Record<string, unknown>[] = [];
+        const shas: string[] = [];
         let hasUnavailable = false;
         for (const record of repos) {
           try {
             const loaded = await deps.loadRepo(record, identity, workspace);
-            out.push({ repo: record.githubRepo, head: loaded.sha, directory: loaded.me ?? "no access", groups: loaded.me ? Object.entries(loaded.model.org.groups).filter(([, members]) => members.includes(loaded.me!)).map(([name]) => `@${name}`) : [], access: loaded.me ? "directory" : "no access" });
+            const me = loaded.me || null;
+            shas.push(loaded.sha);
+            out.push({
+              repo: record.githubRepo,
+              ...(me ? { head: loaded.sha } : {}),
+              directory: me ?? "no access",
+              groups: me ? Object.entries(loaded.model.org.groups).filter(([, members]) => members.includes(me)).map(([name]) => `@${name}`) : [],
+              access: me ? "directory" : "no access",
+            });
           } catch {
             hasUnavailable = true;
-            out.push({ repo: record.githubRepo, head: "", directory: "unavailable", groups: [], access: "unavailable" });
+            shas.push("");
+            out.push({ repo: record.githubRepo, directory: "unavailable", groups: [], access: "unavailable" });
           }
         }
-        logCall(identity, workspace.slug, tool, target, repos.map((r) => r.githubRepo).join(","), out.map((r) => String(r.head ?? "")).join(","), hasUnavailable ? "partial" : "ok", deps);
+        logCall(identity, workspace.slug, tool, target, repos.map((r) => r.githubRepo).join(","), shas.join(","), hasUnavailable ? "partial" : "ok", deps);
         return textResult({ workspace: { name: workspace.name, slug: workspace.slug }, repositories: out });
       }
       const repos = (await deps.listRepos(workspace)).filter((r) => r.enabled);
@@ -238,7 +339,7 @@ export function createToolCaller(deps: McpDeps) {
       else if (requestedRepo) selected = repos.find((r) => r.githubRepo.toLowerCase() === requestedRepo.toLowerCase()) ?? null;
       if (!selected) { logCall(identity, workspace.slug, tool, target, requestedRepo ?? "", "", "error", deps); return repoNotFound(); }
       ctx = await deps.loadRepo(selected, identity, workspace);
-      const base = { repo: selected.githubRepo, head: ctx.sha };
+      const base = ctx.me ? { repo: selected.githubRepo, head: ctx.sha } : { repo: selected.githubRepo };
       let result: ToolResult | undefined;
       if (tool === "list_files") {
         const path = safeString(args, "path") ?? "";

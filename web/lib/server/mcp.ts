@@ -1,6 +1,6 @@
 import "server-only";
 import { clerkClient } from "@clerk/nextjs/server";
-import { authenticateBearer, BlobCache, createToolCaller, enabled, issuer, publicOrigin, protectedResourceUrl, unauthorized, type McpIdentity, type LoadedRepo } from "@/lib/mcp";
+import { authenticateMcpRequest, BlobCache, createToolCaller, enabled, issuer, publicOrigin, protectedResourceUrl, unauthorized, type McpIdentity, type LoadedRepo } from "@/lib/mcp";
 import { rawBlobText, rawText, type RepoSource } from "@/lib/github";
 import { visibilityMap } from "@/lib/acl";
 import { readerContextCore } from "./reader";
@@ -11,24 +11,10 @@ export { enabled, issuer, publicOrigin, protectedResourceUrl, unauthorized, work
 export type { McpIdentity };
 
 export async function authenticateMcp(request: Request, workspaceSlug: string) {
-  try {
-    const clerk = await clerkClient();
-    return await authenticateBearer(request, workspaceSlug, {
-    verify: async (req) => {
-      const state = await clerk.authenticateRequest(req, { acceptsToken: "oauth_token" });
-      if (!state.isAuthenticated || state.tokenType !== "oauth_token") return null;
-      const auth = state.toAuth();
-      return auth.userId ? { tokenType: state.tokenType, userId: auth.userId } : null;
-    },
+  return authenticateMcpRequest(request, workspaceSlug, {
+    getClerkClient: clerkClient,
     membership: (userId, slug) => workspaceMembership(userId, slug),
-    emails: async (userId) => {
-      const user = await clerk.users.getUser(userId);
-      return user.emailAddresses.filter((e) => e.verification?.status === "verified").map((e) => e.emailAddress);
-    },
-    });
-  } catch {
-    return unauthorized(request, workspaceSlug);
-  }
+  });
 }
 
 const blobCache = new BlobCache(100);
