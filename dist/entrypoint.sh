@@ -9,7 +9,6 @@
 # Script-specific variables (all optional):
 #   JOSH_REMOTE         josh-proxy upstream           (default https://github.com)
 #   JOSH_POOL_CACHE_DIR josh-proxy cache directory    (default /tmp/josh-data)
-#   JOSH_LOCAL_DIR      legacy alias for the cache directory
 #   PORT                host-assigned port            (-> GITACL_LISTEN=0.0.0.0:$PORT)
 #   GITHUB_REPO         alias for GITACL_REPO         (owner/repo or GitHub URL)
 #   GITHUB_TOKEN        alias for GITACL_UPSTREAM_TOKEN
@@ -74,14 +73,11 @@ if [ -n "${GITACL_JOSH_URL:-}" ]; then
 fi
 
 # --- All-in-one mode. ---
-cache_dir="${JOSH_POOL_CACHE_DIR:-${JOSH_LOCAL_DIR:-/tmp/josh-data}}"
+cache_dir="${JOSH_POOL_CACHE_DIR:-/tmp/josh-data}"
 state_dir="${GITACL_STATE_DIR:-/tmp/git-acl}"
 listen="${GITACL_LISTEN:-0.0.0.0:${PORT:-8080}}"
 listen_port="${listen##*:}"
 check_port "gateway listen port" "$listen_port"
-if [ -n "${JOSH_MAX_PACKS:-}" ]; then
-  log "JOSH_MAX_PACKS is ignored: JoshPool manages josh pack maintenance"
-fi
 
 mkdir -p "$cache_dir" "$state_dir"
 chmod 0700 "$cache_dir" "$state_dir"
