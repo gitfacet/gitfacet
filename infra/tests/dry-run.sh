@@ -1451,8 +1451,8 @@ targeted, waited, applied = index("-target=module.dns_clerk"), index("oidc-issue
 if not (0 <= checked < targeted < waited < applied):
     failures.append("deploy-staging: CLERK_DNS_RECORDS check, Clerk targeted apply, issuer wait, then full apply, in that order")
 for j in ("deploy-staging", "deploy-production"):
-    if int(jobs[j].get("timeout-minutes", 0)) < 120:
-        failures.append("%s: timeout-minutes below 120 (lock waits, 15-minute issuer wait, untaint, two 15-minute health checks)" % j)
+    if int(jobs[j].get("timeout-minutes", 0)) < 180:
+        failures.append("%s: timeout-minutes below 180 (lock waits, 15-minute issuer wait, untaint, two 15-minute health checks, plus optional Phase 1 initial bootstrap apply)" % j)
 prod_steps = jobs["deploy-production"]["steps"]
 prod_text = [s.get("name", "") + "\n" + s.get("run", "") + "\n" + str(s.get("uses", "")) for s in prod_steps]
 head_i = next((i for i, t in enumerate(prod_text) if "assert-main-head.sh" in t), -1)
@@ -1734,6 +1734,151 @@ TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/state-failed.json bash "$root/infra/sc
 # shellcheck disable=SC2016 # expanded by eval
 check "railway-deploy-logs.sh: FAILED in production (never served) prints build and deploy logs" \
   eval '[[ $rc == 0 && $(grep -c " info build line " "$work/logs-prodf.out") == 99 && $(grep -c " info deploy line " "$work/logs-prodf.out") == 99 ]]'
+
+# ---------------------------------------------------------------- 17b. Railway bootstrap recovery and rollback guards
+echo "== 17b. Railway bootstrap recovery, orphan cleanup, and rollback guards"
+cat >"$fake_bin/prepare-tofu" <<'FAKETOFU'
+#!/usr/bin/env bash
+case "$*" in
+  *" state list"*)
+    if [[ -n ${FAKE_STATE_ERR:-} ]]; then printf '%s\n' "$FAKE_STATE_ERR" >&2; exit 1; fi
+    printf '%s\n' "${FAKE_STATE_LIST:-}" ;;
+  *" show -json"*) cat "${FAKE_SHOW_JSON:?}" ;;
+  *" output -raw project_id"*) printf '%s\n' "${FAKE_PROJECT_ID:-}" ;;
+  *" apply "*) printf '%s\n' "$*" >>"${FAKE_APPLY_LOG:?}" ;;
+  *) echo "unexpected fake tofu call: $*" >&2; exit 2 ;;
+esac
+FAKETOFU
+chmod +x "$fake_bin/prepare-tofu"
+prepare_fixture() {
+  # <state list> <project id or empty> <fixture JSON>
+  unset FAKE_STATE_ERR
+  export FAKE_STATE_LIST=$1 FAKE_PROJECT_ID=${2:-} FAKE_APPLY_LOG=$work/prepare-applies
+  : >"$FAKE_APPLY_LOG"
+  jq -n --arg id "${2:-}" '{values:{root_module:{resources:(if $id == "" then [] else [{type:"railway_project",values:{id:$id}}] end)}}}' >"$work/prepare-show.json"
+  export FAKE_SHOW_JSON=$work/prepare-show.json
+  printf '%s\n' "$3" >"$work/mock/railway_orphans.json"
+}
+orphan_fixture() {
+  jq -n '{id:"p-bootstrap", services:{edges:[{node:{id:"s-web",name:"web"}},{node:{id:"s-gateway",name:"gateway"}},{node:{id:"s-postgres",name:"postgres"}}]}, volumes:{edges:[{node:{id:"v-josh",name:"josh-cache"}},{node:{id:"v-josh-att",name:"josh-cache"}},{node:{id:"v-post",name:"postgres-volume"}},{node:{id:"v-att",name:"attached"}}]}, environments:{edges:[{node:{id:"e-prod",serviceInstances:{edges:[{node:{serviceId:"s-postgres"}}]},volumeInstances:{edges:[{node:{volumeId:"v-josh-att",serviceId:"s-postgres"}},{node:{volumeId:"v-att",serviceId:"s-postgres"}}]}}}]}}'
+}
+fixture=$(orphan_fixture)
+n=$(ncalls)
+prepare_fixture $'module.railway.railway_volume.josh_cache\nmodule.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$fixture"
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
+check "bootstrap steady state fast-path: no GraphQL and no Phase 1 apply" test "$(ncalls)" = "$n" -a ! -s "$FAKE_APPLY_LOG"
+n=$(ncalls)
+prepare_fixture $'module.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$fixture"
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
+check "staging recovery: only unattached josh-cache deleted, attached josh-cache kept, no Phase 1" \
+  test "$(jq -r '[.volumes.edges[].node.id] | join(",")' "$work/mock/railway_orphans.json")" = "v-josh-att,v-post,v-att" -a ! -s "$FAKE_APPLY_LOG"
+n=$(ncalls)
+prod_fixture=$(jq 'del(.services.edges[] | select(.node.name == "gateway"))' <<<"$fixture")
+prepare_fixture module.railway.railway_volume.josh_cache p-bootstrap "$prod_fixture"
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/prod gw web
+prod_bootstrap_kept_josh_and_disabled_cdn() {
+  [[ $(jq -r '[.services.edges[].node.name] | join(",")' "$work/mock/railway_orphans.json") == "postgres" ]] &&
+    jq -e '[.volumes.edges[].node.name] | index("josh-cache") != null' "$work/mock/railway_orphans.json" >/dev/null &&
+    [[ $(grep -c -- '-var web_cdn_enabled=false' "$FAKE_APPLY_LOG") == 1 ]]
+}
+check "prod bootstrap: web stub deleted, josh-cache kept, Phase 1 disables CDN" \
+  prod_bootstrap_kept_josh_and_disabled_cdn
+n=$(ncalls)
+prepare_fixture '' '' "$fixture"
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
+check "fresh state: no project cleanup, Phase 1 still runs with CDN disabled" \
+  test "$(ncalls)" = "$n" -a "$(grep -c -- '-var web_cdn_enabled=false' "$FAKE_APPLY_LOG")" = 1
+n=$(ncalls)
+prepare_fixture '' '' "$fixture"
+FAKE_STATE_ERR='No state file was found!' TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
+  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
+check "missing state file error treated as empty state: no GraphQL, Phase 1 disables CDN" \
+  test "$(ncalls)" = "$n" -a "$(grep -c -- '-var web_cdn_enabled=false' "$FAKE_APPLY_LOG")" = 1
+n=$(ncalls)
+prepare_fixture '' '' "$fixture"
+rc=0
+FAKE_STATE_ERR='backend unavailable' TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
+  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web >/dev/null 2>"$work/prepare-err.out" || rc=$?
+unset FAKE_STATE_ERR
+state_list_err_failed_closed() {
+  [[ $rc != 0 && $(ncalls) == "$n" && ! -s $FAKE_APPLY_LOG ]] &&
+    grep -Fq "backend unavailable" "$work/prepare-err.out"
+}
+check "state list backend error fails closed: non-zero exit, no GraphQL, no Phase 1 apply" \
+  state_list_err_failed_closed
+bad_fixture=$(jq 'del(.environments.edges[0].node.volumeInstances)' <<<"$fixture")
+prepare_fixture 'railway_project.saas' p-bootstrap "$bad_fixture"
+rc=0
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
+  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web >/dev/null 2>"$work/prepare-bad-api.out" || rc=$?
+bad_api_answer_failed_closed() {
+  [[ $rc != 0 ]] &&
+    grep -Fq "unexpected Railway ProjectOrphans response shape" "$work/prepare-bad-api.out" &&
+    jq -e '[.volumes.edges[].node.id] | index("v-josh") != null' "$work/mock/railway_orphans.json" >/dev/null &&
+    jq -e '[.services.edges[].node.id] | index("s-web") != null' "$work/mock/railway_orphans.json" >/dev/null &&
+    [[ ! -s $FAKE_APPLY_LOG ]]
+}
+check "unexpected ProjectOrphans shape fails closed: zero deletions, no Phase 1 apply" \
+  bad_api_answer_failed_closed
+rollback_state_guard_behavior() {
+  local prev_bin=$work/prev-bin prev_out=$work/prev.out
+  mkdir -p "$prev_bin"
+  cat >"$prev_bin/tofu" <<'PREVTOFU'
+#!/usr/bin/env bash
+case "$*" in
+  *" init "*) exit 0 ;;
+  *" state list"*) printf '%s\n' "${FAKE_STATE_LIST:-}" ;;
+  *" output -json deployed_images"*) echo '{"gateway":"ghcr.io/old-gw","web":"ghcr.io/old-web"}' ;;
+  *) echo "unexpected prev tofu call: $*" >&2; exit 2 ;;
+esac
+PREVTOFU
+  chmod +x "$prev_bin/tofu"
+  python3 - "$root/.github/workflows/cd-saas.yml" "$root" "$prev_bin" "$prev_out" <<'PY2'
+import json, os, subprocess, sys
+wf_path, cwd, prev_bin, prev_out = sys.argv[1:5]
+try:
+    import yaml
+    wf = yaml.safe_load(open(wf_path, encoding="utf-8"))
+except ImportError:
+    wf = json.loads(subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", wf_path], text=True))
+cases = [
+    ("module.railway.railway_service.web\nmodule.railway.railway_service.gateway", "ghcr.io/old-gw", "ghcr.io/old-web"),
+    ("module.railway.railway_service.web", "", ""),
+    ("module.railway.railway_service.gateway", "", ""),
+    ("", "", ""),
+]
+for job_name in ("deploy-staging", "deploy-production"):
+    steps = wf["jobs"][job_name]["steps"]
+    prev_step = next(s for s in steps if s.get("id") == "previous")
+    run_script = prev_step["run"]
+    for state_list, exp_gw, exp_web in cases:
+        open(prev_out, "w", encoding="utf-8").close()
+        env = dict(os.environ)
+        env["PATH"] = prev_bin + ":" + env.get("PATH", "")
+        env["FAKE_STATE_LIST"] = state_list
+        env["GITHUB_OUTPUT"] = prev_out
+        subprocess.run(["bash", "-e", "-c", run_script], cwd=cwd, env=env, check=True)
+        kv = {}
+        for line in open(prev_out, encoding="utf-8"):
+            if "=" in line:
+                k, v = line.rstrip("\n").split("=", 1)
+                kv[k] = v
+        assert kv.get("gateway") == exp_gw and kv.get("web") == exp_web, (job_name, state_list, kv)
+PY2
+}
+check "rollback guard: previous step requires both web and gateway state resources" \
+  rollback_state_guard_behavior
+prepare_fixture '' p-bootstrap "$fixture"
+TOFU=$fake_bin/prepare-tofu FAKE_PROJECT_ID='' \
+  bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/prod >"$work/orphan-logs.out" 2>&1
+orphan_logs_showed_stubs() {
+  grep -Fq "service web (s-web): zero service instances" "$work/orphan-logs.out" &&
+    grep -Fq "volume josh-cache (v-josh): unattached" "$work/orphan-logs.out" &&
+    ! grep -Fq "v-josh-att" "$work/orphan-logs.out"
+}
+check "empty-state deploy logs: orphan diagnostic fallback uses show -json" \
+  orphan_logs_showed_stubs
 
 # assert-railway-deployments.sh, right after a successful apply: fails only on FAILED, CRASHED or
 # REMOVED, warns on any other status, fails closed when Railway cannot be read.

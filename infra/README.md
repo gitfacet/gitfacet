@@ -493,7 +493,8 @@ runs from a logged-in machine.
   other status (`CRASHED` after serving traffic…) they can hold customer data, so in production
   the step prints only the deployment id and status, and in staging the logs. The environment is
   the root's folder name: only `infra/envs/staging` counts as staging. It asks Railway only for
-  deployments and logs, never for variables, and never fails the job.
+  deployments and logs — plus a secret-free `ProjectOrphans` query of services, volumes, and
+  environments when OpenTofu state holds no service yet — never for variables, and never fails the job.
 - **A failed first deployment is updated on the next run, not replaced.** `lachieh/railway` saves
   a new service in the state before waiting for its first deployment, so when that deployment
   fails OpenTofu marks the service tainted. Replacing it would fail at plan ("Railway resource
@@ -501,6 +502,10 @@ runs from a logged-in machine.
   tainted `railway_service` resources. The apply then updates the service in place and waits for
   its new deployment. If nothing changed since the failed run, the apply starts no deployment: fix
   the cause (image or variables) first.
+- **Initial Railway recovery.** `infra/scripts/railway-prepare-apply.sh` removes only unattached
+  `josh-cache` volumes and zero-instance `web` or `gateway` stubs left by a partial apply. When
+  `web` is absent it first creates the services with CDN disabled, then the workflow's normal
+  apply enables the configured CDN. A complete state takes a no-op fast path.
 - **Variables checked against the code.** Dry-run step 16 (`infra/tests/service-env.py`) fails
   when a service lacks a variable its image requires, or sets one its image never reads. Both
   lists come from the code in `server/` and `web/`.

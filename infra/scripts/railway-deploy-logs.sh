@@ -15,10 +15,12 @@
 # (infra/envs/staging) counts as staging; every other root, infra/envs/prod included, is treated as
 # production.
 #
-# Reads only deployments and their logs through Railway's public API (railway-gql.sh and
-# railway-deployments.sh, the job's RAILWAY_API_TOKEN): no variable is ever requested. At most
-# <lines> (default 100) lines per log. Never fails the job: every error is reported as a warning
-# and the script exits 0.
+# Queries deployments and logs through Railway's public API (railway-gql.sh and
+# railway-deployments.sh, the job's RAILWAY_API_TOKEN); when OpenTofu state holds no Railway
+# service yet, runs a secret-free ProjectOrphans query (project services, volumes, and
+# environments) to report unattached volumes or zero-instance stubs. No variable is ever
+# requested. At most <lines> (default 100) lines per log. Never fails the job: every error is
+# reported as a warning and the script exits 0.
 set -uo pipefail
 dir=${1:?usage: railway-deploy-logs.sh <tofu root dir> [lines]}
 lines=${2:-100}
@@ -34,6 +36,28 @@ if [[ $(basename "$dir") == staging ]]; then environment=staging; else environme
 
 if ! services=$(railway_state_services "$dir") || [[ -z $services ]]; then
   warn "no Railway service in the state of $dir: nothing to show"
+  # A failed first apply can leave Railway stubs before OpenTofu records any service. Give the
+  # operator a secret-free inventory of those stubs, while keeping this diagnostic best effort.
+  project_json=$(${TOFU:-tofu} -chdir="$dir" show -json 2>/dev/null || true)
+  project_id=$(jq -r '[.values.root_module.resources[]? | select(.type == "railway_project") | .values.id][0] // empty' <<<"$project_json" 2>/dev/null || true)
+  [[ -n $project_id ]] || project_id=$(${TOFU:-tofu} -chdir="$dir" output -raw project_id 2>/dev/null || true)
+  if [[ -n $project_id ]]; then
+    # shellcheck disable=SC2016
+    orphan_q='query ProjectOrphans($projectId: String!) { project(id: $projectId) { id services { edges { node { id name } } } volumes { edges { node { id name } } } environments { edges { node { id serviceInstances { edges { node { serviceId } } } volumeInstances { edges { node { volumeId serviceId } } } } } } } }'
+    if orphan_data=$(railway_gql "$orphan_q" "$(jq -cn --arg projectId "$project_id" '{projectId: $projectId}')" 2>&1); then
+      jq -r '
+        def nodes: (.edges // []) | map(.node);
+        ([.project.environments.edges[]?.node.serviceInstances | nodes | .[].serviceId] | unique) as $services
+        | ([.project.environments.edges[]?.node.volumeInstances | nodes | map(select((.serviceId // "") != "")) | .[].volumeId] | unique) as $attached
+        | ([.project.services | nodes[] | . as $s | select($services | index($s.id) | not) | "service \(.name) (\(.id)): zero service instances"]),
+          ([.project.volumes | nodes[] | . as $v | select($attached | index($v.id) | not) | "volume \(.name) (\(.id)): unattached"])
+        | .[]' <<<"$orphan_data" 2>/dev/null | while IFS= read -r line; do
+          [[ -n $line ]] && echo "railway-deploy-logs: $line"
+        done
+    else
+      warn "cannot query Railway orphan diagnostics"
+    fi
+  fi
   exit 0
 fi
 

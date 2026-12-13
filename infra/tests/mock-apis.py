@@ -128,6 +128,26 @@ def find_service(service_id):
     return None, None
 
 
+def orphan_file():
+    return os.path.join(STATE_DIR, "railway_orphans.json")
+
+
+def orphan_load():
+    """Optional project fixture used by bootstrap recovery tests."""
+    try:
+        with open(orphan_file(), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def orphan_save(project):
+    tmp = orphan_file() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(project, f, indent=1)
+    os.replace(tmp, orphan_file())
+
+
 # Fixed answer for railway-inventory.sh (dry-run step 15): one project with two environments, a
 # custom domain and its DNS target, a service without instance, and an attached volume.
 INVENTORY = {"projects": {"pageInfo": {"hasNextPage": False}, "edges": [{"node": {
@@ -177,6 +197,38 @@ def railway_op(op, v):
         }
         st["projects"][p["id"]] = p
         return {"projectCreate": project_view(p)}
+    if op == "ProjectOrphans":
+        fixture = orphan_load()
+        if fixture is not None:
+            return {"project": fixture}
+        p = st["projects"].get(v["projectId"])
+        if not p:
+            raise ValueError("Project not found")
+        envs = []
+        for e in p["environments"]:
+            envs.append({"id": e["id"], "serviceInstances": edges([]), "volumeInstances": edges([])})
+        return {"project": {"id": p["id"], "services": edges(p["services"]), "volumes": edges([]), "environments": edges(envs)}}
+    if op == "ServiceDelete":
+        fixture = orphan_load()
+        if fixture is not None:
+            fixture["services"]["edges"] = [x for x in fixture.get("services", {}).get("edges", [])
+                                              if x.get("node", {}).get("id") != v["id"]]
+            orphan_save(fixture)
+            return {"serviceDelete": True}
+        p, service = find_service(v["id"])
+        if not service:
+            raise ValueError("Service not found")
+        p["services"].remove(service)
+        return {"serviceDelete": True}
+    if op == "VolumeDelete":
+        fixture = orphan_load()
+        if fixture is not None:
+            fixture["volumes"]["edges"] = [x for x in fixture.get("volumes", {}).get("edges", [])
+                                             if x.get("node", {}).get("id") != v["volumeId"]]
+            orphan_save(fixture)
+            return {"volumeDelete": True}
+        st["volumes"].pop(v["volumeId"], None)
+        return {"volumeDelete": True}
     if op == "ServiceCreate":
         i = v["input"]
         p = st["projects"].get(i["projectId"])
