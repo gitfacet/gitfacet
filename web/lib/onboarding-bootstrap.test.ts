@@ -203,15 +203,15 @@ test("enforces directory isolation: needs_member fails closed with 403 and discl
 test("validates existing .permissions and .org/groups files before direct bootstrap", async () => {
   const validAcl: ExistingRepoAcl = {
     permFiles: [
-      { path: ".permissions", text: "version: 2\ngrants:\n  \"@all\": read\n  \"@eng\": write\n  alice: admin\nfiles:\n  README.md:\n    grants:\n      alice: read\n" },
+      { path: ".permissions", text: "version: 2\ngrants:\n  \"@all\": read\n  \"@eng\": write\nfiles:\n  README.md:\n    grants:\n      \"@all\": read\n" },
       { path: "notes/.permissions", text: "version: 2\ninherit: false\ngrants:\n" },
     ],
     groupFiles: [
-      { path: ".org/groups/eng.yaml", text: "version: 2\nowners:\nmembers:\n  - alice\n" },
+      { path: ".org/groups/eng.yaml", text: "version: 2\nowners:\nmembers: []\n" },
       { path: ".org/groups/all.yaml", text: "version: 2\nmembers:\n  - bob\n" },
     ],
   };
-  assert.deepEqual(existingAclProblems(validAcl, "alice"), []);
+  assert.deepEqual(existingAclProblems(validAcl), []);
   const ok = buildBootstrapInspection({
     owner: "acme",
     name: "brain",
@@ -227,22 +227,24 @@ test("validates existing .permissions and .org/groups files before direct bootst
   assert.equal(ok.canDirectCommit, true);
   assert.deepEqual(ok.proposedFiles.map((f) => f.path), [".org/identities.yaml"]);
 
-  const conflictingCases: { label: string; acl: ExistingRepoAcl }[] = [
+  const conflictingCases: { label: string; acl: ExistingRepoAcl; username?: string }[] = [
     { label: "other principal in root .permissions", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  bob: write\n" }], groupFiles: [] } },
+    { label: "named principal hijacked via caller username", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  bob: write\n" }], groupFiles: [] }, username: "bob" },
+    { label: "named principal matching derived email username", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  alice: write\n" }], groupFiles: [] } },
     { label: "other principal in nested .permissions", acl: { permFiles: [{ path: "docs/.permissions", text: "version: 2\ngrants:\n  bob: read\n" }], groupFiles: [] } },
     { label: "unknown group reference", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  \"@missing\": read\n" }], groupFiles: [] } },
-    { label: "invalid role", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  alice: owner\n" }], groupFiles: [] } },
-    { label: "unknown root key", acl: { permFiles: [{ path: ".permissions", text: "version: 2\nextra: true\ngrants:\n  alice: read\n" }], groupFiles: [] } },
-    { label: "files on v1", acl: { permFiles: [{ path: ".permissions", text: "version: 1\nfiles:\n  a.md:\n    grants:\n      alice: read\n" }], groupFiles: [] } },
-    { label: "bad files key", acl: { permFiles: [{ path: ".permissions", text: "version: 2\nfiles:\n  \"sub/a.md\":\n    grants:\n      alice: read\n" }], groupFiles: [] } },
+    { label: "invalid role", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  \"@all\": owner\n" }], groupFiles: [] } },
+    { label: "unknown root key", acl: { permFiles: [{ path: ".permissions", text: "version: 2\nextra: true\ngrants:\n  \"@all\": read\n" }], groupFiles: [] } },
+    { label: "files on v1", acl: { permFiles: [{ path: ".permissions", text: "version: 1\nfiles:\n  a.md:\n    grants:\n      \"@all\": read\n" }], groupFiles: [] } },
+    { label: "bad files key", acl: { permFiles: [{ path: ".permissions", text: "version: 2\nfiles:\n  \"sub/a.md\":\n    grants:\n      \"@all\": read\n" }], groupFiles: [] } },
     { label: "malformed permissions YAML", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants: [unclosed" }], groupFiles: [] } },
-    { label: "other member in group", acl: { permFiles: [], groupFiles: [{ path: ".org/groups/eng.yaml", text: "version: 2\nmembers:\n  - bob\n" }] } },
+    { label: "named member in group (even matching username)", acl: { permFiles: [], groupFiles: [{ path: ".org/groups/eng.yaml", text: "version: 2\nmembers:\n  - alice\n" }] }, username: "alice" },
     { label: "malformed group YAML", acl: { permFiles: [], groupFiles: [{ path: ".org/groups/eng.yaml", text: "version: 2\nmembers: [unclosed" }] } },
-    { label: "group missing version", acl: { permFiles: [], groupFiles: [{ path: ".org/groups/eng.yaml", text: "members:\n  - alice\n" }] } },
+    { label: "group missing version", acl: { permFiles: [], groupFiles: [{ path: ".org/groups/eng.yaml", text: "members: []\n" }] } },
   ];
 
-  for (const { label, acl } of conflictingCases) {
-    assert.ok(existingAclProblems(acl, "alice").length > 0, `Expected ACL conflict for: ${label}`);
+  for (const { label, acl, username } of conflictingCases) {
+    assert.ok(existingAclProblems(acl).length > 0, `Expected ACL conflict for: ${label}`);
     const inspected = buildBootstrapInspection({
       owner: "acme",
       name: "brain",
@@ -253,12 +255,13 @@ test("validates existing .permissions and .org/groups files before direct bootst
       existingAcl: acl,
       identity: { sub: "user_1", emails: ["alice@example.com"] },
       issuerUrl: "https://issuer.example",
+      ...(username ? { username } : {}),
     });
     assert.equal(inspected.status, "invalid_directory", `Expected invalid_directory for: ${label}`);
     assert.equal(inspected.canDirectCommit, false);
     assert.deepEqual(inspected.proposedFiles, []);
-    assert.throws(() => planBootstrapFiles({ status: "needs_bootstrap", hasPermissions: true, existingAcl: acl, identity: { sub: "user_1" }, issuerUrl: "https://issuer.example", username: "alice" }));
-    const outcome = await executeRepoBootstrap(deps({ inspect: async () => inspected }), { identity: { sub: "user_1" }, issuerUrl: "https://issuer.example", username: "alice" });
+    assert.throws(() => planBootstrapFiles({ status: "needs_bootstrap", hasPermissions: true, existingAcl: acl, identity: { sub: "user_1" }, issuerUrl: "https://issuer.example", username: username ?? "alice" }));
+    const outcome = await executeRepoBootstrap(deps({ inspect: async () => inspected }), { identity: { sub: "user_1" }, issuerUrl: "https://issuer.example", username: username ?? "alice" });
     assert.equal(outcome.ok, false);
     if (!outcome.ok) {
       assert.equal(outcome.status, 422);

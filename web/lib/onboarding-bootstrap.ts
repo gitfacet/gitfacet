@@ -216,7 +216,7 @@ function matchDirectoryCaller(entries: Identity[], identity: BootstrapIdentity, 
 }
 
 const INVALID_DIRECTORY_ERROR = "The repository has an invalid GitFacet directory. Fix it in Git before using GitFacet.";
-const EXISTING_ACL_CONFLICT_ERROR = "Existing .permissions or .org/groups files contain errors or reference principals not in this bootstrap directory. Create .org/identities.yaml in Git with every referenced identity.";
+const EXISTING_ACL_CONFLICT_ERROR = "Existing .permissions or .org/groups files contain errors or reference named principals without a directory. Create .org/identities.yaml in Git with every referenced identity.";
 
 export type ExistingRepoAcl = { permFiles: { path: string; text: string }[]; groupFiles: { path: string; text: string }[] };
 
@@ -237,7 +237,7 @@ function validFileKey(name: string): boolean {
   return name.length > 0 && !name.includes("/") && !/[*?[\]]/.test(name) && name !== ".permissions" && name !== "." && name !== "..";
 }
 
-function checkPermScope(map: YAMLMap, path: string, label: string, validGroups: Set<string>, username: string, problems: string[]): void {
+function checkPermScope(map: YAMLMap, path: string, label: string, validGroups: Set<string>, problems: string[]): void {
   const inheritRes = readBoolean(map, "inherit", true);
   if (!inheritRes.ok) problems.push(`${path} ${label}: invalid inherit`);
 
@@ -271,8 +271,8 @@ function checkPermScope(map: YAMLMap, path: string, label: string, validGroups: 
             if (!ACL_PRINCIPAL_NAME.test(group) || !validGroups.has(group)) {
               problems.push(`${path} ${label}: unknown or invalid group "${principal}"`);
             }
-          } else if (!ACL_PRINCIPAL_NAME.test(principal) || principal !== username) {
-            problems.push(`${path} ${label}: "${principal}" would be missing from ${IDENTITIES_PATH}`);
+          } else {
+            problems.push(`${path} ${label}: "${principal}" requires an existing ${IDENTITIES_PATH}`);
           }
         }
       }
@@ -280,8 +280,8 @@ function checkPermScope(map: YAMLMap, path: string, label: string, validGroups: 
   }
 }
 
-/** Validates existing `.permissions` and `.org/groups/` files against a single-user bootstrap directory. */
-export function existingAclProblems(acl: ExistingRepoAcl, username: string): string[] {
+/** Validates existing `.permissions` and `.org/groups/` files before creating a single-user bootstrap directory. */
+export function existingAclProblems(acl: ExistingRepoAcl): string[] {
   const problems: string[] = [];
   const validGroups = new Set<string>();
 
@@ -311,7 +311,7 @@ export function existingAclProblems(acl: ExistingRepoAcl, username: string): str
     }
     validGroups.add(groupName);
     for (const member of membersRes.items) {
-      if (member !== username) problems.push(`${file.path}: "${member}" would be missing from ${IDENTITIES_PATH}`);
+      problems.push(`${file.path}: "${member}" requires an existing ${IDENTITIES_PATH}`);
     }
   }
 
@@ -332,7 +332,7 @@ export function existingAclProblems(acl: ExistingRepoAcl, username: string): str
       problems.push(`${file.path}: invalid version`);
       continue;
     }
-    checkPermScope(doc.contents, file.path, "folder", validGroups, username, problems);
+    checkPermScope(doc.contents, file.path, "folder", validGroups, problems);
 
     if (doc.contents.has("files")) {
       const filesNode = doc.contents.get("files", true);
@@ -352,7 +352,7 @@ export function existingAclProblems(acl: ExistingRepoAcl, username: string): str
               problems.push(`${file.path} files["${name}"]: unexpected key`);
               continue;
             }
-            checkPermScope(pair.value, file.path, `files["${name}"]`, validGroups, username, problems);
+            checkPermScope(pair.value, file.path, `files["${name}"]`, validGroups, problems);
           }
         }
       }
@@ -370,7 +370,6 @@ export function inspectRepoBootstrap(input: {
   issuerUrl?: string | null;
   isEmptyRepo: boolean;
   existingAcl?: ExistingRepoAcl | null;
-  username?: string;
 }): RepoBootstrapInspection {
   if (input.isEmptyRepo) {
     return { status: "empty_repo", memberName: null, isAdmin: true, hasRootPermissions: false, directoryPath: null };
@@ -378,7 +377,7 @@ export function inspectRepoBootstrap(input: {
   const hasIdentities = input.identitiesText != null;
   const hasUsers = input.usersText != null;
   if (!hasIdentities && !hasUsers) {
-    if (input.existingAcl && input.username && existingAclProblems(input.existingAcl, input.username).length > 0) {
+    if (input.existingAcl && existingAclProblems(input.existingAcl).length > 0) {
       return { status: "invalid_directory", memberName: null, isAdmin: false, hasRootPermissions: null, directoryPath: null, error: EXISTING_ACL_CONFLICT_ERROR };
     }
     return { status: "needs_bootstrap", memberName: null, isAdmin: true, hasRootPermissions: input.hasRootPermissions, directoryPath: null };
@@ -458,7 +457,7 @@ export function planBootstrapFiles(input: {
   if (status === "invalid_directory" || status === "ready") throw new Error("Repository does not need bootstrap");
   const nameError = validateDirectoryUsername(input.username);
   if (nameError) throw new Error(nameError);
-  if (input.existingAcl && existingAclProblems(input.existingAcl, input.username).length > 0) {
+  if (input.existingAcl && existingAclProblems(input.existingAcl).length > 0) {
     throw new Error("Existing .permissions or .org/groups files conflict with single-user bootstrap.");
   }
 
@@ -556,7 +555,6 @@ export function buildBootstrapInspection(input: {
     issuerUrl: input.issuerUrl,
     isEmptyRepo: !input.sha,
     existingAcl: input.existingAcl,
-    username: memberName,
   });
   const canDirectCommit = result.status === "empty_repo" || result.status === "needs_bootstrap";
   const proposedFiles = canDirectCommit

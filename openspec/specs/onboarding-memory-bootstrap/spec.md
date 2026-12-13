@@ -44,7 +44,7 @@ Generated and validated names MUST match `^[a-z0-9][a-z0-9._-]*$`, be at most 64
 
 ### Requirement: status inspection and directory isolation
 
-Inspection MUST distinguish `ready`, `empty_repo`, `needs_bootstrap`, `needs_member`, and `invalid_directory`, recognizing canonical `.org/identities.yaml` (version 3) and legacy `.org/users.yaml` (version 2). Invalid YAML, schema violations, or simultaneous `.org/identities.yaml` and `.org/users.yaml` MUST return `invalid_directory` and MUST never be overwritten automatically. Before allowing direct bootstrap on a repository without a directory, existing `.permissions` (root and nested) and `.org/groups/*.ya?ml` files MUST be validated against `server/crates/acl/src/parse.rs` rules and the planned single-user directory; ACL syntax/schema errors, unknown `@group` references, or grants/group memberships naming principals other than the bootstrap user MUST fail closed as `invalid_directory` (`422`).
+Inspection MUST distinguish `ready`, `empty_repo`, `needs_bootstrap`, `needs_member`, and `invalid_directory`, recognizing canonical `.org/identities.yaml` (version 3) and legacy `.org/users.yaml` (version 2). Invalid YAML, schema violations, or simultaneous `.org/identities.yaml` and `.org/users.yaml` MUST return `invalid_directory` and MUST never be overwritten automatically. Before allowing direct bootstrap on a repository without a directory, existing `.permissions` (root and nested) and `.org/groups/*.ya?ml` files MUST be validated against `server/crates/acl/src/parse.rs` rules; ACL syntax/schema errors, unknown `@group` references, or grants/group memberships naming ANY individual principal MUST fail closed as `invalid_directory` (`422`), independent of the caller-chosen `username`.
 
 Workspace `org:admin` roles MUST NEVER read, disclose, or mutate an existing repository directory. When an existing valid directory omits the signed-in caller (`needs_member`) or is malformed (`invalid_directory`), inspection MUST return `canDirectCommit: false`, `proposedFiles: []`, `hasRootPermissions: null`, and `directoryPath: null`, MUST derive the caller's username without consulting existing directory names (preventing a username-existence oracle), MUST NOT include existing directory data in any error or agent prompt, and `POST` MUST refuse direct commits (`403 forbidden` for `needs_member`, `422 invalid_directory` for `invalid_directory`).
 
@@ -72,7 +72,7 @@ For an uninitialized repository with commits, all proposed files MUST be committ
 
 #### Scenario: existing ACL conflicts with single-user bootstrap
 
-- **GIVEN** a repository without `.org/identities.yaml` or `.org/users.yaml` already contains a root or nested `.permissions` or `.org/groups/*.yaml` file with schema errors or principals other than the bootstrap user
+- **GIVEN** a repository without `.org/identities.yaml` or `.org/users.yaml` already contains a root or nested `.permissions` or `.org/groups/*.yaml` file with schema errors or any named individual principal (even matching the caller-requested `username`)
 - **WHEN** the administrator opens access setup or sends `POST /api/org/repos/[id]/bootstrap`
 - **THEN** inspection returns `invalid_directory` with `canDirectCommit: false` and `POST` refuses with `422 invalid_directory`
 
