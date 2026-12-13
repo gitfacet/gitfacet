@@ -72,6 +72,9 @@ for bin in git curl python3 base64; do
   command -v "$bin" >/dev/null || { echo "missing prerequisite: $bin" >&2; exit 2; }
 done
 
+# shellcheck disable=SC1091
+. "$HERE/lib/work_marker.sh"
+ensure_e2e_work_marker "$HERE/.work"
 mkdir -p "$WORK"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/cd-live.XXXXXX")"
 

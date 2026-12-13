@@ -5,7 +5,9 @@
 
 E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Working directories under the suite directory (therefore inside $HOME), ignored by Git.
-mkdir -p "$E2E_DIR/.work"
+# shellcheck disable=SC1091
+. "$E2E_DIR/lib/work_marker.sh"
+ensure_e2e_work_marker "$E2E_DIR/.work"
 export TMPDIR="$E2E_DIR/.work"
 # shellcheck disable=SC1091
 . "$E2E_DIR/../phase0/lib/common.sh"

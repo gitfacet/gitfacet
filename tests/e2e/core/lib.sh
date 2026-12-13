@@ -13,6 +13,11 @@ PROJECT="${GITACL_CORE_PROJECT:-gitacl-core}"
 WORK="${CORE_WORK:-$E2E_DIR/.work/core}"
 REPO_PATH=/srv/private/depot.git
 SVC_AUTH="svc:jeton-de-service-amont"
+# shellcheck disable=SC1091
+. "$E2E_DIR/lib/work_marker.sh"
+case "$WORK" in
+  "$E2E_DIR/.work"|"$E2E_DIR/.work"/*) ensure_e2e_work_marker "$E2E_DIR/.work" ;;
+esac
 mkdir -p "$WORK"
 if [ -d "$HOME/.cargo/bin" ]; then PATH="$HOME/.cargo/bin:$PATH"; export PATH; fi
 

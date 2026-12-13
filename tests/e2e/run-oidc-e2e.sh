@@ -50,6 +50,9 @@ cleanup() {
 trap cleanup EXIT
 
 rm -rf "$WORK"
+# shellcheck disable=SC1091
+. "$HERE/lib/work_marker.sh"
+ensure_e2e_work_marker "$HERE/.work"
 mkdir -p "$WORK/idp" "$WORK/gf"
 
 export GIT_CONFIG_NOSYSTEM=1
