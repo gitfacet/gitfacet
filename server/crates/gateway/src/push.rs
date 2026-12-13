@@ -1650,10 +1650,9 @@ fn lease_refusal(stdout: &str, branch: &str) -> bool {
     stdout.lines().any(|line| {
         let mut fields = line.split('\t');
         fields.next() == Some("!")
-            && fields
-                .next()
-                .and_then(|refs| refs.rsplit_once(':'))
-                .is_some_and(|(_, dst)| dst == full)
+            && fields.next().is_some_and(|refs| {
+                refs == full || refs.rsplit_once(':').is_some_and(|(_, dst)| dst == full)
+            })
             && fields
                 .next()
                 .is_some_and(|status| status.trim() == "[rejected] (stale info)")
@@ -3383,10 +3382,18 @@ mod tests {
             "--force-with-lease=refs/heads/main:0123456789012345678901234567890123456789"
         );
         let out = "To http://josh/private/depot.git\n\
-!\tnew:refs/heads/main\t[rejected] (stale info)\nDone\n";
+!\tHEAD:refs/heads/main\t[rejected] (stale info)\nDone\n";
         assert!(lease_refusal(out, "main"));
+        assert!(lease_refusal(
+            "!\t0123456789012345678901234567890123456789:refs/heads/main\t[rejected] (stale info)\n",
+            "main"
+        ));
+        assert!(lease_refusal(
+            "!\trefs/heads/main\t[rejected] (stale info)\n",
+            "main"
+        ));
         assert!(!lease_refusal(
-            "!\tnew:refs/heads/dev\t[rejected] (stale info)\n",
+            "!\tHEAD:refs/heads/dev\t[rejected] (stale info)\n",
             "main"
         ));
         let write = WriteCall::new(false, out, "", "main");
@@ -3422,7 +3429,7 @@ mod tests {
         // rolled back below H.
         let advanced = WriteCall::new(
             false,
-            "!\tnew:refs/heads/main\t[rejected] (stale info)\n",
+            "!\tHEAD:refs/heads/main\t[rejected] (stale info)\n",
             "",
             "main",
         );
@@ -3433,7 +3440,7 @@ mod tests {
     #[tokio::test]
     async fn stale_lease_keeps_positive_read_back() {
         let out = "To http://josh/private/depot.git\n\
-!\tnew:refs/heads/main\t[rejected] (stale info)\nDone\n";
+!\tHEAD:refs/heads/main\t[rejected] (stale info)\nDone\n";
         let (done_tip, _, _) = concluded(
             WriteCall::new(false, out, "", "main"),
             vec![Some(TIP)],

@@ -1,9 +1,11 @@
-"""HTTP relay for the core suite (scenario X15) between gateway and josh-proxy: forwards
-everything, and executes a command right before forwarding the first write (POST .../git-receive-pack).
+"""HTTP relay for the core suite (scenarios X15/X16) between gateway and josh-proxy: forwards
+everything, and executes a hook command before the first write (`POST .../git-receive-pack` by
+default for X15) or, when prefixed with `PRE_REFS:`, before `GET .../info/refs?service=git-receive-pack`
+for X16.
 
 Usage: receive-pause.py <josh URL> <port output file> <hook command file>
-The command file is re-read on every write: if empty, nothing runs (the relay can be re-armed by
-writing a new command). Log (stderr): one line per request.
+The command file is re-read on every request: if empty, nothing runs (the relay can be re-armed by
+writing a new command). Log (stderr): one line per hook execution and forwarded request.
 """
 import http.client
 import os
@@ -46,14 +48,21 @@ class Relay(BaseHTTPRequestHandler):
 
     def relay(self):
         data = self.body()
-        if self.command == "POST" and self.path.split("?")[0].endswith("/git-receive-pack"):
-            with lock:
-                hook = ""
-                if os.path.exists(HOOK_FILE):
-                    with open(HOOK_FILE) as f:
-                        hook = f.read().strip()
-                if hook:
+        path_only, _, query = self.path.partition("?")
+        run_hook = False
+        with lock:
+            if os.path.exists(HOOK_FILE):
+                with open(HOOK_FILE) as f:
+                    hook = f.read().strip()
+                if hook.startswith("PRE_REFS:"):
+                    if self.command == "GET" and path_only.endswith("/info/refs") and "service=git-receive-pack" in query:
+                        open(HOOK_FILE, "w").close()
+                        hook = hook[len("PRE_REFS:"):].strip()
+                        run_hook = True
+                elif hook and self.command == "POST" and path_only.endswith("/git-receive-pack"):
                     open(HOOK_FILE, "w").close()
+                    run_hook = True
+                if run_hook and hook:
                     rc = subprocess.call(hook, shell=True)
                     log(f"HOOK rc={rc}")
         conn = http.client.HTTPConnection(TARGET.hostname, TARGET.port, timeout=300)

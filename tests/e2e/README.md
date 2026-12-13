@@ -9,7 +9,7 @@ the tests**: the gateway computes it from the repository's permission files.
 tests/e2e/run.sh            # all scenarios (~5 minutes, + 1-2 minutes compilation on first run)
 tests/e2e/run.sh 04 08      # only the listed scenarios
 tests/e2e/explorations.sh   # open questions on josh (GraphQL, filters, freshness), without gateway
-tests/e2e/run-core.sh       # the 82 scenarios from SCENARIOS.md (core module), ~4 minutes
+tests/e2e/run-core.sh       # the 83 scenarios from SCENARIOS.md (core module), ~4 minutes
 tests/e2e/run-core.sh L05 X04   # only the listed scenarios
 ```
 
@@ -18,7 +18,7 @@ starts from the reference dataset (§2, "without `@all`" variant for L03, L08, A
 local Git upstream, and checks two things: what the `git` client sees (output, exit code, files,
 history) and the upstream state (HEAD, trees, branches, linear history). Gateways are run on the
 host in `IDENTITY_PROVIDER=dev` mode (one main gateway, one with a 1 MiB per-file limit for X12,
-one behind a relay that mutates upstream just before writing for X15); josh and upstream run in the
+one behind a relay that mutates upstream just before writing for X15/X16); josh and upstream run in the
 `gitacl-core` Docker project, torn down at the end unless `KEEP=1`. Between scenarios, josh's
 internal packs are repacked (josh r26.08.28 stops reading its repo past 32 packs). Logs:
 `tests/e2e/.work/core/gateway-*.log`.

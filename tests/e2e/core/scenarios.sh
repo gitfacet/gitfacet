@@ -600,10 +600,35 @@ HOOK
   check "nothing from claire written" absent rh/x15.md
   only_main; linear
 }
+sc_X16() {
+  [ -n "${URL_PAUSE:-}" ] || start_pause_gateway || { ko "X16: pause gateway"; return; }
+  local h0; h0="$(up_head)"
+  up_change "X16 grant claire dev" "printf 'version: 1\nmembers:\n  - alice\n  - bob\n  - claire\n' > .org/groups/dev.yaml"
+  clone claire c "$URL_PAUSE"; put c dev/x16.md "claire rollback attempt"; commit c "X16 claire"
+  rm -f "$WORK/x16-ran"
+  # Right after rights check / H fetch, before josh's write ref advertisement: roll main back to h0.
+  cat >"$WORK/x16-hook.sh" <<HOOK
+#!/usr/bin/env bash
+. "$CORE_DIR/lib.sh" >/dev/null 2>&1
+up_git update-ref refs/heads/main "$h0" && touch "$WORK/x16-ran"
+HOOK
+  printf 'PRE_REFS:bash %s\n' "$WORK/x16-hook.sh" >"$WORK/pause-hook"
+  local log_start; log_start="$(wc -l < "$WORK/pause.log" 2>/dev/null || echo 0)"
+  push claire c
+  expect_rcfail X16
+  expect_out X16 "remote: git-acl: denied: refs/heads/main: upstream"
+  check "X16: not push outcome unknown" bash -c '! printf "%s" "$1" | grep -qi "outcome unknown"' _ "$OUT"
+  check "X16: hook ran" test -f "$WORK/x16-ran"
+  check "X16: relay logged hook" bash -c 'tail -n +"$1" "$2" | grep -q "HOOK rc=0"' _ "$((log_start + 1))" "$WORK/pause.log"
+  check "X16: lease aborted before POST" bash -c '! tail -n +"$1" "$2" | grep -q "POST .*/git-receive-pack"' _ "$((log_start + 1))" "$WORK/pause.log"
+  check "X16: HEAD == H0 (rolled back)" test "$(up_head)" = "$h0"
+  check "X16: nothing from claire written" absent dev/x16.md
+  only_main; linear
+}
 
 SCENARIOS="L01 L02 L03 L04 L05 L06 L07 L08 L09 L10 L11 L12 L13 L14
 A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 A11 A12 A13 A14 A15 A16
 S01 S02 S03 S04 S05 S06 S07 S08 S09 S10 S11
 M01 M02 M03 M04 M05 M06 M07 M08 M09 M10 M11 M12 M13 M14
 C01 C02 C03 C04 C05 C06 C07 C08 C09 C10 C11 C12
-X01 X02 X03 X04 X05 X06 X07 X08 X09 X10 X11 X12 X13 X14 X15"
+X01 X02 X03 X04 X05 X06 X07 X08 X09 X10 X11 X12 X13 X14 X15 X16"

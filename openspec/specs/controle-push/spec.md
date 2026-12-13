@@ -1,6 +1,6 @@
 # controle-push — specification
 
-> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/controle-push/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md). Implementation status: **not built** (the gateway still answers `403` to every push); target scenarios `A01`–`A16`, `S01`–`S11`, `M01`–`M14`, `C01`–`C12`, `X01`–`X15`.
+> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/controle-push/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md). Implementation status: **not built** (the gateway still answers `403` to every push); target scenarios `A01`–`A16`, `S01`–`S11`, `M01`–`M14`, `C01`–`C12`, `X01`–`X16`.
 
 ## Purpose
 
