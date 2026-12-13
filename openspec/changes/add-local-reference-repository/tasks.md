@@ -7,7 +7,7 @@ Each batch is one pull request with its own change (or the matching part of this
 ## 0. Decisions
 
 - [x] 0.1 Settled in [`design.md`](design.md) with `GITACL_MAX_CONNECTIONS=150`, `GITACL_MAX_CONCURRENT_PUSHES=8`, `GITACL_PUSH_QUEUE_SECS=60`, `GITACL_HEAD_CHECK_SECS=3`, `GITACL_RULES_FAIL_SECS=15`, and `GITACL_READY_CHECK_SECS=10`; envelope at most 2 GiB, 200,000 files and 100 clients; budgets no-op ≤ 0.6 s, 20 reads ≤ 2 s, push p95 ≤ 15 s excluding queue wait, startup ≤ 3 min; guarantee threshold served with warning; Stage 1 is one vertically scaled Railway gateway on the persistent Volume from #119, with no Hetzner VMs.
-- [x] 0.2 Reconciled with `add-load-robustness-requirements` (#87), #89 and #92. The E1 and checked-head deltas are replaced by this change, and the landed status of the earlier batches is recorded below and in `design.md`.
+- [x] 0.2 Reconciled with `add-load-robustness-requirements` (#87), #89, #92, and `saas-josh-pool` (PR #139). The E1 and checked-head deltas are replaced by this change, `image-deployable` preserves `saas-josh-pool`'s SaaS volume/Postgres exception and no-secret-on-volume rule, and the landed status of the earlier batches is recorded below and in `design.md`.
 
 **Landed prerequisites on `origin/main`**
 
@@ -62,7 +62,7 @@ Each batch is one pull request with its own change (or the matching part of this
 ## 5. Batch R3 — push rebuilt locally, conditional write, concurrent pushes (large, 4-5 days)
 
 - [x] 5.0a Intermediate #91 CAS fix: PR #136 (`fab9f61e`) is on `origin/main`; it uses `--force-with-lease=refs/heads/<branch>:<H>` on unpinned josh-proxy. The direct GitHub write in R3 still closes the single-round-trip rollback window left by `r26.08.28`.
-- [ ] 5.0 Before starting R3 / archiving `#90`, archive `#89` first and confirm these deltas apply cleanly to the post-`#89` canonical `controle-push` text (HTTP 401/403 parity with `#89` is already preserved here, every scenario of `#89` kept, this change's added on top, and the remaining deliberate differences of `design.md` step 9 reapplied)
+- [ ] 5.0 Before starting R3 / archiving `#90`, archive/reconcile `#89` and `saas-josh-pool` (`image-deployable` `"No durable state"`) first and confirm these deltas apply cleanly to the updated canonical specs (HTTP 401/403 parity with `#89` and the `saas-josh-pool` SaaS volume/Postgres exception are already preserved here, every scenario of `#89` kept, this change's added on top, and the remaining deliberate differences of `design.md` step 9 reapplied)
 - [ ] 5.1 Replay repository borrowing the reference repository's objects; the author's push repository stays isolated (no alternates to the reference)
 - [ ] 5.2 Per-repository write lock, first come first served, waited at most `GITACL_PUSH_QUEUE_SECS` (default 60); push permit counts waiting pushes, `GITACL_MAX_CONCURRENT_PUSHES=8`; once the lock is taken: one head check with GitHub gives X (fetch and rules load if needed, per 3.7a), then rights, view check, checks and replay base at X
 - [ ] 5.3 Conditional write `git push --force-with-lease=refs/heads/main:<X>` from the replay repository with the upstream token (no `+`, no `--force`); only new objects sent; one attempt, no retry

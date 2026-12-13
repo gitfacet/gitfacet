@@ -1,15 +1,24 @@
 ## MODIFIED Requirements
 
 ### Requirement: No durable state
-Several instances SHALL be able to serve the same upstream repository at the same time, coordinated solely by conditional upstream writes (Stage 1 deploys one vertically scaled Railway `gateway` attached to the persistent Railway Volume from #119, while rolling deploys and horizontally scaled instances remain safe). The instance MUST NOT require a database or an external cache, and no correctness decision may depend on persistence. The reference repository and josh-proxy cache live in rebuildable state (`<GITACL_STATE_DIR>`, mode `0700`, encrypted at rest when hosted on the Railway Volume): at each startup, any retained local copy is strictly re-synchronized and reset to GitHub's refs (and rebuilt from scratch if missing, empty, or invalid) before `/ready` returns 200. Losing persisted Volume files only forfeits warm startup speed and has no correctness impact. Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
+The OSS image (`dist/Dockerfile`) MUST NOT require a database, a persistent volume, or an external cache: its reference repository and josh-proxy cache live in the rebuildable temporary working folder (`<GITACL_STATE_DIR>` / `/tmp`), whose loss on restart has no functional consequence, and several OSS instances SHALL be able to serve the same upstream repository at the same time, coordinated solely by conditional upstream writes.
+
+The SaaS image (`dist/Dockerfile.saas`), preserving the `saas-josh-pool` exception, keeps rebuildable working state on a persistent Railway Volume (`/cache/josh` for each workspace's josh cache and `<GITACL_STATE_DIR>/reference/<tenant>.git`, mode `0700`, encrypted at rest when hosted on Railway #119), while the `web` control plane keeps its data in Postgres. The volume MUST remain strictly rebuildable working/cache state: **it MUST NOT hold any token or secret**, at each startup any retained local reference copy MUST be strictly re-synchronized and reset to GitHub's refs (and rebuilt from scratch if missing, empty, or invalid) before `/ready` returns 200, and losing the volume has no correctness consequence (only forfeiting warm startup speed). Because a Railway Volume cannot be shared across replicas, Stage 1 deploys one vertically scaled Railway `gateway` instance (`dist/Dockerfile.saas`), while rolling deploys and stateless conditional-write instances remain safe.
+
+Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
 
 #### Scenario: Railway volume is disposable
 - **GIVEN** the Railway Volume is empty or its rebuildable files are lost
 - **WHEN** the gateway starts
 - **THEN** it rebuilds the reference repository and josh-proxy cache from the upstream before `/ready` returns 200, with no loss of confirmed upstream commits
 
+#### Scenario: SaaS image after loss of the volume
+- **GIVEN** an instance of the SaaS image (`dist/Dockerfile.saas`) whose Railway Volume (`/cache/josh` and `<GITACL_STATE_DIR>`) is new and empty
+- **WHEN** alice clones her organization's repository after startup completes
+- **THEN** the clone succeeds without any other action, and the volume contains only rebuildable josh caches and reference repositories (no token or secret file)
+
 #### Scenario: operations spread over two instances
-- **GIVEN** two new instances behind the same address
+- **GIVEN** two fresh instances of the OSS image behind the same address
 - **WHEN** bob clones on the first one then runs `git fetch` on the second one
 - **THEN** the fetch receives no commit and `origin/main` keeps the same identifier
 

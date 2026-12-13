@@ -38,9 +38,9 @@ Script against the load suite's upstream relay (`relay.py`, 150 ms injected per 
 | Head of `main` by protocol v2 `ls-refs`, one reused HTTP connection, `GET info/refs` + `POST git-upload-pack` | 0.345 s median (10 runs) |
 | Same, `POST git-upload-pack` only (capability request skipped) | 0.168 s median, 0.185 s max (10 runs) |
 | `git ls-remote` process, new connection each time | 0.60-0.98 s (5 runs) |
-| 20 simultaneous actions sharing one check (3 rounds) | 1 check, 1 upstream request, slowest action 0.17-0.19 s |
+| 20 simultaneous actions arriving together with no check in flight (3 rounds; best-case single-wave sharing, not the arrival-while-in-flight second-check case) | 1 check, 1 upstream request, slowest action 0.17-0.19 s |
 
-Whether GitHub answers a `POST git-upload-pack` with `ls-refs` without the preceding `GET info/refs` is to verify against GitHub (task 3.2b); otherwise the check costs two round trips.
+Whether GitHub answers a `POST git-upload-pack` with `ls-refs` without the preceding `GET info/refs` is to verify against GitHub (task 3.2b); otherwise the check costs two round trips. Furthermore, when actions arrive while a check is already in flight, the settled choice-2 rule starts a second sequential shared check after the first finishes (2 checks total, ~0.34-0.70 s at 150 ms/request, still well within the 2 s budget; verified by task 3.8 in R1).
 
 ### View tip when an invisible folder changes (scenario V1, run locally, not committed)
 
@@ -140,7 +140,7 @@ After R3, josh-proxy is solely the local history-filtering engine. The gateway o
 | Disk, memory | josh cache (1.3 GiB) + mirror (1.3 GiB) | reference (1.3 GiB) + josh cache (1.3 GiB); push memory no longer 3-4 GB (estimated, to measure in R3, P2) | reference only |
 | Cold start | as today (48-58 s to ready during the Dec 11 deployments; about 1 min 40 s of cut for a restart under load) | full clone into the reference (~50 s at the Dec 11 rate) then josh-proxy fills from the local service (local, estimated 10-30 s): about as today | clone only |
 | Josh pool, SaaS (#68) | per-workspace cache timers | the internal service takes `/<repo>.git` paths: one `--remote` for every josh-proxy of the pool; reference per workspace, always on | pool removed |
-| No durable state | yes | yes (rebuildable state; Volume encrypted at rest) | yes |
+| No durable state | yes (OSS stateless) | yes (OSS stateless; SaaS rebuildable Volume encrypted at rest, no tokens, Postgres for web control plane) | yes |
 
 Rejected:
 
@@ -164,7 +164,7 @@ Rejected:
 
 - The gateway keeps, per repository, a **served head** X in memory: the last head of GitHub that is in the reference repository **and** whose rules, rights history and paths are loaded.
 - **Check.** Every Git request that serves repository data (`info/refs`, `upload-pack`, `receive-pack`) needs **one head check** of GitHub that **started after the request arrived** (for a push's `receive-pack`, the check made when it takes the write lock, choice 5 step 3); one check is one or two HTTP requests to GitHub depending on task 3.2b. The head is read by Git protocol v2 `ls-refs` with `ref-prefix refs/heads/main`, over a kept-alive HTTPS connection with the upstream token. Not the REST API: its primary limit is 5,000 requests per hour for a user or an installation (15,000 with Enterprise Cloud), i.e. 1.4 per second, below a busy morning (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
-- **Sharing.** One check in flight at most per repository. An action that arrives while a check is in flight does **not** use it (that check may have been sent before a write the client already saw on GitHub, for example its own direct push); it waits for the next check, which starts as soon as the one in flight ends and serves every action that arrived meanwhile. Rejected variant: reusing the check in flight, which saves at most one round trip but can serve a head older than the client's last view of GitHub. Consequences: an action waits at most two checks; the number of checks per repository is at most one per round trip, about 3 to 6 per second at 0.17-0.35 s (measured, 150 ms per request), whatever the number of clients (measured: 20 simultaneous actions, 1 check).
+- **Sharing.** One check in flight at most per repository. An action that arrives while a check is in flight does **not** use it (that check may have been sent before a write the client already saw on GitHub, for example its own direct push); it waits for the next check, which starts as soon as the one in flight ends and serves every action that arrived meanwhile. Rejected variant: reusing the check in flight, which saves at most one round trip but can serve a head older than the client's last view of GitHub. Consequences: an action waits at most two checks; the number of checks per repository is at most one per round trip, about 3 to 6 per second at 0.17-0.35 s (measured, 150 ms per request), whatever the number of clients (1 check if all 20 arrive together before a check starts as in the bench above, or 2 sequential checks — ~0.34-0.70 s at 150 ms/request — when actions arrive while a check is already in flight; verified by task 3.8).
 - **GitHub's limit** (a recommendation, not a hard limit, per repository). "Git read operations (e.g. fetches, clones): The recommended maximum limit is 15 operations per second per repository" (https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits). Counting each check as one read operation (assumption: GitHub does not say whether `ls-refs` counts), the gateway stays below 6 per second by construction, plus the fetches of new heads. The stress test of Dec 11 peaked at 100 readers in a loop (phase P3, 70 % fetch, 30 % `ls-remote`, `stress-test.md`): with sharing, that peak still gives one check per round trip, below 15 per second.
 - **Same head:** the action is served from the copy at X, without josh-proxy for a no-op (cached advertisement, choice 3).
 - **New head G:** fetch `refs/heads/main` from GitHub into the reference repository (negotiation sends only the difference); if a permission file changed between X and G, load the rules of G; otherwise reuse the parsed rules of X and only extend the path list and the rights history, locally. Then switch the served head to G atomically and serve the action at G. Actions arriving meanwhile wait for the same switch. If G is not a descendant of X (rewind, emergency procedure only): GitHub wins, the reference follows G, and an `ALERT upstream rewind` line is logged.
@@ -181,7 +181,7 @@ Rejected:
 | `git fetch`, nothing new | 1 `GET info/refs` | 1 | ≤ 0.6 s | same |
 | `git fetch`, new commits already in the reference repository | 1 `GET` + 1 `POST git-upload-pack` (more for a long negotiation) | 2 | ≤ 1.2 s + transfer of the pack to the client | E: two checks + josh-proxy pack from local cache |
 | First action at a new head (fetch of the new commits from GitHub, rules reload if a permission file changed) | as above | 1-2 | ≤ 3 s for a push-sized difference (TM) on top of the line above; never more than `GITACL_RULES_FAIL_SECS` (15 s), then 503 | TM; 3-6 s for a rights change to take effect today (M, Dec 11) |
-| 20 simultaneous `git ls-remote` | 20 `GET` | 1 or 2 shared | ≤ 2 s in all | M: 20 actions → 1 check |
+| 20 simultaneous `git ls-remote` | 20 `GET` | 1 or 2 shared | ≤ 2 s in all | E from M: 1 check (0.17-0.35 s) if arriving together, or 2 sequential checks (0.34-0.70 s) if arriving while a check is in flight; verified by task 3.8 |
 
 
 ### 3. Reads
@@ -296,7 +296,7 @@ The budgets below are guaranteed only within the declared envelope; outside it t
 | Budget inside the envelope | Settled value | Basis |
 |---|---|---|
 | No-op command (head check + cached advertisement) | ≤ 0.6 s | E from M head check 0.17-0.35 s |
-| 20 simultaneous no-op reads | ≤ 2 s | E from M (1 shared check) |
+| 20 simultaneous no-op reads | ≤ 2 s | E from M (1-2 shared checks: 0.17-0.70 s) |
 | 100 simultaneous clients | p95 ≤ 2 s per no-op command, no error | TM |
 | Push (accepted), excluding the wait in the queue | p95 ≤ 15 s | TM; 1.85 s M without latency (V1) |
 | Right removal made directly on GitHub | effective for the next action, or 503 within 15 s | maintainer's bound; load time TM |
@@ -328,6 +328,7 @@ The former open decisions are settled in section 0. In particular, the queue, si
 ## Reconciled with landed pull requests
 
 - **#89 (batch 2, `fix-truthful-push-outcome`, merged on `origin/main` as `540fa2be`)**: decision table taken over line for line in choice 5 step 9. Note: canonical `openspec/specs/controle-push/spec.md` has not yet archived `#89`; because a `MODIFIED` delta replaces the whole requirement, this change's blocks for both shared requirements ("Push result read back from the upstream repository" and "Upstream repository refusal") carry `#89`'s meaning (same names and semantics adapted to the direct write) plus their own, and task 5.0 refreshes the delta before R3 if canonical specs still differ. Differences are listed in step 9. Its added requirements "View of the written commit does not decide the push" and "Upstream refusal text not relayed" are not touched or duplicated here, avoiding duplication when archiving.
+- **`saas-josh-pool` (PR #139 / ADR-014, unarchived change)**: `image-deployable` `"No durable state"` preserves its SaaS exception (`/cache/josh` + `<GITACL_STATE_DIR>` rebuildable Railway Volume with no tokens or secrets written to it, Postgres for the `web` control plane, single `gateway` instance) alongside OSS statelessness. Task 5.0 reconciles both unarchived changes (`#89` and `saas-josh-pool`) before archiving `#90`.
 - **#92 (batch 1, merged on `origin/main` as `6f18bf8`)**: already routes `/ready` outside `GlobalConcurrencyLimitLayer` (`lib.rs` router), reuses a `/ready` result for up to 60 s, and answers `Retry-After: 15`. This study keeps probes outside the ceiling, replaces the 60 s reuse window in batch R1 (`GITACL_READY_CHECK_SECS=10`), switches the concurrency ceiling to fast `503` shedding (`GITACL_MAX_CONNECTIONS=150`, tasks 3.6 and 3.7f), and adds the push queue in batch R3 (task 5.2).
 - **#85 (`fix-push-keepalive`, landed in PR #105 `0036ffe6` and promoted by PR #116 `53d6cb59`)**: sideband progress every 5 s is already on `origin/main` and covers pushes waiting on the R3 write lock.
 - **#91 (PR #136, merged on `origin/main` as `fab9f61e`)**: intermediate CAS fix sending `--force-with-lease=refs/heads/<branch>:<H>` through unpinned `josh-proxy`; R3 closes its remaining single-round-trip rollback window inside `r26.08.28` with the direct GitHub write.
