@@ -335,7 +335,7 @@ apply_mode() { # <requested mode>: apply the already guarded plan when one is av
   local mode=$1 key rc=0
   key=$(plan_cache_key "$mode")
   if [[ -f $ab/check.key && -s $ab/check.bin && $(cat "$ab/check.key") == "$key" ]]; then
-    "$tofu_bin" -chdir="$ab" apply -auto-approve -no-color check.bin >>"$work/tofu.log" 2>&1 || rc=$?
+    { adopt "$mode" && "$tofu_bin" -chdir="$ab" apply -auto-approve -no-color check.bin >>"$work/tofu.log" 2>&1; } || rc=$?
   else
     { adopt "$mode" && abt apply -auto-approve; } || rc=$?
   fi
