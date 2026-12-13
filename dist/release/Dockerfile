@@ -30,9 +30,13 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build
 COPY --from=plan /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked -p git-acl-gateway --recipe-path recipe.json
+RUN cargo chef cook --release --locked -p git-acl-gateway --no-default-features \
+    --features "tenant-single,policy-josh,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
+    --recipe-path recipe.json
 COPY server/ ./
-RUN cargo build --release --locked -p git-acl-gateway \
+# The public image deliberately omits the gateway's private `telemetry` feature.
+RUN cargo build --release --locked -p git-acl-gateway --no-default-features \
+    --features "tenant-single,policy-josh,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
  && install -D -m 0755 target/release/git-acl-gateway /out/git-acl-gateway \
  && rm -rf /src/target
 
