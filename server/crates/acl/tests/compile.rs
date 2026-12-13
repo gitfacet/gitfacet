@@ -188,6 +188,7 @@ fn shared_web_parity_fixture() {
             subject: "unknown_sub",
             email: Some("ghost@example"),
             derived: "ghost",
+            machine: false,
         }),
         Err(DirectoryError::Unlisted)
     );

@@ -413,7 +413,6 @@ where
         )
         .await
         {
-
             Ok(u) => u,
             Err(r) => return r,
         };
@@ -476,14 +475,12 @@ where
             }
             Ok(p) => Ok(p.name().to_string()),
             Err(acl::DirectoryError::Unlisted) => {
-            Err(acl::DirectoryError::Unlisted) => {
                 tracing::warn!(user = %identity.person, %sub, path = acl::IDENTITIES_PATH, "access denied: account absent from directory");
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
             Err(acl::DirectoryError::NameTaken(name)) => {
                 tracing::warn!(user = %name, %sub, path = acl::IDENTITIES_PATH, "access denied: name already bound to another user");
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
-
             }
         }
     }
@@ -1338,6 +1335,7 @@ mod tests {
                         external_subject: format!("sub-{user}"),
                         issuer: None,
                         email: None,
+                        machine: false,
                     })
                 }
                 // `oidc-iss:<issuer host>:<sub>:<email>`: every identity field chosen by the
@@ -1352,6 +1350,7 @@ mod tests {
                         external_subject: sub.into(),
                         issuer: Some(format!("https://{iss}")),
                         email: Some(email.into()),
+                        machine: false,
                     })
                 }
                 // `oidc:<sub>:<email>`: identity with issuer, like an OIDC token.

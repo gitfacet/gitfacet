@@ -116,7 +116,7 @@ function matches(rule: GrantRule, user: string, org: Org) {
   // receive this grant. Service accounts are also excluded from @all.
   if (rule.principal === "@all") return user.length > 0 && !isService(org, user);
 
-  if (rule.principal.startsWith("@")) return org.groups[rule.principal.slice(1)]?.includes(user) ?? false;
+  if (rule.principal.startsWith("@")) return !isService(org, user) && (org.groups[rule.principal.slice(1)]?.includes(user) ?? false);
   return rule.principal === user;
 }
 

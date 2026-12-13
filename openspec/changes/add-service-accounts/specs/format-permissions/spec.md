@@ -2,7 +2,7 @@
 
 ## MODIFIED Requirements
 
-### Requirement: Directory of people (.org/users.yaml)
+### Requirement: Directory of identities (.org/identities.yaml)
 The directory is required and SHALL be `.org/identities.yaml`, of the form `version: 3` then `identities:`, a map name → entry. An entry has the keys `type` (`user` by default, or `service`), `admin` (boolean, default `false`), `iss`, `sub`, `email` and `owner`; any other key MUST be refused. A `user` entry has at least `sub` or `email`, no `owner`, and a name that does not start with `agent-`. A `service` entry MUST be named `agent-<identifier>`, have `sub`, MAY have an `owner` that is a `user` entry, and MUST NOT have `email` nor `admin: true`. At least one `user` entry MUST have `admin: true`. Two entries MUST NOT share the same (`iss`, `sub`) pair or email. Every name cited by a group or a `grants` key MUST be declared. A legacy `.org/users.yaml` (`version: 2`, `users:`, people only) SHALL still be read when it is the only directory; both files at once MUST be refused; deleting `.org/users.yaml` while adding `.org/identities.yaml` in the same push is accepted. A directory error MUST be a push refusal (code `format`).
 
 #### Scenario: renaming the directory

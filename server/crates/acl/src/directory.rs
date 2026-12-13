@@ -315,6 +315,24 @@ mod tests {
     }
 
     #[test]
+    fn service_accounts_cannot_be_group_members() {
+        let e = Acl::from_files([
+            (".org/identities.yaml", IDS),
+            (
+                ".org/groups/ci.yaml",
+                "version: 1\nmembers:\n  - agent-ci\n",
+            ),
+            (".permissions", "version: 2\ngrants:\n  \"@ci\": write\n"),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("service account \"agent-ci\" cannot be a group member"),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn service_names_must_be_declared_in_identities() {
         let e = ids("version: 2\ngrants:\n  agent-other: read\n")
             .unwrap_err()

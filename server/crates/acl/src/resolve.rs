@@ -59,7 +59,9 @@ impl Acl {
     pub(crate) fn matches(&self, principal: &str, user: &str) -> bool {
         match principal.strip_prefix('@') {
             Some(crate::model::ALL_GROUP) => !self.is_service(user),
-            Some(g) => self.groups.get(g).is_some_and(|m| m.contains(user)),
+            Some(g) => {
+                !self.is_service(user) && self.groups.get(g).is_some_and(|m| m.contains(user))
+            }
             None => principal == user,
         }
     }

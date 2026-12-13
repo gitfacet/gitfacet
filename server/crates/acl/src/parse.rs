@@ -476,6 +476,15 @@ impl Acl {
                     errors.push(format!("{place}: \"{name}\" missing from {dir_path}"));
                 }
             }
+            for (group, members) in &acl.groups {
+                for member in members {
+                    if acl.is_service(member) {
+                        errors.push(format!(
+                            ".org/groups/{group}.yaml: service account \"{member}\" cannot be a group member"
+                        ));
+                    }
+                }
+            }
             // A service account never administers a folder: it could rewrite its own rights.
             for (dir, p) in &acl.perms {
                 for s in std::iter::once(&p.folder).chain(p.files.values()) {

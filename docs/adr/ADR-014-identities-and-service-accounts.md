@@ -6,7 +6,7 @@ Accepted, December 11, 2026. Supersedes point 7 of [ADR-001](ADR-001-modele-acl.
 
 ## Context
 
-Agents (CI jobs, coding agents, indexers) need to clone and push with their own identity and their own rights, not with a person's. The gateway is stateless and only trusts signed OIDC tokens checked offline against the issuer's keys (`identite`). People are listed in `.org/users.yaml`, the closed allowlist of ADR-013. Clerk, our issuer, offers *machines*: each has a secret key and mints M2M tokens, which can be JWTs signed by the same instance key as session tokens, with `sub` = the machine id (`mch_…`), `jti` = `mt_…`, `iat`/`exp`, and the machine's scopes in `aud`.
+Agents (CI jobs, coding agents, indexers) need to clone and push with their own identity and their own rights, not with a person's. The gateway is stateless and only trusts signed OIDC tokens checked offline against the issuer's keys (`identite`). People are listed in `.org/identities.yaml`, the closed allowlist of ADR-013. Clerk, our issuer, offers *machines*: each has a secret key and mints M2M tokens, which can be JWTs signed by the same instance key as session tokens, with `sub` = the machine id (`mch_…`), `jti` = `mt_…`, `iat`/`exp`, and the machine's scopes in `aud`.
 
 ## Decision
 
