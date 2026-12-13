@@ -418,8 +418,11 @@ for f in LICENSE SECURITY.md deny.toml .trivyignore; do
 done
 cp "$public_src/README.public.md" "$stage/README.md"
 
-# --- 5. References to directories that do not exist in the public repository. ---
-# Comments and prose only: no code is touched. Any new reference of this kind fails
+# --- 5. References to directories and private/dev placeholders stripped for public export. ---
+# Covers comments, prose, and example/test repo or issuer string literals (including code/test
+# strings in server/crates/gateway/src/proxy.rs, server/crates/acl/tests/compile.rs,
+# server/modules/tenant-single/src/lib.rs, and server/tests/e2e.sh, whose exported code is
+# re-tested by tests/ci/verify-public-export.sh). Any new reference fails
 # tests/ci/verify-public-export.sh, which points to what needs fixing.
 # Usage: redact FILE <<'SED' ... SED (sed rules read from stdin).
 redact() {
@@ -431,8 +434,12 @@ redact() {
 redact "$stage/server/crates/gateway/src/lib.rs" <<'SED'
 s#^//! `gitfacet-saas`) choisissent#//! ou tout autre assemblage) choisissent#
 SED
+redact "$stage/server/crates/gateway/src/proxy.rs" <<'SED'
+s#etdej/git-acl-demo#example/git-acl-demo#g
+SED
 redact "$stage/server/crates/acl/tests/compile.rs" <<'SED'
 s# Les cas de rôle reprennent web/lib/acl\.test\.ts\.$##
+s#etdej/git-acl-demo#example/git-acl-demo#g
 SED
 redact "$stage/server/crates/acl/src/push_policy.rs" <<'SED'
 s#(openspec/changes/mvp-phase-1/specs/controle-push et$#(spécifications controle-push et#
@@ -441,11 +448,23 @@ redact "$stage/server/crates/acl/src/periods.rs" <<'SED'
 s# (openspec/changes/mvp-phase-1/design\.md, section 7)\.$#.#
 SED
 redact "$stage/server/README.md" <<'SED'
+s#etdej/git-acl-demo#example/git-acl-demo#g
+s#living-terrapin-9026\.clerk\.accounts\.dev#example.clerk.accounts.dev#g
 s#du front `web/` et se colle#de l'interface web de votre fournisseur et se colle#
 s# Le banc complet, avec un amont local qui bouge, est `tests/e2e/run\.sh` à la racine du dépôt\.$##
 s#of the `web/` frontend and pasted#of your provider's web UI and pasted#
 s# The full harness, with a live local upstream, is `tests/e2e/run\.sh` at the repository root\.$##
 s# The full test suite, with a live local upstream, is `tests/e2e/run\.sh` at the repository root\.$##
+SED
+redact "$stage/server/modules/tenant-single/src/lib.rs" <<'SED'
+s#etdej/git-acl-demo#example/git-acl-demo#g
+SED
+redact "$stage/server/tests/e2e.sh" <<'SED'
+s#^REPO=etdej/git-acl-demo$#REPO=${GITACL_E2E_REPO:-example/git-acl-demo}#
+s#etdej/git-acl-demo#example/git-acl-demo#g
+SED
+redact "$stage/README.md" <<'SED'
+s#etdej/git-acl-demo#example/git-acl-demo#g
 SED
 
 # --- 6. Normalized permissions (Git only tracks the executable bit). ---
