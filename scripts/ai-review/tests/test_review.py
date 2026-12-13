@@ -267,6 +267,7 @@ class PromptContractTests(unittest.TestCase):
             self.assertIn("`needs_attention` when you have findings or a confirmed material concern without a truthful inline anchor", section)
         self.assertIn("submit `no_blockers` if you have zero confirmed findings", time_budget)
         self.assertIn("use `no_blockers` with zero confirmed findings", contract)
+        self.assertNotIn("If a material part of the change remains uninvestigated", time_budget)
 
 
 class TextSafetyTests(unittest.TestCase):
@@ -661,6 +662,7 @@ class AgentTests(unittest.TestCase):
         nudge = self.server.requests[0]["body"]["messages"][-1]["content"]
         self.assertIn("repository diff/files available through your read-only tools", nudge)
         self.assertIn("never solely for inherent sandbox limits", nudge)
+        self.assertIn("external upstream fetches", nudge)
 
     def test_input_token_budget(self):
         agent = self.agent([reply(tool_call("list_files", {"path": "."}))] * 5, review.Budget(max_input_tokens=1500))
