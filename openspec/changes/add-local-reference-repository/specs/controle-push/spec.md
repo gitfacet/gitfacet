@@ -1,6 +1,6 @@
 ## MODIFIED Requirements
 
-> This delta is applied to the current canonical [`controle-push`](../../../../specs/controle-push/spec.md). It retains the #89 read-back table and the #91 X15/X16 cases while changing the write path to the local reference repository and direct GitHub CAS. `"Format and priority of refusals"` is updated below to make the shipped English refusal format and code vocabulary authoritative across the capability (mapping the pre-implementation French labels still present in untouched canonical requirements 1:1 to English, while deferring full translation of those unmodified canonical requirements to a separate canonical-spec housekeeping pass).
+> This delta is applied to the current canonical [`controle-push`](../../../../specs/controle-push/spec.md). It retains the #89 read-back table and the #91 X15/X16 cases while changing the write path to the local reference repository and direct GitHub CAS. Archival prerequisite (`tasks.md` 5.0): canonical `openspec/specs/controle-push/spec.md` still contains pre-implementation French refusal lines in its unmodified requirements, whereas `server/crates/acl/src/push_policy.rs` already ships English; task 5.0 requires refreshing those unmodified canonical requirements to match `push_policy.rs` before this change is archived so the archived capability never mixes formats.
 
 
 ### Requirement: Write on the checked head
@@ -38,7 +38,7 @@ Each push is tied to one commit X of `main` (`reference-repository` capability, 
 #### Scenario X16: branch rollback before the conditional write (#91)
 - **GIVEN** the checks for claire's push ran at X1, then an administrator moves `main` back to ancestor X0 before the gateway sends the conditioned update
 - **WHEN** the gateway writes with `--force-with-lease=refs/heads/main:<X1>`
-- **THEN** GitHub rejects the stale lease, `main` remains X0, and claire's push fails with `fetch first`, never `push outcome unknown`
+- **THEN** git rejects the stale lease locally before uploading any packfile (`[rejected] … (stale info)`) when GitHub advertises X0 (or GitHub rejects the conditioned `<X1> <C>` update if the rollback happened after advertisement), `main` remains X0, and claire's push fails with `fetch first`, never `push outcome unknown`
 - **AND** no object from claire's push is written
 
 ### Requirement: Push result read back from the upstream repository
@@ -162,7 +162,7 @@ When the author's commit does not start from the tip of its view at X, a forced 
 - **THEN** the push is accepted, since the head of bob's view has not changed, and carole's commit is the parent of bob's commit in the upstream repository
 
 ### Requirement: Format and priority of refusals
-Each push refusal SHALL be written `remote: git-acl: denied: <path>: <code>: <explanation>`, one line per reason (up to 20 lines, then `git-acl: … and N more`), using the shipped English codes in `server/crates/acl/src/push_policy.rs`: `branch`, `fast-forward`, `merge`, `unauthorized`, `format`, `different-readers`, `file-too-large`, `push-too-large`, `upstream`, `rate-limit`. This requirement governs the client-facing wire format and English code vocabulary across the entire `controle-push` capability, taking precedence over and mapping 1:1 every legacy pre-implementation French code still appearing in untouched requirements of canonical `openspec/specs/controle-push/spec.md` (`branche` → `branch`, `avance-rapide` → `fast-forward`, `fusion` → `merge`, `non-autorise` → `unauthorized`, `format` → `format`, `lecteurs-differents` → `different-readers`, `fichier-trop-gros` → `file-too-large`, `push-trop-gros` → `push-too-large`, `amont` → `upstream`, plus `rate-limit`). For the same path, the gateway MUST apply strict priority `unauthorized` > `format` > `file-too-large` > `different-readers` (per `Code::rank` in `server/crates/acl/src/push_policy.rs`): a path that the person cannot write never receives `format`; a push that contains at least one `unauthorized` refusal never receives `different-readers`. No refusal MUST reveal the existence, the name or the readers of a path, a group or a file that the person does not read (zero information leak). Decision: [ADR-002](../../../../../docs/adr/ADR-002-controle-push.md).
+Each push refusal SHALL be written `remote: git-acl: denied: <path>: <code>: <explanation>`, one line per reason (up to 20 lines, then `git-acl: … and N more`), using the shipped English codes in `server/crates/acl/src/push_policy.rs`: `branch`, `fast-forward`, `merge`, `unauthorized`, `format`, `different-readers`, `file-too-large`, `push-too-large`, `upstream`, `rate-limit`. For the same path, the gateway MUST apply strict priority `unauthorized` > `format` > `file-too-large` > `different-readers` (per `Code::rank` in `server/crates/acl/src/push_policy.rs`): a path that the person cannot write never receives `format`; a push that contains at least one `unauthorized` refusal never receives `different-readers`. No refusal MUST reveal the existence, the name or the readers of a path, a group or a file that the person does not read (zero information leak). Decision: [ADR-002](../../../../../docs/adr/ADR-002-controle-push.md).
 
 #### Scenario: non-admin who pushes a broken .permissions (M13)
 - **WHEN** bob, `read` on `rh/`, pushes a `rh/.permissions` with broken YAML
@@ -184,7 +184,7 @@ The gateway SHALL write directly to the upstream with X, the commit of the right
 #### Scenario: upstream rewound to an ancestor during the push
 - **GIVEN** the checks of claire's push ran at X1, then `main` is moved upstream back to X0, an ancestor of X1
 - **WHEN** the gateway writes with the expected value X1
-- **THEN** the upstream refuses the write, nothing is written, the push fails with `fetch first`, and the gateway follows X0 before answering
+- **THEN** git aborts locally with `[rejected] … (stale info)` before uploading (or the upstream refuses the conditioned update if the rewind happened after advertisement), nothing is written, the push fails with `fetch first`, and the gateway follows X0 before answering
 
 #### Scenario: write between the head check and the sending
 - **GIVEN** the upstream advertised `main` = X at the start of the write exchange
