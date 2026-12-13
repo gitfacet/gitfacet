@@ -1,6 +1,6 @@
 ## MODIFIED Requirements
 
-> This delta is applied to the current canonical [`controle-push`](../../../../specs/controle-push/spec.md). It retains the #89 read-back table and the #91 X15/X16 cases while changing the write path to the local reference repository and direct GitHub CAS. Refusal codes and fixed explanations use the gateway's shipped English contract (`remote: git-acl: denied: <path>: <code>: <explanation>`, codes `unauthorized`, `upstream`, `fast-forward` in `server/crates/acl/src/push_policy.rs`).
+> This delta is applied to the current canonical [`controle-push`](../../../../specs/controle-push/spec.md). It retains the #89 read-back table and the #91 X15/X16 cases while changing the write path to the local reference repository and direct GitHub CAS. `"Format and priority of refusals"` is modified below to align the refusal line format and code vocabulary with the shipped English contract (`remote: git-acl: denied: <path>: <code>: <explanation>`, codes `branch`, `fast-forward`, `merge`, `unauthorized`, `format`, `different-readers`, `file-too-large`, `push-too-large`, `upstream`, `rate-limit` in `server/crates/acl/src/push_policy.rs`), superseding the pre-implementation French labels in canonical `controle-push`.
 
 
 ### Requirement: Write on the checked head
@@ -42,7 +42,10 @@ Each push is tied to one commit X of `main` (`reference-repository` capability, 
 - **AND** no object from claire's push is written
 
 ### Requirement: Push result read back from the upstream repository
-After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone: succeeded if the head is the written commit or descends from it; refused (`fetch first` per "Fast-forward only" when GitHub's status line refuses `main` due to a moved head or stale `--force-with-lease` (`non-fast-forward` / `stale info`), or code `upstream` for any other GitHub status line refusing `main` such as a branch rule or hook) only if the write failed and the head provably cannot contain it (an upstream refusal is only GitHub's status line for `main`); otherwise a failed status with the line `push outcome unknown`, never a refusal.
+After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone:
+- Positive read-back precedence: succeeded if the head is the written commit C or descends from it (walking at most 100 commits above X).
+- Pre-upload stale-lease rollback/conflict rule (#91 `server/crates/gateway/src/push.rs` `conclude`): when `git push --force-with-lease=refs/heads/main:<X>` fails locally before sending any packfile with `[rejected] … (stale info)` and the read-back is non-positive (including when `main` was rolled back to an ancestor X0 older than X, Scenario X16), the push MUST fail with `fetch first` per `"Fast-forward only"`, never `push outcome unknown`.
+- Otherwise, the push is refused (`fetch first` per `"Fast-forward only"` when GitHub's `[remote rejected]` status line for `main` reports `non-fast-forward`, or code `upstream` for any other GitHub `[remote rejected]` status line refusing `main` such as a branch rule or hook) ONLY if the write failed with that status line AND the read-back provably cannot contain C (X read twice at least 1 s apart, or a descendant of X without C); any other outcome MUST fail with `push outcome unknown`, never a refusal.
 
 #### Scenario: push written despite a failure reported by josh (19)
 - **GIVEN** the upstream applied bob's write and the write call then reported a failure or lost its answer (name kept from #89: the write no longer goes through josh-proxy)
@@ -85,9 +88,9 @@ After each write attempt, the gateway MUST read back the head of `main` upstream
 - **THEN** bob's push ends with `push outcome unknown`, never `upstream`, and no upstream text is relayed
 
 #### Scenario: head read back older than the base commit
-- **GIVEN** the head read back is an ancestor of the base commit (stale copy of the upstream repository)
+- **GIVEN** the write failed without a pre-upload `[rejected] … (stale info)` lease conflict (or reported accepted), and the head read back is an ancestor of the base commit (stale copy of the upstream repository)
 - **WHEN** the gateway relates it to bob's commit
-- **THEN** it reads again, and if no read is conclusive within 10 s, bob's `git push` fails with `push outcome unknown`, never with the code `upstream`
+- **THEN** it reads again, and if no read is conclusive within 10 s, bob's `git push` fails with `push outcome unknown`, never with the code `upstream` (a pre-upload `[rejected] … (stale info)` on rollback follows Scenario X16 and fails with `fetch first`)
 
 #### Scenario: head unreadable after the write (F2)
 - **GIVEN** bob's write was sent and the upstream stops answering before the gateway can read the head back
@@ -157,6 +160,21 @@ When the author's commit does not start from the tip of its view at X, a forced 
 - **GIVEN** carole pushed a change of `rh/direction/grille-salaires.md` after bob's last `git pull`
 - **WHEN** bob pushes a commit on `dev/`
 - **THEN** the push is accepted, since the head of bob's view has not changed, and carole's commit is the parent of bob's commit in the upstream repository
+
+### Requirement: Format and priority of refusals
+Each push refusal SHALL be written `remote: git-acl: denied: <path>: <code>: <explanation>`, one line per reason (up to 20 lines, then `git-acl: … and N more`), using the shipped English codes in `server/crates/acl/src/push_policy.rs`: `branch`, `fast-forward`, `merge`, `unauthorized`, `format`, `different-readers`, `file-too-large`, `push-too-large`, `upstream`, `rate-limit`. For the same path, the gateway MUST apply strict priority `unauthorized` > `format` > `different-readers` (per `Code::rank`): a path that the person cannot write never receives `format`; a push that contains at least one `unauthorized` refusal never receives `different-readers`. No refusal MUST reveal the existence, the name or the readers of a path, a group or a file that the person does not read (zero information leak). Decision: [ADR-002](../../../../../docs/adr/ADR-002-controle-push.md).
+
+#### Scenario: non-admin who pushes a broken .permissions (M13)
+- **WHEN** bob, `read` on `rh/`, pushes a `rh/.permissions` with broken YAML
+- **THEN** the push is refused with the single line `remote: git-acl: denied: rh/.permissions: unauthorized: write not allowed on this path`, without a `format` line
+
+#### Scenario: forbidden path and mixed commit (M07)
+- **WHEN** bob pushes a commit that modifies `dev/notes.md` (`write`) and `rh/politique-rh.md` (`read`)
+- **THEN** the push is refused with a single `unauthorized` line on `rh/politique-rh.md`, never `different-readers`
+
+#### Scenario: same answer for a hidden folder and a non-existent folder (A11, A12)
+- **WHEN** bob creates `rh/direction/x.md` (hidden), then `rh/nimportequoi/x.md` (non-existent), and pushes each
+- **THEN** both refusals have exactly the same code and the same explanation, except for the path
 
 ## ADDED Requirements
 

@@ -14,10 +14,10 @@ git client ──HTTP──▶ gateway (server/crates/gateway)
                        │  4. acl (pure core)  : roles → josh filter
                        │  5. relay            : @H<filter>.git
                        ▼
-                     hardened josh-proxy ──UpstreamBackend──▶ upstream (current main)
+                     hardened josh-proxy ──UpstreamBackend──▶ upstream (GitHub / local repository)
 
 Target after `add-local-reference-repository`:
-                     gateway ──head checks and writes──▶ GitHub
+                     gateway ──head checks and writes──▶ upstream (GitHub / local repository)
                         │
                         └──reads──▶ josh-proxy ──upload-pack──▶ internal read-only Git ──▶ reference repository
 ```
