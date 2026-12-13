@@ -480,6 +480,11 @@ runs from a logged-in machine.
 
 ### A failed Railway deployment
 
+The shared GraphQL helper keeps its production defaults of four attempts, a two-second initial
+backoff and a 60-second request limit. Tests may set `RAILWAY_GQL_RETRY_DELAY=0` to retain all
+four attempts without waiting, or `RAILWAY_GQL_MAX_TIME` to choose a positive integer request
+timeout. Invalid values fail explicitly.
+
 - **Deployment check after the apply.** The provider does not wait for a service whose settings
   did not change, so the apply can succeed while that service's latest deployment is still failed.
   Right after the full apply, `infra/scripts/assert-railway-deployments.sh` fails the job when the

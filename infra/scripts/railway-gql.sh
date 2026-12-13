@@ -16,7 +16,18 @@ railway_gql() {
     echo "railway_gql: RAILWAY_API_TOKEN is empty" >&2
     return 1
   fi
-  local body response hdr status attempt=0 delay=2
+  local body response hdr status attempt=0
+  local retry_delay=${RAILWAY_GQL_RETRY_DELAY-2}
+  local max_time=${RAILWAY_GQL_MAX_TIME-60}
+  if [[ ! $retry_delay =~ ^[0-9]+$ ]]; then
+    echo "railway_gql: RAILWAY_GQL_RETRY_DELAY must be an integer >= 0" >&2
+    return 1
+  fi
+  if [[ ! $max_time =~ ^[0-9]+$ || $max_time =~ ^0+$ ]]; then
+    echo "railway_gql: RAILWAY_GQL_MAX_TIME must be an integer > 0" >&2
+    return 1
+  fi
+  local delay=$retry_delay
   body=$(jq -cn --arg q "$query" --argjson v "$variables" '{query: $q, variables: $v}')
   response=$(mktemp)
   hdr=$(mktemp)
@@ -26,12 +37,12 @@ railway_gql() {
     attempt=$((attempt + 1))
     # Pass the token via a 0600 header file so it never appears on the curl command line
     # or through a process substitution descriptor closed by a Bash array.
-    status=$(curl -sS -o "$response" -w '%{http_code}' --max-time 60 \
+    status=$(curl -sS -o "$response" -w '%{http_code}' --max-time "$max_time" \
       -H "@$hdr" \
       -H 'Content-Type: application/json' \
       --data-binary @- "$endpoint" <<<"$body") || status=000
     if [[ $status == 429 || $status == 5?? || $status == 000 ]] && ((attempt <= 3)); then
-      sleep "$delay"
+      if ((delay > 0)); then sleep "$delay"; fi
       delay=$((delay * 2))
       continue
     fi

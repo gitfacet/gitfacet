@@ -19,6 +19,57 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+
+# Run the independent portions in isolated workers. Each worker has its own mock services,
+# temporary tree, OpenTofu data directory and plugin cache. A worker crash is propagated by the
+# parent instead of being hidden by a successful last command.
+if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
+  parallel_root=$(mktemp -d "${TMPDIR:-/tmp}/gf-dry-run-parallel.XXXXXX")
+  parallel_rc=0
+  parallel_passed=0
+  parallel_failed=0
+  parallel_pids=()
+  parallel_names=(A B C)
+  parallel_cache="$parallel_root/plugin-cache"
+  mkdir -p "$parallel_cache"
+  if command -v "${TOFU:-tofu}" >/dev/null 2>&1; then
+    # Warm every provider used by the roots once. Workers share this read-mostly cache only after
+    # this serial init completes, avoiding OpenTofu's non-atomic concurrent cache writes.
+    TF_PLUGIN_CACHE_DIR="$parallel_cache" TF_DATA_DIR="$parallel_root/warm-data" \
+      "${TOFU:-tofu}" -chdir="$root/infra/envs/oss-demo" init -backend=false -input=false -lockfile=readonly -no-color >/dev/null
+  fi
+  # shellcheck disable=SC2329 # invoked by EXIT trap
+  cleanup_parallel() {
+    if [[ ${KEEP:-0} != 1 ]]; then rm -rf "$parallel_root"; else echo "directory kept: $parallel_root"; fi
+  }
+  trap cleanup_parallel EXIT
+  for parallel_group in "${parallel_names[@]}"; do
+    DRY_RUN_WORKER=1 DRY_RUN_GROUP=$parallel_group TF_PLUGIN_CACHE_DIR="$parallel_cache" \
+      bash "$0" >"$parallel_root/$parallel_group.log" 2>&1 &
+    parallel_pids+=("$!")
+  done
+  for parallel_i in "${!parallel_pids[@]}"; do
+    parallel_rc_i=0
+    wait "${parallel_pids[$parallel_i]}" || parallel_rc_i=$?
+    printf '\n===== dry-run worker %s (rc=%s) =====\n' "${parallel_names[$parallel_i]}" "$parallel_rc_i"
+    cat "$parallel_root/${parallel_names[$parallel_i]}.log"
+    if read -r parallel_worker_passed parallel_worker_failed < <(
+      sed -n 's/^dry-run: \([0-9][0-9]*\) OK, \([0-9][0-9]*\) FAIL$/\1 \2/p' \
+        "$parallel_root/${parallel_names[$parallel_i]}.log" | tail -n1
+    ); then
+      parallel_passed=$((parallel_passed + parallel_worker_passed))
+      parallel_failed=$((parallel_failed + parallel_worker_failed))
+    else
+      parallel_rc=1
+    fi
+    ((parallel_rc_i == 0)) || parallel_rc=1
+  done
+  echo
+  echo "dry-run: $parallel_passed OK, $parallel_failed FAIL"
+  ((parallel_failed == 0)) || parallel_rc=1
+  exit "$parallel_rc"
+fi
+dry_run_group=${DRY_RUN_GROUP:-A}
 tofu_bin=${TOFU:-tofu}
 work=$(mktemp -d "${TMPDIR:-/tmp}/gf-dry-run.XXXXXX")
 mock_pid=''
@@ -71,6 +122,8 @@ count_since() { # <n> <jq filter>
 
 tfstate=$root/infra/bootstrap/create-tfstate-db.sh
 pg_re='^PG_CONN_STR=postgres://tfstate:[0-9a-f]{48}@tfstate\.proxy\.rlwy\.test:54321/tfstate\?sslmode=require$'
+
+if [[ $dry_run_group == A ]]; then
 
 # ---------------------------------------------------------------- 1. missing database
 echo "== 1. create-tfstate-db.sh --print-only on empty workspace"
@@ -203,6 +256,9 @@ check "message 'TXT not proxiable' displayed" grep -q 'Cloudflare only proxies A
 check "TTL error message displayed" grep -q 'Cloudflare requires ttl = 1 (automatic) or 60 <= ttl <= 86400' "$work/tofu.log"
 unset TF_VAR_cloudflare_api_url
 
+fi
+
+if [[ $dry_run_group == B ]]; then
 # ---------------------------------------------------------------- 6b. apex-bridge switch
 echo "== 6b. apex-bridge switch: production without and with state, cutover, rollback, guard"
 # The real root with a local state instead of the pg backend, on the mock zone dryrun.test. The
@@ -228,6 +284,7 @@ web_domain_json() { # [target] [verification value] [domain]
     '{domain: $d, cname_target: $t, verification_name: "_railway-verify", verification_value: $v}'
 }
 write_prod_state() { # [web_domain JSON | none]: production applied, as infra/envs/prod writes it
+  invalidate_plan_cache 2>/dev/null || true
   local web=${1:-$(web_domain_json)}
   jq -n --argjson web "$( [[ $web == none ]] && echo null || echo "$web")" '{version: 4, terraform_version: "1.13.0",
     serial: 1, lineage: "dry-run-prod", resources: [], outputs: (if $web == null then {} else {web_domain: {value: $web,
@@ -244,19 +301,36 @@ adopt() { # <requested mode>: TF_VAR_* as infra-ci.yml sets them
   exports=$(REQUESTED_APEX_MODE=$1 position --export) || return 1
   eval "$exports"
 }
+plan_cached_mode=''
+invalidate_plan_cache() { plan_cached_mode=''; rm -f "$ab/check.bin" "$work/guard-plan.json"; }
 plan_json() { # <requested mode> -> plan JSON on stdout (empty if the plan fails)
-  adopt "$1" && abt plan -out=check.bin && "$tofu_bin" -chdir="$ab" show -json check.bin
+  local mode=$1
+  if [[ $plan_cached_mode == "$mode" && -s $ab/check.bin ]]; then
+    "$tofu_bin" -chdir="$ab" show -json check.bin
+    return
+  fi
+  adopt "$mode" && abt plan -out=check.bin && plan_cached_mode=$mode && \
+    "$tofu_bin" -chdir="$ab" show -json check.bin
 }
 plan_counts() { # <requested mode> -> "add change destroy"
   plan_json "$1" | jq -r '[.resource_changes[].change.actions]
     | "\(map(select(index("create"))) | length) \(map(select(. == ["update"])) | length) \(map(select(index("delete") or index("forget"))) | length)"'
 }
-apply_mode() { adopt "$1" && abt apply -auto-approve; } # <requested mode>
+apply_mode() { # <requested mode>: apply the already guarded plan when one is available
+  local mode=$1
+  if [[ $plan_cached_mode == "$mode" && -s $ab/check.bin ]]; then
+    abt apply -auto-approve check.bin
+  else
+    adopt "$mode" && abt apply -auto-approve
+  fi
+  invalidate_plan_cache
+} # <requested mode>
 guard() { bash "$root/infra/scripts/apex-plan-guard.sh" "$1" >>"$work/tofu.log" 2>&1; }
 guard_accepts() { # <requested mode>: the real plan passes infra/scripts/apex-plan-guard.sh
   plan_json "$1" >"$work/guard-plan.json" && guard "$work/guard-plan.json"
 }
 guard_refuses_plan() { # <requested mode>: the real plan succeeds and the guard refuses it
+  invalidate_plan_cache
   plan_json "$1" >"$work/guard-plan.json" && test -s "$work/guard-plan.json" && ! guard "$work/guard-plan.json"
 }
 writes_since() { # <n>: Cloudflare writes after line <n>, as "METHOD path-tail type content proxied value"
@@ -268,7 +342,7 @@ only_apex_written() { # <n> <target>: exactly one write, the apex record, proxie
   w=$(writes_since "$1")
   [[ $(wc -l <<<"$w" | tr -d ' ') == 1 && $w =~ ^(PUT|PATCH)\ dns_records/[0-9a-f]+\ CNAME\ $2\ true\ -$ ]]
 }
-no_drift() { adopt "$1" && abt plan -detailed-exitcode; } # <requested mode>: an empty plan
+no_drift() { invalidate_plan_cache; adopt "$1" && abt plan -detailed-exitcode; } # <requested mode>: an empty plan
 refused_no_write() { # <requested mode>: the apply fails before any write to Cloudflare
   local n rc=0
   n=$(ncalls)
@@ -601,6 +675,9 @@ unset TF_VAR_cloudflare_api_url TF_VAR_cloudflare_api_token TF_VAR_cloudflare_ac
   TF_VAR_cloudflare_zone_id TF_VAR_zone TF_VAR_apex_domain TF_VAR_production_state TF_VAR_kept_verification \
   TF_VAR_apex_mode APEX_DOMAIN
 
+fi
+
+if [[ $dry_run_group == A ]]; then
 # ---------------------------------------------------------------- 0. curl portability
 echo "== 0. curl script portability (no -H @<(...))"
 no_proc_sub_headers() {
@@ -1668,7 +1745,8 @@ check "railway-deploy-logs.sh: no logs for a service whose deployment succeeded"
   eval '! grep -q "^== web" "$work/logs.out" && [[ $(since "$n" | jq -s "[.[] | select(.service == \"railway\" and .operation == \"Deployments\")] | length") == 2 ]]'
 check "railway-deploy-logs.sh: only deployments and logs requested (no variables)" \
   test "$(since "$n" | jq -s '[.[] | select(.service == "railway") | .operation] | unique == ["BuildLogs", "DeploymentLogs", "Deployments"]')" = true
-RAILWAY_GRAPHQL_ENDPOINT=http://127.0.0.1:9/graphql/v2 TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state.json \
+RAILWAY_GQL_RETRY_DELAY=0 RAILWAY_GRAPHQL_ENDPOINT=http://127.0.0.1:9/graphql/v2 \
+  TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/fake-state.json \
   bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/staging >/dev/null 2>&1 && rc=0 || rc=$?
 check "railway-deploy-logs.sh: Railway unreachable still exits 0 (rc=$rc)" test "$rc" = 0
 TOFU=$fake_bin/tofu FAKE_TOFU_STATE=/nonexistent bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/staging >/dev/null 2>&1 && rc=0 || rc=$?
@@ -1973,7 +2051,9 @@ check "empty-state deploy logs: orphan diagnostic fallback uses show -json" \
 # assert-railway-deployments.sh, right after a successful apply: fails only on FAILED, CRASHED or
 # REMOVED, warns on any other status, fails closed when Railway cannot be read.
 health() { # health <state file> [endpoint] -> output in $work/health.out, rc in $rc
-  RAILWAY_HEALTH_ATTEMPTS=2 RAILWAY_HEALTH_DELAY=0 RAILWAY_GRAPHQL_ENDPOINT=${2:-$RAILWAY_GRAPHQL_ENDPOINT} \
+  RAILWAY_HEALTH_ATTEMPTS=2 RAILWAY_HEALTH_DELAY=0 \
+    RAILWAY_GQL_RETRY_DELAY=$([[ ${2:-} == http://127.0.0.1:9/graphql/v2 ]] && echo 0 || echo 2) \
+    RAILWAY_GRAPHQL_ENDPOINT=${2:-$RAILWAY_GRAPHQL_ENDPOINT} \
     TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$1 bash "$root/infra/scripts/assert-railway-deployments.sh" infra/envs/staging \
     >"$work/health.out" 2>&1 && rc=0 || rc=$?
 }
@@ -3020,6 +3100,9 @@ PY6
   if [[ $stress_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$stress_wf"; fi
 fi
 
+fi
+
+if [[ $dry_run_group == C ]]; then
 # ---------------------------------------------------------------- 7. migrations
 echo "== 7. Postgres migrations"
 mig=$root/web/scripts/test-migrations.sh
@@ -3029,6 +3112,7 @@ elif [[ ! -f $mig ]]; then
   echo "SKIP   migrations: delegated to web/scripts/test-migrations.sh (web package), absent from this copy"
 else
   check "web/scripts/test-migrations.sh" bash "$mig"
+fi
 fi
 
 echo
