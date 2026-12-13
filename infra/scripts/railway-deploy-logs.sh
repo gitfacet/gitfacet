@@ -34,6 +34,28 @@ if [[ $(basename "$dir") == staging ]]; then environment=staging; else environme
 
 if ! services=$(railway_state_services "$dir") || [[ -z $services ]]; then
   warn "no Railway service in the state of $dir: nothing to show"
+  # A failed first apply can leave Railway stubs before OpenTofu records any service. Give the
+  # operator a secret-free inventory of those stubs, while keeping this diagnostic best effort.
+  project_json=$(${TOFU:-tofu} -chdir="$dir" show -json 2>/dev/null || true)
+  project_id=$(jq -r '[.values.root_module.resources[]? | select(.type == "railway_project") | .values.id][0] // empty' <<<"$project_json" 2>/dev/null || true)
+  [[ -n $project_id ]] || project_id=$(${TOFU:-tofu} -chdir="$dir" output -raw project_id 2>/dev/null || true)
+  if [[ -n $project_id ]]; then
+    # shellcheck disable=SC2016
+    orphan_q='query ProjectOrphans($projectId: String!) { project(id: $projectId) { id services { edges { node { id name } } } volumes { edges { node { id name } } } environments { edges { node { id serviceInstances { edges { node { serviceId } } } volumeInstances { edges { node { volumeId serviceId } } } } } } } }'
+    if orphan_data=$(railway_gql "$orphan_q" "$(jq -cn --arg projectId "$project_id" '{projectId: $projectId}')" 2>&1); then
+      jq -r '
+        def nodes: (.edges // []) | map(.node);
+        ([.project.environments.edges[].node.serviceInstances | nodes | .[].serviceId] | unique) as $services
+        | ([.project.environments.edges[].node.volumeInstances | nodes | map(select((.serviceId // "") != "")) | .[].volumeId] | unique) as $attached
+        | ([.project.services | nodes[] | . as $s | select($services | index($s.id) | not) | "service \(.name) (\(.id)): zero service instances"]),
+          ([.project.volumes | nodes[] | . as $v | select($attached | index($v.id) | not) | "volume \(.name) (\(.id)): unattached"])
+        | .[]' <<<"$orphan_data" 2>/dev/null | while IFS= read -r line; do
+          [[ -n $line ]] && echo "railway-deploy-logs: $line"
+        done
+    else
+      warn "cannot query Railway orphan diagnostics"
+    fi
+  fi
   exit 0
 fi
 

@@ -1735,6 +1735,61 @@ TOFU=$fake_bin/tofu FAKE_TOFU_STATE=$work/state-failed.json bash "$root/infra/sc
 check "railway-deploy-logs.sh: FAILED in production (never served) prints build and deploy logs" \
   eval '[[ $rc == 0 && $(grep -c " info build line " "$work/logs-prodf.out") == 99 && $(grep -c " info deploy line " "$work/logs-prodf.out") == 99 ]]'
 
+# ---------------------------------------------------------------- 17b. Railway bootstrap recovery and rollback guards
+echo "== 17b. Railway bootstrap recovery, orphan cleanup, and rollback guards"
+cat >"$fake_bin/prepare-tofu" <<'FAKETOFU'
+#!/usr/bin/env bash
+case "$*" in
+  *" state list"*) printf '%s\n' "${FAKE_STATE_LIST:-}" ;;
+  *" show -json"*) cat "${FAKE_SHOW_JSON:?}" ;;
+  *" output -raw project_id"*) printf '%s\n' "${FAKE_PROJECT_ID:-}" ;;
+  *" apply "*) printf '%s\n' "$*" >>"${FAKE_APPLY_LOG:?}" ;;
+  *) echo "unexpected fake tofu call: $*" >&2; exit 2 ;;
+esac
+FAKETOFU
+chmod +x "$fake_bin/prepare-tofu"
+prepare_fixture() {
+  # <state list> <project id or empty> <fixture JSON>
+  export FAKE_STATE_LIST=$1 FAKE_PROJECT_ID=${2:-} FAKE_APPLY_LOG=$work/prepare-applies
+  : >"$FAKE_APPLY_LOG"
+  jq -n --arg id "${2:-}" '{values:{root_module:{resources:(if $id == "" then [] else [{type:"railway_project",values:{id:$id}}] end)}}}' >"$work/prepare-show.json"
+  export FAKE_SHOW_JSON=$work/prepare-show.json
+  printf '%s\n' "$3" >"$work/mock/railway_orphans.json"
+}
+orphan_fixture() {
+  jq -n '{id:"p-bootstrap", services:{edges:[{node:{id:"s-web",name:"web"}},{node:{id:"s-gateway",name:"gateway"}},{node:{id:"s-postgres",name:"postgres"}}]}, volumes:{edges:[{node:{id:"v-josh",name:"josh-cache"}},{node:{id:"v-post",name:"postgres-volume"}},{node:{id:"v-att",name:"attached"}}]}, environments:{edges:[{node:{id:"e-prod",serviceInstances:{edges:[{node:{serviceId:"s-postgres"}}]},volumeInstances:{edges:[{node:{volumeId:"v-att",serviceId:"s-postgres"}}]}}}]}}'
+}
+fixture=$(orphan_fixture)
+n=$(ncalls)
+prepare_fixture $'module.railway.railway_volume.josh_cache\nmodule.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$fixture"
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
+check "bootstrap steady state fast-path: no GraphQL and no Phase 1 apply" test "$(ncalls)" = "$n" -a ! -s "$FAKE_APPLY_LOG"
+n=$(ncalls)
+prepare_fixture $'module.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$fixture"
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
+check "staging recovery: only unattached josh-cache deleted, no Phase 1" \
+  test "$(jq -r '[.volumes.edges[].node.name] | join(",")' "$work/mock/railway_orphans.json")" = "postgres-volume,attached" -a ! -s "$FAKE_APPLY_LOG"
+n=$(ncalls)
+prod_fixture=$(jq 'del(.services.edges[] | select(.node.name == "gateway"))' <<<"$fixture")
+prepare_fixture module.railway.railway_volume.josh_cache p-bootstrap "$prod_fixture"
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/prod gw web
+check "prod bootstrap: web stub deleted and Phase 1 disables CDN" \
+  test "$(jq -r '[.services.edges[].node.name] | join(",")' "$work/mock/railway_orphans.json")" = "postgres" -a "$(grep -c -- '-var web_cdn_enabled=false' "$FAKE_APPLY_LOG")" = 1
+n=$(ncalls)
+prepare_fixture '' '' "$fixture"
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web
+check "fresh state: no project cleanup, Phase 1 still runs with CDN disabled" \
+  test "$(ncalls)" = "$n" -a "$(grep -c -- '-var web_cdn_enabled=false' "$FAKE_APPLY_LOG")" = 1
+rollback_state_guard_present() {
+  grep -q 'module.railway.railway_service.web' "$1" &&
+    grep -q 'module.railway.railway_service.gateway' "$1"
+}
+check "rollback guard: workflow requires both web and gateway state resources" \
+  rollback_state_guard_present "$root/.github/workflows/cd-saas.yml"
+TOFU=$fake_bin/prepare-tofu FAKE_SHOW_JSON=$work/prepare-show.json FAKE_PROJECT_ID=p-bootstrap \
+  bash "$root/infra/scripts/railway-deploy-logs.sh" infra/envs/prod >"$work/orphan-logs.out" 2>&1
+check "empty-state deploy logs: orphan diagnostic fallback is best effort" grep -q 'zero service instances\|unattached' "$work/orphan-logs.out"
+
 # assert-railway-deployments.sh, right after a successful apply: fails only on FAILED, CRASHED or
 # REMOVED, warns on any other status, fails closed when Railway cannot be read.
 health() { # health <state file> [endpoint] -> output in $work/health.out, rc in $rc

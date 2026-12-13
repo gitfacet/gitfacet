@@ -501,6 +501,10 @@ runs from a logged-in machine.
   tainted `railway_service` resources. The apply then updates the service in place and waits for
   its new deployment. If nothing changed since the failed run, the apply starts no deployment: fix
   the cause (image or variables) first.
+- **Initial Railway recovery.** `infra/scripts/railway-prepare-apply.sh` removes only unattached
+  `josh-cache` volumes and zero-instance `web` or `gateway` stubs left by a partial apply. When
+  `web` is absent it first creates the services with CDN disabled, then the workflow's normal
+  apply enables the configured CDN. A complete state takes a no-op fast path.
 - **Variables checked against the code.** Dry-run step 16 (`infra/tests/service-env.py`) fails
   when a service lacks a variable its image requires, or sets one its image never reads. Both
   lists come from the code in `server/` and `web/`.

@@ -293,7 +293,13 @@ jobs:
           set -euo pipefail
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/staging init -input=false
-          images=$(tofu -chdir=infra/envs/staging output -json deployed_images 2>/dev/null || echo '{}')
+          state=$(tofu -chdir=infra/envs/staging state list 2>/dev/null || true)
+          if grep -Fqx 'module.railway.railway_service.web' <<<"$state" &&
+             grep -Fqx 'module.railway.railway_service.gateway' <<<"$state"; then
+            images=$(tofu -chdir=infra/envs/staging output -json deployed_images 2>/dev/null || echo '{}')
+          else
+            images='{}'
+          fi
           echo "gateway=$(jq -r '.gateway // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
           echo "web=$(jq -r '.web // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
       # The gateway's /ready health check needs the OIDC issuer, which needs the Clerk DNS records:
@@ -319,6 +325,14 @@ jobs:
       - name: Mark the start of the Railway apply (rollback-staging only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - name: Prepare Railway resources for the initial web deployment
+        env:
+          GW: ${{ steps.images.outputs.gateway_image }}
+          WEB: ${{ steps.images.outputs.web_image }}
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          bash infra/scripts/railway-prepare-apply.sh infra/envs/staging "$GW" "$WEB"
       - name: tofu apply staging (including web pre-deploy migrations)
         id: apply
         env:
@@ -643,7 +657,13 @@ jobs:
           set -euo pipefail
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/prod init -input=false
-          images=$(tofu -chdir=infra/envs/prod output -json deployed_images 2>/dev/null || echo '{}')
+          state=$(tofu -chdir=infra/envs/prod state list 2>/dev/null || true)
+          if grep -Fqx 'module.railway.railway_service.web' <<<"$state" &&
+             grep -Fqx 'module.railway.railway_service.gateway' <<<"$state"; then
+            images=$(tofu -chdir=infra/envs/prod output -json deployed_images 2>/dev/null || echo '{}')
+          else
+            images='{}'
+          fi
           echo "gateway=$(jq -r '.gateway // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
           echo "web=$(jq -r '.web // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
       # Same ordering as deploy-staging: Clerk DNS records, then the issuer, then Railway.
@@ -668,6 +688,14 @@ jobs:
       - name: Mark the start of the Railway apply (rollback-production only acts after this point)
         id: applying
         run: echo "started=true" >> "$GITHUB_OUTPUT"
+      - name: Prepare Railway resources for the initial web deployment
+        env:
+          GW: ${{ steps.images.outputs.gateway_image }}
+          WEB: ${{ steps.images.outputs.web_image }}
+        run: |
+          set -euo pipefail
+          source infra/scripts/tofu-env.sh
+          bash infra/scripts/railway-prepare-apply.sh infra/envs/prod "$GW" "$WEB"
       - name: tofu apply prod (including web pre-deploy migrations)
         env:
           GW: ${{ steps.images.outputs.gateway_image }}
