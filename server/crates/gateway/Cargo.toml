@@ -23,8 +23,6 @@ telemetry = [
     "dep:opentelemetry_sdk",
     "dep:opentelemetry-otlp",
     "dep:opentelemetry-http",
-    "dep:opentelemetry-proto",
-    "dep:prost",
 ]
 tenant-single      = ["dep:gitacl-tenant-single"]
 policy-josh        = ["dep:gitacl-policy-josh"]
@@ -57,10 +55,13 @@ tower = { version = "0.5", features = ["limit", "load-shed"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"], optional = true }
-opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "testing"], optional = true }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"], optional = true }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "gzip-http", "trace", "metrics"], optional = true }
 opentelemetry-http = { version = "0.33.1", default-features = false, optional = true }
-opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics"], optional = true }
-prost = { version = "0.14", default-features = false, features = ["std"], optional = true }
 async-trait = "0.1"
 http-body = "1"
+
+[dev-dependencies]
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "testing"] }
+prost = { version = "0.14", default-features = false, features = ["std"] }

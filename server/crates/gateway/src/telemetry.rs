@@ -38,6 +38,7 @@ mod disabled {
 
     impl Operation {
         pub fn classify(method: &Method, path: &str, query: Option<&str>) -> Self {
+            let _ = query;
             if matches!(path, "/ready" | "/healthz")
                 || (path == "/" && matches!(method, &Method::GET | &Method::HEAD))
             {
@@ -46,13 +47,7 @@ mod disabled {
             if path == PROTECTED_RESOURCE_PATH {
                 return Self::Discovery;
             }
-            match crate::proxy::parse_route_for_telemetry(method, path, query) {
-                Some(Self::Advertise) => Self::Advertise,
-                Some(Self::Upload) => Self::Upload,
-                Some(Self::ReceiveAdvertise) => Self::ReceiveAdvertise,
-                Some(Self::ReceivePack) => Self::ReceivePack,
-                _ => Self::NotFound,
-            }
+            Self::NotFound
         }
     }
 

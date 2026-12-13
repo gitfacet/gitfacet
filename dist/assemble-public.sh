@@ -193,24 +193,49 @@ copy_tracked $server_paths
 # The enabled implementation is private SaaS code. The public tree keeps only the compile-time
 # no-op telemetry module, so the OSS export has no OTLP source or configuration surface.
 rm -f "$stage/server/crates/gateway/src/telemetry_enabled.rs"
+rm -f "$stage/server/crates/gateway/src/tests/proxy_telemetry.rs"
+rm -f "$stage/server/crates/gateway/src/tests/push_telemetry.rs"
 # Strip the private feature and optional OTLP dependencies from the public manifest. The export
 # keeps a self-contained no-op telemetry module, so `cargo --locked` has no OTLP packages at all.
-python3 - "$stage/server/crates/gateway/Cargo.toml" "$stage/server/crates/gateway/src/telemetry.rs" <<'PY'
+python3 - "$stage/server/crates/gateway/Cargo.toml" "$stage/server/crates/gateway/src/telemetry.rs" \
+  "$stage/server/crates/gateway/src/proxy.rs" "$stage/server/crates/gateway/src/push.rs" \
+  "$stage/server/README.md" "$stage/server/crates/gateway/src/lib.rs" <<'PY'
 import pathlib, re, sys
-manifest, telemetry = map(pathlib.Path, sys.argv[1:])
+manifest, telemetry, proxy, push, readme, gateway_lib = map(pathlib.Path, sys.argv[1:])
 text = manifest.read_text(encoding="utf-8")
 text = re.sub(r'\ntelemetry = \[.*?\n\]\n', '\n', text, count=1, flags=re.S)
 text = re.sub(r'^opentelemetry(?:_sdk|-otlp|-http|-proto)? = .*\n', '', text, flags=re.M)
 text = re.sub(r'^prost = .*\n', '', text, flags=re.M)
 text = re.sub(r'^# OpenTelemetry.*\n', '', text, flags=re.M)
-text = text.replace('[features]\n', '[features]\ntelemetry = []\n', 1)
+# The gateway's only dev dependencies are telemetry test crates. Once removed, drop the empty
+# section as well so the public manifest exposes no private feature or test dependency surface.
+text = re.sub(r'\n\[dev-dependencies\]\n\s*\Z', '\n', text)
 manifest.write_text(text, encoding="utf-8")
 text = telemetry.read_text(encoding="utf-8")
 text = re.sub(r'\n#\[cfg\(feature = "telemetry"\)\]\n#\[path = "telemetry_enabled.rs"\]\nmod enabled;\n\n#\[cfg\(feature = "telemetry"\)\]\npub use enabled::\*;\n', '\n', text, count=1)
 text = text.replace('#[cfg(not(feature = "telemetry"))]\nmod disabled {', 'mod disabled {', 1)
 text = text.replace('configuration handling.\n\n\nmod disabled', 'configuration handling.\n\nmod disabled', 1)
 text = text.replace('#[cfg(not(feature = "telemetry"))]\npub use disabled::*;', 'pub use disabled::*;', 1)
+text = text.replace('//! OpenTelemetry is only compiled when the `telemetry` feature is enabled. The public gateway\n//! uses this module\'s no-op implementation, which contains no OTLP dependencies or `OTEL_*`\n//! configuration handling.\n', '//! The public gateway uses this compile-time no-op implementation.\n')
 telemetry.write_text(text, encoding="utf-8")
+for path in (proxy, push):
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(
+        r'\n    #\[cfg\(feature = "telemetry"\)\]\n'
+        r'    mod telemetry_tests \{\n'
+        r'        include!\("tests/(?:proxy|push)_telemetry\.rs"\);\n'
+        r'    \}\n',
+        '\n', text, count=1,
+    )
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    text = re.sub(r'\n\n}\n\Z', '\n}\n', text)
+    path.write_text(text, encoding="utf-8")
+text = readme.read_text(encoding="utf-8")
+text = re.sub(r'\n### Telemetry \(optional\)\n.*?(?=\n## Behavior)', '\n', text, count=1, flags=re.S)
+readme.write_text(text, encoding="utf-8")
+text = gateway_lib.read_text(encoding="utf-8")
+text = text.replace('Optional OpenTelemetry export', 'Optional request telemetry export')
+gateway_lib.write_text(text, encoding="utf-8")
 PY
 
 # Workspace Cargo.toml: list OSS members explicitly (no globs).
