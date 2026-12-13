@@ -254,9 +254,33 @@ p_dry = step_indices(plan, lambda s: "--dry=json" in str(s.get("run") or ""))
 p_upload_plan = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
 assert p_install and p_npm and p_install[0] < p_npm[0], "ci.yml:plan: install-scripts must precede npm ci"
 assert p_restore and p_import and p_dry and p_upload_plan, "ci.yml:plan: missing cache/plan steps"
-assert p_restore[0] < p_import[0] < p_dry[0] < p_upload_plan[0], "ci.yml:plan: restore -> import -> dry-run -> upload order violated"
+assert len(p_restore) == 1, f"ci.yml:plan: expected exactly one cache restore, got {len(p_restore)}"
+assert (plan["steps"][p_restore[0]].get("id") == "restore-cache"), "ci.yml:plan: restore must expose id restore-cache"
+assert p_restore[0] < p_import[0] < p_dry[0], "ci.yml:plan: restore -> import -> dry-run order violated"
+plan_import_if = " ".join(str(plan["steps"][p_import[0]].get("if") or "").split())
+for guard in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'"):
+    assert guard in plan_import_if, f"ci.yml:plan: import missing guard {guard}"
 plan_upload_path = str((plan["steps"][p_upload_plan[0]].get("with") or {}).get("path") or "")
 assert ".turbo/cache" not in plan_upload_path and ".ci-out/imported\n" not in (plan_upload_path + "\n") and ".ci-out/imported-hashes" in plan_upload_path, "ci.yml:plan: ci-plan must upload imported-hashes only, never .turbo/cache or .ci-out/imported"
+# Promoted PR cache is a separate, short-lived artifact and is enabled only for trusted main pushes.
+p_promote_stage = step_indices(plan, lambda s: s.get("id") == "promote-cache")
+p_upload_promoted = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "ci-plan-promoted-cache")
+assert p_promote_stage and p_upload_promoted, "ci.yml:plan: missing promoted cache stage/upload"
+stage_if = " ".join(str(plan["steps"][p_promote_stage[0]].get("if") or "").split())
+upload_promoted = plan["steps"][p_upload_promoted[0]]
+upload_if = " ".join(str(upload_promoted.get("if") or "").split())
+for cond in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'"):
+    assert cond in stage_if and cond in upload_if, f"ci.yml:plan: promoted cache missing guard {cond}"
+assert "steps.promote-cache.outputs.has_promoted == 'true'" in upload_if
+assert (upload_promoted.get("with") or {}).get("retention-days") == 1
+assert (upload_promoted.get("with") or {}).get("include-hidden-files") is True
+assert (upload_promoted.get("with") or {}).get("if-no-files-found") == "error"
+stage_env = plan["steps"][p_promote_stage[0]].get("env") or {}
+assert stage_env.get("BEFORE") == "${{ github.event.before }}" and stage_env.get("SHA") == "${{ github.sha }}"
+stage_run = str(plan["steps"][p_promote_stage[0]].get("run") or "")
+for needle in ('git diff --quiet "$BEFORE" "$SHA" -- .github/workflows/ci.yml turbo.json tests/ci/ package.json package-lock.json', "plan-check.sh stage-promoted .ci-out/promoted-cache"):
+    assert needle in stage_run, f"ci.yml:plan: promotion missing {needle}"
+assert "has_promoted_cache" in (plan.get("outputs") or {}), "ci.yml:plan: missing has_promoted_cache output"
 
 plan_miss_steps = [s for s in (plan.get("steps") or []) if s.get("id") == "plan"]
 assert len(plan_miss_steps) == 1, "ci.yml:plan: missing plan id step"
@@ -287,25 +311,58 @@ for job_id in ("shard-fast", "shard-e2e-host", "shard-dist", "shard-load", "shar
 # Final ci job ordering
 ci_job = ci_jobs["ci"]
 c_dl_plan = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
+c_dl_promoted = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("name") == "ci-plan-promoted-cache")
 c_restore = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/cache/restore"))
 c_dl_shards = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("pattern") == "ci-shard-*")
 c_merge = step_indices(ci_job, lambda s: "merged.json" in str(s.get("run") or ""))
 c_check = step_indices(ci_job, lambda s: "plan-check.sh check" in str(s.get("run") or ""))
 c_sbom_replay = step_indices(ci_job, lambda s: "turbo run sbom --dry=json" in str(s.get("run") or ""))
 c_sbom_upload = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "sbom" and (s.get("with") or {}).get("if-no-files-found") == "error")
+c_promote = step_indices(ci_job, lambda s: s.get("name") == "Promote validated pull request cache")
 c_prune = step_indices(ci_job, lambda s: "-mtime +14 -delete" in str(s.get("run") or ""))
 c_save = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/cache/save"))
 c_export = step_indices(ci_job, lambda s: "plan-check.sh export" in str(s.get("run") or ""))
 c_up_cache = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "turbo-cache")
-assert all([c_dl_plan, c_restore, c_dl_shards, c_merge, c_check, c_sbom_replay, c_sbom_upload, c_prune, c_save, c_export, c_up_cache]), "ci.yml:ci: missing final job step"
+assert all([c_dl_plan, c_restore, c_dl_shards, c_merge, c_check, c_sbom_replay, c_sbom_upload, c_promote, c_prune, c_save, c_export, c_up_cache]), "ci.yml:ci: missing final job step"
+assert len(c_restore) == 1, f"ci.yml:ci: expected exactly one cache restore, got {len(c_restore)}"
 assert c_dl_plan[0] < c_merge[0] and c_restore[0] < c_merge[0] and c_dl_shards[0] < c_merge[0], "ci.yml:ci: downloads/restore must precede merge"
+assert c_dl_promoted and c_dl_promoted[0] < c_promote[0]
+promoted_dl_if = " ".join(str(ci_job["steps"][c_dl_promoted[0]].get("if") or "").split())
+promote_if = " ".join(str(ci_job["steps"][c_promote[0]].get("if") or "").split())
+for cond in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'", "needs.plan.outputs.has_promoted_cache == 'true'"):
+    assert cond in promoted_dl_if and cond in promote_if, f"ci.yml:ci: promoted cache missing guard {cond}"
 merge_run = str((ci_job["steps"][c_merge[0]]).get("run") or "")
 assert "Missing shard results" in merge_run and "imported-hashes" in merge_run, "ci.yml:ci: merge must verify shard execution or cache proof before marking HIT"
-assert c_merge[0] < c_check[0] < c_sbom_replay[0] < c_sbom_upload[0] < c_prune[0] < c_save[0], "ci.yml:ci: merge -> plan-check -> sbom replay/upload -> prune -> save order violated"
+assert c_merge[0] < c_check[0] < c_sbom_replay[0] < c_sbom_upload[0] < c_promote[0] < c_prune[0] < c_save[0], "ci.yml:ci: merge -> plan-check -> sbom replay/upload -> promote -> prune -> save order violated"
+promote_run = str(ci_job["steps"][c_promote[0]].get("run") or "")
+assert "plan-check.sh promote .ci-promoted" in promote_run, f"ci.yml:ci: unexpected promote run: {promote_run!r}"
+plan_check_text = pathlib.Path("tests/ci/plan-check.sh").read_text(encoding="utf-8")
+for needle in ("stage-promoted", "promote", "outputs", "turbo-[a-z0-9-]+\\.log", "zstd", "is_symlink", "shutil.copy2"):
+    assert needle in plan_check_text, f"tests/ci/plan-check.sh missing {needle}"
+assert "ci-plan-promoted-cache" not in json.dumps({k:v for k,v in ci_jobs.items() if k.startswith("shard-")}), "ci.yml: shards must not download promoted cache"
 assert c_check[0] < c_export[0] < c_up_cache[0], "ci.yml:ci: plan-check -> export -> upload turbo-cache order violated"
 for idx in (c_prune[0], c_save[0]):
     cond = " ".join(str(ci_job["steps"][idx].get("if") or "").split())
     assert "refs/heads/main" in cond and cond == "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'", f"ci.yml:ci: main cache step not strictly gated on main: {cond!r}"
+# Cargo cache sharing is deliberate. Only shard-fast may save, and only when Rust is planned on main.
+rust_steps = [
+    (job_id, step) for job_id, job in ci_jobs.items() for step in (job.get("steps") or [])
+    if str(step.get("uses") or "").startswith("Swatinem/rust-cache")
+]
+assert len(rust_steps) == 5, f"ci.yml: expected five rust-cache steps, got {len(rust_steps)}"
+for job_id, step in rust_steps:
+    with_ = step.get("with") or {}
+    assert with_.get("shared-key") == "rust-server-cli", f"ci.yml:{job_id}: shared Rust cache key"
+    save = str(with_.get("save-if") or "")
+    if job_id == "shard-fast":
+        assert "github.ref == 'refs/heads/main'" in save and "server-rust" in save and "cli-rust" in save
+    else:
+        assert with_.get("save-if") in (False, "false"), f"ci.yml:{job_id}: only shard-fast may save Rust cache"
+public_prepare = workflows["cd-public-pr.yml"]["jobs"]["prepare"]
+public_rust = [s for s in public_prepare.get("steps") or [] if str(s.get("uses") or "").startswith("Swatinem/rust-cache")]
+assert len(public_rust) == 1 and (public_rust[0].get("with") or {}).get("shared-key") == "rust-server-cli"
+assert (public_rust[0].get("with") or {}).get("save-if") in (False, "false")
+
 # Endurance suite remains in the release deployment chain.
 # Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
 # live suite, so it gates every deployment.
@@ -490,6 +547,46 @@ scope_step = [s for s in package["steps"] if s.get("id") == "scope"]
 assert scope_step, "cd-dist:package scope step"
 (out / "cd-dist-scope.sh").write_text(str(scope_step[0]["run"]), encoding="utf-8")
 
+cd_saas_jobs = workflows["cd-saas.yml"]["jobs"]
+assert "gate" in cd_saas_jobs, "cd-saas.yml: missing gate job"
+saas_gate_step = [s for s in cd_saas_jobs["gate"]["steps"] if s.get("id") == "gate"]
+assert saas_gate_step, "cd-saas.yml:gate gate step"
+saas_gate_run = str(saas_gate_step[0]["run"])
+assert "actions/artifacts?name=" in saas_gate_run, "cd-saas.yml:gate must query deployed marker artifacts"
+assert "deployed-saas-production" in saas_gate_run and "deployed-saas-staging" in saas_gate_run, "cd-saas.yml:gate must check staging and production markers"
+assert '.path == ".github/workflows/cd-saas.yml"' in saas_gate_run, "cd-saas.yml:gate must verify cd-saas workflow provenance"
+assert "/jobs" not in saas_gate_run, "cd-saas.yml:gate must avoid N+1 /jobs scans"
+for job_id, marker_name, require_no_e2e in (
+    ("smoke-staging", "deployed-saas-staging", True),
+    ("e2e-staging", "deployed-saas-staging", False),
+    ("verify-production", "deployed-saas-production", False),
+):
+    job = cd_saas_jobs[job_id]
+    needs = job.get("needs") if isinstance(job.get("needs"), list) else [job.get("needs")]
+    assert "gate" in needs, f"cd-saas.yml:{job_id}: must need gate to access needs.gate.outputs.sha"
+    steps = job.get("steps") or []
+    m_idx = [i for i, s in enumerate(steps) if s.get("id") == "marker"]
+    u_idx = [i for i, s in enumerate(steps) if str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == marker_name]
+    assert m_idx and u_idx and m_idx[0] < u_idx[0], f"cd-saas.yml:{job_id}: missing marker record/upload steps"
+    if job_id == "e2e-staging":
+        reset_idx = [i for i, s in enumerate(steps) if s.get("name") == "Reset test repositories"]
+        assert reset_idx and reset_idx[0] < m_idx[0], "cd-saas.yml:e2e-staging: marker must run after Reset test repositories"
+    m_step, u_step = steps[m_idx[0]], steps[u_idx[0]]
+    assert m_step.get("continue-on-error") is True, f"cd-saas.yml:{job_id}: marker record must not trigger rollback on failure"
+    m_if = " ".join(str(m_step.get("if") or "").split())
+    assert "success()" in m_if and "github.event_name == 'workflow_run'" in m_if
+    assert (m_step.get("env") or {}).get("SHA") == "${{ needs.gate.outputs.sha }}"
+    assert u_step.get("continue-on-error") is True, f"cd-saas.yml:{job_id}: marker upload must not trigger rollback on failure"
+    u_if = " ".join(str(u_step.get("if") or "").split())
+    assert "success()" in u_if and "github.event_name == 'workflow_run'" in u_if and "steps.marker.outputs.recorded == 'true'" in u_if
+    if require_no_e2e:
+        assert "vars.STAGING_E2E_ENABLED != 'true'" in m_if and "vars.STAGING_E2E_ENABLED != 'true'" in u_if
+    assert (u_step.get("with") or {}).get("if-no-files-found") == "error"
+assert "needs.gate.outputs.changed == 'true'" in " ".join(str(cd_saas_jobs["build"].get("if") or "").split())
+assert "needs.gate.outputs.changed == 'true'" in " ".join(str(cd_saas_jobs["deploy-staging"].get("if") or "").split())
+assert "needs.smoke-staging.result == 'success'" in " ".join(str(cd_saas_jobs["deploy-production"].get("if") or "").split())
+(out / "cd-saas-gate.sh").write_text(saas_gate_run, encoding="utf-8")
+
 print("Workflow invariants OK:", sorted(workflows.keys()))
 PY
 
@@ -554,6 +651,264 @@ expect "cd-dist: tests/phase0 change" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_AR
 # Finding 4: a re-run on a commit older than the release is refused.
 expect "cd-dist: re-run of an older commit" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$c0")" exit=1
 : "$rel"
+
+echo "=== 2b2. SaaS gate scope (extracted script, stubbed gh) ==="
+saas_dep="1111111111111111111111111111111111111111"
+saas_head="2222222222222222222222222222222222222222"
+saas_alt_sha="3333333333333333333333333333333333333333"
+mkdir -p "$WF_SCRIPTS/saas-bin" "$WF_SCRIPTS/saas-zips"
+python3 - "$WF_SCRIPTS/saas-zips" "$saas_dep" <<'PY'
+import pathlib, sys, zipfile
+
+zdir = pathlib.Path(sys.argv[1])
+dep = sys.argv[2]
+for name, filename, body in (
+    ("dep.zip", "deployed-saas.txt", f"source_commit={dep}\n"),
+    ("bad.zip", "deployed-saas.txt", "source_commit=notasha\n"),
+    ("wrongfile.zip", "other.txt", f"source_commit={dep}\n"),
+):
+    with zipfile.ZipFile(zdir / name, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(filename, body)
+PY
+
+cat >"$WF_SCRIPTS/saas-bin/gh" <<'SAAS_STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "${STUB_FAIL:-0}" = 1 ] && { echo "stub gh: API error" >&2; exit 1; }
+url="${2:-}"
+default_empty='{"artifacts":[]}'
+case "$url" in
+  *"actions/artifacts?name=deployed-saas-production"*)
+    printf '%s\n' "${STUB_ARTIFACTS_PROD:-$default_empty}"
+    ;;
+  *"actions/artifacts?name=deployed-saas-staging"*)
+    printf '%s\n' "${STUB_ARTIFACTS_STAGING:-$default_empty}"
+    ;;
+  *"actions/runs/101")
+    printf '%s\n' "${STUB_RUN_101:?}"
+    ;;
+  *"actions/runs/102")
+    printf '%s\n' "${STUB_RUN_102:?}"
+    ;;
+  *"actions/artifacts/501/zip")
+    cat "${STUB_ZIP_501:?}"
+    ;;
+  *"actions/artifacts/502/zip")
+    cat "${STUB_ZIP_502:?}"
+    ;;
+  *compare/*)
+    [ "${STUB_FAIL_COMPARE:-0}" = 1 ] && { echo "stub gh: compare error" >&2; exit 1; }
+    if [ -n "${STUB_EXPECT_COMPARE:-}" ] && [ "$url" != "$STUB_EXPECT_COMPARE" ]; then
+      echo "stub gh: unexpected compare URL $url (expected $STUB_EXPECT_COMPARE)" >&2
+      exit 1
+    fi
+    printf '%s\n' "${STUB_COMPARE:?}"
+    ;;
+  *)
+    echo "stub gh: unexpected call $*" >&2
+    exit 1
+    ;;
+esac
+SAAS_STUB
+chmod +x "$WF_SCRIPTS/saas-bin/gh"
+
+saas_art_501='{"artifacts":[{"id":501,"name":"deployed-saas-production","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T10:00:00Z","workflow_run":{"id":101,"head_branch":"main","repository_id":1,"head_repository_id":1}}]}'
+saas_art_stg_501='{"artifacts":[{"id":501,"name":"deployed-saas-staging","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T10:00:00Z","workflow_run":{"id":101,"head_branch":"main","repository_id":1,"head_repository_id":1}}]}'
+saas_art_502_501='{"artifacts":[{"id":502,"name":"deployed-saas-production","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T11:00:00Z","workflow_run":{"id":102,"head_branch":"main","repository_id":1,"head_repository_id":1}},{"id":501,"name":"deployed-saas-production","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T10:00:00Z","workflow_run":{"id":101,"head_branch":"main","repository_id":1,"head_repository_id":1}}]}'
+saas_art_502_only='{"artifacts":[{"id":502,"name":"deployed-saas-production","expired":false,"size_in_bytes":180,"created_at":"2026-12-13T11:00:00Z","workflow_run":{"id":102,"head_branch":"main","repository_id":1,"head_repository_id":1}}]}'
+
+saas_run_valid='{"id":101,"path":".github/workflows/cd-saas.yml","event":"workflow_run","head_branch":"main","conclusion":"success","head_sha":"'"$saas_dep"'","repository":{"id":1},"head_repository":{"id":1}}'
+saas_run_moved_head='{"id":101,"path":".github/workflows/cd-saas.yml","event":"workflow_run","head_branch":"main","conclusion":"success","head_sha":"'"$saas_head"'","repository":{"id":1},"head_repository":{"id":1}}'
+saas_run_spoof_wf='{"id":102,"path":".github/workflows/ci.yml","event":"workflow_run","head_branch":"main","conclusion":"success","head_sha":"'"$saas_alt_sha"'","repository":{"id":1},"head_repository":{"id":1}}'
+saas_run_failed='{"id":102,"path":".github/workflows/cd-saas.yml","event":"workflow_run","head_branch":"main","conclusion":"failure","head_sha":"'"$saas_alt_sha"'","repository":{"id":1},"head_repository":{"id":1}}'
+saas_run_dispatch='{"id":102,"path":".github/workflows/cd-saas.yml","event":"workflow_dispatch","head_branch":"main","conclusion":"success","head_sha":"'"$saas_alt_sha"'","repository":{"id":1},"head_repository":{"id":1}}'
+
+saas_dep_zip="$WF_SCRIPTS/saas-zips/dep.zip"
+saas_bad_zip="$WF_SCRIPTS/saas-zips/bad.zip"
+saas_wrongfile_zip="$WF_SCRIPTS/saas-zips/wrongfile.zip"
+
+saas_gate() {
+  local o
+  o=$(env PATH="$WF_SCRIPTS/saas-bin:$PATH" ENABLED=true EVENT_NAME=workflow_run \
+    SHA="${SAAS_TEST_SHA:-$saas_head}" GH_TOKEN=x REPO=o/r \
+    PROD_INFRA_ENABLED="${SAAS_TEST_PROD:-true}" GITHUB_OUTPUT=/dev/stdout \
+    STUB_ZIP_501="${STUB_ZIP_501:-$saas_dep_zip}" \
+    bash "$WF_SCRIPTS/cd-saas-gate.sh" 2>&1)
+  printf '%s\n' "$o" | grep -E '^changed=' | tail -n 1
+}
+
+cmp_docs='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"openspec/specs/x.md"},{"filename":"dist/release/DIST_MANIFEST.txt"},{"filename":".agents/skills/s/SKILL.md"}]}'
+expect "cd-saas: docs/openspec/dist-release only" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+
+cmp_runtime='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/ci.md"},{"filename":"web/app/page.tsx"}]}'
+expect "cd-saas: runtime path changed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_runtime" saas_gate)" changed=true
+
+cmp_unknown='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"new-service/main.rs"}]}'
+expect "cd-saas: unknown path fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_unknown" saas_gate)" changed=true
+
+cmp_rename='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/moved.md","previous_filename":"server/src/main.rs"}]}'
+expect "cd-saas: rename from runtime fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_rename" saas_gate)" changed=true
+
+expect "cd-saas: marker source_commit beats run head_sha when main moved" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_moved_head" STUB_EXPECT_COMPARE="repos/o/r/compare/$saas_dep...$saas_head" STUB_COMPARE="$cmp_runtime" saas_gate)" changed=true
+
+expect "cd-saas: spoofed workflow artifact skipped in favor of valid marker" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_502_501" STUB_RUN_102="$saas_run_spoof_wf" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+
+expect "cd-saas: only spoofed workflow artifact fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_502_only" STUB_RUN_102="$saas_run_spoof_wf" saas_gate)" changed=true
+
+expect "cd-saas: failed cd-saas run marker fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_502_only" STUB_RUN_102="$saas_run_failed" saas_gate)" changed=true
+
+expect "cd-saas: manual workflow_dispatch run marker fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_502_only" STUB_RUN_102="$saas_run_dispatch" saas_gate)" changed=true
+
+expect "cd-saas: no marker yet fails closed" \
+  "$(saas_gate)" changed=true
+
+expect "cd-saas: malformed marker zip fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_ZIP_501="$saas_bad_zip" saas_gate)" changed=true
+
+expect "cd-saas: wrong filename in marker zip fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_ZIP_501="$saas_wrongfile_zip" saas_gate)" changed=true
+
+cmp_300=$(python3 -c 'import json; print(json.dumps({"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[{"filename":"docs/a.md"}]*300}))')
+expect "cd-saas: truncated compare fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_300" saas_gate)" changed=true
+
+cmp_null_files='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":null}'
+expect "cd-saas: missing files list (null) fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_null_files" saas_gate)" changed=true
+
+cmp_empty_files='{"status":"ahead","behind_by":0,"ahead_by":1,"commits":[{}],"files":[]}'
+expect "cd-saas: empty files list with ahead_by=1 fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_empty_files" saas_gate)" changed=true
+
+cmp_ahead_mismatch='{"status":"ahead","behind_by":0,"ahead_by":2,"commits":[{}],"files":[{"filename":"docs/ci.md"}]}'
+expect "cd-saas: ahead_by mismatch fails closed" \
+  "$(STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_ahead_mismatch" saas_gate)" changed=true
+
+expect "cd-saas: api error fails closed" \
+  "$(STUB_FAIL=1 saas_gate)" changed=true
+
+expect "cd-saas: head equals deployed SHA" \
+  "$(SAAS_TEST_SHA="$saas_dep" STUB_ARTIFACTS_PROD="$saas_art_501" STUB_RUN_101="$saas_run_valid" saas_gate)" changed=false
+
+expect "cd-saas: staging-only marker skips docs" \
+  "$(SAAS_TEST_PROD=false STUB_ARTIFACTS_STAGING="$saas_art_stg_501" STUB_RUN_101="$saas_run_valid" STUB_COMPARE="$cmp_docs" saas_gate)" changed=false
+
+echo "=== 2b3. Promoted PR cache content validation ==="
+python3 - "$WF_SCRIPTS/promote-repo" <<'PY'
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tarfile
+
+root = pathlib.Path(os.sys.argv[1])
+shutil.rmtree(root, ignore_errors=True)
+(root / "tests" / "ci").mkdir(parents=True)
+(root / ".ci-out").mkdir()
+(root / ".turbo" / "cache").mkdir(parents=True)
+shutil.copy2("turbo.json", root / "turbo.json")
+shutil.copy2("tests/ci/tasks.sh", root / "tests" / "ci" / "tasks.sh")
+shutil.copy2("tests/ci/plan-check.sh", root / "tests" / "ci" / "plan-check.sh")
+
+h_web = "aaaa1111aaaa1111"
+h_keep = "bbbb2222bbbb2222"
+h_sbom = "cccc3333cccc3333"
+(root / ".ci-out" / "plan.json").write_text(json.dumps({
+    "tasks": [
+        {"taskId": "//#web", "hash": h_web, "cache": {"status": "HIT"}},
+        {"taskId": "//#idp", "hash": h_keep, "cache": {"status": "HIT"}},
+        {"taskId": "//#sbom", "hash": h_sbom, "cache": {"status": "HIT"}},
+    ]
+}), encoding="utf-8")
+(root / ".ci-out" / "imported-hashes").write_text(f"{h_web}\n{h_keep}\n{h_sbom}\n", encoding="utf-8")
+
+def write_entry(directory: pathlib.Path, h: str, tar_members: list[tuple[str, bytes, int]], manifest_files: dict | None = None, meta_hash: str | None = None):
+    if manifest_files is None:
+        manifest_files = {p: {"size": len(b), "mtime_nanos": 1, "mode": 420, "is_dir": False} for p, b, t in tar_members if t == tarfile.REGTYPE}
+    (directory / f"{h}-meta.json").write_text(json.dumps({"hash": meta_hash or h, "duration": 10}), encoding="utf-8")
+    (directory / f"{h}-manifest.json").write_text(json.dumps({"version": 1, "files": manifest_files, "order": list(manifest_files.keys())}), encoding="utf-8")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, data, kind in tar_members:
+            ti = tarfile.TarInfo(name=name)
+            ti.type = kind
+            if kind == tarfile.SYMTYPE:
+                ti.linkname = "/etc/passwd"
+            else:
+                ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data) if kind == tarfile.REGTYPE else None)
+    zst = subprocess.check_output(["zstd", "-q", "-c"], input=buf.getvalue())
+    (directory / f"{h}.tar.zst").write_bytes(zst)
+
+# 1. Valid log-only entry for outputs:[] HIT task (including ./-prefixed and 00000000000/-prefixed tar members) -> staged and promoted; no-clobber preserves pre-existing h_keep.
+write_entry(
+    root / ".turbo" / "cache",
+    h_web,
+    [("./.turbo/turbo-web.log", b"ok\n", tarfile.REGTYPE)],
+    manifest_files={".turbo/turbo-web.log": {"size": 3, "mtime_nanos": 1, "mode": 420, "is_dir": False}},
+)
+write_entry(
+    root / ".turbo" / "cache",
+    h_keep,
+    [("00000000000/.turbo/turbo-idp.log", b"new-pr-idp\n", tarfile.REGTYPE)],
+    manifest_files={".turbo/turbo-idp.log": {"size": 11, "mtime_nanos": 1, "mode": 420, "is_dir": False}},
+)
+write_entry(root / ".turbo" / "cache", h_sbom, [(".turbo/turbo-sbom.log", b"sbom\n", tarfile.REGTYPE)])
+res = subprocess.run(["bash", "tests/ci/plan-check.sh", "stage-promoted", ".ci-out/staged"], cwd=root, check=True, text=True, capture_output=True)
+assert res.stdout.strip() == "copied=2", res.stdout
+assert not (root / ".ci-out" / "staged" / f"{h_sbom}-meta.json").exists(), "sbom must never be staged"
+
+# Promote into a fresh cache containing an existing h_keep entry that must not be clobbered.
+shutil.rmtree(root / ".turbo" / "cache")
+(root / ".turbo" / "cache").mkdir(parents=True)
+(root / ".turbo" / "cache" / f"{h_keep}-meta.json").write_text("existing-main", encoding="utf-8")
+subprocess.run(["bash", "tests/ci/plan-check.sh", "promote", ".ci-out/staged"], cwd=root, check=True)
+for sfx in ("-meta.json", "-manifest.json", ".tar.zst"):
+    assert (root / ".turbo" / "cache" / f"{h_web}{sfx}").is_file()
+assert (root / ".turbo" / "cache" / f"{h_keep}-meta.json").read_text(encoding="utf-8") == "existing-main"
+print("ok  promoted-cache: ./ and 00000000000/ tar entries promoted, sbom excluded, no-clobber respected")
+
+# stage-promoted gracefully skips malformed entries with copied=0 instead of failing plan.
+shutil.rmtree(root / ".turbo" / "cache")
+(root / ".turbo" / "cache").mkdir(parents=True)
+write_entry(root / ".turbo" / "cache", h_web, [("server/evil.rs", b"bad", tarfile.REGTYPE)], {".turbo/turbo-web.log": {"is_dir": False}})
+stage_skip = root / ".ci-out" / "staged-skip"
+shutil.rmtree(stage_skip, ignore_errors=True)
+res_skip = subprocess.run(["bash", "tests/ci/plan-check.sh", "stage-promoted", str(stage_skip)], cwd=root, check=True, text=True, capture_output=True)
+assert res_skip.stdout.strip() == "copied=0", res_skip.stdout
+print("ok  promoted-cache: stage-promoted skips malformed entry gracefully")
+
+def expect_promote_fail(label: str, prep):
+    shutil.rmtree(root / ".turbo" / "cache")
+    (root / ".turbo" / "cache").mkdir(parents=True)
+    src = root / ".ci-out" / "bad"
+    shutil.rmtree(src, ignore_errors=True)
+    src.mkdir(parents=True)
+    prep(src)
+    p = subprocess.run(["bash", "tests/ci/plan-check.sh", "promote", str(src)], cwd=root, text=True, capture_output=True)
+    assert p.returncode != 0, f"{label}: unexpectedly succeeded"
+    assert not any((root / ".turbo" / "cache").iterdir()), f"{label}: partial files copied on failure"
+    print(f"ok  promoted-cache: {label} rejected")
+
+expect_promote_fail("workspace file in tar.zst", lambda s: write_entry(s, h_web, [("server/evil.rs", b"bad", tarfile.REGTYPE)], {".turbo/turbo-web.log": {"is_dir": False}}))
+expect_promote_fail("symlink in tar.zst", lambda s: write_entry(s, h_web, [(".turbo/turbo-web.log", b"", tarfile.SYMTYPE)], {".turbo/turbo-web.log": {"is_dir": False}}))
+expect_promote_fail("non-log path in manifest", lambda s: write_entry(s, h_web, [(".turbo/turbo-web.log", b"ok", tarfile.REGTYPE)], {"server/evil.rs": {"is_dir": False}}))
+expect_promote_fail("wrong hash in meta.json", lambda s: write_entry(s, h_web, [(".turbo/turbo-web.log", b"ok", tarfile.REGTYPE)], meta_hash="deadbeefdeadbeef"))
+expect_promote_fail("stray filename", lambda s: (write_entry(s, h_web, [(".turbo/turbo-web.log", b"ok", tarfile.REGTYPE)]), (s / "evil.sh").write_text("rm -rf /")))
+expect_promote_fail("injected sbom entry", lambda s: write_entry(s, h_sbom, [(".turbo/turbo-sbom.log", b"sbom", tarfile.REGTYPE)]))
+PY
+
 rm -rf "$WF_SCRIPTS"
 trap - EXIT
 

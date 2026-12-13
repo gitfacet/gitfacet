@@ -61,6 +61,7 @@ jobs:
       fast_tasks: ${{ steps.plan.outputs.fast_tasks }}
       e2e_host_tasks: ${{ steps.plan.outputs.e2e_host_tasks }}
       dist_tasks: ${{ steps.plan.outputs.dist_tasks }}
+      has_promoted_cache: ${{ steps.promote-cache.outputs.has_promoted || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,12 +76,13 @@ jobs:
       - name: Install Turborepo
         run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: restore-cache
         with:
           path: .turbo/cache
           key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: turbo-v1-
       - name: Import merged pull request cache
-        if: github.event_name == 'push' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -98,7 +100,7 @@ jobs:
                 for f in "$RUNNER_TEMP"/pr-cache/*; do
                   [ -f "$f" ] || continue
                   b=${f##*/}
-                  if [ ! -e ".turbo/cache/$b" ]; then cp "$f" ".turbo/cache/$b"; printf '%s\n' "$b" >>.ci-out/imported; fi
+                  if [ ! -e ".turbo/cache/$b" ]; then cp -p "$f" ".turbo/cache/$b"; printf '%s\n' "$b" >>.ci-out/imported; fi
                 done
                 break 2
               fi
@@ -168,6 +170,30 @@ jobs:
           printf 'tasks=%s\nrun=%s\nGITFACET_DIST_RELEASE_EDIT=%s\n' "$tasks" "$run" "$edit" >.ci-out/flags.env
           jq -r '.tasks[] | "| \(.taskId | sub("^//#"; "")) | \(if .cache.status == "HIT" then "HIT" else "MISS" end) |"' .ci-out/plan.json >.ci-out/plan-table
           { echo "### CI plan"; echo; cat .ci-out/plan-table; } >>"$GITHUB_STEP_SUMMARY"
+      - name: Stage promoted pull request cache
+        id: promote-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "has_promoted=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git diff --quiet "$BEFORE" "$SHA" -- .github/workflows/ci.yml turbo.json tests/ci/ package.json package-lock.json; then
+            echo "Skipping PR cache promotion because CI workflow or task-graph definitions changed"
+            echo "has_promoted=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          out=$(bash tests/ci/plan-check.sh stage-promoted .ci-out/promoted-cache)
+          copied=${out#copied=}
+          if [ "${copied:-0}" -gt 0 ]; then
+            echo "has_promoted=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "has_promoted=false" >>"$GITHUB_OUTPUT"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-plan
@@ -178,6 +204,14 @@ jobs:
           include-hidden-files: true
           retention-days: 1
           if-no-files-found: warn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict' && steps.promote-cache.outputs.has_promoted == 'true'
+        with:
+          name: ci-plan-promoted-cache
+          path: .ci-out/promoted-cache
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
 
   ai-review:
     name: ai-review
@@ -452,7 +486,8 @@ jobs:
           workspaces: |
             server
             cli
-          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+          shared-key: rust-server-cli
+          save-if: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && (contains(needs.plan.outputs.fast_tasks, 'server-rust') || contains(needs.plan.outputs.fast_tasks, 'cli-rust') || needs.plan.outputs.full_run == 'true') }}
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         if: contains(needs.plan.outputs.fast_tasks, 'rust-deps')
         with:
@@ -529,7 +564,8 @@ jobs:
           workspaces: |
             server
             cli
-          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+          shared-key: rust-server-cli
+          save-if: false
       - run: bash tests/ci/tasks.sh prereqs
       - run: |
           set -euo pipefail
@@ -624,7 +660,8 @@ jobs:
           workspaces: |
             server
             cli
-          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+          shared-key: rust-server-cli
+          save-if: false
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         if: contains(needs.plan.outputs.dist_tasks, 'sbom')
         with:
@@ -713,7 +750,8 @@ jobs:
           workspaces: |
             server
             cli
-          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+          shared-key: rust-server-cli
+          save-if: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - run: |
           set -euo pipefail
@@ -830,7 +868,8 @@ jobs:
           workspaces: |
             server
             cli
-          save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+          shared-key: rust-server-cli
+          save-if: false
       - name: Install public-export scanner
         run: |
           set -euo pipefail
@@ -898,7 +937,13 @@ jobs:
       - run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: .ci-out }
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict' && needs.plan.outputs.has_promoted_cache == 'true'
+        with:
+          name: ci-plan-promoted-cache
+          path: .ci-promoted
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: restore-cache
         with:
           path: .turbo/cache
           key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
@@ -989,6 +1034,9 @@ jobs:
           include-hidden-files: true
           retention-days: 90
           if-no-files-found: error
+      - name: Promote validated pull request cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict' && needs.plan.outputs.has_promoted_cache == 'true'
+        run: bash tests/ci/plan-check.sh promote .ci-promoted
       - name: Prune the result cache
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         run: find .turbo/cache -type f -mtime +14 -delete 2>/dev/null || true

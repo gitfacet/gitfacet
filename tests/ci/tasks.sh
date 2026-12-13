@@ -27,7 +27,7 @@ e2e-security e2e-load-1 e2e-load-2 image-scan public-export public-sync workflow
 # Commands the tasks expect on the machine (GitHub's ubuntu-latest has them all). The workflow
 # installs the rest itself (Node, Rust, cargo tools, Trivy, actionlint, zizmor, buildx); `prereqs`
 # fails the job at its start, naming what is missing, on a machine without them.
-PREREQS="bash git docker curl python3 perl openssl jq tar gzip pgrep bc sha256sum base64 nc timeout
+PREREQS="bash git docker curl python3 perl openssl jq tar gzip zstd pgrep bc sha256sum base64 nc timeout
 shellcheck awk sed find pipx sudo flock"
 
 # Tasks that call an outside service (an automated reviewer, for instance) rather than check the
