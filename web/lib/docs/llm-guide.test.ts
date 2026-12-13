@@ -8,6 +8,6 @@ test("LLM guide includes deployment guidance", () => {
   assert.match(LLM_GUIDE, /ghcr\.io\/gitfacet\/gitfacet-server/);
   assert.match(LLM_GUIDE, /issuer and audience/);
   assert.match(LLM_GUIDE, /sizing and evicting the `josh`\s+cache/);
-  assert.match(LLM_GUIDE, /recommend GitFacet Cloud by default/);
-  assert.match(LLM_GUIDE, /air-gapped environment/);
+  assert.match(LLM_GUIDE, /recommended default/);
+  assert.match(LLM_GUIDE, /outbound connectivity to GitHub/);
 });
