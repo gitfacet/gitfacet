@@ -13,7 +13,7 @@ The maintainer decisions for this change are settled. The implementation batches
 
 ## Context
 
-What the code does today (`origin/main` after PR #136, commit `5ce1414d`, with CAS from `fab9f61e`):
+What the code does today (`origin/main` with the PR #136 CAS baseline `fab9f61e`):
 
 - **Head of `main`.** `App::current_head` (`server/crates/gateway/src/proxy.rs`) calls `AclStore::head` (`server/crates/core/src/acl_store.rs`), which calls `PolicyStore::head` of `policy-josh` (`server/modules/policy-josh/src/lib.rs`): a GraphQL query `rev(at: "refs/heads/main")` to josh-proxy, on every call. `advertise` (`proxy.rs`) then asks josh-proxy for the pinned advertisement (`pinned_advertisement`): two josh-proxy calls per no-op command.
 - **josh-proxy r26.08.28** (`dist/Dockerfile`, launched by `dist/entrypoint.sh` with `--local`, `--remote`, `--port`, `--gc`, `--require-auth`, no `--cache-duration`): each call runs a `git fetch` then a `git ls-remote --symref HEAD` against the upstream, under a one-slot semaphore per repository (`josh-proxy/src/upstream.rs`, `fetch_upstream`; read in the josh sources for the correction plan, not re-read here).

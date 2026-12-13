@@ -63,7 +63,7 @@ With any provider, the gateway SHALL serve `GET /` and `HEAD /` with a public, r
 
 #### Scenario: upstream token revoked
 - **GIVEN** the upstream token has been revoked on GitHub
-- **WHEN** the platform calls `/ready`
+- **WHEN** the platform calls `/ready` after any prior successful action head check is older than `GITACL_READY_CHECK_SECS=10` (or after an action head check fails with HTTP 401)
 - **THEN** the response is HTTP 503 with an empty body, and the log records the upstream refusal reason (HTTP 401) without any secret
 
 #### Scenario: instance ready
@@ -121,8 +121,8 @@ The conditions of `/ready` SHALL be: josh-proxy answers locally with the three h
 
 #### Scenario: main missing upstream
 - **GIVEN** the upstream repository answers with the upstream token but no longer contains `main`
-- **WHEN** the platform calls `/ready`
-- **THEN** the response is HTTP 503 with an empty body, from the last head check if it is less than 10 seconds old (`GITACL_READY_CHECK_SECS=10`), otherwise from a new shared check
+- **WHEN** the platform calls `/ready` after any prior successful action head check is older than `GITACL_READY_CHECK_SECS=10` (or after an action head check observes `main` missing)
+- **THEN** the response is HTTP 503 with an empty body
 
 #### Scenario: josh-proxy not hardened
 - **GIVEN** josh-proxy answers locally without one of its three hardened settings
