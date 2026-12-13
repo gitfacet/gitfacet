@@ -227,6 +227,7 @@ for needle in ("cargo audit", "cargo deny", "npm audit", "trivy config", "action
 assert "plan-check.sh check" in json.dumps(ci_jobs["ci"])
 assert "plan-check.sh export" in json.dumps(ci_jobs["ci"])
 assert "merged.json" in json.dumps(ci_jobs["ci"])
+assert "-mtime +14 -delete" in json.dumps(ci_jobs["ci"])
 # Endurance suite remains in the release deployment chain.
 # Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
 # live suite, so it gates every deployment.
@@ -281,7 +282,7 @@ review_steps = review.get("steps") or []
 stage_step = next(s for s in review_steps if s.get("id") == "ai-review-stage")
 start_step = next(s for s in review_steps if s.get("id") == "ai-review-start")
 publish_step = next(s for s in review_steps if "publish" in str(s.get("name") or ""))
-assert publish_step.get("if") == "always()"
+assert publish_step.get("if") == "${{ !cancelled() && github.event_name == 'pull_request' }}"
 review_json = json.dumps(review)
 assert "OPENROUTER_API_KEY" not in json.dumps(ci_wf.get("env") or {})
 key_steps = [s for s in review_steps if "secrets.OPENROUTER_API_KEY" in json.dumps(s)]

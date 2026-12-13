@@ -161,10 +161,6 @@ dist_image() {
 }
 dist_image_unlocked() {
   local stamp="${CI_IMAGE_STAMP:-}"
-  if docker image inspect "$DIST_IMAGE" >/dev/null 2>&1; then
-    echo "image $DIST_IMAGE already available"
-    return 0
-  fi
   if [ -n "$stamp" ] && [ -f "$OUT/image-$DIST_IMAGE.$stamp" ] && docker image inspect "$DIST_IMAGE" >/dev/null 2>&1; then
     return 0
   fi
