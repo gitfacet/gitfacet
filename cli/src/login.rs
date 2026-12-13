@@ -121,7 +121,7 @@ pub fn now() -> i64 {
 
 fn random_b64(bytes: usize) -> Result<String> {
     let mut buf = vec![0u8; bytes];
-    getrandom::getrandom(&mut buf).map_err(|e| anyhow!("randomness unavailable: {e}"))?;
+    getrandom::fill(&mut buf).map_err(|e| anyhow!("randomness unavailable: {e}"))?;
     Ok(URL_SAFE_NO_PAD.encode(buf))
 }
 

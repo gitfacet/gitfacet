@@ -109,7 +109,7 @@ fn tighten_file(p: &Path) -> Result<()> {
 
 fn random_hex(bytes: usize) -> Result<String> {
     let mut buf = vec![0u8; bytes];
-    getrandom::getrandom(&mut buf).map_err(|e| anyhow!("randomness unavailable: {e}"))?;
+    getrandom::fill(&mut buf).map_err(|e| anyhow!("randomness unavailable: {e}"))?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
