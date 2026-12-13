@@ -14,7 +14,12 @@ git client ──HTTP──▶ gateway (server/crates/gateway)
                        │  4. acl (pure core)  : roles → josh filter
                        │  5. relay            : @H<filter>.git
                        ▼
-                     hardened josh-proxy ──UpstreamBackend──▶ upstream (GitHub / local repository)
+                     hardened josh-proxy ──UpstreamBackend──▶ upstream (current main)
+
+Target after `add-local-reference-repository`:
+                     gateway ──head checks and writes──▶ GitHub
+                        │
+                        └──internal read-only Git──▶ josh-proxy ──▶ reference repository
 ```
 
 ## 1a. Current state (pass 2, batch A)
@@ -32,6 +37,53 @@ git client ──HTTP──▶ gateway (server/crates/gateway)
 Cargo features of the binary (all enabled by default): `tenant-single`, `policy-josh`, `identity-dev`, `identity-oidc`, `upstream-github`, `upstream-local-git`. A build without an identity module or without an upstream module fails at compile time; an absent module chosen by variable stops the startup ("module absent from this image").
 
 Order of the HTTP pipeline: fixed routes (`/healthz`, `/ready`, discovery), repository path, identity (401), served repository (indistinguishable 404), josh lease and hardening (503), permissions, relay. Identity is checked **before** looking up the repository: an anonymous client receives 401 whatever the path, without learning anything about the repository's existence.
+
+## 1b. josh-proxy before and after the local reference repository
+
+The architecture has two intentionally different stages. `josh-proxy` remains the history-filtering engine in both stages, while the component that owns upstream synchronization and writes changes.
+
+### Before: `origin/main` after PR #136
+
+```text
+Git client
+    │ reads and pushes
+    ▼
+Gateway
+    │ GraphQL head and Git relay
+    ├── reads ──▶ josh-proxy r26.08.28 ──▶ GitHub
+    │             josh-proxy holds the GitHub token
+    │
+    └── checks H, then pushes with
+        --force-with-lease=refs/heads/main:<H>
+                         │
+                         ▼
+                unpinned josh-proxy ──▶ GitHub
+                upstream write omits the lease
+```
+
+PR #136 (`fab9f61e`, merged on `origin/main`) adds the lease to the gateway's unpinned josh-proxy push. The josh-proxy `r26.08.28` upstream write still omits `--force-with-lease`, leaving a single-round-trip rollback window between josh-proxy's ref advertisement and its upstream write.
+
+### After: `add-local-reference-repository`
+
+```text
+Git client
+    │ reads and pushes
+    ▼
+Railway gateway
+    │ local bare reference repository
+    ├── shared ls-refs head check ───────────────────▶ GitHub
+    ├── local validation and replay
+    ├── direct push --force-with-lease=refs/heads/main:<X> ─▶ GitHub
+    │
+    └── internal read-only Git service ──▶ local bare reference repository
+                                             ▲
+                                             │ upload-pack only
+                                      josh-proxy r26.08.28
+```
+
+After R3, josh-proxy is solely the local read-only history filtering engine talking to the gateway's internal read-only Git service. It receives an internal per-start secret instead of the GitHub token, never contacts GitHub, and never handles a write. The gateway owns the bare reference repository, shared `ls-refs` checks, local replay, and the direct conditional GitHub write. This direct write closes the residual #91 rollback window completely.
+
+Stage 1 is one vertically scaled Railway `gateway` on the persistent Volume from #119. The reference repository and caches are rebuildable working state, so losing the volume has no correctness impact. Production is 100% Railway and never uses Hetzner VMs.
 
 ## 2. Repository components
 

@@ -1,7 +1,12 @@
 ## MODIFIED Requirements
 
-### Requirement: No durable state
-The instance MUST NOT use a database, a persistent volume or an external cache. It SHALL only write into the temporary folder, whose loss at restart has no functional consequence, and several instances SHALL be able to serve at the same time. The reference repository and josh-proxy's cache live there and are rebuilt from the upstream at each start. A push SHALL be confirmed only once the upstream accepted it.
+### Requirement: Rebuildable state on the Railway Volume
+Stage 1 SHALL run as one vertically scaled Railway `gateway` attached to the persistent Railway Volume from #119. The instance MUST NOT require a database or an external cache, and no correctness decision may depend on persistence. The reference repository and josh-proxy cache live in rebuildable working state and are reinitialized from the upstream at each start. The volume may retain files between restarts, but the gateway MUST remain correct after losing them. Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
+
+#### Scenario: Railway volume is disposable
+- **GIVEN** the Railway Volume is empty or its rebuildable files are lost
+- **WHEN** the gateway starts
+- **THEN** it rebuilds the reference repository and josh-proxy cache from the upstream before `/ready` returns 200, with no loss of confirmed upstream commits
 
 #### Scenario: operations spread over two instances
 - **GIVEN** two new instances behind the same address
@@ -90,7 +95,7 @@ The conditions of `/ready` SHALL be: josh-proxy answers locally with the three h
 #### Scenario: main missing upstream
 - **GIVEN** the upstream repository answers with the upstream token but no longer contains `main`
 - **WHEN** the platform calls `/ready`
-- **THEN** the response is HTTP 503 with an empty body, from the last head check if it is less than `GITACL_READY_CHECK_SECS` old, otherwise from a new shared check
+- **THEN** the response is HTTP 503 with an empty body, from the last head check if it is less than 10 seconds old (`GITACL_READY_CHECK_SECS=10`), otherwise from a new shared check
 
 #### Scenario: josh-proxy not hardened
 - **GIVEN** josh-proxy answers locally without one of its three hardened settings
@@ -98,7 +103,7 @@ The conditions of `/ready` SHALL be: josh-proxy answers locally with the three h
 - **THEN** the response is HTTP 503 with an empty body
 
 ### Requirement: Readiness head check
-For its upstream condition, `/ready` SHALL use the last head check made by an action if it is less than `GITACL_READY_CHECK_SECS` old (default 10), otherwise one head check shared with actions and bounded by `GITACL_HEAD_CHECK_SECS`. `/ready` and `/healthz` MUST NOT count against `GITACL_MAX_CONNECTIONS`.
+For its upstream condition, `/ready` SHALL use the last head check made by an action if it is less than 10 seconds old (`GITACL_READY_CHECK_SECS=10`), otherwise one head check shared with actions and bounded by `GITACL_HEAD_CHECK_SECS`. `/ready` and `/healthz` MUST NOT count against `GITACL_MAX_CONNECTIONS`.
 
 #### Scenario: probe at the connection ceiling
 - **GIVEN** as many Git requests are in flight as `GITACL_MAX_CONNECTIONS` allows, pushes waiting in the queue included

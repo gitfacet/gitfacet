@@ -6,19 +6,26 @@ Each batch is one pull request with its own change (or the matching part of this
 
 ## 0. Decisions
 
-- [ ] 0.1 Maintainer settles the open decisions left in `design.md` (push queue size and wait, refusal line after upload, envelope and budget values after 3.10, behavior at the guarantee threshold, head-check timeout)
-- [ ] 0.2 Reconcile with `add-load-robustness-requirements` (#87): its E1 scenario and its "Write on the checked head" delta are replaced by this change's; with #89 and #92 as listed in `design.md` "To reconcile with pending pull requests"
+- [x] 0.1 Settled in [`design.md`](design.md) with `GITACL_MAX_CONNECTIONS=150`, `GITACL_MAX_CONCURRENT_PUSHES=8`, `GITACL_PUSH_QUEUE_SECS=60`, `GITACL_HEAD_CHECK_SECS=3`, `GITACL_RULES_FAIL_SECS=15`, and `GITACL_READY_CHECK_SECS=10`; envelope at most 2 GiB, 200,000 files and 100 clients; budgets no-op ≤ 0.6 s, 20 reads ≤ 2 s, push p95 ≤ 15 s excluding queue wait, startup ≤ 3 min; guarantee threshold served with warning; Stage 1 is one vertically scaled Railway gateway on the persistent Volume from #119, with no Hetzner VMs.
+- [x] 0.2 Reconciled with `add-load-robustness-requirements` (#87), #89 and #92. The E1 and checked-head deltas are replaced by this change, and the landed status of the earlier batches is recorded below and in `design.md`.
 
-## 1. Batch 1 — shutdown order and fast refusals (unchanged from the correction plan; small)
+**Landed prerequisites on `origin/main`**
 
-- [ ] 1.1 `dist/entrypoint.sh`: stop the gateway first, wait (bounded), then josh-proxy (#84)
-- [ ] 1.2 `push.rs` `receive`: push permit and rate limit before any head or rules read (#81); drop the separate head read of l.132 (one X per operation)
-- [ ] 1.3 Tests: G1 green; D1 stays expected-failure until R1
+- **Batch 1, #84 and the partial #81 admission work** `[x]` — PR #92, merge `6f18bf81147fa1763dbb52d34f5862dea2d59541`, including bounded gateway-first shutdown and admission before body/head work (`e94a3a0ce18ba08ee343badb06273960e7b5421c`, with quota follow-up `40eb208a398b33c936b316f3b60bcb23e73ccf6a`). The one-head-per-operation change remains in R1.
+- **Batch 2, #83 / `fix-truthful-push-outcome`** `[x]` — PR #89, commit `540fa2be5ff9fb91d94476f075c786875b661033`, with the final read-back decision table and positive read-back precedence.
+- **Keepalive, #85 / `fix-push-keepalive`** `[x]` — PR #105, merge `0036ffe6b865d11e414d6bc93d4508b9e8f0d5b3`, promoted by PR #116 merge `53d6cb595ca80bcbfe10f2774f4283f89d3d1f0d`.
+- **Intermediate CAS fix, #91 / PR #136** `[x]` — commit `fab9f61e1471997c5c1802954e9f11f275a37aa7`. It uses `--force-with-lease=refs/heads/<branch>:<H>` on unpinned `josh-proxy`; r26.08.28 still omits the lease on its upstream write, leaving only the single-round-trip rollback window that R3 closes with a direct GitHub push.
 
-## 2. Batch 2 — truthful push outcome (unchanged; small)
+## 1. Batch 1 — shutdown order and fast refusals (landed prerequisites; small)
 
-- [ ] 2.1 Outcome decided from the head read back after the write; "push outcome unknown" when it cannot be read (#83)
-- [ ] 2.2 Tests: F1, F2 green
+- [x] 1.1 `dist/entrypoint.sh`: stop the gateway first, wait (bounded), then josh-proxy (#84, PR #92, merge `6f18bf8`)
+- [x] 1.2 `push.rs` `receive`: push permit and rate limit before any head or rules read (#81 partial, commits `e94a3a0` and `40eb208a`; dropping the separate head read remains R1)
+- [x] 1.3 Tests: G1 is covered by PR #92; D1 remains expected-failure until R1
+
+## 2. Batch 2 — truthful push outcome (landed prerequisite; small)
+
+- [x] 2.1 Outcome decided from the head read back after the write; "push outcome unknown" when it cannot be read (#83, `fix-truthful-push-outcome`, PR #89, commit `540fa2be`)
+- [x] 2.2 Tests: F1 and F2 are green on `origin/main` through PR #89
 
 ## 3. Batch R1 — reference repository and served head (medium-large, 3-4 days)
 
@@ -28,7 +35,7 @@ Each batch is one pull request with its own change (or the matching part of this
 - [ ] 3.3 Served head in memory; switch only once rules, rights history and paths of the new head are loaded (decision 7); `current_head` returns the head of the action's check, after the switch; `PolicyStore::head` no longer asks josh-proxy by GraphQL
 - [ ] 3.4 `all_paths_at` and permission files (any file under `.org/` and any `.permissions` file, deliberately wider than `format-permissions` to decide a reload) from the reference repository, cached per head
 - [ ] 3.5 Advertisement cache keyed by `(repository, head, filter hash)`, bounded
-- [ ] 3.6 `/ready`: three existing conditions plus reference and rules; answers from the last head check of an action if less than `GITACL_READY_CHECK_SECS` old (default 10), otherwise one shared check bounded by `GITACL_HEAD_CHECK_SECS`; no lock across a network call
+- [ ] 3.6 `/ready`: three existing conditions plus reference and rules; answers from the last head check of an action if less than 10 seconds old (`GITACL_READY_CHECK_SECS=10`), otherwise one shared check bounded by `GITACL_HEAD_CHECK_SECS`; no lock across a network call
 - [ ] 3.6b Upload served under the rights of its own check, made at the start of the request (a head change during a long sending does not interrupt it): same head, or new head with no permission file changed since the advertisement's head → served; permission file changed → view recomputed at the new head, wanted object no longer the view tip → 503 `Retry-After: 1` `git-acl: vue modifiée, relancez la commande`, nothing sent; wants other than the advertised view tip still refused; tests: right removed directly upstream between julien's advertisement and his pack request → refused, nothing of `rh/` sent, retry gets the view without `rh/`; new head without permission change → served
 - [ ] 3.7a Rules load only when a permission file changed between X and X' (otherwise reuse the rules of X, extend paths and history locally). An action whose check announced X' waits for the fetch of the missing commits and the load at most `GITACL_RULES_FAIL_SECS` in all (default 15, to confirm by 3.7d), then 503 with a generic message (details for super-admins of the last valid state); never served at X; failed load → `/ready` 503 and `ALERT rules unavailable` without paths; resume at the first head whose rules load; tests: broken `.permissions` injected upstream → 503, fix → service back without restart; slow load (20 s) of a head that removes a right → fetch waits 15 s then 503, never the old view; push waiting for a load keeps receiving keepalive progress (with #85)
 - [ ] 3.7 Outage: head check bounded by its own `GITACL_HEAD_CHECK_SECS` (default 3, connection and answer included), not `GITACL_UPSTREAM_TIMEOUT_SECS`; failed or timed-out check → every action refused, 503, `Retry-After: 30`, fixed message `git-acl: GitHub injoignable, réessayez dans 30 s`; no retry, no old head served; remove `GITACL_UPSTREAM_POLL_SECS`, `GITACL_UPSTREAM_STALE_SECS`, `GITACL_UPSTREAM_STALE_MAX_SECS`; when the check in flight fails or times out, every action waiting for a check is refused at once without starting its own (one `GITACL_HEAD_CHECK_SECS` at most); exception: read-back after a write ends in "push outcome unknown", never a refusal; tests: upstream relay that accepts connections and never answers → `git fetch` gets the 503 in under 4 s, and so does a second `git fetch` arrived while the check was in flight; outage right after a write → `push outcome unknown`
@@ -36,12 +43,12 @@ Each batch is one pull request with its own change (or the matching part of this
 - [ ] 3.7b Synchronization log: one line per synchronization (cause `start`, `action`, `push`, `refusal`; heads before and after; bytes fetched; duration), no path, no token
 - [ ] 3.7c Reference repository maintenance: repack and prune of unreachable objects older than one hour, under the per-repository write lock (never during a write); test: a push arrived during a maintenance waits then succeeds; ten simultaneous pushes around a due maintenance all accepted
 - [ ] 3.7e Two thresholds (design choice 10). Resource threshold, checked at start and at activation: free disk below 2 × size + 2 GiB, or memory unable to hold the repository's rules and caches → not served, 503 `git-acl: capacité de l'instance atteinte pour ce dépôt`, `ALERT capacity`, other repositories unaffected. Guarantee threshold: size, files, identities, clients or push rhythm outside the envelope while resources suffice → still served, `ALERT envelope` (at most hourly per cause), state on `GET /status` (3.7h), fixed line `remote: git-acl: dépôt hors de l'enveloppe déclarée : durées non garanties` on each push
-- [ ] 3.7f Connection ceiling: `/ready` leaves the `GlobalConcurrencyLimitLayer` like `/healthz` (`lib.rs` l.53-61); `GITACL_MAX_CONNECTIONS` counts Git requests in flight, waiting pushes included, proposed default 150 (to confirm by 3.10); above it, refusal 503 with `Retry-After` in under 1 s instead of waiting at the ceiling (today the layer waits without a time limit); tests: ceiling reached with pushes waiting in the queue → `/ready` answers in under 1 s, the extra Git request gets 503 in under 1 s
+- [ ] 3.7f Connection ceiling: `/ready` leaves the `GlobalConcurrencyLimitLayer` like `/healthz` (`lib.rs` l.53-61); `GITACL_MAX_CONNECTIONS` counts Git requests in flight, waiting pushes included, default 150 (settled in section 0; confirm by measurement); above it, refusal 503 with `Retry-After` in under 1 s instead of waiting at the ceiling (today the layer waits without a time limit); tests: ceiling reached with pushes waiting in the queue → `/ready` answers in under 1 s, the extra Git request gets 503 in under 1 s
 - [ ] 3.7h `GET /status` (`image-deployable` "Operator status"): super-admins of the served head only, same 404 as an unknown address for anyone else with or without credentials; content limited to threshold states and counters; tests: bob and a caller without credentials → 404 identical to `GET /admin`; antoine → thresholds and counters, no path, file name, identity or key
 - [ ] 3.7g Hosted offer: each workspace's reference repository filled and updated only with that workspace's upstream token; no alternates across references; the internal service serves only the repository a josh-proxy request is routed for
-- [ ] 3.8 Tests: A1, B1, I1 green with budgets at 150 ms per upstream request `git ls-remote` and no-change `git fetch` median ≤ 0.6 s with one head check each, `git fetch` with changes already in the reference repository ≤ 1.2 s plus transfer with two head checks, first action at a new head ≤ 3 s more for the fetch from GitHub (proposed, to measure), B1 ≤ 2 s (proposed, to confirm by 3.10), at most two checks for 20 simultaneous reads (D1 with batch 1); new unit tests for the switch (no read ever served at a head whose rules are not loaded) and the rewind
+- [ ] 3.8 Tests: A1, B1, I1 green with budgets at 150 ms per upstream request `git ls-remote` and no-change `git fetch` median ≤ 0.6 s with one head check each, `git fetch` with changes already in the reference repository ≤ 1.2 s plus transfer with two head checks, first action at a new head ≤ 3 s more for the fetch from GitHub (to measure), B1 ≤ 2 s (settled in section 0, to verify by 3.10), at most two checks for 20 simultaneous reads (D1 with batch 1); new unit tests for the switch (no read ever served at a head whose rules are not loaded) and the rewind
 - [ ] 3.9 Re-measure on Railway: P1 (no-op p95 < 2 s) and P3 (100 clients)
-- [ ] 3.10 Large-profile measures for the envelope (design choice 10): start time, disk and memory per repository, no-op p50/p95 with 20 and 100 clients, rules load time; publish the measured values in `design.md` and propose the final envelope and budgets
+- [ ] 3.10 Large-profile measures for the envelope (design choice 10): start time, disk and memory per repository, no-op p50/p95 with 20 and 100 clients, rules load time; publish the measured values in `design.md` and verify the settled envelope and budgets
 - [ ] 3.11 Envelope tests: repository above the size limit with enough resources → served, push prints the fixed warning line, `ALERT envelope`, state on `/status`; disk or memory too small for a new repository → 503 for that repository only, `ALERT capacity`, others served; seventh push in a minute → queued and written, `ALERT envelope`; load above `GITACL_MAX_CONNECTIONS` → 503 with `Retry-After` in under 1 s; hosted offer: two workspaces, no object of one reachable from the other's reference or josh-proxy route
 
 ## 4. Batch R2 — josh-proxy reads the reference repository (medium, 2 days)
@@ -54,9 +61,10 @@ Each batch is one pull request with its own change (or the matching part of this
 
 ## 5. Batch R3 — push rebuilt locally, conditional write, concurrent pushes (large, 4-5 days)
 
+- [x] 5.0a Intermediate #91 CAS fix: PR #136 (`fab9f61e`) is on `origin/main`; it uses `--force-with-lease=refs/heads/<branch>:<H>` on unpinned josh-proxy. The direct GitHub write in R3 still closes the single-round-trip rollback window left by `r26.08.28`.
 - [ ] 5.0 Before starting R3, refresh this change's deltas of both `controle-push` requirements that #89 also modifies, "Push result read back from the upstream repository" and "Upstream repository refusal", on the archived text of #89 (every scenario of #89 kept, this change's added on top, deliberate differences of `design.md` step 9 reapplied)
 - [ ] 5.1 Replay repository borrowing the reference repository's objects; the author's push repository stays isolated (no alternates to the reference)
-- [ ] 5.2 Per-repository write lock, first come first served, waited at most `GITACL_PUSH_QUEUE_SECS` (default 60); push permit counts waiting pushes, `GITACL_MAX_CONCURRENT_PUSHES` default 2 → 8; once the lock is taken: one head check with GitHub gives X (fetch and rules load if needed, per 3.7a), then rights, view check, checks and replay base at X
+- [ ] 5.2 Per-repository write lock, first come first served, waited at most `GITACL_PUSH_QUEUE_SECS` (default 60); push permit counts waiting pushes, `GITACL_MAX_CONCURRENT_PUSHES=8`; once the lock is taken: one head check with GitHub gives X (fetch and rules load if needed, per 3.7a), then rights, view check, checks and replay base at X
 - [ ] 5.3 Conditional write `git push --force-with-lease=refs/heads/main:<X>` from the replay repository with the upstream token (no `+`, no `--force`); only new objects sent; one attempt, no retry
 - [ ] 5.4 On acceptance: reference updated, rules of C loaded, served head switched, lock released, then answer
 - [ ] 5.5 On refusal because `main` moved: fetch the difference, rules of X' loaded, served head switched, **then** answer and release the lock; answer `unpack ok`, `ng refs/heads/main fetch first` and the fixed `avance-rapide` line; `amont` if the fetch fails
@@ -70,6 +78,6 @@ Each batch is one pull request with its own change (or the matching part of this
 - [ ] 5.12 Test against real GitHub (test repository): `--force-with-lease=refs/heads/main:<X>` refused when `main` moved between the advertisement and the update, and with `main` rewound to an ancestor of X
 - [ ] 5.13 Re-measure on Railway: P2 (push p95 < 15 s, memory < 4 GiB), P4 real rhythm and peak
 
-## 6. Keepalive (#85, separate change)
+## 6. Keepalive (#85, separate change; landed prerequisite)
 
-- [ ] 6.1 Progress on the sideband every 5 s from the end of the body read until the final report; covers the wait for the write lock of R3
+- [x] 6.1 Progress on the sideband every 5 s from the end of the body read until the final report. Landed by `fix-push-keepalive`, PR #105 (`0036ffe6`), and promoted by PR #116 (`53d6cb59`). R3 consumes this behavior while a push waits for its lock.

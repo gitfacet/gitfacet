@@ -70,7 +70,7 @@ A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the he
 - **THEN** the request is refused and nothing is sent
 
 ### Requirement: Rules of a new head that cannot be loaded
-An action whose check announced a new head X' SHALL wait for the fetch of X' and, if a permission file changed, the load of its rules, at most `GITACL_RULES_FAIL_SECS` (default 15) in all, then get 503 with a generic message; it MUST never be served with the rules of X. If the load failed, `/ready` SHALL answer 503 and the log carry an alert without paths. Service SHALL resume by itself once a head whose rules load is served.
+An action whose check announced a new head X' SHALL wait for the fetch of X' and, if a permission file changed, the load of its rules, at most `GITACL_RULES_FAIL_SECS=15` in all, then get 503 with a generic message; it MUST never be served with the rules of X. If the load failed, `/ready` SHALL answer 503 and the log carry an alert without paths. Service SHALL resume by itself once a head whose rules load is served.
 
 #### Scenario: invalid permission file written directly on GitHub
 - **GIVEN** a commit with a broken `dev/.permissions` is written directly on GitHub (new head X')
@@ -93,7 +93,7 @@ A no-op command SHALL make one head check per Git request that serves repository
 #### Scenario: repeated no-op commands
 - **GIVEN** u01 has an up-to-date clone and the upstream answers in 150 ms per request
 - **WHEN** u01 runs `git ls-remote` three times and `git fetch` three times
-- **THEN** each command makes one head check and no request to josh-proxy, and the median duration is at most 0.6 s (proposed, to confirm by task 3.10)
+- **THEN** each command makes one head check and no request to josh-proxy, and the median duration is at most 0.6 s (settled; task 3.10 verifies)
 
 ### Requirement: josh-proxy reads the reference repository
 In the all-in-one image, josh-proxy's upstream SHALL be an internal Git service of the gateway that serves the reference repository for reading only (`upload-pack`), listens on the container's local interface only, and requires a secret generated at each start, held in memory only. josh-proxy MUST NOT receive the upstream token and MUST NOT reach the upstream repository.
@@ -115,7 +115,7 @@ The temporary repository that receives a push MUST NOT borrow objects from the r
 - **THEN** the push is refused for an incomplete pack, and nothing is written
 
 ### Requirement: Upstream outage
-A head check MUST end within `GITACL_HEAD_CHECK_SECS` (default 3). When it fails or times out, every action waiting for a check MUST be refused at once, without starting its own, with HTTP 503, `Retry-After: 30` and `git-acl: GitHub injoignable, réessayez dans 30 s`, without serving an older head. Exception: the read-back after a write ends in "push outcome unknown" (`controle-push`), never a refusal. Service SHALL resume at the first successful check.
+A head check MUST end within `GITACL_HEAD_CHECK_SECS=3`. When it fails or times out, every action waiting for a check MUST be refused at once, without starting its own, with HTTP 503, `Retry-After: 30` and `git-acl: GitHub injoignable, réessayez dans 30 s`, without serving an older head. Exception: the read-back after a write ends in "push outcome unknown" (`controle-push`), never a refusal. Service SHALL resume at the first successful check.
 
 #### Scenario: GitHub unreachable for two minutes
 - **WHEN** the upstream stops answering for 2 min
@@ -147,16 +147,16 @@ The gateway SHALL log one line per synchronization (heads before and after, caus
 - **THEN** the next action's check logs a synchronization line with the cause `action`, the two heads and the duration, and no path
 
 ### Requirement: Performance guaranteed within a declared envelope
-The reference repository SHALL always be on, in every image. Within the declared envelope (repository size, files, identities, clients, push rhythm, disk and memory per repository), the gateway SHALL meet its declared budgets. Values proposed, to confirm by task 3.10: no-op median at most 0.6 s at 150 ms per upstream request, 20 simultaneous no-op reads within 2 s, accepted push p95 at most 15 s excluding the wait in the queue, ready at most 3 min after start.
+The reference repository SHALL always be on, in every image. Stage 1 SHALL use one vertically scaled Railway `gateway` on the persistent Railway Volume from #119, with no Hetzner VM topology. Within the declared envelope of at most 2 GiB packed repository size, 200,000 files at the head and 100 simultaneous clients, the gateway SHALL meet these settled budgets: no-op at most 0.6 s, 20 simultaneous no-op reads within 2 s, accepted push p95 at most 15 s excluding queue wait, and ready at most 3 min after start. Measurements in task 3.10 verify the values against the envelope.
 
 #### Scenario: no-op budget inside the envelope
 - **GIVEN** a repository of 1.3 GiB and 155,000 files and an upstream answering in 150 ms per request
 - **WHEN** u01 runs `git ls-remote` ten times
-- **THEN** the median duration is at most the proposed budget of 0.6 s
+- **THEN** the median duration is at most the settled budget of 0.6 s
 
 #### Scenario: simultaneous reads inside the envelope
 - **WHEN** 20 identities run `git ls-remote` at the same time against that repository
-- **THEN** all succeed within the proposed budget of 2 s
+- **THEN** all succeed within the settled budget of 2 s
 
 ### Requirement: Resource threshold
 A repository for which the instance lacks, at start or when the repository is activated, the disk (2 × size + 2 GiB) or the memory to hold its reference repository MUST NOT be served: its requests get 503 with `git-acl: capacité de l'instance atteinte pour ce dépôt`, the log carries `ALERT capacity` with the needed and free amounts, and the other repositories keep being served.
@@ -180,7 +180,7 @@ A repository or a load outside the declared envelope while resources suffice SHA
 - **THEN** both succeed, his push prints the fixed warning line, and the log carries `ALERT envelope` with 2.5 GiB and 2 GiB
 
 #### Scenario: load above the ceiling
-- **WHEN** more Git requests are in flight than `GITACL_MAX_CONNECTIONS` (proposed default 150: the envelope's 100 clients, 8 pushes, margin), `/ready` and `/healthz` not counted
+- **WHEN** more Git requests are in flight than `GITACL_MAX_CONNECTIONS=150` (the envelope's 100 clients, 8 pushes, margin), `/ready` and `/healthz` not counted
 - **THEN** the extra ones get 503 with `Retry-After` in under 1 s instead of waiting, and the others are served
 
 ### Requirement: Workspace isolation

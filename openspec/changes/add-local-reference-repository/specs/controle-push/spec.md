@@ -1,5 +1,8 @@
 ## MODIFIED Requirements
 
+> This delta is applied to the current canonical [`controle-push`](../../../../specs/controle-push/spec.md). It retains the #89 read-back table and the #91 X15/X16 cases while changing the write path to the local reference repository and direct GitHub CAS.
+
+
 ### Requirement: Write on the checked head
 Each push is tied to one commit X of `main` (`reference-repository` capability, "One commit per operation"): every check MUST be computed at X, and the first written commit MUST have X as its only parent. Writes go to `refs/heads/main` only. The gateway MUST make a single write attempt per push, never retry it, and never rebase the author's work; a rights decision MUST NOT be reused on another commit.
 
@@ -25,6 +28,18 @@ Each push is tied to one commit X of `main` (`reference-repository` capability, 
 - **WHEN** a commit written directly on GitHub that removes this right becomes the head X2 before the write
 - **THEN** the write expected at X1 is refused, her `git push` fails with `fetch first` and nothing is written
 - **AND** her next push is checked at X2 and refused with the code `non-autorise`
+
+#### Scenario X15: revocation during an in-flight push (#89/#91)
+- **GIVEN** the checks for claire's push to `rh/` ran at X1, where she has `write`, and an administrator removes that right in a direct GitHub commit X2 before the conditional write
+- **WHEN** the gateway writes with the expected value X1
+- **THEN** GitHub refuses the write, `main` remains X2, and claire's push fails with `fetch first` without writing any of her objects
+- **AND** a subsequent push is checked at X2 and fails with `non-autorise`
+
+#### Scenario X16: branch rollback before the conditional write (#91)
+- **GIVEN** the checks for claire's push ran at X1, then an administrator moves `main` back to ancestor X0 before the gateway sends the conditioned update
+- **WHEN** the gateway writes with `--force-with-lease=refs/heads/main:<X1>`
+- **THEN** GitHub rejects the stale lease, `main` remains X0, and claire's push fails with `fetch first`, never `push outcome unknown`
+- **AND** no object from claire's push is written
 
 ### Requirement: Push result read back from the upstream repository
 After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone: succeeded if the head is the written commit or descends from it; refused with the code `amont` only if the write failed and the head provably cannot contain it (an upstream refusal is only GitHub's status line for `main`); otherwise a failed status with the line `push outcome unknown`, never a refusal.
@@ -54,6 +69,21 @@ After each write attempt, the gateway MUST read back the head of `main` upstream
 - **WHEN** the gateway reads back the head of `main` and finds alice's commit
 - **THEN** it checks, walking at most 100 commits above the base commit and within the 10 s, that bob's commit is an ancestor of that head, and bob's `git push` succeeds
 
+#### Scenario: positive read-back takes precedence over the write error (#89)
+- **GIVEN** the write call reports a failure or a stale-lease refusal after GitHub has accepted bob's commit C
+- **WHEN** the uncached read-back finds C at the head, or finds a descendant whose bounded ancestry contains C
+- **THEN** bob's push succeeds, even if his filtered view does not have C as its tip, and the gateway logs an alert plus the fixed warning without relaying upstream text
+
+#### Scenario: view of the written commit differs from the pushed commit (#89)
+- **GIVEN** the head of `main` contains bob's written commit C, but the filtered view at C is not bob's pushed tip
+- **WHEN** the gateway concludes the push from the positive read-back
+- **THEN** bob's push succeeds, the gateway logs an alert and sends the fixed warning, and no josh-proxy or GitHub text is relayed
+
+#### Scenario: josh-proxy unreachable during the write (#89)
+- **GIVEN** the direct GitHub write loses its connection without a status line for `main`
+- **WHEN** the bounded read-back cannot prove that C landed
+- **THEN** bob's push ends with `push outcome unknown`, never `amont`, and no upstream text is relayed
+
 #### Scenario: head read back older than the base commit
 - **GIVEN** the head read back is an ancestor of the base commit (stale copy of the upstream repository)
 - **WHEN** the gateway relates it to bob's commit
@@ -73,6 +103,11 @@ After each write attempt, the gateway MUST read back the head of `main` upstream
 - **GIVEN** GitHub answers 401 or 403 to the first request of the write (`GET info/refs?service=git-receive-pack`), so no pack was sent
 - **WHEN** the gateway decides the outcome
 - **THEN** bob's `git push` fails at once with the code `amont` and the fixed explanation, the token is renewed and an alert is logged, without waiting 10 s
+
+#### Scenario: service token refused by the upstream repository (#89)
+- **GIVEN** GitHub answers 401 or 403 before any pack is sent
+- **WHEN** the gateway decides the outcome
+- **THEN** the direct write is known to have sent no pack, so bob's push fails at once with `amont`, the token is renewed, an alert is logged, and no upstream text is relayed
 
 #### Scenario: accepted push whose rules cannot be loaded
 - **GIVEN** GitHub accepted carole's push C, and the rules of C fail to load
@@ -107,6 +142,11 @@ For a refusal of the upstream repository, the gateway MUST NOT relay the text of
 - **GIVEN** GitHub refuses bob's write with a text naming a branch and a path
 - **WHEN** the gateway answers bob
 - **THEN** neither the answer nor the log contain that text, only the code `amont` and the fixed explanation
+
+#### Scenario: refusal text naming a hidden folder (#89)
+- **GIVEN** GitHub refuses bob's write with text naming `rh/direction/`, which bob cannot read
+- **WHEN** the gateway answers bob
+- **THEN** no line sent to bob contains that text, the log keeps only `amont`, and no partial commit is written
 
 ### Requirement: Conditional write with an explicit expected value
 The gateway SHALL write directly to the upstream with X, the commit of the rights, as explicit expected value of `main` (`git push --force-with-lease=refs/heads/main:<X>`, no `+` nor `--force`): `main` is updated only if it is still exactly X, checked by the upstream when it applies the update, even if `main` moved after the head check. The expected value MUST NOT be the value advertised at write time nor rely only on fast-forward. Only objects not reachable from X SHALL be sent.

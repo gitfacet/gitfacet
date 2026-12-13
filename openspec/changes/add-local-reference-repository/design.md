@@ -1,12 +1,23 @@
 # Design
 
+## 0. Decisions
+
+The maintainer decisions for this change are settled. The implementation batches below remain future work unless explicitly marked as landed in [`tasks.md`](tasks.md).
+
+- [x] **Admission and queue limits.** `GITACL_MAX_CONNECTIONS=150`, `GITACL_MAX_CONCURRENT_PUSHES=8`, and `GITACL_PUSH_QUEUE_SECS=60`. The connection ceiling counts Git requests in flight, including queued pushes. `/ready` and `/healthz` remain outside it.
+- [x] **Head and readiness timeouts.** `GITACL_HEAD_CHECK_SECS=3`, `GITACL_RULES_FAIL_SECS=15`, and `GITACL_READY_CHECK_SECS=10`. A failed head check serves no stale copy.
+- [x] **Envelope.** Per repository, the guaranteed envelope is at most 2 GiB packed size, 200,000 files at the head, and 100 simultaneous clients. The existing six-pushes-per-minute GitHub recommendation remains the guarantee-threshold signal.
+- [x] **Budgets.** No-op commands complete in at most 0.6 s, 20 simultaneous reads in at most 2 s, accepted pushes have p95 at most 15 s excluding queue wait, and startup reaches ready in at most 3 min.
+- [x] **Hosting topology.** Stage 1 is one vertically scaled Railway `gateway` attached to the persistent Railway Volume from #119. The volume only holds rebuildable working state and caches, so correctness never depends on persistence. Production is 100% Railway. Hetzner VMs are not part of the topology.
+- [x] **Guarantee threshold.** A repository outside the envelope remains served when resources suffice, with the documented alert, operator status, and push warning. A resource shortage refuses only the affected repository.
+
 ## Context
 
-What the code does today (`main` at `40250f21`, server identical to `b19717a8`, the version stress-tested on December 11, 2026):
+What the code does today (`origin/main` after PR #136, commit `5ce1414d`, with CAS from `fab9f61e`):
 
 - **Head of `main`.** `App::current_head` (`server/crates/gateway/src/proxy.rs` l.607) calls `AclStore::head` (`server/crates/core/src/acl_store.rs` l.320), which calls `PolicyStore::head` of `policy-josh` (`server/modules/policy-josh/src/lib.rs` l.235): a GraphQL query `rev(at: "refs/heads/main")` to josh-proxy, on every call. `advertise` (`proxy.rs` l.668) then asks josh-proxy for the pinned advertisement (`pinned_advertisement`, l.700): two josh-proxy calls per no-op command.
 - **josh-proxy r26.08.28** (`dist/Dockerfile` l.11, launched by `dist/entrypoint.sh` l.101 with `--local`, `--remote`, `--port`, `--gc`, `--require-auth`, no `--cache-duration`): each call runs a `git fetch` then a `git ls-remote --symref HEAD` against the upstream, under a one-slot semaphore per repository (`josh-proxy/src/upstream.rs`, `fetch_upstream`; read in the josh sources for the correction plan, not re-read here).
-- **Push** (`server/crates/gateway/src/push.rs`, `run_push` l.305): head H read at l.323; rules (l.327), view filter (l.331), every upstream path by GraphQL (`all_paths_at`, l.335) and permission files (l.339) at H; author's view fetched pinned at H into a first temporary repository (l.346-370); checks (l.451); a second repository that borrows the first one's objects fetches the unfiltered tree of H from josh-proxy with `--depth=1` (l.469-486, ~1.3 GiB on the stress-tested repository); commits replayed on H (l.487); written through josh-proxy to the unfiltered address pinned on H (l.490); head read again through josh-proxy (l.501) and outcome decided from the view at the new head (l.511-534).
+- **Push** (`server/crates/gateway/src/push.rs`, `run_push`): checks and replay are still based on H, then the gateway invokes `--force-with-lease=refs/heads/main:<H>` through josh-proxy's unpinned address. PR #136 (`fab9f61e`, merged on `origin/main`) closes ordinary advance and rollback races at josh's ref advertisement, while josh-proxy `r26.08.28` does not forward that lease to its upstream write. A single-round-trip rollback window therefore remains until R3 writes directly to GitHub. Read-back follows the #89 decision table.
 - **Rules loading** (`acl_store.rs`): per-repository loading lock, waited up to `LOADING_WAIT` = 150 s (l.267), then 503 "access rules unavailable".
 
 ### Measurements (load suite of #87, small profile, image built from `main`, this study's machine)
@@ -45,7 +56,7 @@ So the tip of a view moves only when the view's content or history changes (josh
 
 ## Constraints (decisions already made by the maintainer)
 
-1. **GitHub stays the reference.** A push is confirmed to the client only after GitHub accepted it. The local copy is disposable (rebuilt from GitHub at every start, no durable state). On any difference, GitHub wins.
+1. **GitHub stays the reference.** A push is confirmed to the client only after GitHub accepted it. The local copy is rebuildable working state, reinitialized from GitHub at every start even when the Railway Volume retains files. On any difference, GitHub wins.
 2. **The intermediate object is a local repository held by the gateway.** Reads are served from it (after the head check of constraint 6); pushes are rebuilt on it.
 3. **Conditional write.** The gateway writes to GitHub asking that the previous value of `main` be the one it has in cache; on refusal it fetches only the difference, updates its copy, then applies constraint 5. Never again a download of the whole repository per push.
 4. **Keepalive during a push** (progress packets every 5 s, like `receive.keepAlive`) is a separate change (#85); this design must stay compatible.
@@ -57,15 +68,63 @@ So the tip of a view moves only when the view's content or history changes (josh
 10. **No batching** of several pushes into one GitHub write.
 11. **The reference repository is always on**, everywhere, including the hosted multi-tenant offer: performance is guaranteed within a declared envelope, which requires serving from the local copy at all times. There is no setting to turn it off.
 
-## Decision 7 against the current code (security finding)
+## PR #136 boundary and the R3 closure
 
-Question: in `run_push`, is the head used to load the rights (a) the one the commit is rebuilt on and (b) the one required from GitHub at write time?
+PR #136 (`fab9f61e`, merged on `origin/main`) changed the current write path to use `--force-with-lease=refs/heads/main:<H>` on josh-proxy's unpinned repository address. This is the landed intermediate CAS fix. It rejects both an upstream advance and a rollback before josh-proxy applies the advertised update, and it preserves the positive read-back precedence from #89: if the replayed commit is observed at the tip or as an ancestor of the observed tip, the push is accepted.
 
-- **(a) Yes.** One variable `head`, read once at `push.rs` l.323, is used for the rules (l.327), the filter (l.331), the paths (l.335), the permission files (l.339), the author's view (l.346-349), the unfiltered tree fetched for the replay (l.474-486, refspec `refs/heads/_{head}`) and the replay itself (`replay_on(&head, …)`, l.487, whose first parent is `head`, l.872).
-- **(b) Not strictly.** The write (l.490-491) is a plain `git push <josh address pinned on H> <tip>:refs/heads/main`. No expected value is sent: josh-proxy forwards the commit to GitHub with the old value that it reads itself at that moment, and the only guard is GitHub's fast-forward rule (phase0 scenario 18, `tests/phase0/scenarios/18-vue-epinglee.sh` l.54 and l.63, evidence "non-fast-forward"). Since the replayed commit has H as its only parent, the fast-forward check accepts it whenever `main` is H **or an ancestor of H**. Ordinary moves (any new commit, visible or hidden, including a rights removal pushed in the 80-130 s window of l.476 during the stress test) are refused, which is the safe outcome. But if `main` is moved back to an ancestor of H outside the gateway during that window (forced write, only possible through the emergency procedure with the branch rule lifted, `image-deployable` "Emergency procedure on the upstream repository"), the push is accepted on the basis of rights computed at H, and it puts back on `main` every commit between that ancestor and H, which the rewind had removed.
-- Also: `receive` reads a head of its own at l.132 to decide `may_write` before reading the body (l.136-137). That decision only shortens a refusal (403 without reading the body); it never leads to a write, so it does not break decision 7, but it is a second head per push, which this design removes (one X per operation).
+The remaining boundary is inside josh-proxy `r26.08.28`. Its upstream write omits `--force-with-lease`, so the lease is enforced at josh-proxy's ref advertisement and leaves a single-round-trip rollback window before the upstream update. R3 removes that boundary by replaying locally and pushing directly to GitHub with the explicit lease.
 
-Finding: **the invariant is respected for every forward move of `main`, not guaranteed for a rewind of `main` to an ancestor of H.** Severity low (requires lifting the branch rule), not fixed in this change; requirement "Conditional write with an explicit expected value" (`controle-push`) and batch R3 close it.
+## Before / After architecture
+
+The diagrams describe the exact role of josh-proxy at each stage.
+
+### Before: `origin/main` after PR #136
+
+```text
+Git client
+    │ reads and pushes
+    ▼
+Gateway
+    │ reads head, rules and views
+    │
+    ├── GraphQL and Git reads ──▶ josh-proxy r26.08.28 ──▶ GitHub
+    │                              holds the GitHub token
+    │
+    └── push: check H, then --force-with-lease=refs/heads/main:<H>
+                                  │
+                                  ▼
+                         unpinned josh-proxy ──▶ GitHub
+                         (josh's upstream write omits the lease)
+
+Residual #91 boundary: a rollback can fit between josh-proxy's
+ref advertisement and its upstream write. R3 closes this window.
+```
+
+Reads and GraphQL still cross josh-proxy and reach GitHub. Writes check H and request a lease through the unpinned josh-proxy address. The josh-proxy token is the GitHub token.
+
+### After: `add-local-reference-repository`
+
+```text
+Git client
+    │ reads and pushes
+    ▼
+Gateway
+    │ local bare reference repository
+    │ shared ls-refs head check ───────────────────────▶ GitHub
+    │ local replay and validation
+    │ direct push --force-with-lease=refs/heads/main:<X> ─▶ GitHub
+    │
+    └── internal read-only Git service ──▶ local bare reference repository
+                                             ▲
+                                             │ upload-pack only
+                                      josh-proxy r26.08.28
+
+No GitHub token reaches josh-proxy. It never touches GitHub and
+never receives a write. The direct gateway write closes #91's
+remaining rollback window.
+```
+
+After R3, josh-proxy is solely the local history-filtering engine. The gateway owns synchronization, head checks, replay, and the conditional write.
 
 ## Candidates
 
@@ -89,7 +148,7 @@ Rejected:
 - **(c)** removes josh-proxy's one-slot lock, but the gain over (b) is small (in (b) the lock is held briefly, estimated at milliseconds, and never for a no-op) and the cost is a rewrite of what josh-proxy proves today in `tests/phase0/` (pinned views, refusal of unadvertised objects, history filtering). To reconsider only if the josh-proxy lock shows up in measurements after (b).
 - **Reading josh-proxy's own mirror** (`$JOSH_LOCAL_DIR/mirror`) instead of keeping a reference: internal layout, `--gc` not coordinated with the gateway.
 - **Writing through the GitHub API** (next section).
-- **A persistent volume** to shorten startup: contrary to constraint 1 and to `image-deployable` "No durable state"; not needed by this design.
+- **Hosting decision:** Stage 1 uses the persistent Railway Volume from #119 for rebuildable working state. It may shorten startup, but losing it cannot change correctness because the reference repository and caches are rebuilt from GitHub.
 
 ## Choices
 
@@ -114,14 +173,14 @@ Rejected:
 - **Head-check timeout.** A check has its own short bound, `GITACL_HEAD_CHECK_SECS` (default 3 s: about ten times the measured 0.17-0.35 s), connection and answer included. It does not inherit `GITACL_UPSTREAM_TIMEOUT_SECS` (60 s), which stays for fetches and writes. A GitHub that accepts the connection but never answers therefore gives a 503 in about 3 s, not 60 s.
 - **GitHub unreachable** (check failed or timed out after `GITACL_HEAD_CHECK_SECS`): no retry, no old version served. Every action waiting for a check, including those that arrived while it was in flight and were waiting for the next one, is refused at once, without starting its own check; an action therefore waits at most one `GITACL_HEAD_CHECK_SECS`, not two. Each gets 503 with `Retry-After: 30` and the fixed message `git-acl: GitHub injoignable, réessayez dans 30 s`. The check of the next action tries again.
 - **Capabilities request.** The gateway speaks Git protocol v0 to clients (v2 requests are refused today, `proxy.rs` l.791-797). In v0 the `GET info/refs` *is* the advertisement of the references, i.e. repository data: it needs the check, and there is no separate capabilities request to spare. A no-op `git fetch` is already a single `GET info/refs` (git sends no pack request when it has every advertised tip), so it already costs one check. If the gateway moved to protocol v2 one day, the first `GET` would only list capabilities and could skip the check (after authentication), while `ls-refs` and `fetch` would each take one: same counts as below.
-- **Cost per command** (proposed budgets at 150 ms per upstream request, to confirm by task 3.10; M = measured, E = estimated):
+- **Cost per command** (settled budgets at 150 ms per upstream request; M = measured, E = estimated):
 
-| Command | Git requests | Head checks | Proposed budget (median) | Basis |
+| Command | Git requests | Head checks | Settled budget (median) | Basis |
 |---|---|---|---|---|
 | `git ls-remote` | 1 `GET info/refs` | 1 | ≤ 0.6 s | E: check 0.17-0.35 s (M) + local advertisement ~0.1 s |
 | `git fetch`, nothing new | 1 `GET info/refs` | 1 | ≤ 0.6 s | same |
 | `git fetch`, new commits already in the reference repository | 1 `GET` + 1 `POST git-upload-pack` (more for a long negotiation) | 2 | ≤ 1.2 s + transfer of the pack to the client | E: two checks + josh-proxy pack from local cache |
-| First action at a new head (fetch of the new commits from GitHub, rules reload if a permission file changed) | as above | 1-2 | ≤ 3 s for a push-sized difference (proposed, TM) on top of the line above; never more than `GITACL_RULES_FAIL_SECS` (15 s), then 503 | TM; 3-6 s for a rights change to take effect today (M, Dec 11) |
+| First action at a new head (fetch of the new commits from GitHub, rules reload if a permission file changed) | as above | 1-2 | ≤ 3 s for a push-sized difference (TM) on top of the line above; never more than `GITACL_RULES_FAIL_SECS` (15 s), then 503 | TM; 3-6 s for a rights change to take effect today (M, Dec 11) |
 | 20 simultaneous `git ls-remote` | 20 `GET` | 1 or 2 shared | ≤ 2 s in all | M: 20 actions → 1 check |
 
 
@@ -129,12 +188,12 @@ Rejected:
 
 - `advertise`: head X of the action (choice 2), filter at X (cached by `(X, identity)` as today), advertisement of the view at `(X, filter)`: **cached by `(repository, X, filter hash)`** (immutable: same commit, same filter, same view tip), bounded in size. A no-op `ls-remote` or `fetch` therefore makes one head check on GitHub and no josh-proxy call.
 - `upload`: makes its own head check (choice 2), then is served only if the rights at that head still allow it. Same head as the advertisement (`announced_head`), or a new head whose diff since the advertisement's head touches no permission file: served, josh-proxy builds the pack at the advertised view tip from its cache. A permission file changed: the view is recomputed at the new head; if a wanted object is no longer the view tip there, the request is refused with HTTP 503, `Retry-After: 1` and `git-acl: vue modifiée, relancez la commande`, nothing of the old view is sent, and the client's retry gets a fresh advertisement at the new head. The rights are those of the check made at the start of the request: a head change during a long sending does not interrupt it (one operation, one commit); the next request checks again. Requests for objects by identifier are covered by the same rule: the gateway accepts no wanted identifier other than the advertised view tip (`proxy.rs` l.805-840, "unadvertised object"), so no arbitrary commit can be fetched at an old head.
-- `/ready`: keeps its three existing conditions (josh-proxy answering locally with its three hardened settings; with `oidc`, the issuer's discovery and keys loaded; the upstream answering with the upstream token and containing `main`), plus the reference filled and the served head's rules loaded. It answers from memory with the result of the last head check made by an action; only if none is more recent than `GITACL_READY_CHECK_SECS` (default 10 s) does it trigger one check itself, shared with actions as above and bounded by `GITACL_HEAD_CHECK_SECS`. This is a consequence of choice 2, not an open decision: on an idle instance the probe still sees a revoked token or a missing `main` within its next call; under traffic it costs GitHub nothing.
+- `/ready`: keeps its three existing conditions (josh-proxy answering locally with its three hardened settings; with `oidc`, the issuer's discovery and keys loaded; the upstream answering with the upstream token and containing `main`), plus the reference filled and the served head's rules loaded. It answers from memory with the result of the last head check made by an action; only if no action head check is newer than 10 seconds (`GITACL_READY_CHECK_SECS=10`) does it trigger one check itself, shared with actions as above and bounded by `GITACL_HEAD_CHECK_SECS`. This is a consequence of choice 2, not an open decision: on an idle instance the probe still sees a revoked token or a missing `main` within its next call; under traffic it costs GitHub nothing.
 
 ### 4. josh-proxy's upstream: internal read-only Git service
 
 - The gateway listens on `127.0.0.1:<GITACL_REFERENCE_PORT>` (default 18001) and serves `GET /<repo>.git/info/refs?service=git-upload-pack` and `POST /<repo>.git/git-upload-pack` from the reference repository (`git upload-pack --stateless-rpc`), and nothing else (no `receive-pack`, 404 otherwise).
-- It requires a random secret generated at start (`Authorization: Basic`), held in memory, never logged. The gateway sends that secret to josh-proxy instead of the GitHub token; josh-proxy (`--require-auth`) forwards it to its upstream. josh-proxy no longer holds or sees the GitHub token.
+- It requires a random secret generated at start (`Authorization: Basic`), held in memory, never logged. The gateway configures that secret for josh-proxy instead of the GitHub token; josh-proxy (`--require-auth`) presents it only to the gateway's internal service. It is never sent to GitHub, and josh-proxy never holds or sees the GitHub token.
 - `JOSH_REMOTE=http://127.0.0.1:18001` in `dist/entrypoint.sh` (all-in-one mode). josh-proxy itself is unchanged (`r26.08.28`, same hardening).
 - To verify in batch R2: which wants josh-proxy sends for a pinned address (refs or commit IDs). GitHub serves any reachable commit; the internal service must accept the same, which concerns only josh-proxy (loopback + secret).
 
@@ -221,25 +280,25 @@ The internal service routes by `/<repo>.git`, so one `--remote` serves every jos
 
 ### 10. Performance envelope and budgets
 
-The budgets below are guaranteed only within the declared envelope; outside it the behavior is explicit (next paragraph), never a silent slowdown. Values are proposed, to confirm by task 3.10 (open decision 3). M = measured, E = estimated, TM = to measure.
+The budgets below are guaranteed only within the declared envelope; outside it the behavior is explicit (next paragraph), never a silent slowdown. Values are settled by section 0. Task 3.10 measures them against the envelope; it does not reopen the defaults. M = measured, E = estimated, TM = to measure.
 
-| Envelope (per repository, per instance) | Proposed value | Basis |
+| Envelope (per repository, per instance) | Settled value | Basis |
 |---|---|---|
 | Repository size (packed) | ≤ 2 GiB | E; Dec 11 repository 1.31 GiB (M, stress test) |
 | Files at the head | ≤ 200,000 | E; 155,000 (M, stress test) |
 | Identities / grants in permission files | ≤ 200 / ≤ 500 | E; ~150 / 430 (M, stress test) |
-| Simultaneous clients per instance | ≤ 100; ceiling `GITACL_MAX_CONNECTIONS` counted in Git requests in flight, proposed 150 (100 clients + 8 pushes + margin), `/ready` and `/healthz` outside it | E; 100 readers in the stress test plan, phase P3 (M on today's code, TM on this design) |
+| Simultaneous clients per instance | ≤ 100; ceiling `GITACL_MAX_CONNECTIONS` counted in Git requests in flight, default 150 (100 clients + 8 pushes + margin), `/ready` and `/healthz` outside it | E; 100 readers in the stress test plan, phase P3 (M on today's code, TM on this design) |
 | Pushes per repository | ≤ 6 per minute; beyond, pushes still go through the queue (8 places, 60 s), then 503 with `Retry-After`; the overrun is a guarantee-threshold case | GitHub recommendation (cited); queue E; batch 1 keeps its per-identity rate limit (6 per minute, `limits.rs` l.34) |
 | Repositories per instance | all-in-one: 1; hosted: as many as disk and memory allow | E |
 | Disk per repository | 2 × size + 2 GiB (≈ 4.6 GiB for 1.3 GiB) | E |
 | Memory per repository | ≤ 1 GiB | TM |
 
-| Budget inside the envelope | Proposed value | Basis |
+| Budget inside the envelope | Settled value | Basis |
 |---|---|---|
-| No-op command (head check + cached advertisement) | median ≤ 0.6 s at 150 ms per upstream request (#87 suite); p95 ≤ 1 s in front of GitHub | E from M head check 0.17-0.35 s |
-| 20 simultaneous no-op reads | ≤ 2 s in all at 150 ms | E from M (1 shared check) |
+| No-op command (head check + cached advertisement) | ≤ 0.6 s | E from M head check 0.17-0.35 s |
+| 20 simultaneous no-op reads | ≤ 2 s | E from M (1 shared check) |
 | 100 simultaneous clients | p95 ≤ 2 s per no-op command, no error | TM |
-| Push (accepted), excluding the wait in the queue | p95 ≤ 15 s, memory < 4 GiB (#87 P2) | TM; 1.85 s M without latency (V1) |
+| Push (accepted), excluding the wait in the queue | p95 ≤ 15 s | TM; 1.85 s M without latency (V1) |
 | Right removal made directly on GitHub | effective for the next action, or 503 within 15 s | maintainer's bound; load time TM |
 | Start (repository at the envelope limit) | ready ≤ 3 min | E: clone ~50 s (M, 33 MiB/s from the Mac) + local fill; today 48-58 s to ready during deployments, ~1 min 40 s for a restart under load (M, Dec 11, `stress-test.md`) |
 
@@ -249,28 +308,22 @@ The budgets below are guaranteed only within the declared envelope; outside it t
 2. **Guarantee threshold**: the repository or its load is outside the declared envelope (size, files, identities, clients, push rhythm) while resources suffice. It is still served, the guaranteed durations no longer apply, and the overrun is flagged: `ALERT envelope` in the log with the value and the limit (at most once per hour per cause), the state readable by the operator on a new endpoint `GET /status` (`image-deployable` "Operator status": super-admins only, anyone else gets the same 404 as an unknown address; content limited to threshold states and counters, no path, file name, identity or key; listed in "Served addresses"), and on each push the fixed line `remote: git-acl: dépôt hors de l'enveloppe déclarée : durées non garanties`.
 3. **Ceilings that protect the instance** become fast refusals: beyond `GITACL_MAX_CONNECTIONS` or beyond the push permits, 503 with `Retry-After` in under 1 s.
 
-**Connection ceiling today and in this design.** Today `GITACL_MAX_CONNECTIONS` (default 256, `limits.rs` l.31) is a `tower::limit::GlobalConcurrencyLimitLayer` around every route except `/healthz` (`lib.rs` l.53-61): a request above the ceiling **waits** for a free slot, without a time limit; nothing refuses it. `/ready` is under that ceiling, so with pushes waiting up to 60 s in the queue a probe could wait too. This design: (1) `/ready` leaves the ceiling like `/healthz`; (2) the ceiling counts Git requests in flight, waiting pushes included, with a margin above the envelope's 100 clients: proposed default 150, to confirm by task 3.10 (not 100: a client can hold a request while a push waits 60 s); (3) above it, refusal with 503 and `Retry-After` in under 1 s instead of waiting (load shedding).
+**Connection ceiling today and in this design.** Today `GITACL_MAX_CONNECTIONS` (default 256, `limits.rs` l.31) is a `tower::limit::GlobalConcurrencyLimitLayer` around every route except `/healthz` (`lib.rs` l.53-61): a request above the ceiling **waits** for a free slot, without a time limit; nothing refuses it. `/ready` is under that ceiling, so with pushes waiting up to 60 s in the queue a probe could wait too. This design: (1) `/ready` leaves the ceiling like `/healthz`; (2) the ceiling counts Git requests in flight, waiting pushes included, with a margin above the envelope's 100 clients: default 150, to confirm by task 3.10 (not 100: a client can hold a request while a push waits 60 s); (3) above it, refusal with 503 and `Retry-After` in under 1 s instead of waiting (load shedding).
 
-Open decision 4 chooses between "served with warning" (above, recommended) and "refused" at the guarantee threshold.
+Section 0 settles the guarantee threshold as served with warning when resources suffice.
 
 ## Limits that remain
 
 - **Write throughput is bounded by GitHub** (a recommendation, not a hard limit). "The recommended maximum limit is 6 pushes per minute per repository" (https://docs.github.com/en/repositories/creating-and-managing-repositories/repository-limits). Against the load profile P4 of the Dec 11 stress-test plan (maintainer's notes `stress-test.md`, not in this repository: real rhythm 0.5 push per minute, peak 5 per minute, burst of 20 in one minute), average use is far below, the peak is close, the burst is above. **Rejected by the maintainer: batching**, i.e. stacking the commits of several pushes waiting for the write lock into one GitHub push with a deferred confirmation; each push stays one GitHub write.
-- **One gateway instance** in production (Railway); a restart still cuts service for the start duration.
+- **One vertically scaled Railway gateway** in Stage 1, attached to the persistent Railway Volume from #119; a restart still cuts service for the start duration. Hetzner VMs are excluded.
 - **Disk:** two copies of the repository (reference + josh-proxy cache), about 2.6 GiB for the Dec 11 repository, instead of josh-proxy's cache plus up to two 1.3 GiB push downloads.
 - **A round trip to GitHub per action.** A no-op command can no longer be faster than one round trip (0.17-0.35 s at 150 ms on the bench); GitHub unavailable means the gateway unavailable. Head checks stay below GitHub's recommended 15 Git read operations per second per repository by sharing (choice 2). Counting a head check as one read operation remains an assumption; GitHub's 15 reads per second and 6 pushes per minute are recommendations, not hard limits.
 - **Memory or disk exhausted while serving** is not detected by the gateway: the resource threshold is only checked at start and at activation; the host's limits (restart on memory exhaustion) apply.
-- **Rights history** (`moves_at`, `chain_at`) is still computed through josh-proxy's GraphQL; it becomes local-speed but is unchanged in nature.
+- **Rights history** (`moves_at`, `chain_at`) is read from the local reference service after R1/R2; the current `origin/main` path still obtains it through josh-proxy GraphQL until those batches land.
 
-## Open decisions (for the maintainer)
+## Decisions recorded
 
-Recommended option first. Settled by the maintainer and now constraints: head check on every action and refusal when GitHub is unavailable (6), 15 s bound for a rights reload (9), no batching (10), single push attempt (8), reference repository always on (11).
-
-1. **Push queue:** (a) 8 pushes admitted per instance (processing and waiting), wait for the write lock at most 60 s [recommended]; (b) 4 and 30 s.
-2. **Side-band line with a refusal after upload:** (a) `ng refs/heads/main fetch first` plus the fixed line with code `avance-rapide` and the `pull --rebase` advice, since git prints no advice for a server refusal [recommended]; (b) `ng refs/heads/main fetch first` alone.
-3. **Envelope and budgets (choice 10):** (a) the proposed values, confirmed or adjusted after the large-profile measures of `tasks.md` 3.10 [recommended]; (b) fixed now as proposed.
-4. **Guarantee threshold (choice 10):** (a) served with warning (alert, `/status`, fixed `remote:` line on each push) [recommended]; (b) refused like the resource threshold.
-5. **Head-check timeout `GITACL_HEAD_CHECK_SECS`:** (a) 3 s [recommended]; (b) 5 s.
+The former open decisions are settled in section 0. In particular, the queue, side-band refusal line, envelope and budgets, warning behavior at the guarantee threshold, timeouts, and Railway-only topology are fixed for this change.
 
 ## To reconcile with pending pull requests
 
