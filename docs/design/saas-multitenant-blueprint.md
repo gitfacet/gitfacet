@@ -30,13 +30,13 @@
 |---|---|---|
 | D1 | **Identity comes before the tenant.** Order: path validation → identity → tenant → josh → permissions. `IdentityProvider::identify` no longer receives the tenant. | `POST /api/internal/repo-token` requires the user's Clerk identifier. A request without a valid token must learn nothing about the existence of a repository. |
 | D2 | **`TenantResolver::resolve(target, identity)` returns the tenant and the upstream access together** (`Resolution`). `UpstreamBackend` is no longer a parameter of the core: it is composed inside `tenant-single`. | In SaaS, the tenant and the token come from the same HTTP call. Two separate interfaces would force sharing a hidden cache between them. |
-| D3 | **New `JoshRuntime` interface**: "give me a josh ready for this tenant". Two implementations: `StaticJosh` (a fixed josh, OSS image and suites) and `JoshPool` (one josh per workspace, SaaS image). | The core must not know whether josh is single or multiple. |
+| D3 | **New `JoshRuntime` interface**: "give me a josh ready for this tenant". Two implementations: `StaticJosh` (an explicitly external josh) and `JoshPool` (a managed process, with one worker in the OSS image and one per workspace in the SaaS image). | The core must not know whether josh is single or multiple. |
 | D4 | **`PolicyStore` receives a repository session** (`RepoSession`: tenant + upstream access + josh) and gains `exact_renames_at` and `all_paths_at`, forgotten in `architecture-modules.md`. | Without a session, `JoshSource` cannot know which josh nor which token to use. |
 | D5 | **Two binaries, a single core.** `git-acl-gateway` (OSS) and `gitfacet-saas` (SaaS) call the same function `gitacl_gateway::serve`. The Cargo features remove the unneeded modules from each image. | No `#[cfg]` in the relay. Package B owns its own assembly file. |
 | D6 | **The SaaS has two Railway services** (`gateway` and `web`) plus Postgres. The gateway accesses neither Postgres nor the private key of the GitHub App: it requests a token from `web` over the private network. | Accepted deviation from #13 ("a single service"). The most sensitive key stays in a single service. |
 | D7 | **The public address is the GitHub name**: `https://git.gitfacet.com/<owner>/<repo>.git`. The lookup key is `workspace_repos.github_repo` (unique, lowercase). `workspaces.slug` is no longer used in the addresses. | Validated context. The comment of `0001_workspaces.sql` on the `slug` is obsolete. |
 | D8 | **Single `404` response** for "unknown repository", "repository of another organization" and "disabled repository", after authentication. | Same behavior as GitHub for a private repository. `git` displays "repository not found". |
-| D9 | **The OSS image keeps in wave 2 its single josh launched by `entrypoint.sh`**. The gateway maintains it through `GITACL_JOSH_DIR`. `JoshPool` (default `JOSH_POOL_MAX_WORKERS=1`) equips the SaaS image. Switching the OSS image to `JoshPool` is an integration step after merging packages A and B (§3.7). | Packages A and B stay independent: no shared file, no test of A depends on the code of B. |
+| D9 | **The OSS image uses `JoshPool` with one worker by default**. The gateway starts and stops that worker, and `JOSH_POOL_CACHE_DIR` replaces the shell-launched process path. An explicitly set `GITACL_JOSH_URL` keeps `StaticJosh` for composed deployments. The SaaS image uses the same pool with its configured worker limit. | The runtime lifecycle is shared while the tenant resolvers and SaaS binary remain private. |
 | D10 | **Linking a GitHub installation requires two proofs**: the user is an administrator of the Clerk organization, and they own the GitHub account (personal account) or are an administrator of the GitHub organization. | Without the second proof, a mere administrator of a repository could capture the repositories added later to the installation (§4.3.4). |
 | D11 | **The upstream refusal keeps the client code `amont`** but takes four fixed explanations depending on the cause. The exact cause goes to the log. | #23, without breaking scenarios R5, C12, X15 which look for `refusé : refs/heads/main : amont`. |
 | D12 | **The SQL migrations run at the startup of the `web` container**, under a Postgres lock, and can still be launched by hand. | No dependency on a Railway-specific feature. |
@@ -79,7 +79,7 @@ The core package cannot be called `core`: that name is the one of Rust's base li
 | `gitacl-core` | `acl` | any module, `axum`, `jsonwebtoken` |
 | each module | `gitacl-core` (and `acl` if needed) | another module, `git-acl-gateway` |
 | `git-acl-gateway` (library) | `gitacl-core`, `acl` | any module |
-| `git-acl-gateway` (binary) | the library + OSS modules | `gitacl-tenant-saas`, `gitacl-josh-pool` |
+| `git-acl-gateway` (binary) | the library + OSS modules + `gitacl-josh-pool` | `gitacl-tenant-saas` |
 | `gitfacet-saas` | library `gitacl_gateway`, `gitacl-identity-oidc`, `gitacl-policy-josh`, `gitacl-tenant-saas`, `gitacl-josh-pool` | `gitacl-tenant-single`, `gitacl-upstream-*` |
 
 Only exception to "a module does not depend on another": none. `tenant-single` receives its `UpstreamBackend` as a generic parameter.
@@ -89,22 +89,23 @@ Only exception to "a module does not depend on another": none. `tenant-single` r
 ```toml
 [features]
 default = ["tenant-single", "policy-josh", "identity-dev", "identity-oidc",
-           "upstream-github", "upstream-local-git"]
+           "upstream-github", "upstream-local-git", "josh-pool"]
 tenant-single      = ["dep:gitacl-tenant-single"]
 policy-josh        = ["dep:gitacl-policy-josh"]
 identity-dev       = ["dep:gitacl-identity-dev"]
 identity-oidc      = ["dep:gitacl-identity-oidc"]
 upstream-github    = ["dep:gitacl-upstream-github"]
 upstream-local-git = ["dep:gitacl-upstream-local-git"]
+josh-pool          = ["dep:gitacl-josh-pool"]
 
 [[bin]]
 name = "git-acl-gateway"
 path = "src/main.rs"
-required-features = ["tenant-single", "policy-josh"]
+required-features = ["tenant-single", "policy-josh", "josh-pool"]
 ```
 
 - `main.rs` carries `compile_error!` if no `identity-*` feature or no `upstream-*` feature is active.
-- Production OSS image possible without the test module: `--no-default-features --features tenant-single,policy-josh,identity-oidc,upstream-github`. `dist/Dockerfile` keeps the default features in wave 2 (the checks of `tests/ci/verify-dist-and-workflows.sh` launch the image with `IDENTITY_PROVIDER=dev`).
+- Production OSS image possible without the test module: `--no-default-features --features tenant-single,policy-josh,josh-pool,identity-oidc,upstream-github`. `dist/Dockerfile` keeps the default features in wave 2 (the checks of `tests/ci/verify-dist-and-workflows.sh` launch the image with `IDENTITY_PROVIDER=dev`).
 - Requesting at startup a module absent from the binary stops the process with `module absent de cette image : <nom>` ("module absent from this image: <name>").
 
 **Cargo features of `gitfacet-saas`** (`server/crates/saas/Cargo.toml`):
@@ -474,6 +475,7 @@ In both cases the result must pass `is_person_id`, otherwise `Refused`. The chec
 | `identity-dev`, `identity-oidc` | §2.5 | `IDENTITY_PROVIDER`, `OIDC_*`, `ORG_DOMAIN` |
 | `policy-josh` | `JoshPolicy` (former `JoshSource`): head through josh's GraphQL API, rules through `git fetch` of the permissions view | none (everything comes from `RepoSession`) |
 | `StaticJosh` (in `gateway`) | a fixed josh | `GITACL_JOSH_URL` (default `http://127.0.0.1:8000`), `GITACL_JOSH_DIR` |
+| `JoshPool` | managed josh process, one worker by default | `JOSH_POOL_*`, `JOSH_PROXY_BIN`, `JOSH_REMOTE` |
 
 New variable `UPSTREAM_BACKEND`: `github` (default) or `local-git`. The suites (`tests/e2e/core/lib.sh`, `run-oidc-e2e.sh`) switch to `local-git`. The current startup error messages are kept word for word, in particular `GITACL_REPO (ou GITHUB_REPO) est obligatoire` ("GITACL_REPO (or GITHUB_REPO) is mandatory"), which `tests/ci/verify-dist-and-workflows.sh` looks for.
 
@@ -780,7 +782,10 @@ Two workspaces cannot share a repository: `workspace_repos.github_repo` is uniqu
 
 ### 3.7 Integration step after merging packages A and B
 
-Outside the packages, to be done by the orchestrator once A and B are merged: wire `JoshPool` (a single process) into `git-acl-gateway` when `GITACL_JOSH_URL` is absent, and remove the launch of josh from `entrypoint.sh`. Files touched: `server/crates/gateway/Cargo.toml`, `server/crates/gateway/src/main.rs`, `dist/entrypoint.sh`, `dist/Dockerfile`. Criterion: `tests/ci/verify-dist-and-workflows.sh` and `tests/e2e/run-endurance.sh` green.
+Completed in the Option A amendment recorded by [ADR-014](../adr/ADR-014-josh-pool-oss.md). When
+`GITACL_JOSH_URL` is absent, `git-acl-gateway` uses `JoshPool` with one worker by default and the
+entrypoint replaces itself with the gateway. An explicit URL preserves `StaticJosh` for composed
+mode. The public export includes the generic pool while excluding the SaaS resolver and binary.
 
 ---
 

@@ -31,18 +31,18 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS build
 COPY --from=plan /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked -p git-acl-gateway --no-default-features \
-    --features "tenant-single,policy-josh,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
+    --features "tenant-single,policy-josh,josh-pool,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
     --recipe-path recipe.json
 COPY server/ ./
 # The public image deliberately omits the gateway's private `telemetry` feature.
 RUN cargo build --release --locked -p git-acl-gateway --no-default-features \
-    --features "tenant-single,policy-josh,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
+    --features "tenant-single,policy-josh,josh-pool,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
  && install -D -m 0755 target/release/git-acl-gateway /out/git-acl-gateway \
  && rm -rf /src/target
 
 # --- Runtime: official josh-proxy image (Alpine 3.22, git 2.50 in /opt/git-install/bin,
-# already in PATH; non-root user git, UID/GID 2001). We do not use its s6 supervisor
-# (/init, started as root): entrypoint.sh starts josh-proxy directly as git. ---
+# already in PATH; non-root user git, UID/GID 2001). The gateway starts josh-proxy through
+# JoshPool, so the image's s6 supervisor is not used. ---
 FROM joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
 
 COPY --from=build --chmod=0755 /out/git-acl-gateway /usr/local/bin/git-acl-gateway
@@ -62,6 +62,10 @@ WORKDIR /home/git
 # RUST_LOG applies to both the gateway and josh-proxy (which defaults to TRACE otherwise).
 ENV HOME=/home/git \
     GITACL_STATE_DIR=/tmp/git-acl \
+    JOSH_POOL_CACHE_DIR=/tmp/josh-data \
+    JOSH_POOL_MAX_WORKERS=1 \
+    JOSH_PROXY_BIN=/usr/bin/josh-proxy \
+    JOSH_REMOTE=https://github.com \
     RUST_LOG=info \
     NO_COLOR=1
 EXPOSE 8080

@@ -11,12 +11,58 @@ compile_error!("at least one upstream module is required: upstream-github or ups
 
 use anyhow::{bail, Result};
 use gitacl_core::{
-    AclStore, IdentityProvider, MaintenanceConfig, PackMaintenance, ProtectedResourceMetadata,
-    TenantContext, UpstreamAccess, UpstreamBackend, Verdict,
+    AclStore, IdentityProvider, JoshError, JoshLease, JoshOp, JoshRuntime, MaintenanceConfig,
+    PackMaintenance, ProtectedResourceMetadata, TenantContext, UpstreamAccess, UpstreamBackend,
+    Verdict,
 };
 use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh, Telemetry};
 use gitacl_policy_josh::JoshPolicy;
 use gitacl_tenant_single::SingleTenantResolver;
+
+#[cfg(feature = "josh-pool")]
+use gitacl_josh_pool::JoshPool;
+
+/// The OSS image uses one managed josh process by default. An explicitly configured URL keeps
+/// the composed mode used by local development and the E2E harnesses.
+enum AnyJosh {
+    #[cfg(feature = "josh-pool")]
+    Pool(JoshPool),
+    Static(StaticJosh),
+}
+
+impl JoshRuntime for AnyJosh {
+    fn name(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "josh-pool")]
+            AnyJosh::Pool(pool) => pool.name(),
+            AnyJosh::Static(josh) => josh.name(),
+        }
+    }
+
+    async fn lease(&self, tenant: &TenantContext, op: JoshOp) -> Result<JoshLease, JoshError> {
+        match self {
+            #[cfg(feature = "josh-pool")]
+            AnyJosh::Pool(pool) => pool.lease(tenant, op).await,
+            AnyJosh::Static(josh) => josh.lease(tenant, op).await,
+        }
+    }
+
+    async fn is_ready(&self) -> bool {
+        match self {
+            #[cfg(feature = "josh-pool")]
+            AnyJosh::Pool(pool) => pool.is_ready().await,
+            AnyJosh::Static(josh) => josh.is_ready().await,
+        }
+    }
+
+    async fn shutdown(&self) {
+        match self {
+            #[cfg(feature = "josh-pool")]
+            AnyJosh::Pool(pool) => pool.shutdown().await,
+            AnyJosh::Static(josh) => josh.shutdown().await,
+        }
+    }
+}
 
 /// Identity selected by `IDENTITY_PROVIDER` (`oidc` by default, `dev` for test suites).
 enum AnyIdentity {
@@ -96,6 +142,51 @@ impl UpstreamBackend for AnyUpstream {
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
+
+/// Reap helper processes when the gateway is the container's PID 1.
+///
+/// Docker exec commands are children of PID 1. Without an init supervisor, their exited
+/// processes remain zombies and eventually consume the container's pids limit. The managed
+/// josh-proxy is intentionally left to JoshPool's `Child::wait` watcher, so this reaper only
+/// waits for other direct children.
+#[cfg(target_os = "linux")]
+fn spawn_pid1_child_reaper() {
+    if std::process::id() != 1 {
+        return;
+    }
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+        loop {
+            interval.tick().await;
+            let Ok(children) = std::fs::read_to_string("/proc/self/task/1/children") else {
+                continue;
+            };
+            for child in children
+                .split_ascii_whitespace()
+                .filter_map(|pid| pid.parse::<libc::pid_t>().ok())
+            {
+                let cmdline = std::fs::read(format!("/proc/{child}/cmdline")).unwrap_or_default();
+                let stat =
+                    std::fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
+                if cmdline
+                    .split(|byte| *byte == 0)
+                    .any(|arg| arg.ends_with(b"josh-proxy"))
+                    || stat.contains(" (josh-proxy) ")
+                {
+                    continue;
+                }
+                let mut status = 0;
+                // SAFETY: `child` came from this process's child list and `status` is valid.
+                unsafe {
+                    libc::waitpid(child, &mut status, libc::WNOHANG);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_pid1_child_reaper() {}
 
 #[allow(dead_code)] // unused when all modules are compiled in
 fn absent(module: &str) -> anyhow::Error {
@@ -177,6 +268,7 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    spawn_pid1_child_reaper();
 
     // Check order: served repository first (error message asserted by image tests).
     let mut cfg = GatewayConfig::from_env()?;
@@ -186,12 +278,29 @@ async fn main() -> Result<()> {
 
     let http = http_client(&cfg)?;
     let maintenance = PackMaintenance::new(MaintenanceConfig::from_env()?);
-    let josh = StaticJosh::from_env(maintenance)?;
+    let josh = if var("GITACL_JOSH_URL").is_some() {
+        tracing::info!("using externally managed josh-proxy (GITACL_JOSH_URL is set)");
+        AnyJosh::Static(StaticJosh::from_env(maintenance)?)
+    } else {
+        #[cfg(feature = "josh-pool")]
+        {
+            let pool = JoshPool::from_env(maintenance)?;
+            tracing::info!(
+                max_workers = pool.config().max_workers,
+                "using managed josh-proxy pool"
+            );
+            AnyJosh::Pool(pool)
+        }
+        #[cfg(not(feature = "josh-pool"))]
+        {
+            return Err(absent("josh-pool"));
+        }
+    };
     let policy = AclStore::with_source(JoshPolicy::new(cfg.state_dir.clone(), http.clone()));
     tracing::info!(
         repo = %tenants.tenant().repo,
         branch = %tenants.tenant().branch,
-        josh = %josh.base_url(),
+        josh = josh.name(),
         upstream = tenants.upstream().kind(),
         "modules wired"
     );

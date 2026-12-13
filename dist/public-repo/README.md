@@ -27,19 +27,20 @@ site, infra, or internal docs does not open one.
 
 **Exported** (allowlist, Git-tracked files only):
 
-- `server/crates/{acl,core,gateway}` and the six OSS modules: `identity-dev`,
+- `server/crates/{acl,core,gateway}` and the seven OSS modules: `identity-dev`,
   `identity-oidc`, `tenant-single`, `upstream-github`, `upstream-local-git`, `policy-josh`;
+  `josh-pool`;
 - `cli/` and the two helper scripts needed by its tests;
 - packaging: `Dockerfile`, `entrypoint.sh`, `docker-compose.yml`, `railway.toml`,
   `git-acl.example.env`, `versions.env`, `.dockerignore`;
 - `LICENSE` (MIT), `README.md`, `SECURITY.md`, `deny.toml`, `.trivyignore`,
   `PUBLIC_MANIFEST.json`.
 
-**Never exported**: `server/modules/tenant-saas`, `server/modules/josh-pool`,
+**Never exported**: `server/modules/tenant-saas`,
 `server/crates/saas`, `dist/Dockerfile.saas`, `dist/saas`, `web/`, `infra/`, `docs/security/`,
 `docs/design/`, `openspec/`, `dist/release/`.
 
-`server/Cargo.toml` and `server/Cargo.lock` are rewritten to drop the three private packages.
+`server/Cargo.toml` and `server/Cargo.lock` are rewritten to drop the two private packages.
 `tests/ci/verify-public-export.sh` rejects the export if any private path, package name,
 symbol, secret name, or token remains.
 

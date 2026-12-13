@@ -607,6 +607,7 @@ dependencies = [
  "gitacl-core",
  "gitacl-identity-dev",
  "gitacl-identity-oidc",
+ "gitacl-josh-pool",
  "gitacl-policy-josh",
  "gitacl-tenant-single",
  "gitacl-upstream-github",

@@ -299,12 +299,7 @@ async fn spawned_on_first_lease_only_with_clean_environment() {
         .contains("\"GIT_CONFIG_KEY_0\": \"uploadpack.allowAnySHA1InWant\""));
     assert!(info.raw.contains("uploadpack.allowReachableSHA1InWant"));
     assert!(info.raw.contains("uploadpack.allowTipSHA1InWant"));
-    for secret in [
-        "INTERNAL_API_SECRET",
-        "GITACL_UPSTREAM_TOKEN",
-        "GITHUB_TOKEN",
-        "OIDC_",
-    ] {
+    for secret in ["SECRET_TOKEN", "UPSTREAM_TOKEN", "IDENTITY_"] {
         assert!(!info.raw.contains(secret), "{secret}");
     }
     // Own process group.

@@ -1,8 +1,7 @@
 # Deploying git-acl on Railway
 
 The demo runs the image of the standalone distributable folder `dist/release/` in all-in-one
-mode: a single container holds hardened josh-proxy (listening locally on port 18000) and the
-gateway, listening on Railway's `PORT`. The image is published only to the private registry image
+mode: a single container runs the gateway and its one-worker `JoshPool`. The image is published only to the private registry image
 `ghcr.io/gitfacet/gitfacet-gateway-oss`; no public image is published.
 
 3-stage CI/CD pipeline:
@@ -48,14 +47,15 @@ To run `dist/release/` on your own Railway service instead, `dist/release/railwa
 | `JOSH_REMOTE` | no | josh-proxy upstream, default `https://github.com`. |
 
 Fine-tuning (rarely needed): `GITACL_BRANCH` (rules branch, default `main`),
-`JOSH_INTERNAL_PORT` (local josh port, default 18000, must differ from `PORT`),
+`JOSH_POOL_CACHE_DIR` (managed josh cache, default `/tmp/josh-data`),
+`JOSH_POOL_MAX_WORKERS` (managed worker count, default `1`),
 `RUST_LOG` (log level, default `info`), limits `GITACL_MAX_PUSH_BYTES`,
 `GITACL_MAX_CONCURRENT_PUSHES`, `GITACL_PUSHES_PER_MINUTE`, `GITACL_GIT_TIMEOUT_SECS`,
 `GITACL_DRAIN_SECS`, `GITACL_PUSH_KEEPALIVE_SECS` (keepalive during a long push, default 5 s). Full list in `server/README.md`.
 
 Stopping and redeploying: on SIGTERM the gateway stops accepting connections, lets the requests
-in flight finish for at most `GITACL_DRAIN_SECS` (default 30 s), exits, and only then is
-josh-proxy stopped. Railway's delay before a forced stop (`drainingSeconds` in `railway.toml`,
+in flight finish for at most `GITACL_DRAIN_SECS` (default 30 s), then stops the managed josh
+workers before exiting. Railway's delay before a forced stop (`drainingSeconds` in `railway.toml`,
 "Draining seconds" in the service settings) must be at least `GITACL_DRAIN_SECS` plus a few
 seconds: the template sets 40. With Docker, use `docker stop -t 40` or `stop_grace_period: 40s`.
 
@@ -67,7 +67,7 @@ by user `git` (UID 2001).
 
 - Numeric `git` user (UID 2001), no setuid binaries, Alpine packages upgraded at build time;
   `/healthz` and `/ready` respond without authentication and with no-store caching.
-- josh-proxy is only contacted over `127.0.0.1`; only the gateway port is exposed.
+- managed josh-proxy workers are only contacted over `127.0.0.1`; only the gateway port is exposed.
 - With `docker compose` (`dist/docker-compose.yml`): read-only root filesystem, noexec in-memory
   `/tmp`, all Linux capabilities dropped, `no-new-privileges`, process and memory limits. For a
   large repository, mount a named volume on `/tmp/josh-data`.

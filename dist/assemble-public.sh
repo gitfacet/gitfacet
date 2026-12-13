@@ -37,6 +37,7 @@ modules/tenant-single
 modules/upstream-github
 modules/upstream-local-git
 modules/policy-josh
+modules/josh-pool
 "
 # Files outside cli/ required by `cargo test` in the CLI (mock identity provider, fake
 # browser), kept at the same relative path.
@@ -547,7 +548,7 @@ for member in $OSS_SERVER_MEMBERS; do
 done
 for forbidden in \
   .github web infra docs openspec site dist \
-  server/crates/saas server/modules/tenant-saas server/modules/josh-pool \
+  server/crates/saas server/modules/tenant-saas \
   server/target cli/target
 do
   if [ -e "$stage/$forbidden" ]; then
