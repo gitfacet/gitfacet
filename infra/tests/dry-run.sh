@@ -30,13 +30,16 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   parallel_failed=0
   parallel_pids=()
   parallel_names=(A B C)
-  parallel_cache="$parallel_root/plugin-cache"
+  parallel_cache=${TF_PLUGIN_CACHE_DIR:-$parallel_root/plugin-cache}
   mkdir -p "$parallel_cache"
-  if command -v "${TOFU:-tofu}" >/dev/null 2>&1; then
-    # Warm every provider used by the roots once. Workers share this read-mostly cache only after
-    # this serial init completes, avoiding OpenTofu's non-atomic concurrent cache writes.
-    TF_PLUGIN_CACHE_DIR="$parallel_cache" TF_DATA_DIR="$parallel_root/warm-data" \
-      "${TOFU:-tofu}" -chdir="$root/infra/envs/oss-demo" init -backend=false -input=false -lockfile=readonly -no-color >/dev/null
+  if [[ ${DRY_RUN_CACHE_WARMED:-0} != 1 || -z ${TF_PLUGIN_CACHE_DIR:-} ]] && command -v "${TOFU:-tofu}" >/dev/null 2>&1; then
+    # Warm every provider used by the dry-run roots once serially before spawning workers,
+    # avoiding OpenTofu's non-atomic concurrent writes into the shared plugin cache.
+    for parallel_warm_root in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/envs/stress \
+      infra/tests/dns-fixture infra/tests/railway-fixture; do
+      TF_PLUGIN_CACHE_DIR="$parallel_cache" TF_DATA_DIR="$parallel_root/warm-${parallel_warm_root//\//-}" \
+        "${TOFU:-tofu}" -chdir="$root/$parallel_warm_root" init -backend=false -input=false -lockfile=readonly -no-color >/dev/null
+    done
   fi
   # shellcheck disable=SC2329 # invoked by EXIT trap
   cleanup_parallel() {
@@ -301,37 +304,54 @@ adopt() { # <requested mode>: TF_VAR_* as infra-ci.yml sets them
   exports=$(REQUESTED_APEX_MODE=$1 position --export) || return 1
   eval "$exports"
 }
-plan_cached_mode=''
-invalidate_plan_cache() { plan_cached_mode=''; rm -f "$ab/check.bin" "$work/guard-plan.json"; }
-plan_json() { # <requested mode> -> plan JSON on stdout (empty if the plan fails)
+plan_cache_key() {
   local mode=$1
-  if [[ $plan_cached_mode == "$mode" && -s $ab/check.bin ]]; then
-    "$tofu_bin" -chdir="$ab" show -json check.bin
+  printf '%s|%s|%s|%s|%s\n' \
+    "$mode" \
+    "${TF_VAR_apex_domain:-}" \
+    "$(writes_since 0 | wc -l | tr -d ' ')" \
+    "$(cksum "$prod_state" 2>/dev/null || echo none)" \
+    "$(cksum "$ab/terraform.tfstate" 2>/dev/null || echo none)"
+}
+invalidate_plan_cache() { rm -f "$ab/check.bin" "$ab/check.json" "$ab/check.key" "$work/guard-plan.json"; }
+plan_json() { # <requested mode> -> plan JSON on stdout (empty if the plan fails)
+  local mode=$1 key
+  key=$(plan_cache_key "$mode")
+  if [[ -f $ab/check.key && -s $ab/check.bin && -s $ab/check.json && $(cat "$ab/check.key") == "$key" ]]; then
+    cat "$ab/check.json"
     return
   fi
-  adopt "$mode" && abt plan -out=check.bin && plan_cached_mode=$mode && \
-    "$tofu_bin" -chdir="$ab" show -json check.bin
+  rm -f "$ab/check.bin" "$ab/check.json" "$ab/check.key"
+  adopt "$mode" && abt plan -out=check.bin && \
+    "$tofu_bin" -chdir="$ab" show -json check.bin >"$ab/check.json" && \
+    printf '%s\n' "$key" >"$ab/check.key" && \
+    cat "$ab/check.json"
 }
 plan_counts() { # <requested mode> -> "add change destroy"
   plan_json "$1" | jq -r '[.resource_changes[].change.actions]
     | "\(map(select(index("create"))) | length) \(map(select(. == ["update"])) | length) \(map(select(index("delete") or index("forget"))) | length)"'
 }
 apply_mode() { # <requested mode>: apply the already guarded plan when one is available
-  local mode=$1
-  if [[ $plan_cached_mode == "$mode" && -s $ab/check.bin ]]; then
-    abt apply -auto-approve check.bin
+  local mode=$1 key rc=0
+  key=$(plan_cache_key "$mode")
+  if [[ -f $ab/check.key && -s $ab/check.bin && $(cat "$ab/check.key") == "$key" ]]; then
+    "$tofu_bin" -chdir="$ab" apply -auto-approve -no-color check.bin >>"$work/tofu.log" 2>&1 || rc=$?
   else
-    adopt "$mode" && abt apply -auto-approve
+    { adopt "$mode" && abt apply -auto-approve; } || rc=$?
   fi
   invalidate_plan_cache
+  return "$rc"
 } # <requested mode>
 guard() { bash "$root/infra/scripts/apex-plan-guard.sh" "$1" >>"$work/tofu.log" 2>&1; }
 guard_accepts() { # <requested mode>: the real plan passes infra/scripts/apex-plan-guard.sh
   plan_json "$1" >"$work/guard-plan.json" && guard "$work/guard-plan.json"
 }
 guard_refuses_plan() { # <requested mode>: the real plan succeeds and the guard refuses it
+  local rc=0
   invalidate_plan_cache
-  plan_json "$1" >"$work/guard-plan.json" && test -s "$work/guard-plan.json" && ! guard "$work/guard-plan.json"
+  { plan_json "$1" >"$work/guard-plan.json" && test -s "$work/guard-plan.json" && ! guard "$work/guard-plan.json"; } || rc=$?
+  invalidate_plan_cache
+  return "$rc"
 }
 writes_since() { # <n>: Cloudflare writes after line <n>, as "METHOD path-tail type content proxied value"
   since "$1" | jq -r 'select(.service == "cloudflare" and .method != "GET" and ((.query // "") | tostring | contains("dry_run") | not))
