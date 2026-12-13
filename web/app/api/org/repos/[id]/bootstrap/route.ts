@@ -1,6 +1,8 @@
-import { compareAndSwapBranch, createMultiFileCommit, GitHubWriteError, seedEmptyRepoFiles, tryHeadSha, tryRawText, type RepoSource } from "@/lib/github";
+import { compareAndSwapBranch, createMultiFileCommit, GitHubWriteError, loadAclFilesAt, seedEmptyRepoFiles, tryHeadSha, tryRawText, type RepoSource } from "@/lib/github";
+import { InstallationTokenError } from "@/lib/github-app";
 import { IDENTITIES_PATH, USERS_PATH } from "@/lib/identities";
 import { BootstrapError, buildBootstrapInspection, executeRepoBootstrap, validateDirectoryUsername, type BootstrapExecutionInspection } from "@/lib/onboarding-bootstrap";
+import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
 import { currentIdentity, currentSession, isOrgAdmin } from "@/lib/server/clerk";
 import { appOrigin } from "@/lib/server/http";
 import { githubApiUrl, githubWebUrl, gatewayUrl } from "@/lib/server/env";
@@ -21,7 +23,7 @@ async function context(id: string, write: boolean): Promise<BootstrapContext | n
   if (!session?.orgId || !(await isOrgAdmin(session.userId, session.orgId))) return null;
   const identity = await currentIdentity();
   const repo = await findOrgRepoById(session.orgId, id);
-  if (!identity || !repo) return null;
+  if (!identity || !repo || !repo.enabled) return null;
   const token = write ? (await tokens().repoToken(repo)).token : await tokens().readToken(repo);
   const [owner, name] = repo.githubRepo.split("/");
   return { session, identity, repo, src: { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token } };
@@ -32,7 +34,8 @@ async function inspect(ctx: BootstrapContext, username?: string): Promise<Bootst
   if (!issuerUrl) throw new BootstrapError("issuer_missing", "OIDC issuer is not configured.");
   const sha = await tryHeadSha(ctx.src);
   const [identitiesText, usersText] = sha ? await Promise.all([tryRawText(ctx.src, sha, IDENTITIES_PATH), tryRawText(ctx.src, sha, USERS_PATH)]) : [null, null];
-  const permissionsText = sha && identitiesText === null && usersText === null ? await tryRawText(ctx.src, sha, ".permissions") : null;
+  const needsAclScan = !!sha && identitiesText === null && usersText === null;
+  const existingAcl = needsAclScan ? await loadAclFilesAt(ctx.src, sha) : null;
   const workspace = await store.getWorkspaceByOrg(ctx.session.orgId!);
   const gatewayCloneUrl = workspace ? `${gatewayUrl()}/${replicaName(workspace.slug, ctx.repo.githubRepo)}.git` : `${gatewayUrl()}/${ctx.repo.githubRepo}.git`;
   return buildBootstrapInspection({
@@ -43,7 +46,8 @@ async function inspect(ctx: BootstrapContext, username?: string): Promise<Bootst
     sha,
     identitiesText,
     usersText,
-    hasRootPermissions: sha && identitiesText === null && usersText === null ? permissionsText !== null : null,
+    hasRootPermissions: existingAcl ? existingAcl.permFiles.some((f) => f.path === ".permissions") : (!sha ? false : null),
+    existingAcl,
     identity: { sub: ctx.identity.sub, emails: ctx.identity.emails },
     issuerUrl,
     username,
@@ -68,6 +72,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       proposedFiles: i.proposedFiles,
       commitMessage: i.commitMessage,
       agentPrompt: i.agentPrompt,
+      ...(i.error ? { error: i.error } : {}),
     });
   } catch (err) {
     if (err instanceof BootstrapError) {
@@ -92,12 +97,15 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       createMultiFileCommit: (parent, files, message, author) => createMultiFileCommit(c.src, parent, files, message, author),
       seedEmptyRepoFiles: (files, message, author) => seedEmptyRepoFiles(c.src, files, message, author),
       compareAndSwapBranch: (before, after) => compareAndSwapBranch(c.src, before, after),
-      setRepoEnabled: () => store.setRepoEnabled(c.repo.id, true),
       statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
     }, { username: body.username as string | undefined, identity: { sub: c.identity.sub, emails: c.identity.emails }, issuerUrl: issuer(), authorEmail: c.identity.emails[0] });
     if (!result.ok) return fail(result.status, result.error, result.message);
     return json({ ok: true, commitSha: result.commitSha, commitUrl: `${githubWebUrl()}/${c.repo.githubRepo}/commit/${result.commitSha}`, files: result.files, memberName: result.memberName });
   } catch (err) {
+    if (err instanceof InstallationTokenError) {
+      const f: PushFailure = err.failure !== "unavailable" ? "no_write" : "unavailable";
+      return fail(f === "no_write" ? 403 : 503, f, PUSH_FAILURE_TEXT[f]);
+    }
     console.error("bootstrap POST:", (err as Error).message);
     return fail(503, "unavailable");
   }

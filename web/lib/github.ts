@@ -101,6 +101,24 @@ export async function loadRepo(s: RepoSource): Promise<{ sha: string; model: Rep
   return { sha, model };
 }
 
+/** Reads all `.permissions` and `.org/groups/*.ya?ml` files at a specific commit `sha`. */
+export async function loadAclFilesAt(
+  s: RepoSource,
+  sha: string,
+): Promise<{ permFiles: { path: string; text: string }[]; groupFiles: { path: string; text: string }[] }> {
+  const files = (await tree(s, sha)).filter((e) => e.type === "file").map((e) => e.path);
+  const permPaths = files.filter((p) => p === ".permissions" || p.endsWith("/.permissions"));
+  const groupPaths = files.filter((p) => /^\.org\/groups\/[^/]+\.ya?ml$/.test(p));
+  const [permTexts, groupTexts] = await Promise.all([
+    Promise.all(permPaths.map((p) => rawText(s, sha, p))),
+    Promise.all(groupPaths.map((p) => rawText(s, sha, p))),
+  ]);
+  return {
+    permFiles: permPaths.map((path, i) => ({ path, text: permTexts[i] })),
+    groupFiles: groupPaths.map((path, i) => ({ path, text: groupTexts[i] })),
+  };
+}
+
 /** GitHub refused or failed a write; `status` is 0 when GitHub couldn't be reached. */
 export class GitHubWriteError extends Error {
   status: number;
