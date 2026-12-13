@@ -311,10 +311,12 @@ keys=$(find "$EXPORT_DIR" \( -name '*.key' -o -name '*.p12' -o -name '*.pfx' -o 
 # Forbidden content patterns (extended regular expressions). Tokens are matched by their actual
 # shape (prefix + length), not prefix alone.
 scan_forbidden() {
-  local label="$1" pattern="$2" hits files count
+  local label="$1" pattern="$2" hits files count rc
   scan_sequence=$((scan_sequence + 1))
   hits="$WORK/forbidden-$scan_sequence"
-  grep -rnE -- "$pattern" "$EXPORT_DIR" >"$hits" 2>/dev/null || true
+  rc=0
+  grep -rnE -- "$pattern" "$EXPORT_DIR" >"$hits" 2>/dev/null || rc=$?
+  [ "$rc" -le 1 ] || fail "forbidden content scan did not run ($label)"
   if [ -s "$hits" ]; then
     count=$(wc -l <"$hits" | tr -d ' ')
     files=$(cut -d: -f1 "$hits" | sort -u | sed "s#^$EXPORT_DIR/##" | paste -sd, -)
