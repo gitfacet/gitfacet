@@ -1806,6 +1806,20 @@ state_list_err_failed_closed() {
 }
 check "state list backend error fails closed: non-zero exit, no GraphQL, no Phase 1 apply" \
   state_list_err_failed_closed
+bad_fixture=$(jq 'del(.environments.edges[0].node.volumeInstances)' <<<"$fixture")
+prepare_fixture 'railway_project.saas' p-bootstrap "$bad_fixture"
+rc=0
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
+  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web >/dev/null 2>"$work/prepare-bad-api.out" || rc=$?
+bad_api_answer_failed_closed() {
+  [[ $rc != 0 ]] &&
+    grep -Fq "unexpected Railway ProjectOrphans response shape" "$work/prepare-bad-api.out" &&
+    jq -e '[.volumes.edges[].node.id] | index("v-josh") != null' "$work/mock/railway_orphans.json" >/dev/null &&
+    jq -e '[.services.edges[].node.id] | index("s-web") != null' "$work/mock/railway_orphans.json" >/dev/null &&
+    [[ ! -s $FAKE_APPLY_LOG ]]
+}
+check "unexpected ProjectOrphans shape fails closed: zero deletions, no Phase 1 apply" \
+  bad_api_answer_failed_closed
 rollback_state_guard_behavior() {
   local prev_bin=$work/prev-bin prev_out=$work/prev.out
   mkdir -p "$prev_bin"

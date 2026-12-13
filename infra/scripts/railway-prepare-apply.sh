@@ -47,24 +47,36 @@ if [[ -n $project_id ]]; then
   project_vars=$(jq -cn --arg projectId "$project_id" '{projectId: $projectId}')
   project_data=$(railway_gql "$orphans_query" "$project_vars")
 
-  volume_attached() {
-    local id=$1 data=$2
-    jq -e --arg id "$id" '[.project.environments.edges[]?.node.volumeInstances.edges[]?.node | select(.volumeId == $id and (.serviceId // "") != "")] | length > 0' <<<"$data" >/dev/null
+  validate_project_data() {
+    jq -e '
+      (.project | type == "object")
+      and (.project.services.edges | type == "array")
+      and (.project.volumes.edges | type == "array")
+      and (.project.environments.edges | type == "array" and length > 0)
+      and (all(.project.environments.edges[];
+        (.node.serviceInstances.edges | type == "array")
+        and (.node.volumeInstances.edges | type == "array")))
+    ' <<<"$1" >/dev/null 2>&1
   }
-  service_has_instance() {
-    local id=$1 data=$2
-    jq -e --arg id "$id" '[.project.environments.edges[]?.node.serviceInstances.edges[]?.node | select(.serviceId == $id)] | length > 0' <<<"$data" >/dev/null
-  }
+  if ! validate_project_data "$project_data"; then
+    echo "railway-prepare-apply: unexpected Railway ProjectOrphans response shape; refusing to delete resources" >&2
+    exit 1
+  fi
+
   poll_removed() {
     local kind=$1 id=$2 attempt=1 latest found
     local attempts=${RAILWAY_ORPHAN_POLL_ATTEMPTS:-10}
     local interval=${RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS:-2}
     while ((attempt <= attempts)); do
       latest=$(railway_gql "$orphans_query" "$project_vars") || return 1
+      if ! validate_project_data "$latest"; then
+        echo "railway-prepare-apply: unexpected Railway ProjectOrphans poll response shape" >&2
+        return 1
+      fi
       if [[ $kind == volume ]]; then
-        found=$(jq -r --arg id "$id" '[.project.volumes.edges[]?.node | select(.id == $id)] | length' <<<"$latest")
+        found=$(jq -r --arg id "$id" '[.project.volumes.edges[].node | select(.id == $id)] | length' <<<"$latest")
       else
-        found=$(jq -r --arg id "$id" '[.project.services.edges[]?.node | select(.id == $id)] | length' <<<"$latest")
+        found=$(jq -r --arg id "$id" '[.project.services.edges[].node | select(.id == $id)] | length' <<<"$latest")
       fi
       [[ $found == 0 ]] && return 0
       ((attempt == attempts)) || sleep "$interval"
@@ -78,13 +90,14 @@ if [[ -n $project_id ]]; then
     while IFS=$'\t' read -r volume_id volume_name; do
       [[ -n $volume_id ]] || continue
       [[ $volume_name == josh-cache ]] || continue
-      if ! volume_attached "$volume_id" "$project_data"; then
+      attached_count=$(jq -r --arg id "$volume_id" '[.project.environments.edges[].node.volumeInstances.edges[].node | select(.volumeId == $id and (.serviceId // "") != "")] | length' <<<"$project_data")
+      if [[ $attached_count == 0 ]]; then
         # shellcheck disable=SC2016 # GraphQL variables are supplied in the JSON argument
         railway_gql 'mutation VolumeDelete($volumeId: String!) { volumeDelete(volumeId: $volumeId) }' \
           "$(jq -cn --arg volumeId "$volume_id" '{volumeId: $volumeId}')" >/dev/null
         poll_removed volume "$volume_id"
       fi
-    done < <(jq -r '.project.volumes.edges[]?.node | [.id, .name] | @tsv' <<<"$project_data")
+    done < <(jq -r '.project.volumes.edges[].node | [.id, .name] | @tsv' <<<"$project_data")
   fi
 
   for service_name in web gateway; do
@@ -92,13 +105,14 @@ if [[ -n $project_id ]]; then
     [[ $service_name == gateway && $has_gateway == true ]] && continue
     while IFS=$'\t' read -r service_id current_name; do
       [[ -n $service_id && $current_name == "$service_name" ]] || continue
-      if ! service_has_instance "$service_id" "$project_data"; then
+      instance_count=$(jq -r --arg id "$service_id" '[.project.environments.edges[].node.serviceInstances.edges[].node | select(.serviceId == $id)] | length' <<<"$project_data")
+      if [[ $instance_count == 0 ]]; then
         # shellcheck disable=SC2016 # GraphQL variables are supplied in the JSON argument
         railway_gql 'mutation ServiceDelete($id: String!) { serviceDelete(id: $id) }' \
           "$(jq -cn --arg id "$service_id" '{id: $id}')" >/dev/null
         poll_removed service "$service_id"
       fi
-    done < <(jq -r '.project.services.edges[]?.node | [.id, .name] | @tsv' <<<"$project_data")
+    done < <(jq -r '.project.services.edges[].node | [.id, .name] | @tsv' <<<"$project_data")
   done
 fi
 
