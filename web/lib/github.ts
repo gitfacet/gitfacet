@@ -14,7 +14,7 @@ const headers = (token: string, accept = "application/vnd.github+json"): Headers
   Accept: accept,
   "X-GitHub-Api-Version": "2022-11-28",
   "User-Agent": "gitfacet-web",
-  Authorization: `token ${token}`,
+  Authorization: /^Bearer\s/i.test(token) || /^token\s/i.test(token) ? token : `token ${token}`,
 });
 
 const base = (s: RepoSource) =>
@@ -25,6 +25,19 @@ export async function headSha(s: RepoSource): Promise<string> {
     headers: headers(s.token, "application/vnd.github.sha"),
     cache: "no-store",
   });
+  if (!res.ok) throw new Error(`Unable to read branch ${s.branch} (${res.status})`);
+  const sha = (await res.text()).trim();
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Unexpected response from GitHub");
+  return sha;
+}
+
+/** Reads a branch head, returning null only for an empty/uninitialized repository. */
+export async function tryHeadSha(s: RepoSource): Promise<string | null> {
+  const res = await fetch(`${base(s)}/commits/${encodeURIComponent(s.branch)}`, {
+    headers: headers(s.token, "application/vnd.github.sha"),
+    cache: "no-store",
+  });
+  if (res.status === 404 || res.status === 409) return null;
   if (!res.ok) throw new Error(`Unable to read branch ${s.branch} (${res.status})`);
   const sha = (await res.text()).trim();
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Unexpected response from GitHub");
@@ -48,6 +61,18 @@ export async function rawText(s: RepoSource, sha: string, path: string): Promise
     headers: headers(s.token, "application/vnd.github.raw+json"),
     cache: "no-store",
   });
+  if (!res.ok) throw new Error(`Unable to read ${path} (${res.status})`);
+  return res.text();
+}
+
+/** Raw contents at a commit, returning null only when the path does not exist. */
+export async function tryRawText(s: RepoSource, sha: string, path: string): Promise<string | null> {
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  const res = await fetch(`${base(s)}/contents/${encoded}?ref=${sha}`, {
+    headers: headers(s.token, "application/vnd.github.raw+json"),
+    cache: "no-store",
+  });
+  if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Unable to read ${path} (${res.status})`);
   return res.text();
 }
@@ -142,6 +167,41 @@ export async function createCommitFiles(
     body: { message: change.message, tree: tree.sha, parents: [parent], ...(change.author ? { author: change.author } : {}) },
   });
   return { sha: commit.sha, nodeId: commit.node_id };
+}
+
+/** Creates one atomic Git Data API commit containing all supplied files. */
+export async function createMultiFileCommit(
+  s: RepoSource,
+  parent: string,
+  files: { path: string; text: string }[],
+  message: string,
+  author?: { name: string; email: string },
+): Promise<{ sha: string; nodeId: string }> {
+  if (files.length === 0) throw new GitHubWriteError(400, "No files to commit");
+  return createCommitFiles(s, parent, { files, message, author });
+}
+
+/** Seeds files in a repository with no commits through the Contents API. */
+export async function seedEmptyRepoFiles(
+  s: RepoSource,
+  files: { path: string; text: string }[],
+  message: string,
+  author?: { name: string; email: string },
+): Promise<{ sha: string }> {
+  let sha = "";
+  for (const file of files) {
+    const res = await fetch(`${base(s)}/contents/${file.path.split("/").map(encodeURIComponent).join("/")}`, {
+      method: "PUT",
+      headers: { ...headers(s.token), "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify({ message, content: Buffer.from(file.text, "utf8").toString("base64"), branch: s.branch, ...(author ? { committer: author, author } : {}) }),
+    });
+    const body = (await res.json().catch(() => ({}))) as { commit?: { sha?: string }; message?: string };
+    if (!res.ok || !body.commit?.sha) throw new GitHubWriteError(res.status, body.message ?? `GitHub answered ${res.status}`);
+    sha = body.commit.sha;
+  }
+  if (!sha) throw new GitHubWriteError(400, "No files to seed");
+  return { sha };
 }
 
 /**

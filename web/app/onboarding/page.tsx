@@ -12,14 +12,17 @@ import { Stepper } from "@/components/onboarding/stepper";
 import { CreateWorkspace } from "@/components/workspace/create-workspace";
 import { InviteForm } from "@/components/team/invite-form";
 import { TeamList } from "@/components/team/team-list";
+import { MemorySetup } from "@/components/onboarding/memory-setup";
 import { repoCommands } from "@/lib/commands";
 import { replicaName } from "@/lib/workspace-paths";
 import { onboarding } from "@/lib/onboarding";
 import { loadOrgView, type OrgView } from "@/lib/org";
 import type { Team } from "@/lib/team";
 import { getOrg, listUserOrgIds, teamClient } from "@/lib/server/clerk";
-import { gatewayUrl } from "@/lib/server/env";
+import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
+import { currentIdentity } from "@/lib/server/clerk";
+import { deriveDirectoryUsername } from "@/lib/onboarding-bootstrap";
 
 export const dynamic = "force-dynamic";
 
@@ -34,6 +37,7 @@ const githubAppConfigured = () =>
 export default async function OnboardingPage({ searchParams }: { searchParams: Promise<Search> }) {
   const params = await searchParams;
   const { userId, orgId, orgRole } = await auth.protect();
+  const identity = await currentIdentity();
   // Invited members have nothing to set up and go straight to the dashboard
   // (they may still create a workspace of their own).
   if (orgId && orgRole !== "org:admin" && params.step !== "workspace") redirect("/");
@@ -83,7 +87,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
 
       {current === "workspace" && <WorkspaceStep showExisting={!orgId && hasOtherOrgs} />}
       {current === "github" && <GithubStep view={view} configured={githubAppConfigured()} />}
-      {current === "repos" && <ReposStep view={view} enabledCount={enabled.length} />}
+      {current === "repos" && <ReposStep view={view} enabledCount={enabled.length} defaultUsername={deriveDirectoryUsername(identity?.emails[0])} />}
       {current === "team" && <TeamStep team={team} me={userId} />}
       {current === "done" && <DoneStep repos={enabled.map((r) => r.githubRepo)} workspace={view.workspace?.slug ?? null} gateway={gatewayUrl()} invited={team.invitations.length} />}
     </main>
@@ -160,7 +164,8 @@ function GithubStep({ view, configured }: { view: OrgView; configured: boolean }
   );
 }
 
-function ReposStep({ view, enabledCount }: { view: OrgView; enabledCount: number }) {
+function ReposStep({ view, enabledCount, defaultUsername }: { view: OrgView; enabledCount: number; defaultUsername: string }) {
+  const allRepos = view.installations.flatMap((i) => i.repos.map((r) => ({ ...r, installationId: i.installationId })));
   return (
     <Card>
       <CardHeader>
@@ -170,6 +175,14 @@ function ReposStep({ view, enabledCount }: { view: OrgView; enabledCount: number
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
+        <MemorySetup
+          installations={view.installations.map((i) => ({ installationId: i.installationId, accountLogin: i.accountLogin, accountType: i.accountType, htmlUrl: i.htmlUrl, repositorySelection: i.repositorySelection }))}
+          repos={allRepos}
+          defaultName={`${view.workspace?.slug ?? "workspace"}-memory`}
+          templateRepo={process.env.GITHUB_MEMORY_TEMPLATE_REPO ?? process.env.NEXT_PUBLIC_GITHUB_MEMORY_TEMPLATE_REPO}
+          webUrl={githubWebUrl()}
+          defaultUsername={defaultUsername}
+        />
         {view.installations.map((inst) => (
           <section key={inst.installationId} className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">

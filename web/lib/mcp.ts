@@ -7,6 +7,8 @@ import { isSafePath, looksBinary, type ReaderCoreContext } from "./reader.ts";
 import { publicOrigin } from "./origin.ts";
 import type { RepoRecord, WorkspaceRow } from "./store.ts";
 import { isReservedWorkspaceSlug } from "./workspace-paths.ts";
+import { issuer } from "./clerk-issuer.ts";
+export { issuer } from "./clerk-issuer.ts";
 
 export const MAX_FILE_BYTES = 512 * 1024;
 const MAX_SEARCH_FILES = 200;
@@ -376,27 +378,6 @@ export function enabled(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 export { publicOrigin };
-
-function normalizeIssuer(raw?: string): string {
-  const trimmed = raw?.trim().replace(/\/+$/, "");
-  if (!trimmed) return "";
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return /^[a-z0-9.-]+(?::\d+)?$/i.test(trimmed) ? `https://${trimmed}` : "";
-}
-
-export function issuer(env: NodeJS.ProcessEnv = process.env): string {
-  for (const raw of [env.CLERK_ISSUER, env.NEXT_PUBLIC_CLERK_FRONTEND_API, env.CLERK_DOMAIN]) {
-    const normalized = normalizeIssuer(raw);
-    if (normalized) return normalized;
-  }
-  const m = env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY?.match(/^pk_(?:test|live)_([A-Za-z0-9+/=_-]+)$/);
-  if (m) {
-    try {
-      return normalizeIssuer(Buffer.from(m[1], "base64").toString("utf8").replace(/\$$/, ""));
-    } catch { /* malformed publishable key is handled by Clerk elsewhere */ }
-  }
-  return "";
-}
 
 export function protectedResourceUrl(request: Request, workspace: string, env: NodeJS.ProcessEnv = process.env): string {
   return `${publicOrigin(request, env)}/.well-known/oauth-protected-resource/${encodeURIComponent(workspace)}/mcp`;
