@@ -1,14 +1,11 @@
 import "server-only";
 import { clerkClient } from "@clerk/nextjs/server";
-import { authenticateMcpRequest, BlobCache, createToolCaller, enabled, issuer, publicOrigin, protectedResourceUrl, unauthorized, type McpIdentity, type LoadedRepo } from "@/lib/mcp";
+import { authenticateMcpRequest, BlobCache, createToolCaller, type LoadedRepo } from "@/lib/mcp";
 import { rawBlobText, rawText, type RepoSource } from "@/lib/github";
 import { visibilityMap } from "@/lib/acl";
 import { readerContextCore } from "./reader";
 import { store } from "./store";
 import { workspaceMembership } from "./workspace";
-
-export { enabled, issuer, publicOrigin, protectedResourceUrl, unauthorized, workspaceMembership };
-export type { McpIdentity };
 
 export async function authenticateMcp(request: Request, workspaceSlug: string) {
   return authenticateMcpRequest(request, workspaceSlug, {

@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { baseName, directoryName, resolve, visibilityMap, type Entry, type RepoModel } from "./acl.ts";
+import { baseName, resolve, type Entry, type RepoModel } from "./acl.ts";
 import { isSafePath, looksBinary } from "./reader.ts";
 import type { RepoRecord, WorkspaceRow } from "./store.ts";
 
@@ -517,8 +517,16 @@ function visibleTarget(ctx: LoadedRepo, path: string, type?: "file" | "dir"): En
   if (!entry) return undefined;
   const vis = ctx.visibility.get(path)?.vis;
   if (path !== "" && vis === "hidden") return undefined;
-  if (type === "file" && vis !== "full") return undefined;
+  if (entry.type === "file" && vis !== "full") return undefined;
   return entry;
+}
+
+function hasReadableAccess(ctx: LoadedRepo): boolean {
+  if (!ctx.me) return false;
+  for (const entry of ctx.visibility.values()) {
+    if (entry.vis === "full") return true;
+  }
+  return false;
 }
 
 function logCall(identity: McpIdentity, workspace: string, tool: string, target: string, repo: string, sha: string, outcome: string, deps: McpDeps) {
@@ -541,10 +549,11 @@ export function createToolCaller(deps: McpDeps) {
           try {
             const loaded = await deps.loadRepo(record, identity, workspace);
             const me = loaded.me || null;
+            const canRead = hasReadableAccess(loaded);
             shas.push(loaded.sha);
             out.push({
               repo: record.githubRepo,
-              ...(me ? { head: loaded.sha } : {}),
+              ...(canRead ? { head: loaded.sha } : {}),
               directory: me ?? "no access",
               groups: me ? Object.entries(loaded.model.org.groups).filter(([, members]) => members.includes(me)).map(([name]) => `@${name}`) : [],
               access: me ? "directory" : "no access",
@@ -563,7 +572,7 @@ export function createToolCaller(deps: McpDeps) {
       else if (requestedRepo) selected = repos.find((r) => r.githubRepo.toLowerCase() === requestedRepo.toLowerCase()) ?? null;
       if (!selected) { logCall(identity, workspace.slug, tool, target, requestedRepo ?? "", "", "error", deps); return repoNotFound(); }
       ctx = await deps.loadRepo(selected, identity, workspace);
-      const base = ctx.me ? { repo: selected.githubRepo, head: ctx.sha } : { repo: selected.githubRepo };
+      const base = hasReadableAccess(ctx) ? { repo: selected.githubRepo, head: ctx.sha } : { repo: selected.githubRepo };
       let result: ToolResult | undefined;
       if (tool === "list_files") {
         const path = safeString(args, "path") ?? "";
@@ -607,7 +616,7 @@ export function createToolCaller(deps: McpDeps) {
         const prefix = safeString(args, "path") ?? "";
         target = query;
         if (!query || !isSafePath(prefix)) result = textResult({ ...base, matches: [], truncated: false });
-        else if (prefix && !visibleTarget(ctx, prefix, "dir")) result = notFound();
+        else if (prefix && !visibleTarget(ctx, prefix)) result = notFound();
         else if (args.regex === true && !isSafeRegex(query)) result = textResult("unsafe regex", true);
         else {
           let matcher: RegExp | undefined;

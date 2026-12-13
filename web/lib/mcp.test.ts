@@ -152,6 +152,14 @@ test("read-only tools, repository selection, visibility, paging, search, and exp
   const hiddenSearch = json(await hidden.caller("search", { query: "secret" }, workspace, identity));
   assert.equal((hiddenSearch.matches as unknown[]).length, 0);
   assert.equal(hidden.fetched.includes("visible/secret.md"), false);
+  const fileSearchRes = await caller("search", { query: "secret", path: "visible/secret.md" }, workspace, identity);
+  assert.equal(fileSearchRes.isError, undefined);
+  assert.deepEqual((json(fileSearchRes).matches as { path: string }[]).map((m) => m.path), ["visible/secret.md"]);
+  const fetchesBeforeHiddenFileSearch = hidden.fetched.length;
+  const hiddenFileSearch = await hidden.caller("search", { query: "secret", path: "visible/secret.md" }, workspace, identity);
+  assert.equal(hiddenFileSearch.isError, true);
+  assert.equal(hiddenFileSearch.content[0].text, "not found");
+  assert.equal(hidden.fetched.length, fetchesBeforeHiddenFileSearch);
   assert.equal((await caller("search", { query: "[" , regex: true }, workspace, identity)).isError, true);
   const explanation = json(await caller("explain_access", { path: "visible/secret.md" }, workspace, identity));
   assert.equal(explanation.role, "admin");
@@ -276,6 +284,43 @@ test("search regex guard rejects ReDoS patterns and whoami isolates failing repo
   const granted = json(await grantCaller("explain_access", { path: "conflict/doc.md" }, workspace, identity));
   assert.equal(granted.role, "admin");
   assert.equal((granted.granted_by as { principal: string }).principal, "alice");
+
+  // User listed in .org/users.yaml with zero grants receives no head SHA disclosure.
+  const noGrantFiles: Record<string, string> = {
+    ".org/users.yaml": "version: 2\nusers:\n  ghost:\n    sub: user_ghost\n",
+    ".permissions": "version: 2\n",
+    "secret.md": "classified\n",
+  };
+  const noGrantModel = await buildModel(
+    [
+      { path: ".org", type: "dir" },
+      { path: ".org/users.yaml", type: "file" },
+      { path: ".permissions", type: "file" },
+      { path: "secret.md", type: "file" },
+    ],
+    async (p) => noGrantFiles[p],
+  );
+  const ghostIdentity: McpIdentity = { userId: "user_ghost", emails: [] };
+  const ghostSha = "d".repeat(40);
+  const noGrantCaller = createToolCaller({
+    listRepos: async () => [record],
+    loadRepo: async (r) => ({ record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: ghostSha, model: noGrantModel, me: "ghost", visibility: visibilityMap(noGrantModel, "ghost") }),
+    readFile: async (_ctx, entry) => noGrantFiles[entry.path] ?? "",
+  });
+  const ghostWho = json(await noGrantCaller("whoami", {}, workspace, ghostIdentity));
+  const ghostRepo = (ghostWho.repositories as Record<string, unknown>[])[0];
+  assert.equal(ghostRepo.directory, "ghost");
+  assert.equal(ghostRepo.access, "directory");
+  assert.deepEqual(ghostRepo.groups, []);
+  assert.equal("head" in ghostRepo, false);
+  assert.equal(JSON.stringify(ghostWho).includes(ghostSha), false);
+  const ghostList = json(await noGrantCaller("list_files", {}, workspace, ghostIdentity));
+  assert.deepEqual(ghostList.directories, []);
+  assert.deepEqual(ghostList.files, []);
+  assert.equal("head" in ghostList, false);
+  const ghostSearch = json(await noGrantCaller("search", { query: "classified" }, workspace, ghostIdentity));
+  assert.deepEqual(ghostSearch.matches, []);
+  assert.equal("head" in ghostSearch, false);
 });
 
 test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JSON-RPC, and ACL enforcement", async () => {
