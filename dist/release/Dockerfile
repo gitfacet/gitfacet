@@ -32,14 +32,16 @@ FROM chef AS build
 COPY --from=plan /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked -p git-acl-gateway --recipe-path recipe.json
 COPY server/ ./
-RUN cargo build --release --locked -p git-acl-gateway
+RUN cargo build --release --locked -p git-acl-gateway \
+ && install -D -m 0755 target/release/git-acl-gateway /out/git-acl-gateway \
+ && rm -rf /src/target
 
 # --- Runtime: official josh-proxy image (Alpine 3.22, git 2.50 in /opt/git-install/bin,
 # already in PATH; non-root user git, UID/GID 2001). We do not use its s6 supervisor
 # (/init, started as root): entrypoint.sh starts josh-proxy directly as git. ---
 FROM joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
 
-COPY --from=build --chmod=0755 /src/target/release/git-acl-gateway /usr/local/bin/git-acl-gateway
+COPY --from=build --chmod=0755 /out/git-acl-gateway /usr/local/bin/git-acl-gateway
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 # Upgrade Alpine packages in the josh image (CVEs fixed since its release, security-image gate);
 # strip all setuid/setgid bits (SEC-23); create private working directories.
