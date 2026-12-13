@@ -90,12 +90,14 @@ shards. Shards do not restore `.turbo/cache` (avoiding mid-run races with concur
 cache is not readable from `main`, so a push to `main` may download the `turbo-cache` artifact of
 the merged pull request and merge entries whose hashes the plan validates. Published tasks (`sbom`)
 are always invalidated when PR cache entries are imported. Imported entries stay strictly inside
-`plan`'s ephemeral workspace (`ci-plan` uploads only `plan.json` and `flags.env`, never
-`.turbo/cache`), so they speed up that single merge run without ever entering `main`'s cache. The
-final `ci` job restores `main`'s `.turbo/cache` directly (preserving entry `mtime`s for 14-day
-pruning), merges only shard MISS outputs, verifies `plan-check.sh check`, replays and uploads the
-`sbom` artifact on non-PR runs (even when `sbom` is a cache HIT), and prunes entries older than
-14 days and saves `main`'s `turbo-v1-*` cache only on `refs/heads/main`. Set
+`plan`'s ephemeral workspace (`ci-plan` uploads only `plan.json`, `flags.env`, and the 16-character
+hash IDs in `imported-hashes`, never `.turbo/cache`), so they speed up that single merge run
+without ever entering `main`'s cache. The final `ci` job restores `main`'s `.turbo/cache`
+directly (preserving entry `mtime`s for 14-day pruning), verifies that every unrun task has a
+matching cache entry in `.turbo/cache` or `imported-hashes` on `push` (failing on any missing shard
+execution or unbacked HIT), merges only shard MISS outputs, verifies `plan-check.sh check`, replays
+and uploads the `sbom` artifact on non-PR runs (even when `sbom` is a cache HIT), and prunes
+entries older than 14 days and saves `main`'s `turbo-v1-*` cache only on `refs/heads/main`. Set
 `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import. Fork pull requests are disabled in this
 repository and authors of repository pull requests already have write access, which is the trust
 model for this optimization. Entries older than 14 days are pruned.
@@ -107,16 +109,18 @@ from now on, set or change the repository variable `CI_CACHE_SALT` (Settings →
 
 ## Parallel shards
 
-The `plan` job restores `.turbo/cache`, computes the exact dry-run JSON, and uploads `plan.json`
-and `flags.env` (`ci-plan`). `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`, and
-`shard-saas-public` start only when their task group contains a miss and run only those planned
-misses without restoring `.turbo/cache` (every task is independent, with no `dependsOn`).
-`build-dist` assembles and builds `git-acl-dist:ci` once for the distribution and load shards, then
-uploads a one-day compressed Docker image. `shard-load` has two jobs with disjoint scenario sets.
-The final `ci` job restores `main`'s `.turbo/cache` directly, merges shard summaries and cache-MISS
-entries, runs `plan-check.sh`, replays and uploads `sbom` on non-PR runs, and prunes (>14 days) and
-saves the result cache when running on `refs/heads/main`. Every task and every security gate remains
-blocking.
+The `plan` job restores `.turbo/cache`, computes the exact dry-run JSON, and uploads `plan.json`,
+`flags.env`, and `imported-hashes` (`ci-plan`). `shard-fast`, `shard-e2e-host`, `shard-dist`,
+`shard-load`, `shard-saas`, and `shard-public` start only when their task group contains a miss and
+run only those planned misses without restoring `.turbo/cache` (every task is independent, with no
+`dependsOn`). `build-dist` assembles and builds `git-acl-dist:ci` once for the distribution and
+load shards, then uploads a one-day compressed Docker image. `shard-load` has two jobs with disjoint
+scenario sets; `shard-saas` builds and tests the full `release` SaaS image (`dist/Dockerfile.saas`)
+in parallel with `shard-public` (`public-export`). The final `ci` job restores `main`'s
+`.turbo/cache` directly, merges shard summaries and cache-MISS entries, verifies cache proof for
+any unrun HITs, runs `plan-check.sh`, replays and uploads `sbom` on non-PR runs, and prunes (>14
+days) and saves the result cache when running on `refs/heads/main`. Every task and every security
+gate remains blocking.
 
 ## Parallel run inside a shard
 
@@ -287,10 +291,10 @@ To go back to GitHub's machines, delete the variable.
   requests are disabled and repository authors already have write access. Imported entries speed up
   that merge run only and are removed unconditionally before saving `main`'s `turbo-v1-*` cache,
   never persisted across runs. Set `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import.
-- **SaaS multi-tenant E2E build profile.** In pull-request and CI runs, `e2e-multitenant` builds
-  `dist/Dockerfile.saas` with `CARGO_PROFILE=dev` (`CARGO_PROFILE_DEV_DEBUG=0`) so 2-vCPU runners
-  avoid long release compiles on every iteration, while `cd-saas.yml` builds, deploys, and
-  validates the `release` profile binary.
+- **SaaS multi-tenant E2E build profile.** `shard-saas` builds `dist/Dockerfile.saas` in `release`
+  mode (with `identity-dev` for the hermetic test harness) on its own dedicated runner in parallel
+  with the other shards, keeping `CARGO_PROFILE=release` under test before every merge as well as
+  in `cd-saas.yml`.
 - **Public export inputs.** The inputs of `public-export` and `public-sync` list the files the
   export scripts read, not every Rust source published; as before this change, `cd-public-pr`
   checks the export again before anything is published.

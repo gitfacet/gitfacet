@@ -171,7 +171,7 @@ deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
 # ci.yml: plan, conditional shards, isolated reviewer, and final blocking ci job.
 ci_wf = workflows["ci.yml"]
 ci_jobs = ci_wf["jobs"]
-expected = {"plan", "shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas-public", "ai-review", "ci"}
+expected = {"plan", "shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas", "shard-public", "ai-review", "ci"}
 assert expected.issubset(ci_jobs), f"ci.yml: missing jobs {expected - set(ci_jobs)}"
 for job_id, job in ci_jobs.items():
     assert job.get("continue-on-error") in (None, False), f"ci.yml:{job_id} continue-on-error"
@@ -181,7 +181,7 @@ for job_id, job in ci_jobs.items():
         if str(step.get("uses") or "").startswith("actions/checkout"):
             assert (step.get("with") or {}).get("persist-credentials") is False, f"ci.yml:{job_id}: checkout credentials"
         assert "${{" not in str(step.get("run") or ""), f"ci.yml:{job_id}: direct interpolation in run"
-for job_id in ("shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas-public"):
+for job_id in ("shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas", "shard-public"):
     assert "needs.plan.outputs" in str(ci_jobs[job_id].get("if") or ""), f"ci.yml:{job_id}: conditional flag"
     assert ci_jobs[job_id].get("timeout-minutes") == (35 if job_id == "shard-e2e-host" else 30)
 assert ci_jobs["ai-review"].get("timeout-minutes") == 60, "ci.yml:ai-review: timeout headroom for GITFACET_REVIEW_MAX_SECONDS"
@@ -222,7 +222,7 @@ assert "sbom" in published, "tests/ci/tasks.sh: sbom is published"
 lockfiles = set(subprocess.check_output(["git", "ls-files", "*package-lock.json", "package-lock.json"], text=True).split())
 assert all(f in tasks_text for f in lockfiles), f"LOCKFILES missing {sorted(lockfiles)}"
 all_ci_text = json.dumps(ci_wf) + tasks_text
-for needle in ("cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor", "run-security.sh", "trivy image --exit-code 1", "--scanners secret", "cyclonedx", "verify-public-export.sh", "e2e-load-1", "e2e-load-2", "CI_BUILDKIT_CACHE_WRITE", "cache-from", "ignore-error=true", "CARGO_PROFILE=dev"):
+for needle in ("cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor", "run-security.sh", "trivy image --exit-code 1", "--scanners secret", "cyclonedx", "verify-public-export.sh", "e2e-load-1", "e2e-load-2", "CI_BUILDKIT_CACHE_WRITE", "cache-from", "ignore-error=true"):
     assert needle in all_ci_text, f"ci.yml/tasks: missing {needle}"
 assert "plan-check.sh check" in json.dumps(ci_jobs["ci"])
 assert "plan-check.sh export" in json.dumps(ci_jobs["ci"])
@@ -236,7 +236,7 @@ ci_plan_downloads = [
     for step in (job.get("steps") or [])
     if str(step.get("uses") or "").startswith("actions/download-artifact") and (step.get("with") or {}).get("name") == "ci-plan"
 ]
-assert len(ci_plan_downloads) >= 6, f"ci.yml: expected >= 6 ci-plan downloads, got {len(ci_plan_downloads)}"
+assert len(ci_plan_downloads) >= 7, f"ci.yml: expected >= 7 ci-plan downloads, got {len(ci_plan_downloads)}"
 for job_id, w in ci_plan_downloads:
     assert w.get("path") == ".ci-out", f"ci.yml:{job_id}: ci-plan must download into .ci-out (LCA stripping), got {w!r}"
 for t, cfg in turbo_tasks.items():
@@ -256,14 +256,14 @@ assert p_install and p_npm and p_install[0] < p_npm[0], "ci.yml:plan: install-sc
 assert p_restore and p_import and p_dry and p_upload_plan, "ci.yml:plan: missing cache/plan steps"
 assert p_restore[0] < p_import[0] < p_dry[0] < p_upload_plan[0], "ci.yml:plan: restore -> import -> dry-run -> upload order violated"
 plan_upload_path = str((plan["steps"][p_upload_plan[0]].get("with") or {}).get("path") or "")
-assert ".turbo/cache" not in plan_upload_path and ".ci-out/imported" not in plan_upload_path, "ci.yml:plan: ci-plan must not leak .turbo/cache or .ci-out/imported"
+assert ".turbo/cache" not in plan_upload_path and ".ci-out/imported\n" not in (plan_upload_path + "\n") and ".ci-out/imported-hashes" in plan_upload_path, "ci.yml:plan: ci-plan must upload imported-hashes only, never .turbo/cache or .ci-out/imported"
 
 plan_miss_steps = [s for s in (plan.get("steps") or []) if s.get("id") == "plan"]
 assert len(plan_miss_steps) == 1, "ci.yml:plan: missing plan id step"
 plan_miss_run = str(plan_miss_steps[0].get("run") or "")
 assert 'select(.cache.status != "HIT")' in plan_miss_run and "select_group" in plan_miss_run, "ci.yml:plan: must filter shard tasks to cache misses"
 assigned = ["e2e-load-1", "e2e-load-2"]
-for grp in ("fast", "host", "dist", "saas"):
+for grp in ("fast", "host", "dist", "saas", "public"):
     m = re.search(rf'^{grp}="([^"]+)"$', plan_miss_run, re.M)
     assert m, f"ci.yml:plan: missing {grp} shard task list"
     assigned.extend(m.group(1).split())
@@ -271,7 +271,7 @@ assert len(assigned) == len(set(assigned)), f"ci.yml:plan: duplicate tasks acros
 assert set(assigned) == set(all_tasks), f"ci.yml:plan: shard partition mismatch: diff={set(all_tasks) ^ set(assigned)}"
 
 # Task shard dependency & step ordering
-for job_id in ("shard-fast", "shard-e2e-host", "shard-dist", "shard-load", "shard-saas-public"):
+for job_id in ("shard-fast", "shard-e2e-host", "shard-dist", "shard-load", "shard-saas", "shard-public"):
     j = ci_jobs[job_id]
     needs = j.get("needs") if isinstance(j.get("needs"), list) else [j.get("needs")]
     assert "plan" in needs, f"ci.yml:{job_id}: must need plan (install-scripts gate)"
@@ -299,6 +299,8 @@ c_export = step_indices(ci_job, lambda s: "plan-check.sh export" in str(s.get("r
 c_up_cache = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "turbo-cache")
 assert all([c_dl_plan, c_restore, c_dl_shards, c_merge, c_check, c_sbom_replay, c_sbom_upload, c_prune, c_save, c_export, c_up_cache]), "ci.yml:ci: missing final job step"
 assert c_dl_plan[0] < c_merge[0] and c_restore[0] < c_merge[0] and c_dl_shards[0] < c_merge[0], "ci.yml:ci: downloads/restore must precede merge"
+merge_run = str((ci_job["steps"][c_merge[0]]).get("run") or "")
+assert "Missing shard results" in merge_run and "imported-hashes" in merge_run, "ci.yml:ci: merge must verify shard execution or cache proof before marking HIT"
 assert c_merge[0] < c_check[0] < c_sbom_replay[0] < c_sbom_upload[0] < c_prune[0] < c_save[0], "ci.yml:ci: merge -> plan-check -> sbom replay/upload -> prune -> save order violated"
 assert c_check[0] < c_export[0] < c_up_cache[0], "ci.yml:ci: plan-check -> export -> upload turbo-cache order violated"
 for idx in (c_prune[0], c_save[0]):

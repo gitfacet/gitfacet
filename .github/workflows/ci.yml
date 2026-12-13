@@ -56,11 +56,11 @@ jobs:
       run_dist: ${{ steps.plan.outputs.run_dist }}
       run_load: ${{ steps.plan.outputs.run_load }}
       load_parts: ${{ steps.plan.outputs.load_parts }}
-      run_saas_public: ${{ steps.plan.outputs.run_saas_public }}
+      run_saas: ${{ steps.plan.outputs.run_saas }}
+      run_public: ${{ steps.plan.outputs.run_public }}
       fast_tasks: ${{ steps.plan.outputs.fast_tasks }}
       e2e_host_tasks: ${{ steps.plan.outputs.e2e_host_tasks }}
       dist_tasks: ${{ steps.plan.outputs.dist_tasks }}
-      saas_tasks: ${{ steps.plan.outputs.saas_tasks }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,15 +115,20 @@ jobs:
           tasks=$(bash tests/ci/tasks.sh list | tr '\n' ' ')
           if [ "$EVENT_NAME" != pull_request ]; then tasks="$tasks sbom"; fi
           mkdir -p .ci-out
+          : >.ci-out/imported-hashes
           edit=""
           if [ "$EVENT_NAME" = pull_request ]; then edit=$(bash tests/ci/tasks.sh dist-release-edit); fi
           export GITFACET_DIST_RELEASE_EDIT="$edit"
           read -ra task_array <<<"$tasks"
           npx --no-install turbo run "${task_array[@]}" --dry=json >.ci-out/plan.json
           if [ -s .ci-out/imported ]; then
+            sed -E 's/[-.].*$//' .ci-out/imported | sort -u >.ci-out/imported-hashes
             for t in $(bash tests/ci/tasks.sh published); do
               h=$(jq -r --arg t "$t" '.tasks[] | select((.taskId | sub("^//#"; "")) == $t) | .hash' .ci-out/plan.json)
-              [ -z "$h" ] || rm -f .turbo/cache/"$h"*
+              if [ -n "$h" ]; then
+                rm -f .turbo/cache/"$h"*
+                { grep -vxF "$h" .ci-out/imported-hashes || true; } >.ci-out/imported-hashes.tmp && mv .ci-out/imported-hashes.tmp .ci-out/imported-hashes
+              fi
             done
             read -ra task_array <<<"$tasks"
             npx --no-install turbo run "${task_array[@]}" --dry=json >.ci-out/plan.json
@@ -138,9 +143,10 @@ jobs:
           fast="server-rust cli-rust rust-deps workflow-lint web idp public-sync"
           host="e2e-phase0 e2e-core e2e-oidc"
           dist="dist-checks e2e-security image-scan sbom"
-          saas="e2e-multitenant public-export"
+          saas="e2e-multitenant"
+          public="public-export"
           select_group() { local group="$1" t out=""; for t in $group; do has "$t" && out="$out $t"; done; printf '%s' "${out# }"; }
-          fast_run=$(select_group "$fast"); host_run=$(select_group "$host"); dist_run=$(select_group "$dist"); saas_run=$(select_group "$saas")
+          fast_run=$(select_group "$fast"); host_run=$(select_group "$host"); dist_run=$(select_group "$dist")
           flag_group() { local group="$1" t; for t in $group; do has "$t" && return 0; done; return 1; }
           run_fast=false; flag_group "$fast" && run_fast=true
           run_host=false; flag_group "$host" && run_host=true
@@ -149,13 +155,15 @@ jobs:
           load_parts="[1,2]"
           if has e2e-load-1 && ! has e2e-load-2; then load_parts="[1]"; elif ! has e2e-load-1 && has e2e-load-2; then load_parts="[2]"; fi
           run_saas=false; flag_group "$saas" && run_saas=true
+          run_public=false; flag_group "$public" && run_public=true
           build=false; { [ "$run_dist" = true ] || [ "$run_load" = true ]; } && build=true
           {
             echo "full_run=$full"
             echo "profile_run=$profile"
             echo "run_fast=$run_fast"; echo "run_e2e_host=$run_host"; echo "run_build_dist=$build"
-            echo "run_dist=$run_dist"; echo "run_load=$run_load"; echo "load_parts=$load_parts"; echo "run_saas_public=$run_saas"
-            echo "fast_tasks=$fast_run"; echo "e2e_host_tasks=$host_run"; echo "dist_tasks=$dist_run"; echo "saas_tasks=$saas_run"
+            echo "run_dist=$run_dist"; echo "run_load=$run_load"; echo "load_parts=$load_parts"
+            echo "run_saas=$run_saas"; echo "run_public=$run_public"
+            echo "fast_tasks=$fast_run"; echo "e2e_host_tasks=$host_run"; echo "dist_tasks=$dist_run"
           } >>"$GITHUB_OUTPUT"
           printf 'tasks=%s\nrun=%s\nGITFACET_DIST_RELEASE_EDIT=%s\n' "$tasks" "$run" "$edit" >.ci-out/flags.env
           jq -r '.tasks[] | "| \(.taskId | sub("^//#"; "")) | \(if .cache.status == "HIT" then "HIT" else "MISS" end) |"' .ci-out/plan.json >.ci-out/plan-table
@@ -166,6 +174,7 @@ jobs:
           path: |
             .ci-out/plan.json
             .ci-out/flags.env
+            .ci-out/imported-hashes
           include-hidden-files: true
           retention-days: 1
           if-no-files-found: warn
@@ -739,15 +748,67 @@ jobs:
           include-hidden-files: true
           retention-days: 1
 
-  shard-saas-public:
-    name: shard-saas-public
+  shard-saas:
+    name: shard-saas
     needs: plan
-    if: needs.plan.outputs.run_saas_public == 'true' || needs.plan.outputs.full_run == 'true'
+    if: needs.plan.outputs.run_saas == 'true' || needs.plan.outputs.full_run == 'true'
     runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }
     env:
-      TASKS: ${{ needs.plan.outputs.saas_tasks }}
+      TASKS: e2e-multitenant
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
+      PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
+      CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
+      CI_BUILDKIT_CACHE_WRITE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24", cache: npm }
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with: { name: ci-plan, path: .ci-out }
+      - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+      - run: bash tests/ci/tasks.sh prereqs
+      - run: |
+          set -euo pipefail
+          read -ra task_array <<<"$TASKS"
+          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
+          [ "$FULL_RUN" = true ] && args+=(--force)
+          [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
+          npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ci-shard-saas
+          path: .ci-out/shard-out
+          include-hidden-files: true
+          retention-days: 1
+
+  shard-public:
+    name: shard-public
+    needs: plan
+    if: needs.plan.outputs.run_public == 'true' || needs.plan.outputs.full_run == 'true'
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions: { contents: read }
+    env:
+      TASKS: public-export
       FULL_RUN: ${{ needs.plan.outputs.full_run }}
       PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
       CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
@@ -762,18 +823,15 @@ jobs:
         with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        if: contains(needs.plan.outputs.saas_tasks, 'public-export') || needs.plan.outputs.full_run == 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: contains(needs.plan.outputs.saas_tasks, 'public-export') || needs.plan.outputs.full_run == 'true'
         with:
           workspaces: |
             server
             cli
           save-if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
       - name: Install public-export scanner
-        if: contains(needs.plan.outputs.saas_tasks, 'public-export')
         run: |
           set -euo pipefail
           curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
@@ -806,14 +864,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: ci-shard-saas-public
+          name: ci-shard-public
           path: .ci-out/shard-out
           include-hidden-files: true
           retention-days: 1
 
   ci:
     name: ci
-    needs: [plan, shard-fast, shard-e2e-host, build-dist, shard-dist, shard-load, shard-saas-public, ai-review]
+    needs: [plan, shard-fast, shard-e2e-host, build-dist, shard-dist, shard-load, shard-saas, shard-public, ai-review]
     if: always()
     runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
@@ -826,7 +884,8 @@ jobs:
       BUILD_RESULT: ${{ needs.build-dist.result }}
       DIST_RESULT: ${{ needs.shard-dist.result }}
       LOAD_RESULT: ${{ needs.shard-load.result }}
-      SAAS_RESULT: ${{ needs.shard-saas-public.result }}
+      SAAS_RESULT: ${{ needs.shard-saas.result }}
+      PUBLIC_RESULT: ${{ needs.shard-public.result }}
       AI_RESULT: ${{ needs.ai-review.result }}
       EVENT_NAME: ${{ github.event_name }}
       FULL_RUN: ${{ needs.plan.outputs.full_run }}
@@ -845,7 +904,7 @@ jobs:
           key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: turbo-v1-
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
-        if: needs.plan.outputs.run_fast == 'true' || needs.plan.outputs.run_e2e_host == 'true' || needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.run_load == 'true' || needs.plan.outputs.run_saas_public == 'true' || needs.plan.outputs.full_run == 'true'
+        if: needs.plan.outputs.run_fast == 'true' || needs.plan.outputs.run_e2e_host == 'true' || needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.run_load == 'true' || needs.plan.outputs.run_saas == 'true' || needs.plan.outputs.run_public == 'true' || needs.plan.outputs.full_run == 'true'
         with: { pattern: ci-shard-*, path: .ci-shards, merge-multiple: false }
       - name: Validate shard results and merge caches
         run: |
@@ -857,29 +916,50 @@ jobs:
           # directly and shards pack only freshly executed cache-MISS outputs.
           find .ci-shards -type f -path '*/cache/*' -exec cp -f {} .turbo/cache/ \; 2>/dev/null || true
           find .ci-shards -type f -name '*.json' -path '*/runs/*' -exec cp {} .turbo/runs/ \; 2>/dev/null || true
-          python3 - .ci-out/plan.json .turbo/runs/merged.json .turbo/runs <<'PY'
+          python3 - .ci-out/plan.json .turbo/runs/merged.json .turbo/runs "$FULL_RUN" "$EVENT_NAME" .ci-out/imported-hashes .ci-out/missing-tasks <<'PY'
           import json, pathlib, sys
-          plan=json.loads(pathlib.Path(sys.argv[1]).read_text())['tasks']
-          by={}
-          for p in pathlib.Path(sys.argv[3]).glob('*.json'):
-              if p.name == 'merged.json': continue
-              try:
-                  for t in json.loads(p.read_text()).get('tasks',[]): by[t['taskId'].split('#')[-1]]=t
-              except (OSError,ValueError,KeyError): pass
-          tasks=[]
+          plan = json.loads(pathlib.Path(sys.argv[1]).read_text())["tasks"]
+          runs_dir = pathlib.Path(sys.argv[3])
+          full_run = sys.argv[4] == "true"
+          event_name = sys.argv[5]
+          imported_path = pathlib.Path(sys.argv[6])
+          imported_hashes = set(imported_path.read_text().splitlines()) if imported_path.is_file() else set()
+          missing_out = pathlib.Path(sys.argv[7])
+          cache_dir = pathlib.Path(".turbo/cache")
+          by = {}
+          for p in sorted(runs_dir.glob("*.json")):
+              if p.name == "merged.json":
+                  continue
+              for t in json.loads(p.read_text()).get("tasks", []):
+                  by[t["taskId"].split("#")[-1]] = t
+          tasks = []
+          missing = []
           for p in plan:
-              n=p['taskId'].split('#')[-1]
-              t=by.get(n)
+              n = p["taskId"].split("#")[-1]
+              t = by.get(n)
               if t is None:
-                  t={'taskId':p['taskId'],'hash':p['hash'],'cache':{'status':'HIT'},'execution':{}}
+                  planned_hit = (not full_run) and (p.get("cache") or {}).get("status") == "HIT"
+                  h = p["hash"]
+                  has_local_cache = any(cache_dir.glob(f"{h}*"))
+                  has_imported_cache = event_name == "push" and (h in imported_hashes)
+                  if planned_hit and (has_local_cache or has_imported_cache):
+                      t = {"taskId": p["taskId"], "hash": h, "cache": {"status": "HIT"}, "execution": {}}
+                  else:
+                      missing.append(n)
+                      t = {"taskId": p["taskId"], "hash": h, "cache": {"status": "MISS"}, "execution": {}}
               tasks.append(t)
-          pathlib.Path(sys.argv[2]).write_text(json.dumps({'tasks':tasks}))
+          pathlib.Path(sys.argv[2]).write_text(json.dumps({"tasks": tasks}))
+          missing_out.write_text("\n".join(missing) + ("\n" if missing else ""))
           PY
           test "$PLAN_RESULT" = success
-          for result in "$FAST_RESULT" "$HOST_RESULT" "$BUILD_RESULT" "$DIST_RESULT" "$LOAD_RESULT" "$SAAS_RESULT"; do
+          for result in "$FAST_RESULT" "$HOST_RESULT" "$BUILD_RESULT" "$DIST_RESULT" "$LOAD_RESULT" "$SAAS_RESULT" "$PUBLIC_RESULT"; do
             case "$result" in success|skipped) ;; *) echo "required shard failed: $result" >&2; exit 1;; esac
           done
           if [ "$EVENT_NAME" = pull_request ] && [ "$AI_RESULT" != success ]; then echo "AI review failed" >&2; exit 1; fi
+          if [ -s .ci-out/missing-tasks ]; then
+            echo "::error title=Missing shard results::planned task(s) missing shard execution or cache proof: $(tr '\n' ' ' <.ci-out/missing-tasks)" >&2
+            exit 1
+          fi
       - name: Plan and run agree
         run: |
           if [ "$FULL_RUN" = true ]; then

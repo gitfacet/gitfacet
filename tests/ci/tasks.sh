@@ -214,11 +214,10 @@ task_e2e-oidc() {
   host_binaries
   GITACL_E2E_PROJECT=gitacl-oidc-e2e bash tests/e2e/run-oidc-e2e.sh
 }
-# SaaS image (dist/Dockerfile.saas, identity-dev feature): PR CI uses CARGO_PROFILE=dev to fit
-# 2-vCPU runner budgets, while cd-saas.yml builds and tests the release profile before deploy.
-# Removed afterward.
+# SaaS image (dist/Dockerfile.saas, identity-dev feature), the same build the suite would run
+# itself: removed afterward.
 task_e2e-multitenant() {
-  docker_build 3 gitfacet-saas-e2e -f dist/Dockerfile.saas --build-arg CARGO_PROFILE=dev --build-arg CARGO_FEATURES=identity-dev \
+  docker_build 3 gitfacet-saas-e2e -f dist/Dockerfile.saas --build-arg CARGO_FEATURES=identity-dev \
     -t gitfacet-saas:e2e .
   MULTITENANT_IMAGE=gitfacet-saas:e2e bash tests/e2e/run-multitenant-e2e.sh
   docker image rm -f gitfacet-saas:e2e >/dev/null 2>&1 || true
