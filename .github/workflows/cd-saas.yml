@@ -105,21 +105,94 @@ jobs:
     outputs:
       enabled: ${{ steps.gate.outputs.enabled }}
       sha: ${{ steps.gate.outputs.sha }}
+      changed: ${{ steps.gate.outputs.changed }}
     steps:
       - id: gate
         env:
           ENABLED: ${{ vars.SAAS_CD_ENABLED == 'true' }}
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PROD_INFRA_ENABLED: ${{ vars.PROD_INFRA_ENABLED == 'true' }}
         run: |
+          set -euo pipefail
           echo "enabled=$ENABLED" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           if [[ "$ENABLED" != true ]]; then
             echo "::notice::cd-saas disabled (repository variable SAAS_CD_ENABLED != true): nothing to do."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          changed=true
+          if [[ "$EVENT_NAME" == workflow_run ]]; then
+            # workflow_run has no path filter. Compare with the most recent commit whose required
+            # deployment job succeeded. This preserves a code deployment when documentation was
+            # merged after a failed production attempt. Any API uncertainty is fail-closed.
+            fail_closed() {
+              echo "::warning::$1"
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            }
+            if [[ "$PROD_INFRA_ENABLED" == true ]]; then
+              required_job=deploy-production
+            else
+              required_job=deploy-staging
+            fi
+            runs_json=$(gh api "repos/$REPO/actions/workflows/cd-saas.yml/runs?branch=main&event=workflow_run&status=success&per_page=10") || \
+              fail_closed "Could not inspect successful cd-saas runs"
+            base_sha=""
+            while IFS=$'\t' read -r run_id run_sha; do
+              [[ -n "$run_id" && -n "$run_sha" ]] || continue
+              jobs_json=$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100") || \
+                fail_closed "Could not inspect jobs for successful cd-saas run $run_id"
+              if jq -e --arg job "$required_job" \
+                '[.jobs[] | select(.name == $job and .conclusion == "success")] | length > 0' \
+                <<<"$jobs_json" >/dev/null; then
+                base_sha=$run_sha
+                break
+              fi
+            done < <(jq -r '.workflow_runs | sort_by(.created_at) | reverse | .[] | [.id, .head_sha] | @tsv' <<<"$runs_json")
+            [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]] || \
+              fail_closed "No successful $required_job deployment SHA was found"
+            if [[ "$base_sha" == "$SHA" ]]; then
+              changed=false
+              echo "::notice::Commit $SHA is already deployed successfully: skipping SaaS deployment."
+            else
+              compare_json=$(gh api "repos/$REPO/compare/$base_sha...$SHA") || \
+                fail_closed "Could not compare deployed $base_sha with $SHA"
+              status=$(jq -r '.status // empty' <<<"$compare_json")
+              behind_by=$(jq -r '.behind_by // -1' <<<"$compare_json")
+              commit_count=$(jq -r '(.commits // []) | length' <<<"$compare_json")
+              file_count=$(jq -r '(.files // []) | length' <<<"$compare_json")
+              if ! [[ "$behind_by" =~ ^[0-9]+$ && "$commit_count" =~ ^[0-9]+$ && "$file_count" =~ ^[0-9]+$ ]]; then
+                fail_closed "Comparison metadata is malformed for deployed $base_sha and $SHA"
+              fi
+              if [[ "$status" != ahead || "$behind_by" -ne 0 || "$commit_count" -ge 250 || "$file_count" -ge 300 ]]; then
+                fail_closed "Comparison from deployed $base_sha to $SHA is incomplete or non-linear (status=$status, behind_by=$behind_by, commits=$commit_count, files=$file_count)"
+              fi
+              files=$(jq -r '.files[]? | [.filename, .previous_filename // empty] | .[]' <<<"$compare_json")
+              changed=false
+              while IFS= read -r file; do
+                [[ -n "$file" ]] || continue
+                [[ "$file" == dist/release/* ]] && continue
+                case "$file" in
+                  server/*|cli/*|web/*|dist/*|infra/*|tests/e2e/*|tests/idp/*|package.json|package-lock.json|deny.toml|.github/workflows/cd-saas.yml)
+                    changed=true
+                    break
+                    ;;
+                esac
+              done <<<"$files"
+              if [[ "$changed" != true ]]; then
+                echo "::notice::No SaaS runtime or deployment input changed since $base_sha: skipping image build and deployment."
+              fi
+            fi
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [gate]
-    if: needs.gate.outputs.enabled == 'true' && github.event_name == 'workflow_run'
+    if: needs.gate.outputs.enabled == 'true' && needs.gate.outputs.changed == 'true' && github.event_name == 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: staging
@@ -217,7 +290,7 @@ jobs:
     # never after the run was cancelled.
     if: >-
       !cancelled() && needs.gate.outputs.enabled == 'true' &&
-      ((github.event_name == 'workflow_run' && needs.build.result == 'success') ||
+      ((github.event_name == 'workflow_run' && needs.gate.outputs.changed == 'true' && needs.build.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
     runs-on: ubuntu-latest
     # Worst case of a successful run, about 100 minutes on a normal deploy (setup ~5, state database

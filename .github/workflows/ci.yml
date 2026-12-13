@@ -61,6 +61,7 @@ jobs:
       fast_tasks: ${{ steps.plan.outputs.fast_tasks }}
       e2e_host_tasks: ${{ steps.plan.outputs.e2e_host_tasks }}
       dist_tasks: ${{ steps.plan.outputs.dist_tasks }}
+      main_turbo_cache_key: ${{ steps.main-turbo-cache.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,10 +76,36 @@ jobs:
       - name: Install Turborepo
         run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: restore-cache
         with:
           path: .turbo/cache
           key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: turbo-v1-
+      # A pull request merge ref can be based on a main commit newer than the last cache in the
+      # pull request branch. Restore the newest default-branch cache as an additional source so
+      # documentation-only changes do not rebuild every task after main advances. This is limited
+      # to same-repository pull requests. Forks keep the existing isolated cache behavior.
+      - name: Find latest main Turborepo cache
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        id: main-turbo-cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          key=$(gh api "repos/$REPO/actions/caches?ref=refs/heads/main&key=turbo-v1-&sort=created_at&direction=desc&per_page=10" \
+            --jq '[.actions_caches[] | select(.key | test("^turbo-v1-[0-9]+-[0-9]+$"))][0].key // empty' 2>/dev/null || true)
+          if [[ "$key" =~ ^turbo-v1-[0-9]+-[0-9]+$ ]]; then
+            echo "key=$key" >>"$GITHUB_OUTPUT"
+            echo "Restoring default-branch cache $key"
+          else
+            echo "No usable default-branch Turborepo cache found"
+          fi
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.main-turbo-cache.outputs.key != '' && steps.restore-cache.outputs.cache-matched-key != steps.main-turbo-cache.outputs.key
+        with:
+          path: .turbo/cache
+          key: ${{ steps.main-turbo-cache.outputs.key }}
       - name: Import merged pull request cache
         if: github.event_name == 'push' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'
         env:
@@ -899,10 +926,16 @@ jobs:
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: .ci-out }
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: restore-cache
         with:
           path: .turbo/cache
           key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: turbo-v1-
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: needs.plan.outputs.main_turbo_cache_key != '' && steps.restore-cache.outputs.cache-matched-key != needs.plan.outputs.main_turbo_cache_key
+        with:
+          path: .turbo/cache
+          key: ${{ needs.plan.outputs.main_turbo_cache_key }}
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         if: needs.plan.outputs.run_fast == 'true' || needs.plan.outputs.run_e2e_host == 'true' || needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.run_load == 'true' || needs.plan.outputs.run_saas == 'true' || needs.plan.outputs.run_public == 'true' || needs.plan.outputs.full_run == 'true'
         with: { pattern: ci-shard-*, path: .ci-shards, merge-multiple: false }

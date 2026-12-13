@@ -110,6 +110,15 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
+      # Restore the default-branch Cargo target cache. Verify export seeds its isolated target
+      # directory from server/target/debug and cli/target/debug in the next step.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            server
+            cli
+          save-if: false
+
       - name: Install trivy, actionlint, and zizmor (exact versions, verified checksums)
         run: |
           set -euo pipefail
@@ -127,6 +136,18 @@ jobs:
           SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: ./dist/assemble-public.sh "$RUNNER_TEMP/public-export"
 
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build public export image with a read-only layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/public-export
+          file: ${{ runner.temp }}/public-export/Dockerfile
+          load: true
+          push: false
+          tags: gitfacet-server-public:verify
+          cache-from: type=gha,scope=gitfacet-server-public
+
       # Before touching the external token: nothing private, green code, healthy image.
       # Tools installed above are added to this step's PATH only (never written to GITHUB_PATH
       # under a privileged trigger).
@@ -137,7 +158,21 @@ jobs:
           for tool in trivy actionlint zizmor; do
             command -v "$tool" >/dev/null || { echo "::error::$tool not found"; exit 1; }
           done
-          bash tests/ci/verify-public-export.sh "$RUNNER_TEMP/public-export"
+          tgt="$RUNNER_TEMP/public-verify-target"
+          rm -rf "$tgt"
+          for c in server cli; do
+            mkdir -p "$tgt/$c"
+            if [ -d "$c/target/debug" ]; then
+              if command -v flock >/dev/null 2>&1; then
+                flock "$c/target/debug/.cargo-lock" cp -a "$c/target/debug" "$tgt/$c/"
+              else
+                cp -a "$c/target/debug" "$tgt/$c/"
+              fi
+            fi
+          done
+          trap 'rm -rf "$tgt"' EXIT
+          PUBLIC_EXPORT_IMAGE=gitfacet-server-public:verify VERIFY_PUBLIC_TARGET_DIR="$tgt" \
+            bash tests/ci/verify-public-export.sh "$RUNNER_TEMP/public-export"
 
       # A tar archive preserves executable bits (a raw artifact drops them).
       - name: Package export
