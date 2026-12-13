@@ -1,8 +1,8 @@
 //! `git-acl-gateway`: OSS image binary. Single place that selects the modules:
 //! one repository (`tenant-single`), one identity provider (`identity-dev` or `identity-oidc`),
 //! one upstream backend (`upstream-github` or `upstream-local-git`), rules read through josh
-//! (`policy-josh`), and a fixed josh ([`StaticJosh`]). See docs/architecture-modules.md and
-//! server/README.md.
+//! (`policy-josh`), and a managed josh pool ([`JoshPool`]) by default, or a fixed josh ([`StaticJosh`])
+//! when `GITACL_JOSH_URL` is set. See docs/architecture-modules.md and server/README.md.
 
 #[cfg(not(any(feature = "identity-dev", feature = "identity-oidc")))]
 compile_error!("at least one identity module is required: identity-dev or identity-oidc");
@@ -143,51 +143,6 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// Reap helper processes when the gateway is the container's PID 1.
-///
-/// Docker exec commands are children of PID 1. Without an init supervisor, their exited
-/// processes remain zombies and eventually consume the container's pids limit. The managed
-/// josh-proxy is intentionally left to JoshPool's `Child::wait` watcher, so this reaper only
-/// waits for other direct children.
-#[cfg(target_os = "linux")]
-fn spawn_pid1_child_reaper() {
-    if std::process::id() != 1 {
-        return;
-    }
-    tokio::spawn(async {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-        loop {
-            interval.tick().await;
-            let Ok(children) = std::fs::read_to_string("/proc/self/task/1/children") else {
-                continue;
-            };
-            for child in children
-                .split_ascii_whitespace()
-                .filter_map(|pid| pid.parse::<libc::pid_t>().ok())
-            {
-                let cmdline = std::fs::read(format!("/proc/{child}/cmdline")).unwrap_or_default();
-                let stat =
-                    std::fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
-                if cmdline
-                    .split(|byte| *byte == 0)
-                    .any(|arg| arg.ends_with(b"josh-proxy"))
-                    || stat.contains(" (josh-proxy) ")
-                {
-                    continue;
-                }
-                let mut status = 0;
-                // SAFETY: `child` came from this process's child list and `status` is valid.
-                unsafe {
-                    libc::waitpid(child, &mut status, libc::WNOHANG);
-                }
-            }
-        }
-    });
-}
-
-#[cfg(not(target_os = "linux"))]
-fn spawn_pid1_child_reaper() {}
-
 #[allow(dead_code)] // unused when all modules are compiled in
 fn absent(module: &str) -> anyhow::Error {
     anyhow::anyhow!("module not included in this image: {module}")
@@ -268,7 +223,6 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    spawn_pid1_child_reaper();
 
     // Check order: served repository first (error message asserted by image tests).
     let mut cfg = GatewayConfig::from_env()?;

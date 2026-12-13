@@ -4,7 +4,7 @@
 # Composed mode:   GITACL_JOSH_URL set -> only the gateway runs, in front of that josh-proxy
 #                  (which must be hardened the same way; the gateway checks this).
 # All-in-one mode: otherwise -> the gateway starts and supervises one hardened josh-proxy through
-#                  JoshPool. The gateway is PID 1 and handles graceful shutdown itself.
+#                  JoshPool. tini is PID 1, reaps orphaned children, and forwards signals to git-acl-gateway.
 #
 # Script-specific variables (all optional):
 #   JOSH_REMOTE         josh-proxy upstream           (default https://github.com)
@@ -70,7 +70,7 @@ if [ -n "${GITACL_JOSH_URL:-}" ]; then
   if [ -n "${GITACL_LISTEN:-}" ]; then
     check_port "GITACL_LISTEN port" "${GITACL_LISTEN##*:}"
   fi
-  exec /usr/local/bin/git-acl-gateway
+  exec /sbin/tini -g -- /usr/local/bin/git-acl-gateway
 fi
 
 # --- All-in-one mode. ---
@@ -88,4 +88,4 @@ chmod 0700 "$cache_dir" "$state_dir"
 export JOSH_POOL_CACHE_DIR="$cache_dir"
 export JOSH_POOL_MAX_WORKERS="${JOSH_POOL_MAX_WORKERS:-1}"
 log "starting git-acl-gateway with JoshPool (max workers $JOSH_POOL_MAX_WORKERS, cache $cache_dir)"
-exec /usr/local/bin/git-acl-gateway
+exec /sbin/tini -g -- /usr/local/bin/git-acl-gateway

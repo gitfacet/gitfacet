@@ -48,8 +48,10 @@ FROM joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
 COPY --from=build --chmod=0755 /out/git-acl-gateway /usr/local/bin/git-acl-gateway
 COPY --chmod=0755 dist/entrypoint.sh /usr/local/bin/entrypoint.sh
 # Upgrade Alpine packages in the josh image (CVEs fixed since its release, security-image gate);
-# strip all setuid/setgid bits (SEC-23); create private working directories.
+# tini as PID 1 reaps orphaned git/exec child processes; strip all setuid/setgid bits (SEC-23);
+# create private working directories.
 RUN apk upgrade --no-cache \
+ && apk add --no-cache tini \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
  && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /tmp/josh-data
 
