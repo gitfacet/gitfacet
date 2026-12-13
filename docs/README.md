@@ -35,7 +35,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 |---|---|
 | Filtered read (clone, fetch, pull) | In place: two passes on the same head, cut in time, only `main` advertised |
 | Identity | In place: `dev` (E2E suite) and `oidc` (Clerk, Google…), discovery for the CLI |
-| `gfct` CLI | `auth login` and credential helper in place; `logout`, `whoami` to do |
+| `gfct` CLI | `auth login` (PKCE & device flow), `whoami`, `logout` and credential helper in place |
 | Strict permission format | Specified (ADR-001); the parser still accepts the old format, built-in `@all` to do |
 | Push | Specified (ADR-002); every push answers 403 today |
 | Private image and Railway | Specified (ADR-004); `dist/` and continuous integration in progress |

@@ -390,8 +390,9 @@ fn device_error(error: &str, description: Option<&str>) -> anyhow::Error {
 }
 
 fn device_interval(advertised: Option<u64>) -> Duration {
-    // The environment override is intentionally undocumented and exists for deterministic
-    // local tests. Production responses are clamped to RFC 8628's one-second minimum.
+    // The debug/test environment override exists for deterministic fast local tests.
+    // Release builds always honor the advertised interval clamped to RFC 8628's 1 s floor.
+    #[cfg(debug_assertions)]
     if let Ok(ms) = std::env::var("GFCT_DEVICE_POLL_INTERVAL_MS") {
         if let Ok(ms) = ms.parse::<u64>() {
             return Duration::from_millis(ms.max(1));

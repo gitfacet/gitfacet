@@ -37,7 +37,7 @@ Order of the HTTP pipeline: fixed routes (`/healthz`, `/ready`, discovery), repo
 
 | Folder | Role | Status |
 |---|---|---|
-| `cli/` | `gfct` CLI: `auth login` (discovery, PKCE, local callback), `git` credential helper | In place; `logout`, `whoami` to do |
+| `cli/` | `gfct` CLI: `auth login` (discovery, PKCE, local callback), `git` credential helper | In place (login, device flow, whoami, logout, credential helper) |
 | `server/crates/acl` | Pure core, without input/output: reading `.permissions` and `.org/`, roles, josh filter compilation, cut in time (`periods.rs`) | In place; built-in `@all` and push refusals to do |
 | `server/crates/core` | Types, interfaces, rules cache, josh pack maintenance | In place (pass 2) |
 | `server/crates/gateway` | `gitacl_gateway` library and `git-acl-gateway` binary: HTTP pipeline, Git relay, controlled push, `/ready`, discovery | In place |

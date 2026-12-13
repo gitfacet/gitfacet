@@ -196,28 +196,28 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
     let selected = args.url.as_deref().map(store::origin).transpose()?;
     let _lock = Store::lock()?;
     let mut st = Store::load()?;
-    let removed = if args.all {
+    let (removed_count, dirty, unset) = if args.all {
         let origins = st.hosts.keys().cloned().collect::<Vec<_>>();
+        let count = origins.len();
         st.hosts.clear();
-        origins
+        (count, count > 0, origins)
     } else {
         let origin = selected
             .as_deref()
             .context("either --url or --all is required")?;
-        if st.hosts.remove(origin).is_some() {
-            vec![origin.to_string()]
-        } else {
-            Vec::new()
-        }
+        let existed = st.hosts.remove(origin).is_some();
+        (usize::from(existed), existed, vec![origin.to_string()])
     };
-    st.save()?;
     if !args.skip_git_config {
-        for origin in &removed {
+        for origin in &unset {
             unset_git_helper(origin)?;
         }
     }
+    if dirty {
+        st.save()?;
+    }
     if args.all {
-        eprintln!("Logged out from {} gateway(s).", removed.len());
+        eprintln!("Logged out from {removed_count} gateway(s).");
     } else if let Some(origin) = selected {
         eprintln!("Logged out from {}.", sanitize(&origin));
     }

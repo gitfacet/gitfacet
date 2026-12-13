@@ -196,14 +196,33 @@ fn response(status: &str, body: serde_json::Value) -> String {
 #[test]
 fn device_flow_handles_pending_slow_down_then_success() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let issuer = format!("http://{address}");
     let token = jwt(&issuer, "gfct-device", chrono_like_now() + 3600);
     let server_issuer = issuer.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_stop = stop.clone();
     let server = thread::spawn(move || {
         let mut polls = 0;
-        for _ in 0..6 {
-            let (mut stream, _) = listener.accept().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut served = 0;
+        while !server_stop.load(std::sync::atomic::Ordering::Relaxed)
+            && served < 6
+            && std::time::Instant::now() < deadline
+        {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            };
+            served += 1;
             let request = read_request(&mut stream);
             let path = request.split_whitespace().nth(1).unwrap_or_default();
             let (status, body) = match path {
@@ -262,6 +281,7 @@ fn device_flow_handles_pending_slow_down_then_success() {
         serde_json::from_slice(&std::fs::read(dir.join("hosts.json")).unwrap()).unwrap();
     assert_eq!(stored["hosts"][&issuer]["email"], "alice@example.test");
     assert!(!String::from_utf8_lossy(&out.stderr).contains("device-secret"));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     server.join().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
