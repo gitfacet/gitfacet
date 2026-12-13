@@ -30,13 +30,22 @@ fn host(email: &str) -> serde_json::Value {
 }
 
 #[test]
-fn legacy_store_migrates_when_saved() {
-    let d = temp_dir("migration");
+fn erase_updates_active_profile_without_flat_fields() {
+    let d = temp_dir("erase");
     let git = d.join("gitconfig");
     std::fs::write(
         d.join("hosts.json"),
-        serde_json::to_vec(&json!({"hosts":{"https://git.test":host("legacy@example.test")}}))
-            .unwrap(),
+        serde_json::to_vec(&json!({
+            "hosts": {
+                "https://git.test": {
+                    "active": "work@example.test",
+                    "profiles": {
+                        "work@example.test": host("work@example.test")
+                    }
+                }
+            }
+        }))
+        .unwrap(),
     )
     .unwrap();
     let out = run(
@@ -50,7 +59,7 @@ fn legacy_store_migrates_when_saved() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["hosts"][0]["profile"], "legacy@example.test");
+    assert_eq!(v["hosts"][0]["profile"], "work@example.test");
 
     use std::io::Write;
     let mut erase = Command::new(env!("CARGO_BIN_EXE_gfct"))
@@ -73,17 +82,14 @@ fn legacy_store_migrates_when_saved() {
 
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(d.join("hosts.json")).unwrap()).unwrap();
+    let entry = &saved["hosts"]["https://git.test"];
+    assert_eq!(entry["active"], "work@example.test");
+    assert!(entry.get("id_token").is_none());
     assert_eq!(
-        saved["hosts"]["https://git.test"]["active"],
-        "legacy@example.test"
+        entry["profiles"]["work@example.test"]["email"],
+        "work@example.test"
     );
-    assert_eq!(
-        saved["hosts"]["https://git.test"]["profiles"]["legacy@example.test"]["email"],
-        "legacy@example.test"
-    );
-    assert!(
-        saved["hosts"]["https://git.test"]["profiles"]["legacy@example.test"]["id_token"].is_null()
-    );
+    assert!(entry["profiles"]["work@example.test"]["id_token"].is_null());
 
     #[cfg(unix)]
     {

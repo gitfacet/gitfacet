@@ -104,7 +104,7 @@ The CLI client SHALL be a public client (without a confidential secret), with PK
 
 ## Multi-profile authentication
 
-Each gateway origin stores an `active` profile name and a `profiles` map. Legacy flat host records are migrated in memory to a profile named from the sanitized email claim truncated to 64 characters (or `default`) and are written back in the multi-profile format with owner-only permissions. Retained flat fields provide read compatibility for legacy v1 binaries only; writes from a v1 binary overwrite sibling profiles, so mixed v1/v2 write setups are unsupported.
+Each gateway origin stores an `active` profile name and a `profiles` map in `hosts.json` with owner-only permissions.
 
 `auth login --profile NAME` validates a profile name and updates only that profile. Without the option, the profile name comes from the sanitized email claim truncated to 64 characters or `default`. A successful login activates the selected profile while preserving sibling profiles.
 

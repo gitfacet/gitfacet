@@ -53,13 +53,18 @@ fn whoami_json_is_complete_and_secret_free() {
     let secret = "raw-client-secret";
     let store = json!({"hosts": {
         "https://git.example.test": {
-            "issuer": "https://idp.example.test",
-            "client_id": "gfct",
-            "client_secret": secret,
-            "token_endpoint": "https://idp.example.test/token",
-            "id_token": id,
-            "refresh_token": refresh,
-            "email": "alice@example.test"
+            "active": "alice@example.test",
+            "profiles": {
+                "alice@example.test": {
+                    "issuer": "https://idp.example.test",
+                    "client_id": "gfct",
+                    "client_secret": secret,
+                    "token_endpoint": "https://idp.example.test/token",
+                    "id_token": id,
+                    "refresh_token": refresh,
+                    "email": "alice@example.test"
+                }
+            }
         }
     }});
     std::fs::write(dir.join("hosts.json"), serde_json::to_vec(&store).unwrap()).unwrap();
@@ -86,10 +91,15 @@ fn logout_url_is_idempotent_and_removes_git_helper() {
     let git_config = dir.join("gitconfig");
     let store = json!({"hosts": {
         "https://git.example.test": {
-            "issuer": "https://idp.example.test",
-            "client_id": "gfct",
-            "token_endpoint": "https://idp.example.test/token",
-            "id_token": null
+            "active": "default",
+            "profiles": {
+                "default": {
+                    "issuer": "https://idp.example.test",
+                    "client_id": "gfct",
+                    "token_endpoint": "https://idp.example.test/token",
+                    "id_token": null
+                }
+            }
         }
     }});
     std::fs::write(dir.join("hosts.json"), serde_json::to_vec(&store).unwrap()).unwrap();
@@ -133,8 +143,18 @@ fn logout_url_is_idempotent_and_removes_git_helper() {
     assert!(remaining["hosts"].as_object().unwrap().is_empty());
 
     let all_store = json!({"hosts": {
-        "https://one.example.test": {"issuer":"https://idp.example.test","client_id":"gfct","token_endpoint":"https://idp.example.test/token","id_token":null},
-        "https://two.example.test": {"issuer":"https://idp.example.test","client_id":"gfct","token_endpoint":"https://idp.example.test/token","id_token":null}
+        "https://one.example.test": {
+            "active": "default",
+            "profiles": {
+                "default": {"issuer":"https://idp.example.test","client_id":"gfct","token_endpoint":"https://idp.example.test/token","id_token":null}
+            }
+        },
+        "https://two.example.test": {
+            "active": "default",
+            "profiles": {
+                "default": {"issuer":"https://idp.example.test","client_id":"gfct","token_endpoint":"https://idp.example.test/token","id_token":null}
+            }
+        }
     }});
     std::fs::write(
         dir.join("hosts.json"),
@@ -279,7 +299,13 @@ fn device_flow_handles_pending_slow_down_then_success() {
     );
     let stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("hosts.json")).unwrap()).unwrap();
-    assert_eq!(stored["hosts"][&issuer]["email"], "alice@example.test");
+    let entry = &stored["hosts"][&issuer];
+    assert_eq!(entry["active"], "alice@example.test");
+    assert!(entry.get("email").is_none());
+    assert_eq!(
+        entry["profiles"]["alice@example.test"]["email"],
+        "alice@example.test"
+    );
     assert!(!String::from_utf8_lossy(&out.stderr).contains("device-secret"));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     server.join().unwrap();

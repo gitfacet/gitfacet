@@ -31,67 +31,11 @@ pub struct Host {
     pub email: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct HostEntry {
+    #[serde(default)]
     pub active: Option<String>,
     pub profiles: BTreeMap<String, Host>,
-}
-
-impl Serialize for HostEntry {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct;
-        let mut out = serializer.serialize_struct("HostEntry", 9)?;
-        out.serialize_field("active", &self.active)?;
-        out.serialize_field("profiles", &self.profiles)?;
-        // Retain the legacy active-host fields for readers that only understand v1.
-        if let Some(name) = self.active.as_deref() {
-            if let Some(host) = self.profiles.get(name) {
-                out.serialize_field("issuer", &host.issuer)?;
-                out.serialize_field("client_id", &host.client_id)?;
-                out.serialize_field("client_secret", &host.client_secret)?;
-                out.serialize_field("token_endpoint", &host.token_endpoint)?;
-                out.serialize_field("id_token", &host.id_token)?;
-                out.serialize_field("refresh_token", &host.refresh_token)?;
-                out.serialize_field("email", &host.email)?;
-            }
-        }
-        out.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for HostEntry {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        if value.get("profiles").is_some() {
-            #[derive(Deserialize)]
-            struct Multi {
-                #[serde(default)]
-                active: Option<String>,
-                #[serde(default)]
-                profiles: BTreeMap<String, Host>,
-            }
-            let m: Multi = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            Ok(Self {
-                active: m.active,
-                profiles: m.profiles,
-            })
-        } else {
-            let host: Host = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            let name = default_profile_name(host.email.as_deref());
-            let mut profiles = BTreeMap::new();
-            profiles.insert(name.clone(), host);
-            Ok(Self {
-                active: Some(name),
-                profiles,
-            })
-        }
-    }
 }
 
 pub fn valid_profile_name(name: &str) -> bool {
@@ -523,5 +467,39 @@ pub(crate) mod tests {
             default_profile_name(Some("a\nb\rc@example.test")),
             "abc@example.test"
         );
+    }
+
+    #[test]
+    fn host_entry_uses_multi_profile_schema_only() {
+        let mut st = sample();
+        let host = st.hosts["https://git.acme.test"].profiles["default"].clone();
+        let entry = HostEntry {
+            active: Some("work".into()),
+            profiles: BTreeMap::from([(
+                "work".into(),
+                Host {
+                    refresh_token: Some("MARKER_REFRESH".into()),
+                    client_secret: Some("MARKER_SECRET".into()),
+                    email: Some("alice@acme.test".into()),
+                    ..host.clone()
+                },
+            )]),
+        };
+        st.hosts.insert("https://git.acme.test".into(), entry);
+        let value = serde_json::to_value(&st).unwrap();
+        let serialized_entry = value["hosts"]["https://git.acme.test"].as_object().unwrap();
+        assert_eq!(serialized_entry.len(), 2);
+        assert!(serialized_entry.contains_key("active"));
+        assert!(serialized_entry.contains_key("profiles"));
+        assert!(!serialized_entry.contains_key("id_token"));
+        assert!(!serialized_entry.contains_key("refresh_token"));
+        assert!(!serialized_entry.contains_key("client_secret"));
+
+        let legacy_flat = serde_json::json!({
+            "hosts": {
+                "https://git.acme.test": host
+            }
+        });
+        assert!(serde_json::from_value::<Store>(legacy_flat).is_err());
     }
 }

@@ -152,7 +152,10 @@ fn pkce_login_against_mock_idp() {
     );
     let hosts: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cfg.join("hosts.json")).unwrap()).unwrap();
-    let h = &hosts["hosts"]["http://127.0.0.1:9"];
+    let entry = &hosts["hosts"]["http://127.0.0.1:9"];
+    assert_eq!(entry["active"], "bob@externe.example");
+    assert!(entry.get("email").is_none());
+    let h = &entry["profiles"]["bob@externe.example"];
     assert_eq!(h["email"], "bob@externe.example");
     assert_eq!(h["refresh_token"], "rt-bob");
     assert_eq!(h["issuer"], idp.issuer.as_str());
