@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Prepare Railway resources left behind by a partial OpenTofu apply, then bootstrap web.
-# railway-prepare-apply.sh <tofu root dir> <gateway image> <web image>
+# railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [josh cache volume name]
 set -euo pipefail
 
-dir=${1:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image>}
-gw_image=${2:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image>}
-web_image=${3:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image>}
+dir=${1:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [josh cache volume name]}
+gw_image=${2:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [josh cache volume name]}
+web_image=${3:?usage: railway-prepare-apply.sh <tofu root dir> <gateway image> <web image> [josh cache volume name]}
+volume_name=${4:-josh-cache}
+if [[ ! $volume_name =~ ^[a-z0-9][a-z0-9-]{0,62}$ || $volume_name == postgres-volume ]]; then
+  echo "railway-prepare-apply: invalid josh cache volume name: $volume_name" >&2
+  exit 2
+fi
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=infra/scripts/railway-gql.sh
 source "$here/railway-gql.sh"
@@ -87,14 +92,18 @@ if [[ -n $project_id ]]; then
   }
 
   if [[ $has_josh_cache == false ]]; then
-    while IFS=$'\t' read -r volume_id volume_name; do
+    while IFS=$'\t' read -r volume_id current_volume_name; do
       [[ -n $volume_id ]] || continue
-      [[ $volume_name == josh-cache ]] || continue
+      [[ $current_volume_name == "$volume_name" ]] || continue
       attached_count=$(jq -r --arg id "$volume_id" '[.project.environments.edges[].node.volumeInstances.edges[].node | select(.volumeId == $id and (.serviceId // "") != "")] | length' <<<"$project_data")
       if [[ $attached_count == 0 ]]; then
         # shellcheck disable=SC2016 # GraphQL variables are supplied in the JSON argument
-        railway_gql 'mutation VolumeDelete($volumeId: String!) { volumeDelete(volumeId: $volumeId) }' \
-          "$(jq -cn --arg volumeId "$volume_id" '{volumeId: $volumeId}')" >/dev/null
+        delete_resp=$(railway_gql 'mutation VolumeDelete($volumeId: String!) { volumeDelete(volumeId: $volumeId) }' \
+          "$(jq -cn --arg volumeId "$volume_id" '{volumeId: $volumeId}')")
+        if ! jq -e '.volumeDelete == true' <<<"$delete_resp" >/dev/null 2>&1; then
+          echo "railway-prepare-apply: volumeDelete failed for $volume_id ($current_volume_name): $delete_resp" >&2
+          exit 1
+        fi
         poll_removed volume "$volume_id"
       fi
     done < <(jq -r '.project.volumes.edges[].node | [.id, .name] | @tsv' <<<"$project_data")
@@ -108,8 +117,12 @@ if [[ -n $project_id ]]; then
       instance_count=$(jq -r --arg id "$service_id" '[.project.environments.edges[].node.serviceInstances.edges[].node | select(.serviceId == $id)] | length' <<<"$project_data")
       if [[ $instance_count == 0 ]]; then
         # shellcheck disable=SC2016 # GraphQL variables are supplied in the JSON argument
-        railway_gql 'mutation ServiceDelete($id: String!) { serviceDelete(id: $id) }' \
-          "$(jq -cn --arg id "$service_id" '{id: $id}')" >/dev/null
+        delete_resp=$(railway_gql 'mutation ServiceDelete($id: String!) { serviceDelete(id: $id) }' \
+          "$(jq -cn --arg id "$service_id" '{id: $id}')")
+        if ! jq -e '.serviceDelete == true' <<<"$delete_resp" >/dev/null 2>&1; then
+          echo "railway-prepare-apply: serviceDelete failed for $service_id ($current_name): $delete_resp" >&2
+          exit 1
+        fi
         poll_removed service "$service_id"
       fi
     done < <(jq -r '.project.services.edges[].node | [.id, .name] | @tsv' <<<"$project_data")

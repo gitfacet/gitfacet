@@ -21,7 +21,7 @@ resource "railway_database" "postgres" {
 
 resource "railway_volume" "josh_cache" {
   environment_id = var.environment_id
-  name           = "josh-cache"
+  name           = var.josh_cache_volume_name
   size_mb        = var.josh_cache_size_mb
   # Railway adds these alerts to every volume and keeps them: without them the plan proposes to
   # remove 80 and 95 on every run.

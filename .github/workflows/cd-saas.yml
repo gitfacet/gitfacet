@@ -333,7 +333,7 @@ jobs:
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
-          bash infra/scripts/railway-prepare-apply.sh infra/envs/staging "$GW" "$WEB"
+          bash infra/scripts/railway-prepare-apply.sh infra/envs/staging "$GW" "$WEB" josh-cache-staging
       - name: tofu apply staging (including web pre-deploy migrations)
         id: apply
         env:
@@ -696,7 +696,7 @@ jobs:
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
-          bash infra/scripts/railway-prepare-apply.sh infra/envs/prod "$GW" "$WEB"
+          bash infra/scripts/railway-prepare-apply.sh infra/envs/prod "$GW" "$WEB" josh-cache
       - name: tofu apply prod (including web pre-deploy migrations)
         env:
           GW: ${{ steps.images.outputs.gateway_image }}

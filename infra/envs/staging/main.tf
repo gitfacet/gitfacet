@@ -46,6 +46,10 @@ module "railway" {
   gateway_domain     = var.gateway_domain
   secrets_version    = var.secrets_version
   web_cdn_enabled    = var.web_cdn_enabled
+  # Railway soft-deletes volumes for 48 hours and keeps deleted volume names in project.volumes,
+  # so an environment-scoped name avoids colliding with the deleted "josh-cache" tombstone left
+  # when the former production environment was removed from gitfacet-saas.
+  josh_cache_volume_name = "josh-cache-staging"
   gateway_variables = {
     IDENTITY_PROVIDER  = "oidc"
     OIDC_ISSUER        = var.oidc_issuer

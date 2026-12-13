@@ -211,6 +211,8 @@ def railway_op(op, v):
     if op == "ServiceDelete":
         fixture = orphan_load()
         if fixture is not None:
+            if fixture.get("rejectDelete"):
+                return {"serviceDelete": False}
             fixture["services"]["edges"] = [x for x in fixture.get("services", {}).get("edges", [])
                                               if x.get("node", {}).get("id") != v["id"]]
             orphan_save(fixture)
@@ -223,6 +225,8 @@ def railway_op(op, v):
     if op == "VolumeDelete":
         fixture = orphan_load()
         if fixture is not None:
+            if fixture.get("rejectDelete"):
+                return {"volumeDelete": False}
             fixture["volumes"]["edges"] = [x for x in fixture.get("volumes", {}).get("edges", [])
                                              if x.get("node", {}).get("id") != v["volumeId"]]
             orphan_save(fixture)
