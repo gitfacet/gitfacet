@@ -130,19 +130,6 @@ When GitHub's status line refuses `main` for a reason other than a moved head or
 
 ## ADDED Requirements
 
-### Requirement: Upstream refusal text never relayed
-For a refusal of the upstream repository, the gateway MUST NOT relay the text of this refusal, which can contain the filter (hence hidden names) or branch names; the log only keeps its code.
-
-#### Scenario: refusal text kept out of the answer and the log
-- **GIVEN** GitHub refuses bob's write with a text naming a branch and a path
-- **WHEN** the gateway answers bob
-- **THEN** neither the answer nor the log contain that text, only the code `amont` and the fixed explanation
-
-#### Scenario: refusal text naming a hidden folder (#89)
-- **GIVEN** GitHub refuses bob's write with text naming `rh/direction/`, which bob cannot read
-- **WHEN** the gateway answers bob
-- **THEN** no line sent to bob contains that text, the log keeps only `amont`, and no partial commit is written
-
 ### Requirement: Conditional write with an explicit expected value
 The gateway SHALL write directly to the upstream with X, the commit of the rights, as explicit expected value of `main` (`git push --force-with-lease=refs/heads/main:<X>`, no `+` nor `--force`): `main` is updated only if it is still exactly X, checked by the upstream when it applies the update, even if `main` moved after the head check. The expected value MUST NOT be the value advertised at write time nor rely only on fast-forward. Only objects not reachable from X SHALL be sent.
 
@@ -180,7 +167,7 @@ When the author's commit does not start from the tip of its view at X, or the up
 - **THEN** the served head is already X', and bob's immediate new push is checked at X'
 
 ### Requirement: Pushes queued per repository
-The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served. A push's base X SHALL be the head checked upstream when it takes the write lock. A push MUST wait for its turn instead of being refused, within `GITACL_MAX_CONCURRENT_PUSHES` pushes in flight (default 8, waiting included) and `GITACL_PUSH_QUEUE_SECS` of wait (default 60); beyond, 503 with `Retry-After`.
+The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served. A push's base X SHALL be the head checked upstream when it takes the write lock. A push MUST wait for its turn instead of being refused, within `GITACL_MAX_CONCURRENT_PUSHES` pushes in flight (default 8, waiting included) and `GITACL_PUSH_QUEUE_SECS` of wait (default 60). Beyond `GITACL_MAX_CONCURRENT_PUSHES`, a push SHALL be refused at once before reading its body with HTTP 503 and `Retry-After` in under 1 s; if waiting for the write lock exceeds `GITACL_PUSH_QUEUE_SECS`, the push SHALL abort before any upstream write with `git-acl: too many pushes queued: retry in 30 s` (HTTP 503 with `Retry-After: 30`, or a failed side-band Git status carrying that fixed line if `#85` keepalive already started the HTTP 200 response), never with the code `amont`.
 
 #### Scenario: two simultaneous pushes on folders invisible to each other
 - **GIVEN** u01 and u03 do not see each other's folders
@@ -205,4 +192,4 @@ The gateway SHALL process the checks and the write of the pushes of one reposito
 #### Scenario: wait too long
 - **GIVEN** GitHub is so slow that bob's push waited 60 s for its turn
 - **WHEN** the wait ends
-- **THEN** bob's push is refused with the code `amont` and `too many pushes queued: retry in 30 s`, and nothing is written
+- **THEN** bob's push aborts before any upstream write with `git-acl: too many pushes queued: retry in 30 s` (HTTP 503 with `Retry-After: 30`, or a failed side-band Git status carrying that line if `#85` keepalive already opened HTTP 200), never with the code `amont`, and nothing is written

@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: No durable state
-Stage 1 SHALL run as one vertically scaled Railway `gateway` attached to the persistent Railway Volume from #119. The instance MUST NOT require a database or an external cache, and no correctness decision may depend on persistence. The reference repository and josh-proxy cache live in rebuildable working state and are reinitialized from the upstream at each start. The volume may retain files between restarts, but the gateway MUST remain correct after losing them. Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
+Stage 1 SHALL run as one vertically scaled Railway `gateway` attached to the persistent Railway Volume from #119, while several instances SHALL still be able to serve the same upstream repository at the same time during transitions such as rolling deploys (coordinating solely via conditional upstream writes). The instance MUST NOT require a database or an external cache, and no correctness decision may depend on persistence. The reference repository and josh-proxy cache live in rebuildable working state and are reinitialized from the upstream at each start. The volume may retain files between restarts, but the gateway MUST remain correct after losing them. Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
 
 #### Scenario: Railway volume is disposable
 - **GIVEN** the Railway Volume is empty or its rebuildable files are lost

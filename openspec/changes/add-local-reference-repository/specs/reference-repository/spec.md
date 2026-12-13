@@ -163,7 +163,12 @@ The reference repository SHALL always be on, in every image. Stage 1 SHALL use o
 - **THEN** all succeed within the settled budget of 2 s
 
 ### Requirement: Resource threshold
-A repository for which the instance lacks, at start or when the repository is activated, the disk (2 × size + 2 GiB) or the memory to hold its reference repository MUST NOT be served: its requests get 503 with `git-acl: instance capacity reached for this repository`, the log carries `ALERT capacity` with the needed and free amounts, and the other repositories keep being served.
+A repository for which the instance lacks, at start or when the repository is activated, the disk (2 × size + 2 GiB) or the memory to hold its reference repository MUST NOT be served: once the caller has been authenticated (`401` otherwise) and resolved to an authorized served repository, its requests get 503 with `git-acl: instance capacity reached for this repository`, the log carries `ALERT capacity` with the needed and free amounts, and the other repositories keep being served. Unknown, unauthorized, or hidden repository paths MUST still receive an indistinguishable `404`, never `503`.
+
+#### Scenario: unauthorized or unknown repository hides capacity state
+- **GIVEN** an existing served repository failed the resource threshold check (or a path does not exist)
+- **WHEN** an authenticated caller who is not allowed to resolve that repository requests it
+- **THEN** the response is HTTP 404 (indistinguishable from an unknown repository), never 503
 
 #### Scenario: no room for a new repository
 - **GIVEN** a hosted instance whose free disk is below 2 × size + 2 GiB for a new workspace's repository
