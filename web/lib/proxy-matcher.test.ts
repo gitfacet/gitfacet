@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
+import { RESERVED_WORKSPACE_SLUGS } from "./workspace-paths.ts";
 
 // The Clerk middleware's matcher (proxy.ts), compiled by Next.js's own function, exactly as the
 // build does. proxy.ts is read as text: Next.js reads `config` statically, so the matcher is a
@@ -70,5 +71,51 @@ test("repository pages, sign-in redirect included, are never cacheable (next.con
   const covered = (p: string) => rules.some((r) => new RegExp(tryToParsePath(r.source).regexStr!).test(p));
   for (const p of ["/acme/gh/o/r", "/acme/gh/vercel/next.js", "/acme/gh/o/r/read", "/acme/gh/o/r/read/src/app.js", "/acme/gh/o/r/read/docs/logo.png", "/acme/gh/o/r/read/a.csv"]) {
     assert.ok(covered(p), p);
+  }
+});
+
+test("reserved app and platform segments never bypass Clerk on /<slug>/mcp", () => {
+  for (const slug of RESERVED_WORKSPACE_SLUGS) {
+    assert.ok(runs(`/${slug}/mcp`), `/${slug}/mcp must run through Clerk`);
+    assert.ok(runs(`/${slug}/mcp/`), `/${slug}/mcp/ must run through Clerk`);
+    assert.ok(runs(`/.well-known/oauth-protected-resource/${slug}/mcp`), `/.well-known/oauth-protected-resource/${slug}/mcp must run through Clerk`);
+  }
+});
+
+test("every page and route handler under app/ runs through Clerk except the explicit self-authenticated list", () => {
+  const selfAuthRoutes = new Set([
+    "app/api/internal/repo-token/route.ts",
+    "app/api/github/webhook/route.ts",
+    "app/api/health/route.ts",
+    "app/.well-known/oauth-protected-resource/[workspace]/mcp/route.ts",
+    "app/[workspace]/mcp/route.ts",
+  ]);
+  const found: { file: string; sample: string }[] = [];
+  const walkApp = (dir: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, e.name);
+      if (e.isDirectory()) walkApp(full);
+      else if (/^(page|route)\.(tsx?|jsx?|mjs)$/.test(e.name)) {
+        const segments = relative(join(web, "app"), dir).split(sep).filter(Boolean);
+        const parts: string[] = [];
+        for (const s of segments) {
+          if (/^\(.*\)$/.test(s) || s.startsWith("@")) continue;
+          if (/^\[\[?\.\.\..+\]?\]$/.test(s)) parts.push("a/b");
+          else if (s === "[workspace]") parts.push("acme");
+          else if (/^\[.+\]$/.test(s)) parts.push("sample");
+          else parts.push(s);
+        }
+        found.push({ file: relative(web, full).split(sep).join("/"), sample: `/${parts.join("/")}` });
+      }
+    }
+  };
+  walkApp(join(web, "app"));
+  assert.ok(found.length > 20, `only ${found.length} routes found under app/`);
+  for (const r of found) {
+    if (selfAuthRoutes.has(r.file)) {
+      assert.ok(!runs(r.sample), `${r.file} (${r.sample}) is allowlisted as self-authenticated but runs Clerk`);
+    } else {
+      assert.ok(runs(r.sample), `${r.file} (${r.sample}) unexpectedly skips Clerk middleware`);
+    }
   }
 });

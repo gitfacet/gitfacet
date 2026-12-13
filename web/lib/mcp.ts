@@ -2,9 +2,10 @@ import vm from "node:vm";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { baseName, resolve, type Entry, type RepoModel } from "./acl.ts";
-import { isSafePath, looksBinary } from "./reader.ts";
+import { baseName, resolve, visibilityMap, type Entry, type RepoModel } from "./acl.ts";
+import { isSafePath, looksBinary, type ReaderCoreContext } from "./reader.ts";
 import type { RepoRecord, WorkspaceRow } from "./store.ts";
+import { isReservedWorkspaceSlug } from "./workspace-paths.ts";
 
 export const MAX_FILE_BYTES = 512 * 1024;
 const MAX_SEARCH_FILES = 200;
@@ -416,7 +417,7 @@ export function authUnavailable(): Response {
 
 export function metadataResponse(request: Request, workspace: string, env: NodeJS.ProcessEnv = process.env): Response {
   if (!enabled(env)) return new Response(null, { status: 404 });
-  if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(workspace)) return new Response(null, { status: 404 });
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(workspace) || isReservedWorkspaceSlug(workspace)) return new Response(null, { status: 404 });
   const authIssuer = issuer(env);
   if (!authIssuer) return new Response(null, { status: 503 });
   return Response.json({ resource: `${publicOrigin(request, env)}/${workspace}/mcp`, authorization_servers: [authIssuer], bearer_methods_supported: ["header"] });
@@ -428,7 +429,7 @@ export type MembershipDeps<W extends McpWorkspace = McpWorkspace> = {
 };
 
 export async function workspaceMembership<W extends McpWorkspace>(userId: string, slug: string, deps: MembershipDeps<W>): Promise<W | null> {
-  if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(slug)) return null;
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(slug) || isReservedWorkspaceSlug(slug)) return null;
   const workspace = await deps.getWorkspaceBySlug(slug);
   if (!workspace) return null;
   return (await deps.listUserOrgIds(userId)).includes(workspace.clerkOrgId ?? "") ? workspace : null;
@@ -731,4 +732,45 @@ export function createToolCaller(deps: McpDeps) {
       return errorUnavailable();
     }
   };
+}
+
+export function createServerMcpCaller<S extends McpSource = McpSource>(deps: {
+  listWorkspaceRepos: (workspaceId: string) => Promise<RepoRecord[]>;
+  loadReaderContext: (
+    identity: { sub: string; emails: string[] },
+    slug: string,
+    repoFullName: string,
+    verified: { workspace: { slug: string; name: string }; record: RepoRecord },
+  ) => Promise<ReaderCoreContext<S>>;
+  rawBlobText: (source: S, sha: string) => Promise<string>;
+  rawText: (source: S, sha: string, path: string) => Promise<string>;
+  cacheSize?: number;
+  now?: () => string;
+  log?: (line: LogLine) => void;
+}) {
+  const blobCache = new BlobCache(deps.cacheSize ?? 100);
+  return createToolCaller({
+    listRepos: (workspace) => deps.listWorkspaceRepos(workspace.id),
+    async loadRepo(record, identity, workspace) {
+      const res = await deps.loadReaderContext(
+        { sub: identity.userId, emails: identity.emails },
+        workspace.slug,
+        record.githubRepo.toLowerCase(),
+        { workspace: { slug: workspace.slug, name: workspace.name }, record },
+      );
+      if (res.kind !== "ok") throw new Error(`repo ${res.kind}`);
+      return {
+        record: res.record,
+        source: res.source,
+        sha: res.sha,
+        model: res.model,
+        me: res.me,
+        visibility: visibilityMap(res.model, res.me ?? ""),
+      } satisfies LoadedRepo;
+    },
+    readFile: async (ctx, entry) =>
+      entry.sha ? blobCache.get(entry.sha, () => deps.rawBlobText(ctx.source as S, entry.sha!)) : deps.rawText(ctx.source as S, ctx.sha, entry.path),
+    now: deps.now,
+    log: deps.log,
+  });
 }

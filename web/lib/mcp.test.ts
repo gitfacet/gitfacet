@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { buildModel } from "./model.ts";
-import { directoryName, visibilityMap, type RepoModel } from "./acl.ts";
+import { visibilityMap, type RepoModel } from "./acl.ts";
+import { resolveReaderCore } from "./reader.ts";
 import {
   authenticateBearer,
   authenticateMcpRequest,
   BlobCache,
+  createServerMcpCaller,
   createToolCaller,
   enabled,
   handleMcpRequest,
@@ -424,20 +426,30 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
   const observedEmails: string[][] = [];
   let loadCount = 0;
 
-  const toolCaller = createToolCaller({
-    listRepos: (ws) => store.listWorkspaceRepos(ws.id),
-    loadRepo: async (rec, id) => {
+  const toolCaller = createServerMcpCaller({
+    listWorkspaceRepos: (workspaceId) => store.listWorkspaceRepos(workspaceId),
+    loadReaderContext: (id, slug, repoFullName, verified) => {
       loadCount++;
       observedEmails.push(id.emails);
-      const model = await buildModel(walk(fixture), async (p) =>
-        p === ".org/users.yaml" ? routeUsersYaml : fs.readFileSync(path.join(fixture, p), "utf8"));
-      const me = directoryName(model.org, id.userId, id.emails);
-      const sha = "c".repeat(40);
-      return { record: rec, source: { owner: "Acme", name: "Brain", branch: "main" }, sha, model, me, visibility: visibilityMap(model, me ?? "") };
+      return resolveReaderCore(id, slug, repoFullName, verified, {
+        buildSource: async (rec) => {
+          const [owner, name] = rec.githubRepo.split("/");
+          return { owner, name, branch: rec.defaultBranch };
+        },
+        loadRepo: async () => ({
+          sha: "c".repeat(40),
+          model: await buildModel(walk(fixture), async (p) =>
+            p === ".org/users.yaml" ? routeUsersYaml : fs.readFileSync(path.join(fixture, p), "utf8")),
+        }),
+      });
     },
-    readFile: async (_ctx, entry) => {
-      fetchedBlobs.push(entry.path);
-      return fs.readFileSync(path.join(fixture, entry.path), "utf8");
+    rawBlobText: async (_source, sha) => {
+      fetchedBlobs.push(sha);
+      return "";
+    },
+    rawText: async (_source, _sha, p) => {
+      fetchedBlobs.push(p);
+      return fs.readFileSync(path.join(fixture, p), "utf8");
     },
   });
 
@@ -514,6 +526,9 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
     },
   });
   assert.equal(mixedInitRes.status, 200);
+
+  // Reserved slugs never expose metadata and never match workspaces.
+  assert.equal(metadataResponse(new Request("https://app.gitfacet.test/.well-known/oauth-protected-resource/api/mcp"), "api", envEnabled).status, 404);
 
   // 3. Non-member and unknown workspace -> identical 403 { error: "no access" }, zero repo loads.
   const nonMemberRes = await callRoute("acme", { token: "tok-outsider", body: { jsonrpc: "2.0", id: 1, method: "tools/list" } });

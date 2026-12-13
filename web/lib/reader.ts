@@ -1,7 +1,9 @@
 // Read-only view of a repository, filtered by the signed-in person's rights (zero dependencies,
 // importable on server and client). The tree only holds what `visibilityMap` lets them see: files
 // they can read, and the folders leading to them.
-import { baseName, parentDir, resolve, visibilityMap, type RepoModel } from "./acl.ts";
+import { baseName, directoryName, parentDir, resolve, visibilityMap, type RepoModel } from "./acl.ts";
+import { isValidRepo } from "./repo-token.ts";
+import type { RepoRecord } from "./store.ts";
 
 export type ReaderNode = { path: string; name: string; type: "file" | "dir"; children?: ReaderNode[] };
 
@@ -401,4 +403,46 @@ export function parseInline(s: string): Inline[] {
 /** Headings of a document, for the page outline. */
 export function outline(blocks: Block[]): { level: number; text: string; id: string }[] {
   return blocks.flatMap((b) => (b.t === "heading" ? [{ level: b.level, text: inlineText(b.c), id: b.id }] : []));
+}
+
+export type ReaderCoreContext<Source = unknown> =
+  | { kind: "none" }
+  | { kind: "disabled"; workspace: { slug: string; name: string }; record: RepoRecord }
+  | { kind: "error"; workspace: { slug: string; name: string }; record: RepoRecord }
+  | {
+      kind: "ok";
+      workspace: { slug: string; name: string };
+      record: RepoRecord;
+      source: Source;
+      sha: string;
+      model: RepoModel;
+      /** Name of the signed-in person in `.org/users.yaml`, or `null` if they aren't in it (no rights). */
+      me: string | null;
+      tree: ReaderNode;
+    };
+
+/** Session-free reader core shared by the browser reader and the MCP connector. */
+export async function resolveReaderCore<Source>(
+  identity: { sub: string; emails: string[] },
+  _slug: string,
+  repoFullName: string,
+  verified: { workspace: { slug: string; name: string }; record: RepoRecord },
+  deps: {
+    buildSource: (record: RepoRecord) => Promise<Source>;
+    loadRepo: (source: Source) => Promise<{ sha: string; model: RepoModel }>;
+    onError?: (err: unknown) => void;
+  },
+): Promise<ReaderCoreContext<Source>> {
+  if (!isValidRepo(repoFullName)) return { kind: "none" };
+  const { workspace, record } = verified;
+  if (!record.enabled) return { kind: "disabled", workspace, record };
+  try {
+    const source = await deps.buildSource(record);
+    const { sha, model } = await deps.loadRepo(source);
+    const me = directoryName(model.org, identity.sub, identity.emails);
+    return { kind: "ok", workspace, record, source, sha, model, me, tree: visibleTree(model, me ?? "") };
+  } catch (err) {
+    deps.onError?.(err);
+    return { kind: "error", workspace, record };
+  }
 }
