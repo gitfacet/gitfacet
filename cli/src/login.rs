@@ -73,19 +73,15 @@ pub struct LoginArgs {
 }
 
 fn profile_name(explicit: Option<&str>, email: Option<&str>) -> Result<String> {
-    let name = explicit
-        .map(str::to_string)
-        .or_else(|| {
-            email
-                .map(sanitize)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "default".to_string());
-    if !store::valid_profile_name(&name) {
-        bail!("invalid profile name: must be 1..=64 characters with no whitespace or control characters")
+    match explicit {
+        Some(name) => {
+            if !store::valid_profile_name(name) {
+                bail!("invalid profile name: must be 1..=64 characters with no whitespace or control characters")
+            }
+            Ok(name.to_string())
+        }
+        None => Ok(store::default_profile_name(email)),
     }
-    Ok(name)
 }
 
 /// RFC 9728 metadata advertised by the gateway.

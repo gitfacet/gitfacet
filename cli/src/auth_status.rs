@@ -3,7 +3,7 @@ use crate::login::{decode_claims, now, sanitize};
 use crate::store::{self, Host, Store};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::process::Command;
 
 #[derive(clap::Args)]
@@ -204,66 +204,111 @@ pub fn switch(args: SwitchArgs) -> Result<()> {
             bail!("invalid profile name")
         }
     }
-    let _lock = Store::lock()?;
-    let mut st = Store::load()?;
-    let o = resolve_single_origin(&st, args.url.as_deref())?;
-    let e = st
-        .hosts
-        .get_mut(&o)
-        .context("not logged in to requested gateway")?;
-    if e.profiles.is_empty() {
-        bail!("no profiles are stored for {o}")
+    enum SwitchPlan {
+        Apply {
+            origin: String,
+            target: String,
+        },
+        Prompt {
+            origin: String,
+            active: Option<String>,
+            names: Vec<String>,
+        },
     }
-    let target = if let Some(w) = args.profile.as_deref() {
-        if e.profiles.contains_key(w) {
-            w.to_string()
-        } else {
-            let m = e
-                .profiles
-                .iter()
-                .filter(|(_, h)| h.email.as_deref() == Some(w))
-                .map(|(n, _)| n.clone())
-                .collect::<Vec<_>>();
-            if m.len() == 1 {
-                m[0].clone()
+    let plan = {
+        let _lock = Store::lock()?;
+        let st = Store::load()?;
+        let o = resolve_single_origin(&st, args.url.as_deref())?;
+        let e = st
+            .hosts
+            .get(&o)
+            .context("not logged in to requested gateway")?;
+        if e.profiles.is_empty() {
+            bail!("no profiles are stored for {o}")
+        }
+        if let Some(w) = args.profile.as_deref() {
+            let target = if e.profiles.contains_key(w) {
+                w.to_string()
             } else {
-                bail!("profile {w} was not found for {o}")
+                let m = e
+                    .profiles
+                    .iter()
+                    .filter(|(_, h)| h.email.as_deref() == Some(w))
+                    .map(|(n, _)| n.clone())
+                    .collect::<Vec<_>>();
+                if m.len() == 1 {
+                    m[0].clone()
+                } else {
+                    bail!("profile {w} was not found for {o}")
+                }
+            };
+            SwitchPlan::Apply { origin: o, target }
+        } else if e.profiles.len() < 2 {
+            bail!("there is no other profile to switch to for {o}")
+        } else if e.profiles.len() == 2 {
+            let target = e
+                .profiles
+                .keys()
+                .find(|n| Some(n.as_str()) != e.active.as_deref())
+                .cloned()
+                .unwrap();
+            SwitchPlan::Apply { origin: o, target }
+        } else if !io::stdin().is_terminal() {
+            bail!("multiple profiles are available for {o}; re-run with --profile <name>")
+        } else {
+            SwitchPlan::Prompt {
+                origin: o,
+                active: e.active.clone(),
+                names: e.profiles.keys().cloned().collect(),
             }
         }
-    } else if e.profiles.len() < 2 {
-        bail!("there is no other profile to switch to for {o}")
-    } else if e.profiles.len() == 2 {
-        e.profiles
-            .keys()
-            .find(|n| Some(n.as_str()) != e.active.as_deref())
-            .cloned()
-            .unwrap()
-    } else if !io::stdin().is_terminal() {
-        bail!("multiple profiles are available for {o}; re-run with --profile <name>")
-    } else {
-        let ns = e.profiles.keys().cloned().collect::<Vec<_>>();
-        for (i, n) in ns.iter().enumerate() {
-            eprintln!(
-                "  {}. {}{}",
-                i + 1,
-                n,
-                if e.active.as_deref() == Some(n) {
-                    " (active)"
-                } else {
-                    ""
-                }
-            )
-        }
-        eprint!("Select profile: ");
-        let mut s = String::new();
-        io::stdin().read_line(&mut s)?;
-        let i: usize = s.trim().parse().context("invalid profile selection")?;
-        ns.get(i.checked_sub(1).context("invalid profile selection")?)
-            .cloned()
-            .context("invalid profile selection")?
     };
-    e.active = Some(target.clone());
-    st.save()?;
+
+    let (o, target) = match plan {
+        SwitchPlan::Apply { origin, target } => (origin, target),
+        SwitchPlan::Prompt {
+            origin,
+            active,
+            names,
+        } => {
+            for (i, n) in names.iter().enumerate() {
+                eprintln!(
+                    "  {}. {}{}",
+                    i + 1,
+                    n,
+                    if active.as_deref() == Some(n) {
+                        " (active)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            eprint!("Select profile: ");
+            let _ = io::stderr().flush();
+            let mut s = String::new();
+            io::stdin().read_line(&mut s)?;
+            let i: usize = s.trim().parse().context("invalid profile selection")?;
+            let target = names
+                .get(i.checked_sub(1).context("invalid profile selection")?)
+                .cloned()
+                .context("invalid profile selection")?;
+            (origin, target)
+        }
+    };
+
+    {
+        let _lock = Store::lock()?;
+        let mut st = Store::load()?;
+        let e = st
+            .hosts
+            .get_mut(&o)
+            .context("not logged in to requested gateway")?;
+        if !e.profiles.contains_key(&target) {
+            bail!("profile {target} was not found for {o}")
+        }
+        e.active = Some(target.clone());
+        st.save()?;
+    }
     eprintln!(
         "Switched {} to profile {}.",
         sanitize(&o),

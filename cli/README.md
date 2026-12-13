@@ -42,10 +42,11 @@ gfct auth whoami
 gfct auth whoami --url https://git.acme.test --json
 ```
 
-Sign out from one origin or all origins. Logout is idempotent and removes the matching global git credential helper unless `--skip-git-config` is supplied.
+Sign out from the active profile on one origin (`--url <gateway>`), a named profile (`--profile <name>`), every profile on one origin (`--url <gateway> --all`), or every origin (`--all`). Logout is idempotent and removes the global git credential helper once no profiles remain for an origin, unless `--skip-git-config` is supplied.
 
 ```bash
 gfct auth logout --url https://git.acme.test
+gfct auth logout --url https://git.acme.test --all
 gfct auth logout --all
 ```
 
@@ -60,7 +61,9 @@ Register a **public** client (no confidential secret), with PKCE enabled, loopba
 
 ## Multiple profiles per gateway
 
-A gateway can hold several named profiles while keeping one active profile for normal Git operations. Use `--profile` during login to choose a stable name. Without it, `gfct` uses the non-empty email claim, or `default` when no email is available.
+A gateway can hold several named profiles while keeping one active profile for normal Git operations. Use `--profile` during login to choose a stable name. Without it, `gfct` uses the sanitized email claim truncated to 64 characters, or `default` when no email is available.
+
+Stored entries also retain flat active-profile fields so older v1 `gfct` binaries can read them; however, writes from a v1 binary overwrite the multi-profile map and drop sibling profiles, so mixed v1/v2 write setups are unsupported.
 
 ```bash
 gfct auth login --url https://git.acme.test --profile work

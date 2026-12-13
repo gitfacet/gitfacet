@@ -82,13 +82,7 @@ impl<'de> Deserialize<'de> for HostEntry {
             })
         } else {
             let host: Host = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            let name = host
-                .email
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| "default".to_string());
+            let name = default_profile_name(host.email.as_deref());
             let mut profiles = BTreeMap::new();
             profiles.insert(name.clone(), host);
             Ok(Self {
@@ -103,6 +97,20 @@ pub fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= 64
         && name.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+pub fn default_profile_name(email: Option<&str>) -> String {
+    let sanitized: String = email
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .take(64)
+        .collect();
+    if sanitized.is_empty() {
+        "default".to_string()
+    } else {
+        sanitized
+    }
 }
 
 /// Known gateways indexed by their origin (`https://host[:port]`).
@@ -491,5 +499,19 @@ pub(crate) mod tests {
         let rc = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(rc, 0, "lock should be free");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_profile_name_bounds_long_emails() {
+        let long_email = format!("{}@example.test", "a".repeat(67));
+        let name = default_profile_name(Some(&long_email));
+        assert_eq!(name.chars().count(), 64);
+        assert!(valid_profile_name(&name));
+        assert_eq!(default_profile_name(Some("  \t\n ")), "default");
+        assert_eq!(default_profile_name(None), "default");
+        assert_eq!(
+            default_profile_name(Some("a\nb\rc@example.test")),
+            "abc@example.test"
+        );
     }
 }
