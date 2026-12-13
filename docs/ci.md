@@ -85,11 +85,12 @@ Review it, then replace it or change this rule here.
 The cache (`.turbo/cache`) is kept between runs with `actions/cache` and is restored by the plan
 job. A pull request's cache is not readable from `main`, so a push to `main` may download the
 `turbo-cache` artifact of the merged pull request and merge entries whose hashes the plan validates.
-Published tasks (`sbom`) are always invalidated. Entries remain in `main`'s cache by default so the
-next pull request can reuse them. Set `GITFACET_CI_IMPORT_PR_CACHE=strict` to remove imported
-entries after that run, or `false` to disable import. Fork pull requests are disabled in this
-repository and authors of repository pull requests already have write access, which is the trust
-model for this optimization. Entries older than 14 days are pruned.
+Published tasks (`sbom`) are always invalidated. Imported entries speed up that single merge run on
+`main` and are removed unconditionally before saving `main`'s `turbo-v1-*` cache, so pull-request
+entries never persist in `main`'s cache. Set `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the
+import. Fork pull requests are disabled in this repository and authors of repository pull requests
+already have write access, which is the trust model for this optimization. Entries older than 14
+days are pruned.
 
 To run everything regardless of the cache: **Actions → ci → Run workflow** with *Run every task*
 checked (unchecked by default: a manual run then reuses the cache). To ignore every cached result

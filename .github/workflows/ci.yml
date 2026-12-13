@@ -470,12 +470,21 @@ jobs:
           [ "$FULL_RUN" = true ] && args+=(--force)
           [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
           npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-fast
           path: |
-            .turbo
+            .ci-out/shard-out
             .ci-out/measures.tsv
             .ci-out/compute.tsv
           include-hidden-files: true
@@ -520,12 +529,21 @@ jobs:
           [ "$FULL_RUN" = true ] && args+=(--force)
           [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
           npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-e2e-host
           path: |
-            .turbo
+            .ci-out/shard-out
             .ci-out/measures.tsv
             .ci-out/compute.tsv
           include-hidden-files: true
@@ -628,12 +646,21 @@ jobs:
           [ "$FULL_RUN" = true ] && args+=(--force)
           [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
           npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-dist
           path: |
-            .turbo
+            .ci-out/shard-out
             .ci-out/measures.tsv
             .ci-out/compute.tsv
           include-hidden-files: true
@@ -695,12 +722,21 @@ jobs:
           [ "$FULL_RUN" = true ] && args+=(--force)
           [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
           npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-load-${{ matrix.part }}
           path: |
-            .turbo
+            .ci-out/shard-out
             .ci-out/measures.tsv
             .ci-out/compute.tsv
           include-hidden-files: true
@@ -758,12 +794,21 @@ jobs:
           [ "$FULL_RUN" = true ] && args+=(--force)
           [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
           npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-saas-public
           path: |
-            .turbo
+            .ci-out/shard-out
             .ci-out/measures.tsv
             .ci-out/compute.tsv
           include-hidden-files: true
@@ -787,7 +832,7 @@ jobs:
       SAAS_RESULT: ${{ needs.shard-saas-public.result }}
       AI_RESULT: ${{ needs.ai-review.result }}
       EVENT_NAME: ${{ github.event_name }}
-      IMPORT_MODE: ${{ vars.GITFACET_CI_IMPORT_PR_CACHE }}
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
       CI_MERGED_RUN: .turbo/runs/merged.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -806,7 +851,10 @@ jobs:
           mkdir -p .ci-out .turbo/cache .turbo/runs
           find .ci-shards -type f -name 'measures.tsv' -exec cat {} + >.ci-out/measures.tsv 2>/dev/null || true
           find .ci-shards -type f -name 'compute.tsv' -exec cat {} + >.ci-out/compute.tsv 2>/dev/null || true
-          find .ci-shards -type f -path '*/cache/*' -exec cp -n {} .turbo/cache/ \; 2>/dev/null || true
+          if [ "$EVENT_NAME" = push ] && [ -s .ci-out/imported ]; then
+            while IFS= read -r entry; do rm -f ".turbo/cache/$entry"; done <.ci-out/imported
+          fi
+          find .ci-shards -type f -path '*/cache/*' -exec cp -f {} .turbo/cache/ \; 2>/dev/null || true
           find .ci-shards -type f -name '*.json' -path '*/runs/*' -exec cp {} .turbo/runs/ \; 2>/dev/null || true
           python3 - .ci-out/plan.json .turbo/runs/merged.json .turbo/runs <<'PY'
           import json, pathlib, sys
@@ -826,16 +874,18 @@ jobs:
               tasks.append(t)
           pathlib.Path(sys.argv[2]).write_text(json.dumps({'tasks':tasks}))
           PY
-          if [ "$EVENT_NAME" = push ] && [ "$IMPORT_MODE" = strict ] && [ -s .ci-out/imported ]; then
-            while IFS= read -r entry; do rm -f ".turbo/cache/$entry"; done <.ci-out/imported
-          fi
           test "$PLAN_RESULT" = success
           for result in "$FAST_RESULT" "$HOST_RESULT" "$BUILD_RESULT" "$DIST_RESULT" "$LOAD_RESULT" "$SAAS_RESULT"; do
             case "$result" in success|skipped) ;; *) echo "required shard failed: $result" >&2; exit 1;; esac
           done
           if [ "$EVENT_NAME" = pull_request ] && [ "$AI_RESULT" != success ]; then echo "AI review failed" >&2; exit 1; fi
       - name: Plan and run agree
-        run: bash tests/ci/plan-check.sh check
+        run: |
+          if [ "$FULL_RUN" = true ]; then
+            bash tests/ci/plan-check.sh check forced
+          else
+            bash tests/ci/plan-check.sh check
+          fi
       - name: Prune the result cache
         if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         run: find .turbo/cache -type f -mtime +14 -delete 2>/dev/null || true

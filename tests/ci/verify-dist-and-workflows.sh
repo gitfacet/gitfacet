@@ -228,6 +228,9 @@ assert "plan-check.sh check" in json.dumps(ci_jobs["ci"])
 assert "plan-check.sh export" in json.dumps(ci_jobs["ci"])
 assert "merged.json" in json.dumps(ci_jobs["ci"])
 assert "-mtime +14 -delete" in json.dumps(ci_jobs["ci"])
+assert "plan-check.sh check forced" in json.dumps(ci_jobs["ci"])
+ci_runs_text = "\n".join(str(s.get("run") or "") for s in ci_jobs["ci"].get("steps") or [])
+assert 'rm -f ".turbo/cache/$entry"' in ci_runs_text and "IMPORT_MODE" not in json.dumps(ci_jobs["ci"])
 # Endurance suite remains in the release deployment chain.
 # Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
 # live suite, so it gates every deployment.
