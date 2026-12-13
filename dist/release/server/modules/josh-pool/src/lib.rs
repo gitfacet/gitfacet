@@ -2,8 +2,9 @@
 //! Implements [`JoshRuntime`] under the name `pool`.
 //!
 //! - Spawn: `<JOSH_PROXY_BIN> --local <cache_dir>/<workspace_id> --remote <JOSH_REMOTE>
-//!   --port <port> --gc --require-auth`, with environment cleared and rebuilt
-//!   (`PATH`, `HOME`, `RUST_LOG`, and Git hardening settings), in its own process group.
+//!   --port <port> --gc` (plus `--require-auth` when `require_auth` is enabled, true by default),
+//!   with environment cleared and rebuilt (`PATH`, `HOME`, `RUST_LOG`, and Git hardening settings),
+//!   in its own process group.
 //! - Process phases: `Starting → Ready → Stopping → (free slot)`.
 //! - Ports: each spawn takes the next free port in `JOSH_POOL_BASE_PORT .. + PORT_SPAN`,
 //!   rotating around the range. `josh-proxy` listens without `SO_REUSEADDR`: a stopped josh's
@@ -90,6 +91,9 @@ pub struct PoolConfig {
     pub proxy_bin: PathBuf,
     /// `JOSH_REMOTE` (default `https://github.com`).
     pub remote: String,
+    /// Pass `--require-auth` to `josh-proxy` (default `true`; disable only for unauthenticated
+    /// single-tenant public upstreams).
+    pub require_auth: bool,
     /// Interval for the idle-shutdown task: 30 s, or less if `idle` is short
     /// (half of `idle`, at least 1 s).
     pub idle_check: Duration,
@@ -114,6 +118,7 @@ impl Default for PoolConfig {
             stop_grace: Duration::from_secs(10),
             proxy_bin: PathBuf::from("/usr/bin/josh-proxy"),
             remote: "https://github.com".into(),
+            require_auth: true,
             idle_check: idle_check_for(idle),
             disk_check: DISK_CHECK,
         }
@@ -193,6 +198,7 @@ impl PoolConfig {
                 .map(PathBuf::from)
                 .unwrap_or(d.proxy_bin),
             remote,
+            require_auth: d.require_auth,
             idle_check: idle_check_for(idle),
             disk_check: DISK_CHECK,
         })
@@ -209,10 +215,13 @@ pub fn josh_command(cfg: &PoolConfig, dir: &Path, port: u16) -> Command {
         .arg(&cfg.remote)
         .arg("--port")
         .arg(port.to_string())
-        .arg("--gc")
-        // The gateway always sends upstream credentials: any unauthenticated request is refused
-        // by josh (SEC-16), just like in the OSS image.
-        .arg("--require-auth");
+        .arg("--gc");
+    if cfg.require_auth {
+        // When upstream credentials are used (and always in multi-tenant SaaS), josh refuses
+        // unauthenticated requests (SEC-16). Public read-only repositories without a token omit
+        // --require-auth so josh does not reject the gateway's unauthenticated probes.
+        c.arg("--require-auth");
+    }
     c.env_clear();
     c.env(
         "PATH",
@@ -359,13 +368,19 @@ impl JoshPool {
     /// Configured from the environment, using the real disk probe. Must be called inside a
     /// tokio runtime (spawns background tasks).
     pub fn from_env(maintenance: Arc<PackMaintenance>) -> Result<Self> {
-        let cfg = PoolConfig::from_env()?;
+        Self::from_config(PoolConfig::from_env()?, maintenance)
+    }
+
+    /// Configured from an explicit [`PoolConfig`], using the real disk probe. Must be called
+    /// inside a tokio runtime (spawns background tasks).
+    pub fn from_config(cfg: PoolConfig, maintenance: Arc<PackMaintenance>) -> Result<Self> {
         tracing::info!(
             max_workers = cfg.max_workers,
             cache_dir = %cfg.cache_dir.display(),
             idle_secs = cfg.idle.as_secs(),
             base_port = cfg.base_port,
             remote = %cfg.remote,
+            require_auth = cfg.require_auth,
             "josh-proxy pool configured"
         );
         Self::new(cfg, maintenance, Arc::new(StatvfsDisk))

@@ -5,7 +5,7 @@ The strict repository member directory and optional OIDC organization filters ar
 Git Smart HTTP gateway in front of [`josh-proxy`](https://josh-project.dev). For every fetch or push request, it identifies the user, reads the tip commit H of the served branch, compiles their permissions **at commit H** (`.permissions` + `.org/`) into a Josh filter, and forwards the request to `josh-proxy` pinned at that same H. Design and limits: [`docs/plan-passerelle-fetch.md`](../docs/plan-passerelle-fetch.md).
 
 ```text
-git client ──► git-acl-gateway ──(URL @H + filter)──► hardened josh-proxy (127.0.0.1) ──► GitHub
+git client ──► git-acl-gateway ──(URL @H + filter)──► hardened josh-proxy ──► GitHub
 ```
 
 | Crate | Role |
@@ -13,9 +13,9 @@ git client ──► git-acl-gateway ──(URL @H + filter)──► hardened j
 | `crates/acl` | Strict parsing, role resolution, `Acl::compile(user)` → Josh filter, push rules (`push_policy`), time-scoped permissions (`periods`). Pure, no I/O. |
 | `crates/core` | `gitacl-core`: module types and interfaces, rule cache (`AclStore`), josh pack maintenance (`maintenance`), safe `git` execution (`gitcmd`), secret redaction. No HTTP or JWT dependencies. |
 | `crates/gateway` | `gitacl_gateway` library (HTTP pipeline, proxy, ref advertisement rewriting, controlled push, `StaticJosh`) and `git-acl-gateway` binary, the only place that selects modules. |
-| `modules/*` | Pluggable modules: `tenant-single`, `identity-dev`, `identity-oidc`, `upstream-github`, `upstream-local-git`, `policy-josh`. See [`docs/architecture-modules.md`](../docs/architecture-modules.md). |
+| `modules/*` | Pluggable modules: `tenant-single`, `identity-dev`, `identity-oidc`, `upstream-github`, `upstream-local-git`, `policy-josh`, `josh-pool`. See [`docs/architecture-modules.md`](../docs/architecture-modules.md). |
 
-Cargo features of `git-acl-gateway` (all enabled by default): an image without `identity-dev` is built with `--no-default-features --features tenant-single,policy-josh,identity-oidc,upstream-github`. Selecting a missing module via environment variable aborts startup ("module not included in this image").
+Cargo features of `git-acl-gateway` (all enabled by default): an image without `identity-dev` is built with `--no-default-features --features tenant-single,policy-josh,josh-pool,identity-oidc,upstream-github`. Selecting a missing module via environment variable aborts startup ("module not included in this image").
 
 ## Running locally
 
@@ -42,7 +42,7 @@ docker run --rm -p 127.0.0.1:8000:8000 \
 ```
 
 ```bash
-IDENTITY_PROVIDER=dev GITACL_REPO=etdej/git-acl-demo cargo run -p git-acl-gateway
+IDENTITY_PROVIDER=dev GITACL_REPO=etdej/git-acl-demo GITACL_JOSH_URL=http://127.0.0.1:8000 cargo run -p git-acl-gateway
 ```
 
 ```bash
@@ -56,7 +56,7 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
 | Variable | Default | Role |
 |---|---|---|
 | `GITACL_REPO` | `GITHUB_REPO` | Repository on Josh's upstream, e.g. `etdej/git-acl-demo`. Only this path is served. `GITHUB_REPO` is accepted as a fallback, including as a URL (`https://github.com/o/r.git`, `git@github.com:o/r.git`). One of the two is required. |
-| `GITACL_JOSH_URL` | `http://127.0.0.1:8000` | Hardened josh-proxy. **Must only be reachable by the gateway.** |
+| `GITACL_JOSH_URL` | unset | External hardened josh-proxy for composed mode. When unset, the gateway uses `JoshPool` with one worker. **Must only be reachable by the gateway.** |
 | `GITACL_LISTEN` | `0.0.0.0:$PORT`, else `0.0.0.0:8080` | Listen address (`PORT` is provided by Railway). |
 | `GITACL_BRANCH` | `main` | Only served branch; it carries the permission rules. |
 | `GITACL_STATE_DIR` | `$TMPDIR/git-acl` | Private state directory (rules, push working repos). Created or tightened to 0700; rejected if it is a symlink or owned by another account. |
@@ -72,7 +72,11 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
 | `GITACL_UPSTREAM_TIMEOUT_SECS` | `60` | Maximum inactivity of a josh call (read aborted past this). |
 | `GITACL_DRAIN_SECS` | `30` | On SIGTERM or SIGINT: new connections refused at once, requests in flight finish for at most this long (1 to 30), then exit code 0. The upper bound leaves the all-in-one image's fixed 40-second host grace period enough time to stop josh-proxy after the drain. |
 | `GITACL_DEV_ALLOW_REMOTE` | — | `1`: allows `IDENTITY_PROVIDER=dev` on a non-loopback address (containerized test suites only). |
-| `GITACL_JOSH_DIR` | set by `entrypoint.sh` | Josh's local directory (`--local`) in all-in-one mode: the gateway counts and repacks its packfiles there (see "Josh maintenance"); `/ready` returns `503` at or above the hard threshold (count reused for 1 s). Legacy name `GITACL_JOSH_LOCAL_DIR` is still read. Absent (josh in another container): no maintenance, warning logged at startup. |
+| `GITACL_JOSH_DIR` | unset | Legacy pack-maintenance directory for `StaticJosh` in composed mode. `GITACL_JOSH_LOCAL_DIR` remains an alias. Managed all-in-one mode uses `JOSH_POOL_CACHE_DIR`. |
+| `JOSH_POOL_CACHE_DIR` | `/tmp/josh-data` in the image | Cache root used by the managed `JoshPool`; one workspace directory is created below it. |
+| `JOSH_POOL_MAX_WORKERS` | `1` | Maximum managed josh processes. The OSS image keeps the single-tenant default of one. |
+| `JOSH_PROXY_BIN` | `/usr/bin/josh-proxy` | Managed josh executable. |
+| `JOSH_REMOTE` | `https://github.com` | Upstream passed to managed josh. |
 | `GITACL_REPACK_SOFT_PACKS` | `20` | Number of packfiles in josh's internal repo that triggers a repack. |
 | `GITACL_REPACK_HARD_PACKS` | `28` | Hard threshold: every new operation waits for the repack to finish (at most 30 s, then `503` with `Retry-After: 5`). |
 | `GITACL_REPACK_TIMEOUT_SECS` | `120` | Maximum duration of a repack (terminated past this, `ALERT maintenance` log line, next retry at least 30 s later). |
@@ -130,7 +134,7 @@ services are in [`docs/observability.md`](../docs/observability.md).
 - **Hardened josh-proxy, verified.** At startup, and on every ref advertisement, the gateway rejects a Josh that advertises `allow-tip-sha1-in-want` or `allow-reachable-sha1-in-want`: abort at startup, `503` thereafter. No object request is forwarded before this check.
 - `GET /ready`: `200` when Josh is verified hardened, the identity provider is ready, the tip was read successfully less than 60 s ago (by the check or by a request) and the rules at the tip are valid; `503` otherwise. Both `/ready` and `/healthz` return empty bodies and keep reason classes in the logs only. Answered from memory: the checks that need the network run in a single background refresh (when the last one is older than 5 s, failed, or describes another tip than the one requests see). A probe waits for that refresh at most 0.4 s when a recent success is known, 5 s otherwise, then answers from what is known, so it never waits behind josh-proxy's queue. At most 16 probes wait for a refresh. Once that bound is full, an extra probe answers immediately from memory: 200 for a recent healthy state, 503 for a cold, stale, failed or invalid state. Without a fixed repository (SaaS image), a normal probe never reuses a success: every probe waits for a refresh (shared by concurrent probes), at most 5 s. If all 16 slots are occupied, the bounded fallback may reuse a tip-less successful control-plane refresh only while it is younger than 5 s; an older, failed or missing result returns 503. `GET /healthz`: `200` as soon as the process responds, without calling josh.
 - **Limits.** URL (path + query) over 8 KiB: `414`. Josh errors are never returned to the client (generic message); logs only record the status code.
-- **Josh maintenance (#16).** josh-proxy r26.08.28 can no longer read its internal repo beyond 32 packfiles ("The slotmap turned out to be too small with 32 entries": reads `503`, pushes `upstream`); every clone adds one, every push even more. With `GITACL_JOSH_DIR`, the gateway counts packfiles at the end of every operation and, starting at 20, repacks them live using the phase-0 verified command (`git repack -d -n -l --cruft --no-write-bitmap-index`, with the mirror declared as an alternate object store; never `repack -a -d` without `--cruft`). In-flight pushes finish before the repack, subsequent ones wait for it; reads are only blocked starting at 28. One "josh pack repack" log line per repack (packs before, after, duration). External josh (`GITACL_JOSH_DIR` unset): run it with `--gc` and repack its packfiles yourself.
+- **Josh maintenance (#16).** josh-proxy r26.08.28 can no longer read its internal repo beyond 32 packfiles ("The slotmap turned out to be too small with 32 entries": reads `503`, pushes `upstream`); every clone adds one, every push even more. In managed mode, `JoshPool` counts packfiles at the end of every operation and, starting at 20, repacks them live using the phase-0 verified command (`git repack -d -n -l --cruft --no-write-bitmap-index`, with the mirror declared as an alternate object store; never `repack -a -d` without `--cruft`). In-flight pushes finish before the repack, subsequent ones wait for it; reads are only blocked starting at 28. One "josh pack repack" log line per repack (packs before, after, duration). External josh (`GITACL_JOSH_URL` set): run it with `--gc` and repack its packfiles yourself.
 - All responses include `Cache-Control: no-store, private` and `Vary: Authorization`.
 
 ## Tests
