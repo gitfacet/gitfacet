@@ -74,7 +74,7 @@ In the Clerk Dashboard, create or enable the OAuth application for the web envir
 
 ## Security
 
-- All pages and routes go through Clerk and require a session, except sign-in and sign-up. Excluded from Clerk, each with its own auth: `/api/internal/*` (shared secret), `/api/github/webhook` (signature), `/api/health` (public).
+- All pages and routes go through Clerk and require a session, except sign-in and sign-up. Excluded from Clerk, each with its own auth: `/api/internal/*` (shared secret), `/api/github/webhook` (signature), `/api/health` (public), `/.well-known/oauth-protected-resource/<workspace>/mcp` (public OAuth metadata, gated by `MCP_CONNECTOR_ENABLED`), `/<workspace>/mcp` (Clerk OAuth bearer token, gated by `MCP_CONNECTOR_ENABLED`).
 - Headers on all responses: `Strict-Transport-Security`, Clerk-compatible Content-Security-Policy, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`.
 - Installation: signed `state` (HMAC) bound to the user and a cookie, proof that the installation belongs to the user's GitHub installations, proof of GitHub account admin, Clerk role re-verified. A webhook never binds anything.
 - Installation tokens: scoped to a single repository, kept in RAM only (50 minutes max), never stored in DB, on disk, or in logs.

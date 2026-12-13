@@ -1,5 +1,6 @@
 import "server-only";
 import { auth } from "@clerk/nextjs/server";
+import { workspaceMembership as workspaceMembershipCore } from "@/lib/mcp";
 import type { WorkspaceRow } from "@/lib/store";
 import { listUserOrgIds } from "./clerk";
 import { store } from "./store";
@@ -14,11 +15,10 @@ export type WorkspaceAccess =
 
 /** Session-free membership lookup used by bearer-authenticated connectors. */
 export async function workspaceMembership(userId: string, slug: string): Promise<WorkspaceRow | null> {
-  if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(slug)) return null;
-  const workspace = await store.getWorkspaceBySlug(slug);
-  if (!workspace) return null;
-  const orgIds = await listUserOrgIds(userId);
-  return orgIds.includes(workspace.clerkOrgId) ? workspace : null;
+  return workspaceMembershipCore(userId, slug, {
+    getWorkspaceBySlug: (s) => store.getWorkspaceBySlug(s),
+    listUserOrgIds,
+  });
 }
 
 /** Resolves the `/<slug>` segment of a workspace URL for the signed-in user. */

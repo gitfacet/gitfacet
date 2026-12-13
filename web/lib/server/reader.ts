@@ -46,7 +46,7 @@ export const readerContext = cache(async (slug: string, owner: string, repo: str
   try {
     const identity = await currentIdentity();
     if (!identity) return { kind: "none" };
-    return readerContextCore(identity, slug, fullName, access.workspace, record);
+    return readerContextCore(identity, slug, fullName, { workspace, record });
   } catch (err) {
     console.error("reader:", (err as Error).message);
     return { kind: "error", workspace, record };
@@ -58,14 +58,13 @@ export async function readerContextCore(
   identity: { sub: string; emails: string[] },
   slug: string,
   repoFullName: string,
-  knownWorkspace?: { slug: string; name: string },
-  knownRecord?: RepoRecord,
+  verified?: { workspace: { slug: string; name: string }; record: RepoRecord },
 ): Promise<ReaderContext> {
   if (!isValidRepo(repoFullName)) return { kind: "none" };
-  const membership = knownWorkspace && knownRecord ? null : await workspaceMembership(identity.sub, slug);
-  const workspace = knownWorkspace ?? (membership ? { slug: membership.slug, name: membership.name } : null);
+  const membership = verified ? null : await workspaceMembership(identity.sub, slug);
+  const workspace = verified?.workspace ?? (membership ? { slug: membership.slug, name: membership.name } : null);
   if (!workspace) return { kind: "none" };
-  const record = knownRecord ?? (membership ? await findOrgRepo(membership.clerkOrgId, repoFullName) : null);
+  const record = verified?.record ?? (membership ? await findOrgRepo(membership.clerkOrgId, repoFullName) : null);
   if (!record) return { kind: "none" };
   if (!record.enabled) return { kind: "disabled", workspace, record };
   try {
