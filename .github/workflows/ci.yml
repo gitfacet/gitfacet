@@ -55,6 +55,7 @@ jobs:
       run_build_dist: ${{ steps.plan.outputs.run_build_dist }}
       run_dist: ${{ steps.plan.outputs.run_dist }}
       run_load: ${{ steps.plan.outputs.run_load }}
+      load_parts: ${{ steps.plan.outputs.load_parts }}
       run_saas_public: ${{ steps.plan.outputs.run_saas_public }}
       fast_tasks: ${{ steps.plan.outputs.fast_tasks }}
       e2e_host_tasks: ${{ steps.plan.outputs.e2e_host_tasks }}
@@ -109,7 +110,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FULL_INPUT: ${{ inputs.full_run || inputs.profile }}
           PROFILE_INPUT: ${{ inputs.profile }}
-          IMPORT_PR_CACHE_MODE: ${{ vars.GITFACET_CI_IMPORT_PR_CACHE }}
         run: |
           set -euo pipefail
           tasks=$(bash tests/ci/tasks.sh list | tr '\n' ' ')
@@ -146,13 +146,15 @@ jobs:
           run_host=false; flag_group "$host" && run_host=true
           run_dist=false; flag_group "$dist" && run_dist=true
           run_load=false; (has e2e-load-1 || has e2e-load-2) && run_load=true
+          load_parts="[1,2]"
+          if has e2e-load-1 && ! has e2e-load-2; then load_parts="[1]"; elif ! has e2e-load-1 && has e2e-load-2; then load_parts="[2]"; fi
           run_saas=false; flag_group "$saas" && run_saas=true
           build=false; { [ "$run_dist" = true ] || [ "$run_load" = true ]; } && build=true
           {
             echo "full_run=$full"
             echo "profile_run=$profile"
             echo "run_fast=$run_fast"; echo "run_e2e_host=$run_host"; echo "run_build_dist=$build"
-            echo "run_dist=$run_dist"; echo "run_load=$run_load"; echo "run_saas_public=$run_saas"
+            echo "run_dist=$run_dist"; echo "run_load=$run_load"; echo "load_parts=$load_parts"; echo "run_saas_public=$run_saas"
             echo "fast_tasks=$fast_run"; echo "e2e_host_tasks=$host_run"; echo "dist_tasks=$dist_run"; echo "saas_tasks=$saas_run"
           } >>"$GITHUB_OUTPUT"
           printf 'tasks=%s\nrun=%s\nGITFACET_DIST_RELEASE_EDIT=%s\n' "$tasks" "$run" "$edit" >.ci-out/flags.env
@@ -165,7 +167,6 @@ jobs:
             .ci-out/plan.json
             .ci-out/flags.env
             .ci-out/imported
-            .turbo/cache
           include-hidden-files: true
           retention-days: 1
           if-no-files-found: warn
@@ -679,7 +680,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2]
+        part: ${{ fromJson(needs.plan.outputs.load_parts || '[1,2]') }}
     env:
       TASKS: e2e-load-${{ matrix.part }}
       FULL_RUN: ${{ needs.plan.outputs.full_run }}
@@ -842,6 +843,11 @@ jobs:
       - run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: . }
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .turbo/cache
+          key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: turbo-v1-
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         if: needs.plan.outputs.run_fast == 'true' || needs.plan.outputs.run_e2e_host == 'true' || needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.run_load == 'true' || needs.plan.outputs.run_saas_public == 'true' || needs.plan.outputs.full_run == 'true'
         with: { pattern: ci-shard-*, path: .ci-shards, merge-multiple: false }

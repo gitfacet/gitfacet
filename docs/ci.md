@@ -269,9 +269,13 @@ To go back to GitHub's machines, delete the variable.
 
 - **Result cache imported from a pull request.** The plan imports only a successful `pull_request`
   artifact for the merged head from this repository, then validates every imported hash. Fork pull
-  requests are disabled and repository authors already have write access. Imported entries remain
-  in `main`'s cache by default to avoid repeating work. Set `GITFACET_CI_IMPORT_PR_CACHE=strict`
-  to remove them after the run, or `false` to disable import completely.
+  requests are disabled and repository authors already have write access. Imported entries speed up
+  that merge run only and are removed unconditionally before saving `main`'s `turbo-v1-*` cache,
+  never persisted across runs. Set `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import.
+- **SaaS multi-tenant E2E build profile.** In pull-request and CI runs, `e2e-multitenant` builds
+  `dist/Dockerfile.saas` with `CARGO_PROFILE=dev` (`CARGO_PROFILE_DEV_DEBUG=0`) so 2-vCPU runners
+  avoid long release compiles on every iteration, while `cd-saas.yml` builds, deploys, and
+  validates the `release` profile binary.
 - **Public export inputs.** The inputs of `public-export` and `public-sync` list the files the
   export scripts read, not every Rust source published; as before this change, `cd-public-pr`
   checks the export again before anything is published.
