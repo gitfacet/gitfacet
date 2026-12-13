@@ -23,6 +23,8 @@ git clone https://git.acme.test/acme/brain.git
 
 `--url` also accepts a bare hostname (`git.acme.test`, implicit HTTPS) or a repository URL (path ignored). Plain `http` is accepted only on loopback (`localhost`, `127.0.0.1`).
 
+When a repository is copied from `gitfacet.com`, pass the gateway origin shown by the web page to `gfct`, such as `https://git.gitfacet.com`. The web URL redirects Git's initial `info/refs` request, while `gfct` discovery and credentials are intentionally bound to the gateway origin and do not follow web redirects.
+
 ### Device authorization
 
 Use `--device` when the gateway's issuer supports RFC 8628 device authorization, for example on a workstation without a usable loopback browser callback.

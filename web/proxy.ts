@@ -1,4 +1,5 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
+import { isGitInfoRefsPath } from "@/lib/git-info-refs-redirect";
 
 // Fail closed (SEC-24.1): every page and route goes through Clerk and requires a session,
 // except sign-in, sign-up, SSO callback, and public documentation routes.
@@ -6,8 +7,14 @@ import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 // /home and signed-in users to their workspace (app/page.tsx).
 const isPublic = createRouteMatcher(["/", "/home", "/product/(.*)", "/manifesto", "/sign-in(.*)", "/sign-up(.*)", "/sso-callback(.*)", "/docs(.*)", "/llms.txt"]);
 
+// The first Git request must be able to receive a redirect before Clerk sees it. The handler
+// validates every segment and returns 404 for invalid shapes, so this exact path exception does
+// not expose repository pages or API routes. Git follows the initial redirect and sends auth and
+// packfile POSTs only to the gateway origin.
+const isGitInfoRefs = (req: Parameters<typeof isPublic>[0]) => isGitInfoRefsPath(req.nextUrl.pathname);
+
 export default clerkMiddleware(async (auth, req) => {
-  if (!isPublic(req)) await auth.protect();
+  if (!isPublic(req) && !isGitInfoRefs(req)) await auth.protect();
 });
 
 // The middleware runs on every path except:
