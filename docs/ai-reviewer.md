@@ -91,7 +91,7 @@ numbers split on `\n` only, as Git and GitHub do.
 |---|---|---|
 | Complete review, with or without findings | green | summary + review |
 | Reviewer snapshot or startup failure | red after the task suite completes | summary "⚠️ Review incomplete — human review required" with the cause |
-| Review incomplete: model or provider down, rate limit, credit exhausted (402), key rejected (401), time limit before a material repository diff/file was investigated, output still invalid after two corrections, anchor refused by GitHub (422), or the model reports an uninvestigated material repository gap | red, last step only | summary + review "⚠️ Review incomplete — human review required" with the cause |
+| Review incomplete: model or provider down, rate limit, credit exhausted (402), key rejected (401), time limit reached before `submit_review` completes, output still invalid after two corrections, anchor refused by GitHub (422), or the model reports an uninvestigated material repository gap | red, last step only | summary + review "⚠️ Review incomplete — human review required" with the cause |
 | Review impossible to post after three tries (GitHub API error) | red, last step only | summary rewritten as "⚠️ Review incomplete — human review required" with the cause, no review |
 | `OPENROUTER_API_KEY` secret missing for a human's pull request | red, last step only | nothing |
 | Bot pull request without secrets (Dependabot) | green, warning | nothing |
