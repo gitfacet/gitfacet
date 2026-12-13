@@ -1,7 +1,7 @@
 import "server-only";
 import { NextResponse } from "next/server";
 import type { CookieOp } from "@/lib/github-install";
-import { publicOrigin } from "@/lib/mcp";
+import { publicOrigin } from "@/lib/origin";
 
 /** Public origin of the site: APP_URL, otherwise the request origin (development). */
 export function appOrigin(req: Request): string {

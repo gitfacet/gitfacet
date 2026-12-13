@@ -4,6 +4,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import { baseName, resolve, visibilityMap, type Entry, type RepoModel } from "./acl.ts";
 import { isSafePath, looksBinary, type ReaderCoreContext } from "./reader.ts";
+import { publicOrigin } from "./origin.ts";
 import type { RepoRecord, WorkspaceRow } from "./store.ts";
 import { isReservedWorkspaceSlug } from "./workspace-paths.ts";
 
@@ -374,10 +375,7 @@ export function enabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.MCP_CONNECTOR_ENABLED === "1" || env.MCP_CONNECTOR_ENABLED?.toLowerCase() === "true";
 }
 
-export function publicOrigin(request: Request, env: NodeJS.ProcessEnv = process.env): string {
-  const raw = env.APP_URL?.trim();
-  return raw ? new URL(raw).origin : new URL(request.url).origin;
-}
+export { publicOrigin };
 
 function normalizeIssuer(raw?: string): string {
   const trimmed = raw?.trim().replace(/\/+$/, "");
