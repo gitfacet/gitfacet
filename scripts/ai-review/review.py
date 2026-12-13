@@ -1235,8 +1235,10 @@ class ReviewAgent:
                 self.messages.append({
                     "role": "user",
                     "content": "The review budget is almost exhausted. Stop exploring and call submit_review now "
-                    "with the findings you have established. If a material part of the change is not covered, "
-                    "use the verdict 'incomplete' and name it in the summary; never invent a finding.",
+                    "with the findings you have established. Use the verdict 'incomplete' only if a material part "
+                    "of the repository diff/files available through your read-only tools remains uninvestigated, "
+                    "and name that gap in the summary — never solely for inherent sandbox limits (no shell, "
+                    "network, tests, CI or external upstream fetches). Never invent a finding.",
                 })
             choice = self.client.complete(self.messages, FORCE_SUBMIT if warned else "auto", self.deadline)
             message = choice.get("message") or {}

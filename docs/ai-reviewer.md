@@ -49,7 +49,11 @@ reviewer take effect after they are merged and are then reviewed by the previous
    paths, `.git/` and symbolic links are refused. An invalid `submit_review` (unknown verdict,
    empty summary, finding without title or body, anchor that is not a commentable head line) goes
    back to the model with the error and the valid line ranges, twice at most. There is no limit on
-   the number of findings or on text length.
+   the number of findings or on text length. The missing shell, network, test and CI access are
+   inherent sandbox limitations, so they do not by themselves make a review incomplete. The model
+   records those runtime or external verification limits in its summary and uses `no_blockers` when
+   its repository inspection found zero confirmed findings, or `needs_attention` when it found a
+   finding or a confirmed concern without a truthful inline anchor.
 3. **Publish (last step).** After the pull-request tasks have finished, the workflow reads the
    trusted reviewer captured by the runner before the pull-request tasks ran and pipes the reviewer
    directly to an isolated system Python interpreter. The model result is accompanied by an
@@ -87,7 +91,7 @@ numbers split on `\n` only, as Git and GitHub do.
 |---|---|---|
 | Complete review, with or without findings | green | summary + review |
 | Reviewer snapshot or startup failure | red after the task suite completes | summary "⚠️ Review incomplete — human review required" with the cause |
-| Review incomplete: model or provider down, rate limit, credit exhausted (402), key rejected (401), time limit, output still invalid after two corrections, anchor refused by GitHub (422), or the model reports incomplete coverage | red, last step only | summary + review "⚠️ Review incomplete — human review required" with the cause |
+| Review incomplete: model or provider down, rate limit, credit exhausted (402), key rejected (401), time limit reached before `submit_review` completes, output still invalid after two corrections, anchor refused by GitHub (422), or the model reports an uninvestigated material repository gap | red, last step only | summary + review "⚠️ Review incomplete — human review required" with the cause |
 | Review impossible to post after three tries (GitHub API error) | red, last step only | summary rewritten as "⚠️ Review incomplete — human review required" with the cause, no review |
 | `OPENROUTER_API_KEY` secret missing for a human's pull request | red, last step only | nothing |
 | Bot pull request without secrets (Dependabot) | green, warning | nothing |

@@ -253,6 +253,23 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(len(problems), 3)
 
 
+class PromptContractTests(unittest.TestCase):
+    def test_incomplete_verdict_is_limited_to_repository_coverage(self):
+        prompt = (SCRIPT.parent / "review-agent.md").read_text(encoding="utf-8")
+        time_budget = " ".join(prompt.split("## Time budget", 1)[1].split("## Repository doctrine", 1)[0].split())
+        contract = " ".join(prompt.split("## submit_review contract", 1)[1].split("If `submit_review` is rejected", 1)[0].split())
+        for section in (time_budget, contract):
+            self.assertIn("repository diff/files available through your read-only tools", section)
+            self.assertIn("inherent sandbox limitations", section)
+            self.assertIn("no shell, no network access, no CI/test results", section)
+            self.assertIn("external upstream tags/repositories/packages/actions outside this repo", section)
+            self.assertIn("When your repository inspection is complete and only those sandbox limits remain", section)
+            self.assertIn("`needs_attention` when you have findings or a confirmed material concern without a truthful inline anchor", section)
+        self.assertIn("submit `no_blockers` if you have zero confirmed findings", time_budget)
+        self.assertIn("use `no_blockers` with zero confirmed findings", contract)
+        self.assertNotIn("If a material part of the change remains uninvestigated", time_budget)
+
+
 class TextSafetyTests(unittest.TestCase):
     def test_neutralize(self):
         text = review.neutralize("ping @octocat and @org/team, mail a@b.com, `@code` <!-- gitfacet-ai-review:x --> sk-or-v1-abcdef0123456789abcdef")
@@ -642,6 +659,10 @@ class AgentTests(unittest.TestCase):
         agent = self.agent([reply(tool_call("submit_review", GOOD))], seconds=100)
         agent.run()
         self.assertEqual(self.server.requests[0]["body"]["tool_choice"]["function"]["name"], "submit_review")
+        nudge = self.server.requests[0]["body"]["messages"][-1]["content"]
+        self.assertIn("repository diff/files available through your read-only tools", nudge)
+        self.assertIn("never solely for inherent sandbox limits", nudge)
+        self.assertIn("external upstream fetches", nudge)
 
     def test_input_token_budget(self):
         agent = self.agent([reply(tool_call("list_files", {"path": "."}))] * 5, review.Budget(max_input_tokens=1500))
