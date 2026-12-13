@@ -27,3 +27,9 @@ before reading that content from GitHub. "View as" and admin views never widen w
 returns, and a hidden path gets the same answer as a missing one. Each such route comes with a test
 showing that a member without rights gets nothing. See SEC-29 in `docs/security/audit-findings.md`
 for the leak that broke this rule.
+
+## Local disk hygiene & worktrees
+
+- Use APFS copy-on-write worktrees with `cow-worktree.py` and `--skip-lfs` so unchanged tracked files share physical blocks.
+- Never share `CARGO_TARGET_DIR` across worktrees. Cargo stable can reuse stale binaries across worktrees. Use optional `sccache`, capped at 8 GiB, together with this repository's lean `[profile.dev]` and `[profile.test]` settings.
+- `tests/e2e/.work/.storage-generated` marks regenerable E2E scratch artifacts. `tests/e2e/run.sh down` or a Docker-guarded purge cleans them.

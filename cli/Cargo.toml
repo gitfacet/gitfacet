@@ -5,6 +5,20 @@ edition = "2021"
 license = "MIT"
 description = "gfct: GitFacet CLI — OIDC login to a gateway and git credential helper."
 
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test.package."*"]
+debug = 0
+
 [[bin]]
 name = "gfct"
 path = "src/main.rs"

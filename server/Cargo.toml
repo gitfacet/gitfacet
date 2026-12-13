@@ -5,3 +5,17 @@ members = ["crates/*", "modules/*"]
 [workspace.package]
 edition = "2021"
 license = "MIT"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test.package."*"]
+debug = 0
