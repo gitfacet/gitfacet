@@ -375,7 +375,8 @@ export function enabled(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 export function publicOrigin(request: Request, env: NodeJS.ProcessEnv = process.env): string {
-  return env.APP_URL?.trim().replace(/\/+$/, "") || new URL(request.url).origin;
+  const raw = env.APP_URL?.trim();
+  return raw ? new URL(raw).origin : new URL(request.url).origin;
 }
 
 function normalizeIssuer(raw?: string): string {
@@ -544,18 +545,38 @@ const repoNotFound = () => textResult("repository not found", true);
 const safeString = (args: Record<string, unknown>, key: string) => typeof args[key] === "string" ? args[key] as string : undefined;
 
 export class BlobCache {
-  private readonly map = new Map<string, string>();
+  private readonly map = new Map<string, { value: string; bytes: number }>();
   private readonly max: number;
-  constructor(max = 100) { this.max = max; }
+  private readonly maxBytes: number;
+  private totalBytes = 0;
+  constructor(max = 100, maxBytes = 10 * 1024 * 1024) {
+    this.max = max;
+    this.maxBytes = maxBytes;
+  }
   async get(sha: string, load: () => Promise<string>): Promise<string> {
     const hit = this.map.get(sha);
-    if (hit !== undefined) { this.map.delete(sha); this.map.set(sha, hit); return hit; }
+    if (hit !== undefined) {
+      this.map.delete(sha);
+      this.map.set(sha, hit);
+      return hit.value;
+    }
     const value = await load();
-    this.map.set(sha, value);
-    while (this.map.size > this.max) this.map.delete(this.map.keys().next().value as string);
+    const bytes = Buffer.byteLength(value, "utf8");
+    if (bytes <= this.maxBytes) {
+      this.map.set(sha, { value, bytes });
+      this.totalBytes += bytes;
+      while (this.map.size > this.max || this.totalBytes > this.maxBytes) {
+        const oldestKey = this.map.keys().next().value as string | undefined;
+        if (oldestKey === undefined) break;
+        const oldest = this.map.get(oldestKey)!;
+        this.map.delete(oldestKey);
+        this.totalBytes -= oldest.bytes;
+      }
+    }
     return value;
   }
   get size() { return this.map.size; }
+  get bytes() { return this.totalBytes; }
 }
 
 function findEntry(model: RepoModel, path: string, type?: "file" | "dir"): Entry | undefined { return model.entries.find((e) => e.path === path && (!type || e.type === type)); }

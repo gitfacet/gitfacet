@@ -86,6 +86,7 @@ test("feature flag and protected-resource metadata", () => {
   return response.json().then((body) => {
     assert.deepEqual(body, { resource: "https://app.gitfacet.test/acme/mcp", authorization_servers: ["https://clerk.test"], bearer_methods_supported: ["header"] });
     assert.equal(publicOrigin(new Request("https://public.test/x"), {}), "https://public.test");
+    assert.equal(publicOrigin(new Request("http://0.0.0.0/x"), { APP_URL: "https://app.gitfacet.test/sub/path" }), "https://app.gitfacet.test");
     assert.equal(metadataResponse(new Request("https://public.test/x"), "acme", { MCP_CONNECTOR_ENABLED: "1" }).status, 503);
   });
 });
@@ -196,6 +197,17 @@ test("LRU cache, source failures, and byte limits", async () => {
   assert.equal(await cache.get("a", async () => { reads++; return "a"; }), "a");
   assert.equal(await cache.get("a", async () => { reads++; return "changed"; }), "a");
   assert.equal(reads, 1);
+  const byteCache = new BlobCache(10, 10);
+  assert.equal(await byteCache.get("k1", async () => "123456"), "123456");
+  assert.equal(byteCache.size, 1);
+  assert.equal(byteCache.bytes, 6);
+  assert.equal(await byteCache.get("k2", async () => "abcdef"), "abcdef");
+  assert.equal(byteCache.size, 1);
+  assert.equal(byteCache.bytes, 6);
+  const oversized = "x".repeat(20);
+  assert.equal(await byteCache.get("k3", async () => oversized), oversized);
+  assert.equal(byteCache.size, 1);
+  assert.equal(byteCache.bytes, 6);
   const manyLines = Array.from({ length: 60 }, (_, i) => `needle ${i}`).join("\n");
   const synthetic = harness({
     contents: { "large.txt": "x", "binary.bin": "text\u0000binary", "many.txt": manyLines },
