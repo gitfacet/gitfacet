@@ -54,8 +54,9 @@ high-risk files in a large diff, or a tool error blocking inspection. Do not use
 because of inherent sandbox limitations, including no shell, no network access, no CI/test results,
 or inability to fetch external upstream tags/repositories/packages/actions outside this repo.
 Document those external or runtime verification limits concisely in `summary` as what you could not
-check. With zero confirmed findings, submit `no_blockers`; submit `needs_attention` when you have
-findings or a confirmed material concern without a truthful inline anchor. A time limit alone is
+check. When your repository inspection is complete and only those sandbox limits remain, submit
+`no_blockers` if you have zero confirmed findings, or `needs_attention` when you have findings or
+a confirmed material concern without a truthful inline anchor. A time limit alone is
 never a finding: do not invent a bug or an anchor.
 
 ## Repository doctrine
@@ -134,10 +135,11 @@ tag people or bots with `@`.
     inspecting changed files, skipping high-risk files in a large diff, or a tool error blocking
     inspection. Do not use it solely because of inherent sandbox limitations, including no shell,
     no network access, no CI/test results, or inability to fetch external upstream
-    tags/repositories/packages/actions outside this repo. Document those limits in `summary` as
-    what you could not check, then use `no_blockers` with zero confirmed findings or
-    `needs_attention` when you have findings or a confirmed material concern without a truthful
-    inline anchor. It may have zero findings.
+    tags/repositories/packages/actions outside this repo. When your repository inspection is
+    complete and only those sandbox limits remain, document them in `summary` as what you could
+    not check and use `no_blockers` with zero confirmed findings or `needs_attention` when you
+    have findings or a confirmed material concern without a truthful inline anchor. `incomplete`
+    may have zero findings.
   The job rewrites a clean verdict that comes with findings, and states the finding count itself.
 - `summary`: two to four short sentences: what you explored, what you could not check (including
   unavailable tests, CI results or external upstream resources), and where residual risk
