@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { parseDocument } from "yaml";
 import { GitHubWriteError, seedEmptyRepoFiles, tryHeadSha } from "./github.ts";
 import { IDENTITIES_PATH } from "./identities.ts";
-import { BootstrapError, buildBootstrapAgentPrompt, buildBootstrapInspection, buildCreateRepoUrl, deriveDirectoryUsername, executeRepoBootstrap, existingAclProblems, inspectRepoBootstrap, planBootstrapFiles, validateDirectoryUsername, validateNewRepoName, type BootstrapExecutionInspection, type ExecuteRepoBootstrapDeps, type ExistingRepoAcl } from "./onboarding-bootstrap.ts";
+import { BootstrapError, buildBootstrapAgentPrompt, buildBootstrapInspection, buildCreateRepoUrl, deriveDirectoryUsername, executeRepoBootstrap, existingAclProblems, handleBootstrapGet, handleBootstrapPost, inspectRepoBootstrap, planBootstrapFiles, validateDirectoryUsername, validateNewRepoName, type BootstrapExecutionInspection, type BootstrapRouteDeps, type ExecuteRepoBootstrapDeps, type ExistingRepoAcl } from "./onboarding-bootstrap.ts";
 
 test("derives safe, unique directory names", () => {
   const name = deriveDirectoryUsername("Alice+Team@example.com", ["alice-team"]);
@@ -446,4 +446,130 @@ test("seedEmptyRepoFiles writes directory files last so partial failure stays ne
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+function routeDeps(overrides: Partial<BootstrapRouteDeps> = {}): BootstrapRouteDeps {
+  return {
+    appOrigin: () => "https://app.example",
+    currentSession: async () => ({ userId: "usr_1", orgId: "org_1" }),
+    isOrgAdmin: async () => true,
+    currentIdentity: async () => ({ sub: "sub_1", emails: ["alice@example.com"] }),
+    findOrgRepoById: async () => ({ id: "repo_1", githubRepo: "acme/brain", defaultBranch: "main", enabled: true }),
+    readToken: async () => "read-tok",
+    repoToken: async () => ({ token: "write-tok" }),
+    issuer: () => "https://issuer.example",
+    githubApiUrl: () => "https://api.github.com",
+    githubWebUrl: () => "https://github.com",
+    gatewayUrl: () => "https://git.example",
+    getWorkspaceSlug: async () => "acme",
+    tryHeadSha: async () => "a".repeat(40),
+    tryRawText: async () => null,
+    loadAclFilesAt: async () => ({ permFiles: [], groupFiles: [] }),
+    createMultiFileCommit: async () => ({ sha: "c".repeat(40) }),
+    seedEmptyRepoFiles: async () => ({ sha: "s".repeat(40) }),
+    compareAndSwapBranch: async () => {},
+    statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
+    isTokenError: (err) => (err as { name?: string })?.name === "TokenError",
+    isNoWriteTokenError: (err) => (err as { noWrite?: boolean })?.noWrite === true,
+    ...overrides,
+  };
+}
+
+test("bootstrap route enforces authorization, ownership, enabled status, origin, and directory isolation", async () => {
+  const getReq = (q = "") => new Request(`https://app.example/api/org/repos/repo_1/bootstrap${q}`);
+  const postReq = (body: unknown, origin: string | null = "https://app.example") =>
+    new Request("https://app.example/api/org/repos/repo_1/bootstrap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(origin ? { origin } : {}) },
+      body: JSON.stringify(body),
+    });
+
+  let githubCalls = 0;
+  const counted = routeDeps({
+    readToken: async () => { githubCalls++; return "read-tok"; },
+    repoToken: async () => { githubCalls++; return { token: "write-tok" }; },
+    tryHeadSha: async () => { githubCalls++; return "a".repeat(40); },
+  });
+
+  // Unauthenticated, non-admin member, foreign repo, and disabled repo all get 404 with zero GitHub/token calls.
+  for (const override of [
+    { currentSession: async () => null },
+    { isOrgAdmin: async () => false },
+    { findOrgRepoById: async () => null },
+    { findOrgRepoById: async () => ({ id: "repo_1", githubRepo: "acme/brain", defaultBranch: "main", enabled: false }) },
+  ]) {
+    const d = { ...counted, ...override };
+    const g = await handleBootstrapGet(getReq(), "repo_1", d);
+    assert.equal(g.status, 404);
+    assert.deepEqual(await g.json(), { error: "not_found" });
+    const p = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", d);
+    assert.equal(p.status, 404);
+    assert.deepEqual(await p.json(), { error: "not_found" });
+  }
+  assert.equal(githubCalls, 0);
+
+  // Origin, confirm, and username input checks on POST.
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true }, "https://evil.example"), "repo_1", routeDeps())).status, 403);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true }, null), "repo_1", routeDeps())).status, 403);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: false }), "repo_1", routeDeps())).status, 400);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true, username: "agent-ci" }), "repo_1", routeDeps())).status, 400);
+
+  // Workspace admin absent from an existing repository directory (needs_member): zero disclosure, zero ACL scan, 403 on POST.
+  let aclScanned = false;
+  let wrote = false;
+  const existingDir = "version: 3\nidentities:\n  owner:\n    admin: true\n    iss: https://issuer.example\n    sub: sub_owner\n    email: secret-owner@example.com\n";
+  const needsMemberDeps = routeDeps({
+    tryRawText: async (_src, _sha, path) => (path === IDENTITIES_PATH ? existingDir : null),
+    loadAclFilesAt: async () => { aclScanned = true; return { permFiles: [], groupFiles: [] }; },
+    createMultiFileCommit: async () => { wrote = true; return { sha: "c".repeat(40) }; },
+    seedEmptyRepoFiles: async () => { wrote = true; return { sha: "s".repeat(40) }; },
+    compareAndSwapBranch: async () => { wrote = true; },
+  });
+  const nmGet = await handleBootstrapGet(getReq(), "repo_1", needsMemberDeps);
+  assert.equal(nmGet.status, 200);
+  assert.equal(nmGet.headers.get("Cache-Control"), "no-store, private");
+  const nmBodyText = await nmGet.text();
+  assert.ok(!nmBodyText.includes("sub_owner"));
+  assert.ok(!nmBodyText.includes("secret-owner@example.com"));
+  const nmBody = JSON.parse(nmBodyText) as { status: string; canDirectCommit: boolean; proposedFiles: unknown[]; hasRootPermissions: unknown; directoryPath: unknown };
+  assert.equal(nmBody.status, "needs_member");
+  assert.equal(nmBody.canDirectCommit, false);
+  assert.deepEqual(nmBody.proposedFiles, []);
+  assert.equal(nmBody.hasRootPermissions, null);
+  assert.equal(nmBody.directoryPath, null);
+  assert.equal(aclScanned, false);
+
+  const nmPost = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", needsMemberDeps);
+  assert.equal(nmPost.status, 403);
+  assert.equal((await nmPost.json() as { error: string }).error, "forbidden");
+  assert.equal(wrote, false);
+
+  // Missing branch returns 404 on both GET and POST; token refusal returns 403 no_write on POST.
+  const missingDeps = routeDeps({ tryHeadSha: async () => { throw new GitHubWriteError(404, "Not Found"); } });
+  assert.equal((await handleBootstrapGet(getReq(), "repo_1", missingDeps)).status, 404);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true }), "repo_1", missingDeps)).status, 404);
+
+  const noWriteToken = routeDeps({ repoToken: async () => { throw Object.assign(new Error("denied"), { name: "TokenError", noWrite: true }); } });
+  const tokenRes = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", noWriteToken);
+  assert.equal(tokenRes.status, 403);
+  assert.equal((await tokenRes.json() as { error: string }).error, "no_write");
+
+  // Authorized happy path on uninitialized repository.
+  const okGet = await handleBootstrapGet(getReq(), "repo_1", routeDeps());
+  assert.equal(okGet.status, 200);
+  assert.equal(okGet.headers.get("Cache-Control"), "no-store, private");
+  const okGetBody = (await okGet.json()) as { status: string; canDirectCommit: boolean; proposedFiles: { path: string }[] };
+  assert.equal(okGetBody.status, "needs_bootstrap");
+  assert.equal(okGetBody.canDirectCommit, true);
+  assert.deepEqual(okGetBody.proposedFiles.map((f) => f.path), [IDENTITIES_PATH, ".permissions"]);
+
+  const okPost = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", routeDeps());
+  assert.equal(okPost.status, 200);
+  assert.deepEqual(await okPost.json(), {
+    ok: true,
+    commitSha: "c".repeat(40),
+    commitUrl: `https://github.com/acme/brain/commit/${"c".repeat(40)}`,
+    files: [IDENTITIES_PATH, ".permissions"],
+    memberName: "alice",
+  });
 });

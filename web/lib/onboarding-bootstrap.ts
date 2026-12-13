@@ -1,6 +1,7 @@
 import { isMap, isScalar, isSeq, parseDocument, type YAMLMap } from "yaml";
 import { IDENTITIES_PATH, IDENTITIES_VERSION, MAX_NAME, NAME_RE, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
 import { classifyPushFailure, PUSH_FAILURE_TEXT, type PushFailure } from "./permissions-edit.ts";
+import { replicaName } from "./workspace-paths.ts";
 
 const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const ACL_PRINCIPAL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -665,4 +666,148 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
     }
   }
   return bootstrapFailure("moved");
+}
+
+export type BootstrapRouteRepo = { id: string; githubRepo: string; defaultBranch: string; enabled: boolean };
+export type BootstrapRepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
+
+export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
+  appOrigin(req: Request): string;
+  currentSession(): Promise<{ userId: string; orgId?: string | null } | null>;
+  isOrgAdmin(userId: string, orgId: string): Promise<boolean>;
+  currentIdentity(): Promise<{ sub: string; emails: string[] } | null>;
+  findOrgRepoById(orgId: string, id: string): Promise<Repo | null>;
+  readToken(repo: Repo): Promise<string>;
+  repoToken(repo: Repo): Promise<{ token: string }>;
+  issuer(): string;
+  githubApiUrl(): string;
+  githubWebUrl(): string;
+  gatewayUrl(): string;
+  getWorkspaceSlug(orgId: string): Promise<string | null>;
+  tryHeadSha(src: BootstrapRepoSource): Promise<string | null>;
+  tryRawText(src: BootstrapRepoSource, sha: string, path: string): Promise<string | null>;
+  loadAclFilesAt(src: BootstrapRepoSource, sha: string): Promise<ExistingRepoAcl>;
+  createMultiFileCommit(src: BootstrapRepoSource, parent: string, files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
+  seedEmptyRepoFiles(src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
+  compareAndSwapBranch(src: BootstrapRepoSource, before: string, after: string): Promise<void>;
+  statusOf(err: unknown): number | null;
+  isTokenError(err: unknown): boolean;
+  isNoWriteTokenError(err: unknown): boolean;
+};
+
+type BootstrapContext<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
+  orgId: string;
+  identity: { sub: string; emails: string[] };
+  repo: Repo;
+  src: BootstrapRepoSource;
+};
+
+const bootstrapJson = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store, private" } });
+const bootstrapFail = (status: number, error: string, message?: string) => bootstrapJson({ error, ...(message ? { message } : {}) }, status);
+
+async function bootstrapContext<Repo extends BootstrapRouteRepo>(id: string, write: boolean, deps: BootstrapRouteDeps<Repo>): Promise<BootstrapContext<Repo> | null> {
+  const session = await deps.currentSession();
+  if (!session?.orgId || !(await deps.isOrgAdmin(session.userId, session.orgId))) return null;
+  const identity = await deps.currentIdentity();
+  const repo = await deps.findOrgRepoById(session.orgId, id);
+  if (!identity || !repo || !repo.enabled) return null;
+  const token = write ? (await deps.repoToken(repo)).token : await deps.readToken(repo);
+  const [owner, name] = repo.githubRepo.split("/");
+  return { orgId: session.orgId, identity, repo, src: { apiUrl: deps.githubApiUrl(), owner, name, branch: repo.defaultBranch, token } };
+}
+
+async function inspectRouteBootstrap<Repo extends BootstrapRouteRepo>(ctx: BootstrapContext<Repo>, deps: BootstrapRouteDeps<Repo>, username?: string): Promise<BootstrapExecutionInspection> {
+  const issuerUrl = deps.issuer();
+  if (!issuerUrl) throw new BootstrapError("issuer_missing", "OIDC issuer is not configured.");
+  const sha = await deps.tryHeadSha(ctx.src);
+  const [identitiesText, usersText] = sha ? await Promise.all([deps.tryRawText(ctx.src, sha, IDENTITIES_PATH), deps.tryRawText(ctx.src, sha, USERS_PATH)]) : [null, null];
+  const needsAclScan = !!sha && identitiesText === null && usersText === null;
+  const existingAcl = needsAclScan ? await deps.loadAclFilesAt(ctx.src, sha) : null;
+  const slug = await deps.getWorkspaceSlug(ctx.orgId);
+  const gatewayCloneUrl = slug ? `${deps.gatewayUrl()}/${replicaName(slug, ctx.repo.githubRepo)}.git` : `${deps.gatewayUrl()}/${ctx.repo.githubRepo}.git`;
+  return buildBootstrapInspection({
+    owner: ctx.src.owner,
+    name: ctx.src.name,
+    branch: ctx.src.branch,
+    gatewayCloneUrl,
+    sha,
+    identitiesText,
+    usersText,
+    hasRootPermissions: existingAcl ? existingAcl.permFiles.some((f) => f.path === ".permissions") : (!sha ? false : null),
+    existingAcl,
+    identity: { sub: ctx.identity.sub, emails: ctx.identity.emails },
+    issuerUrl,
+    username,
+  });
+}
+
+/** Handles `GET /api/org/repos/[id]/bootstrap` with strict org-admin, ownership, and enabled checks. */
+export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: Request, id: string, deps: BootstrapRouteDeps<Repo>): Promise<Response> {
+  try {
+    const c = await bootstrapContext(id, false, deps);
+    if (!c) return bootstrapFail(404, "not_found");
+    const rawUsername = new URL(req.url).searchParams.get("username") ?? undefined;
+    if (rawUsername !== undefined && validateDirectoryUsername(rawUsername)) {
+      return bootstrapFail(400, "invalid_username", validateDirectoryUsername(rawUsername)!);
+    }
+    const i = await inspectRouteBootstrap(c, deps, rawUsername);
+    return bootstrapJson({
+      status: i.status,
+      branch: c.repo.defaultBranch,
+      memberName: i.memberName ?? i.username,
+      isAdmin: i.isAdmin,
+      hasRootPermissions: i.hasRootPermissions,
+      directoryPath: i.directoryPath,
+      canDirectCommit: i.canDirectCommit,
+      proposedFiles: i.proposedFiles,
+      commitMessage: i.commitMessage,
+      agentPrompt: i.agentPrompt,
+      ...(i.error ? { error: i.error } : {}),
+    });
+  } catch (err) {
+    if (err instanceof BootstrapError) {
+      return bootstrapFail(err.code === "forbidden" ? 403 : 503, err.code === "forbidden" ? err.code : "unavailable", err.message);
+    }
+    const status = deps.statusOf(err);
+    if (status === 404) return bootstrapFail(404, "not_found", PUSH_FAILURE_TEXT.not_found);
+    if (status !== null) return bootstrapFail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
+    console.error("bootstrap GET:", (err as Error).message);
+    return bootstrapFail(503, "unavailable");
+  }
+}
+
+/** Handles `POST /api/org/repos/[id]/bootstrap` with exact origin, org-admin, ownership, and confirmation checks. */
+export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: Request, id: string, deps: BootstrapRouteDeps<Repo>): Promise<Response> {
+  if (req.headers.get("origin") !== deps.appOrigin(req)) return bootstrapFail(403, "bad_origin");
+  const body = (await req.json().catch(() => null)) as { confirm?: unknown; username?: unknown } | null;
+  if (!body || body.confirm !== true || (body.username !== undefined && typeof body.username !== "string")) {
+    return bootstrapFail(400, "invalid_request");
+  }
+  if (typeof body.username === "string" && validateDirectoryUsername(body.username)) {
+    return bootstrapFail(400, "invalid_username", validateDirectoryUsername(body.username)!);
+  }
+  try {
+    const c = await bootstrapContext(id, true, deps);
+    if (!c) return bootstrapFail(404, "not_found");
+    const result = await executeRepoBootstrap(
+      {
+        inspect: (username) => inspectRouteBootstrap(c, deps, username),
+        tryHeadSha: () => deps.tryHeadSha(c.src),
+        createMultiFileCommit: (parent, files, message, author) => deps.createMultiFileCommit(c.src, parent, files, message, author),
+        seedEmptyRepoFiles: (files, message, author) => deps.seedEmptyRepoFiles(c.src, files, message, author),
+        compareAndSwapBranch: (before, after) => deps.compareAndSwapBranch(c.src, before, after),
+        statusOf: (err) => deps.statusOf(err),
+      },
+      { username: body.username as string | undefined, identity: { sub: c.identity.sub, emails: c.identity.emails }, issuerUrl: deps.issuer(), authorEmail: c.identity.emails[0] },
+    );
+    if (!result.ok) return bootstrapFail(result.status, result.error, result.message);
+    return bootstrapJson({ ok: true, commitSha: result.commitSha, commitUrl: `${deps.githubWebUrl()}/${c.repo.githubRepo}/commit/${result.commitSha}`, files: result.files, memberName: result.memberName });
+  } catch (err) {
+    if (deps.isTokenError(err)) {
+      const f: PushFailure = deps.isNoWriteTokenError(err) ? "no_write" : "unavailable";
+      return bootstrapFail(f === "no_write" ? 403 : 503, f, PUSH_FAILURE_TEXT[f]);
+    }
+    console.error("bootstrap POST:", (err as Error).message);
+    return bootstrapFail(503, "unavailable");
+  }
 }
