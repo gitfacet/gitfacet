@@ -21,7 +21,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::compile::check as filter_path_ok;
 use crate::model::{Acl, Role, ALL_GROUP};
-use crate::parse::{group_name, permissions_dir, USERS_PATH};
+use crate::parse::{
+    group_name, is_directory_path, permissions_dir, IDENTITIES_PATH, SERVICE_PREFIX, USERS_PATH,
+};
 use crate::resolve::{base_name, parent_dir};
 
 /// Maximum size of a permission file, in bytes (64 KiB).
@@ -309,8 +311,8 @@ pub fn needs_text(path: &str) -> bool {
 fn rights_kind(path: &str) -> Option<RightsKind> {
     if let Some(rest) = path.strip_prefix(".org/") {
         return match rest {
-            "agents.yaml" => Some(RightsKind::Agents),
-            "users.yaml" => Some(RightsKind::Users),
+            // `.org/agents.yaml` is gone: service accounts live in the directory.
+            "identities.yaml" | "users.yaml" => Some(RightsKind::Directory),
             _ => {
                 let name = rest.strip_prefix("groups/")?;
                 if name.contains('/') {
@@ -331,8 +333,7 @@ fn rights_kind(path: &str) -> Option<RightsKind> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RightsKind {
-    Agents,
-    Users,
+    Directory,
     Group(String),
     Permissions,
 }
@@ -679,8 +680,26 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 Err(e) => {
                     // The directory links files together (every cited name must be declared):
                     // its errors are refusals, otherwise the pushed tip would make the repo unavailable.
-                    for msg in e.0.iter().filter(|m| m.contains(USERS_PATH)) {
-                        reasons.add(Refusal::with(USERS_PATH, Code::Format, msg.clone()));
+                    for msg in e.0.iter() {
+                        if msg.contains(IDENTITIES_PATH) || msg.contains(USERS_PATH) {
+                            // Deleting the only directory: already refused by its own deletion.
+                            if !rights.keys().any(|p| is_directory_path(p)) {
+                                continue;
+                            }
+                            reasons.add(Refusal::with(
+                                directory_in(&rights),
+                                Code::Format,
+                                msg.clone(),
+                            ));
+                        } else if let Some(dir) = service_admin_dir(msg) {
+                            // Needs the directory to tell a service account: refused here.
+                            let p = if dir.is_empty() {
+                                ".permissions".to_string()
+                            } else {
+                                format!("{dir}/.permissions")
+                            };
+                            reasons.add(Refusal::with(&p, Code::Format, msg.clone()));
+                        }
                     }
                     None
                 }
@@ -744,7 +763,15 @@ fn validate_change(
     let kind = rights_kind(path);
     if !present {
         return match kind {
-            Some(RightsKind::Users) => Err(format!("{USERS_PATH} is required")),
+            // Renaming `.org/users.yaml` to `.org/identities.yaml` deletes the legacy file: fine as
+            // long as a directory remains.
+            Some(RightsKind::Directory) => {
+                if rights.keys().any(|p| is_directory_path(p)) {
+                    Ok(())
+                } else {
+                    Err(format!("{IDENTITIES_PATH} is required"))
+                }
+            }
             Some(RightsKind::Group(name)) => {
                 let needle = format!("@{name}");
                 for (p, t) in rights {
@@ -790,10 +817,9 @@ fn validate_change(
     match kind {
         RightsKind::Permissions => validate_permissions(&map, &groups),
         RightsKind::Group(name) => validate_group(&name, &map),
-        RightsKind::Agents => validate_agents(&map),
-        // Names, subjects and emails are checked with the whole state (declared names) by
-        // `Acl::from_files`; here the shape and the super-admins.
-        RightsKind::Users => validate_users(&map),
+        // Names, subjects, emails and owners are checked with the whole state (declared names)
+        // by `Acl::from_files`; here the shape and the super-admins.
+        RightsKind::Directory => validate_directory(path, &map),
     }
 }
 
@@ -996,30 +1022,62 @@ fn id_list(map: &Map, key: &str, required: bool) -> Result<Vec<String>, String> 
     }
 }
 
-fn validate_users(map: &Map) -> Result<(), String> {
-    check_keys(map, &["version", "users"])?;
-    check_version(map, u64::from(crate::parse::USERS_VERSION))?;
-    let users = match get(map, "users") {
+fn validate_directory(path: &str, map: &Map) -> Result<(), String> {
+    let (key, version) = if path == IDENTITIES_PATH {
+        ("identities", crate::parse::IDENTITIES_VERSION)
+    } else {
+        ("users", crate::parse::USERS_VERSION)
+    };
+    check_keys(map, &["version", key])?;
+    check_version(map, u64::from(version))?;
+    let entries = match get(map, key) {
         Some(Value::Mapping(u)) => u,
-        _ => return Err("users must be a map of name → entry".into()),
+        _ => return Err(format!("{key} must be a map of name → entry")),
     };
     let mut admins = 0;
-    for (name, entry) in users {
+    for (name, entry) in entries {
         let name = name.as_str().unwrap_or_default();
         let Value::Mapping(entry) = entry else {
             return Err(format!("entry \"{name}\" must be a map"));
         };
-        // Unknown keys, names, subjects and emails: refused by `Acl::from_files`.
+        let service = matches!(entry.get("type"), Some(Value::String(t)) if t == "service");
+        match entry.get("type") {
+            None => {}
+            Some(Value::String(t)) if t == "user" || t == "service" => {}
+            Some(_) => return Err(format!("\"{name}\": type must be user or service")),
+        }
+        // Unknown keys, names, subjects, emails and owners: refused by `Acl::from_files`.
         match entry.get("admin") {
             None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) if service => {
+                return Err(format!("service account \"{name}\" cannot be admin"))
+            }
             Some(Value::Bool(true)) => admins += 1,
             Some(_) => return Err(format!("\"{name}\": admin must be true or false")),
         }
     }
     if admins == 0 {
-        return Err("users must contain at least one entry with admin: true".into());
+        return Err(format!(
+            "{key} must contain at least one entry with admin: true"
+        ));
     }
     Ok(())
+}
+
+/// Folder of a "service account … cannot have admin" error from `Acl::from_files`.
+fn service_admin_dir(msg: &str) -> Option<&str> {
+    let rest = msg.strip_prefix('/')?;
+    let (dir, why) = rest.split_once(": ")?;
+    (why.starts_with("service account") && why.ends_with("cannot have admin")).then_some(dir)
+}
+
+/// The directory present in a rights state (the current one when there is none).
+fn directory_in(rights: &BTreeMap<String, RightsText>) -> &'static str {
+    if rights.contains_key(USERS_PATH) && !rights.contains_key(IDENTITIES_PATH) {
+        USERS_PATH
+    } else {
+        IDENTITIES_PATH
+    }
 }
 
 fn validate_group(name: &str, map: &Map) -> Result<(), String> {
@@ -1037,7 +1095,7 @@ fn validate_group(name: &str, map: &Map) -> Result<(), String> {
         if m.starts_with('@') {
             return Err(format!("nested group not allowed \"{m}\""));
         }
-        if m.starts_with("agent-") {
+        if m.starts_with(SERVICE_PREFIX) {
             return Err(
                 "an agent cannot be a group member (grant permissions directly to its identifier)"
                     .into(),
@@ -1048,34 +1106,6 @@ fn validate_group(name: &str, map: &Map) -> Result<(), String> {
         }
         if !seen.insert(m) {
             return Err(format!("duplicate identifier \"{m}\""));
-        }
-    }
-    Ok(())
-}
-
-fn validate_agents(map: &Map) -> Result<(), String> {
-    check_keys(map, &["version", "agents"])?;
-    check_version(map, 1)?;
-    let agents = match get(map, "agents") {
-        None => return Ok(()),
-        Some(Value::Mapping(a)) => a,
-        Some(_) => return Err("agents must be an email → identifier mapping".into()),
-    };
-    let mut ids = BTreeSet::new();
-    for (email, id) in agents {
-        let email = email.as_str().unwrap_or_default();
-        if email != email.to_lowercase() || email.matches('@').count() != 1 {
-            return Err(format!("invalid agent email \"{email}\""));
-        }
-        let id = id.as_str().unwrap_or_default();
-        let ok = id.strip_prefix("agent-").is_some_and(is_person_id);
-        if !ok {
-            return Err(format!(
-                "invalid agent identifier \"{id}\" (prefix agent- followed by an identifier)"
-            ));
-        }
-        if !ids.insert(id) {
-            return Err(format!("duplicate identifier \"{id}\""));
         }
     }
     Ok(())
@@ -1294,6 +1324,77 @@ mod tests {
     }
     use Code::*;
 
+    /// The fixture's directory in the `.org/identities.yaml` format, plus service accounts.
+    fn identities_yaml(services: &str) -> String {
+        users_yaml(NAMES).replace("version: 2\nusers:", "version: 3\nidentities:") + services
+    }
+
+    #[test]
+    fn identities_directory_replaces_users_and_holds_service_accounts() {
+        let f = fx();
+        let bot = "  agent-ci:\n    type: service\n    owner: etienne\n    sub: mch_1\n";
+        // Renaming users.yaml to identities.yaml in one commit is accepted.
+        let rename = vec![commit(vec![
+            del(".org/users.yaml", "a"),
+            add_text(".org/identities.yaml", &identities_yaml(bot)),
+        ])];
+        assert_eq!(lines(&f, "antoine", rename), Vec::<String>::new());
+        // Both at once: refused.
+        let both = vec![commit(vec![add_text(
+            ".org/identities.yaml",
+            &identities_yaml(""),
+        )])];
+        let r = lines(&f, "antoine", both);
+        assert!(
+            r.iter()
+                .any(|l| l.contains("replaced by .org/identities.yaml")),
+            "{r:?}"
+        );
+        // A service account cannot be a super-admin.
+        let r = lines(
+            &f,
+            "antoine",
+            vec![commit(vec![
+                del(".org/users.yaml", "a"),
+                add_text(
+                    ".org/identities.yaml",
+                    &identities_yaml(&format!("{bot}    admin: true\n")),
+                ),
+            ])],
+        );
+        assert!(r.iter().any(|l| l.contains("cannot be admin")), "{r:?}");
+        // The former agents file is refused: service accounts live in the directory.
+        assert_eq!(
+            lines(
+                &f,
+                "antoine",
+                vec![commit(vec![add_text(
+                    ".org/agents.yaml",
+                    "version: 1\nagents: {}\n"
+                )])]
+            ),
+            vec!["git-acl: denied: .org/agents.yaml: format: file not allowed in .org/"]
+        );
+        // A service account never gets admin on a folder.
+        let r = lines(
+            &f,
+            "antoine",
+            vec![commit(vec![
+                del(".org/users.yaml", "a"),
+                add_text(".org/identities.yaml", &identities_yaml(bot)),
+                modify_text(
+                    ".permissions",
+                    "version: 2\ngrants:\n  \"@all\": read\n  agent-ci: admin\n",
+                ),
+            ])],
+        );
+        assert!(
+            r.iter()
+                .any(|l| l.contains(".permissions: format:") && l.contains("cannot have admin")),
+            "{r:?}"
+        );
+    }
+
     #[test]
     fn users_directory_is_pushable_only_when_complete() {
         let f = fx();
@@ -1508,7 +1609,7 @@ mod tests {
                 "antoine",
                 vec![commit(vec![del(".org/users.yaml", "a")])]
             ),
-            vec!["git-acl: denied: .org/users.yaml: format: .org/users.yaml is required"]
+            vec!["git-acl: denied: .org/users.yaml: format: .org/identities.yaml is required"]
         );
         assert_eq!(
             lines(&f, "antoine", vec![commit(vec![del(".org/groups/dev.yaml", "a")])]),

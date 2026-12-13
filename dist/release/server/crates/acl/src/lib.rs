@@ -11,9 +11,12 @@ mod resolve;
 
 pub use compile::{check as check_filter_path, CompileError, ACL_FILTER, ALL};
 pub use directory::{Claimed, DirectoryError, Person};
-pub use model::{Acl, HistoryOnGrant, PermFile, PushMode, Role, Scope, UserEntry, ALL_GROUP};
+pub use model::{
+    Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, UserEntry, ALL_GROUP,
+};
 pub use parse::{
-    is_valid_name, parse_permissions, permissions_dir, AclErrors, USERS_PATH, USERS_VERSION,
+    is_directory_path, is_valid_name, parse_permissions, permissions_dir, AclErrors,
+    IDENTITIES_PATH, IDENTITIES_VERSION, SERVICE_PREFIX, USERS_PATH, USERS_VERSION,
 };
 pub use periods::{Move, PeriodError, RightsHistory, RightsState, View, MAX_FILTER_LEN};
 pub use resolve::{base_name, parent_dir};

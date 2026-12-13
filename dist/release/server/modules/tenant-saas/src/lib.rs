@@ -3,7 +3,7 @@
 //!
 //! For each already-authenticated request, the gateway asks `web`
 //! (`POST {GITFACET_CONTROL_URL}/api/internal/repo-token`, interface I4) whether the Clerk
-//! subject (`user_…`) has access to `owner/repo`, and receives the workspace ID, served branch,
+//! subject (`user_…` or Clerk machine `mch_…`) has access to `owner/repo`, and receives the workspace ID, served branch,
 //! and a GitHub installation token scoped to that repository.
 //!
 //! Clone URLs name the workspace: `<workspace>/gh/<owner>/<repo>.git` (see [`parse_target`]).
@@ -284,6 +284,13 @@ pub fn is_workspace_slug(s: &str) -> bool {
 pub fn is_clerk_user(s: &str) -> bool {
     s.len() <= 255
         && s.strip_prefix("user_")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Clerk machine subject: `^mch_[A-Za-z0-9]+$`.
+pub fn is_clerk_machine(s: &str) -> bool {
+    s.len() <= 255
+        && s.strip_prefix("mch_")
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_alphanumeric()))
 }
 
@@ -808,7 +815,12 @@ impl TenantResolver for ClerkSaasResolver {
             return Err(TenantError::Unknown);
         };
         let subject = identity.external_subject.as_str();
-        if !is_clerk_user(subject) {
+        let valid_subject = if identity.machine {
+            is_clerk_machine(subject)
+        } else {
+            is_clerk_user(subject)
+        };
+        if !valid_subject {
             return Err(TenantError::Unknown);
         }
         if let Some(r) = self.cached(subject, &t) {

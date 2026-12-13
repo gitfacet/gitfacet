@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-use crate::model::{Acl, HistoryOnGrant, PermFile, PushMode, Role, Scope, UserEntry};
+use crate::model::{Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, UserEntry};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,14 +63,57 @@ struct RawUser {
     email: Option<String>,
 }
 
-/// Path of the people directory. Required: it names every person and the super-admins.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIdentities {
+    version: u8,
+    #[serde(default)]
+    identities: BTreeMap<String, RawIdentity>,
+}
+
+#[derive(Deserialize, Default, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum RawKind {
+    #[default]
+    User,
+    Service,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIdentity {
+    #[serde(default, rename = "type")]
+    kind: RawKind,
+    #[serde(default)]
+    admin: bool,
+    iss: Option<String>,
+    sub: Option<String>,
+    email: Option<String>,
+    owner: Option<String>,
+}
+
+/// Path of the directory of identities (people and service accounts). Required: it names every
+/// identity and the super-admins.
+pub const IDENTITIES_PATH: &str = ".org/identities.yaml";
+
+/// Version of the `.org/identities.yaml` format (3: `identities:` map, `type: user|service`).
+pub const IDENTITIES_VERSION: u8 = 3;
+
+/// Legacy path of the people directory, still read when `.org/identities.yaml` is absent.
 pub const USERS_PATH: &str = ".org/users.yaml";
 
-/// Version of the `.org/users.yaml` format (2: `admin` flag, replaces `.org/admins.yaml`).
+/// Version of the legacy `.org/users.yaml` format (2: `admin` flag, replaces `.org/admins.yaml`).
 pub const USERS_VERSION: u8 = 2;
 
-/// Directory `.org/users.yaml`: valid names, each entry bound (`sub`) or pending (`email`),
-/// unique (`iss`, `sub`) pairs and emails.
+/// Prefix of every service account name.
+pub const SERVICE_PREFIX: &str = "agent-";
+
+/// True for the directory, in its current or legacy location.
+pub fn is_directory_path(path: &str) -> bool {
+    path == IDENTITIES_PATH || path == USERS_PATH
+}
+
+/// Legacy `.org/users.yaml` (version 2): people only.
 fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, UserEntry>> {
     let raw = match serde_yaml::from_str::<RawUsers>(text) {
         Ok(r) => r,
@@ -85,52 +128,140 @@ fn parse_users(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, 
             raw.version
         ));
     }
+    let entries = raw.users.into_iter().map(|(name, u)| {
+        let raw = RawIdentity {
+            kind: RawKind::User,
+            admin: u.admin,
+            iss: u.iss,
+            sub: u.sub,
+            email: u.email,
+            owner: None,
+        };
+        (name, raw)
+    });
+    Some(check_entries(USERS_PATH, entries, errors))
+}
+
+/// `.org/identities.yaml` (version 3): people and service accounts.
+fn parse_identities(text: &str, errors: &mut Vec<String>) -> Option<BTreeMap<String, UserEntry>> {
+    let raw = match serde_yaml::from_str::<RawIdentities>(text) {
+        Ok(r) => r,
+        Err(e) => {
+            errors.push(format!("{IDENTITIES_PATH}: {e}"));
+            return None;
+        }
+    };
+    if raw.version != IDENTITIES_VERSION {
+        errors.push(format!(
+            "{IDENTITIES_PATH}: version must be {IDENTITIES_VERSION} (found {})",
+            raw.version
+        ));
+    }
+    Some(check_entries(IDENTITIES_PATH, raw.identities, errors))
+}
+
+/// Valid names, each person bound (`sub`) or pending (`email`), each service account bound (and
+/// owned by a person when it names an owner), unique (`iss`, `sub`) pairs and emails.
+fn check_entries(
+    path: &str,
+    raw: impl IntoIterator<Item = (String, RawIdentity)>,
+    errors: &mut Vec<String>,
+) -> BTreeMap<String, UserEntry> {
     let clean = |v: Option<String>| v.map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
     let mut users = BTreeMap::new();
     let mut subjects = BTreeMap::new();
     let mut emails = BTreeMap::new();
-    for (name, u) in raw.users {
-        if !is_valid_name(&name) || name.starts_with("agent-") || name != name.to_lowercase() {
-            errors.push(format!("{USERS_PATH}: invalid name \"{name}\""));
+    for (name, u) in raw {
+        if !is_valid_name(&name) || name != name.to_lowercase() {
+            errors.push(format!("{path}: invalid name \"{name}\""));
+            continue;
+        }
+        let service = u.kind == RawKind::Service;
+        if service != name.starts_with(SERVICE_PREFIX) {
+            errors.push(if service {
+                format!("{path}: service account \"{name}\" must be named {SERVICE_PREFIX}…")
+            } else {
+                format!("{path}: invalid name \"{name}\" ({SERVICE_PREFIX}… is reserved for type: service)")
+            });
             continue;
         }
         let entry = UserEntry {
+            kind: if service {
+                IdentityKind::Service
+            } else {
+                IdentityKind::User
+            },
+            owner: clean(u.owner),
             admin: u.admin,
             iss: clean(u.iss).map(|i| i.trim_end_matches('/').to_string()),
             sub: clean(u.sub),
             email: clean(u.email).map(|e| e.to_lowercase()),
         };
-        if entry.sub.is_none() && entry.email.is_none() {
-            errors.push(format!("{USERS_PATH}: \"{name}\" missing sub and email"));
+        if service {
+            if entry.sub.is_none() {
+                errors.push(format!("{path}: service account \"{name}\" missing sub"));
+            }
+            if entry.email.is_some() {
+                errors.push(format!(
+                    "{path}: service account \"{name}\" cannot have an email"
+                ));
+            }
+            if entry.admin {
+                errors.push(format!(
+                    "{path}: service account \"{name}\" cannot be admin"
+                ));
+            }
+        } else {
+            if entry.owner.is_some() {
+                errors.push(format!(
+                    "{path}: \"{name}\": owner is only for type: service"
+                ));
+            }
+            if entry.sub.is_none() && entry.email.is_none() {
+                errors.push(format!("{path}: \"{name}\" missing sub and email"));
+            }
         }
         if entry
             .sub
             .as_deref()
             .is_some_and(|s| s.len() > 255 || s.chars().any(char::is_control))
         {
-            errors.push(format!("{USERS_PATH}: \"{name}\": invalid sub"));
+            errors.push(format!("{path}: \"{name}\": invalid sub"));
         }
         if entry.email.as_deref().is_some_and(|e| !e.contains('@')) {
-            errors.push(format!("{USERS_PATH}: \"{name}\": invalid email"));
+            errors.push(format!("{path}: \"{name}\": invalid email"));
         }
         if let Some(sub) = &entry.sub {
             let key = (entry.iss.clone(), sub.clone());
             if let Some(other) = subjects.insert(key, name.clone()) {
                 errors.push(format!(
-                    "{USERS_PATH}: \"{name}\" and \"{other}\" share the same sub"
+                    "{path}: \"{name}\" and \"{other}\" share the same sub"
                 ));
             }
         }
         if let Some(email) = &entry.email {
             if let Some(other) = emails.insert(email.clone(), name.clone()) {
                 errors.push(format!(
-                    "{USERS_PATH}: \"{name}\" and \"{other}\" share the same email"
+                    "{path}: \"{name}\" and \"{other}\" share the same email"
                 ));
             }
         }
         users.insert(name, entry);
     }
-    Some(users)
+    // Owner (optional): a person of the directory, never another service account.
+    for (name, e) in &users {
+        if let Some(owner) = &e.owner {
+            if users
+                .get(owner)
+                .is_none_or(|o| o.kind != IdentityKind::User)
+            {
+                errors.push(format!(
+                    "{path}: owner \"{owner}\" of \"{name}\" is not a user of the directory"
+                ));
+            }
+        }
+    }
+    users
 }
 
 fn yes() -> bool {
@@ -236,8 +367,10 @@ impl Acl {
     ) -> Result<Acl, AclErrors> {
         let mut acl = Acl::default();
         let mut errors = Vec::new();
-        let mut users = None;
-        let mut users_seen = false;
+        let mut legacy = None;
+        let mut legacy_seen = false;
+        let mut identities = None;
+        let mut identities_seen = false;
 
         for (path, text) in files {
             if let Some(dir) = permissions_dir(path) {
@@ -247,9 +380,12 @@ impl Acl {
                     }
                     Err(e) => errors.extend(e.0),
                 }
+            } else if path == IDENTITIES_PATH {
+                identities = parse_identities(text, &mut errors);
+                identities_seen = true;
             } else if path == USERS_PATH {
-                users = parse_users(text, &mut errors);
-                users_seen = true;
+                legacy = parse_users(text, &mut errors);
+                legacy_seen = true;
             } else if let Some(name) = group_name(path) {
                 if name == crate::model::ALL_GROUP {
                     // @all is built-in: a legacy all.yaml is ignored (never a restriction).
@@ -268,9 +404,22 @@ impl Acl {
         }
 
         // The directory is required: without it nobody is an admin and no name can be checked.
-        if !users_seen {
-            errors.push(format!("{USERS_PATH}: missing (required)"));
-        }
+        // `.org/identities.yaml` replaces `.org/users.yaml`; both at once would be ambiguous.
+        let (users, dir_path) = match (identities_seen, legacy_seen) {
+            (true, true) => {
+                errors.push(format!(
+                    "{USERS_PATH}: replaced by {IDENTITIES_PATH}, remove it"
+                ));
+                (None, IDENTITIES_PATH)
+            }
+            (true, false) => (identities, IDENTITIES_PATH),
+            (false, true) => (legacy, USERS_PATH),
+            (false, false) => {
+                errors.push(format!("{IDENTITIES_PATH}: missing (required)"));
+                (None, IDENTITIES_PATH)
+            }
+        };
+        acl.directory_path = dir_path;
         let directory_read = users.is_some();
         if let Some(users) = users {
             acl.admins = users
@@ -319,9 +468,33 @@ impl Acl {
                     }
                 }
             }
+            // The legacy directory has no service accounts: `agent-…` names stay free there.
+            let legacy = dir_path == USERS_PATH;
             for (place, name) in named {
-                if !name.starts_with("agent-") && !acl.users.contains_key(&name) {
-                    errors.push(format!("{place}: \"{name}\" missing from {USERS_PATH}"));
+                let exempt = legacy && name.starts_with(SERVICE_PREFIX);
+                if !exempt && !acl.users.contains_key(&name) {
+                    errors.push(format!("{place}: \"{name}\" missing from {dir_path}"));
+                }
+            }
+            for (group, members) in &acl.groups {
+                for member in members {
+                    if acl.is_service(member) {
+                        errors.push(format!(
+                            ".org/groups/{group}.yaml: service account \"{member}\" cannot be a group member"
+                        ));
+                    }
+                }
+            }
+            // A service account never administers a folder: it could rewrite its own rights.
+            for (dir, p) in &acl.perms {
+                for s in std::iter::once(&p.folder).chain(p.files.values()) {
+                    for (principal, role) in &s.grants {
+                        if *role == Role::Admin && acl.is_service(principal) {
+                            errors.push(format!(
+                                "/{dir}: service account \"{principal}\" cannot have admin"
+                            ));
+                        }
+                    }
                 }
             }
         }
