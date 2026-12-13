@@ -51,6 +51,40 @@ fn legacy_store_migrates_when_saved() {
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["hosts"][0]["profile"], "legacy@example.test");
+
+    use std::io::Write;
+    let mut erase = Command::new(env!("CARGO_BIN_EXE_gfct"))
+        .args(["auth", "git-credential", "erase"])
+        .env("GF_CONFIG_DIR", &d)
+        .env("GIT_CONFIG_GLOBAL", &git)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    erase
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"protocol=https\nhost=git.test\n\n")
+        .unwrap();
+    let erase_out = erase.wait_with_output().unwrap();
+    assert!(erase_out.status.success());
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(d.join("hosts.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved["hosts"]["https://git.test"]["active"],
+        "legacy@example.test"
+    );
+    assert_eq!(
+        saved["hosts"]["https://git.test"]["profiles"]["legacy@example.test"]["email"],
+        "legacy@example.test"
+    );
+    assert!(
+        saved["hosts"]["https://git.test"]["profiles"]["legacy@example.test"]["id_token"].is_null()
+    );
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
