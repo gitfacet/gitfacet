@@ -9,6 +9,8 @@ Next.js application linking a **Clerk organization** to **GitHub repositories** 
 3. **Internal API** (`POST /api/internal/repo-token`): the gateway asks "can this user read this repository, and with which token?". It sends `workspace` (the slug from the clone URL) when the URL names one, and the lookup is then limited to that workspace. Constant-time response, identical refusal for all negative cases.
 4. **Health** (`GET /api/health`): 200 if Postgres responds, otherwise 503.
 
+The web repository URL can also be used directly with `git clone`. Its initial `GET …/info/refs` receives a 308 to `GITACL_PUBLIC_URL`, preserving Git's service query. The web origin is public only for this validated redirect and never receives the authenticated packfile requests. `gfct auth login` should use the gateway URL shown by the page, because the CLI stores credentials per origin. The shorter `/<workspace>/<repo>` form is intentionally not supported because it omits the GitHub owner and overlaps the web app's workspace/repository route.
+
 ## Commands
 
 | Command | Role |
