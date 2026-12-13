@@ -13,7 +13,7 @@ Measured on the load suite of #87 (small profile, current `main`): with the upst
 
 ## What Changes
 
-The gateway keeps a **local reference repository**: a disposable bare copy of the upstream repository, rebuilt from GitHub at every start, that it alone synchronizes with GitHub. GitHub stays the source of truth: a push is confirmed only once GitHub accepted it, and on any difference GitHub wins.
+The gateway keeps a **local reference repository**: a disposable bare copy of the upstream repository (`<GITACL_STATE_DIR>/reference/<tenant>.git`, mode `0700`), strictly re-synchronized from GitHub at every start (warm Volume state may shorten startup, rebuilt from scratch if missing or invalid), that it alone synchronizes with GitHub. GitHub stays the source of truth: a push is confirmed only once GitHub accepted it, and on any difference GitHub wins.
 
 - **Reads from a local copy.** The gateway keeps a reference repository; josh-proxy's upstream becomes an internal read-only Git service of the gateway that serves it; the advertisement of a view at a given head is cached (it never changes). A no-op command makes one head check on GitHub and no call to josh-proxy.
 - **Performance guaranteed within a declared envelope** (repository size, files, identities, clients, pushes, disk and memory per repository), with settled values verified by measure. Two thresholds outside it: an instance short of disk or memory for a repository does not serve it (503, alert); a repository or load outside the envelope while resources suffice is still served without guaranteed durations, with an alert, an operator status and a warning line on each push; the reference repository is always on, including in the hosted multi-tenant offer.

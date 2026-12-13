@@ -18,10 +18,10 @@ Every operation SHALL be tied to exactly one commit X of `main`: the rights (rul
 - **THEN** every check runs with the rules, rights history, permission files and paths of X', never with those of X
 
 ### Requirement: Reference repository held by the gateway
-The gateway SHALL keep, per served repository, a bare reference repository in its temporary folder, readable only by the gateway process, filled from the upstream repository with the upstream token at every start, and never served to a client nor named in a response or the log. Its loss SHALL have no functional consequence: it is rebuilt from the upstream repository. On any difference between the reference repository and the upstream repository, the upstream repository wins.
+The gateway SHALL keep, per served repository, a bare reference repository under its state directory (`<GITACL_STATE_DIR>/reference/<tenant>.git`, mode `0700`, readable only by the unprivileged gateway process; stored on the persistent Railway Volume encrypted at rest in Stage 1 #119, or ephemeral storage otherwise), and never served to a client nor named in a response or the log. At each startup, before `/ready` returns 200, the gateway SHALL either build the bare copy from GitHub (if missing, empty, or invalid) or re-synchronize and strictly reset its refs (including `refs/heads/main`) against GitHub with the upstream token, so warm Volume state may shorten startup without ever trusting an unverified local head. Its loss SHALL have no functional consequence: it is rebuilt from the upstream repository. On any difference between the reference repository and the upstream repository, the upstream repository wins.
 
-#### Scenario: start with an empty temporary folder
-- **GIVEN** an instance that starts with an empty temporary folder
+#### Scenario: start with an empty state directory
+- **GIVEN** an instance that starts with an empty state directory (or cold Volume)
 - **WHEN** it becomes ready
 - **THEN** the reference repository holds the current head of `main` of the upstream repository, and `/ready` answered 503 until then
 
@@ -100,15 +100,15 @@ A no-op command SHALL make one head check per Git request that serves repository
 - **THEN** each command makes one head check and no request to josh-proxy, and the median duration is at most 0.6 s (settled; task 3.10 verifies)
 
 ### Requirement: josh-proxy reads the reference repository
-In the all-in-one image, josh-proxy's upstream SHALL be an internal Git service of the gateway that serves the reference repository for reading only (`upload-pack`), listens on the container's local interface only, and requires a secret generated at each start, held in memory only. josh-proxy MUST NOT receive the upstream token and MUST NOT reach the upstream repository.
+In the all-in-one image, josh-proxy's upstream SHALL be an internal Git service of the gateway that serves each reference repository for reading only (`upload-pack`), listens on the container's local interface only, and requires a per-`(workspace, repository)` random secret generated at startup and held in memory only (`Authorization: Basic` forwarded through `josh-proxy --require-auth` per request, bound strictly to the requested repository path so one repository's credential cannot read another). josh-proxy MUST NOT receive the upstream token and MUST NOT reach the upstream repository.
 
 #### Scenario: josh-proxy isolated from GitHub
 - **WHEN** clients clone, fetch and push through the gateway
 - **THEN** the upstream repository only receives requests from the gateway itself, and josh-proxy's environment and requests carry no upstream token
 
 #### Scenario: internal service refuses writes and outsiders
-- **WHEN** a process of the container sends `git-receive-pack` to the internal service, or `git-upload-pack` without the secret
-- **THEN** it receives 404 or 401 and the reference repository is unchanged
+- **WHEN** a process of the container sends `git-receive-pack` to the internal service, or `git-upload-pack` without a valid secret matching that repository
+- **THEN** it receives 404 or 401/403 and the reference repository is unchanged
 
 ### Requirement: Reference repository isolated from pushed content
 The temporary repository that receives a push MUST NOT borrow objects from the reference repository (`controle-push`, "Isolated temporary repository"): only the replay repository, which no client reaches, MAY borrow them. No request of a client SHALL obtain an object of the reference repository other than through its own view.
@@ -193,9 +193,9 @@ A repository or a load outside the declared envelope while resources suffice SHA
 - **THEN** the extra ones get 503 with `Retry-After` in under 1 s instead of waiting, and the others are served
 
 ### Requirement: Workspace isolation
-Each workspace SHALL have its own reference repository, filled and updated only with that workspace's upstream token, sharing no object with another one. No request routed for one workspace MUST reach another workspace's reference repository.
+Each workspace SHALL have its own reference repository (mode `0700`), filled and updated only with that workspace's upstream token, sharing no object with another one. Each `(workspace, repository)` SHALL carry its own in-memory internal secret on `Authorization: Basic` for the internal read-only Git service, which MUST enforce credential-to-path matching on every request so neither a direct loopback caller nor a `josh-proxy` request carrying workspace A's credential can read workspace B's reference repository.
 
 #### Scenario: two workspaces
 - **GIVEN** workspaces A and B on one hosted instance, and an object identifier that exists only in B
-- **WHEN** a member of A requests it, directly or through josh-proxy's route for A
+- **WHEN** a member of A requests it, directly or through josh-proxy's route for A (or sends A's internal credential to B's internal route)
 - **THEN** the request is refused and nothing of B is sent

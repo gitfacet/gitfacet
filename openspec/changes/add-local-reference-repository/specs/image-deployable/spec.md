@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: No durable state
-Stage 1 SHALL run as one vertically scaled Railway `gateway` attached to the persistent Railway Volume from #119, while several instances SHALL still be able to serve the same upstream repository at the same time during transitions such as rolling deploys (coordinating solely via conditional upstream writes). The instance MUST NOT require a database or an external cache, and no correctness decision may depend on persistence. The reference repository and josh-proxy cache live in rebuildable working state and are reinitialized from the upstream at each start. The volume may retain files between restarts, but the gateway MUST remain correct after losing them. Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
+Several instances SHALL be able to serve the same upstream repository at the same time, coordinated solely by conditional upstream writes (Stage 1 deploys one vertically scaled Railway `gateway` attached to the persistent Railway Volume from #119, while rolling deploys and horizontally scaled instances remain safe). The instance MUST NOT require a database or an external cache, and no correctness decision may depend on persistence. The reference repository and josh-proxy cache live in rebuildable state (`<GITACL_STATE_DIR>`, mode `0700`, encrypted at rest when hosted on the Railway Volume): at each startup, any retained local copy is strictly re-synchronized and reset to GitHub's refs (and rebuilt from scratch if missing, empty, or invalid) before `/ready` returns 200. Losing persisted Volume files only forfeits warm startup speed and has no correctness impact. Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
 
 #### Scenario: Railway volume is disposable
 - **GIVEN** the Railway Volume is empty or its rebuildable files are lost
@@ -86,7 +86,7 @@ The maintenance of the reference repository (repack, pruning of unreachable obje
 
 #### Scenario: simultaneous pushes around a repack
 - **GIVEN** a maintenance of the reference repository is due
-- **WHEN** ten people push authorized changes on mutually invisible folders at the same time
+- **WHEN** eight people push authorized changes on mutually invisible folders at the same time (within `GITACL_MAX_CONCURRENT_PUSHES=8`)
 - **THEN** no push fails because of the maintenance: each one is accepted
 
 ## ADDED Requirements

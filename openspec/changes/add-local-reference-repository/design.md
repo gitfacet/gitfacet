@@ -56,7 +56,7 @@ So the tip of a view moves only when the view's content or history changes (josh
 
 ## Constraints (decisions already made by the maintainer)
 
-1. **GitHub stays the reference.** A push is confirmed to the client only after GitHub accepted it. The local copy is rebuildable working state, reinitialized from GitHub at every start even when the Railway Volume retains files. On any difference, GitHub wins.
+1. **GitHub stays the reference.** A push is confirmed to the client only after GitHub accepted it. The local copy lives in `<GITACL_STATE_DIR>/reference/<tenant>.git` (mode `0700`, encrypted at rest on the Railway Volume when hosted): warm files retained across restarts may shorten startup, provided every startup strictly re-synchronizes and resets refs against GitHub (rebuilding from scratch if missing, empty, or invalid) before serving. On any difference, GitHub wins.
 2. **The intermediate object is a local repository held by the gateway.** Reads are served from it (after the head check of constraint 6); pushes are rebuilt on it.
 3. **Conditional write.** The gateway writes to GitHub asking that the previous value of `main` be the one it has in cache; on refusal it fetches only the difference, updates its copy, then applies constraint 5. Never again a download of the whole repository per push.
 4. **Keepalive during a push** (progress packets every 5 s, like `receive.keepAlive`) is a separate change (#85); this design must stay compatible.
@@ -140,7 +140,7 @@ After R3, josh-proxy is solely the local history-filtering engine. The gateway o
 | Disk, memory | josh cache (1.3 GiB) + mirror (1.3 GiB) | reference (1.3 GiB) + josh cache (1.3 GiB); push memory no longer 3-4 GB (estimated, to measure in R3, P2) | reference only |
 | Cold start | as today (48-58 s to ready during the Dec 11 deployments; about 1 min 40 s of cut for a restart under load) | full clone into the reference (~50 s at the Dec 11 rate) then josh-proxy fills from the local service (local, estimated 10-30 s): about as today | clone only |
 | Josh pool, SaaS (#68) | per-workspace cache timers | the internal service takes `/<repo>.git` paths: one `--remote` for every josh-proxy of the pool; reference per workspace, always on | pool removed |
-| No durable state | yes | yes (temporary folder) | yes |
+| No durable state | yes | yes (rebuildable state; Volume encrypted at rest) | yes |
 
 Rejected:
 
@@ -148,13 +148,13 @@ Rejected:
 - **(c)** removes josh-proxy's one-slot lock, but the gain over (b) is small (in (b) the lock is held briefly, estimated at milliseconds, and never for a no-op) and the cost is a rewrite of what josh-proxy proves today in `tests/phase0/` (pinned views, refusal of unadvertised objects, history filtering). To reconsider only if the josh-proxy lock shows up in measurements after (b).
 - **Reading josh-proxy's own mirror** (`$JOSH_LOCAL_DIR/mirror`) instead of keeping a reference: internal layout, `--gc` not coordinated with the gateway.
 - **Writing through the GitHub API** (next section).
-- **Hosting decision:** Stage 1 uses the persistent Railway Volume from #119 for rebuildable working state. It may shorten startup, but losing it cannot change correctness because the reference repository and caches are rebuilt from GitHub.
+- **Hosting decision:** Stage 1 uses the persistent Railway Volume from #119 for rebuildable working state under `<GITACL_STATE_DIR>` (`mode 0700`, encrypted at rest on Railway). Retained valid objects shorten startup via incremental re-synchronization with strict ref reset against GitHub before `/ready` returns 200; losing the volume simply triggers a clean rebuild from GitHub with no correctness impact.
 
 ## Choices
 
 ### 1. Reference repository
 
-- One bare repository per served repository, `<GITACL_STATE_DIR>/reference/<tenant>.git`, mode 0700, owned by the gateway process; created empty at start, filled by a full fetch of `refs/heads/main` from GitHub with the upstream token (passed through the environment, never in arguments, as `Work` does today in `push.rs`).
+- One bare repository per served repository, `<GITACL_STATE_DIR>/reference/<tenant>.git`, mode `0700`, owned by the unprivileged gateway process (backed by Railway's encrypted-at-rest Volume in Stage 1 #119, or ephemeral state dir); initialized by a full clone/fetch from GitHub when missing/empty/invalid, or incrementally re-synchronized with strict ref reset (`+refs/heads/main` and `prune`) against GitHub at each start before `/ready` returns 200, using the upstream token (passed through the environment, never in arguments, as `Work` does today in `push.rs`).
 - Holds `refs/heads/main` only (plus internal refs for objects of pending writes). Never served to clients.
 - Maintenance: `git maintenance`-style repack and prune of unreachable objects older than one hour, under the per-repository write lock (choice 5), never during a write.
 
@@ -193,7 +193,7 @@ Rejected:
 ### 4. josh-proxy's upstream: internal read-only Git service
 
 - The gateway listens on `127.0.0.1:<GITACL_REFERENCE_PORT>` (default 18001) and serves `GET /<repo>.git/info/refs?service=git-upload-pack` and `POST /<repo>.git/git-upload-pack` from the reference repository (`git upload-pack --stateless-rpc`), and nothing else (no `receive-pack`, 404 otherwise).
-- It requires a random secret generated at start (`Authorization: Basic`), held in memory, never logged. The gateway configures that secret for josh-proxy instead of the GitHub token; josh-proxy (`--require-auth`) presents it only to the gateway's internal service. It is never sent to GitHub, and josh-proxy never holds or sees the GitHub token.
+- It requires a distinct per-`(workspace, repository)` random secret generated at startup and held in memory (`Authorization: Basic`), never logged. The gateway attaches that scoped secret on each request forwarded to `josh-proxy` instead of the GitHub token; `josh-proxy` (`--require-auth`) presents it only to the gateway's internal service, which verifies that the credential matches the requested `(workspace, repository)` path (`401`/`403` otherwise). In single-tenant mode this yields one secret for the sole repository; in multi-tenant mode, no credential for workspace A can ever read workspace B's reference repository. It is never sent to GitHub, and josh-proxy never holds or sees the GitHub token.
 - `JOSH_REMOTE=http://127.0.0.1:18001` in `dist/entrypoint.sh` (all-in-one mode). josh-proxy itself is unchanged (`r26.08.28`, same hardening).
 - To verify in batch R2: which wants josh-proxy sends for a pinned address (refs or commit IDs). GitHub serves any reachable commit; the internal service must accept the same, which concerns only josh-proxy (loopback + secret).
 
@@ -272,7 +272,7 @@ The conditional write is the only coordination needed: two instances behind one 
 
 The internal service routes by `/<repo>.git`, so one `--remote` serves every josh-proxy of the pool. Every workspace has its reference repository, always on (constraint 11). Issue #68 (OSS image on the pool with one worker) is independent of this change.
 
-- **Isolation between tenants:** one reference repository per workspace in its own directory `<GITACL_STATE_DIR>/reference/<tenant>.git` (mode 0700), filled and written only with that workspace's upstream token; the internal service only serves `/<repo>.git` of a repository the josh-proxy request is routed for, with the per-start secret; a client never reaches a reference repository (requirement "Reference repository isolated from pushed content"). No object store is shared between workspaces (no alternates across references).
+- **Isolation between tenants:** one reference repository per workspace in its own directory `<GITACL_STATE_DIR>/reference/<tenant>.git` (mode 0700), filled and written only with that workspace's upstream token; the gateway scopes its in-memory internal secret per `(workspace, repository)` and sends it on `Authorization: Basic` through `josh-proxy` (`--require-auth`), and the internal service enforces that the presented secret belongs to the requested `/<repo>.git` path (`401`/`403` otherwise); a client never reaches a reference repository (requirement "Reference repository isolated from pushed content"). No object store is shared between workspaces (no alternates across references).
 - **Sizing per repository:** disk = reference + josh-proxy cache + push room ≈ 2 × repository size + 2 GiB (GitHub's push limit); memory per active repository: rules, rights history, path lists and caches, to measure (estimate ≤ 1 GiB at the large profile).
 - **No room for a new repository:** before filling a reference, the gateway checks free disk against the sizing above; if it does not fit, that repository is not activated: its requests get 503 with a fixed message `git-acl: instance capacity reached for this repository`, the log carries `ALERT capacity` with the needed and free sizes, and the repositories already served are not affected. The same applies to memory: if the instance cannot hold the rules and caches of one more repository, that repository is refused at the resource threshold (choice 10), never served by evicting another workspace's data.
 

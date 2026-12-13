@@ -81,9 +81,9 @@ Railway gateway
                                       josh-proxy r26.08.28
 ```
 
-After R3, josh-proxy is solely the local read-only history filtering engine talking to the gateway's internal read-only Git service. It receives an internal per-start secret instead of the GitHub token, never contacts GitHub, and never handles a write. The gateway owns the bare reference repository, shared `ls-refs` checks, local replay, and the direct conditional GitHub write. This direct write closes the residual #91 rollback window completely.
+After R3, josh-proxy is solely the local read-only history filtering engine talking to the gateway's internal read-only Git service. It receives a per-`(workspace, repository)` ephemeral secret scoped to the requested repository instead of the GitHub token, never contacts GitHub, and never handles a write. The gateway owns the bare reference repository, shared `ls-refs` checks, local replay, and the direct conditional GitHub write. This direct write closes the residual #91 rollback window completely.
 
-Stage 1 is one vertically scaled Railway `gateway` on the persistent Volume from #119. The reference repository and caches are rebuildable working state, so losing the volume has no correctness impact. Production is 100% Railway and never uses Hetzner VMs.
+Stage 1 is one vertically scaled Railway `gateway` on the persistent Volume from #119 (`mode 0700`, encrypted at rest on Railway). At startup, valid Volume state is strictly re-synchronized against GitHub before `/ready` returns 200 (shortening startup) and rebuilt cleanly from scratch if missing or invalid; losing the volume has no correctness impact. Production is 100% Railway and never uses Hetzner VMs.
 
 ## 2. Repository components
 
