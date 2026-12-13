@@ -774,9 +774,19 @@ def write_entry(directory: pathlib.Path, h: str, tar_members: list[tuple[str, by
     zst = subprocess.check_output(["zstd", "-q", "-c"], input=buf.getvalue())
     (directory / f"{h}.tar.zst").write_bytes(zst)
 
-# 1. Valid log-only entry for outputs:[] HIT task -> staged and promoted; no-clobber preserves pre-existing h_keep.
-write_entry(root / ".turbo" / "cache", h_web, [(".turbo/turbo-web.log", b"ok\n", tarfile.REGTYPE)])
-write_entry(root / ".turbo" / "cache", h_keep, [(".turbo/turbo-idp.log", b"new-pr-idp\n", tarfile.REGTYPE)])
+# 1. Valid log-only entry for outputs:[] HIT task (including ./-prefixed and 00000000000/-prefixed tar members) -> staged and promoted; no-clobber preserves pre-existing h_keep.
+write_entry(
+    root / ".turbo" / "cache",
+    h_web,
+    [("./.turbo/turbo-web.log", b"ok\n", tarfile.REGTYPE)],
+    manifest_files={".turbo/turbo-web.log": {"size": 3, "mtime_nanos": 1, "mode": 420, "is_dir": False}},
+)
+write_entry(
+    root / ".turbo" / "cache",
+    h_keep,
+    [("00000000000/.turbo/turbo-idp.log", b"new-pr-idp\n", tarfile.REGTYPE)],
+    manifest_files={".turbo/turbo-idp.log": {"size": 11, "mtime_nanos": 1, "mode": 420, "is_dir": False}},
+)
 write_entry(root / ".turbo" / "cache", h_sbom, [(".turbo/turbo-sbom.log", b"sbom\n", tarfile.REGTYPE)])
 res = subprocess.run(["bash", "tests/ci/plan-check.sh", "stage-promoted", ".ci-out/staged"], cwd=root, check=True, text=True, capture_output=True)
 assert res.stdout.strip() == "copied=2", res.stdout
@@ -790,7 +800,17 @@ subprocess.run(["bash", "tests/ci/plan-check.sh", "promote", ".ci-out/staged"], 
 for sfx in ("-meta.json", "-manifest.json", ".tar.zst"):
     assert (root / ".turbo" / "cache" / f"{h_web}{sfx}").is_file()
 assert (root / ".turbo" / "cache" / f"{h_keep}-meta.json").read_text(encoding="utf-8") == "existing-main"
-print("ok  promoted-cache: valid log-only entry promoted, sbom excluded, no-clobber respected")
+print("ok  promoted-cache: ./ and 00000000000/ tar entries promoted, sbom excluded, no-clobber respected")
+
+# stage-promoted gracefully skips malformed entries with copied=0 instead of failing plan.
+shutil.rmtree(root / ".turbo" / "cache")
+(root / ".turbo" / "cache").mkdir(parents=True)
+write_entry(root / ".turbo" / "cache", h_web, [("server/evil.rs", b"bad", tarfile.REGTYPE)], {".turbo/turbo-web.log": {"is_dir": False}})
+stage_skip = root / ".ci-out" / "staged-skip"
+shutil.rmtree(stage_skip, ignore_errors=True)
+res_skip = subprocess.run(["bash", "tests/ci/plan-check.sh", "stage-promoted", str(stage_skip)], cwd=root, check=True, text=True, capture_output=True)
+assert res_skip.stdout.strip() == "copied=0", res_skip.stdout
+print("ok  promoted-cache: stage-promoted skips malformed entry gracefully")
 
 def expect_promote_fail(label: str, prep):
     shutil.rmtree(root / ".turbo" / "cache")

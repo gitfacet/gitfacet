@@ -150,10 +150,9 @@ def validate_hash_entry(src: pathlib.Path, h: str) -> list[pathlib.Path]:
         for member in tf.getmembers():
             if not member.isfile() or member.issym() or member.islnk():
                 raise ValueError(f"{tar_path.name}: disallowed tar member type for {member.name!r}")
-            raw_name = member.name.lstrip("./") if member.name.startswith("./") else member.name
-            if raw_name.startswith("/") or ".." in pathlib.PurePosixPath(member.name).parts:
+            if member.name.startswith("/") or ".." in pathlib.PurePosixPath(member.name).parts:
                 raise ValueError(f"{tar_path.name}: unsafe tar path {member.name!r}")
-            norm = posixpath.normpath(raw_name)
+            norm = posixpath.normpath(member.name)
             m_log = tar_log_re.fullmatch(norm)
             if not m_log:
                 raise ValueError(f"{tar_path.name}: disallowed workspace file in cache archive: {member.name!r}")
@@ -163,7 +162,15 @@ def validate_hash_entry(src: pathlib.Path, h: str) -> list[pathlib.Path]:
         raise ValueError(f"{tar_path.name}: tar log set {sorted(tar_logs)} != manifest keys {sorted(files.keys())}")
     return [meta_path, manifest_path, tar_path]
 
-validated_triplets = [validate_hash_entry(src_dir, h) for h in hashes_to_check]
+validated_triplets = []
+for h in hashes_to_check:
+    try:
+        validated_triplets.append(validate_hash_entry(src_dir, h))
+    except (ValueError, json.JSONDecodeError, tarfile.TarError, OSError) as exc:
+        if mode == "stage-promoted":
+            print(f"::warning title=Promoted cache::skipping candidate {h}: {exc}", file=sys.stderr)
+            continue
+        raise
 
 dst_dir.mkdir(parents=True, exist_ok=True)
 copied_hashes = 0
