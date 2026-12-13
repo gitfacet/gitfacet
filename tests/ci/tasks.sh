@@ -153,8 +153,8 @@ build_image_unlocked() {
   if [ -n "$stamp" ]; then : >"$OUT/image-$tag.$stamp"; fi
 }
 
-# Distributable image (dist/assemble.sh output), shared by dist-checks, e2e-security, e2e-load,
-# image-scan and sbom.
+# Distributable image (dist/assemble.sh output), shared by dist-checks, e2e-security, e2e-load-1,
+# e2e-load-2, image-scan and sbom.
 DIST_IMAGE=git-acl-dist:ci
 dist_image() {
   locked "image-$DIST_IMAGE" dist_image_unlocked
@@ -214,8 +214,9 @@ task_e2e-oidc() {
   host_binaries
   GITACL_E2E_PROJECT=gitacl-oidc-e2e bash tests/e2e/run-oidc-e2e.sh
 }
-# SaaS image (dist/Dockerfile.saas, identity-dev feature), the same build the suite would run
-# itself: removed afterward.
+# SaaS image (dist/Dockerfile.saas, identity-dev feature): PR CI uses CARGO_PROFILE=dev to fit
+# 2-vCPU runner budgets, while cd-saas.yml builds and tests the release profile before deploy.
+# Removed afterward.
 task_e2e-multitenant() {
   docker_build 3 gitfacet-saas-e2e -f dist/Dockerfile.saas --build-arg CARGO_PROFILE=dev --build-arg CARGO_FEATURES=identity-dev \
     -t gitfacet-saas:e2e .
@@ -246,10 +247,6 @@ task_e2e-security() {
 # Load and robustness (quick profile): scenarios A1-I1 reproduce the defects of the Dec 11, 2026
 # stress test and are strict expected failures (tests/e2e/load/known-failures.tsv); the large
 # profile runs in load.yml (manual).
-task_e2e-load() {
-  dist_image
-  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh
-}
 task_e2e-load-1() {
   dist_image
   LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh A1 B1 C1 D1 E1 F1 F2
@@ -381,7 +378,7 @@ needs() {
     rust-deps) echo rust cargo-tools ;;
     e2e-phase0 | e2e-multitenant | public-sync) echo docker ;;
     dist-checks) echo rust buildx scanners ;;
-    e2e-security | e2e-load | e2e-load-1 | e2e-load-2) echo rust buildx ;;
+    e2e-security | e2e-load-1 | e2e-load-2) echo rust buildx ;;
     image-scan) echo buildx scanners ;;
     sbom) echo rust cargo-tools buildx scanners node ;;
     public-export) echo rust buildx scanners ;;

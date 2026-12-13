@@ -89,14 +89,16 @@ shards. Shards do not restore `.turbo/cache` (avoiding mid-run races with concur
 [`verify-dist-and-workflows.sh`](../tests/ci/verify-dist-and-workflows.sh)). A pull request's
 cache is not readable from `main`, so a push to `main` may download the `turbo-cache` artifact of
 the merged pull request and merge entries whose hashes the plan validates. Published tasks (`sbom`)
-are always invalidated. Imported entries speed up that single merge run on `main`: the final `ci`
-job restores `.turbo/cache` directly (preserving entry `mtime`s for 14-day pruning), removes any
-`.ci-out/imported` entries on `push`, merges shard outputs, verifies `plan-check.sh check`, prunes
-entries older than 14 days, and saves `main`'s `turbo-v1-*` cache, so pull-request entries never
-persist in `main`'s cache. Set `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import. Fork
-pull requests are disabled in this repository and authors of repository pull requests already have
-write access, which is the trust model for this optimization. Entries older than 14 days are
-pruned.
+are always invalidated when PR cache entries are imported. Imported entries stay strictly inside
+`plan`'s ephemeral workspace (`ci-plan` uploads only `plan.json` and `flags.env`, never
+`.turbo/cache`), so they speed up that single merge run without ever entering `main`'s cache. The
+final `ci` job restores `main`'s `.turbo/cache` directly (preserving entry `mtime`s for 14-day
+pruning), merges only shard MISS outputs, verifies `plan-check.sh check`, replays and uploads the
+`sbom` artifact on non-PR runs (even when `sbom` is a cache HIT), and prunes entries older than
+14 days and saves `main`'s `turbo-v1-*` cache only on `refs/heads/main`. Set
+`GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import. Fork pull requests are disabled in this
+repository and authors of repository pull requests already have write access, which is the trust
+model for this optimization. Entries older than 14 days are pruned.
 
 To run everything regardless of the cache: **Actions → ci → Run workflow** with *Run every task*
 checked (unchecked by default: a manual run then reuses the cache). To ignore every cached result
@@ -105,15 +107,16 @@ from now on, set or change the repository variable `CI_CACHE_SALT` (Settings →
 
 ## Parallel shards
 
-The `plan` job restores `.turbo/cache`, computes the exact dry-run JSON, and uploads `.ci-out`
-(`ci-plan`). `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`, and `shard-saas-public`
-start only when their task group contains a miss and run only those planned misses without restoring
-`.turbo/cache` (every task is independent, with no `dependsOn`). `build-dist` assembles and builds
-`git-acl-dist:ci` once for the distribution and load shards, then uploads a one-day compressed
-Docker image. `shard-load` has two jobs with disjoint scenario sets. The final `ci` job restores
-`.turbo/cache`, removes any `.ci-out/imported` entries on `push`, merges shard summaries and cache
-entries, runs `plan-check.sh`, prunes entries older than 14 days, and saves the result cache. Every
-task and every security gate remains blocking.
+The `plan` job restores `.turbo/cache`, computes the exact dry-run JSON, and uploads `plan.json`
+and `flags.env` (`ci-plan`). `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`, and
+`shard-saas-public` start only when their task group contains a miss and run only those planned
+misses without restoring `.turbo/cache` (every task is independent, with no `dependsOn`).
+`build-dist` assembles and builds `git-acl-dist:ci` once for the distribution and load shards, then
+uploads a one-day compressed Docker image. `shard-load` has two jobs with disjoint scenario sets.
+The final `ci` job restores `main`'s `.turbo/cache` directly, merges shard summaries and cache-MISS
+entries, runs `plan-check.sh`, replays and uploads `sbom` on non-PR runs, and prunes (>14 days) and
+saves the result cache when running on `refs/heads/main`. Every task and every security gate remains
+blocking.
 
 ## Parallel run inside a shard
 
