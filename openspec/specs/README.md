@@ -13,7 +13,7 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 | [`vue-filtree`](vue-filtree/spec.md) | What an identity receives on clone and fetch | In place (`server/crates/gateway`) |
 | [`controle-push`](controle-push/spec.md) | Accepting or refusing a push, refusal format | To build: every push answers 403 today |
 | [`identite`](identite/spec.md) | Who makes the request: `dev` and `oidc` providers, discovery for the CLI | In place |
-| [`cli`](cli/spec.md) | `gfct auth login` and `git` credential helper | In place, except `logout` and `whoami` |
+| [`cli`](cli/spec.md) | `gfct auth login` and `git` credential helper | In place (`auth login`, device flow, `whoami`, `logout`, credential helper) |
 | [`image-deployable`](image-deployable/spec.md) | Docker image, configuration, log, Railway deployment | Test suite image in place; private `dist/` image and Railway in progress |
 | [`banc-e2e`](banc-e2e/spec.md) | Hermetic end-to-end suite and its 72 scenarios | Suite in place (read); catalog to wire up |
 

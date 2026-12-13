@@ -1,6 +1,6 @@
 # cli — specification
 
-> **Canonical specification** (source of truth). New capability, written on December 9, 2026 from the code of `cli/` (`gfct` binary) and [`cli/README.md`](../../../cli/README.md). It replaces the "web sign-in page" planned in the `mvp-phase-1` proposal. Decision: [ADR-005](../../../docs/adr/ADR-005-authentification-duale.md). Implementation status: `gfct auth login` and `gfct auth git-credential` in place; `logout` and `whoami` are targets, not yet written. Removed compared to the proposal: the "sign-in in dev mode"; in `dev`, the identity is the HTTP Basic user name, put directly in the address (`http://bob:bob@localhost:8080/…`), without the CLI.
+> **Canonical specification** (source of truth). New capability, written on December 9, 2026 from the code of `cli/` (`gfct` binary) and [`cli/README.md`](../../../cli/README.md). It replaces the "web sign-in page" planned in the `mvp-phase-1` proposal. Decision: [ADR-005](../../../docs/adr/ADR-005-authentification-duale.md). Implementation status: `gfct auth login`, `gfct auth git-credential`, `gfct auth whoami`, and `gfct auth logout` are implemented, including OIDC Device Authorization Grant (RFC 8628). Removed compared to the proposal: the "sign-in in dev mode"; in `dev`, the identity is the HTTP Basic user name, put directly in the address (`http://bob:bob@localhost:8080/…`), without the CLI.
 
 ## Purpose
 
@@ -38,6 +38,18 @@ The CLI SHALL open in the browser (`$BROWSER` if defined; `--no-browser` to only
 - **WHEN** a request arrives on `/callback` with a different `state`
 - **THEN** the CLI does not use it to obtain a token
 
+### Requirement: OIDC device authorization
+When `gfct auth login --device` is used, or when an ephemeral loopback callback cannot be bound and the issuer advertises `device_authorization_endpoint`, the CLI SHALL use the RFC 8628 device authorization grant. It SHALL display sanitized verification instructions, optionally open the complete verification URI, poll with the advertised interval, handle `authorization_pending` and `slow_down`, and stop cleanly for denial, expiry, or other OAuth errors. The device flow SHALL validate `iss`, `aud`, and `exp` on the returned ID token, apply the same first-login confirmation as the loopback flow, store tokens under the gateway origin, and configure git unless `--skip-git-config`. If the endpoint is absent, the CLI MUST report that the issuer does not advertise `device_authorization_endpoint`.
+
+#### Scenario: device sign-in
+- **GIVEN** the issuer advertises a valid `device_authorization_endpoint`
+- **WHEN** alice runs `gfct auth login --url https://git.acme.test --device`
+- **THEN** the CLI prints a user code, waits for approval, validates the returned ID token, and stores the session for that origin
+
+#### Scenario: device endpoint unavailable
+- **WHEN** `--device` is used with an issuer that does not advertise `device_authorization_endpoint`
+- **THEN** the CLI stops with a message naming `device_authorization_endpoint`
+
 ### Requirement: Local storage per origin
 The CLI SHALL store, for the exact origin of the gateway, the identity token, the refresh token if any, the issuer, the client and the token exchange address, in `~/.config/gitfacet/hosts.json` (`$GF_CONFIG_DIR` or `$XDG_CONFIG_HOME` to change the folder). This file MUST be created with permissions 0600 (readable by its owner only). The token MUST NOT be written into the `git` configuration.
 
@@ -67,13 +79,20 @@ Unless `--skip-git-config`, the CLI SHALL add to the global `git` configuration,
 - **WHEN** alice runs `git fetch`
 - **THEN** `git` fails without calling `erase` and the token stays stored
 
-### Requirement: Sign-out and current identity (target)
-The CLI SHALL eventually offer `gfct auth logout --url <gateway>` (erases the stored tokens and the `git` configuration for that origin) and `gfct auth whoami` (displays, for each stored gateway, the token's email and its expiry date). These commands are not yet written.
+### Requirement: Sign-out and current identity
+`gfct auth logout --url <gateway>` SHALL remove the stored session for the normalized origin and unset that origin's global git credential helper. `--all` SHALL remove every stored session and helper. `--skip-git-config` SHALL leave git configuration unchanged. Logout SHALL be idempotent.
 
-#### Scenario: sign-out (target)
+`gfct auth whoami` SHALL display every stored gateway, or the selected normalized origin with `--url`, including sanitized identity, issuer, OAuth client, token status, UTC RFC-3339 expiry, relative time, and refresh-token presence. `--json` SHALL emit the same information under a `hosts` array. Empty stores SHALL succeed with a clean message or `{"hosts":[]}`. Raw ID tokens, refresh tokens, and client secrets MUST never be emitted.
+
+#### Scenario: sign-out
 - **GIVEN** alice is signed in to `https://git.acme.test`
 - **WHEN** she runs `gfct auth logout --url https://git.acme.test`
 - **THEN** `hosts.json` no longer contains that origin and `git` no longer configures it
+
+#### Scenario: current identity
+- **GIVEN** alice has sessions for two gateways
+- **WHEN** she runs `gfct auth whoami --json`
+- **THEN** the CLI returns both origins and their sanitized identity and token status without exposing token material
 
 ### Requirement: OAuth client declared at the issuer
 The CLI client SHALL be a public client (without a confidential secret), with PKCE, a callback address on the loopback `http://127.0.0.1/callback` whatever the port, and renewal allowed. Its identifier MUST be in the gateway's `OIDC_AUDIENCES`. With Google, it is a "desktop application" client, whose non-confidential secret is published through `OIDC_CLI_CLIENT_SECRET` or passed with `--client-secret`.
