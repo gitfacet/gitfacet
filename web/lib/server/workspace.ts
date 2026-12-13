@@ -12,6 +12,15 @@ export type WorkspaceAccess =
   /** Unknown slug, or a workspace the user is not a member of (same answer: no existence leak). */
   | { kind: "none" };
 
+/** Session-free membership lookup used by bearer-authenticated connectors. */
+export async function workspaceMembership(userId: string, slug: string): Promise<WorkspaceRow | null> {
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(slug)) return null;
+  const workspace = await store.getWorkspaceBySlug(slug);
+  if (!workspace) return null;
+  const orgIds = await listUserOrgIds(userId);
+  return orgIds.includes(workspace.clerkOrgId) ? workspace : null;
+}
+
 /** Resolves the `/<slug>` segment of a workspace URL for the signed-in user. */
 export async function workspaceAccess(slug: string): Promise<WorkspaceAccess> {
   const { userId, orgId, orgRole } = await auth.protect();

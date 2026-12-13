@@ -39,9 +39,11 @@ test("pages and API routes go through the middleware", () => {
 });
 
 test("only Next.js internals, real public files and self-authenticated routes skip it", () => {
-  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health"]) {
+  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health",
+    "/.well-known/oauth-protected-resource/acme/mcp", "/.well-known/oauth-protected-resource/a-2/mcp/", "/acme/mcp", "/a-2/mcp/"]) {
     assert.ok(!runs(p), p);
   }
+  for (const p of ["/.well-known/oauth-protected-resource/acme/mcp/other", "/acme/mcp/other", "/acme/mcp-other", "/acme/gh/o/r/read/x", "/acme/mcp/other/x"]) assert.ok(runs(p), p);
 });
 
 test("every file under public/ is excluded, and nothing else is", () => {

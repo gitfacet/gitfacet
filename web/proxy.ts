@@ -28,5 +28,5 @@ export default clerkMiddleware(async (auth, req) => {
 // Never exclude by file extension: reader URLs (/<workspace>/gh/<owner>/<repo>/read/<path>) and
 // repository names (next.js) end in ".js", ".png", ".csv"... and must go through Clerk.
 export const config = {
-  matcher: ["/((?!_next/|api/internal(?:/|$)|api/github/webhook(?:/|$)|api/health(?:/|$)).*)"],
+  matcher: ["/((?!_next/|api/internal(?:/|$)|api/github/webhook(?:/|$)|api/health(?:/|$)|\\.well-known/oauth-protected-resource/[a-z0-9][a-z0-9-]{0,62}/mcp/?$|[a-z0-9][a-z0-9-]{0,62}/mcp/?$).*)"],
 };

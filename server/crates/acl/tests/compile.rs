@@ -171,3 +171,12 @@ fn unsafe_path_fails_closed() {
     .unwrap();
     assert!(a.compile("bob").is_err());
 }
+
+#[test]
+fn shared_web_parity_fixture() {
+    let a = load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acl-parity"));
+    assert_eq!(a.file_role("alice", "visible/readme.md"), Some(Role::Write));
+    assert_eq!(a.file_role("mallory", "hidden.md"), Some(Role::Read));
+    assert_eq!(a.dir_role("mallory", "visible"), None);
+    assert_eq!(a.file_role("", "hidden.md"), None);
+}

@@ -34,11 +34,11 @@ export async function headSha(s: RepoSource): Promise<string> {
 async function tree(s: RepoSource, sha: string): Promise<Entry[]> {
   const res = await fetch(`${base(s)}/git/trees/${sha}?recursive=1`, { headers: headers(s.token), cache: "no-store" });
   if (!res.ok) throw new Error(`GitHub API error: ${res.status}`);
-  const body = (await res.json()) as { truncated: boolean; tree: { path: string; type: string }[] };
+  const body = (await res.json()) as { truncated: boolean; tree: { path: string; type: string; size?: number; sha?: string }[] };
   if (body.truncated) throw new Error("Tree truncated by GitHub (> 100,000 entries): subtree traversal not implemented");
   return body.tree
     .filter((t) => t.type === "blob" || t.type === "tree")
-    .map((t) => ({ path: t.path, type: t.type === "tree" ? "dir" : "file" }));
+    .map((t) => ({ path: t.path, type: t.type === "tree" ? "dir" : "file", ...(t.size === undefined ? {} : { size: t.size }), ...(t.sha ? { sha: t.sha } : {}) }));
 }
 
 /** Raw contents of a file at commit `sha`. */
@@ -50,6 +50,18 @@ export async function rawText(s: RepoSource, sha: string, path: string): Promise
   });
   if (!res.ok) throw new Error(`Unable to read ${path} (${res.status})`);
   return res.text();
+}
+
+/** Reads a blob by its immutable SHA. GitHub returns base64 for this endpoint. */
+export async function rawBlobText(s: RepoSource, blobSha: string): Promise<string> {
+  const res = await fetch(`${base(s)}/git/blobs/${encodeURIComponent(blobSha)}`, {
+    headers: headers(s.token),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`Unable to read blob (${res.status})`);
+  const body = (await res.json()) as { encoding?: string; content?: string };
+  if (body.encoding !== "base64" || typeof body.content !== "string") throw new Error("Unexpected blob response from GitHub");
+  return Buffer.from(body.content.replace(/\s+/g, ""), "base64").toString("utf8");
 }
 
 export async function loadRepo(s: RepoSource): Promise<{ sha: string; model: RepoModel }> {

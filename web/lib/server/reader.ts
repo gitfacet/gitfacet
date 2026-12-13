@@ -9,7 +9,7 @@ import { currentIdentity } from "./clerk";
 import { githubApiUrl } from "./env";
 import { tokens } from "./github-token";
 import { findOrgRepo } from "./repo-access";
-import { workspaceAccess } from "./workspace";
+import { workspaceAccess, workspaceMembership } from "./workspace";
 
 export type ReaderContext =
   | { kind: "none" }
@@ -44,17 +44,42 @@ export const readerContext = cache(async (slug: string, owner: string, repo: str
   const workspace = { slug: access.workspace.slug, name: access.workspace.name };
   if (!record.enabled) return { kind: "disabled", workspace, record };
   try {
-    const token = await tokens().readToken(record);
-    const [o, n] = record.githubRepo.split("/");
-    const source: RepoSource = { apiUrl: githubApiUrl(), owner: o, name: n, branch: record.defaultBranch, token };
-    const [{ sha, model }, identity] = await Promise.all([loadRepo(source), currentIdentity()]);
-    const me = identity ? directoryName(model.org, identity.sub, identity.emails) : null;
-    return { kind: "ok", workspace, record, source, sha, model, me, tree: visibleTree(model, me ?? "") };
+    const identity = await currentIdentity();
+    if (!identity) return { kind: "none" };
+    return readerContextCore(identity, slug, fullName, access.workspace, record);
   } catch (err) {
     console.error("reader:", (err as Error).message);
     return { kind: "error", workspace, record };
   }
 });
+
+/** Session-free reader core. The browser-session wrapper above delegates here. */
+export async function readerContextCore(
+  identity: { sub: string; emails: string[] },
+  slug: string,
+  repoFullName: string,
+  knownWorkspace?: { slug: string; name: string },
+  knownRecord?: RepoRecord,
+): Promise<ReaderContext> {
+  if (!isValidRepo(repoFullName)) return { kind: "none" };
+  const membership = knownWorkspace && knownRecord ? null : await workspaceMembership(identity.sub, slug);
+  const workspace = knownWorkspace ?? (membership ? { slug: membership.slug, name: membership.name } : null);
+  if (!workspace) return { kind: "none" };
+  const record = knownRecord ?? (membership ? await findOrgRepo(membership.clerkOrgId, repoFullName) : null);
+  if (!record) return { kind: "none" };
+  if (!record.enabled) return { kind: "disabled", workspace, record };
+  try {
+    const token = await tokens().readToken(record);
+    const [o, n] = record.githubRepo.split("/");
+    const source: RepoSource = { apiUrl: githubApiUrl(), owner: o, name: n, branch: record.defaultBranch, token };
+    const { sha, model } = await loadRepo(source);
+    const me = directoryName(model.org, identity.sub, identity.emails);
+    return { kind: "ok", workspace, record, source, sha, model, me, tree: visibleTree(model, me ?? "") };
+  } catch (err) {
+    console.error("reader:", (err as Error).message);
+    return { kind: "error", workspace, record };
+  }
+}
 
 const MAX_TEXT = 512 * 1024;
 

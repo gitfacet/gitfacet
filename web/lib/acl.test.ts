@@ -77,3 +77,13 @@ nodeTest("directoryName: sub binding first, then a pending email binding", () =>
   // An entry already bound to a sub is never claimed by email.
   assert.equal(directoryName(org, "user_9", ["bob@acme.test"]), null);
 });
+
+nodeTest("ACL parity fixture: built-in @all and absent users", async () => {
+  const fixture = path.join(import.meta.dirname, "../../server/crates/acl/tests/fixtures/acl-parity");
+  const entries = walk(fixture);
+  const model = await buildModel(entries, async (p) => fs.readFileSync(path.join(fixture, p), "utf8"));
+  assert.equal(resolve(model, "alice", "visible/readme.md", "file").role, "write");
+  assert.equal(resolve(model, "mallory", "hidden.md", "file").role, "read");
+  assert.equal(resolve(model, "", "visible", "dir").role, "none");
+  assert.equal(resolve(model, "", "hidden.md", "file").role, "none");
+});
