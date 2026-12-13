@@ -1576,19 +1576,29 @@ cdn_plan() { # <dir> <true|false> -> JSON {web, gateway} of the planned cdn bloc
     "$tofu_bin" -chdir="$dir" show -json "cdn-$enabled.plan" 2>>"$work/tofu.log" |
     jq -c '[.resource_changes[] | select(.type == "railway_service") | {key: .name, value: .change.after.cdn}] | from_entries'
 }
-# prod reads the project ID from staging state in Postgres: serve it from a local state file.
-python3 - "$work/first-deploy-prod/main.tf" <<'PY2'
-import sys
-path = sys.argv[1]
-text = open(path, encoding="utf-8").read()
-old = 'backend = "pg"\n  config = {\n    schema_name = "staging"\n  }'
-if old not in text:
-    sys.exit("prod: terraform_remote_state.staging not found")
-open(path, "w", encoding="utf-8").write(text.replace(old, 'backend = "local"\n  config = {\n    path = "staging.tfstate"\n  }'))
+prod_railway_project_contract() {
+  python3 - "$root/infra/envs/prod/main.tf" "$root/infra/envs/prod/outputs.tf" <<'PY2'
+import re, sys
+main = open(sys.argv[1], encoding="utf-8").read()
+outputs = open(sys.argv[2], encoding="utf-8").read()
+start = main.find('resource "railway_project" "saas_prod"')
+end = re.search(r'\n(?:resource|data|module|output|removed) ', main[start + 1:], re.M) if start >= 0 else None
+project = main[start: start + 1 + end.start() if end else None]
+ok = (
+    start >= 0
+    and 'name                     = "gitfacet-saas-prod"' in project
+    and 'default_environment_name = "production"' in project
+    and 'prevent_destroy = true' in project
+    and re.search(r'output "project_id"\s*\{[^}]*value\s*=\s*railway_project\.saas_prod\.id', outputs, re.S)
+    and re.search(r'output "environment_id"\s*\{[^}]*value\s*=\s*railway_project\.saas_prod\.default_environment_id', outputs, re.S)
+    and 'terraform_remote_state' not in main
+    and 'schema_name = "staging"' not in main
+)
+sys.exit(0 if ok else 1)
 PY2
-jq -n '{version: 4, terraform_version: "1.13.0", serial: 1, lineage: "dry-run", resources: [],
-  outputs: {project_id: {value: "00000000-0000-0000-0000-000000000000", type: "string"}}}' \
-  >"$work/first-deploy-prod/staging.tfstate"
+}
+check "prod: dedicated gitfacet-saas-prod project, protected state, outputs, no staging state coupling" \
+  prod_railway_project_contract
 for env in staging prod; do
   dir=$work/first-deploy-$env
   on=$(cdn_plan "$dir" true || echo '{}')
@@ -2601,7 +2611,7 @@ stress_isolated() {
   grep -Fq 'schema_name = "stress"' "$root/infra/envs/stress/backend.tf" &&
     [[ $(grep -h 'schema_name' "$root"/infra/envs/*/backend.tf | sort | uniq -d) == '' ]] &&
     grep -Fq 'prevent_destroy = true' "$root/infra/envs/stress/main.tf" &&
-    ! grep -Eq 'terraform_remote_state|gitfacet-saas|gitfacet-oss-demo' "$root"/infra/envs/stress/*.tf &&
+    ! grep -Eq 'terraform_remote_state|gitfacet-saas|gitfacet-saas-prod|gitfacet-oss-demo' "$root"/infra/envs/stress/*.tf &&
     ! grep -rEq 'gitfacet-loadtest|app_3NJw0mNu9OihSo1MJIaBcemUXBs|agents-monorepo|ovrsea' \
       "$root/infra/envs/stress" "$root/.github/workflows/stress.yml" "$root/tests/e2e/load/remote.sh"
 }

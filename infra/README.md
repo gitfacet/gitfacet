@@ -25,7 +25,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `modules/github` | GitHub Actions environment, its variables and secrets, `main` ruleset |
 | `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
 | `envs/apex-bridge` | Public apex `gitfacet.com`: switch between Cloudflare Pages and the production web service, `www` redirect and zone settings (§4) |
-| `envs/staging`, `envs/prod` | SaaS `gitfacet-saas`, staging and production |
+| `envs/staging`, `envs/prod` | SaaS staging (`gitfacet-saas`) and production (`gitfacet-saas-prod`) |
 | `envs/stress` | Load-test environment `gitfacet-stress`: gateway only during a `stress.yml` run (§9) |
 | `scripts/` | Railway and Clerk API calls that providers do not support natively |
 | `github-app/` | GitHub App manifest (locked) and creation script |

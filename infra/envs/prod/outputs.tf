@@ -1,5 +1,9 @@
+output "project_id" {
+  value = railway_project.saas_prod.id
+}
+
 output "environment_id" {
-  value = railway_environment.production.id
+  value = railway_project.saas_prod.default_environment_id
 }
 
 output "deployed_images" {
