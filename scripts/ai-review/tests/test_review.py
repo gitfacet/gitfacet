@@ -253,6 +253,20 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(len(problems), 3)
 
 
+class PromptContractTests(unittest.TestCase):
+    def test_incomplete_verdict_is_limited_to_repository_coverage(self):
+        prompt = (SCRIPT.parent / "review-agent.md").read_text(encoding="utf-8")
+        time_budget = " ".join(prompt.split("## Time budget", 1)[1].split("## Repository doctrine", 1)[0].split())
+        contract = " ".join(prompt.split("## submit_review contract", 1)[1].split("If `submit_review` is rejected", 1)[0].split())
+        for section in (time_budget, contract):
+            self.assertIn("repository diff/files available through your read-only tools", section)
+            self.assertIn("inherent sandbox limitations", section)
+            self.assertIn("no shell, no network access, no CI/test results", section)
+            self.assertIn("external upstream tags/repositories/packages/actions outside this repo", section)
+        self.assertIn("With zero confirmed findings, submit `no_blockers`", time_budget)
+        self.assertIn("`needs_attention` when you have findings or a confirmed material concern without a truthful inline anchor", time_budget)
+
+
 class TextSafetyTests(unittest.TestCase):
     def test_neutralize(self):
         text = review.neutralize("ping @octocat and @org/team, mail a@b.com, `@code` <!-- gitfacet-ai-review:x --> sk-or-v1-abcdef0123456789abcdef")
