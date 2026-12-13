@@ -191,10 +191,10 @@ The gateway SHALL process the checks and the write of the pushes of one reposito
 - **WHEN** u01's push takes the write lock
 - **THEN** it is checked and rebuilt on the new head and accepted, without `fetch first`
 
-#### Scenario: more than six pushes in a minute
-- **GIVEN** six pushes on the repository were written in the last minute
-- **WHEN** a seventh arrives
-- **THEN** it goes through the queue like any push, is written if accepted, and the log carries `ALERT envelope` for the push rate
+#### Scenario: more than six pushes in a minute across identities
+- **GIVEN** six pushes on the repository were written in the last minute (each author within the retained per-identity `GITACL_PUSHES_PER_MINUTE=6` limit)
+- **WHEN** a seventh push arrives from an identity that has not reached its per-identity limit
+- **THEN** it goes through the queue like any push, is written if accepted, and the log carries `ALERT envelope` for the push rate (a seventh push from the same identity in one minute is still refused at admission by the per-identity rate limiter)
 
 #### Scenario: too many pushes
 - **GIVEN** 8 pushes are in flight on the instance

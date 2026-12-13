@@ -52,17 +52,17 @@ With any provider, the gateway SHALL serve `GET /` and `HEAD /` with a public, r
 #### Scenario: upstream token revoked
 - **GIVEN** the upstream token has been revoked on GitHub
 - **WHEN** the platform calls `/ready`
-- **THEN** the response is HTTP 503 with an empty body, and the log says `dépôt amont : refusé (401)` ("upstream repository: refused (401)")
+- **THEN** the response is HTTP 503 with an empty body, and the log records the upstream refusal reason (HTTP 401) without any secret
 
 #### Scenario: instance ready
 - **WHEN** all the checks succeed
-- **THEN** `/ready` answers HTTP 200 without details, and the log says `josh-proxy r26.08.28`, with `oidc` the issuer, and `dépôt amont : ok` ("upstream repository: ok")
-- **AND** with `dev`, the startup log also contains a JSON line that carries `fournisseur` set to `dev` and the full warning of the `dev` provider (`identite` capability)
+- **THEN** `/ready` answers HTTP 200 without details, and the log records that hardened josh-proxy, the configured identity provider (with `oidc`, the issuer), and the upstream repository check succeeded, without secrets
+- **AND** with `dev`, the startup log also carries the `IDENTITY_PROVIDER=dev` warning (`identite` capability)
 
 #### Scenario: ready under push load
-- **GIVEN** the instance processes as many pushes as allowed and other pushes are being refused
+- **GIVEN** the instance processes as many pushes as allowed and other pushes are being refused, with a head check from within `GITACL_READY_CHECK_SECS` (or a responsive upstream)
 - **WHEN** the platform calls `/ready` every 0.5 s
-- **THEN** each answer comes in less than 1 s
+- **THEN** each answer comes in less than 1 s (never queued behind pushes, and reusing the shared check)
 
 ### Requirement: Confined upstream token
 The upstream token MUST only be used between the gateway and the upstream repository: never returned to a client, never written in the log, an error message or a `/ready` response, and never given to josh-proxy, whose upstream is the gateway's internal service (`reference-repository` capability). The credentials sent by a client MUST NOT be forwarded to the upstream repository.
@@ -113,12 +113,12 @@ The conditions of `/ready` SHALL be: josh-proxy answers locally with the three h
 - **THEN** the response is HTTP 503 with an empty body
 
 ### Requirement: Readiness head check
-For its upstream condition, `/ready` SHALL use the last head check made by an action if it is less than 10 seconds old (`GITACL_READY_CHECK_SECS=10`), otherwise one head check shared with actions and bounded by `GITACL_HEAD_CHECK_SECS`. `/ready` and `/healthz` MUST NOT count against `GITACL_MAX_CONNECTIONS`.
+For its upstream condition, `/ready` SHALL answer from memory (in under 1 s) using the last head check made by an action if it is less than 10 seconds old (`GITACL_READY_CHECK_SECS=10`), and otherwise join or trigger one head check shared with actions and bounded by `GITACL_HEAD_CHECK_SECS` (3 s), never queued behind `GITACL_MAX_CONNECTIONS` or the push lock. `/ready` and `/healthz` MUST NOT count against `GITACL_MAX_CONNECTIONS`.
 
 #### Scenario: probe at the connection ceiling
-- **GIVEN** as many Git requests are in flight as `GITACL_MAX_CONNECTIONS` allows, pushes waiting in the queue included
+- **GIVEN** as many Git requests are in flight as `GITACL_MAX_CONNECTIONS` allows, pushes waiting in the queue included, with a head check within `GITACL_READY_CHECK_SECS` (or a responsive upstream)
 - **WHEN** the platform calls `/ready`
-- **THEN** the answer comes in less than 1 s
+- **THEN** `/ready` is not blocked by the connection ceiling and answers in less than 1 s (and never more than `GITACL_HEAD_CHECK_SECS` plus local overhead if it triggers a fresh check during an upstream stall)
 
 ### Requirement: Operator status
 `GET /status` SHALL list only the repositories of which the authenticated caller is a super-admin, each with its threshold states (`reference-repository`) and its own counters (requests in flight, pushes queued, checks per second, alerts). It MUST contain no path, file name, identity, key or whole-instance figure (those stay in the operator's log and alerts). A caller who is super-admin of none MUST get the same HTTP 404 as an unknown address.

@@ -74,7 +74,7 @@ A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the he
 - **THEN** the request is refused and nothing is sent
 
 ### Requirement: Rules of a new head that cannot be loaded
-An action whose check announced a new head X' SHALL wait for the fetch of X' and, if a permission file changed, the load of its rules, at most `GITACL_RULES_FAIL_SECS=15` in all, then get 503 with a generic message; it MUST never be served with the rules of X. If the load failed, `/ready` SHALL answer 503 and the log carry an alert without paths. Service SHALL resume by itself once a head whose rules load is served.
+An action whose check announced a new head X' SHALL wait for the fetch of X' and, if a permission file changed, the load of its rules, at most `GITACL_RULES_FAIL_SECS=15` in all, then get HTTP 503 with a generic message (or, for a `git-receive-pack` push where `#85` keepalive has already opened HTTP 200, a failed side-band Git status carrying that generic message); it MUST never be served with the rules of X. If the load failed, `/ready` SHALL answer 503 and the log carry an alert without paths. Service SHALL resume by itself once a head whose rules load is served.
 
 #### Scenario: invalid permission file written directly on GitHub
 - **GIVEN** a commit with a broken `dev/.permissions` is written directly on GitHub (new head X')
@@ -119,11 +119,11 @@ The temporary repository that receives a push MUST NOT borrow objects from the r
 - **THEN** the push is refused for an incomplete pack, and nothing is written
 
 ### Requirement: Upstream outage
-A head check MUST end within `GITACL_HEAD_CHECK_SECS=3`. When it fails or times out, every action waiting for a check MUST be refused at once, without starting its own, with HTTP 503, `Retry-After: 30` and `git-acl: upstream unavailable, retry in 30 s`, without serving an older head. Exception: the read-back after a write ends in "push outcome unknown" (`controle-push`), never a refusal. Service SHALL resume at the first successful check.
+A head check MUST end within `GITACL_HEAD_CHECK_SECS=3`. When it fails or times out, every action waiting for a check MUST be refused at once, without starting its own, with HTTP 503, `Retry-After: 30` and `git-acl: upstream unavailable, retry in 30 s` — or, for a `git-receive-pack` push where `#85` keepalive has already opened the HTTP 200 response while taking the write lock, a failed side-band Git status carrying that same fixed line `git-acl: upstream unavailable, retry in 30 s` (never `upstream`) — without serving an older head. Exception: the read-back after a write ends in "push outcome unknown" (`controle-push`), never a refusal. Service SHALL resume at the first successful check.
 
 #### Scenario: GitHub unreachable for two minutes
 - **WHEN** the upstream stops answering for 2 min
-- **THEN** every read and push in that time gets HTTP 503 with `Retry-After: 30` and the fixed message, nothing is written, and the first action after GitHub is back is served normally
+- **THEN** every read gets HTTP 503 with `Retry-After: 30` and the fixed message, every push gets that HTTP 503 before keepalive or a failed side-band Git status carrying that fixed message once `#85` keepalive has opened HTTP 200, nothing is written, and the first action after GitHub is back is served normally
 
 #### Scenario: GitHub stops answering without closing the connection
 - **GIVEN** the upstream accepts connections but never answers
