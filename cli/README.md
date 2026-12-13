@@ -42,10 +42,11 @@ gfct auth whoami
 gfct auth whoami --url https://git.acme.test --json
 ```
 
-Sign out from one origin or all origins. Logout is idempotent and removes the matching global git credential helper unless `--skip-git-config` is supplied.
+Sign out from the active profile on one origin (`--url <gateway>`), a named profile (`--profile <name>`), every profile on one origin (`--url <gateway> --all`), or every origin (`--all`). Logout is idempotent and removes the global git credential helper once no profiles remain for an origin, unless `--skip-git-config` is supplied.
 
 ```bash
 gfct auth logout --url https://git.acme.test
+gfct auth logout --url https://git.acme.test --all
 gfct auth logout --all
 ```
 
@@ -57,3 +58,36 @@ gfct auth logout --all
 ## OAuth Client Configuration at the Provider
 
 Register a **public** client (no confidential secret), with PKCE enabled, loopback redirect URI `http://127.0.0.1/callback` (any port), and refresh enabled. Its client ID must appear in the gateway's `OIDC_AUDIENCES` (or `OIDC_CLI_CLIENT_ID`), as the identity token carries `aud = client_id`. For Google desktop clients, the non-confidential client secret can be published via `OIDC_CLI_CLIENT_SECRET` or passed with `--client-secret`.
+
+## Multiple profiles per gateway
+
+A gateway can hold several named profiles while keeping one active profile for normal Git operations. Use `--profile` during login to choose a stable name. Without it, `gfct` uses the sanitized email claim truncated to 64 characters, or `default` when no email is available.
+
+Stored entries also retain flat active-profile fields so older v1 `gfct` binaries can read them; however, writes from a v1 binary overwrite the multi-profile map and drop sibling profiles, so mixed v1/v2 write setups are unsupported.
+
+```bash
+gfct auth login --url https://git.acme.test --profile work
+gfct auth login --url https://git.acme.test --profile personal
+gfct auth switch --url https://git.acme.test --profile work
+gfct auth switch --url https://git.acme.test --user personal
+```
+
+With exactly two profiles, `gfct auth switch --url ...` toggles between them. With three or more profiles, pass `--profile` in non-interactive jobs, or select from the numbered prompt in a terminal. `--user` is an alias for `--profile`.
+
+`whoami` and its `status` alias show every gateway profile and mark the active one. Add `--profile` to filter the report and `--json` for automation.
+
+```bash
+gfct auth whoami
+GF_PROFILE=personal git clone https://git.acme.test/acme/brain.git
+gfct auth status --url https://git.acme.test --json
+```
+
+The `GF_PROFILE` environment variable selects one profile for a credential-helper invocation. An unknown value fails closed and emits no credentials. When it is unset, the gateway's active profile is used.
+
+Logout can remove one profile, the active profile, every profile for one gateway, or every gateway.
+
+```bash
+gfct auth logout --url https://git.acme.test --profile personal
+gfct auth logout --url https://git.acme.test --all
+gfct auth logout --all
+```

@@ -80,12 +80,12 @@ Unless `--skip-git-config`, the CLI SHALL add to the global `git` configuration,
 - **THEN** `git` fails without calling `erase` and the token stays stored
 
 ### Requirement: Sign-out and current identity
-`gfct auth logout --url <gateway>` SHALL remove the stored session for the normalized origin and unset that origin's global git credential helper. `--all` SHALL remove every stored session and helper. `--skip-git-config` SHALL leave git configuration unchanged. Logout SHALL be idempotent.
+`gfct auth logout --url <gateway>` SHALL remove the active profile for the normalized origin (or a named profile with `--profile`), and unset that origin's global git credential helper once no profiles remain for it. `--url <gateway> --all` SHALL remove every profile and unset the helper for that origin. `--all` alone SHALL remove every stored session and helper. `--skip-git-config` SHALL leave git configuration unchanged. Logout SHALL be idempotent.
 
 `gfct auth whoami` SHALL display every stored gateway, or the selected normalized origin with `--url`, including sanitized identity, issuer, OAuth client, token status, UTC RFC-3339 expiry, relative time, and refresh-token presence. `--json` SHALL emit the same information under a `hosts` array. Empty stores SHALL succeed with a clean message or `{"hosts":[]}`. Raw ID tokens, refresh tokens, and client secrets MUST never be emitted.
 
 #### Scenario: sign-out
-- **GIVEN** alice is signed in to `https://git.acme.test`
+- **GIVEN** alice has a single signed-in profile for `https://git.acme.test`
 - **WHEN** she runs `gfct auth logout --url https://git.acme.test`
 - **THEN** `hosts.json` no longer contains that origin and `git` no longer configures it
 
@@ -101,3 +101,17 @@ The CLI client SHALL be a public client (without a confidential secret), with PK
 - **GIVEN** `OIDC_AUDIENCES` does not contain the identifier of the CLI client
 - **WHEN** alice signs in then runs `git fetch`
 - **THEN** the gateway refuses the token with HTTP 401
+
+## Multi-profile authentication
+
+Each gateway origin stores an `active` profile name and a `profiles` map. Legacy flat host records are migrated in memory to a profile named from the sanitized email claim truncated to 64 characters (or `default`) and are written back in the multi-profile format with owner-only permissions. Retained flat fields provide read compatibility for legacy v1 binaries only; writes from a v1 binary overwrite sibling profiles, so mixed v1/v2 write setups are unsupported.
+
+`auth login --profile NAME` validates a profile name and updates only that profile. Without the option, the profile name comes from the sanitized email claim truncated to 64 characters or `default`. A successful login activates the selected profile while preserving sibling profiles.
+
+`auth switch` selects a gateway with `--url`, or automatically when exactly one gateway is stored. `--profile` and its `--user` alias select a profile by exact name or unique email. With two profiles and no profile option, the command toggles to the other profile. Three or more profiles require an interactive selection or an explicit profile in non-interactive use.
+
+`auth whoami` and `auth status` report every profile, its active flag, identity, issuer, client ID, token state, UTC expiry, relative expiry, and refresh-token presence. Token and client-secret values are never printed.
+
+`auth logout` accepts `--url`, `--profile`, or `--all`. Removing an active profile promotes a remaining profile. Git credential configuration is removed only when the final profile for an origin is removed, unless `--skip-git-config` is supplied. `--all` removes all profiles and all matching credential helpers.
+
+The credential helper honors a trimmed, non-empty `GF_PROFILE` value and uses only that profile. Unknown values fail closed. Without `GF_PROFILE`, it uses the active profile. Refresh and erase mutate only the selected profile.

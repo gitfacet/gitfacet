@@ -35,7 +35,10 @@ enum AuthCommand {
     /// Log in to a gateway via OIDC and configure git for its origin.
     Login(login::LoginArgs),
     /// Show stored identities and token status.
+    #[command(visible_alias = "status")]
     Whoami(auth_status::WhoamiArgs),
+    /// Switch the active profile.
+    Switch(auth_status::SwitchArgs),
     /// Remove one or all stored identities.
     Logout(auth_status::LogoutArgs),
     /// Git credential helper (invoked by git: get, store, erase).
@@ -52,6 +55,7 @@ fn main() -> ExitCode {
         Command::Auth { command } => match command {
             AuthCommand::Login(args) => login::run(args),
             AuthCommand::Whoami(args) => auth_status::whoami(args),
+            AuthCommand::Switch(args) => auth_status::switch(args),
             AuthCommand::Logout(args) => auth_status::logout(args),
             AuthCommand::GitCredential { operation } => credential::run(&operation),
         },

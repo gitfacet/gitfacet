@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -30,11 +31,98 @@ pub struct Host {
     pub email: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostEntry {
+    pub active: Option<String>,
+    pub profiles: BTreeMap<String, Host>,
+}
+
+impl Serialize for HostEntry {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("HostEntry", 9)?;
+        out.serialize_field("active", &self.active)?;
+        out.serialize_field("profiles", &self.profiles)?;
+        // Retain the legacy active-host fields for readers that only understand v1.
+        if let Some(name) = self.active.as_deref() {
+            if let Some(host) = self.profiles.get(name) {
+                out.serialize_field("issuer", &host.issuer)?;
+                out.serialize_field("client_id", &host.client_id)?;
+                out.serialize_field("client_secret", &host.client_secret)?;
+                out.serialize_field("token_endpoint", &host.token_endpoint)?;
+                out.serialize_field("id_token", &host.id_token)?;
+                out.serialize_field("refresh_token", &host.refresh_token)?;
+                out.serialize_field("email", &host.email)?;
+            }
+        }
+        out.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for HostEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.get("profiles").is_some() {
+            #[derive(Deserialize)]
+            struct Multi {
+                #[serde(default)]
+                active: Option<String>,
+                #[serde(default)]
+                profiles: BTreeMap<String, Host>,
+            }
+            let m: Multi = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            Ok(Self {
+                active: m.active,
+                profiles: m.profiles,
+            })
+        } else {
+            let host: Host = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            let name = default_profile_name(host.email.as_deref());
+            let mut profiles = BTreeMap::new();
+            profiles.insert(name.clone(), host);
+            Ok(Self {
+                active: Some(name),
+                profiles,
+            })
+        }
+    }
+}
+
+pub fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 64
+        && name.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+pub fn default_profile_name(email: Option<&str>) -> String {
+    let sanitized: String = email
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    if sanitized.is_empty() {
+        "default".to_string()
+    } else if sanitized.chars().count() <= 64 {
+        sanitized
+    } else {
+        let prefix: String = sanitized.chars().take(55).collect();
+        let digest = Sha256::digest(sanitized.as_bytes());
+        let suffix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        format!("{prefix}-{suffix}")
+    }
+}
+
 /// Known gateways indexed by their origin (`https://host[:port]`).
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
-    pub hosts: BTreeMap<String, Host>,
+    pub hosts: BTreeMap<String, HostEntry>,
 }
 
 pub fn config_dir() -> Result<PathBuf> {
@@ -259,16 +347,22 @@ pub(crate) mod tests {
 
     fn sample() -> Store {
         let mut st = Store::default();
+        let host = Host {
+            issuer: "https://idp.acme.test".into(),
+            client_id: "gfct".into(),
+            client_secret: None,
+            token_endpoint: "https://idp.acme.test/token".into(),
+            id_token: Some("MARKER_ID_TOKEN".into()),
+            refresh_token: None,
+            email: None,
+        };
+        let mut profiles = BTreeMap::new();
+        profiles.insert("default".into(), host);
         st.hosts.insert(
             "https://git.acme.test".into(),
-            Host {
-                issuer: "https://idp.acme.test".into(),
-                client_id: "gfct".into(),
-                client_secret: None,
-                token_endpoint: "https://idp.acme.test/token".into(),
-                id_token: Some("MARKER_ID_TOKEN".into()),
-                refresh_token: None,
-                email: None,
+            HostEntry {
+                active: Some("default".into()),
+                profiles,
             },
         );
         st
@@ -346,7 +440,7 @@ pub(crate) mod tests {
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         assert_eq!(
-            Store::load().unwrap().hosts["https://git.acme.test"].id_token,
+            Store::load().unwrap().hosts["https://git.acme.test"].profiles["default"].id_token,
             Some("MARKER_ID_TOKEN".into())
         );
         drop(_l);
@@ -410,5 +504,24 @@ pub(crate) mod tests {
         let rc = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(rc, 0, "lock should be free");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_profile_name_bounds_long_emails() {
+        let long_a = format!("{}1@example.test", "a".repeat(66));
+        let long_b = format!("{}2@example.test", "a".repeat(66));
+        let name_a = default_profile_name(Some(&long_a));
+        let name_b = default_profile_name(Some(&long_b));
+        assert_eq!(name_a.chars().count(), 64);
+        assert_eq!(name_b.chars().count(), 64);
+        assert!(valid_profile_name(&name_a));
+        assert!(valid_profile_name(&name_b));
+        assert_ne!(name_a, name_b);
+        assert_eq!(default_profile_name(Some("  \t\n ")), "default");
+        assert_eq!(default_profile_name(None), "default");
+        assert_eq!(
+            default_profile_name(Some("a\nb\rc@example.test")),
+            "abc@example.test"
+        );
     }
 }
