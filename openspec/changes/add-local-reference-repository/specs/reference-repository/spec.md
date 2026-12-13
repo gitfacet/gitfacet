@@ -151,7 +151,7 @@ The gateway SHALL log one line per synchronization (heads before and after, caus
 - **THEN** the next action's check logs a synchronization line with the cause `action`, the two heads and the duration, and no path
 
 ### Requirement: Performance guaranteed within a declared envelope
-The reference repository SHALL always be on, in every image. Stage 1 SHALL use one vertically scaled Railway `gateway` on the persistent Railway Volume from #119, with no Hetzner VM topology. Within the declared envelope of at most 2 GiB packed repository size, 200,000 files at the head and 100 simultaneous clients, the gateway SHALL meet these settled budgets: no-op at most 0.6 s, 20 simultaneous no-op reads within 2 s, accepted push p95 at most 15 s excluding queue wait, and ready at most 3 min after start. Measurements in task 3.10 verify the values against the envelope.
+The reference repository SHALL always be on, in every image. Stage 1 SHALL use one vertically scaled Railway `gateway` on the persistent Railway Volume from #119, with no Hetzner VM topology. Within the declared envelope of at most 2 GiB packed repository size, 200,000 files at the head, 200 identities and 500 grants in permission files, 100 simultaneous clients, and 6 pushes per minute per repository, the gateway SHALL meet these settled budgets: no-op at most 0.6 s, 20 simultaneous no-op reads within 2 s, accepted push p95 at most 15 s excluding queue wait, and ready at most 3 min after start. Measurements in task 3.10 verify the values against the envelope.
 
 #### Scenario: no-op budget inside the envelope
 - **GIVEN** a repository of 1.3 GiB and 155,000 files and an upstream answering in 150 ms per request

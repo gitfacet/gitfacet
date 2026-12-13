@@ -6,7 +6,7 @@ The maintainer decisions for this change are settled. The implementation batches
 
 - [x] **Admission and queue limits.** `GITACL_MAX_CONNECTIONS=150`, `GITACL_MAX_CONCURRENT_PUSHES=8`, and `GITACL_PUSH_QUEUE_SECS=60`. The connection ceiling counts Git requests in flight, including queued pushes. `/ready` and `/healthz` remain outside it.
 - [x] **Head and readiness timeouts.** `GITACL_HEAD_CHECK_SECS=3`, `GITACL_RULES_FAIL_SECS=15`, and `GITACL_READY_CHECK_SECS=10`. A failed head check serves no stale copy.
-- [x] **Envelope.** Per repository, the guaranteed envelope is at most 2 GiB packed size, 200,000 files at the head, and 100 simultaneous clients. The existing six-pushes-per-minute GitHub recommendation remains the guarantee-threshold signal.
+- [x] **Envelope.** Per repository, the guaranteed envelope is at most 2 GiB packed size, 200,000 files at the head, 200 identities / 500 grants in permission files, 100 simultaneous clients, and 6 pushes per minute per repository (the existing GitHub recommendation).
 - [x] **Budgets.** No-op commands complete in at most 0.6 s, 20 simultaneous reads in at most 2 s, accepted pushes have p95 at most 15 s excluding queue wait, and startup reaches ready in at most 3 min.
 - [x] **Hosting topology.** Stage 1 is one vertically scaled Railway `gateway` attached to the persistent Railway Volume from #119. The volume only holds rebuildable working state and caches, so correctness never depends on persistence. Production is 100% Railway. Hetzner VMs are not part of the topology.
 - [x] **Guarantee threshold.** A repository outside the envelope remains served when resources suffice, with the documented alert, operator status, and push warning. A resource shortage refuses only the affected repository.

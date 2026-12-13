@@ -40,7 +40,7 @@ Order of the HTTP pipeline: fixed routes (`/healthz`, `/ready`, discovery), repo
 
 ## 1b. josh-proxy before and after the local reference repository
 
-The architecture has two intentionally different stages. `josh-proxy` remains the history-filtering engine in both stages, while the component that owns upstream synchronization and writes changes.
+The architecture has two intentionally different stages. `josh-proxy` remains the history-filtering engine in both stages, while ownership of upstream synchronization and writes moves from `josh-proxy` (before) to the gateway (after).
 
 ### Before: `origin/main` after PR #136
 

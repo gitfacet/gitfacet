@@ -6,7 +6,7 @@ Each batch is one pull request with its own change (or the matching part of this
 
 ## 0. Decisions
 
-- [x] 0.1 Settled in [`design.md`](design.md) with `GITACL_MAX_CONNECTIONS=150`, `GITACL_MAX_CONCURRENT_PUSHES=8`, `GITACL_PUSH_QUEUE_SECS=60`, `GITACL_HEAD_CHECK_SECS=3`, `GITACL_RULES_FAIL_SECS=15`, and `GITACL_READY_CHECK_SECS=10`; envelope at most 2 GiB, 200,000 files and 100 clients; budgets no-op ≤ 0.6 s, 20 reads ≤ 2 s, push p95 ≤ 15 s excluding queue wait, startup ≤ 3 min; guarantee threshold served with warning; Stage 1 is one vertically scaled Railway gateway on the persistent Volume from #119, with no Hetzner VMs.
+- [x] 0.1 Settled in [`design.md`](design.md) with `GITACL_MAX_CONNECTIONS=150`, `GITACL_MAX_CONCURRENT_PUSHES=8`, `GITACL_PUSH_QUEUE_SECS=60`, `GITACL_HEAD_CHECK_SECS=3`, `GITACL_RULES_FAIL_SECS=15`, and `GITACL_READY_CHECK_SECS=10`; envelope at most 2 GiB, 200,000 files, 200 identities / 500 grants, 100 clients, and 6 pushes/min; budgets no-op ≤ 0.6 s, 20 reads ≤ 2 s, push p95 ≤ 15 s excluding queue wait, startup ≤ 3 min; guarantee threshold served with warning; Stage 1 is one vertically scaled Railway gateway on the persistent Volume from #119, with no Hetzner VMs.
 - [x] 0.2 Reconciled with `add-load-robustness-requirements` (#87), #89, #92, and `saas-josh-pool` (PR #139). The E1 and checked-head deltas are replaced by this change, `image-deployable` preserves `saas-josh-pool`'s SaaS volume/Postgres exception and no-secret-on-volume rule, and the landed status of the earlier batches is recorded below and in `design.md`.
 
 **Landed prerequisites on `origin/main`**
