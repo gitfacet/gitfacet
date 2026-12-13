@@ -253,6 +253,11 @@ where
             // Liveness (process responds); readiness to serve is `/ready`.
             return text(StatusCode::OK, "ok");
         }
+        // Operator status is deliberately hidden until the multi-tenant authorization path is
+        // available. Keep the response byte-for-byte identical to unknown admin routes.
+        if path == "/status" || path == "/admin" {
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+        }
         if path == "/" && matches!(req.method(), &Method::GET | &Method::HEAD) {
             return text(StatusCode::OK, LANDING);
         }
@@ -1507,6 +1512,7 @@ mod tests {
             max_file_bytes: crate::DEFAULT_MAX_FILE_BYTES,
             max_push_bytes: crate::DEFAULT_MAX_PUSH_BYTES,
             limits: Default::default(),
+            reference: gitacl_reference_repository::ReferenceConfig::default(),
             drain_secs: crate::config::DEFAULT_DRAIN_SECS,
             push_keepalive_secs: crate::config::DEFAULT_PUSH_KEEPALIVE_SECS,
         }

@@ -52,7 +52,7 @@ RUN apk upgrade --no-cache \
  && apk add --no-cache su-exec tini \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
  && install -d -o 0 -g 0 -m 0755 /cache \
- && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /cache/josh
+ && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /cache /cache/josh /cache/reference
 
 LABEL org.opencontainers.image.title="gitfacet-saas" \
       org.opencontainers.image.description="Multi-tenant GitFacet gateway + josh-proxy pool"
@@ -64,11 +64,12 @@ WORKDIR /home/git
 ENV HOME=/home/git \
     GITACL_STATE_DIR=/tmp/git-acl \
     JOSH_POOL_CACHE_DIR=/cache/josh \
+    GITACL_REFERENCE_DIR=/cache/reference \
     JOSH_POOL_MAX_WORKERS=4 \
     JOSH_PROXY_BIN=/usr/bin/josh-proxy \
     RUST_LOG=info \
     NO_COLOR=1
-VOLUME ["/cache/josh"]
+VOLUME ["/cache"]
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --retries=3 \
   CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1

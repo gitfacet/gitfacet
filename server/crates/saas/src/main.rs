@@ -11,6 +11,7 @@ use gitacl_core::{
 use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig};
 use gitacl_josh_pool::JoshPool;
 use gitacl_policy_josh::JoshPolicy;
+use gitacl_reference_repository::reference_root;
 use gitacl_tenant_saas::ClerkSaasResolver;
 
 /// Startup error when `OIDC_ORG_ID` is set.
@@ -137,7 +138,13 @@ async fn main() -> Result<()> {
     let http = http_client(&cfg)?;
     let maintenance = PackMaintenance::new(MaintenanceConfig::from_env()?);
     let josh = JoshPool::from_env(maintenance)?;
-    let policy = AclStore::with_source(JoshPolicy::new(cfg.state_dir.clone(), http.clone()));
+    let reference = reference_root(var, &cfg.state_dir);
+    let policy = AclStore::with_source(JoshPolicy::with_reference_root(
+        cfg.state_dir.clone(),
+        http.clone(),
+        reference,
+        cfg.reference,
+    ));
     tracing::info!(
         control = %tenants.config().control_url,
         identity = identity.name(),

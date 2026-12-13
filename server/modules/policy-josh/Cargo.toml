@@ -10,6 +10,7 @@ name = "gitacl_policy_josh"
 
 [dependencies]
 gitacl-core = { path = "../../crates/core", version = "0.1.0" }
+gitacl-reference-repository = { path = "../reference-repository", version = "0.1.0" }
 acl = { path = "../../crates/acl", version = "0.1.0" }
 anyhow = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }

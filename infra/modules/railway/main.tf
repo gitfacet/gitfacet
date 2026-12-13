@@ -48,6 +48,7 @@ locals {
     GITFACET_CONTROL_URL  = "http://web.railway.internal:3000"
     JOSH_POOL_MAX_WORKERS = tostring(var.josh_pool_max_workers)
     JOSH_POOL_CACHE_DIR   = "/cache/josh"
+    GITACL_REFERENCE_DIR  = "/cache/reference"
     # Read by Railway, not by the image: start as root so dist/saas/entrypoint.sh can hand the
     # volume (mounted as root) to user git before dropping privileges.
     RAILWAY_RUN_UID                = "0"
@@ -114,7 +115,7 @@ resource "railway_service" "gateway" {
   variables                = local.gateway_variables
   secret_variables         = local.gateway_secret_variables
   secret_variables_version = var.secrets_version
-  volume_mounts            = { "/cache/josh" = railway_volume.josh_cache.name }
+  volume_mounts            = { "/cache" = railway_volume.josh_cache.name }
   # Never cached at the edge: git traffic and discovery stay uncached even if someone turns the
   # CDN on in the dashboard (an absent block would not undo that).
   cdn                 = { enabled = false }

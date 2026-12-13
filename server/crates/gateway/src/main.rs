@@ -9,15 +9,17 @@ compile_error!("at least one identity module is required: identity-dev or identi
 #[cfg(not(any(feature = "upstream-github", feature = "upstream-local-git")))]
 compile_error!("at least one upstream module is required: upstream-github or upstream-local-git");
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use gitacl_core::{
     AclStore, IdentityProvider, JoshError, JoshLease, JoshOp, JoshRuntime, MaintenanceConfig,
-    PackMaintenance, ProtectedResourceMetadata, TenantContext, UpstreamAccess, UpstreamBackend,
-    Verdict,
+    PackMaintenance, ProtectedResourceMetadata, TenantContext, TenantResolver, UpstreamAccess,
+    UpstreamBackend, Verdict,
 };
 use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh, Telemetry};
 use gitacl_policy_josh::JoshPolicy;
+use gitacl_reference_repository::{reference_root, ReferenceRepository};
 use gitacl_tenant_single::SingleTenantResolver;
+use std::sync::Arc;
 
 #[cfg(feature = "josh-pool")]
 use gitacl_josh_pool::{JoshPool, PoolConfig};
@@ -265,7 +267,43 @@ async fn main() -> Result<()> {
             return Err(absent("josh-pool"));
         }
     };
-    let policy = AclStore::with_source(JoshPolicy::new(cfg.state_dir.clone(), http.clone()));
+    // Synchronize the private reference before serving traffic. GitHub remains authoritative on
+    // every startup, including when a warm Railway volume is present. The token is handed to Git
+    // through its hardened environment and is never written to the reference volume.
+    let resolution = tenants
+        .probe()
+        .await
+        .map_err(|e| anyhow::anyhow!("upstream access unavailable: {e:?}"))?
+        .context("single-tenant probe returned no repository")?;
+    let remote = var("GITACL_UPSTREAM_URL")
+        .unwrap_or_else(|| format!("https://github.com/{}.git", tenants.tenant().repo));
+    let root = reference_root(var, &cfg.state_dir);
+    let reference = Arc::new(ReferenceRepository::with_config(
+        root,
+        tenants.tenant().clone(),
+        cfg.reference,
+    )?);
+    match tokio::time::timeout(
+        cfg.reference.head_check,
+        reference.synchronize(
+            &remote,
+            resolution.upstream.authorization.as_deref(),
+            "start",
+        ),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(_error)) => tracing::warn!("initial reference synchronization unavailable"),
+        Err(_) => tracing::warn!("initial reference synchronization timed out"),
+    }
+    let policy = AclStore::with_source(JoshPolicy::with_reference(
+        cfg.state_dir.clone(),
+        http.clone(),
+        reference,
+        remote,
+        resolution.upstream.authorization,
+    ));
     tracing::info!(
         repo = %tenants.tenant().repo,
         branch = %tenants.tenant().branch,

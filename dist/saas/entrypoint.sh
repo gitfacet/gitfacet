@@ -18,10 +18,11 @@ log() { printf 'entrypoint: %s\n' "$*" >&2; }
 GIT_UID=2001
 GIT_GID=2001
 cache_dir="${JOSH_POOL_CACHE_DIR:-/cache/josh}"
+reference_dir="${GITACL_REFERENCE_DIR:-/cache/reference}"
 state_dir="${GITACL_STATE_DIR:-/tmp/git-acl}"
 
 # Absolute paths only, never symlinks (the volume is handed to user git).
-for d in "$cache_dir" "$state_dir"; do
+for d in "$cache_dir" "$reference_dir" "$state_dir"; do
   case "$d" in
     /*) ;;
     *) log "non-absolute path refused: '$d'"; exit 2 ;;
@@ -37,7 +38,7 @@ if [ "$(id -u)" = 0 ]; then
   # were created by git on a previous boot (a fresh Railway volume is owned by root). chmod
   # before chown, while still owned by root: only CAP_CHOWN, CAP_SETUID, and CAP_SETGID are
   # required (--cap-drop=ALL works).
-  for d in "$cache_dir" "$state_dir"; do
+  for d in "$cache_dir" "$reference_dir" "$state_dir"; do
     mkdir -p "$d"
     if [ "$(stat -c %u "$d")" != "$GIT_UID" ]; then
       chmod 0700 "$d"

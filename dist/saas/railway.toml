@@ -3,7 +3,7 @@
 #
 # Topology: `gateway` (this file) + `web` (image from web/Dockerfile, deployed by OpenTofu,
 # infra/modules/railway) + Railway-managed Postgres.
-# A Railway volume must be mounted at /cache/josh; `gateway` stays at ONE instance
+# A Railway volume must be mounted at /cache; `gateway` stays at ONE instance
 # (a Railway volume cannot be shared across instances).
 # SaaS continuous deployment workflows are tracked under issue #13.
 

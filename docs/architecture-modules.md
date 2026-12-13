@@ -32,6 +32,7 @@ Target after `add-local-reference-repository`:
 | `server/modules/tenant-single` | A single repository: `GITACL_REPO` (fallback `GITHUB_REPO`), `GITACL_BRANCH` |
 | `server/modules/identity-dev`, `identity-oidc` | Two-field identity: `person` (name in the permissions) and `external_subject` (stable identifier, `sub` in OIDC); `OIDC_USER_CLAIM` |
 | `server/modules/upstream-github`, `upstream-local-git` | Upstream access, chosen by `UPSTREAM_BACKEND` (`github` by default, `local-git` for the test suites) |
+| `server/modules/reference-repository` | Private per-tenant bare repository, strict startup synchronization, shared bounded head checks, and local metadata reads |
 | `server/modules/policy-josh` | `JoshPolicy`: head through the josh GraphQL API, rules through the permissions view |
 
 Cargo features of the binary (all enabled by default): `tenant-single`, `policy-josh`, `identity-dev`, `identity-oidc`, `upstream-github`, `upstream-local-git`. A build without an identity module or without an upstream module fails at compile time; an absent module chosen by variable stops the startup ("module absent from this image").

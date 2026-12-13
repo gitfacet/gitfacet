@@ -28,7 +28,7 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         LimitsConfig {
             max_concurrent_pushes: 2,
-            max_connections: 256,
+            max_connections: 150,
             git_timeout_secs: gitacl_core::gitcmd::DEFAULT_GIT_TIMEOUT_SECS,
             upstream_timeout_secs: 60,
             pushes_per_minute: 6,

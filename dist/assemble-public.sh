@@ -37,6 +37,7 @@ modules/tenant-single
 modules/upstream-github
 modules/upstream-local-git
 modules/policy-josh
+modules/reference-repository
 modules/josh-pool
 "
 # Files outside cli/ required by `cargo test` in the CLI (mock identity provider, fake
