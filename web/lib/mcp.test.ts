@@ -180,14 +180,14 @@ test("LRU cache, source failures, and byte limits", async () => {
 });
 
 test("search regex guard rejects ReDoS patterns and whoami isolates failing repos", async () => {
-  for (const bad of ["(a+)+$", "([a-z]+)*b", "(a|a)+$", "((a+))+", "(\\w+)\\1", "(?=a)", "a{101}", "a".repeat(201)]) {
+  for (const bad of ["(a+)+$", "([a-z]+)*b", "(a|a)+$", "((a+))+", "(\\w+)\\1", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b", "a".repeat(201)]) {
     assert.equal(isSafeRegex(bad), false, bad);
   }
   for (const good of ["foo|bar", "^##\\s+", "secret", "(foo|bar)"]) {
     assert.equal(isSafeRegex(good), true, good);
   }
   const { caller } = harness();
-  for (const bad of ["(a+)+$", "([a-z]+)*b", "(?=a)", "a{101}"]) {
+  for (const bad of ["(a+)+$", "([a-z]+)*b", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b"]) {
     const res = await caller("search", { query: bad, regex: true }, workspace, identity);
     assert.equal(res.isError, true, bad);
   }

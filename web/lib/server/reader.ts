@@ -9,7 +9,7 @@ import { currentIdentity } from "./clerk";
 import { githubApiUrl } from "./env";
 import { tokens } from "./github-token";
 import { findOrgRepo } from "./repo-access";
-import { workspaceAccess, workspaceMembership } from "./workspace";
+import { workspaceAccess } from "./workspace";
 
 export type ReaderContext =
   | { kind: "none" }
@@ -56,16 +56,12 @@ export const readerContext = cache(async (slug: string, owner: string, repo: str
 /** Session-free reader core. The browser-session wrapper above delegates here. */
 export async function readerContextCore(
   identity: { sub: string; emails: string[] },
-  slug: string,
+  _slug: string,
   repoFullName: string,
-  verified?: { workspace: { slug: string; name: string }; record: RepoRecord },
+  verified: { workspace: { slug: string; name: string }; record: RepoRecord },
 ): Promise<ReaderContext> {
   if (!isValidRepo(repoFullName)) return { kind: "none" };
-  const membership = verified ? null : await workspaceMembership(identity.sub, slug);
-  const workspace = verified?.workspace ?? (membership ? { slug: membership.slug, name: membership.name } : null);
-  if (!workspace) return { kind: "none" };
-  const record = verified?.record ?? (membership ? await findOrgRepo(membership.clerkOrgId, repoFullName) : null);
-  if (!record) return { kind: "none" };
+  const { workspace, record } = verified;
   if (!record.enabled) return { kind: "disabled", workspace, record };
   try {
     const token = await tokens().readToken(record);

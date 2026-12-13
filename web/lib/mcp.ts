@@ -27,13 +27,13 @@ export type McpDeps = {
   log?: (line: LogLine) => void;
 };
 
-const MAX_SEARCH_LINES_CHAR = 4000;
+const MAX_SEARCH_LINES_CHAR = 1000;
 const SEARCH_BUDGET_MS = 1000;
 
 export function isSafeRegex(pattern: string): boolean {
   if (!pattern || pattern.length > 200) return false;
   const stack: { hasQuantifier: boolean; hasAlternation: boolean }[] = [];
-  let topHasQuantifier = false;
+  let quantifiers = 0;
   let inClass = false;
   let classStart = -1;
   for (let i = 0; i < pattern.length; i++) {
@@ -82,17 +82,18 @@ export function isSafeRegex(pattern: string): boolean {
       continue;
     }
     if (ch === "*" || ch === "+" || ch === "?" || ch === "{") {
+      let isRepeating = ch === "*" || ch === "+";
       if (ch === "{") {
         const m = /^\{\s*(\d+)(?:,\s*(\d*))?\s*\}/.exec(pattern.slice(i));
         if (m) {
           if (Number(m[1]) > 100 || (m[2] !== undefined && m[2] !== "" && Number(m[2]) > 100)) return false;
+          isRepeating = true;
         }
       }
-      if (stack.length > 0) stack[stack.length - 1].hasQuantifier = true;
-      else topHasQuantifier = true;
+      if (isRepeating && ++quantifiers > 2) return false;
+      if (stack.length > 0 && (isRepeating || ch === "?")) stack[stack.length - 1].hasQuantifier = true;
     }
   }
-  void topHasQuantifier;
   return !inClass && stack.length === 0;
 }
 
@@ -300,7 +301,7 @@ export function createToolCaller(deps: McpDeps) {
               if (bytes > MAX_SEARCH_BYTES) { truncated = true; break; }
               if (looksBinary(text)) continue;
               for (const [i, line] of text.replace(/\r\n?/g, "\n").split("\n").entries()) {
-                if (i > 0 && i % 200 === 0 && Date.now() > deadline) { truncated = true; break; }
+                if (i > 0 && i % 50 === 0 && Date.now() > deadline) { truncated = true; break; }
                 matcher.lastIndex = 0;
                 if (matcher.test(line.slice(0, MAX_SEARCH_LINES_CHAR))) { matches.push({ path: entry.path, line: i + 1, snippet: line.slice(0, 200) }); if (matches.length >= 50) { truncated = true; break; } }
               }
