@@ -231,6 +231,24 @@ fn switch_and_credential_profile_selection_are_scoped() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Repeated logout --profile is idempotent and preserves remaining profiles/helper.
+    let repeat_out = run(
+        &[
+            "auth",
+            "logout",
+            "--url",
+            "https://git.test",
+            "--profile",
+            "work",
+        ],
+        &d,
+        &git,
+    );
+    assert!(
+        repeat_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeat_out.stderr)
+    );
     let who = run(
         &["auth", "whoami", "--url", "https://git.test", "--json"],
         &d,

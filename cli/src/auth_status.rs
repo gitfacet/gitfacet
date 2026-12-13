@@ -363,10 +363,9 @@ pub fn logout(args: LogoutArgs) -> Result<()> {
         };
         if let Some(e) = st.hosts.get_mut(&o) {
             if let Some(p) = args.profile.as_deref() {
-                if e.profiles.remove(p).is_none() {
-                    bail!("profile {p} was not found for {o}")
+                if e.profiles.remove(p).is_some() {
+                    dirty = true;
                 }
-                dirty = true;
             } else if let Some(target) = e
                 .active
                 .clone()

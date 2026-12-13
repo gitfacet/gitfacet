@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -104,12 +105,16 @@ pub fn default_profile_name(email: Option<&str>) -> String {
         .unwrap_or_default()
         .chars()
         .filter(|c| !c.is_whitespace() && !c.is_control())
-        .take(64)
         .collect();
     if sanitized.is_empty() {
         "default".to_string()
-    } else {
+    } else if sanitized.chars().count() <= 64 {
         sanitized
+    } else {
+        let prefix: String = sanitized.chars().take(55).collect();
+        let digest = Sha256::digest(sanitized.as_bytes());
+        let suffix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        format!("{prefix}-{suffix}")
     }
 }
 
@@ -503,10 +508,15 @@ pub(crate) mod tests {
 
     #[test]
     fn default_profile_name_bounds_long_emails() {
-        let long_email = format!("{}@example.test", "a".repeat(67));
-        let name = default_profile_name(Some(&long_email));
-        assert_eq!(name.chars().count(), 64);
-        assert!(valid_profile_name(&name));
+        let long_a = format!("{}1@example.test", "a".repeat(66));
+        let long_b = format!("{}2@example.test", "a".repeat(66));
+        let name_a = default_profile_name(Some(&long_a));
+        let name_b = default_profile_name(Some(&long_b));
+        assert_eq!(name_a.chars().count(), 64);
+        assert_eq!(name_b.chars().count(), 64);
+        assert!(valid_profile_name(&name_a));
+        assert!(valid_profile_name(&name_b));
+        assert_ne!(name_a, name_b);
         assert_eq!(default_profile_name(Some("  \t\n ")), "default");
         assert_eq!(default_profile_name(None), "default");
         assert_eq!(
