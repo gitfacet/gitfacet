@@ -16,6 +16,7 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 | [`cli`](cli/spec.md) | `gfct auth login` and `git` credential helper | In place (`auth login`, device flow, `whoami`, `logout`, credential helper) |
 | [`image-deployable`](image-deployable/spec.md) | Docker image, configuration, log, Railway deployment | Test suite image in place; private `dist/` image and Railway in progress |
 | [`banc-e2e`](banc-e2e/spec.md) | Hermetic end-to-end suite and its 72 scenarios | Suite in place (read); catalog to wire up |
+| [`onboarding-memory-bootstrap`](onboarding-memory-bootstrap/spec.md) | Least-privilege empty-memory creation and existing-repository access bootstrap | In place in `web/` |
 
 ## Decisions reflected everywhere
 

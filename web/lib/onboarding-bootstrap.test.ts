@@ -1,0 +1,575 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { parseDocument } from "yaml";
+import { GitHubWriteError, seedEmptyRepoFiles, tryHeadSha } from "./github.ts";
+import { IDENTITIES_PATH } from "./identities.ts";
+import { BootstrapError, buildBootstrapAgentPrompt, buildBootstrapInspection, buildCreateRepoUrl, deriveDirectoryUsername, executeRepoBootstrap, existingAclProblems, handleBootstrapGet, handleBootstrapPost, inspectRepoBootstrap, planBootstrapFiles, validateDirectoryUsername, validateNewRepoName, type BootstrapExecutionInspection, type BootstrapRouteDeps, type ExecuteRepoBootstrapDeps, type ExistingRepoAcl } from "./onboarding-bootstrap.ts";
+
+test("derives safe, unique directory names", () => {
+  const name = deriveDirectoryUsername("Alice+Team@example.com", ["alice-team"]);
+  assert.equal(name, "alice-team-2");
+  assert.match(name, /^[a-z0-9][a-z0-9._-]*$/);
+  assert.equal(validateDirectoryUsername("agent-ci"), "The agent- prefix is reserved.");
+});
+
+test("validates repository names and builds least-privilege GitHub URLs", () => {
+  assert.deepEqual(validateNewRepoName("memory"), { ok: true, name: "memory" });
+  assert.equal(validateNewRepoName("bad.git").ok, false);
+  assert.equal(buildCreateRepoUrl({ webUrl: "https://github.com/", accountLogin: "Acme", accountType: "Organization", repoName: "memory" }), "https://github.com/organizations/Acme/repositories/new?name=memory&visibility=private");
+  assert.equal(buildCreateRepoUrl({ webUrl: "https://github.com", accountLogin: "alice", accountType: "User", repoName: "memory", templateRepo: "acme/template" }), "https://github.com/acme/template/generate");
+  assert.equal(buildCreateRepoUrl({ webUrl: "https://github.com", accountLogin: "alice", accountType: "User", repoName: "memory", visibility: "public" }), "https://github.com/new?name=memory&visibility=public");
+});
+
+test("inspects and plans empty and uninitialized repositories with canonical .org/identities.yaml", () => {
+  const emptyStatus = inspectRepoBootstrap({ hasRootPermissions: false, identity: { sub: "user_1", email: "a@example.com" }, isEmptyRepo: true });
+  assert.equal(emptyStatus.status, "empty_repo");
+  assert.equal(emptyStatus.directoryPath, null);
+  const emptyFiles = planBootstrapFiles({ status: emptyStatus.status, identity: { sub: "user_1", email: "a@example.com" }, issuerUrl: "https://clerk.example/", username: "alice", isEmptyRepo: true });
+  assert.deepEqual(emptyFiles.map((f) => f.path), [".org/identities.yaml", ".permissions", "README.md"]);
+  const doc = parseDocument(emptyFiles[0].text).toJS() as { version: number; identities: Record<string, { admin?: boolean; iss?: string; sub?: string; email?: string }> };
+  assert.equal(doc.version, 3);
+  assert.deepEqual(doc.identities.alice, { admin: true, iss: "https://clerk.example", sub: "user_1", email: "a@example.com" });
+
+  const needsBootstrap = inspectRepoBootstrap({ hasRootPermissions: true, identity: { sub: "user_1" }, isEmptyRepo: false });
+  assert.equal(needsBootstrap.status, "needs_bootstrap");
+  const bootstrapFiles = planBootstrapFiles({ status: needsBootstrap.status, hasPermissions: true, identity: { sub: "user_1" }, issuerUrl: "https://clerk.example/", username: "alice" });
+  assert.deepEqual(bootstrapFiles.map((f) => f.path), [".org/identities.yaml"]);
+});
+
+test("recognizes canonical .org/identities.yaml (with service accounts) and legacy .org/users.yaml, rejecting both simultaneously", () => {
+  const canonical = [
+    "version: 3",
+    "identities:",
+    "  alice:",
+    "    admin: true",
+    "    iss: https://clerk.example/",
+    "    sub: user_1",
+    "  agent-ci:",
+    "    type: service",
+    "    sub: mch_123",
+    "    owner: alice",
+    "",
+  ].join("\n");
+  const readyCanonical = inspectRepoBootstrap({ identitiesText: canonical, hasRootPermissions: null, identity: { sub: "user_1" }, issuerUrl: "https://clerk.example", isEmptyRepo: false });
+  assert.deepEqual(readyCanonical, { status: "ready", memberName: "alice", isAdmin: true, hasRootPermissions: null, directoryPath: IDENTITIES_PATH });
+
+  const legacy = "version: 2\nusers:\n  bob:\n    email: bob@example.com\n";
+  const readyLegacy = inspectRepoBootstrap({ usersText: legacy, hasRootPermissions: null, identity: { sub: "user_2", emails: ["BOB@example.com"] }, issuerUrl: "https://clerk.example", isEmptyRepo: false });
+  assert.deepEqual(readyLegacy, { status: "ready", memberName: "bob", isAdmin: false, hasRootPermissions: null, directoryPath: ".org/users.yaml" });
+
+  const bothPresent = inspectRepoBootstrap({ identitiesText: canonical, usersText: legacy, hasRootPermissions: null, identity: { sub: "user_1" }, isEmptyRepo: false });
+  assert.equal(bothPresent.status, "invalid_directory");
+  assert.equal(bothPresent.directoryPath, null);
+  assert.equal(bothPresent.hasRootPermissions, null);
+});
+
+test("matches issuer strictly when present and allows omitted or trailing-slash issuer", () => {
+  const withIssuer = "version: 3\nidentities:\n  alice:\n    admin: true\n    iss: https://iss-a.example/\n    sub: user_1\n";
+  assert.equal(inspectRepoBootstrap({ identitiesText: withIssuer, hasRootPermissions: null, identity: { sub: "user_1" }, issuerUrl: "https://iss-a.example", isEmptyRepo: false }).status, "ready");
+  assert.equal(inspectRepoBootstrap({ identitiesText: withIssuer, hasRootPermissions: null, identity: { sub: "user_1" }, issuerUrl: "https://iss-b.example", isEmptyRepo: false }).status, "needs_member");
+
+  const pendingWithIssuer = "version: 3\nidentities:\n  alice:\n    iss: https://iss-a.example\n    email: alice@example.com\n";
+  assert.equal(inspectRepoBootstrap({ identitiesText: pendingWithIssuer, hasRootPermissions: null, identity: { sub: "user_1", emails: ["alice@example.com"] }, issuerUrl: "https://iss-b.example", isEmptyRepo: false }).status, "needs_member");
+  assert.equal(inspectRepoBootstrap({ identitiesText: pendingWithIssuer, hasRootPermissions: null, identity: { sub: "user_1", emails: ["alice@example.com"] }, issuerUrl: "https://iss-a.example/", isEmptyRepo: false }).status, "ready");
+});
+
+test("matches server/crates/acl validation rules and rejects malformed or conflicting entries", () => {
+  const invalidCases = [
+    "version: 2\nidentities: {}\n",
+    "version: \"3\"\nidentities: {}\n",
+    "version: 3\nidentities: {}\nextra: true\n",
+    "version: 3\nidentities:\n  alice:\n    admin: true\n    sub: u1\n    unknown: 1\n",
+    "version: 3\nidentities:\n  alice:\n    email: a@example.com\n  bob:\n    email: A@EXAMPLE.COM\n",
+    "version: 3\nidentities:\n  alice:\n    iss: https://iss.example/\n    sub: u1\n  bob:\n    iss: https://iss.example\n    sub: u1\n",
+    "version: 3\nidentities:\n  Alice:\n    sub: u1\n",
+    "version: 3\nidentities:\n  agent-bob:\n    sub: u1\n",
+    "version: 3\nidentities:\n  bot:\n    type: service\n    sub: mch_1\n",
+    "version: 3\nidentities:\n  agent-ci:\n    type: service\n",
+    "version: 3\nidentities:\n  agent-ci:\n    type: service\n    sub: mch_1\n    email: ci@example.com\n",
+    "version: 3\nidentities:\n  agent-ci:\n    type: service\n    sub: mch_1\n    admin: true\n",
+    "version: 3\nidentities:\n  agent-ci:\n    type: service\n    sub: mch_1\n    owner: missing\n",
+    "version: 3\nidentities:\n  agent-one:\n    type: service\n    sub: mch_1\n  agent-two:\n    type: service\n    sub: mch_2\n    owner: agent-one\n",
+    "version: 3\nidentities:\n  alice:\n    sub: u1\n    owner: alice\n",
+    "version: 3\nidentities:\n  alice:\n    admin: false\n",
+    "version: 3\nidentities:\n  alice:\n    email: not-an-email\n",
+    "version: 3\nidentities:\n  alice:\n    sub: \"line1\\nline2\"\n",
+    `version: 3\nidentities:\n  alice:\n    sub: "${"x".repeat(256)}"\n`,
+  ];
+  for (const text of invalidCases) {
+    const res = inspectRepoBootstrap({ identitiesText: text, hasRootPermissions: null, identity: { sub: "u1" }, isEmptyRepo: false });
+    assert.equal(res.status, "invalid_directory", `Expected invalid_directory for:\n${text}`);
+  }
+
+  // Same sub across different issuers is valid (matches check_entries).
+  const crossIssuer = "version: 3\nidentities:\n  alice:\n    iss: https://iss-a.example\n    sub: u1\n  bob:\n    iss: https://iss-b.example\n    sub: u1\n";
+  assert.equal(inspectRepoBootstrap({ identitiesText: crossIssuer, hasRootPermissions: null, identity: { sub: "u1" }, issuerUrl: "https://iss-a.example", isEmptyRepo: false }).status, "ready");
+});
+
+test("safe YAML scalars work while control characters in sub are rejected", () => {
+  const files = planBootstrapFiles({
+    status: "empty_repo",
+    identity: { sub: "user: #1 'quoted'", email: "alice+tag@example.com" },
+    issuerUrl: "https://issuer.example/",
+    username: "alice",
+  });
+  assert.equal(
+    inspectRepoBootstrap({
+      identitiesText: files[0].text,
+      hasRootPermissions: null,
+      identity: { sub: "user: #1 'quoted'", email: "alice+tag@example.com" },
+      issuerUrl: "https://issuer.example",
+      isEmptyRepo: false,
+    }).status,
+    "ready",
+  );
+  assert.throws(
+    () => planBootstrapFiles({ status: "empty_repo", identity: { sub: "u: evil\nadmin: true", email: "a@example.com" }, issuerUrl: "https://issuer.example/", username: "alice" }),
+    /Generated directory failed validation/,
+  );
+  assert.throws(
+    () => planBootstrapFiles({ status: "empty_repo", identity: { sub: "u" }, issuerUrl: "", username: "safe" }),
+    (e: unknown) => e instanceof BootstrapError && e.code === "issuer_missing",
+  );
+});
+
+test("enforces directory isolation: needs_member fails closed with 403 and discloses nothing", async () => {
+  const existingDirectory = [
+    "version: 3",
+    "identities:",
+    "  alice:",
+    "    admin: true",
+    "    iss: https://issuer.example",
+    "    sub: user_existing_alice",
+    "    email: secret-alice@example.com",
+    "",
+  ].join("\n");
+
+  // Same email local part as existing directory member must still yield "alice" (no name-existence oracle).
+  const inspection = buildBootstrapInspection({
+    owner: "acme",
+    name: "brain",
+    branch: "main",
+    gatewayCloneUrl: "https://git.example/acme/gh/acme/brain.git",
+    sha: "a".repeat(40),
+    identitiesText: existingDirectory,
+    hasRootPermissions: null,
+    identity: { sub: "user_intruder", emails: ["alice@other.example"] },
+    issuerUrl: "https://issuer.example/",
+  });
+  assert.equal(inspection.status, "needs_member");
+  assert.equal(inspection.username, "alice");
+  assert.equal(inspection.canDirectCommit, false);
+  assert.deepEqual(inspection.proposedFiles, []);
+  assert.equal(inspection.hasRootPermissions, null);
+  assert.equal(inspection.directoryPath, null);
+  assert.ok(!inspection.agentPrompt.includes("user_existing_alice"));
+  assert.ok(!inspection.agentPrompt.includes("secret-alice@example.com"));
+  assert.ok(!inspection.agentPrompt.includes("admin: true"));
+  assert.match(inspection.agentPrompt, /Ask a repository super-admin to add your entry/);
+
+  assert.throws(
+    () => planBootstrapFiles({ status: "needs_member", identity: { sub: "user_intruder", emails: ["alice@other.example"] }, issuerUrl: "https://issuer.example/", username: "alice" }),
+    (e: unknown) => e instanceof BootstrapError && e.code === "forbidden",
+  );
+
+  let writeCalled = false;
+  const outcome = await executeRepoBootstrap(
+    deps({
+      inspect: async () => inspection,
+      createMultiFileCommit: async () => {
+        writeCalled = true;
+        return { sha: "c".repeat(40) };
+      },
+      seedEmptyRepoFiles: async () => {
+        writeCalled = true;
+        return { sha: "s".repeat(40) };
+      },
+      compareAndSwapBranch: async () => {
+        writeCalled = true;
+      },
+    }),
+    { identity: { sub: "user_intruder", emails: ["alice@other.example"] }, issuerUrl: "https://issuer.example/" },
+  );
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) {
+    assert.equal(outcome.status, 403);
+    assert.equal(outcome.error, "forbidden");
+  }
+  assert.equal(writeCalled, false);
+});
+
+test("validates existing .permissions and .org/groups files before direct bootstrap", async () => {
+  const validAcl: ExistingRepoAcl = {
+    permFiles: [
+      { path: ".permissions", text: "version: 2\ngrants:\n  \"@all\": read\n  \"@eng\": write\nfiles:\n  README.md:\n    grants:\n      \"@all\": read\n" },
+      { path: "notes/.permissions", text: "version: 2\ninherit: false\ngrants:\n" },
+    ],
+    groupFiles: [
+      { path: ".org/groups/eng.yaml", text: "version: 2\nowners:\nmembers: []\n" },
+      { path: ".org/groups/all.yaml", text: "version: 2\nmembers:\n  - bob\n" },
+    ],
+  };
+  assert.deepEqual(existingAclProblems(validAcl), []);
+  const ok = buildBootstrapInspection({
+    owner: "acme",
+    name: "brain",
+    branch: "main",
+    gatewayCloneUrl: "https://git.example/acme/gh/acme/brain.git",
+    sha: "a".repeat(40),
+    hasRootPermissions: true,
+    existingAcl: validAcl,
+    identity: { sub: "user_1", emails: ["alice@example.com"] },
+    issuerUrl: "https://issuer.example",
+  });
+  assert.equal(ok.status, "needs_bootstrap");
+  assert.equal(ok.canDirectCommit, true);
+  assert.deepEqual(ok.proposedFiles.map((f) => f.path), [".org/identities.yaml"]);
+
+  const conflictingCases: { label: string; acl: ExistingRepoAcl; username?: string }[] = [
+    { label: "other principal in root .permissions", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  bob: write\n" }], groupFiles: [] } },
+    { label: "named principal hijacked via caller username", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  bob: write\n" }], groupFiles: [] }, username: "bob" },
+    { label: "named principal matching derived email username", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  alice: write\n" }], groupFiles: [] } },
+    { label: "other principal in nested .permissions", acl: { permFiles: [{ path: "docs/.permissions", text: "version: 2\ngrants:\n  bob: read\n" }], groupFiles: [] } },
+    { label: "unknown group reference", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  \"@missing\": read\n" }], groupFiles: [] } },
+    { label: "invalid role", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants:\n  \"@all\": owner\n" }], groupFiles: [] } },
+    { label: "unknown root key", acl: { permFiles: [{ path: ".permissions", text: "version: 2\nextra: true\ngrants:\n  \"@all\": read\n" }], groupFiles: [] } },
+    { label: "files on v1", acl: { permFiles: [{ path: ".permissions", text: "version: 1\nfiles:\n  a.md:\n    grants:\n      \"@all\": read\n" }], groupFiles: [] } },
+    { label: "bad files key", acl: { permFiles: [{ path: ".permissions", text: "version: 2\nfiles:\n  \"sub/a.md\":\n    grants:\n      \"@all\": read\n" }], groupFiles: [] } },
+    { label: "malformed permissions YAML", acl: { permFiles: [{ path: ".permissions", text: "version: 2\ngrants: [unclosed" }], groupFiles: [] } },
+    { label: "named member in group (even matching username)", acl: { permFiles: [], groupFiles: [{ path: ".org/groups/eng.yaml", text: "version: 2\nmembers:\n  - alice\n" }] }, username: "alice" },
+    { label: "malformed group YAML", acl: { permFiles: [], groupFiles: [{ path: ".org/groups/eng.yaml", text: "version: 2\nmembers: [unclosed" }] } },
+    { label: "group missing version", acl: { permFiles: [], groupFiles: [{ path: ".org/groups/eng.yaml", text: "members: []\n" }] } },
+  ];
+
+  for (const { label, acl, username } of conflictingCases) {
+    assert.ok(existingAclProblems(acl).length > 0, `Expected ACL conflict for: ${label}`);
+    const inspected = buildBootstrapInspection({
+      owner: "acme",
+      name: "brain",
+      branch: "main",
+      gatewayCloneUrl: "https://git.example/acme/gh/acme/brain.git",
+      sha: "a".repeat(40),
+      hasRootPermissions: acl.permFiles.some((f) => f.path === ".permissions"),
+      existingAcl: acl,
+      identity: { sub: "user_1", emails: ["alice@example.com"] },
+      issuerUrl: "https://issuer.example",
+      ...(username ? { username } : {}),
+    });
+    assert.equal(inspected.status, "invalid_directory", `Expected invalid_directory for: ${label}`);
+    assert.equal(inspected.canDirectCommit, false);
+    assert.deepEqual(inspected.proposedFiles, []);
+    assert.throws(() => planBootstrapFiles({ status: "needs_bootstrap", hasPermissions: true, existingAcl: acl, identity: { sub: "user_1" }, issuerUrl: "https://issuer.example", username: username ?? "alice" }));
+    const outcome = await executeRepoBootstrap(deps({ inspect: async () => inspected }), { identity: { sub: "user_1" }, issuerUrl: "https://issuer.example", username: username ?? "alice" });
+    assert.equal(outcome.ok, false);
+    if (!outcome.ok) {
+      assert.equal(outcome.status, 422);
+      assert.equal(outcome.error, "invalid_directory");
+    }
+  }
+});
+
+test("invalid_directory agent prompt targets .org/identities.yaml version 3 without leaking broken YAML", () => {
+  const prompt = buildBootstrapAgentPrompt({
+    mode: "invalid_directory",
+    owner: "acme",
+    name: "brain",
+    branch: "main",
+    gatewayCloneUrl: "https://git.example/acme/gh/acme/brain.git",
+    identity: { sub: "u" },
+    issuerUrl: "https://issuer.example/",
+    username: "alice",
+    identitiesYaml: "BROKEN_RAW_YAML",
+    permissionsYaml: null,
+  });
+  assert.match(prompt, /https:\/\/git\.example\/acme\/gh\/acme\/brain\.git/);
+  assert.match(prompt, /Repair or create \.org\/identities\.yaml as version: 3/);
+  assert.match(prompt, /principals referenced by existing \.permissions or \.org\/groups/);
+  assert.match(prompt, /version: 3/);
+  assert.ok(!prompt.includes("admin: true"));
+  assert.ok(!prompt.includes("BROKEN_RAW_YAML"));
+  assert.match(prompt, /Preserve every existing identity and admin entry/);
+});
+
+function executionInspection(overrides: Partial<BootstrapExecutionInspection> = {}): BootstrapExecutionInspection {
+  return {
+    status: "needs_bootstrap",
+    memberName: null,
+    isAdmin: true,
+    hasRootPermissions: false,
+    directoryPath: null,
+    sha: "a".repeat(40),
+    username: "alice",
+    canDirectCommit: true,
+    proposedFiles: [{ path: ".org/identities.yaml", text: "version: 3\nidentities: {}\n" }],
+    commitMessage: "bootstrap",
+    agentPrompt: "prompt",
+    ...overrides,
+  };
+}
+
+function deps(overrides: Partial<ExecuteRepoBootstrapDeps> = {}): ExecuteRepoBootstrapDeps {
+  return { inspect: async () => executionInspection(), tryHeadSha: async () => "a".repeat(40), createMultiFileCommit: async () => ({ sha: "c".repeat(40) }), seedEmptyRepoFiles: async () => ({ sha: "s".repeat(40) }), compareAndSwapBranch: async () => {}, statusOf: () => null, ...overrides };
+}
+
+test("executeRepoBootstrap handles statuses, empty repos, concurrent directory race, protection, and write refusal", async () => {
+  assert.equal((await executeRepoBootstrap(deps({ inspect: async () => executionInspection({ status: "ready", canDirectCommit: false, proposedFiles: [] }) }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" })).error, "already_configured");
+  assert.equal((await executeRepoBootstrap(deps({ inspect: async () => { throw new BootstrapError("forbidden", "denied"); } }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" })).status, 403);
+  assert.equal((await executeRepoBootstrap(deps({ inspect: async () => executionInspection({ status: "invalid_directory", canDirectCommit: false, proposedFiles: [] }) }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" })).status, 422);
+
+  let seeded = false;
+  const empty = await executeRepoBootstrap(deps({ inspect: async () => executionInspection({ status: "empty_repo", sha: null }), seedEmptyRepoFiles: async () => { seeded = true; return { sha: "s" }; } }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  assert.equal(empty.ok, true);
+  assert.equal(seeded, true);
+
+  let attempt = 0;
+  const raced = await executeRepoBootstrap(deps({ inspect: async () => executionInspection({ sha: "a".repeat(40) }), compareAndSwapBranch: async () => { attempt++; if (attempt === 1) throw Object.assign(new Error("ref moved"), { status: 422 }); }, tryHeadSha: async () => attempt === 1 ? "b".repeat(40) : "a".repeat(40), statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  assert.equal(raced.ok, true);
+
+  // If a concurrent commit adds another user's directory during CAS, retry sees needs_member and refuses with 403.
+  let raceAttempt = 0;
+  const concurrentDir = await executeRepoBootstrap(
+    deps({
+      inspect: async () => {
+        raceAttempt++;
+        if (raceAttempt === 1) return executionInspection({ sha: "a".repeat(40) });
+        return executionInspection({ status: "needs_member", sha: "b".repeat(40), canDirectCommit: false, proposedFiles: [] });
+      },
+      compareAndSwapBranch: async () => {
+        throw Object.assign(new Error("ref moved"), { status: 422 });
+      },
+      tryHeadSha: async () => "b".repeat(40),
+      statusOf: (e) => (e as { status: number }).status,
+    }),
+    { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" },
+  );
+  assert.deepEqual(concurrentDir.ok, false);
+  if (!concurrentDir.ok) {
+    assert.equal(concurrentDir.status, 403);
+    assert.equal(concurrentDir.error, "forbidden");
+  }
+
+  const protectedResult = await executeRepoBootstrap(deps({ compareAndSwapBranch: async () => { throw Object.assign(new Error("Repository rule violations found"), { status: 422 }); }, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  assert.deepEqual(protectedResult, { ok: false, status: 409, error: "protected", message: "main is protected on GitHub (branch protection or a ruleset), so GitFacet can't commit to it directly. Allow the GitFacet app to bypass the rule, or change the file through a pull request." });
+
+  const conflictResult = await executeRepoBootstrap(deps({ seedEmptyRepoFiles: async () => { throw Object.assign(new Error("sha does not match"), { status: 422 }); }, inspect: async () => executionInspection({ status: "empty_repo", sha: null }), tryHeadSha: async () => null, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  assert.equal(conflictResult.ok, false);
+  if (!conflictResult.ok) {
+    assert.equal(conflictResult.status, 409);
+    assert.equal(conflictResult.error, "conflict");
+  }
+
+  const missingBranchResult = await executeRepoBootstrap(deps({ seedEmptyRepoFiles: async () => { throw Object.assign(new Error("Reference does not exist"), { status: 422 }); }, inspect: async () => executionInspection({ status: "empty_repo", sha: null }), tryHeadSha: async () => null, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  assert.equal(missingBranchResult.ok, false);
+  if (!missingBranchResult.ok) {
+    assert.equal(missingBranchResult.status, 503);
+    assert.equal(missingBranchResult.error, "unavailable");
+  }
+
+  const refused = await executeRepoBootstrap(deps({ createMultiFileCommit: async () => { throw Object.assign(new Error("forbidden"), { status: 403 }); }, statusOf: (e) => (e as { status: number }).status }), { identity: { sub: "u" }, issuerUrl: "https://issuer", username: "alice" });
+  assert.equal(refused.error, "no_write");
+});
+
+test("tryHeadSha returns null only on 409 empty repository and throws 404 on missing branches", async () => {
+  let mode: "ok" | "empty" | "not_found" | "no_commit" = "ok";
+  const sha = "a".repeat(40);
+  const server = createServer((_req, res) => {
+    if (mode === "ok") {
+      res.writeHead(200, { "Content-Type": "text/plain" }).end(`${sha}\n`);
+    } else if (mode === "empty") {
+      res.writeHead(409, { "Content-Type": "application/json" }).end(JSON.stringify({ message: "Git Repository is empty." }));
+    } else if (mode === "not_found") {
+      res.writeHead(404, { "Content-Type": "application/json" }).end(JSON.stringify({ message: "Not Found" }));
+    } else {
+      res.writeHead(422, { "Content-Type": "application/json" }).end(JSON.stringify({ message: "No commit found for SHA: missing-branch" }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const src = { apiUrl: `http://127.0.0.1:${port}`, owner: "acme", name: "brain", branch: "main", token: "tok" };
+  try {
+    assert.equal(await tryHeadSha(src), sha);
+    mode = "empty";
+    assert.equal(await tryHeadSha(src), null);
+    mode = "not_found";
+    await assert.rejects(() => tryHeadSha(src), (err: unknown) => err instanceof GitHubWriteError && err.status === 404);
+    mode = "no_commit";
+    await assert.rejects(() => tryHeadSha(src), (err: unknown) => err instanceof GitHubWriteError && err.status === 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("seedEmptyRepoFiles writes directory files last so partial failure stays needs_bootstrap", async () => {
+  const written: string[] = [];
+  let failOnSecond = true;
+  const server = createServer((req, res) => {
+    const urlPath = (req.url ?? "").split("?")[0];
+    const rel = urlPath.replace(/^\/repos\/acme\/brain\/contents\//, "").split("/").map(decodeURIComponent).join("/");
+    if (failOnSecond && written.length === 1) {
+      res.writeHead(503, { "Content-Type": "application/json" }).end(JSON.stringify({ message: "Service Unavailable" }));
+      return;
+    }
+    written.push(rel);
+    res.writeHead(201, { "Content-Type": "application/json" }).end(JSON.stringify({ commit: { sha: "b".repeat(40) } }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const src = { apiUrl: `http://127.0.0.1:${port}`, owner: "acme", name: "brain", branch: "main", token: "tok" };
+  try {
+    const planned = planBootstrapFiles({
+      status: "empty_repo",
+      identity: { sub: "user_1", emails: ["alice@example.com"] },
+      issuerUrl: "https://issuer.example",
+      username: "alice",
+      isEmptyRepo: true,
+    });
+    assert.equal(planned[0].path, IDENTITIES_PATH);
+
+    await assert.rejects(() => seedEmptyRepoFiles(src, planned, "init"), (err: unknown) => err instanceof GitHubWriteError && err.status === 503);
+    assert.equal(written.includes(IDENTITIES_PATH), false);
+    const recheck = inspectRepoBootstrap({
+      identitiesText: null,
+      usersText: null,
+      hasRootPermissions: written.includes(".permissions"),
+      identity: { sub: "user_1", emails: ["alice@example.com"] },
+      issuerUrl: "https://issuer.example",
+      isEmptyRepo: false,
+    });
+    assert.equal(recheck.status, "needs_bootstrap");
+
+    written.length = 0;
+    failOnSecond = false;
+    await seedEmptyRepoFiles(src, planned, "init");
+    assert.deepEqual(written, [".permissions", "README.md", IDENTITIES_PATH]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+function routeDeps(overrides: Partial<BootstrapRouteDeps> = {}): BootstrapRouteDeps {
+  return {
+    appOrigin: () => "https://app.example",
+    currentSession: async () => ({ userId: "usr_1", orgId: "org_1" }),
+    isOrgAdmin: async () => true,
+    currentIdentity: async () => ({ sub: "sub_1", emails: ["alice@example.com"] }),
+    findOrgRepoById: async () => ({ id: "repo_1", githubRepo: "acme/brain", defaultBranch: "main", enabled: true }),
+    readToken: async () => "read-tok",
+    repoToken: async () => ({ token: "write-tok" }),
+    issuer: () => "https://issuer.example",
+    githubApiUrl: () => "https://api.github.com",
+    githubWebUrl: () => "https://github.com",
+    gatewayUrl: () => "https://git.example",
+    getWorkspaceSlug: async () => "acme",
+    tryHeadSha: async () => "a".repeat(40),
+    tryRawText: async () => null,
+    loadAclFilesAt: async () => ({ permFiles: [], groupFiles: [] }),
+    createMultiFileCommit: async () => ({ sha: "c".repeat(40) }),
+    seedEmptyRepoFiles: async () => ({ sha: "s".repeat(40) }),
+    compareAndSwapBranch: async () => {},
+    statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
+    isTokenError: (err) => (err as { name?: string })?.name === "TokenError",
+    isNoWriteTokenError: (err) => (err as { noWrite?: boolean })?.noWrite === true,
+    ...overrides,
+  };
+}
+
+test("bootstrap route enforces authorization, ownership, enabled status, origin, and directory isolation", async () => {
+  const getReq = (q = "") => new Request(`https://app.example/api/org/repos/repo_1/bootstrap${q}`);
+  const postReq = (body: unknown, origin: string | null = "https://app.example") =>
+    new Request("https://app.example/api/org/repos/repo_1/bootstrap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(origin ? { origin } : {}) },
+      body: JSON.stringify(body),
+    });
+
+  let githubCalls = 0;
+  const counted = routeDeps({
+    readToken: async () => { githubCalls++; return "read-tok"; },
+    repoToken: async () => { githubCalls++; return { token: "write-tok" }; },
+    tryHeadSha: async () => { githubCalls++; return "a".repeat(40); },
+  });
+
+  // Unauthenticated, non-admin member, foreign repo, and disabled repo all get 404 with zero GitHub/token calls.
+  for (const override of [
+    { currentSession: async () => null },
+    { isOrgAdmin: async () => false },
+    { findOrgRepoById: async () => null },
+    { findOrgRepoById: async () => ({ id: "repo_1", githubRepo: "acme/brain", defaultBranch: "main", enabled: false }) },
+  ]) {
+    const d = { ...counted, ...override };
+    const g = await handleBootstrapGet(getReq(), "repo_1", d);
+    assert.equal(g.status, 404);
+    assert.deepEqual(await g.json(), { error: "not_found" });
+    const p = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", d);
+    assert.equal(p.status, 404);
+    assert.deepEqual(await p.json(), { error: "not_found" });
+  }
+  assert.equal(githubCalls, 0);
+
+  // Origin, confirm, and username input checks on POST.
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true }, "https://evil.example"), "repo_1", routeDeps())).status, 403);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true }, null), "repo_1", routeDeps())).status, 403);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: false }), "repo_1", routeDeps())).status, 400);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true, username: "agent-ci" }), "repo_1", routeDeps())).status, 400);
+
+  // Workspace admin absent from an existing repository directory (needs_member): zero disclosure, zero ACL scan, 403 on POST.
+  let aclScanned = false;
+  let wrote = false;
+  const existingDir = "version: 3\nidentities:\n  owner:\n    admin: true\n    iss: https://issuer.example\n    sub: sub_owner\n    email: secret-owner@example.com\n";
+  const needsMemberDeps = routeDeps({
+    tryRawText: async (_src, _sha, path) => (path === IDENTITIES_PATH ? existingDir : null),
+    loadAclFilesAt: async () => { aclScanned = true; return { permFiles: [], groupFiles: [] }; },
+    createMultiFileCommit: async () => { wrote = true; return { sha: "c".repeat(40) }; },
+    seedEmptyRepoFiles: async () => { wrote = true; return { sha: "s".repeat(40) }; },
+    compareAndSwapBranch: async () => { wrote = true; },
+  });
+  const nmGet = await handleBootstrapGet(getReq(), "repo_1", needsMemberDeps);
+  assert.equal(nmGet.status, 200);
+  assert.equal(nmGet.headers.get("Cache-Control"), "no-store, private");
+  const nmBodyText = await nmGet.text();
+  assert.ok(!nmBodyText.includes("sub_owner"));
+  assert.ok(!nmBodyText.includes("secret-owner@example.com"));
+  const nmBody = JSON.parse(nmBodyText) as { status: string; canDirectCommit: boolean; proposedFiles: unknown[]; hasRootPermissions: unknown; directoryPath: unknown };
+  assert.equal(nmBody.status, "needs_member");
+  assert.equal(nmBody.canDirectCommit, false);
+  assert.deepEqual(nmBody.proposedFiles, []);
+  assert.equal(nmBody.hasRootPermissions, null);
+  assert.equal(nmBody.directoryPath, null);
+  assert.equal(aclScanned, false);
+
+  const nmPost = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", needsMemberDeps);
+  assert.equal(nmPost.status, 403);
+  assert.equal((await nmPost.json() as { error: string }).error, "forbidden");
+  assert.equal(wrote, false);
+
+  // Missing branch returns 404 on both GET and POST; token refusal returns 403 no_write on POST.
+  const missingDeps = routeDeps({ tryHeadSha: async () => { throw new GitHubWriteError(404, "Not Found"); } });
+  assert.equal((await handleBootstrapGet(getReq(), "repo_1", missingDeps)).status, 404);
+  assert.equal((await handleBootstrapPost(postReq({ confirm: true }), "repo_1", missingDeps)).status, 404);
+
+  const noWriteToken = routeDeps({ repoToken: async () => { throw Object.assign(new Error("denied"), { name: "TokenError", noWrite: true }); } });
+  const tokenRes = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", noWriteToken);
+  assert.equal(tokenRes.status, 403);
+  assert.equal((await tokenRes.json() as { error: string }).error, "no_write");
+
+  // Authorized happy path on uninitialized repository.
+  const okGet = await handleBootstrapGet(getReq(), "repo_1", routeDeps());
+  assert.equal(okGet.status, 200);
+  assert.equal(okGet.headers.get("Cache-Control"), "no-store, private");
+  const okGetBody = (await okGet.json()) as { status: string; canDirectCommit: boolean; proposedFiles: { path: string }[] };
+  assert.equal(okGetBody.status, "needs_bootstrap");
+  assert.equal(okGetBody.canDirectCommit, true);
+  assert.deepEqual(okGetBody.proposedFiles.map((f) => f.path), [IDENTITIES_PATH, ".permissions"]);
+
+  const okPost = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", routeDeps());
+  assert.equal(okPost.status, 200);
+  assert.deepEqual(await okPost.json(), {
+    ok: true,
+    commitSha: "c".repeat(40),
+    commitUrl: `https://github.com/acme/brain/commit/${"c".repeat(40)}`,
+    files: [IDENTITIES_PATH, ".permissions"],
+    memberName: "alice",
+  });
+});

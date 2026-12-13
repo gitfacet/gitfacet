@@ -3,6 +3,7 @@
 // by the caller, after verifying that the repository belongs to the active organization.
 // The model is cached in memory per (repo, commit): a commit is immutable.
 import type { Entry, RepoModel } from "./acl.ts";
+import { isDirectoryPath } from "./identities.ts";
 import { buildModel } from "./model.ts";
 
 export type RepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
@@ -14,7 +15,7 @@ const headers = (token: string, accept = "application/vnd.github+json"): Headers
   Accept: accept,
   "X-GitHub-Api-Version": "2022-11-28",
   "User-Agent": "gitfacet-web",
-  Authorization: `token ${token}`,
+  Authorization: /^Bearer\s/i.test(token) || /^token\s/i.test(token) ? token : `token ${token}`,
 });
 
 const base = (s: RepoSource) =>
@@ -26,6 +27,31 @@ export async function headSha(s: RepoSource): Promise<string> {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`Unable to read branch ${s.branch} (${res.status})`);
+  const sha = (await res.text()).trim();
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Unexpected response from GitHub");
+  return sha;
+}
+
+/** Reads a branch head, returning null only for an empty/uninitialized repository. */
+export async function tryHeadSha(s: RepoSource): Promise<string | null> {
+  let res: Response;
+  try {
+    res = await fetch(`${base(s)}/commits/${encodeURIComponent(s.branch)}`, {
+      headers: headers(s.token, "application/vnd.github.sha"),
+      cache: "no-store",
+    });
+  } catch (err) {
+    throw new GitHubWriteError(0, `GitHub unreachable: ${(err as Error).message}`);
+  }
+  if (res.status === 409) return null;
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { message?: string };
+    const message = typeof body.message === "string" ? body.message : "";
+    if (res.status === 404 || (res.status === 422 && /no commit found/i.test(message))) {
+      throw new GitHubWriteError(404, message || `Branch ${s.branch} not found`);
+    }
+    throw new GitHubWriteError(res.status, message || `Unable to read branch ${s.branch} (${res.status})`);
+  }
   const sha = (await res.text()).trim();
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("Unexpected response from GitHub");
   return sha;
@@ -52,6 +78,18 @@ export async function rawText(s: RepoSource, sha: string, path: string): Promise
   return res.text();
 }
 
+/** Raw contents at a commit, returning null only when the path does not exist. */
+export async function tryRawText(s: RepoSource, sha: string, path: string): Promise<string | null> {
+  const encoded = path.split("/").map(encodeURIComponent).join("/");
+  const res = await fetch(`${base(s)}/contents/${encoded}?ref=${sha}`, {
+    headers: headers(s.token, "application/vnd.github.raw+json"),
+    cache: "no-store",
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Unable to read ${path} (${res.status})`);
+  return res.text();
+}
+
 /** Reads a blob by its immutable SHA. GitHub returns base64 for this endpoint. */
 export async function rawBlobText(s: RepoSource, blobSha: string): Promise<string> {
   const res = await fetch(`${base(s)}/git/blobs/${encodeURIComponent(blobSha)}`, {
@@ -74,6 +112,24 @@ export async function loadRepo(s: RepoSource): Promise<{ sha: string; model: Rep
     while (models.size > MODEL_CACHE_MAX) models.delete(models.keys().next().value as string);
   }
   return { sha, model };
+}
+
+/** Reads all `.permissions` and `.org/groups/*.ya?ml` files at a specific commit `sha`. */
+export async function loadAclFilesAt(
+  s: RepoSource,
+  sha: string,
+): Promise<{ permFiles: { path: string; text: string }[]; groupFiles: { path: string; text: string }[] }> {
+  const files = (await tree(s, sha)).filter((e) => e.type === "file").map((e) => e.path);
+  const permPaths = files.filter((p) => p === ".permissions" || p.endsWith("/.permissions"));
+  const groupPaths = files.filter((p) => /^\.org\/groups\/[^/]+\.ya?ml$/.test(p));
+  const [permTexts, groupTexts] = await Promise.all([
+    Promise.all(permPaths.map((p) => rawText(s, sha, p))),
+    Promise.all(groupPaths.map((p) => rawText(s, sha, p))),
+  ]);
+  return {
+    permFiles: permPaths.map((path, i) => ({ path, text: permTexts[i] })),
+    groupFiles: groupPaths.map((path, i) => ({ path, text: groupTexts[i] })),
+  };
 }
 
 /** GitHub refused or failed a write; `status` is 0 when GitHub couldn't be reached. */
@@ -142,6 +198,47 @@ export async function createCommitFiles(
     body: { message: change.message, tree: tree.sha, parents: [parent], ...(change.author ? { author: change.author } : {}) },
   });
   return { sha: commit.sha, nodeId: commit.node_id };
+}
+
+/** Creates one atomic Git Data API commit containing all supplied files. */
+export async function createMultiFileCommit(
+  s: RepoSource,
+  parent: string,
+  files: { path: string; text: string }[],
+  message: string,
+  author?: { name: string; email: string },
+): Promise<{ sha: string; nodeId: string }> {
+  if (files.length === 0) throw new GitHubWriteError(400, "No files to commit");
+  return createCommitFiles(s, parent, { files, message, author });
+}
+
+/** Seeds files in a repository with no commits through the Contents API, writing directory files last. */
+export async function seedEmptyRepoFiles(
+  s: RepoSource,
+  files: { path: string; text: string }[],
+  message: string,
+  author?: { name: string; email: string },
+): Promise<{ sha: string }> {
+  const ordered = [...files.filter((f) => !isDirectoryPath(f.path)), ...files.filter((f) => isDirectoryPath(f.path))];
+  let sha = "";
+  for (const file of ordered) {
+    let res: Response;
+    try {
+      res = await fetch(`${base(s)}/contents/${file.path.split("/").map(encodeURIComponent).join("/")}`, {
+        method: "PUT",
+        headers: { ...headers(s.token), "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify({ message, content: Buffer.from(file.text, "utf8").toString("base64"), branch: s.branch, ...(author ? { committer: author, author } : {}) }),
+      });
+    } catch (err) {
+      throw new GitHubWriteError(0, `GitHub unreachable: ${(err as Error).message}`);
+    }
+    const body = (await res.json().catch(() => ({}))) as { commit?: { sha?: string }; message?: string };
+    if (!res.ok || !body.commit?.sha) throw new GitHubWriteError(res.status, body.message ?? `GitHub answered ${res.status}`);
+    sha = body.commit.sha;
+  }
+  if (!sha) throw new GitHubWriteError(400, "No files to seed");
+  return { sha };
 }
 
 /**
