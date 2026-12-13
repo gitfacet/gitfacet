@@ -13,6 +13,7 @@ import {
   handleMcpRequest,
   isSafeRegex,
   issuer,
+  matchRegexLines,
   MCP_TOOL_ANNOTATIONS,
   MCP_TOOL_NAMES,
   metadataResponse,
@@ -218,14 +219,19 @@ test("LRU cache, source failures, and byte limits", async () => {
 });
 
 test("search regex guard rejects ReDoS patterns and whoami isolates failing repos", async () => {
-  for (const bad of ["(a+)+$", "([a-z]+)*b", "(a|a)+$", "((a+))+", "(\\w+)\\1", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b", "a+a+z", "a+aa+z", ".*a.*b", "(a+)(a+)", "(a+)?a+", "a".repeat(201)]) {
+  for (const bad of [
+    "(a+)+$", "([a-z]+)*b", "(a|a)+$", "((a+))+", "(\\w+)\\1", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b",
+    "a+a+z", "a+aa+z", ".*a.*b", "(a+)(a+)", "(a+)?a+",
+    "(.?)".repeat(40) + "Z", "(.?)".repeat(9) + "Z", "(a?){25}a{25}", "(a|a){25}Z", "(a|a)".repeat(10) + "Z", "a?".repeat(10) + "Z",
+    "a".repeat(201),
+  ]) {
     assert.equal(isSafeRegex(bad), false, bad);
   }
   for (const good of ["foo|bar", "^##\\s+", "secret", "(foo|bar)", "\\d{4}-\\d{2}-\\d{2}", "\\d{1,2}/\\d{1,2}/\\d{2,4}", "\\w+\\s+\\w+", "\\w+@\\w+\\.\\w+", "^\\s*export\\s+(?:async\\s+)?function\\s+\\w+", "foo.*bar", "(foo|bar)\\s+\\w+", "\\S+\\s+\\S+"]) {
     assert.equal(isSafeRegex(good), true, good);
   }
   const { caller } = harness();
-  for (const bad of ["(a+)+$", "([a-z]+)*b", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b", "a+a+z", ".*a.*b"]) {
+  for (const bad of ["(a+)+$", "([a-z]+)*b", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b", "a+a+z", ".*a.*b", "(.?)".repeat(40) + "Z"]) {
     const res = await caller("search", { query: bad, regex: true }, workspace, identity);
     assert.equal(res.isError, true, bad);
   }
@@ -237,6 +243,13 @@ test("search regex guard rejects ReDoS patterns and whoami isolates failing repo
   const dateSearch = await caller("search", { query: "\\d{4}-\\d{2}-\\d{2}", regex: true }, workspace, identity);
   assert.equal(dateSearch.isError, undefined);
   assert.equal(Array.isArray(json(dateSearch).matches), true);
+
+  assert.deepEqual(matchRegexLines("\\d{4}-\\d{2}-\\d{2}", ["nope", "date 2026-12-13"], 50, 100), { indices: [1], timedOut: false });
+  const t0 = performance.now();
+  const timed = matchRegexLines("(.?)".repeat(40) + "Z", ["a".repeat(500)], 50, 30);
+  assert.equal(timed.timedOut, true);
+  assert.equal(timed.indices.length, 0);
+  assert.ok(performance.now() - t0 < 250);
 
   const partial = createToolCaller({
     listRepos: async () => [record, { ...record, id: "repo-2", githubRepo: "Acme/Broken" }],

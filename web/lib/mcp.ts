@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
@@ -31,7 +32,8 @@ export type McpDeps = {
 };
 
 const MAX_SEARCH_LINES_CHAR = 1000;
-const SEARCH_BUDGET_MS = 1000;
+const SEARCH_BUDGET_MS = 500;
+const MAX_CHOICE_POINTS = 8;
 
 type CharSet = { bits: [number, number, number, number]; nonAscii: number };
 
@@ -172,41 +174,45 @@ function parseCharClass(pattern: string, start: number): { set: CharSet; nextInd
   return null;
 }
 
-type Quant = { nextIndex: number; min: number; isVariable: boolean; isAnyQuantifier: boolean };
+type Quant = { nextIndex: number; min: number; max: number; isVariable: boolean; isAnyQuantifier: boolean };
 
 function parseQuantifier(pattern: string, pos: number): Quant | null {
   const ch = pattern[pos];
   let end = pos;
   let min = 1;
+  let max = 1;
   let isVariable = false;
   let isAnyQuantifier = false;
   if (ch === "*") {
-    min = 0; isVariable = true; isAnyQuantifier = true;
+    min = 0; max = Infinity; isVariable = true; isAnyQuantifier = true;
   } else if (ch === "+") {
-    min = 1; isVariable = true; isAnyQuantifier = true;
+    min = 1; max = Infinity; isVariable = true; isAnyQuantifier = true;
   } else if (ch === "?") {
-    min = 0; isVariable = false; isAnyQuantifier = true;
+    min = 0; max = 1; isVariable = false; isAnyQuantifier = true;
   } else if (ch === "{") {
     const m = /^\{\s*(\d+)(?:\s*,\s*(\d*))?\s*\}/.exec(pattern.slice(pos));
-    if (!m) return { nextIndex: pos - 1, min: 1, isVariable: false, isAnyQuantifier: false };
+    if (!m) return { nextIndex: pos - 1, min: 1, max: 1, isVariable: false, isAnyQuantifier: false };
     min = Number(m[1]);
     if (min > 100) return null;
     if (m[0].includes(",")) {
       if (m[2] !== undefined && m[2] !== "") {
-        const max = Number(m[2]);
+        max = Number(m[2]);
         if (max > 100 || max < min) return null;
         isVariable = max !== min;
       } else {
+        max = Infinity;
         isVariable = true;
       }
+    } else {
+      max = min;
     }
     isAnyQuantifier = true;
     end = pos + m[0].length - 1;
   } else {
-    return { nextIndex: pos - 1, min: 1, isVariable: false, isAnyQuantifier: false };
+    return { nextIndex: pos - 1, min: 1, max: 1, isVariable: false, isAnyQuantifier: false };
   }
   if (pattern[end + 1] === "?") end++;
-  return { nextIndex: end, min, isVariable, isAnyQuantifier };
+  return { nextIndex: end, min, max, isVariable, isAnyQuantifier };
 }
 
 type GroupFrame = {
@@ -221,6 +227,7 @@ type GroupFrame = {
 export function isSafeRegex(pattern: string): boolean {
   if (!pattern || pattern.length > 200) return false;
   const frames: GroupFrame[] = [{ hasQuantifier: false, hasAlternation: false, prevActive: [], branchActive: [], mergedActive: [], chars: emptySet() }];
+  let choicePoints = 0;
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
     const cur = frames[frames.length - 1];
@@ -249,10 +256,12 @@ export function isSafeRegex(pattern: string): boolean {
       const groupActive = unionLists(group.mergedActive, group.branchActive);
       const q = parseQuantifier(pattern, i + 1);
       if (!q) return false;
+      if ((q.isVariable || (q.isAnyQuantifier && q.min === 0 && q.max === 1)) && ++choicePoints > MAX_CHOICE_POINTS) return false;
       i = q.nextIndex;
       const parent = frames[frames.length - 1];
+      if (q.max > 1 && (group.hasQuantifier || group.hasAlternation)) return false;
       if (q.isVariable) {
-        if (group.hasQuantifier || group.hasAlternation || isEmptySet(group.chars)) return false;
+        if (isEmptySet(group.chars)) return false;
         if (group.prevActive.some((s) => overlaps(s, group.chars)) || groupActive.some((s) => overlaps(s, group.chars))) return false;
         parent.branchActive = q.min >= 1 ? groupActive : unionLists(group.prevActive, groupActive);
         dedupePush(parent.branchActive, cloneSet(group.chars));
@@ -270,6 +279,7 @@ export function isSafeRegex(pattern: string): boolean {
       continue;
     }
     if (ch === "|") {
+      if (++choicePoints > MAX_CHOICE_POINTS) return false;
       if (frames.length > 1) cur.hasAlternation = true;
       cur.mergedActive = unionLists(cur.mergedActive, cur.branchActive);
       cur.branchActive = [...cur.prevActive];
@@ -304,6 +314,7 @@ export function isSafeRegex(pattern: string): boolean {
 
     const q = parseQuantifier(pattern, atomEnd + 1);
     if (!q) return false;
+    if ((q.isVariable || (q.isAnyQuantifier && q.min === 0 && q.max === 1)) && ++choicePoints > MAX_CHOICE_POINTS) return false;
     i = q.nextIndex;
     if (frames.length > 1) {
       if (q.isAnyQuantifier) cur.hasQuantifier = true;
@@ -316,6 +327,42 @@ export function isSafeRegex(pattern: string): boolean {
     }
   }
   return frames.length === 1;
+}
+
+const REGEX_SCAN_SCRIPT = new vm.Script(`(() => {
+  const re = new RegExp(pattern, "g");
+  const hits = [];
+  for (let i = 0; i < lines.length; i++) {
+    re.lastIndex = 0;
+    if (re.test(lines[i])) {
+      hits.push(i);
+      if (hits.length >= limit) break;
+    }
+  }
+  return hits;
+})()`);
+
+export function matchRegexLines(
+  pattern: string,
+  lines: string[],
+  limit: number,
+  timeoutMs: number,
+): { indices: number[]; timedOut: boolean } {
+  if (limit <= 0 || lines.length === 0) return { indices: [], timedOut: false };
+  if (timeoutMs <= 0) return { indices: [], timedOut: true };
+  const vmCtx = vm.createContext(Object.create(null));
+  vmCtx.pattern = pattern;
+  vmCtx.lines = lines;
+  vmCtx.limit = limit;
+  try {
+    const hits = REGEX_SCAN_SCRIPT.runInContext(vmCtx, { timeout: Math.max(1, Math.ceil(timeoutMs)) }) as number[];
+    return { indices: Array.from(hits), timedOut: false };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+      return { indices: [], timedOut: true };
+    }
+    throw err;
+  }
 }
 
 export const MCP_TOOL_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
@@ -619,10 +666,12 @@ export function createToolCaller(deps: McpDeps) {
         else if (prefix && !visibleTarget(ctx, prefix)) result = notFound();
         else if (args.regex === true && !isSafeRegex(query)) result = textResult("unsafe regex", true);
         else {
-          let matcher: RegExp | undefined;
-          try { matcher = args.regex === true ? new RegExp(query, "g") : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"); }
-          catch { result = textResult("invalid regex", true); }
-          if (!result && matcher) {
+          let syntaxOk = true;
+          if (args.regex === true) {
+            try { new RegExp(query, "g"); }
+            catch { syntaxOk = false; result = textResult("invalid regex", true); }
+          }
+          if (syntaxOk) {
             const deadline = Date.now() + SEARCH_BUDGET_MS;
             const matches: unknown[] = []; let bytes = 0; let scanned = 0; let truncated = false;
             for (const entry of ctx.model.entries) {
@@ -634,12 +683,25 @@ export function createToolCaller(deps: McpDeps) {
               bytes += textBytes;
               if (bytes > MAX_SEARCH_BYTES) { truncated = true; break; }
               if (looksBinary(text)) continue;
-              for (const [i, line] of text.replace(/\r\n?/g, "\n").split("\n").entries()) {
-                if (i > 0 && i % 50 === 0 && Date.now() > deadline) { truncated = true; break; }
-                matcher.lastIndex = 0;
-                if (matcher.test(line.slice(0, MAX_SEARCH_LINES_CHAR))) { matches.push({ path: entry.path, line: i + 1, snippet: line.slice(0, 200) }); if (matches.length >= 50) { truncated = true; break; } }
+              const rawLines = text.replace(/\r\n?/g, "\n").split("\n");
+              if (args.regex === true) {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) { truncated = true; break; }
+                const { indices, timedOut } = matchRegexLines(query, rawLines.map((l) => l.slice(0, MAX_SEARCH_LINES_CHAR)), 50 - matches.length, remaining);
+                for (const idx of indices) {
+                  matches.push({ path: entry.path, line: idx + 1, snippet: rawLines[idx].slice(0, 200) });
+                }
+                if (timedOut || matches.length >= 50) { truncated = true; break; }
+              } else {
+                for (const [i, line] of rawLines.entries()) {
+                  if (i > 0 && i % 50 === 0 && Date.now() > deadline) { truncated = true; break; }
+                  if (line.includes(query)) {
+                    matches.push({ path: entry.path, line: i + 1, snippet: line.slice(0, 200) });
+                    if (matches.length >= 50) { truncated = true; break; }
+                  }
+                }
+                if (matches.length >= 50 || truncated) break;
               }
-              if (matches.length >= 50 || truncated) break;
             }
             result = textResult({ ...base, query, matches, truncated });
           }
