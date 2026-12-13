@@ -102,6 +102,17 @@ variable "josh_cache_size_mb" {
   default     = 20000
 }
 
+variable "josh_cache_volume_name" {
+  description = "Railway volume name for the josh cache (mounted at /cache/josh on the gateway)."
+  type        = string
+  default     = "josh-cache"
+  nullable    = false
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{0,62}$", var.josh_cache_volume_name)) && var.josh_cache_volume_name != "postgres-volume"
+    error_message = "josh_cache_volume_name must be a valid lowercase Railway volume name and not postgres-volume."
+  }
+}
+
 variable "gateway_memory_bytes" {
   description = "Memory limit of the gateway container, in bytes; null keeps Railway's plan limit."
   type        = number

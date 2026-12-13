@@ -1820,6 +1820,34 @@ bad_api_answer_failed_closed() {
 }
 check "unexpected ProjectOrphans shape fails closed: zero deletions, no Phase 1 apply" \
   bad_api_answer_failed_closed
+scoped_fixture=$(jq '.volumes.edges += [{node:{id:"v-josh-stg",name:"josh-cache-staging"}}]' <<<"$fixture")
+prepare_fixture $'module.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$scoped_fixture"
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
+  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web josh-cache-staging
+check "scoped volume arg: only unattached josh-cache-staging deleted, josh-cache preserved" \
+  test "$(jq -r '[.volumes.edges[].node.id] | join(",")' "$work/mock/railway_orphans.json")" = "v-josh,v-josh-att,v-post,v-att" -a ! -s "$FAKE_APPLY_LOG"
+n=$(ncalls)
+prepare_fixture 'railway_project.saas' p-bootstrap "$fixture"
+rc=0
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
+  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web postgres-volume >/dev/null 2>"$work/prepare-bad-vol.out" || rc=$?
+bad_volume_arg_rejected() {
+  [[ $rc == 2 && $(ncalls) == "$n" && ! -s $FAKE_APPLY_LOG ]] &&
+    grep -Fq "invalid josh cache volume name: postgres-volume" "$work/prepare-bad-vol.out"
+}
+check "postgres-volume argument refused immediately before state or API calls" \
+  bad_volume_arg_rejected
+reject_fixture=$(jq '.rejectDelete = true' <<<"$fixture")
+prepare_fixture $'module.railway.railway_service.web\nmodule.railway.railway_service.gateway' p-bootstrap "$reject_fixture"
+rc=0
+TOFU=$fake_bin/prepare-tofu RAILWAY_ORPHAN_POLL_INTERVAL_SECONDS=0 \
+  bash "$root/infra/scripts/railway-prepare-apply.sh" infra/envs/staging gw web josh-cache >/dev/null 2>"$work/prepare-reject-del.out" || rc=$?
+reject_delete_failed_closed() {
+  [[ $rc != 0 && ! -s $FAKE_APPLY_LOG ]] &&
+    grep -Fq "volumeDelete failed" "$work/prepare-reject-del.out"
+}
+check "volumeDelete=false fails closed before Phase 1 apply" \
+  reject_delete_failed_closed
 rollback_state_guard_behavior() {
   local prev_bin=$work/prev-bin prev_out=$work/prev.out
   mkdir -p "$prev_bin"
