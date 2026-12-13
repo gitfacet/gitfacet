@@ -9,10 +9,16 @@ path or query string, credential, e-mail address or user name.
 
 Standard output logging is unchanged and separate (see [Existing log lines](#existing-log-lines)).
 
+## Build boundary
+
+OpenTelemetry is compiled only into the private `gitfacet-saas` image. The public `git-acl-gateway`
+binary and `dist/Dockerfile` build the gateway without the `telemetry` Cargo feature. Their telemetry
+API is a compile-time no-op, so public images do not contain an OTLP exporter or read `OTEL_*`
+variables. The SaaS image enables the feature and uses the variables below.
+
 ## Enabling export
 
-Four standard OpenTelemetry variables, read once at startup by the gateway binaries
-(`git-acl-gateway` and the SaaS binary):
+Four standard OpenTelemetry variables, read once at startup by the private SaaS gateway binary:
 
 | Variable | Meaning |
 |---|---|
@@ -374,15 +380,11 @@ the tighter limit.
 No account was created and no data was sent to any of these services while preparing this
 change.
 
-## Follow-up in `infra/`
+## Railway deployment
 
-Not done in this change (`infra/` is managed separately). To turn export on in staging and
-production, the gateway service needs three variables, created by the infrastructure code:
-
-- `OTEL_EXPORTER_OTLP_ENDPOINT`: the stack's OTLP endpoint (not secret);
-- `OTEL_EXPORTER_OTLP_HEADERS`: `Authorization=Basic%20<base64 of instance-id:token>`
-  (**secret**: store it as a secret variable, never in plain configuration or in the
-  repository);
-- `OTEL_TRACES_SAMPLER_ARG`: for example `1` in staging, `0.25` in production.
-
-The account, the stack and the token have to be created by the owner first.
+The SaaS Railway module wires the optional Grafana Cloud settings to the gateway service.
+`OTEL_EXPORTER_OTLP_ENDPOINT` is a variable and `OTEL_EXPORTER_OTLP_HEADERS` is a sensitive
+variable. Both default to empty, which leaves export disabled and keeps `oss-demo` unchanged.
+Staging uses `OTEL_TRACES_SAMPLER_ARG=1`, production uses `0.25`, and both set
+`OTEL_EXPORTER_OTLP_COMPRESSION=gzip`. GitHub Actions passes the endpoint variable and header
+secret through `TF_VAR_*` without printing either value.

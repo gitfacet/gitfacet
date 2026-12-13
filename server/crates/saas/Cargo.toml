@@ -10,7 +10,7 @@ name = "gitfacet-saas"
 path = "src/main.rs"
 
 [dependencies]
-git-acl-gateway = { path = "../gateway", version = "0.1.0", default-features = false }
+git-acl-gateway = { path = "../gateway", version = "0.1.0", default-features = false, features = ["telemetry"] }
 gitacl-core = { path = "../core", version = "0.1.0" }
 gitacl-identity-oidc = { path = "../../modules/identity-oidc", version = "0.1.0" }
 gitacl-policy-josh = { path = "../../modules/policy-josh", version = "0.1.0" }

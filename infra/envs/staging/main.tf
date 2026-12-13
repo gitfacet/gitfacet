@@ -34,18 +34,22 @@ module "dns_clerk" {
 }
 
 module "railway" {
-  source             = "../../modules/railway"
-  providers          = { railway = railway, railwayc = railwayc }
-  depends_on         = [module.dns_clerk]
-  environment_id     = railway_project.saas.default_environment_id
-  gateway_image      = var.gateway_image
-  web_image          = var.web_image
-  ghcr_pull_username = var.ghcr_pull_username
-  ghcr_pull_token    = var.ghcr_pull_token
-  web_domain         = var.web_domain
-  gateway_domain     = var.gateway_domain
-  secrets_version    = var.secrets_version
-  web_cdn_enabled    = var.web_cdn_enabled
+  source                         = "../../modules/railway"
+  providers                      = { railway = railway, railwayc = railwayc }
+  depends_on                     = [module.dns_clerk]
+  environment_id                 = railway_project.saas.default_environment_id
+  gateway_image                  = var.gateway_image
+  web_image                      = var.web_image
+  ghcr_pull_username             = var.ghcr_pull_username
+  ghcr_pull_token                = var.ghcr_pull_token
+  web_domain                     = var.web_domain
+  gateway_domain                 = var.gateway_domain
+  secrets_version                = var.secrets_version
+  web_cdn_enabled                = var.web_cdn_enabled
+  otel_exporter_otlp_endpoint    = var.otel_exporter_otlp_endpoint
+  otel_exporter_otlp_headers     = var.otel_exporter_otlp_headers
+  otel_traces_sampler_arg        = var.otel_traces_sampler_arg
+  otel_exporter_otlp_compression = var.otel_exporter_otlp_compression
   # Railway soft-deletes volumes for 48 hours and keeps deleted volume names in project.volumes,
   # so an environment-scoped name avoids colliding with the deleted "josh-cache" tombstone left
   # when the former production environment was removed from gitfacet-saas.

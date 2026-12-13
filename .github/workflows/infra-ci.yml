@@ -168,6 +168,12 @@ jobs:
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
       CLERK_DNS_RECORDS: ${{ matrix.root == 'oss-demo' && vars.DEMO_CLERK_DNS_RECORDS || vars.CLERK_DNS_RECORDS }}
       OIDC_ISSUER: ${{ matrix.root == 'oss-demo' && vars.DEMO_OIDC_ISSUER || vars.OIDC_ISSUER }}
+      # Optional Grafana Cloud settings are supplied by staging-plan/production-plan when
+      # configured. Terraform defaults keep oss-demo and unset environments fail-safe.
+      TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
+      TF_VAR_otel_exporter_otlp_headers: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+      TF_VAR_otel_traces_sampler_arg: ${{ vars.OTEL_TRACES_SAMPLER_ARG || (matrix.root == 'prod' && '0.25' || '1') }}
+      TF_VAR_otel_exporter_otlp_compression: ${{ vars.OTEL_EXPORTER_OTLP_COMPRESSION || 'gzip' }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}

@@ -103,6 +103,35 @@ variable "e2e_tenants" {
   }
 }
 
+variable "otel_exporter_otlp_endpoint" {
+  description = "Optional Grafana Cloud OTLP/HTTP endpoint for the SaaS gateway (GitHub environment variable). Empty disables export."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "otel_exporter_otlp_headers" {
+  description = "Optional Grafana Cloud OTLP authorization header (GitHub environment secret)."
+  type        = string
+  sensitive   = true
+  default     = ""
+  nullable    = false
+}
+
+variable "otel_traces_sampler_arg" {
+  description = "Fraction of SaaS gateway traces to export."
+  type        = string
+  default     = "1"
+  nullable    = false
+}
+
+variable "otel_exporter_otlp_compression" {
+  description = "Compression for SaaS gateway OTLP exports."
+  type        = string
+  default     = "gzip"
+  nullable    = false
+}
+
 variable "gateway_image" {
   description = "SaaS gateway image (digest-pinned reference)."
   type        = string

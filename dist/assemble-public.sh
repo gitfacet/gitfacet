@@ -190,6 +190,28 @@ for member in $OSS_SERVER_MEMBERS; do
 done
 # shellcheck disable=SC2086 # space-free path list, intentional word splitting
 copy_tracked $server_paths
+# The enabled implementation is private SaaS code. The public tree keeps only the compile-time
+# no-op telemetry module, so the OSS export has no OTLP source or configuration surface.
+rm -f "$stage/server/crates/gateway/src/telemetry_enabled.rs"
+# Strip the private feature and optional OTLP dependencies from the public manifest. The export
+# keeps a self-contained no-op telemetry module, so `cargo --locked` has no OTLP packages at all.
+python3 - "$stage/server/crates/gateway/Cargo.toml" "$stage/server/crates/gateway/src/telemetry.rs" <<'PY'
+import pathlib, re, sys
+manifest, telemetry = map(pathlib.Path, sys.argv[1:])
+text = manifest.read_text(encoding="utf-8")
+text = re.sub(r'\ntelemetry = \[.*?\n\]\n', '\n', text, count=1, flags=re.S)
+text = re.sub(r'^opentelemetry(?:_sdk|-otlp|-http|-proto)? = .*\n', '', text, flags=re.M)
+text = re.sub(r'^prost = .*\n', '', text, flags=re.M)
+text = re.sub(r'^# OpenTelemetry.*\n', '', text, flags=re.M)
+text = text.replace('[features]\n', '[features]\ntelemetry = []\n', 1)
+manifest.write_text(text, encoding="utf-8")
+text = telemetry.read_text(encoding="utf-8")
+text = re.sub(r'\n#\[cfg\(feature = "telemetry"\)\]\n#\[path = "telemetry_enabled.rs"\]\nmod enabled;\n\n#\[cfg\(feature = "telemetry"\)\]\npub use enabled::\*;\n', '\n', text, count=1)
+text = text.replace('#[cfg(not(feature = "telemetry"))]\nmod disabled {', 'mod disabled {', 1)
+text = text.replace('configuration handling.\n\n\nmod disabled', 'configuration handling.\n\nmod disabled', 1)
+text = text.replace('#[cfg(not(feature = "telemetry"))]\npub use disabled::*;', 'pub use disabled::*;', 1)
+telemetry.write_text(text, encoding="utf-8")
+PY
 
 # Workspace Cargo.toml: list OSS members explicitly (no globs).
 grep -q '^members = \["crates/\*", "modules/\*"\]$' "$stage/server/Cargo.toml" || {
@@ -212,6 +234,14 @@ import pathlib, re, sys
 server = pathlib.Path(sys.argv[1])
 lock_path = server / "Cargo.lock"
 text = lock_path.read_text(encoding="utf-8")
+# The source lock was generated with the private feature available. Remove those stale
+# dependency edges from the exported gateway package before reachability pruning.
+def strip_private_edges(m):
+    block = m.group(0)
+    block = re.sub(r'(?m)^ "opentelemetry(?:[^" ]*)?",\n', '', block)
+    block = re.sub(r'(?m)^ "prost",\n', '', block)
+    return block
+text = re.sub(r'(?ms)^\[\[package\]\]\nname = "git-acl-gateway".*?(?=\n\n|\Z)', strip_private_edges, text, count=1)
 
 # Names of exported local packages.
 members = set()

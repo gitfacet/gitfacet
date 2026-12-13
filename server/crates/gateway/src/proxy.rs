@@ -95,6 +95,23 @@ pub enum Route {
 }
 
 /// Route derived from HTTP method, validated suffix from `parse_git_path`, and `service` param.
+#[doc(hidden)]
+#[allow(dead_code)]
+pub(crate) fn parse_route_for_telemetry(
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+) -> Option<crate::telemetry::Operation> {
+    let (_, suffix) = parse_git_path(path)?;
+    match route(method, suffix, query) {
+        Route::Advertise => Some(crate::telemetry::Operation::Advertise),
+        Route::Upload => Some(crate::telemetry::Operation::Upload),
+        Route::ReceiveAdvertise => Some(crate::telemetry::Operation::ReceiveAdvertise),
+        Route::ReceivePack => Some(crate::telemetry::Operation::ReceivePack),
+        Route::NotFound => None,
+    }
+}
+
 pub fn route(method: &Method, suffix: &str, query: Option<&str>) -> Route {
     // Exactly one `service` parameter: duplicates make the request ambiguous (T-URL-05).
     let mut services = query
@@ -2714,8 +2731,10 @@ mod tests {
 
     /// Captures every field of every `tracing` event emitted by the telemetry module.
     #[derive(Clone, Default)]
+    #[cfg(feature = "telemetry")]
     struct TelemetryLogs(Arc<Mutex<String>>);
 
+    #[cfg(feature = "telemetry")]
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TelemetryLogs {
         fn on_event(
             &self,
@@ -2739,6 +2758,7 @@ mod tests {
     }
 
     /// Gateway with in-memory OpenTelemetry exporters, served over real HTTP.
+    #[cfg(feature = "telemetry")]
     async fn traced_gateway(
         state_dir: &std::path::Path,
         max_connections: Option<usize>,
@@ -2766,6 +2786,7 @@ mod tests {
         (base, app, spans, metrics)
     }
 
+    #[cfg(feature = "telemetry")]
     fn private_state_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("gitacl-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2773,6 +2794,7 @@ mod tests {
     }
 
     /// Everything a test can see of exported telemetry, as text.
+    #[cfg(feature = "telemetry")]
     fn exported(
         app: &TestApp,
         spans: &opentelemetry_sdk::trace::InMemorySpanExporter,
@@ -2788,6 +2810,7 @@ mod tests {
     /// `Authorization` value for `user`/`secret` (both with `MARK` replaced by the marker).
     /// Records every encoded form of the credential in `forms`: the exact header value and its
     /// base64 text, which do not contain the marker themselves.
+    #[cfg(feature = "telemetry")]
     fn marked_credential(user: &str, secret: &str, forms: &mut Vec<String>) -> String {
         let (user, secret) = (user.replace("MARK", CANARY), secret.replace("MARK", CANARY));
         let header = basic_with(&user, &secret);
@@ -2801,6 +2824,7 @@ mod tests {
     /// marker, and checks that no exported span, metric, resource, or telemetry log field
     /// contains the marker or an encoded form of a credential.
     #[tokio::test]
+    #[cfg(feature = "telemetry")]
     async fn telemetry_canary_never_leaves_the_process() {
         let logs = TelemetryLogs::default();
         let _log_guard =
@@ -2985,6 +3009,7 @@ mod tests {
     /// Waiting for a slot of the concurrency limit is measured (`gateway.queue`) and is part of
     /// the request's duration; what clients get is unchanged.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg(feature = "telemetry")]
     async fn queue_wait_is_part_of_the_request() {
         let state = private_state_dir("queue");
         let (base, app, spans, _) = traced_gateway(&state, Some(1)).await;
@@ -3038,6 +3063,7 @@ mod tests {
     /// reported in the Git status keeps the outcome of its HTTP status (`error`) on the phase
     /// and on the request, whose status class stays the real one (`2xx`).
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg(feature = "telemetry")]
     async fn streamed_push_telemetry_keeps_its_outcome() {
         let state = private_state_dir("keepalive-telemetry");
         let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
@@ -3136,6 +3162,7 @@ mod tests {
     /// `push::tests::detached_task_panic_is_logged_and_releases_its_permit` (this runtime has
     /// several threads, so the per-thread log capture would not see them here).
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg(feature = "telemetry")]
     async fn streamed_push_panic_is_counted_as_an_error() {
         let state = private_state_dir("keepalive-panic");
         let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
@@ -3201,11 +3228,15 @@ mod tests {
     // ---- End-to-end example and overhead measurement (manual: `--ignored`, see
     // docs/observability.md). Both export real OTLP/HTTP protobuf to a receiver on 127.0.0.1.
 
+    #[cfg(feature = "telemetry")]
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    #[cfg(feature = "telemetry")]
     use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    #[cfg(feature = "telemetry")]
     use opentelemetry_proto::tonic::common::v1::{any_value, KeyValue as PbKeyValue};
 
     #[derive(Default)]
+    #[cfg(feature = "telemetry")]
     struct Received {
         traces: Vec<ExportTraceServiceRequest>,
         metrics: Vec<ExportMetricsServiceRequest>,
@@ -3215,6 +3246,7 @@ mod tests {
     }
 
     /// Minimal OTLP/HTTP receiver: decodes every export with the OTLP protobuf schema.
+    #[cfg(feature = "telemetry")]
     async fn otlp_receiver() -> (String, Arc<Mutex<Received>>) {
         let got: Arc<Mutex<Received>> = Arc::default();
         let g = got.clone();
@@ -3248,6 +3280,7 @@ mod tests {
         (format!("http://{addr}"), got)
     }
 
+    #[cfg(feature = "telemetry")]
     fn pb_attrs(attrs: &[PbKeyValue]) -> String {
         attrs
             .iter()
@@ -3265,6 +3298,7 @@ mod tests {
             .join(" ")
     }
 
+    #[cfg(feature = "telemetry")]
     async fn gateway_exporting_to(endpoint: &str) -> (String, Arc<TestApp>) {
         let telemetry = crate::telemetry::build_otlp(endpoint, 1.0).unwrap();
         let (app, _, _) = gateway_cfg(false, Who::default(), test_cfg(), telemetry).await;
@@ -3280,6 +3314,7 @@ mod tests {
     /// what the receiver decoded.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "manual: prints an example export"]
+    #[cfg(feature = "telemetry")]
     async fn telemetry_example_ls_remote() {
         let (endpoint, got) = otlp_receiver().await;
         // SAFETY of the test: run alone (`--exact`); the exporter reads it at build time.
@@ -3331,6 +3366,7 @@ mod tests {
                 }
             }
         }
+        #[cfg(feature = "telemetry")]
         use opentelemetry_proto::tonic::metrics::v1::metric::Data;
         for req in &r.metrics {
             for rm in &req.resource_metrics {
@@ -3370,6 +3406,7 @@ mod tests {
     }
 
     /// Mean and percentiles of `n` sequential `info/refs` requests.
+    #[cfg(feature = "telemetry")]
     async fn measure(base: &str, n: usize) -> (f64, f64, f64) {
         let http = reqwest::Client::new();
         let url = format!("{base}/private/depot.git/info/refs?service=git-upload-pack");
@@ -3394,6 +3431,7 @@ mod tests {
     /// Overhead of telemetry: same request loop with export off, then on (to 127.0.0.1).
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "manual: overhead measurement, run with --release"]
+    #[cfg(feature = "telemetry")]
     async fn telemetry_overhead() {
         const N: usize = 5000;
         // Cost of the instrumentation calls when no request trace is installed.

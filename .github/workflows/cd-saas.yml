@@ -246,6 +246,12 @@ jobs:
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
       CLERK_DNS_RECORDS: ${{ vars.CLERK_DNS_RECORDS }}
       OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
+      # for environments that do not configure observability.
+      TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
+      TF_VAR_otel_exporter_otlp_headers: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+      TF_VAR_otel_traces_sampler_arg: ${{ vars.OTEL_TRACES_SAMPLER_ARG || '1' }}
+      TF_VAR_otel_exporter_otlp_compression: ${{ vars.OTEL_EXPORTER_OTLP_COMPRESSION || 'gzip' }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
@@ -479,6 +485,12 @@ jobs:
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
       CLERK_DNS_RECORDS: ${{ vars.CLERK_DNS_RECORDS }}
       OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
+      # for environments that do not configure observability.
+      TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
+      TF_VAR_otel_exporter_otlp_headers: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+      TF_VAR_otel_traces_sampler_arg: ${{ vars.OTEL_TRACES_SAMPLER_ARG || '1' }}
+      TF_VAR_otel_exporter_otlp_compression: ${{ vars.OTEL_EXPORTER_OTLP_COMPRESSION || 'gzip' }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
@@ -560,6 +572,12 @@ jobs:
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
       CLERK_DNS_RECORDS: ${{ vars.CLERK_DNS_RECORDS }}
       OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
+      # for environments that do not configure observability.
+      TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
+      TF_VAR_otel_exporter_otlp_headers: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+      TF_VAR_otel_traces_sampler_arg: ${{ vars.OTEL_TRACES_SAMPLER_ARG || '0.25' }}
+      TF_VAR_otel_exporter_otlp_compression: ${{ vars.OTEL_EXPORTER_OTLP_COMPRESSION || 'gzip' }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
@@ -789,6 +807,12 @@ jobs:
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
       CLERK_DNS_RECORDS: ${{ vars.CLERK_DNS_RECORDS }}
       OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
+      # for environments that do not configure observability.
+      TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
+      TF_VAR_otel_exporter_otlp_headers: ${{ secrets.OTEL_EXPORTER_OTLP_HEADERS }}
+      TF_VAR_otel_traces_sampler_arg: ${{ vars.OTEL_TRACES_SAMPLER_ARG || '0.25' }}
+      TF_VAR_otel_exporter_otlp_compression: ${{ vars.OTEL_EXPORTER_OTLP_COMPRESSION || 'gzip' }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}

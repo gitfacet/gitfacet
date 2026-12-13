@@ -339,6 +339,10 @@ scan_forbidden "publishable key pk_test_ / pk_live_" 'pk_(test|live)_[A-Za-z0-9]
 scan_forbidden "Clerk application or instance ID" 'app_3[A-Za-z0-9]{15,}|ins_3[A-Za-z0-9]{15,}'
 scan_forbidden "JWT" 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
 echo "No private paths, crates, symbols, secrets, or tokens in export"
+[ ! -e "$EXPORT_DIR/server/crates/gateway/src/telemetry_enabled.rs" ] || fail "enabled telemetry source leaked into public export"
+if grep -qiE 'opentelemetry|OTEL_EXPORTER' "$EXPORT_DIR/server/crates/gateway/Cargo.toml" "$EXPORT_DIR/server/Cargo.lock"; then
+  fail "OpenTelemetry dependency or OTLP configuration leaked into public Cargo metadata"
+fi
 
 echo "=== 3. Manifest, Cargo workspace, dependency policy ==="
 [ -f "$EXPORT_DIR/PUBLIC_MANIFEST.json" ] || fail "PUBLIC_MANIFEST.json missing"

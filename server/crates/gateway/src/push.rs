@@ -2662,6 +2662,7 @@ mod tests {
     /// A fast Git refusal keeps the whole HTTP 200 response and therefore keeps the request
     /// outcome derived from that status. An unknown write outcome still overrides it to `error`.
     #[tokio::test]
+    #[cfg(feature = "telemetry")]
     async fn whole_git_refusal_keeps_http_request_outcome() {
         let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
         let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
