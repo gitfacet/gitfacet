@@ -17,6 +17,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | [`openspec/specs/`](../openspec/specs/README.md) | 8 capabilities: permission format, permission resolution, filtered view, push control, identity, CLI, deployable image, E2E suite |
 | [`adr/`](adr/README.md) | ADR-001 to ADR-006: permission model, push, modules, image and Railway, authentication, follow-up of the PR #1 review |
 | [`architecture-modules.md`](architecture-modules.md) | Repository components, Rust interfaces of the pluggable modules, wiring, pass 2 plan |
+| [`openspec/changes/add-local-reference-repository/design.md`](../openspec/changes/add-local-reference-repository/design.md) | Local reference repository design and the before/after josh-proxy architecture, including the PR #136 boundary |
 | [`ci.md`](ci.md) | Continuous integration: tasks, Turborepo graph and result cache, parallel run on one machine, measures, switching to a larger machine |
 | [`ai-reviewer.md`](ai-reviewer.md) | OpenRouter pull-request reviewer, secret setup, and runner cost comparison |
 | [`permissions.schema.json`](permissions.schema.json) | JSON Schema of a strict-format `.permissions` (for input assistance in an editor) |
