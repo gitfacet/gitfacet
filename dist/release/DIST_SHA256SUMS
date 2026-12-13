@@ -1,5 +1,5 @@
 b0f66c69c09b1f771f70bec75427481e97d51346bab2fefaa46ca136b8dba7ec  ./.dockerignore
-57b5ad7b51be9dca3b20678a76b52cf3bc8a96076455f3816f6af6cd5ad4f671  ./DIST_MANIFEST.txt
+287f8db17229d9c8495528343d959e886da22c2db6612bf51d7350711240b693  ./DIST_MANIFEST.txt
 b2ce472563ba09b958f31f700c0226728f9bbe6ce90b681a7c48d1415489d4f1  ./Dockerfile
 20910037ec284da8bed19b0ed1eff5677854e6a7867b2e398faaa6168d361881  ./README.md
 06b51366d88c16426657f73a67ef986c0df6e53d3215034e7bd06ec90976efc9  ./docker-compose.yml
@@ -18,7 +18,16 @@ dda6de9c075e19189cf5453f2566c9c24eca2f19545f71b9a22b853316a15a03  ./server/crate
 0ed2f39fbdc867f0211aaf9ff87391e66db1ec091b540f39273b3880612478ed  ./server/crates/acl/src/periods.rs
 205f2729929d62baf469b59a32ff4fc1540f56cb72a21bac6f081d1c72e4d089  ./server/crates/acl/src/push_policy.rs
 8c0007271bdeefae29a81c4f5616e0f5a13775610989446caaa6b251f7ed55c7  ./server/crates/acl/src/resolve.rs
-4d1be019234ac44c6e529cd6c773ff31deac3242c356cb56c18a8a40cd04616e  ./server/crates/acl/tests/compile.rs
+6a8f0e8b34900a2ed2715368f43a64ee9f6d0e6c29374e4d6ac2e34a70eaf8a3  ./server/crates/acl/tests/compile.rs
+3c86ccf1db323334bc853884efd0c11eb3f762f8fa8a80a6f4ced6967bdcda6a  ./server/crates/acl/tests/fixtures/acl-parity/.org/groups/team.yaml
+ca33121a8fe670646268bb3297b682c91fecdfd8368a178e37aafaec2dfba6f4  ./server/crates/acl/tests/fixtures/acl-parity/.org/users.yaml
+2b64b0ca64898fd685dda58c7f5d213583aed3dd66c7d61ea59011a9fa16ebbe  ./server/crates/acl/tests/fixtures/acl-parity/.permissions
+e084a3683ef795d1cdbf5e9b253f2ca1f783ae0d0d6e47e419acbbc4fc80bbfa  ./server/crates/acl/tests/fixtures/acl-parity/hidden.md
+7f1298d55bdaf53edceb3632be154800aa25c963db2f5e1e4d95721b9a7c32f3  ./server/crates/acl/tests/fixtures/acl-parity/shared/.permissions
+cf99975aa7995fad86fae7f3b0905143f30a52501944dff26002afc99c3b8419  ./server/crates/acl/tests/fixtures/acl-parity/shared/public.md
+23c78cfb21c9f911fc0f39d8c2087c521c897302ab8bafa69dc69a8db95b88ae  ./server/crates/acl/tests/fixtures/acl-parity/visible/.permissions
+5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03  ./server/crates/acl/tests/fixtures/acl-parity/visible/readme.md
+b37e50cedcd3e3f1ff64f4afc0422084ae694253cf399326868e07a35f4a45fb  ./server/crates/acl/tests/fixtures/acl-parity/visible/secret.md
 bcdb18a68920346e76fb8c62e89326834ecf9a909b06f6b240f755f723975d75  ./server/crates/acl/tests/fixtures/company-repo/.org/groups/hr-directors.yaml
 5b73bd08b10d12fde5c3b1caddb235d948d02190d1aaefd05ef6669c7146808a  ./server/crates/acl/tests/fixtures/company-repo/.org/groups/hr.yaml
 12a68c317256fb5a6a9895038c730b62b8b2febd23ebbbd7c6669d42b1daf759  ./server/crates/acl/tests/fixtures/company-repo/.org/groups/ops.yaml

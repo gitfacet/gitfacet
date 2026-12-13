@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use acl::{Acl, Role};
+use acl::{Acl, Claimed, DirectoryError, Role};
 
 fn load(root: &Path) -> Acl {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, String)>) {
@@ -170,4 +170,25 @@ fn unsafe_path_fails_closed() {
     ])
     .unwrap();
     assert!(a.compile("bob").is_err());
+}
+
+#[test]
+fn shared_web_parity_fixture() {
+    let a = load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acl-parity"));
+    assert_eq!(a.file_role("alice", "visible/readme.md"), Some(Role::Write));
+    assert_eq!(a.file_role("alice", "visible/secret.md"), Some(Role::Admin));
+    assert_eq!(a.file_role("bob", "visible/readme.md"), None);
+    assert_eq!(a.file_role("admin", "visible/secret.md"), Some(Role::Admin));
+    assert_eq!(a.file_role("mallory", "hidden.md"), Some(Role::Read));
+    assert_eq!(a.file_role("mallory", "visible/readme.md"), None);
+    assert_eq!(a.dir_role("mallory", "visible"), None);
+    assert_eq!(
+        a.resolve_person(Claimed {
+            issuer: Some("https://clerk.example"),
+            subject: "unknown_sub",
+            email: Some("ghost@example"),
+            derived: "ghost",
+        }),
+        Err(DirectoryError::Unlisted)
+    );
 }
