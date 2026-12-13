@@ -311,21 +311,31 @@ keys=$(find "$EXPORT_DIR" \( -name '*.key' -o -name '*.p12' -o -name '*.pfx' -o 
 # Forbidden content patterns (extended regular expressions). Tokens are matched by their actual
 # shape (prefix + length), not prefix alone.
 scan_forbidden() {
-  local label="$1" pattern="$2" hits
-  hits=$(grep -rnE -- "$pattern" "$EXPORT_DIR" 2>/dev/null | cut -c1-240 | head -20 || true)
-  if [ -n "$hits" ]; then
-    printf '%s\n' "$hits" >&2
+  local label="$1" pattern="$2" hits files count
+  scan_sequence=$((scan_sequence + 1))
+  hits="$WORK/forbidden-$scan_sequence"
+  grep -rnE -- "$pattern" "$EXPORT_DIR" >"$hits" 2>/dev/null || true
+  if [ -s "$hits" ]; then
+    count=$(wc -l <"$hits" | tr -d ' ')
+    files=$(cut -d: -f1 "$hits" | sort -u | sed "s#^$EXPORT_DIR/##" | paste -sd, -)
+    printf 'verify-public-export: forbidden content label=%s matches=%s files=%s\n' \
+      "$label" "$count" "$files" >&2
     fail "forbidden content in export ($label)"
   fi
 }
+scan_sequence=0
 scan_forbidden "private module or crate" 'tenant[-_]saas|josh[-_]pool|crates/saas|gitfacet[-_]saas'
 scan_forbidden "private symbol" 'ClerkSaasResolver|JoshPool'
 scan_forbidden "private secret name" 'INTERNAL_API_SECRET|RAILWAY_API_TOKEN|GODADDY_API_TOKEN|CLOUDFLARE_API_TOKEN|CLERK_SECRET_KEY'
-scan_forbidden "private infrastructure ID" 'glorious-leech|0bd3c23c-5f19-401e-9671-801c378e8e30'
-scan_forbidden "private repo or account" 'eltonio450|git-acl-cd-e2e|gitfacet/gitfacet([^a-zA-Z0-9_-]|$)'
+scan_forbidden "private infrastructure ID" 'glorious-leech|living-terrapin|0bd3c23c-5f19-401e-9671-801c378e8e30|8ebdb5e2be19808423dc54cfbbab8897|e98a61ae65bacdfce6af85289e7dd661|7db7c9fa-e010-41ec-963d-197660d48757|9009c53b-a6b1-4127-bd7f-24f7bd3f6a22|992cff42-b031-475d-b64e-2f5978b6030b|3aaa4c54-492a-445b-b1ff-e7d0cb9bcda3'
+scan_forbidden "private Railway hostname" '[A-Za-z0-9.-]+\.up\.railway\.app'
+scan_forbidden "private repo or account" '(^|[^[:alnum:]_-])(asauvage|ovrsea|eltonio450|etdej)([^[:alnum:]_-]|$)|git-acl-cd-e2e|gitfacet/gitfacet([^a-zA-Z0-9_-]|$)'
 scan_forbidden "reference to private directory" '(^|[^[:alnum:]_.-])(web|infra|openspec)/|docs/(security|design)/|\.github'
 scan_forbidden "GitHub token" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
 scan_forbidden "secret key sk_test_ / sk_live_" 'sk_(test|live)_[A-Za-z0-9]{8,}'
+scan_forbidden "publishable key pk_test_ / pk_live_" 'pk_(test|live)_[A-Za-z0-9]{8,}'
+scan_forbidden "Clerk application or instance ID" 'app_3[A-Za-z0-9]{15,}|ins_3[A-Za-z0-9]{15,}'
+scan_forbidden "JWT" 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
 echo "No private paths, crates, symbols, secrets, or tokens in export"
 
 echo "=== 3. Manifest, Cargo workspace, dependency policy ==="
