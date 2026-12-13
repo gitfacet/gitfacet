@@ -1,5 +1,5 @@
 # SaaS staging. Creates the gitfacet-saas project (default environment "staging");
-# the prod root reads its project ID from this state.
+# production uses its own dedicated Railway project.
 
 resource "railway_project" "saas" {
   name                     = "gitfacet-saas"

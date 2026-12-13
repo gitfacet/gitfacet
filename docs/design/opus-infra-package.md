@@ -575,24 +575,9 @@ module "github" {
 
 ### 7.2 `infra/envs/prod/`
 
-`backend "pg" { schema_name = "prod" }`. Differences with `staging`:
-
-- Reads the project in the preproduction state:
-
-  ```hcl
-  data "terraform_remote_state" "staging" {
-    backend = "pg"
-    config  = { schema_name = "staging" }
-  }
-
-  resource "railway_environment" "production" {
-    project_id = data.terraform_remote_state.staging.outputs.project_id
-    name       = "production"
-    lifecycle { prevent_destroy = true }
-  }
-  ```
-
-  The address of the database comes from `PG_CONN_STR`, as for the rest.
+`backend "pg" { schema_name = "prod" }`. The prod root creates the dedicated Railway project
+`gitfacet-saas-prod` with its default `production` environment. The address of the database comes
+from `PG_CONN_STR`, as for the rest.
 - `web_domain = "gitfacet.com"`, `gateway_domain = "git.gitfacet.com"`,
   `oidc_issuer = "https://clerk.gitfacet.com"`, `jwt_template_name = "git-acl"`, `e2e_tenants = {}`.
 - Variable `clerk_dns_records` (same form as `records` of the `dns` module, empty default), merged

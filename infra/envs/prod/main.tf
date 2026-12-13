@@ -1,16 +1,9 @@
-# SaaS production. The gitfacet-saas project is created by the staging root: we read its
-# project ID from staging state (same database, connection string in PG_CONN_STR).
+# SaaS production. Production has its own Railway project and state, isolated from staging.
 
-data "terraform_remote_state" "staging" {
-  backend = "pg"
-  config = {
-    schema_name = "staging"
-  }
-}
-
-resource "railway_environment" "production" {
-  project_id = data.terraform_remote_state.staging.outputs.project_id
-  name       = "production"
+resource "railway_project" "saas_prod" {
+  name                     = "gitfacet-saas-prod"
+  workspace_id             = var.workspace_id
+  default_environment_name = "production"
   lifecycle {
     prevent_destroy = true
   }
@@ -39,7 +32,7 @@ module "railway" {
   source             = "../../modules/railway"
   providers          = { railway = railway, railwayc = railwayc }
   depends_on         = [module.dns_clerk]
-  environment_id     = railway_environment.production.id
+  environment_id     = railway_project.saas_prod.default_environment_id
   gateway_image      = var.gateway_image
   web_image          = var.web_image
   ghcr_pull_username = var.ghcr_pull_username

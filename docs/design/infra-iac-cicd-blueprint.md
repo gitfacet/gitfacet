@@ -25,8 +25,8 @@ Six subjects, in the order in which wave 2 delivers them.
    `infra/envs/oss-demo/`.
 3. **End-to-end test on the real GitHub** (`cd-e2e-live`), run between the assembly of
    the image and its deployment; the deployment only takes place if it succeeds.
-4. **SaaS** `gitfacet-saas` (environments `staging` and `production`), described by
-   `infra/envs/staging/` and `infra/envs/prod/` and four modules.
+4. **SaaS** staging project `gitfacet-saas` and dedicated production project
+   `gitfacet-saas-prod`, described by `infra/envs/staging/` and `infra/envs/prod/` and four modules.
 5. **Pipelines** `infra-ci.yml` (checks on each pull request) and `cd-saas.yml`
    (build, preproduction, tests, promotion to production with human approval).
 6. **Public GitHub App** `GitFacet`, created from a manifest.
@@ -230,7 +230,7 @@ Postgres database of the Railway project `gitfacet-tfstate`, in the `Git Facet` 
 |---|---|---|
 | `infra/envs/oss-demo` | `oss_demo` | Project `gitfacet-oss-demo`, OAuth client of the demo, `demo` DNS, repository rules |
 | `infra/envs/staging` | `staging` | Project `gitfacet-saas`, `staging` environment, test Clerk, preproduction DNS |
-| `infra/envs/prod` | `prod` | `production` environment, production DNS |
+| `infra/envs/prod` | `prod` | Project `gitfacet-saas-prod`, `production` environment, production DNS |
 
 Each root declares only the schema; the address comes from the environment variable
 `PG_CONN_STR`, never from a file:
@@ -548,7 +548,7 @@ default `false`) to enable only after having given the Actions bot a bypass righ
   `nonce`, `aud`, `email`, `email_verified`. The current behavior, used by
   `run-oidc-e2e.sh`, does not change.
 
-## 6. SaaS `gitfacet-saas`
+## 6. SaaS platform
 
 ### 6.1 Overview
 
@@ -564,11 +564,10 @@ default `false`) to enable only after having given the Actions bot a bypass righ
                          └─────────┘                                   └────────────┘
 ```
 
-One Railway project, two environments. The project is created by the `staging` root
-(`default_environment_name = "staging"`, `prevent_destroy`); the `prod` root reads its
-identifier in the state of `staging` (`terraform_remote_state`, schema `staging`) and creates
-the `production` environment. `staging` is therefore always applied before `prod`, which is
-the order of the pipeline.
+The staging and production roots use separate Railway projects. The staging root creates
+`gitfacet-saas` with its default `staging` environment, while the prod root creates
+`gitfacet-saas-prod` with its default `production` environment. Their private networks and
+service names are therefore isolated, while the pipeline still applies staging before prod.
 
 ### 6.2 `infra/modules/railway` module
 
