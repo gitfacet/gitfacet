@@ -43,7 +43,11 @@ josh-proxy MUST be started with `uploadpack.allowAnySHA1InWant`, `uploadpack.all
 - **THEN** the request for a hidden object by its identifier is refused
 
 ### Requirement: Maintenance of josh's internal repository
-The gateway MUST repack live the pack files of josh-proxy's internal repository (in `/tmp`) as soon as they reach 20, with a margin below the limit of 32 beyond which every push fails (scenario 19), without stopping josh or changing the view identifiers, using the verified command cited in `tests/phase0/README.md`. `git repack -a -d` without `--cruft`, which deletes unreferenced objects, MUST NOT be run: it corrupts this repository.
+The gateway MUST repack live the pack files of each managed josh-proxy workspace (in the default
+`/tmp/josh-data` cache) as soon as they reach 20, with a margin below the limit of 32 beyond
+which every push fails (scenario 19), without stopping josh or changing the view identifiers,
+using the verified command cited in `tests/phase0/README.md`. `git repack -a -d` without `--cruft`,
+which deletes unreferenced objects, MUST NOT be run: it corrupts this repository.
 
 #### Scenario: repack threshold
 - **GIVEN** josh's internal repository has 19 pack files
@@ -87,7 +91,17 @@ The instance MUST always require `GITACL_REPO` (path of the upstream repository 
 - **THEN** the instance starts, with the warning of the `dev` provider (`identite` capability)
 
 ### Requirement: Optional variables
-The instance SHALL accept `GITACL_LISTEN` (listening address, default `0.0.0.0:8080`), `GITACL_BRANCH` (default `main`), `GITACL_JOSH_URL` (local josh-proxy, default `http://127.0.0.1:8000`), `GITACL_STATE_DIR` (temporary working folder), `GITACL_UPSTREAM_USER` (default `x-access-token`), `IDENTITY_PROVIDER` (`oidc` or `dev`, default `oidc`) and, with `oidc` only: `OIDC_ORG_ID` (only accept the tokens of this organization, Clerk), `OIDC_CLI_CLIENT_ID` (public OAuth client of the `gfct` CLI, advertised by the discovery), `OIDC_CLI_CLIENT_SECRET` (non-confidential secret of a "desktop application" client, published as is) and `PUBLIC_URL` (public address, `resource` field of the discovery). With `dev`, any `OIDC_*` or `ORG_DOMAIN` variable MUST stop the startup (`identite` capability).
+The instance SHALL accept `GITACL_LISTEN` (listening address, default `0.0.0.0:8080`),
+`GITACL_BRANCH` (default `main`), `GITACL_JOSH_URL` (external josh-proxy for composed mode,
+unset by default), `JOSH_POOL_CACHE_DIR` (managed cache, default `/tmp/josh-data`),
+`JOSH_POOL_MAX_WORKERS` (default `1`), `JOSH_PROXY_BIN`, `JOSH_REMOTE`, `GITACL_STATE_DIR`
+(temporary working folder), `GITACL_UPSTREAM_USER` (default `x-access-token`),
+`IDENTITY_PROVIDER` (`oidc` or `dev`, default `oidc`) and, with `oidc` only: `OIDC_ORG_ID` (only
+accept the tokens of this organization, Clerk), `OIDC_CLI_CLIENT_ID` (public OAuth client of the
+`gfct` CLI, advertised by the discovery), `OIDC_CLI_CLIENT_SECRET` (non-confidential secret of a
+"desktop application" client, published as is) and `PUBLIC_URL` (public address, `resource` field
+of the discovery). With `dev`, any `OIDC_*` or `ORG_DOMAIN` variable MUST stop the startup
+(`identite` capability).
 
 #### Scenario: OIDC_* variable refused in dev
 - **GIVEN** `IDENTITY_PROVIDER=dev` and `OIDC_ISSUER=https://accounts.google.com` defined

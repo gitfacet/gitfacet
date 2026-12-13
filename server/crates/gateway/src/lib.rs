@@ -107,9 +107,9 @@ where
 ///
 /// Shutdown: on the first signal the listener is closed (new connections are refused) and the
 /// requests in flight may finish for at most `GITACL_DRAIN_SECS`; past that delay the remaining
-/// connections are dropped. Either way the function returns `Ok` (exit code 0). In the
-/// all-in-one image, `dist/entrypoint.sh` stops josh-proxy only after this process has exited,
-/// so the requests drained here can still reach it.
+/// connections are dropped. Either way the function returns `Ok` (exit code 0), and managed
+/// `josh-proxy` workers are stopped only afterwards via `josh.shutdown()`, so the requests drained
+/// here can still reach them.
 ///
 /// Before listening: prepares private state dir (removes push leftovers), configures max
 /// duration of `git` commands. Background task: probes josh hardening on the fixed repository

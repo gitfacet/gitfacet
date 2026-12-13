@@ -1,8 +1,8 @@
 //! `git-acl-gateway`: OSS image binary. Single place that selects the modules:
 //! one repository (`tenant-single`), one identity provider (`identity-dev` or `identity-oidc`),
 //! one upstream backend (`upstream-github` or `upstream-local-git`), rules read through josh
-//! (`policy-josh`), and a fixed josh ([`StaticJosh`]). See docs/architecture-modules.md and
-//! server/README.md.
+//! (`policy-josh`), and a managed josh pool ([`JoshPool`]) by default, or a fixed josh ([`StaticJosh`])
+//! when `GITACL_JOSH_URL` is set. See docs/architecture-modules.md and server/README.md.
 
 #[cfg(not(any(feature = "identity-dev", feature = "identity-oidc")))]
 compile_error!("at least one identity module is required: identity-dev or identity-oidc");
@@ -11,12 +11,58 @@ compile_error!("at least one upstream module is required: upstream-github or ups
 
 use anyhow::{bail, Result};
 use gitacl_core::{
-    AclStore, IdentityProvider, MaintenanceConfig, PackMaintenance, ProtectedResourceMetadata,
-    TenantContext, UpstreamAccess, UpstreamBackend, Verdict,
+    AclStore, IdentityProvider, JoshError, JoshLease, JoshOp, JoshRuntime, MaintenanceConfig,
+    PackMaintenance, ProtectedResourceMetadata, TenantContext, UpstreamAccess, UpstreamBackend,
+    Verdict,
 };
 use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh, Telemetry};
 use gitacl_policy_josh::JoshPolicy;
 use gitacl_tenant_single::SingleTenantResolver;
+
+#[cfg(feature = "josh-pool")]
+use gitacl_josh_pool::{JoshPool, PoolConfig};
+
+/// The OSS image uses one managed josh process by default. An explicitly configured URL keeps
+/// the composed mode used by local development and the E2E harnesses.
+enum AnyJosh {
+    #[cfg(feature = "josh-pool")]
+    Pool(JoshPool),
+    Static(StaticJosh),
+}
+
+impl JoshRuntime for AnyJosh {
+    fn name(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "josh-pool")]
+            AnyJosh::Pool(pool) => pool.name(),
+            AnyJosh::Static(josh) => josh.name(),
+        }
+    }
+
+    async fn lease(&self, tenant: &TenantContext, op: JoshOp) -> Result<JoshLease, JoshError> {
+        match self {
+            #[cfg(feature = "josh-pool")]
+            AnyJosh::Pool(pool) => pool.lease(tenant, op).await,
+            AnyJosh::Static(josh) => josh.lease(tenant, op).await,
+        }
+    }
+
+    async fn is_ready(&self) -> bool {
+        match self {
+            #[cfg(feature = "josh-pool")]
+            AnyJosh::Pool(pool) => pool.is_ready().await,
+            AnyJosh::Static(josh) => josh.is_ready().await,
+        }
+    }
+
+    async fn shutdown(&self) {
+        match self {
+            #[cfg(feature = "josh-pool")]
+            AnyJosh::Pool(pool) => pool.shutdown().await,
+            AnyJosh::Static(josh) => josh.shutdown().await,
+        }
+    }
+}
 
 /// Identity selected by `IDENTITY_PROVIDER` (`oidc` by default, `dev` for test suites).
 enum AnyIdentity {
@@ -70,6 +116,18 @@ enum AnyUpstream {
     Github(gitacl_upstream_github::GithubToken),
     #[cfg(feature = "upstream-local-git")]
     LocalGit(gitacl_upstream_local_git::LocalGit),
+}
+
+impl AnyUpstream {
+    #[cfg(feature = "josh-pool")]
+    fn has_token(&self) -> bool {
+        match self {
+            #[cfg(feature = "upstream-github")]
+            AnyUpstream::Github(g) => g.has_token(),
+            #[cfg(feature = "upstream-local-git")]
+            AnyUpstream::LocalGit(l) => l.has_token(),
+        }
+    }
 }
 
 impl UpstreamBackend for AnyUpstream {
@@ -186,12 +244,32 @@ async fn main() -> Result<()> {
 
     let http = http_client(&cfg)?;
     let maintenance = PackMaintenance::new(MaintenanceConfig::from_env()?);
-    let josh = StaticJosh::from_env(maintenance)?;
+    let josh = if var("GITACL_JOSH_URL").is_some() {
+        tracing::info!("using externally managed josh-proxy (GITACL_JOSH_URL is set)");
+        AnyJosh::Static(StaticJosh::from_env(maintenance)?)
+    } else {
+        #[cfg(feature = "josh-pool")]
+        {
+            let mut pool_cfg = PoolConfig::from_env()?;
+            pool_cfg.require_auth = tenants.upstream().has_token();
+            let pool = JoshPool::from_config(pool_cfg, maintenance)?;
+            tracing::info!(
+                max_workers = pool.config().max_workers,
+                require_auth = pool.config().require_auth,
+                "using managed josh-proxy pool"
+            );
+            AnyJosh::Pool(pool)
+        }
+        #[cfg(not(feature = "josh-pool"))]
+        {
+            return Err(absent("josh-pool"));
+        }
+    };
     let policy = AclStore::with_source(JoshPolicy::new(cfg.state_dir.clone(), http.clone()));
     tracing::info!(
         repo = %tenants.tenant().repo,
         branch = %tenants.tenant().branch,
-        josh = %josh.base_url(),
+        josh = josh.name(),
         upstream = tenants.upstream().kind(),
         "modules wired"
     );

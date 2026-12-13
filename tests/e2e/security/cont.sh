@@ -155,8 +155,9 @@ sc_T_CONT_10() {
   if grep '^entrypoint:.*josh' "$WORK/cont10.log" | grep -q '127\.0\.0\.1'; then
     ko "josh startup line claims 127.0.0.1" "$(grep '^entrypoint:.*josh' "$WORK/cont10.log")"
   else ok; fi
-  if grep -q 'josh-proxy listens on all interfaces' "$WORK/cont10.log"; then ok
-  else ko "missing 'all interfaces' warning"; fi
+  if grep -q 'starting git-acl-gateway with JoshPool' "$WORK/cont10.log" \
+    || grep -q 'josh-proxy listens on all interfaces' "$WORK/cont10.log"; then ok
+  else ko "missing managed josh startup line"; fi
 }
 sc_T_CONT_11() {
   local p

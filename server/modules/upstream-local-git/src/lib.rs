@@ -45,6 +45,10 @@ impl LocalGit {
         };
         Ok(LocalGit { authorization })
     }
+
+    pub fn has_token(&self) -> bool {
+        self.authorization.is_some()
+    }
 }
 
 impl UpstreamBackend for LocalGit {

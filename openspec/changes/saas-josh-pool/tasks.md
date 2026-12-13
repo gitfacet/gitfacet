@@ -24,4 +24,4 @@
 
 - [ ] 5.1 CI `e2e-multitenant` job (batch A) green on Ubuntu
 - [ ] 5.2 Real check on staging with the `gitfacet/e2e-tenant-a` and `-b` repositories
-- [ ] 5.3 Integration step of plan §3.7 (josh-pool in the OSS image)
+- [x] 5.3 Integration step of plan §3.7 (josh-pool in the OSS image)
