@@ -45,8 +45,8 @@ if ! services=$(railway_state_services "$dir") || [[ -z $services ]]; then
     if orphan_data=$(railway_gql "$orphan_q" "$(jq -cn --arg projectId "$project_id" '{projectId: $projectId}')" 2>&1); then
       jq -r '
         def nodes: (.edges // []) | map(.node);
-        ([.project.environments.edges[].node.serviceInstances | nodes | .[].serviceId] | unique) as $services
-        | ([.project.environments.edges[].node.volumeInstances | nodes | map(select((.serviceId // "") != "")) | .[].volumeId] | unique) as $attached
+        ([.project.environments.edges[]?.node.serviceInstances | nodes | .[].serviceId] | unique) as $services
+        | ([.project.environments.edges[]?.node.volumeInstances | nodes | map(select((.serviceId // "") != "")) | .[].volumeId] | unique) as $attached
         | ([.project.services | nodes[] | . as $s | select($services | index($s.id) | not) | "service \(.name) (\(.id)): zero service instances"]),
           ([.project.volumes | nodes[] | . as $v | select($attached | index($v.id) | not) | "volume \(.name) (\(.id)): unattached"])
         | .[]' <<<"$orphan_data" 2>/dev/null | while IFS= read -r line; do
