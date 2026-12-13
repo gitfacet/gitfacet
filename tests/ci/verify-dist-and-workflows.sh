@@ -231,6 +231,17 @@ assert "-mtime +14 -delete" in json.dumps(ci_jobs["ci"])
 assert "plan-check.sh check forced" in json.dumps(ci_jobs["ci"])
 ci_runs_text = "\n".join(str(s.get("run") or "") for s in ci_jobs["ci"].get("steps") or [])
 assert 'rm -f ".turbo/cache/$entry"' in ci_runs_text and "IMPORT_MODE" not in json.dumps(ci_jobs["ci"])
+ci_plan_downloads = [
+    (job_id, step.get("with") or {})
+    for job_id, job in ci_jobs.items()
+    for step in (job.get("steps") or [])
+    if str(step.get("uses") or "").startswith("actions/download-artifact") and (step.get("with") or {}).get("name") == "ci-plan"
+]
+assert len(ci_plan_downloads) >= 6, f"ci.yml: expected >= 6 ci-plan downloads, got {len(ci_plan_downloads)}"
+for job_id, w in ci_plan_downloads:
+    assert w.get("path") == ".ci-out", f"ci.yml:{job_id}: ci-plan must download into .ci-out (LCA stripping), got {w!r}"
+for t, cfg in turbo_tasks.items():
+    assert not cfg.get("dependsOn"), f"turbo.json:{t}: sharded CI requires independent tasks (no dependsOn)"
 # Endurance suite remains in the release deployment chain.
 # Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
 # live suite, so it gates every deployment.

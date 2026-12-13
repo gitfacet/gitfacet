@@ -431,7 +431,7 @@ jobs:
         with: { node-version: "24", cache: npm }
       - run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
-        with: { name: ci-plan }
+        with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: contains(needs.plan.outputs.fast_tasks, 'server-rust') || contains(needs.plan.outputs.fast_tasks, 'cli-rust') || contains(needs.plan.outputs.fast_tasks, 'rust-deps') || needs.plan.outputs.full_run == 'true'
@@ -476,18 +476,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
           cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
           for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
             cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
           done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-fast
-          path: |
-            .ci-out/shard-out
-            .ci-out/measures.tsv
-            .ci-out/compute.tsv
+          path: .ci-out/shard-out
           include-hidden-files: true
           retention-days: 1
 
@@ -510,7 +510,7 @@ jobs:
         with: { node-version: "24", cache: npm }
       - run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
-        with: { name: ci-plan }
+        with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -535,18 +535,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
           cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
           for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
             cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
           done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-e2e-host
-          path: |
-            .ci-out/shard-out
-            .ci-out/measures.tsv
-            .ci-out/compute.tsv
+          path: .ci-out/shard-out
           include-hidden-files: true
           retention-days: 1
 
@@ -601,7 +601,7 @@ jobs:
         with: { node-version: "24", cache: npm }
       - run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
-        with: { name: ci-plan }
+        with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with:
@@ -652,18 +652,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
           cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
           for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
             cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
           done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-dist
-          path: |
-            .ci-out/shard-out
-            .ci-out/measures.tsv
-            .ci-out/compute.tsv
+          path: .ci-out/shard-out
           include-hidden-files: true
           retention-days: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -694,7 +694,7 @@ jobs:
         with: { node-version: "24", cache: npm }
       - run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
-        with: { name: ci-plan }
+        with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with:
@@ -728,18 +728,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
           cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
           for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
             cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
           done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-load-${{ matrix.part }}
-          path: |
-            .ci-out/shard-out
-            .ci-out/measures.tsv
-            .ci-out/compute.tsv
+          path: .ci-out/shard-out
           include-hidden-files: true
           retention-days: 1
 
@@ -763,7 +763,7 @@ jobs:
         with: { node-version: "24", cache: npm }
       - run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
-        with: { name: ci-plan }
+        with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: contains(needs.plan.outputs.saas_tasks, 'public-export') || needs.plan.outputs.full_run == 'true'
@@ -800,18 +800,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
           cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
           for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
             cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
           done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ci-shard-saas-public
-          path: |
-            .ci-out/shard-out
-            .ci-out/measures.tsv
-            .ci-out/compute.tsv
+          path: .ci-out/shard-out
           include-hidden-files: true
           retention-days: 1
 
@@ -842,7 +842,7 @@ jobs:
         with: { node-version: "24", cache: npm }
       - run: npm ci --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
-        with: { name: ci-plan, path: . }
+        with: { name: ci-plan, path: .ci-out }
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .turbo/cache

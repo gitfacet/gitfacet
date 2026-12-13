@@ -46,7 +46,7 @@ files every task depends on (`globalDependencies`: `ci.yml`, `turbo.json`, `pack
 `.cargo/config.toml`, `rust-toolchain.toml`, `rust-toolchain` should they appear) and the tool versions (`globalEnv`). A task whose hash
 matches a run that passed is **not run again**: its log is replayed from the cache.
 
-- Change only `web/`: `web` and `sbom` run, the rest is cached.
+- Change only `web/`: `web` runs (and `sbom` on `main` when `web/package*.json` changes), the rest is cached.
 - Change `server/`: every Rust and image task runs; `web`, `idp`, `e2e-phase0` are cached.
 - Change only documentation outside the inputs: every task is cached.
 - Change a global file (`ci.yml`, `turbo.json`, `tasks.sh`, ...): everything runs.
@@ -128,6 +128,7 @@ Isolation between suites that run together:
 - each suite has its own Docker Compose project (`GITACL_E2E_PROJECT`, `GITACL_*_PROJECT`), its
   own host ports (chosen free at start) and its own working directory;
 - Trivy (one shared database) and image builds take a lock (`locked`);
+- `web/node_modules` is taken under a lock (`web-npm`) so `web` and `sbom` never race when run locally in the same checkout;
 - the load suite's thresholds are unchanged; its timing scenarios measure the gateway, which runs
   in its own container.
 

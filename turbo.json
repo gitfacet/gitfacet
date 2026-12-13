@@ -434,9 +434,6 @@
       ],
       "outputs": [
         ".ci-out/sbom/**"
-      ],
-      "dependsOn": [
-        "web"
       ]
     },
     "public-export": {

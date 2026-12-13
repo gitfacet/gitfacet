@@ -265,6 +265,10 @@ task_image-scan() {
   trivy image --scanners secret --exit-code 1 git-acl-dist:ci
 }
 # CycloneDX inventories for the image, Rust crates and web app (pushes to main only).
+# shellcheck disable=SC2329 # called indirectly via locked
+web_sbom_unlocked() {
+  (cd web && npm ci --ignore-scripts --no-fund && npm sbom --sbom-format cyclonedx >"$1/sbom-web.cdx.json")
+}
 task_sbom() {
   local d f sbom="$OUT/sbom"
   dist_image
@@ -275,7 +279,7 @@ task_sbom() {
     (cd "$d" && cargo cyclonedx --format json --override-filename "sbom-$d.cdx")
     find "$d" -name "sbom-$d.cdx.json" -not -path '*/target/*' -exec mv {} "$sbom/" \;
   done
-  (cd web && npm ci --ignore-scripts --no-fund && npm sbom --sbom-format cyclonedx >"$sbom/sbom-web.cdx.json")
+  locked web-npm web_sbom_unlocked "$sbom"
   for f in sbom-image sbom-server sbom-cli sbom-web; do
     test -s "$sbom/$f.cdx.json" || { echo "::error::$f.cdx.json missing or empty"; exit 1; }
   done
@@ -344,7 +348,8 @@ task_workflow-lint() {
 }
 
 # Web application (web/) and test identity provider (tests/idp/).
-task_web() {
+# shellcheck disable=SC2329 # called indirectly via locked
+task_web_unlocked() {
   cd web
   # No dependency install scripts (none is needed: the lock file marks no package with one).
   npm ci --ignore-scripts --no-fund
@@ -363,6 +368,7 @@ task_web() {
     INTERNAL_API_SECRET=ci-dummy-ci-dummy-ci-dummy-ci-dummy \
     compute 6 npm run build
 }
+task_web() { locked web-npm task_web_unlocked; }
 task_idp() {
   (cd tests/idp && npm ci --ignore-scripts --no-fund && npm audit --omit=dev --audit-level=high && npm audit signatures)
   tests/idp/run.sh
