@@ -15,12 +15,18 @@
 //! 8. per-commit changes, oldest to newest, checked by `acl::push_policy::check_push`
 //!    (all-or-nothing);
 //! 9. write: each commit is replayed onto H's full tree (same author, dates, and message;
-//!    first parent H), then pushed to josh via its unfiltered repository URL, with a
-//!    `--force-with-lease` for the exact upstream branch tip H. Service credentials are passed
-//!    via environment, never any push option. Josh forwards the lease atomically to upstream:
-//!    if `main` moved since H, nothing is written. (Pushing into the filtered
-//!    view would cause josh to attach the commit to the oldest upstream commit with the same
-//!    view, breaking every push after a commit invisible to the identity.)
+//!    first parent H), then pushed via josh's unfiltered repository URL with
+//!    `--force-with-lease=refs/heads/<branch>:<head>`. Client reads, views, and the H fetch remain
+//!    pinned on `@<H>`; writing uses the unpinned repository URL because `@<H>` advertises only
+//!    a synthetic ref (`refs/heads/_<H>`) and cannot satisfy a lease on `refs/heads/<branch>`.
+//!    Git checks the refreshed `refs/heads/<branch>` advertisement against H before sending a
+//!    packfile, rejecting prior rollbacks and forward moves with `(stale info)`; concurrent
+//!    forward moves during that single round-trip are rejected by upstream's non-fast-forward
+//!    check (`--force` is never passed). Known boundary while writing through josh-proxy r26.08.28:
+//!    josh runs plain `git push` upstream without `--force-with-lease`, so closing a rollback window
+//!    within that round-trip requires direct upstream push (`#90`). (Pushing into the filtered view
+//!    would cause josh to attach the commit to the oldest upstream commit with the same view,
+//!    breaking every push after a commit invisible to the identity.)
 //! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip G
 //!     back, uncached, with retries, 10 s in all (#83). G is the written commit C or descends
 //!     from it (bounded ancestry check in the replay repo) → accepted; a view of C that differs
@@ -684,10 +690,14 @@ where
         // Keep the first repo alive: the second borrows its objects.
         let _first = work;
         let work = replay;
-        // Read H through its pinned, unfiltered view. The write uses Josh's unpinned repository
-        // URL because a pinned URL advertises a synthetic ref and therefore makes Git's exact
-        // `refs/heads/<branch>:<head>` lease appear stale even when upstream is still at H.
-        // Josh r26.08.28 forwards the lease from this unfiltered write to upstream atomically.
+        // Read H through its pinned, unfiltered view. The write uses josh's unpinned repository
+        // URL because a pinned URL advertises only the synthetic `refs/heads/_<H>` ref and
+        // therefore makes Git's exact `refs/heads/<branch>:<head>` lease fail even when upstream
+        // is still at H. Git checks `refs/heads/<branch> == H` against josh's refreshed
+        // advertisement before uploading a packfile, and omits `--force` so concurrent forward
+        // moves stay protected by upstream's non-fast-forward check. (josh-proxy r26.08.28 sends
+        // plain `git push` upstream without `--force-with-lease`, leaving only the single
+        // round-trip rollback window closed by direct upstream push in #90.)
         let read_upstream = git_url(&s.pinned_url(&head, UNFILTERED));
         let write_upstream = git_url(&s.repo_url());
         let refspec = format!("+refs/heads/_{head}:refs/heads/upstream");
@@ -711,9 +721,10 @@ where
         })
         .await?;
         let target = format!("{tip}:refs/heads/{}", s.tenant.branch);
-        // Josh r26.08.28 forwards this exact lease to its upstream receive-pack. A stale lease
-        // is therefore an atomic proof that the upstream branch was not updated, even when the
-        // tip read back below is an older commit and cannot be related to H.
+        // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
+        // and advances before sending any packfile). Still confirm via read-back below: `(stale
+        // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still
+        // accepts if the exact same commit landed concurrently.
         let lease_arg = force_with_lease(&s.tenant.branch, &head);
         // Full output kept for the decision (#83) and debug logs, never sent to the client. A
         // failed or interrupted call (timeout, josh gone) is a write attempt too: the upstream
@@ -1684,9 +1695,11 @@ where
     let answered = !write.ok && write.refusal.is_some();
     let (seen, after) =
         read_back_loop(read, relate, base, tip, write.ok, answered, tenant, budget).await;
-    // A stale-info status is emitted by git before Josh can write upstream. It is conclusive
-    // even if the subsequent tip read sees a rollback older than `base`.
-    let outcome = if write.lease_conflict {
+    // A stale-info status is emitted by git before uploading a packfile, so a non-positive
+    // read-back (including a rollback older than `base`) is conclusively a conflict. Still honor
+    // a positive read-back (`Tip` or `Descendant`): e.g. two concurrent pushes of the identical
+    // commit where the second sees `(stale info)` after the first landed `tip`.
+    let outcome = if write.lease_conflict && !matches!(seen, Observed::Tip | Observed::Descendant) {
         PushOutcome::Refused { head_moved: true }
     } else {
         decide_outcome(write.ok, answered, seen)
@@ -3415,6 +3428,31 @@ mod tests {
         );
         assert!(advanced.lease_conflict);
         assert_eq!(advanced.refusal.as_deref(), Some("stale info"));
+    }
+
+    #[tokio::test]
+    async fn stale_lease_keeps_positive_read_back() {
+        let out = "To http://josh/private/depot.git\n\
+!\tnew:refs/heads/main\t[rejected] (stale info)\nDone\n";
+        let (done_tip, _, _) = concluded(
+            WriteCall::new(false, out, "", "main"),
+            vec![Some(TIP)],
+            None,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(done_tip.outcome, PushOutcome::Accepted);
+        assert_eq!(done_tip.seen, Observed::Tip);
+
+        let (done_desc, _, _) = concluded(
+            WriteCall::new(false, out, "", "main"),
+            vec![Some("newer")],
+            Some(Observed::Descendant),
+            Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(done_desc.outcome, PushOutcome::Accepted);
+        assert_eq!(done_desc.seen, Observed::Descendant);
     }
 
     /// Scripted read-back: `reads` are returned in order (`None` = read error), then errors;
