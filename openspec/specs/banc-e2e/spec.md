@@ -49,7 +49,7 @@ Each scenario SHALL check the result on both sides. Client side: `git` exit code
 - **THEN** the client sees a refusal with code `non-autorise` that only quotes the pushed path, and the upstream head has not moved
 
 ### Requirement: Catalog of the 72 scenarios
-The suite SHALL cover the catalog of `tests/e2e/SCENARIOS.md` §3, from the simplest to the most complex: reading and visibility (L01–L14), addition (A01–A16), deletion (S01–S11), modification (M01–M14), collisions and hidden paths (C01–C12), moves, Git protocol and permission dynamics (X01–X15). Each scenario SHALL carry a tracking status (to do, partially covered, covered) and MUST be linked to the requirement it checks in the canonical specifications.
+The suite SHALL cover the catalog of `tests/e2e/SCENARIOS.md` §3, from the simplest to the most complex: reading and visibility (L01–L14), addition (A01–A16), deletion (S01–S11), modification (M01–M14), collisions and hidden paths (C01–C12), moves, Git protocol and permission dynamics (X01–X16). Each scenario SHALL carry a tracking status (to do, partially covered, covered) and MUST be linked to the requirement it checks in the canonical specifications.
 
 #### Scenario: tracking of a scenario
 - **WHEN** one opens the S07 entry of the catalog

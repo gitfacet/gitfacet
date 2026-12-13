@@ -1,6 +1,6 @@
 # controle-push — specification
 
-> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/controle-push/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md). Implementation status: **not built** (the gateway still answers `403` to every push); target scenarios `A01`–`A16`, `S01`–`S11`, `M01`–`M14`, `C01`–`C12`, `X01`–`X15`.
+> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/controle-push/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md). Implementation status: **not built** (the gateway still answers `403` to every push); target scenarios `A01`–`A16`, `S01`–`S11`, `M01`–`M14`, `C01`–`C12`, `X01`–`X16`.
 
 ## Purpose
 
@@ -54,17 +54,22 @@ The gateway MUST NOT advertise to the client support for push options (`git push
 - **THEN** the gateway ends the push without writing anything, and josh-proxy receives no option
 
 ### Requirement: Write on the checked head
-The first written commit MUST have as parent the base commit H of the checks. The gateway SHALL forward the write to josh-proxy, to `refs/heads/main` only, through the address pinned on H (`<repository>.git@<H><filter>.git`), which josh refuses if `main` has moved (scenario 18). If `main` has changed, nothing MUST be written and the push is refused with the code `amont` and the explanation `main a changé pendant le push : faites git pull --rebase puis poussez à nouveau` ("main changed during the push: run git pull --rebase then push again"), without retry.
+The first written commit MUST have as parent the base commit H of the checks. While client reads and views stay pinned on H (`vue-filtree` capability), the gateway SHALL forward the write to `refs/heads/main` only, conditioned on `refs/heads/main` still equaling H via `--force-with-lease=refs/heads/main:<H>` (never `--force`) through josh-proxy's unpinned repository address (`<repository>.git`, because `<repository>.git@<H><filter>.git` advertises only `refs/heads/_<H>`). If `main` has changed (advanced or rolled back before the lease check), nothing MUST be written and the push is refused with the code `amont` and the explanation `main a changé pendant le push : faites git pull --rebase puis poussez à nouveau` ("main changed during the push: run git pull --rebase then push again"), without retry; if a positive read-back proves the replayed commit itself landed concurrently (`Observed::Tip` or `Descendant`), the outcome follows read-back truth (`Accepted`). (Known boundary while relaying through josh-proxy r26.08.28: josh's own upstream `git push` omits `--force-with-lease`, leaving a single-round-trip rollback window between Git's ref advertisement check and upstream push until direct upstream push replaces josh writes; concurrent advances remain blocked atomically by upstream's non-fast-forward rule.)
 
 #### Scenario: upstream head unchanged (18)
 - **GIVEN** the checks of carole's push on `rh/politique-rh.md` read the head H
-- **WHEN** the gateway writes through the address pinned on H and `main` is still H
+- **WHEN** the gateway writes through josh's unpinned repository address with `--force-with-lease=refs/heads/main:<H>` and `main` is still H
 - **THEN** the push is accepted and the written commit has H as parent
 
 #### Scenario: upstream head advanced by a hidden commit during the push (18)
 - **GIVEN** the checks of carole's push read the head H, then a commit on `rh/direction/`, hidden for her, becomes the head
-- **WHEN** the gateway writes through the address pinned on H
-- **THEN** josh refuses, the push is refused with the code `amont`, and the upstream repository keeps the hidden commit as head
+- **WHEN** the gateway writes with `--force-with-lease=refs/heads/main:<H>`
+- **THEN** the write is rejected, the push is refused with the code `amont`, and the upstream repository keeps the hidden commit as head
+
+#### Scenario: upstream head rolled back during the push (#91)
+- **GIVEN** the checks of a push read the head H, then `main` is rolled back on upstream to an ancestor of H before the lease check
+- **WHEN** the gateway writes with `--force-with-lease=refs/heads/main:<H>`
+- **THEN** Git rejects the stale lease `(stale info)`, nothing is written, and if read-back does not observe the replayed commit upstream the push is refused with the code `amont`
 
 #### Scenario: two simultaneous pushes
 - **GIVEN** bob pushes on `dev/`; his checks read the head H1
