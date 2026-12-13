@@ -20,7 +20,7 @@ use gitacl_policy_josh::JoshPolicy;
 use gitacl_tenant_single::SingleTenantResolver;
 
 #[cfg(feature = "josh-pool")]
-use gitacl_josh_pool::JoshPool;
+use gitacl_josh_pool::{JoshPool, PoolConfig};
 
 /// The OSS image uses one managed josh process by default. An explicitly configured URL keeps
 /// the composed mode used by local development and the E2E harnesses.
@@ -116,6 +116,18 @@ enum AnyUpstream {
     Github(gitacl_upstream_github::GithubToken),
     #[cfg(feature = "upstream-local-git")]
     LocalGit(gitacl_upstream_local_git::LocalGit),
+}
+
+impl AnyUpstream {
+    #[cfg(feature = "josh-pool")]
+    fn has_token(&self) -> bool {
+        match self {
+            #[cfg(feature = "upstream-github")]
+            AnyUpstream::Github(g) => g.has_token(),
+            #[cfg(feature = "upstream-local-git")]
+            AnyUpstream::LocalGit(l) => l.has_token(),
+        }
+    }
 }
 
 impl UpstreamBackend for AnyUpstream {
@@ -238,9 +250,12 @@ async fn main() -> Result<()> {
     } else {
         #[cfg(feature = "josh-pool")]
         {
-            let pool = JoshPool::from_env(maintenance)?;
+            let mut pool_cfg = PoolConfig::from_env()?;
+            pool_cfg.require_auth = tenants.upstream().has_token();
+            let pool = JoshPool::from_config(pool_cfg, maintenance)?;
             tracing::info!(
                 max_workers = pool.config().max_workers,
+                require_auth = pool.config().require_auth,
                 "using managed josh-proxy pool"
             );
             AnyJosh::Pool(pool)

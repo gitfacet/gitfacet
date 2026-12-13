@@ -49,7 +49,7 @@ git clone https://git.acme.test/acme/company-brain.git
 josh-proxy must be **hardened** (three `uploadpack.allow*SHA1InWant` settings set to `false`); otherwise the gateway refuses to start. Full commands: [`server/README.md`](server/README.md).
 
 ```bash
-IDENTITY_PROVIDER=dev GITACL_REPO=etdej/git-acl-demo cargo run -p git-acl-gateway
+IDENTITY_PROVIDER=dev GITACL_REPO=etdej/git-acl-demo GITACL_JOSH_URL=http://127.0.0.1:8000 cargo run -p git-acl-gateway
 git clone http://claire:claire@127.0.0.1:8080/etdej/git-acl-demo.git
 ```
 

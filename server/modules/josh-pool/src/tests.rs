@@ -189,6 +189,7 @@ fn configuration_defaults_and_errors() {
     assert_eq!(c.idle_check, Duration::from_secs(30));
     assert_eq!(c.proxy_bin, PathBuf::from("/usr/bin/josh-proxy"));
     assert_eq!(c.remote, "https://github.com");
+    assert!(c.require_auth);
     let get = |k: &'static str, v: &'static str| move |n: &str| (n == k).then(|| v.to_string());
     assert!(PoolConfig::from_lookup(get("JOSH_POOL_MAX_WORKERS", "0")).is_err());
     assert!(PoolConfig::from_lookup(get("JOSH_POOL_MAX_WORKERS", "65")).is_err());
@@ -274,6 +275,34 @@ fn command_is_exact_and_environment_has_no_secret() {
     }
 }
 
+#[test]
+fn command_omits_require_auth_when_disabled() {
+    let cfg = PoolConfig {
+        cache_dir: PathBuf::from("/cache/josh"),
+        remote: "https://github.com".into(),
+        require_auth: false,
+        ..PoolConfig::default()
+    };
+    let c = josh_command(&cfg, Path::new("/cache/josh/ws-1"), 18003);
+    let args: Vec<String> = c
+        .as_std()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "--local",
+            "/cache/josh/ws-1",
+            "--remote",
+            "https://github.com",
+            "--port",
+            "18003",
+            "--gc",
+        ]
+    );
+}
+
 // ------------------------------------------------------------------ lifecycle
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -299,7 +328,24 @@ async fn spawned_on_first_lease_only_with_clean_environment() {
         .contains("\"GIT_CONFIG_KEY_0\": \"uploadpack.allowAnySHA1InWant\""));
     assert!(info.raw.contains("uploadpack.allowReachableSHA1InWant"));
     assert!(info.raw.contains("uploadpack.allowTipSHA1InWant"));
-    for secret in ["SECRET_TOKEN", "UPSTREAM_TOKEN", "IDENTITY_"] {
+    if let Some((parent_var, _)) = std::env::vars().find(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "PATH"
+                | "HOME"
+                | "RUST_LOG"
+                | "GIT_CONFIG_COUNT"
+                | "LC_CTYPE"
+                | "__CF_USER_TEXT_ENCODING"
+        ) && !k.starts_with("GIT_CONFIG_")
+            && !k.starts_with("PY")
+    }) {
+        assert!(
+            !info.raw.contains(&format!("\"{parent_var}\":")),
+            "parent variable leaked into josh environment: {parent_var}"
+        );
+    }
+    for secret in ["GITACL_UPSTREAM_TOKEN", "GITHUB_TOKEN", "OIDC_"] {
         assert!(!info.raw.contains(secret), "{secret}");
     }
     // Own process group.

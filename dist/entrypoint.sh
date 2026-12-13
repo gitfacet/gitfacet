@@ -69,7 +69,7 @@ if [ -n "${GITACL_JOSH_URL:-}" ]; then
   if [ -n "${GITACL_LISTEN:-}" ]; then
     check_port "GITACL_LISTEN port" "${GITACL_LISTEN##*:}"
   fi
-  exec /sbin/tini -g -- /usr/local/bin/git-acl-gateway
+  exec /sbin/tini -- /usr/local/bin/git-acl-gateway
 fi
 
 # --- All-in-one mode. ---
@@ -84,4 +84,4 @@ chmod 0700 "$cache_dir" "$state_dir"
 export JOSH_POOL_CACHE_DIR="$cache_dir"
 export JOSH_POOL_MAX_WORKERS="${JOSH_POOL_MAX_WORKERS:-1}"
 log "starting git-acl-gateway with JoshPool (max workers $JOSH_POOL_MAX_WORKERS, cache $cache_dir)"
-exec /sbin/tini -g -- /usr/local/bin/git-acl-gateway
+exec /sbin/tini -- /usr/local/bin/git-acl-gateway

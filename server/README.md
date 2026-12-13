@@ -42,7 +42,7 @@ docker run --rm -p 127.0.0.1:8000:8000 \
 ```
 
 ```bash
-IDENTITY_PROVIDER=dev GITACL_REPO=etdej/git-acl-demo cargo run -p git-acl-gateway
+IDENTITY_PROVIDER=dev GITACL_REPO=etdej/git-acl-demo GITACL_JOSH_URL=http://127.0.0.1:8000 cargo run -p git-acl-gateway
 ```
 
 ```bash
