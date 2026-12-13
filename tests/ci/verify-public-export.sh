@@ -340,8 +340,8 @@ scan_forbidden "Clerk application or instance ID" 'app_3[A-Za-z0-9]{15,}|ins_3[A
 scan_forbidden "JWT" 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
 echo "No private paths, crates, symbols, secrets, or tokens in export"
 [ ! -e "$EXPORT_DIR/server/crates/gateway/src/telemetry_enabled.rs" ] || fail "enabled telemetry source leaked into public export"
-if grep -RIlE 'opentelemetry|OTEL_EXPORTER' "$EXPORT_DIR/server" >/dev/null; then
-  fail "OpenTelemetry dependency, source, or OTLP configuration leaked into public server export"
+if grep -RIilE 'opentelemetry|OTEL_EXPORTER' "$EXPORT_DIR" >/dev/null; then
+  fail "OpenTelemetry dependency, source, or OTLP configuration leaked into public export"
 fi
 
 echo "=== 3. Manifest, Cargo workspace, dependency policy ==="

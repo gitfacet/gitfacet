@@ -1740,6 +1740,7 @@ for env in staging prod; do
     "$dir/variable-names-otel.json"
   check "$env: Grafana OTLP variable names pass service-env.py" \
     python3 "$root/infra/tests/service-env.py" "$dir/variable-names-otel.json" "$root"
+  # shellcheck disable=SC2016 # expanded inside bash -c
   check "$env: Grafana OTLP header token is absent from plan output" \
     bash -c '! grep -Fq "$1" "$2"' _ "$otel_token" "$otel_output"
   # Negative control: the variable set of the failed first deployment.
