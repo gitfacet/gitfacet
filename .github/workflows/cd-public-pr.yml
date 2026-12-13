@@ -117,6 +117,7 @@ jobs:
           workspaces: |
             server
             cli
+          shared-key: rust-server-cli
           save-if: false
 
       - name: Install trivy, actionlint, and zizmor (exact versions, verified checksums)

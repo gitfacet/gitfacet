@@ -288,9 +288,11 @@ To go back to GitHub's machines, delete the variable.
 
 - **Result cache imported from a pull request.** The plan imports only a successful `pull_request`
   artifact for the merged head from this repository, then validates every imported hash. Fork pull
-  requests are disabled and repository authors already have write access. Imported entries speed up
-  that merge run only and are removed unconditionally before saving `main`'s `turbo-v1-*` cache,
-  never persisted across runs. Set `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import.
+  requests are disabled and repository authors already have write access. By default, validated
+  imported entries for non-`published` tasks are staged and promoted into `main`'s `turbo-v1-*`
+  cache after the final checks and before the cache is saved. Set
+  `GITFACET_CI_IMPORT_PR_CACHE=strict` to run the merge import without persisting promoted entries,
+  or `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import entirely.
 - **SaaS multi-tenant E2E build profile.** `shard-saas` builds `dist/Dockerfile.saas` in `release`
   mode (with `identity-dev` for the hermetic test harness) on its own dedicated runner in parallel
   with the other shards, keeping `CARGO_PROFILE=release` under test before every merge as well as

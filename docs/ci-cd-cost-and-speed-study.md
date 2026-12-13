@@ -10,17 +10,24 @@ by the repository.
 
 The current two-core GitHub runner is CPU-bound during cold Rust and image builds. The longest
 latency is created by the two-tenant image, the public export checks, and the load suite's timers.
-The largest avoidable cost is a cache scope problem. A pull request merge ref could not use the
-latest `main` Turborepo cache after `main` advanced, so a documentation-only PR planned 13 of 17
-tasks.
+The largest avoidable cost was loss of validated pull-request cache entries when a merge ran on
+`main`. The `main` Plan imported a successful same-repository PR artifact, but the final `ci` job
+removed those entries before `Save main result cache`. The resulting `turbo-v1-*` cache lacked
+hashes from the current `main` head, which caused the 13–15 misses on docs-only PR #90 (`49166995768`).
+Separately, PR #141 run `49172081364` confirmed that the single `restore-keys: turbo-v1-` step already
+restored `main`'s newest cache (`turbo-v1-49168424912-1`), while its 17 misses were expected because
+PR #141 modified `.github/workflows/ci.yml` (listed in `turbo.json` `globalDependencies`).
 
-This branch makes three safe changes with GitHub-hosted runners. Same-repository pull requests
-select a recent `main` Turborepo cache in Plan, publish its `main_turbo_cache_key` output, and let
-the final `ci` job restore exactly that key without an extra API call or `actions: read` permission.
-`cd-saas` compares from the last SHA whose required deployment job succeeded before allocating
-image-build and deployment jobs. `cd-public-pr` restores Cargo targets, seeds
-`VERIFY_PUBLIC_TARGET_DIR`, and builds its export image through BuildKit with a read-only layer
-cache.
+This branch keeps the normal single Turborepo restore, imports only on a `main` push, and stages
+validated imported non-`published` entries. The `plan` job uploads that staged set separately and
+passes `has_promoted_cache` to `ci`; the final job downloads it only when eligible and promotes it
+with a no-clobber copy immediately before saving the `main` cache. `strict` validates the merge
+without persistence, while `false` disables import. The Rust cache steps now use the shared
+`rust-server-cli` key, removing five duplicated `v0` cache families and allowing `cd-public-pr`
+to hit the same Cargo cache. `cd-saas` compares from the last SHA whose required deployment job
+succeeded before allocating image-build and deployment jobs. `cd-public-pr` restores Cargo
+targets, seeds `VERIFY_PUBLIC_TARGET_DIR`, and builds its export image through BuildKit with a
+read-only layer cache.
 No external provider, long-lived credential, or deployment contract is changed.
 
 ## Measured baseline
@@ -30,8 +37,8 @@ No external provider, long-lived credential, or deployment contract is changed.
 | Run | Event and result | Wall-clock job durations | Finding |
 |---|---|---:|---|
 | `49166995768` | PR #90, `df21c376`, in progress at collection | Plan 13 s, AI review 100 s, `build-dist` 123 s, remaining shards active | 13 MISS and 4 HIT in Plan. Docs/OpenSpec-only changes still started every build-dependent shard. |
-| `49165912886` | PR #90, `429c3245`, success | AI review 130 s, Plan 17 s, fast shard 65 s, final 20 s | Earlier PR cache made only the fast shard run. |
-| `49165304508` | PR #90, `5c1b6f8e`, success | AI review 78 s, Plan 10 s, fast shard 69 s, final 12 s | Same-repository PR cache was effective until `main` moved ahead. |
+| `49165912886` | PR #90, `429c3245`, success | AI review 130 s, Plan 17 s, fast shard 65 s, final 20 s | Default-branch cache (`turbo-v1-*`) made only the fast shard run. |
+| `49165304508` | PR #90, `5c1b6f8e`, success | AI review 78 s, Plan 10 s, fast shard 69 s, final 12 s | Default-branch cache (`turbo-v1-*`) was effective until `main` moved ahead and discarded PR-imported hashes. |
 | `49164219744` | Code-changing PR, success | 2,915 s summed job time | Nine shard/build jobs. Wall-clock was approximately 13 minutes. |
 | `49165999482` | `main` push, success | 650 s summed job time | Cold `build-dist` was 453 s. |
 | `49165168766` | `cd-saas`, failure | 722 s summed job time, about 12 m 20 s | Build 518 s, staging deploy 189 s, then production head guard failed. |
@@ -68,36 +75,32 @@ tested, `cd-e2e-live` should test that digest, and Railway, SaaS, and public syn
 consume it. This is deferred to Tier 2 because registry permissions, provenance attestations, and
 rollback records must be changed together.
 
-### PR #90 root cause
+### PR #90 root cause and PR #141 verification
 
-PR #90 was documentation and OpenSpec only. Its head was three commits behind `main`, including
-runtime and release changes that had landed after the previous PR run. `turbo.json` does not list
-`docs/` or `openspec/` in task inputs. The misses came from the cache boundary, not from a docs
-input or an incorrect `globalDependencies` entry.
+PR #90 was documentation and OpenSpec only, and its head was behind `main`. `turbo.json` does not list
+`docs/` or `openspec/` in task inputs, so those paths did not directly invalidate the tasks. The normal
+`restore-keys: turbo-v1-` restore already finds the newest default-branch cache; pull-request refs do
+not save `turbo-v1-*` entries.
 
-The Plan step restored a cache scoped to the pull request branch. It did not import the latest
-`main` cache. The merge ref therefore had hashes for the newer `main` tree without matching result
-entries in the PR cache. The corrected Plan asks the Actions cache API for the newest ten entries
-ordered by `created_at`, selects the first valid `turbo-v1-<run>-<attempt>` key, and exposes it as
-`main_turbo_cache_key`. The final `ci` job receives that exact output and restores it only when its
-first restore did not already return the same key. It does not query the API and keeps
-`permissions: { contents: read }`.
+The missing entries on PR #90 were discarded on the prior `main` merge run. In `main` run
+`49168424912` (the merge of code PR #74), `plan` imported the successful pull-request `turbo-cache`
+artifact and the four heavy shards therefore skipped work. The final `ci` job then dropped all imported
+files before `Save main result cache`, so the saved `turbo-v1-49168424912-1` cache never contained
+the validated hashes from `main`'s current head. Subsequent docs-only pushes on PR #90 restored that
+incomplete `main` cache and had to re-run 13–15 tasks. Independently, live logs from PR #141 run
+`49172081364` proved that the single `restore-keys: turbo-v1-` step already matched
+`turbo-v1-49168424912-1` (its 17 misses were expected because PR #141 edited `.github/workflows/ci.yml`,
+which is in `turbo.json` `globalDependencies`), making the earlier second restore step dead code.
 
-The recorded Plan for `df21c376` was
+The fix keeps only one restore in each of `plan` and `ci`, imports on a `main` push, and promotes eligible
+non-`published` imported files after validation and before the `main` cache save. Promotion uses
+`cp -p`/`copy2` to retain mtimes, a one-day separate artifact, and a no-clobber destination check.
+`GITFACET_CI_IMPORT_PR_CACHE=strict` performs the import and validation but skips promotion, while
+`false` disables the import.
 
-- HIT: `e2e-phase0`, `idp`, `web`, `workflow-lint`
-- MISS: the other 13 tasks, including `server-rust`, `dist-checks`, `e2e-core`, both load parts,
-  `e2e-multitenant`, `e2e-oidc`, `e2e-security`, `image-scan`, `public-export`, `public-sync`,
-  `rust-deps`, and `cli-rust`
-
-The miss groups set `run_build_dist`, `run_dist`, `run_load`, `run_saas`, and `run_public` to true.
-That is why `build-dist`, `shard-e2e-host`, `shard-saas`, `shard-public`, `shard-dist`, and both
-load shards started. The final `ci` job remains a required-style aggregate check and still runs
-when all task shards are skipped.
-
-Branch protection and repository ruleset APIs returned HTTP 403 with the message that the private
-repository plan does not expose those features. The change therefore leaves the `ci` aggregate
-check intact and does not use workflow-level `paths-ignore` for pull requests.
+The recorded Plan for PR #90 `df21c376` was 4 HIT and 13 MISS, selecting `build-dist`,
+`shard-e2e-host`, `shard-saas`, `shard-public`, `shard-dist`, and both load shards. The aggregate
+`ci` check remains required.
 
 ### `cd-saas` run `49165168766`
 
@@ -187,16 +190,19 @@ repository's Rust, Docker, and Next workloads before migration.
 
 ### Tier 0, free repository changes
 
-1. Keep the same-repository PR restore of the latest `main` Turborepo cache. Plan passes
-   `main_turbo_cache_key` to `ci`, which avoids a second API lookup and preserves fork isolation.
-2. Use the `cd-saas` deployed-SHA range gate. Documentation and OpenSpec-only pushes do not allocate
+1. Keep the normal single Turborepo restore and promote validated non-`published` imported
+   entries from a same-repository merge into the `main` cache. `strict` and `false` modes preserve
+   explicit validation and disable controls without weakening fork isolation.
+2. Deduplicate Cargo target caching with `shared-key: rust-server-cli` across all five Rust
+   shards in `ci.yml` (writing only from `shard-fast` on `refs/heads/main` when Rust compiles)
+   and reuse that shared cache read-only in `cd-public-pr.yml` (`VERIFY_PUBLIC_TARGET_DIR`),
+   eliminating 5× duplicated `v0` cache entries and speeding up public export checks.
+3. Use the `cd-saas` deployed-SHA range gate. Documentation and OpenSpec-only pushes do not allocate
    image-build, staging, smoke, E2E, production, or rollback runners. The aggregate `ci` check
    remains intact.
-3. Keep BuildKit cache scopes stable and read-only in chained CD workflows. Prune old entries and
-   monitor the cache API total weekly. The current inventory is already at the limit.
-4. Build and test a release artifact once in CI, then pass that immutable image or distributable
-   artifact through CD. `cd-dist`, `cd-e2e-live`, `cd-railway`, and public export must continue
-   validating their own contracts.
+4. Keep BuildKit cache scopes stable and read-only in `cd-public-pr` (and existing chained CD
+   workflows), prune old entries, and monitor the cache API total weekly; cross-workflow immutable
+   digest promotion across `cd-dist`/`cd-e2e-live`/`cd-railway`/`cd-saas` stays deferred to Tier 2.
 5. Keep `ai-review` isolated exactly as it is. Its implementation is staged from the trusted base,
    the model process has a cleaned environment, and only the final publish step has pull-request
    write permission.

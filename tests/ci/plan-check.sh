@@ -75,7 +75,7 @@ PY
         expired="$expired $task"
         continue
       fi
-      cp .turbo/cache/"$hash"* "$dir/"
+      cp -p .turbo/cache/"$hash"* "$dir/"
       n=$((n + 1))
     done < <(jq -r '.tasks[] | "\(.taskId | split("#") | last) \(.hash) \(if .cache.status == "HIT" then 0 else (.execution.exitCode // "none") end)"' "$summary")
     total=$(jq '.tasks | length' "$summary")

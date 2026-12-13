@@ -254,9 +254,32 @@ p_dry = step_indices(plan, lambda s: "--dry=json" in str(s.get("run") or ""))
 p_upload_plan = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
 assert p_install and p_npm and p_install[0] < p_npm[0], "ci.yml:plan: install-scripts must precede npm ci"
 assert p_restore and p_import and p_dry and p_upload_plan, "ci.yml:plan: missing cache/plan steps"
-assert p_restore[0] < p_import[0] < p_dry[0] < p_upload_plan[0], "ci.yml:plan: restore -> import -> dry-run -> upload order violated"
+assert len(p_restore) == 1, f"ci.yml:plan: expected exactly one cache restore, got {len(p_restore)}"
+assert (plan["steps"][p_restore[0]].get("id") == "restore-cache"), "ci.yml:plan: restore must expose id restore-cache"
+assert p_restore[0] < p_import[0] < p_dry[0], "ci.yml:plan: restore -> import -> dry-run order violated"
+plan_import_if = " ".join(str(plan["steps"][p_import[0]].get("if") or "").split())
+for guard in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'"):
+    assert guard in plan_import_if, f"ci.yml:plan: import missing guard {guard}"
 plan_upload_path = str((plan["steps"][p_upload_plan[0]].get("with") or {}).get("path") or "")
 assert ".turbo/cache" not in plan_upload_path and ".ci-out/imported\n" not in (plan_upload_path + "\n") and ".ci-out/imported-hashes" in plan_upload_path, "ci.yml:plan: ci-plan must upload imported-hashes only, never .turbo/cache or .ci-out/imported"
+# Promoted PR cache is a separate, short-lived artifact and is enabled only for trusted main pushes.
+p_promote_stage = step_indices(plan, lambda s: s.get("id") == "promote-cache")
+p_upload_promoted = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "ci-plan-promoted-cache")
+assert p_promote_stage and p_upload_promoted, "ci.yml:plan: missing promoted cache stage/upload"
+stage_if = " ".join(str(plan["steps"][p_promote_stage[0]].get("if") or "").split())
+upload_promoted = plan["steps"][p_upload_promoted[0]]
+upload_if = " ".join(str(upload_promoted.get("if") or "").split())
+for cond in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'"):
+    assert cond in stage_if and cond in upload_if, f"ci.yml:plan: promoted cache missing guard {cond}"
+assert "steps.promote-cache.outputs.has_promoted == 'true'" in upload_if
+assert (upload_promoted.get("with") or {}).get("retention-days") == 1
+assert (upload_promoted.get("with") or {}).get("include-hidden-files") is True
+assert (upload_promoted.get("with") or {}).get("if-no-files-found") == "error"
+stage_run = str(plan["steps"][p_promote_stage[0]].get("run") or "")
+for needle in ("imported-hashes", "tasks.sh', 'published", "get('cache')", "status"):
+    assert needle in stage_run, f"ci.yml:plan: promotion missing {needle}"
+assert "shutil.copy2" in stage_run and "is_symlink" in stage_run
+assert "has_promoted_cache" in (plan.get("outputs") or {}), "ci.yml:plan: missing has_promoted_cache output"
 
 plan_miss_steps = [s for s in (plan.get("steps") or []) if s.get("id") == "plan"]
 assert len(plan_miss_steps) == 1, "ci.yml:plan: missing plan id step"
@@ -287,25 +310,56 @@ for job_id in ("shard-fast", "shard-e2e-host", "shard-dist", "shard-load", "shar
 # Final ci job ordering
 ci_job = ci_jobs["ci"]
 c_dl_plan = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
+c_dl_promoted = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("name") == "ci-plan-promoted-cache")
 c_restore = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/cache/restore"))
 c_dl_shards = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("pattern") == "ci-shard-*")
 c_merge = step_indices(ci_job, lambda s: "merged.json" in str(s.get("run") or ""))
 c_check = step_indices(ci_job, lambda s: "plan-check.sh check" in str(s.get("run") or ""))
 c_sbom_replay = step_indices(ci_job, lambda s: "turbo run sbom --dry=json" in str(s.get("run") or ""))
 c_sbom_upload = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "sbom" and (s.get("with") or {}).get("if-no-files-found") == "error")
+c_promote = step_indices(ci_job, lambda s: s.get("name") == "Promote validated pull request cache")
 c_prune = step_indices(ci_job, lambda s: "-mtime +14 -delete" in str(s.get("run") or ""))
 c_save = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/cache/save"))
 c_export = step_indices(ci_job, lambda s: "plan-check.sh export" in str(s.get("run") or ""))
 c_up_cache = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "turbo-cache")
-assert all([c_dl_plan, c_restore, c_dl_shards, c_merge, c_check, c_sbom_replay, c_sbom_upload, c_prune, c_save, c_export, c_up_cache]), "ci.yml:ci: missing final job step"
+assert all([c_dl_plan, c_restore, c_dl_shards, c_merge, c_check, c_sbom_replay, c_sbom_upload, c_promote, c_prune, c_save, c_export, c_up_cache]), "ci.yml:ci: missing final job step"
+assert len(c_restore) == 1, f"ci.yml:ci: expected exactly one cache restore, got {len(c_restore)}"
 assert c_dl_plan[0] < c_merge[0] and c_restore[0] < c_merge[0] and c_dl_shards[0] < c_merge[0], "ci.yml:ci: downloads/restore must precede merge"
+assert c_dl_promoted and c_dl_promoted[0] < c_promote[0]
+promoted_dl_if = " ".join(str(ci_job["steps"][c_dl_promoted[0]].get("if") or "").split())
+promote_if = " ".join(str(ci_job["steps"][c_promote[0]].get("if") or "").split())
+for cond in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'", "needs.plan.outputs.has_promoted_cache == 'true'"):
+    assert cond in promoted_dl_if and cond in promote_if, f"ci.yml:ci: promoted cache missing guard {cond}"
 merge_run = str((ci_job["steps"][c_merge[0]]).get("run") or "")
 assert "Missing shard results" in merge_run and "imported-hashes" in merge_run, "ci.yml:ci: merge must verify shard execution or cache proof before marking HIT"
-assert c_merge[0] < c_check[0] < c_sbom_replay[0] < c_sbom_upload[0] < c_prune[0] < c_save[0], "ci.yml:ci: merge -> plan-check -> sbom replay/upload -> prune -> save order violated"
+assert c_merge[0] < c_check[0] < c_sbom_replay[0] < c_sbom_upload[0] < c_promote[0] < c_prune[0] < c_save[0], "ci.yml:ci: merge -> plan-check -> sbom replay/upload -> promote -> prune -> save order violated"
+promote_run = str(ci_job["steps"][c_promote[0]].get("run") or "")
+for needle in ("imported-hashes", "tasks.sh', 'published", "get('cache')", "status", "is_symlink", "shutil.copy2", "not destination.exists"):
+    assert needle in promote_run, f"ci.yml:ci: promotion missing {needle}"
+assert "ci-plan-promoted-cache" not in json.dumps({k:v for k,v in ci_jobs.items() if k.startswith("shard-")}), "ci.yml: shards must not download promoted cache"
 assert c_check[0] < c_export[0] < c_up_cache[0], "ci.yml:ci: plan-check -> export -> upload turbo-cache order violated"
 for idx in (c_prune[0], c_save[0]):
     cond = " ".join(str(ci_job["steps"][idx].get("if") or "").split())
     assert "refs/heads/main" in cond and cond == "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'", f"ci.yml:ci: main cache step not strictly gated on main: {cond!r}"
+# Cargo cache sharing is deliberate. Only shard-fast may save, and only when Rust is planned on main.
+rust_steps = [
+    (job_id, step) for job_id, job in ci_jobs.items() for step in (job.get("steps") or [])
+    if str(step.get("uses") or "").startswith("Swatinem/rust-cache")
+]
+assert len(rust_steps) == 5, f"ci.yml: expected five rust-cache steps, got {len(rust_steps)}"
+for job_id, step in rust_steps:
+    with_ = step.get("with") or {}
+    assert with_.get("shared-key") == "rust-server-cli", f"ci.yml:{job_id}: shared Rust cache key"
+    save = str(with_.get("save-if") or "")
+    if job_id == "shard-fast":
+        assert "github.ref == 'refs/heads/main'" in save and "server-rust" in save and "cli-rust" in save
+    else:
+        assert with_.get("save-if") in (False, "false"), f"ci.yml:{job_id}: only shard-fast may save Rust cache"
+public_prepare = workflows["cd-public-pr.yml"]["jobs"]["prepare"]
+public_rust = [s for s in public_prepare.get("steps") or [] if str(s.get("uses") or "").startswith("Swatinem/rust-cache")]
+assert len(public_rust) == 1 and (public_rust[0].get("with") or {}).get("shared-key") == "rust-server-cli"
+assert (public_rust[0].get("with") or {}).get("save-if") in (False, "false")
+
 # Endurance suite remains in the release deployment chain.
 # Endurance suite (josh pack maintenance): runs in cd-e2e-live on the release image, before the
 # live suite, so it gates every deployment.
