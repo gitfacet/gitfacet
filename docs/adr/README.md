@@ -24,6 +24,7 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md) | Required directory `.org/users.yaml`, which also names the super-admins (`admins.yaml` removed) | Accepted and implemented; version 2, required administrators and push-time checks are enforced | December 10, 2026 |
 | [ADR-013](ADR-013-strict-member-directory.md) | Strict member directory | Accepted and implemented; `.org/users.yaml` is a closed repository allowlist, with optional OIDC provider filters | December 10, 2026 |
 | [ADR-014](ADR-014-josh-pool-oss.md) | JoshPool in the single-tenant OSS image and public export | Accepted and implemented in the single-tenant gateway and public export allowlist | December 13, 2026 |
+| [ADR-015](ADR-015-identities-and-service-accounts.md) | `.org/identities.yaml` and service accounts for agents (Clerk machines) | Accepted and implemented with workspace/repository ownership binding | December 13, 2026 |
 
 ## Questions still open
 

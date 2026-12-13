@@ -37,21 +37,30 @@ export interface PermFile {
 export interface Org {
   admins: string[];
   groups: Record<string, string[]>; // name (without @) -> members
-  directory?: DirectoryEntry[]; // .org/users.yaml entries, to recognize the signed-in person
+  directory?: DirectoryEntry[]; // directory entries, to recognize the signed-in person
+  /** `.org/identities.yaml`, the legacy `.org/users.yaml`, or `null` without a directory. */
+  directoryPath?: string | null;
 }
 
 export interface DirectoryEntry {
   name: string;
+  /** Person (default) or service account (`agent-…`, Clerk machine). */
+  type?: "user" | "service";
   sub?: string;
   email?: string;
+  owner?: string;
 }
 
+/** True for a service account of the directory. */
+export const isService = (org: Org, name: string) => (org.directory ?? []).some((e) => e.name === name && e.type === "service");
+
 /**
- * Name of the signed-in person in `.org/users.yaml`, with the gateway's rule: the entry bound to
- * their `sub`, else an entry without `sub` whose email is one of their verified emails.
+ * Name of the signed-in person in the directory, with the gateway's rule: the entry bound to
+ * their `sub`, else an entry without `sub` whose email is one of their verified emails. Service
+ * accounts never match a person.
  */
 export function directoryName(org: Org, sub: string, verifiedEmails: string[]): string | null {
-  const dir = org.directory ?? [];
+  const dir = (org.directory ?? []).filter((e) => e.type !== "service");
   const bySub = dir.find((e) => e.sub === sub);
   if (bySub) return bySub.name;
   const emails = new Set(verifiedEmails.map((e) => e.toLowerCase()));
@@ -103,10 +112,11 @@ export function dirChain(path: string, type: EntryType): string[] {
 
 function matches(rule: GrantRule, user: string, org: Org) {
   // @all is a built-in group in the Rust ACL engine. An empty user is the
-  // sentinel used for a person absent from .org/users.yaml and must never
-  // receive this grant.
-  if (rule.principal === "@all") return user.length > 0;
-  if (rule.principal.startsWith("@")) return org.groups[rule.principal.slice(1)]?.includes(user) ?? false;
+  // sentinel used for a person absent from the directory and must never
+  // receive this grant. Service accounts are also excluded from @all.
+  if (rule.principal === "@all") return user.length > 0 && !isService(org, user);
+
+  if (rule.principal.startsWith("@")) return !isService(org, user) && (org.groups[rule.principal.slice(1)]?.includes(user) ?? false);
   return rule.principal === user;
 }
 
@@ -154,13 +164,19 @@ export function resolve(repo: RepoModel, user: string, path: string, type: Entry
     }
   }
 
+  const dirPath = repo.org.directoryPath ?? ".org/identities.yaml";
   if (repo.org.admins.includes(user)) {
     return {
       role: "admin",
-      steps: [{ kind: "superadmin", source: ".org/users.yaml", text: `${user} is a super-admin (admin: true in .org/users.yaml)` }, ...acc.steps],
+      steps: [{ kind: "superadmin", source: dirPath, text: `${user} is a super-admin (admin: true in ${dirPath})` }, ...acc.steps],
       pushMode,
       historyOnGrant,
     };
+  }
+  // A service account reads and writes at most: admin would let it change its own rights.
+  if (acc.role === "admin" && isService(repo.org, user)) {
+    acc.steps.push({ kind: "reset", source: dirPath, text: `${user} is a service account: capped at write` });
+    acc.role = "write";
   }
   return { role: acc.role, steps: acc.steps, pushMode, historyOnGrant };
 }

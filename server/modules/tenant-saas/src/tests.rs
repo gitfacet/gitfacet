@@ -123,12 +123,30 @@ fn cfg(url: &str) -> SaasConfig {
 }
 
 fn identity(subject: &str) -> AuthenticatedIdentity {
+    identity_with(subject, false)
+}
+
+fn identity_with(subject: &str, machine: bool) -> AuthenticatedIdentity {
     AuthenticatedIdentity {
         person: "alice".into(),
         external_subject: subject.into(),
         issuer: None,
         email: None,
+        machine,
     }
+}
+
+async fn resolve_machine(
+    r: &ClerkSaasResolver,
+    path: &str,
+    subject: &str,
+) -> Result<Resolution, TenantError> {
+    let p = RepoPath::parse(path).unwrap();
+    let target = RequestTarget {
+        host: "git.test",
+        repo_path: &p,
+    };
+    r.resolve(&target, &identity_with(subject, true)).await
 }
 
 async fn resolve(
@@ -267,6 +285,10 @@ fn repo_and_subject_validation() {
     }
     assert!(normalize_repo(&format!("{}/x", "a".repeat(39))).is_some());
     assert!(is_clerk_user("user_2abcDEF"));
+    assert!(is_clerk_machine("mch_2abcDEF"));
+    assert!(!is_clerk_machine("mch_"));
+    assert!(!is_clerk_machine("user_abc"));
+    assert!(!is_clerk_machine(&format!("mch_{}", "a".repeat(256))));
     for bad in [
         "user_",
         "alice",
@@ -539,6 +561,24 @@ async fn non_conforming_repo_or_subject_is_unknown_without_network() {
         );
     }
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn machine_subjects_are_checked_against_identity_type() {
+    let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
+    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    assert!(resolve_machine(&r, "acme/brain", "mch_agent1")
+        .await
+        .is_ok());
+    assert!(matches!(
+        resolve_machine(&r, "acme/brain", "user_1").await,
+        Err(TenantError::Unknown)
+    ));
+    assert!(matches!(
+        resolve(&r, "acme/brain", "mch_agent1").await,
+        Err(TenantError::Unknown)
+    ));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 }
 
 // ------------------------------------------------------------------ caches

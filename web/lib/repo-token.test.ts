@@ -1,7 +1,7 @@
 // node --test lib/repo-token.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isValidRepo, normalizeRepo, resolveRepoToken, type RepoRow, type RepoTokenDeps } from "./repo-token.ts";
+import { isValidMachineId, isValidRepo, normalizeRepo, resolveRepoToken, type RepoRow, type RepoTokenDeps } from "./repo-token.ts";
 import { ForbiddenError } from "./errors.ts";
 
 const ROW: RepoRow = {
@@ -17,6 +17,7 @@ function deps(over: Partial<RepoTokenDeps> = {}): RepoTokenDeps {
   return {
     listUserOrgIds: async (u) => (u === "user_alice" ? ["org_acme"] : []),
     findRepoForOrgs: async (repo, orgs) => (repo === "acme/docs" && orgs.includes("org_acme") ? ROW : null),
+    findRepoForMachine: async () => null,
     getRepoToken: async () => ({ token: "ghs_TESTTOKEN", expiresAt: "2026-12-09T15:04:05Z" }),
     ...over,
   };
@@ -36,6 +37,31 @@ test("isValidRepo: SEC-24.3 (E5)", () => {
     assert.equal(isValidRepo(bad), false, bad);
   }
   assert.ok(isValidRepo(`a/${"x".repeat(138)}`)); // 140 characters
+});
+
+test("machine ids use the strict Clerk format", () => {
+  assert.equal(isValidMachineId("mch_agent1"), true);
+  assert.equal(isValidMachineId("mch_"), false);
+  assert.equal(isValidMachineId("user_agent1"), false);
+  assert.equal(isValidMachineId(`mch_${"a".repeat(256)}`), false);
+});
+
+test("machine resolution uses only the repository ownership query", async () => {
+  let clerk = 0;
+  let machine = 0;
+  const d = deps({
+    listUserOrgIds: async () => (clerk++, (() => { throw new Error("must not call Clerk"); })()),
+    findRepoForMachine: async (id, repo, workspace) => {
+      machine++;
+      return id === "mch_agent1" && repo === "acme/docs" && workspace === "acme" ? ROW : null;
+    },
+  });
+  const ok = await resolveRepoToken({ user_id: "mch_agent1", workspace: "acme", repo: "acme/docs" }, d);
+  assert.equal(ok.status, 200);
+  assert.equal(clerk, 0);
+  assert.equal(machine, 1);
+  assert.equal((await resolveRepoToken({ user_id: "mch_other", workspace: "globex", repo: "acme/docs" }, d)).status, 403);
+  assert.equal(machine, 2);
 });
 
 test("200: exact fields of interface I4", async () => {

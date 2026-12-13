@@ -62,7 +62,7 @@ Written in the format the gateway actually reads (`docs/permissions-spec.md` v2)
 
 | Identity | Permissions | Expected view |
 |---|---|---|
-| `etienne` | super-admin (`admin: true` in `.org/users.yaml`) | everything, same commit IDs as upstream |
+| `etienne` | super-admin (`admin: true` in `.org/identities.yaml`) | everything, same commit IDs as upstream |
 | `alice` | `@all` + `@dev` | everything except `rh/direction/` |
 | `carole` | `@all` + `@rh` + `@rh-directors` | everything |
 | `claire` | `@all` + `@rh` | everything except `rh/direction/` |

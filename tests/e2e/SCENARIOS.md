@@ -57,7 +57,7 @@ All scenarios start from this single initial repository, cleanly reset between s
 
 ### 2.1 Users and Groups
 
-**Super-admins (`admin: true` in `.org/users.yaml`):** `antoine`, `etienne`. Every name below is declared in `.org/users.yaml` (`sub: user_<name>`, as issued by the test IdP); `zoe` is not.
+**Super-admins (`admin: true` in `.org/identities.yaml`):** `antoine`, `etienne`. Every name below is declared in `.org/identities.yaml` (`sub: user_<name>`, as issued by the test IdP); `zoe` is not.
 
 **`@all` (built-in):** automatically matches **any authenticated user** (no `.org/groups/all.yaml` file; that filename is reserved and rejected).
 
@@ -193,7 +193,7 @@ Each user clones, deletes a file (`git rm`) or directory, commits, and runs `git
 | **S06** | `[ ]` | `alice` | `read` on reopened subdirectory `rh/direction/annonce-publique/` | `git rm rh/direction/annonce-publique/communique.md` + push | **Denied**: `unauthorized` | `HEAD` unchanged |
 | **S07** | `[ ]` | `claire` | `write` on `rh/archives/`, **`none`** on hidden subdirectory `rh/archives/confidentiel/` | `git rm -r rh/archives` + push *(deletes everything she sees under `rh/archives/`)* | **Accepted** | `HEAD` +1; `rh/archives/2025.md` deleted; **`rh/archives/confidentiel/audit.md` and `rh/archives/confidentiel/.permissions` strictly intact** |
 | **S08** | `[ ]` | `bob` vs `carole` | `bob` = `write` on `dev/`; `carole` = `admin` on `rh/direction/` | `bob`: `git rm dev/.permissions`; `carole`: `git rm rh/direction/.permissions` | `bob`: **Denied (`unauthorized`)**; `carole`: **Accepted** | With `carole`: `rh/direction/.permissions` deleted; `claire` sees `rh/direction/` **starting from that commit only** (no earlier version) |
-| **S09** | `[ ]` | `antoine` | Super-admin | `git rm .org/users.yaml` + push | **Denied**: `.org/users.yaml: format: .org/users.yaml is required` | `HEAD` unchanged; `.org/users.yaml` intact |
+| **S09** | `[ ]` | `antoine` | Super-admin | `git rm .org/identities.yaml` + push | **Denied**: `.org/identities.yaml: format: .org/identities.yaml is required` | `HEAD` unchanged; `.org/identities.yaml` intact |
 | **S10** | `[ ]` | `antoine` | Super-admin | `git rm .org/groups/dev.yaml` (still referenced by `dev/.permissions`) + push | **Denied**: `format` (group still in use) | `HEAD` unchanged |
 | **S11** | `[ ]` | `carole` vs `antoine` | Unreferenced group `.org/groups/inutile.yaml` (previously created) | `git rm .org/groups/inutile.yaml` + push | `carole`: **Denied (`unauthorized`)**; `antoine`: **Accepted** | Deleted only for `antoine` |
 
@@ -218,7 +218,7 @@ Modifying existing files, multi-file commits, all-or-nothing, modifying `.permis
 | **M11** | `[ ]` | `claire` | **Self-elevation in the same push** (`write` on `rh/` at base commit) | Commit 1: adds `claire: admin` in `rh/.permissions`; Commit 2: creates `rh/prive/.permissions` + push | **Denied**: `rh/.permissions: unauthorized` (roles always evaluated at base commit H) | `HEAD` unchanged |
 | **M12** | `[ ]` | `alice` | `admin` on `dev/`, but invalid or non-directory-granularity `.permissions` | Modifies `dev/.permissions` with: (a) broken YAML, (b) unknown key `foo: bar`, (c) unsupported `files:` key (directories only), (d) unknown role `owner`, (e) nonexistent group `@fantome`, (f) file > 64 KiB | **Denied**: `dev/.permissions: format: ...` | `HEAD` unchanged; service stays healthy (`/ready` = `200`) |
 | **M13** | `[ ]` | `bob` | Non-admin pushing invalid `.permissions` (reason priority order) | Modifies `rh/.permissions` (or creates `rh/direction/.permissions`) with broken YAML + push | **Denied** with **`unauthorized` only** (not `format`, no leak) | `HEAD` unchanged |
-| **M14** | `[ ]` | `carole` vs `antoine` | Modifying `.org/groups/rh.yaml` and `.org/users.yaml` | (a) `carole` adds `julien` to `.org/groups/rh.yaml`; (b) `antoine` adds `julien` to `.org/groups/rh.yaml`; (c) `antoine` pushes a `.org/users.yaml` with no `admin: true` entry | (a) **Denied (`unauthorized`)**; (b) **Accepted**; (c) **Denied (`format`, at least 1 super-admin required)** | Only (b) modifies upstream |
+| **M14** | `[ ]` | `carole` vs `antoine` | Modifying `.org/groups/rh.yaml` and `.org/identities.yaml` | (a) `carole` adds `julien` to `.org/groups/rh.yaml`; (b) `antoine` adds `julien` to `.org/groups/rh.yaml`; (c) `antoine` pushes a `.org/identities.yaml` with no `admin: true` entry | (a) **Denied (`unauthorized`)**; (b) **Accepted**; (c) **Denied (`format`, at least 1 super-admin required)** | Only (b) modifies upstream |
 
 ---
 

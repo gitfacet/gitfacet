@@ -154,7 +154,7 @@ export default async function ReaderPage({ params }: { params: Promise<Params> }
 
       {!ctx.me && (
         <Notice>
-          You aren&apos;t in this repository&apos;s people directory (<code className="font-mono">.org/users.yaml</code>) yet, so you have no
+          You aren&apos;t in this repository&apos;s directory (<code className="font-mono">.org/identities.yaml</code>) yet, so you have no
           rights to read its pages. Ask a repository admin to add you.
         </Notice>
       )}

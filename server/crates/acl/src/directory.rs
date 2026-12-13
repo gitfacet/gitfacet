@@ -1,11 +1,12 @@
-//! People directory (`.org/users.yaml`): maps the subject proven by the identity provider
-//! to the name used in permission rules.
+//! Directory of identities (`.org/identities.yaml`, legacy `.org/users.yaml`): maps the subject
+//! proven by the identity provider to the name used in permission rules, for people and service
+//! accounts alike.
 //!
 //! The identity key is the (`iss`, `sub`) pair: unique at the issuer and never reassigned,
 //! unlike email. Rules keep human-readable names (`etienne`, `@dev`); the directory is the
 //! only place that binds a name to a subject.
 
-use crate::model::{Acl, UserEntry};
+use crate::model::{Acl, IdentityKind, UserEntry};
 
 /// What the identity provider proved.
 #[derive(Debug, Clone, Copy)]
@@ -18,6 +19,8 @@ pub struct Claimed<'a> {
     pub email: Option<&'a str>,
     /// Name derived by the provider (email local part, or configured claim).
     pub derived: &'a str,
+    /// Machine token (Clerk M2M): matches service accounts only, never a person.
+    pub machine: bool,
 }
 
 /// Resolved name for a request.
@@ -64,24 +67,33 @@ impl Acl {
     ///    someone else, so another account can never assume the permissions of an already-assigned
     ///    name; [`DirectoryError::Unlisted`] if the person is not in the directory at all.
     pub fn resolve_person(&self, who: Claimed<'_>) -> Result<Person, DirectoryError> {
-        let users = &self.users;
         let Some(issuer) = who.issuer else {
             return Ok(Person::Derived(who.derived.to_string()));
         };
+        // A person's token never opens a service account, and a machine never opens a person.
+        let want = if who.machine {
+            IdentityKind::Service
+        } else {
+            IdentityKind::User
+        };
+        let users = self.users.iter().filter(|(_, e)| e.kind == want);
         if let Some((name, _)) = users
-            .iter()
+            .clone()
             .find(|(_, e)| e.sub.as_deref() == Some(who.subject) && issuer_matches(e, issuer))
         {
             return Ok(Person::Bound(name.clone()));
         }
+        if who.machine {
+            return Err(DirectoryError::Unlisted);
+        }
         if let Some(email) = who.email {
-            if let Some((name, _)) = users.iter().find(|(_, e)| {
+            if let Some((name, _)) = users.clone().find(|(_, e)| {
                 e.sub.is_none() && e.email.as_deref() == Some(email) && issuer_matches(e, issuer)
             }) {
                 return Ok(Person::Pending(name.clone()));
             }
         }
-        if users.contains_key(who.derived) {
+        if self.users.contains_key(who.derived) {
             return Err(DirectoryError::NameTaken(who.derived.to_string()));
         }
         Err(DirectoryError::Unlisted)
@@ -111,6 +123,7 @@ mod tests {
             subject: sub,
             email,
             derived,
+            machine: false,
         }
     }
 
@@ -121,7 +134,7 @@ mod tests {
         let e = Acl::from_files(vec![(".permissions", "version: 2\ngrants:\n  bob: read\n")])
             .unwrap_err()
             .to_string();
-        assert!(e.contains(".org/users.yaml: missing"), "{e}");
+        assert!(e.contains(".org/identities.yaml: missing"), "{e}");
         let v1 = "version: 1\nusers:\n  bob:\n    sub: a\n";
         let e = Acl::from_files(vec![(".org/users.yaml", v1)])
             .unwrap_err()
@@ -260,5 +273,137 @@ mod tests {
         // Same sub at two different issuers: two distinct people.
         let ok = "version: 2\nusers:\n  a:\n    iss: https://one\n    sub: s\n  b:\n    iss: https://two\n    sub: s\n";
         assert!(Acl::from_files(vec![(".org/users.yaml", ok)]).is_ok());
+    }
+
+    const IDS: &str = "version: 3\nidentities:\n  etienne:\n    admin: true\n    iss: https://clerk.acme.test\n    sub: user_1\n  claire:\n    email: claire@acme.test\n  agent-ci:\n    type: service\n    owner: etienne\n    iss: https://clerk.acme.test\n    sub: mch_1\n";
+
+    fn ids(perms: &str) -> Result<Acl, crate::AclErrors> {
+        Acl::from_files(vec![(".org/identities.yaml", IDS), (".permissions", perms)])
+    }
+
+    #[test]
+    fn identities_hold_people_and_service_accounts() {
+        let a = ids("version: 2\ngrants:\n  \"@all\": read\n  agent-ci: write\n").unwrap();
+        assert!(a.is_service("agent-ci"));
+        assert!(!a.is_service("etienne"));
+        let mut m = who("mch_1", None, "machine");
+        m.machine = true;
+        assert_eq!(a.resolve_person(m), Ok(Person::Bound("agent-ci".into())));
+        // A person's token with the machine's subject never opens the service account.
+        assert_eq!(
+            a.resolve_person(who("mch_1", None, "x")),
+            Err(DirectoryError::Unlisted)
+        );
+        // A machine token never opens a person, even with a person's subject.
+        let mut m = who("user_1", None, "machine");
+        m.machine = true;
+        assert_eq!(a.resolve_person(m), Err(DirectoryError::Unlisted));
+    }
+
+    #[test]
+    fn service_accounts_are_not_in_all_and_never_admin() {
+        let a = ids("version: 2\ngrants:\n  \"@all\": read\n  etienne: admin\n").unwrap();
+        assert_eq!(a.dir_role("claire", ""), Some(crate::Role::Read));
+        assert_eq!(a.dir_role("agent-ci", ""), None);
+        let e = ids("version: 2\ngrants:\n  agent-ci: admin\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("service account \"agent-ci\" cannot have admin"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn service_accounts_cannot_be_group_members() {
+        let e = Acl::from_files([
+            (".org/identities.yaml", IDS),
+            (
+                ".org/groups/ci.yaml",
+                "version: 1\nmembers:\n  - agent-ci\n",
+            ),
+            (".permissions", "version: 2\ngrants:\n  \"@ci\": write\n"),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("service account \"agent-ci\" cannot be a group member"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn service_names_must_be_declared_in_identities() {
+        let e = ids("version: 2\ngrants:\n  agent-other: read\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("\"agent-other\" missing from .org/identities.yaml"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn identity_entries_are_checked() {
+        let bad = [
+            ("  agent-x:\n    sub: mch_2\n", "reserved for type: service"),
+            (
+                "  bot:\n    type: service\n    owner: etienne\n    sub: mch_2\n",
+                "must be named agent-",
+            ),
+            (
+                "  agent-x:\n    type: service\n    owner: claire2\n    sub: mch_2\n",
+                "is not a user",
+            ),
+            (
+                "  agent-x:\n    type: service\n    owner: agent-ci\n    sub: mch_2\n",
+                "is not a user",
+            ),
+            (
+                "  agent-x:\n    type: service\n    owner: etienne\n",
+                "missing sub",
+            ),
+            (
+                "  agent-x:\n    type: service\n    owner: etienne\n    sub: m\n    email: a@b.c\n",
+                "cannot have an email",
+            ),
+            (
+                "  agent-x:\n    type: service\n    owner: etienne\n    sub: m\n    admin: true\n",
+                "cannot be admin",
+            ),
+            (
+                "  bob:\n    owner: etienne\n    sub: s\n",
+                "owner is only for type: service",
+            ),
+        ];
+        for (extra, want) in bad {
+            let text = format!("{IDS}{extra}");
+            let e = Acl::from_files(vec![(".org/identities.yaml", text.as_str())])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "{extra} → {e}");
+        }
+        // The owner is optional.
+        let text = format!("{IDS}  agent-x:\n    type: service\n    sub: mch_2\n");
+        assert!(Acl::from_files(vec![(".org/identities.yaml", text.as_str())]).is_ok());
+        let e = Acl::from_files(vec![(
+            ".org/identities.yaml",
+            "version: 2\nidentities: {}\n",
+        )])
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("version must be 3"), "{e}");
+    }
+
+    #[test]
+    fn both_directories_at_once_are_refused() {
+        let e = Acl::from_files(vec![
+            (".org/identities.yaml", IDS),
+            (".org/users.yaml", DIR),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("replaced by .org/identities.yaml"), "{e}");
+        assert_eq!(acl(DIR).directory_path, ".org/users.yaml");
     }
 }

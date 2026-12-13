@@ -73,6 +73,7 @@ impl IdentityProvider for Dev {
                 external_subject: basic_user.to_string(),
                 issuer: None,
                 email: None,
+                machine: false,
             })
         } else {
             Verdict::Refused(format!(
@@ -105,6 +106,7 @@ mod tests {
                 external_subject: "claire".into(),
                 issuer: None,
                 email: None,
+                machine: false,
             })
         );
         assert!(matches!(

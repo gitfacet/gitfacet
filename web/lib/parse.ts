@@ -1,4 +1,5 @@
 // YAML parsing for .permissions and .org/ files (server only), with line numbers.
+import { parseIdentities } from "./identities.ts";
 import { LineCounter, parseDocument, isMap, isScalar, type YAMLMap } from "yaml";
 import type { DirectoryEntry, GrantRule, PermFile, Role, Scope } from "./acl.ts";
 
@@ -76,22 +77,15 @@ export function parseList(text: string, key: string): string[] {
   return Array.isArray(value) ? value.map(String) : [];
 }
 
-/** Entries of `.org/users.yaml` with the fields that bind a name to a signed-in identity. */
+/** Entries of the directory (`.org/identities.yaml`, or legacy `.org/users.yaml`) with the fields
+ * that bind a name to a signed-in identity. */
 export function parseDirectory(text: string): DirectoryEntry[] {
-  const users = parseDocument(text).toJS()?.users;
-  if (!users || typeof users !== "object") return [];
-  return Object.entries(users as Record<string, { sub?: unknown; email?: unknown } | null>).map(([name, e]) => ({
-    name,
-    sub: typeof e?.sub === "string" ? e.sub : undefined,
-    email: typeof e?.email === "string" ? e.email : undefined,
-  }));
+  return parseIdentities(text).map(({ name, type, sub, email, owner }) => ({ name, type, sub, email, owner }));
 }
 
-/** Super-admins of `.org/users.yaml`: the entries with `admin: true`. */
+/** Super-admins of the directory: the people with `admin: true` (never a service account). */
 export function parseAdmins(text: string): string[] {
-  const users = parseDocument(text).toJS()?.users;
-  if (!users || typeof users !== "object") return [];
-  return Object.entries(users as Record<string, { admin?: unknown } | null>)
-    .filter(([, e]) => e?.admin === true)
-    .map(([name]) => name);
+  return parseIdentities(text)
+    .filter((i) => i.type === "user" && i.admin)
+    .map((i) => i.name);
 }

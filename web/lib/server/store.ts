@@ -196,6 +196,31 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       await q(`UPDATE workspace_repos SET enabled = $2, updated_at = now() WHERE id = $1`, [id, enabled]);
     },
 
+    async registerServiceAccount({ machineId, workspaceId, repoId }) {
+      await q(
+        `INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id)
+         VALUES ($1, $2, $3)`,
+        [machineId, workspaceId, repoId],
+      );
+    },
+
+    async ownsServiceAccount({ machineId, workspaceId, repoId }) {
+      const [r] = await q(
+        `SELECT 1 FROM workspace_service_accounts
+          WHERE machine_id = $1 AND workspace_id = $2 AND repo_id = $3`,
+        [machineId, workspaceId, repoId],
+      );
+      return Boolean(r);
+    },
+
+    async unregisterServiceAccount({ machineId, workspaceId, repoId }) {
+      await q(
+        `DELETE FROM workspace_service_accounts
+          WHERE machine_id = $1 AND workspace_id = $2 AND repo_id = $3`,
+        [machineId, workspaceId, repoId],
+      );
+    },
+
     async recordDelivery(id, event, action, installationId) {
       await q(`DELETE FROM github_webhook_deliveries WHERE received_at < now() - interval '7 days'`);
       const rows = await q(
@@ -227,6 +252,35 @@ export async function findRepoForOrgs(repo: string, orgIds: string[], workspace:
           AND ($3::text IS NULL OR w.slug = $3)
         LIMIT 1`,
       [repo, orgIds, workspace],
+    )
+  ).rows as Row[];
+  if (!r) return null;
+  return {
+    workspaceId: String(r.workspace_id),
+    workspaceSlug: String(r.slug),
+    githubRepo: String(r.github_repo),
+    githubRepoId: Number(r.github_repo_id),
+    installationId: Number(r.github_app_installation_id),
+    defaultBranch: String(r.default_branch),
+  };
+}
+
+export async function findRepoForMachine(machineId: string, repo: string, workspace: string | null = null): Promise<RepoRow | null> {
+  const [r] = (
+    await query(
+      `SELECT w.id AS workspace_id, w.slug, r.github_repo, r.github_repo_id, r.github_app_installation_id, r.default_branch
+         FROM workspace_service_accounts s
+         JOIN workspace_repos r ON r.id = s.repo_id AND r.workspace_id = s.workspace_id
+         JOIN github_installations i ON i.installation_id = r.github_app_installation_id AND i.workspace_id = r.workspace_id
+         JOIN workspaces w ON w.id = r.workspace_id
+        WHERE s.machine_id = $1
+          AND r.github_repo = $2
+          AND r.enabled
+          AND r.github_repo_id IS NOT NULL
+          AND i.status = 'active'
+          AND ($3::text IS NULL OR w.slug = $3)
+        LIMIT 1`,
+      [machineId, repo, workspace],
     )
   ).rows as Row[];
   if (!r) return null;

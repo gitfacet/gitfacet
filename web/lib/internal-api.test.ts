@@ -14,6 +14,7 @@ const ROW: RepoRow = { workspaceId: "ws-uuid", workspaceSlug: "acme", githubRepo
 const deps: RepoTokenDeps = {
   listUserOrgIds: async (u) => (u === "user_alice" ? ["org_acme"] : []),
   findRepoForOrgs: async (repo, orgs) => (repo === "acme/docs" && orgs.includes("org_acme") ? ROW : null),
+  findRepoForMachine: async () => null,
   getRepoToken: async () => ({ token: "ghs_TESTTOKEN", expiresAt: "2026-12-09T15:04:05Z" }),
 };
 

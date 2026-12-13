@@ -75,7 +75,7 @@ write() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" >"$1"; }
 seed_build() { # seed_build <dir> <root .permissions> <@all line for rh/.permissions>
   local d="$1" root="$2" rh_all="$3"
   rm -rf "$d"; git init -q "$d"
-  write "$d/.org/users.yaml" $'version: 2\nusers:\n  alice:\n    sub: user_alice\n  antoine:\n    admin: true\n    sub: user_antoine\n  bob:\n    sub: user_bob\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    admin: true\n    sub: user_etienne\n  julien:\n    sub: user_julien\n  prestataire:\n    sub: user_prestataire'
+  write "$d/.org/identities.yaml" $'version: 3\nidentities:\n  alice:\n    sub: user_alice\n  antoine:\n    admin: true\n    sub: user_antoine\n  bob:\n    sub: user_bob\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    admin: true\n    sub: user_etienne\n  julien:\n    sub: user_julien\n  prestataire:\n    sub: user_prestataire'
   write "$d/.org/groups/dev.yaml" $'version: 1\nmembers:\n  - alice\n  - bob\n  - prestataire'
   write "$d/.org/groups/rh.yaml" $'version: 1\nmembers:\n  - carole\n  - claire'
   write "$d/.org/groups/rh-directors.yaml" $'version: 1\nmembers:\n  - carole'

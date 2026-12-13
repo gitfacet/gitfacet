@@ -23,6 +23,8 @@ export type RepoTokenDeps = {
    * `workspace` (slug) limits the lookup to that workspace; `null` searches all of them.
    */
   findRepoForOrgs(repo: string, orgIds: string[], workspace: string | null): Promise<RepoRow | null>;
+  /** Single SQL query for a machine bound to one workspace repository. */
+  findRepoForMachine(machineId: string, repo: string, workspace: string | null): Promise<RepoRow | null>;
   /** Repo-scoped installation token. Throws `ForbiddenError` (-> 403) or another error (-> 503). */
   getRepoToken(row: RepoRow, opts: { refresh: boolean }): Promise<RepoToken>;
 };
@@ -44,6 +46,7 @@ export type RepoTokenResult =
 
 const REPO_RE = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
 const USER_RE = /^user_[A-Za-z0-9]+$/;
+const MACHINE_RE = /^mch_[A-Za-z0-9]+$/;
 /** Workspace slug as `slugify` writes it (the first segment of `<workspace>/gh/<owner>/<repo>.git`). */
 const WORKSPACE_RE = /^[a-z0-9][a-z0-9-]{1,38}$/;
 export const MAX_REPO_LENGTH = 140;
@@ -68,6 +71,10 @@ export function isValidUserId(s: unknown): s is string {
   return typeof s === "string" && s.length <= 64 && USER_RE.test(s);
 }
 
+export function isValidMachineId(s: unknown): s is string {
+  return typeof s === "string" && s.length <= 255 && MACHINE_RE.test(s);
+}
+
 const FORBIDDEN = { status: 403, body: { error: "forbidden" } } as const;
 const UNAVAILABLE = { status: 503, body: { error: "unavailable" } } as const;
 
@@ -77,8 +84,8 @@ export async function resolveRepoToken(
   log: (msg: string, err?: unknown) => void = (m, e) => console.error(m, e instanceof Error ? e.message : ""),
 ): Promise<RepoTokenResult> {
   const { user_id: userId, workspace: rawWorkspace = null, repo: rawRepo, refresh = false } = input;
-  if (!isValidUserId(userId)) {
-    return { status: 400, body: { error: "invalid_request", detail: "user_id must be a Clerk user id (user_...)" } };
+  if (!isValidUserId(userId) && !isValidMachineId(userId)) {
+    return { status: 400, body: { error: "invalid_request", detail: "user_id must be a Clerk user or machine id" } };
   }
   const repo = typeof rawRepo === "string" ? rawRepo.toLowerCase() : "";
   if (!isValidRepo(repo)) {
@@ -92,12 +99,14 @@ export async function resolveRepoToken(
     return { status: 400, body: { error: "invalid_request", detail: "refresh must be a boolean" } };
   }
 
-  // Constant cost: Clerk then Postgres are always called once, regardless of outcome.
-  // Unknown repo, disabled repo, suspended installation, or non-member all return the same response.
   let row: RepoRow | null;
   try {
-    const orgIds = await deps.listUserOrgIds(userId);
-    row = await deps.findRepoForOrgs(repo, orgIds, workspace);
+    if (isValidMachineId(userId)) {
+      row = await deps.findRepoForMachine(userId, repo, workspace);
+    } else {
+      const orgIds = await deps.listUserOrgIds(userId);
+      row = await deps.findRepoForOrgs(repo, orgIds, workspace);
+    }
   } catch (err) {
     log("repo-token: clerk/postgres unavailable", err);
     return UNAVAILABLE;

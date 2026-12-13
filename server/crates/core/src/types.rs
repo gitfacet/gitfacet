@@ -88,13 +88,15 @@ pub struct AuthenticatedIdentity {
     /// Identifier used in permission files. `^[a-z0-9][a-z0-9._-]*$`, without `agent-` prefix.
     pub person: String,
     /// Raw subject identifier at the provider (`sub` claim). Non-empty, at most 255 bytes, no
-    /// control characters. Together with `issuer`, key in `.org/users.yaml`.
+    /// control characters. Together with `issuer`, key in `.org/identities.yaml`.
     pub external_subject: String,
     /// Token issuer (`iss`). `None`: issuerless provider (`dev`, tests), whose `person` name
     /// is kept as-is.
     pub issuer: Option<String>,
     /// Verified email, lowercased, if present.
     pub email: Option<String>,
+    /// Machine identity (Clerk M2M token): only a service account of the directory matches it.
+    pub machine: bool,
 }
 
 /// Person identifier conforming to permission files.

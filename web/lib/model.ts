@@ -2,6 +2,7 @@
 // and a read function: GitHub in production, disk in tests.
 import type { Entry, PermFile, RepoModel } from "./acl.ts";
 import { parentDir } from "./acl.ts";
+import { IDENTITIES_PATH, USERS_PATH } from "./identities.ts";
 import { parseAdmins, parseDirectory, parseList, parsePermissions } from "./parse.ts";
 
 export async function buildModel(entries: Entry[], read: (path: string) => Promise<string>): Promise<RepoModel> {
@@ -10,12 +11,13 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
 
   const permPaths = files.filter((p) => p === ".permissions" || p.endsWith("/.permissions"));
   const groupPaths = files.filter((p) => /^\.org\/groups\/[^/]+\.ya?ml$/.test(p));
-  const hasUsers = files.includes(".org/users.yaml");
+  // The directory: .org/identities.yaml, or the legacy .org/users.yaml (same rule as the gateway).
+  const directoryPath = files.includes(IDENTITIES_PATH) ? IDENTITIES_PATH : files.includes(USERS_PATH) ? USERS_PATH : null;
 
   const [permTexts, groupTexts, usersText] = await Promise.all([
     Promise.all(permPaths.map(read)),
     Promise.all(groupPaths.map(read)),
-    hasUsers ? read(".org/users.yaml") : Promise.resolve(""),
+    directoryPath ? read(directoryPath) : Promise.resolve(""),
   ]);
 
   const perms: Record<string, PermFile> = {};
@@ -37,5 +39,5 @@ export async function buildModel(entries: Entry[], read: (path: string) => Promi
     groups[p.replace(/^\.org\/groups\//, "").replace(/\.ya?ml$/, "")] = parseList(groupTexts[i], "members");
   });
 
-  return { entries: all, perms, org: { admins: parseAdmins(usersText), groups, directory: parseDirectory(usersText) } };
+  return { entries: all, perms, org: { admins: parseAdmins(usersText), groups, directory: parseDirectory(usersText), directoryPath } };
 }

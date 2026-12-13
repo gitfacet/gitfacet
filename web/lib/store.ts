@@ -74,6 +74,11 @@ export interface Store {
   deleteRepos(ids: string[]): Promise<void>;
   setRepoEnabled(id: string, enabled: boolean): Promise<void>;
 
+  // Service-account ownership
+  registerServiceAccount(input: { machineId: string; workspaceId: string; repoId: string }): Promise<void>;
+  ownsServiceAccount(input: { machineId: string; workspaceId: string; repoId: string }): Promise<boolean>;
+  unregisterServiceAccount(input: { machineId: string; workspaceId: string; repoId: string }): Promise<void>;
+
   // Webhooks
   /** `true` if the delivery is new. Also purges deliveries older than 7 days. */
   recordDelivery(id: string, event: string, action: string | null, installationId: number | null): Promise<boolean>;

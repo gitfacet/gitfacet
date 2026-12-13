@@ -1,5 +1,6 @@
 import "server-only";
 import { auth, clerkClient, currentUser } from "@clerk/nextjs/server";
+import type { MachineClient } from "@/lib/service-accounts";
 import type { Member, TeamClient } from "@/lib/team";
 import type { OrgNamer } from "@/lib/workspace-settings";
 
@@ -105,6 +106,32 @@ export function teamClient(): TeamClient {
     async revoke(orgId, invitationId, requestingUserId) {
       const client = await clerkClient();
       await client.organizations.revokeOrganizationInvitation({ organizationId: orgId, invitationId, requestingUserId });
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Machines (service accounts): Clerk implementation of MachineClient.
+// ---------------------------------------------------------------------------
+
+/** Clerk machines and their M2M JWTs. Tokens never pass through logs. */
+export function machineClient(): MachineClient {
+  return {
+    async create(name) {
+      const client = await clerkClient();
+      const m = await client.machines.create({ name: name.slice(0, 120), defaultTokenTtl: 3600 });
+      return m.id;
+    },
+    async remove(machineId) {
+      const client = await clerkClient();
+      await client.machines.delete(machineId);
+    },
+    async mintJwt(machineId, seconds) {
+      const client = await clerkClient();
+      const { secret } = await client.machines.getSecretKey(machineId);
+      const t = await client.m2m.createToken({ machineSecretKey: secret, tokenFormat: "jwt", secondsUntilExpiration: seconds });
+      if (!t.token) throw new Error("Clerk returned no token");
+      return { token: t.token, expiresAt: t.expiration ?? Date.now() + seconds * 1000 };
     },
   };
 }
