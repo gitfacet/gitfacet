@@ -193,12 +193,17 @@ p = pathlib.Path("$WORK/gf/hosts.json")
 p.write_text(json.dumps({
   "hosts": {
     "$GW1": {
-      "issuer": "$ISSUER",
-      "client_id": "gfct-cli-test",
-      "token_endpoint": "$TOKEN_ENDPOINT",
-      "id_token": "$T_OVER",
-      "refresh_token": "valid-refresh-token",
-      "email": "alice@externe.example"
+      "active": "alice@externe.example",
+      "profiles": {
+        "alice@externe.example": {
+          "issuer": "$ISSUER",
+          "client_id": "gfct-cli-test",
+          "token_endpoint": "$TOKEN_ENDPOINT",
+          "id_token": "$T_OVER",
+          "refresh_token": "valid-refresh-token",
+          "email": "alice@externe.example"
+        }
+      }
     }
   }
 }))
@@ -209,14 +214,14 @@ if ! GF_CONFIG_DIR="$WORK/gf" git -c credential.helper= \
   clone -q "$GW1/private/depot.git" "$WORK/c-r3-1" 2>/dev/null; then
   :
 fi
-erased_ok=$(python3 -c "import json; h=json.load(open('$WORK/gf/hosts.json'))['hosts']['$GW1']; print('OK' if h['id_token'] is None and h['refresh_token']=='valid-refresh-token' else 'NO')")
+erased_ok=$(python3 -c "import json; h=json.load(open('$WORK/gf/hosts.json'))['hosts']['$GW1']['profiles']['alice@externe.example']; print('OK' if h['id_token'] is None and h['refresh_token']=='valid-refresh-token' else 'NO')")
 
 if [ "$erased_ok" = OK ] && \
   GF_CONFIG_DIR="$WORK/gf" git -c credential.helper= \
     -c "credential.helper=!'$GFCT_BIN' auth git-credential" \
     clone -q "$GW1/private/depot.git" "$WORK/c-r3-2" && \
   [ -f "$WORK/c-r3-2/dev/notes.md" ] && \
-  refreshed_ok=$(python3 -c "import json; h=json.load(open('$WORK/gf/hosts.json'))['hosts']['$GW1']; print('OK' if h['id_token'] and h['refresh_token']=='valid-refresh-token-2' else 'NO')") && \
+  refreshed_ok=$(python3 -c "import json; h=json.load(open('$WORK/gf/hosts.json'))['hosts']['$GW1']['profiles']['alice@externe.example']; print('OK' if h['id_token'] and h['refresh_token']=='valid-refresh-token-2' else 'NO')") && \
   [ "$refreshed_ok" = OK ]; then
   ok "R3 gfct erase on 401 then automatic refresh and git clone OK"
 else

@@ -65,8 +65,6 @@ Register a **public** client (no confidential secret), with PKCE enabled, loopba
 
 A gateway can hold several named profiles while keeping one active profile for normal Git operations. Use `--profile` during login to choose a stable name. Without it, `gfct` uses the sanitized email claim truncated to 64 characters, or `default` when no email is available.
 
-Stored entries also retain flat active-profile fields so older v1 `gfct` binaries can read them; however, writes from a v1 binary overwrite the multi-profile map and drop sibling profiles, so mixed v1/v2 write setups are unsupported.
-
 ```bash
 gfct auth login --url https://git.acme.test --profile work
 gfct auth login --url https://git.acme.test --profile personal

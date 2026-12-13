@@ -26,8 +26,9 @@ sc_T_CLI_01() {
   python3 - "$dir/hosts.json" "$origin" "$iss" "$tep" <<'PY'
 import json, sys
 p, origin, iss, tep = sys.argv[1:5]
-json.dump({"hosts": {origin: {"issuer": iss, "client_id": "gfct-cli-test", "token_endpoint": tep,
-           "id_token": None, "refresh_token": "valid-refresh-token", "email": "alice@example.test"}}},
+json.dump({"hosts": {origin: {"active": "alice@example.test", "profiles": {"alice@example.test": {
+           "issuer": iss, "client_id": "gfct-cli-test", "token_endpoint": tep,
+           "id_token": None, "refresh_token": "valid-refresh-token", "email": "alice@example.test"}}}}},
           open(p, "w"))
 PY
   chmod 0644 "$dir/hosts.json"
