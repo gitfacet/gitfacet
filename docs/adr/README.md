@@ -1,38 +1,41 @@
 # Architecture decisions (ADR)
 
-An ADR (*Architecture Decision Record*) records a structuring decision: the context, what was decided, what it changes and what was rejected. An accepted record is no longer rewritten; if the decision changes, a new record replaces it and the old one moves to the "superseded" status.
+An ADR (*Architecture Decision Record*) records a structuring decision: the context, what was decided, what it changes and what was rejected. An accepted record is no longer rewritten. If the decision changes, a new record replaces it and the old one moves to the "superseded" status.
 
 Detailed behaviors are in the canonical specifications [`openspec/specs/`](../../openspec/specs/README.md); the records explain why.
 
+This index was audited against the repository at **December 13, 2026**. The canonical private repository is [`gitfacet/gitfacet`](https://github.com/gitfacet/gitfacet). Historical ADR text keeps the repository names and dates that were valid when each decision was accepted.
+
 ## Records
 
-| No. | Title | Status | Date |
+| No. | Title | Status at the audit date | Date |
 |---|---|---|---|
-| [ADR-001](ADR-001-modele-acl.md) | Permission model: folder granularity, built-in `@all`, reserved `.org/`, no agents | Accepted | December 9, 2026 |
-| [ADR-002](ADR-002-controle-push.md) | Push control: refusals without leaks, code priority, hidden subfolder preserved | Accepted | December 9, 2026 |
-| [ADR-003](ADR-003-architecture-modulaire.md) | Modular architecture: core and pluggable modules | Accepted (implemented in pass 2) | December 9, 2026 |
-| [ADR-004](ADR-004-packaging-docker-railway.md) | Private Docker image, Railway deployment, separate E2E suite | Accepted (point 2 superseded by ADR-010 for the open source image) | December 9, 2026 |
-| [ADR-005](ADR-005-authentification-duale.md) | Authentication: `dev` and `oidc` providers, sign-in through the `gfct` CLI | Accepted | December 9, 2026 |
-| [ADR-006](ADR-006-revue-pr1.md) | Follow-up of the PR #1 review: the 8 points of "open decisions" | Accepted (point 5 open; point 6 settled by ADR-008) | December 9, 2026 |
-| [ADR-007](ADR-007-pipeline-multi-locataire.md) | Multi-tenant processing pipeline: identity before repository, josh lease, per-workspace maintenance | Accepted | December 10, 2026 |
-| [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md) | Declarative infrastructure: OpenTofu, Railway, GoDaddy DNS and Clerk | Accepted | December 10, 2026 |
-| [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | Security: hardening from the audit and the SaaS josh pool | Accepted (remaining trade-offs: #26) | December 10, 2026 |
-| [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) | Open source publishing in `gitfacet/gitfacet-server`, protected against booby-trapped pull requests | Accepted (implementation planned) | December 10, 2026 |
-| [ADR-011](ADR-011-annuaire-identites-oidc.md) | Directory of people: readable names in the rules, identity by (`iss`, `sub`) | Accepted (points 2, 4, 5 superseded by ADR-012) | December 10, 2026 |
-| [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md) | Required directory `.org/users.yaml`, which also names the super-admins (`admins.yaml` removed) | Accepted | December 10, 2026 |
+| [ADR-001](ADR-001-modele-acl.md) | Permission model: folder granularity, built-in `@all`, reserved `.org/`, no agents | Accepted; strict parsing and push validation are implemented in `server/crates/acl` | December 9, 2026 |
+| [ADR-002](ADR-002-controle-push.md) | Push control: refusals without leaks, code priority, hidden subfolder preserved | Accepted; gateway push replay, refusal ordering and hidden-tree preservation are implemented and covered by server tests | December 9, 2026 |
+| [ADR-003](ADR-003-architecture-modulaire.md) | Modular architecture: core and pluggable modules | Accepted and implemented in the pass-2 crates and modules | December 9, 2026 |
+| [ADR-004](ADR-004-packaging-docker-railway.md) | Private Docker image, Railway deployment, separate E2E suite | Accepted and implemented for the private Railway image; the open-source image path is superseded by ADR-010 | December 9, 2026 |
+| [ADR-005](ADR-005-authentification-duale.md) | Authentication: `dev` and `oidc` providers, sign-in through the `gfct` CLI | Accepted; OIDC, RFC 9728 discovery, `gfct auth login` (PKCE & RFC 8628 device flow), `whoami`, `logout` and the credential helper are implemented on `main` | December 9, 2026 |
+| [ADR-006](ADR-006-revue-pr1.md) | Follow-up of the PR #1 review: the 8 points of "open decisions" | Accepted; point 5 is superseded by ADR-013 and point 6 is implemented as the `gateway` plus `web` services | December 9, 2026 |
+| [ADR-007](ADR-007-pipeline-multi-locataire.md) | Multi-tenant processing pipeline: identity before repository, josh lease, per-workspace maintenance | Accepted and implemented by `tenant-saas`, `JoshPool` and the `gitfacet-saas` binary. Single-tenant `JoshPool(max_workers=1)` wiring remains issue #68 | December 10, 2026 |
+| [ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md) | Declarative infrastructure: OpenTofu, Railway, GoDaddy DNS and Clerk | Accepted; OpenTofu, Railway, Clerk, Cloudflare DNS and the staged CD chain are present. Current DNS has moved from the historical GoDaddy plan to Cloudflare | December 10, 2026 |
+| [ADR-009](ADR-009-securite-durcissement-et-saas-pool.md) | Security: hardening from the audit and the SaaS josh pool | Accepted and implemented for the hardening and pool code. Remaining product/security choices are tracked in #26 | December 10, 2026 |
+| [ADR-010](ADR-010-publication-oss-publique-anti-pwn-request.md) | Open source publishing in `gitfacet/gitfacet-server`, protected against booby-trapped pull requests | Accepted; the public repository, export checks, sync PR workflow, daily sync check and public `ci.yml`/`publish.yml` exist. Release-governance and registry settings still need a human check | December 10, 2026 |
+| [ADR-011](ADR-011-annuaire-identites-oidc.md) | Directory of people: readable names in the rules, identity by (`iss`, `sub`) | Accepted; optional-directory behavior is superseded by ADR-012, and closed membership is completed by ADR-013 | December 10, 2026 |
+| [ADR-012](ADR-012-annuaire-obligatoire-super-admins.md) | Required directory `.org/users.yaml`, which also names the super-admins (`admins.yaml` removed) | Accepted and implemented; version 2, required administrators and push-time checks are enforced | December 10, 2026 |
+| [ADR-013](ADR-013-strict-member-directory.md) | Strict member directory | Accepted and implemented; `.org/users.yaml` is a closed repository allowlist, with optional OIDC provider filters | December 10, 2026 |
 
 ## Questions still open
 
-Status as of December 10, 2026. The details, with the default choice adopted for each point, are in [`revue-decisions.md`](revue-decisions.md).
+Status as of **December 13, 2026**. The detailed evidence, defaults and human actions are in [`revue-decisions.md`](revue-decisions.md).
 
-1. **Root domain `gitfacet.com` (issue #25).** GoDaddy refuses a CNAME on the root: hand the DNS zone over to Cloudflare, or serve the site on `www.gitfacet.com` ([ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md)). Only blocks the production site.
-2. **Trade-offs after the security audit (issue #26)**: format of identities in SaaS (`SEC-02`, O1), target protection of the internal route (`SEC-07`), link between commit author and identity (`SEC-26`), who can connect repositories (O2), minimal image (`SEC-18`) ([ADR-009](ADR-009-securite-durcissement-et-saas-pool.md)). The safe default choices are in place.
-3. **Production activation (issue #27)**: production Clerk instance, `GHCR_PULL_TOKEN` token, creation of the GitHub App (staging then production), `SAAS_CD_ENABLED=true` and protection of the `production` environment, deletion of the old `gitfacet-demo` project.
-4. **SaaS plan default choices to confirm (O1 to O5)**: format of identities in SaaS (O1, which takes over point 5 of ADR-006), who can connect repositories (O2), SaaS modules in `dist/release/` (O3), isolation of josh ports (O4), cache erasure after uninstallation (O5).
-5. **Facts to check on the real GitHub App and Railway (V1 to V5)**: V4 is verified (`su-exec` tool installed); V3 is settled (header check removed, the shared secret remains the control); V1, V2 and V5 remain to be observed in staging.
+1. **Issue #25 is closed.** Cloudflare DNS and the current web edge now handle the apex and `www.gitfacet.com`; the old GoDaddy CNAME choice is no longer blocking production. The current declarations are in [`infra/README.md`](../../infra/README.md), outside this ADR perimeter.
+2. **Issue #26 remains open for three genuine decisions.** The strict member allowlist closes SEC-02. The remaining choices are the `/api/internal/repo-token` proof design (SEC-07), whether to replace the scanned Josh base with a smaller image (SEC-18), and whether commit author or committer identity must match the authenticated identity or a `Pushed-By` trailer (SEC-26). The web control plane already restricts repository connection to Clerk `org:admin` members.
+3. **Issue #27 remains open for production activation.** The isolated Railway workspace, OSS demo, staging plans and digest-based CD chain are present. A human still has to finish the production Clerk instance and DNS validation, create the production GitHub App, configure `GHCR_PULL_TOKEN` and the production reviewer gate, enable `PROD_INFRA_ENABLED` or the equivalent production switch, and retire the legacy demo resources after validation.
+4. **Issue #68 remains open.** The OSS single-tenant binary still wires `StaticJosh`; the generic Google deployment must wait for `JoshPool` integration with `JOSH_POOL_MAX_WORKERS=1` and its regression suites.
+5. **Google Workspace service-account support needs a code-level gate.** The current OIDC implementation validates `ORG_DOMAIN` against every email and therefore cannot yet accept a `*.gserviceaccount.com` email while `ORG_DOMAIN` is the Workspace domain. Issue #14 must not be declared deployed until the service-account branch and live Google smoke test pass.
 
-Point 6 of ADR-006 (web interface: one container or two services) is settled: two Railway services, `gateway` and `web` ([ADR-008](ADR-008-infra-iac-railway-godaddy-clerk.md)).
+The following points are confirmed in code or documentation and are no longer open decisions: the `gfct` login flow, O1's directory-backed (`iss`, `sub`) identity model, O2's administrator-only repository connection, O3's inclusion of SaaS modules in the private `dist/release/` tree, V3's removal of the forwarded-header check, and V4's `su-exec` privilege drop. O4 (josh port reachability on a shared Railway private network), O5 (cache deletion after an App uninstall), and V5 (long-run pack-count behavior in staging) remain operational trade-offs or observations.
 
 ## Writing a record
 
-Name `ADR-<NNN>-<subject>.md`, next number. Sections: Status, Context, Decision, Consequences, Rejected alternatives, References. Add the row to the table above and update the affected specifications in the same commit.
+Name `ADR-<NNN>-<subject>.md`, next number. Sections: Status, Context, Decision, Consequences, Rejected alternatives, References. Add the row to the table above and update the affected specifications in the same commit. Accepted ADR-001 through ADR-012 retain their historical decision text.
