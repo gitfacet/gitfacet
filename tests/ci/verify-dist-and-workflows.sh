@@ -218,12 +218,18 @@ for wf_name, job_id in (("ci.yml", "shard-fast"), ("ci.yml", "shard-dist"), ("ci
     else:
         assert "pipx install" not in scanner_text, f"{wf_name}:{job_id}: unused zizmor install"
 
-ci_env = workflows["ci.yml"].get("env") or {}
-assert ci_env.get("TRIVY_SHA256_ARM64") == "ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c939fc83"
-assert ci_env.get("ACTIONLINT_SHA256_ARM64") == "325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6"
-public_env = workflows["cd-public-pr.yml"].get("env") or {}
-assert public_env.get("TRIVY_SHA256_ARM64") == "ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c939fc83"
-assert public_env.get("ACTIONLINT_SHA256_ARM64") == "325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6"
+expected_scanner_sha256 = {
+    "TRIVY_SHA256": "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf",
+    "TRIVY_SHA256_ARM64": "ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3",
+    "ACTIONLINT_SHA256": "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+    "ACTIONLINT_SHA256_ARM64": "325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6",
+}
+for wf_name in ("ci.yml", "cd-public-pr.yml"):
+    wf_env = workflows[wf_name].get("env") or {}
+    for k, digest in expected_scanner_sha256.items():
+        val = str(wf_env.get(k) or "")
+        assert re.fullmatch(r"[0-9a-f]{64}", val), f"{wf_name}: {k}={val!r} must be 64 lowercase hex chars"
+        assert val == digest, f"{wf_name}: {k}={val!r} != expected {digest!r}"
 
 live_runs = " ".join(str(s.get("run") or "") for s in cd_e2e_live["jobs"]["live"].get("steps") or [])
 assert "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'" in live_runs
