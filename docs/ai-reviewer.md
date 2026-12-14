@@ -1,7 +1,7 @@
 # GitFacet AI pull-request reviewer
 
-Every pull request gets a review from a DeepSeek model, called through OpenRouter, inside the main
-`ci` job. The model explores the pull request with read-only tools; the job publishes one summary
+Every pull request gets a review from a DeepSeek model, called through OpenRouter in its own isolated
+`ai-review` job inside `ci.yml`. The model explores the pull request with read-only tools; the job publishes one summary
 comment and one `COMMENT` review per commit. It never approves and never requests changes.
 
 | File | Role |
@@ -214,6 +214,25 @@ up to the time limit (10 minutes, $0.06 on a GitHub-hosted runner).
   validated and neutralized before publication. A prompt injection can at worst produce a
   misleading review.
 
+## Incremental reviews and provider policy
+
+After a completed review, a later push can use incremental mode. The reviewer stages `delta.diff`
+from the previously reviewed commit to the current head and `previous_summary.md` when the summary
+belongs to that commit. A merge or rebase that advances `main` includes the full pull-request diff
+for files touched by both sides and excludes unrelated main-only files. Missing commits, a diverged
+base, same-head reruns, control or instruction changes, reverted overlaps, empty or oversized deltas
+fall back to a full review. The job summary includes a `mode` row describing the choice.
+
+Lockfiles and generated files are filtered from the inline diff before the 120,000-character limit
+is applied. They remain in the changed-file table and are available through `get_file_diff` and
+`read_file`, including for inline anchor validation. Scoped `AGENTS.md` and `CLAUDE.md` files are
+loaded from the merge base for every changed-file directory. Unresolved review threads include up
+to ten comments, with the latest replies rendered in the first prompt.
+
+`GITFACET_REVIEW_QUANTIZATIONS` defaults to `fp8,mxfp8,fp16,bf16,fp32,unknown`. Set it to `any` or
+`none` to omit the filter, or provide a comma-separated list. Every choice keeps strict zero-data
+retention, `data_collection: deny`, and required request parameters.
+
 ## Differences from Themis' deep review
 
 Behaviour follows Themis' deep review wherever no decision was taken here. Deliberate
@@ -223,7 +242,8 @@ differences:
 - A standard-library Python loop with read-only tools instead of the Pi coding agent with a
   shell.
 - Strict zero-data-retention routing; Themis allows data collection and pins its providers.
-- No session resume between pushes; earlier findings are matched by path and title.
+- Incremental commit-diff review resumes context from the previous completed head, while no
+  Actions-cache session is persisted between pushes; earlier findings are still matched by path and title.
 - Time limit of 10 minutes instead of 45 (investigation) and 55 (publication).
 - No `/deepreview` comment command: re-run the `ci` job instead.
 - Concurrency follows `ci.yml` (a newer push cancels the run); Themis queues runs per pull request

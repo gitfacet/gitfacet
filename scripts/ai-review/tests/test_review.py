@@ -514,6 +514,33 @@ GOOD = {"verdict": "needs_attention", "summary": ["Read the ACL change."],
 BAD_ANCHOR = {**GOOD, "findings": [{**GOOD["findings"][0], "line": 77}]}
 
 
+class ReviewEnhancementTests(unittest.TestCase):
+    def test_quantization_policy_and_generated_paths(self):
+        client = review.OpenRouterClient("k", "m")
+        self.assertEqual(client.provider_preferences()["quantizations"], list(review.DEFAULT_QUANTIZATIONS))
+        self.assertNotIn("quantizations", review.OpenRouterClient("k", "m", quantizations=[]).provider_preferences())
+        self.assertTrue(review.is_generated_or_lock_path("Cargo.lock"))
+        self.assertTrue(review.is_generated_or_lock_path("dist/release/app.js"))
+        self.assertFalse(review.is_generated_or_lock_path("src/app.py"))
+
+    def test_incremental_prompt_renders_delta_summary_and_replies(self):
+        files = review.parse_diff(SAMPLE_DIFF)
+        prompt = review.build_user_prompt(
+            {"number": 5, "title": "T", "body": "B", "base": {"ref": "main"}},
+            {"head": HEAD, "mergeBase": HEAD, "reviewMode": "incremental", "deltaText": SAMPLE_DIFF,
+             "previousReviewedHead": "a" * 40, "previousSummary": "Earlier summary", "baseAdvanced": True,
+             "overlapFiles": ["server/src/acl.rs"]},
+            files,
+            [{"path": "server/src/acl.rs", "line": 2, "author": "reviewer", "body": "first",
+              "replies": [{"author": "author", "body": "reply"}]}],
+            review.Budget(), 5,
+        )
+        self.assertIn("## Incremental scope", prompt)
+        self.assertIn("BEGIN PREVIOUS REVIEW SUMMARY", prompt)
+        self.assertIn("reply (author): reply", prompt)
+        self.assertIn("## Diff (incremental commit delta)", prompt)
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -550,7 +577,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result.turns, 4)
         self.assertEqual(len(result.review["findings"]), 1)
         reqs = self.server.requests
-        self.assertEqual(reqs[0]["body"]["provider"], {"data_collection": "deny", "zdr": True, "require_parameters": True})
+        self.assertEqual(reqs[0]["body"]["provider"], {"data_collection": "deny", "zdr": True, "require_parameters": True,
+                                                          "quantizations": list(review.DEFAULT_QUANTIZATIONS)})
         self.assertEqual(reqs[0]["body"]["reasoning"], {"effort": "high"})
         self.assertEqual(reqs[0]["auth"], "Bearer sk-test")
         self.assertNotIn("temperature", reqs[0]["body"])
@@ -708,12 +736,35 @@ class FakeGitHub:
 
     def route(self, method, path, body):
         if path.startswith("/graphql"):
-            nodes = [{"isResolved": False, "path": p, "line": 1, "originalLine": 1,
-                      "comments": {"nodes": [{"body": b, "author": {"login": a}}]}} for p, b, a in self.threads]
+            nodes = []
+            for item in self.threads:
+                if isinstance(item, dict):
+                    p, b, a, replies = item.get("path", ""), item.get("body", ""), item.get("author", ""), item.get("replies", [])
+                else:
+                    p, b, a = item[:3]
+                    replies = item[3] if len(item) > 3 else []
+                comments = [{"body": b, "author": {"login": a}}]
+                comments.extend({"body": reply.get("body", ""), "author": {"login": reply.get("author", "")}}
+                                 if isinstance(reply, dict) else {"body": reply[1], "author": {"login": reply[0]}}
+                                 for reply in replies)
+                nodes.append({"isResolved": False, "path": p, "line": 1, "originalLine": 1,
+                              "comments": {"nodes": comments}})
             return (200, {"data": {"repository": {"pullRequest": {"reviewThreads": {
                 "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}}, {})
         if method == "GET" and path.startswith("/repos/o/r/pulls/5/reviews"):
-            return (200, self.reviews, {})
+            reviews = []
+            for index, item in enumerate(self.reviews, 1):
+                review_item = dict(item) if isinstance(item, dict) else {"commit_id": str(item)}
+                commit_id = str(review_item.get("commit_id") or self.head)
+                review_item.setdefault("id", index)
+                review_item.setdefault("user", {"login": "github-actions[bot]"})
+                review_item.setdefault("body", "\n".join([
+                    review.HEADING, review.VERDICT_LINES.get(review_item.get("verdict", "no_blockers"), review.VERDICT_LINES["no_blockers"]),
+                    "", f"<!-- {review.MARKER_PREFIX}{commit_id} -->",
+                ]))
+                review_item["commit_id"] = commit_id
+                reviews.append(review_item)
+            return (200, reviews, {})
         if method == "GET" and path.startswith("/repos/o/r/pulls/5"):
             return (200, {"head": {"sha": self.head}}, {})
         if method == "GET" and path.startswith("/repos/o/r/issues/5/comments"):

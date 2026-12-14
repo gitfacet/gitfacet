@@ -46,15 +46,17 @@ import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 DEFAULT_REASONING_EFFORT = "high"
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_QUANTIZATIONS: tuple[str, ...] = ("fp8", "mxfp8", "fp16", "bf16", "fp32", "unknown")
 MARKER_PREFIX = "gitfacet-ai-review:"
 SUMMARY_MARKER = "<!-- gitfacet-ai-review:summary -->"
 HEADING = "## 🤿 Deep review — DeepSeek agent"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+CONTROL_PATH_RE = re.compile(r"^(?:\.github/workflows/|scripts/ai-review/)|(?:^|/)(?:AGENTS|CLAUDE)\.md$")
 
 VERDICT_LINES = {
     "no_blockers": "✅ **No blockers identified in this pass**",
@@ -990,7 +992,7 @@ def explain_status(status: int) -> str:
     if status in (404, 503):
         return (
             f"no OpenRouter provider accepts this request (HTTP {status}): only zero-data-retention providers "
-            "that do not collect data and support every request parameter are allowed"
+            "that do not collect data and support every request parameter and the allowed quantization policy are allowed"
         )
     if status == 429:
         return "OpenRouter rate limit (HTTP 429)"
@@ -1007,6 +1009,7 @@ class OpenRouterClient:
         *,
         base_url: str = DEFAULT_BASE_URL,
         providers: list[str] | None = None,
+        quantizations: Sequence[str] | None = DEFAULT_QUANTIZATIONS,
         max_output_tokens: int = 32_000,
         reasoning_effort: str = DEFAULT_REASONING_EFFORT,
         attempts: int = 5,
@@ -1019,6 +1022,7 @@ class OpenRouterClient:
         self.model = model
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.providers = providers or []
+        self.quantizations = list(DEFAULT_QUANTIZATIONS) if quantizations is None else list(quantizations)
         self.max_output_tokens = max_output_tokens
         self.reasoning_effort = reasoning_effort
         self.attempts = attempts
@@ -1033,6 +1037,8 @@ class OpenRouterClient:
         prefs: dict[str, Any] = {"data_collection": "deny", "zdr": True, "require_parameters": True}
         if self.providers:
             prefs["only"] = self.providers
+        if self.quantizations:
+            prefs["quantizations"] = self.quantizations
         return prefs
 
     def payload(self, messages: list[dict[str, Any]], tool_choice: Any) -> dict[str, Any]:
@@ -1300,6 +1306,38 @@ def render_file_diff(fd: FileDiff) -> str:
     return f"{header}\nCommentable head lines: {anchors}\n\n" + "\n".join(fd.numbered) + "\n"
 
 
+def is_generated_or_lock_path(path: str) -> bool:
+    normalized = path.replace("\\", "/").lstrip("./")
+    basename = normalized.rsplit("/", 1)[-1]
+    return (
+        basename in {"Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "poetry.lock", "uv.lock"}
+        or normalized.startswith("dist/release/")
+        or normalized.endswith((".snap", ".min.js", ".min.css", ".tsbuildinfo"))
+    )
+
+
+def _render_inline_diff_section(
+    display_files: dict[str, FileDiff], budget: Budget, heading: str, omitted_hint: str,
+) -> str:
+    code_fds = [fd for fd in display_files.values() if not is_generated_or_lock_path(fd.path)]
+    generated_fds = [fd for fd in display_files.values() if is_generated_or_lock_path(fd.path)]
+    selected = code_fds if code_fds else generated_fds
+    omitted = generated_fds if code_fds else []
+    numbered = "\n".join("\n".join(fd.numbered) for fd in selected)
+    omitted_text = ""
+    if omitted:
+        omitted_text = "\n\n" + omitted_hint + "\n" + "\n".join(
+            f"- `{fd.path}` (+{fd.added} -{fd.removed})" for fd in omitted
+        ) + "\nThese files remain inspectable with `get_file_diff(path)` and `read_file(path)`."
+    if len(numbered) <= budget.inline_diff_chars:
+        return f"{heading}\n\nEach hunk line starts with its head line number (blank for a removed line). Use that number as a finding's `line`.\n\n```diff\n{numbered}\n```" + omitted_text
+    return (
+        f"{heading}\n\nThe selected diff is {len(numbered)} characters, over the inline limit of "
+        f"{budget.inline_diff_chars}. Call `get_file_diff(path)` for the highest-risk files first."
+        + omitted_text
+    )
+
+
 def build_user_prompt(
     pr: dict[str, Any],
     state: dict[str, Any],
@@ -1315,22 +1353,40 @@ def build_user_prompt(
         kind = "binary" if fd.binary else f"+{fd.added} -{fd.removed}"
         rows.append(f"| {fd.status} | `{fd.path}` | {kind} | {format_ranges(fd.anchors) if fd.anchors else '-'} |")
     more = f"\n({len(files) - 400} more files not listed.)" if len(files) > 400 else ""
-    numbered = "\n".join("\n".join(fd.numbered) for fd in files.values())
-    if len(numbered) <= budget.inline_diff_chars:
-        diff_section = (
-            "## Diff (merge base to head)\n\nEach hunk line starts with its head line number (blank for a removed "
-            f"line). Use that number as a finding's `line`.\n\n```diff\n{numbered}\n```"
-        )
+    review_mode = state.get("reviewMode") or "full"
+    delta_text = str(state.get("deltaText") or "")
+    delta_files = parse_diff(delta_text) if review_mode == "incremental" and delta_text else {}
+    if review_mode == "incremental" and delta_text:
+        scope_lines = [
+            "## Incremental scope",
+            "",
+            f"Previous complete review commit: `{state.get('previousReviewedHead')}` -> current Head commit: `{state.get('head')}`.",
+        ]
+        if state.get("baseAdvanced"):
+            scope_lines.append(
+                f"The pull-request base advanced (`{str(state.get('previousMergeBase') or '')[:12]}` -> `{str(state.get('mergeBase') or '')[:12]}`). "
+                "Unrelated main-only changes were excluded from this pass."
+            )
+            overlap = state.get("overlapFiles") or []
+            if overlap:
+                scope_lines.append("Files overlapping main are shown with their full pull-request diff so merge/rebase conflict resolutions can be checked: " + ", ".join(f"`{p}`" for p in overlap))
+        reverted = sorted(set(delta_files) - set(files))
+        if reverted:
+            scope_lines.append("Reverted paths (not present in the current pull-request diff) cannot take inline anchors: " + ", ".join(f"`{p}`" for p in reverted))
+        previous_summary = str(state.get("previousSummary") or "")
+        if previous_summary:
+            scope_lines.extend(["", "BEGIN PREVIOUS REVIEW SUMMARY", previous_summary, "END PREVIOUS REVIEW SUMMARY"])
+        scope_lines.extend(["", "The changed-files table lists every pull-request file from merge base to head and its valid commentable head lines. `get_file_diff(path)` still returns the full pull-request diff for any pull-request file."])
+        diff_section = "\n".join(scope_lines) + "\n\n" + _render_inline_diff_section(delta_files, budget, "## Diff (incremental commit delta)", "Lockfiles and generated files omitted from the inline delta")
     else:
-        diff_section = (
-            f"## Diff\n\nThe diff is {len(numbered)} characters, over the inline limit of {budget.inline_diff_chars}. "
-            "Call get_file_diff for the files you review, highest risk first."
-        )
+        diff_section = _render_inline_diff_section(files, budget, "## Diff (merge base to head)", "Lockfiles and generated files omitted from the inline diff")
     thread_lines = []
     for thread in threads[:60]:
-        first = _one_line((thread.get("body") or "").split("\n", 1)[0])[:200]
+        first = clip(_one_line((thread.get("body") or "").split("\n", 1)[0]), 350)
         thread_lines.append(f"- `{thread.get('path')}:{thread.get('line') or '?'}` ({thread.get('author') or '?'}): {first}")
-    threads_section = "\n".join(thread_lines) if thread_lines else "(none)"
+        for reply in (thread.get("replies") or [])[-3:]:
+            thread_lines.append(f"  - reply ({reply.get('author') or '?'}): {clip(_one_line(reply.get('body') or ''), 250)}")
+    threads_section = clip("\n".join(thread_lines), 12_000) if thread_lines else "(none)"
     return f"""Review pull request #{pr.get('number', '?')} into `{(pr.get('base') or {}).get('ref', '?')}`.
 Head commit: {state['head']}. Merge base: {state['mergeBase']}.
 
@@ -1545,6 +1601,14 @@ def _git(repo: Path, *args: str, input: bytes | None = None) -> bytes:
     ).stdout
 
 
+def _diff_name_only(repo_dir: Path, attr_source: str, left: str, right: str) -> set[str]:
+    raw = _git(
+        repo_dir, "--attr-source", attr_source, "-c", "core.quotePath=false", "diff", "--name-only",
+        "--no-renames", "-z", left, right, "--",
+    )
+    return {entry.decode("utf-8", errors="replace") for entry in raw.split(b"\0") if entry}
+
+
 def materialize_tree(repo: Path, commit: str, dest: Path) -> dict[str, int]:
     """Write the regular files of `commit` into `dest`, straight from Git objects.
 
@@ -1697,7 +1761,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
     pullRequest(number: $number) {
       reviewThreads(first: 100, after: $cursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { isResolved path line originalLine comments(first: 1) { nodes { body author { login } } } }
+        nodes { isResolved path line originalLine comments(first: 10) { nodes { body author { login } } } }
       }
     }
   }
@@ -1713,14 +1777,19 @@ def unresolved_threads(gh: GitHub, repo: str, number: int) -> list[dict[str, Any
         data = gh.graphql(THREADS_QUERY, {"owner": owner, "name": name, "number": number, "cursor": cursor})
         page = data["repository"]["pullRequest"]["reviewThreads"]
         for node in page["nodes"]:
-            first = (node.get("comments") or {}).get("nodes") or []
-            if node.get("isResolved") or not first:
+            comments = (node.get("comments") or {}).get("nodes") or []
+            if node.get("isResolved") or not comments:
                 continue
+            first = comments[0]
             threads.append({
                 "path": node.get("path") or "",
                 "line": node.get("line") or node.get("originalLine"),
-                "author": ((first[0].get("author") or {}).get("login") or ""),
-                "body": first[0].get("body") or "",
+                "author": ((first.get("author") or {}).get("login") or ""),
+                "body": first.get("body") or "",
+                "replies": [
+                    {"author": ((comment.get("author") or {}).get("login") or ""), "body": comment.get("body") or ""}
+                    for comment in comments[1:]
+                ],
             })
         if not page["pageInfo"]["hasNextPage"]:
             break
@@ -1730,6 +1799,25 @@ def unresolved_threads(gh: GitHub, repo: str, number: int) -> list[dict[str, Any
 
 def is_bot(login: str) -> bool:
     return login in BOT_LOGINS
+
+
+def latest_completed_review(gh: GitHub, repo: str, number: int) -> dict[str, Any] | None:
+    """Return the latest complete reviewer publication, regardless of its current head."""
+
+    found: list[dict[str, Any]] = []
+    for item in gh.paginate(f"/repos/{repo}/pulls/{number}/reviews"):
+        body = item.get("body") or ""
+        commit_id = str(item.get("commit_id") or "")
+        verdict = next((line.strip() for line in body.split("\n")[1:] if line.strip()), "")
+        if (
+            is_bot(((item.get("user") or {}).get("login") or ""))
+            and SHA_RE.match(commit_id)
+            and body.startswith(HEADING + "\n")
+            and f"<!-- {MARKER_PREFIX}{commit_id} -->" in body
+            and (verdict.startswith(VERDICT_LINES["no_blockers"]) or verdict.startswith(VERDICT_LINES["needs_attention"]))
+        ):
+            found.append(item)
+    return found[-1] if found else None
 
 
 def reviews_for_head(gh: GitHub, repo: str, number: int, head: str) -> list[dict[str, Any]]:
@@ -1834,29 +1922,41 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
                         "message": f"this head was already reviewed: {previous.get('html_url')}. Re-run the job to review it again."}
         repo_dir = Path(args.repo_dir)
         work.mkdir(parents=True, exist_ok=True)
-        # A local prepare/review/publish sequence may reuse --work for another head. Remove the
-        # complete materialized tree before writing the new head, otherwise deleted files remain
-        # visible to the read-only model tools.
+        for stale in ("delta.diff", "previous_summary.md", "result.json", "state.json", "review.log"):
+            try:
+                (work / stale).unlink()
+            except FileNotFoundError:
+                pass
         shutil.rmtree(work / "head", ignore_errors=True)
         merge_base = _git(repo_dir, "merge-base", base, head).decode().strip()
         if not SHA_RE.match(merge_base):
             raise ReviewFailure("cannot compute the merge base")
-        # Attributes come from the merge base, not from the pull request, so a pull request cannot
-        # hide its own content from the reviewer with `-diff` or `binary` in .gitattributes.
         diff = _git(
             repo_dir, "--attr-source", merge_base, "-c", "core.quotePath=false", "diff", "--no-ext-diff",
             "--no-textconv", "--no-color", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", merge_base, head, "--",
         )
+        diff_text = diff.decode("utf-8", errors="replace")
+        files = parse_diff(diff_text)
         (work / "pr.diff").write_bytes(diff)
         tree = materialize_tree(repo_dir, head, work / "head")
-        instructions = []
-        for name in ("AGENTS.md", "CLAUDE.md"):
+
+        instruction_paths = {"AGENTS.md", "CLAUDE.md"}
+        for fd in files.values():
+            for path in (fd.path, fd.old_path):
+                if path:
+                    parent = PurePosixPath(path).parent
+                    while str(parent) not in (".", ""):
+                        instruction_paths.add(f"{parent.as_posix()}/AGENTS.md")
+                        instruction_paths.add(f"{parent.as_posix()}/CLAUDE.md")
+                        parent = parent.parent
+        instructions: list[str] = []
+        for rel in sorted(instruction_paths):
             try:
-                text = _git(repo_dir, "show", f"{merge_base}:{name}").decode("utf-8", errors="replace")
+                text = _git(repo_dir, "show", f"{merge_base}:{rel}").decode("utf-8", errors="replace")
             except subprocess.CalledProcessError:
                 continue
-            instructions.append(f"### {name}\n\n{clip(text, 16_000)}")
-        (work / "instructions.md").write_text("\n\n".join(instructions), encoding="utf-8")
+            instructions.append(f"### {rel}\n\n{clip(text, 16_000)}")
+        (work / "instructions.md").write_text(clip("\n\n".join(instructions), 48_000), encoding="utf-8")
         prompt = Path(args.prompt).read_text(encoding="utf-8")
         (work / "review-agent.md").write_text(prompt, encoding="utf-8")
         write_json(work / "pr.json", {
@@ -1872,20 +1972,112 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
             except (ReviewFailure, KeyError, TypeError) as exc:
                 print(f"Could not read review threads ({exc}); continuing without them", flush=True)
         write_json(work / "threads.json", threads)
+
+        review_mode = "full"
+        mode_reason = "no_previous_review"
+        prev_head: str | None = None
+        previous_merge_base: str | None = None
+        base_advanced = False
+        overlap_files: list[str] = []
+        previous_summary = ""
+        full_changed_lines = sum(fd.added + fd.removed for fd in files.values())
+        if gh is not None:
+            try:
+                previous = latest_completed_review(gh, repo, number)
+            except (ReviewFailure, KeyError, TypeError):
+                previous = None
+                mode_reason = "no_previous_review"
+            if previous is not None:
+                prev_head = str(previous["commit_id"])
+                if prev_head == head:
+                    mode_reason = "same_head"
+                else:
+                    try:
+                        _git(repo_dir, "cat-file", "-e", f"{prev_head}^{{commit}}")
+                    except (subprocess.CalledProcessError, OSError):
+                        mode_reason = "previous_commit_missing"
+                    else:
+                        try:
+                            prev_mb = _git(repo_dir, "merge-base", base, prev_head).decode().strip()
+                            if not SHA_RE.match(prev_mb) or _git(repo_dir, "merge-base", "--is-ancestor", prev_mb, merge_base) is None:
+                                raise ValueError
+                            previous_merge_base = prev_mb
+                            base_advanced = prev_mb != merge_base
+                            prev_pr_files = _diff_name_only(repo_dir, prev_mb, prev_mb, prev_head)
+                            base_changed = _diff_name_only(repo_dir, merge_base, prev_mb, merge_base) if base_advanced else set()
+                            overlap_fds = [fd for fd in files.values() if fd.path in base_changed or (fd.old_path and fd.old_path in base_changed)]
+                            overlap_files = sorted(fd.path for fd in overlap_fds)
+                            overlap_related = set(overlap_files) | {fd.old_path for fd in overlap_fds if fd.old_path}
+                            pr_files = set(files)
+                            if (prev_pr_files - pr_files) & base_changed:
+                                mode_reason = "reverted_base_overlap"
+                            delta_only_paths = sorted(p for p in (pr_files | prev_pr_files) if p not in base_changed and p not in overlap_related)
+                            if mode_reason == "reverted_base_overlap":
+                                raise ValueError
+                            if len(delta_only_paths) > 500:
+                                mode_reason = "delta_too_many_files"
+                            else:
+                                delta_parts: list[str] = []
+                                if delta_only_paths:
+                                    delta_parts.append(_git(
+                                        repo_dir, "--attr-source", merge_base, "-c", "core.quotePath=false", "diff", "--no-ext-diff",
+                                        "--no-textconv", "--no-color", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/",
+                                        prev_head, head, "--", *delta_only_paths,
+                                    ).decode("utf-8", errors="replace"))
+                                delta_parts.extend(fd.text for fd in sorted(overlap_fds, key=lambda item: item.path))
+                                delta_text = "\n".join(part for part in delta_parts if part)
+                                delta_files = parse_diff(delta_text)
+                                if any(CONTROL_PATH_RE.search(path) for fd in delta_files.values() for path in (fd.path, fd.old_path) if path):
+                                    mode_reason = "control_or_instruction_change"
+                                else:
+                                    delta_changed_lines = sum(fd.added + fd.removed for fd in delta_files.values())
+                                    if delta_changed_lines == 0:
+                                        mode_reason = "empty_delta"
+                                    elif delta_changed_lines > 800 or delta_changed_lines >= full_changed_lines:
+                                        mode_reason = "delta_too_large"
+                                    else:
+                                        review_mode = "incremental"
+                                        mode_reason = "incremental_delta"
+                                        (work / "delta.diff").write_text(delta_text, encoding="utf-8")
+                                        summary = summary_comment(gh, repo, number)
+                                        if summary and f"Reviewed head: `{prev_head}`" in (summary.get("body") or ""):
+                                            body = str(summary.get("body") or "")
+                                            body = body.split("\n", 1)[1] if "\n" in body else ""
+                                            body = re.sub(r"\nReviewed head: `[^`]+`.*?(?:\n|$)", "\n", body, count=1, flags=re.S)
+                                            body = re.sub(r"\n<sub>.*?</sub>\s*$", "", body, count=1, flags=re.S)
+                                            previous_summary = clip(body.strip(), 4_000)
+                                            if previous_summary:
+                                                (work / "previous_summary.md").write_text(previous_summary, encoding="utf-8")
+                        except (ReviewFailure, subprocess.CalledProcessError, OSError, ValueError):
+                            if review_mode == "incremental":
+                                review_mode = "full"
+                                mode_reason = "incremental_prepare_error"
+                                previous_summary = ""
+                                for stale in ("delta.diff", "previous_summary.md"):
+                                    try:
+                                        (work / stale).unlink()
+                                    except FileNotFoundError:
+                                        pass
+                            if mode_reason == "no_previous_review":
+                                mode_reason = "base_diverged"
+                            elif mode_reason not in {"reverted_base_overlap", "delta_too_many_files", "control_or_instruction_change", "empty_delta", "delta_too_large", "incremental_prepare_error"}:
+                                mode_reason = "base_diverged"
+        quant_raw = os.environ.get("GITFACET_REVIEW_QUANTIZATIONS", "").strip()
+        if not quant_raw:
+            quantizations = list(DEFAULT_QUANTIZATIONS)
+        elif quant_raw.lower() in ("any", "none"):
+            quantizations = []
+        else:
+            quantizations = [item.strip() for item in quant_raw.split(",") if item.strip()]
         providers = [p.strip() for p in os.environ.get("GITFACET_REVIEW_PROVIDERS", "").split(",") if p.strip()]
-        # An unset repository variable arrives as an empty string: keep the default. "none" omits
-        # the reasoning parameter.
         effort = (os.environ.get("GITFACET_REVIEW_REASONING_EFFORT") or "").strip() or DEFAULT_REASONING_EFFORT
         state.update({
-            "status": "ready",
-            "mergeBase": merge_base,
-            "model": (os.environ.get("GITFACET_REVIEW_MODEL") or "").strip() or DEFAULT_MODEL,
-            "effort": "" if effort.lower() == "none" else effort,
-            "providers": providers,
-            "baseUrl": os.environ.get("OPENROUTER_BASE_URL") or DEFAULT_BASE_URL,
-            "budget": dataclasses.asdict(budget),
-            "tree": tree,
-            "diffBytes": len(diff),
+            "status": "ready", "mergeBase": merge_base, "model": (os.environ.get("GITFACET_REVIEW_MODEL") or "").strip() or DEFAULT_MODEL,
+            "effort": "" if effort.lower() == "none" else effort, "providers": providers, "quantizations": quantizations,
+            "baseUrl": os.environ.get("OPENROUTER_BASE_URL") or DEFAULT_BASE_URL, "budget": dataclasses.asdict(budget), "tree": tree,
+            "diffBytes": len(diff), "reviewMode": review_mode, "reviewModeReason": mode_reason,
+            "previousReviewedHead": prev_head, "previousMergeBase": previous_merge_base, "baseAdvanced": base_advanced,
+            "overlapFiles": overlap_files, "previousSummary": previous_summary,
         })
         return state
     except ReviewFailure as exc:
@@ -1893,7 +2085,6 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - the launch step must never fail
         traceback.print_exc()
         return {**state, "status": "error", "message": f"preparation failed ({type(exc).__name__})"}
-
 
 def cmd_prepare(args: argparse.Namespace) -> int:
     Path(args.work).mkdir(parents=True, exist_ok=True)
@@ -1918,6 +2109,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         state = snapshot_json(snapshot, "state.json") if snapshot is not None else read_json(work / "state.json")
         result["model"] = state.get("model")
         result.update({key: state.get(key) for key in ("repo", "pr", "head")})
+        result.update({key: state.get(key) for key in ("reviewMode", "reviewModeReason", "previousReviewedHead", "baseAdvanced")})
         if not key:
             raise ReviewFailure("no OpenRouter key reached the review process")
         budget = Budget(**state["budget"])
@@ -1947,11 +2139,22 @@ def cmd_review(args: argparse.Namespace) -> int:
             state["model"],
             base_url=state.get("baseUrl") or DEFAULT_BASE_URL,
             providers=state.get("providers") or [],
+            quantizations=state.get("quantizations", DEFAULT_QUANTIZATIONS),
             max_output_tokens=budget.max_output_tokens,
             reasoning_effort=state.get("effort", DEFAULT_REASONING_EFFORT),
         )
         pr = snapshot_json(snapshot, "pr.json") if snapshot is not None else read_json(work / "pr.json")
         threads = snapshot_json(snapshot, "threads.json") if snapshot is not None else read_json(work / "threads.json")
+        delta_bytes = snapshot.get("delta.diff") if snapshot is not None else None
+        summary_bytes = snapshot.get("previous_summary.md") if snapshot is not None else None
+        if delta_bytes is None and (work / "delta.diff").is_file():
+            delta_bytes = (work / "delta.diff").read_bytes()
+        if summary_bytes is None and (work / "previous_summary.md").is_file():
+            summary_bytes = (work / "previous_summary.md").read_bytes()
+        if delta_bytes is not None:
+            state["deltaText"] = delta_bytes.decode("utf-8", errors="replace")
+        if summary_bytes is not None:
+            state["previousSummary"] = summary_bytes.decode("utf-8", errors="replace")
         user_prompt = build_user_prompt(
             pr, state, files, threads, budget,
             max(1, int((deadline - time.time()) // 60)),
@@ -2039,7 +2242,7 @@ def _snapshot_archive(work: Path) -> Any:
     os.close(fd)
     try:
         with tarfile.open(name, mode="w:gz") as tar:
-            for item in ("state.json", "pr.diff", "instructions.md", "pr.json", "threads.json"):
+            for item in ("state.json", "pr.diff", "delta.diff", "previous_summary.md", "instructions.md", "pr.json", "threads.json"):
                 path = work / item
                 if path.is_file():
                     tar.add(path, arcname=item, recursive=False)
@@ -2232,6 +2435,7 @@ def _job_summary(state: dict[str, Any], result: dict[str, Any], verdict: str, li
     cost = f"${usage.get('cost', 0):.4f}" if usage.get("costKnown", True) else "unknown"
     rows = [
         ("verdict", VERDICT_LINES[verdict]),
+        ("mode", _review_mode_label(result, state)),
         ("model", f"`{result.get('model') or state.get('model')}`"),
         ("providers", ", ".join(result.get("providers") or []) or "n/a"),
         ("turns", str(result.get("turns", 0))),
@@ -2245,6 +2449,20 @@ def _job_summary(state: dict[str, Any], result: dict[str, Any], verdict: str, li
         rows.append(("cause", str(result["cause"])))
     table = "\n".join(f"| {k} | {v.replace('|', '/')} |" for k, v in rows)
     write_summary("### AI review\n\n| | |\n|---|---|\n" + table + ("\n\n" + "\n".join(f"- {u}" for u in links) if links else ""))
+
+
+def _review_mode_label(result: dict[str, Any], state: dict[str, Any]) -> str:
+    mode = result.get("reviewMode") or state.get("reviewMode") or "full"
+    if mode == "incremental":
+        previous = result.get("previousReviewedHead") or state.get("previousReviewedHead")
+        suffix = f" (from `{str(previous)[:8]}`" if previous else " ("
+        if result.get("baseAdvanced", state.get("baseAdvanced")):
+            suffix += ", base advanced)"
+        else:
+            suffix += ")"
+        return "incremental" + suffix
+    reason = result.get("reviewModeReason") or state.get("reviewModeReason")
+    return f"full ({reason})" if reason else "full"
 
 
 def summary_comment(gh: GitHub, repo: str, number: int) -> dict[str, Any] | None:
@@ -2278,6 +2496,8 @@ def as_incomplete(result: dict[str, Any], cause: str) -> dict[str, Any]:
     return {
         "status": "incomplete", "model": result.get("model"), "usage": result.get("usage"),
         "turns": result.get("turns"), "seconds": result.get("seconds"), "cause": cause,
+        "reviewMode": result.get("reviewMode"), "reviewModeReason": result.get("reviewModeReason"),
+        "previousReviewedHead": result.get("previousReviewedHead"), "baseAdvanced": result.get("baseAdvanced"),
         "draft": {"summary": result.get("summary") or [], "findings": result.get("findings") or []},
     }
 
