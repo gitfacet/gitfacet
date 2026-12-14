@@ -144,23 +144,21 @@ impl JoshPolicy {
         Ok(Some(reference))
     }
 
-    async fn sync_reference(&self, s: &RepoSession, cause: &'static str) -> Result<Option<String>> {
-        self.sync_reference_inner(s, cause, false).await
+    fn reference_remote_url(&self, s: &RepoSession) -> Result<String> {
+        match &self.reference_remote {
+            Some(remote) => Ok(remote.clone()),
+            None => upstream_repo_url(|name| std::env::var(name).ok(), &s.tenant),
+        }
     }
 
-    async fn sync_reference_inner(
+    async fn check_reference_head(
         &self,
         s: &RepoSession,
-        cause: &'static str,
-        locked: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(Arc<ReferenceRepository>, String, String)>> {
         let Some(reference) = self.reference_for(s)? else {
             return Ok(None);
         };
-        let remote = match self.reference_remote.clone() {
-            Some(remote) => remote,
-            None => upstream_repo_url(|name| std::env::var(name).ok(), &s.tenant)?,
-        };
+        let remote = self.reference_remote_url(s)?;
         let checker = if self.reference.is_some() {
             self.reference_checker.clone()
         } else {
@@ -201,39 +199,46 @@ impl JoshPolicy {
                 }
                 None => error,
             })?;
-        let authorization = s.upstream.authorization.clone();
+        Ok(Some((reference, remote, remote_head)))
+    }
+
+    async fn fetch_reference_with_timeout(
+        reference: &ReferenceRepository,
+        remote: &str,
+        authorization: Option<&str>,
+        remote_head: &str,
+        cause: &'static str,
+    ) -> Result<String> {
         let report = if cause == "start" {
-            if locked {
-                reference
-                    .fetch_if_needed_locked(&remote, authorization.as_deref(), &remote_head, cause)
-                    .await?
-            } else {
-                reference
-                    .fetch_if_needed(&remote, authorization.as_deref(), &remote_head, cause)
-                    .await?
-            }
-        } else if locked {
-            tokio::time::timeout(
-                reference.config().rules_fail,
-                reference.fetch_if_needed_locked(
-                    &remote,
-                    authorization.as_deref(),
-                    &remote_head,
-                    cause,
-                ),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??
+            reference
+                .fetch_if_needed(remote, authorization, remote_head, cause)
+                .await?
         } else {
             tokio::time::timeout(
                 reference.config().rules_fail,
-                reference.fetch_if_needed(&remote, authorization.as_deref(), &remote_head, cause),
+                reference.fetch_if_needed(remote, authorization, remote_head, cause),
             )
             .await
             .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??
         };
+        Ok(report.after_hex())
+    }
+
+    async fn sync_reference(&self, s: &RepoSession, cause: &'static str) -> Result<Option<String>> {
+        let Some((reference, remote, remote_head)) = self.check_reference_head(s).await? else {
+            return Ok(None);
+        };
+        let authorization = s.upstream.authorization.clone();
+        let head = Self::fetch_reference_with_timeout(
+            &reference,
+            &remote,
+            authorization.as_deref(),
+            &remote_head,
+            cause,
+        )
+        .await?;
         reference.schedule_maintenance();
-        Ok(Some(report.after_hex()))
+        Ok(Some(head))
     }
 
     /// Local rules repo for the served repository. Both repo path (`RepoPath`) and workspace ID
@@ -423,25 +428,72 @@ pub fn parse_head_response(body: &[u8]) -> Result<String> {
 
 impl PolicyStore for JoshPolicy {
     async fn head_locked(&self, s: &RepoSession) -> Result<String> {
-        if let Some(head) = self.sync_reference_inner(s, "action", true).await? {
+        if let Some(head) = self.sync_reference(s, "push").await? {
             return Ok(head);
         }
         self.head(s).await
     }
+
+    async fn head_only(&self, s: &RepoSession) -> Result<String> {
+        if let Some((_, _, head)) = self.check_reference_head(s).await? {
+            return Ok(head);
+        }
+        self.head(s).await
+    }
+
+    async fn try_sync_head(
+        &self,
+        s: &RepoSession,
+        remote_head: &str,
+        cause: &'static str,
+    ) -> Result<Option<String>> {
+        let Some(reference) = self.reference_for(s)? else {
+            return Ok(Some(remote_head.to_string()));
+        };
+        let remote = self.reference_remote_url(s)?;
+        let Some(report) = reference
+            .try_fetch_if_needed(
+                &remote,
+                s.upstream.authorization.as_deref(),
+                remote_head,
+                cause,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        reference.schedule_maintenance();
+        Ok(Some(report.after_hex()))
+    }
+
+    async fn sync_head(
+        &self,
+        s: &RepoSession,
+        remote_head: &str,
+        cause: &'static str,
+    ) -> Result<String> {
+        let Some(reference) = self.reference_for(s)? else {
+            return Ok(remote_head.to_string());
+        };
+        let remote = self.reference_remote_url(s)?;
+        let head = Self::fetch_reference_with_timeout(
+            &reference,
+            &remote,
+            s.upstream.authorization.as_deref(),
+            remote_head,
+            cause,
+        )
+        .await?;
+        reference.schedule_maintenance();
+        Ok(head)
+    }
+
     fn push_lock(&self, s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
         self.reference_for(s)
             .ok()
             .flatten()
             .map(|reference| reference.write_lock())
             .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())))
-    }
-
-    fn maintenance_lock(&self, s: &RepoSession) -> Arc<tokio::sync::RwLock<()>> {
-        self.reference_for(s)
-            .ok()
-            .flatten()
-            .map(|reference| reference.maintenance_read_lock())
-            .unwrap_or_else(|| Arc::new(tokio::sync::RwLock::new(())))
     }
 
     fn reference_path(&self, s: &RepoSession) -> Option<PathBuf> {
@@ -452,9 +504,7 @@ impl PolicyStore for JoshPolicy {
     }
 
     fn upstream_url(&self, s: &RepoSession) -> Option<String> {
-        self.reference_remote
-            .clone()
-            .or_else(|| upstream_repo_url(|name| std::env::var(name).ok(), &s.tenant).ok())
+        self.reference_remote_url(s).ok()
     }
 
     async fn head(&self, s: &RepoSession) -> Result<String> {

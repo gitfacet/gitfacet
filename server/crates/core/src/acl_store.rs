@@ -307,11 +307,6 @@ impl<P: PolicyStore> AclStore<P> {
         self.source.push_lock(s)
     }
 
-    /// Shared maintenance lock supplied by the policy source.
-    pub fn maintenance_lock(&self, s: &RepoSession) -> std::sync::Arc<tokio::sync::RwLock<()>> {
-        self.source.maintenance_lock(s)
-    }
-
     pub fn reference_path(&self, s: &RepoSession) -> Option<std::path::PathBuf> {
         self.source.reference_path(s)
     }
@@ -348,6 +343,34 @@ impl<P: PolicyStore> AclStore<P> {
 
     pub async fn head_locked(&self, s: &RepoSession) -> Result<String, RulesError> {
         self.source.head_locked(s).await.map_err(source_error)
+    }
+
+    pub async fn head_only(&self, s: &RepoSession) -> Result<String, RulesError> {
+        self.source.head_only(s).await.map_err(source_error)
+    }
+
+    pub async fn try_sync_head(
+        &self,
+        s: &RepoSession,
+        remote_head: &str,
+        cause: &'static str,
+    ) -> Result<Option<String>, RulesError> {
+        self.source
+            .try_sync_head(s, remote_head, cause)
+            .await
+            .map_err(source_error)
+    }
+
+    pub async fn sync_head(
+        &self,
+        s: &RepoSession,
+        remote_head: &str,
+        cause: &'static str,
+    ) -> Result<String, RulesError> {
+        self.source
+            .sync_head(s, remote_head, cause)
+            .await
+            .map_err(source_error)
     }
 
     /// Rules at commit `head` if already loaded (valid or invalid), without any read:

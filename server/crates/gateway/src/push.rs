@@ -59,8 +59,8 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, Response, StatusCode};
 use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
-    mask_credentials, private_dir, AuthenticatedIdentity, IdentityProvider, JoshRuntime,
-    PolicyStore, RepoSession, Secret, TenantContext, TenantResolver,
+    is_commit_id, mask_credentials, private_dir, AclStore, AuthenticatedIdentity, IdentityProvider,
+    JoshRuntime, PolicyStore, RepoSession, Secret, TenantContext, TenantResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -566,7 +566,6 @@ where
             }
         };
         let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
-        let _maint_guard = app.gw.policy.maintenance_lock(s).read_owned().await;
         tracing::debug!(
             tenant = %s.tenant.id,
             queue_wait_ms,
@@ -838,14 +837,37 @@ where
             let head = app
                 .gw
                 .policy
-                .head_locked(s)
+                .head_only(s)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(head)
         };
+        let sync_cause = if write.ok { "push" } else { "refusal" };
+        let fetch_refspec = format!("+refs/heads/{}:refs/heads/after", s.tenant.branch);
         let relate = |g: String| {
-            let (work, head, tip) = (&work, head.as_str(), tip.as_str());
-            async move { work.relate_direct(&g, head, tip).await }
+            let (work, policy, head, tip, write_upstream, fetch_refspec) = (
+                &work,
+                &app.gw.policy,
+                head.as_str(),
+                tip.as_str(),
+                write_upstream.as_str(),
+                fetch_refspec.as_str(),
+            );
+            async move {
+                relate_read_back_tip(
+                    work,
+                    policy,
+                    s,
+                    &g,
+                    head,
+                    tip,
+                    write_upstream,
+                    direct_write,
+                    fetch_refspec,
+                    sync_cause,
+                )
+                .await
+            }
         };
         let read_back_started = Instant::now();
         let done = conclude(
@@ -891,11 +913,23 @@ where
                     tracing::info!(%user, tenant = %s.tenant.id, %tip, %after, "replayed commit already below a newer upstream tip");
                 }
                 if let Some(after) = done.after.as_deref() {
-                    let _ = app.install_served_head(s, after).await;
+                    match app.gw.policy.sync_head(s, after, "push").await {
+                        Ok(synced) => {
+                            let _ = app.install_served_head(s, &synced).await;
+                        }
+                        Err(_) => {
+                            app.mark_rules_unavailable();
+                            tracing::warn!(
+                                tenant = %s.tenant.id,
+                                after,
+                                "reference repository synchronization unavailable after accepted push"
+                            );
+                        }
+                    }
                 } else {
                     app.mark_rules_unavailable();
                 }
-                drop((_maint_guard, _write_guard));
+                drop(_write_guard);
                 let note = app.view_check(s, user, &tip, &cmd.new).await;
                 Ok(Verdict::Accepted {
                     head,
@@ -912,8 +946,14 @@ where
                 if done.failure == UpstreamFailure::Conflict {
                     if matches!(done.outcome, PushOutcome::Refused { head_moved: true }) {
                         if let Some(after) = done.after.as_deref() {
-                            if after == head || app.install_served_head(s, after).await {
+                            if after == head {
                                 code = Code::FastForward;
+                            } else if let Ok(synced) =
+                                app.gw.policy.sync_head(s, after, "refusal").await
+                            {
+                                if app.install_served_head(s, &synced).await {
+                                    code = Code::FastForward;
+                                }
                             }
                         }
                     } else if done.after.is_some() {
@@ -995,6 +1035,41 @@ where
             }
         }
     }
+}
+
+/// Ensures `g` is readable from `work` before evaluating commit ancestry: prefers the fast
+/// non-blocking `try_sync_head` into the shared reference repository, and falls back to a
+/// direct fetch into the push's isolated replay repository when a concurrent reader holds the
+/// reference fetch lock so read-back never waits behind `GITACL_RULES_FAIL_SECS`.
+#[allow(clippy::too_many_arguments)]
+async fn relate_read_back_tip<P: PolicyStore + 'static>(
+    work: &Work,
+    policy: &AclStore<P>,
+    s: &RepoSession,
+    g: &str,
+    head: &str,
+    tip: &str,
+    write_upstream: &str,
+    direct_write: bool,
+    fetch_refspec: &str,
+    sync_cause: &'static str,
+) -> Result<Observed> {
+    if !work.has_commit(g).await
+        && policy
+            .try_sync_head(s, g, sync_cause)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .is_none()
+    {
+        work.fetch_ref_direct(
+            write_upstream,
+            fetch_refspec,
+            direct_write,
+            upstream_secret(s),
+        )
+        .await?;
+    }
+    work.relate_direct(g, head, tip).await
 }
 
 /// Session upstream access as a secret value (never passed in git CLI arguments).
@@ -2157,6 +2232,46 @@ impl Work {
     ) -> Result<std::process::Output> {
         let mut command = self.command_with_auth(args, auth.as_ref());
         gitcmd::output(&mut command, Input::None).await
+    }
+
+    /// Whether `commit` is already readable locally (in this repository or its alternates).
+    async fn has_commit(&self, commit: &str) -> bool {
+        if !is_commit_id(commit) {
+            return false;
+        }
+        let target = format!("{commit}^{{commit}}");
+        matches!(
+            gitcmd::output(self.git().args(["cat-file", "-e", &target]), Input::None).await,
+            Ok(out) if out.status.success()
+        )
+    }
+
+    /// Fetches `refspec` directly into this isolated replay repository when the shared reference
+    /// fetch lock is held by a concurrent reader.
+    async fn fetch_ref_direct(
+        &self,
+        remote_url: &str,
+        refspec: &str,
+        direct_write: bool,
+        auth: Option<Secret>,
+    ) -> Result<()> {
+        let fetch_args = [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            remote_url,
+            refspec,
+        ];
+        let out = if direct_write {
+            self.output_with_auth(&fetch_args, auth).await?
+        } else {
+            self.output(&fetch_args).await?
+        };
+        if !out.status.success() {
+            bail!("direct read-back fetch failed");
+        }
+        Ok(())
     }
 
     async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
@@ -4591,5 +4706,245 @@ Done\n";
         assert_eq!(*seen.lock().unwrap(), None);
         drop(work);
         let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[tokio::test]
+    async fn relate_read_back_fetches_direct_when_try_sync_head_is_contended() {
+        use gitacl_core::{JoshLease, UpstreamAccess, JOSH_HARDENED};
+        use gitacl_reference_repository::{ReferenceGitService, ReferenceRepository};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct ContendedSyncPolicy {
+            try_calls: AtomicUsize,
+        }
+
+        impl PolicyStore for ContendedSyncPolicy {
+            async fn head(&self, _s: &RepoSession) -> Result<String> {
+                unreachable!("head not used in relate_read_back_tip")
+            }
+
+            async fn rules_files(
+                &self,
+                _s: &RepoSession,
+                _head: &str,
+            ) -> Result<(String, Vec<(String, String)>)> {
+                unreachable!("rules_files not used in relate_read_back_tip")
+            }
+
+            async fn try_sync_head(
+                &self,
+                _s: &RepoSession,
+                _remote_head: &str,
+                _cause: &'static str,
+            ) -> Result<Option<String>> {
+                self.try_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        fn git(dir: &Path, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-relate-contended-{}-{nanos}",
+            std::process::id()
+        ));
+        let source = root.join("source");
+        let upstream_root = root.join("upstream-ref");
+        let gateway_root = root.join("gateway-ref");
+        let work_root = root.join("work");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&work_root).unwrap();
+        git(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        std::fs::write(source.join("file.txt"), "base\n").unwrap();
+        git(&source, &["add", "-A"]);
+        git(&source, &["commit", "-qm", "H"]);
+        let h0 = git(&source, &["rev-parse", "HEAD"]);
+
+        let upstream_repo = upstream_root.join("upstream/org/repo.git");
+        std::fs::create_dir_all(upstream_repo.parent().unwrap()).unwrap();
+        git(
+            &root,
+            &[
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                upstream_repo.to_str().unwrap(),
+            ],
+        );
+
+        let upstream_ref = Arc::new(
+            ReferenceRepository::new(
+                upstream_root,
+                TenantContext {
+                    id: "upstream".into(),
+                    repo: "org/repo".into(),
+                    branch: "main".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let service = ReferenceGitService::bind(0).await.unwrap();
+        let auth = service.register(upstream_ref);
+        let upstream_url = format!("{}/org/repo.git", service.base_url());
+
+        let gateway_ref = ReferenceRepository::new(
+            gateway_root,
+            TenantContext {
+                id: "gateway".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+        gateway_ref
+            .fetch_if_needed(&upstream_url, Some(&auth), &h0, "action")
+            .await
+            .unwrap();
+
+        let work = Work::new(&work_root, Some(Secret::new(auth.clone())))
+            .await
+            .unwrap();
+        work.borrow_objects_from_path(&gateway_ref.path().join("objects"))
+            .unwrap();
+        work.run(&["update-ref", "refs/heads/upstream", &h0])
+            .await
+            .unwrap();
+
+        // Build replayed commit `tip` (`C`) on top of `h0` inside `work`.
+        let blob_c = String::from_utf8(
+            work.run_bytes(&["hash-object", "-w", "--stdin"], b"replayed\n")
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let tip = work
+            .replay_on(
+                &h0,
+                &[PushCommit {
+                    id: h0.clone(),
+                    changes: vec![Change {
+                        path: "dev.txt".into(),
+                        old: None,
+                        new: Some(Entry {
+                            mode: 0o100644,
+                            oid: blob_c,
+                            size: 9,
+                            text: None,
+                        }),
+                    }],
+                }],
+            )
+            .await
+            .unwrap();
+
+        // Copy `tip` into upstream and create `desc` on top of `tip` and `moved` on top of `h0`
+        // directly in `upstream_repo` (neither exists in `work` or `gateway_ref`).
+        git(
+            &upstream_repo,
+            &[
+                "fetch",
+                "--quiet",
+                work.dir.to_str().unwrap(),
+                &format!("{tip}:refs/heads/tmp-c"),
+            ],
+        );
+        let tip_tree = git(&upstream_repo, &["rev-parse", &format!("{tip}^{{tree}}")]);
+        let desc = git(
+            &upstream_repo,
+            &["commit-tree", &tip_tree, "-p", &tip, "-m", "descendant"],
+        );
+        git(&upstream_repo, &["update-ref", "refs/heads/main", &desc]);
+
+        let h0_tree = git(&upstream_repo, &["rev-parse", &format!("{h0}^{{tree}}")]);
+        let moved = git(
+            &upstream_repo,
+            &["commit-tree", &h0_tree, "-p", &h0, "-m", "moved"],
+        );
+
+        let policy = AclStore::with_source(ContendedSyncPolicy {
+            try_calls: AtomicUsize::new(0),
+        });
+        let session = RepoSession {
+            tenant: TenantContext {
+                id: "gateway".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+            upstream: UpstreamAccess {
+                authorization: Some(auth),
+            },
+            josh: JoshLease::new(
+                "http://127.0.0.1:0".into(),
+                Arc::new(std::sync::atomic::AtomicU8::new(JOSH_HARDENED)),
+            ),
+        };
+
+        assert!(!work.has_commit(&desc).await);
+        let observed_desc = relate_read_back_tip(
+            &work,
+            &policy,
+            &session,
+            &desc,
+            &h0,
+            &tip,
+            &upstream_url,
+            true,
+            "+refs/heads/main:refs/heads/after",
+            "push",
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed_desc, Observed::Descendant);
+        assert_eq!(policy.source().try_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(gateway_ref.read_head().await.unwrap(), h0);
+
+        git(&upstream_repo, &["update-ref", "refs/heads/main", &moved]);
+        assert!(!work.has_commit(&moved).await);
+        let observed_moved = relate_read_back_tip(
+            &work,
+            &policy,
+            &session,
+            &moved,
+            &h0,
+            &tip,
+            &upstream_url,
+            true,
+            "+refs/heads/main:refs/heads/after",
+            "refusal",
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed_moved, Observed::Moved);
+        assert_eq!(policy.source().try_calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(gateway_ref.read_head().await.unwrap(), h0);
+
+        drop(work);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
