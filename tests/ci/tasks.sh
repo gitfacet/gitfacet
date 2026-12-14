@@ -255,7 +255,7 @@ task_e2e-load-1() {
 }
 task_e2e-load-2() {
   dist_image
-  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh G1 H1 J1 K1 L1 M1 N1
+  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh G1 H1 J1 K1 L1 M1 N1 R2
 }
 # security-image: fixable vulnerabilities and secrets in the image.
 task_image-scan() {

@@ -1,8 +1,8 @@
 # shellcheck shell=bash
 # Load and robustness scenarios A1..N1 (tests/e2e/run-load.sh), loaded after load/lib.sh.
 #
-# Each scenario reproduces a defect found by the stress test of Dec 11, 2026 (A..I) or locks in
-# what held (J..N). It reports failures with `fail_reason <token>`: the token is what
+# Each scenario reproduces a defect found by the stress test of Dec 11, 2026 (A..I), locks in
+# what held (J..N), or verifies the managed local-reference path (R2). It reports failures with `fail_reason <token>`: the token is what
 # known-failures.tsv matches, so an expected failure only stays green while it fails for the
 # expected reason. Requirements cited are in openspec/changes/add-load-robustness-requirements/.
 #
@@ -635,4 +635,37 @@ ld_N1() {
   measure full_clone_seconds "$(since "$t0")" s
   [ "$(git -C "$(D n1-admin)" rev-parse 'HEAD^{tree}')" = "$(up_git rev-parse 'main^{tree}' | tr -d '\r')" ] \
     || fail_reason cold-start-clone "super-admin full clone differs from upstream"
+}
+
+# ---------------------------------------------------------------------------------------------
+# R2 — Managed Josh reads stay on the local reference repository. Head checks may still use the
+# upstream relay, but no upstream fetch operation or meaningful upload-pack payload is generated.
+ld_R2() {
+  setup_test aio || return
+  relay_reset upstream
+  local r u01dir u02dir folder ops bytes before_tip
+  work_clone u01 r2-u01 || { fail_reason clone-failed "u01 cold clone failed"; return; }
+  work_clone u02 r2-u02 || { fail_reason clone-failed "u02 cold clone failed"; return; }
+  u01dir="$(D r2-u01)"; u02dir="$(D r2-u02)"
+  visible_ok u01 "$u01dir" "R2 u01 clone"
+  visible_ok u02 "$u02dir" "R2 u02 clone"
+  ops="$(m upstream ops)"; bytes="$(m upstream bytes upload-pack)"
+  measure upstream_git_operations "$ops"
+  measure upstream_upload_pack_bytes "$bytes"
+  [ "$ops" -eq 0 ] || fail_reason upstream-fetch-operation "$ops upstream fetch operations during local reads (limit 0)"
+  [ "$bytes" -lt 16384 ] || fail_reason upstream-upload-bytes "$bytes upstream upload-pack bytes during local reads (limit 16384)"
+
+  folder="$(first_owned u01)"
+  small_commit r2-u01 "$folder" "r2-$$" 64
+  relay_config upstream "{\"latency_ms\":$GITHUB_LATENCY_MS}"
+  before_tip="$(git -C "$u02dir" rev-parse origin/main)"
+  gx u01 -C "$u01dir" push -q origin HEAD:main >"$WORK/c/$SC/push.out" 2>&1 \
+    || { fail_reason push-failed "R2 upstream push failed" "$(cat "$WORK/c/$SC/push.out")"; return; }
+  timed "$WORK/c/$SC/incremental-fetch" gx u02 -C "$u02dir" fetch -q origin
+  r="$WORK/c/$SC/incremental-fetch"
+  [ "$(res_rc "$r")" = 0 ] || fail_reason fetch-failed "R2 incremental fetch failed"
+  [ "$(git -C "$u02dir" rev-parse origin/main)" != "$before_tip" ] \
+    || fail_reason fetch-stale "R2 incremental fetch did not update origin/main"
+  measure incremental_fetch_seconds "$(res_secs "$r")" s
+  fcmp "$(res_secs "$r")" lt 5 || fail_reason incremental-fetch-slow "R2 incremental fetch took $(res_secs "$r")s (limit 5s)"
 }

@@ -83,6 +83,7 @@ message naming the variable, never printing any secret.
 | `JOSH_POOL_MAX_WORKERS` | 4 | maximum concurrent `josh-proxy` processes (1 to 64) |
 | `JOSH_POOL_CACHE_DIR` | `/cache/josh` | one subdirectory per workspace |
 | `GITACL_REFERENCE_DIR` | `/cache/reference` | private bare reference repository per tenant and repository |
+| `GITACL_REFERENCE_PORT` | `18001` | loopback-only read-only Git service used by the managed JoshPool (`0` for tests) |
 | `JOSH_POOL_IDLE_SECS` | 600 | idle time before stopping a `josh-proxy` (directory remains) |
 | `JOSH_POOL_BASE_PORT` | 18000 | recommended start of the 64-port local range for `josh-proxy`; keeping it below 32768 avoids overlap with Linux's usual ephemeral range and self-connects in the readiness probe. The ephemeral range is an operating-system setting. |
 | `JOSH_POOL_DISK_HIGH_PCT`, `_LOW_PCT`, `_CRITICAL_PCT` | 80, 60, 95 | evict oldest caches between high and low thresholds; above critical, refuse new workspaces |

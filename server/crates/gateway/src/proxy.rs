@@ -286,6 +286,19 @@ where
     P: PolicyStore + 'static,
     J: JoshRuntime + 'static,
 {
+    /// Authorization sent to the josh process. Managed mode uses only the scoped loopback
+    /// credential. The upstream GitHub credential remains confined to direct upstream work.
+    pub(crate) fn josh_authorization(&self, s: &RepoSession) -> Option<String> {
+        match &self.gw.reference_git {
+            Some(service) => service.authorization_for(&s.tenant),
+            None => s.upstream.authorization.clone(),
+        }
+    }
+
+    pub(crate) fn managed_reference(&self) -> bool {
+        self.gw.reference_git.is_some()
+    }
+
     pub fn new(gw: Gateway<T, I, P, J>) -> Self {
         App {
             limits: Limits::new(gw.cfg.limits),
@@ -1273,8 +1286,8 @@ where
             s.pinned_url(&head, acl::ACL_FILTER)
         );
         let mut out = self.gw.http.get(&url);
-        if let Some(auth) = &s.upstream.authorization {
-            out = out.header("authorization", auth.as_str());
+        if let Some(auth) = self.josh_authorization(s) {
+            out = out.header("authorization", auth);
         }
         let resp = out
             .send()
@@ -1493,8 +1506,8 @@ where
             s.pinned_url(head, filter)
         );
         let mut out = self.gw.http.get(&url);
-        if let Some(auth) = &s.upstream.authorization {
-            out = out.header("authorization", auth.as_str());
+        if let Some(auth) = self.josh_authorization(s) {
+            out = out.header("authorization", auth);
         }
         let resp = match out.send().await {
             Ok(r) => r,
@@ -1688,8 +1701,8 @@ where
                 out = out.header(*name, v.as_bytes());
             }
         }
-        if let Some(auth) = &s.upstream.authorization {
-            out = out.header("authorization", auth.as_str());
+        if let Some(auth) = self.josh_authorization(&s) {
+            out = out.header("authorization", auth);
         }
         let sent = telemetry::timed(Phase::JoshUpload, out.body(plain).send(), |r| match r {
             Ok(r) if r.status() == reqwest::StatusCode::OK => PhaseOutcome::Ok,
@@ -2212,21 +2225,40 @@ MemAvailable:    1048576 kB\n";
     }
 
     type Seen = Arc<Mutex<Vec<String>>>;
+    type SeenAuth = Arc<Mutex<Vec<Option<String>>>>;
 
     /// Fake josh: v0 advertisement of a pinned URL (plus an extra tag), and for upload-pack
     /// returns the list of `want`s and URL params. `deny`: 403 on everything (upstream
     /// refuses service credentials).
     async fn fake_josh(unsafe_caps: bool, deny: Arc<AtomicBool>) -> (String, Seen) {
+        fake_josh_with_auth(unsafe_caps, deny, None).await
+    }
+
+    async fn fake_josh_with_auth(
+        unsafe_caps: bool,
+        deny: Arc<AtomicBool>,
+        auth_seen: Option<SeenAuth>,
+    ) -> (String, Seen) {
         let seen: Seen = Arc::default();
         let s2 = seen.clone();
+        let auth_seen = auth_seen.clone();
         let app = axum::Router::new().fallback(move |req: Request<Body>| {
             let seen = s2.clone();
             let deny = deny.clone();
+            let auth_seen = auth_seen.clone();
             async move {
                 let path = req.uri().path().to_string();
                 seen.lock()
                     .unwrap()
                     .push(format!("{} {}", req.method(), path));
+                if let Some(auth_seen) = auth_seen {
+                    auth_seen.lock().unwrap().push(
+                        req.headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned),
+                    );
+                }
                 if deny.load(Ordering::SeqCst) {
                     let mut r = Response::new(Body::from("remote: Permission denied SECRET-X"));
                     *r.status_mut() = StatusCode::FORBIDDEN;
@@ -2324,8 +2356,37 @@ MemAvailable:    1048576 kB\n";
             ),
             http: reqwest::Client::new(),
             telemetry,
+            reference_git: None,
         }));
         (app, seen, deny)
+    }
+
+    async fn managed_gateway_with_auth(
+        service: Arc<gitacl_reference_repository::ReferenceGitService>,
+        auth_seen: SeenAuth,
+    ) -> (Arc<TestApp>, Seen) {
+        let deny = Arc::new(AtomicBool::new(false));
+        let (josh, seen) = fake_josh_with_auth(false, deny, Some(auth_seen)).await;
+        let app = Arc::new(App::new(Gateway {
+            cfg: test_cfg(),
+            tenants: One::default(),
+            identity: Who::default(),
+            policy: AclStore::with_source(Src {
+                head: Mutex::new(H1.into()),
+                head_reads: AtomicUsize::new(0),
+                head_delay_ms: Default::default(),
+                head_panic: Default::default(),
+            }),
+            josh: StaticJosh::new(
+                josh,
+                None,
+                PackMaintenance::new(MaintenanceConfig::default()),
+            ),
+            http: reqwest::Client::new(),
+            telemetry: crate::Telemetry::disabled(),
+            reference_git: Some(service),
+        }));
+        (app, seen)
     }
 
     async fn gateway(unsafe_caps: bool) -> (Arc<TestApp>, Seen) {
@@ -2463,6 +2524,48 @@ MemAvailable:    1048576 kB\n";
             .unwrap()
             .to_vec();
         (st, h, b)
+    }
+
+    #[tokio::test]
+    async fn managed_josh_authorization_never_falls_back_to_upstream() {
+        let (mut app, _) = gateway(false).await;
+        let service = gitacl_reference_repository::ReferenceGitService::bind(0)
+            .await
+            .unwrap();
+        Arc::get_mut(&mut app).unwrap().gw.reference_git = Some(service);
+        let mut s = session(&app).await;
+        s.upstream.authorization = Some("Basic github-token".into());
+        assert_eq!(app.josh_authorization(&s), None);
+    }
+
+    #[tokio::test]
+    async fn managed_josh_receives_only_the_registered_loopback_secret() {
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-gateway-reference-auth-{}",
+            std::process::id()
+        ));
+        let service = gitacl_reference_repository::ReferenceGitService::bind(0)
+            .await
+            .unwrap();
+        let tenant = resolution().tenant;
+        let reference = Arc::new(
+            gitacl_reference_repository::ReferenceRepository::new(root.clone(), tenant).unwrap(),
+        );
+        let expected = service.register(reference);
+        let auth_seen: SeenAuth = Arc::default();
+        let (app, _) = managed_gateway_with_auth(service, auth_seen.clone()).await;
+        let mut s = session(&app).await;
+        s.upstream.authorization = Some("Basic github-token".into());
+        app.check_josh(&s).await.unwrap();
+        let seen = auth_seen.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        assert!(seen
+            .iter()
+            .all(|auth| auth.as_deref() == Some(expected.as_str())));
+        assert!(!seen
+            .iter()
+            .any(|auth| auth.as_deref() == Some("Basic github-token")));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -3631,6 +3734,7 @@ MemAvailable:    1048576 kB\n";
             ),
             http: reqwest::Client::new(),
             telemetry: crate::Telemetry::disabled(),
+            reference_git: None,
         }));
         app.set_capacity_override(Some(1024), Some(1024 * 1024));
 

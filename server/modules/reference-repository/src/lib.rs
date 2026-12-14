@@ -4,17 +4,33 @@
 //! upstream branch and is never exposed as a client-facing Git endpoint. Credentials are supplied
 //! to Git through its environment and are never included in command arguments or logs.
 
+use std::io::Read;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
+use std::{future::Future, pin::Pin, process::ExitStatus};
 
 use anyhow::{bail, Context, Result};
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, Request, StatusCode as HttpStatusCode};
+use axum::response::Response;
+use axum::Router;
+use base64::Engine;
 use gitacl_core::{gitcmd, private_dir, Bounded, Secret, TenantContext, UpstreamDenied};
 use reqwest::{Client, StatusCode};
 use ring::digest::{digest, SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Mutex, Notify};
+use tokio_util::io::ReaderStream;
 
 pub const DEFAULT_HEAD_CHECK_SECS: u64 = 3;
 pub const DEFAULT_READY_CHECK_SECS: u64 = 10;
@@ -23,6 +39,9 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PATH_CACHE_ENTRIES: usize = 2;
 const MAX_CACHED_PATHS_BYTES: usize = 32 * 1024 * 1024;
 const PERMISSION_FILE_CACHE_ENTRIES: usize = 32;
+pub const DEFAULT_REFERENCE_PORT: u16 = 18_001;
+const REFERENCE_REGISTRY_ENTRIES: usize = 1024;
+pub const MAX_UPLOAD_BODY: usize = 32 * 1024 * 1024;
 
 /// Resolve the root holding per-tenant bare repositories.
 pub fn reference_root(get: impl Fn(&str) -> Option<String>, state_dir: &Path) -> PathBuf {
@@ -65,6 +84,8 @@ pub struct ReferenceConfig {
     pub head_check: Duration,
     pub ready_check: Duration,
     pub rules_fail: Duration,
+    /// Loopback Git service port. `0` asks the kernel for an ephemeral test port.
+    pub git_port: u16,
 }
 
 impl Default for ReferenceConfig {
@@ -73,6 +94,7 @@ impl Default for ReferenceConfig {
             head_check: Duration::from_secs(DEFAULT_HEAD_CHECK_SECS),
             ready_check: Duration::from_secs(DEFAULT_READY_CHECK_SECS),
             rules_fail: Duration::from_secs(DEFAULT_RULES_FAIL_SECS),
+            git_port: DEFAULT_REFERENCE_PORT,
         }
     }
 }
@@ -99,6 +121,12 @@ impl ReferenceConfig {
             head_check: seconds(&get, "GITACL_HEAD_CHECK_SECS", DEFAULT_HEAD_CHECK_SECS)?,
             ready_check: seconds(&get, "GITACL_READY_CHECK_SECS", DEFAULT_READY_CHECK_SECS)?,
             rules_fail: seconds(&get, "GITACL_RULES_FAIL_SECS", DEFAULT_RULES_FAIL_SECS)?,
+            git_port: match get("GITACL_REFERENCE_PORT").filter(|v| !v.is_empty()) {
+                None => DEFAULT_REFERENCE_PORT,
+                Some(v) => v.trim().parse::<u16>().with_context(|| {
+                    format!("invalid GITACL_REFERENCE_PORT: {v:?} (0 to 65535 expected)")
+                })?,
+            },
         })
     }
 }
@@ -151,6 +179,445 @@ impl std::fmt::Debug for ReferenceRepository {
             .field("tenant", &self.tenant.id)
             .finish()
     }
+}
+
+/// Read-only loopback Git smart-HTTP service used as the managed josh upstream.
+///
+/// The registry is deliberately kept separate from the bare repositories. Secrets are generated
+/// once per `(workspace, repository)`, retained only in this process, and never included in a
+/// `Debug` implementation or a log line.
+pub struct ReferenceGitService {
+    registry: StdMutex<Bounded<String, Arc<InternalEntry>>>,
+    address: SocketAddr,
+    upstream_base: Option<String>,
+}
+
+struct InternalEntry {
+    tenant: TenantContext,
+    reference: Arc<ReferenceRepository>,
+    secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for InternalEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternalEntry")
+            .field("tenant", &self.tenant.id)
+            .field("repo", &self.tenant.repo)
+            .field("secret", &"***")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ReferenceGitService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReferenceGitService")
+            .field("address", &self.address)
+            .field(
+                "entries",
+                &self.registry.lock().map(|r| r.len()).unwrap_or(0),
+            )
+            .finish()
+    }
+}
+
+impl ReferenceGitService {
+    /// Bind strictly to loopback and spawn the HTTP server. The returned address includes the
+    /// effective kernel-selected port when `port == 0`.
+    pub async fn bind(port: u16) -> Result<Arc<Self>> {
+        Self::bind_with_upstream(port, None).await
+    }
+
+    pub async fn bind_with_upstream(port: u16, upstream_base: Option<String>) -> Result<Arc<Self>> {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .with_context(|| format!("binding reference Git service on 127.0.0.1:{port}"))?;
+        let address = listener.local_addr()?;
+        if !address.ip().is_loopback() {
+            bail!("reference Git service must listen on loopback")
+        }
+        let service = Arc::new(Self {
+            registry: StdMutex::new(Bounded::new(REFERENCE_REGISTRY_ENTRIES)),
+            address,
+            upstream_base,
+        });
+        let state = service.clone();
+        tokio::spawn(async move {
+            let app = Router::new().fallback(reference_handler).with_state(state);
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::error!("reference Git service stopped: {error}");
+            }
+        });
+        Ok(service)
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.address.port())
+    }
+
+    pub fn upstream_repo_url(&self, tenant: &TenantContext) -> Option<String> {
+        self.upstream_base
+            .as_ref()
+            .map(|base| format!("{}/{}.git", base.trim_end_matches('/'), tenant.repo))
+    }
+
+    /// Register an active reference and return its scoped Basic authorization value.
+    pub fn register(&self, reference: Arc<ReferenceRepository>) -> String {
+        let tenant = reference.tenant().clone();
+        let key = tenant.cache_key().as_str().to_string();
+        let mut registry = self.registry.lock().expect("reference registry poisoned");
+        if let Some(entry) = registry.get(&key) {
+            return authorization_value(&entry.tenant.id, &entry.secret);
+        }
+        let mut secret = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut secret)
+            .expect("system random unavailable");
+        let entry = Arc::new(InternalEntry {
+            tenant: tenant.clone(),
+            reference,
+            secret: hex_bytes(&secret).into_bytes(),
+        });
+        let auth = authorization_value(&tenant.id, &entry.secret);
+        registry.insert(key, entry);
+        auth
+    }
+
+    /// Return the scoped Basic value for a registered repository, if any.
+    pub fn authorization_for(&self, tenant: &TenantContext) -> Option<String> {
+        let key = tenant.cache_key().as_str().to_string();
+        self.registry
+            .lock()
+            .ok()
+            .and_then(|r| r.get(&key))
+            .map(|entry| authorization_value(&entry.tenant.id, &entry.secret))
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn authorization_value(tenant: &str, secret: &[u8]) -> String {
+    let raw = format!("{tenant}:{}", String::from_utf8_lossy(secret));
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+    )
+}
+
+fn path_repo(path: &str) -> Option<(&str, &str)> {
+    let wanted = path.strip_prefix('/')?;
+    let (repo, endpoint) = if let Some(repo) = wanted.strip_suffix("/info/refs") {
+        (repo, "info/refs")
+    } else {
+        (wanted.strip_suffix("/git-upload-pack")?, "git-upload-pack")
+    };
+    let repo = repo.strip_suffix(".git")?;
+    (!repo.is_empty() && !repo.contains("//") && !repo.split('/').any(|p| p == "." || p == ".."))
+        .then_some((repo, endpoint))
+}
+
+fn parse_basic(headers: &HeaderMap) -> Option<(String, String)> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let encoded = value
+        .strip_prefix("Basic ")
+        .or_else(|| value.strip_prefix("basic "))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let (user, secret) = text.split_once(':')?;
+    Some((user.to_string(), secret.to_string()))
+}
+
+fn auth_response(status: HttpStatusCode) -> Response<Body> {
+    let mut response = Response::builder().status(status);
+    if status == HttpStatusCode::UNAUTHORIZED {
+        response = response.header(
+            header::WWW_AUTHENTICATE,
+            "Basic realm=\"git-acl-reference\"",
+        );
+    }
+    response.body(Body::empty()).expect("valid auth response")
+}
+
+async fn reference_handler(
+    State(service): State<Arc<ReferenceGitService>>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let path = request.uri().path().to_string();
+    let Some((requested_repo, endpoint)) = path_repo(&path) else {
+        return Response::builder()
+            .status(HttpStatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .unwrap();
+    };
+    let method = request.method().clone();
+    let query = request.uri().query();
+    let is_advertisement = endpoint == "info/refs"
+        && method == axum::http::Method::GET
+        && query == Some("service=git-upload-pack");
+    let is_upload =
+        endpoint == "git-upload-pack" && method == axum::http::Method::POST && query.is_none();
+    if !is_advertisement && !is_upload {
+        return Response::builder()
+            .status(HttpStatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let Some((user, supplied)) = parse_basic(request.headers()) else {
+        return auth_response(HttpStatusCode::UNAUTHORIZED);
+    };
+    let entries = service
+        .registry
+        .lock()
+        .map(|r| r.entries())
+        .unwrap_or_default();
+    let supplied = supplied.into_bytes();
+    let tenant_authenticated = entries
+        .iter()
+        .any(|(_, entry)| entry.tenant.id == user && constant_time_equal(&supplied, &entry.secret));
+    if !tenant_authenticated {
+        return auth_response(HttpStatusCode::FORBIDDEN);
+    }
+
+    let Some((_, entry)) = entries.into_iter().find(|(_, entry)| {
+        entry.tenant.id == user
+            && entry.tenant.repo == requested_repo
+            && constant_time_equal(&supplied, &entry.secret)
+    }) else {
+        return Response::builder()
+            .status(HttpStatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .unwrap();
+    };
+
+    let protocol = request
+        .headers()
+        .get("git-protocol")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if let Some(value) = protocol.as_deref() {
+        if value != "version=2" && value != "version=0" {
+            return Response::builder()
+                .status(HttpStatusCode::BAD_REQUEST)
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
+
+    let encoding = request
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    let body = if is_upload {
+        let encoded = match axum::body::to_bytes(request.into_body(), MAX_UPLOAD_BODY).await {
+            Ok(body) => body,
+            Err(_) => {
+                return Response::builder()
+                    .status(HttpStatusCode::PAYLOAD_TOO_LARGE)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+        };
+        if encoding.as_deref() == Some("gzip") {
+            match decode_gzip(&encoded) {
+                Ok(body) => body,
+                Err(()) => {
+                    return Response::builder()
+                        .status(HttpStatusCode::BAD_REQUEST)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }
+        } else if encoding.is_some() {
+            return Response::builder()
+                .status(HttpStatusCode::BAD_REQUEST)
+                .body(Body::empty())
+                .unwrap();
+        } else {
+            encoded.to_vec()
+        }
+    } else {
+        Vec::new()
+    };
+    run_upload_pack(entry, is_advertisement, body, protocol).await
+}
+
+fn decode_gzip(encoded: &[u8]) -> Result<Vec<u8>, ()> {
+    let decoder = flate2::read::GzDecoder::new(encoded);
+    let mut output = Vec::new();
+    decoder
+        .take((MAX_UPLOAD_BODY as u64) + 1)
+        .read_to_end(&mut output)
+        .map_err(|_| ())?;
+    if output.len() > MAX_UPLOAD_BODY {
+        return Err(());
+    }
+    Ok(output)
+}
+
+#[allow(deprecated)]
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    ring::constant_time::verify_slices_are_equal(left, right).is_ok()
+}
+
+async fn run_upload_pack(
+    entry: Arc<InternalEntry>,
+    advertisement: bool,
+    body: Vec<u8>,
+    protocol: Option<String>,
+) -> Response<Body> {
+    let mut command = upload_pack_command(&entry, advertisement, protocol);
+    if advertisement {
+        let output = match gitcmd::output(&mut command, gitcmd::Input::None).await {
+            Ok(output) if output.status.success() => output.stdout,
+            Ok(output) => {
+                tracing::warn!(status = ?output.status, "reference upload-pack advertisement failed");
+                return Response::builder()
+                    .status(HttpStatusCode::BAD_GATEWAY)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            Err(error) => {
+                tracing::warn!("reference upload-pack advertisement failed: {error}");
+                return Response::builder()
+                    .status(HttpStatusCode::BAD_GATEWAY)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+        };
+        let mut body_out = b"001e# service=git-upload-pack\n0000".to_vec();
+        body_out.extend_from_slice(&output);
+        return Response::builder()
+            .status(HttpStatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-git-upload-pack-advertisement",
+            )
+            .body(Body::from(body_out))
+            .unwrap();
+    }
+
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            tracing::warn!("reference upload-pack failed to start: {error}");
+            return Response::builder()
+                .status(HttpStatusCode::BAD_GATEWAY)
+                .body(Body::empty())
+                .unwrap();
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return Response::builder()
+            .status(HttpStatusCode::BAD_GATEWAY)
+            .body(Body::empty())
+            .unwrap();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        tokio::spawn(async move {
+            if let Err(error) = stdin.write_all(&body).await {
+                tracing::debug!("reference upload-pack request write ended: {error}");
+            }
+        });
+    }
+    Response::builder()
+        .status(HttpStatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")
+        .body(Body::from_stream(UploadPackStream::new(stdout, child)))
+        .unwrap()
+}
+
+struct UploadPackStream {
+    stdout: ReaderStream<ChildStdout>,
+    child: Option<Child>,
+    waiting: Option<Pin<Box<dyn Future<Output = std::io::Result<ExitStatus>> + Send>>>,
+}
+
+impl UploadPackStream {
+    fn new(stdout: ChildStdout, child: Child) -> Self {
+        Self {
+            stdout: ReaderStream::new(stdout),
+            child: Some(child),
+            waiting: None,
+        }
+    }
+}
+
+impl futures_core::Stream for UploadPackStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(waiting) = self.waiting.as_mut() {
+            return match waiting.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(status)) => {
+                    if !status.success() {
+                        tracing::warn!(status = ?status, "reference upload-pack failed");
+                    }
+                    self.waiting = None;
+                    Poll::Ready(None)
+                }
+                Poll::Ready(Err(error)) => {
+                    tracing::warn!("reference upload-pack wait failed: {error}");
+                    self.waiting = None;
+                    Poll::Ready(None)
+                }
+            };
+        }
+
+        match Pin::new(&mut self.stdout).poll_next(cx) {
+            Poll::Ready(None) => {
+                let Some(mut child) = self.child.take() else {
+                    return Poll::Ready(None);
+                };
+                self.waiting = Some(Box::pin(async move { child.wait().await }));
+                self.poll_next(cx)
+            }
+            other => other,
+        }
+    }
+}
+
+impl Drop for UploadPackStream {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+fn upload_pack_command(
+    entry: &InternalEntry,
+    advertisement: bool,
+    protocol: Option<String>,
+) -> Command {
+    let mut command = gitcmd::git_command(entry.reference.path(), None);
+    command
+        .arg("-c")
+        .arg("uploadpack.allowReachableSHA1InWant=true")
+        .arg("-c")
+        .arg("uploadpack.allowTipSHA1InWant=true")
+        .arg("upload-pack")
+        .arg("--stateless-rpc");
+    if advertisement {
+        command.arg("--advertise-refs");
+    }
+    command.arg(entry.reference.path());
+    if let Some(protocol) = protocol {
+        command.env("GIT_PROTOCOL", protocol);
+    }
+    command
 }
 
 impl ReferenceRepository {
@@ -1080,6 +1547,7 @@ mod tests {
     use super::*;
     #[test]
     fn defaults_and_root() {
+        assert_eq!(MAX_UPLOAD_BODY, 32 * 1024 * 1024);
         let state = Path::new("/tmp/state");
         assert_eq!(reference_root(|_| None, state), state.join("reference"));
         assert_eq!(
@@ -1093,6 +1561,19 @@ mod tests {
             ReferenceConfig::default().head_check,
             Duration::from_secs(3)
         );
+        assert_eq!(ReferenceConfig::default().git_port, DEFAULT_REFERENCE_PORT);
+        assert_eq!(
+            ReferenceConfig::from_lookup(|name| {
+                (name == "GITACL_REFERENCE_PORT").then(|| "0".to_string())
+            })
+            .unwrap()
+            .git_port,
+            0
+        );
+        assert!(ReferenceConfig::from_lookup(|name| {
+            (name == "GITACL_REFERENCE_PORT").then(|| "65536".to_string())
+        })
+        .is_err());
     }
 
     #[test]
@@ -1140,6 +1621,273 @@ mod tests {
             Path::new("/cache/reference/tenant-a/org/repo.git")
         );
         assert_ne!(a.path(), b.path());
+    }
+
+    #[tokio::test]
+    async fn loopback_service_authenticates_and_advertises_upload_pack_only() {
+        let root = test_repository_root("git-service");
+        let source = root.join("source");
+        let bare_root = root.join("reference");
+        std::fs::create_dir_all(&source).unwrap();
+        command(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        command(&source, &["config", "user.email", "test@example.invalid"]);
+        command(&source, &["config", "user.name", "test"]);
+        std::fs::write(source.join("README.md"), b"hello\n").unwrap();
+        command(&source, &["add", "README.md"]);
+        command(&source, &["commit", "-qm", "initial"]);
+        let reachable_sha = command(&source, &["rev-parse", "HEAD"]);
+        std::fs::write(source.join("README.md"), b"hello\nsecond\n").unwrap();
+        command(&source, &["commit", "-am", "second", "-q"]);
+        let bare = bare_root.join("tenant/org/repo.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        let output = std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        let reference = Arc::new(
+            ReferenceRepository::new(
+                bare_root.clone(),
+                TenantContext {
+                    id: "tenant".into(),
+                    repo: "org/repo".into(),
+                    branch: "main".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let service = ReferenceGitService::bind(0).await.unwrap();
+        let auth = service.register(reference);
+        let reference_b = Arc::new(
+            ReferenceRepository::new(
+                bare_root.clone(),
+                TenantContext {
+                    id: "tenant-b".into(),
+                    repo: "org/repo".into(),
+                    branch: "main".into(),
+                },
+            )
+            .unwrap(),
+        );
+        std::fs::create_dir_all(reference_b.path().parent().unwrap()).unwrap();
+        let output = std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                reference_b.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let auth_b = service.register(reference_b);
+        let raw_a = base64::engine::general_purpose::STANDARD
+            .decode(auth.strip_prefix("Basic ").unwrap())
+            .unwrap();
+        let secret_a = String::from_utf8(raw_a)
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .to_owned();
+        let auth_a_secret_as_b = authorization_value("tenant-b", secret_a.as_bytes());
+        let client = reqwest::Client::new();
+        let url = format!(
+            "{}/org/repo.git/info/refs?service=git-upload-pack",
+            service.base_url()
+        );
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = client
+            .get(&url)
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/x-git-upload-pack-advertisement"
+        );
+        let body = response.bytes().await.unwrap();
+        assert!(body.starts_with(b"001e# service=git-upload-pack\n0000"));
+        assert!(body
+            .windows(b"refs/heads/main".len())
+            .any(|w| w == b"refs/heads/main"));
+        let git_url = format!("{}/org/repo.git", service.base_url());
+        for version in ["0", "2"] {
+            let output = tokio::process::Command::new("git")
+                .args([
+                    "-c",
+                    &format!("protocol.version={version}"),
+                    "-c",
+                    &format!("http.extraHeader=Authorization: {auth}"),
+                    "ls-remote",
+                    &git_url,
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git v{version}: {:?}",
+                output.stderr
+            );
+        }
+        let client_repo = root.join("client");
+        std::fs::create_dir_all(&client_repo).unwrap();
+        let output = tokio::process::Command::new("git")
+            .args(["-C", client_repo.to_str().unwrap(), "init", "-q", "--bare"])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let clone_dir = root.join("clone");
+        let output = tokio::process::Command::new("git")
+            .args([
+                "-c",
+                &format!("http.extraHeader=Authorization: {auth}"),
+                "clone",
+                "-q",
+                &git_url,
+                clone_dir.to_str().unwrap(),
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "clone: {:?}", output.stderr);
+        let output = tokio::process::Command::new("git")
+            .args([
+                "-C",
+                client_repo.to_str().unwrap(),
+                "-c",
+                &format!("http.extraHeader=Authorization: {auth}"),
+                "fetch",
+                &git_url,
+                &reachable_sha,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "reachable SHA fetch: {:?}",
+            output.stderr
+        );
+        let response = client
+            .get(&url)
+            .header("authorization", "Basic dGVuYW50Ondyb25n")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+        let response = client
+            .get(&url)
+            .header("authorization", &auth_a_secret_as_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+        let response = client
+            .get(&url)
+            .header("authorization", &auth_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let receive = format!(
+            "{}/org/repo.git/info/refs?service=git-receive-pack",
+            service.base_url()
+        );
+        let response = client
+            .get(receive)
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        let response = client
+            .post(format!(
+                "{}/org/repo.git/git-receive-pack",
+                service.base_url()
+            ))
+            .header("authorization", &auth)
+            .body(Vec::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        let response = client
+            .get(format!(
+                "{}/missing.git/info/refs?service=git-upload-pack",
+                service.base_url()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = client
+            .get(format!(
+                "{}/org/repo.git/info/refs?service=git-upload-pack",
+                service.base_url()
+            ))
+            .header("authorization", &auth)
+            .header("git-protocol", "version=99")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, b"0000").unwrap();
+        let compressed = encoder.finish().unwrap();
+        let upload = format!("{}/org/repo.git/git-upload-pack", service.base_url());
+        let response = client
+            .post(upload)
+            .header("authorization", &auth)
+            .header("content-encoding", "gzip")
+            .body(compressed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let oversized = vec![b'x'; MAX_UPLOAD_BODY + 1];
+        let response = client
+            .post(format!(
+                "{}/org/repo.git/git-upload-pack",
+                service.base_url()
+            ))
+            .header("authorization", &auth)
+            .body(oversized)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        let mut bomb_encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut bomb_encoder, &vec![b'x'; MAX_UPLOAD_BODY + 1]).unwrap();
+        let bomb = bomb_encoder.finish().unwrap();
+        let response = client
+            .post(format!(
+                "{}/org/repo.git/git-upload-pack",
+                service.base_url()
+            ))
+            .header("authorization", &auth)
+            .header("content-encoding", "gzip")
+            .body(bomb)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

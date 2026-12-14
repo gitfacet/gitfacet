@@ -24,6 +24,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use gitacl_core::{AclStore, IdentityProvider, JoshRuntime, PolicyStore, TenantResolver};
+use gitacl_reference_repository::ReferenceGitService;
 use tokio::sync::Semaphore;
 
 pub use config::{GatewayConfig, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PUSH_BYTES};
@@ -42,6 +43,8 @@ pub struct Gateway<T, I, P, J> {
     pub http: reqwest::Client,
     /// Optional OpenTelemetry export ([`Telemetry::from_env`]); disabled by default.
     pub telemetry: Telemetry,
+    /// Internal loopback upstream used by managed JoshPool. `None` preserves composed mode.
+    pub reference_git: Option<Arc<ReferenceGitService>>,
 }
 
 /// HTTP client to josh: bounded timeouts, no redirects followed (SEC-05, SEC-20).
