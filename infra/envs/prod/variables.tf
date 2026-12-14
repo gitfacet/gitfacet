@@ -148,7 +148,7 @@ variable "github_app" {
 variable "secrets_version" {
   description = "Bump to re-send secret variables to Railway."
   type        = string
-  default     = "2"
+  default     = "3"
 }
 
 variable "web_cdn_enabled" {
