@@ -369,10 +369,10 @@ On SIGTERM or SIGINT, the instance MUST refuse new connections at once and SHALL
 - **THEN** the gateway exits with code 0 about 30 s later, then josh-proxy is stopped
 
 ### Requirement: Host stop delay
-The deployment MUST give the instance at least `GITACL_DRAIN_SECS` plus a few seconds between the stop signal and a forced kill. The provided Railway template SHALL set `drainingSeconds = 40` and the provided Compose file `stop_grace_period: 40s`.
+The deployment MUST give the instance at least `GITACL_DRAIN_SECS` plus a few seconds between the stop signal and a forced kill. The provided Railway templates (`dist/railway/railway.toml` and `dist/saas/railway.toml`) SHALL set `drainingSeconds = 40` and the provided Compose file `stop_grace_period: 40s`. OpenTofu-managed Railway deployments (`infra/modules/railway`) MUST enforce an equivalent drain delay (configuring it in `infra/modules/railway/main.tf` is tracked as an infra follow-up because the Railway Terraform provider resource currently omits `drainingSeconds`).
 
 #### Scenario: Railway template
-- **WHEN** an instance is deployed from `dist/railway/railway.toml` with the default drain
+- **WHEN** an instance is deployed from `dist/railway/railway.toml` or `dist/saas/railway.toml` with the default drain
 - **THEN** Railway waits 40 s after SIGTERM before killing it, more than the 30 s drain
 
 ### Requirement: Discovery address with oidc
