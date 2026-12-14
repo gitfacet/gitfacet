@@ -87,14 +87,14 @@ export function orgNamer(): OrgNamer {
 export function teamClient(): TeamClient {
   return {
     async listMembers(orgId) {
-      const { rows } = await query<{ userId: string; role: string; name: string; email: string; image: string | null }>(
-        `SELECT m."userId", m.role, u.name, u.email, u.image
+      const { rows } = await query<{ userId: string; role: string; name: string; email: string; emailVerified: boolean; image: string | null }>(
+        `SELECT m."userId", m.role, u.name, u.email, u."emailVerified", u.image
            FROM "member" m JOIN "user" u ON u.id = m."userId"
           WHERE m."organizationId" = $1
           ORDER BY m."createdAt" LIMIT 1000`,
         [orgId],
       );
-      return rows.map((r): Member => ({ userId: r.userId, name: r.name || r.email, email: r.email, role: appRole(r.role) ?? "org:member", imageUrl: r.image }));
+      return rows.map((r): Member => ({ userId: r.userId, name: r.name || r.email, email: r.email, emailVerified: r.emailVerified, role: appRole(r.role) ?? "org:member", imageUrl: r.image }));
     },
     async listInvitations(orgId) {
       const { rows } = await query<{ id: string; email: string; role: string | null; createdAt: Date }>(

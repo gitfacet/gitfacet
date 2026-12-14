@@ -5,7 +5,7 @@
 // doesn't know. Tokens are short-lived JWTs (at most an hour, the gateway's limit), minted for the
 // account's owner (if it has one) or a super-admin.
 import type { RepoModel } from "./acl.ts";
-import { applyChange, IdentityError, type IdentityChange } from "./identities.ts";
+import { applyChange, IdentityError, type DirectoryChange } from "./identities.ts";
 import {
   directoryAt,
   fromGitHubError,
@@ -81,7 +81,7 @@ export async function createServiceAccount(
   return { ...outcome, machineId };
 }
 
-function change(req: { name: string; owner?: string; issuer?: string }, sub: string): IdentityChange {
+function change(req: { name: string; owner?: string; issuer?: string }, sub: string): DirectoryChange {
   return { action: "add_service", name: req.name, owner: req.owner, sub, iss: req.issuer };
 }
 
@@ -90,7 +90,7 @@ export async function removeIdentity(
   deps: IdentityDeps,
   machines: MachineClient,
   ownership: MachineOwnership,
-  req: { name: string; caller: Caller },
+  req: { name: string; digest: string; caller: Caller },
 ): Promise<SaveOutcome> {
   let machineId: string | undefined;
   try {
@@ -100,7 +100,7 @@ export async function removeIdentity(
   } catch (err) {
     return fromGitHubError(deps, err);
   }
-  const outcome = await saveIdentityChange(deps, { change: { action: "remove", name: req.name }, caller: req.caller });
+  const outcome = await saveIdentityChange(deps, { change: { action: "remove", name: req.name, digest: req.digest }, caller: req.caller });
   if (outcome.ok && machineId?.startsWith("mch_") && (await ownership.owns(machineId))) {
     // The directory no longer opens anything for it; the machine is only cleanup.
     await machines.remove(machineId).catch((err) => console.error("service account: machine not deleted:", (err as Error).message));

@@ -4,7 +4,7 @@ import { resolve } from "./acl.ts";
 import { applyChange, IdentityError, parseIdentities, parseRequest, type IdentityChange } from "./identities.ts";
 import { buildModel } from "./model.ts";
 import { createServiceAccount, mintServiceToken, removeIdentity, type MachineClient, type MachineOwnership } from "./service-accounts.ts";
-import { mayReadDirectory, saveIdentityChange, type IdentityDeps } from "./identities-save.ts";
+import { mayReadDirectory, previewRemoval, saveIdentityChange, type IdentityDeps } from "./identities-save.ts";
 
 const LEGACY = "version: 2\n# Directory of people\nusers:\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    email: alice@acme.test\n";
 const IDS =
@@ -95,11 +95,23 @@ test("invalid changes are refused", async () => {
   assert.match(noOwner.files[0].text!, /  agent-x:\n    type: service\n    sub: mch_x\n/);
   assert.equal(noOwner.message, "chore(org): add service account agent-x");
   await assert.rejects(apply(f, { action: "remove", name: "etienne" }), err("last_admin"));
-  await assert.rejects(apply(f, { action: "remove", name: "alice" }), err("in_use")); // owns agent-ci
   await assert.rejects(apply(f, { action: "remove", name: "nobody" }), err("not_found"));
-  await assert.rejects(apply({ ...f, "dev/.permissions": 'version: 2\ngrants:\n  bob: read\n' }, { action: "remove", name: "bob" }), err("in_use"));
   const ok = await apply(f, { action: "remove", name: "bob" });
   assert.doesNotMatch(ok.files[0].text!, /bob/);
+});
+
+test("adding a member binds their account, and refuses someone already listed", async () => {
+  const files = { ".org/identities.yaml": IDS, ".permissions": ROOT };
+  const iss = "https://app.test/api/auth";
+  const edit = await apply(files, { action: "add_member", name: "marie", admin: false, iss, sub: "user_m", email: "marie@acme.test" });
+  const marie = parseIdentities(edit.files[0].text!).find((i) => i.name === "marie");
+  assert.deepEqual(marie, { name: "marie", type: "user", admin: false, iss, sub: "user_m", email: undefined, owner: undefined });
+  const add = (change: Partial<Extract<IdentityChange, { action: "add_member" }>>) => apply(files, { action: "add_member", name: "new", admin: false, iss, sub: "user_m", ...change });
+  await assert.rejects(add({ name: "bob" }), err("exists")); // name taken
+  await assert.rejects(add({ sub: "user_b" }), err("exists")); // account already bound to bob
+  await assert.rejects(add({ email: "alice@acme.test" }), err("exists")); // recognized as alice by email
+  await assert.rejects(add({ name: "agent-x" }), err("invalid"));
+  assert.throws(() => parseRequest({ action: "add_member", name: "x", userId: "mch_ci" }), err("invalid"));
 });
 
 test("requests from the browser never carry a machine id", () => {
@@ -107,6 +119,7 @@ test("requests from the browser never carry a machine id", () => {
   assert.deepEqual(parseRequest({ action: "add_service", name: "agent-x", owner: "" }), { action: "add_service", name: "agent-x" });
   assert.throws(() => parseRequest({ action: "drop_table", name: "x" }), err("invalid"));
   assert.throws(() => parseRequest({ action: "remove" }), err("invalid"));
+  assert.throws(() => parseRequest({ action: "remove", name: "bob" }), err("invalid")); // not reviewed
 });
 
 // ---------------------------------------------------------------------------
@@ -237,12 +250,19 @@ test("machine cleanup rolls back if ownership registration fails", async () => {
   assert.deepEqual(ownership.log, ["register mch_new"]);
 });
 
+/** The digest of the preview a super-admin reviewed. */
+async function reviewed(deps: IdentityDeps, name: string) {
+  const r = await previewRemoval(deps, { name, caller: etienne });
+  assert.ok(r.ok);
+  return r.preview.digest;
+}
+
 test("removing a service account deletes its machine after the commit", async () => {
   const f = { ".org/identities.yaml": IDS.replace("owner: alice", "owner: etienne"), ".permissions": ROOT };
   const { deps, log } = fakeRepo(f);
   const { machines, log: mlog } = fakeMachines();
   const ownership = fakeOwnership();
-  const out = await removeIdentity(deps, machines, ownership.ownership, { name: "agent-ci", caller: etienne });
+  const out = await removeIdentity(deps, machines, ownership.ownership, { name: "agent-ci", digest: await reviewed(deps, "agent-ci"), caller: etienne });
   assert.equal(out.ok, true);
   assert.deepEqual(log, ["commit on h1: .org/identities.yaml", "swap h1 -> c1"]);
   assert.deepEqual(mlog, ["remove mch_ci"]);
@@ -253,7 +273,7 @@ test("removeIdentity leaves the machine and ownership untouched for an unowned m
   const { deps } = fakeRepo(files);
   const { machines, log } = fakeMachines();
   const ownership = fakeOwnership({ owned: false });
-  const out = await removeIdentity(deps, machines, ownership.ownership, { name: "agent-ci", caller: etienne });
+  const out = await removeIdentity(deps, machines, ownership.ownership, { name: "agent-ci", digest: await reviewed(deps, "agent-ci"), caller: etienne });
   assert.equal(out.ok, true);
   assert.deepEqual(log, []);
   assert.deepEqual(ownership.log, ["owns mch_ci"]);

@@ -28,6 +28,7 @@ export interface Identity {
 export const NAME_RE = /^[a-z0-9][a-z0-9._-]*$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const MAX_NAME = 64;
+const USER_ID_RE = /^user_[A-Za-z0-9]{1,64}$/;
 
 export const isDirectoryPath = (p: string) => p === IDENTITIES_PATH || p === USERS_PATH;
 
@@ -49,7 +50,7 @@ export function parseIdentities(text: string): Identity[] {
 }
 
 export class IdentityError extends Error {
-  code: "invalid" | "exists" | "not_found" | "in_use" | "last_admin" | "no_directory";
+  code: "invalid" | "exists" | "not_found" | "changed" | "last_admin" | "no_directory";
   constructor(code: IdentityError["code"], message: string) {
     super(message);
     this.name = "IdentityError";
@@ -57,16 +58,27 @@ export class IdentityError extends Error {
   }
 }
 
-/** What the browser may ask for. The service account's `sub` is never taken from the browser. */
+/**
+ * What the browser may ask for. The service account's `sub` is never taken from the browser, and a
+ * member's `userId` is only looked up among the workspace's members.
+ */
 export type IdentityRequest =
   | { action: "add_user"; name: string; email: string; admin: boolean }
+  | { action: "add_member"; name: string; userId: string; admin: boolean }
   | { action: "add_service"; name: string; owner?: string }
-  | { action: "remove"; name: string };
+  /** `digest` is the one of the preview the person reviewed (lib/identity-removal.ts). */
+  | { action: "remove"; name: string; digest: string };
 
-/** A change to apply: a request, with the machine identity filled in by the server. */
+/** A change to apply: a request, with the account or machine identity filled in by the server. */
 export type IdentityChange =
-  | Extract<IdentityRequest, { action: "add_user" | "remove" }>
+  | Extract<IdentityRequest, { action: "add_user" }>
+  | { action: "remove"; name: string }
+  /** `email` is only compared with the entries already there, never written. */
+  | { action: "add_member"; name: string; admin: boolean; sub: string; iss?: string; email?: string }
   | { action: "add_service"; name: string; owner?: string; sub: string; iss?: string };
+
+/** Changes that only touch the directory; a removal also clears rules (lib/identity-removal.ts). */
+export type DirectoryChange = Exclude<IdentityChange, { action: "remove" }>;
 
 export function parseRequest(body: unknown): IdentityRequest {
   const b = (body ?? {}) as Record<string, unknown>;
@@ -77,31 +89,21 @@ export function parseRequest(body: unknown): IdentityRequest {
       const email = typeof b.email === "string" ? b.email.trim().toLowerCase() : "";
       return { action: "add_user", name, email, admin: b.admin === true };
     }
+    case "add_member": {
+      const userId = typeof b.userId === "string" ? b.userId : "";
+      if (!USER_ID_RE.test(userId)) throw new IdentityError("invalid", "Unknown member.");
+      return { action: "add_member", name, userId, admin: b.admin === true };
+    }
     case "add_service": {
       const owner = typeof b.owner === "string" ? b.owner.trim() : "";
       return owner ? { action: "add_service", name, owner } : { action: "add_service", name };
     }
     case "remove":
-      return { action: "remove", name };
+      if (typeof b.digest !== "string" || !/^[0-9a-f]{64}$/.test(b.digest)) throw new IdentityError("invalid", "Review the changes before removing.");
+      return { action: "remove", name, digest: b.digest };
     default:
       throw new IdentityError("invalid", "Unknown action.");
   }
-}
-
-/** Where `name` is still used: grants, group memberships, ownership of a service account. */
-export function usesOf(model: RepoModel, identities: Identity[], name: string): string[] {
-  const out: string[] = [];
-  for (const p of Object.values(model.perms)) {
-    for (const scope of [p.folder, ...Object.values(p.files)]) {
-      if (scope.grants.some((g) => g.principal === name)) {
-        out.push(p.path);
-        break;
-      }
-    }
-  }
-  for (const [g, members] of Object.entries(model.org.groups)) if (members.includes(name)) out.push(`.org/groups/${g}.yaml`);
-  for (const i of identities) if (i.owner === name) out.push(`owner of ${i.name}`);
-  return out;
 }
 
 export type DirectoryFile = { path: string; text: string };
@@ -110,7 +112,8 @@ export type IdentityEdit = { files: { path: string; text: string | null }[]; mes
 /**
  * Applies `change` to the directory as it is at the head (`dir`, `null` if the repository has none),
  * checking it against the rules of that same head. Moves a legacy `.org/users.yaml` to
- * `.org/identities.yaml` in the same commit.
+ * `.org/identities.yaml` in the same commit. A removal here is only the directory's part: the rules
+ * naming the person are cleared by planRemoval (lib/identity-removal.ts), which every removal uses.
  */
 export function applyChange(dir: DirectoryFile | null, model: RepoModel, change: IdentityChange): IdentityEdit {
   if (!dir) throw new IdentityError("no_directory", `This repository has no ${IDENTITIES_PATH}: add one with at least one super-admin first.`);
@@ -130,6 +133,17 @@ export function applyChange(dir: DirectoryFile | null, model: RepoModel, change:
       const taken = current.find((i) => i.email === change.email);
       if (taken) throw new IdentityError("exists", `${change.email} is already used by ${taken.name}.`);
       entries.set(change.name, doc.createNode(change.admin ? { admin: true, email: change.email } : { email: change.email }));
+      message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as super-admin" : ""}`;
+      break;
+    }
+    case "add_member": {
+      checkNewName(change.name, byName);
+      if (change.name.startsWith(SERVICE_PREFIX)) throw new IdentityError("invalid", `Names starting with ${SERVICE_PREFIX} are for service accounts.`);
+      const taken = current.find(
+        (i) => i.type === "user" && (!i.iss || i.iss.replace(/\/+$/, "") === change.iss) && (i.sub ? i.sub === change.sub : !!change.email && i.email === change.email),
+      );
+      if (taken) throw new IdentityError("exists", `This person is already in the directory as ${taken.name}.`);
+      entries.set(change.name, doc.createNode({ ...(change.admin ? { admin: true } : {}), ...(change.iss ? { iss: change.iss } : {}), sub: change.sub }));
       message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as super-admin" : ""}`;
       break;
     }
@@ -157,8 +171,8 @@ export function applyChange(dir: DirectoryFile | null, model: RepoModel, change:
       if (!target) throw new IdentityError("not_found", `${change.name} isn't in the directory.`);
       if (target.type === "user" && target.admin && current.filter((i) => i.type === "user" && i.admin).length === 1)
         throw new IdentityError("last_admin", `${change.name} is the last super-admin: make someone else super-admin first.`);
-      const uses = usesOf(model, current, change.name);
-      if (uses.length) throw new IdentityError("in_use", `${change.name} is still used in ${uses.slice(0, 3).join(", ")}${uses.length > 3 ? "…" : ""}. Remove those first.`);
+      for (const item of entries.items) if (isMap(item.value) && item.value.get("owner") === change.name) item.value.delete("owner");
+      keepComment(entries, change.name);
       entries.delete(change.name);
       message = `chore(org): remove ${target.type === "service" ? "service account " : ""}${change.name} from ${IDENTITIES_PATH}`;
       break;
@@ -168,6 +182,16 @@ export function applyChange(dir: DirectoryFile | null, model: RepoModel, change:
   const files: IdentityEdit["files"] = [{ path: IDENTITIES_PATH, text: doc.toString() }];
   if (migrated) files.push({ path: USERS_PATH, text: null });
   return { files, message };
+}
+
+/** A comment above an entry being removed moves to the next one, unless it is about that entry. */
+function keepComment(entries: YAMLMap, name: string) {
+  const i = entries.items.findIndex((p) => isScalar(p.key) && p.key.value === name);
+  const key = entries.items[i]?.key;
+  const next = entries.items[i + 1]?.key;
+  if (!isScalar(key) || !key.commentBefore || !isScalar(next) || key.commentBefore.toLowerCase().includes(name)) return;
+  next.commentBefore = [key.commentBefore, next.commentBefore].filter(Boolean).join("\n");
+  next.spaceBefore = key.spaceBefore;
 }
 
 function checkNewName(name: string, byName: Map<string, Identity>) {

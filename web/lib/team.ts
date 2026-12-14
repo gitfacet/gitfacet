@@ -5,7 +5,7 @@ import { checkOrigin, isAdmin, type ApiResult, type OrgSession } from "./org.ts"
 export type Role = "org:member" | "org:admin";
 export const ROLES: Role[] = ["org:member", "org:admin"];
 
-export type Member = { userId: string; name: string; email: string | null; role: string; imageUrl: string | null };
+export type Member = { userId: string; name: string; email: string | null; emailVerified?: boolean; role: string; imageUrl: string | null };
 export type Invitation = { id: string; email: string; role: string; createdAt: number };
 export type Team = { members: Member[]; invitations: Invitation[] };
 
