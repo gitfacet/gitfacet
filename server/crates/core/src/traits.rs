@@ -1,6 +1,7 @@
 //! Module interfaces (plan §2.2). Methods return `impl Future + Send`, with no trait objects:
 //! wiring is done via generics.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,8 +10,8 @@ use anyhow::{bail, Result};
 
 use crate::acl_store::{CommitRenames, RightsLogEntry};
 use crate::types::{
-    AuthenticatedIdentity, JoshError, JoshLease, JoshOp, ProtectedResourceMetadata, RepoSession,
-    RequestTarget, Resolution, TenantContext, TenantError, UpstreamAccess, Verdict,
+    AuthenticatedIdentity, BranchSnapshot, JoshError, JoshLease, JoshOp, ProtectedResourceMetadata,
+    RepoSession, RequestTarget, Resolution, TenantContext, TenantError, UpstreamAccess, Verdict,
 };
 
 pub trait IdentityProvider: Send + Sync {
@@ -65,6 +66,29 @@ pub trait JoshRuntime: Send + Sync {
 /// Rules source (formerly `RulesSource`), taking the repository session as its first parameter.
 /// The optional reference-aware methods have default implementations (for mock test sources).
 pub trait PolicyStore: Send + Sync {
+    fn branches(&self, s: &RepoSession) -> impl Future<Output = Result<BranchSnapshot>> + Send {
+        async move {
+            let head = self.head(s).await?;
+            let mut heads = BTreeMap::new();
+            heads.insert(s.tenant.default_branch().to_string(), head);
+            Ok(BranchSnapshot { heads })
+        }
+    }
+
+    fn branches_locked(
+        &self,
+        s: &RepoSession,
+    ) -> impl Future<Output = Result<BranchSnapshot>> + Send {
+        self.branches(s)
+    }
+
+    fn branches_only(
+        &self,
+        s: &RepoSession,
+    ) -> impl Future<Output = Result<BranchSnapshot>> + Send {
+        self.branches(s)
+    }
+
     /// Head check for a caller that already owns the repository write lock. Reference-backed
     /// sources avoid taking that same lock again while fetching the checked delta.
     fn head_locked(&self, s: &RepoSession) -> impl Future<Output = Result<String>> + Send {
@@ -159,7 +183,7 @@ pub trait PolicyStore: Send + Sync {
         async move { bail!("permission state {filtered} unreadable: history-less source") }
     }
 
-    /// Commits of `main` starting from `from` (inclusive), following first parents, up to
+    /// Commits from a branch tip starting at `from` (inclusive), following first parents, up to
     /// `limit`, each with its parents.
     fn first_parent_history(
         &self,
@@ -172,7 +196,7 @@ pub trait PolicyStore: Send + Sync {
         async move { bail!("history of {from} unreadable: history-less source") }
     }
 
-    /// Commits of `main` starting from `from`, with their exact renames. Default: none.
+    /// Commits from a branch tip starting at `from`, with their exact renames. Default: none.
     fn exact_renames_at(
         &self,
         s: &RepoSession,
@@ -183,7 +207,7 @@ pub trait PolicyStore: Send + Sync {
         async move { Ok(vec![]) }
     }
 
-    /// All files on `main` at commit `head` (full paths), visible or hidden.
+    /// All files on a branch tip at commit `head` (full paths), visible or hidden.
     fn all_paths_at(
         &self,
         s: &RepoSession,

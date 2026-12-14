@@ -18,7 +18,7 @@ use gitacl_core::{
 };
 use gitacl_reference_repository::{
     upstream_repo_url, HeadCheckError, ReferenceConfig, ReferenceGitService, ReferenceRepository,
-    SharedHeadChecker,
+    SharedHeadChecker, SharedSnapshotChecker,
 };
 use tokio::process::Command;
 
@@ -42,9 +42,11 @@ pub struct JoshPolicy {
     reference: Option<Arc<ReferenceRepository>>,
     reference_remote: Option<String>,
     reference_checker: Arc<SharedHeadChecker>,
+    snapshot_checker: Arc<SharedSnapshotChecker>,
     reference_root: Option<PathBuf>,
     reference_config: ReferenceConfig,
     reference_checkers: Mutex<Bounded<RepoKey, Arc<SharedHeadChecker>>>,
+    snapshot_checkers: Mutex<Bounded<RepoKey, Arc<SharedSnapshotChecker>>>,
     reference_repositories: Mutex<Bounded<RepoKey, Arc<ReferenceRepository>>>,
     reference_git: Option<Arc<ReferenceGitService>>,
 }
@@ -60,9 +62,11 @@ impl JoshPolicy {
             reference: None,
             reference_remote: None,
             reference_checker: Arc::new(SharedHeadChecker::default()),
+            snapshot_checker: Arc::new(SharedSnapshotChecker::default()),
             reference_root: None,
             reference_config: ReferenceConfig::default(),
             reference_checkers: Mutex::new(Bounded::new(1024)),
+            snapshot_checkers: Mutex::new(Bounded::new(1024)),
             reference_repositories: Mutex::new(Bounded::new(1024)),
             reference_git: None,
         }
@@ -427,6 +431,76 @@ pub fn parse_head_response(body: &[u8]) -> Result<String> {
 }
 
 impl PolicyStore for JoshPolicy {
+    async fn branches(&self, s: &RepoSession) -> Result<gitacl_core::BranchSnapshot> {
+        let Some(reference) = self.reference_for(s)? else {
+            let head = self.head(s).await?;
+            return Ok(gitacl_core::BranchSnapshot {
+                heads: [(s.tenant.default_branch().to_string(), head)]
+                    .into_iter()
+                    .collect(),
+            });
+        };
+        let remote = self.reference_remote_url(s)?;
+        let checker = if self.reference.is_some() {
+            self.snapshot_checker.clone()
+        } else {
+            let key = s.cache_key();
+            let mut checkers = self.snapshot_checkers.lock().unwrap();
+            checkers.get(&key).unwrap_or_else(|| {
+                let checker = Arc::new(SharedSnapshotChecker::default());
+                checkers.insert(key, checker.clone());
+                checker
+            })
+        };
+        let check_reference = reference.clone();
+        let check_remote = remote.clone();
+        let authorization = s.upstream.authorization.clone();
+        let snapshot = checker
+            .check(reference.head_check_timeout(), move || {
+                let reference = check_reference.clone();
+                let remote = check_remote.clone();
+                let authorization = authorization.clone();
+                async move {
+                    reference
+                        .check_branches(&remote, authorization.as_deref())
+                        .await
+                }
+            })
+            .await
+            .map_err(|error| match error.downcast_ref::<HeadCheckError>() {
+                Some(HeadCheckError::Denied(code)) => anyhow::Error::new(UpstreamDenied(*code)),
+                Some(HeadCheckError::Unavailable(reason)) => anyhow::anyhow!(reason.clone()),
+                None => error,
+            })?;
+        tokio::time::timeout(
+            reference.config().rules_fail,
+            reference.fetch_snapshot_if_needed(
+                &remote,
+                s.upstream.authorization.as_deref(),
+                &snapshot,
+                "branches",
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??;
+        reference.schedule_maintenance();
+        Ok(snapshot)
+    }
+
+    async fn branches_locked(&self, s: &RepoSession) -> Result<gitacl_core::BranchSnapshot> {
+        self.branches(s).await
+    }
+
+    async fn branches_only(&self, s: &RepoSession) -> Result<gitacl_core::BranchSnapshot> {
+        let Some(reference) = self.reference_for(s)? else {
+            return self.branches(s).await;
+        };
+        let remote = self.reference_remote_url(s)?;
+        reference
+            .check_branches(&remote, s.upstream.authorization.as_deref())
+            .await
+    }
+
     async fn head_locked(&self, s: &RepoSession) -> Result<String> {
         if let Some(head) = self.sync_reference(s, "push").await? {
             return Ok(head);
@@ -513,12 +587,12 @@ impl PolicyStore for JoshPolicy {
         }
         let url = s.graphql_url();
         // Branch is validated at config time: no quotes or backslashes.
-        if !valid_branch(&s.tenant.branch) {
+        if !valid_branch(s.tenant.default_branch()) {
             bail!("invalid branch");
         }
         let query = format!(
             "{{ rev(at: \"refs/heads/{}\") {{ hash }} }}",
-            s.tenant.branch
+            s.tenant.default_branch()
         );
         let mut req = self
             .http

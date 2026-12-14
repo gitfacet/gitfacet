@@ -8,6 +8,8 @@
 
 use std::io::Read;
 
+use gitacl_core::valid_branch;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pkt<'a> {
     /// `0000`
@@ -103,6 +105,74 @@ pub struct Advertisement {
     pub body: Vec<u8>,
     /// View commit SHA advertised under `refs/heads/<branch>` (`None`: empty view).
     pub tip: Option<String>,
+}
+
+/// Build a protocol-v0 upload advertisement from caller-visible branch tips. Empty views are
+/// omitted. Branches are emitted in bytewise order and `HEAD` is emitted only when the configured
+/// default branch is present and visible.
+pub fn build_upload_advertisement(
+    default_branch: &str,
+    caps: &str,
+    visible: &[(&str, Option<&str>)],
+) -> Vec<u8> {
+    let filtered_caps = caps
+        .split_whitespace()
+        .filter(|cap| !cap.starts_with("symref=") && !UNSAFE_CAPS.contains(cap))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut refs: Vec<(&str, &str)> = visible
+        .iter()
+        .filter(|(branch, tip)| {
+            valid_branch(branch) && tip.as_ref().is_some_and(|tip| is_hex40(tip))
+        })
+        .map(|(branch, tip)| (*branch, tip.expect("tip checked above")))
+        .collect();
+    refs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    refs.dedup_by(|a, b| a.0 == b.0);
+    let default_tip = refs
+        .iter()
+        .find(|(branch, _)| *branch == default_branch)
+        .map(|(_, tip)| *tip);
+    let refs_empty = refs.is_empty();
+    let mut out = Vec::new();
+    push_data(&mut out, b"# service=git-upload-pack\n");
+    push_flush(&mut out);
+    if let Some(tip) = default_tip {
+        push_data(
+            &mut out,
+            if filtered_caps.is_empty() {
+                format!("{tip} HEAD\0symref=HEAD:refs/heads/{default_branch}\n")
+            } else {
+                format!("{tip} HEAD\0symref=HEAD:refs/heads/{default_branch} {filtered_caps}\n")
+            }
+            .as_bytes(),
+        );
+    }
+    for (index, (branch, tip)) in refs.into_iter().enumerate() {
+        let suffix = if default_tip.is_none() && index == 0 {
+            if filtered_caps.is_empty() {
+                "".to_string()
+            } else {
+                format!("\0{filtered_caps}")
+            }
+        } else {
+            String::new()
+        };
+        push_data(
+            &mut out,
+            format!("{tip} refs/heads/{branch}{suffix}\n").as_bytes(),
+        );
+    }
+    if refs_empty {
+        let line = if filtered_caps.is_empty() {
+            format!("{ZERO_ID} capabilities^{{}}\n")
+        } else {
+            format!("{ZERO_ID} capabilities^{{}}\0{filtered_caps}\n")
+        };
+        push_data(&mut out, line.as_bytes());
+    }
+    push_flush(&mut out);
+    out
 }
 
 /// Rewrites the v0 advertisement of the pinned URL `…@<head><filter>.git`: josh advertises
@@ -285,6 +355,44 @@ pub fn build_receive_advertisement(branch: &str, tip: Option<&str>) -> Vec<u8> {
             &mut out,
             format!("{ZERO_ID} capabilities^{{}}\0{RECEIVE_CAPS}\n").as_bytes(),
         ),
+    }
+    push_flush(&mut out);
+    out
+}
+
+/// Multi-branch receive advertisement. The legacy single-branch builder above remains for the
+/// default v0 flow. This variant accepts the caller's visible `(branch, view tip)` pairs and
+/// never emits tags or hidden names.
+pub fn build_receive_advertisement_for_branches(branches: &[(&str, Option<&str>)]) -> Vec<u8> {
+    let mut visible: Vec<(&str, &str)> = branches
+        .iter()
+        .filter(|(branch, tip)| {
+            valid_branch(branch) && tip.as_ref().is_some_and(|tip| is_hex40(tip))
+        })
+        .map(|(branch, tip)| (*branch, tip.expect("tip checked above")))
+        .collect();
+    visible.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    visible.dedup_by(|a, b| a.0 == b.0);
+    let mut out = Vec::new();
+    push_data(&mut out, b"# service=git-receive-pack\n");
+    push_flush(&mut out);
+    if visible.is_empty() {
+        push_data(
+            &mut out,
+            format!("{ZERO_ID} capabilities^{{}}\0{RECEIVE_CAPS}\n").as_bytes(),
+        );
+    } else {
+        for (index, (branch, tip)) in visible.into_iter().enumerate() {
+            let caps = if index == 0 {
+                format!("\0{RECEIVE_CAPS}")
+            } else {
+                String::new()
+            };
+            push_data(
+                &mut out,
+                format!("{tip} refs/heads/{branch}{caps}\n").as_bytes(),
+            );
+        }
     }
     push_flush(&mut out);
     out
@@ -590,6 +698,39 @@ mod tests {
         let a = rewrite_advertisement(&b, H, "main").unwrap();
         assert_eq!(a.tip, None);
         assert_eq!(refs_of(&a.body)[1], first);
+    }
+
+    #[test]
+    fn multi_branch_builders_sort_and_place_capabilities_once() {
+        let a = "0123456789012345678901234567890123456789";
+        let b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let upload = build_upload_advertisement(
+            "main",
+            "caps",
+            &[("zeta", Some(b)), ("main", Some(a)), ("alpha", Some(b))],
+        );
+        let refs = refs_of(&upload);
+        assert!(refs[1].starts_with(&format!("{a} HEAD\0symref=HEAD:refs/heads/main caps")));
+        assert!(refs[2].starts_with(&format!("{b} refs/heads/alpha\n")));
+        assert!(!refs[2].contains('\0'));
+        let hidden = build_upload_advertisement("main", "caps", &[("alpha", Some(a))]);
+        let hidden_refs = refs_of(&hidden);
+        assert!(hidden_refs[1].contains("refs/heads/alpha\0caps"));
+        let receive =
+            build_receive_advertisement_for_branches(&[("zeta", Some(b)), ("alpha", Some(a))]);
+        let receive_refs = refs_of(&receive);
+        assert!(receive_refs[1].contains('\0'));
+        assert!(!receive_refs[2].contains('\0'));
+    }
+
+    #[test]
+    fn multi_branch_empty_upload_keeps_service_flush() {
+        let body = build_upload_advertisement("main", "caps", &[("hidden", None)]);
+        let packets = parse(&body).unwrap();
+        assert_eq!(packets[0], Pkt::Data(b"# service=git-upload-pack\n"));
+        assert_eq!(packets[1], Pkt::Flush);
+        assert!(matches!(packets[2], Pkt::Data(line) if line.starts_with(ZERO_ID.as_bytes())));
+        assert_eq!(packets.last(), Some(&Pkt::Flush));
     }
 
     #[test]

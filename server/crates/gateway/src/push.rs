@@ -131,7 +131,7 @@ where
                     "application/x-git-receive-pack-advertisement",
                 )
                 .body(Body::from(pktline::build_receive_advertisement(
-                    &s.tenant.branch,
+                    s.tenant.default_branch(),
                     adv.tip.as_deref(),
                 )))
                 .unwrap(),
@@ -164,10 +164,27 @@ where
         post: bool,
     ) -> Result<Option<(PushPermit, String)>, Response<Body>> {
         let repo = tenant.cache_key();
-        let known = self.last_head.lock().unwrap().get(&repo);
-        if let Some((head, _)) = known {
-            if let Some(Ok(acl)) = self.gw.policy.cached_rules(&repo, &head) {
-                Self::name_in(&acl, identity)?;
+        // Admission can reject from memory only when every known branch has cached rules and
+        // every cached branch rejects the identity. An uncached head keeps the full check open.
+        if let Some((snapshot, _)) = self.last_branches.lock().unwrap().get(&repo) {
+            let mut all_cached = true;
+            let mut any_allowed = false;
+            let mut first_denial = None;
+            for head in snapshot.heads.values() {
+                match self.gw.policy.cached_rules(&repo, head) {
+                    Some(Ok(acl)) => match Self::name_in(&acl, identity) {
+                        Ok(_) => any_allowed = true,
+                        Err(response) => {
+                            first_denial.get_or_insert(response);
+                        }
+                    },
+                    _ => all_cached = false,
+                }
+            }
+            if all_cached && !any_allowed {
+                if let Some(response) = first_denial {
+                    return Err(response);
+                }
             }
         }
         let declared = headers
@@ -183,7 +200,7 @@ where
         );
         if let Err(wait) = self.limits.check_push(&key) {
             tracing::info!(user = %identity.person, "push refused: rate limit");
-            let branch_ref = format!("refs/heads/{}", tenant.branch);
+            let branch_ref = format!("refs/heads/{}", tenant.default_branch());
             return Err(retry_later(
                 StatusCode::TOO_MANY_REQUESTS,
                 &Refusal::with(branch_ref, Code::RateLimit, TOO_MANY).line(),
@@ -228,7 +245,7 @@ where
         let s = &session;
         let preflight_only = permit.is_none();
         let app = self;
-        let branch_ref = format!("refs/heads/{}", s.tenant.branch);
+        let branch_ref = format!("refs/heads/{}", s.tenant.default_branch());
         let limit = app
             .gw
             .cfg
@@ -521,6 +538,27 @@ where
         s: &RepoSession,
         user: &str,
     ) -> Result<bool, Response<Body>> {
+        if let Some((snapshot, _)) = self.last_branches.lock().unwrap().get(&s.cache_key()) {
+            if !snapshot.heads.is_empty() {
+                let mut all_cached = true;
+                let mut any_write = false;
+                for head in snapshot.heads.values() {
+                    match self.gw.policy.cached_rules(&s.cache_key(), head) {
+                        Some(Ok(acl)) => any_write |= acl.may_write_somewhere(user),
+                        _ => all_cached = false,
+                    }
+                }
+                if any_write {
+                    return Ok(true);
+                }
+                if all_cached {
+                    return Ok(false);
+                }
+                if snapshot.heads.len() > 1 {
+                    return Ok(true);
+                }
+            }
+        }
         let head = match self.known_head(s) {
             Some(h) => h,
             None => self.current_head(s).await?,
@@ -778,12 +816,12 @@ where
         })
         .await?;
         let replay_ms = replay_started.elapsed().as_millis() as u64;
-        let target = format!("{tip}:refs/heads/{}", s.tenant.branch);
+        let target = format!("{tip}:refs/heads/{}", s.tenant.default_branch());
         // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
         // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still
         // accepts if the exact same commit landed concurrently.
-        let lease_arg = force_with_lease(&s.tenant.branch, &head);
+        let lease_arg = force_with_lease(s.tenant.default_branch(), &head);
         // Full output kept for the decision (#83) and debug logs, never sent to the client. A
         // failed or interrupted call (timeout, josh gone) is a write attempt too: the upstream
         // may have applied it. `--porcelain`: one machine-readable status line per ref.
@@ -813,7 +851,7 @@ where
                 o.status.success(),
                 &String::from_utf8_lossy(&o.stdout),
                 &String::from_utf8_lossy(&o.stderr),
-                &s.tenant.branch,
+                s.tenant.default_branch(),
             ),
             Err(e) => {
                 tracing::warn!(%user, tenant = %s.tenant.id, %head, "write call to upstream failed");
@@ -843,7 +881,7 @@ where
             Ok(head)
         };
         let sync_cause = if write.ok { "push" } else { "refusal" };
-        let fetch_refspec = format!("+refs/heads/{}:refs/heads/after", s.tenant.branch);
+        let fetch_refspec = format!("+refs/heads/{}:refs/heads/after", s.tenant.default_branch());
         let relate = |g: String| {
             let (work, policy, head, tip, write_upstream, fetch_refspec) = (
                 &work,
@@ -1018,10 +1056,14 @@ where
     async fn install_served_head(&self, s: &RepoSession, head: &str) -> bool {
         match self.gw.policy.rules_at(s, head).await {
             Ok(_) => {
-                self.last_head
-                    .lock()
-                    .unwrap()
-                    .insert(s.cache_key(), (head.to_string(), Instant::now()));
+                if let Ok(snapshot) = self.gw.policy.branches_locked(s).await {
+                    self.remember_branches(s, snapshot);
+                } else {
+                    self.last_head
+                        .lock()
+                        .unwrap()
+                        .insert(s.cache_key(), (head.to_string(), Instant::now()));
+                }
                 true
             }
             Err(e) => {
@@ -4946,5 +4988,194 @@ Done\n";
 
         drop(work);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn admit_push_and_may_write_follow_last_branches_invalidation() {
+        use crate::proxy::ACCESS_DENIED;
+        use crate::{App, Gateway, GatewayConfig, StaticJosh};
+        use gitacl_core::{
+            IdentityProvider, JoshLease, MaintenanceConfig, PackMaintenance,
+            ProtectedResourceMetadata, RequestTarget, Resolution, TenantError, TenantResolver,
+            UpstreamAccess, Verdict, JOSH_HARDENED,
+        };
+        use gitacl_reference_repository::{BranchSnapshot, ReferenceConfig};
+        use std::collections::BTreeMap;
+
+        const H3: &str = "3333333333333333333333333333333333333333";
+
+        struct DummyTenants;
+        impl TenantResolver for DummyTenants {
+            fn name(&self) -> &'static str {
+                "dummy"
+            }
+            async fn resolve(
+                &self,
+                _target: &RequestTarget<'_>,
+                _identity: &AuthenticatedIdentity,
+            ) -> std::result::Result<Resolution, TenantError> {
+                Err(TenantError::Unknown)
+            }
+            async fn upstream_denied(&self, _tenant: &TenantContext) {}
+            async fn probe(&self) -> std::result::Result<Option<Resolution>, TenantError> {
+                Ok(None)
+            }
+        }
+
+        struct DummyIdentity;
+        impl IdentityProvider for DummyIdentity {
+            fn name(&self) -> &'static str {
+                "dummy"
+            }
+            async fn identify(&self, user: &str, _secret: &str) -> Verdict {
+                Verdict::Person(AuthenticatedIdentity {
+                    person: user.into(),
+                    external_subject: format!("sub-{user}"),
+                    issuer: None,
+                    email: None,
+                    machine: false,
+                })
+            }
+            async fn is_ready(&self) -> bool {
+                true
+            }
+            fn discovery(&self, _origin: &str) -> Option<ProtectedResourceMetadata> {
+                None
+            }
+        }
+
+        struct BranchRulesPolicy;
+        impl PolicyStore for BranchRulesPolicy {
+            async fn head(&self, _s: &RepoSession) -> Result<String> {
+                Ok(BASE.into())
+            }
+            async fn rules_files(
+                &self,
+                _s: &RepoSession,
+                head: &str,
+            ) -> Result<(String, Vec<(String, String)>)> {
+                match head {
+                    BASE => Ok((
+                        "t1".into(),
+                        vec![
+                            (
+                                ".org/users.yaml".into(),
+                                "version: 2\nusers:\n  alice:\n    email: alice@acme.test\n".into(),
+                            ),
+                            (
+                                ".permissions".into(),
+                                "version: 2\ngrants:\n  alice: read\n".into(),
+                            ),
+                        ],
+                    )),
+                    TIP => Ok((
+                        "t2".into(),
+                        vec![
+                            (
+                                ".org/users.yaml".into(),
+                                "version: 2\nusers:\n  alice:\n    email: alice@acme.test\n  bob:\n    email: bob@acme.test\n".into(),
+                            ),
+                            (
+                                ".permissions".into(),
+                                "version: 2\ngrants:\n  alice: write\n  bob: read\n".into(),
+                            ),
+                        ],
+                    )),
+                    _ => bail!("head {head} must stay uncached"),
+                }
+            }
+        }
+
+        let app = Arc::new(App::new(Gateway {
+            cfg: GatewayConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                state_dir: PathBuf::from("/nonexistent"),
+                public_url: None,
+                max_file_bytes: crate::DEFAULT_MAX_FILE_BYTES,
+                max_push_bytes: crate::DEFAULT_MAX_PUSH_BYTES,
+                limits: crate::LimitsConfig::default(),
+                reference: ReferenceConfig::default(),
+                drain_secs: crate::config::DEFAULT_DRAIN_SECS,
+                push_keepalive_secs: crate::config::DEFAULT_PUSH_KEEPALIVE_SECS,
+            },
+            tenants: DummyTenants,
+            identity: DummyIdentity,
+            policy: AclStore::with_source(BranchRulesPolicy),
+            josh: StaticJosh::new(
+                "http://127.0.0.1:0".into(),
+                None,
+                PackMaintenance::new(MaintenanceConfig::default()),
+            ),
+            http: reqwest::Client::new(),
+            telemetry: crate::Telemetry::disabled(),
+            reference_git: None,
+        }));
+
+        let tenant = TenantContext {
+            id: "ws".into(),
+            repo: "org/repo".into(),
+            branch: "main".into(),
+        };
+        let session = RepoSession {
+            tenant: tenant.clone(),
+            upstream: UpstreamAccess::default(),
+            josh: JoshLease::new(
+                "http://127.0.0.1:0".into(),
+                Arc::new(std::sync::atomic::AtomicU8::new(JOSH_HARDENED)),
+            ),
+        };
+        let bob = AuthenticatedIdentity {
+            person: "bob".into(),
+            external_subject: "sub-bob".into(),
+            issuer: Some("https://iss.test".into()),
+            email: Some("bob@acme.test".into()),
+            machine: false,
+        };
+
+        // Populate cache for BASE (main) and TIP (feat); keep H3 uncached.
+        app.gw.policy.rules_at(&session, BASE).await.unwrap();
+        app.gw.policy.rules_at(&session, TIP).await.unwrap();
+
+        let headers = HeaderMap::new();
+
+        // 1. Branch added with uncached head: fail-open on both admission and pre-body cap.
+        app.remember_branches(
+            &session,
+            BranchSnapshot {
+                heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), H3.into())]),
+            },
+        );
+        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
+        assert!(app.may_write_somewhere(&session, "alice").await.unwrap());
+
+        // 2. Multi-branch snapshot all cached where feat grants bob membership and alice write.
+        app.remember_branches(
+            &session,
+            BranchSnapshot {
+                heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), TIP.into())]),
+            },
+        );
+        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
+        assert!(app.may_write_somewhere(&session, "alice").await.unwrap());
+
+        // 3. Branch deletion drops feat immediately without waiting for any TTL.
+        app.remember_branches(
+            &session,
+            BranchSnapshot {
+                heads: BTreeMap::from([("main".into(), BASE.into())]),
+            },
+        );
+        let Err(denied) = app.admit_push(&tenant, &bob, &headers, true) else {
+            panic!("expected 403 ACCESS_DENIED after branch deletion");
+        };
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let denied_body = axum::body::to_bytes(denied.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&denied_body).unwrap().trim_end(),
+            ACCESS_DENIED
+        );
+        assert!(!app.may_write_somewhere(&session, "alice").await.unwrap());
     }
 }

@@ -4,6 +4,7 @@
 //! upstream branch and is never exposed as a client-facing Git endpoint. Credentials are supplied
 //! to Git through its environment and are never included in command arguments or logs.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,10 @@ use axum::http::{header, HeaderMap, Request, StatusCode as HttpStatusCode};
 use axum::response::Response;
 use axum::Router;
 use base64::Engine;
-use gitacl_core::{gitcmd, private_dir, Bounded, Secret, TenantContext, UpstreamDenied};
+use futures_util::StreamExt;
+use gitacl_core::{
+    gitcmd, private_dir, valid_branch, Bounded, Secret, TenantContext, UpstreamDenied,
+};
 use reqwest::{Client, StatusCode};
 use ring::digest::{digest, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -36,12 +40,27 @@ pub const DEFAULT_HEAD_CHECK_SECS: u64 = 3;
 pub const DEFAULT_READY_CHECK_SECS: u64 = 10;
 pub const DEFAULT_RULES_FAIL_SECS: u64 = 15;
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-const PATH_CACHE_ENTRIES: usize = 2;
+pub const PATH_CACHE_ENTRIES: usize = 64;
 const MAX_CACHED_PATHS_BYTES: usize = 32 * 1024 * 1024;
-const PERMISSION_FILE_CACHE_ENTRIES: usize = 32;
+const PERMISSION_FILE_CACHE_ENTRIES: usize = 256;
+const BRANCH_RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_MAX_BRANCHES: usize = 200;
 pub const DEFAULT_REFERENCE_PORT: u16 = 18_001;
 const REFERENCE_REGISTRY_ENTRIES: usize = 1024;
 pub const MAX_UPLOAD_BODY: usize = 32 * 1024 * 1024;
+
+#[derive(Debug)]
+struct SnapshotValidationError(String);
+
+impl std::fmt::Display for SnapshotValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SnapshotValidationError {}
+
+pub use gitacl_core::BranchSnapshot;
 
 /// Resolve the root holding per-tenant bare repositories.
 pub fn reference_root(get: impl Fn(&str) -> Option<String>, state_dir: &Path) -> PathBuf {
@@ -86,6 +105,8 @@ pub struct ReferenceConfig {
     pub rules_fail: Duration,
     /// Loopback Git service port. `0` asks the kernel for an ephemeral test port.
     pub git_port: u16,
+    pub max_branches: usize,
+    pub max_branch_response_bytes: usize,
 }
 
 impl Default for ReferenceConfig {
@@ -95,6 +116,8 @@ impl Default for ReferenceConfig {
             ready_check: Duration::from_secs(DEFAULT_READY_CHECK_SECS),
             rules_fail: Duration::from_secs(DEFAULT_RULES_FAIL_SECS),
             git_port: DEFAULT_REFERENCE_PORT,
+            max_branches: DEFAULT_MAX_BRANCHES,
+            max_branch_response_bytes: BRANCH_RESPONSE_MAX_BYTES,
         }
     }
 }
@@ -126,6 +149,28 @@ impl ReferenceConfig {
                 Some(v) => v.trim().parse::<u16>().with_context(|| {
                     format!("invalid GITACL_REFERENCE_PORT: {v:?} (0 to 65535 expected)")
                 })?,
+            },
+            max_branches: match get("GITACL_MAX_BRANCHES").filter(|v| !v.is_empty()) {
+                None => DEFAULT_MAX_BRANCHES,
+                Some(v) => v
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .with_context(|| "invalid GITACL_MAX_BRANCHES: positive integer expected")?,
+            },
+            max_branch_response_bytes: match get("GITACL_MAX_BRANCH_RESPONSE_BYTES")
+                .filter(|v| !v.is_empty())
+            {
+                None => BRANCH_RESPONSE_MAX_BYTES,
+                Some(v) => v
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .with_context(|| {
+                        "invalid GITACL_MAX_BRANCH_RESPONSE_BYTES: positive integer expected"
+                    })?,
             },
         })
     }
@@ -175,6 +220,7 @@ pub struct ReferenceRepository {
     /// (lock rank 2; always acquire after [`Self::push_lock`] when holding both).
     fetch_lock: Arc<Mutex<()>>,
     head: Mutex<Option<String>>,
+    branches: Mutex<Option<BranchSnapshot>>,
     http: Client,
     paths: Mutex<Bounded<String, Arc<Vec<String>>>>,
     permission_digests: Mutex<Bounded<String, String>>,
@@ -691,9 +737,10 @@ impl ReferenceRepository {
             push_lock: Arc::new(Mutex::new(())),
             fetch_lock: Arc::new(Mutex::new(())),
             head: Mutex::new(None),
+            branches: Mutex::new(None),
             http,
             paths: Mutex::new(Bounded::new(PATH_CACHE_ENTRIES)),
-            permission_digests: Mutex::new(Bounded::new(256)),
+            permission_digests: Mutex::new(Bounded::new(512)),
             permission_files: Mutex::new(Bounded::new(PERMISSION_FILE_CACHE_ENTRIES)),
             last_maintenance: Mutex::new(Instant::now()),
             maintenance_running: AtomicBool::new(false),
@@ -708,6 +755,16 @@ impl ReferenceRepository {
     }
     pub fn config(&self) -> ReferenceConfig {
         self.config
+    }
+
+    /// Explicit tenant default branch. `TenantContext::branch` remains the wire-compatible
+    /// storage field for the single-tenant and client-credentials migrations.
+    pub fn default_branch(&self) -> &str {
+        self.tenant.default_branch()
+    }
+
+    pub async fn cached_branches(&self) -> Option<BranchSnapshot> {
+        self.branches.lock().await.clone()
     }
 
     /// Handle for the repository-wide FIFO write lock (rank 1). Serializes pushes and background
@@ -727,8 +784,8 @@ impl ReferenceRepository {
         authorization: Option<&str>,
         cause: &'static str,
     ) -> Result<SyncReport> {
-        let remote_head = self.check_head(remote_url, authorization).await?;
-        self.fetch_if_needed(remote_url, authorization, &remote_head, cause)
+        let snapshot = self.check_branches(remote_url, authorization).await?;
+        self.fetch_snapshot_if_needed(remote_url, authorization, &snapshot, cause)
             .await
     }
 
@@ -740,6 +797,40 @@ impl ReferenceRepository {
     ) -> Result<String> {
         let auth = authorization.map(Secret::new);
         self.remote_head(remote_url, auth.as_ref()).await
+    }
+
+    /// Check every upstream head and validate the default branch before returning any state.
+    pub async fn check_branches(
+        &self,
+        remote_url: &str,
+        authorization: Option<&str>,
+    ) -> Result<BranchSnapshot> {
+        let auth = authorization.map(Secret::new);
+        self.remote_snapshot(remote_url, auth.as_ref()).await
+    }
+
+    /// Synchronize all validated heads and atomically publish the resulting snapshot.
+    pub async fn fetch_snapshot_if_needed(
+        &self,
+        remote_url: &str,
+        authorization: Option<&str>,
+        snapshot: &BranchSnapshot,
+        cause: &'static str,
+    ) -> Result<SyncReport> {
+        let fetch = self.fetch_lock.lock().await;
+        let default_head = snapshot
+            .default_head(self.default_branch())
+            .context("upstream default branch is missing")?
+            .to_string();
+        self.fetch_snapshot_locked(
+            fetch,
+            remote_url,
+            authorization,
+            snapshot,
+            &default_head,
+            cause,
+        )
+        .await
     }
 
     async fn cached_sync_report(
@@ -816,6 +907,97 @@ impl ReferenceRepository {
             .await
     }
 
+    async fn fetch_snapshot_locked(
+        &self,
+        _fetch: tokio::sync::MutexGuard<'_, ()>,
+        remote_url: &str,
+        authorization: Option<&str>,
+        snapshot: &BranchSnapshot,
+        default_head: &str,
+        cause: &'static str,
+    ) -> Result<SyncReport> {
+        let start = Instant::now();
+        self.prepare_repository().await?;
+        let before_heads = self.read_heads().await.unwrap_or_default();
+        if before_heads == snapshot.heads {
+            let after = parse_oid(default_head).context("invalid synchronized head")?;
+            let report = SyncReport {
+                before: Some(after),
+                after,
+                bytes: 0,
+                duration: start.elapsed(),
+                changed: false,
+            };
+            *self.head.lock().await = Some(default_head.to_string());
+            *self.branches.lock().await = Some(snapshot.clone());
+            report.log(cause);
+            return Ok(report);
+        }
+        let bytes_before = self.object_bytes().await.unwrap_or(0);
+        let auth = authorization.map(Secret::new);
+        run(self.git(auth.as_ref()).args([
+            "fetch",
+            "--prune",
+            "--no-tags",
+            "--quiet",
+            remote_url,
+            "+refs/heads/*:refs/heads/*",
+        ]))
+        .await
+        .map_err(|_| anyhow::anyhow!("reference synchronization failed"))?;
+        let refs = run(self
+            .git(None)
+            .args(["for-each-ref", "--format=%(refname)", "refs/heads"]))
+        .await?;
+        for reference in String::from_utf8_lossy(&refs).lines() {
+            let Some(branch) = reference.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            if !snapshot.heads.contains_key(branch) {
+                run(self.git(None).args(["update-ref", "-d", reference])).await?;
+            }
+        }
+        let after_heads = self.read_heads().await?;
+        for (branch, expected) in &snapshot.heads {
+            let matches_ref = after_heads.get(branch) == Some(expected);
+            if !matches_ref && !self.contains_commit(expected).await? {
+                bail!("reference synchronization did not reach checked branch snapshot")
+            }
+        }
+        for (branch, before) in &before_heads {
+            let Some(after) = after_heads.get(branch) else {
+                continue;
+            };
+            if before != after
+                && run(self
+                    .git(None)
+                    .args(["merge-base", "--is-ancestor", before, after]))
+                .await
+                .is_err()
+            {
+                tracing::warn!("ALERT upstream rewind detected for reference repository");
+            }
+        }
+        let after = parse_oid(default_head).context("invalid synchronized head")?;
+        let report = SyncReport {
+            before: before_heads
+                .get(self.default_branch())
+                .and_then(|oid| parse_oid(oid)),
+            after,
+            bytes: self
+                .object_bytes()
+                .await
+                .unwrap_or(bytes_before)
+                .saturating_sub(bytes_before),
+            duration: start.elapsed(),
+            changed: before_heads != snapshot.heads,
+        };
+        *self.head.lock().await = Some(default_head.to_string());
+        *self.branches.lock().await = Some(snapshot.clone());
+        report.log(cause);
+        Ok(report)
+    }
+
     async fn fetch_if_needed_with_guard(
         &self,
         _fetch: tokio::sync::MutexGuard<'_, ()>,
@@ -838,6 +1020,8 @@ impl ReferenceRepository {
                 changed: false,
             };
             *self.head.lock().await = Some(remote_head.to_string());
+            let heads = self.read_heads().await.unwrap_or_default();
+            *self.branches.lock().await = Some(BranchSnapshot { heads });
             report.log(cause);
             return Ok(report);
         }
@@ -850,27 +1034,12 @@ impl ReferenceRepository {
             "--no-tags",
             "--quiet",
             remote_url,
-            &format!(
-                "+refs/heads/{}:refs/heads/{}",
-                self.tenant.branch, self.tenant.branch
-            ),
+            "+refs/heads/*:refs/heads/*",
         ]);
         run(&mut cmd)
             .await
             .map_err(|_| anyhow::anyhow!("reference synchronization failed"))?;
         let bytes_after = self.object_bytes().await.unwrap_or(bytes_before);
-        // Delete every local branch except the served branch. This makes upstream authoritative
-        // after rewinds and protects against refs left by an interrupted write.
-        let refs = run(self
-            .git(None)
-            .args(["for-each-ref", "--format=%(refname)", "refs/heads"]))
-        .await
-        .unwrap_or_default();
-        for r in String::from_utf8_lossy(&refs).lines() {
-            if r != format!("refs/heads/{}", self.tenant.branch) {
-                let _ = run(self.git(None).args(["update-ref", "-d", r])).await;
-            }
-        }
         let after_s = self.read_head().await?;
         let after = parse_oid(&after_s).context("invalid synchronized head")?;
         if let Some(before_oid) = before {
@@ -897,6 +1066,8 @@ impl ReferenceRepository {
             changed,
         };
         *self.head.lock().await = Some(after_s);
+        let heads = self.read_heads().await.unwrap_or_default();
+        *self.branches.lock().await = Some(BranchSnapshot { heads });
         report.log(cause);
         Ok(report)
     }
@@ -948,10 +1119,25 @@ impl ReferenceRepository {
     }
 
     async fn remote_head(&self, remote_url: &str, auth: Option<&Secret>) -> Result<String> {
+        let snapshot = self.remote_snapshot(remote_url, auth).await?;
+        Ok(snapshot
+            .default_head(self.default_branch())
+            .context("upstream default branch is missing")?
+            .to_string())
+    }
+
+    async fn remote_snapshot(
+        &self,
+        remote_url: &str,
+        auth: Option<&Secret>,
+    ) -> Result<BranchSnapshot> {
         if remote_url.starts_with("http://") || remote_url.starts_with("https://") {
             match self.http_ls_refs(remote_url, auth).await {
-                Ok(head) => return Ok(head),
+                Ok(snapshot) => return Ok(snapshot),
                 Err(error) if error.downcast_ref::<UpstreamDenied>().is_some() => {
+                    return Err(error)
+                }
+                Err(error) if error.downcast_ref::<SnapshotValidationError>().is_some() => {
                     return Err(error)
                 }
                 Err(error) if error.to_string().contains("timed out") => return Err(error),
@@ -959,8 +1145,11 @@ impl ReferenceRepository {
                     // GitHub and older Git servers may reject a v2 POST. Retry the standard
                     // upload-pack advertisement over GET before falling back to Git's transport.
                     match self.http_info_refs(remote_url, auth).await {
-                        Ok(head) => return Ok(head),
+                        Ok(snapshot) => return Ok(snapshot),
                         Err(error) if error.downcast_ref::<UpstreamDenied>().is_some() => {
+                            return Err(error)
+                        }
+                        Err(error) if error.downcast_ref::<SnapshotValidationError>().is_some() => {
                             return Err(error)
                         }
                         Err(error) if error.to_string().contains("timed out") => return Err(error),
@@ -971,31 +1160,18 @@ impl ReferenceRepository {
         }
         let mut cmd = self.git(auth);
         cmd.env("GIT_PROTOCOL", "version=2");
-        let out = run(cmd.args([
-            "ls-remote",
-            "--refs",
-            remote_url,
-            &format!("refs/heads/{}", self.tenant.branch),
-        ]))
-        .await
-        .context("checking upstream head")?;
-        let line = String::from_utf8(out)?;
-        let (oid, reference) = line
-            .lines()
-            .next()
-            .and_then(|line| line.split_once('\t'))
-            .context("upstream branch is missing")?;
-        if reference != format!("refs/heads/{}", self.tenant.branch) {
-            bail!("upstream returned an unexpected branch")
-        }
-        if parse_oid(oid).is_none() {
-            bail!("upstream returned an invalid head")
-        }
-        Ok(oid.to_string())
+        let out = run(cmd.args(["ls-remote", "--refs", remote_url, "refs/heads/*"]))
+            .await
+            .context("checking upstream head")?;
+        parse_ls_remote_branch_snapshot(&out, self.default_branch(), self.config.max_branches)
     }
 
-    async fn http_ls_refs(&self, remote_url: &str, auth: Option<&Secret>) -> Result<String> {
-        let body = ls_refs_request_body(&self.tenant.branch);
+    async fn http_ls_refs(
+        &self,
+        remote_url: &str,
+        auth: Option<&Secret>,
+    ) -> Result<BranchSnapshot> {
+        let body = ls_refs_request_body(self.default_branch());
         let endpoint = format!("{}/git-upload-pack", remote_url.trim_end_matches('/'));
         let mut request = self
             .http
@@ -1013,10 +1189,8 @@ impl ReferenceRepository {
                 .await
                 .context("upstream ls-refs unavailable")?;
             let status = response.status();
-            let body = response
-                .bytes()
-                .await
-                .context("upstream ls-refs response unavailable")?;
+            let body =
+                response_body_limited(response, self.config.max_branch_response_bytes).await?;
             Ok::<_, anyhow::Error>((status, body))
         })
         .await
@@ -1027,10 +1201,20 @@ impl ReferenceRepository {
         if !status.is_success() {
             bail!("upstream ls-refs returned an unsuccessful status")
         }
-        parse_advertised_head(&body, &self.tenant.branch)
+        parse_pktline_branch_snapshot(
+            &body,
+            self.default_branch(),
+            self.config.max_branches,
+            self.config.max_branch_response_bytes,
+        )
+        .map_err(|error| anyhow::Error::new(SnapshotValidationError(error.to_string())))
     }
 
-    async fn http_info_refs(&self, remote_url: &str, auth: Option<&Secret>) -> Result<String> {
+    async fn http_info_refs(
+        &self,
+        remote_url: &str,
+        auth: Option<&Secret>,
+    ) -> Result<BranchSnapshot> {
         let mut request = self
             .http
             .get(format!("{remote_url}/info/refs?service=git-upload-pack"))
@@ -1044,10 +1228,8 @@ impl ReferenceRepository {
                 .await
                 .context("upstream advertisement unavailable")?;
             let status = response.status();
-            let body = response
-                .bytes()
-                .await
-                .context("upstream advertisement response unavailable")?;
+            let body =
+                response_body_limited(response, self.config.max_branch_response_bytes).await?;
             Ok::<_, anyhow::Error>((status, body))
         })
         .await
@@ -1058,19 +1240,72 @@ impl ReferenceRepository {
         if !status.is_success() {
             bail!("upstream advertisement returned an unsuccessful status")
         }
-        parse_advertised_head(&body, &self.tenant.branch)
+        parse_pktline_branch_snapshot(
+            &body,
+            self.default_branch(),
+            self.config.max_branches,
+            self.config.max_branch_response_bytes,
+        )
+        .map_err(|error| anyhow::Error::new(SnapshotValidationError(error.to_string())))
     }
 
     pub async fn read_head(&self) -> Result<String> {
-        let out = run(self
-            .git(None)
-            .args(["rev-parse", &format!("refs/heads/{}", self.tenant.branch)]))
+        let out = run(self.git(None).args([
+            "rev-parse",
+            &format!("refs/heads/{}", self.tenant.default_branch()),
+        ]))
         .await?;
         let value = String::from_utf8(out)?.trim().to_string();
         if parse_oid(&value).is_none() {
             bail!("reference head is invalid")
         }
         Ok(value)
+    }
+
+    /// Read all local branch refs with a hard bound against an unexpectedly large repository.
+    pub async fn read_heads(&self) -> Result<BTreeMap<String, String>> {
+        let out = run(self.git(None).args([
+            "for-each-ref",
+            "--format=%(refname:strip=2) %(objectname)",
+            "refs/heads",
+        ]))
+        .await?;
+        let mut heads = BTreeMap::new();
+        for line in String::from_utf8(out)?.lines() {
+            let (branch, oid) = line.split_once(' ').context("invalid local branch ref")?;
+            if !valid_branch(branch) {
+                continue;
+            }
+            validate_oid(oid)?;
+            if heads.len() >= self.config.max_branches {
+                tracing::error!("ALERT branches ceiling");
+                bail!("ALERT branches ceiling")
+            }
+            heads.insert(branch.to_string(), oid.to_ascii_lowercase());
+        }
+        Ok(heads)
+    }
+
+    pub async fn branch_head(&self, branch: &str) -> Result<String> {
+        if !valid_branch(branch) {
+            bail!("invalid branch")
+        }
+        let out = run(self
+            .git(None)
+            .args(["rev-parse", &format!("refs/heads/{branch}")]))
+        .await?;
+        let oid = String::from_utf8(out)?.trim().to_ascii_lowercase();
+        validate_oid(&oid)?;
+        Ok(oid)
+    }
+
+    pub async fn contains_commit(&self, oid: &str) -> Result<bool> {
+        validate_oid(oid)?;
+        Ok(run(self
+            .git(None)
+            .args(["cat-file", "-e", &format!("{oid}^{{commit}}")]))
+        .await
+        .is_ok())
     }
 
     pub async fn cached_head(&self) -> Option<String> {
@@ -1378,21 +1613,33 @@ fn pkt_line(value: &[u8]) -> Vec<u8> {
     line
 }
 
-fn ls_refs_request_body(branch: &str) -> Vec<u8> {
+pub fn ls_refs_request_body(_default_branch: &str) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend(pkt_line(b"command=ls-refs\n"));
     body.extend_from_slice(b"0001");
     body.extend(pkt_line(b"peel\n"));
     body.extend(pkt_line(b"symrefs\n"));
-    body.extend(pkt_line(
-        format!("ref-prefix refs/heads/{branch}\n").as_bytes(),
-    ));
+    body.extend(pkt_line(b"ref-prefix refs/heads/\n"));
     body.extend_from_slice(b"0000");
     body
 }
 
-fn parse_advertised_head(body: &[u8], branch: &str) -> Result<String> {
-    let wanted = format!("refs/heads/{branch}");
+/// Parse the pkt-line form used by HTTP v2 `ls-refs` and v0 `info/refs`.
+/// HEAD and symref metadata are accepted for diagnostics, while only validated heads become
+/// visible. The response is rejected before the returned map is constructed on any error.
+pub fn parse_pktline_branch_snapshot(
+    body: &[u8],
+    default_branch: &str,
+    max_branches: usize,
+    max_response_bytes: usize,
+) -> Result<BranchSnapshot> {
+    if body.len() > max_response_bytes {
+        bail!("upstream branch response too large")
+    }
+    if !valid_branch(default_branch) {
+        bail!("invalid default branch")
+    }
+    let mut heads = BTreeMap::new();
     let mut offset = 0;
     while offset + 4 <= body.len() {
         let length = usize::from_str_radix(
@@ -1409,7 +1656,8 @@ fn parse_advertised_head(body: &[u8], branch: &str) -> Result<String> {
         }
         let payload = &body[offset..offset + length - 4];
         offset += length - 4;
-        let payload_text = String::from_utf8_lossy(payload);
+        let payload_text =
+            std::str::from_utf8(payload).context("invalid branch response encoding")?;
         let line = payload_text.split('\0').next().unwrap_or("").trim();
         if line.starts_with("# service=") {
             continue;
@@ -1419,11 +1667,89 @@ fn parse_advertised_head(body: &[u8], branch: &str) -> Result<String> {
         let Some(reference) = fields.next() else {
             continue;
         };
-        if reference == wanted && parse_oid(oid).is_some() {
-            return Ok(oid.to_string());
+        let Some(branch) = reference.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if branch.is_empty() || !valid_branch(branch) {
+            bail!("invalid branch name in upstream response")
+        }
+        let Some(_) = parse_oid(oid) else {
+            bail!("upstream returned an invalid branch head")
+        };
+        let oid = oid.to_ascii_lowercase();
+        if let Some(previous) = heads.get(branch) {
+            if previous != &oid {
+                bail!("upstream returned conflicting duplicate branch")
+            }
+        } else {
+            if heads.len() >= max_branches {
+                tracing::error!("ALERT branches ceiling");
+                bail!("ALERT branches ceiling")
+            }
+            heads.insert(branch.to_string(), oid);
         }
     }
-    bail!("upstream branch is missing")
+    if offset != body.len() {
+        bail!("invalid pkt-line framing")
+    }
+    if !heads.contains_key(default_branch) {
+        bail!("upstream default branch is missing")
+    }
+    Ok(BranchSnapshot { heads })
+}
+
+/// Parse the tab-separated output of `git ls-remote --refs`.
+pub fn parse_ls_remote_branch_snapshot(
+    body: &[u8],
+    default_branch: &str,
+    max_branches: usize,
+) -> Result<BranchSnapshot> {
+    let mut heads = BTreeMap::new();
+    for line in std::str::from_utf8(body)?
+        .lines()
+        .filter(|line| !line.is_empty())
+    {
+        let (oid, reference) = line.split_once('\t').context("invalid ls-remote line")?;
+        let Some(branch) = reference.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if !valid_branch(branch) {
+            bail!("invalid branch name in upstream response")
+        }
+        validate_oid(oid)?;
+        let oid = oid.to_ascii_lowercase();
+        if let Some(previous) = heads.insert(branch.to_string(), oid.clone()) {
+            if previous != oid {
+                bail!("upstream returned conflicting duplicate branch")
+            }
+        }
+        if heads.len() > max_branches {
+            tracing::error!("ALERT branches ceiling");
+            bail!("ALERT branches ceiling")
+        }
+    }
+    if !heads.contains_key(default_branch) {
+        bail!("upstream default branch is missing")
+    }
+    Ok(BranchSnapshot { heads })
+}
+
+#[cfg(test)]
+fn parse_branch_snapshot(body: &[u8], default_branch: &str) -> Result<BranchSnapshot> {
+    parse_pktline_branch_snapshot(
+        body,
+        default_branch,
+        DEFAULT_MAX_BRANCHES,
+        BRANCH_RESPONSE_MAX_BYTES,
+    )
+}
+
+#[cfg(test)]
+fn parse_advertised_head(body: &[u8], branch: &str) -> Result<String> {
+    Ok(parse_branch_snapshot(body, branch)?
+        .default_head(branch)
+        .context("upstream default branch is missing")?
+        .to_string())
 }
 
 fn validate_oid(value: &str) -> Result<()> {
@@ -1460,6 +1786,31 @@ async fn run(cmd: &mut Command) -> Result<Vec<u8>> {
     gitcmd::run(cmd, gitcmd::Input::None).await
 }
 
+async fn response_body_limited(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        tracing::error!("ALERT branches ceiling: upstream branch response too large");
+        return Err(anyhow::Error::new(SnapshotValidationError(
+            "upstream branch response too large".into(),
+        )));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("upstream response unavailable")?;
+        body.extend_from_slice(&chunk);
+        if body.len() > limit {
+            tracing::error!("ALERT branches ceiling: upstream branch response too large");
+            return Err(anyhow::Error::new(SnapshotValidationError(
+                "upstream branch response too large".into(),
+            )));
+        }
+    }
+    Ok(body)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadCheckError {
     Denied(u16),
@@ -1477,20 +1828,29 @@ impl std::fmt::Display for HeadCheckError {
 
 impl std::error::Error for HeadCheckError {}
 
-#[derive(Default)]
-struct CheckState {
+struct CheckState<T> {
     running: bool,
     generation: u64,
-    last: Option<(u64, Result<String, HeadCheckError>)>,
+    last: Option<(u64, Result<T, HeadCheckError>)>,
 }
 
-struct GenerationGuard<'a> {
-    checker: &'a SharedHeadChecker,
+impl<T> Default for CheckState<T> {
+    fn default() -> Self {
+        Self {
+            running: false,
+            generation: 0,
+            last: None,
+        }
+    }
+}
+
+struct GenerationGuard<'a, T: Clone> {
+    checker: &'a SharedChecker<T>,
     generation: u64,
     completed: bool,
 }
 
-impl Drop for GenerationGuard<'_> {
+impl<T: Clone> Drop for GenerationGuard<'_, T> {
     fn drop(&mut self) {
         if self.completed {
             return;
@@ -1504,14 +1864,16 @@ impl Drop for GenerationGuard<'_> {
     }
 }
 
-/// Shared head checks. Calls arriving during generation `g` wait for `g`, then share exactly one
-/// successor check when `g` succeeds. A failed generation is propagated to every waiter without a
-/// retry stampede.
-pub struct SharedHeadChecker {
-    state: std::sync::Mutex<CheckState>,
+/// Shared generation checker used for heads and complete branch snapshots.
+pub struct SharedChecker<T: Clone> {
+    state: std::sync::Mutex<CheckState<T>>,
     done: Notify,
 }
-impl Default for SharedHeadChecker {
+
+pub type SharedHeadChecker = SharedChecker<String>;
+pub type SharedSnapshotChecker = SharedChecker<BranchSnapshot>;
+
+impl<T: Clone> Default for SharedChecker<T> {
     fn default() -> Self {
         Self {
             state: std::sync::Mutex::new(CheckState::default()),
@@ -1519,11 +1881,12 @@ impl Default for SharedHeadChecker {
         }
     }
 }
-impl SharedHeadChecker {
-    pub async fn check<F, Fut>(&self, timeout: Duration, operation: F) -> Result<String>
+
+impl<T: Clone + Send + 'static> SharedChecker<T> {
+    pub async fn check<F, Fut>(&self, timeout: Duration, operation: F) -> Result<T>
     where
         F: Fn() -> Fut + Clone,
-        Fut: std::future::Future<Output = Result<String>>,
+        Fut: std::future::Future<Output = Result<T>> + Send,
     {
         let (arrival_generation, leader_guard) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1554,19 +1917,23 @@ impl SharedHeadChecker {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.running {
                     None
-                } else {
-                    if let Some((generation, result)) = &state.last {
-                        if *generation > arrival_generation {
-                            return result.clone().map_err(anyhow::Error::new);
-                        }
-                        if *generation == arrival_generation {
-                            if let Err(error) = result {
-                                return Err(anyhow::Error::new(error.clone()));
-                            }
+                } else if let Some((generation, result)) = &state.last {
+                    if *generation > arrival_generation {
+                        return result.clone().map_err(anyhow::Error::new);
+                    }
+                    if *generation == arrival_generation {
+                        if let Err(error) = result {
+                            return Err(anyhow::Error::new(error.clone()));
                         }
                     }
-                    // Start a new generation either as the sole successor after an `Ok` check, or
-                    // to recover if the leader of `arrival_generation` was cancelled mid-flight.
+                    state.running = true;
+                    state.generation += 1;
+                    Some(GenerationGuard {
+                        checker: self,
+                        generation: state.generation,
+                        completed: false,
+                    })
+                } else {
                     state.running = true;
                     state.generation += 1;
                     Some(GenerationGuard {
@@ -1585,17 +1952,17 @@ impl SharedHeadChecker {
 
     async fn run_generation<F, Fut>(
         &self,
-        mut guard: GenerationGuard<'_>,
+        mut guard: GenerationGuard<'_, T>,
         timeout: Duration,
         operation: F,
-    ) -> Result<String>
+    ) -> Result<T>
     where
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<String>>,
+        Fut: std::future::Future<Output = Result<T>> + Send,
     {
         let result = tokio::time::timeout(timeout, operation())
             .await
-            .map_err(|_| anyhow::anyhow!("upstream head check timed out"))
+            .map_err(|_| anyhow::anyhow!("upstream check timed out"))
             .and_then(|result| result);
         let public = result
             .as_ref()
@@ -1995,6 +2362,52 @@ mod tests {
         .concat();
         assert_eq!(parse_advertised_head(&v2, "main").unwrap(), oid);
     }
+
+    #[test]
+    fn branch_snapshot_keeps_heads_and_excludes_other_namespaces() {
+        let a = "0123456789012345678901234567890123456789";
+        let b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let body = [
+            pkt_line(format!("{a} refs/heads/main\0symref=HEAD:refs/heads/main\n").as_bytes()),
+            pkt_line(format!("{b} refs/heads/feature\n").as_bytes()),
+            pkt_line(format!("{a} refs/tags/v1\n").as_bytes()),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        let snapshot = parse_branch_snapshot(&body, "main").unwrap();
+        assert_eq!(snapshot.heads.len(), 2);
+        assert_eq!(snapshot.heads["feature"], b);
+        assert_eq!(snapshot.heads["main"], a);
+    }
+
+    #[test]
+    fn branch_snapshot_rejects_conflicts_invalid_and_missing_default() {
+        let a = "0123456789012345678901234567890123456789";
+        let b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let duplicate = [
+            pkt_line(format!("{a} refs/heads/main\n").as_bytes()),
+            pkt_line(format!("{b} refs/heads/main\n").as_bytes()),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        assert!(parse_branch_snapshot(&duplicate, "main").is_err());
+        let malformed = [pkt_line(b"not-an-oid refs/heads/main\n"), b"0000".to_vec()].concat();
+        assert!(parse_branch_snapshot(&malformed, "main").is_err());
+        let missing = [
+            pkt_line(format!("{a} refs/heads/feature\n").as_bytes()),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        assert!(parse_branch_snapshot(&missing, "main").is_err());
+        let plain = format!("{a}\trefs/heads/main\n{b}\trefs/heads/feature\n");
+        assert_eq!(
+            parse_ls_remote_branch_snapshot(plain.as_bytes(), "main", DEFAULT_MAX_BRANCHES)
+                .unwrap()
+                .heads
+                .len(),
+            2
+        );
+    }
     #[tokio::test]
     async fn shared_check_starts_one_successor_for_waiters() {
         let checker = Arc::new(SharedHeadChecker::default());
@@ -2062,6 +2475,61 @@ mod tests {
             assert!(task.await.unwrap().is_err());
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn snapshot_checker_recovers_after_leader_cancellation() {
+        let checker = Arc::new(SharedSnapshotChecker::default());
+        let leader = checker.clone();
+        let task = tokio::spawn(async move {
+            leader
+                .check(Duration::from_secs(1), || async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(BranchSnapshot::default())
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        task.abort();
+        let snapshot = tokio::time::timeout(
+            Duration::from_secs(1),
+            checker.check(Duration::from_secs(1), || async {
+                Ok(BranchSnapshot::default())
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(snapshot.heads.is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_checker_preserves_upstream_denial_for_waiters() {
+        let checker = Arc::new(SharedSnapshotChecker::default());
+        let leader = checker.clone();
+        let waiter = checker.clone();
+        let first = tokio::spawn(async move {
+            leader
+                .check(Duration::from_secs(1), || async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(anyhow::Error::new(UpstreamDenied(403)))
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let second = tokio::spawn(async move {
+            waiter
+                .check(Duration::from_secs(1), || async {
+                    Ok(BranchSnapshot::default())
+                })
+                .await
+        });
+        assert!(first.await.unwrap().is_err());
+        let error = second.await.unwrap().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<HeadCheckError>(),
+            Some(HeadCheckError::Denied(403))
+        ));
     }
 
     fn command(repo: &Path, args: &[&str]) -> String {
@@ -2426,8 +2894,8 @@ mod tests {
             reference.all_paths_at(head).await.unwrap();
         }
         let cache = reference.paths.lock().await;
-        assert_eq!(cache.len(), PATH_CACHE_ENTRIES);
-        assert!(cache.get(&heads[0]).is_none());
+        assert_eq!(cache.len(), heads.len());
+        assert!(cache.get(&heads[0]).is_some());
         assert!(cache.get(&heads[1]).is_some());
         assert!(cache.get(&heads[2]).is_some());
         drop(cache);
@@ -2715,6 +3183,152 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(synced.after_hex(), v2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn fetch_snapshot_syncs_prunes_tolerates_fast_forward_and_enforces_ceiling() {
+        let root = test_repository_root("snapshot-sync");
+        let source = root.join("source");
+        let upstream_root = root.join("upstream-ref");
+        let local_root_1 = root.join("gateway-ref-1");
+        let local_root_2 = root.join("gateway-ref-2");
+        std::fs::create_dir_all(&source).unwrap();
+        command(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        command(&source, &["config", "user.email", "test@example.invalid"]);
+        command(&source, &["config", "user.name", "test"]);
+        std::fs::write(source.join("file.txt"), "v1\n").unwrap();
+        command(&source, &["add", "-A"]);
+        command(&source, &["commit", "-qm", "v1"]);
+        let v1 = command(&source, &["rev-parse", "HEAD"]);
+
+        command(&source, &["checkout", "-qb", "feat"]);
+        std::fs::write(source.join("feat.txt"), "f1\n").unwrap();
+        command(&source, &["add", "-A"]);
+        command(&source, &["commit", "-qm", "f1"]);
+        let f1 = command(&source, &["rev-parse", "HEAD"]);
+        std::fs::write(source.join("feat.txt"), "f2\n").unwrap();
+        command(&source, &["commit", "-qam", "f2"]);
+        let f2 = command(&source, &["rev-parse", "HEAD"]);
+
+        let upstream_repo = upstream_root.join("upstream/org/repo.git");
+        std::fs::create_dir_all(upstream_repo.parent().unwrap()).unwrap();
+        let output = std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                upstream_repo.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        command(&upstream_repo, &["update-ref", "refs/heads/main", &v1]);
+        command(&upstream_repo, &["update-ref", "refs/heads/feat", &f1]);
+
+        let upstream = Arc::new(
+            ReferenceRepository::new(
+                upstream_root,
+                TenantContext {
+                    id: "upstream".into(),
+                    repo: "org/repo".into(),
+                    branch: "main".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let service = ReferenceGitService::bind(0).await.unwrap();
+        let auth = service.register(upstream);
+        let remote_url = format!("{}/org/repo.git", service.base_url());
+
+        let gateway = ReferenceRepository::new(
+            local_root_1,
+            TenantContext {
+                id: "gateway".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+        let snap1 = gateway
+            .check_branches(&remote_url, Some(&auth))
+            .await
+            .unwrap();
+        assert_eq!(
+            snap1.heads,
+            BTreeMap::from([("main".into(), v1.clone()), ("feat".into(), f1.clone())])
+        );
+        gateway
+            .fetch_snapshot_if_needed(&remote_url, Some(&auth), &snap1, "action")
+            .await
+            .unwrap();
+        assert_eq!(gateway.read_heads().await.unwrap(), snap1.heads);
+        assert_eq!(gateway.branch_head("feat").await.unwrap(), f1);
+        assert!(gateway.contains_commit(&f1).await.unwrap());
+
+        // Upstream fast-forwards `feat` to `f2` before a stale snapshot `{main: v1, feat: f1}` syncs.
+        command(&upstream_repo, &["update-ref", "refs/heads/feat", &f2]);
+        let gateway2 = ReferenceRepository::new(
+            local_root_2,
+            TenantContext {
+                id: "gateway".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+        gateway2
+            .fetch_snapshot_if_needed(&remote_url, Some(&auth), &snap1, "action")
+            .await
+            .unwrap();
+        assert!(gateway2.contains_commit(&f1).await.unwrap());
+        assert_eq!(gateway2.branch_head("feat").await.unwrap(), f2);
+
+        // Upstream deletes `feat`: mirror prunes `refs/heads/feat`.
+        command(&upstream_repo, &["update-ref", "-d", "refs/heads/feat"]);
+        let snap_after_delete = gateway
+            .check_branches(&remote_url, Some(&auth))
+            .await
+            .unwrap();
+        assert_eq!(
+            snap_after_delete.heads,
+            BTreeMap::from([("main".into(), v1.clone())])
+        );
+        gateway
+            .fetch_snapshot_if_needed(&remote_url, Some(&auth), &snap_after_delete, "action")
+            .await
+            .unwrap();
+        assert_eq!(gateway.read_heads().await.unwrap(), snap_after_delete.heads);
+        assert!(gateway.branch_head("feat").await.is_err());
+
+        // `max_branches` ceiling rejects snapshots exceeding the bound.
+        let pkt = |line: &str| format!("{:04x}{line}", line.len() + 4);
+        let pkt_body = format!(
+            "{}{}0000",
+            pkt(&format!("{v1} refs/heads/main\n")),
+            pkt(&format!("{f1} refs/heads/feat\n"))
+        );
+        let pkt_err = parse_pktline_branch_snapshot(
+            pkt_body.as_bytes(),
+            "main",
+            1,
+            BRANCH_RESPONSE_MAX_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            pkt_err.to_string().contains("ALERT branches ceiling"),
+            "{pkt_err:#}"
+        );
+        let ls_body = format!("{v1}\trefs/heads/main\n{f1}\trefs/heads/feat\n");
+        let ls_err = parse_ls_remote_branch_snapshot(ls_body.as_bytes(), "main", 1).unwrap_err();
+        assert!(
+            ls_err.to_string().contains("ALERT branches ceiling"),
+            "{ls_err:#}"
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 }
