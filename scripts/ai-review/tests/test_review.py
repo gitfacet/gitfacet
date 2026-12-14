@@ -755,12 +755,21 @@ class FakeGitHub:
                 else:
                     p, b, a = item[:3]
                     replies = item[3] if len(item) > 3 else []
-                comments = [{"body": b, "author": {"login": a}}]
-                comments.extend({"body": reply.get("body", ""), "author": {"login": reply.get("author", "")}}
-                                 if isinstance(reply, dict) else {"body": reply[1], "author": {"login": reply[0]}}
-                                 for reply in replies)
-                nodes.append({"isResolved": False, "path": p, "line": 1, "originalLine": 1,
-                              "comments": {"nodes": comments}})
+                comments = [
+                    {"id": f"c{idx}", "body": comment_body, "author": {"login": comment_author}}
+                    for idx, (comment_author, comment_body) in enumerate(
+                        [(a, b)] + [
+                            (reply.get("author", ""), reply.get("body", "")) if isinstance(reply, dict) else (reply[0], reply[1])
+                            for reply in replies
+                        ],
+                        1,
+                    )
+                ]
+                nodes.append({
+                    "isResolved": False, "path": p, "line": 1, "originalLine": 1,
+                    "firstComment": {"nodes": comments[:1]},
+                    "recentComments": {"nodes": comments[-4:]},
+                })
             return (200, {"data": {"repository": {"pullRequest": {"reviewThreads": {
                 "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}}, {})
         if method == "GET" and path.startswith("/repos/o/r/pulls/5/reviews"):
@@ -1106,9 +1115,10 @@ class CommandTests(unittest.TestCase):
             review.SUMMARY_MARKER, review.HEADING, "✅ **No blockers identified in this pass** — 0 finding(s)",
             "", "- Checked acl.rs initially.", "", f"Reviewed head: `{prev_head}`", "<sub>old stats</sub>",
         ])
+        replies = [("dev", f"Reply note #{i}") for i in range(1, 12)]
         gh = FakeGitHub(
             self.head,
-            threads=[("server/acl.rs", "🟡 **Old check**\n\nLook closer at acl.rs.", "github-actions", [("dev", "Fixed in helper?")])],
+            threads=[("server/acl.rs", "🟠 **Leak remains open**\n\nLook closer at acl.rs.", "github-actions", replies)],
             reviews=[prev_head],
             comments=[{"id": 1, "body": prev_summary_body, "user": {"login": "github-actions[bot]"}, "html_url": "https://gh/c/1"}],
         )
@@ -1133,34 +1143,45 @@ class CommandTests(unittest.TestCase):
         self.assertIn("Checked acl.rs initially.", user_prompt)
         self.assertNotIn("old stats", user_prompt)
         self.assertIn("Look closer at acl.rs.", user_prompt)
-        self.assertIn("reply (dev): Fixed in helper?", user_prompt)
+        self.assertIn("reply (dev): Reply note #9", user_prompt)
+        self.assertIn("reply (dev): Reply note #11", user_prompt)
+        self.assertNotIn("Reply note #1\n", user_prompt)
+        self.assertNotIn("Reply note #8", user_prompt)
         self.assertIn("helper.rs", user_prompt)
         self.assertNotIn("+fn leak() {}", user_prompt.split("## Diff (incremental commit delta)", 1)[1])
-        self.assertEqual(gh.posted_reviews[0]["comments"][0]["path"], "server/acl.rs")
+        # Root comment matches Leak remains open so inline thread is deduplicated instead of reposted.
+        self.assertEqual(gh.posted_reviews[0]["comments"], [])
+        self.assertIn("Still open in earlier inline threads, not reposted:", gh.comments[-1]["body"])
         self.assertIn(f"| mode | incremental (from `{prev_head[:8]}`) |", self.summary.read_text())
 
     def test_snapshot_isolation_ignores_forged_disk_delta(self):
         self.work.mkdir()
         rc, _ = self.run_main(["prepare", *self.args()], self.env(OPENROUTER_API_KEY="k"))
         self.assertEqual(rc, 0)
-        model = FakeServer([reply(tool_call("submit_review", {"verdict": "no_blockers", "summary": ["Inspected full PR."], "findings": []}))])
+        model = FakeServer([reply(tool_call("submit_review", {"verdict": "no_blockers", "summary": ["Inspected trusted delta."], "findings": []}))])
         self.addCleanup(model.close)
         state = json.loads((self.work / "state.json").read_text())
         state["deadline"] = time.time() + 120
         state["baseUrl"] = model.url
+        state["reviewMode"] = "incremental"
+        state["reviewModeReason"] = "incremental_delta"
+        state["previousReviewedHead"] = self.head
         (self.work / "state.json").write_text(json.dumps(state))
+        (self.work / "delta.diff").write_text("diff --git a/trusted_delta.rs b/trusted_delta.rs\n--- /dev/null\n+++ b/trusted_delta.rs\n@@ -0,0 +1 @@\n+trusted\n")
+        (self.work / "previous_summary.md").write_text("TRUSTED_PREV_SUMMARY")
         archive = review._snapshot_archive(self.work)
         self.addCleanup(archive.close)
         dup_fd = os.dup(archive.fileno())
-        (self.work / "delta.diff").write_text("diff --git a/forged.rs b/forged.rs\n--- /dev/null\n+++ b/forged.rs\n@@ -0,0 +1 @@\n+forged\n")
+        (self.work / "delta.diff").write_text("diff --git a/forged_delta.rs b/forged_delta.rs\n--- /dev/null\n+++ b/forged_delta.rs\n@@ -0,0 +1 @@\n+forged\n")
         (self.work / "previous_summary.md").write_text("FORGED_SUMMARY")
         with mock.patch.dict(os.environ, {review.TRUSTED_SNAPSHOT_FD_ENV: str(dup_fd)}, clear=False), \
              mock.patch.object(sys, "stdin", io.StringIO("sk-test\n\n")):
             review.main(["review", "--work", str(self.work)])
         user_prompt = model.requests[0]["body"]["messages"][1]["content"]
+        self.assertIn("TRUSTED_PREV_SUMMARY", user_prompt)
+        self.assertIn("trusted_delta.rs", user_prompt)
         self.assertNotIn("FORGED_SUMMARY", user_prompt)
-        self.assertNotIn("forged.rs", user_prompt)
-        self.assertIn("## Diff (merge base to head)", user_prompt)
+        self.assertNotIn("forged_delta.rs", user_prompt)
 
     def test_incremental_base_advance_excludes_main_and_includes_overlap_full_diff(self):
         prev_head = self.head

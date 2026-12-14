@@ -1769,7 +1769,11 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
     pullRequest(number: $number) {
       reviewThreads(first: 100, after: $cursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { isResolved path line originalLine comments(first: 10) { nodes { body author { login } } } }
+        nodes {
+          isResolved path line originalLine
+          firstComment: comments(first: 1) { nodes { id body author { login } } }
+          recentComments: comments(last: 4) { nodes { id body author { login } } }
+        }
       }
     }
   }
@@ -1785,10 +1789,22 @@ def unresolved_threads(gh: GitHub, repo: str, number: int) -> list[dict[str, Any
         data = gh.graphql(THREADS_QUERY, {"owner": owner, "name": name, "number": number, "cursor": cursor})
         page = data["repository"]["pullRequest"]["reviewThreads"]
         for node in page["nodes"]:
-            comments = (node.get("comments") or {}).get("nodes") or []
-            if node.get("isResolved") or not comments:
+            first_nodes = (node.get("firstComment") or {}).get("nodes") or (node.get("comments") or {}).get("nodes") or []
+            if node.get("isResolved") or not first_nodes:
                 continue
-            first = comments[0]
+            first = first_nodes[0]
+            first_id = first.get("id")
+            recent_nodes = (node.get("recentComments") or {}).get("nodes")
+            if recent_nodes is not None:
+                if first_id is not None:
+                    tail_comments = [c for c in recent_nodes if c.get("id") != first_id][-3:]
+                else:
+                    tail_comments = [
+                        c for idx, c in enumerate(recent_nodes)
+                        if not (idx == 0 and c == first and len(recent_nodes) == 1)
+                    ][-3:]
+            else:
+                tail_comments = first_nodes[1:][-3:]
             threads.append({
                 "path": node.get("path") or "",
                 "line": node.get("line") or node.get("originalLine"),
@@ -1796,7 +1812,7 @@ def unresolved_threads(gh: GitHub, repo: str, number: int) -> list[dict[str, Any
                 "body": first.get("body") or "",
                 "replies": [
                     {"author": ((comment.get("author") or {}).get("login") or ""), "body": comment.get("body") or ""}
-                    for comment in comments[1:]
+                    for comment in tail_comments
                 ],
             })
         if not page["pageInfo"]["hasNextPage"]:

@@ -228,8 +228,8 @@ fall back to a full review. The job summary includes a `mode` row describing the
 Lockfiles and generated files are filtered from the inline diff before the 120,000-character limit
 is applied. They remain in the changed-file table and are available through `get_file_diff` and
 `read_file`, including for inline anchor validation. Scoped `AGENTS.md` and `CLAUDE.md` files are
-loaded from the merge base for every changed-file directory. Unresolved review threads include up
-to ten comments, with the latest replies rendered in the first prompt.
+loaded from the merge base for every changed-file directory. Unresolved review threads fetch the
+root comment and the newest replies, rendering up to the three latest replies in the first prompt.
 
 `GITFACET_REVIEW_QUANTIZATIONS` defaults to `fp8,mxfp8,fp16,bf16,fp32,unknown`. Set it to `any` or
 `none` to omit the filter, or provide a comma-separated list. Every choice keeps strict zero-data
