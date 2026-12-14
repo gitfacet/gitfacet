@@ -36,10 +36,10 @@ pub const READY_MAX_AGE: Duration = Duration::from_secs(60);
 /// Longest wait for a refresh in flight when a recent success is known.
 pub const READY_WAIT: Duration = Duration::from_millis(400);
 /// Longest wait for a refresh in flight when no success is known.
-pub const READY_WAIT_UNKNOWN: Duration = Duration::from_secs(5);
+pub const READY_WAIT_UNKNOWN: Duration = Duration::from_secs(3);
 /// Longest duration of one refresh: past it, the refresh is cancelled and recorded as failed,
 /// so that a hung network call cannot leave it running forever.
-pub const READY_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const READY_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 /// Probes allowed to wait for the background refresh. Further probes answer from the last known
 /// state without waiting, so a public flood cannot make a healthy instance fail its host check.
 pub const READY_MAX_PROBES: usize = 16;
@@ -218,6 +218,34 @@ impl Readiness {
         *self.last.lock().unwrap() = Some(probe);
         self.running.store(false, Ordering::SeqCst);
         self.done.notify_waiters();
+    }
+
+    /// Record a request-scoped head-check failure. A fixed repository must become unready
+    /// immediately after an action observes an upstream outage or invalid rules.
+    pub fn fail(&self, reason: &'static str) {
+        let mut last = self.last.lock().unwrap();
+        if let Some(previous) = last.as_ref() {
+            *last = Some(Probe {
+                at: Instant::now(),
+                tip: previous.tip.clone(),
+                outcome: Err(reason),
+            });
+        }
+        self.done.notify_waiters();
+    }
+
+    /// Refresh the fixed-repository readiness timestamp after a successful action. Tip-less
+    /// SaaS readiness is intentionally left untouched to preserve M12's direct control-plane
+    /// probe requirement.
+    pub fn observe(&self, key: RepoKey, head: String) {
+        let mut last = self.last.lock().unwrap();
+        if last.as_ref().is_some_and(|p| p.tip.is_some()) {
+            *last = Some(Probe {
+                at: Instant::now(),
+                tip: Some((key, head)),
+                outcome: Ok(()),
+            });
+        }
     }
 
     /// Ends a refresh that could not complete (task cancelled): lets the next probe retry.

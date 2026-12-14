@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use std::{ffi::CString, fs};
 
 use acl::PeriodError;
 use axum::body::Body;
@@ -60,9 +61,35 @@ pub const ACCESS_DENIED: &str =
 
 /// CLI discovery (RFC 9728): OIDC issuer and OAuth client for `gfct auth login`.
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
+pub const CAPACITY_REACHED: &str = "git-acl: instance capacity reached for this repository";
+pub const ENVELOPE_NOTICE: &str =
+    "remote: git-acl: repository outside the declared envelope: durations not guaranteed";
 
 /// `(repo, identity, advertised commit SHA)`.
 type AnnounceKey = (RepoKey, String, String);
+
+#[derive(Clone, Debug)]
+struct RepositoryHealth {
+    capacity_ok: bool,
+    required_bytes: u64,
+    available_bytes: u64,
+    packed_bytes: u64,
+    packed_limit: u64,
+    files: u64,
+    files_limit: u64,
+    envelope_exceeded: bool,
+    alerts: u64,
+}
+
+impl RepositoryHealth {
+    fn envelope_state(&self) -> &'static str {
+        if self.envelope_exceeded {
+            "exceeded"
+        } else {
+            "ok"
+        }
+    }
+}
 
 /// Running gateway: pluggable modules plus state shared across requests.
 pub struct App<T, I, P, J> {
@@ -70,6 +97,10 @@ pub struct App<T, I, P, J> {
     /// `(repo, identity, advertised SHA under refs/heads/<branch>)` → `(commit H, timestamp)`.
     announced: Mutex<Bounded<AnnounceKey, (String, Instant)>>,
     advertisements: Mutex<Bounded<(RepoKey, String, String), pktline::Advertisement>>,
+    /// Repositories observed through an authorized request, with their request-scoped upstream
+    /// access. This bounded table is the source for the authenticated status view.
+    served: Mutex<Bounded<RepoKey, (gitacl_core::TenantContext, gitacl_core::UpstreamAccess)>>,
+    health: Mutex<Bounded<RepoKey, RepositoryHealth>>,
     /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
@@ -240,6 +271,8 @@ where
             gw,
             announced: Mutex::new(Bounded::new(ANNOUNCES_KEPT)),
             advertisements: Mutex::new(Bounded::new(ADVERTISEMENTS_KEPT)),
+            served: Mutex::new(Bounded::new(1024)),
+            health: Mutex::new(Bounded::new(1024)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             readiness: Readiness::default(),
         }
@@ -278,9 +311,10 @@ where
             // Liveness (process responds); readiness to serve is `/ready`.
             return text(StatusCode::OK, "ok");
         }
-        // Operator status is deliberately hidden until the multi-tenant authorization path is
-        // available. Keep the response byte-for-byte identical to unknown admin routes.
-        if path == "/status" || path == "/admin" {
+        if path == "/status" {
+            return self.status(req.headers().clone()).await;
+        }
+        if path == "/admin" {
             return text(StatusCode::NOT_FOUND, NOT_FOUND);
         }
         if path == "/" && matches!(req.method(), &Method::GET | &Method::HEAD) {
@@ -377,6 +411,14 @@ where
                 return text(StatusCode::SERVICE_UNAVAILABLE, TENANTS_UNAVAILABLE);
             }
         };
+        self.served.lock().unwrap().insert(
+            resolution.tenant.cache_key(),
+            (resolution.tenant.clone(), resolution.upstream.clone()),
+        );
+        let health = self.health_for(&resolution.tenant);
+        if !health.capacity_ok {
+            return text(StatusCode::SERVICE_UNAVAILABLE, CAPACITY_REACHED);
+        }
 
         // Push admission (#81): directory from memory, rate limit and push permit, before
         // josh-proxy and any read.
@@ -463,6 +505,240 @@ where
             }
             Route::NotFound => text(StatusCode::NOT_FOUND, NOT_FOUND),
         }
+    }
+
+    async fn status(&self, headers: HeaderMap) -> Response<Body> {
+        let Some((basic_user, password)) = basic_credentials(&headers) else {
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+        };
+        let identity = match self.gw.identity.identify(&basic_user, &password).await {
+            Verdict::Person(identity) => identity,
+            _ => return text(StatusCode::NOT_FOUND, NOT_FOUND),
+        };
+        let entries = {
+            let served = self.served.lock().unwrap();
+            served.entries()
+        };
+        let mut visible = Vec::new();
+        for (_key, (tenant, upstream)) in entries {
+            let lease = match self.gw.josh.lease(&tenant, JoshOp::Read).await {
+                Ok(lease) => lease,
+                Err(_) => continue,
+            };
+            let session = RepoSession {
+                tenant: tenant.clone(),
+                upstream,
+                josh: lease,
+            };
+            let head = match self.gw.policy.head(&session).await {
+                Ok(head) => head,
+                Err(_) => continue,
+            };
+            let acl = match self.gw.policy.rules_at(&session, &head).await {
+                Ok(acl) => acl,
+                Err(_) => continue,
+            };
+            let person = match Self::name_in(&acl, &identity) {
+                Ok(person) => person,
+                Err(_) => continue,
+            };
+            if !acl.is_admin(&person) {
+                continue;
+            }
+            let health = self.health_for(&tenant);
+            let queued = self
+                .limits
+                .cfg
+                .max_concurrent_pushes
+                .saturating_sub(self.limits.available_pushes());
+            visible.push(serde_json::json!({
+                "repository": tenant.repo,
+                "head": head,
+                "resource": {
+                    "state": if health.capacity_ok { "ok" } else { "capacity" },
+                    "required_bytes": health.required_bytes,
+                    "available_bytes": health.available_bytes
+                },
+                "envelope": {
+                    "state": health.envelope_state(),
+                    "packed_bytes": health.packed_bytes,
+                    "packed_limit": health.packed_limit,
+                    "files": health.files,
+                    "files_limit": health.files_limit,
+                    "identities": 0,
+                    "identities_limit": 200,
+                    "grants": 0,
+                    "grants_limit": 500,
+                    "clients": 0,
+                    "clients_limit": 100,
+                    "pushes_per_minute": 0,
+                    "pushes_per_minute_limit": 6
+                },
+                "counters": {
+                    "requests_in_flight": 0,
+                    "pushes_queued": queued,
+                    "checks_per_second": 0,
+                    "alerts": health.alerts
+                }
+            }));
+        }
+        if visible.is_empty() {
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+        }
+        no_store(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({"repositories": visible}).to_string(),
+                ))
+                .unwrap(),
+        )
+    }
+
+    fn health_for(&self, tenant: &gitacl_core::TenantContext) -> RepositoryHealth {
+        let key = tenant.cache_key();
+        if let Some(value) = self.health.lock().unwrap().get(&key) {
+            return value;
+        }
+        let packed_bytes = std::env::var("GITACL_ENVELOPE_PACKED_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| self.repository_usage(tenant).0);
+        let files = std::env::var("GITACL_ENVELOPE_FILES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| self.repository_usage(tenant).1);
+        let packed_limit = std::env::var("GITACL_ENVELOPE_PACKED_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2 * 1024 * 1024 * 1024);
+        let files_limit = std::env::var("GITACL_ENVELOPE_FILES_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200_000);
+        let forced = std::env::var("GITACL_ENVELOPE_EXCEEDED").as_deref() == Ok("1");
+        let envelope_exceeded = forced || packed_bytes > packed_limit || files > files_limit;
+        let (required_bytes, available_bytes) = self.resource_capacity(tenant, packed_bytes);
+        let capacity_ok = available_bytes >= required_bytes;
+        let health = RepositoryHealth {
+            capacity_ok,
+            required_bytes,
+            available_bytes,
+            packed_bytes,
+            packed_limit,
+            files,
+            files_limit,
+            envelope_exceeded,
+            alerts: u64::from(!capacity_ok) + u64::from(envelope_exceeded),
+        };
+        if !capacity_ok {
+            tracing::error!(required_bytes, available_bytes, "ALERT capacity");
+        }
+        if envelope_exceeded {
+            tracing::warn!(
+                packed_bytes,
+                packed_limit,
+                files,
+                files_limit,
+                "ALERT envelope"
+            );
+        }
+        self.health.lock().unwrap().insert(key, health.clone());
+        health
+    }
+
+    fn repository_usage(&self, tenant: &gitacl_core::TenantContext) -> (u64, u64) {
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let reference_root = std::env::var_os("GITACL_REFERENCE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.gw.cfg.state_dir.join("reference"));
+        let roots = [
+            reference_root
+                .join(&tenant.id)
+                .join(format!("{}.git", tenant.repo)),
+            self.gw
+                .cfg
+                .state_dir
+                .join("acl")
+                .join(&tenant.id)
+                .join(format!("{}.git", tenant.repo)),
+        ];
+        for root in roots {
+            let mut pending = vec![root];
+            while let Some(path) = pending.pop() {
+                let Ok(entries) = fs::read_dir(path) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = entry.metadata() else { continue };
+                    if meta.is_dir() {
+                        pending.push(path);
+                    } else if meta.is_file() {
+                        bytes = bytes.saturating_add(meta.len());
+                        files = files.saturating_add(1);
+                    }
+                }
+            }
+        }
+        (bytes, files)
+    }
+
+    fn resource_capacity(
+        &self,
+        tenant: &gitacl_core::TenantContext,
+        repository_size: u64,
+    ) -> (u64, u64) {
+        let required = std::env::var("GITACL_CAPACITY_REQUIRED_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                repository_size
+                    .saturating_mul(2)
+                    .saturating_add(2 * 1024 * 1024 * 1024)
+            });
+        let available = std::env::var("GITACL_CAPACITY_AVAILABLE_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| self.free_bytes(&self.gw.cfg.state_dir));
+        let memory_required = std::env::var("GITACL_CAPACITY_MEMORY_REQUIRED_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64 * 1024 * 1024);
+        let memory_available = std::env::var("GITACL_CAPACITY_MEMORY_AVAILABLE_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(available_memory_bytes);
+        let _ = tenant;
+        (
+            required,
+            if memory_available >= memory_required {
+                available
+            } else {
+                0
+            },
+        )
+    }
+
+    fn free_bytes(&self, path: &std::path::Path) -> u64 {
+        let Ok(path) = CString::new(path.to_string_lossy().as_bytes()) else {
+            return u64::MAX;
+        };
+        let mut stat = unsafe { std::mem::zeroed::<libc::statvfs>() };
+        let result = unsafe { libc::statvfs(path.as_ptr(), &mut stat) };
+        if result == 0 {
+            (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64)
+        } else {
+            u64::MAX
+        }
+    }
+
+    pub(crate) fn envelope_notice(&self, tenant: &gitacl_core::TenantContext) -> Option<String> {
+        self.health_for(tenant)
+            .envelope_exceeded
+            .then(|| ENVELOPE_NOTICE.to_string())
     }
 
     /// Name of `identity` in permission rules, according to the directory at the last
@@ -575,6 +851,22 @@ where
                     .unwrap(),
             )
         };
+        // Fixed-repository readiness is answered from the last successful action/refresh check
+        // for the configured TTL. Multi-tenant probes have no tip and therefore skip this path.
+        let (known, known_tip, tip_read) = self.ready_state();
+        if let Some(probe) = known.as_ref() {
+            let age = tip_read
+                .map(|at| at.max(probe.at))
+                .unwrap_or(probe.at)
+                .elapsed();
+            if probe.tip.is_some()
+                && probe.outcome.is_ok()
+                && known_tip == Tip::Same
+                && age < self.gw.cfg.reference.ready_check
+            {
+                return ready();
+            }
+        }
         // Bound concurrent probes. If all slots are occupied, answer from the last known state
         // rather than letting a public probe flood make a healthy instance fail its host check.
         let Ok(_probe) = self.readiness.probes.try_acquire() else {
@@ -799,6 +1091,11 @@ where
         user: &str,
         e: &RulesError,
     ) -> Response<Body> {
+        self.readiness.fail(match e {
+            RulesError::UpstreamDenied(_) => "upstream unavailable",
+            RulesError::Invalid { .. } => "rules unavailable",
+            RulesError::Unavailable(_) => "rules unavailable",
+        });
         match e {
             RulesError::UpstreamDenied(code) => {
                 self.upstream_read_denied(s, user, *code).await;
@@ -808,7 +1105,12 @@ where
                 upstream_unavailable()
             }
             _ => {
-                tracing::error!(%user, tenant = %s.tenant.id, "{e}");
+                let _ = e;
+                tracing::error!(
+                    %user,
+                    tenant = %s.tenant.id,
+                    "ALERT rules unavailable"
+                );
                 unavailable()
             }
         }
@@ -847,12 +1149,18 @@ where
                     .lock()
                     .unwrap()
                     .insert(s.cache_key(), (head.clone(), Instant::now()));
+                self.readiness.observe(s.cache_key(), head.clone());
                 Ok(head)
             }
             Err(e) => {
                 if !matches!(e, RulesError::UpstreamDenied(_)) {
                     tracing::error!(tenant = %s.tenant.id, "tip of {} unreadable: {e}", s.tenant.branch);
                 }
+                self.readiness.fail(match &e {
+                    RulesError::UpstreamDenied(_) => "upstream unavailable",
+                    RulesError::Invalid { .. } => "rules unavailable",
+                    RulesError::Unavailable(_) => "upstream unavailable",
+                });
                 Err(self.rules_failure(s, "-", &e).await)
             }
         }
@@ -1102,11 +1410,35 @@ where
                     Err(r) => return r,
                 };
                 if arrival != h {
-                    return view_changed();
-                }
-                match self.filter_at(&s, user, &h).await {
-                    Ok(f) => (h, "advertised", f),
-                    Err(r) => return r,
+                    match self.gw.policy.permissions_changed(&s, &h, &arrival).await {
+                        Ok(true) => {
+                            let filter = match self.filter_at(&s, user, &arrival).await {
+                                Ok(filter) => filter,
+                                Err(response) => return response,
+                            };
+                            let advertisement = match self
+                                .pinned_advertisement(&s, user, &arrival, &filter)
+                                .await
+                            {
+                                Ok(advertisement) => advertisement,
+                                Err(response) => return response,
+                            };
+                            if advertisement.tip.as_deref() != Some(wants[0].as_str()) {
+                                return view_changed();
+                            }
+                            (arrival, "arrival", filter)
+                        }
+                        Ok(false) => match self.filter_at(&s, user, &arrival).await {
+                            Ok(filter) => (arrival, "arrival", filter),
+                            Err(response) => return response,
+                        },
+                        Err(_) => return view_changed(),
+                    }
+                } else {
+                    match self.filter_at(&s, user, &h).await {
+                        Ok(filter) => (h, "advertised", filter),
+                        Err(response) => return response,
+                    }
                 }
             }
             None => {
@@ -1182,6 +1514,16 @@ where
             _session: s,
         };
         no_store(builder.body(Body::from_stream(stream)).unwrap())
+    }
+}
+
+fn available_memory_bytes() -> u64 {
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages > 0 && page_size > 0 {
+        (pages as u64).saturating_mul(page_size as u64)
+    } else {
+        u64::MAX
     }
 }
 

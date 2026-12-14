@@ -9,14 +9,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use gitacl_core::{gitcmd, private_dir, Secret, TenantContext, UpstreamDenied};
+use gitacl_core::{gitcmd, private_dir, Bounded, Secret, TenantContext, UpstreamDenied};
 use reqwest::{Client, StatusCode};
+use ring::digest::{digest, SHA256};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Notify};
 
 pub const DEFAULT_HEAD_CHECK_SECS: u64 = 3;
 pub const DEFAULT_READY_CHECK_SECS: u64 = 10;
 pub const DEFAULT_RULES_FAIL_SECS: u64 = 15;
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Resolve the root holding per-tenant bare repositories.
 pub fn reference_root(get: impl Fn(&str) -> Option<String>, state_dir: &Path) -> PathBuf {
@@ -132,6 +134,10 @@ pub struct ReferenceRepository {
     write_lock: Arc<Mutex<()>>,
     head: Mutex<Option<String>>,
     http: Client,
+    paths: Mutex<Bounded<String, Vec<String>>>,
+    permission_digests: Mutex<Bounded<String, String>>,
+    permission_files: Mutex<Bounded<String, Vec<(String, String)>>>,
+    last_maintenance: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for ReferenceRepository {
@@ -203,6 +209,10 @@ impl ReferenceRepository {
             write_lock: Arc::new(Mutex::new(())),
             head: Mutex::new(None),
             http,
+            paths: Mutex::new(Bounded::new(256)),
+            permission_digests: Mutex::new(Bounded::new(256)),
+            permission_files: Mutex::new(Bounded::new(256)),
+            last_maintenance: Mutex::new(None),
         })
     }
 
@@ -227,63 +237,78 @@ impl ReferenceRepository {
         authorization: Option<&str>,
         cause: &'static str,
     ) -> Result<SyncReport> {
-        let _guard = self.write_lock.lock().await;
-        private_dir(&self.root)?;
-        let mut parent = self.path.parent().context("reference path has no parent")?;
-        let mut ancestors = Vec::new();
-        while parent != self.root.as_path() {
-            ancestors.push(parent);
-            parent = parent.parent().context("reference path escaped root")?;
-        }
-        for directory in ancestors.into_iter().rev() {
-            private_dir(directory)?;
-        }
-        let start = Instant::now();
-        let before = self.read_head().await.ok().and_then(|s| parse_oid(&s));
-        if !self.path.join("HEAD").exists() {
-            run(self.git(None).args(["init", "--bare", "-q"])).await?;
-        }
-        private_dir(&self.path)?;
-        // A bare repository with an invalid HEAD is rebuilt. This also prevents stale refs from
-        // surviving a damaged volume. Only refs/heads/<branch> is retained.
-        let valid = self.read_head().await.is_ok();
-        if !valid {
-            let _ = tokio::fs::remove_dir_all(&self.path).await;
-            private_dir(&self.root)?;
-            run(self.git(None).args(["init", "--bare", "-q"])).await?;
-        }
+        let remote_head = self.check_head(remote_url, authorization).await?;
+        self.fetch_if_needed(remote_url, authorization, &remote_head, cause)
+            .await
+    }
+
+    /// Check only the upstream branch head. No local lock or Git subprocess is used.
+    pub async fn check_head(
+        &self,
+        remote_url: &str,
+        authorization: Option<&str>,
+    ) -> Result<String> {
         let auth = authorization.map(Secret::new);
-        let remote_head = self.remote_head(remote_url, auth.as_ref()).await?;
-        if let Some(before_oid) = before {
-            if let Some(after_oid) = parse_oid(&remote_head) {
-                let before_text = hex_oid(before_oid);
-                let after_text = hex_oid(after_oid);
-                let ancestor = run(self.git(None).args([
-                    "merge-base",
-                    "--is-ancestor",
-                    &before_text,
-                    &after_text,
-                ]))
-                .await
-                .is_ok();
-                if !ancestor && before_oid != after_oid {
-                    tracing::warn!("ALERT upstream rewind detected for reference repository");
-                }
-            }
-        }
-        if before == parse_oid(&remote_head) {
-            let after = parse_oid(&remote_head).context("invalid upstream head")?;
+        self.remote_head(remote_url, auth.as_ref()).await
+    }
+
+    /// Fetch missing objects and publish the checked head. The lock is taken only when the
+    /// cached local head differs from the checked upstream head.
+    pub async fn fetch_if_needed(
+        &self,
+        remote_url: &str,
+        authorization: Option<&str>,
+        remote_head: &str,
+        cause: &'static str,
+    ) -> Result<SyncReport> {
+        validate_oid(remote_head)?;
+        let start = Instant::now();
+        let remote_oid = parse_oid(remote_head).context("invalid upstream head")?;
+        if self.path.join("HEAD").exists()
+            && self.cached_head().await.as_deref() == Some(remote_head)
+        {
             let report = SyncReport {
-                before,
-                after,
+                before: Some(remote_oid),
+                after: remote_oid,
                 bytes: 0,
                 duration: start.elapsed(),
                 changed: false,
             };
-            *self.head.lock().await = Some(remote_head);
             report.log(cause);
             return Ok(report);
         }
+        let _guard = self.write_lock.lock().await;
+        self.prepare_repository().await?;
+        let before = self.read_head().await.ok().and_then(|s| parse_oid(&s));
+        if before == Some(remote_oid) {
+            let report = SyncReport {
+                before,
+                after: remote_oid,
+                bytes: 0,
+                duration: start.elapsed(),
+                changed: false,
+            };
+            *self.head.lock().await = Some(remote_head.to_string());
+            report.log(cause);
+            return Ok(report);
+        }
+        let bytes_before = self.object_bytes().await.unwrap_or(0);
+        if let Some(before_oid) = before {
+            let before_text = hex_oid(before_oid);
+            let after_text = hex_oid(remote_oid);
+            let ancestor = run(self.git(None).args([
+                "merge-base",
+                "--is-ancestor",
+                &before_text,
+                &after_text,
+            ]))
+            .await
+            .is_ok();
+            if !ancestor && before_oid != remote_oid {
+                tracing::warn!("ALERT upstream rewind detected for reference repository");
+            }
+        }
+        let auth = authorization.map(Secret::new);
         let mut cmd = self.git(auth.as_ref());
         cmd.args([
             "fetch",
@@ -299,6 +324,7 @@ impl ReferenceRepository {
         run(&mut cmd)
             .await
             .map_err(|_| anyhow::anyhow!("reference synchronization failed"))?;
+        let bytes_after = self.object_bytes().await.unwrap_or(bytes_before);
         // Delete every local branch except the served branch. This makes upstream authoritative
         // after rewinds and protects against refs left by an interrupted write.
         let refs = run(self
@@ -311,19 +337,68 @@ impl ReferenceRepository {
                 let _ = run(self.git(None).args(["update-ref", "-d", r])).await;
             }
         }
+        if before.is_some() && self.maintenance_due().await {
+            self.maintain_locked().await?;
+        }
         let after_s = self.read_head().await?;
         let after = parse_oid(&after_s).context("invalid synchronized head")?;
         let changed = before != Some(after);
         let report = SyncReport {
             before,
             after,
-            bytes: 0,
+            bytes: bytes_after.saturating_sub(bytes_before),
             duration: start.elapsed(),
             changed,
         };
         *self.head.lock().await = Some(after_s);
         report.log(cause);
         Ok(report)
+    }
+
+    async fn prepare_repository(&self) -> Result<()> {
+        private_dir(&self.root)?;
+        let mut parent = self.path.parent().context("reference path has no parent")?;
+        let mut ancestors = Vec::new();
+        while parent != self.root.as_path() {
+            ancestors.push(parent);
+            parent = parent.parent().context("reference path escaped root")?;
+        }
+        for directory in ancestors.into_iter().rev() {
+            private_dir(directory)?;
+        }
+        let valid = if self.path.join("HEAD").exists() {
+            let output = run(self.git(None).args(["rev-parse", "--is-bare-repository"]))
+                .await
+                .unwrap_or_default();
+            String::from_utf8_lossy(&output).trim() == "true"
+        } else {
+            false
+        };
+        if !valid && self.path.exists() {
+            let metadata = tokio::fs::symlink_metadata(&self.path).await?;
+            if metadata.is_dir() {
+                tokio::fs::remove_dir_all(&self.path).await?;
+            } else {
+                tokio::fs::remove_file(&self.path).await?;
+            }
+        }
+        if !self.path.join("HEAD").exists() {
+            private_dir(&self.path)?;
+            run(self.git(None).args(["init", "--bare", "-q"])).await?;
+        }
+        private_dir(&self.path)?;
+        Ok(())
+    }
+
+    async fn object_bytes(&self) -> Result<u64> {
+        let out = run(self.git(None).args(["count-objects", "-v"])).await?;
+        Ok(String::from_utf8(out)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("size-pack: "))
+            .filter_map(|value| value.trim().parse::<u64>().ok())
+            .next()
+            .unwrap_or(0)
+            .saturating_mul(1024))
     }
 
     async fn remote_head(&self, remote_url: &str, auth: Option<&Secret>) -> Result<String> {
@@ -374,15 +449,7 @@ impl ReferenceRepository {
     }
 
     async fn http_ls_refs(&self, remote_url: &str, auth: Option<&Secret>) -> Result<String> {
-        let mut body = Vec::new();
-        body.extend(pkt_line(b"version=2\n"));
-        body.extend(pkt_line(b"command=ls-refs\n"));
-        body.extend(pkt_line(b"peel\n"));
-        body.extend(pkt_line(b"symrefs\n"));
-        body.extend(pkt_line(
-            format!("ref-prefix refs/heads/{}\n", self.tenant.branch).as_bytes(),
-        ));
-        body.extend_from_slice(b"0000");
+        let body = ls_refs_request_body(&self.tenant.branch);
         let endpoint = format!("{}/git-upload-pack", remote_url.trim_end_matches('/'));
         let mut request = self
             .http
@@ -469,6 +536,10 @@ impl ReferenceRepository {
     /// maintenance run can never observe or publish a partially updated branch.
     pub async fn maintain(&self) -> Result<()> {
         let _guard = self.write_lock.lock().await;
+        self.maintain_locked().await
+    }
+
+    async fn maintain_locked(&self) -> Result<()> {
         if !self.path.join("HEAD").exists() {
             return Ok(());
         }
@@ -478,26 +549,85 @@ impl ReferenceRepository {
         .await?;
         run(self.git(None).args(["repack", "-Ad"])).await?;
         run(self.git(None).args(["prune", "--expire=1.hour.ago"])).await?;
+        *self.last_maintenance.lock().await = Some(Instant::now());
         Ok(())
+    }
+
+    async fn maintenance_due(&self) -> bool {
+        self.last_maintenance
+            .lock()
+            .await
+            .is_none_or(|at| at.elapsed() >= MAINTENANCE_INTERVAL)
     }
 
     pub async fn all_paths_at(&self, head: &str) -> Result<Vec<String>> {
         validate_oid(head)?;
+        if let Some(paths) = self.paths.lock().await.get(&head.to_string()) {
+            return Ok(paths);
+        }
         let out = run(self.git(None).args(["ls-tree", "-r", "--name-only", head])).await?;
-        Ok(String::from_utf8(out)?
+        let paths: Vec<String> = String::from_utf8(out)?
             .lines()
             .map(str::to_string)
-            .collect())
+            .collect();
+        self.paths
+            .lock()
+            .await
+            .insert(head.to_string(), paths.clone());
+        Ok(paths)
     }
 
     /// Read every `.permissions` file and every path under `.org/` at a commit.
     pub async fn permission_files_at(&self, head: &str) -> Result<Vec<(String, String)>> {
         validate_oid(head)?;
+        let tree = self.permission_tree_digest(head).await?;
+        if let Some(files) = self.permission_files.lock().await.get(&tree) {
+            return Ok(files);
+        }
+        let entries = self.permission_entries_at(head).await?;
+        let mut files = Vec::new();
+        for (path, oid, _) in entries {
+            let body = run(self.git(None).args(["cat-file", "blob", oid.as_str()])).await?;
+            files.push((path.to_string(), String::from_utf8(body)?));
+        }
+        self.permission_files
+            .lock()
+            .await
+            .insert(tree, files.clone());
+        Ok(files)
+    }
+
+    pub async fn permission_tree_digest(&self, head: &str) -> Result<String> {
+        validate_oid(head)?;
+        if let Some(digest) = self.permission_digests.lock().await.get(&head.to_string()) {
+            return Ok(digest);
+        }
+        let entries = self.permission_entries_at(head).await?;
+        let mut canonical = Vec::new();
+        for (path, oid, _) in entries {
+            canonical.extend_from_slice(path.as_bytes());
+            canonical.push(0);
+            canonical.extend_from_slice(oid.as_bytes());
+            canonical.push(0);
+        }
+        let value = digest(&SHA256, &canonical)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        self.permission_digests
+            .lock()
+            .await
+            .insert(head.to_string(), value.clone());
+        Ok(value)
+    }
+
+    async fn permission_entries_at(&self, head: &str) -> Result<Vec<(String, String, u64)>> {
         let out = run(self
             .git(None)
             .args(["ls-tree", "-r", "-z", "-l", "--full-tree", head]))
         .await?;
-        let mut files = Vec::new();
+        let mut entries = Vec::new();
         for entry in String::from_utf8(out)?
             .split('\0')
             .filter(|e| !e.is_empty())
@@ -512,17 +642,16 @@ impl ReferenceRepository {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(u64::MAX);
             if kind != Some("blob")
-                || !(path.ends_with(".permissions") || path == ".org" || path.starts_with(".org/"))
+                || !(path.ends_with(".permissions") || path.starts_with(".org/"))
             {
                 continue;
             }
             if size > acl::push_policy::MAX_RIGHTS_FILE_BYTES {
                 bail!("permission file exceeds the configured size limit")
             }
-            let body = run(self.git(None).args(["cat-file", "blob", oid])).await?;
-            files.push((path.to_string(), String::from_utf8(body)?));
+            entries.push((path.to_string(), oid.to_string(), size));
         }
-        Ok(files)
+        Ok(entries)
     }
 
     pub async fn first_parent_history(
@@ -534,21 +663,122 @@ impl ReferenceRepository {
         let out = run(self.git(None).args([
             "rev-list",
             "--first-parent",
+            "--parents",
             &format!("--max-count={limit}"),
             head,
         ]))
         .await?;
         let mut result = Vec::new();
         for commit in String::from_utf8(out)?.lines() {
-            let parents = String::from_utf8(
-                run(self
-                    .git(None)
-                    .args(["rev-list", "--parents", "-n", "1", commit]))
-                .await?,
-            )?;
-            let mut fields = parents.split_whitespace();
-            let _ = fields.next();
-            result.push((commit.to_string(), fields.map(str::to_string).collect()));
+            let mut fields = commit.split_whitespace();
+            let commit_id = fields.next().context("missing commit id")?;
+            result.push((commit_id.to_string(), fields.map(str::to_string).collect()));
+        }
+        Ok(result)
+    }
+
+    /// Read first-parent main history and exact renames from the local bare repository.
+    pub async fn exact_renames_at(
+        &self,
+        head: &str,
+        limit: usize,
+    ) -> Result<Vec<gitacl_core::CommitRenames>> {
+        validate_oid(head)?;
+        let max_count = limit.to_string();
+        let out = run(self.git(None).args([
+            "log",
+            "--first-parent",
+            "--max-count",
+            &max_count,
+            "--name-status",
+            "-M",
+            "--format=commit %H %P",
+            head,
+        ]))
+        .await?;
+        let text = String::from_utf8(out)?;
+        type Entry = (
+            String,
+            Vec<String>,
+            Vec<(String, String)>,
+            Vec<(String, String)>,
+        );
+        let mut result = Vec::new();
+        let mut current: Option<Entry> = None;
+        let finish = |entry: Option<Entry>, output: &mut Vec<gitacl_core::CommitRenames>| {
+            if let Some((commit, parents, deleted, added)) = entry {
+                output.push(gitacl_core::CommitRenames {
+                    commit,
+                    parents,
+                    renames: gitacl_core::pair_renames(&deleted, &added),
+                });
+            }
+        };
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("commit ") {
+                finish(current.take(), &mut result);
+                let mut fields = rest.split_whitespace();
+                let commit = fields.next().context("missing commit id")?.to_string();
+                let parents = fields.map(str::to_string).collect();
+                current = Some((commit, parents, Vec::new(), Vec::new()));
+                continue;
+            }
+            let Some((_, _, deleted, added)) = current.as_mut() else {
+                continue;
+            };
+            let mut fields = line.split('\t');
+            match fields
+                .next()
+                .unwrap_or_default()
+                .as_bytes()
+                .first()
+                .copied()
+            {
+                Some(b'R') => {
+                    let from = fields.next().context("rename source missing")?;
+                    let to = fields.next().context("rename destination missing")?;
+                    deleted.push((from.to_string(), String::new()));
+                    added.push((to.to_string(), String::new()));
+                }
+                Some(b'D') => {
+                    if let Some(path) = fields.next() {
+                        deleted.push((path.to_string(), String::new()));
+                    }
+                }
+                Some(b'A') => {
+                    if let Some(path) = fields.next() {
+                        added.push((path.to_string(), String::new()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        finish(current, &mut result);
+        Ok(result)
+    }
+
+    pub async fn rights_history(
+        &self,
+        head: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        validate_oid(head)?;
+        let out = run(self.git(None).args([
+            "rev-list",
+            "--first-parent",
+            "--parents",
+            &format!("--max-count={limit}"),
+            head,
+            "--",
+            ":(glob)**/.permissions",
+            ":(glob).org/**",
+        ]))
+        .await?;
+        let mut result = Vec::new();
+        for commit in String::from_utf8(out)?.lines() {
+            let mut fields = commit.split_whitespace();
+            let id = fields.next().context("missing commit id")?;
+            result.push((id.to_string(), fields.map(str::to_string).collect()));
         }
         Ok(result)
     }
@@ -565,12 +795,42 @@ fn pkt_line(value: &[u8]) -> Vec<u8> {
     line
 }
 
+fn ls_refs_request_body(branch: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend(pkt_line(b"command=ls-refs\n"));
+    body.extend_from_slice(b"0001");
+    body.extend(pkt_line(b"peel\n"));
+    body.extend(pkt_line(b"symrefs\n"));
+    body.extend(pkt_line(
+        format!("ref-prefix refs/heads/{branch}\n").as_bytes(),
+    ));
+    body.extend_from_slice(b"0000");
+    body
+}
+
 fn parse_advertised_head(body: &[u8], branch: &str) -> Result<String> {
     let wanted = format!("refs/heads/{branch}");
-    let text = String::from_utf8_lossy(body);
-    for line in text.split('\n') {
-        let line = line.trim_matches('\0').trim();
-        let line = line.get(4..).unwrap_or(line);
+    let mut offset = 0;
+    while offset + 4 <= body.len() {
+        let length = usize::from_str_radix(
+            std::str::from_utf8(&body[offset..offset + 4]).context("invalid pkt-line length")?,
+            16,
+        )
+        .context("invalid pkt-line length")?;
+        offset += 4;
+        if length == 0 || length == 1 || length == 2 {
+            continue;
+        }
+        if length < 4 || offset + length - 4 > body.len() {
+            bail!("invalid pkt-line framing")
+        }
+        let payload = &body[offset..offset + length - 4];
+        offset += length - 4;
+        let payload_text = String::from_utf8_lossy(payload);
+        let line = payload_text.split('\0').next().unwrap_or("").trim();
+        if line.starts_with("# service=") {
+            continue;
+        }
         let mut fields = line.split_whitespace();
         let Some(oid) = fields.next() else { continue };
         let Some(reference) = fields.next() else {
@@ -617,11 +877,28 @@ async fn run(cmd: &mut Command) -> Result<Vec<u8>> {
     gitcmd::run(cmd, gitcmd::Input::None).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadCheckError {
+    Denied(u16),
+    Unavailable(String),
+}
+
+impl std::fmt::Display for HeadCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(code) => write!(f, "upstream refused access (HTTP {code})"),
+            Self::Unavailable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for HeadCheckError {}
+
 #[derive(Default)]
 struct CheckState {
     running: bool,
     generation: u64,
-    last: Option<(u64, Result<String, String>)>,
+    last: Option<(u64, Result<String, HeadCheckError>)>,
 }
 
 /// Shared head checks. Calls arriving during generation `g` wait for `g`, then share exactly one
@@ -670,11 +947,11 @@ impl SharedHeadChecker {
             }
             if let Some((generation, result)) = &state.last {
                 if *generation > arrival_generation {
-                    return result.clone().map_err(anyhow::Error::msg);
+                    return result.clone().map_err(anyhow::Error::new);
                 }
                 if *generation == arrival_generation {
                     if let Err(error) = result {
-                        return Err(anyhow::anyhow!(error.clone()));
+                        return Err(anyhow::Error::new(error.clone()));
                     }
                     // This waiter is the sole caller that starts the successor. Other waiters
                     // observe `running=true` and join this generation.
@@ -701,13 +978,24 @@ impl SharedHeadChecker {
         let public = result
             .as_ref()
             .map(Clone::clone)
-            .map_err(|error| error.to_string());
+            .map_err(classify_head_error);
         let mut state = self.state.lock().await;
         state.last = Some((state.generation, public));
         state.running = false;
         drop(state);
         self.done.notify_waiters();
         result
+    }
+}
+
+fn classify_head_error(error: &anyhow::Error) -> HeadCheckError {
+    if let Some(denied) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<UpstreamDenied>())
+    {
+        HeadCheckError::Denied(denied.0)
+    } else {
+        HeadCheckError::Unavailable(error.to_string())
     }
 }
 
@@ -776,6 +1064,31 @@ mod tests {
             Path::new("/cache/reference/tenant-a/org/repo.git")
         );
         assert_ne!(a.path(), b.path());
+    }
+
+    #[test]
+    fn ls_refs_request_uses_v2_delimiter_framing() {
+        let body = ls_refs_request_body("main");
+        assert!(body.starts_with(b"0014command=ls-refs\n0001"));
+        assert!(!body.starts_with(b"000eversion=2\n"));
+        assert!(body.ends_with(b"0000"));
+    }
+
+    #[test]
+    fn advertised_head_parser_handles_v0_caps_and_v2_packets() {
+        let oid = "0123456789012345678901234567890123456789";
+        let v0 = [
+            pkt_line(format!("{oid} refs/heads/main\0multi_ack\n").as_bytes()),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        assert_eq!(parse_advertised_head(&v0, "main").unwrap(), oid);
+        let v2 = [
+            pkt_line(format!("{oid} refs/heads/main\n").as_bytes()),
+            b"0002".to_vec(),
+        ]
+        .concat();
+        assert_eq!(parse_advertised_head(&v2, "main").unwrap(), oid);
     }
     #[tokio::test]
     async fn shared_check_starts_one_successor_for_waiters() {

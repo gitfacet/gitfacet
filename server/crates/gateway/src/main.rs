@@ -12,8 +12,8 @@ compile_error!("at least one upstream module is required: upstream-github or ups
 use anyhow::{bail, Context, Result};
 use gitacl_core::{
     AclStore, IdentityProvider, JoshError, JoshLease, JoshOp, JoshRuntime, MaintenanceConfig,
-    PackMaintenance, ProtectedResourceMetadata, TenantContext, TenantResolver, UpstreamAccess,
-    UpstreamBackend, Verdict,
+    PackMaintenance, ProtectedResourceMetadata, RepoSession, TenantContext, TenantResolver,
+    UpstreamAccess, UpstreamBackend, Verdict,
 };
 use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh, Telemetry};
 use gitacl_policy_josh::JoshPolicy;
@@ -298,10 +298,24 @@ async fn main() -> Result<()> {
         http.clone(),
         reference,
         remote,
-        resolution.upstream.authorization,
+        resolution.upstream.authorization.clone(),
     ));
     // R1 bounds a concurrent permission load independently from the upstream head check.
     policy.limits.loading_wait = cfg.reference.rules_fail;
+    // Load the synchronized permission state before the listener is announced. A failure is
+    // retained as an unready state by the first probe and never falls back to an old head.
+    if let Ok(lease) = josh.lease(tenants.tenant(), JoshOp::Read).await {
+        let session = RepoSession {
+            tenant: tenants.tenant().clone(),
+            upstream: resolution.upstream.clone(),
+            josh: lease,
+        };
+        if let Ok(head) = policy.head(&session).await {
+            if let Err(error) = policy.rules_at(&session, &head).await {
+                tracing::warn!("initial permission rules unavailable: {error}");
+            }
+        }
+    }
     tracing::info!(
         repo = %tenants.tenant().repo,
         branch = %tenants.tenant().branch,

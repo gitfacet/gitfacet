@@ -483,18 +483,34 @@ where
         match pushed {
             Ok(Verdict::Accepted { head, new, note }) => {
                 tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepted");
+                let mut messages: Vec<String> = note.iter().map(|n| n.to_string()).collect();
+                if let Some(notice) = self.envelope_notice(&s.tenant) {
+                    messages.push(notice);
+                }
                 Finished::Report {
-                    messages: note.iter().map(|n| n.to_string()).collect(),
+                    messages,
                     status: Ok(()),
                 }
             }
             Ok(Verdict::Unknown) => {
                 tracing::warn!(%user, tenant = %s.tenant.id, "push outcome unknown");
-                Finished::unknown()
+                let mut finished = Finished::unknown();
+                if let Finished::Report { messages, .. } = &mut finished {
+                    if let Some(notice) = self.envelope_notice(&s.tenant) {
+                        messages.push(notice);
+                    }
+                }
+                finished
             }
             Ok(Verdict::Refused(r)) => {
                 tracing::info!(%user, tenant = %s.tenant.id, "push refused: {}", codes(&r));
-                Finished::refused(&r)
+                let mut finished = Finished::refused(&r);
+                if let Finished::Report { messages, .. } = &mut finished {
+                    if let Some(notice) = self.envelope_notice(&s.tenant) {
+                        messages.push(notice);
+                    }
+                }
+                finished
             }
             Ok(Verdict::Http(resp)) => Finished::http(resp).await,
             Err(e) => {
