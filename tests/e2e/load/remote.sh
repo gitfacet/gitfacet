@@ -3,23 +3,22 @@
 # .github/workflows/stress.yml. Same synthetic dataset (gen-repo.py), helpers (lib.sh) and
 # isolation oracle (cases.sh `visible_ok`) as tests/e2e/run-load.sh, but the gateway is the one
 # on Railway, in front of a GitHub repository holding only that dataset, and identities sign in
-# with Clerk test accounts. No relay and no container here: what needs them (upstream operation
+# with ephemeral OIDC identities. No relay and no container here: what needs them (upstream operation
 # counts, fault injection, restarts) stays in run-load.sh.
 #
-#   remote.sh seed   generates the dataset (LOAD_PROFILE), adds one commit binding its identities
-#                    (.org/users.yaml) to the Clerk test accounts, and force-pushes it to the main
+#   remote.sh seed   generates the dataset (LOAD_PROFILE), adds one commit binding deterministic
+#                    OIDC identities (.org/users.yaml), and force-pushes it to the main
 #                    branch of STRESS_REPO (reset at every run).
 #   remote.sh run    scenarios R0..R5 below; measures in measures.tsv, summary in results.md.
 #                    A scenario fails on a functional error (failed command, refused push, leak).
 #                    Latencies are measured and reported, not enforced: the defects A..I of the
 #                    Dec 11, 2026 stress test are still open (load/known-failures.tsv).
 #
-# Inputs: LOAD_PROFILE (small|large), STRESS_REPO (owner/name), STRESS_USER_IDS (JSON file:
-# identity -> Clerk user id, `tofu output -json user_ids`), OIDC_ISSUER.
+# Inputs: LOAD_PROFILE (small|large), STRESS_REPO (owner/name), STRESS_OIDC_ISSUER.
 #   seed: STRESS_FIXTURE_TOKEN (read and write on STRESS_REPO only); STRESS_PUSH_URL overrides
 #         the push destination (the dry run pushes to a local bare repository).
-#   run:  STRESS_GATEWAY_URL, CLERK_SECRET_KEY (sk_test_ of the gitfacet-stress application),
-#         CLERK_GIT_JWT_TEMPLATE, STRESS_LEVELS (concurrent readers per step, default "5 20 50"),
+#   run:  STRESS_GATEWAY_URL, STRESS_OIDC_PRIVATE_KEY, STRESS_OIDC_KID,
+#         STRESS_LEVELS (concurrent readers per step, default "5 20 50"),
 #         STRESS_RUN_INFO (free text recorded in results.md: commit, image, sizing).
 # Credentials only ever reach git through the environment (GIT_CONFIG_*), never its arguments.
 set -u -o pipefail
@@ -30,7 +29,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
 . "$HERE/cases.sh"
 
-: "${STRESS_REPO:?}" "${STRESS_USER_IDS:?}" "${OIDC_ISSUER:?}"
+: "${STRESS_REPO:?}" "${STRESS_OIDC_ISSUER:?}"
 mask() { [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$1"; return 0; }
 
 seed() {
@@ -40,9 +39,16 @@ seed() {
   rm -rf "$fx" "$WORK/fixture.index"
   git init -q --bare -b main "$fx"
   git -C "$fx" fetch -q "$DATA/seed.bundle" main:main || return 1
-  users="$(jq -r --arg iss "$OIDC_ISSUER" '"version: 2\nusers:\n" + ([to_entries[] | "  \(.key):\n"
-    + (if .key == "admin" then "    admin: true\n" else "" end)
-    + "    iss: \($iss)\n    sub: \(.value)\n"] | join(""))' "$STRESS_USER_IDS")" || return 1
+  users="$(
+    {
+      printf 'version: 2\nusers:\n'
+      printf '  admin:\n    admin: true\n    iss: %s\n    sub: user_admin\n    email: admin@stress.gitfacet.test\n' "$STRESS_OIDC_ISSUER"
+      for id in $GEN_IDENTITIES wide; do
+        printf '  %s:\n    iss: %s\n    sub: user_%s\n    email: %s@stress.gitfacet.test\n' \
+          "$id" "$STRESS_OIDC_ISSUER" "$id" "$id"
+      done
+    }
+  )" || return 1
   blob="$(printf '%s\n' "$users" | git -C "$fx" hash-object -w --stdin)"
   tree="$(export GIT_DIR="$fx" GIT_INDEX_FILE="$WORK/fixture.index"
     git read-tree main && git update-index --add --cacheinfo "100644,$blob,.org/users.yaml" && git write-tree)" || return 1
@@ -62,20 +68,37 @@ seed() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Identities: one Basic credential per identity (name : Clerk Git token, valid 1 h), minted
-# again at the start of every scenario; files in a mode 700 directory.
+# Identities: one Basic credential per identity (name : OIDC JWT, valid 1 h), minted again at the
+# start of every scenario; files in a mode 700 directory.
 # ---------------------------------------------------------------------------------------------
 TOKENS="$WORK/tokens"
 mint_tokens() {
-  local id uid jwt
+  local id jwt
   mkdir -p "$TOKENS" && chmod 700 "$TOKENS"
-  while read -r id uid; do
-    jwt="$(bash "$REPO_ROOT/infra/scripts/clerk-mint-git-token.sh" "$uid" "$CLERK_GIT_JWT_TEMPLATE")" || return 1
+  for id in admin $GEN_IDENTITIES wide; do
+    jwt="$(sign_jwt "$id")" || return 1
     printf '%s:%s' "$id" "$jwt" | base64 | tr -d '\r\n' >"$TOKENS/$id"
     mask "$(cat "$TOKENS/$id")"
-  done < <(jq -r 'to_entries[] | "\(.key) \(.value)"' "$STRESS_USER_IDS")
+  done
 }
-# gx <identity> <git args…>: overrides lib.sh's (dev identities) with the identity's Clerk token.
+sign_jwt() {
+  local id="$1" now header payload signing signature
+  now="$(date +%s)"
+  header="$(printf '%s' '{"alg":"RS256","typ":"JWT","kid":"'"$STRESS_OIDC_KID"'"}' | base64 | tr '+/' '-_' | tr -d '=\r\n')"
+  payload="$(python3 - "$STRESS_OIDC_ISSUER" "$STRESS_GATEWAY_URL" "$id" "$now" <<'PY'
+import base64, json, sys
+iss, aud, ident, now = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+claims = {"iss": iss, "aud": aud, "sub": "user_" + ident, "email": ident + "@stress.gitfacet.test",
+          "email_verified": True, "iat": now, "exp": now + 3600}
+raw = json.dumps(claims, separators=(",", ":")).encode()
+print(base64.urlsafe_b64encode(raw).decode().rstrip("="))
+PY
+)"
+  signing="$header.$payload"
+  signature="$(printf '%s' "$signing" | openssl dgst -sha256 -sign "$STRESS_OIDC_PRIVATE_KEY" | base64 | tr '+/' '-_' | tr -d '=\r\n')" || return 1
+  printf '%s.%s' "$signing" "$signature"
+}
+# gx <identity> <git args…>: overrides lib.sh's (dev identities) with the identity's OIDC token.
 gx() {
   local user="$1" auth; shift
   auth="$(cat "$TOKENS/$user")"
@@ -222,7 +245,7 @@ rs_R5() {
 }
 
 run() {
-  : "${STRESS_GATEWAY_URL:?}" "${CLERK_SECRET_KEY:?}" "${CLERK_GIT_JWT_TEMPLATE:?}"
+  : "${STRESS_GATEWAY_URL:?}" "${STRESS_OIDC_PRIVATE_KEY:?}" "${STRESS_OIDC_KID:?}"
   # shellcheck disable=SC1091
   . "$DATA/profile.env" || { echo "run seed first (no dataset in $DATA)" >&2; return 1; }
   GW="${STRESS_GATEWAY_URL%/}"

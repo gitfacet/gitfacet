@@ -11,7 +11,7 @@ output "service_id" {
 }
 
 output "gfct_client_id" {
-  value = module.clerk.gfct_client_id
+  value = local.gfct_client_id
 }
 
 output "public_url" {

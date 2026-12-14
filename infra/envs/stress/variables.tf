@@ -1,5 +1,5 @@
 variable "active" {
-  description = "true while a load-test run needs the gateway; false removes it (stress.yml sets both)."
+  description = "true while a load-test run needs the OIDC service and gateway; false removes both."
   type        = bool
   default     = false
   nullable    = false
@@ -17,9 +17,22 @@ variable "workspace_id" {
   default     = "0bd3c23c-5f19-401e-9671-801c378e8e30"
 }
 
-variable "oidc_issuer" {
-  description = "Issuer of the gitfacet-stress Clerk application (variable OIDC_ISSUER of the GitHub environment stress). No default: never another application's."
+variable "oidc_subdomain" {
+  description = "Fixed subdomain of up.railway.app for the ephemeral OIDC service."
   type        = string
+  default     = "gitfacet-stress-oidc"
+}
+
+variable "oidc_image" {
+  description = "Pinned Python image serving the ephemeral OIDC discovery and JWKS endpoints."
+  type        = string
+  default     = "docker.io/library/python:3.12-alpine@sha256:fbf2c61c22a913e496b04e7cba07834d2b927f92970b5d2b68fdb1f648773474"
+}
+
+variable "oidc_jwks_json" {
+  description = "Public JWKS generated for this stress run."
+  type        = string
+  default     = "{\"keys\":[]}"
 }
 
 variable "gateway_subdomain" {
@@ -29,13 +42,13 @@ variable "gateway_subdomain" {
 }
 
 variable "gateway_image" {
-  description = "Open-source gateway image built by stress.yml from dist/, pinned by digest. Unused while active = false."
+  description = "Open-source gateway image built by stress.yml from dist/, pinned by digest."
   type        = string
   default     = ""
 }
 
 variable "gateway_memory_bytes" {
-  description = "Memory limit of the gateway (4 GiB, as the instance stress-tested on Dec 11, 2026)."
+  description = "Memory limit of the gateway (4 GiB)."
   type        = number
   default     = 4294967296
 }
@@ -46,27 +59,21 @@ variable "gateway_vcpus" {
   default     = 4
 }
 
-variable "identity_count" {
-  description = "Number of identities u01..uNN of the synthetic repository (gen-repo.py, large profile: 24)."
-  type        = number
-  default     = 24
-}
-
 variable "fixture_repo" {
-  description = "GitHub repository (owner/name) holding the synthetic dataset, reset by each run. Never a real repository."
+  description = "GitHub repository holding the synthetic dataset, reset by each run."
   type        = string
   default     = "gitfacet/stress-fixture"
 }
 
 variable "fixture_token" {
-  description = "Token with read and write access to fixture_repo only (secret STRESS_FIXTURE_TOKEN). Unused while active = false."
+  description = "Token with read and write access to fixture_repo only (secret STRESS_FIXTURE_TOKEN)."
   type        = string
   sensitive   = true
   default     = ""
 }
 
 variable "ghcr_pull_username" {
-  description = "GitHub account owning the token used to pull private images (repository variable GHCR_PULL_USERNAME)."
+  description = "GitHub account owning the token used to pull private images."
   type        = string
   default     = ""
 }

@@ -32,14 +32,14 @@ five DNS records, a bootstrap script and an issuer wait in the deployment. Clerk
    workspace's MCP resource, checked locally.
 7. **Fresh start**: no Clerk user, organization or machine is migrated; migration
    `0005_better_auth.sql` empties the workspaces.
-8. **Infrastructure**: staging and production forget the Clerk module (a `removed` block, nothing
-   deleted at Clerk) and drop its DNS records. `oss-demo` and `stress`, standalone gateways
-   without the web app, keep their Clerk development instances.
+8. **Infrastructure**: staging and production use Better Auth directly. The open-source demo
+   points at the production Better Auth issuer and performs one transient state cleanup of its
+   former Clerk module. Stress creates an ephemeral OIDC issuer for each run.
 
 ## Consequences
 
 - One fewer vendor per environment for sign-in; secrets per environment are `BETTER_AUTH_SECRET`,
-  `BETTER_AUTH_API_KEY` and, optionally, the Google OAuth client.
+  `BETTER_AUTH_API_KEY`.
 - The issuer's availability is the web app's: the gateway's `/ready` check needs the web service.
 - `BETTER_AUTH_SECRET` also encrypts the signing keys in Postgres: rotating it signs everyone out
   and needs new keys.

@@ -1,11 +1,8 @@
 terraform {
   required_providers {
-    railway  = { source = "lachieh/railway", version = "= 0.1.0" }
-    railwayc = { source = "terraform-community-providers/railway", version = "~> 0.6.3" }
-    random   = { source = "hashicorp/random", version = "~> 3.9" }
-    # Transition only: lets tofu forget module.clerk (removed block in main.tf). Drop it, with
-    # CLERK_SECRET_KEY in cd-saas.yml and infra-ci.yml, after the first apply on Better Auth.
-    clerk      = { source = "buildwithdeck/clerk", version = "~> 0.7.3" }
+    railway    = { source = "lachieh/railway", version = "= 0.1.0" }
+    railwayc   = { source = "terraform-community-providers/railway", version = "~> 0.6.3" }
+    random     = { source = "hashicorp/random", version = "~> 3.9" }
     cloudflare = { source = "cloudflare/cloudflare", version = "~> 5.0" }
     # Migration only: see the provider "restapi" stub below.
     restapi = { source = "Mastercard/restapi", version = "~> 3.0.0" }
@@ -21,9 +18,6 @@ provider "railway" {
 provider "railwayc" {
   token = var.railway_token
 }
-
-# Transition only (see required_providers): key read from CLERK_API_KEY (tofu-env.sh).
-provider "clerk" {}
 
 # Token read from GITHUB_TOKEN (INFRA_GITHUB_TOKEN, set by infra/scripts/tofu-env.sh).
 provider "github" {

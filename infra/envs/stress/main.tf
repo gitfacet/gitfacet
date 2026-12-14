@@ -1,21 +1,10 @@
-# Load-test (stress) environment: project gitfacet-stress, in the "Git Facet" workspace like every
-# other root, but a project of its own, so this root cannot reach the staging, production or demo
-# services. Started only by .github/workflows/stress.yml (manual dispatch):
-#
-#   active = false  the empty project, the Clerk objects and the test accounts: no running cost.
-#   active = true   plus the all-in-one open-source gateway (dist/ image) on a fixed
-#                   *.up.railway.app address, sized like the instance stress-tested on Dec 11,
-#                   2026, serving the synthetic repository var.fixture_repo.
-#
-# stress.yml applies active = true at the start of a run and active = false at the end, even when
-# the load suite fails. No workflow ever runs `tofu destroy`.
+# Load-test environment: project gitfacet-stress and two ephemeral services. The OIDC service
+# publishes only discovery, JWKS and /healthz. The gateway is enabled for one stress run at a time.
+# No workflow ever runs tofu destroy.
 
 locals {
-  public_url = "https://${var.gateway_subdomain}.up.railway.app"
-  # Identities of the synthetic repository (tests/e2e/load/gen-repo.py, large profile): the
-  # super-admin, u01..u24 and `wide`. Each gets a Clerk test account; the load suite binds them
-  # to .org/users.yaml by their Clerk user id (tests/e2e/load/remote.sh seed).
-  identities = toset(concat(["admin", "wide"], [for i in range(1, var.identity_count + 1) : format("u%02d", i)]))
+  public_url  = "https://${var.gateway_subdomain}.up.railway.app"
+  oidc_issuer = "https://${var.oidc_subdomain}.up.railway.app"
 }
 
 resource "railway_project" "this" {
@@ -27,19 +16,37 @@ resource "railway_project" "this" {
   }
 }
 
-# Clerk application gitfacet-stress (development instance, infra/bootstrap/clerk-instances.json),
-# used by this root only: CLI OAuth client and the Git JWT template the load suite mints from.
-module "clerk" {
-  source             = "../../modules/clerk"
-  env_name           = "stress"
-  gateway_public_url = local.public_url
-  jwt_template_name  = "git-acl-stress"
+resource "railway_service" "oidc" {
+  environment_id = railway_project.this.default_environment_id
+  name           = "oidc"
+  source         = { image = { image = var.oidc_image } }
+  deploy = {
+    healthcheck_path    = "/healthz"
+    healthcheck_timeout = 60
+    limit_override      = { memory_bytes = 268435456, cpu = 0.5 }
+    start_command       = "python3 -c 'import os,json;from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer;exec(\"class H(BaseHTTPRequestHandler):\\n def do_GET(self):\\n  p=self.path.split(\\\"?\\\",1)[0]\\n  if p==\\\"/healthz\\\": b=b\\\"ok\\\"; c=\\\"text/plain\\\"\\n  elif p==\\\"/.well-known/openid-configuration\\\": b=json.dumps({\\\"issuer\\\":os.environ[\\\"OIDC_ISSUER\\\"],\\\"jwks_uri\\\":os.environ[\\\"OIDC_ISSUER\\\"]+\\\"/jwks.json\\\"}).encode(); c=\\\"application/json\\\"\\n  elif p==\\\"/jwks.json\\\": b=os.environ[\\\"OIDC_JWKS_JSON\\\"].encode(); c=\\\"application/json\\\"\\n  else: self.send_response(404);self.end_headers();return\\n  self.send_response(200);self.send_header(\\\"Content-Type\\\",c);self.send_header(\\\"Content-Length\\\",str(len(b)));self.end_headers();self.wfile.write(b)\\n def log_message(self,*a): pass\") ;ThreadingHTTPServer((\"0.0.0.0\",int(os.environ.get(\"PORT\",\"8080\"))),H).serve_forever()'"
+  }
+  variables = {
+    OIDC_ISSUER    = local.oidc_issuer
+    OIDC_JWKS_JSON = var.oidc_jwks_json
+    PORT           = "8080"
+  }
+  cdn                 = { enabled = false }
+  wait_for_deployment = { timeout = "5m" }
+  lifecycle {
+    enabled = var.active
+  }
 }
 
-resource "clerk_user" "load" {
-  for_each                  = local.identities
-  email_addresses           = ["${each.key}@stress.gitfacet.test"]
-  skip_password_requirement = true
+resource "railway_service_domain" "oidc" {
+  provider       = railwayc
+  subdomain      = var.oidc_subdomain
+  environment_id = railway_project.this.default_environment_id
+  service_id     = railway_service.oidc.railway_id
+  target_port    = 8080
+  lifecycle {
+    enabled = var.active
+  }
 }
 
 resource "railway_service" "gateway" {
@@ -54,22 +61,19 @@ resource "railway_service" "gateway" {
     limit_override       = { memory_bytes = var.gateway_memory_bytes, cpu = var.gateway_vcpus }
   }
   variables = {
-    IDENTITY_PROVIDER  = "oidc"
-    OIDC_ISSUER        = var.oidc_issuer
-    OIDC_AUDIENCES     = local.public_url
-    OIDC_CLI_CLIENT_ID = module.clerk.gfct_client_id
-    PUBLIC_URL         = local.public_url
-    GITHUB_REPO        = var.fixture_repo
-    PORT               = "8080"
-    # Same as the local load suite (tests/e2e/load/lib.sh): the push rate limit is not what
-    # is measured.
+    IDENTITY_PROVIDER        = "oidc"
+    OIDC_ISSUER              = local.oidc_issuer
+    OIDC_AUDIENCES           = local.public_url
+    PUBLIC_URL               = local.public_url
+    GITHUB_REPO              = var.fixture_repo
+    PORT                     = "8080"
     GITACL_PUSHES_PER_MINUTE = "600"
   }
-  # Token of the synthetic repository only (read and write, for pushes).
   secret_variables         = { GITHUB_TOKEN = var.fixture_token }
   secret_variables_version = nonsensitive(sha256(var.fixture_token))
   cdn                      = { enabled = false }
   wait_for_deployment      = { timeout = "15m" }
+  depends_on               = [railway_service.oidc, railway_service_domain.oidc]
   lifecycle {
     enabled = var.active
   }

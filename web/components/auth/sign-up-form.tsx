@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AuthShell, Divider, Field, FormError, GoogleIcon } from "@/components/auth/ui";
+import { AuthShell, Field, FormError } from "@/components/auth/ui";
 import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { follow } from "@/components/auth/sign-in-form";
 import { authClient } from "@/lib/auth-client";
@@ -31,7 +31,7 @@ export function SignUpForm() {
   const [email, setEmail] = useState(params.get("email") ?? "");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
-  const [busy, setBusy] = useState<null | "form" | "google" | "code" | "send">(null);
+  const [busy, setBusy] = useState<null | "form" | "code" | "send">(null);
   const [error, setError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
 
@@ -108,26 +108,6 @@ export function SignUpForm() {
         </>
       }
     >
-      <Button
-        type="button"
-        variant="outline"
-        size="lg"
-        className="w-full"
-        disabled={busy !== null}
-        onClick={async () => {
-          setBusy("google");
-          setError(null);
-          const { data, error } = await authClient.signIn.social({ provider: "google", callbackURL: new URL(target, origin).toString() });
-          if (error) {
-            setError(authMessage(error));
-            setBusy(null);
-          } else follow(data, target);
-        }}
-      >
-        {busy === "google" ? <Loader2 className="animate-spin" /> : <GoogleIcon />}
-        Continue with Google
-      </Button>
-      <Divider label="or" />
       <form onSubmit={submit} className="space-y-4">
         <div className="grid grid-cols-2 gap-3">
           <Field id="firstName" label="First name" autoComplete="given-name" value={firstName} onChange={(e) => setFirstName(e.target.value)} />

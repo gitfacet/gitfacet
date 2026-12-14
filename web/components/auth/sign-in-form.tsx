@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AuthShell, Divider, Field, FormError, GoogleIcon } from "@/components/auth/ui";
+import { AuthShell, Field, FormError } from "@/components/auth/ui";
 import { SignedInNotice } from "@/components/auth/signed-in-notice";
 import { authClient } from "@/lib/auth-client";
 import { authMessage, safeRedirect } from "@/lib/auth-redirect";
@@ -33,7 +33,7 @@ export function SignInForm() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
-  const [busy, setBusy] = useState<null | "password" | "google" | "send" | "code">(null);
+  const [busy, setBusy] = useState<null | "password" | "send" | "code">(null);
   const [error, setError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
 
@@ -102,20 +102,6 @@ export function SignInForm() {
         </>
       }
     >
-      <Button
-        type="button"
-        variant="outline"
-        size="lg"
-        className="w-full"
-        disabled={busy !== null}
-        onClick={() =>
-          void run("google", () => authClient.signIn.social({ provider: "google", callbackURL: new URL(target, origin).toString() }), (d) => follow(d, target))
-        }
-      >
-        {busy === "google" ? <Loader2 className="animate-spin" /> : <GoogleIcon />}
-        Continue with Google
-      </Button>
-      <Divider label="or" />
       {step === "password" ? (
         <form
           onSubmit={(e) => {

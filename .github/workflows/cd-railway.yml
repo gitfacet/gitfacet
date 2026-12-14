@@ -210,7 +210,11 @@ jobs:
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           gw="ghcr.io/$GATEWAY_REPO:$SHA"
           docker push "$gw"
-          gw_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$gw")
+          gw_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$gw" | grep -F "ghcr.io/$GATEWAY_REPO@sha256:" | head -n 1 || true)
+          if [[ -z "$gw_ref" ]]; then
+            echo "::error::missing GHCR digest for $gw"
+            exit 1
+          fi
           echo "gateway_image=$gw_ref" >> "$GITHUB_OUTPUT"
           echo "gateway (oss): $gw_ref"
       - name: Assert image is private
@@ -243,15 +247,11 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
       CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
-      CLERK_DNS_RECORDS: ${{ vars.DEMO_CLERK_DNS_RECORDS }}
-      OIDC_ISSUER: ${{ vars.DEMO_OIDC_ISSUER }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
       TF_VAR_demo_github_repo: ${{ vars.DEMO_GITHUB_REPO }}
       TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
-      TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
-      TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -285,7 +285,7 @@ jobs:
           # Enable only when the verified artifact actually contains the landing route. This
           # remains false for a stale chained artifact or a manual redeploy of an older snapshot.
           SMOKE_EXPECT_LANDING: ${{ needs.build.outputs.landing_route }}
-          SMOKE_EXPECTED_ISSUER: ${{ vars.DEMO_OIDC_ISSUER }}
+          SMOKE_EXPECTED_ISSUER: https://gitfacet.com/api/auth
         run: bash tests/e2e/smoke-deployed.sh https://demo.gitfacet.com
 
       # Marker read by cd-dist: the release with this source commit passed cd-e2e-live and reached

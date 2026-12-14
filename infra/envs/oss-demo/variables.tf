@@ -62,45 +62,9 @@ variable "demo_github_repo" {
   type        = string
 }
 
-variable "oidc_issuer" {
-  description = "OIDC issuer (Clerk dev instance by default; override via DEMO_OIDC_ISSUER to e.g. https://clerk.demo.gitfacet.com for a dedicated Clerk Production instance)."
-  type        = string
-  default     = "https://glorious-leech-9328.clerk.accounts.dev"
-}
 
-variable "clerk_dns_records" {
-  description = "Optional five CNAMEs of a dedicated demo Clerk Production instance. Clerk requires them DNS only (proxied = false)."
-  type = map(object({
-    name    = string
-    type    = string
-    data    = string
-    ttl     = optional(number, 1)
-    proxied = optional(bool, false)
-  }))
-  default = {}
-  validation {
-    condition     = alltrue([for r in values(var.clerk_dns_records) : !r.proxied])
-    error_message = "Clerk records must stay DNS only (proxied = false)."
-  }
-}
 
-variable "oidc_org_id" {
-  description = "Optional Clerk organization identifier used as an identity-provider defense-in-depth filter (OIDC_ORG_ID). Repository membership is controlled by .org/users.yaml."
-  type        = string
-  default     = ""
-}
 
-variable "org_domain" {
-  description = "Optional verified email domain used as an identity-provider defense-in-depth filter (ORG_DOMAIN). Repository membership is controlled by .org/users.yaml."
-  type        = string
-  default     = ""
-}
-
-variable "oidc_max_lifetime_secs" {
-  description = "Maximum accepted OIDC token lifetime, in seconds (SEC-08)."
-  type        = string
-  default     = "86400"
-}
 
 variable "gateway_image" {
   description = "Open-source gateway image built from dist/release, pinned by digest (ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:…)."

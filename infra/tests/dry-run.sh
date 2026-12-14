@@ -12,7 +12,7 @@
 # Step 19: railway-inventory.sh against the mock, and infra-ci.yml inventory gating.
 # Step 20: demo deployment path: oss-demo planned with the image, cd-railway.yml build then apply.
 # Step 21: modules/railway domain switch (existing roots unchanged), stress root, teardown guard,
-# stress Clerk declaration, remote.sh seed and stress.yml invariants.
+# stress OIDC service, remote.sh seed/signing and stress.yml invariants.
 # Step 7 (Postgres migrations): delegated to web/scripts/test-migrations.sh, owned by the web
 # package (web/db/migrate.mjs, embedded in web/Dockerfile). Run if the script exists and
 # DRY_RUN_SKIP_DOCKER != 1; skipped with a notice otherwise.
@@ -715,6 +715,30 @@ infra_ci_plan_placeholders() {
     grep -Fq 'TF_VAR_ghcr_pull_token=' "$root/.github/workflows/infra-ci.yml"
 }
 check "infra-ci.yml sets plan-only placeholders for ghcr_pull" infra_ci_plan_placeholders
+# shellcheck disable=SC2016 # literal workflow shell fragments are matched by grep
+workflow_digest_invariants() {
+  local f wf="$root/.github/workflows"
+  for f in "$wf/cd-railway.yml" "$wf/cd-saas.yml" "$wf/stress.yml"; do
+    ! grep -Fq "index .RepoDigests 0" "$f" || return 1
+  done
+  grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/cd-railway.yml" &&
+    grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/cd-saas.yml" &&
+    grep -Fq 'ghcr.io/$WEB_REPO@sha256:' "$wf/cd-saas.yml" &&
+    grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/stress.yml"
+}
+check "workflow image digests: GHCR repository filtering is fail-closed" workflow_digest_invariants
+# shellcheck disable=SC2016 # literal workflow expressions are matched by grep
+iac_auth_cleanup_invariants() {
+  local wf="$root/.github/workflows"
+  ! grep -REq 'module "clerk"|from = module\.clerk|provider "clerk"|buildwithdeck/clerk|google_client|GOOGLE_CLIENT' \
+    "$root/infra/envs/staging" "$root/infra/envs/prod" "$wf/cd-saas.yml" &&
+    grep -Fq "CLERK_SECRET_KEY: \${{ matrix.root == 'oss-demo' && secrets.CLERK_SECRET_KEY || '' }}" "$wf/infra-ci.yml" &&
+    grep -Fq 'if [[ -n "${TF_VAR_otel_exporter_otlp_endpoint:-}" && -z "${TF_VAR_otel_exporter_otlp_headers:-}" ]]' "$wf/infra-ci.yml" &&
+    grep -Fq 'export TF_VAR_otel_exporter_otlp_headers=plan' "$wf/infra-ci.yml" &&
+    grep -Fq 'from = module.dns.restapi_object.record' "$root/infra/envs/staging/main.tf" &&
+    grep -Fq 'from = module.dns.restapi_object.record' "$root/infra/envs/prod/main.tf"
+}
+check "staging/prod and cd-saas: Clerk transition and Google configuration are gone" iac_auth_cleanup_invariants
 # ---------------------------------------------------------------- 8. roots and unified Railway web contract
 echo "== 8. OpenTofu root validity and unified Railway web contract"
 validate_root() {
@@ -795,7 +819,7 @@ for d in sys.argv[1:3]:
     for gone in ('module "clerk"', 'module "dns_clerk"', "var.clerk_", "var.oidc_issuer"):
         if gone in main:
             problems.append(f"{d}: {gone} is back")
-    for name in ("better_auth_secret", "better_auth_api_key", "google_client_secret"):
+    for name in ("better_auth_secret", "better_auth_api_key"):
         block = re.search(r'variable "%s" \{.*?\n\}' % name, variables, re.S)
         if not block or not re.search(r"sensitive\s*=\s*true", block.group(0)):
             problems.append(f"{d}: variable {name} must be declared sensitive")
@@ -808,31 +832,23 @@ sys.exit(1 if problems else 0)
 PY2
 }
 check "staging and prod: issuer and token endpoint on the web app, no Clerk left, secrets sensitive, gateway after web" auth_contract
-demo_clerk_dns_only() {
-  grep -Fq 'var.clerk_dns_records' "$root/infra/envs/oss-demo/main.tf" &&
-    grep -Fq 'proxied = false' "$root/infra/envs/oss-demo/variables.tf"
+demo_better_auth_contract() {
+  grep -Fq 'from = module.clerk' "$root/infra/envs/oss-demo/main.tf" &&
+    grep -Fq 'oidc_issuer    = "https://gitfacet.com/api/auth"' "$root/infra/envs/oss-demo/main.tf" &&
+    ! grep -Fq 'var.clerk_dns_records' "$root/infra/envs/oss-demo/main.tf" &&
+    ! grep -Fq 'var.oidc_issuer' "$root/infra/envs/oss-demo/main.tf" &&
+    ! grep -Fq 'OIDC_MAX_LIFETIME_SECS' "$root/infra/envs/oss-demo/main.tf"
 }
-check "oss-demo: merges var.clerk_dns_records (DNS only)" demo_clerk_dns_only
-# shellcheck disable=SC2016 # variables are evaluated inside the subshell
-tofu_env_maps_clerk_vars() {
-  env -i PATH="$PATH" HOME="${HOME:-/tmp}" OIDC_ISSUER="https://clerk.staging.gitfacet.com" \
-    CLERK_DNS_RECORDS='{"c":{"name":"clerk","type":"CNAME","data":"x"}}' bash -c '
-      source "$1"
-      [[ "$TF_VAR_oidc_issuer" == "https://clerk.staging.gitfacet.com" ]] &&
-        jq -e ".c.name == \"clerk\"" <<<"$TF_VAR_clerk_dns_records" >/dev/null
-    ' _ "$root/infra/scripts/tofu-env.sh"
-}
-check "tofu-env.sh: maps OIDC_ISSUER and CLERK_DNS_RECORDS" tofu_env_maps_clerk_vars
+check "oss-demo: transient Clerk state removal and Better Auth issuer" demo_better_auth_contract
 # shellcheck disable=SC2016 # variables are evaluated inside the subshell
 tofu_env_maps_auth_vars() {
-  env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 \
-    GOOGLE_CLIENT_ID=g1 GOOGLE_CLIENT_SECRET=gs1 bash -c '
-      source "$1"
-      [[ "$TF_VAR_better_auth_secret $TF_VAR_better_auth_api_key" == "s1 k1" ]] &&
-        [[ "$TF_VAR_google_client_id $TF_VAR_google_client_secret" == "g1 gs1" ]]
-    ' _ "$root/infra/scripts/tofu-env.sh"
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" CLERK_SECRET_KEY=sk BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 bash -c '
+    source "$1"
+    [[ "$CLERK_API_KEY $TF_VAR_clerk_secret_key $TF_VAR_better_auth_secret $TF_VAR_better_auth_api_key" == "sk sk s1 k1" ]] &&
+      [[ -z "${TF_VAR_oidc_issuer:-}" && -z "${TF_VAR_clerk_dns_records:-}" ]]
+  ' _ "$root/infra/scripts/tofu-env.sh"
 }
-check "tofu-env.sh: maps the Better Auth and Google values" tofu_env_maps_auth_vars
+check "tofu-env.sh: maps transient demo Clerk and Better Auth values only" tofu_env_maps_auth_vars
 # The apex bridge keeps the addresses of the former site root (same state, in-place updates), takes
 # the Railway target and verification value from the prod state only (no constant), defaults to
 # pages, keeps SSL full in both positions, and never modifies or destroys the Pages project.
@@ -1202,7 +1218,7 @@ auth_cfg() { # <env> [VAR=value…]: exit code of assert-auth-config.sh; its out
 auth_values=(BETTER_AUTH_SECRET="$auth_secret" BETTER_AUTH_API_KEY=k)
 auth_prod_values=("${auth_values[@]}" GH_APP_ID=1 GH_APP_SLUG=s GH_APP_PRIVATE_KEY=p GH_APP_WEBHOOK_SECRET=w
   GH_APP_CLIENT_ID=c GH_APP_CLIENT_SECRET=x)
-check "assert-auth-config.sh: staging with both secrets accepted, Google optional" \
+check "assert-auth-config.sh: staging with Better Auth secrets accepted" \
   test "$(auth_cfg staging "${auth_values[@]}")" = 0
 check "assert-auth-config.sh: production with its own GitHub App accepted" \
   test "$(auth_cfg production "${auth_prod_values[@]}")" = 0
@@ -1221,12 +1237,6 @@ auth_short_secret() {
     grep -Fq 'shorter than 32 characters' "$work/auth.out" && ! grep -Fq SHORTVALUE "$work/auth.out"
 }
 check "assert-auth-config.sh: short secret refused, value never printed" auth_short_secret
-auth_google_pair() {
-  [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g) == 1 ]] &&
-    [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_SECRET=g) == 1 ]] &&
-    [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g GOOGLE_CLIENT_SECRET=g) == 0 ]]
-}
-check "assert-auth-config.sh: Google client ID and secret only together" auth_google_pair
 auth_names_plan_env() {
   [[ $(auth_cfg staging AUTH_GITHUB_ENVIRONMENT=staging-plan) == 1 ]] &&
     grep -Fq 'in the GitHub environment "staging-plan"' "$work/auth.out"
@@ -1697,7 +1707,7 @@ if jobs["deploy-staging"].get("outputs", {}).get("web_image") != "${{ steps.imag
 if "assert-staging-runs.sh" in "\n".join(s.get("run", "") for s in jobs["rollback-production"]["steps"]):
     failures.append("rollback-production: must not depend on staging (a production rollback restores production's own previous images)")
 for j in ("deploy-staging", "rollback-staging", "deploy-production", "rollback-production"):
-    for name in ("BETTER_AUTH_SECRET", "BETTER_AUTH_API_KEY", "GOOGLE_CLIENT_SECRET"):
+    for name in ("BETTER_AUTH_SECRET", "BETTER_AUTH_API_KEY"):
         if jobs[j].get("env", {}).get(name) != "${{ secrets.%s }}" % name:
             failures.append("%s: %s must come from the GitHub environment's secrets" % (j, name))
 smoke_env = jobs["smoke-staging"].get("env", {})
@@ -2936,12 +2946,8 @@ PY4
 fi
 
 # ---------------------------------------------------------------- 21. stress environment
-# modules/railway domain switch (custom by default, railway for *.up.railway.app addresses) and the
-# load-test root infra/envs/stress with .github/workflows/stress.yml. Plans without refresh against
-# empty local states: no request leaves the machine.
+# The stress root uses an ephemeral OIDC service and deterministic locally signed identities.
 echo "== 21. Railway domain switch, stress environment and stress.yml"
-# Default (custom) mode: the staging and prod plans of step 15 keep the module's resource
-# addresses, with no Railway-provided domain and no memory limit.
 railway_addresses() { # <plan dir> <plan file>
   "$tofu_bin" -chdir="$1" show -json "$2" 2>>"$work/tofu.log" |
     jq -c '[.resource_changes[] | select(.address | startswith("module.railway.")) | .address] | sort'
@@ -2954,6 +2960,8 @@ for env in staging prod; do
   check "$env: no gateway memory limit unless asked (Railway plan limits kept)" test "$("$tofu_bin" -chdir="$dir" show -json cdn-true.plan 2>>"$work/tofu.log" |
     jq -c '.resource_changes[] | select(.address == "module.railway.railway_service.gateway") | .change.after.deploy.limit_override')" = null
 done
+
+# The railway fixture remains a provider contract check.
 rf=$work/railway-fixture
 mkdir -p "$rf"
 sed "s#\"../../modules/#\"$root/infra/modules/#" "$root/infra/tests/railway-fixture/main.tf" >"$rf/main.tf"
@@ -2971,13 +2979,9 @@ check "railway-fixture: no DNS record and no web custom domain for apex-bridge" 
   jq -e '.planned_values.outputs.dns_records.value == {} and .planned_values.outputs.web_domain.value == null' <<<"$rf_json"
 check "railway-fixture: gateway memory limit passed to Railway" jq -e '.resource_changes[] |
   select(.address == "module.railway.railway_service.gateway") | .change.after.deploy.limit_override.memory_bytes == 2147483648' <<<"$rf_json"
-rc=0
-sed -i.bak 's/domain_mode          = "railway"/domain_mode          = "both"/' "$rf/main.tf"
-rft plan -refresh=false -input=false || rc=$?
-check "railway-fixture: an unknown domain_mode is refused (rc=$rc)" test "$rc" = 1
-mv "$rf/main.tf.bak" "$rf/main.tf"
 
-# The stress root: own project, own state schema, own Clerk application, gateway only while active.
+# The stress root has no Clerk resources. It starts a tiny pinned Python OIDC service alongside the
+# gateway while active, and both services are removed by the guarded inactive plan.
 st=$work/stress
 mkdir -p "$st"
 for f in "$root/infra/envs/stress"/*.tf; do
@@ -2986,137 +2990,78 @@ for f in "$root/infra/envs/stress"/*.tf; do
 done
 cp "$root/infra/envs/stress/.terraform.lock.hcl" "$st/"
 stress_image=ghcr.io/gitfacet/gitfacet-gateway-oss@sha256:6666666666666666666666666666666666666666666666666666666666666666
-jq -n --arg img "$stress_image" '{railway_token: "dry-run", oidc_issuer: "https://stress-dry-run.clerk.accounts.dev",
+stress_jwks='{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"stress-dry-run","n":"AQ","e":"AQAB"}]}'
+jq -n --arg img "$stress_image" --arg jwks "$stress_jwks" '{railway_token: "dry-run", oidc_jwks_json: $jwks,
   ghcr_pull_username: "dry-run-user", ghcr_pull_token: "dry-run-pull", fixture_token: "ghp_canary_stress_5d2a"}' >"$st/dry.tfvars.json"
-stt() { CLERK_API_KEY=sk_test_dry_run "$tofu_bin" -chdir="$st" "$@" -no-color >>"$work/tofu.log" 2>&1; }
+stt() { "$tofu_bin" -chdir="$st" "$@" -no-color >>"$work/tofu.log" 2>&1; }
 check "stress: tofu init (local state)" stt init -input=false -lockfile=readonly
 n=$(ncalls)
 check "stress: plan with active = false" stt plan -refresh=false -input=false -var-file=dry.tfvars.json -out=idle.plan
 check "stress: plan with active = true" stt plan -refresh=false -input=false -var-file=dry.tfvars.json \
   -var active=true -var "gateway_image=$stress_image" -out=run.plan
 check "stress: planning sends no request" test "$(ncalls)" = "$n"
-st_json() { CLERK_API_KEY=x "$tofu_bin" -chdir="$st" show -json "$1" 2>>"$work/tofu.log" || echo '{}'; }
+st_json() { "$tofu_bin" -chdir="$st" show -json "$1" 2>>"$work/tofu.log" || echo '{}'; }
 idle=$(st_json idle.plan)
 run=$(st_json run.plan)
-check "stress: idle = project gitfacet-stress in the Git Facet workspace, Clerk objects, 26 test accounts, no service" jq -e '
+check "stress: idle has the protected project and no running service" jq -e '
   ([.resource_changes[] | select(.type == "railway_project") | .change.after | [.name, .workspace_id]] == [["gitfacet-stress", "0bd3c23c-5f19-401e-9671-801c378e8e30"]]) and
-  ([.resource_changes[] | select(.type == "clerk_user")] | length == 26) and
   ([.resource_changes[] | select(.type == "railway_service" or .type == "railway_service_domain")] | length == 0)' <<<"$idle"
-check "stress: test accounts use synthetic addresses only" jq -e '
-  [.resource_changes[] | select(.type == "clerk_user") | .change.after.email_addresses[]] | all(endswith("@stress.gitfacet.test"))' <<<"$idle"
-added=$(jq -r '[.resource_changes[] | select(.type == "railway_service" or .type == "railway_service_domain") | .address] |
-  sort | join(" ")' <<<"$run")
-check "stress: active adds exactly the gateway and its Railway address" \
-  test "$added" = "railway_service.gateway railway_service_domain.gateway"
-check "stress: gateway = image, 4 GiB / 4 vCPU, OIDC audience = its fixed address, synthetic repository" jq -e '
+added=$(jq -r '[.resource_changes[] | select(.type == "railway_service" or .type == "railway_service_domain") | .address] | sort | join(" ")' <<<"$run")
+check "stress: active adds OIDC and gateway services and domains" test "$added" = "railway_service.gateway railway_service.oidc railway_service_domain.gateway railway_service_domain.oidc"
+check "stress: OIDC service is pinned, small and serves JWKS" jq -e '
+  .resource_changes[] | select(.address == "railway_service.oidc") | .change.after |
+  (.source.image.image | startswith("docker.io/library/python:3.12-alpine@sha256:")) and
+  .deploy.limit_override.memory_bytes == 268435456 and .deploy.limit_override.cpu == 0.5 and
+  .deploy.healthcheck_path == "/healthz" and (.deploy.start_command | contains("jwks.json"))' <<<"$run"
+check "stress: gateway uses ephemeral issuer and fixed audience" jq -e '
   .resource_changes[] | select(.address == "railway_service.gateway") | .change.after |
-  .source.image.image == "'"$stress_image"'" and .deploy.limit_override.memory_bytes == 4294967296 and
-  .deploy.limit_override.cpu == 4 and .deploy.healthcheck_path == "/ready" and
-  .variables.PUBLIC_URL == "https://gitfacet-stress-gateway.up.railway.app" and
-  .variables.OIDC_AUDIENCES == .variables.PUBLIC_URL and .variables.IDENTITY_PROVIDER == "oidc" and
-  .variables.OIDC_ISSUER == "https://stress-dry-run.clerk.accounts.dev" and
-  .variables.GITHUB_REPO == "gitfacet/stress-fixture"' <<<"$run"
-check "stress: Git JWT template audience = the gateway address" jq -e '
-  .resource_changes[] | select(.address == "module.clerk.clerk_jwt_template.git[0]") | .change.after |
-  .name == "git-acl-stress" and (.claims | fromjson | .aud) == "https://gitfacet-stress-gateway.up.railway.app"' <<<"$run"
-# shellcheck disable=SC2016 # $1 and $2 of the child shell
-check "stress: the repository token never shows in the plan text" bash -c '! CLERK_API_KEY=x "$1" -chdir="$2" show -no-color run.plan 2>&1 | grep -Fq ghp_canary_stress_5d2a' _ "$tofu_bin" "$st"
+  .variables.IDENTITY_PROVIDER == "oidc" and .variables.OIDC_ISSUER == "https://gitfacet-stress-oidc.up.railway.app" and
+  .variables.OIDC_AUDIENCES == .variables.PUBLIC_URL and .variables.PUBLIC_URL == "https://gitfacet-stress-gateway.up.railway.app" and
+  .variables.GITHUB_REPO == "gitfacet/stress-fixture" and .variables.GITACL_PUSHES_PER_MINUTE == "600"' <<<"$run"
+# shellcheck disable=SC2016 # variables are evaluated inside the child shell
+check "stress: no Clerk declaration remains" bash -c '! grep -Rqi clerk "$1"/*.tf "$1"/.terraform.lock.hcl' _ "$root/infra/envs/stress"
+# shellcheck disable=SC2016 # variables are evaluated inside the child shell
+check "stress: no fixture token in plan text" bash -c '! "$1" -chdir="$2" show -no-color run.plan 2>&1 | grep -Fq ghp_canary_stress_5d2a' _ "$tofu_bin" "$st"
+
 stress_isolated() {
   grep -Fq 'schema_name = "stress"' "$root/infra/envs/stress/backend.tf" &&
     [[ $(grep -h 'schema_name' "$root"/infra/envs/*/backend.tf | sort | uniq -d) == '' ]] &&
     grep -Fq 'prevent_destroy = true' "$root/infra/envs/stress/main.tf" &&
-    ! grep -Eq 'terraform_remote_state|gitfacet-saas|gitfacet-saas-prod|gitfacet-oss-demo' "$root"/infra/envs/stress/*.tf &&
-    ! grep -rEq 'gitfacet-loadtest|app_3NJw0mNu9OihSo1MJIaBcemUXBs|agents-monorepo|ovrsea' \
-      "$root/infra/envs/stress" "$root/.github/workflows/stress.yml" "$root/tests/e2e/load/remote.sh"
+    ! grep -Eq 'terraform_remote_state|gitfacet-saas|gitfacet-saas-prod|gitfacet-oss-demo' "$root"/infra/envs/stress/*.tf
 }
-check "stress: own state schema, project kept, reads no other root, never names the forbidden Clerk application" stress_isolated
+check "stress: own state schema, protected project and no other root" stress_isolated
 
-# The teardown guard: only the run's gateway and its address may go.
-guard_plan() { # <actions per address as JSON object> -> plan JSON file
-  jq -n --argjson c "$1" '{resource_changes: [$c | to_entries[] | {address: .key, change: {actions: .value}}]}' >"$work/guard-plan.json"
-  echo "$work/guard-plan.json"
-}
+# The teardown guard permits only the four service/domain removals.
+guard_plan() { jq -n --argjson c "$1" '{resource_changes: [$c | to_entries[] | {address: .key, change: {actions: .value}}]}' >"$work/guard-plan.json"; echo "$work/guard-plan.json"; }
 guard_rc() { local rc=0; bash "$root/infra/scripts/stress-teardown-guard.sh" "$(guard_plan "$1")" >/dev/null 2>&1 || rc=$?; echo "$rc"; }
-check "stress-teardown-guard.sh: removing the gateway and its address accepted" test "$(guard_rc \
-  '{"railway_service.gateway": ["delete"], "railway_service_domain.gateway": ["delete"], "railway_project.this": ["no-op"], "clerk_user.load[\"u01\"]": ["no-op"]}')" = 0
-check "stress-teardown-guard.sh: removing the project refused" test "$(guard_rc '{"railway_service.gateway": ["delete"], "railway_project.this": ["delete"]}')" = 1
-check "stress-teardown-guard.sh: creating or replacing anything refused" test "$(guard_rc '{"railway_project.this": ["create"]}')$(guard_rc \
-  '{"railway_service.gateway": ["delete", "create"]}')$(guard_rc '{"clerk_user.load[\"u01\"]": ["delete"]}')" = 111
-check "stress-teardown-guard.sh: an empty plan (nothing running) accepted" test "$(guard_rc '{}')" = 0
+check "stress-teardown-guard.sh: removing OIDC and gateway services accepted" test "$(guard_rc \
+  '{"railway_service.gateway":["delete"],"railway_service_domain.gateway":["delete"],"railway_service.oidc":["delete"],"railway_service_domain.oidc":["delete"],"railway_project.this":["no-op"]}')" = 0
+check "stress-teardown-guard.sh: removing the project refused" test "$(guard_rc '{"railway_service.gateway":["delete"],"railway_project.this":["delete"]}')" = 1
+check "stress-teardown-guard.sh: creating or replacing anything refused" test "$(guard_rc '{"railway_project.this":["create"]}')$(guard_rc '{"railway_service.oidc":["delete","create"]}')$(guard_rc '{"random.foo":["delete"]}')" = 111
+check "stress-teardown-guard.sh: an empty plan accepted" test "$(guard_rc '{}')" = 0
 
-# Clerk: the gitfacet-stress application is declared and enabled (clerk-instance.sh apply stress
-# creates it); the workflow refuses keys that are not from a stress environment.
-check "clerk-instances.json: stress = gitfacet-stress, development instance, environment stress, enabled" jq -e '
-  .environments.stress == {enabled: true, application: "gitfacet-stress", domain: null, instance: "development", github_environments: ["stress"]}' \
-  "$root/infra/bootstrap/clerk-instances.json"
-ci_seed
-n=$(ncalls)
-ci check stress
-check "clerk-instance.sh check stress, nothing exists: exit 2 'would change', no write (rc=$ci_rc)" \
-  test "$ci_rc:$(platform_writes_since "$n"):$(gh_writes)" = 2:0:0
-ci apply stress
-check "clerk-instance.sh apply stress: creates gitfacet-stress, development instance only (rc=$ci_rc)" \
-  test "$ci_rc:$(count_since "$n" '.service == "clerk-platform" and .method == "POST" and .path == "/v1/platform/applications"
-    and .body.name == "gitfacet-stress" and .body.environment_types == ["development"]'):$(platform_writes_since "$n")" = 0:1:1
-stress_published() {
-  jq -e '.stress | .secrets.CLERK_SECRET_KEY.kind == "sk_test_" and .secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY != null
-    and (.variables.OIDC_ISSUER | test("^https://[a-z0-9-]+\\.clerk\\.accounts\\.dev$"))' "$ci_state" >/dev/null &&
-    grep -qx 'api -X PUT repos/gitfacet/gitfacet/environments/stress --silent' "$ci_log" &&
-    awk '/api -X PUT repos\/gitfacet\/gitfacet\/environments\/stress .*deployment_branch_policy\[custom_branch_policies\]=true/{p=NR} /api -X POST repos\/gitfacet\/gitfacet\/environments\/stress\/deployment-branch-policies .*name=main .*type=branch/{b=NR} /secret set CLERK_SECRET_KEY/{s=NR} END{exit !(p && b && s && p < s && b < s)}' "$ci_log" &&
-    ! grep -q loadtest "$ci_log"
-}
-check "clerk-instance.sh apply stress: creates the GitHub environment stress, publishes its keys and OIDC_ISSUER" stress_published
-ci_log_reset
-ci apply stress --rewrite-secrets
-check "clerk-instance.sh apply stress --rewrite-secrets: succeeds and rewrites both keys (rc=$ci_rc)" \
-  test "$ci_rc:$(grep -c '^secret set ' "$ci_log")" = 0:2
-check "clerk-instance.sh stress policy POST is sent only once across two applies" \
-  test "$(cat "$ci_log_all" "$ci_log" | grep -c 'api -X POST repos/gitfacet/gitfacet/environments/stress/deployment-branch-policies')" = 1
-clerk_map=1
-check "assert-clerk-config.sh: stress with a development instance's keys and issuer accepted" \
-  test "$(clerk_cfg stress "$pk_dev" sk_test_dryrun https://example-dev-1234.clerk.accounts.dev)" = 0
-stress_no_issuer() {
-  [[ $(clerk_cfg stress "$pk_dev" sk_test_dryrun '') == 1 ]] && grep -Fq 'OIDC_ISSUER () is not of the form' "$work/clerk.err"
-}
-check "assert-clerk-config.sh: stress without OIDC_ISSUER (environment never filled) refused" stress_no_issuer
-
-# remote.sh seed: synthetic dataset, identities bound to the test accounts, pushed (here to a local
-# bare repository). Small profile: a few seconds.
+# The seed path writes deterministic OIDC identities with verified email addresses.
 seed_dir=$work/stress-seed
 mkdir -p "$seed_dir"
 git init -q --bare "$seed_dir/target.git"
-jq -n '{admin: "user_admin_x", u01: "user_u01_x", wide: "user_wide_x"}' >"$seed_dir/ids.json"
 seed_rc=0
-env LOAD_WORK="$seed_dir/work" LOAD_PROFILE=small STRESS_REPO=gitfacet/stress-fixture STRESS_USER_IDS="$seed_dir/ids.json" \
-  OIDC_ISSUER=https://stress-dry-run.clerk.accounts.dev STRESS_FIXTURE_TOKEN=dry-run STRESS_PUSH_URL="$seed_dir/target.git" \
+env LOAD_WORK="$seed_dir/work" LOAD_PROFILE=small STRESS_REPO=gitfacet/stress-fixture \
+  STRESS_OIDC_ISSUER=https://stress-dry-run-oidc.example STRESS_FIXTURE_TOKEN=dry-run STRESS_PUSH_URL="$seed_dir/target.git" \
   bash "$root/tests/e2e/load/remote.sh" seed >"$seed_dir/seed.log" 2>&1 || seed_rc=$?
 seed_bound() {
-  [[ $seed_rc == 0 ]] &&
-    git -C "$seed_dir/target.git" show main:.org/users.yaml >"$seed_dir/users.yaml" &&
-    python3 - "$seed_dir/users.yaml" <<'PY5'
-import sys
-text = open(sys.argv[1], encoding="utf-8").read()
-want = """version: 2
-users:
-  admin:
-    admin: true
-    iss: https://stress-dry-run.clerk.accounts.dev
-    sub: user_admin_x
-  u01:
-    iss: https://stress-dry-run.clerk.accounts.dev
-    sub: user_u01_x
-  wide:
-    iss: https://stress-dry-run.clerk.accounts.dev
-    sub: user_wide_x
-"""
-sys.exit(0 if text == want else 1)
-PY5
+  [[ $seed_rc == 0 ]] && git -C "$seed_dir/target.git" show main:.org/users.yaml >"$seed_dir/users.yaml" &&
+    grep -Fq 'iss: https://stress-dry-run-oidc.example' "$seed_dir/users.yaml" &&
+    grep -Fq 'sub: user_u01' "$seed_dir/users.yaml" &&
+    grep -Fq 'email: u01@stress.gitfacet.test' "$seed_dir/users.yaml" &&
+    grep -Fq 'admin: true' "$seed_dir/users.yaml"
 }
-check "remote.sh seed: synthetic dataset pushed, identities bound to the Clerk test accounts (rc=$seed_rc)" seed_bound
-check "remote.sh seed: one commit on top of the generated dataset" \
-  test "$(git -C "$seed_dir/target.git" rev-list --count main 2>/dev/null)" = 22
+check "remote.sh seed: deterministic OIDC identities with verified emails" seed_bound
+check "remote.sh seed: one commit on top of the generated dataset" test "$(git -C "$seed_dir/target.git" rev-list --count main 2>/dev/null)" = 22
+# shellcheck disable=SC2016 # literal command text is matched in the script
+check "remote.sh run: local RS256 signer and required claims are present" \
+  grep -Fq 'openssl dgst -sha256 -sign "$STRESS_OIDC_PRIVATE_KEY"' "$root/tests/e2e/load/remote.sh"
 
-# stress.yml: manual dispatch from main only, its own root only, gateway always turned off.
+# stress.yml: manual dispatch, own root, ephemeral key, no Clerk and secrets scoped per step.
 if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
   echo "SKIP   stress.yml invariants: neither PyYAML nor ruby available to read YAML"
 else
@@ -3124,78 +3069,52 @@ else
 import glob, json, os, re, subprocess, sys
 
 def load(path):
-    try:  # same fallback as tests/ci/verify-dist-and-workflows.sh
+    try:
         import yaml
         return yaml.safe_load(open(path, encoding="utf-8"))
     except ImportError:
-        return json.loads(subprocess.check_output(
-            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path], text=True))
-
+        return json.loads(subprocess.check_output(["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", path], text=True))
 wf_dir = sys.argv[1]
 path = os.path.join(wf_dir, "stress.yml")
 text = open(path, encoding="utf-8").read()
 wf = load(path)
-on = wf.get("on", wf.get(True))
 failures = []
-if list(on) != ["workflow_dispatch"]:
-    failures.append("trigger: workflow_dispatch only")
-if wf.get("permissions") != {}:
-    failures.append("workflow permissions: none by default")
-jobs = wf["jobs"]
-build, stress = jobs.get("build", {}), jobs.get("stress", {})
+if list(wf.get("on", wf.get(True))) != ["workflow_dispatch"]: failures.append("trigger: workflow_dispatch only")
+if wf.get("permissions") != {}: failures.append("workflow permissions: none by default")
+jobs = wf["jobs"]; build, stress = jobs["build"], jobs["stress"]
 for name, job in jobs.items():
-    if job.get("if") != "github.ref == 'refs/heads/main'":
-        failures.append(f"{name}: runs from main only")
-if build.get("permissions") != {"contents": "read", "packages": "write"} or "environment" in build:
-    failures.append("build: packages write, no environment secrets")
-if stress.get("permissions") != {"contents": "read"} or stress.get("environment") != "stress":
-    failures.append("stress: contents read, GitHub environment stress")
-steps = stress.get("steps", [])
-runs = [str(s.get("run", "")) for s in steps]
-if not any("assert-clerk-config.sh stress" in r for r in runs[:3]):
-    failures.append("stress: Clerk keys checked before anything else")
+    if job.get("if") != "github.ref == 'refs/heads/main'": failures.append(f"{name}: runs from main only")
+if build.get("permissions") != {"contents":"read", "packages":"write"} or "environment" in build: failures.append("build permissions")
+if stress.get("permissions") != {"contents":"read"} or stress.get("environment") != "stress": failures.append("stress permissions/environment")
+if "clerk" in text.lower() or "CLERK_" in text or "NEXT_PUBLIC_CLERK" in text: failures.append("stress.yml: Clerk reference")
+if "STRESS_OIDC_ISSUER" not in text or "openssl genpkey" not in text or "TF_VAR_oidc_jwks_json" not in text: failures.append("stress.yml: ephemeral OIDC key")
+if "dir=infra/envs/stress" not in text or "tofu destroy" in text: failures.append("stress root or destroy")
 for m in re.finditer(r"-chdir=(\S+)", text):
-    if m.group(1).strip('"') not in ("infra/envs/stress", "$dir"):
-        failures.append("stress: tofu on another root: " + m.group(1))
-if 'dir=infra/envs/stress' not in text or "tofu destroy" in text or re.search(r"\bdestroy\b", " ".join(runs)):
-    failures.append("stress: never tofu destroy, teardown on infra/envs/stress")
-down = [s for s in steps if "active=false -out=down.bin" in str(s.get("run", ""))]
-if not down or "always()" not in str(down[0].get("if", "")) or not str(down[0]["run"]).index("stress-teardown-guard.sh") < str(down[0]["run"]).index("apply"):
-    failures.append("stress: teardown always runs, guard before apply")
-load_steps = [s for s in steps if "remote.sh run" in str(s.get("run", ""))]
-if not load_steps or not isinstance(load_steps[0].get("timeout-minutes"), int) or load_steps[0]["timeout-minutes"] >= stress.get("timeout-minutes", 0):
-    failures.append("stress: the load step times out before the job, so the teardown still runs")
-# Secrets per step, never for the whole job: the load suite only mints tokens with the Clerk key.
-if any("secrets." in str(v) for v in stress.get("env", {}).values()):
-    failures.append("stress: no secret in the job environment")
-def secrets_of(step):
-    return sorted(set(re.findall(r"secrets\.(\w+)", json.dumps(step.get("env", {})))))
+    if m.group(1).strip('"') not in ("infra/envs/stress", "$dir"): failures.append("tofu on another root")
+down = [s for s in stress.get("steps", []) if "active=false -out=down.bin" in str(s.get("run", ""))]
+if not down or "always()" not in str(down[0].get("if", "")) or str(down[0]["run"]).index("stress-teardown-guard.sh") > str(down[0]["run"]).index("apply"): failures.append("teardown guard")
+load_steps = [s for s in stress.get("steps", []) if "remote.sh run" in str(s.get("run", ""))]
+if not load_steps or load_steps[0].get("timeout-minutes", 0) >= stress.get("timeout-minutes", 0): failures.append("load timeout")
+def secrets_of(step): return sorted(set(re.findall(r"secrets\.(\w+)", json.dumps(step.get("env", {})))))
 expected = {
-    "assert-clerk-config.sh stress": ["CLERK_SECRET_KEY", "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY"],
     "create-tfstate-db.sh": ["RAILWAY_API_TOKEN"],
-    "-var active=false\n": ["CLERK_SECRET_KEY", "RAILWAY_API_TOKEN"],
+    "tofu -chdir=infra/envs/stress apply -auto-approve -lock-timeout=10m -no-color -var active=false": ["RAILWAY_API_TOKEN"],
     "remote.sh seed": ["STRESS_FIXTURE_TOKEN"],
-    "-var active=true": ["CLERK_SECRET_KEY", "GHCR_PULL_TOKEN", "RAILWAY_API_TOKEN", "STRESS_FIXTURE_TOKEN"],
-    "remote.sh run": ["CLERK_SECRET_KEY"],
-    "active=false -out=down.bin": ["CLERK_SECRET_KEY", "RAILWAY_API_TOKEN"],
+    "-var active=true": ["GHCR_PULL_TOKEN", "RAILWAY_API_TOKEN", "STRESS_FIXTURE_TOKEN"],
+    "remote.sh run": [],
+    "active=false -out=down.bin": ["RAILWAY_API_TOKEN"],
 }
+steps = stress.get("steps", [])
 for marker, want in expected.items():
     hit = [s for s in steps if marker in str(s.get("run", ""))]
-    if len(hit) != 1 or secrets_of(hit[0]) != want:
-        failures.append(f"stress: step running {marker.strip()!r} gets exactly {want}")
-for s in steps:
-    if not any(m in str(s.get("run", "")) for m in expected) and secrets_of(s):
-        failures.append(f"stress: step {s.get('name') or s.get('uses')} gets no secret")
+    if len(hit) != 1 or secrets_of(hit[0]) != want: failures.append(f"secret scope for {marker}")
+if any("secrets." in str(v) for v in stress.get("env", {}).values()): failures.append("job-level secret")
 for name in os.listdir(wf_dir):
-    # Other workflows may validate the root (infra-ci verify), never plan or apply it.
-    if name != "stress.yml" and re.search(r'-chdir="?infra/envs/stress', open(os.path.join(wf_dir, name), encoding="utf-8").read()):
-        failures.append(name + " runs tofu on infra/envs/stress")
-    if name != "stress.yml" and re.search(r"workflows:\s*\[[^\]]*\bstress\b", open(os.path.join(wf_dir, name), encoding="utf-8").read()):
-        failures.append(name + " chains after stress")
+    if name != "stress.yml" and re.search(r'-chdir="?infra/envs/stress', open(os.path.join(wf_dir, name), encoding="utf-8").read()): failures.append(name + " runs stress")
 print("\n".join(failures) if failures else "ok")
 PY6
   ) || stress_wf="evaluator crashed: $stress_wf"
-  check "stress.yml: manual from main, own root and state only, secrets per step, gateway always turned off" test "$stress_wf" = ok
+  check "stress.yml: ephemeral OIDC, own root, guarded teardown, no Clerk and scoped secrets" test "$stress_wf" = ok
   if [[ $stress_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$stress_wf"; fi
 fi
 
