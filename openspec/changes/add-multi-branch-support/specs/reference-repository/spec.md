@@ -227,7 +227,7 @@ The reference repository SHALL obtain one shared upstream `ls-refs` response wit
 - **THEN** `refs/heads/feat/x` is pruned locally before the snapshot is published
 
 ### Requirement: Branch-count envelope
-The reference repository SHALL enforce `GITACL_MAX_BRANCHES`, default `200`, before publishing a snapshot. A repository with at most `50` heads MAY be inside the declared envelope. Above `50` and at or below the hard ceiling it remains served with `ALERT envelope`, `/status` counters, and the fixed push notice. At the hard ceiling it returns a generic capacity or rules-unavailable 503 without exposing the branch list.
+The reference repository SHALL enforce `GITACL_MAX_BRANCHES`, default `200`, before publishing a snapshot. A repository with at most `50` heads MAY be inside the declared envelope. Above `50` and at or below `GITACL_MAX_BRANCHES` (including `branches == 200`), it remains served with `ALERT envelope`, `/status` counters, and the fixed push notice so reads, updates to existing branches, and super-admin deletions stay operational. Strictly above `GITACL_MAX_BRANCHES` (`branches > GITACL_MAX_BRANCHES`, reachable only via external upstream writes because gateway creations stop before reaching the ceiling), it returns a generic capacity or rules-unavailable `503` without exposing the branch list.
 
 ### Requirement: Branch-aware internal service
 The #90 loopback read-only Git service SHALL serve all synchronized `refs/heads/*` for Josh reads while preserving workspace/repository credential-to-path matching, mode `0700`, no upstream token in Josh, and no receive-pack endpoint. A client-facing request MUST still be authorized against a branch-local view before any object is sent.

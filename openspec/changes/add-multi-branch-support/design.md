@@ -46,7 +46,7 @@ and retain `--prune --no-tags --quiet`. The fetch runs under `ReferenceRepositor
 
 `ReferenceRepository::read_head` stays for the default branch. Add `read_heads` or an equivalent bounded `for-each-ref` method returning all local heads. Add `branch_head(branch)` and `contains_commit` helpers that validate a branch name and OID before invoking Git. The existing `permission_files_at`, `permission_tree_digest`, `all_paths_at`, `exact_renames_at`, and history helpers take an explicit head and therefore work for any branch after comments and error strings stop saying only `main`.
 
-A successful synchronization publishes the snapshot and local refs atomically from the request's perspective. If the upstream exceeds `GITACL_MAX_BRANCHES` (default `200`), the repository fails safely with a generic 503 and `ALERT branches ceiling`; no partial snapshot is advertised. When the count is above the soft envelope of `50`, the repository remains served, `/status` reports the condition, and accepted pushes include the existing fixed envelope notice.
+A successful synchronization publishes the snapshot and local refs atomically from the request's perspective. For counts above the soft envelope of `50` and at or below `GITACL_MAX_BRANCHES` (default `200`), including at `branches == GITACL_MAX_BRANCHES`, the repository remains served — `/status` reports the condition, accepted pushes include the fixed envelope notice, reads and existing-branch updates stay available, and super-admin deletions remain operational so branches can always be pruned through the gateway. Only if the upstream snapshot strictly exceeds `GITACL_MAX_BRANCHES` (`branches > GITACL_MAX_BRANCHES`, reachable only via direct external upstream writes) does the repository fail safely with a generic `503` and `ALERT branches ceiling`; no partial snapshot is advertised.
 
 ### 2.3 #90 ordering
 
@@ -117,13 +117,13 @@ Replace the current `AnnounceKey = (RepoKey, user, tip)` with a key containing t
 
 The value is a bounded vector of `AnnouncedBranch { branch, head, person, at }`. On advertisement, record every branch that authorized the view tip. The record is retained for `ANNOUNCE_RETENTION` and contains no filter or path.
 
-At `POST git-upload-pack` arrival, parse all v0 wants with `pktline::parse_upload_request`. For each want `W`, require at least one authorizing branch `B` such that `B` still exists and one of these holds.
+At `POST git-upload-pack` arrival, parse all v0 wants with `pktline::parse_upload_request`. Every requested want `W` MUST equal an exact authorized view tip OID — never merely an ancestor or reachable object — by satisfying at least one of the following for an existing branch `B` in the fresh `BranchSnapshot` at arrival head `H_B'`:
 
-- `H_B' == H_B`.
-- `!permissions_changed(H_B, H_B')` and the previously pinned view remains valid.
-- A fresh view of `B` at `H_B'` for the same issuer and subject still yields `W`.
+- `W` was recently announced for `(RepoKey, issuer, external_subject, W)` on `B` at head `H_B`, and `H_B' == H_B`.
+- `W` was recently announced for `(RepoKey, issuer, external_subject, W)` on `B` at head `H_B`, `!permissions_changed(H_B, H_B')`, and the pinned view at `H_B` remains valid.
+- The caller's fresh recomputed view tip `V_B'` of `B` at `H_B'` equals `W` (`W == V_B'`).
 
-If `W` was not recently announced, compare it to every currently visible branch view at arrival. If it was announced and all authorizing branches changed permissions so that it is no longer authorized, return HTTP 503 with `Retry-After: 1` and `git-acl: view changed, retry the command`. If it never matches any currently authorized view, return HTTP 403 `git-acl: unadvertised object`. Hidden branch names, identities, and paths never appear in either response.
+If `W` was recently announced for this caller and none of the above holds (for instance, every authorizing branch was deleted or changed permissions so `W` is no longer a valid current or pinned view tip), return HTTP 503 with `Retry-After: 1` and `git-acl: view changed, retry the command`. If `W` was not recently announced for this caller and does not equal any currently visible branch's view tip `V_B'` (including non-tip ancestors, unadvertised commits, or objects from hidden branches), return HTTP 403 `git-acl: unadvertised object`. Hidden branch names, identities, and paths never appear in either response.
 
 ### 5.2 Single and multi-want paths
 
@@ -166,8 +166,8 @@ There is no `+` and no bare `--force`. Concurrent changes to another branch do n
 `cmd.new == ZERO_ID` is deletion.
 
 - Deleting `default_branch` always returns `Code::Branch`, including for a super-admin.
-- For `B != default_branch`, consult `BranchSnapshot` first (without calling `rules_at`, `filter_at`, or `pinned_advertisement` when `B` is absent): if `B` is absent from `BranchSnapshot`, return `Code::Unauthorized` immediately. If `B` is present at `H_B`, resolve the caller at `H_B`; if the caller is not a branch-local super-admin at `H_B` (including `Unlisted`, `NameTaken`, a writer, or a folder-admin), return the exact same `Code::Unauthorized` refusal with no branch-existence, branch-history, hidden-path, or membership detail.
-- Only after confirming that `B` exists at `H_B` and the caller is a super-admin at `H_B`, check `cmd.old == V_B`; a mismatch returns `Code::FastForward`. This ordering prevents absent, hidden, and unauthorized branches from producing distinguishable error codes.
+- For `B != default_branch`, consult `BranchSnapshot` first (without calling `rules_at`, `filter_at`, or `pinned_advertisement` when `B` is absent): if `B` is absent from `BranchSnapshot`, return `Code::Unauthorized` immediately. If `B` is present at `H_B`, load rules and resolve the caller at `H_B`; if `B` is healthy and the caller is not a branch-local super-admin at `H_B` (including `Unlisted`, `NameTaken`, a writer, or a folder-admin), return the exact same `Code::Unauthorized` refusal with no branch-existence, branch-history, hidden-path, or membership detail.
+- Only after confirming that `B` exists at `H_B` and the caller is a super-admin at `H_B`, check `cmd.old == V_B`; a mismatch returns `Code::FastForward`. For healthy non-default branches, absent, hidden, and unauthorized deletions therefore return the exact same `Code::Unauthorized` response. Two bounded residual side channels remain inherent to branch-local rules evaluation (paralleling the creation CAS oracle in §6.5): (1) if an existing non-default branch carries deterministically invalid rules (`RulesError::Invalid`), rules loading at `H_B` fails with generic HTTP `503` (per §4.3) rather than `Code::Unauthorized`, and transient upstream/rules outages return `503`/`502`; and (2) uncached existing branches load rules at `H_B` before refusing, creating a timing difference relative to absent branches. In all cases, hidden branch OIDs, paths, permission files, and directory members are never disclosed.
 - Execute `git push --force-with-lease=refs/heads/<B>:<H_B> :refs/heads/<B>`. The empty destination is a deletion, and the exact lease prevents deleting commits added concurrently.
 - Perform bounded uncached `ls-refs` or `remote_head` read-back across all `refs/heads/*`. Return success only after `<B>` is absent, then prune the local ref. If the command reports failure or interruption, follow the #83 read-back cases. An upstream rejection remains `Code::Upstream` only when the status line and negative read-back prove refusal. An inconclusive result is `push outcome unknown`.
 
@@ -187,7 +187,12 @@ The write still uses `--force-with-lease=refs/heads/<B>:<H_B>`, never `--force` 
 
 ### 6.5 Branch creation
 
-For `cmd.old == ZERO_ID` and `cmd.new != ZERO_ID`, authenticate the caller and require write rights somewhere in a visible source branch. Validate `<B>` and require a non-default head namespace. The client is assumed to have created the branch from a visible source view `V_S` and to send `0000... <new> refs/heads/<B>`.
+For `cmd.old == ZERO_ID` and `cmd.new != ZERO_ID`, authenticate the caller and require write rights somewhere in a visible source branch. Validate `<B>` and require a non-default head namespace. Enforce both branch-creation protections before writing upstream:
+
+- **Per-caller hourly rate limit (`GITACL_BRANCH_CREATES_PER_HOUR`, default `10`)**: track branch creations per `(RepoKey, issuer, external_subject)` over a rolling one-hour window (inactive in `dev` unless explicitly set, mirroring `GITACL_PUSHES_PER_MINUTE`) and refuse excess creations with `Code::RateLimit` (`too many branch creations, retry later`).
+- **Pre-creation ceiling guard under `write_lock`**: under the per-repository write lock, require `snapshot.heads.len() < GITACL_MAX_BRANCHES` before creating `<B>`. When `snapshot.heads.len() >= GITACL_MAX_BRANCHES`, refuse the creation with `Code::Branch` (`remote: git-acl: denied: refs/heads/<B>: branch: branch limit reached`), exposing no hidden branch names or exact branch count. No gateway push can therefore push the repository above `GITACL_MAX_BRANCHES` or trigger repository-wide `503` unavailability, while updates to existing branches and super-admin deletions remain operational at the ceiling.
+
+The client is assumed to have created the branch from a visible source view `V_S` and to send `0000... <new> refs/heads/<B>`.
 
 An orphan branch with a zero-parent root commit in a non-empty repository is always `Code::Branch`. It has no trusted `.org/` or `.permissions` base.
 
@@ -228,7 +233,8 @@ A developer with `read` on `main` and `write` on `feat/x` is therefore never thr
 - `server/crates/core/src/acl_store.rs` increases `HISTORIES_KEPT` from `64` to `256`, with `chains` using the same branch-aware bound. `by_head`, `by_tree`, `views`, `histories`, and `chains` already include repository and head/tree components and must keep those components. `compute_view`, `history_at`, `chain_at`, and `moves_at` must not assume `main` when choosing a first-parent segment or composing a cut-off.
 - `App::advertisements` stores branch-independent `PinnedView` values keyed by `(RepoKey, head, filter_sha256)`. Dynamic rendering adds only authorized branch refs, so cache hits cannot disclose another caller's branch set.
 - `App::announced` stores issuer and external subject. Two identities with the same display `person` at different issuers cannot consume each other's announcements.
-- `GITACL_MAX_BRANCHES` defaults to `200`. At `branches <= 50` the soft envelope is healthy. Above it, emit the existing envelope alert, expose counters in `/status`, and send the push notice. At the hard ceiling, fail safely before advertisement or body acceptance.
+- `GITACL_MAX_BRANCHES` defaults to `200`. At `branches <= 50` the soft envelope is healthy. For `50 < branches <= GITACL_MAX_BRANCHES` (including `branches == 200`), emit `ALERT envelope`, expose counters in `/status`, and send the push notice while keeping reads, updates, and super-admin deletions operational; refuse gateway branch creations once `snapshot.heads.len() >= GITACL_MAX_BRANCHES` (`Code::Branch`, `branch limit reached`). Fail safely with `503` and `ALERT branches ceiling` only if an external upstream write pushes `branches > GITACL_MAX_BRANCHES`.
+- `GITACL_BRANCH_CREATES_PER_HOUR` defaults to `10` branch creations per `(RepoKey, issuer, external_subject)` per rolling hour (`Code::RateLimit` `too many branch creations, retry later`; inactive in `dev` unless explicitly set, mirroring `GITACL_PUSHES_PER_MINUTE`).
 - The #90 `GITACL_MAX_CONNECTIONS`, `GITACL_MAX_CONCURRENT_PUSHES`, `GITACL_PUSH_QUEUE_SECS`, `GITACL_HEAD_CHECK_SECS`, and `GITACL_RULES_FAIL_SECS` behavior remains unchanged unless a batch explicitly adds per-repository branch accounting.
 
 ## 8. Error and observability contract
