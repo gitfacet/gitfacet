@@ -169,8 +169,8 @@ jobs:
           tags: gitfacet-server-public:verify
           # Read-only fallback to the distributable image family for shared chef layers.
           cache-from: |
-            type=gha,scope=gitfacet-server-public
-            type=gha,scope=git-acl-dist
+            type=gha,scope=gitfacet-server-public${{ runner.arch == 'ARM64' && '-arm64' || '' }}
+            type=gha,scope=git-acl-dist${{ runner.arch == 'ARM64' && '-arm64' || '' }}
 
       # Before touching the external token: nothing private, green code, healthy image.
       # Tools installed above are added to this step's PATH only (never written to GITHUB_PATH

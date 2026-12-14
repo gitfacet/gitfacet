@@ -57,7 +57,7 @@ jobs:
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ${{ vars.GITFACET_CD_AMD64_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     permissions:
       contents: read
       # Reads cd-railway runs and their artifacts (last deployed release).

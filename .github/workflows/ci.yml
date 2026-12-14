@@ -28,6 +28,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CI_CACHE_SALT: ${{ vars.CI_CACHE_SALT }}
+  CI_HEAVY_RUNNER: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
   RUST_TOOLCHAIN: 1.91.1
   TRIVY_VERSION: 0.76.2
   TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
@@ -721,8 +722,15 @@ jobs:
           set -euo pipefail
           rm -rf .ci-out/dist
           ./dist/assemble.sh .ci-out/dist
-          cache_args=(--cache-from "type=gha,scope=git-acl-dist")
-          if [ "${CI_BUILDKIT_CACHE_WRITE:-0}" = 1 ]; then cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=git-acl-dist"); fi
+          arch_suffix=""
+          case "$(uname -m)" in
+            x86_64|amd64) ;;
+            aarch64|arm64) arch_suffix="-arm64" ;;
+            *) echo "::error::unsupported architecture: $(uname -m)"; exit 1 ;;
+          esac
+          dist_scope="git-acl-dist${arch_suffix}"
+          cache_args=(--cache-from "type=gha,scope=${dist_scope}")
+          if [ "${CI_BUILDKIT_CACHE_WRITE:-0}" = 1 ]; then cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=${dist_scope}"); fi
           docker buildx build --load --progress plain "${cache_args[@]}" -t git-acl-dist:ci .ci-out/dist
           docker save git-acl-dist:ci | gzip -1 >"$RUNNER_TEMP/git-acl-dist.tar.gz"
           (cd "$RUNNER_TEMP" && sha256sum git-acl-dist.tar.gz >git-acl-dist.tar.gz.sha256)

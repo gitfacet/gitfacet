@@ -274,11 +274,18 @@ heavy CI jobs use `${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER 
 Linux jobs support amd64 and arm64 self-hosted labels, including Ubuntu 24.04 arm64 VMs on Apple
 silicon hosts. Their pinned Trivy and actionlint archives are selected from `uname -m` and checked
 before installation. The load tasks set separate Compose project names so concurrent load shards do
-not collide.
+not collide. `CI_HEAVY_RUNNER` is hashed into Turborepo's `globalEnv` (and `DIST_INPUT_SHA256`), so
+switching `GITFACET_CI_HEAVY_RUNNER` automatically invalidates cached task results and executes the
+suites on the new runner; if you replace the hardware or architecture behind an unchanged runner
+label, bump `CI_CACHE_SALT` or trigger `workflow_dispatch` with `full_run=true`. BuildKit GitHub
+Actions caches also append `-arm64` on arm64 runners so arm64 CI builds never overwrite the amd64
+`git-acl-dist` release cache.
 
 Railway release packaging stays strictly amd64. Set `GITFACET_CD_AMD64_RUNNER` to an amd64 Linux
 runner label when needed. It selects `cd-dist.package` and `cd-e2e-live.live`, and defaults to
-`ubuntu-latest`. `cd-public-pr.prepare` remains on the heavy CI runner because it verifies the
+`ubuntu-latest` (existing installations that already set an amd64 `GITFACET_CI_HEAVY_RUNNER`
+should also set `GITFACET_CD_AMD64_RUNNER` to that amd64 label to keep release packaging off
+`ubuntu-latest`). `cd-public-pr.prepare` remains on the heavy CI runner because it verifies the
 public export. `cd-railway.build`, `cd-saas.build`, and `cd-saas.deploy-production` stay on
 GitHub-hosted `ubuntu-latest` because they carry a deployment environment (`staging`/`production`)
 or the `packages: write` permission. Plan, aggregate, scope, publish, sync, and all other
@@ -328,8 +335,12 @@ per month.
    `GITFACET_CI_HEAVY_RUNNER` with the selected amd64 or arm64 Linux runner label. Keep
    `GITFACET_CI_RUNNER` empty unless a single label for all legacy jobs is required. RunsOn uses its
    assigned label in the same variable. For release packaging, set `GITFACET_CD_AMD64_RUNNER` to
-   an amd64 label or leave it unset for `ubuntu-latest`.
-3. Re-run CI and the CD workflows. Confirm the seven CI heavy jobs and `cd-public-pr.prepare` use
+   an amd64 label or leave it unset for `ubuntu-latest` (existing installations already on an amd64
+   `GITFACET_CI_HEAVY_RUNNER` should also set `GITFACET_CD_AMD64_RUNNER` to keep release packaging
+   off `ubuntu-latest`).
+3. Re-run CI and the CD workflows. Switching `GITFACET_CI_HEAVY_RUNNER` automatically invalidates
+   Turborepo caches via `CI_HEAVY_RUNNER` (use `full_run=true` or bump `CI_CACHE_SALT` if reusing
+   the same label on new hardware). Confirm the seven CI heavy jobs and `cd-public-pr.prepare` use
    the heavy label, `cd-dist.package` and `cd-e2e-live.live` use the amd64 label, and plan, `ci`,
    scope, publish, `cd-railway.build`, `cd-saas.build`, and `cd-saas.deploy-production` remain on
    `ubuntu-latest`.

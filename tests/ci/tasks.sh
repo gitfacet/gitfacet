@@ -132,17 +132,27 @@ trivy() { locked trivy "$(type -P trivy)" "$@"; }
 # lock, then reuse it). Layer cache in the GitHub Actions cache when the runtime exposes it.
 # docker_build <priority> <cache scope> <docker build arguments...>: in the compute queue; in CI,
 # with BuildKit's layer cache kept in the GitHub Actions cache (an unchanged Rust build is reused).
+docker_arch_suffix() {
+  case "$(uname -m)" in
+    x86_64|amd64) ;;
+    aarch64|arm64) printf -- '-arm64' ;;
+    *) echo "::error::unsupported architecture: $(uname -m)" >&2; return 1 ;;
+  esac
+}
 docker_build() {
   local prio=$1 scope=$2
   shift 2
   if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && docker buildx version >/dev/null 2>&1; then
-    local cache_args=(--cache-from "type=gha,scope=$scope")
+    local arch_suffix scoped
+    arch_suffix=$(docker_arch_suffix)
+    scoped="${scope}${arch_suffix}"
+    local cache_args=(--cache-from "type=gha,scope=$scoped")
     local extra_scope
     while IFS= read -r extra_scope; do
-      [ -n "$extra_scope" ] && cache_args+=(--cache-from "type=gha,scope=$extra_scope")
+      [ -n "$extra_scope" ] && cache_args+=(--cache-from "type=gha,scope=${extra_scope}${arch_suffix}")
     done < <(docker_cache_from_scopes)
     if [ "${CI_BUILDKIT_CACHE_WRITE:-0}" = 1 ]; then
-      cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=$scope")
+      cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=$scoped")
     fi
     compute "$prio" docker buildx build --load --progress plain "${cache_args[@]}" "$@"
   else

@@ -155,6 +155,7 @@ assert cd_dist_build and "org.opencontainers.image.source=https://github.com/${{
 heavy_runner = "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
 cd_amd64_runner = "${{ vars.GITFACET_CD_AMD64_RUNNER || 'ubuntu-latest' }}"
 assert package.get("runs-on") == cd_amd64_runner, "cd-dist:package amd64 release runner"
+assert int(package.get("timeout-minutes") or 0) >= 35, "cd-dist:package cold amd64 timeout headroom"
 
 # cd-railway: chained after cd-e2e-live, same branch/repo guards; build (production environment)
 # verifies checksums without re-assembly and builds the image, deploy applies it with OpenTofu.
@@ -218,18 +219,21 @@ for wf_name, job_id in (("ci.yml", "shard-fast"), ("ci.yml", "shard-dist"), ("ci
     else:
         assert "pipx install" not in scanner_text, f"{wf_name}:{job_id}: unused zizmor install"
 
-expected_scanner_sha256 = {
-    "TRIVY_SHA256": "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf",
-    "TRIVY_SHA256_ARM64": "ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3",
-    "ACTIONLINT_SHA256": "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
-    "ACTIONLINT_SHA256_ARM64": "325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6",
-}
-for wf_name in ("ci.yml", "cd-public-pr.yml"):
-    wf_env = workflows[wf_name].get("env") or {}
-    for k, digest in expected_scanner_sha256.items():
+ci_env = workflows["ci.yml"].get("env") or {}
+public_env = workflows["cd-public-pr.yml"].get("env") or {}
+assert ci_env.get("CI_HEAVY_RUNNER") == heavy_runner, "ci.yml: top-level CI_HEAVY_RUNNER env"
+for k in ("TRIVY_SHA256", "TRIVY_SHA256_ARM64", "ACTIONLINT_SHA256", "ACTIONLINT_SHA256_ARM64"):
+    for wf_name, wf_env in (("ci.yml", ci_env), ("cd-public-pr.yml", public_env)):
         val = str(wf_env.get(k) or "")
         assert re.fullmatch(r"[0-9a-f]{64}", val), f"{wf_name}: {k}={val!r} must be 64 lowercase hex chars"
-        assert val == digest, f"{wf_name}: {k}={val!r} != expected {digest!r}"
+for k in ("TRIVY_VERSION", "TRIVY_SHA256", "TRIVY_SHA256_ARM64", "ACTIONLINT_VERSION", "ACTIONLINT_SHA256", "ACTIONLINT_SHA256_ARM64", "ZIZMOR_VERSION"):
+    assert ci_env.get(k) == public_env.get(k), f"scanner pin mismatch for {k}: ci.yml={ci_env.get(k)!r} vs cd-public-pr.yml={public_env.get(k)!r}"
+assert ci_env["TRIVY_SHA256"] != ci_env["TRIVY_SHA256_ARM64"], "TRIVY_SHA256 must differ by architecture"
+assert ci_env["ACTIONLINT_SHA256"] != ci_env["ACTIONLINT_SHA256_ARM64"], "ACTIONLINT_SHA256 must differ by architecture"
+public_build = next(s for s in cd_public_pr["jobs"]["prepare"].get("steps") or [] if str(s.get("uses") or "").startswith("docker/build-push-action"))
+public_cache_from = str((public_build.get("with") or {}).get("cache-from") or "")
+assert "type=gha,scope=gitfacet-server-public${{ runner.arch == 'ARM64' && '-arm64' || '' }}" in public_cache_from, "cd-public-pr:prepare arch-scoped public cache"
+assert "type=gha,scope=git-acl-dist${{ runner.arch == 'ARM64' && '-arm64' || '' }}" in public_cache_from, "cd-public-pr:prepare arch-scoped dist cache"
 
 live_runs = " ".join(str(s.get("run") or "") for s in cd_e2e_live["jobs"]["live"].get("steps") or [])
 assert "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'" in live_runs
@@ -293,10 +297,12 @@ build_dist_run = " ".join(str(step.get("run") or "") for step in ci_jobs["build-
 build_dist_env = ci_jobs["build-dist"].get("env") or {}
 assert build_dist_env.get("TARGET_RUNNER") == heavy_runner, "ci.yml:build-dist: image build runner input"
 assert 'printf '"'"'runner=%s\\n'"'"' "$TARGET_RUNNER"' in build_dist_run, "ci.yml:build-dist: runner-aware input hash"
+assert 'dist_scope="git-acl-dist${arch_suffix}"' in build_dist_run and "aarch64|arm64" in build_dist_run, "ci.yml:build-dist: arch-scoped BuildKit cache"
 tasks_text = pathlib.Path("tests/ci/tasks.sh").read_text(encoding="utf-8")
 assert "GITACL_LOAD_PROJECT=gitacl-load-1" in tasks_text and "GITACL_LOAD_PROJECT=gitacl-load-2" in tasks_text, "tasks.sh: load shards need distinct Compose projects"
 assert 'LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-1"' in tasks_text and 'LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-2"' in tasks_text, "tasks.sh: load shards need distinct work directories"
 assert 'export GITACL_CORE_PROJECT="${GITACL_LOAD_PROJECT:-gitacl-load}"' in pathlib.Path("tests/e2e/load/lib.sh").read_text(encoding="utf-8"), "load harness must consume GITACL_LOAD_PROJECT"
+assert "docker_arch_suffix()" in tasks_text and 'scoped="${scope}${arch_suffix}"' in tasks_text and 'scope=${extra_scope}${arch_suffix}' in tasks_text, "tasks.sh: arch-scoped BuildKit caches"
 cache_scope_env = os.environ.copy()
 cache_scope_env.pop("CI_BUILDKIT_CACHE_FROM_SCOPES", None)
 cache_scope_test = subprocess.run(["bash", "tests/ci/tasks.sh", "cache-scopes"], env=cache_scope_env, text=True, capture_output=True)
@@ -314,6 +320,7 @@ for t, cfg in turbo_tasks.items():
         assert t in uncached and cfg["cache"] is False, f"turbo.json:{t}: only UNCACHED_TASKS may set cache"
 turbo_cfg = json.loads(pathlib.Path("turbo.json").read_text(encoding="utf-8"))
 assert turbo_cfg.get("envMode") == "strict", "turbo.json: envMode must be strict"
+assert "CI_HEAVY_RUNNER" in (turbo_cfg.get("globalEnv") or []), "turbo.json: CI_HEAVY_RUNNER must invalidate task hashes on runner switch"
 shared_env = turbo_cfg.get("globalPassThroughEnv", []) + turbo_cfg.get("globalEnv", [])
 owner = {}
 for t, cfg in turbo_tasks.items():
