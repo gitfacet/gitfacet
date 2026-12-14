@@ -1919,74 +1919,6 @@ where
         self.resolve_head_check(s, self.gw.policy.branches(s)).await
     }
 
-    /// Head check while the caller owns the shared repository write lock. The reference-backed
-    /// policy source uses its lock-aware synchronization path, so this cannot deadlock with a
-    /// concurrent maintenance task.
-    #[allow(dead_code)]
-    pub(crate) async fn current_head_locked(
-        &self,
-        s: &RepoSession,
-    ) -> Result<String, Response<Body>> {
-        self.resolve_head_check(s, self.gw.policy.branches_locked(s))
-            .await
-    }
-
-    /// Filter for `user` at commit `head` (including history cutoff), or refusal response.
-    #[allow(dead_code)]
-    pub(crate) async fn filter_at(
-        &self,
-        s: &RepoSession,
-        user: &str,
-        head: &str,
-    ) -> Result<String, Response<Body>> {
-        telemetry::timed(Phase::Filter, self.view_filter(s, user, head), of_result).await
-    }
-
-    #[allow(dead_code)]
-    async fn view_filter(
-        &self,
-        s: &RepoSession,
-        user: &str,
-        head: &str,
-    ) -> Result<String, Response<Body>> {
-        match self.gw.policy.view_at(s, head, user).await {
-            Ok(Some(v)) => Ok(v.filter),
-            Ok(None) => {
-                tracing::info!(%user, %head, "no access");
-                Err(text(
-                    StatusCode::FORBIDDEN,
-                    "git-acl: no access to this repository",
-                ))
-            }
-            Err(ViewError::Rules(e)) => Err(self.rules_failure(s, user, &e).await),
-            Err(ViewError::Period(PeriodError::Compile(e))) => {
-                tracing::error!(%user, %head, "filter compilation failed: {e}");
-                Err(text(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git-acl: rules not compilable",
-                ))
-            }
-            Err(ViewError::Period(e)) => {
-                // Log without filter or paths: cause, number of periods, length.
-                tracing::error!(%user, %head, "view unavailable: {e}");
-                Err(text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: view unavailable: contact a super-admin",
-                ))
-            }
-            Err(e @ ViewError::NonLinear { .. }) => {
-                tracing::error!(%user, %head, "{e}");
-                Err(text(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &format!(
-                        "git-acl: non-linear history on {}: history cutoff unsafe",
-                        s.tenant.default_branch()
-                    ),
-                ))
-            }
-        }
-    }
-
     /// Re-evaluate an announcement at its original commit. Deterministic rule failures on a
     /// non-default branch only remove that authorizing branch from consideration. The default
     /// branch and all transient failures remain fail-closed for the request.
@@ -2214,18 +2146,6 @@ where
 
     /// Advertisement of view `filter` at commit `head` read from josh, rewritten and checked
     /// (including josh hardening).
-    #[allow(dead_code)]
-    pub(crate) async fn pinned_advertisement(
-        &self,
-        s: &RepoSession,
-        user: &str,
-        head: &str,
-        filter: &str,
-    ) -> Result<pktline::Advertisement, Response<Body>> {
-        self.pinned_advertisement_for_branch(s, user, head, filter, s.tenant.default_branch())
-            .await
-    }
-
     pub(crate) async fn pinned_advertisement_for_branch(
         &self,
         s: &RepoSession,
@@ -4883,7 +4803,13 @@ MemAvailable:    1048576 kB\n";
         let (app, seen) = gateway(false).await;
         let main_session = session(&app).await;
         let main_adv = app
-            .pinned_advertisement(&main_session, "claire", H1, ":/dev")
+            .pinned_advertisement_for_branch(
+                &main_session,
+                "claire",
+                H1,
+                ":/dev",
+                main_session.tenant.default_branch(),
+            )
             .await
             .unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -4895,7 +4821,13 @@ MemAvailable:    1048576 kB\n";
         let mut release_session = session(&app).await;
         release_session.tenant.branch = "release".into();
         let release_adv = app
-            .pinned_advertisement(&release_session, "claire", H1, ":/dev")
+            .pinned_advertisement_for_branch(
+                &release_session,
+                "claire",
+                H1,
+                ":/dev",
+                release_session.tenant.default_branch(),
+            )
             .await
             .unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1);

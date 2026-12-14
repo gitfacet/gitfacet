@@ -856,13 +856,15 @@ where
                 ))
             }
         };
-        // `current_head_locked` deliberately does not publish a head before its rules are
-        // available. At this point the base rules have succeeded, so the checked head is safe to
-        // serve while the rest of this push is validated.
-        app.last_head
-            .lock()
-            .unwrap()
-            .insert(s.cache_key(), (head.clone(), Instant::now()));
+        // Publish the checked head into `last_head` only for the default branch after its base
+        // rules have loaded; non-default branch tips must never replace the default-branch cache
+        // read by `App::person`, `/status`, and `/ready`.
+        if target_branch == s.tenant.default_branch() {
+            app.last_head
+                .lock()
+                .unwrap()
+                .insert(s.cache_key(), (head.clone(), Instant::now()));
+        }
 
         // 3. Temporary repo (created before reading body): identity's view and pushed objects
         // only, never unfiltered H.
@@ -2134,34 +2136,6 @@ where
             }
         }
     }
-
-    /// Installs a freshly synchronized upstream head in the served-tip cache only after its
-    /// permission rules have loaded successfully. Callers hold the repository write lock.
-    #[allow(dead_code)]
-    async fn install_served_head(&self, s: &RepoSession, head: &str) -> bool {
-        match self.gw.policy.rules_at(s, head).await {
-            Ok(_) => {
-                if let Ok(snapshot) = self.gw.policy.branches_locked(s).await {
-                    self.remember_branches(s, snapshot);
-                } else {
-                    self.last_head
-                        .lock()
-                        .unwrap()
-                        .insert(s.cache_key(), (head.to_string(), Instant::now()));
-                }
-                true
-            }
-            Err(e) => {
-                self.mark_rules_unavailable();
-                tracing::error!(
-                    tenant = %s.tenant.id,
-                    head,
-                    "ALERT rules unavailable after push head synchronization: {e}"
-                );
-                false
-            }
-        }
-    }
 }
 
 /// Ensures `g` is readable from `work` before evaluating commit ancestry: prefers the fast
@@ -2350,14 +2324,6 @@ impl Finished {
             | Finished::Failed => "unknown",
             Finished::Report { .. } => "refused",
             Finished::Http { .. } => "error",
-        }
-    }
-
-    #[allow(dead_code)]
-    fn unknown() -> Self {
-        Finished::Report {
-            messages: vec![OUTCOME_UNKNOWN.to_string()],
-            status: Err(UNKNOWN_REASON),
         }
     }
 
@@ -4160,7 +4126,7 @@ mod tests {
                 vec![],
             ),
             (
-                Finished::unknown(),
+                Finished::unknown_for("main"),
                 vec!["unpack ok", "ng refs/heads/main push outcome unknown"],
                 vec![OUTCOME_UNKNOWN],
             ),
@@ -4316,7 +4282,7 @@ mod tests {
         .streamed(&outcome);
         let (_, refused) = Finished::refused(&[Refusal::new("refs/heads/main", Code::FastForward)])
             .streamed(&outcome);
-        let (_, unknown) = Finished::unknown().streamed(&outcome);
+        let (_, unknown) = Finished::unknown_for("main").streamed(&outcome);
         assert_eq!(accepted, PhaseOutcome::Ok);
         assert_eq!(refused, PhaseOutcome::Refused);
         assert_eq!(unknown, PhaseOutcome::Error);
@@ -4352,7 +4318,7 @@ mod tests {
         let task = PushTask::spawn(async move {
             let _flag = flag;
             tokio::time::sleep(Duration::from_secs(60)).await;
-            Finished::unknown()
+            Finished::unknown_for("main")
         });
         let r = Streamed::response(
             task,
@@ -4654,7 +4620,7 @@ mod tests {
                                 _ => {
                                     // Never ends: the response is cut below.
                                     tokio::time::sleep(Duration::from_secs(3600)).await;
-                                    Finished::unknown()
+                                    Finished::unknown_for("main")
                                 }
                             }
                         });
