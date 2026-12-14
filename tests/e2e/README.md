@@ -171,7 +171,7 @@ The 5 cases in `proxy-cases/` (`01` Alice visibility, `02` roles & 401, `03` all
 
 Reproduces the defects found by the stress test of December 11, 2026 (scenarios `A1`-`I1`) and
 locks in what held (`J1`-`N1`), against the distributable image (`dist/`, production entrypoint)
-in `IDENTITY_PROVIDER=dev`. Requirements: `openspec/changes/add-load-robustness-requirements/`.
+in `IDENTITY_PROVIDER=dev`. Requirements: `openspec/specs/load-robustness/spec.md` (archived change: `openspec/changes/archive/2026-12-14-add-load-robustness-requirements/`).
 
 ```bash
 tests/e2e/run-load.sh                          # quick profile (64 MiB repository, ~9 minutes)

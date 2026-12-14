@@ -64,6 +64,6 @@ This record captures the substantive decisions; the details of the fixes are in 
 
 - [`threat-model.md`](../security/threat-model.md), [`audit-findings.md`](../security/audit-findings.md), [`remediation-plan.md`](../security/remediation-plan.md)
 - [`saas-multitenant-blueprint.md`](../design/saas-multitenant-blueprint.md) §3.1–3.2 and §4.3–4.5, [`wave2-reconciliation.md`](../design/wave2-reconciliation.md)
-- Implementation deltas: [`saas-josh-pool/design.md`](../../openspec/changes/saas-josh-pool/design.md), [`saas-web-github-app/design.md`](../../openspec/changes/saas-web-github-app/design.md), [`passe2-coeur-modulaire/design.md`](../../openspec/changes/passe2-coeur-modulaire/design.md)
+- Implementation deltas: [`saas-josh-pool/design.md`](../../openspec/changes/archive/2026-12-14-saas-josh-pool/design.md), [`saas-web-github-app/design.md`](../../openspec/changes/saas-web-github-app/design.md), [`passe2-coeur-modulaire/design.md`](../../openspec/changes/passe2-coeur-modulaire/design.md)
 - [`ci.yml`](../../.github/workflows/ci.yml), [`cd-dist.yml`](../../.github/workflows/cd-dist.yml), [`dist/Dockerfile.saas`](../../dist/Dockerfile.saas)
 - Issues #15, #26
