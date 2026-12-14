@@ -2,8 +2,8 @@
 # Postgres migration harness for web/ (criterion C-4):
 # 1. starts a disposable Postgres container in Docker;
 # 2. runs node db/migrate.mjs twice: the second pass applies nothing;
-# 3. verifies github_installations, github_webhook_deliveries, and added columns;
-# 4. verifies E6 constraints (reserved slug, ".." segment);
+# 3. verifies github_installations, github_webhook_deliveries, workspace_service_accounts, and added columns;
+# 4. verifies E6 and service-account tenant-binding constraints (reserved slug, ".." segment, machine_id);
 # 5. verifies that modifying an applied migration file fails the runner.
 set -euo pipefail
 
@@ -44,15 +44,16 @@ echo "== 1st pass"
 node db/migrate.mjs | tee "$TMP/run1.log"
 grep -q "migration applied: 0001_workspaces" "$TMP/run1.log" || fail "0001 not applied"
 grep -q "migration applied: 0002_github_installations" "$TMP/run1.log" || fail "0002 not applied"
+grep -q "migration applied: 0003_service_accounts" "$TMP/run1.log" || fail "0003 not applied"
 
 echo "== 2nd pass (nothing to apply)"
 node db/migrate.mjs | tee "$TMP/run2.log"
 grep -q "migration applied" "$TMP/run2.log" && fail "second pass applied something"
 grep -q "database up to date" "$TMP/run2.log" || fail "second pass did not report database up to date"
-[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "2" ] || fail "schema_migrations must contain 2 rows"
+[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "3" ] || fail "schema_migrations must contain 3 rows"
 
 echo "== Schema"
-for t in github_installations github_webhook_deliveries schema_migrations; do
+for t in github_installations github_webhook_deliveries workspace_service_accounts schema_migrations; do
   [ "$(psql_q "SELECT to_regclass('public.$t') IS NOT NULL")" = "t" ] || fail "table $t missing"
 done
 for c in github_repo_id default_branch private enabled updated_at; do
@@ -74,6 +75,16 @@ for bad in 'acme/..' 'acme/.hidden' 'acme/docs.git'; do
   fi
 done
 psql_q "INSERT INTO workspace_repos (workspace_id, github_repo) VALUES ('$WS', 'acme/docs')" >/dev/null
+REPO_ID="$(psql_q "SELECT id FROM workspace_repos WHERE github_repo='acme/docs'")"
+psql_q "INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ('org_other', 'other', 'Other')" >/dev/null
+WS_OTHER="$(psql_q "SELECT id FROM workspaces WHERE slug='other'")"
+if psql_q "INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id) VALUES ('user_bad', '$WS', '$REPO_ID')" >/dev/null 2>&1; then
+  fail "invalid machine_id was accepted"
+fi
+if psql_q "INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id) VALUES ('mch_cross123', '$WS_OTHER', '$REPO_ID')" >/dev/null 2>&1; then
+  fail "cross-tenant service account binding was accepted"
+fi
+psql_q "INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id) VALUES ('mch_test123', '$WS', '$REPO_ID')" >/dev/null
 
 echo "== Migration modified after apply"
 cp db/migrations/*.sql "$TMP/"
@@ -86,6 +97,6 @@ grep -q "modified after being applied" "$TMP/run3.log" || { cat "$TMP/run3.log";
 grep -q "$PASS" "$TMP/run3.log" && fail "password appears in output"
 
 echo "== Startup skip"
-GITFACET_MIGRATE_ON_START=0 DATABASE_URL= node db/migrate.mjs --on-start | grep -q "skipped" || fail "GITFACET_MIGRATE_ON_START=0 ignored"
+GITFACET_MIGRATE_ON_START=0 DATABASE_URL='' node db/migrate.mjs --on-start | grep -q "skipped" || fail "GITFACET_MIGRATE_ON_START=0 ignored"
 
 echo "OK: idempotent migrations, complete schema, E6 constraints active, checksum verified"
