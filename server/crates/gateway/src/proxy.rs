@@ -158,6 +158,8 @@ struct RepositoryHealth {
     packed_limit: u64,
     files: u64,
     files_limit: u64,
+    branches: u64,
+    branches_limit: u64,
     envelope_exceeded: bool,
     alerts: u64,
 }
@@ -180,6 +182,8 @@ pub struct App<T, I, P, J> {
     pushes_in_flight: Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
     head_checks: Mutex<Bounded<RepoKey, Vec<Instant>>>,
     pushes: Mutex<Bounded<RepoKey, Vec<Instant>>>,
+    /// Rolling hourly branch-creation attempts keyed by repository and authenticated credential.
+    pub(crate) branch_creations: Mutex<Bounded<String, Vec<Instant>>>,
     /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
     /// Concurrent multi-want upload staging repositories.
@@ -434,7 +438,7 @@ pub(crate) fn filter_id(filter: &str) -> String {
     d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn advertisement_caps(body: &[u8]) -> String {
+pub(crate) fn advertisement_caps(body: &[u8]) -> String {
     pktline::parse(body)
         .ok()
         .into_iter()
@@ -641,6 +645,7 @@ where
             pushes_in_flight: Mutex::new(Bounded::new(1024)),
             head_checks: Mutex::new(Bounded::new(1024)),
             pushes: Mutex::new(Bounded::new(1024)),
+            branch_creations: Mutex::new(Bounded::new(4096)),
             upload_stages: Arc::new(Semaphore::new(MAX_CONCURRENT_STAGED_UPLOADS)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
@@ -931,13 +936,13 @@ where
                     Err(r) => return r,
                 };
                 if route == Route::ReceiveAdvertise {
-                    self.receive_advertise(&session, &user).await
+                    self.receive_advertise(&session, &identity).await
                 } else {
                     // A push answered with keepalive packets ends its `push.receive` phase when
                     // its response ends (`push.rs`), not when the handler returns.
                     telemetry::timed_response(
                         Phase::PushReceive,
-                        self.receive(session, &user, req, admission),
+                        self.receive(session, &user, &identity, req, admission),
                     )
                     .await
                 }
@@ -1055,6 +1060,7 @@ where
             visible.push(serde_json::json!({
                 "repository": tenant.repo,
                 "head": head,
+                "envelope_exceeded": envelope_exceeded,
                 "resource": {
                     "state": if health.capacity_ok { "ok" } else { "capacity" },
                     "required_bytes": health.required_bytes,
@@ -1066,6 +1072,8 @@ where
                     "packed_limit": health.packed_limit,
                     "files": health.files,
                     "files_limit": health.files_limit,
+                    "branches": health.branches,
+                    "branches_limit": health.branches_limit,
                     "identities": identities,
                     "identities_limit": 200,
                     "grants": grants,
@@ -1130,7 +1138,17 @@ where
             .and_then(|v| v.parse().ok())
             .unwrap_or(200_000);
         let forced = std::env::var("GITACL_ENVELOPE_EXCEEDED").as_deref() == Ok("1");
-        let envelope_exceeded = forced || packed_bytes > packed_limit || files > files_limit;
+        let (branches, branches_limit) = self
+            .last_branches
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|(snapshot, _)| (snapshot.heads.len() as u64, 50))
+            .unwrap_or((0, 50));
+        let envelope_exceeded = forced
+            || packed_bytes > packed_limit
+            || files > files_limit
+            || branches > branches_limit;
         let (required_bytes, available_bytes) =
             self.resource_capacity(tenant, packed_bytes, usage.2, usage.3);
         let capacity_ok = available_bytes >= required_bytes;
@@ -1143,6 +1161,8 @@ where
             packed_limit,
             files,
             files_limit,
+            branches,
+            branches_limit,
             envelope_exceeded,
             alerts: u64::from(!capacity_ok) + u64::from(envelope_exceeded),
         };
@@ -1740,7 +1760,7 @@ where
         self.rules_failure_scoped(s, user, e, true).await
     }
 
-    async fn rules_failure_scoped(
+    pub(crate) async fn rules_failure_scoped(
         &self,
         s: &RepoSession,
         user: &str,
@@ -1764,11 +1784,14 @@ where
             }
             _ => {
                 let _ = e;
-                tracing::error!(
-                    %user,
-                    tenant = %s.tenant.id,
-                    "ALERT rules unavailable"
-                );
+                if default_branch {
+                    tracing::error!(tenant = %s.tenant.id, "ALERT rules unavailable");
+                } else {
+                    tracing::error!(
+                        tenant = %s.tenant.id,
+                        "ALERT branch rules unavailable"
+                    );
+                }
                 unavailable()
             }
         }
@@ -1801,15 +1824,17 @@ where
     /// Publish a complete branch generation and keep the legacy default-head cache aligned.
     pub(crate) fn remember_branches(&self, s: &RepoSession, snapshot: BranchSnapshot) {
         let at = Instant::now();
+        let key = s.cache_key();
         self.last_branches
             .lock()
             .unwrap()
-            .insert(s.cache_key(), (snapshot.clone(), at));
+            .insert(key.clone(), (snapshot.clone(), at));
+        self.health.lock().unwrap().remove(&key);
         if let Some(head) = snapshot.heads.get(s.tenant.default_branch()) {
             self.last_head
                 .lock()
                 .unwrap()
-                .insert(s.cache_key(), (head.clone(), at));
+                .insert(key, (head.clone(), at));
         }
     }
 
@@ -1844,6 +1869,16 @@ where
                     return Err(RulesError::Unavailable(
                         "upstream default branch is missing".into(),
                     ));
+                }
+                let max_branches = self.gw.cfg.reference.max_branches;
+                if snapshot.heads.len() > max_branches {
+                    tracing::error!(
+                        tenant = %s.tenant.id,
+                        branches = snapshot.heads.len(),
+                        branches_limit = max_branches,
+                        "ALERT branches ceiling"
+                    );
+                    return Err(RulesError::Unavailable("branches ceiling".into()));
                 }
                 Ok(snapshot)
             },
@@ -1887,6 +1922,7 @@ where
     /// Head check while the caller owns the shared repository write lock. The reference-backed
     /// policy source uses its lock-aware synchronization path, so this cannot deadlock with a
     /// concurrent maintenance task.
+    #[allow(dead_code)]
     pub(crate) async fn current_head_locked(
         &self,
         s: &RepoSession,
@@ -1896,6 +1932,7 @@ where
     }
 
     /// Filter for `user` at commit `head` (including history cutoff), or refusal response.
+    #[allow(dead_code)]
     pub(crate) async fn filter_at(
         &self,
         s: &RepoSession,
@@ -1905,6 +1942,7 @@ where
         telemetry::timed(Phase::Filter, self.view_filter(s, user, head), of_result).await
     }
 
+    #[allow(dead_code)]
     async fn view_filter(
         &self,
         s: &RepoSession,
@@ -1952,7 +1990,7 @@ where
     /// Re-evaluate an announcement at its original commit. Deterministic rule failures on a
     /// non-default branch only remove that authorizing branch from consideration. The default
     /// branch and all transient failures remain fail-closed for the request.
-    async fn filter_at_branch(
+    pub(crate) async fn filter_at_branch(
         &self,
         s: &RepoSession,
         user: &str,
@@ -2081,7 +2119,10 @@ where
         )
     }
 
-    async fn current_branches(&self, s: &RepoSession) -> Result<BranchSnapshot, Response<Body>> {
+    pub(crate) async fn current_branches(
+        &self,
+        s: &RepoSession,
+    ) -> Result<BranchSnapshot, Response<Body>> {
         self.resolve_branches_check(s, self.gw.policy.branches(s))
             .await
     }
@@ -2173,6 +2214,7 @@ where
 
     /// Advertisement of view `filter` at commit `head` read from josh, rewritten and checked
     /// (including josh hardening).
+    #[allow(dead_code)]
     pub(crate) async fn pinned_advertisement(
         &self,
         s: &RepoSession,
@@ -2184,7 +2226,7 @@ where
             .await
     }
 
-    async fn pinned_advertisement_for_branch(
+    pub(crate) async fn pinned_advertisement_for_branch(
         &self,
         s: &RepoSession,
         user: &str,

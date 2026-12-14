@@ -493,6 +493,201 @@ sc_M19() {
 }
 
 # ---------------------------------------------------------------------------
+# Block M3 — receive-pack branch updates, creation, deletion, and guarded rewrites.
+# ---------------------------------------------------------------------------
+sc_M20() {
+  up_git branch feat/m3-update main
+  clone bob b
+  gi bob b fetch -q origin feat/m3-update
+  git -C "$(D b)" checkout -q -B feat/m3-update FETCH_HEAD
+  put b dev/m3-update.md "feature update"; commit b "M3 ordinary update"
+  push bob b origin HEAD:refs/heads/feat/m3-update
+  expect_rc0 "M20 ordinary feature update"
+  check "M20 feature file upstream" up_git show refs/heads/feat/m3-update:dev/m3-update.md
+  up_git update-ref -d refs/heads/feat/m3-update
+  only_main
+}
+
+sc_M21() {
+  clone bob b
+  git -C "$(D b)" checkout -q -b m3-create
+  put b dev/m3-create.md "created branch"; commit b "M3 branch creation"
+  push bob b origin HEAD:refs/heads/feat/m3-create
+  expect_rc0 "M21 branch creation"
+  check "M21 created branch" up_git show refs/heads/feat/m3-create:dev/m3-create.md
+  up_git update-ref -d refs/heads/feat/m3-create
+  only_main
+}
+
+sc_M22() {
+  up_git branch feat/m3-delete main
+  clone bob b; push bob b origin :refs/heads/main
+  expect_rcfail "M22 default deletion"; expect_out "M22 default deletion" "the default branch cannot be deleted"
+  clone antoine a; push antoine a origin :refs/heads/feat/m3-delete
+  expect_rc0 "M22 super-admin feature deletion"
+  local deleted_refs; deleted_refs="$(up_refs)"
+  if printf '%s\n' "$deleted_refs" | grep -Fxq 'refs/heads/feat/m3-delete'; then
+    ko "M22 feature deleted" "$deleted_refs"
+  else
+    ok
+  fi
+  only_main
+}
+
+sc_M23() {
+  up_git branch feat/m3-force main
+  clone bob b
+  gi bob b fetch -q origin feat/m3-force
+  git -C "$(D b)" checkout -q -B feat/m3-force FETCH_HEAD
+  put b dev/m3-force.md "one"; commit b "M3 force base"
+  push bob b origin HEAD:refs/heads/feat/m3-force
+  expect_rc0 "M23 feature base"
+  git -C "$(D b)" commit --amend -q -m "M3 force rewrite"
+  push bob b --force origin HEAD:refs/heads/feat/m3-force
+  expect_rcfail "M23 non-admin force"
+  expect_out "M23 non-admin force" "refs/heads/feat/m3-force: fast-forward"
+  up_git update-ref -d refs/heads/feat/m3-force
+  only_main
+}
+
+sc_M24() {
+  up_git branch feat/m3-a main; up_git branch feat/m3-b main
+  clone bob ba; gi bob ba fetch -q origin feat/m3-a
+  git -C "$(D ba)" checkout -q -B feat/m3-a FETCH_HEAD
+  put ba dev/m3-a.md "a"; commit ba "M3 branch a"
+  push bob ba origin HEAD:refs/heads/feat/m3-a; expect_rc0 "M24 branch a"
+  clone bob bb; gi bob bb fetch -q origin feat/m3-b
+  git -C "$(D bb)" checkout -q -B feat/m3-b FETCH_HEAD
+  put bb dev/m3-b.md "b"; commit bb "M3 branch b"
+  push bob bb origin HEAD:refs/heads/feat/m3-b; expect_rc0 "M24 branch b"
+  check "M24 branch a independent" up_git show refs/heads/feat/m3-a:dev/m3-a.md
+  check "M24 branch b independent" up_git show refs/heads/feat/m3-b:dev/m3-b.md
+  up_git update-ref -d refs/heads/feat/m3-a; up_git update-ref -d refs/heads/feat/m3-b
+  only_main
+}
+
+sc_M25() {
+  clone bob b; put b dev/m3-multi.md "multi"; commit b "M3 multi-ref"
+  push bob b origin HEAD:refs/heads/feat/m3-one HEAD:refs/heads/feat/m3-two
+  expect_rcfail "M25 multi-ref push"
+  expect_out "M25 multi-ref push" "only one branch command per push is accepted"
+  local refs; refs="$(up_refs)"
+  if printf '%s\n' "$refs" | grep -Fxq 'refs/heads/feat/m3-one'; then
+    ko "M25 no first ref" "$refs"
+  else
+    ok
+  fi
+  if printf '%s\n' "$refs" | grep -Fxq 'refs/heads/feat/m3-two'; then
+    ko "M25 no second ref" "$refs"
+  else
+    ok
+  fi
+  only_main
+}
+
+sc_M26() {
+  up_git branch feat/m3-admin main
+  clone antoine a; gi antoine a fetch -q origin feat/m3-admin
+  git -C "$(D a)" checkout -q -B feat/m3-admin FETCH_HEAD
+  put a dev/m3-admin.md "one"; commit a "M3 admin base"
+  push antoine a origin HEAD:refs/heads/feat/m3-admin; expect_rc0 "M26 admin base"
+  git -C "$(D a)" commit --amend -q -m "M3 admin rewrite"
+  push antoine a --force origin HEAD:refs/heads/feat/m3-admin
+  expect_rc0 "M26 admin rewrite"
+  up_git update-ref -d refs/heads/feat/m3-admin
+  only_main
+}
+
+sc_M27() {
+  reset_depot sans-all
+  clone bob b
+  local upstream_main; upstream_main="$BASE"
+  local source; source="$(git -C "$(D b)" rev-parse HEAD)"
+  push bob b origin "$source:refs/heads/feat/m3-zero"
+  expect_rc0 "M27 zero-commit writer"
+  check "M27 zero-commit tip" test "$(up_git rev-parse refs/heads/feat/m3-zero)" = "$upstream_main"
+  clone julien j
+  local reader; reader="$(git -C "$(D j)" rev-parse HEAD)"
+  push julien j origin "$reader:refs/heads/feat/m3-zero-reader"
+  expect_rcfail "M27 zero-commit reader"
+  expect_out "M27 zero-commit reader" "refs/heads/feat/m3-zero-reader: unauthorized"
+  up_exec sh -c 'set -e
+    rm -rf /tmp/m3-hidden-collision
+    git clone -q /srv/private/depot.git /tmp/m3-hidden-collision
+    cd /tmp/m3-hidden-collision
+    git checkout -q -b feat/m3-hidden-collision
+    rm -rf .org/groups
+    printf "version: 2\\ninherit: false\\ngrants:\\n  bob: write\\n" > .permissions
+    git add -A
+    git -c user.name=setup -c user.email=setup@example.test commit -q -m "M27 hidden collision"
+    git push -q origin HEAD:refs/heads/feat/m3-hidden-collision
+    rm -rf /tmp/m3-hidden-collision'
+  local hidden; hidden="$(up_git rev-parse refs/heads/feat/m3-hidden-collision | tr -d '\r')"
+  g julien ls-remote "$URL"; expect_rc0 "M27 hidden collision advertisement"
+  expect_no_out "M27 hidden collision advertisement" "refs/heads/feat/m3-hidden-collision"
+  expect_no_out "M27 hidden collision advertisement" "$hidden"
+  up_git update-ref -d refs/heads/feat/m3-zero
+  up_git update-ref -d refs/heads/feat/m3-hidden-collision
+  only_main
+}
+
+sc_M28() {
+  up_git branch feat/m3-off main
+  up_exec sh -c 'set -e
+    rm -rf /tmp/m3-off
+    git clone -q /srv/private/depot.git /tmp/m3-off
+    cd /tmp/m3-off
+    git checkout -q -b feat/m3-off
+    printf "version: 2\ngrants:\n  bob: write\n" > dev/.permissions
+    git add dev/.permissions
+    git -c user.name=setup -c user.email=setup@example.test commit -q -m "M28 feature-local grant"
+    git push -q origin HEAD:refs/heads/feat/m3-off
+    rm -rf /tmp/m3-off'
+  up_change "M28 main offboarding" "printf 'version: 2\ngrants:\n  alice: write\n' > dev/.permissions"
+  clone bob b
+  put b dev/m3-main.md "offboarded on main"; commit b "M28 main push"
+  push bob b; expect_rcfail "M28 main offboarding"
+  clone bob f
+  gi bob f fetch -q origin feat/m3-off; expect_rc0 "M28 feature fetch"
+  git -C "$(D f)" checkout -q -B feat/m3-off FETCH_HEAD
+  put f dev/m3-feature.md "still writable on feature"; commit f "M28 feature push"
+  push bob f origin HEAD:refs/heads/feat/m3-off
+  expect_rc0 "M28 feature remains writable"
+  check "M28 feature file" up_git show refs/heads/feat/m3-off:dev/m3-feature.md
+  up_git update-ref -d refs/heads/feat/m3-off
+  only_main
+}
+
+sc_M29() {
+  up_exec sh -c 'set -e
+    rm -rf /tmp/m3-status
+    git clone -q /srv/private/depot.git /tmp/m3-status
+    cd /tmp/m3-status
+    git checkout -q -b feat/m3-status
+    printf "version: 2\\ngrants:\\n  bob: admin\\n" > .permissions
+    git add .permissions
+    git -c user.name=setup -c user.email=setup@example.test commit -q -m "M29 feature admin"
+    git push -q origin HEAD:refs/heads/feat/m3-status
+    rm -rf /tmp/m3-status'
+  local code; code="$(http_code bob /status)"
+  if [ "$code" = 404 ]; then ok; else ko "M29 status remains guarded by main" "$code"; fi
+  up_git update-ref -d refs/heads/feat/m3-status
+  only_main
+}
+
+sc_M30() {
+  up_git branch feat/m3-delete-auth main
+  clone bob b; push bob b origin :refs/heads/feat/m3-delete-auth
+  expect_rcfail "M30 non-admin deletion"
+  expect_out "M30 non-admin deletion" "refs/heads/feat/m3-delete-auth: unauthorized"
+  clone bob b2; push bob b2 origin :refs/heads/feat/m3-does-not-exist
+  expect_rcfail "M30 absent deletion"
+  expect_out "M30 absent deletion" "refs/heads/feat/m3-does-not-exist: unauthorized"
+  up_git update-ref -d refs/heads/feat/m3-delete-auth
+  only_main
+}
+
+# ---------------------------------------------------------------------------
 # Block 4 — Collisions.
 # ---------------------------------------------------------------------------
 sc_C01() {
@@ -614,18 +809,13 @@ sc_X05() {
 }
 sc_X06() { mv_push carole c rh/direction/grille-salaires.md rh/grille-salaires.md; refused X06 "rh/direction/grille-salaires.md: different-readers"; }
 sc_X07() {
-  up_git branch draft main
   local refs_before; refs_before="$(up_refs)"
   clone alice a; put a dev/test.md "test"; commit a X07
-  push alice a origin HEAD:refs/heads/test
-  expect_rcfail "X07 (a)"; expect_out "X07 (a)" "denied: refs/heads/test: branch: only the main branch is accepted"
-  push alice a origin HEAD:refs/heads/draft
-  expect_rcfail "X07 (b)"; expect_out "X07 (b)" "denied: refs/heads/draft: branch: only the main branch is accepted"
   git -C "$(D a)" tag v1
   push alice a origin v1
-  expect_rcfail "X07 (c)"; expect_out "X07 (c)" "denied: refs/tags/v1: branch: only the main branch is accepted"
+  expect_rcfail "X07 (a)"; expect_out "X07 (a)" "denied: refs/tags/v1: branch: only valid refs/heads/<branch> names are accepted"
   clone bob b; push bob b origin :refs/heads/main
-  expect_rcfail "X07 (d)"; expect_out "X07 (d)" "denied: refs/heads/main: branch: only the main branch is accepted"
+  expect_rcfail "X07 (b)"; expect_out "X07 (b)" "denied: refs/heads/main: branch: the default branch cannot be deleted"
   check "HEAD unchanged" test "$(up_head)" = "$BASE"
   check "refs unchanged" test "$(up_refs)" = "$refs_before"
 }
@@ -771,6 +961,6 @@ HOOK
 SCENARIOS="L01 L02 L03 L04 L05 L06 L07 L08 L09 L10 L11 L12 L13 L14
 A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 A11 A12 A13 A14 A15 A16
 S01 S02 S03 S04 S05 S06 S07 S08 S09 S10 S11
-M01 M02 M03 M04 M05 M06 M07 M08 M09 M10 M11 M12 M13 M14 M15 M16 M17 M18 M19
+M01 M02 M03 M04 M05 M06 M07 M08 M09 M10 M11 M12 M13 M14 M15 M16 M17 M18 M19 M20 M21 M22 M23 M24 M25 M26 M27 M28 M29 M30
 C01 C02 C03 C04 C05 C06 C07 C08 C09 C10 C11 C12
 X01 X02 X03 X04 X05 X06 X07 X08 X09 X10 X11 X12 X13 X14 X15 X16"
