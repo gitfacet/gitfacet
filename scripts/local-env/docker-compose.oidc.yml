@@ -1,0 +1,13 @@
+services:
+  gateway:
+    environment:
+      IDENTITY_PROVIDER: oidc
+      OIDC_ISSUER: https://idp:8443
+      OIDC_AUDIENCES: gitacl-web
+      ORG_DOMAIN: acme.test
+      SSL_CERT_FILE: /idp/tls/ca.pem
+      PUBLIC_URL: http://127.0.0.1:18080
+    volumes:
+      - ./.work/oidc:/idp:ro
+    depends_on:
+      - idp

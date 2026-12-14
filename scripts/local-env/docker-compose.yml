@@ -1,0 +1,208 @@
+name: gitfacet-local
+
+x-gateway-build: &gateway-build
+  build:
+    context: ../../server
+    dockerfile: ../tests/e2e/passerelle.Dockerfile
+    args:
+      RUST_TAG: ${RUST_TAG}
+      RUST_DIGEST: ${RUST_DIGEST}
+      ALPINE_DIGEST: ${ALPINE_DIGEST}
+      APK_GIT: ${APK_GIT}
+  image: gitfacet-local-gateway:local
+
+services:
+  upstream:
+    build:
+      context: ../../tests/phase0/upstream
+      args:
+        ALPINE_DIGEST: ${ALPINE_DIGEST}
+        APK_GIT: ${APK_GIT}
+        APK_LIGHTTPD: ${APK_LIGHTTPD}
+    image: gitfacet-local-upstream:local
+    command: ["lighttpd", "-D", "-f", "/local-upstream/lighttpd.conf"]
+    volumes:
+      - local_upstream_repos:/srv/private
+      - ./upstream-lighttpd.conf:/local-upstream/lighttpd.conf:ro
+      - ./git-root-cgi:/local-upstream/git-root-cgi:ro
+      - ./upstream-users:/etc/lighttpd/users:ro
+    ports:
+      - "127.0.0.1:18081:80"
+
+  josh:
+    image: joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
+    environment:
+      JOSH_REMOTE: http://upstream:80
+      JOSH_HTTP_PORT: "8000"
+      GIT_CONFIG_COUNT: "3"
+      GIT_CONFIG_KEY_0: uploadpack.allowAnySHA1InWant
+      GIT_CONFIG_VALUE_0: "false"
+      GIT_CONFIG_KEY_1: uploadpack.allowReachableSHA1InWant
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: uploadpack.allowTipSHA1InWant
+      GIT_CONFIG_VALUE_2: "false"
+    depends_on:
+      - upstream
+
+  idp:
+    profiles: [oidc]
+    build:
+      context: ../../tests/phase0/upstream
+      args:
+        ALPINE_DIGEST: ${ALPINE_DIGEST}
+        APK_GIT: ${APK_GIT}
+        APK_LIGHTTPD: ${APK_LIGHTTPD}
+    image: gitfacet-local-idp:local
+    command: ["lighttpd", "-D", "-f", "/idp/lighttpd.conf"]
+    volumes:
+      - ./.work/oidc:/idp:ro
+    ports:
+      - "127.0.0.1:18443:8443"
+
+  gateway-init:
+    image: alpine:3.22
+    command: ["sh", "-c", "chown 65534:65534 /state /reference && chmod 700 /state /reference"]
+    volumes:
+      - local_gateway_state:/state
+      - local_gateway_reference:/reference
+
+  gateway:
+    profiles: [sandbox, oidc]
+    <<: *gateway-build
+    environment:
+      IDENTITY_PROVIDER: ${IDENTITY_PROVIDER:-dev}
+      GITACL_LISTEN: 0.0.0.0:8080
+      GITACL_REPO: acme/company-brain
+      GITACL_BRANCH: main
+      GITACL_UPSTREAM_URL: http://upstream:80
+      UPSTREAM_BACKEND: local-git
+      GITACL_JOSH_URL: http://josh:8000
+      GITACL_UPSTREAM_USER: svc
+      GITACL_UPSTREAM_TOKEN: local-upstream-token
+      GITACL_STATE_DIR: /state
+      GITACL_REFERENCE_DIR: /reference
+      GITACL_DEV_ALLOW_REMOTE: "1"
+      GITACL_HEAD_CHECK_SECS: "2"
+      GITACL_READY_CHECK_SECS: "3"
+      RUST_LOG: info,gitacl_gateway=debug
+      PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:18080}
+      NO_COLOR: "1"
+    volumes:
+      - local_gateway_state:/state
+      - local_gateway_reference:/reference
+    ports:
+      - "127.0.0.1:18080:8080"
+    depends_on:
+      josh:
+        condition: service_started
+      gateway-init:
+        condition: service_completed_successfully
+
+  postgres:
+    profiles: [saas]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: gitfacet
+      POSTGRES_USER: gitfacet
+      POSTGRES_PASSWORD: local-gitfacet-password
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - local_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gitfacet -d gitfacet"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  gateway-saas:
+    profiles: [saas]
+    build:
+      context: ../..
+      dockerfile: dist/Dockerfile.saas
+      args:
+        RUST_TAG: ${RUST_TAG}
+        RUST_DIGEST: ${RUST_DIGEST}
+        JOSH_TAG: ${JOSH_TAG}
+        JOSH_DIGEST: ${JOSH_DIGEST}
+    image: gitfacet-local-saas-gateway:local
+    env_file:
+      - .env.saas.example
+    environment:
+      IDENTITY_PROVIDER: ${IDENTITY_PROVIDER:-oidc}
+      OIDC_ISSUER: ${OIDC_ISSUER}
+      OIDC_AUDIENCES: ${OIDC_AUDIENCES}
+      OIDC_CLI_CLIENT_ID: ${OIDC_CLI_CLIENT_ID}
+      OIDC_ORG_ID: ${OIDC_ORG_ID}
+      CLERK_ISSUER: ${CLERK_ISSUER}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY}
+      GITHUB_APP_ID: ${GITHUB_APP_ID}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG}
+      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID}
+      GITHUB_APP_CLIENT_SECRET: ${GITHUB_APP_CLIENT_SECRET}
+      GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET}
+      GITHUB_STATE_SECRET: ${GITHUB_STATE_SECRET}
+      MCP_CONNECTOR_ENABLED: ${MCP_CONNECTOR_ENABLED}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
+      PORT: "8080"
+      GITFACET_CONTROL_URL: http://web:3000
+      DATABASE_URL: postgres://gitfacet:local-gitfacet-password@postgres:5432/gitfacet
+      PUBLIC_URL: http://127.0.0.1:18080
+      GITACL_REFERENCE_DIR: /cache/reference
+      JOSH_POOL_CACHE_DIR: /cache/josh
+      GITACL_STATE_DIR: /tmp/git-acl
+    depends_on:
+      postgres:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    volumes:
+      - local_saas_cache:/cache
+    ports:
+      - "127.0.0.1:18080:8080"
+
+  web:
+    profiles: [saas]
+    build:
+      context: ../../web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-pk_test_local}
+    env_file:
+      - .env.saas.example
+    environment:
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY}
+      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-pk_test_local}
+      GITHUB_APP_ID: ${GITHUB_APP_ID}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG}
+      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID}
+      GITHUB_APP_CLIENT_SECRET: ${GITHUB_APP_CLIENT_SECRET}
+      GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET}
+      GITHUB_STATE_SECRET: ${GITHUB_STATE_SECRET}
+      MCP_CONNECTOR_ENABLED: ${MCP_CONNECTOR_ENABLED}
+      DATABASE_URL: postgres://gitfacet:local-gitfacet-password@postgres:5432/gitfacet
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
+      APP_URL: http://127.0.0.1:3000
+      GITACL_PUBLIC_URL: http://127.0.0.1:18080
+      GITFACET_MIGRATE_ON_START: "1"
+      HOSTNAME: "0.0.0.0"
+      PORT: "3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  local_upstream_repos:
+  local_gateway_state:
+  local_gateway_reference:
+  local_postgres:
+  local_saas_cache:
