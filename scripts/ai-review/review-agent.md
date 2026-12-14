@@ -30,8 +30,8 @@ Your tools only read the pull-request head, prepared from Git objects:
 
 Incremental passes focus first on the new commit delta, any files overlapping a base advance, and
 unresolved review threads. Use `get_file_diff(path)` when broader pull-request context is needed.
-Never anchor a finding on a reverted line that is absent from `## Changed files`. Summarize both the
-newly checked changes and the overall pull-request status.
+Never anchor a finding on a reverted line or any head line absent from the `commentable head lines`
+column of `## Changed files`. Summarize both the newly checked changes and the overall pull-request status.
 
 There is no shell, no network access, no CI/test results and no ability to fetch external upstream
 tags, repositories, packages or actions outside this repo. These are inherent sandbox limitations,

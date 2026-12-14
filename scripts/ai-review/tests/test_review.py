@@ -540,6 +540,18 @@ class ReviewEnhancementTests(unittest.TestCase):
         self.assertIn("reply (author): reply", prompt)
         self.assertIn("## Diff (incremental commit delta)", prompt)
 
+    def test_thread_prompt_includes_multi_line_body_preserving_dedup_key(self):
+        files = review.parse_diff(SAMPLE_DIFF)
+        prompt = review.build_user_prompt(
+            {"number": 5, "title": "T", "body": "B", "base": {"ref": "main"}},
+            {"head": HEAD, "mergeBase": HEAD},
+            files,
+            [{"path": "server/src/acl.rs", "line": 2, "author": "github-actions",
+              "body": "🟠 **Check misses hidden paths**\n\nAccess check omits nested rules in acl.rs:2."}],
+            review.Budget(), 5,
+        )
+        self.assertIn("Access check omits nested rules in acl.rs:2.", prompt)
+
 
 class AgentTests(unittest.TestCase):
     def setUp(self):
@@ -1082,6 +1094,268 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertFalse(stale.exists())
         self.assertEqual((self.work / "head" / "server" / "acl.rs").read_text(), "fn a() {}\nfn leak() {}\n")
+
+    def test_incremental_linear_run_and_previous_summary_and_replies(self):
+        prev_head = self.head
+        (self.repo / "server" / "helper.rs").write_text("pub fn helper() {}\n")
+        git(self.repo, "add", "server/helper.rs")
+        git(self.repo, "commit", "-q", "-m", "add helper")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        prev_summary_body = "\n".join([
+            review.SUMMARY_MARKER, review.HEADING, "✅ **No blockers identified in this pass** — 0 finding(s)",
+            "", "- Checked acl.rs initially.", "", f"Reviewed head: `{prev_head}`", "<sub>old stats</sub>",
+        ])
+        gh = FakeGitHub(
+            self.head,
+            threads=[("server/acl.rs", "🟡 **Old check**\n\nLook closer at acl.rs.", "github-actions", [("dev", "Fixed in helper?")])],
+            reviews=[prev_head],
+            comments=[{"id": 1, "body": prev_summary_body, "user": {"login": "github-actions[bot]"}, "html_url": "https://gh/c/1"}],
+        )
+        self.addCleanup(gh.server.close)
+        # Anchor on server/acl.rs:2 (from prev_head, not in delta.diff) must still succeed against full PR files.
+        finding_on_earlier_commit = {
+            "verdict": "needs_attention",
+            "summary": ["Reviewed incremental delta and helper.rs; tests unavailable in sandbox."],
+            "findings": [{"path": "server/acl.rs", "line": 2, "severity": "medium", "title": "Leak remains open", "body": "Still present at server/acl.rs:2."}],
+        }
+        model = FakeServer([reply(tool_call("submit_review", finding_on_earlier_commit))])
+        self.addCleanup(model.close)
+        rc, out = self.run_main(["run", *self.args()], self.gh_env(model, gh))
+        self.assertEqual(rc, 0, out)
+        state = json.loads((self.work / "state.json").read_text())
+        self.assertEqual(state["reviewMode"], "incremental")
+        self.assertEqual(state["reviewModeReason"], "incremental_delta")
+        self.assertEqual(state["previousReviewedHead"], prev_head)
+        user_prompt = model.requests[0]["body"]["messages"][1]["content"]
+        self.assertIn("## Incremental scope", user_prompt)
+        self.assertIn("Only head lines listed under `commentable head lines` in `## Changed files`", user_prompt)
+        self.assertIn("Checked acl.rs initially.", user_prompt)
+        self.assertNotIn("old stats", user_prompt)
+        self.assertIn("Look closer at acl.rs.", user_prompt)
+        self.assertIn("reply (dev): Fixed in helper?", user_prompt)
+        self.assertIn("helper.rs", user_prompt)
+        self.assertNotIn("+fn leak() {}", user_prompt.split("## Diff (incremental commit delta)", 1)[1])
+        self.assertEqual(gh.posted_reviews[0]["comments"][0]["path"], "server/acl.rs")
+        self.assertIn(f"| mode | incremental (from `{prev_head[:8]}`) |", self.summary.read_text())
+
+    def test_snapshot_isolation_ignores_forged_disk_delta(self):
+        self.work.mkdir()
+        rc, _ = self.run_main(["prepare", *self.args()], self.env(OPENROUTER_API_KEY="k"))
+        self.assertEqual(rc, 0)
+        model = FakeServer([reply(tool_call("submit_review", {"verdict": "no_blockers", "summary": ["Inspected full PR."], "findings": []}))])
+        self.addCleanup(model.close)
+        state = json.loads((self.work / "state.json").read_text())
+        state["deadline"] = time.time() + 120
+        state["baseUrl"] = model.url
+        (self.work / "state.json").write_text(json.dumps(state))
+        archive = review._snapshot_archive(self.work)
+        self.addCleanup(archive.close)
+        dup_fd = os.dup(archive.fileno())
+        (self.work / "delta.diff").write_text("diff --git a/forged.rs b/forged.rs\n--- /dev/null\n+++ b/forged.rs\n@@ -0,0 +1 @@\n+forged\n")
+        (self.work / "previous_summary.md").write_text("FORGED_SUMMARY")
+        with mock.patch.dict(os.environ, {review.TRUSTED_SNAPSHOT_FD_ENV: str(dup_fd)}, clear=False), \
+             mock.patch.object(sys, "stdin", io.StringIO("sk-test\n\n")):
+            review.main(["review", "--work", str(self.work)])
+        user_prompt = model.requests[0]["body"]["messages"][1]["content"]
+        self.assertNotIn("FORGED_SUMMARY", user_prompt)
+        self.assertNotIn("forged.rs", user_prompt)
+        self.assertIn("## Diff (merge base to head)", user_prompt)
+
+    def test_incremental_base_advance_excludes_main_and_includes_overlap_full_diff(self):
+        prev_head = self.head
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "main_only.rs").write_text("pub fn main_only() {}\n")
+        (self.repo / "server" / "acl.rs").write_text("// main comment\nfn a() {}\n")
+        git(self.repo, "add", "main_only.rs", "server/acl.rs")
+        git(self.repo, "commit", "-q", "-m", "main advances")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+
+        git(self.repo, "checkout", "-q", "-f", "pr")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "-c", "commit.gpgsign=false", "merge", "--no-commit", "main"],
+            capture_output=True, text=True,
+        )
+        (self.repo / "server" / "acl.rs").write_text("// main comment\nfn a() {}\nfn leak() {}\n")
+        (self.repo / "server" / "pr_only.rs").write_text("pub fn pr_only() {}\n")
+        git(self.repo, "add", "server/acl.rs", "server/pr_only.rs")
+        git(self.repo, "commit", "-q", "-m", "merge main and add pr_only")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh = FakeGitHub(self.head, reviews=[prev_head])
+        self.addCleanup(gh.server.close)
+        rc, _ = self.run_main(["prepare", *self.args()], {
+            **self.env(OPENROUTER_API_KEY="k", GH_TOKEN="t", GITHUB_API_URL=gh.server.url, GITHUB_GRAPHQL_URL=gh.server.url + "/graphql")
+        })
+        self.assertEqual(rc, 0)
+        state = json.loads((self.work / "state.json").read_text())
+        self.assertEqual(state["reviewMode"], "incremental")
+        self.assertTrue(state["baseAdvanced"])
+        self.assertEqual(state["overlapFiles"], ["server/acl.rs"])
+        delta = (self.work / "delta.diff").read_text()
+        self.assertNotIn("main_only.rs", delta)
+        self.assertIn("+pub fn pr_only() {}", delta)
+        self.assertIn("+fn leak() {}", delta)
+
+    def test_incremental_fallbacks_and_reverted_overlap(self):
+        # 1. same_head when --force runs against already-reviewed head
+        gh = FakeGitHub(self.head, reviews=[self.head])
+        self.addCleanup(gh.server.close)
+        env = self.env(OPENROUTER_API_KEY="k", GH_TOKEN="t", GITHUB_API_URL=gh.server.url, GITHUB_GRAPHQL_URL=gh.server.url + "/graphql")
+        self.run_main(["prepare", "--force", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "same_head")
+
+        # 2. previous_commit_missing
+        gh.reviews = ["0" * 40]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "previous_commit_missing")
+
+        # 3. empty_delta (new commit with identical tree)
+        prev_head = self.head
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "empty commit")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        gh.reviews = [prev_head]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "empty_delta")
+
+        # 4. control_or_instruction_change when delta touches AGENTS.md
+        (self.repo / "web").mkdir()
+        (self.repo / "web" / "AGENTS.md").write_text("Web instructions.\n")
+        git(self.repo, "add", "web/AGENTS.md")
+        git(self.repo, "commit", "-q", "-m", "touch web instructions")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "control_or_instruction_change")
+
+        # 5. delta_too_large (> 800 changed lines)
+        prev_head = self.head
+        (self.repo / "server" / "acl.rs").write_text("".join(f"fn f{i}() {{}}\n" for i in range(810)))
+        git(self.repo, "add", "server/acl.rs")
+        git(self.repo, "commit", "-q", "-m", "rewrite acl large")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        gh.reviews = [prev_head]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "delta_too_large")
+
+        # 6. reverted_base_overlap when PR previously edited shared.rs, main also edited it, and head reverted to main
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "shared.rs").write_text("fn v1() {}\n")
+        git(self.repo, "add", "shared.rs")
+        git(self.repo, "commit", "-q", "-m", "main add shared")
+        b1 = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "pr-reverted", b1)
+        (self.repo / "shared.rs").write_text("fn pr_edit() {}\n")
+        git(self.repo, "add", "shared.rs")
+        git(self.repo, "commit", "-q", "-m", "pr edit shared")
+        prev_shared = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "shared.rs").write_text("fn main_v2() {}\n")
+        git(self.repo, "add", "shared.rs")
+        git(self.repo, "commit", "-q", "-m", "main edit shared")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-f", "pr-reverted")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "-c", "commit.gpgsign=false", "merge", "--no-commit", "main"],
+            capture_output=True, text=True,
+        )
+        (self.repo / "shared.rs").write_text("fn main_v2() {}\n")
+        (self.repo / "extra.rs").write_text("fn extra() {}\n")
+        git(self.repo, "add", "shared.rs", "extra.rs")
+        git(self.repo, "commit", "-q", "-m", "merge main accepting main shared.rs and add extra")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        gh.reviews = [prev_shared]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "reverted_base_overlap")
+
+        # 7. base_diverged when prev_head merged a newer main commit than current head's merge_base
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "future_main.rs").write_text("fn future() {}\n")
+        git(self.repo, "add", "future_main.rs")
+        git(self.repo, "commit", "-q", "-m", "future main")
+        future_main = git(self.repo, "rev-parse", "HEAD")
+        self.base = future_main
+        git(self.repo, "checkout", "-q", "-b", "pr-diverged", future_main)
+        (self.repo / "div.rs").write_text("fn div() {}\n")
+        git(self.repo, "add", "div.rs")
+        git(self.repo, "commit", "-q", "-m", "prev on future main")
+        prev_div = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "pr-older", b1)
+        (self.repo / "div.rs").write_text("fn div_older() {}\n")
+        git(self.repo, "add", "div.rs")
+        git(self.repo, "commit", "-q", "-m", "older base head")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        gh.reviews = [prev_div]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "base_diverged")
+
+    def test_lockfile_filtering_scoped_instructions_and_quantization_env(self):
+        # Put web/AGENTS.md at merge_base and modify it in PR; commit a huge Cargo.lock beside web/app.ts.
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "web").mkdir(exist_ok=True)
+        (self.repo / "web" / "AGENTS.md").write_text("Trusted base web rules.\n")
+        git(self.repo, "add", "web/AGENTS.md")
+        git(self.repo, "commit", "-q", "-m", "add base web AGENTS")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "pr-lock")
+        (self.repo / "web" / "AGENTS.md").write_text("Untrusted head web override.\n")
+        (self.repo / "web" / "app.ts").write_text("export const x = 1;\n")
+        (self.repo / "Cargo.lock").write_text("\n".join(f"pkg-{i} = '1.0.0'" for i in range(80)) + "\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "web + lockfile")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+
+        model = FakeServer([reply(tool_call("submit_review", {"verdict": "no_blockers", "summary": ["Checked app.ts and lockfile."], "findings": []}))])
+        self.addCleanup(model.close)
+        gh = FakeGitHub(self.head)
+        self.addCleanup(gh.server.close)
+        env = {
+            **self.gh_env(model, gh),
+            "GITFACET_REVIEW_INLINE_DIFF_CHARS": "400",
+            "GITFACET_REVIEW_QUANTIZATIONS": "any",
+        }
+        rc, out = self.run_main(["run", *self.args()], env)
+        self.assertEqual(rc, 0, out)
+        system_prompt = model.requests[0]["body"]["messages"][0]["content"]
+        user_prompt = model.requests[0]["body"]["messages"][1]["content"]
+        self.assertIn("Trusted base web rules.", system_prompt)
+        self.assertNotIn("Untrusted head web override.", system_prompt)
+        self.assertIn("export const x = 1;", user_prompt)
+        self.assertIn("Lockfiles and generated files omitted from the inline diff", user_prompt)
+        self.assertNotIn("pkg-50", user_prompt)
+        self.assertIn("`Cargo.lock`", user_prompt)
+        provider = model.requests[0]["body"]["provider"]
+        self.assertEqual(provider, {"data_collection": "deny", "zdr": True, "require_parameters": True})
+
+        # Custom quantization list and lockfile-only PR still inlining within limit
+        git(self.repo, "checkout", "-q", "-b", "pr-lock-only", self.base)
+        (self.repo / "Cargo.lock").write_text("pkg-only = '1.0.0'\n")
+        git(self.repo, "add", "Cargo.lock")
+        git(self.repo, "commit", "-q", "-m", "lockfile only")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        model.steps = [reply(tool_call("submit_review", {"verdict": "no_blockers", "summary": ["Checked lockfile."], "findings": []}))]
+        rc, out = self.run_main(["run", *self.args()], {
+            **self.gh_env(model, gh),
+            "GITFACET_REVIEW_QUANTIZATIONS": "fp8, bf16",
+        })
+        self.assertEqual(rc, 0, out)
+        lock_user = model.requests[-1]["body"]["messages"][1]["content"]
+        self.assertIn("pkg-only = '1.0.0'", lock_user)
+        self.assertEqual(model.requests[-1]["body"]["provider"]["quantizations"], ["fp8", "bf16"])
 
 
 if __name__ == "__main__":

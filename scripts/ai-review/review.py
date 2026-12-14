@@ -1317,7 +1317,7 @@ def is_generated_or_lock_path(path: str) -> bool:
 
 
 def _render_inline_diff_section(
-    display_files: dict[str, FileDiff], budget: Budget, heading: str, omitted_hint: str,
+    display_files: dict[str, FileDiff], budget: Budget, heading: str, omitted_hint: str, anchor_note: str,
 ) -> str:
     code_fds = [fd for fd in display_files.values() if not is_generated_or_lock_path(fd.path)]
     generated_fds = [fd for fd in display_files.values() if is_generated_or_lock_path(fd.path)]
@@ -1330,7 +1330,7 @@ def _render_inline_diff_section(
             f"- `{fd.path}` (+{fd.added} -{fd.removed})" for fd in omitted
         ) + "\nThese files remain inspectable with `get_file_diff(path)` and `read_file(path)`."
     if len(numbered) <= budget.inline_diff_chars:
-        return f"{heading}\n\nEach hunk line starts with its head line number (blank for a removed line). Use that number as a finding's `line`.\n\n```diff\n{numbered}\n```" + omitted_text
+        return f"{heading}\n\n{anchor_note}\n\n```diff\n{numbered}\n```" + omitted_text
     return (
         f"{heading}\n\nThe selected diff is {len(numbered)} characters, over the inline limit of "
         f"{budget.inline_diff_chars}. Call `get_file_diff(path)` for the highest-risk files first."
@@ -1377,12 +1377,20 @@ def build_user_prompt(
         if previous_summary:
             scope_lines.extend(["", "BEGIN PREVIOUS REVIEW SUMMARY", previous_summary, "END PREVIOUS REVIEW SUMMARY"])
         scope_lines.extend(["", "The changed-files table lists every pull-request file from merge base to head and its valid commentable head lines. `get_file_diff(path)` still returns the full pull-request diff for any pull-request file."])
-        diff_section = "\n".join(scope_lines) + "\n\n" + _render_inline_diff_section(delta_files, budget, "## Diff (incremental commit delta)", "Lockfiles and generated files omitted from the inline delta")
+        diff_section = "\n".join(scope_lines) + "\n\n" + _render_inline_diff_section(
+            delta_files, budget, "## Diff (incremental commit delta)",
+            "Lockfiles and generated files omitted from the inline delta",
+            "Each hunk line starts with its head line number (blank for a removed line). Only head lines listed under `commentable head lines` in `## Changed files` (merge base to head) can take inline anchors; lines reverted back to the merge base cannot be anchored.",
+        )
     else:
-        diff_section = _render_inline_diff_section(files, budget, "## Diff (merge base to head)", "Lockfiles and generated files omitted from the inline diff")
+        diff_section = _render_inline_diff_section(
+            files, budget, "## Diff (merge base to head)",
+            "Lockfiles and generated files omitted from the inline diff",
+            "Each hunk line starts with its head line number (blank for a removed line). Use that number as a finding's `line`.",
+        )
     thread_lines = []
     for thread in threads[:60]:
-        first = clip(_one_line((thread.get("body") or "").split("\n", 1)[0]), 350)
+        first = clip(_one_line(thread.get("body") or ""), 350)
         thread_lines.append(f"- `{thread.get('path')}:{thread.get('line') or '?'}` ({thread.get('author') or '?'}): {first}")
         for reply in (thread.get("replies") or [])[-3:]:
             thread_lines.append(f"  - reply ({reply.get('author') or '?'}): {clip(_one_line(reply.get('body') or ''), 250)}")
@@ -1979,7 +1987,6 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
         previous_merge_base: str | None = None
         base_advanced = False
         overlap_files: list[str] = []
-        previous_summary = ""
         full_changed_lines = sum(fd.added + fd.removed for fd in files.values())
         if gh is not None:
             try:
@@ -2025,7 +2032,7 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
                                         prev_head, head, "--", *delta_only_paths,
                                     ).decode("utf-8", errors="replace"))
                                 delta_parts.extend(fd.text for fd in sorted(overlap_fds, key=lambda item: item.path))
-                                delta_text = "\n".join(part for part in delta_parts if part)
+                                delta_text = "".join(part if part.endswith("\n") else part + "\n" for part in delta_parts if part)
                                 delta_files = parse_diff(delta_text)
                                 if any(CONTROL_PATH_RE.search(path) for fd in delta_files.values() for path in (fd.path, fd.old_path) if path):
                                     mode_reason = "control_or_instruction_change"
@@ -2039,7 +2046,11 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
                                         review_mode = "incremental"
                                         mode_reason = "incremental_delta"
                                         (work / "delta.diff").write_text(delta_text, encoding="utf-8")
-                                        summary = summary_comment(gh, repo, number)
+                                        try:
+                                            summary = summary_comment(gh, repo, number)
+                                        except (ReviewFailure, KeyError, TypeError) as exc:
+                                            print(f"Could not read previous summary comment ({exc}); continuing without it", flush=True)
+                                            summary = None
                                         if summary and f"Reviewed head: `{prev_head}`" in (summary.get("body") or ""):
                                             body = str(summary.get("body") or "")
                                             body = body.split("\n", 1)[1] if "\n" in body else ""
@@ -2052,7 +2063,6 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
                             if review_mode == "incremental":
                                 review_mode = "full"
                                 mode_reason = "incremental_prepare_error"
-                                previous_summary = ""
                                 for stale in ("delta.diff", "previous_summary.md"):
                                     try:
                                         (work / stale).unlink()
@@ -2077,7 +2087,7 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
             "baseUrl": os.environ.get("OPENROUTER_BASE_URL") or DEFAULT_BASE_URL, "budget": dataclasses.asdict(budget), "tree": tree,
             "diffBytes": len(diff), "reviewMode": review_mode, "reviewModeReason": mode_reason,
             "previousReviewedHead": prev_head, "previousMergeBase": previous_merge_base, "baseAdvanced": base_advanced,
-            "overlapFiles": overlap_files, "previousSummary": previous_summary,
+            "overlapFiles": overlap_files,
         })
         return state
     except ReviewFailure as exc:
@@ -2145,12 +2155,12 @@ def cmd_review(args: argparse.Namespace) -> int:
         )
         pr = snapshot_json(snapshot, "pr.json") if snapshot is not None else read_json(work / "pr.json")
         threads = snapshot_json(snapshot, "threads.json") if snapshot is not None else read_json(work / "threads.json")
-        delta_bytes = snapshot.get("delta.diff") if snapshot is not None else None
-        summary_bytes = snapshot.get("previous_summary.md") if snapshot is not None else None
-        if delta_bytes is None and (work / "delta.diff").is_file():
-            delta_bytes = (work / "delta.diff").read_bytes()
-        if summary_bytes is None and (work / "previous_summary.md").is_file():
-            summary_bytes = (work / "previous_summary.md").read_bytes()
+        if snapshot is not None:
+            delta_bytes = snapshot.get("delta.diff")
+            summary_bytes = snapshot.get("previous_summary.md")
+        else:
+            delta_bytes = (work / "delta.diff").read_bytes() if (work / "delta.diff").is_file() else None
+            summary_bytes = (work / "previous_summary.md").read_bytes() if (work / "previous_summary.md").is_file() else None
         if delta_bytes is not None:
             state["deltaText"] = delta_bytes.decode("utf-8", errors="replace")
         if summary_bytes is not None:

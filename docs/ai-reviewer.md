@@ -6,7 +6,7 @@ comment and one `COMMENT` review per commit. It never approves and never request
 
 | File | Role |
 |---|---|
-| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Stages the base reviewer, then runs `start` and `publish` in the `ci` job |
+| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Stages the base reviewer, then runs `start` and `publish` in the `ai-review` job |
 | [`scripts/ai-review/review.py`](../scripts/ai-review/review.py) | Standard-library Python: preparation, model loop, OpenRouter client, GitHub publication |
 | [`scripts/ai-review/review-agent.md`](../scripts/ai-review/review-agent.md) | Versioned system prompt with GitFacet's review priorities |
 | [`scripts/ai-review/tests/`](../scripts/ai-review/tests/) | Unit tests against a scratch repository and fake OpenRouter and GitHub servers, run by `tests/ci/verify-dist-and-workflows.sh` |
@@ -142,6 +142,7 @@ Repository variables, all optional:
 | `GITFACET_REVIEW_MODEL` | `deepseek/deepseek-v4.1-flash-1017` | OpenRouter model; `deepseek/deepseek-v4-pro-0813` is the stronger, about 15 to 20 times dearer option |
 | `GITFACET_REVIEW_REASONING_EFFORT` | `high` | `reasoning.effort` sent to OpenRouter; `none` omits it |
 | `GITFACET_REVIEW_PROVIDERS` | (any eligible) | Comma-separated OpenRouter provider slugs allowed |
+| `GITFACET_REVIEW_QUANTIZATIONS` | `fp8,mxfp8,fp16,bf16,fp32,unknown` | Allowed OpenRouter quantizations (`any` or `none` omits the filter) |
 | `GITFACET_REVIEW_MAX_SECONDS` | `600` | Time limit counted from the launch of the model loop |
 
 Other limits (environment of the start step): 60 model turns (`GITFACET_REVIEW_MAX_TURNS`),
@@ -153,7 +154,8 @@ submit and `submit_review` becomes mandatory.
 
 ## Data sent to OpenRouter
 
-Every request carries `provider: {data_collection: "deny", zdr: true, require_parameters: true}`:
+Every request carries `provider: {data_collection: "deny", zdr: true, require_parameters: true}`
+(plus `quantizations` unless `GITFACET_REVIEW_QUANTIZATIONS` is `any` or `none`):
 OpenRouter routes only to endpoints that neither store nor train on the data and that support
 every parameter of the request (tools, reasoning). If none qualifies, the review is incomplete and
 names this policy. The request contains the system prompt, the repository instructions, the
@@ -280,5 +282,5 @@ repository.
 GitHub announced on December 16, 2025 a $0.002/min platform fee on third-party and self-hosted
 runners, then suspended it the next day; it does not apply as of this writing.
 
-The reviewer runs on the `ci` job's runner (`ubuntu-latest`); moving it to another provider means
-moving the whole `ci` job.
+The isolated `ai-review` job shares the repository's `GITFACET_CI_RUNNER` workflow variable
+(`ubuntu-latest` by default), so changing that variable moves it alongside the other CI jobs.
