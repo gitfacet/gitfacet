@@ -64,8 +64,9 @@ when two workspaces expose the same upstream repository.
 Stage 1 keeps one Railway `gateway` service and one persistent Volume mounted at `/cache`. It is
 vertically scaled within the Railway plan, up to the 32 vCPU and 32 GB RAM ceiling recorded by
 issue #119. There is no shared object store, Git alternate, or reference repository between
-workspaces. Every `(tenant, repo)` has its own reference path, Josh cache key, write lock, and
-counters.
+workspaces. Every `(tenant, repo)` has its own reference path, write lock, and counters, while `JoshPool`
+isolates its local cache directory and worker lifecycle per tenant (`<JOSH_POOL_CACHE_DIR>/<tenant-id>`,
+shared across repositories of the same workspace and never across workspaces).
 
 The current OpenTofu and code inventory is as follows.
 
@@ -78,8 +79,8 @@ The current OpenTofu and code inventory is as follows.
 | Josh pool | OpenTofu supplies `JOSH_POOL_MAX_WORKERS` from `josh_pool_max_workers`, whose module default is `4`. The code accepts `1..=64`. The image default is `4`, while the reusable `PoolConfig` default is `1`. The pool uses `JOSH_POOL_IDLE_SECS=600`, a 64-port range beginning at `JOSH_POOL_BASE_PORT=18000`, disk thresholds 80/60/95, a 30-second spawn timeout, a 20-second acquire timeout, and a 10-second stop grace period. |
 | Reference repository | `reference_root()` selects `GITACL_REFERENCE_DIR` and otherwise falls back to `<state_dir>/reference`. `ReferenceRepository` validates the tenant and repository, keeps a per-repository write lock, and maintains the bare repository with `reflog expire`, `repack -Ad`, and `prune --expire=1.hour.ago`. Maintenance is due every 60 minutes. |
 | Capacity | `repository_usage()` measures files and bytes below the reference root and `state_dir/acl`. The default required disk is `2 * repository_size + 2 GiB`. The default memory admission requirement is 64 MiB. `GITACL_CAPACITY_REQUIRED_BYTES`, `GITACL_CAPACITY_AVAILABLE_BYTES`, `GITACL_CAPACITY_MEMORY_REQUIRED_BYTES`, and `GITACL_CAPACITY_MEMORY_AVAILABLE_BYTES` can override the measurements. A shortage returns the fixed capacity response for the affected repository. |
-| Envelope | The implemented defaults are 2 GiB packed bytes, 200,000 files, 200 identities, 500 grants, 100 simultaneous clients, and 6 pushes per minute per repository. `GITACL_ENVELOPE_PACKED_BYTES`, `GITACL_ENVELOPE_FILES`, `GITACL_ENVELOPE_PACKED_LIMIT`, `GITACL_ENVELOPE_FILES_LIMIT`, and `GITACL_ENVELOPE_EXCEEDED` feed the storage check. |
-| Status and counters | `GET /status` is available only to a super-admin resolved for the repository. It reports repository, head, resource state, envelope state, `requests_in_flight`, `pushes_queued`, `checks_per_second`, and alerts. The status limits are 200 identities, 500 grants, 100 clients, and 6 pushes per minute. |
+| Envelope | Non-blocking warning thresholds checked by `envelope_notice()` and `/status` are `2 GiB` packed bytes, `200,000` files, `200` identities, `500` grants, and `> 6` pushes per minute per repository (`ALERT envelope` plus a push notice; traffic stays served). By contrast, `clients: 0` against `clients_limit: 100` in `/status` is a status-display placeholder only (neither computed nor enforced per repository). Real admission-enforced caps in `limits.rs` are the instance-wide connection limit `GITACL_MAX_CONNECTIONS` (default `150`, immediate HTTP 503 beyond it) and per-identity push rate limit `GITACL_PUSHES_PER_MINUTE` (default `6` pushes per minute per identity). `GITACL_ENVELOPE_PACKED_BYTES`, `GITACL_ENVELOPE_FILES`, `GITACL_ENVELOPE_PACKED_LIMIT`, `GITACL_ENVELOPE_FILES_LIMIT`, and `GITACL_ENVELOPE_EXCEEDED` feed the storage check. |
+| Status and counters | `GET /status` is available only to a super-admin resolved for the repository. It reports repository, head, resource state, envelope state, `requests_in_flight`, `pushes_queued`, `checks_per_second`, and alerts. Its status limits display `identities_limit: 200`, `grants_limit: 500`, `pushes_per_minute_limit: 6`, and the uncomputed display-only `clients: 0` / `clients_limit: 100` pair. |
 | Git streaming | The gateway forwards Josh response bodies with `bytes_stream()` and `Body::from_stream`. Its upload-pack request parser caps the decoded request at `32 << 20` bytes. The edge must preserve duplex streaming and must not buffer a 100 MB Git request. |
 
 ### 2. Stage 1 hardening precedes horizontal scaling
@@ -99,10 +100,10 @@ The following work is required before a shard is added.
    missing or invalid cache as a full rebuild. A webhook is an optimization. A request-time head
    check remains authoritative.
 3. **Enforce per-tenant disk quotas.** The current capacity check is per repository and the
-   Volume alert is global. Add a quota accounting layer over `/cache/reference` and
-   `/cache/josh`, with usage and refusal reported for the affected tenant only. Quota decisions
-   must use the same tenant and repository key as `RepoKey` and must never share object stores or
-   alternates.
+   Volume alert is global. Add a quota accounting layer aggregating usage per tenant with refusals
+   scoped to the affected tenant only: key `/cache/reference` by `RepoKey` (`<tenant-id>\0<repo>`)
+   and `/cache/josh` by tenant (`<tenant-id>`, matching `JoshPool`'s `<cache_dir>/<tenant-id>`
+   directory layout), without ever sharing object stores or alternates across workspaces.
 4. **Keep backup and reconstruction outside correctness.** A backup or snapshot may run from the
    Volume, but a failed backup cannot block Git traffic. A lost, corrupt, or drained Volume must
    be reconstructible from GitHub, followed by strict reference synchronization and the normal
@@ -150,7 +151,11 @@ uses rendezvous hashing, also called HRW hashing, over the normalized route key.
 The router's route table contains shard endpoints and the ring version. An Enterprise route is
 looked up first. All remaining keys use HRW hashing. The router must either stream request and
 response bodies natively or run on an edge plan that supports duplex streaming. It must not collect
-100 MB Git bodies in a Worker or proxy. The current `infra/README.md` keeps Git domains DNS-only
+100 MB Git bodies in a Worker or proxy. Furthermore, the router and edge MUST never cache Git
+responses (`upload-pack`, `receive-pack`, ref advertisements, discovery documents, or auth
+responses), preserving the `Cache-Control: private, no-store` headers emitted by `no_store()` in
+`server/crates/gateway/src/proxy.rs` and matching the `cdn = { enabled = false }` guarantee in
+`infra/modules/railway/main.tf`. The current `infra/README.md` keeps Git domains DNS-only
 because the Cloudflare Free proxy has a 100 MB request-body limit. That DNS-only rule remains the
 safe default for `upload-pack` and `receive-pack`.
 
@@ -240,9 +245,10 @@ independent from the mechanism that proves the caller's identity.
   limits movement when a shard changes, but moved keys still incur cold-start and GitHub traffic.
 - Enterprise services give the strongest isolation and the highest resource cost. They also add
   explicit routing data that must be kept in sync with tenant lifecycle operations.
-- A router becomes part of the Git data path. A broken ring, a non-streaming edge, or a stale
-  Enterprise assignment can fail Git traffic even while every gateway is healthy. Health checks,
-  ring versions, DNS-only Git routing, and drain procedures are therefore release gates.
+- A router becomes part of the Git data path. A broken ring, a non-streaming edge, edge response
+  caching, or a stale Enterprise assignment can break or leak Git traffic even while every gateway
+  is healthy. Health checks, ring versions, DNS-only Git routing, no-cache edge enforcement, and
+  drain procedures are therefore release gates.
 - The routing key contains no identity-provider material. Changing the web or OIDC provider does
   not move a cache key or require a Volume migration.
 
@@ -254,8 +260,9 @@ independent from the mechanism that proves the caller's identity.
   makes this unavailable.
 - **A shared object store or Git alternates across tenants.** It would weaken the per-tenant
   isolation implemented by the reference path and `RepoKey` boundaries.
-- **A router that buffers Git bodies.** It would conflict with Git HTTP streaming and the documented
-  100 MB Cloudflare Free proxy limit.
+- **A router that buffers Git bodies or caches responses.** Buffering would conflict with Git HTTP
+  streaming and the documented 100 MB Cloudflare Free proxy limit, while caching at the edge would
+  violate per-caller ACL isolation and `Cache-Control: private, no-store` invariants.
 - **Hashing on an identity, issuer, or token.** It would couple data placement to an IdP and would
   move a repository when the caller changes. The route key is workspace and repository only.
 - **Making every tenant a dedicated service.** It maximizes isolation cost and multiplies Volumes
