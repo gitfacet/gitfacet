@@ -1,5 +1,5 @@
 package=git-acl-dist
-source_commit=eb0571066867fbdcd494f42b520aae2092306352
+source_commit=1200dd4a938343dd468846573f91e473543f2148
 landing_route=true
 # Pinned versions for the distributable image (dist/Dockerfile). Identical to
 # tests/phase0/versions.env (josh) and tests/e2e/versions.env (Rust): changing a version here
