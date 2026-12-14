@@ -84,7 +84,10 @@ A pack transfer (`git-upload-pack`) SHALL be served only if the rights at the he
 - **THEN** the request is refused and nothing is sent
 
 ### Requirement: Rules of a new head that cannot be loaded
-An action whose check announced a new branch snapshot or branch head X' SHALL wait for the fetch of X' and, if a permission file changed, the load of its rules, at most `GITACL_RULES_FAIL_SECS=15` in all, then get HTTP 503 with a generic message (or, for a `git-receive-pack` push where `#85` keepalive has already opened HTTP 200, a failed side-band Git status carrying that generic message); it MUST never be served with the rules of X. If the load failed, `/ready` SHALL answer 503 and the log carry an alert without paths. Service SHALL resume by itself once a head whose rules load is served.
+Rule-loading failures follow branch-scoped isolation so a broken non-default branch never takes `/ready` or healthy branches down, while `default_branch` remains fail-closed:
+- **Default branch (`default_branch`)**: An action whose check announced a new `default_branch` head `X'` SHALL wait for the fetch of `X'` and, if a permission file changed, the load of its rules, at most `GITACL_RULES_FAIL_SECS=15` in all; if the load fails deterministically (`RulesError::Invalid`, `ViewError::Period`, `ViewError::NonLinear`) or times out, the action gets HTTP 503 with the generic message (or, for a `git-receive-pack` push where `#85` keepalive has already opened HTTP 200, a failed side-band Git status carrying that generic message), MUST never be served with old rules of `X`, `/ready` SHALL answer `503`, and the log SHALL carry `ALERT rules unavailable` without paths. Service resumes automatically once a valid `default_branch` head loads.
+- **Non-default branch (`B != default_branch`)**: If a non-default branch `B` fails deterministically (`RulesError::Invalid`, `ViewError::Period`, `ViewError::NonLinear`), the gateway MUST isolate the failure to `B` — omitting `B` from advertisements, refusing `git-receive-pack` requests explicitly targeting `B` with generic HTTP 503 (or a failed side-band Git status after keepalive), logging `ALERT branch rules unavailable` without paths or identities, and keeping `/ready` at `200` with all healthy branches served.
+- **Transient failures (`RulesError::Unavailable`, `UpstreamDenied`, or load timeout exceeding `GITACL_RULES_FAIL_SECS=15`)**: remain request-level 503/502 outcomes and MUST never fall back to stale rules of `X`.
 
 #### Scenario: invalid permission file written directly on GitHub
 - **GIVEN** a commit with a broken `dev/.permissions` is written directly on GitHub (new head X')
@@ -100,6 +103,11 @@ An action whose check announced a new branch snapshot or branch head X' SHALL wa
 - **GIVEN** the gateway answers 503 because the rules of X' cannot be loaded
 - **WHEN** a commit that fixes `dev/.permissions` becomes the head X''
 - **THEN** the next action loads the rules of X'', reads and pushes are served again at X'' without restart, and `/ready` answers 200
+
+#### Scenario: invalid permission file on a non-default branch keeps readiness 200
+- **GIVEN** a commit with a broken `dev/.permissions` is written directly on GitHub to `feat/broken`, while `main` is healthy
+- **WHEN** bob runs `git ls-remote` or `git fetch`, sends `git-receive-pack` targeting `feat/broken`, and `/ready` is polled
+- **THEN** `feat/broken` is omitted from reads while `main` remains served, the push targeting `feat/broken` gets generic 503, the log carries `ALERT branch rules unavailable` without paths, and `/ready` stays `200`
 
 ### Requirement: No-op reads with one upstream check and no josh call
 A no-op command (`git ls-remote`, or a no-change `git fetch` whose client view is already up to date so Git sends only `GET info/refs?service=git-upload-pack` and no `POST git-upload-pack`) makes one Git HTTP request serving repository data and therefore SHALL make **one** head check in all, shared when requests are simultaneous, and be answered from the advertisement of the view at `(head, filter)`, cached because it never changes. It MUST cause no request to josh-proxy once the view at that head has been advertised once.

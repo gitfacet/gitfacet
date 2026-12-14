@@ -119,6 +119,23 @@ If target branch `B` contains a merge commit later than the oldest bound of an i
 - **WHEN** carole fetches
 - **THEN** `feat/x` is omitted from her advertisement (not widened) while `main` continues to be served cleanly
 
+### Requirement: Empty view
+When an authenticated identity has no visible branch to advertise across the repository's served branches (without querying josh-proxy to serve an empty repository), the gateway MUST answer HTTP 403 using the shipped English refusal messages in `server/crates/gateway/src/proxy.rs` (superseding the legacy French canonical wording `aucun droit de lecture sur ce dépôt`):
+- If `acl.resolve_person(claimed)` returns `Err(DirectoryError::{Unlisted, NameTaken})` on every served branch, the gateway answers HTTP 403 with `ACCESS_DENIED` (`git-acl: access denied: account not authorized for this repository`).
+- If the identity is listed on at least one served branch, but every listed branch computes an empty view (`None` — `.org/` MUST NOT be served alone and does not count as a visible path), the gateway answers HTTP 403 with `git-acl: no access to this repository`.
+- If at least one served branch computes a non-empty visible view, any empty or unlisted branch is omitted and only the non-empty visible branches are advertised.
+
+#### Scenario: identity without any right (L03)
+- **GIVEN** the variant without `@all` at the root of `tests/e2e/SCENARIOS.md` (`/.permissions` with `grants: {}`) where `fantome` is listed in the branch directory with no group or grants
+- **WHEN** `fantome`, authenticated and member of no group, runs `git clone`
+- **THEN** the gateway answers HTTP 403 with `git-acl: no access to this repository`
+- **AND** no empty repository is served and `.org/` is not exposed
+
+#### Scenario: identity unlisted on every served branch
+- **GIVEN** an authenticated identity returns `Unlisted` or `NameTaken` across every served branch in `BranchSnapshot`
+- **WHEN** the identity runs `git clone` or `git ls-remote`
+- **THEN** the gateway answers HTTP 403 with `git-acl: access denied: account not authorized for this repository`
+
 ### Requirement: View impossible to compute or to serve
 If a view cannot be computed or served for a technical reason such as a filter that is too long, a Josh error, `ViewError::Period`, or `ViewError::NonLinear`, the gateway MUST answer HTTP 503 for the affected branch or request with the generic unavailable message and MUST NOT serve a wider view. A deterministic failure on `default_branch` also makes `/ready` answer 503, as in the canonical fail-closed behavior. A deterministic failure on a non-default branch MUST omit only that branch and leave healthy branches available. Transient `RulesError::Unavailable` and `UpstreamDenied` remain request-level 503 or 502 outcomes.
 
