@@ -46,6 +46,9 @@ static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 pub const ANNOUNCE_RETENTION: Duration = Duration::from_secs(300);
 const ANNOUNCES_KEPT: usize = 4096;
 const MAX_CONCURRENT_STAGED_UPLOADS: usize = 4;
+const UPLOAD_STAGE_MAX_LIFETIME: Duration = Duration::from_secs(1800);
+const UPLOAD_STAGE_TOO_LARGE: &str =
+    "git-acl: multi-want upload exceeds staging limit; fetch one branch at a time";
 /// Rewritten advertisements are immutable for a `(repository, head, filter)` tuple and can be
 /// reused by no-op `ls-remote` and fetch requests without another josh call.
 const ADVERTISEMENTS_KEPT: usize = 4096;
@@ -287,21 +290,107 @@ fn staged_capacity() -> Response<Body> {
     response
 }
 
+fn stage_too_large() -> Response<Body> {
+    text(StatusCode::PAYLOAD_TOO_LARGE, UPLOAD_STAGE_TOO_LARGE)
+}
+
 fn dir_bytes(root: &Path) -> std::io::Result<u64> {
     let mut bytes = 0u64;
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let metadata = entry.metadata()?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let path = entry.path();
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             if metadata.is_dir() {
-                pending.push(entry.path());
+                pending.push(path);
             } else if metadata.is_file() {
                 bytes = bytes.saturating_add(metadata.len());
             }
         }
     }
     Ok(bytes)
+}
+
+#[derive(Debug)]
+enum StageError {
+    TooLarge,
+    Failed(String),
+}
+
+async fn dir_bytes_async(dir: &Path) -> Result<u64, StageError> {
+    let path = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || dir_bytes(&path))
+        .await
+        .map_err(|error| StageError::Failed(error.to_string()))?
+        .map_err(|error| StageError::Failed(error.to_string()))
+}
+
+/// Run a staging fetch while enforcing both a time bound and a disk bound during execution.
+async fn run_bounded_stage_fetch(
+    cmd: &mut tokio::process::Command,
+    dir: &Path,
+    max_bytes: u64,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(), StageError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| StageError::Failed(error.to_string()))?;
+    let mut interval = tokio::time::interval(poll_interval);
+    let mut deadline = Box::pin(tokio::time::sleep(timeout));
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                let status = status.map_err(|error| StageError::Failed(error.to_string()))?;
+                let bytes = dir_bytes_async(dir).await?;
+                if bytes > max_bytes {
+                    return Err(StageError::TooLarge);
+                }
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(StageError::Failed(format!("git fetch exited with {status}")));
+            }
+            _ = &mut deadline => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(StageError::Failed("git fetch timed out".to_string()));
+            }
+            _ = interval.tick() => {
+                let bytes = match dir_bytes_async(dir).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        return Err(error);
+                    }
+                };
+                if bytes > max_bytes {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(StageError::TooLarge);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn upstream_unavailable() -> Response<Body> {
@@ -403,27 +492,43 @@ impl Drop for StagingDir {
 /// Supervises the upload-pack process and owns all resources that must outlive the response
 /// stream. A disconnected client signals cancellation, while the lifetime bound covers a
 /// response that is never polled again.
+#[allow(clippy::too_many_arguments)]
 async fn supervise_upload(
     mut child: Child,
     mut staging: StagingDir,
     stage_permit: OwnedSemaphorePermit,
     stdin_abort: tokio::task::AbortHandle,
     mut cancel: oneshot::Receiver<()>,
-    lifetime: Duration,
+    progress: Arc<tokio::sync::Notify>,
+    idle_timeout: Duration,
+    max_lifetime: Duration,
 ) {
-    let timeout = tokio::time::sleep(lifetime);
-    tokio::pin!(timeout);
-    tokio::select! {
-        _ = child.wait() => {}
-        _ = &mut cancel => {
-            stdin_abort.abort();
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-        }
-        _ = &mut timeout => {
-            stdin_abort.abort();
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+    let mut idle_deadline = Box::pin(tokio::time::sleep(idle_timeout));
+    let mut max_deadline = Box::pin(tokio::time::sleep(max_lifetime));
+    loop {
+        tokio::select! {
+            _ = child.wait() => break,
+            _ = &mut cancel => {
+                stdin_abort.abort();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                break;
+            }
+            _ = progress.notified() => {
+                idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+            }
+            _ = &mut idle_deadline => {
+                stdin_abort.abort();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                break;
+            }
+            _ = &mut max_deadline => {
+                stdin_abort.abort();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                break;
+            }
         }
     }
     stdin_abort.abort();
@@ -438,6 +543,7 @@ struct ChildUploadStream {
     _stdin_task: JoinHandle<()>,
     supervisor: JoinHandle<()>,
     cancel: Option<oneshot::Sender<()>>,
+    progress: Arc<tokio::sync::Notify>,
     eof: bool,
     done: bool,
 }
@@ -493,6 +599,7 @@ impl futures_core::Stream for ChildUploadStream {
                 }
             }
             Poll::Ready(Ok(())) => {
+                self.progress.notify_one();
                 Poll::Ready(Some(Ok(axum::body::Bytes::copy_from_slice(read.filled()))))
             }
         }
@@ -2447,112 +2554,128 @@ where
         }
         let staging = StagingDir(Some(dir.clone()));
         let auth = self.josh_authorization(&s).map(Secret::new);
-        let result = async {
-            let mut init = gitcmd::git_command(&dir, None);
-            init.args(["init", "--bare", "--quiet"]);
-            if !gitcmd::output(&mut init, gitcmd::Input::None)
-                .await
-                .map_err(|error| error.to_string())?
-                .status
-                .success()
-            {
-                return Err("initializing upload staging repository".to_string());
-            }
-            for (index, (head, filter, want, _branch)) in pairs.iter().enumerate() {
-                let url = crate::push::git_url(&s.pinned_url(head, filter));
-                let mut fetch = gitcmd::git_command(&dir, auth.as_ref());
-                let refspec = format!("+refs/heads/_{head}:refs/heads/staged-{index}");
-                fetch.args([
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    &url,
-                    &refspec,
-                ]);
-                let output = gitcmd::output(&mut fetch, gitcmd::Input::None)
+        let result: Result<(Child, ChildStdout, JoinHandle<()>), StageError> =
+            async {
+                let mut init = gitcmd::git_command(&dir, None);
+                init.args(["init", "--bare", "--quiet"]);
+                if !gitcmd::output(&mut init, gitcmd::Input::None)
                     .await
-                    .map_err(|error| error.to_string())?;
-                if !output.status.success() {
-                    return Err(format!("fetching upload pair {index}"));
+                    .map_err(|error| StageError::Failed(error.to_string()))?
+                    .status
+                    .success()
+                {
+                    return Err(StageError::Failed(
+                        "initializing upload staging repository".to_string(),
+                    ));
                 }
-                let bytes = dir_bytes(&dir).map_err(|error| error.to_string())?;
-                if bytes > self.gw.cfg.max_push_bytes {
-                    tracing::warn!("upload staging capacity reached");
-                    return Err(CAPACITY_REACHED.to_string());
-                }
-                let mut rev = gitcmd::git_command(&dir, None);
-                let staged_ref = format!("refs/heads/staged-{index}");
-                rev.args(["rev-parse", &staged_ref]);
-                let output = gitcmd::output(&mut rev, gitcmd::Input::None)
+                for (index, (head, filter, want, _branch)) in pairs.iter().enumerate() {
+                    let url = crate::push::git_url(&s.pinned_url(head, filter));
+                    let mut fetch = gitcmd::git_command(&dir, auth.as_ref());
+                    let refspec = format!("+refs/heads/_{head}:refs/heads/staged-{index}");
+                    fetch.args([
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        &url,
+                        &refspec,
+                    ]);
+                    run_bounded_stage_fetch(
+                        &mut fetch,
+                        &dir,
+                        self.gw.cfg.max_push_bytes,
+                        gitcmd::timeout(),
+                        Duration::from_millis(100),
+                    )
                     .await
-                    .map_err(|error| error.to_string())?;
-                let actual = String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .to_ascii_lowercase();
-                if !output.status.success() || actual != want.to_ascii_lowercase() {
-                    return Err(format!("upload pair {index} failed tip verification"));
+                    .map_err(|error| match error {
+                        StageError::TooLarge => StageError::TooLarge,
+                        StageError::Failed(error) => {
+                            StageError::Failed(format!("fetching upload pair {index}: {error}"))
+                        }
+                    })?;
+                    let mut rev = gitcmd::git_command(&dir, None);
+                    let staged_ref = format!("refs/heads/staged-{index}");
+                    rev.args(["rev-parse", &staged_ref]);
+                    let output = gitcmd::output(&mut rev, gitcmd::Input::None)
+                        .await
+                        .map_err(|error| StageError::Failed(error.to_string()))?;
+                    let actual = String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !output.status.success() || actual != want.to_ascii_lowercase() {
+                        return Err(StageError::Failed(format!(
+                            "upload pair {index} failed tip verification"
+                        )));
+                    }
                 }
-            }
-            for (key, value) in [
-                ("uploadpack.allowAnySHA1InWant", "false"),
-                ("uploadpack.allowReachableSHA1InWant", "false"),
-                ("uploadpack.allowTipSHA1InWant", "false"),
-                ("uploadpack.allowFilter", "false"),
-                ("protocol.version", "0"),
-            ] {
-                let mut config = gitcmd::git_command(&dir, None);
-                config.args(["config", "--local", key, value]);
-                let output = gitcmd::output(&mut config, gitcmd::Input::None)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if !output.status.success() {
-                    return Err(format!("hardening upload staging ({key})"));
+                for (key, value) in [
+                    ("uploadpack.allowAnySHA1InWant", "false"),
+                    ("uploadpack.allowReachableSHA1InWant", "false"),
+                    ("uploadpack.allowTipSHA1InWant", "false"),
+                    ("uploadpack.allowFilter", "false"),
+                    ("protocol.version", "0"),
+                ] {
+                    let mut config = gitcmd::git_command(&dir, None);
+                    config.args(["config", "--local", key, value]);
+                    let output = gitcmd::output(&mut config, gitcmd::Input::None)
+                        .await
+                        .map_err(|error| StageError::Failed(error.to_string()))?;
+                    if !output.status.success() {
+                        return Err(StageError::Failed(format!(
+                            "hardening upload staging ({key})"
+                        )));
+                    }
                 }
+                let mut command = gitcmd::git_command(&dir, None);
+                command
+                    .args(["upload-pack", "--stateless-rpc"])
+                    .arg(&dir)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                let mut child = command
+                    .spawn()
+                    .map_err(|error| StageError::Failed(error.to_string()))?;
+                let stdin = child.stdin.take().ok_or_else(|| {
+                    StageError::Failed("upload-pack stdin unavailable".to_string())
+                })?;
+                let request = plain.to_vec();
+                let stdin_task = tokio::spawn(async move {
+                    let mut stdin = stdin;
+                    let _ = stdin.write_all(&request).await;
+                });
+                let stdout = child.stdout.take().ok_or_else(|| {
+                    StageError::Failed("upload-pack stdout unavailable".to_string())
+                })?;
+                Ok((child, stdout, stdin_task))
             }
-            let mut command = gitcmd::git_command(&dir, None);
-            command
-                .args(["upload-pack", "--stateless-rpc"])
-                .arg(&dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            let mut child = command.spawn().map_err(|error| error.to_string())?;
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| "upload-pack stdin unavailable".to_string())?;
-            let request = plain.to_vec();
-            let stdin_task = tokio::spawn(async move {
-                let mut stdin = stdin;
-                let _ = stdin.write_all(&request).await;
-            });
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "upload-pack stdout unavailable".to_string())?;
-            Ok::<_, String>((child, stdout, stdin_task))
-        }
-        .await;
+            .await;
         let (child, stdout, stdin_task) = match result {
             Ok(value) => value,
             Err(error) => {
-                if error == CAPACITY_REACHED {
-                    return staged_capacity();
+                if matches!(error, StageError::TooLarge) {
+                    tracing::warn!("upload staging exceeds configured limit");
+                    drop(staging);
+                    drop(stage_permit);
+                    return stage_too_large();
                 }
-                tracing::error!("multi-want upload staging failed: {error}");
+                tracing::error!(?error, "multi-want upload staging failed");
                 return bad_gateway();
             }
         };
         let (cancel, cancel_rx) = oneshot::channel();
+        let progress = Arc::new(tokio::sync::Notify::new());
         let supervisor = tokio::spawn(supervise_upload(
             child,
             staging,
             stage_permit,
             stdin_task.abort_handle(),
             cancel_rx,
+            Arc::clone(&progress),
             gitcmd::timeout(),
+            UPLOAD_STAGE_MAX_LIFETIME,
         ));
         let stream = HoldSession {
             inner: Box::pin(ChildUploadStream {
@@ -2560,6 +2683,7 @@ where
                 _stdin_task: stdin_task,
                 supervisor,
                 cancel: Some(cancel),
+                progress,
                 eof: false,
                 done: false,
             }),
@@ -4948,7 +5072,8 @@ MemAvailable:    1048576 kB\n";
     async fn test_child_upload_stream(
         dir: PathBuf,
         script: &str,
-        lifetime: Duration,
+        idle_timeout: Duration,
+        max_lifetime: Duration,
     ) -> (ChildUploadStream, Arc<Semaphore>) {
         std::fs::create_dir(&dir).unwrap();
         let mut child = tokio::process::Command::new("sh")
@@ -4967,13 +5092,16 @@ MemAvailable:    1048576 kB\n";
         let stages = Arc::new(Semaphore::new(1));
         let permit = Arc::clone(&stages).try_acquire_owned().unwrap();
         let (cancel, cancel_rx) = oneshot::channel();
+        let progress = Arc::new(tokio::sync::Notify::new());
         let supervisor = tokio::spawn(supervise_upload(
             child,
             StagingDir(Some(dir)),
             permit,
             stdin_task.abort_handle(),
             cancel_rx,
-            lifetime,
+            Arc::clone(&progress),
+            idle_timeout,
+            max_lifetime,
         ));
         (
             ChildUploadStream {
@@ -4981,6 +5109,7 @@ MemAvailable:    1048576 kB\n";
                 _stdin_task: stdin_task,
                 supervisor,
                 cancel: Some(cancel),
+                progress,
                 eof: false,
                 done: false,
             },
@@ -4995,8 +5124,13 @@ MemAvailable:    1048576 kB\n";
             std::process::id(),
             UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
         ));
-        let (stream, stages) =
-            test_child_upload_stream(dir.clone(), "printf payload", Duration::from_secs(2)).await;
+        let (stream, stages) = test_child_upload_stream(
+            dir.clone(),
+            "printf payload",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
         let mut stream = Box::pin(stream);
         loop {
             let item = tokio::time::timeout(
@@ -5022,8 +5156,13 @@ MemAvailable:    1048576 kB\n";
             std::process::id(),
             UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
         ));
-        let (stream, stages) =
-            test_child_upload_stream(dir.clone(), "sleep 30", Duration::from_secs(2)).await;
+        let (stream, stages) = test_child_upload_stream(
+            dir.clone(),
+            "sleep 30",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
         drop(stream);
         for _ in 0..100 {
             if !dir.exists() {
@@ -5042,9 +5181,53 @@ MemAvailable:    1048576 kB\n";
             std::process::id(),
             UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
         ));
-        let (_stream, stages) =
-            test_child_upload_stream(dir.clone(), "sleep 30", Duration::from_millis(20)).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_stream, stages) = test_child_upload_stream(
+            dir.clone(),
+            "sleep 30",
+            Duration::from_millis(50),
+            Duration::from_secs(20),
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if !dir.exists() && stages.available_permits() == 1 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_upload_progress_resets_idle_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "git-acl-upload-stream-progress-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let (stream, stages) = test_child_upload_stream(
+            dir.clone(),
+            "for i in $(seq 1 6); do printf x; sleep 0.04; done",
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+        )
+        .await;
+        let mut stream = Box::pin(stream);
+        let mut chunks = 0;
+        loop {
+            let item = tokio::time::timeout(
+                Duration::from_secs(2),
+                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
+            )
+            .await
+            .unwrap();
+            match item {
+                Some(Ok(bytes)) => chunks += bytes.len(),
+                Some(Err(error)) => panic!("unexpected upload stream error: {error}"),
+                None => break,
+            }
+        }
+        assert!(chunks >= 6);
         assert!(!dir.exists());
         assert_eq!(stages.available_permits(), 1);
     }
@@ -5081,6 +5264,60 @@ MemAvailable:    1048576 kB\n";
         std::fs::write(root.join("objects/pack"), vec![0u8; 32]).unwrap();
         let max_push_bytes = 1;
         assert!(dir_bytes(&root).unwrap() > max_push_bytes);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bounded_stage_fetch_kills_child_when_limit_is_exceeded() {
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-bounded-fetch-test-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let payload = root.join("payload");
+        let script = format!("printf 1234567890 > '{}'; sleep 30", payload.display());
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", &script]);
+        let started = Instant::now();
+        let result = run_bounded_stage_fetch(
+            &mut command,
+            &root,
+            1,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        )
+        .await;
+        assert!(matches!(result, Err(StageError::TooLarge)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn stage_too_large_is_non_retryable_and_cleans_resources() {
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-stage-too-large-test-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("staged");
+        std::fs::create_dir(&dir).unwrap();
+        let stages = Arc::new(Semaphore::new(1));
+        let permit = stages.clone().try_acquire_owned().unwrap();
+        let response = stage_too_large();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        drop(StagingDir(Some(dir.clone())));
+        drop(permit);
+        assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(UPLOAD_STAGE_TOO_LARGE));
         let _ = std::fs::remove_dir_all(root);
     }
 
