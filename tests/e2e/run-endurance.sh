@@ -64,14 +64,16 @@ up_exec sh -c "cat >/tmp/seed.bundle && git -C $REPO_PATH fetch -q /tmp/seed.bun
 BASE_COUNT="$(up_count)"
 
 # --- Hardened all-in-one container (security gate options) ---
+# Virtual tmpfs limit covers the #90 2 * size + 2 GiB free-space threshold on /tmp
+# (tmpfs pages count against --memory, so 4g covers the 3g tmpfs plus process headroom).
 docker rm -f "$CONT" >/dev/null 2>&1
 docker run -d --name "$CONT" \
   --read-only \
-  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=1g,uid=2001,gid=2001,mode=0700 \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=3g,uid=2001,gid=2001,mode=0700 \
   --cap-drop=ALL \
   --security-opt=no-new-privileges:true \
   --user 2001:2001 \
-  --pids-limit 256 --memory 1g \
+  --pids-limit 256 --memory 4g \
   --network "${PROJECT}_default" \
   -p 127.0.0.1::8080 \
   -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
