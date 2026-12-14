@@ -153,7 +153,9 @@ assert "IMAGE_SHA256" not in pkg_text, "cd-dist: no redundant image checksum sid
 cd_dist_build = [s for s in package["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action")]
 assert cd_dist_build and "org.opencontainers.image.source=https://github.com/${{ github.repository }}" in str(cd_dist_build[0].get("with") or {}), "cd-dist: OCI source label"
 heavy_runner = "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
-assert package.get("runs-on") == heavy_runner, "cd-dist:package heavy runner"
+cd_amd64_runner = "${{ vars.GITFACET_CD_AMD64_RUNNER || 'ubuntu-latest' }}"
+assert package.get("runs-on") == cd_amd64_runner, "cd-dist:package amd64 release runner"
+assert int(package.get("timeout-minutes") or 0) >= 35, "cd-dist:package cold amd64 timeout headroom"
 
 # cd-railway: chained after cd-e2e-live, same branch/repo guards; build (production environment)
 # verifies checksums without re-assembly and builds the image, deploy applies it with OpenTofu.
@@ -191,12 +193,47 @@ deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
 # CD routing keeps CPU-heavy build/test jobs configurable while deployment environments and
 # package pushes remain on GitHub-hosted runners.
 cd_e2e_live = workflows["cd-e2e-live.yml"]
-assert cd_e2e_live["jobs"]["live"].get("runs-on") == heavy_runner, "cd-e2e-live:live heavy runner"
+assert cd_e2e_live["jobs"]["live"].get("runs-on") == cd_amd64_runner, "cd-e2e-live:live amd64 release runner"
 cd_saas = workflows["cd-saas.yml"]
 assert cd_saas["jobs"]["build"].get("runs-on") == "ubuntu-latest", "cd-saas:build staging/package-write runner"
 assert cd_saas["jobs"]["deploy-production"].get("runs-on") == "ubuntu-latest", "cd-saas:deploy-production production runner"
 cd_public_pr = workflows["cd-public-pr.yml"]
 assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner, "cd-public-pr:prepare heavy runner"
+
+# Scanner archives must follow the runner architecture and stay in the per-job temporary directory.
+for wf_name, job_id in (("ci.yml", "shard-fast"), ("ci.yml", "shard-dist"), ("ci.yml", "shard-public"), ("cd-public-pr.yml", "prepare")):
+    job = workflows[wf_name]["jobs"][job_id]
+    scanner_text = " ".join(str(step.get("run") or "") for step in job.get("steps") or []) + json.dumps(job)
+    assert "TRIVY_SHA256_ARM64" in scanner_text and "ACTIONLINT_SHA256_ARM64" in scanner_text, (
+        f"{wf_name}:{job_id}: missing ARM64 scanner checksum pins"
+    )
+    assert 'case "$(uname -m)"' in scanner_text and "aarch64|arm64" in scanner_text, (
+        f"{wf_name}:{job_id}: missing architecture selection"
+    )
+    assert 'unsupported architecture: $(uname -m)' in scanner_text, f"{wf_name}:{job_id}: missing architecture guard"
+    assert '"$RUNNER_TEMP/trivy.tgz"' in scanner_text and '"$RUNNER_TEMP/actionlint.tgz"' in scanner_text, (
+        f"{wf_name}:{job_id}: scanner downloads must use RUNNER_TEMP"
+    )
+    if (wf_name, job_id) in (("ci.yml", "shard-fast"), ("ci.yml", "shard-public"), ("cd-public-pr.yml", "prepare")):
+        assert "pipx install --force" in scanner_text, f"{wf_name}:{job_id}: zizmor must be force-installed"
+    else:
+        assert "pipx install" not in scanner_text, f"{wf_name}:{job_id}: unused zizmor install"
+
+ci_env = workflows["ci.yml"].get("env") or {}
+public_env = workflows["cd-public-pr.yml"].get("env") or {}
+assert ci_env.get("CI_HEAVY_RUNNER") == heavy_runner, "ci.yml: top-level CI_HEAVY_RUNNER env"
+for k in ("TRIVY_SHA256", "TRIVY_SHA256_ARM64", "ACTIONLINT_SHA256", "ACTIONLINT_SHA256_ARM64"):
+    for wf_name, wf_env in (("ci.yml", ci_env), ("cd-public-pr.yml", public_env)):
+        val = str(wf_env.get(k) or "")
+        assert re.fullmatch(r"[0-9a-f]{64}", val), f"{wf_name}: {k}={val!r} must be 64 lowercase hex chars"
+for k in ("TRIVY_VERSION", "TRIVY_SHA256", "TRIVY_SHA256_ARM64", "ACTIONLINT_VERSION", "ACTIONLINT_SHA256", "ACTIONLINT_SHA256_ARM64", "ZIZMOR_VERSION"):
+    assert ci_env.get(k) == public_env.get(k), f"scanner pin mismatch for {k}: ci.yml={ci_env.get(k)!r} vs cd-public-pr.yml={public_env.get(k)!r}"
+assert ci_env["TRIVY_SHA256"] != ci_env["TRIVY_SHA256_ARM64"], "TRIVY_SHA256 must differ by architecture"
+assert ci_env["ACTIONLINT_SHA256"] != ci_env["ACTIONLINT_SHA256_ARM64"], "ACTIONLINT_SHA256 must differ by architecture"
+public_build = next(s for s in cd_public_pr["jobs"]["prepare"].get("steps") or [] if str(s.get("uses") or "").startswith("docker/build-push-action"))
+public_cache_from = str((public_build.get("with") or {}).get("cache-from") or "")
+assert "type=gha,scope=gitfacet-server-public${{ runner.arch == 'ARM64' && '-arm64' || '' }}" in public_cache_from, "cd-public-pr:prepare arch-scoped public cache"
+assert "type=gha,scope=git-acl-dist${{ runner.arch == 'ARM64' && '-arm64' || '' }}" in public_cache_from, "cd-public-pr:prepare arch-scoped dist cache"
 
 live_runs = " ".join(str(s.get("run") or "") for s in cd_e2e_live["jobs"]["live"].get("steps") or [])
 assert "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'" in live_runs
@@ -252,7 +289,20 @@ assert 'git cat-file -e "$BEFORE^{commit}"' in import_run, "ci.yml:plan: image i
 assert 'git diff --quiet "$BEFORE" "$SHA" -- .github/workflows/ci.yml turbo.json tests/ci/ dist/assemble.sh' in import_run, "ci.yml:plan: image import workflow-change guard"
 assert 'echo "run_build_dist=$run_build_dist" >>"$GITHUB_OUTPUT"' in import_run, "ci.yml:plan: guarded image import preserves build flag"
 assert "run_build_dist=$run_build_dist" in import_run, "ci.yml:plan: image import controls build-dist"
+
+# A distributable image is reusable only when assembled inputs and target runner match.
+assert (import_image.get("env") or {}).get("TARGET_RUNNER") == heavy_runner, "ci.yml:plan: image import runner input"
+assert 'printf '"'"'runner=%s\\n'"'"' "$TARGET_RUNNER"' in import_run, "ci.yml:plan: runner-aware input hash"
+build_dist_run = " ".join(str(step.get("run") or "") for step in ci_jobs["build-dist"].get("steps") or [])
+build_dist_env = ci_jobs["build-dist"].get("env") or {}
+assert build_dist_env.get("TARGET_RUNNER") == heavy_runner, "ci.yml:build-dist: image build runner input"
+assert 'printf '"'"'runner=%s\\n'"'"' "$TARGET_RUNNER"' in build_dist_run, "ci.yml:build-dist: runner-aware input hash"
+assert 'dist_scope="git-acl-dist${arch_suffix}"' in build_dist_run and "aarch64|arm64" in build_dist_run, "ci.yml:build-dist: arch-scoped BuildKit cache"
 tasks_text = pathlib.Path("tests/ci/tasks.sh").read_text(encoding="utf-8")
+assert "GITACL_LOAD_PROJECT=gitacl-load-1" in tasks_text and "GITACL_LOAD_PROJECT=gitacl-load-2" in tasks_text, "tasks.sh: load shards need distinct Compose projects"
+assert 'LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-1"' in tasks_text and 'LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-2"' in tasks_text, "tasks.sh: load shards need distinct work directories"
+assert 'export GITACL_CORE_PROJECT="${GITACL_LOAD_PROJECT:-gitacl-load}"' in pathlib.Path("tests/e2e/load/lib.sh").read_text(encoding="utf-8"), "load harness must consume GITACL_LOAD_PROJECT"
+assert "docker_arch_suffix()" in tasks_text and 'scoped="${scope}${arch_suffix}"' in tasks_text and 'scope=${extra_scope}${arch_suffix}' in tasks_text, "tasks.sh: arch-scoped BuildKit caches"
 cache_scope_env = os.environ.copy()
 cache_scope_env.pop("CI_BUILDKIT_CACHE_FROM_SCOPES", None)
 cache_scope_test = subprocess.run(["bash", "tests/ci/tasks.sh", "cache-scopes"], env=cache_scope_env, text=True, capture_output=True)
@@ -270,6 +320,7 @@ for t, cfg in turbo_tasks.items():
         assert t in uncached and cfg["cache"] is False, f"turbo.json:{t}: only UNCACHED_TASKS may set cache"
 turbo_cfg = json.loads(pathlib.Path("turbo.json").read_text(encoding="utf-8"))
 assert turbo_cfg.get("envMode") == "strict", "turbo.json: envMode must be strict"
+assert "CI_HEAVY_RUNNER" in (turbo_cfg.get("globalEnv") or []), "turbo.json: CI_HEAVY_RUNNER must invalidate task hashes on runner switch"
 shared_env = turbo_cfg.get("globalPassThroughEnv", []) + turbo_cfg.get("globalEnv", [])
 owner = {}
 for t, cfg in turbo_tasks.items():
