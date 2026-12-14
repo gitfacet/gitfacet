@@ -1,7 +1,7 @@
 # `infra/` — Declarative Infrastructure for GitFacet
 
 OpenTofu describes everything running outside application code: Railway projects, Cloudflare DNS,
-Clerk OAuth client, GitHub environments and rulesets. Nothing is applied from a developer laptop:
+GitHub environments and rulesets. Nothing is applied from a developer laptop:
 real changes go through the `infra-ci.yml` (demo) and `cd-saas.yml` (SaaS) workflows.
 
 Design docs: [`docs/design/infra-iac-cicd-blueprint.md`](../docs/design/infra-iac-cicd-blueprint.md)
@@ -21,13 +21,13 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `modules/railway` | SaaS web app, gateway, Postgres, and cache inside a Railway environment; `domain_mode` = `custom` (our domains, DNS records) or `railway` (`*.up.railway.app`), optional `gateway_memory_bytes` |
 | `modules/dns` | DNS records in the Cloudflare zone (`cloudflare/cloudflare` v5), DNS only unless `proxied = true` |
 | `modules/site-edge` | Cloudflare edge for the unified public domain: 301 from `www` to the apex (Single Redirect rule) and zone TLS settings |
-| `modules/clerk` | Clerk OAuth client and Git JWT template, now used by `envs/oss-demo` and `envs/stress` only (staging and prod sign in with Better Auth, see §7) |
+| `modules/clerk` | Transitional Clerk state cleanup for `envs/oss-demo` only |
 | `modules/github` | GitHub Actions environment, its variables and secrets, `main` ruleset |
 | `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
 | `envs/apex-bridge` | Public apex `gitfacet.com`: switch between Cloudflare Pages and the production web service, `www` redirect and zone settings (§4) |
 | `envs/staging`, `envs/prod` | SaaS staging (`gitfacet-saas`) and production (`gitfacet-saas-prod`) |
-| `envs/stress` | Load-test environment `gitfacet-stress`: gateway only during a `stress.yml` run (§9) |
-| `scripts/` | Railway and Clerk API calls that providers do not support natively |
+| `envs/stress` | Load-test environment `gitfacet-stress`: ephemeral OIDC service and gateway during a `stress.yml` run (§9) |
+| `scripts/` | Railway and authentication checks that providers do not support natively |
 | `github-app/` | GitHub App manifest (locked) and creation script |
 | `tests/` | Mock services and dry run (`dry-run.sh`) |
 
@@ -66,11 +66,7 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `RAILWAY_API_TOKEN` | `TF_VAR_railway_token` (both Railway providers); `PG_CONN_STR` via bootstrap |
 | `BETTER_AUTH_SECRET` (environment secret, staging and production) | `TF_VAR_better_auth_secret` → `BETTER_AUTH_SECRET` of the `web` service |
 | `BETTER_AUTH_API_KEY` (environment secret) | `TF_VAR_better_auth_api_key` → `BETTER_AUTH_API_KEY` of `web` (Better Auth Infrastructure: dashboard and email) |
-| `GOOGLE_CLIENT_ID` (environment variable) / `GOOGLE_CLIENT_SECRET` (environment secret) | `TF_VAR_google_client_id` / `TF_VAR_google_client_secret` |
-| `CLERK_SECRET_KEY` | `CLERK_API_KEY` (Clerk provider) and `TF_VAR_clerk_secret_key` (oss-demo and stress; staging and prod only until their first Better Auth apply) |
-| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `TF_VAR_clerk_publishable_key` |
-| `CLERK_DNS_RECORDS` (env variable) / `DEMO_CLERK_DNS_RECORDS` | `TF_VAR_clerk_dns_records` |
-| `OIDC_ISSUER` (env variable) / `DEMO_OIDC_ISSUER` | `TF_VAR_oidc_issuer` |
+| `CLERK_SECRET_KEY` | `CLERK_API_KEY` and `TF_VAR_clerk_secret_key` for the one-time `oss-demo` state migration only |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
@@ -89,14 +85,11 @@ with `--from-file <that path>` to retry without creating a new App. GitHub App n
 unique: delete an earlier App with the same name first, or set `GITHUB_APP_NAME`.
 
 Repository variables read by workflows: `SAAS_CD_ENABLED` (`cd-saas` feature switch),
-`STAGING_E2E_ENABLED` (runs the two-tenant E2E in `cd-saas` and creates its Clerk test tenants,
-see §7), `STAGING_E2E_TENANTS_ENABLED` (creates the Clerk test tenants alone, before the E2E is
-switched on, see §7), `PROD_INFRA_ENABLED`
+`STAGING_E2E_ENABLED` (runs the two-tenant E2E in `cd-saas`), `STAGING_E2E_TENANTS_ENABLED`
+(legacy staging E2E switch), `PROD_INFRA_ENABLED`
 (allows the prod plan in `infra-ci` and the production jobs of `cd-saas`, see §7),
 `GATEWAY_SAAS_DOCKERFILE` (SaaS gateway Dockerfile), `DEMO_GITHUB_REPO` (repository served by the
-demo, decision D5), `DEMO_OIDC_ORG_ID` or `DEMO_ORG_DOMAIN` (optional IdP defense-in-depth
-restriction; `.org/users.yaml` is the strict allowlist), `DEMO_OIDC_ISSUER`, and
-`DEMO_CLERK_DNS_RECORDS`.
+demo, decision D5), The repository membership is controlled by `.org/users.yaml`.
 
 The Railway token is never exported as `RAILWAY_TOKEN`: the Railway CLI would interpret that name
 as a project-scoped token.
@@ -113,15 +106,13 @@ redirects.
 | `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/apex-bridge` (`modules/site-edge`) |
 | `git.gitfacet.com` | SaaS gateway | Railway CNAME, DNS only | `envs/prod` |
 | `demo.gitfacet.com` | Open source demo | CNAME, DNS only | `envs/oss-demo` |
-| `clerk.demo.gitfacet.com` (+ 4 Clerk CNAMEs) | Optional dedicated Clerk Production instance for demo | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/oss-demo` |
 | `staging.gitfacet.com`, `git-staging.gitfacet.com` | Pre-production | CNAME, DNS only | `envs/staging` |
 
 - **CNAME flattening.** Cloudflare accepts a CNAME on the zone apex `@` and answers it with the
   target's addresses, so the apex can point at another name like any subdomain.
 - **DNS only (`proxied = false`) by default.** Railway then sees the real requests, issues and
   renews the TLS certificate itself (ACME), and `git push` / `git clone` on `git.*` and `demo.*`
-  avoid the 100 MB request body limit of the Cloudflare Free proxy. Clerk records must stay
-  DNS only as well.
+  avoid the 100 MB request body limit of the Cloudflare Free proxy.
 - **The apex is the exception: proxied.** Railway documents a proxied CNAME with SSL mode `full`
   for a root domain on Cloudflare. Visitors get the Cloudflare edge certificate; Railway routes
   the name once the `_railway-verify` TXT has verified it, without waiting for its own
@@ -394,7 +385,7 @@ tofu fmt -check -recursive infra
 for r in infra/envs/oss-demo infra/envs/apex-bridge infra/envs/staging infra/envs/prod infra/tests/dns-fixture; do
   tofu -chdir="$r" init -backend=false -input=false && tofu -chdir="$r" validate
 done
-bash infra/tests/dry-run.sh          # fake Railway, Cloudflare DNS/edge, and Clerk; no secret
+bash infra/tests/dry-run.sh          # fake Railway and Cloudflare DNS/edge; no secret
 trivy config --exit-code 1 --severity HIGH,CRITICAL infra
 bash infra/github-app/create-app.sh staging --dry-run
 ```
@@ -425,206 +416,27 @@ Set in each GitHub environment (`staging`, `production`, and the plan environmen
 - `BETTER_AUTH_API_KEY` (secret): from the Better Auth dashboard. Sign-in codes, email
   verification and invitations are sent through it; production refuses to start an email flow
   without it.
-- `GOOGLE_CLIENT_ID` (variable) and `GOOGLE_CLIENT_SECRET` (secret), optional: a Google OAuth web
-  client with redirect URI `https://<web domain>/api/auth/callback/google`.
-
 Both roots also give the gateway `GITFACET_TOKEN_ENDPOINT` (`https://<web domain>/api/oauth/token`),
 which `gfct` reads from discovery to sign service accounts in.
 
-`infra/scripts/assert-auth-config.sh` checks the values above before every apply. The first apply on Better
-Auth also forgets the Clerk objects of `module.clerk` (a `removed` block; nothing is deleted at
-Clerk) and destroys the Clerk CNAMEs; it still reads `CLERK_SECRET_KEY` for that. Afterwards,
-drop the `clerk` provider from `envs/staging` and `envs/prod` and `CLERK_SECRET_KEY` from their
-jobs, then delete the Clerk applications by hand.
+`infra/scripts/assert-auth-config.sh` checks the values above before every apply. Staging and production
+no longer declare or read Clerk resources. The demo uses the production Better Auth issuer, and the
+stress environment creates its own ephemeral OIDC issuer for each load run.
 
-### First deployment and the OIDC issuer (oss-demo and stress: Clerk)
+### Open-source demo and stress issuers
 
-The rest of this section describes the former Clerk set-up, still used by `envs/oss-demo` and
-`envs/stress`.
+The open-source demo uses the production Better Auth issuer at
+`https://gitfacet.com/api/auth`, with audience `gfct` and token endpoint
+`https://gitfacet.com/api/oauth/token`. Its first `cd-railway` apply contains a temporary
+`removed { from = module.clerk }` block so OpenTofu forgets the old Clerk state without deleting
+anything. The `clerk` provider and `CLERK_SECRET_KEY` are removed immediately after that apply.
+The demo has no Clerk DNS records.
 
-The gateway's Railway health check is `/ready`, which answers 200 only once the gateway has read
-the OIDC issuer's discovery document and signing keys. The issuer
-(`https://clerk.staging.gitfacet.com`, `https://clerk.gitfacet.com` in production) only exists
-once its Clerk DNS records are in place **and** Clerk has verified the domain and issued its
-certificates. So in each root the Clerk records live in their own module instance, `dns_clerk`,
-that depends on nothing from Railway, and `module.railway` depends on it.
-
-**Order for a new environment.** Every step is a command, run from a terminal or by the pipeline.
-
-0. Add the environment's entry to `infra/bootstrap/clerk-instances.json` (application name,
-   production domain, instance type, GitHub environments) and merge it.
-1. `bash infra/bootstrap/clerk-instance.sh apply <env>` (from a machine where `clerk auth login`
-   and `gh auth login` were run): creates the Clerk application and its production instance on
-   the declared domain if they do not exist yet, checks what Clerk returned, then publishes
-   `CLERK_SECRET_KEY`, `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `OIDC_ISSUER` and
-   `CLERK_DNS_RECORDS` to the GitHub environments of `infra/bootstrap/clerk-instances.json`.
-   Run `check <env>` first to see what it would do (exit 0 in sync, 2 would change).
-2. The pipeline creates the DNS records: `deploy-staging` (or `deploy-production`) runs
-   `infra/scripts/clerk-dns-records-check.sh` (fails at once if `CLERK_DNS_RECORDS` is unusable),
-   then `tofu apply -target=module.dns_clerk` (only the Clerk records, no Railway change), then
-   waits at most 15 minutes for the issuer (`infra/scripts/oidc-issuer-wait.sh <issuer> 900 <env>`).
-3. While the pipeline waits: `bash infra/bootstrap/clerk-instance.sh verify <env>` asks Clerk to
-   check the new records and waits until DNS and certificates are complete (a pending mail check
-   is only a warning; it stops after `CLERK_VERIFY_TIMEOUT`, 900 s by default, and says how to
-   resume).
-4. The pipeline continues: once the issuer answers, the full `tofu apply` deploys web, then the
-   gateway, then the Railway DNS records.
-
-If the issuer does not answer in time, the job stops at step 2 with an error naming
-`clerk-instance.sh verify <env>`. Nothing was deployed on Railway, so `rollback-staging` does not
-run, and the images stay in the registry. Run `verify`, then `gh run rerun <run id> --failed`:
-only the failed job and the jobs after it run again, `build` is not repeated, and the targeted
-apply is a no-op.
-
-**What the bootstrap script guarantees.** It never deletes an application or an instance, never
-changes a domain and never rotates a key: when Clerk differs from the declaration it stops and
-says how. A second `apply` sends no write. Secret keys are requested only for the application
-being converged, never printed, and reach `gh secret set` on standard input. Secrets cannot be
-read back from GitHub, so `apply` writes them when missing or newly created, or with
-`--rewrite-secrets`. Credentials: the logged-in `clerk` tool, or `CLERK_PLATFORM_API_KEY` (an
-account-level `ak_` key); `CLERK_PLATFORM_API_URL` must stay unset (or `https://api.clerk.com`),
-since the `clerk` tool would send its session to any other address. The `staging-plan` and
-`production-plan` environments receive the same values, so pull request plans (`infra-ci`) use
-the right instance.
-
-**What `check` cannot see.** GitHub never returns a secret's value, so `check` compares only the
-variables and the presence of `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`. It still
-says "in sync" after a key was rotated in Clerk, or when GitHub already held keys of another
-instance before an existing application was adopted. Remedy: `bash
-infra/bootstrap/clerk-instance.sh apply <env> --rewrite-secrets`. `infra/scripts/assert-clerk-config.sh`
-(run by `cd-saas` and by the staging plan) catches the second case at run time: it asks Clerk's
-Backend API (`GET /v1/domains` with the secret key) which instance the key belongs to and fails
-unless it is the issuer's.
-
-**`staging-plan` and `production-plan` are unprotected on purpose.** Any pull request branch of
-this repository (never a fork: GitHub gives forks no secrets) can read them, so every
-same-repository branch gets the live secret key of staging and of production. That is what lets
-pull requests plan against the real instances; the alternative is plans without Clerk.
-
-**When this change reaches `main`.** Run `bash infra/bootstrap/clerk-instance.sh apply staging`
-before merging it, so that `staging-plan` exists and holds the staging values: from then on the
-staging plan of every pull request reads it, and fails at `assert-clerk-config.sh` without it.
-
-**Next step, parked: applications managed by OpenTofu.** Clerk's account-level Platform API can
-create applications, production instances and domains, so a `clerk_app` resource in a provider
-could replace this script. It is parked until Clerk offers an account-level key that can be
-limited to some applications: today an `ak_` key acts on every application of the workspace,
-including ones this project must not touch, and it would sit in CI. Until then the bootstrap
-runs from a logged-in machine.
-
-### A failed Railway deployment
-
-The shared GraphQL helper keeps its production defaults of four attempts, a two-second initial
-backoff and a 60-second request limit. Tests may set `RAILWAY_GQL_RETRY_DELAY=0` to retain all
-four attempts without waiting, or `RAILWAY_GQL_MAX_TIME` to choose a positive integer request
-timeout. Invalid values fail explicitly.
-
-- **Deployment check after the apply.** The provider does not wait for a service whose settings
-  did not change, so the apply can succeed while that service's latest deployment is still failed.
-  Right after the full apply, `infra/scripts/assert-railway-deployments.sh` fails the job when the
-  latest deployment of a service is `FAILED`, `CRASHED` or `REMOVED`, warns on any other status
-  that is not `SUCCESS`, `SLEEPING` or `SKIPPED`, and fails closed when Railway cannot be read
-  after three attempts.
-- **Logs in the job.** When the apply or that check fails, the next step
-  (`infra/scripts/railway-deploy-logs.sh`) prints the last 100 log lines of every service whose
-  latest Railway deployment did not succeed. Build logs are always printed. Deploy logs are printed
-  for a `FAILED` deployment (it never passed its health check, so it served no traffic); for any
-  other status (`CRASHED` after serving traffic…) they can hold customer data, so in production
-  the step prints only the deployment id and status, and in staging the logs. The environment is
-  the root's folder name: only `infra/envs/staging` counts as staging. It asks Railway only for
-  deployments and logs — plus a secret-free `ProjectOrphans` query of services, volumes, and
-  environments when OpenTofu state holds no service yet — never for variables, and never fails the job.
-- **A failed first deployment is updated on the next run, not replaced.** `lachieh/railway` saves
-  a new service in the state before waiting for its first deployment, so when that deployment
-  fails OpenTofu marks the service tainted. Replacing it would fail at plan ("Railway resource
-  already exists"), so before each apply `infra/scripts/untaint-railway-services.sh` untaints
-  tainted `railway_service` resources. The apply then updates the service in place and waits for
-  its new deployment. If nothing changed since the failed run, the apply starts no deployment: fix
-  the cause (image or variables) first.
-- **Initial Railway recovery.** `infra/scripts/railway-prepare-apply.sh` takes the configured
-  josh cache volume name (`josh-cache-staging` in staging to avoid Railway's 48-hour soft-delete
-  window on deleted volumes, `josh-cache` in prod), removes only unattached matching cache volumes
-  and zero-instance `web` or `gateway` stubs left by a partial apply while verifying every delete
-  mutation result. When `web` is absent it first creates the services with CDN disabled, then the
-  workflow's normal apply enables the configured CDN. A complete state takes a no-op fast path.
-  After renaming a cache volume to bypass a 48-hour tombstone (such as the retired `josh-cache` in
-  `gitfacet-saas`), run `infra-ci.yml` with `inventory = true` once 48 hours have elapsed to
-  confirm Railway purged the old unattached volume, or delete it manually from the Railway dashboard
-  / via `volumeDelete` if it is still live so it does not continue billing.
-- **Variables checked against the code.** Dry-run step 16 (`infra/tests/service-env.py`) fails
-  when a service lacks a variable its image requires, or sets one its image never reads. Both
-  lists come from the code in `server/` and `web/`.
-
-### Smoke check (always) and two-tenant E2E (`STAGING_E2E_ENABLED`)
-
-`smoke-staging` needs no tenant data: Railway domains verified with valid certificates, web
-`/api/health` answering `{"ok":true}` and `/sign-in` answering 200, gateway `/healthz` and
-`/ready` answering 200, gateway `/.well-known/oauth-protected-resource` announcing the expected
-issuer, and an anonymous git request refused with 401 (`tests/e2e/smoke-deployed.sh`).
-
-`e2e-staging` (`tests/e2e/run-saas-tenants.sh`) runs only when the repository variable
-`STAGING_E2E_ENABLED` is `true`. Before setting it, all of the following must hold:
-
-1. **GitHub App installations.** "GitFacet Staging" (`gitfacet-staging`) installed with access to
-   `gitfacet/e2e-tenant-a` and `gitfacet/e2e-tenant-b`. Constraint from the schema
-   (`web/db/migrations/0002_github_installations.sql`): an installation belongs to exactly one
-   workspace (`github_installations.installation_id` is the key and carries one `workspace_id`;
-   `workspace_repos` points to it through `(github_app_installation_id, workspace_id)`), and a
-   GitHub account has at most one live installation. Both repositories are under the `gitfacet`
-   account, so they share one installation and cannot belong to two different workspaces. Either
-   move one test repository to another GitHub account (its own installation), or change the
-   schema. This is not solved here.
-2. **Test tenants (to be rebuilt).** Staging no longer uses Clerk, so these tenants and the token
-   minting below must move to the web app (service accounts with client credentials) before
-   `STAGING_E2E_ENABLED` is turned on. Formerly: the staging apply created the two test organizations and their
-   passwordless users (`e2e_tenants`, addresses in `@gitfacet.test`) only when
-   `STAGING_E2E_ENABLED` or `STAGING_E2E_TENANTS_ENABLED` is `true` (OpenTofu variable
-   `e2e_tenants_enabled`, set by `cd-saas` and `infra-ci`); otherwise it creates none, and deletes
-   any created earlier. To get the IDs needed below before switching the E2E on, set
-   `STAGING_E2E_TENANTS_ENABLED` to `true` first and let one deployment run.
-3. **Rows in the web database** (staging Postgres on Railway). For each tenant `t` in
-   `tenant-a`, `tenant-b`:
-   - `workspaces`: `clerk_org_id` = the Clerk organization ID from the `e2e_org_ids` output of
-     `envs/staging`, `slug` and `name` (for example `e2e-tenant-a`);
-   - `github_installations`: `installation_id`, `workspace_id`, `clerk_org_id`, `account_id`,
-     `account_login`, `account_type`, `repository_selection`, `html_url`, `installed_by_user_id`
-     (the tenant's Clerk user from `e2e_user_ids`), `installed_by_github_id`,
-     `installed_by_github_login`, `status = 'active'`;
-   - `workspace_repos`: `workspace_id`, `github_repo = 'gitfacet/e2e-<t>'`, `github_repo_id`
-     (GitHub numeric ID, must not be NULL), `github_app_installation_id`, `default_branch`,
-     `enabled = true`.
-
-   `POST /api/internal/repo-token` (`web/lib/server/store.ts`, `findRepoForOrgs`) answers 403
-   unless such a row joins an active installation of a workspace whose organization the user
-   belongs to. The normal way to create these rows is the web app's installation flow (an
-   organization admin installs the App from the web app, the webhook and the sync fill the
-   tables); inserting them by hand works too.
-4. **Git tokens for a Clerk production instance.** `infra/scripts/clerk-mint-git-token.sh` refuses
-   any key not starting with `sk_test_`, and it creates a session with `POST /v1/sessions`, which
-   Clerk reserves for development instances. Staging uses a production instance (`sk_live_`), so
-   the script needs another way to obtain a session for the test user, for example a sign-in token
-   (`POST /v1/sign_in_tokens`) consumed through the instance's Frontend API, before calling
-   `POST /v1/sessions/{session_id}/tokens/git-acl-staging`. The `sk_test_` guard must then be
-   relaxed for this staging instance only, never for production.
-5. **Other inputs** already expected by the script: secret `CD_E2E_GITHUB_TOKEN` (write access to
-   both test repositories, used to reset them), and on first live run, confirm
-   `SAAS_REPO_URL_TEMPLATE` (default `{gateway}/{repo}.git`) and `SAAS_PERMISSION_SUBJECT` (default:
-   the test account email).
-
-### Production guard (`PROD_INFRA_ENABLED`)
-
-The GitHub `production` environment has no protection rule: required reviewers are not available
-for a private repository on the current plan. Nothing that builds, publishes, or deploys for
-production runs unless the repository variable `PROD_INFRA_ENABLED` is `true` **and**, in the same
-run, `smoke-staging` succeeded **and** `e2e-staging` either succeeded or was skipped because
-`STAGING_E2E_ENABLED` is not `true` (its prerequisites above are not met yet). A failed or
-cancelled `e2e-staging` blocks production. `rollback-production` also
-requires the variable. `infra-ci` reads the same variable to allow the prod plan, so a single switch
-says "production is managed". A manual `cd-saas` dispatch with `target: production` deploys
-nothing: only a run triggered by `ci` on `main` deploys production. `deploy-production` first checks that the commit is still the
-head of `main` (`infra/scripts/assert-main-head.sh`) and stops before building anything otherwise,
-so re-running an old run (possible for 30 days) never ships an older commit. Jobs that deploy use
-`!cancelled()`, so cancelling a run stops them; only the rollback jobs keep `always()`.
+The stress root has no Clerk resources. Each `stress.yml` run creates an RSA-2048 key in the
+runner's temporary directory, publishes only its public JWKS through the temporary OIDC service,
+and signs one-hour RS256 tokens locally. The service exposes `/healthz`, OIDC discovery and
+`/jwks.json`, then the guarded inactive plan removes both it and the gateway. No identity or key
+leaves the runner except the public JWKS sent to Railway.
 
 ## 8. Edge Cache (Railway CDN) on `web`
 
@@ -682,39 +494,33 @@ without a redeploy.
 ## 9. Load-Test Environment (`envs/stress`, `stress.yml`)
 
 A load-test run deploys the open-source gateway built from `dist/` at the dispatched commit into
-its own Railway project, `gitfacet-stress`, in front of a GitHub repository that holds only the
-synthetic dataset of `tests/e2e/load/gen-repo.py`, runs `tests/e2e/load/remote.sh` against it
-from the GitHub runner, and turns the gateway off again. `.github/workflows/stress.yml` is the
-only thing that applies this root, on manual dispatch from `main`.
+its own Railway project, `gitfacet-stress`, together with an ephemeral OIDC service. The gateway
+fronts the synthetic repository generated by `tests/e2e/load/gen-repo.py`. The workflow runs
+`tests/e2e/load/remote.sh` from the GitHub runner and turns both services off again. Only
+`.github/workflows/stress.yml` applies this root, on manual dispatch from `main`.
 
-- **Own everything.** Its own Railway project (never staging, production or the demo), its own
-  state schema (`stress`), its own Clerk application `gitfacet-stress` (development instance,
-  `bootstrap/clerk-instances.json`) and its own GitHub environment `stress`.
-- **Nothing between runs.** `active = false` keeps only the empty project, the Clerk OAuth client,
-  JWT template and test accounts, none of which costs anything. A run applies `active = true` (one
-  gateway, 4 GiB, 4 vCPU, `https://gitfacet-stress-gateway.up.railway.app`), then `active =
-  false` in a step that runs even when the suite fails or the run is cancelled, after
-  `scripts/stress-teardown-guard.sh` checked that the plan only removes the gateway and its
-  address. No workflow runs `tofu destroy`; the project has `prevent_destroy`.
-- **Synthetic data only.** Test accounts are `<identity>@stress.gitfacet.test`; the repository
-  `gitfacet/stress-fixture` is force-reset at the start of each run.
+- **Own everything.** The root owns its Railway project and `stress` state schema. The project has
+  `prevent_destroy = true`, and the root contains no Clerk provider, module or user resources.
+- **Nothing between runs.** `active = false` keeps only the empty protected project. A run creates
+  the OIDC service at `gitfacet-stress-oidc.up.railway.app` and the gateway at
+  `gitfacet-stress-gateway.up.railway.app` with 4 GiB and 4 vCPU. The final inactive plan is
+  accepted only when it removes those four service/domain resources. No workflow runs `tofu destroy`.
+- **Ephemeral OIDC.** The runner generates a fresh RSA-2048 key and `kid` for every run. The
+  public JWKS is sent as `TF_VAR_oidc_jwks_json`, while the private key stays at
+  `$RUNNER_TEMP/stress-oidc.pem` with mode 600. `remote.sh` signs one-hour RS256 JWTs with claims
+  `iss`, `aud`, `sub`, `email`, `email_verified`, `iat` and `exp`.
+- **Synthetic data only.** `.org/users.yaml` contains deterministic `user_<id>` subjects and
+  verified addresses at `stress.gitfacet.test`. The repository `gitfacet/stress-fixture` is
+  force-reset at the start of every run.
 - **Results.** `results.md` and `measures.tsv` are uploaded as the `stress-<profile>` artifact and
-  shown in the job summary, with the commit and image digest.
+  shown in the job summary with the commit and image digest.
 
-**One-time setup**:
+**One-time setup**
 
-1. Clerk application: the `stress` entry of `bootstrap/clerk-instances.json` is enabled; run
-   `bash infra/bootstrap/clerk-instance.sh apply stress` (logged-in `clerk` tool or
-   `CLERK_PLATFORM_API_KEY`, and `gh` with admin rights on the repository). It creates
-   `gitfacet-stress` with a development instance. Before writing any keys, the script creates the
-   GitHub environment `stress` and restricts deployments to `main`. It stops if GitHub rejects that
-   policy. It then writes the Clerk secrets and `OIDC_ISSUER`.
-2. Synthetic repository: `gh repo create gitfacet/stress-fixture --private`.
-3. Its token: a fine-grained personal access token limited to `gitfacet/stress-fixture`, with
-   Contents read and write (GitHub has no API to create one: in a browser), stored with
-   `gh secret set STRESS_FIXTURE_TOKEN --env stress -R gitfacet/gitfacet` (value on standard
-   input).
-4. First run: `gh workflow run stress.yml --ref main -f profile=small`, then `-f profile=large`.
-
-`RAILWAY_API_TOKEN`, `GHCR_PULL_TOKEN` and `GHCR_PULL_USERNAME` are the repository-level values
-already used by the demo; the `stress` state schema is created by the first `tofu init`.
+1. Create the private repository with `gh repo create gitfacet/stress-fixture --private`.
+2. Create a fine-grained token limited to that repository with Contents read and write, then save
+   it as `STRESS_FIXTURE_TOKEN` in the `stress` GitHub environment.
+3. Ensure the repository-level `RAILWAY_API_TOKEN`, `GHCR_PULL_TOKEN` and `GHCR_PULL_USERNAME`
+   values are available.
+4. Start a run with `gh workflow run stress.yml --ref main -f profile=small`, then use
+   `-f profile=large` for the full dataset.

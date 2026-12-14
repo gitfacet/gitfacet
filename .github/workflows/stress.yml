@@ -1,21 +1,21 @@
 # Load test (stress) against a real deployment: the open-source gateway on Railway (project
 # gitfacet-stress, infra/envs/stress), in front of a GitHub repository holding only the synthetic
-# dataset of tests/e2e/load/gen-repo.py, identities signed in with Clerk test accounts of the
-# gitfacet-stress application. The local, container-only suite stays in load.yml.
+# dataset of tests/e2e/load/gen-repo.py, identities signed by an ephemeral OIDC key. The local,
+# container-only suite stays in load.yml.
 #
 # Manual dispatch from main only; never started by another workflow. One run:
 #   build   builds the gateway image from dist/ at this commit, pushes it to the private registry
 #           image ghcr.io/gitfacet/gitfacet-gateway-oss (tag stress-<commit>), checks it private.
-#   stress  (GitHub environment "stress", filled by infra/bootstrap/clerk-instance.sh apply stress)
-#           1. checks that the Clerk keys and issuer are those of gitfacet-stress;
-#           2. applies infra/envs/stress with active = false (project, Clerk objects, test
-#              accounts; also removes a gateway a previous run left behind);
-#           3. resets the synthetic repository and binds its identities to the test accounts;
-#           4. applies active = true (gateway, 4 GiB, fixed address), runs the suite
+#   stress  (GitHub environment "stress")
+#           1. applies infra/envs/stress with active = false (project; also removes services from
+#              a previous run);
+#           2. generates an ephemeral RSA OIDC key and publishes only its JWKS to the OIDC service;
+#           3. resets the synthetic repository and binds its deterministic identities;
+#           4. applies active = true (OIDC service, gateway, 4 GiB, fixed addresses), runs the suite
 #              (tests/e2e/load/remote.sh) and uploads the measures;
 #           5. once step 4 has started, even when it or the suite failed or the run was cancelled: applies
 #              active = false again, after stress-teardown-guard.sh checked that the plan only
-#              removes the run's gateway. Nothing keeps running between runs.
+#              removes the run's OIDC and gateway services and domains. Nothing keeps running between runs.
 # The root directory and its state schema (stress) are written here and in backend.tf, never
 # taken from an input.
 #
@@ -75,7 +75,11 @@ jobs:
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           gw="ghcr.io/$GATEWAY_REPO:stress-$GITHUB_SHA"
           docker push "$gw"
-          gw_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$gw")
+          gw_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$gw" | grep -F "ghcr.io/$GATEWAY_REPO@sha256:" | head -n 1 || true)
+          if [[ -z "$gw_ref" ]]; then
+            echo "::error::missing GHCR digest for $gw"
+            exit 1
+          fi
           echo "gateway_image=$gw_ref" >> "$GITHUB_OUTPUT"
           echo "gateway (oss): $gw_ref"
       - name: Assert image is private
@@ -94,26 +98,18 @@ jobs:
     environment: stress
     permissions:
       contents: read
-    # No secret at job level: each step receives only the secrets it uses. The Clerk keys are
-    # published to the environment "stress" by clerk-instance.sh apply stress (the gitfacet-stress
-    # application); the repository-level keys belong to another application and the first step
-    # refuses them. STRESS_FIXTURE_TOKEN: read and write on the synthetic repository only.
+    # No secret at job level: each step receives only the secrets it uses. STRESS_FIXTURE_TOKEN is
+    # read and write on the synthetic repository only.
     env:
-      OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
       STRESS_REPO: gitfacet/stress-fixture
+      STRESS_OIDC_ISSUER: https://gitfacet-stress-oidc.up.railway.app
       LOAD_PROFILE: ${{ inputs.profile }}
       GW: ${{ needs.build.outputs.gateway_image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Clerk keys and issuer belong to the gitfacet-stress application
-        env:
-          CLERK_GITHUB_ENVIRONMENT: stress
-          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
-          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-        run: bash infra/scripts/assert-clerk-config.sh stress
       - name: Tool versions
         run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
@@ -133,14 +129,40 @@ jobs:
       - name: Project and test accounts, no gateway (active = false)
         env:
           RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
-          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
         run: |
           set -euo pipefail
-          echo "STRESS_USER_IDS=$RUNNER_TEMP/user-ids.json" >> "$GITHUB_ENV"
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/stress init -input=false
           tofu -chdir=infra/envs/stress apply -auto-approve -lock-timeout=10m -no-color -var active=false
-          tofu -chdir=infra/envs/stress output -json user_ids > "$RUNNER_TEMP/user-ids.json"
+      - name: Generate ephemeral stress OIDC key
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/stress-oidc.pem"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$key" >/dev/null 2>&1
+          chmod 600 "$key"
+          jwks=$(openssl pkey -in "$key" -pubout 2>/dev/null \
+            | openssl pkey -pubin -text -noout 2>/dev/null \
+            | python3 -c '
+          import base64, json, re, sys
+          text = sys.stdin.read()
+          match = re.search(r"(?i)modulus:\s*\n((?:\s+[0-9a-f:]+\n)+)", text)
+          exp_match = re.search(r"(?i)(?:public)?exponent:\s*(\d+)", text)
+          if not match or not exp_match:
+              raise SystemExit("RSA public key parameters missing")
+          modulus = bytes.fromhex(re.sub(r"[^0-9a-f]", "", match.group(1))).lstrip(b"\x00")
+          exponent = int(exp_match.group(1))
+          def b64(value):
+              return base64.urlsafe_b64encode(value).decode().rstrip("=")
+          e = exponent.to_bytes((exponent.bit_length() + 7) // 8, "big")
+          print(json.dumps({"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig",
+              "kid": "stress-" + sys.argv[1], "n": b64(modulus), "e": b64(e)}]}, separators=(",", ":")))
+          ' "$GITHUB_RUN_ID"
+          )
+          {
+            echo "TF_VAR_oidc_jwks_json=$jwks"
+            echo "STRESS_OIDC_PRIVATE_KEY=$key"
+            echo "STRESS_OIDC_KID=stress-$GITHUB_RUN_ID"
+          } >> "$GITHUB_ENV"
       - name: Reset the synthetic repository
         env:
           STRESS_FIXTURE_TOKEN: ${{ secrets.STRESS_FIXTURE_TOKEN }}
@@ -149,7 +171,6 @@ jobs:
         id: up
         env:
           RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
-          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
           GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
           TF_VAR_fixture_token: ${{ secrets.STRESS_FIXTURE_TOKEN }}
         run: |
@@ -159,15 +180,11 @@ jobs:
             -var active=true -var "gateway_image=$GW"
       - name: Load suite against the gateway
         timeout-minutes: 120
-        env:
-          # Mints the test accounts' Git tokens; nothing else secret reaches the suite.
-          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
         run: |
           set -euo pipefail
           STRESS_GATEWAY_URL=$(tofu -chdir=infra/envs/stress output -raw gateway_url)
-          CLERK_GIT_JWT_TEMPLATE=$(tofu -chdir=infra/envs/stress output -raw jwt_template)
           STRESS_RUN_INFO="commit $GITHUB_SHA, image $GW, sizing: infra/envs/stress defaults"
-          export STRESS_GATEWAY_URL CLERK_GIT_JWT_TEMPLATE STRESS_RUN_INFO
+          export STRESS_GATEWAY_URL STRESS_RUN_INFO
           bash tests/e2e/load/remote.sh run
       - name: Upload measures
         if: always()
@@ -183,7 +200,6 @@ jobs:
         if: always() && steps.up.outcome != 'skipped'
         env:
           RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
-          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
@@ -193,3 +209,6 @@ jobs:
           tofu -chdir="$dir" show -json down.bin > down.json
           bash infra/scripts/stress-teardown-guard.sh down.json
           tofu -chdir="$dir" apply -auto-approve -lock-timeout=10m -no-color down.bin
+      - name: Remove ephemeral stress OIDC key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/stress-oidc.pem"

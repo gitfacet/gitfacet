@@ -30,7 +30,6 @@ The web repository URL can also be used directly with `git clone`. Its initial `
 | `BETTER_AUTH_SECRET` | yes | at least 32 random bytes (`openssl rand -base64 32`): signs sessions and encrypts the issuer's signing keys stored in Postgres. Rotating it signs everyone out |
 | `BETTER_AUTH_URL` | yes | public origin of `web`; the OIDC issuer is `<BETTER_AUTH_URL>/api/auth`. Falls back to `APP_URL` |
 | `BETTER_AUTH_API_KEY` | yes in production | Better Auth Infrastructure: dashboard, audit logs, and the emails (sign-in codes, verification, invitations). Without it, development prints codes in the server output and production refuses email flows |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | no | "Continue with Google"; redirect URI `<BETTER_AUTH_URL>/api/auth/callback/google` |
 | `INTERNAL_API_SECRET` | yes | shared secret with the gateway, at least 32 characters. Shorter: the internal route always returns 401 |
 | `INTERNAL_API_SECRET_PREVIOUS` | no | previous secret, accepted during rotation |
 | `APP_URL` | yes | public origin of `web` (`https://gitfacet.com`); every mutation must come from this origin |
@@ -68,7 +67,7 @@ The reference manifest is `infra/github-app/manifest.json`.
 Sign-in runs in this app (`lib/server/auth.ts`, routes under `/api/auth`), with Postgres tables
 from `db/migrations/0005_better_auth.sql`.
 
-- Email and password with a verified email (6-digit code), email codes, and Google.
+- Email and password with a verified email (6-digit code), and email sign-in codes.
 - Workspaces are Better Auth organizations: `owner` and `admin` count as `org:admin` (connect
   repositories, invite, manage service accounts); every member sees the repositories. Invitations
   are emailed and accepted at `/accept-invitation/<id>`.

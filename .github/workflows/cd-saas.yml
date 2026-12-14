@@ -284,8 +284,16 @@ jobs:
           web="ghcr.io/$WEB_REPO:$SHA-staging"
           docker push "$gw"
           docker push "$web"
-          gw_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$gw")
-          web_ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$web")
+          gw_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$gw" | grep -F "ghcr.io/$GATEWAY_REPO@sha256:" | head -n 1 || true)
+          if [[ -z "$gw_ref" ]]; then
+            echo "::error::missing GHCR digest for $gw"
+            exit 1
+          fi
+          web_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$web" | grep -F "ghcr.io/$WEB_REPO@sha256:" | head -n 1 || true)
+          if [[ -z "$web_ref" ]]; then
+            echo "::error::missing GHCR digest for $web"
+            exit 1
+          fi
           echo "gateway_image=$gw_ref" >> "$GITHUB_OUTPUT"
           echo "web_image=$web_ref" >> "$GITHUB_OUTPUT"
           echo "gateway: $gw_ref"
@@ -330,13 +338,9 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
-      # Transition only: lets tofu forget module.clerk. Remove after the first Better Auth apply.
-      CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
-      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
-      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
       # for environments that do not configure observability.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
@@ -596,13 +600,9 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
-      # Transition only: lets tofu forget module.clerk. Remove after the first Better Auth apply.
-      CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
-      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
-      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
       # for environments that do not configure observability.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
@@ -684,13 +684,9 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
-      # Transition only: lets tofu forget module.clerk. Remove after the first Better Auth apply.
-      CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
-      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
-      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
       # for environments that do not configure observability.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
@@ -764,7 +760,11 @@ jobs:
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           web="ghcr.io/$WEB_REPO:$SHA-production"
           docker push "$web"
-          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$web")
+          ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$web" | grep -F "ghcr.io/$WEB_REPO@sha256:" | head -n 1 || true)
+          if [[ -z "$ref" ]]; then
+            echo "::error::missing GHCR digest for $web"
+            exit 1
+          fi
           docker logout ghcr.io
           bash infra/scripts/ghcr-assert-private.sh "$WEB_REPO" "${ref#*@}"
           echo "web_image=$ref" >> "$GITHUB_OUTPUT"
@@ -926,13 +926,9 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
-      # Transition only: lets tofu forget module.clerk. Remove after the first Better Auth apply.
-      CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
-      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
-      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
       # for environments that do not configure observability.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}

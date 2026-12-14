@@ -11,19 +11,18 @@ resource "railway_project" "this" {
   }
 }
 
-module "clerk" {
-  source             = "../../modules/clerk"
-  env_name           = "oss-demo"
-  gateway_public_url = "https://${var.demo_domain}"
+# The Clerk module is forgotten during the one-time Better Auth migration. Keep the Clerk
+# provider until that apply has completed, then remove it from this root and its lock file.
+removed {
+  from = module.clerk
+  lifecycle {
+    destroy = false
+  }
 }
 
 locals {
-  # ORG_DOMAIN and OIDC_ORG_ID are optional IdP defense-in-depth filters per ADR-013.
-  # .org/users.yaml remains the strict repository membership allowlist.
-  org_variables = merge(
-    var.oidc_org_id == "" ? {} : { OIDC_ORG_ID = var.oidc_org_id },
-    var.org_domain == "" ? {} : { ORG_DOMAIN = var.org_domain },
-  )
+  oidc_issuer    = "https://gitfacet.com/api/auth"
+  gfct_client_id = "gfct"
 }
 
 resource "railway_service" "gateway" {
@@ -41,15 +40,16 @@ resource "railway_service" "gateway" {
   # Railway keeps the builder the service had when it was built from the Dockerfile and ignores it
   # for an image source: without it every plan proposes DOCKERFILE -> null.
   build = { builder = "DOCKERFILE" }
-  variables = merge({
-    IDENTITY_PROVIDER      = "oidc"
-    OIDC_ISSUER            = var.oidc_issuer
-    OIDC_CLI_CLIENT_ID     = module.clerk.gfct_client_id
-    OIDC_MAX_LIFETIME_SECS = var.oidc_max_lifetime_secs
-    PUBLIC_URL             = "https://${var.demo_domain}"
-    GITHUB_REPO            = var.demo_github_repo
-    PORT                   = "8080"
-  }, local.org_variables)
+  variables = {
+    IDENTITY_PROVIDER       = "oidc"
+    OIDC_ISSUER             = local.oidc_issuer
+    OIDC_CLI_CLIENT_ID      = local.gfct_client_id
+    OIDC_AUDIENCES          = local.gfct_client_id
+    PUBLIC_URL              = "https://${var.demo_domain}"
+    GITFACET_TOKEN_ENDPOINT = "https://gitfacet.com/api/oauth/token"
+    GITHUB_REPO             = var.demo_github_repo
+    PORT                    = "8080"
+  }
   # GITHUB_TOKEN: managed here once the DEMO_GITHUB_TOKEN secret exists; until then the value set
   # by hand in Railway is kept as is.
   # nonsensitive: only whether the token is set shows in the plan, never its value.
@@ -72,7 +72,7 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  records = merge({
+  records = {
     gateway-route = {
       name = railway_custom_domain.gateway.host_label == "" ? "@" : railway_custom_domain.gateway.host_label
       type = "CNAME"
@@ -83,7 +83,7 @@ module "dns" {
       type = "TXT"
       data = railway_custom_domain.gateway.verification_record_value
     }
-  }, var.clerk_dns_records)
+  }
 }
 
 # Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy

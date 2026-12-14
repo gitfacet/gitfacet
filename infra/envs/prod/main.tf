@@ -16,17 +16,6 @@ locals {
   gfct_client_id = "gfct"
 }
 
-# Clerk is gone: forget its objects without deleting them at Clerk (nothing is
-# called). Delete the Clerk application by hand once production runs on Better Auth.
-removed {
-  from = module.clerk
-  lifecycle {
-    destroy = false
-  }
-}
-
-# The Clerk CNAMEs are destroyed: nothing points at the old Clerk domain anymore.
-
 module "railway" {
   source                         = "../../modules/railway"
   providers                      = { railway = railway, railwayc = railwayc }
@@ -58,12 +47,10 @@ module "railway" {
     APP_URL           = "https://${var.web_domain}"
     BETTER_AUTH_URL   = "https://${var.web_domain}"
     GITHUB_APP_SLUG   = var.github_app.slug
-    GOOGLE_CLIENT_ID  = var.google_client_id
   }
   web_secret_variables = {
     BETTER_AUTH_SECRET       = var.better_auth_secret
     BETTER_AUTH_API_KEY      = var.better_auth_api_key
-    GOOGLE_CLIENT_SECRET     = var.google_client_secret
     GITHUB_APP_ID            = var.github_app.id
     GITHUB_APP_PRIVATE_KEY   = var.github_app.private_key
     GITHUB_WEBHOOK_SECRET    = var.github_app.webhook_secret
@@ -111,7 +98,7 @@ module "github" {
 }
 
 # Unprotected environment read by the prod plan on pull requests (infra-ci.yml): holds only the
-# production Better Auth secrets and Google client (see infra/README.md).
+# production Better Auth secrets (see infra/README.md).
 resource "github_repository_environment" "plan" {
   count               = var.manage_github ? 1 : 0
   repository          = var.github_repository
