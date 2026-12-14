@@ -77,7 +77,7 @@ jobs:
        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository))
-    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
     permissions:
@@ -183,8 +183,9 @@ jobs:
           IMAGE_TAG: ghcr.io/${{ env.GATEWAY_REPO }}:${{ env.SHA }}
         run: |
           set -euo pipefail
+          grep -Eq '^[0-9a-f]{64}  git-acl-release\.tar\.gz$' "$IMAGE_DIR/git-acl-release.tar.gz.sha256"
+          [ "$(wc -l <"$IMAGE_DIR/git-acl-release.tar.gz.sha256")" -eq 1 ]
           (cd "$IMAGE_DIR" && sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256)
-          test "$(sha256sum "$IMAGE_DIR/git-acl-release.tar.gz" | cut -d' ' -f1)" = "$(cat "$IMAGE_DIR/IMAGE_SHA256")"
           gzip -dc "$IMAGE_DIR/git-acl-release.tar.gz" | docker load
           docker tag git-acl-release:cd "$IMAGE_TAG"
       - name: Build open-source gateway image from dist/release

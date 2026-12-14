@@ -148,9 +148,12 @@ assert "DIST_SHA256SUMS" in pkg_text, "cd-dist:package must produce DIST_SHA256S
 up_steps = [s for s in package["steps"] if str(s.get("uses") or "").startswith("actions/upload-artifact")]
 assert up_steps and (up_steps[0].get("with") or {}).get("include-hidden-files") is True
 assert any((s.get("with") or {}).get("name") == "release-image" for s in up_steps), "cd-dist: verified release image artifact"
-assert "IMAGE_SHA256" in pkg_text, "cd-dist: release image checksum"
+assert "git-acl-release.tar.gz.sha256" in pkg_text and "sha256sum git-acl-release.tar.gz" in pkg_text, "cd-dist: release image checksum"
+assert "IMAGE_SHA256" not in pkg_text, "cd-dist: no redundant image checksum sidecar"
 cd_dist_build = [s for s in package["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action")]
 assert cd_dist_build and "org.opencontainers.image.source=https://github.com/${{ github.repository }}" in str(cd_dist_build[0].get("with") or {}), "cd-dist: OCI source label"
+heavy_runner = "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
+assert package.get("runs-on") == heavy_runner, "cd-dist:package heavy runner"
 
 # cd-railway: chained after cd-e2e-live, same branch/repo guards; build (production environment)
 # verifies checksums without re-assembly and builds the image, deploy applies it with OpenTofu.
@@ -164,12 +167,18 @@ guarded("cd-railway.yml", "deploy", deploy)
 guarded("cd-e2e-live.yml", "live", workflows["cd-e2e-live.yml"]["jobs"]["live"])
 guarded("cd-saas.yml", "gate", workflows["cd-saas.yml"]["jobs"]["gate"])
 assert build.get("environment") == "production", "cd-railway:build production environment"
+assert build.get("runs-on") == "ubuntu-latest", "cd-railway:build stays on GitHub-hosted production runner"
 build_runs = " ".join(str(s.get("run") or "") for s in build["steps"])
 assert "sha256sum" in build_runs and "-c DIST_SHA256SUMS" in build_runs, "cd-railway: sha256sum -c"
 assert "assemble.sh" not in build_runs, "cd-railway: no re-assembly"
 assert any(str(s.get("name") or "") == "Download verified release image from cd-e2e-live" for s in build["steps"]), "cd-railway: image promotion download"
 load_image = [s for s in build["steps"] if str(s.get("name") or "").startswith("Verify and load release image")]
-assert load_image and "IMAGE_SHA256" in str(load_image[0].get("run") or ""), "cd-railway: image checksum verification"
+assert load_image and all(token in str(load_image[0].get("run") or "") for token in (
+    "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'",
+    "[ \"$(wc -l <\"$IMAGE_DIR/git-acl-release.tar.gz.sha256\")\" -eq 1 ]",
+    "sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256",
+)), "cd-railway: strict image checksum verification"
+assert "IMAGE_SHA256" not in build_runs, "cd-railway: no redundant image checksum sidecar"
 build_action = [s for s in build["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action")]
 assert build_action and "workflow_dispatch" in str(build_action[0].get("if") or ""), "cd-railway: chained path must not rebuild"
 railway_buildx = [s for s in build["steps"] if str(s.get("uses") or "").startswith("docker/setup-buildx-action")]
@@ -178,6 +187,22 @@ assert "needs.scope.outputs.ship == 'true'" in " ".join(str(deploy.get("if") or 
     "cd-railway:deploy must run only for a new release"
 )
 deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
+
+# CD routing keeps CPU-heavy build/test jobs configurable while production environments and
+# package pushes remain on GitHub-hosted runners.
+cd_e2e_live = workflows["cd-e2e-live.yml"]
+assert cd_e2e_live["jobs"]["live"].get("runs-on") == heavy_runner, "cd-e2e-live:live heavy runner"
+cd_saas = workflows["cd-saas.yml"]
+assert cd_saas["jobs"]["build"].get("runs-on") == heavy_runner, "cd-saas:build heavy runner"
+assert cd_saas["jobs"]["deploy-production"].get("runs-on") == "ubuntu-latest", "cd-saas:deploy-production production runner"
+cd_public_pr = workflows["cd-public-pr.yml"]
+assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner, "cd-public-pr:prepare heavy runner"
+
+live_runs = " ".join(str(s.get("run") or "") for s in cd_e2e_live["jobs"]["live"].get("steps") or [])
+assert "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'" in live_runs
+assert "[ \"$(wc -l <\"$IMAGE_DIR/git-acl-release.tar.gz.sha256\")\" -eq 1 ]" in live_runs
+assert "sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256" in live_runs
+assert "IMAGE_SHA256" not in live_runs, "cd-e2e-live: no redundant image checksum sidecar"
 
 # ci.yml: plan, conditional shards, isolated reviewer, and final blocking ci job.
 ci_wf = workflows["ci.yml"]
@@ -217,11 +242,15 @@ assert "published" in plan_runs and "imported" in plan_runs and "rm -f .turbo/ca
 assert "GITFACET_CI_IMPORT_PR_CACHE" in json.dumps(plan)
 import_image = next((s for s in plan.get("steps") or [] if s.get("id") == "import-dist-image"), None)
 assert import_image, "ci.yml:plan: image import step"
+assert (import_image.get("env") or {}).get("BEFORE") == "${{ github.event.before }}", "ci.yml:plan: image import previous-commit guard input"
 import_if = " ".join(str(import_image.get("if") or "").split())
 for guard in ("vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'", "steps.plan.outputs.full_run != 'true'", "steps.plan.outputs.run_dist == 'true'", "steps.plan.outputs.run_load == 'true'"):
     assert guard in import_if, f"ci.yml:plan: image import missing guard {guard}"
 import_run = str(import_image.get("run") or "")
 assert "DIST_INPUT_SHA256" in import_run and "sha256sum --strict --quiet -c" in import_run and "assemble.sh" in import_run, "ci.yml:plan: image input checksum validation"
+assert 'git cat-file -e "$BEFORE^{commit}"' in import_run, "ci.yml:plan: image import validates previous commit"
+assert 'git diff --quiet "$BEFORE" "$SHA" -- .github/workflows/ci.yml turbo.json tests/ci/ dist/assemble.sh' in import_run, "ci.yml:plan: image import workflow-change guard"
+assert 'echo "run_build_dist=$run_build_dist" >>"$GITHUB_OUTPUT"' in import_run, "ci.yml:plan: guarded image import preserves build flag"
 assert "run_build_dist=$run_build_dist" in import_run, "ci.yml:plan: image import controls build-dist"
 tasks_text = pathlib.Path("tests/ci/tasks.sh").read_text(encoding="utf-8")
 cache_scope_env = os.environ.copy()
@@ -402,7 +431,12 @@ assert (public_rust[0].get("with") or {}).get("save-if") in (False, "false")
 e2e_live = workflows["cd-e2e-live.yml"]["jobs"]
 live_runs = [str(s.get("run") or "") for s in e2e_live["live"]["steps"]]
 assert any(str(s.get("name") or "") == "Download verified release image from cd-dist" for s in e2e_live["live"]["steps"]), "cd-e2e-live: image promotion download"
-assert any("IMAGE_SHA256" in r for r in live_runs), "cd-e2e-live: image checksum verification"
+assert all(token in " ".join(live_runs) for token in (
+    "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'",
+    "[ \"$(wc -l <\"$IMAGE_DIR/git-acl-release.tar.gz.sha256\")\" -eq 1 ]",
+    "sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256",
+)), "cd-e2e-live: strict image checksum verification"
+assert "IMAGE_SHA256" not in " ".join(live_runs), "cd-e2e-live: no redundant image checksum sidecar"
 live_build = [s for s in e2e_live["live"]["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action")]
 assert live_build and "workflow_dispatch" in str(live_build[0].get("if") or ""), "cd-e2e-live: chained path must not rebuild"
 live_buildx = [s for s in e2e_live["live"]["steps"] if str(s.get("uses") or "").startswith("docker/setup-buildx-action")]

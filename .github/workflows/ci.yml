@@ -178,11 +178,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
           PLAN_BUILD: ${{ steps.plan.outputs.run_build_dist }}
         run: |
           set -euo pipefail
           imported=false
           run_build_dist="$PLAN_BUILD"
+          if ! [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "Skipping image import because the previous main commit is unavailable"
+            echo "imported=$imported" >>"$GITHUB_OUTPUT"
+            echo "run_build_dist=$run_build_dist" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git diff --quiet "$BEFORE" "$SHA" -- .github/workflows/ci.yml turbo.json tests/ci/ dist/assemble.sh; then
+            echo "Skipping image import because CI or image assembly definitions changed"
+            echo "imported=$imported" >>"$GITHUB_OUTPUT"
+            echo "run_build_dist=$run_build_dist" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
           rm -rf "$RUNNER_TEMP/main-dist" "$RUNNER_TEMP/pr-dist-image" .ci-out/imported-dist-image
           ./dist/assemble.sh "$RUNNER_TEMP/main-dist"
           if grep -Eq '^COPY[^#]*DIST_MANIFEST\.txt' "$RUNNER_TEMP/main-dist/Dockerfile"; then

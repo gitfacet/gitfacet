@@ -710,7 +710,7 @@ jobs:
       (needs.e2e-staging.result == 'success' ||
       (needs.e2e-staging.result == 'skipped' && vars.STAGING_E2E_ENABLED != 'true')) &&
       vars.PROD_INFRA_ENABLED == 'true'
-    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     # Same waits as deploy-staging (~100 minutes normal, ~140 minutes on an initial two-phase
     # bootstrap apply), plus the production web image build (~10): 180.
     timeout-minutes: 180

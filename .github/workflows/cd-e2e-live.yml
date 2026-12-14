@@ -110,8 +110,9 @@ jobs:
           IMAGE_DIR: ${{ runner.temp }}/release-image
         run: |
           set -euo pipefail
+          grep -Eq '^[0-9a-f]{64}  git-acl-release\.tar\.gz$' "$IMAGE_DIR/git-acl-release.tar.gz.sha256"
+          [ "$(wc -l <"$IMAGE_DIR/git-acl-release.tar.gz.sha256")" -eq 1 ]
           (cd "$IMAGE_DIR" && sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256)
-          test "$(sha256sum "$IMAGE_DIR/git-acl-release.tar.gz" | cut -d' ' -f1)" = "$(cat "$IMAGE_DIR/IMAGE_SHA256")"
           gzip -dc "$IMAGE_DIR/git-acl-release.tar.gz" | docker load
           docker tag git-acl-release:cd git-acl-release:live
 
@@ -190,6 +191,5 @@ jobs:
           path: |
             ${{ runner.temp }}/release-image/git-acl-release.tar.gz
             ${{ runner.temp }}/release-image/git-acl-release.tar.gz.sha256
-            ${{ runner.temp }}/release-image/IMAGE_SHA256
           retention-days: 7
           if-no-files-found: error
