@@ -30,9 +30,10 @@ cont_up() {
   cont_image || return 1
   if docker inspect "$CONT" >/dev/null 2>&1; then cont_save_logs; docker rm -f "$CONT" >/dev/null 2>&1; fi
   local t0=$SECONDS port i
+  # Virtual tmpfs limit covers the #90 2 * size + 2 GiB free-space threshold on /tmp.
   docker run -d --name "$CONT" \
     --read-only \
-    --tmpfs /tmp:rw,noexec,nosuid,nodev,size=512m,uid=2001,gid=2001,mode=0700 \
+    --tmpfs /tmp:rw,noexec,nosuid,nodev,size=3g,uid=2001,gid=2001,mode=0700 \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     --user 2001:2001 \

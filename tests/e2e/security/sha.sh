@@ -59,8 +59,9 @@ sc_T_SHA_07() {
     -e JOSH_REMOTE=http://upstream:80 -e JOSH_HTTP_PORT=8000 \
     "joshproject/josh-proxy:$tag@$digest" >/dev/null || { ko "unhardened josh: startup"; return; }
   port="$(docker port "$name" 8000 | sed -nE 's/.*:([0-9]+)$/\1/p' | head -1)"
-  local gwp; gwp="$(free_port)"; rm -rf "$state"; mkdir -p "$state"
+  local gwp up_p; gwp="$(free_port)"; up_p="$(upstream_port)"; rm -rf "$state"; mkdir -p "$state"
   env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$gwp" GITACL_JOSH_URL="http://127.0.0.1:$port" \
+    JOSH_REMOTE="http://127.0.0.1:$up_p" \
     GITACL_REPO=private/depot GITACL_STATE_DIR="$state" GITACL_UPSTREAM_USER=svc \
     GITACL_UPSTREAM_TOKEN=jeton-de-service-amont NO_COLOR=1 \
     "$REPO_ROOT/server/target/debug/git-acl-gateway" >"$WORK/gateway-vanilla.log" 2>&1 &

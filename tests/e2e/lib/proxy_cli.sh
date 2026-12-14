@@ -50,6 +50,7 @@ up() {
   echo "IDENTITY_PROVIDER=dev"
   echo "REPO_NAME=depot"
   echo "GITACL_JOSH_URL=http://127.0.0.1:$jport"
+  echo "JOSH_REMOTE=http://127.0.0.1:$port"
   echo "GITACL_REPO=private/depot"
   echo "UPSTREAM_BACKEND=local-git"
   echo "GITACL_UPSTREAM_USER=svc"
@@ -122,8 +123,11 @@ start_proxy_command() {
 }
 
 start_rust_gateway() {
-  local port=$1
-  local josh_url="http://127.0.0.1:$(josh_port)"
+  local port=$1 josh_port_num upstream_port_num
+  josh_port_num=$(josh_port) || die "josh port not found"
+  upstream_port_num=$(upstream_port) || die "upstream port not found"
+  local josh_url="http://127.0.0.1:${josh_port_num}"
+  local upstream_url="http://127.0.0.1:${upstream_port_num}"
   local state_dir="$E2E_WORK/gateway-state"
   command -v cargo >/dev/null 2>&1 || die "cargo not found (install Rust or add ~/.cargo/bin to PATH)"
   (cd "$REPO_ROOT/server" && cargo build -q -p git-acl-gateway) || die "building server/ (git-acl-gateway) failed"
@@ -134,6 +138,7 @@ start_rust_gateway() {
   UPSTREAM_BACKEND=local-git \
   GITACL_LISTEN="127.0.0.1:$port" \
   GITACL_JOSH_URL="$josh_url" \
+  JOSH_REMOTE="$upstream_url" \
   GITACL_REPO="private/depot" \
   GITACL_BRANCH="main" \
   GITACL_STATE_DIR="$state_dir" \

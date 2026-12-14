@@ -31,6 +31,7 @@ compose() {
     -f "$HERE/compose.yaml" -f "$HERE/compose.dev.yaml" "$@"
 }
 josh_port() { compose port josh 8000 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
+upstream_port() { compose port upstream 80 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
 up_exec() { compose exec -T -u lighttpd upstream "$@"; }
 up_git() { up_exec git -C "$REPO_PATH" "$@"; }
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
@@ -91,6 +92,9 @@ compose up -d --build --quiet-pull upstream josh >"$WORK/compose.log" 2>&1 || { 
 JOSH_PORT="$(josh_port)"
 [ -n "$JOSH_PORT" ] || { echo "josh port not found" >&2; exit 1; }
 JOSH_URL="http://127.0.0.1:$JOSH_PORT"
+UPSTREAM_PORT="$(upstream_port)"
+[ -n "$UPSTREAM_PORT" ] || { echo "upstream port not found" >&2; exit 1; }
+UPSTREAM_URL="http://127.0.0.1:$UPSTREAM_PORT"
 
 # Seed the test repository on upstream.
 up_exec new-repo private depot >/dev/null 2>&1 || compose exec -T upstream new-repo private depot
@@ -123,6 +127,7 @@ start_gw() {
     ORG_DOMAIN=externe.example \
     GITHUB_REPO=https://github.com/private/depot \
     UPSTREAM_BACKEND=local-git \
+    JOSH_REMOTE="$UPSTREAM_URL" \
     GITACL_UPSTREAM_USER=svc \
     GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
     GITACL_JOSH_URL="$JOSH_URL" \

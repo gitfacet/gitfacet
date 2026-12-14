@@ -436,9 +436,9 @@ replace_header "$stage/docker-compose.yml" '^name: git-acl$' <<EOF
 #   GITACL_IMAGE=$PUBLIC_IMAGE:latest docker compose up
 #
 # Hardening: each service runs read-only, with all capabilities dropped, no new privileges,
-# user 2001, and a non-executable in-memory /tmp. /tmp must cover josh's cache plus
-# GITACL_MAX_PUSH_BYTES * GITACL_MAX_CONCURRENT_PUSHES * 3; for a large repository, mount a
-# named volume on /tmp/josh-data (josh cache).
+# user 2001, and a non-executable in-memory /tmp. /tmp holds the local reference repository,
+# josh's cache, and push headroom (2 * size + 2 GiB); for a large repository, mount a named
+# volume on /tmp/josh-data (and GITACL_REFERENCE_DIR).
 EOF
 sed_inplace "$stage/docker-compose.yml" \
   -e 's#^    context: \.\.$#    context: .#' \

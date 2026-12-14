@@ -52,7 +52,7 @@ RUN apk upgrade --no-cache \
  && apk add --no-cache su-exec tini \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
  && install -d -o 0 -g 0 -m 0755 /cache \
- && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /cache /cache/josh /cache/reference
+ && install -d -o 2001 -g 2001 -m 0700 /tmp/git-acl /cache/josh /cache/reference
 
 LABEL org.opencontainers.image.title="gitfacet-saas" \
       org.opencontainers.image.description="Multi-tenant GitFacet gateway + josh-proxy pool"

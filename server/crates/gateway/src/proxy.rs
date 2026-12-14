@@ -15,8 +15,8 @@ use axum::http::{header, HeaderMap, HeaderName, Method, Request, Response, Statu
 use base64::Engine;
 use gitacl_core::{
     loggable, parse_git_path, AuthenticatedIdentity, Bounded, IdentityProvider, JoshError, JoshOp,
-    JoshRuntime, PolicyStore, RepoKey, RepoSession, RequestTarget, RulesError, TenantError,
-    TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
+    JoshRuntime, PolicyStore, RepoKey, RepoPath, RepoSession, RequestTarget, RulesError,
+    TenantError, TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };
 
 use crate::limits::Limits;
@@ -86,6 +86,12 @@ impl Drop for CounterGuard {
 }
 
 #[derive(Clone, Debug)]
+struct ServedRepo {
+    host: String,
+    repo_path: gitacl_core::RepoPath,
+}
+
+#[derive(Clone, Debug)]
 struct RepositoryHealth {
     checked_at: Instant,
     capacity_ok: bool,
@@ -105,10 +111,12 @@ pub struct App<T, I, P, J> {
     /// `(repo, identity, advertised SHA under refs/heads/<branch>)` → `(commit H, timestamp)`.
     announced: Mutex<Bounded<AnnounceKey, (String, Instant)>>,
     advertisements: Mutex<Bounded<(RepoKey, String, String), pktline::Advertisement>>,
-    /// Repositories observed through an authorized request, with their request-scoped upstream
-    /// access. This bounded table is the source for the authenticated status view.
-    served: Mutex<Bounded<RepoKey, (gitacl_core::TenantContext, gitacl_core::UpstreamAccess)>>,
+    /// Repositories observed through an authorized request. Caller authorization is re-checked
+    /// per request on `/status` rather than reusing another caller's upstream access.
+    served: Mutex<Bounded<RepoKey, ServedRepo>>,
     health: Mutex<Bounded<RepoKey, RepositoryHealth>>,
+    #[cfg(test)]
+    capacity_override: Mutex<Option<(Option<u64>, Option<u64>)>>,
     envelope_alerts: Mutex<Bounded<(RepoKey, String), Instant>>,
     requests_in_flight: Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
     pushes_in_flight: Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
@@ -286,6 +294,8 @@ where
             advertisements: Mutex::new(Bounded::new(ADVERTISEMENTS_KEPT)),
             served: Mutex::new(Bounded::new(1024)),
             health: Mutex::new(Bounded::new(1024)),
+            #[cfg(test)]
+            capacity_override: Mutex::new(None),
             envelope_alerts: Mutex::new(Bounded::new(4096)),
             requests_in_flight: Mutex::new(Bounded::new(1024)),
             pushes_in_flight: Mutex::new(Bounded::new(1024)),
@@ -435,7 +445,10 @@ where
         };
         self.served.lock().unwrap().insert(
             resolution.tenant.cache_key(),
-            (resolution.tenant.clone(), resolution.upstream.clone()),
+            ServedRepo {
+                host,
+                repo_path: repo_path.clone(),
+            },
         );
         let health = self.health_for(&resolution.tenant).await;
         if !health.capacity_ok {
@@ -548,14 +561,28 @@ where
         };
         if entries.is_empty() {
             if let Ok(Some(resolution)) = self.gw.tenants.probe().await {
-                entries.push((
-                    resolution.tenant.cache_key(),
-                    (resolution.tenant, resolution.upstream),
-                ));
+                if let Some(repo_path) = RepoPath::parse(&resolution.tenant.repo) {
+                    entries.push((
+                        resolution.tenant.cache_key(),
+                        ServedRepo {
+                            host: String::new(),
+                            repo_path,
+                        },
+                    ));
+                }
             }
         }
         let mut visible = Vec::new();
-        for (_key, (tenant, upstream)) in entries {
+        for (_key, entry) in entries {
+            let target = RequestTarget {
+                host: &entry.host,
+                repo_path: &entry.repo_path,
+            };
+            let Ok(resolved) = self.gw.tenants.resolve(&target, &identity).await else {
+                continue;
+            };
+            let tenant = resolved.tenant;
+            let upstream = resolved.upstream;
             let lease = match self.gw.josh.lease(&tenant, JoshOp::Read).await {
                 Ok(lease) => lease,
                 Err(_) => continue,
@@ -773,23 +800,43 @@ where
         Self::record_event(&self.pushes, key);
     }
 
+    #[cfg(test)]
+    fn set_capacity_override(&self, required: Option<u64>, available: Option<u64>) {
+        *self.capacity_override.lock().unwrap() = Some((required, available));
+    }
+
     fn resource_capacity(
         &self,
         tenant: &gitacl_core::TenantContext,
         repository_size: u64,
         detected_free_bytes: u64,
     ) -> (u64, u64) {
-        let required = std::env::var("GITACL_CAPACITY_REQUIRED_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        #[cfg(test)]
+        let (override_req, override_avail) = self
+            .capacity_override
+            .lock()
+            .unwrap()
+            .unwrap_or((None, None));
+        #[cfg(not(test))]
+        let (override_req, override_avail): (Option<u64>, Option<u64>) = (None, None);
+
+        let required = override_req
+            .or_else(|| {
+                std::env::var("GITACL_CAPACITY_REQUIRED_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            })
             .unwrap_or_else(|| {
                 repository_size
                     .saturating_mul(2)
                     .saturating_add(2 * 1024 * 1024 * 1024)
             });
-        let available = std::env::var("GITACL_CAPACITY_AVAILABLE_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        let available = override_avail
+            .or_else(|| {
+                std::env::var("GITACL_CAPACITY_AVAILABLE_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            })
             .unwrap_or(detected_free_bytes);
         let memory_required = std::env::var("GITACL_CAPACITY_MEMORY_REQUIRED_BYTES")
             .ok()
@@ -1869,7 +1916,7 @@ mod tests {
     async fn health_refreshes_after_capacity_changes() {
         let (app, _seen) = gateway(false).await;
         let tenant = resolution().tenant;
-        std::env::set_var("GITACL_CAPACITY_AVAILABLE_BYTES", "0");
+        app.set_capacity_override(None, Some(0));
         let first = app.health_for(&tenant).await;
         assert!(!first.capacity_ok);
         {
@@ -1878,9 +1925,8 @@ mod tests {
             stale.checked_at = Instant::now() - HEALTH_TTL - Duration::from_secs(1);
             cache.insert(tenant.cache_key(), stale);
         }
-        std::env::set_var("GITACL_CAPACITY_AVAILABLE_BYTES", "1099511627776");
+        app.set_capacity_override(None, Some(1099511627776));
         let refreshed = app.health_for(&tenant).await;
-        std::env::remove_var("GITACL_CAPACITY_AVAILABLE_BYTES");
         assert!(refreshed.capacity_ok);
     }
 
@@ -3370,6 +3416,226 @@ mod tests {
             ),
         );
         assert_eq!(app.announced_head(&s, "claire", "old"), None);
+    }
+
+    #[tokio::test]
+    async fn status_access_control_and_method_restrictions() {
+        let (app, _) = gateway(false).await;
+        let admin_snap = snapshot(respond(&app, get("/admin", None)).await).await;
+
+        let anon = snapshot(respond(&app, get("/status", None)).await).await;
+        assert_eq!(anon.0, StatusCode::NOT_FOUND);
+        assert_eq!(anon, admin_snap);
+
+        let refused =
+            snapshot(respond(&app, get("/status", Some(&basic_with("etienne", "refuse")))).await)
+                .await;
+        assert_eq!(refused, admin_snap);
+
+        let non_admin = snapshot(respond(&app, get("/status", Some(&basic("claire")))).await).await;
+        assert_eq!(non_admin, admin_snap);
+
+        let wrong_method = snapshot(
+            respond(
+                &app,
+                Request::post("/status")
+                    .header("authorization", basic("etienne"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(wrong_method, admin_snap);
+
+        let resp = respond(&app, get("/status", Some(&basic("etienne")))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store, private")
+        );
+        let raw = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&raw).unwrap();
+        assert!(!text.contains("etienne"));
+        assert!(!text.contains("secret"));
+        assert!(!text.contains("/nonexistent"));
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let repos = json["repositories"].as_array().unwrap();
+        assert_eq!(repos.len(), 1);
+        let entry = &repos[0];
+        assert_eq!(entry["repository"], REPO);
+        assert_eq!(entry["head"], H1);
+        assert!(entry["resource"]["state"].is_string());
+        assert!(entry["envelope"]["state"].is_string());
+        assert!(entry["counters"]["requests_in_flight"].is_number());
+    }
+
+    #[tokio::test]
+    async fn status_isolates_tenants_and_hides_capacity_from_unauthorized() {
+        const REPO_A: &str = "ws-a/gh/org/repo-a";
+        const REPO_B: &str = "ws-b/gh/org/repo-b";
+
+        struct TwoTenants;
+        impl TenantResolver for TwoTenants {
+            fn name(&self) -> &'static str {
+                "two"
+            }
+            async fn resolve(
+                &self,
+                target: &RequestTarget<'_>,
+                identity: &AuthenticatedIdentity,
+            ) -> Result<Resolution, TenantError> {
+                let (id, repo) = match (target.repo_path.as_str(), identity.person.as_str()) {
+                    (REPO_A, "zoe" | "alice") => ("ws-a", REPO_A),
+                    (REPO_B, "alice") => ("ws-b", REPO_B),
+                    _ => return Err(TenantError::Unknown),
+                };
+                Ok(Resolution {
+                    tenant: TenantContext {
+                        id: id.into(),
+                        repo: repo.into(),
+                        branch: "main".into(),
+                    },
+                    upstream: UpstreamAccess::default(),
+                })
+            }
+            async fn upstream_denied(&self, _tenant: &TenantContext) {}
+            async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
+                Ok(None)
+            }
+        }
+
+        struct MultiSrc;
+        impl PolicyStore for MultiSrc {
+            async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
+                Ok(H1.into())
+            }
+            async fn rules_files(
+                &self,
+                _s: &RepoSession,
+                _head: &str,
+            ) -> anyhow::Result<(String, Vec<(String, String)>)> {
+                Ok((
+                    "t-multi".into(),
+                    vec![
+                        (
+                            ".org/users.yaml".into(),
+                            "version: 2\nusers:\n  zoe:\n    admin: true\n    email: zoe@acme.test\n  alice:\n    email: alice@acme.test\n".into(),
+                        ),
+                        (
+                            ".permissions".into(),
+                            "version: 2\ngrants:\n  \"@all\": read\n".into(),
+                        ),
+                    ],
+                ))
+            }
+        }
+
+        let deny = Arc::new(AtomicBool::new(false));
+        let (josh, _seen) = fake_josh(false, deny).await;
+        let app = Arc::new(App::new(Gateway {
+            cfg: test_cfg(),
+            tenants: TwoTenants,
+            identity: Who::default(),
+            policy: AclStore::with_source(MultiSrc),
+            josh: StaticJosh::new(
+                josh,
+                None,
+                PackMaintenance::new(MaintenanceConfig::default()),
+            ),
+            http: reqwest::Client::new(),
+            telemetry: crate::Telemetry::disabled(),
+        }));
+        app.set_capacity_override(Some(1024), Some(1024 * 1024));
+
+        // Activate both workspaces as alice.
+        for repo in [REPO_A, REPO_B] {
+            let r = app
+                .handle(
+                    Request::get(format!("/{repo}.git/info/refs?service=git-upload-pack"))
+                        .header("authorization", basic("alice"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            let status = r.status();
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "repo={repo} body={}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        // zoe sees only workspace A on /status (B shares zoe's admin username in ACL, but tenant
+        // resolution isolates B).
+        let zoe_status = app.handle(get("/status", Some(&basic("zoe")))).await;
+        assert_eq!(zoe_status.status(), StatusCode::OK);
+        let raw = axum::body::to_bytes(zoe_status.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&raw).unwrap();
+        assert!(!text.contains("repo-b"));
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let repos = json["repositories"].as_array().unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0]["repository"], REPO_A);
+
+        // Outsider with no authorized workspace gets the same 404 as /admin.
+        let outsider_status =
+            snapshot(app.handle(get("/status", Some(&basic("outsider")))).await).await;
+        let admin_snap = snapshot(app.handle(get("/admin", None)).await).await;
+        assert_eq!(outsider_status, admin_snap);
+
+        // Exhaust capacity: authorized caller on A gets 503; unauthorized caller on B gets the same
+        // 404 as an unknown repo.
+        app.set_capacity_override(None, Some(0));
+        *app.health.lock().unwrap() = Bounded::new(1024);
+
+        let a_cap = app
+            .handle(get(
+                &format!("/{REPO_A}.git/info/refs?service=git-upload-pack"),
+                Some(&basic("zoe")),
+            ))
+            .await;
+        assert_eq!(a_cap.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let a_body = axum::body::to_bytes(a_cap.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&a_body).unwrap().trim_end(),
+            CAPACITY_REACHED
+        );
+
+        let b_snap = snapshot(
+            app.handle(get(
+                &format!("/{REPO_B}.git/info/refs?service=git-upload-pack"),
+                Some(&basic("zoe")),
+            ))
+            .await,
+        )
+        .await;
+        let unknown_snap = snapshot(
+            app.handle(get(
+                "/ws-unknown/gh/org/missing.git/info/refs?service=git-upload-pack",
+                Some(&basic("zoe")),
+            ))
+            .await,
+        )
+        .await;
+        assert_eq!(b_snap.0, StatusCode::NOT_FOUND);
+        assert_eq!(b_snap, unknown_snap);
     }
 
     #[cfg(feature = "telemetry")]
