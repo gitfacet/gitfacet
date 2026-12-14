@@ -87,6 +87,19 @@ The view served by a request MUST be the view of the exact branch head `H_B` who
 - **THEN** carole receives the view of H1, or a refusal if her object request arrives after the gateway has read H2
 - **AND** she never receives content of `rh/direction/` modified after H1
 
+### Requirement: No object obtained by its identifier
+An object request (`POST git-upload-pack` want) MUST equal an exact authorized view tip advertised or recomputed for a visible `refs/heads/<B>` branch per `"Announcement and arrival authorization"`, never a non-tip ancestor, an arbitrary reachable commit, or an object from a hidden branch. Any other identifier MUST be refused (`403 git-acl: unadvertised object`), even if the requester knows the identifier of a hidden object or an upstream commit.
+
+#### Scenario: direct request for a hidden object (12)
+- **GIVEN** bob knows the identifier of an old content of `rh/direction/grille-salaires.md` and that of a commit of the upstream repository
+- **WHEN** he runs `git fetch origin <identifier>` for each
+- **THEN** both requests fail (`not our ref` or `unadvertised object`) and no object is received
+
+#### Scenario: direct request for a non-tip ancestor or hidden-branch tip
+- **GIVEN** `feat/x` is visible to bob at view tip `V_feat` (with parent commit `P_feat`), and hidden branch `secret` is at view tip `V_secret`
+- **WHEN** bob sends `POST git-upload-pack` requesting `P_feat` or `V_secret`
+- **THEN** the gateway refuses the request with HTTP 403 `git-acl: unadvertised object` and sends no object
+
 ### Requirement: Linear history required for the cut
 If target branch `B` contains a merge commit later than the oldest bound of an identity's filter at `H_B` (start of a period or retained move), the gateway SHALL fail closed (`ViewError::NonLinear`): for `default_branch`, it answers HTTP 503 (and `/ready` answers 503) without serving any object; for a non-default branch `B`, it isolates the failure per `"View impossible to compute or to serve"` by omitting `B` from advertisement and refusing direct push targets on `B` with HTTP 503 while leaving healthy branches available.
 

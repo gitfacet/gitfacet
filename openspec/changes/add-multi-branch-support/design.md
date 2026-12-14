@@ -239,7 +239,16 @@ A developer with `read` on `main` and `write` on `feat/x` is therefore never thr
 
 ## 8. Error and observability contract
 
-The public error contract uses `Code::Branch`, `Code::FastForward`, `Code::Merge`, `Code::Unauthorized`, `Code::Format`, `Code::DifferentReaders`, `Code::FileTooLarge`, `Code::PushTooLarge`, `Code::Upstream`, and `Code::RateLimit`, rendered by `push_policy::Refusal`. When a push write attempt has an inconclusive read-back (#83), the gateway emits `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on <B>` (naming target branch `<B>`, so `main` keeps `... on main` and `feat/x` prints `... on feat/x`). Hidden branch names, OIDs, permission paths, and identities are excluded from errors and logs. A non-default branch deterministic failure may log the fact that a branch's rules are unavailable, but not its path or member list.
+The public error contract uses `Code::Branch`, `Code::FastForward`, `Code::Merge`, `Code::Unauthorized`, `Code::Format`, `Code::DifferentReaders`, `Code::FileTooLarge`, `Code::PushTooLarge`, `Code::Upstream`, and `Code::RateLimit`, rendered by `push_policy::Refusal`. Batch M3 updates `Code::Branch::explanation()` in `server/crates/acl/src/push_policy.rs` to replace the obsolete single-branch MVP text (`"only the main branch is accepted in the MVP"`) with the generic multi-branch fallback `"only a single valid refs/heads/<branch> command is accepted"`, and renders fixed zero-leak per-case explanations via `Refusal::with(path, Code::Branch, explanation)`:
+
+- Non-`refs/heads/*` namespace or invalid/overlong branch name: `"only valid refs/heads/<branch> names are accepted"`
+- Multiple ref commands in one push: `"only one branch command per push is accepted"`
+- Deleting `default_branch`: `"the default branch cannot be deleted"`
+- Orphan root commit or history with no common upstream ancestor: `"orphan history without a common ancestor is not accepted"`
+- Ambiguous branch-creation source: `"source branch is ambiguous"`
+- Repository at `GITACL_MAX_BRANCHES` ceiling: `"branch limit reached"`
+
+When a push write attempt has an inconclusive read-back (#83), the gateway emits `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on <B>` (naming target branch `<B>`, so `main` keeps `... on main` and `feat/x` prints `... on feat/x`). Hidden branch names, OIDs, permission paths, and identities are excluded from errors and logs. A non-default branch deterministic failure may log the fact that a branch's rules are unavailable, but not its path or member list.
 
 Each synchronization log records the snapshot count, old and new default heads, bytes, duration, and cause. A branch update log records branch name only after the caller is authorized for that branch. The branch count and envelope status are safe operator metrics because `/status` remains gated by super-admin status at the default branch.
 
