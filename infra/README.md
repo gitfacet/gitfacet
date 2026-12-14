@@ -72,7 +72,7 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
 | `INFRA_GITHUB_TOKEN` | `GITHUB_TOKEN` (GitHub provider); absent → `TF_VAR_manage_github=false` |
 | `GHCR_PULL_TOKEN`, `GHCR_PULL_USERNAME` (variable) | `TF_VAR_ghcr_pull_token`, `TF_VAR_ghcr_pull_username` |
-| `DEMO_GITHUB_TOKEN` (optional secret) | `TF_VAR_demo_github_token`, set directly by `infra-ci.yml` and `cd-railway.yml` (`envs/oss-demo` only): the demo's `GITHUB_TOKEN`; absent → the value set in Railway is kept |
+| `DEMO_GITHUB_TOKEN` (optional secret) | `TF_VAR_demo_github_token`, set directly by `infra-ci.yml` and `cd-demo.yml` (`envs/oss-demo` only): the demo's `GITHUB_TOKEN`; absent → the value set in Railway is kept |
 | `GH_APP_ID`, `GH_APP_SLUG`, `…_PRIVATE_KEY`, `…_WEBHOOK_SECRET`, `…_CLIENT_ID`, `…_CLIENT_SECRET` (environment secrets; GitHub Actions forbids secret names starting with `GITHUB_`) | `TF_VAR_github_app` (JSON object) |
 
 `infra/github-app/create-app.sh <staging|production>` creates the GitHub App and writes these six
@@ -356,14 +356,14 @@ its state has migrated.
 `envs/oss-demo` describes the whole demo (`gitfacet-oss-demo`, `demo.gitfacet.com`). Its gateway
 runs the private image `ghcr.io/gitfacet/gitfacet-gateway-oss`, built from `dist/release/`:
 
-1. `cd-railway.yml` (after `cd-e2e-live` on `main`, or a manual run on `main`) builds the image,
+1. `cd-demo.yml` (after `cd-e2e-live` on `main`, or a manual run on `main`) builds the image,
    pushes it, checks that an anonymous pull is refused (`scripts/ghcr-assert-private.sh`), then runs
    `tofu apply -var gateway_image=<image by digest>` on `envs/oss-demo`. OpenTofu waits for the
    Railway deployment to answer `/ready` (`wait_for_deployment`) and fails the job otherwise; the
    previous deployment keeps serving.
 2. `infra-ci` plans and applies (`apply: oss-demo`) with the image last applied, read from the
    state output `deployed_image` (a `:bootstrap` placeholder in the plan before the first
-   deployment). A manual apply never changes the image, and only works once `cd-railway` has
+   deployment). A manual apply never changes the image, and only works once `cd-demo` has
    deployed the demo once (it reads `deployed_image`).
 3. `GITHUB_TOKEN` of the demo: while the `DEMO_GITHUB_TOKEN` secret is absent, the value set in
    Railway is kept (`preserve_variables`); once it exists, OpenTofu sends it as a write-only secret
@@ -427,7 +427,7 @@ stress environment creates its own ephemeral OIDC issuer for each load run.
 
 The open-source demo uses the production Better Auth issuer at
 `https://gitfacet.com/api/auth`, with audience `gfct` and token endpoint
-`https://gitfacet.com/api/oauth/token`. Its first `cd-railway` apply contains a temporary
+`https://gitfacet.com/api/oauth/token`. Its first `cd-demo` apply contains a temporary
 `removed { from = module.clerk }` block so OpenTofu forgets the old Clerk state without deleting
 anything. The `clerk` provider and `CLERK_SECRET_KEY` are removed immediately after that apply.
 The demo has no Clerk DNS records.

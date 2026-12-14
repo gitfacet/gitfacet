@@ -76,7 +76,7 @@ Findings SEC-09 and SEC-10 are design requirements (§ 7): no code in Wave 2, bu
 4. `actions/checkout`: `persist-credentials: false` in `package`. In `publish`, the token is needed to push: keep it, but this job runs no code of the repository.
 5. Line 40: pass `head_sha` through `env:` (`SOURCE_COMMIT: ${{ … }}`) instead of interpolating it in the script.
 
-### A2. `.github/workflows/cd-railway.yml`
+### A2. `.github/workflows/cd-demo.yml`
 
 1. Same condition as A1 (with `workflows: [cd-dist]`).
 2. `environment: production` on the `deploy` job.
@@ -93,7 +93,7 @@ Findings SEC-09 and SEC-10 are design requirements (§ 7): no code in Wave 2, bu
 
 ### A4. Adapt `tests/ci/verify-dist-and-workflows.sh`
 
-The script checks today `permissions.contents == write` on `cd-dist`. Replace it with: workflow level read-only; `publish` job with write; presence of the three conditions of A1 in `cd-dist` and `cd-railway`; **no `uses:` without a 40-character hash** in `.github/workflows/*.yml`; no `npm install -g` without `@version`. Keep the existing invariants (`actions: read` with `run-id`, `push: false`, `include-hidden-files: true`, `dtolnay/rust-toolchain` present in `e2e-core` and `e2e-oidc-cli`).
+The script checks today `permissions.contents == write` on `cd-dist`. Replace it with: workflow level read-only; `publish` job with write; presence of the three conditions of A1 in `cd-dist` and `cd-demo`; **no `uses:` without a 40-character hash** in `.github/workflows/*.yml`; no `npm install -g` without `@version`. Keep the existing invariants (`actions: read` with `run-id`, `push: false`, `include-hidden-files: true`, `dtolnay/rust-toolchain` present in `e2e-core` and `e2e-oidc-cli`).
 
 ---
 

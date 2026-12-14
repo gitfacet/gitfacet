@@ -13,7 +13,11 @@
 # After a successful deployment started by the chain (not by a manual run), an artifact
 # `deployed-release-<source commit>` records which release passed cd-e2e-live and reached Railway;
 # cd-dist skips a rebuild only when that release is the one on main.
-name: cd-railway
+#
+# Only the demo (demo.gitfacet.com) is deployed here, to check that the open-source release works as
+# a real deployment. The product (gitfacet.com) also runs on Railway but is deployed by cd-saas.
+# This workflow was named cd-railway until December 2026; older runs are listed under that name.
+name: cd-demo
 
 on:
   # Privileged trigger: job verifies the cd-e2e-live run came from a push or workflow_run chain
@@ -29,7 +33,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: cd-railway
+  group: cd-demo
   cancel-in-progress: false
 
 jobs:

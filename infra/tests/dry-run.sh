@@ -10,7 +10,7 @@
 # Step 10: Cloudflare invariants of the workflows and scripts (no GoDaddy left).
 # Step 16: infra/bootstrap/clerk-instance.sh against the mock Clerk Platform API, fake clerk and gh.
 # Step 19: railway-inventory.sh against the mock, and infra-ci.yml inventory gating.
-# Step 20: demo deployment path: oss-demo planned with the image, cd-railway.yml build then apply.
+# Step 20: demo deployment path: oss-demo planned with the image, cd-demo.yml build then apply.
 # Step 21: modules/railway domain switch (existing roots unchanged), stress root, teardown guard,
 # stress OIDC service, remote.sh seed/signing and stress.yml invariants.
 # Step 7 (Postgres migrations): delegated to web/scripts/test-migrations.sh, owned by the web
@@ -718,10 +718,10 @@ check "infra-ci.yml sets plan-only placeholders for ghcr_pull" infra_ci_plan_pla
 # shellcheck disable=SC2016 # literal workflow shell fragments are matched by grep
 workflow_digest_invariants() {
   local f wf="$root/.github/workflows"
-  for f in "$wf/cd-railway.yml" "$wf/cd-saas.yml" "$wf/stress.yml"; do
+  for f in "$wf/cd-demo.yml" "$wf/cd-saas.yml" "$wf/stress.yml"; do
     ! grep -Fq "index .RepoDigests 0" "$f" || return 1
   done
-  grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/cd-railway.yml" &&
+  grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/cd-demo.yml" &&
     grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/cd-saas.yml" &&
     grep -Fq 'ghcr.io/$WEB_REPO@sha256:' "$wf/cd-saas.yml" &&
     grep -Fq 'ghcr.io/$GATEWAY_REPO@sha256:' "$wf/stress.yml"
@@ -2844,7 +2844,7 @@ PY3
 fi
 
 # ---------------------------------------------------------------- 20. demo deployment
-# The open-source demo runs the private image built from dist/release by cd-railway.yml and is
+# The open-source demo runs the private image built from dist/release by cd-demo.yml and is
 # deployed by `tofu apply` on envs/oss-demo, never by the Railway CLI. Planned on a copy of the root
 # (local state, no refresh, no request): image source with registry credentials, wait for a healthy
 # deployment, no setting Railway drops (build, restart_policy_max_retries), and GITHUB_TOKEN kept as
@@ -2874,7 +2874,7 @@ gateway_after() { CLERK_API_KEY=sk_test_dry_run "$tofu_bin" -chdir="$demo" show 
   jq -c '.resource_changes[] | select(.address == "railway_service.gateway") | .change.after'; }
 keep=$(gateway_after keep.plan)
 managed=$(gateway_after managed.plan)
-check "oss-demo: gateway runs the image given by cd-railway, pulled with the GHCR credentials" test "$(jq -c \
+check "oss-demo: gateway runs the image given by cd-demo, pulled with the GHCR credentials" test "$(jq -c \
   '[.source.image.image, .source.empty, .source.github, .deploy.registry_credentials]' <<<"$keep")" = \
   "[\"$demo_image\",null,null,{\"password\":\"dry-run-pull\",\"username\":\"dry-run-user\"}]"
 check "oss-demo: apply waits for a healthy deployment (/ready)" test "$(jq -c \
@@ -2890,9 +2890,9 @@ check "oss-demo: with DEMO_GITHUB_TOKEN, the secret version is its SHA-256 (a ne
 # shellcheck disable=SC2016 # $1 and $2 of the child shell
 check "oss-demo: the token never shows in the plan text" bash -c '! CLERK_API_KEY=x "$1" -chdir="$2" show -no-color managed.plan 2>&1 | grep -Fq ghp_canary_demo_7c1e' _ "$tofu_bin" "$demo"
 if ! python3 -c 'import yaml' 2>/dev/null && ! command -v ruby >/dev/null; then
-  echo "SKIP   cd-railway.yml demo deployment: neither PyYAML nor ruby available to read YAML"
+  echo "SKIP   cd-demo.yml demo deployment: neither PyYAML nor ruby available to read YAML"
 else
-  demo_wf=$(python3 - "$wf/cd-railway.yml" "$wf/infra-ci.yml" <<'PY4'
+  demo_wf=$(python3 - "$wf/cd-demo.yml" "$wf/infra-ci.yml" <<'PY4'
 import json, subprocess, sys
 
 def load(path):
@@ -2909,7 +2909,7 @@ failures = []
 for needle in ("railway up", "releases/download", "RAILWAY_TOKEN", "RAILWAY_PROJECT_ID",
                "RAILWAY_SERVICE_ID", "RAILWAY_ENVIRONMENT_ID", "railway-ids.sh"):
     if needle in text:
-        failures.append("cd-railway.yml still mentions " + needle)
+        failures.append("cd-demo.yml still mentions " + needle)
 build, deploy = cd["jobs"]["build"], cd["jobs"]["deploy"]
 runs = lambda job: "\n".join(str(s.get("run", "")) for s in job["steps"])
 if build.get("permissions", {}).get("packages") != "write" or "packages" in deploy.get("permissions", {}):
@@ -2941,7 +2941,7 @@ if "output -raw deployed_image" not in runs(ci["jobs"]["apply-oss-demo"]):
 print("\n".join(failures) if failures else "ok")
 PY4
   ) || demo_wf="evaluator crashed: $demo_wf"
-  check "cd-railway.yml: private image pushed and checked, then tofu apply on oss-demo; no Railway CLI or legacy secret" test "$demo_wf" = ok
+  check "cd-demo.yml: private image pushed and checked, then tofu apply on oss-demo; no Railway CLI or legacy secret" test "$demo_wf" = ok
   if [[ $demo_wf != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$demo_wf"; fi
 fi
 

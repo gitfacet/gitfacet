@@ -25,7 +25,7 @@ A public repository receives pull requests from anyone. Finding `SEC-01` ([`audi
 
 ## Rejected alternatives
 
-- **Make `eltonio450/git-acl` public**: would publish the SaaS, the infrastructure and the audit, and would expose `cd-dist`, `cd-railway` and `cd-saas` (triggered by `workflow_run`, carrying secrets) to external pull requests.
+- **Make `eltonio450/git-acl` public**: would publish the SaaS, the infrastructure and the audit, and would expose `cd-dist`, `cd-demo` and `cd-saas` (triggered by `workflow_run`, carrying secrets) to external pull requests.
 - **Push directly to `main` of the public repository from the private repository**: a token able to write to `main` could also modify the public workflows; no human review before publication.
 - **`pull_request_target` to give feedback to contributors** (comments, labels): it runs with the target repository's secrets on code provided by a stranger.
 - **Publishing secrets at the repository level**: readable by any workflow; the `release` environment limits them to the sole publishing job on `main` or a tag.

@@ -1,5 +1,5 @@
 # Open-source demo: project gitfacet-oss-demo, gateway service running the private image
-# ghcr.io/gitfacet/gitfacet-gateway-oss built from dist/release by cd-railway.yml, demo OAuth client,
+# ghcr.io/gitfacet/gitfacet-gateway-oss built from dist/release by cd-demo.yml, demo OAuth client,
 # demo.gitfacet.com domain and DNS, main branch ruleset.
 
 resource "railway_project" "this" {

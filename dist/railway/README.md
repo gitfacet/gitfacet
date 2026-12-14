@@ -14,7 +14,7 @@ mode: a single container runs the gateway and its one-worker `JoshPool`. The ima
    `railway.toml`, `versions.env`, `docker-compose.yml`, `git-acl.example.env`,
    `DIST_MANIFEST.txt`), verifies its Docker build, publishes the `dist-release` artifact, and
    syncs `dist/release/` on `main` (simulating the private release repository).
-3. **CD stage 2 (`.github/workflows/cd-railway.yml`)**: after `cd-e2e-live` succeeds on `main`
+3. **CD stage 2 (`.github/workflows/cd-demo.yml`)**: after `cd-e2e-live` succeeds on `main`
    (or manually via `workflow_dispatch`), builds the image of **only** that standalone folder,
    pushes it to `ghcr.io/gitfacet/gitfacet-gateway-oss`, checks that an anonymous pull is
    refused (`infra/scripts/ghcr-assert-private.sh`), then runs
@@ -71,7 +71,7 @@ by user `git` (UID 2001).
 - With `docker compose` (`dist/docker-compose.yml`): read-only root filesystem, noexec in-memory
   `/tmp`, all Linux capabilities dropped, `no-new-privileges`, process and memory limits. For a
   large repository, mount a named volume on `/tmp/josh-data`.
-- The `dist-release` artifact includes `DIST_SHA256SUMS`; `cd-railway` verifies every checksum
+- The `dist-release` artifact includes `DIST_SHA256SUMS`; `cd-demo` verifies every checksum
   before building the image and never re-assembles anything.
 
 ## 3. Healthcheck: `/ready` rather than `/healthz`
@@ -103,7 +103,7 @@ key of the demo, like `infra-ci`.
 ## 5. Manual deployment
 
 - **Rebuild and publish `dist/release/`**: Actions -> `cd-dist` -> Run workflow (from `main` only).
-- **Deploy `dist/release/` to Railway**: Actions -> `cd-railway` -> Run workflow, from `main`
+- **Deploy `dist/release/` to Railway**: Actions -> `cd-demo` -> Run workflow, from `main`
   only.
 - **Go back to an earlier image**: `infra-ci` keeps the image recorded in the state; revert the
   change on `main` and let the chain deploy again.

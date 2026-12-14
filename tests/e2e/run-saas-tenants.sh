@@ -16,8 +16,8 @@
 #   of SKIP if an input is missing; set by cd-saas.yml).
 # Without these inputs: SKIP, exit 0. --reset-only: reset repos and release locks.
 #
-# To confirm on first live run: SaaS gateway repo URL shape (SAAS_REPO_URL_TEMPLATE) and
-# how an account is named in .permissions (SAAS_PERMISSION_SUBJECT, default: test account email).
+# The reset replaces everything in both repositories: never point a demo or a person's work at them.
+# To confirm on first live run: SaaS gateway repo URL shape (SAAS_REPO_URL_TEMPLATE).
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -31,6 +31,7 @@ esac
 tenants=(tenant-a tenant-b)
 declare_repo() { echo "gitfacet/e2e-$1"; }
 email_of() { case $1 in tenant-a) echo e2e-a@gitfacet.test ;; tenant-b) echo e2e-b@gitfacet.test ;; esac; }
+identity_of() { echo "e2e-$1"; }
 marker_of() { case $1 in tenant-a) echo MARQUEUR_LOCATAIRE_A_31c9 ;; tenant-b) echo MARQUEUR_LOCATAIRE_B_8e04 ;; esac; }
 other_of() { case $1 in tenant-a) echo tenant-b ;; tenant-b) echo tenant-a ;; esac; }
 
@@ -112,7 +113,10 @@ build_seed() { # <tenant>: initial tree + marker commit, with fixed timestamps
   bash "$seed" "$dir" >/dev/null
   mkdir -p "$dir/tenant"
   printf '# Tenant %s\n\n%s\n' "$t" "$(marker_of "$t")" >"$dir/direction/locataire.md"
-  printf '"%s": write\n' "${SAAS_PERMISSION_SUBJECT:-$(email_of "$t")}" >"$dir/tenant/.permissions"
+  # Grants name an identity of .org/users.yaml, never an email: add the test account there. One
+  # invalid rules file makes the gateway refuse the whole repository (503).
+  printf '  %s:\n    email: %s\n' "$(identity_of "$t")" "$(email_of "$t")" >>"$dir/.org/users.yaml"
+  printf 'version: 2\ngrants:\n  %s: write\n' "$(identity_of "$t")" >"$dir/tenant/.permissions"
   printf 'Workspace for tenant %s.\n' "$t" >"$dir/tenant/README.md"
   git -C "$dir" add -A
   GIT_AUTHOR_DATE=2026-01-01T09:00:00Z GIT_COMMITTER_DATE=2026-01-01T09:00:00Z \
