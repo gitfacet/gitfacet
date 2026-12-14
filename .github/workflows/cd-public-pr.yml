@@ -91,7 +91,7 @@ jobs:
        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -147,7 +147,10 @@ jobs:
           load: true
           push: false
           tags: gitfacet-server-public:verify
-          cache-from: type=gha,scope=gitfacet-server-public
+          # Read-only fallback to the distributable image family for shared chef layers.
+          cache-from: |
+            type=gha,scope=gitfacet-server-public
+            type=gha,scope=git-acl-dist
 
       # Before touching the external token: nothing private, green code, healthy image.
       # Tools installed above are added to this step's PATH only (never written to GITHUB_PATH

@@ -113,10 +113,17 @@ compute_run() {
 }
 
 # Host gateway and CLI, debug profile, shared through server/target and cli/target.
-host_binaries() {
+host_binaries_unlocked() {
+  local marker="$OUT/host-binaries.${CI_IMAGE_STAMP:-run}"
+  if [ -f "$marker" ]; then
+    echo "host binaries already built in this run"
+    return 0
+  fi
   compute 1 cargo build -q --locked --manifest-path server/Cargo.toml -p git-acl-gateway
   compute 1 cargo build -q --locked --manifest-path cli/Cargo.toml
+  : >"$marker"
 }
+host_binaries() { locked host-binaries host_binaries_unlocked; }
 
 # The trivy database is shared: one trivy process at a time (the function runs the binary).
 trivy() { locked trivy "$(type -P trivy)" "$@"; }
@@ -130,6 +137,10 @@ docker_build() {
   shift 2
   if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && docker buildx version >/dev/null 2>&1; then
     local cache_args=(--cache-from "type=gha,scope=$scope")
+    local extra_scope
+    while IFS= read -r extra_scope; do
+      [ -n "$extra_scope" ] && cache_args+=(--cache-from "type=gha,scope=$extra_scope")
+    done < <(docker_cache_from_scopes)
     if [ "${CI_BUILDKIT_CACHE_WRITE:-0}" = 1 ]; then
       cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=$scope")
     fi
@@ -137,6 +148,17 @@ docker_build() {
   else
     compute "$prio" docker build "$@"
   fi
+}
+
+docker_cache_from_scopes() {
+  local extra_scopes="${CI_BUILDKIT_CACHE_FROM_SCOPES:-}" extra_scope
+  local -a _extra_scopes=()
+  if [ -n "$extra_scopes" ]; then
+    IFS=',' read -ra _extra_scopes <<<"$extra_scopes"
+  fi
+  for extra_scope in "${_extra_scopes[@]}"; do
+    printf '%s\n' "$extra_scope"
+  done
 }
 
 build_image() {
@@ -471,11 +493,14 @@ case "${1:-}" in
   uncached)
     printf '%s\n' "$UNCACHED_TASKS"
     ;;
+  cache-scopes)
+    docker_cache_from_scopes
+    ;;
   list)
     printf '%s\n' "$TASKS" | tr -s ' \n' ' ' | sed 's/ $//'; echo
     ;;
   *)
-    echo "usage: $0 run <task> | needs <task>... | list | uncached | published | install-scripts [repo] | prereqs | dist-release-edit [repo]" >&2
+    echo "usage: $0 run <task> | needs <task>... | list | uncached | published | cache-scopes | install-scripts [repo] | prereqs | dist-release-edit [repo]" >&2
     exit 2
     ;;
 esac

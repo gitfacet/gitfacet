@@ -41,7 +41,7 @@ env:
 jobs:
   plan:
     name: plan
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
@@ -52,7 +52,7 @@ jobs:
       profile_run: ${{ steps.plan.outputs.profile_run }}
       run_fast: ${{ steps.plan.outputs.run_fast }}
       run_e2e_host: ${{ steps.plan.outputs.run_e2e_host }}
-      run_build_dist: ${{ steps.plan.outputs.run_build_dist }}
+      run_build_dist: ${{ steps.import-dist-image.outputs.run_build_dist || steps.plan.outputs.run_build_dist }}
       run_dist: ${{ steps.plan.outputs.run_dist }}
       run_load: ${{ steps.plan.outputs.run_load }}
       load_parts: ${{ steps.plan.outputs.load_parts }}
@@ -61,6 +61,7 @@ jobs:
       fast_tasks: ${{ steps.plan.outputs.fast_tasks }}
       e2e_host_tasks: ${{ steps.plan.outputs.e2e_host_tasks }}
       dist_tasks: ${{ steps.plan.outputs.dist_tasks }}
+      has_imported_dist_image: ${{ steps.import-dist-image.outputs.imported || 'false' }}
       has_promoted_cache: ${{ steps.promote-cache.outputs.has_promoted || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -170,6 +171,66 @@ jobs:
           printf 'tasks=%s\nrun=%s\nGITFACET_DIST_RELEASE_EDIT=%s\n' "$tasks" "$run" "$edit" >.ci-out/flags.env
           jq -r '.tasks[] | "| \(.taskId | sub("^//#"; "")) | \(if .cache.status == "HIT" then "HIT" else "MISS" end) |"' .ci-out/plan.json >.ci-out/plan-table
           { echo "### CI plan"; echo; cat .ci-out/plan-table; } >>"$GITHUB_STEP_SUMMARY"
+      - name: Import verified distributable image from merged pull request
+        id: import-dist-image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict' && steps.plan.outputs.full_run != 'true' && (steps.plan.outputs.run_dist == 'true' || steps.plan.outputs.run_load == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          PLAN_BUILD: ${{ steps.plan.outputs.run_build_dist }}
+        run: |
+          set -euo pipefail
+          imported=false
+          run_build_dist="$PLAN_BUILD"
+          if ! [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "Skipping image import because the previous main commit is unavailable"
+            echo "imported=$imported" >>"$GITHUB_OUTPUT"
+            echo "run_build_dist=$run_build_dist" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git diff --quiet "$BEFORE" "$SHA" -- .github/workflows/ci.yml turbo.json tests/ci/ dist/assemble.sh; then
+            echo "Skipping image import because CI or image assembly definitions changed"
+            echo "imported=$imported" >>"$GITHUB_OUTPUT"
+            echo "run_build_dist=$run_build_dist" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rm -rf "$RUNNER_TEMP/main-dist" "$RUNNER_TEMP/pr-dist-image" .ci-out/imported-dist-image
+          ./dist/assemble.sh "$RUNNER_TEMP/main-dist"
+          if grep -Eq '^COPY[^#]*DIST_MANIFEST\.txt' "$RUNNER_TEMP/main-dist/Dockerfile"; then
+            echo "::error::DIST_MANIFEST.txt must not be copied into the image context"
+            exit 1
+          fi
+          main_input_sha=$(cd "$RUNNER_TEMP/main-dist" && find . -type f ! -name DIST_MANIFEST.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          heads=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq ".[] | select(.base.ref == \"main\" and .merged_at != null and .head.repo.full_name == \"$REPO\") | .head.sha" 2>/dev/null | sort -u || true)
+          for head in $heads; do
+            runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&status=success&per_page=10" --jq ".workflow_runs[] | select(.head_repository.full_name == \"$REPO\" and .conclusion == \"success\" and .head_sha == \"$head\") | .id" 2>/dev/null || true)
+            for run in $runs; do
+              rm -rf "$RUNNER_TEMP/pr-dist-image"
+              if ! gh run download "$run" -R "$REPO" -n ci-dist-image -D "$RUNNER_TEMP/pr-dist-image" >/dev/null 2>&1; then
+                continue
+              fi
+              tarball=$(find "$RUNNER_TEMP/pr-dist-image" -type f -name 'git-acl-dist.tar.gz' -print -quit)
+              checksum=$(find "$RUNNER_TEMP/pr-dist-image" -type f -name 'git-acl-dist.tar.gz.sha256' -print -quit)
+              input_file=$(find "$RUNNER_TEMP/pr-dist-image" -type f -name DIST_INPUT_SHA256 -print -quit)
+              [ -n "$tarball" ] && [ -n "$checksum" ] && [ -n "$input_file" ] || continue
+              (cd "$(dirname "$checksum")" && sha256sum --strict --quiet -c "$(basename "$checksum")") || continue
+              candidate_input=$(tr -d '[:space:]' <"$input_file")
+              printf '%s\n' "$candidate_input" | grep -Eq '^[0-9a-f]{64}$' || continue
+              [ "$candidate_input" = "$main_input_sha" ] || continue
+              mkdir -p .ci-out/imported-dist-image
+              cp -p "$tarball" "$checksum" "$input_file" .ci-out/imported-dist-image/
+              imported=true
+              run_build_dist=false
+              break 2
+            done
+          done
+          echo "imported=$imported" >>"$GITHUB_OUTPUT"
+          echo "run_build_dist=$run_build_dist" >>"$GITHUB_OUTPUT"
+          if [ "$imported" = true ]; then
+            echo "Reusing verified ci-dist-image with DIST_INPUT_SHA256=$main_input_sha"
+          fi
       - name: Stage promoted pull request cache
         id: promote-cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'
@@ -195,6 +256,14 @@ jobs:
             echo "has_promoted=false" >>"$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.import-dist-image.outputs.imported == 'true'
+        with:
+          name: ci-dist-image
+          path: .ci-out/imported-dist-image
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-plan
           path: |
@@ -216,7 +285,7 @@ jobs:
   ai-review:
     name: ai-review
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
@@ -459,7 +528,7 @@ jobs:
     name: shard-fast
     needs: plan
     if: needs.plan.outputs.run_fast == 'true' || needs.plan.outputs.full_run == 'true'
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }
     env:
@@ -539,7 +608,7 @@ jobs:
     name: shard-e2e-host
     needs: plan
     if: needs.plan.outputs.run_e2e_host == 'true' || needs.plan.outputs.full_run == 'true'
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 35
     permissions: { contents: read }
     env:
@@ -599,7 +668,7 @@ jobs:
     name: build-dist
     needs: plan
     if: needs.plan.outputs.run_build_dist == 'true' || needs.plan.outputs.full_run == 'true'
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }
     env:
@@ -608,7 +677,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: |
+          set -euo pipefail
+          available_gib=$(df -BG --output=avail / | awk 'NR == 2 {gsub(/G/, "", $1); print $1}')
+          echo "Free disk space on /: ${available_gib:-unknown} GiB"
+          if [ -n "${available_gib:-}" ] && [ "$available_gib" -lt 14 ]; then
+            paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)
+            if command -v sudo >/dev/null 2>&1; then sudo rm -rf "${paths[@]}" 2>/dev/null || true
+            else rm -rf "${paths[@]}" 2>/dev/null || true; fi
+            echo "Free disk cleanup completed"
+          else
+            echo "Free disk cleanup not needed"
+          fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
       - name: Assemble and build distributable image
@@ -620,17 +700,27 @@ jobs:
           if [ "${CI_BUILDKIT_CACHE_WRITE:-0}" = 1 ]; then cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=git-acl-dist"); fi
           docker buildx build --load --progress plain "${cache_args[@]}" -t git-acl-dist:ci .ci-out/dist
           docker save git-acl-dist:ci | gzip -1 >"$RUNNER_TEMP/git-acl-dist.tar.gz"
+          (cd "$RUNNER_TEMP" && sha256sum git-acl-dist.tar.gz >git-acl-dist.tar.gz.sha256)
+          if grep -Eq '^COPY[^#]*DIST_MANIFEST\.txt' .ci-out/dist/Dockerfile; then
+            echo "::error::DIST_MANIFEST.txt must not be copied into the image context"
+            exit 1
+          fi
+          dist_input_sha=$(cd .ci-out/dist && find . -type f ! -name DIST_MANIFEST.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          printf '%s\n' "$dist_input_sha" >"$RUNNER_TEMP/DIST_INPUT_SHA256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-dist-image
-          path: ${{ runner.temp }}/git-acl-dist.tar.gz
+          path: |
+            ${{ runner.temp }}/git-acl-dist.tar.gz
+            ${{ runner.temp }}/git-acl-dist.tar.gz.sha256
+            ${{ runner.temp }}/DIST_INPUT_SHA256
           retention-days: 1
 
   shard-dist:
     name: shard-dist
     needs: [plan, build-dist]
     if: (needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.full_run == 'true') && (needs.build-dist.result == 'success' || needs.build-dist.result == 'skipped')
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }
     env:
@@ -655,8 +745,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: rustfmt, clippy
+          components: ${{ (contains(needs.plan.outputs.dist_tasks, 'e2e-security') || needs.plan.outputs.full_run == 'true') && 'rustfmt, clippy' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: contains(needs.plan.outputs.dist_tasks, 'e2e-security') || needs.plan.outputs.full_run == 'true'
         with:
           workspaces: |
             server
@@ -679,9 +770,9 @@ jobs:
           tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
           tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - run: |
           set -euo pipefail
+          (cd "$RUNNER_TEMP" && sha256sum --strict --quiet -c git-acl-dist.tar.gz.sha256)
           gzip -dc "$RUNNER_TEMP/git-acl-dist.tar.gz" | docker load
           mkdir -p .ci-out
           : >".ci-out/image-git-acl-dist:ci.${CI_IMAGE_STAMP}"
@@ -717,7 +808,7 @@ jobs:
     name: shard-load-${{ matrix.part }}
     needs: [plan, build-dist]
     if: (needs.plan.outputs.run_load == 'true' || needs.plan.outputs.full_run == 'true') && (needs.build-dist.result == 'success' || needs.build-dist.result == 'skipped')
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }
     strategy:
@@ -743,19 +834,9 @@ jobs:
         with:
           name: ci-dist-image
           path: ${{ runner.temp }}
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            server
-            cli
-          shared-key: rust-server-cli
-          save-if: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - run: |
           set -euo pipefail
+          (cd "$RUNNER_TEMP" && sha256sum --strict --quiet -c git-acl-dist.tar.gz.sha256)
           gzip -dc "$RUNNER_TEMP/git-acl-dist.tar.gz" | docker load
           mkdir -p .ci-out
           : >".ci-out/image-git-acl-dist:ci.${CI_IMAGE_STAMP}"
@@ -791,7 +872,7 @@ jobs:
     name: shard-saas
     needs: plan
     if: needs.plan.outputs.run_saas == 'true' || needs.plan.outputs.full_run == 'true'
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }
     env:
@@ -800,6 +881,7 @@ jobs:
       PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
       CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
       CI_BUILDKIT_CACHE_WRITE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+      CI_BUILDKIT_CACHE_FROM_SCOPES: git-acl-dist
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -843,7 +925,7 @@ jobs:
     name: shard-public
     needs: plan
     if: needs.plan.outputs.run_public == 'true' || needs.plan.outputs.full_run == 'true'
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }
     env:
@@ -852,6 +934,7 @@ jobs:
       PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
       CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
       CI_BUILDKIT_CACHE_WRITE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+      CI_BUILDKIT_CACHE_FROM_SCOPES: git-acl-dist
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -913,7 +996,7 @@ jobs:
     name: ci
     needs: [plan, shard-fast, shard-e2e-host, build-dist, shard-dist, shard-load, shard-saas, shard-public, ai-review]
     if: always()
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read

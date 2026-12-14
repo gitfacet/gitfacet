@@ -128,13 +128,29 @@ The `plan` job restores `.turbo/cache`, computes the exact dry-run JSON, and upl
 `shard-load`, `shard-saas`, and `shard-public` start only when their task group contains a miss and
 run only those planned misses without restoring `.turbo/cache` (every task is independent, with no
 `dependsOn`). `build-dist` assembles and builds `git-acl-dist:ci` once for the distribution and
-load shards, then uploads a one-day compressed Docker image. `shard-load` has two jobs with disjoint
-scenario sets; `shard-saas` builds and tests the full `release` SaaS image (`dist/Dockerfile.saas`)
-in parallel with `shard-public` (`public-export`). The final `ci` job restores `main`'s
+load shards, then uploads a one-day compressed Docker image. On a trusted `main` merge, the plan may
+download and checksum the matching successful same-repository PR image when the merged commit's
+assembled distributable inputs match the PR build (including PRs that modified `server/` or `dist/`).
+The image artifact carries `DIST_INPUT_SHA256`, calculated from a
+sorted hash of the assembled files excluding `DIST_MANIFEST.txt`, plus its tarball checksum. The
+comparison uses the same formula on the current merge, so squash merges do not require a local PR
+Git ref. This reuse is bounded by the same `GITFACET_CI_IMPORT_PR_CACHE` trust switch as result-cache
+import. The merge commit's parent must be available and the CI, task-graph, and dist assembly files
+must be unchanged from that parent. Both `strict` and `false` disable it, and an invalid or missing
+sidecar falls back to a normal build. The `shard-load` jobs run only Docker and network scenarios
+and do not install Rust. `shard-saas` builds
+and tests the full `release` SaaS image (`dist/Dockerfile.saas`) in parallel with `shard-public`
+(`public-export`). Host gateway and CLI binaries are protected by one per-run lock and marker, so
+the E2E and security tasks do not invoke repeated Cargo builds. The final `ci` job restores `main`'s
 `.turbo/cache` directly, merges shard summaries and cache-MISS entries, verifies cache proof for
 any unrun HITs, runs `plan-check.sh`, replays and uploads `sbom` on non-PR runs, and prunes (>14
 days) and saves the result cache when running on `refs/heads/main`. Every task and every security
 gate remains blocking.
+
+The CD release image is promoted as the two-file `release-image` artifact, containing only
+`git-acl-release.tar.gz` and its one-line `git-acl-release.tar.gz.sha256` checksum. `cd-e2e-live`
+and `cd-railway` validate that checksum before loading or pushing the image. The former
+`IMAGE_SHA256` sidecar is intentionally not produced or consumed.
 
 ## Parallel run inside a shard
 
@@ -251,10 +267,16 @@ contention, at the cost of about 7 minutes on runs that rebuild.
 
 ## Switching to another machine
 
-The job runs on `${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}`: the repository variable
-`GITFACET_CI_RUNNER` (Settings → Secrets and variables → Actions → **Variables**) holds a runner
-label; when it is unset or empty, GitHub's `ubuntu-latest` is used. Deleting the variable switches
-back. The *Machine* step prints the runner, its cores, memory and free disk in the job summary.
+The light jobs `plan`, `ai-review`, and the aggregate `ci` check stay on `ubuntu-latest`. CPU-heavy
+jobs use `${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}`.
+The repository variable `GITFACET_CI_HEAVY_RUNNER` is preferred for those jobs, with
+`GITFACET_CI_RUNNER` retained as a single-label fallback. The exact configurable jobs are
+`ci.yml`'s `build-dist`, `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`, `shard-saas`,
+and `shard-public`, plus `cd-dist.package`, `cd-e2e-live.live`, and `cd-public-pr.prepare`.
+`cd-railway.build`, `cd-saas.build`, and `cd-saas.deploy-production` stay on GitHub-hosted
+`ubuntu-latest` because they carry a deployment environment (`staging`/`production`) or the
+`packages: write` permission. Plan, aggregate, scope, publish, sync, and all other deployment
+gates stay on `ubuntu-latest`.
 
 The workflow installs Node, Rust, the cargo tools, Trivy, actionlint, zizmor and Docker Buildx
 itself, at fixed versions. The rest is expected on the machine, as on GitHub's `ubuntu-latest`;
@@ -262,11 +284,16 @@ the *Machine* step checks it (`tests/ci/tasks.sh prereqs`) and fails the job at 
 what is missing, rather than letting a check fail later or be skipped. A third-party image must
 provide:
 
-- Ubuntu 22.04 or 24.04 on x86-64, passwordless `sudo` (disk clean-up), about 14 GB free disk;
+- Ubuntu 22.04 or 24.04 on x86-64, Docker usable by the job's user, and about 14 GB free disk;
 - Docker Engine with the Compose and Buildx plugins, usable by the job's user;
+- passwordless `sudo` (enforced by `tests/ci/tasks.sh prereqs` at the start of every CI shard, and used for conditional disk cleanup);
 - `bash git curl python3` (with PyYAML, or `ruby`) `perl openssl jq tar gzip zstd pgrep bc sha256sum
   base64 nc timeout shellcheck awk sed find pipx flock` (`pipx` installs zizmor; `zstd` validates
   promoted `.tar.zst` cache archives; `flock` is the lock of the CPU-heavy step queue).
+
+`build-dist` reports free space on `/` and removes the large hosted-runner directories only below
+14 GiB. On the measured PR #145 run, unconditional cleanup took 1m42s before Docker started, so a
+runner with at least 14 GiB free skips that delay.
 
 ### Is a larger machine worth it?
 
@@ -291,12 +318,15 @@ per month.
 
 1. Sign in at <https://app.blacksmith.sh> with GitHub and install the Blacksmith GitHub app on the
    organisation, for this repository only.
-2. In the repository: Settings → Secrets and variables → Actions → **Variables** → New repository
-   variable: name `GITFACET_CI_RUNNER`, value `blacksmith-8vcpu-ubuntu-2404` (or
-   `blacksmith-4vcpu-ubuntu-2404`).
-3. Re-run a CI run: the *Machine* line of the job summary shows the runner and its cores.
+2. In the repository, open Settings → Secrets and variables → Actions → **Variables** and add
+   `GITFACET_CI_HEAVY_RUNNER` with `blacksmith-8vcpu-ubuntu-2404` or
+   `blacksmith-4vcpu-ubuntu-2404`. Keep `GITFACET_CI_RUNNER` empty unless a single label for all
+   legacy jobs is required. RunsOn uses its assigned label in the same variable.
+3. Re-run CI and the CD workflows. Confirm the listed heavy jobs use the selected label while
+   `plan`, `ci`, scope, publish, `cd-railway.build`, `cd-saas.build`, and
+   `cd-saas.deploy-production` remain on `ubuntu-latest`.
 
-To go back to GitHub's machines, delete the variable.
+To go back to GitHub's machines, delete both `GITFACET_CI_HEAVY_RUNNER` and `GITFACET_CI_RUNNER`.
 
 ## Limits
 
