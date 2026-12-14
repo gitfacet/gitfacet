@@ -85,7 +85,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/gf-saas-tenants.XXXXXX")
 lock_ref=refs/locks/saas-tenants
 locked=()
 
-redact() { sed -e "s/${CD_E2E_GITHUB_TOKEN}/***/g" -e "s/${basic}/***/g" -E -e 's/eyJ[A-Za-z0-9_.-]+/***/g'; }
+redact() { sed -e "s/${CD_E2E_GITHUB_TOKEN}/***/g" -e "s/${basic}/***/g" -E -e 's/eyJ[A-Za-z0-9_.-]+/***/g' -e 's|(Authorization: [Bb]asic )[A-Za-z0-9+/=]+|\1***|g'; }
 
 # Direct git to GitHub: token passed via config header, never in the URL.
 gh_git() {
@@ -94,13 +94,15 @@ gh_git() {
     GIT_CONFIG_VALUE_0="Authorization: basic $basic" \
     git -c user.name='GitFacet CD' -c user.email=cd@gitfacet.test -c commit.gpgsign=false "$@"
 }
-# Git via gateway, with the tenant's short-lived service-account token.
+# Git via gateway, with the tenant's short-lived service-account token (HTTP Basic password).
+gw_basic() { printf 'x:%s' "$1" | base64 | tr -d '\n'; }
 gw_git() { # <jwt> <git args...>
-  local jwt=$1
+  local b64
+  b64=$(gw_basic "$1")
   shift
   GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
     GIT_CONFIG_KEY_0="http.${gateway}/.extraheader" \
-    GIT_CONFIG_VALUE_0="Authorization: Bearer $jwt" \
+    GIT_CONFIG_VALUE_0="Authorization: Basic $b64" \
     git -c user.name='E2E Tenant' -c user.email=e2e@gitfacet.test -c commit.gpgsign=false "$@"
 }
 gh_url() { echo "https://github.com/$(declare_repo "$1").git"; }
@@ -232,7 +234,7 @@ case_other_denied() {
   o=$(other_of "$t")
   hdr=$(mktemp)
   chmod 600 "$hdr"
-  printf 'Authorization: Bearer %s\n' "$(jwt "$t")" > "$hdr"
+  printf 'Authorization: Basic %s\n' "$(gw_basic "$(jwt "$t")")" > "$hdr"
   code=$(curl -sS -o /dev/null -w '%{http_code}' -H "@$hdr" \
     "$(gw_url "$o")/info/refs?service=git-upload-pack") || code=000
   rm -f "$hdr"

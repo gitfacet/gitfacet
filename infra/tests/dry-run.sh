@@ -817,10 +817,10 @@ demo_better_auth_contract() {
 check "oss-demo: Better Auth issuer and no legacy provider" demo_better_auth_contract
 # shellcheck disable=SC2016 # variables are evaluated inside the subshell
 tofu_env_maps_auth_vars() {
-  env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 bash -c '
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 CLERK_SECRET_KEY=legacy bash -c '
     source "$1"
     [[ "$TF_VAR_better_auth_secret $TF_VAR_better_auth_api_key" == "s1 k1" ]] &&
-      [[ -z "${TF_VAR_legacy_identity_key:-}" && -z "${LEGACY_IDENTITY_API_KEY:-}" ]]
+      [[ -z "${TF_VAR_clerk_secret_key:-}" && -z "${CLERK_API_KEY:-}" ]]
   ' _ "$root/infra/scripts/tofu-env.sh"
 }
 check "tofu-env.sh: maps Better Auth values without legacy provider variables" tofu_env_maps_auth_vars
