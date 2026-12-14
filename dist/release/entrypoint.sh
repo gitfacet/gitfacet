@@ -79,6 +79,20 @@ listen="${GITACL_LISTEN:-0.0.0.0:${PORT:-8080}}"
 listen_port="${listen##*:}"
 check_port "gateway listen port" "$listen_port"
 
+# Managed josh reads the private loopback reference service. Preserve the real upstream before
+# replacing JOSH_REMOTE so the gateway can still synchronize and write to GitHub directly.
+export GITACL_UPSTREAM_URL="${GITACL_UPSTREAM_URL:-${JOSH_REMOTE:-https://github.com}}"
+reference_port="${GITACL_REFERENCE_PORT:-18001}"
+case "$reference_port" in
+  '' | *[!0-9]*) log "invalid GITACL_REFERENCE_PORT: '$reference_port' (expected port 0 to 65535)"; exit 2 ;;
+esac
+if [ "${#reference_port}" -gt 5 ] || [ "$reference_port" -gt 65535 ]; then
+  log "invalid GITACL_REFERENCE_PORT: '$reference_port' (expected port 0 to 65535)"
+  exit 2
+fi
+export GITACL_REFERENCE_PORT="$reference_port"
+export JOSH_REMOTE="http://127.0.0.1:${reference_port}"
+
 mkdir -p "$cache_dir" "$state_dir"
 chmod 0700 "$cache_dir" "$state_dir"
 export JOSH_POOL_CACHE_DIR="$cache_dir"
