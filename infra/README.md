@@ -421,6 +421,12 @@ which `gfct` reads from discovery to sign service accounts in.
 use only the Better Auth resources. The demo uses the production Better Auth issuer, and the
 stress environment creates its own ephemeral OIDC issuer for each load run.
 
+Before setting `STAGING_E2E_ENABLED=true`, define the `staging` environment secret
+`E2E_CLIENT_CREDENTIALS` as JSON
+`{"tenant-a": {"id": "gfc_...", "secret": "gfcs_...", "machine_id": "mch_..."}, "tenant-b": {...}}`
+for two service accounts registered in the staging web app on `gitfacet/e2e-tenant-a` and
+`gitfacet/e2e-tenant-b`.
+
 ### Open-source demo and stress issuers
 
 The open-source demo uses the production Better Auth issuer at

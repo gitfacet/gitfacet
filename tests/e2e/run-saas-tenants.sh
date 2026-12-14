@@ -10,9 +10,8 @@
 #      per tenant, verified directly on GitHub; zero cross-tenant markers received.
 #
 # Inputs: GATEWAY_URL, OAUTH_TOKEN_ENDPOINT, CD_E2E_GITHUB_TOKEN,
-#   E2E_CLIENT_CREDENTIALS (JSON {"tenant-a": {"id": "...", "secret": "..."}, ...}),
-#   SAAS_TENANTS_REQUIRED=1 (fail instead
-#   of SKIP if an input is missing; set by cd-saas.yml).
+#   E2E_CLIENT_CREDENTIALS (JSON {"tenant-a": {"id": "gfc_...", "secret": "gfcs_...", "machine_id": "mch_..."}, ...}),
+#   SAAS_TENANTS_REQUIRED=1 (fail instead of SKIP if an input is missing; set by cd-saas.yml).
 # Without these inputs: SKIP, exit 0. --reset-only: reset repos and release locks.
 #
 # The reset replaces everything in both repositories: never point a demo or a person's work at them.
@@ -30,9 +29,10 @@ esac
 tenants=(tenant-a tenant-b)
 declare_repo() { echo "gitfacet/e2e-$1"; }
 email_of() { case $1 in tenant-a) echo e2e-a@gitfacet.test ;; tenant-b) echo e2e-b@gitfacet.test ;; esac; }
-identity_of() { echo "e2e-$1"; }
+identity_of() { echo "agent-e2e-$1"; }
 marker_of() { case $1 in tenant-a) echo MARQUEUR_LOCATAIRE_A_31c9 ;; tenant-b) echo MARQUEUR_LOCATAIRE_B_8e04 ;; esac; }
 other_of() { case $1 in tenant-a) echo tenant-b ;; tenant-b) echo tenant-a ;; esac; }
+cred_field() { jq -er --arg t "$1" --arg f "$2" '.[$t][$f] | select(type == "string" and length > 0)' <<<"$E2E_CLIENT_CREDENTIALS"; }
 
 missing=()
 [[ -n ${CD_E2E_GITHUB_TOKEN:-} ]] || missing+=(CD_E2E_GITHUB_TOKEN)
@@ -46,6 +46,26 @@ if ((${#missing[@]} > 0)); then
   fi
   echo "SKIP run-saas-tenants: live inputs absent (${missing[*]})"
   exit 0
+fi
+
+if ((!reset_only)); then
+  for t in "${tenants[@]}"; do
+    _cid=$(cred_field "$t" id 2>/dev/null || true)
+    _csec=$(cred_field "$t" secret 2>/dev/null || true)
+    _cmid=$(cred_field "$t" machine_id 2>/dev/null || true)
+    if [[ -z $_cid || -z $_csec || -z $_cmid ]]; then
+      echo "run-saas-tenants: E2E_CLIENT_CREDENTIALS missing id/secret/machine_id for $t" >&2
+      exit 2
+    fi
+    if [[ ! $_cmid =~ ^mch_[A-Za-z0-9_-]+$ ]]; then
+      echo "run-saas-tenants: invalid machine_id for $t (expected mch_...)" >&2
+      exit 2
+    fi
+    if [[ -n ${GITHUB_ACTIONS:-} ]]; then
+      echo "::add-mask::$_csec"
+    fi
+  done
+  unset _cid _csec _cmid
 fi
 
 seed=$root/tests/e2e/live/seed.sh
@@ -105,16 +125,35 @@ release_lock() {
 }
 
 build_seed() { # <tenant>: initial tree + marker commit, with fixed timestamps
-  local t=$1
+  local t=$1 mid
   local dir=$work/seed-$t
   rm -rf "$dir"
   bash "$seed" "$dir" >/dev/null
   mkdir -p "$dir/tenant"
   printf '# Tenant %s\n\n%s\n' "$t" "$(marker_of "$t")" >"$dir/direction/locataire.md"
-  # Grants name an identity of .org/users.yaml, never an email: add the test account there. One
-  # invalid rules file makes the gateway refuse the whole repository (503).
-  printf '  %s:\n    email: %s\n' "$(identity_of "$t")" "$(email_of "$t")" >>"$dir/.org/users.yaml"
-  printf 'version: 2\ngrants:\n  %s: write\n' "$(identity_of "$t")" >"$dir/tenant/.permissions"
+  if ((!reset_only)); then
+    # Service-account client credentials require a type: service identity with sub: mch_... in
+    # .org/identities.yaml (v3), and explicit root read because service accounts are excluded from @all.
+    mid=$(cred_field "$t" machine_id)
+    rm -f "$dir/.org/users.yaml"
+    cat >"$dir/.org/identities.yaml" <<EOF
+version: 3
+identities:
+  alice:
+    email: alice@externe.example
+  bob:
+    email: bob@externe.example
+  etienne:
+    admin: true
+    email: etienne@externe.example
+  $(identity_of "$t"):
+    type: service
+    owner: etienne
+    sub: $mid
+EOF
+    printf '  %s: read\n' "$(identity_of "$t")" >>"$dir/.permissions"
+    printf 'version: 2\ngrants:\n  %s: write\n' "$(identity_of "$t")" >"$dir/tenant/.permissions"
+  fi
   printf 'Workspace for tenant %s.\n' "$t" >"$dir/tenant/README.md"
   git -C "$dir" add -A
   GIT_AUTHOR_DATE=2026-01-01T09:00:00Z GIT_COMMITTER_DATE=2026-01-01T09:00:00Z \
@@ -158,15 +197,23 @@ run_case() { # <label> <fn> [args]
 }
 
 declare_jwt() { # <tenant> -> file containing the token (never printed)
-  local t=$1 client_id client_secret response
-  client_id=$(jq -r --arg t "$t" '.[$t].id // empty' <<<"$E2E_CLIENT_CREDENTIALS")
-  client_secret=$(jq -r --arg t "$t" '.[$t].secret // empty' <<<"$E2E_CLIENT_CREDENTIALS")
-  [[ -n $client_id && -n $client_secret ]] || { echo "run-saas-tenants: no client credentials for $t" >&2; return 1; }
-  response=$(curl -fsS --retry 2 --data-urlencode grant_type=client_credentials \
-    --data-urlencode client_id="$client_id" --data-urlencode client_secret="$client_secret" \
-    "$OAUTH_TOKEN_ENDPOINT") || { echo "run-saas-tenants: token request failed for $t" >&2; return 1; }
-  jq -er '.access_token // empty' <<<"$response" >"$work/jwt-$t"
-  chmod 600 "$work/jwt-$t"
+  local t=$1 client_id client_secret form response token
+  client_id=$(cred_field "$t" id) || { echo "run-saas-tenants: no client_id for $t" >&2; return 1; }
+  client_secret=$(cred_field "$t" secret) || { echo "run-saas-tenants: no client_secret for $t" >&2; return 1; }
+  form=$(jq -nr --arg id "$client_id" --arg secret "$client_secret" \
+    '"grant_type=client_credentials&client_id=\($id|@uri)&client_secret=\($secret|@uri)"') || return 1
+  response=$(curl -fsS --retry 2 -X POST \
+    -H 'Content-Type: application/x-www-form-urlencoded' \
+    --data-binary @- "$OAUTH_TOKEN_ENDPOINT" <<<"$form") || {
+    echo "run-saas-tenants: token request failed for $t" >&2
+    return 1
+  }
+  token=$(jq -er '.access_token | select(type == "string" and length > 0)' <<<"$response") || {
+    echo "run-saas-tenants: empty access_token in response for $t" >&2
+    return 1
+  }
+  [[ -n $token ]] || { echo "run-saas-tenants: empty access_token for $t" >&2; return 1; }
+  (umask 077 && printf '%s' "$token" >"$work/jwt-$t") || return 1
 }
 jwt() { cat "$work/jwt-$1"; }
 
