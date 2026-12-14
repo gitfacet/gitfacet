@@ -115,6 +115,9 @@ impl JoshPolicy {
 
     fn reference_for(&self, s: &RepoSession) -> Result<Option<Arc<ReferenceRepository>>> {
         if let Some(reference) = &self.reference {
+            if let Some(service) = &self.reference_git {
+                service.register(reference.clone());
+            }
             return Ok(Some(reference.clone()));
         }
         let Some(root) = &self.reference_root else {
@@ -123,6 +126,9 @@ impl JoshPolicy {
         let key = s.cache_key();
         let mut repositories = self.reference_repositories.lock().unwrap();
         if let Some(reference) = repositories.get(&key) {
+            if let Some(service) = &self.reference_git {
+                service.register(reference.clone());
+            }
             return Ok(Some(reference));
         }
         let reference = Arc::new(ReferenceRepository::with_http(
@@ -754,5 +760,53 @@ mod tests {
             .unwrap_err();
         assert!(is_upstream_denied(&e));
         assert!(!is_upstream_denied(&anyhow::anyhow!("other")));
+    }
+
+    #[tokio::test]
+    async fn reregisters_evicted_reference_git_credential() {
+        let root =
+            std::env::temp_dir().join(format!("git-acl-policy-reregister-{}", std::process::id()));
+        let service = ReferenceGitService::bind(0).await.unwrap();
+        let http = reqwest::Client::new();
+        let policy = JoshPolicy::with_reference_root_and_service(
+            root.join("state"),
+            http.clone(),
+            root.join("ref"),
+            ReferenceConfig::default(),
+            Some(service.clone()),
+        );
+        let session = RepoSession {
+            tenant: gitacl_core::TenantContext {
+                id: "target".into(),
+                repo: "acme/brain".into(),
+                branch: "main".into(),
+            },
+            upstream: Default::default(),
+            josh: gitacl_core::JoshLease::new("http://j".into(), Default::default()),
+        };
+
+        assert!(policy.reference_for(&session).unwrap().is_some());
+        let first_auth = service.authorization_for(&session.tenant).unwrap();
+
+        for i in 0..1025 {
+            let other = ReferenceRepository::with_http(
+                root.join("ref"),
+                gitacl_core::TenantContext {
+                    id: format!("other-{i}"),
+                    repo: "acme/brain".into(),
+                    branch: "main".into(),
+                },
+                ReferenceConfig::default(),
+                http.clone(),
+            )
+            .unwrap();
+            service.register(Arc::new(other));
+        }
+        assert_eq!(service.authorization_for(&session.tenant), None);
+
+        assert!(policy.reference_for(&session).unwrap().is_some());
+        let second_auth = service.authorization_for(&session.tenant).unwrap();
+        assert_ne!(second_auth, first_auth);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
