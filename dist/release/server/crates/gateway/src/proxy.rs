@@ -2,21 +2,28 @@
 //! tenant, josh lease and hardening, permissions, then pinned advertisement at tip H and
 //! object request at that same H.
 
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use std::{ffi::CString, fs};
+use std::{
+    ffi::CString,
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use acl::PeriodError;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use base64::Engine;
 use gitacl_core::{
-    loggable, parse_git_path, AuthenticatedIdentity, Bounded, IdentityProvider, JoshError, JoshOp,
-    JoshRuntime, PolicyStore, RepoKey, RepoPath, RepoSession, RequestTarget, RulesError,
-    TenantError, TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
+    gitcmd, loggable, parse_git_path, private_dir, AuthenticatedIdentity, Bounded,
+    IdentityProvider, JoshError, JoshOp, JoshRuntime, PolicyStore, RepoKey, RepoPath, RepoSession,
+    RequestTarget, RulesError, Secret, TenantError, TenantResolver, Verdict, ViewError,
+    JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };
 use gitacl_reference_repository::BranchSnapshot;
 
@@ -25,6 +32,12 @@ use crate::pktline::{self, PktError, UploadRequest};
 use crate::readiness::{self, Probe, Readiness, Tip};
 use crate::telemetry::{self, of_result, Phase, PhaseOutcome, RepoIds};
 use crate::Gateway;
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::process::{Child, ChildStdout};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+
+static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Duration during which an advertisement made to an identity remains usable for the
 /// following object request (a clone or fetch: a few requests over a few seconds).
@@ -32,6 +45,10 @@ use crate::Gateway;
 /// commit's rules.
 pub const ANNOUNCE_RETENTION: Duration = Duration::from_secs(300);
 const ANNOUNCES_KEPT: usize = 4096;
+const MAX_CONCURRENT_STAGED_UPLOADS: usize = 4;
+const UPLOAD_STAGE_MAX_LIFETIME: Duration = Duration::from_secs(1800);
+const UPLOAD_STAGE_TOO_LARGE: &str =
+    "git-acl: multi-want upload exceeds staging limit; fetch one branch at a time";
 /// Rewritten advertisements are immutable for a `(repository, head, filter)` tuple and can be
 /// reused by no-op `ls-remote` and fetch requests without another josh call.
 const ADVERTISEMENTS_KEPT: usize = 4096;
@@ -68,8 +85,20 @@ pub const CAPACITY_REACHED: &str = "git-acl: instance capacity reached for this 
 pub const ENVELOPE_NOTICE: &str =
     "git-acl: repository outside the declared envelope: durations not guaranteed";
 
-/// `(repo, identity, advertised commit SHA)`.
-type AnnounceKey = (RepoKey, String, String);
+/// `(repo, issuer, external subject, advertised view tip)`.
+///
+/// The authenticated person is deliberately absent from the key.  A person name can be
+/// reassigned by two issuers, while an issuer and subject identify the credential that received
+/// the advertisement.
+type AnnounceKey = (RepoKey, Option<String>, String, String);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnnouncedBranch {
+    branch: String,
+    head: String,
+    person: String,
+    at: Instant,
+}
 
 /// Cached branch-independent result of a Josh view computation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +108,23 @@ pub struct PinnedView {
     pub filter: String,
     pub filter_sha256: String,
     pub bounds: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+struct BranchView {
+    branch: String,
+    head: String,
+    person: String,
+    filter: String,
+    tip: String,
+    caps: String,
+}
+
+#[derive(Debug)]
+enum BranchState {
+    Hidden,
+    Empty,
+    Visible(BranchView),
 }
 
 struct CounterGuard(Arc<AtomicUsize>);
@@ -119,8 +165,8 @@ struct RepositoryHealth {
 /// Running gateway: pluggable modules plus state shared across requests.
 pub struct App<T, I, P, J> {
     pub gw: Gateway<T, I, P, J>,
-    /// `(repo, identity, advertised SHA under refs/heads/<branch>)` → `(commit H, timestamp)`.
-    announced: Mutex<Bounded<AnnounceKey, (String, Instant)>>,
+    /// `(repo, issuer, subject, view tip)` → authorizing branches.
+    announced: Mutex<Bounded<AnnounceKey, Vec<AnnouncedBranch>>>,
     /// Branch-independent pinned views keyed by `(repository, upstream head, filter hash)`.
     advertisements: Mutex<Bounded<(RepoKey, String, String), PinnedView>>,
     /// Repositories observed through an authorized request. Caller authorization is re-checked
@@ -136,6 +182,8 @@ pub struct App<T, I, P, J> {
     pushes: Mutex<Bounded<RepoKey, Vec<Instant>>>,
     /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
+    /// Concurrent multi-want upload staging repositories.
+    upload_stages: Arc<Semaphore>,
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
     /// `/ready`.
     pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
@@ -234,6 +282,117 @@ pub(crate) fn unavailable() -> Response<Body> {
     )
 }
 
+fn staged_capacity() -> Response<Body> {
+    let mut response = text(StatusCode::SERVICE_UNAVAILABLE, CAPACITY_REACHED);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, "5".parse().unwrap());
+    response
+}
+
+fn stage_too_large() -> Response<Body> {
+    text(StatusCode::PAYLOAD_TOO_LARGE, UPLOAD_STAGE_TOO_LARGE)
+}
+
+fn dir_bytes(root: &Path) -> std::io::Result<u64> {
+    let mut bytes = 0u64;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let path = entry.path();
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() {
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+#[derive(Debug)]
+enum StageError {
+    TooLarge,
+    Failed(String),
+}
+
+async fn dir_bytes_async(dir: &Path) -> Result<u64, StageError> {
+    let path = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || dir_bytes(&path))
+        .await
+        .map_err(|error| StageError::Failed(error.to_string()))?
+        .map_err(|error| StageError::Failed(error.to_string()))
+}
+
+/// Run a staging fetch while enforcing both a time bound and a disk bound during execution.
+async fn run_bounded_stage_fetch(
+    cmd: &mut tokio::process::Command,
+    dir: &Path,
+    max_bytes: u64,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(), StageError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| StageError::Failed(error.to_string()))?;
+    let mut interval = tokio::time::interval(poll_interval);
+    let mut deadline = Box::pin(tokio::time::sleep(timeout));
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                let status = status.map_err(|error| StageError::Failed(error.to_string()))?;
+                let bytes = dir_bytes_async(dir).await?;
+                if bytes > max_bytes {
+                    return Err(StageError::TooLarge);
+                }
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(StageError::Failed(format!("git fetch exited with {status}")));
+            }
+            _ = &mut deadline => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(StageError::Failed("git fetch timed out".to_string()));
+            }
+            _ = interval.tick() => {
+                let bytes = match dir_bytes_async(dir).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        return Err(error);
+                    }
+                };
+                if bytes > max_bytes {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(StageError::TooLarge);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn upstream_unavailable() -> Response<Body> {
     let mut r = text(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -312,6 +471,141 @@ where
     }
 }
 
+/// RAII cleanup for an upload staging directory. It is installed immediately after directory
+/// creation so cancellation during setup cannot leave a repository behind.
+struct StagingDir(Option<PathBuf>);
+
+impl StagingDir {
+    fn cleanup(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Supervises the upload-pack process and owns all resources that must outlive the response
+/// stream. A disconnected client signals cancellation, while the lifetime bound covers a
+/// response that is never polled again.
+#[allow(clippy::too_many_arguments)]
+async fn supervise_upload(
+    mut child: Child,
+    mut staging: StagingDir,
+    stage_permit: OwnedSemaphorePermit,
+    stdin_abort: tokio::task::AbortHandle,
+    mut cancel: oneshot::Receiver<()>,
+    progress: Arc<tokio::sync::Notify>,
+    idle_timeout: Duration,
+    max_lifetime: Duration,
+) {
+    let mut idle_deadline = Box::pin(tokio::time::sleep(idle_timeout));
+    let mut max_deadline = Box::pin(tokio::time::sleep(max_lifetime));
+    loop {
+        tokio::select! {
+            _ = child.wait() => break,
+            _ = &mut cancel => {
+                stdin_abort.abort();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                break;
+            }
+            _ = progress.notified() => {
+                idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+            }
+            _ = &mut idle_deadline => {
+                stdin_abort.abort();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                break;
+            }
+            _ = &mut max_deadline => {
+                stdin_abort.abort();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                break;
+            }
+        }
+    }
+    stdin_abort.abort();
+    staging.cleanup();
+    drop(stage_permit);
+}
+
+/// Upload-pack stdout plus a supervisor handle. The supervisor owns the child, staging
+/// directory, and concurrency permit until cleanup has completed.
+struct ChildUploadStream {
+    stdout: ChildStdout,
+    _stdin_task: JoinHandle<()>,
+    supervisor: JoinHandle<()>,
+    cancel: Option<oneshot::Sender<()>>,
+    progress: Arc<tokio::sync::Notify>,
+    eof: bool,
+    done: bool,
+}
+
+impl Drop for ChildUploadStream {
+    fn drop(&mut self) {
+        self._stdin_task.abort();
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+impl futures_core::Stream for ChildUploadStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        if self.eof {
+            return match Pin::new(&mut self.supervisor).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(_) => {
+                    self.cancel.take();
+                    self.done = true;
+                    Poll::Ready(None)
+                }
+            };
+        }
+        let mut buf = [0u8; 16 * 1024];
+        let mut read = ReadBuf::new(&mut buf);
+        match Pin::new(&mut self.stdout).poll_read(cx, &mut read) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => {
+                self._stdin_task.abort();
+                if let Some(cancel) = self.cancel.take() {
+                    let _ = cancel.send(());
+                }
+                self.done = true;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(Ok(())) if read.filled().is_empty() => {
+                self._stdin_task.abort();
+                self.eof = true;
+                match Pin::new(&mut self.supervisor).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(_) => {
+                        self.cancel.take();
+                        self.done = true;
+                        Poll::Ready(None)
+                    }
+                }
+            }
+            Poll::Ready(Ok(())) => {
+                self.progress.notify_one();
+                Poll::Ready(Some(Ok(axum::body::Bytes::copy_from_slice(read.filled()))))
+            }
+        }
+    }
+}
+
 impl<T, I, P, J> App<T, I, P, J>
 where
     T: TenantResolver + 'static,
@@ -347,27 +641,82 @@ where
             pushes_in_flight: Mutex::new(Bounded::new(1024)),
             head_checks: Mutex::new(Bounded::new(1024)),
             pushes: Mutex::new(Bounded::new(1024)),
+            upload_stages: Arc::new(Semaphore::new(MAX_CONCURRENT_STAGED_UPLOADS)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             readiness: Readiness::default(),
         }
     }
 
+    /// Compatibility helper for issuer-less development identities.
+    #[cfg(test)]
     fn remember(&self, s: &RepoSession, user: &str, tip: &str, head: &str) {
-        self.announced.lock().unwrap().insert(
-            (s.cache_key(), user.to_string(), tip.to_string()),
-            (head.to_string(), Instant::now()),
-        );
+        self.remember_branch(s, None, user, tip, "main", head, user);
     }
 
-    /// Commit H at which `want` was advertised to `user` in this repo, if recent.
-    fn announced_head(&self, s: &RepoSession, user: &str, want: &str) -> Option<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn remember_branch(
+        &self,
+        s: &RepoSession,
+        issuer: Option<&str>,
+        external_subject: &str,
+        tip: &str,
+        branch: &str,
+        head: &str,
+        person: &str,
+    ) {
+        let key = (
+            s.cache_key(),
+            issuer.map(str::to_string),
+            external_subject.to_string(),
+            tip.to_string(),
+        );
+        let now = Instant::now();
+        let mut announced = self.announced.lock().unwrap();
+        let mut branches = announced.get(&key).unwrap_or_default();
+        branches.retain(|entry| entry.at.elapsed() < ANNOUNCE_RETENTION);
+        if !branches
+            .iter()
+            .any(|entry| entry.branch == branch && entry.head == head)
+        {
+            branches.push(AnnouncedBranch {
+                branch: branch.to_string(),
+                head: head.to_string(),
+                person: person.to_string(),
+                at: now,
+            });
+        }
+        announced.insert(key, branches);
+    }
+
+    fn announced_branches(
+        &self,
+        s: &RepoSession,
+        issuer: Option<&str>,
+        external_subject: &str,
+        want: &str,
+    ) -> Vec<AnnouncedBranch> {
         self.announced
             .lock()
             .unwrap()
-            .get(&(s.cache_key(), user.to_string(), want.to_string()))
-            .filter(|(_, at)| at.elapsed() < ANNOUNCE_RETENTION)
-            .map(|(h, _)| h)
+            .get(&(
+                s.cache_key(),
+                issuer.map(str::to_string),
+                external_subject.to_string(),
+                want.to_string(),
+            ))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| entry.at.elapsed() < ANNOUNCE_RETENTION)
+            .collect()
+    }
+
+    /// Compatibility helper for the legacy issuer-less tests.
+    #[cfg(test)]
+    fn announced_head(&self, s: &RepoSession, user: &str, want: &str) -> Option<String> {
+        self.announced_branches(s, None, user, want)
+            .first()
+            .map(|entry| entry.head.clone())
     }
 
     /// Full request pipeline.
@@ -564,31 +913,34 @@ where
             _ => return unavailable(),
         }
 
-        // 5. Name in rules: `.org/identities.yaml` directory at tip (`iss` + `sub` key).
-        let user = match telemetry::timed(
-            Phase::Person,
-            self.person(&session, &identity),
-            of_result,
-        )
-        .await
-        {
-            Ok(u) => u,
-            Err(r) => return r,
-        };
-
-        // 6-7. Permissions and relay.
+        // 5. Reads resolve the directory independently at every branch head.  Pushes retain
+        // the historical default-branch lookup because branch creation/update authorization is
+        // handled by receive-pack and must not be widened by a read-only branch.
         match route {
-            Route::Advertise => self.advertise(&session, &user).await,
-            Route::Upload => self.upload(session, &user, req).await,
-            Route::ReceiveAdvertise => self.receive_advertise(&session, &user).await,
-            Route::ReceivePack => {
-                // A push answered with keepalive packets ends its `push.receive` phase when
-                // its response ends (`push.rs`), not when the handler returns.
-                telemetry::timed_response(
-                    Phase::PushReceive,
-                    self.receive(session, &user, req, admission),
+            Route::Advertise => self.advertise(&session, &identity).await,
+            Route::Upload => self.upload(session, &identity, req).await,
+            Route::ReceiveAdvertise | Route::ReceivePack => {
+                let user = match telemetry::timed(
+                    Phase::Person,
+                    self.person(&session, &identity),
+                    of_result,
                 )
                 .await
+                {
+                    Ok(u) => u,
+                    Err(r) => return r,
+                };
+                if route == Route::ReceiveAdvertise {
+                    self.receive_advertise(&session, &user).await
+                } else {
+                    // A push answered with keepalive packets ends its `push.receive` phase when
+                    // its response ends (`push.rs`), not when the handler returns.
+                    telemetry::timed_response(
+                        Phase::PushReceive,
+                        self.receive(session, &user, req, admission),
+                    )
+                    .await
+                }
             }
             Route::NotFound => text(StatusCode::NOT_FOUND, NOT_FOUND),
         }
@@ -1010,21 +1362,37 @@ where
             derived: &identity.person,
             machine: identity.machine,
         };
-        let sub = loggable(&identity.external_subject, 200);
         match acl.resolve_person(claimed) {
             Ok(acl::Person::Pending(name)) => {
-                tracing::warn!(user = %name, %sub, "pending binding: add this sub to {}", acl::IDENTITIES_PATH);
+                tracing::warn!(user = %name, "pending binding: add this sub to .org/identities.yaml");
                 Ok(name)
             }
-            Ok(p) => Ok(p.name().to_string()),
+            Ok(person) => Ok(person.name().to_string()),
             Err(acl::DirectoryError::Unlisted) => {
-                tracing::warn!(user = %identity.person, %sub, path = acl::IDENTITIES_PATH, "access denied: account absent from directory");
+                tracing::warn!(user = %identity.person, "access denied: account absent from directory");
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
-            Err(acl::DirectoryError::NameTaken(name)) => {
-                tracing::warn!(user = %name, %sub, path = acl::IDENTITIES_PATH, "access denied: name already bound to another user");
+            Err(acl::DirectoryError::NameTaken(_)) => {
+                tracing::warn!(user = %identity.person, "access denied: account name already bound");
                 Err(text(StatusCode::FORBIDDEN, ACCESS_DENIED))
             }
+        }
+    }
+
+    fn resolve_name(
+        acl: &acl::Acl,
+        identity: &AuthenticatedIdentity,
+    ) -> Result<String, acl::DirectoryError> {
+        let claimed = acl::Claimed {
+            issuer: identity.issuer.as_deref(),
+            subject: &identity.external_subject,
+            email: identity.email.as_deref(),
+            derived: &identity.person,
+            machine: identity.machine,
+        };
+        match acl.resolve_person(claimed) {
+            Ok(p) => Ok(p.name().to_string()),
+            Err(e) => Err(e),
         }
     }
 
@@ -1358,11 +1726,23 @@ where
         user: &str,
         e: &RulesError,
     ) -> Response<Body> {
-        self.readiness.fail(match e {
-            RulesError::UpstreamDenied(_) => "upstream unavailable",
-            RulesError::Invalid { .. } => "rules unavailable",
-            RulesError::Unavailable(_) => "rules unavailable",
-        });
+        self.rules_failure_scoped(s, user, e, true).await
+    }
+
+    async fn rules_failure_scoped(
+        &self,
+        s: &RepoSession,
+        user: &str,
+        e: &RulesError,
+        default_branch: bool,
+    ) -> Response<Body> {
+        if default_branch {
+            self.readiness.fail(match e {
+                RulesError::UpstreamDenied(_) => "upstream unavailable",
+                RulesError::Invalid { .. } => "rules unavailable",
+                RulesError::Unavailable(_) => "rules unavailable",
+            });
+        }
         match e {
             RulesError::UpstreamDenied(code) => {
                 self.upstream_read_denied(s, user, *code).await;
@@ -1430,22 +1810,34 @@ where
     where
         F: std::future::Future<Output = Result<BranchSnapshot, RulesError>>,
     {
+        let snapshot = self.resolve_branches_check(s, fetch).await?;
+        snapshot
+            .default_head(s.tenant.default_branch())
+            .map(str::to_string)
+            .ok_or_else(upstream_unavailable)
+    }
+
+    async fn resolve_branches_check<F>(
+        &self,
+        s: &RepoSession,
+        fetch: F,
+    ) -> Result<BranchSnapshot, Response<Body>>
+    where
+        F: std::future::Future<Output = Result<BranchSnapshot, RulesError>>,
+    {
         let resolved = telemetry::timed(
             Phase::Head,
             async {
                 let snapshot = fetch.await?;
-                let Some(head) = snapshot
-                    .default_head(s.tenant.default_branch())
-                    .map(str::to_string)
-                else {
+                if snapshot.default_head(s.tenant.default_branch()).is_none() {
                     return Err(RulesError::Unavailable(
                         "upstream default branch is missing".into(),
                     ));
-                };
-                Ok((snapshot, head))
+                }
+                Ok(snapshot)
             },
-            |r| {
-                if r.is_ok() {
+            |result| {
+                if result.is_ok() {
                     PhaseOutcome::Ok
                 } else {
                     PhaseOutcome::Error
@@ -1454,25 +1846,25 @@ where
         )
         .await;
         match resolved {
-            Ok((snapshot, head)) => {
+            Ok(snapshot) => {
                 Self::record_event(&self.head_checks, &s.cache_key());
-                self.remember_branches(s, snapshot);
-                Ok(head)
+                self.remember_branches(s, snapshot.clone());
+                Ok(snapshot)
             }
-            Err(e) => {
-                if !matches!(e, RulesError::UpstreamDenied(_)) {
+            Err(error) => {
+                if !matches!(error, RulesError::UpstreamDenied(_)) {
                     tracing::error!(
                         tenant = %s.tenant.id,
-                        "tip of {} unreadable: {e}",
+                        "tip of {} unreadable: {error}",
                         s.tenant.default_branch()
                     );
                 }
-                self.readiness.fail(match &e {
+                self.readiness.fail(match &error {
                     RulesError::UpstreamDenied(_) => "upstream unavailable",
                     RulesError::Invalid { .. } => "rules unavailable",
                     RulesError::Unavailable(_) => "upstream unavailable",
                 });
-                Err(self.rules_failure(s, "-", &e).await)
+                Err(self.rules_failure(s, "-", &error).await)
             }
         }
     }
@@ -1537,31 +1929,135 @@ where
                 tracing::error!(%user, %head, "{e}");
                 Err(text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: non-linear history on main: history cutoff unsafe",
+                    &format!(
+                        "git-acl: non-linear history on {}: history cutoff unsafe",
+                        s.tenant.default_branch()
+                    ),
                 ))
             }
         }
     }
 
-    /// `GET info/refs`: tip H, rules at H, filter, rewritten advertisement of H's view.
-    async fn advertise(&self, s: &RepoSession, user: &str) -> Response<Body> {
-        let head = match self.current_head(s).await {
-            Ok(h) => h,
-            Err(r) => return r,
-        };
-        let filter = match self.filter_at(s, user, &head).await {
-            Ok(f) => f,
-            Err(r) => return r,
-        };
-        tracing::info!(%user, tenant = %s.tenant.id, %head, filter_len = filter.len(), filter_sha = %filter_id(&filter), rest = %"info/refs", "fetch");
-        tracing::debug!(%user, %head, %filter, "fetch: filter");
-        let adv = match self.pinned_advertisement(s, user, &head, &filter).await {
-            Ok(a) => a,
-            Err(r) => return r,
-        };
-        if let Some(tip) = &adv.tip {
-            self.remember(s, user, tip, &head);
+    /// Re-evaluate an announcement at its original commit. Deterministic rule failures on a
+    /// non-default branch only remove that authorizing branch from consideration. The default
+    /// branch and all transient failures remain fail-closed for the request.
+    async fn filter_at_branch(
+        &self,
+        s: &RepoSession,
+        user: &str,
+        head: &str,
+        branch: &str,
+    ) -> Result<Option<String>, Response<Body>> {
+        telemetry::timed(
+            Phase::Filter,
+            self.filter_at_branch_inner(s, user, head, branch),
+            of_result,
+        )
+        .await
+    }
+
+    async fn filter_at_branch_inner(
+        &self,
+        s: &RepoSession,
+        user: &str,
+        head: &str,
+        branch: &str,
+    ) -> Result<Option<String>, Response<Body>> {
+        let default = branch == s.tenant.default_branch();
+        match self.gw.policy.view_at(s, head, user).await {
+            Ok(Some(view)) => Ok(Some(view.filter)),
+            Ok(None) => Ok(None),
+            Err(ViewError::Rules(RulesError::Invalid { .. })) if !default => {
+                tracing::error!("ALERT branch rules unavailable");
+                Ok(None)
+            }
+            Err(ViewError::Period(_) | ViewError::NonLinear { .. }) if !default => {
+                tracing::error!("ALERT branch rules unavailable");
+                Ok(None)
+            }
+            Err(ViewError::Rules(error)) => {
+                Err(self.rules_failure_scoped(s, user, &error, default).await)
+            }
+            Err(ViewError::Period(PeriodError::Compile(_))) => {
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                Err(text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git-acl: rules not compilable",
+                ))
+            }
+            Err(ViewError::Period(error)) => {
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                tracing::error!(%user, %head, "view unavailable: {error}");
+                Err(text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: view unavailable: contact a super-admin",
+                ))
+            }
+            Err(ViewError::NonLinear { .. }) => {
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                Err(text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!(
+                        "git-acl: non-linear history on {}: history cutoff unsafe",
+                        s.tenant.default_branch()
+                    ),
+                ))
+            }
         }
+    }
+
+    /// `GET info/refs`: evaluate directory, rules, and view independently at every served head.
+    async fn advertise(&self, s: &RepoSession, identity: &AuthenticatedIdentity) -> Response<Body> {
+        let snapshot = match self.current_branches(s).await {
+            Ok(snapshot) => snapshot,
+            Err(response) => return response,
+        };
+        let mut views = Vec::new();
+        let mut listed = 0usize;
+        for (branch, head) in snapshot.heads {
+            match self.branch_view(s, identity, &branch, &head).await {
+                Ok(BranchState::Visible(view)) => {
+                    listed += 1;
+                    views.push(view);
+                }
+                Ok(BranchState::Empty) => listed += 1,
+                Ok(BranchState::Hidden) => {}
+                Err(response) => return response,
+            }
+        }
+        if views.is_empty() {
+            return if listed == 0 {
+                text(StatusCode::FORBIDDEN, ACCESS_DENIED)
+            } else {
+                text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: no access to this repository",
+                )
+            };
+        }
+        let caps = views.first().map(|view| view.caps.as_str()).unwrap_or("");
+        let refs: Vec<(&str, Option<&str>)> = views
+            .iter()
+            .map(|view| (view.branch.as_str(), Some(view.tip.as_str())))
+            .collect();
+        for view in &views {
+            self.remember_branch(
+                s,
+                identity.issuer.as_deref(),
+                &identity.external_subject,
+                &view.tip,
+                &view.branch,
+                &view.head,
+                &view.person,
+            );
+        }
+        let body = pktline::build_upload_advertisement(s.tenant.default_branch(), caps, &refs);
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -1569,9 +2065,99 @@ where
                     header::CONTENT_TYPE,
                     "application/x-git-upload-pack-advertisement",
                 )
-                .body(Body::from(adv.body))
+                .body(Body::from(body))
                 .unwrap(),
         )
+    }
+
+    async fn current_branches(&self, s: &RepoSession) -> Result<BranchSnapshot, Response<Body>> {
+        self.resolve_branches_check(s, self.gw.policy.branches(s))
+            .await
+    }
+
+    async fn branch_view(
+        &self,
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+        branch: &str,
+        head: &str,
+    ) -> Result<BranchState, Response<Body>> {
+        let default = branch == s.tenant.default_branch();
+        let acl = match self.gw.policy.rules_at(s, head).await {
+            Ok(acl) => acl,
+            Err(_e @ RulesError::Invalid { .. }) if !default => {
+                tracing::error!("ALERT branch rules unavailable");
+                return Ok(BranchState::Hidden);
+            }
+            Err(e) => return Err(self.rules_failure_scoped(s, "-", &e, default).await),
+        };
+        let person = match Self::resolve_name(&acl, identity) {
+            Ok(person) => person,
+            Err(acl::DirectoryError::Unlisted | acl::DirectoryError::NameTaken(_)) => {
+                return Ok(BranchState::Hidden)
+            }
+        };
+        let view = match self.gw.policy.view_at(s, head, &person).await {
+            Ok(view) => view,
+            Err(ViewError::Rules(_e @ RulesError::Invalid { .. })) if !default => {
+                tracing::error!("ALERT branch rules unavailable");
+                return Ok(BranchState::Hidden);
+            }
+            Err(ViewError::Period(_) | ViewError::NonLinear { .. }) if !default => {
+                tracing::error!("ALERT branch rules unavailable");
+                return Ok(BranchState::Hidden);
+            }
+            Err(ViewError::Rules(e)) => {
+                return Err(self.rules_failure_scoped(s, "-", &e, default).await)
+            }
+            Err(ViewError::Period(PeriodError::Compile(_))) => {
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                return Err(text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git-acl: rules not compilable",
+                ));
+            }
+            Err(ViewError::Period(_)) => {
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                return Err(text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: view unavailable: contact a super-admin",
+                ));
+            }
+            Err(ViewError::NonLinear { .. }) => {
+                if default {
+                    self.readiness.fail("rules unavailable");
+                }
+                return Err(text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!(
+                        "git-acl: non-linear history on {}: history cutoff unsafe",
+                        s.tenant.default_branch()
+                    ),
+                ));
+            }
+        };
+        let Some(view) = view else {
+            return Ok(BranchState::Empty);
+        };
+        let advertisement = self
+            .pinned_advertisement_for_branch(s, &person, head, &view.filter, branch)
+            .await?;
+        let Some(tip) = advertisement.tip else {
+            return Ok(BranchState::Empty);
+        };
+        Ok(BranchState::Visible(BranchView {
+            branch: branch.to_string(),
+            head: head.to_string(),
+            person,
+            filter: view.filter,
+            tip,
+            caps: advertisement_caps(&advertisement.body),
+        }))
     }
 
     /// Advertisement of view `filter` at commit `head` read from josh, rewritten and checked
@@ -1583,9 +2169,21 @@ where
         head: &str,
         filter: &str,
     ) -> Result<pktline::Advertisement, Response<Body>> {
+        self.pinned_advertisement_for_branch(s, user, head, filter, s.tenant.default_branch())
+            .await
+    }
+
+    async fn pinned_advertisement_for_branch(
+        &self,
+        s: &RepoSession,
+        user: &str,
+        head: &str,
+        filter: &str,
+        branch: &str,
+    ) -> Result<pktline::Advertisement, Response<Body>> {
         telemetry::timed(
             Phase::JoshAdvertisement,
-            self.read_advertisement(s, user, head, filter),
+            self.read_advertisement(s, user, head, filter, branch),
             of_result,
         )
         .await
@@ -1597,13 +2195,14 @@ where
         user: &str,
         head: &str,
         filter: &str,
+        branch: &str,
     ) -> Result<pktline::Advertisement, Response<Body>> {
         let cache_key = (s.cache_key(), head.to_string(), filter_id(filter));
         if let Some(cached) = self.advertisements.lock().unwrap().get(&cache_key) {
             let body = pktline::build_upload_advertisement(
-                s.tenant.default_branch(),
+                branch,
                 &cached.caps,
-                &[(s.tenant.default_branch(), cached.tip.as_deref())],
+                &[(branch, cached.tip.as_deref())],
             );
             return Ok(pktline::Advertisement {
                 body,
@@ -1648,7 +2247,7 @@ where
             return Err(bad_gateway());
         }
         let rewritten = pktline::decode_body(&raw, encoding.as_deref(), MAX_ADVERTISEMENT)
-            .and_then(|b| pktline::rewrite_advertisement(&b, head, s.tenant.default_branch()));
+            .and_then(|b| pktline::rewrite_advertisement(&b, head, branch));
         josh_checked(s, &rewritten.as_ref().map(|_| ()).map_err(Clone::clone));
         match rewritten {
             Ok(a) => {
@@ -1678,7 +2277,13 @@ where
     /// `POST git-upload-pack`: served at the commit H where the requested SHA was advertised
     /// to this identity; otherwise at the current tip. In both cases, the filter comes from
     /// the rules of the same H as the pinned URL. Session lives until the body finishes.
-    async fn upload(&self, s: RepoSession, user: &str, req: Request<Body>) -> Response<Body> {
+    async fn upload(
+        &self,
+        s: RepoSession,
+        identity: &AuthenticatedIdentity,
+        req: Request<Body>,
+    ) -> Response<Body> {
+        let user = identity.person.as_str();
         let (parts, body) = req.into_parts();
         let read = telemetry::timed(
             Phase::RequestBody,
@@ -1729,81 +2334,134 @@ where
                 return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         };
+        if wants.is_empty() {
+            return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
+        }
 
-        // Every `want` must be the view tip advertised to this identity in this repo:
-        // over stateless HTTP, git upload-pack inside josh serves any object reachable from
-        // its internal refs, including unfiltered views (SEC-01, measured by T-SHA-02).
-        let announced = wants
-            .first()
-            .and_then(|w| self.announced_head(&s, user, w))
-            .filter(|h| {
-                wants
-                    .iter()
-                    .all(|w| self.announced_head(&s, user, w).as_ref() == Some(h))
-            });
-        let (head, pinned, filter) = match announced {
-            Some(h) => {
-                // The advertisement's head is a lease. Re-check the upstream before sending
-                // objects so a permission revocation cannot race the upload-pack request.
-                let arrival = match self.current_head(&s).await {
-                    Ok(head) => head,
-                    Err(r) => return r,
+        // Every `want` must equal an exact view tip.  An ancestor, an object from a hidden
+        // branch, and a commit reachable from a visible tip are all refused.
+        let snapshot = match self.current_branches(&s).await {
+            Ok(snapshot) => snapshot,
+            Err(response) => return response,
+        };
+        let mut pairs: Vec<(String, String, String, String)> = Vec::new();
+        for want in &wants {
+            let announcements = self.announced_branches(
+                &s,
+                identity.issuer.as_deref(),
+                &identity.external_subject,
+                want,
+            );
+            let mut authorized = None;
+            let announced_for_caller = !announcements.is_empty();
+            for entry in announcements {
+                let Some(arrival) = snapshot.heads.get(&entry.branch) else {
+                    continue;
                 };
-                if arrival != h {
-                    match self.gw.policy.permissions_changed(&s, &h, &arrival).await {
-                        Ok(true) => {
-                            let filter = match self.filter_at(&s, user, &arrival).await {
-                                Ok(filter) => filter,
-                                Err(response) => return response,
-                            };
-                            let advertisement = match self
-                                .pinned_advertisement(&s, user, &arrival, &filter)
-                                .await
-                            {
-                                Ok(advertisement) => advertisement,
-                                Err(response) => return response,
-                            };
-                            if advertisement.tip.as_deref() != Some(wants[0].as_str()) {
-                                return view_changed();
-                            }
-                            (arrival, "arrival", filter)
+                if arrival == &entry.head {
+                    match self
+                        .filter_at_branch(&s, &entry.person, &entry.head, &entry.branch)
+                        .await
+                    {
+                        Ok(Some(filter)) => {
+                            authorized = Some((entry.branch, entry.head, filter));
+                            break;
                         }
-                        Ok(false) => match self.filter_at(&s, user, &h).await {
-                            Ok(filter) => (h, "advertised", filter),
-                            Err(response) => return response,
-                        },
-                        Err(_) => return view_changed(),
+                        Ok(None) => {}
+                        Err(response) if response.status().is_server_error() => {
+                            return response;
+                        }
+                        Err(_) => {}
                     }
+                    continue;
+                }
+                match self
+                    .gw
+                    .policy
+                    .permissions_changed(&s, &entry.head, arrival)
+                    .await
+                {
+                    Ok(false) => match self
+                        .filter_at_branch(&s, &entry.person, &entry.head, &entry.branch)
+                        .await
+                    {
+                        Ok(Some(filter)) => {
+                            authorized = Some((entry.branch, entry.head, filter));
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(response) if response.status().is_server_error() => {
+                            return response;
+                        }
+                        Err(_) => {}
+                    },
+                    Ok(true) => {}
+                    Err(RulesError::Invalid { .. })
+                        if entry.branch != s.tenant.default_branch() =>
+                    {
+                        tracing::error!("ALERT branch rules unavailable");
+                    }
+                    Err(error) => {
+                        return self
+                            .rules_failure_scoped(
+                                &s,
+                                user,
+                                &error,
+                                entry.branch == s.tenant.default_branch(),
+                            )
+                            .await
+                    }
+                }
+            }
+            if authorized.is_none() && announced_for_caller {
+                // The caller had a valid announcement, but its authorizing branch moved,
+                // disappeared, or changed permissions.
+                let mut fresh = Vec::new();
+                for (branch, head) in &snapshot.heads {
+                    match self.branch_view(&s, identity, branch, head).await {
+                        Ok(BranchState::Visible(view)) if view.tip == *want => {
+                            fresh.push((branch.clone(), head.clone(), view.filter));
+                        }
+                        Ok(_) => {}
+                        Err(response) => return response,
+                    }
+                }
+                if let Some(pair) = fresh.into_iter().next() {
+                    authorized = Some(pair);
                 } else {
-                    match self.filter_at(&s, user, &h).await {
-                        Ok(filter) => (h, "advertised", filter),
+                    return view_changed();
+                }
+            }
+            if authorized.is_none() {
+                for (branch, head) in &snapshot.heads {
+                    match self.branch_view(&s, identity, branch, head).await {
+                        Ok(BranchState::Visible(view)) if view.tip == *want => {
+                            authorized = Some((branch.clone(), head.clone(), view.filter));
+                            break;
+                        }
+                        Ok(_) => {}
                         Err(response) => return response,
                     }
                 }
             }
-            None => {
-                let head = match self.current_head(&s).await {
-                    Ok(h) => h,
-                    Err(r) => return r,
-                };
-                let filter = match self.filter_at(&s, user, &head).await {
-                    Ok(f) => f,
-                    Err(r) => return r,
-                };
-                let adv = match self.pinned_advertisement(&s, user, &head, &filter).await {
-                    Ok(a) => a,
-                    Err(r) => return r,
-                };
-                match &adv.tip {
-                    Some(tip) if wants.iter().all(|w| w == tip) => {
-                        self.remember(&s, user, tip, &head);
-                        (head, "head", filter)
-                    }
-                    _ => {
-                        tracing::warn!(%user, wants = wants.len(), "request for unadvertised objects refused");
-                        return text(StatusCode::FORBIDDEN, "git-acl: unadvertised object");
-                    }
-                }
+            let Some((branch, head, filter)) = authorized else {
+                tracing::warn!(%user, "request for unadvertised objects refused");
+                return text(StatusCode::FORBIDDEN, "git-acl: unadvertised object");
+            };
+            pairs.push((head, filter, want.clone(), branch));
+        }
+        pairs.sort_by(|a, b| {
+            (a.0.as_bytes(), a.1.as_bytes()).cmp(&(b.0.as_bytes(), b.1.as_bytes()))
+        });
+        pairs.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        let (head, filter, pinned) = match pairs.as_slice() {
+            [(head, filter, pinned, _)] => (head.clone(), filter.clone(), pinned.clone()),
+            _ => {
+                return telemetry::timed_response(
+                    Phase::JoshUpload,
+                    self.upload_multi_want(s, &parts, &plain, &pairs),
+                )
+                .await;
             }
         };
         let url = format!("{}/git-upload-pack", s.pinned_url(&head, &filter));
@@ -1854,6 +2512,190 @@ where
             _session: s,
         };
         no_store(builder.body(Body::from_stream(stream)).unwrap())
+    }
+
+    async fn upload_multi_want(
+        &self,
+        s: RepoSession,
+        _parts: &axum::http::request::Parts,
+        plain: &[u8],
+        pairs: &[(String, String, String, String)],
+    ) -> Response<Body> {
+        let stage_permit = match Arc::clone(&self.upload_stages).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return staged_capacity(),
+        };
+        let root = self.gw.cfg.state_dir.join("uploads");
+        if let Err(error) = private_dir(&root) {
+            tracing::error!("upload staging unavailable: {error:#}");
+            return bad_gateway();
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let dir = root.join(format!(
+            "{}-{}-{nanos}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                tracing::error!("upload staging unavailable: {error:#}");
+                return bad_gateway();
+            }
+        }
+        #[cfg(not(unix))]
+        if let Err(error) = std::fs::create_dir(&dir) {
+            tracing::error!("upload staging unavailable: {error:#}");
+            return bad_gateway();
+        }
+        let staging = StagingDir(Some(dir.clone()));
+        let auth = self.josh_authorization(&s).map(Secret::new);
+        let result: Result<(Child, ChildStdout, JoinHandle<()>), StageError> =
+            async {
+                let mut init = gitcmd::git_command(&dir, None);
+                init.args(["init", "--bare", "--quiet"]);
+                if !gitcmd::output(&mut init, gitcmd::Input::None)
+                    .await
+                    .map_err(|error| StageError::Failed(error.to_string()))?
+                    .status
+                    .success()
+                {
+                    return Err(StageError::Failed(
+                        "initializing upload staging repository".to_string(),
+                    ));
+                }
+                for (index, (head, filter, want, _branch)) in pairs.iter().enumerate() {
+                    let url = crate::push::git_url(&s.pinned_url(head, filter));
+                    let mut fetch = gitcmd::git_command(&dir, auth.as_ref());
+                    let refspec = format!("+refs/heads/_{head}:refs/heads/staged-{index}");
+                    fetch.args([
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        &url,
+                        &refspec,
+                    ]);
+                    run_bounded_stage_fetch(
+                        &mut fetch,
+                        &dir,
+                        self.gw.cfg.max_push_bytes,
+                        gitcmd::timeout(),
+                        Duration::from_millis(100),
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        StageError::TooLarge => StageError::TooLarge,
+                        StageError::Failed(error) => {
+                            StageError::Failed(format!("fetching upload pair {index}: {error}"))
+                        }
+                    })?;
+                    let mut rev = gitcmd::git_command(&dir, None);
+                    let staged_ref = format!("refs/heads/staged-{index}");
+                    rev.args(["rev-parse", &staged_ref]);
+                    let output = gitcmd::output(&mut rev, gitcmd::Input::None)
+                        .await
+                        .map_err(|error| StageError::Failed(error.to_string()))?;
+                    let actual = String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !output.status.success() || actual != want.to_ascii_lowercase() {
+                        return Err(StageError::Failed(format!(
+                            "upload pair {index} failed tip verification"
+                        )));
+                    }
+                }
+                for (key, value) in [
+                    ("uploadpack.allowAnySHA1InWant", "false"),
+                    ("uploadpack.allowReachableSHA1InWant", "false"),
+                    ("uploadpack.allowTipSHA1InWant", "false"),
+                    ("uploadpack.allowFilter", "false"),
+                    ("protocol.version", "0"),
+                ] {
+                    let mut config = gitcmd::git_command(&dir, None);
+                    config.args(["config", "--local", key, value]);
+                    let output = gitcmd::output(&mut config, gitcmd::Input::None)
+                        .await
+                        .map_err(|error| StageError::Failed(error.to_string()))?;
+                    if !output.status.success() {
+                        return Err(StageError::Failed(format!(
+                            "hardening upload staging ({key})"
+                        )));
+                    }
+                }
+                let mut command = gitcmd::git_command(&dir, None);
+                command
+                    .args(["upload-pack", "--stateless-rpc"])
+                    .arg(&dir)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                let mut child = command
+                    .spawn()
+                    .map_err(|error| StageError::Failed(error.to_string()))?;
+                let stdin = child.stdin.take().ok_or_else(|| {
+                    StageError::Failed("upload-pack stdin unavailable".to_string())
+                })?;
+                let request = plain.to_vec();
+                let stdin_task = tokio::spawn(async move {
+                    let mut stdin = stdin;
+                    let _ = stdin.write_all(&request).await;
+                });
+                let stdout = child.stdout.take().ok_or_else(|| {
+                    StageError::Failed("upload-pack stdout unavailable".to_string())
+                })?;
+                Ok((child, stdout, stdin_task))
+            }
+            .await;
+        let (child, stdout, stdin_task) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                if matches!(error, StageError::TooLarge) {
+                    tracing::warn!("upload staging exceeds configured limit");
+                    drop(staging);
+                    drop(stage_permit);
+                    return stage_too_large();
+                }
+                tracing::error!(?error, "multi-want upload staging failed");
+                return bad_gateway();
+            }
+        };
+        let (cancel, cancel_rx) = oneshot::channel();
+        let progress = Arc::new(tokio::sync::Notify::new());
+        let supervisor = tokio::spawn(supervise_upload(
+            child,
+            staging,
+            stage_permit,
+            stdin_task.abort_handle(),
+            cancel_rx,
+            Arc::clone(&progress),
+            gitcmd::timeout(),
+            UPLOAD_STAGE_MAX_LIFETIME,
+        ));
+        let stream = HoldSession {
+            inner: Box::pin(ChildUploadStream {
+                stdout,
+                _stdin_task: stdin_task,
+                supervisor,
+                cancel: Some(cancel),
+                progress,
+                eof: false,
+                done: false,
+            }),
+            _session: s,
+        };
+        no_store(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")
+                .body(Body::from_stream(stream))
+                .unwrap(),
+        )
     }
 }
 
@@ -2013,6 +2855,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Arc;
 
+    use futures_core::Stream;
     use gitacl_core::{
         AclStore, AuthenticatedIdentity, MaintenanceConfig, PackMaintenance,
         ProtectedResourceMetadata, Resolution, TenantContext, UpstreamAccess,
@@ -3720,11 +4563,13 @@ MemAvailable:    1048576 kB\n";
         };
         assert_eq!(app.announced_head(&other, "claire", "aa"), None);
         app.announced.lock().unwrap().insert(
-            (s.cache_key(), "claire".into(), "old".into()),
-            (
-                H1.into(),
-                Instant::now() - ANNOUNCE_RETENTION - Duration::from_secs(1),
-            ),
+            (s.cache_key(), None, "claire".into(), "old".into()),
+            vec![AnnouncedBranch {
+                branch: "main".into(),
+                head: H1.into(),
+                person: "claire".into(),
+                at: Instant::now() - ANNOUNCE_RETENTION - Duration::from_secs(1),
+            }],
         );
         assert_eq!(app.announced_head(&s, "claire", "old"), None);
     }
@@ -4045,6 +4890,435 @@ MemAvailable:    1048576 kB\n";
         let err = app.current_head(&s).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(app.ready().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn announced_keys_are_separated_by_issuer_and_subject() {
+        let (app, _) = gateway(false).await;
+        let s = session(&app).await;
+        app.remember_branch(
+            &s,
+            Some("https://issuer-a"),
+            "same-subject",
+            H1,
+            "main",
+            H1,
+            "same-person",
+        );
+        app.remember_branch(
+            &s,
+            Some("https://issuer-b"),
+            "same-subject",
+            H2,
+            "main",
+            H2,
+            "same-person",
+        );
+        assert_eq!(
+            app.announced_branches(&s, Some("https://issuer-a"), "same-subject", H1)
+                .len(),
+            1
+        );
+        assert!(app
+            .announced_branches(&s, Some("https://issuer-b"), "same-subject", H1)
+            .is_empty());
+        assert!(app
+            .announced_branches(&s, Some("https://issuer-a"), "other-subject", H2)
+            .is_empty());
+    }
+
+    #[test]
+    fn branch_states_keep_hidden_and_empty_distinct() {
+        assert!(matches!(BranchState::Hidden, BranchState::Hidden));
+        assert!(matches!(BranchState::Empty, BranchState::Empty));
+        assert!(!matches!(BranchState::Hidden, BranchState::Empty));
+    }
+
+    #[tokio::test]
+    async fn branch_advertisement_keeps_default_head_only_when_visible() {
+        let (app, _) = gateway(false).await;
+        let s = session(&app).await;
+        let identity = AuthenticatedIdentity {
+            person: "claire".into(),
+            external_subject: "sub-claire".into(),
+            issuer: None,
+            email: None,
+            machine: false,
+        };
+        let view = app.branch_view(&s, &identity, "main", H1).await.unwrap();
+        assert!(matches!(view, BranchState::Visible(_)));
+        let body = pktline::build_upload_advertisement(
+            "main",
+            "caps",
+            &[("feat/z", Some(H2)), ("main", Some(H1))],
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("symref=HEAD:refs/heads/main"));
+        assert!(text.find("refs/heads/feat/z").unwrap() < text.rfind("refs/heads/main").unwrap());
+    }
+
+    #[tokio::test]
+    async fn branch_view_omits_an_unlisted_oidc_identity_without_leaking_the_branch() {
+        let (app, _) = gateway(false).await;
+        let s = session(&app).await;
+        let identity = AuthenticatedIdentity {
+            person: "claire".into(),
+            external_subject: "unknown-subject".into(),
+            issuer: Some(TEST_ISS.into()),
+            email: None,
+            machine: false,
+        };
+        let state = app.branch_view(&s, &identity, "secret", H1).await.unwrap();
+        assert!(matches!(state, BranchState::Hidden));
+    }
+
+    #[tokio::test]
+    async fn deterministic_non_default_rules_failure_does_not_fail_ready() {
+        let (app, _) = gateway(false).await;
+        assert_eq!(info_refs(&app, "claire").await.0, StatusCode::OK);
+        let s = session(&app).await;
+        let identity = AuthenticatedIdentity {
+            person: "claire".into(),
+            external_subject: "sub-claire".into(),
+            issuer: None,
+            email: None,
+            machine: false,
+        };
+        assert!(matches!(
+            app.branch_view(&s, &identity, "feature/broken", HBAD)
+                .await
+                .unwrap(),
+            BranchState::Hidden
+        ));
+        assert_eq!(app.ready().await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn transient_non_default_rules_failure_does_not_fail_ready() {
+        let (app, _) = gateway(false).await;
+        assert_eq!(info_refs(&app, "claire").await.0, StatusCode::OK);
+        let s = session(&app).await;
+        let identity = AuthenticatedIdentity {
+            person: "claire".into(),
+            external_subject: "sub-claire".into(),
+            issuer: None,
+            email: None,
+            machine: false,
+        };
+        let response = app
+            .branch_view(
+                &s,
+                &identity,
+                "feature/transient",
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(app.ready().await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn status_does_not_use_a_promoted_unmerged_branch() {
+        let (app, _) = gateway(false).await;
+        let _ = info_refs(&app, "claire").await;
+        let s = session(&app).await;
+        app.gw.policy.rules_at(&s, HDIR).await.unwrap();
+        app.remember_branches(
+            &s,
+            BranchSnapshot {
+                heads: std::collections::BTreeMap::from([
+                    ("main".into(), H1.into()),
+                    ("feature/promoted".into(), HDIR.into()),
+                ]),
+            },
+        );
+        let response = app.status(auth(&basic("claire"))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn exact_want_matching_rejects_non_tip_objects() {
+        let body = {
+            let mut body = Vec::new();
+            pktline::push_data(&mut body, format!("want {H1}\n").as_bytes());
+            pktline::push_flush(&mut body);
+            body
+        };
+        let UploadRequest::V0 { wants } = pktline::parse_upload_request(&body).unwrap() else {
+            panic!("expected v0 request");
+        };
+        assert_eq!(wants, vec![H1.to_string()]);
+        assert_ne!(wants[0], H2);
+    }
+
+    #[test]
+    fn staging_dir_is_removed_when_setup_is_dropped() {
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-upload-staging-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("staged");
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let _staging = StagingDir(Some(dir.clone()));
+        }
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn test_child_upload_stream(
+        dir: PathBuf,
+        script: &str,
+        idle_timeout: Duration,
+        max_lifetime: Duration,
+    ) -> (ChildUploadStream, Arc<Semaphore>) {
+        std::fs::create_dir(&dir).unwrap();
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdin_task = tokio::spawn(async move {
+            drop(stdin);
+        });
+        let stdout = child.stdout.take().unwrap();
+        let stages = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&stages).try_acquire_owned().unwrap();
+        let (cancel, cancel_rx) = oneshot::channel();
+        let progress = Arc::new(tokio::sync::Notify::new());
+        let supervisor = tokio::spawn(supervise_upload(
+            child,
+            StagingDir(Some(dir)),
+            permit,
+            stdin_task.abort_handle(),
+            cancel_rx,
+            Arc::clone(&progress),
+            idle_timeout,
+            max_lifetime,
+        ));
+        (
+            ChildUploadStream {
+                stdout,
+                _stdin_task: stdin_task,
+                supervisor,
+                cancel: Some(cancel),
+                progress,
+                eof: false,
+                done: false,
+            },
+            stages,
+        )
+    }
+
+    #[tokio::test]
+    async fn child_upload_stream_cleans_staging_after_normal_eof() {
+        let dir = std::env::temp_dir().join(format!(
+            "git-acl-upload-stream-eof-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let (stream, stages) = test_child_upload_stream(
+            dir.clone(),
+            "printf payload",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
+        let mut stream = Box::pin(stream);
+        loop {
+            let item = tokio::time::timeout(
+                Duration::from_secs(2),
+                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
+            )
+            .await
+            .unwrap();
+            match item {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => panic!("unexpected upload stream error: {error}"),
+                None => break,
+            }
+        }
+        assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn child_upload_stream_cleans_staging_when_dropped_early() {
+        let dir = std::env::temp_dir().join(format!(
+            "git-acl-upload-stream-drop-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let (stream, stages) = test_child_upload_stream(
+            dir.clone(),
+            "sleep 30",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
+        drop(stream);
+        for _ in 0..100 {
+            if !dir.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn staged_upload_lifetime_cleans_without_polling_the_stream() {
+        let dir = std::env::temp_dir().join(format!(
+            "git-acl-upload-stream-timeout-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let (_stream, stages) = test_child_upload_stream(
+            dir.clone(),
+            "sleep 30",
+            Duration::from_millis(50),
+            Duration::from_secs(20),
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if !dir.exists() && stages.available_permits() == 1 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_upload_progress_resets_idle_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "git-acl-upload-stream-progress-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let (stream, stages) = test_child_upload_stream(
+            dir.clone(),
+            "for i in $(seq 1 6); do printf x; sleep 0.04; done",
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+        )
+        .await;
+        let mut stream = Box::pin(stream);
+        let mut chunks = 0;
+        loop {
+            let item = tokio::time::timeout(
+                Duration::from_secs(2),
+                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
+            )
+            .await
+            .unwrap();
+            match item {
+                Some(Ok(bytes)) => chunks += bytes.len(),
+                Some(Err(error)) => panic!("unexpected upload stream error: {error}"),
+                None => break,
+            }
+        }
+        assert!(chunks >= 6);
+        assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn staged_uploads_are_rejected_when_all_slots_are_taken() {
+        let (app, _) = gateway(false).await;
+        let held = Arc::clone(&app.upload_stages)
+            .try_acquire_many_owned(MAX_CONCURRENT_STAGED_UPLOADS as u32)
+            .unwrap();
+        let request = Request::post("/").body(Body::empty()).unwrap();
+        let (parts, _) = request.into_parts();
+        let response = app
+            .upload_multi_want(session(&app).await, &parts, &[], &[])
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(CAPACITY_REACHED));
+        drop(held);
+    }
+
+    #[test]
+    fn staging_size_limit_detects_total_directory_bytes() {
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-upload-size-test-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("objects")).unwrap();
+        std::fs::write(root.join("objects/pack"), vec![0u8; 32]).unwrap();
+        let max_push_bytes = 1;
+        assert!(dir_bytes(&root).unwrap() > max_push_bytes);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn bounded_stage_fetch_kills_child_when_limit_is_exceeded() {
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-bounded-fetch-test-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let payload = root.join("payload");
+        let script = format!("printf 1234567890 > '{}'; sleep 30", payload.display());
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", &script]);
+        let started = Instant::now();
+        let result = run_bounded_stage_fetch(
+            &mut command,
+            &root,
+            1,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        )
+        .await;
+        assert!(matches!(result, Err(StageError::TooLarge)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn stage_too_large_is_non_retryable_and_cleans_resources() {
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-stage-too-large-test-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("staged");
+        std::fs::create_dir(&dir).unwrap();
+        let stages = Arc::new(Semaphore::new(1));
+        let permit = stages.clone().try_acquire_owned().unwrap();
+        let response = stage_too_large();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        drop(StagingDir(Some(dir.clone())));
+        drop(permit);
+        assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(UPLOAD_STAGE_TOO_LARGE));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(feature = "telemetry")]

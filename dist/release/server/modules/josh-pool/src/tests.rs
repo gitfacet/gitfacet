@@ -50,6 +50,8 @@ impl DiskProbe for FakeDisk {
 }
 
 struct Fixture {
+    /// Keeps the port block reserved for the duration of the test.
+    _ports: std::net::UdpSocket,
     root: PathBuf,
     cfg: PoolConfig,
     disk: Arc<FakeDisk>,
@@ -67,13 +69,22 @@ impl Drop for Fixture {
 /// pool's readiness probe (`connect` to the worker port) can pick the destination port as its own
 /// source port and connect to itself before the fake `josh-proxy` listens, so a lease would return
 /// before the process has started.
-fn free_base(n: u16) -> u16 {
+///
+/// Several test processes can share a host (CI runners). A block is aligned on 8 ports and reserved
+/// by holding the UDP port of its first number, which leaves the TCP ports free: otherwise two
+/// processes could pick the same block, and the worker of one would answer the probe of the other.
+fn free_base(n: u16) -> (u16, std::net::UdpSocket) {
+    assert!(n <= 8, "a block has 8 ports");
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let start = 20_000 + (std::process::id() as usize * 37) % 10_000;
-    for _ in 0..200 {
-        let base = (start + NEXT.fetch_add(8, Ordering::SeqCst)) as u16;
+    let start = std::process::id() as usize * 37;
+    for _ in 0..1_250 {
+        let block = (start + NEXT.fetch_add(1, Ordering::SeqCst)) % 1_250;
+        let base = 20_000 + 8 * block as u16;
+        let Ok(reserved) = std::net::UdpSocket::bind(("0.0.0.0", base)) else {
+            continue;
+        };
         if (0..n).all(|i| port_free(base + i)) {
-            return base;
+            return (base, reserved);
         }
     }
     panic!("no free port block found");
@@ -91,11 +102,12 @@ fn fixture(max_workers: usize) -> Fixture {
     std::fs::write(&bin, FAKE_JOSH).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cache = root.join("cache");
+    let (base_port, ports) = free_base(8);
     let cfg = PoolConfig {
         max_workers,
         cache_dir: cache.clone(),
         idle: Duration::from_secs(600),
-        base_port: free_base(8),
+        base_port,
         port_span: 8,
         spawn_timeout: Duration::from_secs(10),
         acquire_timeout: Duration::from_millis(400),
@@ -112,7 +124,12 @@ fn fixture(max_workers: usize) -> Fixture {
         base: 50,
         step: 10,
     });
-    Fixture { root, cfg, disk }
+    Fixture {
+        _ports: ports,
+        root,
+        cfg,
+        disk,
+    }
 }
 
 impl Fixture {

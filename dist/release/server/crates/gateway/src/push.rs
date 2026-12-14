@@ -2212,7 +2212,7 @@ where
 /// URL for the git command line: filter characters that curl rejects in URLs (quotes, angle
 /// brackets, spaces…) are percent-encoded as `%XX`, just like the gateway's HTTP client does
 /// for other requests; josh decodes them.
-fn git_url(url: &str) -> String {
+pub(crate) fn git_url(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
     for c in url.chars() {
         match c {

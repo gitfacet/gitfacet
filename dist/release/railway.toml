@@ -3,7 +3,7 @@
 # standalone distributable folder `dist/release/` (with `dockerfilePath = "Dockerfile"`).
 #
 # For a Railway service built from this folder. The project's own demo does not read this file: it
-# runs the private image built from `dist/release/` by `.github/workflows/cd-railway.yml` and
+# runs the private image built from `dist/release/` by `.github/workflows/cd-demo.yml` and
 # deployed by OpenTofu (`infra/envs/oss-demo`), which sets the same healthcheck.
 
 [build]
