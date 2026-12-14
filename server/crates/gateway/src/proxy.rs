@@ -8,7 +8,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use std::{ffi::CString, fs, path::PathBuf, process::Stdio};
+use std::{
+    ffi::CString,
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use acl::PeriodError;
 use axum::body::Body;
@@ -29,6 +34,7 @@ use crate::telemetry::{self, of_result, Phase, PhaseOutcome, RepoIds};
 use crate::Gateway;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, ChildStdout};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -39,6 +45,7 @@ static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 /// commit's rules.
 pub const ANNOUNCE_RETENTION: Duration = Duration::from_secs(300);
 const ANNOUNCES_KEPT: usize = 4096;
+const MAX_CONCURRENT_STAGED_UPLOADS: usize = 4;
 /// Rewritten advertisements are immutable for a `(repository, head, filter)` tuple and can be
 /// reused by no-op `ls-remote` and fetch requests without another josh call.
 const ADVERTISEMENTS_KEPT: usize = 4096;
@@ -172,6 +179,8 @@ pub struct App<T, I, P, J> {
     pushes: Mutex<Bounded<RepoKey, Vec<Instant>>>,
     /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
+    /// Concurrent multi-want upload staging repositories.
+    upload_stages: Arc<Semaphore>,
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
     /// `/ready`.
     pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
@@ -270,6 +279,31 @@ pub(crate) fn unavailable() -> Response<Body> {
     )
 }
 
+fn staged_capacity() -> Response<Body> {
+    let mut response = text(StatusCode::SERVICE_UNAVAILABLE, CAPACITY_REACHED);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, "5".parse().unwrap());
+    response
+}
+
+fn dir_bytes(root: &Path) -> std::io::Result<u64> {
+    let mut bytes = 0u64;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if metadata.is_file() {
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn upstream_unavailable() -> Response<Body> {
     let mut r = text(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -366,28 +400,54 @@ impl Drop for StagingDir {
     }
 }
 
-/// Upload-pack process plus its private staging directory. Dropping the stream kills the child
-/// before removing the repository, including when the HTTP client disconnects.
+/// Supervises the upload-pack process and owns all resources that must outlive the response
+/// stream. A disconnected client signals cancellation, while the lifetime bound covers a
+/// response that is never polled again.
+async fn supervise_upload(
+    mut child: Child,
+    mut staging: StagingDir,
+    stage_permit: OwnedSemaphorePermit,
+    stdin_abort: tokio::task::AbortHandle,
+    mut cancel: oneshot::Receiver<()>,
+    lifetime: Duration,
+) {
+    let timeout = tokio::time::sleep(lifetime);
+    tokio::pin!(timeout);
+    tokio::select! {
+        _ = child.wait() => {}
+        _ = &mut cancel => {
+            stdin_abort.abort();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        _ = &mut timeout => {
+            stdin_abort.abort();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+    stdin_abort.abort();
+    staging.cleanup();
+    drop(stage_permit);
+}
+
+/// Upload-pack stdout plus a supervisor handle. The supervisor owns the child, staging
+/// directory, and concurrency permit until cleanup has completed.
 struct ChildUploadStream {
-    child: Option<Child>,
     stdout: ChildStdout,
-    staging: StagingDir,
     _stdin_task: JoinHandle<()>,
-    waiter: Option<JoinHandle<()>>,
+    supervisor: JoinHandle<()>,
+    cancel: Option<oneshot::Sender<()>>,
+    eof: bool,
     done: bool,
 }
 
 impl Drop for ChildUploadStream {
     fn drop(&mut self) {
         self._stdin_task.abort();
-        if let Some(child) = &mut self.child {
-            let _ = child.start_kill();
-            let _ = child.try_wait();
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
         }
-        if let Some(waiter) = self.waiter.take() {
-            waiter.abort();
-        }
-        self.staging.cleanup();
     }
 }
 
@@ -398,13 +458,12 @@ impl futures_core::Stream for ChildUploadStream {
         if self.done {
             return Poll::Ready(None);
         }
-        if let Some(waiter) = self.waiter.as_mut() {
-            return match Pin::new(waiter).poll(cx) {
+        if self.eof {
+            return match Pin::new(&mut self.supervisor).poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(_) => {
-                    self.waiter.take();
+                    self.cancel.take();
                     self.done = true;
-                    self.staging.cleanup();
                     Poll::Ready(None)
                 }
             };
@@ -415,38 +474,23 @@ impl futures_core::Stream for ChildUploadStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => {
                 self._stdin_task.abort();
-                if let Some(child) = &mut self.child {
-                    let _ = child.start_kill();
-                    let _ = child.try_wait();
+                if let Some(cancel) = self.cancel.take() {
+                    let _ = cancel.send(());
                 }
-                if let Some(waiter) = self.waiter.take() {
-                    waiter.abort();
-                }
-                self.staging.cleanup();
                 self.done = true;
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(Ok(())) if read.filled().is_empty() => {
                 self._stdin_task.abort();
-                if self.waiter.is_none() {
-                    if let Some(mut child) = self.child.take() {
-                        self.waiter = Some(tokio::spawn(async move {
-                            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-                                Ok(_) => {}
-                                Err(_) => {
-                                    let _ = child.start_kill();
-                                    let _ = child.wait().await;
-                                }
-                            }
-                        }));
-                    } else {
+                self.eof = true;
+                match Pin::new(&mut self.supervisor).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(_) => {
+                        self.cancel.take();
                         self.done = true;
-                        self.staging.cleanup();
-                        return Poll::Ready(None);
+                        Poll::Ready(None)
                     }
                 }
-                cx.waker().wake_by_ref();
-                Poll::Pending
             }
             Poll::Ready(Ok(())) => {
                 Poll::Ready(Some(Ok(axum::body::Bytes::copy_from_slice(read.filled()))))
@@ -490,6 +534,7 @@ where
             pushes_in_flight: Mutex::new(Bounded::new(1024)),
             head_checks: Mutex::new(Bounded::new(1024)),
             pushes: Mutex::new(Bounded::new(1024)),
+            upload_stages: Arc::new(Semaphore::new(MAX_CONCURRENT_STAGED_UPLOADS)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             readiness: Readiness::default(),
@@ -1574,11 +1619,23 @@ where
         user: &str,
         e: &RulesError,
     ) -> Response<Body> {
-        self.readiness.fail(match e {
-            RulesError::UpstreamDenied(_) => "upstream unavailable",
-            RulesError::Invalid { .. } => "rules unavailable",
-            RulesError::Unavailable(_) => "rules unavailable",
-        });
+        self.rules_failure_scoped(s, user, e, true).await
+    }
+
+    async fn rules_failure_scoped(
+        &self,
+        s: &RepoSession,
+        user: &str,
+        e: &RulesError,
+        default_branch: bool,
+    ) -> Response<Body> {
+        if default_branch {
+            self.readiness.fail(match e {
+                RulesError::UpstreamDenied(_) => "upstream unavailable",
+                RulesError::Invalid { .. } => "rules unavailable",
+                RulesError::Unavailable(_) => "rules unavailable",
+            });
+        }
         match e {
             RulesError::UpstreamDenied(code) => {
                 self.upstream_read_denied(s, user, *code).await;
@@ -1811,7 +1868,9 @@ where
                 tracing::error!("ALERT branch rules unavailable");
                 Ok(None)
             }
-            Err(ViewError::Rules(error)) => Err(self.rules_failure(s, user, &error).await),
+            Err(ViewError::Rules(error)) => {
+                Err(self.rules_failure_scoped(s, user, &error, default).await)
+            }
             Err(ViewError::Period(PeriodError::Compile(_))) => {
                 if default {
                     self.readiness.fail("rules unavailable");
@@ -1923,7 +1982,7 @@ where
                 tracing::error!("ALERT branch rules unavailable");
                 return Ok(BranchState::Hidden);
             }
-            Err(e) => return Err(self.rules_failure(s, "-", &e).await),
+            Err(e) => return Err(self.rules_failure_scoped(s, "-", &e, default).await),
         };
         let person = match Self::resolve_name(&acl, identity) {
             Ok(person) => person,
@@ -1941,7 +2000,9 @@ where
                 tracing::error!("ALERT branch rules unavailable");
                 return Ok(BranchState::Hidden);
             }
-            Err(ViewError::Rules(e)) => return Err(self.rules_failure(s, "-", &e).await),
+            Err(ViewError::Rules(e)) => {
+                return Err(self.rules_failure_scoped(s, "-", &e, default).await)
+            }
             Err(ViewError::Period(PeriodError::Compile(_))) => {
                 if default {
                     self.readiness.fail("rules unavailable");
@@ -2233,7 +2294,16 @@ where
                     {
                         tracing::error!("ALERT branch rules unavailable");
                     }
-                    Err(error) => return self.rules_failure(&s, user, &error).await,
+                    Err(error) => {
+                        return self
+                            .rules_failure_scoped(
+                                &s,
+                                user,
+                                &error,
+                                entry.branch == s.tenant.default_branch(),
+                            )
+                            .await
+                    }
                 }
             }
             if authorized.is_none() && announced_for_caller {
@@ -2344,6 +2414,10 @@ where
         plain: &[u8],
         pairs: &[(String, String, String, String)],
     ) -> Response<Body> {
+        let stage_permit = match Arc::clone(&self.upload_stages).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return staged_capacity(),
+        };
         let root = self.gw.cfg.state_dir.join("uploads");
         if let Err(error) = private_dir(&root) {
             tracing::error!("upload staging unavailable: {error:#}");
@@ -2402,6 +2476,11 @@ where
                 if !output.status.success() {
                     return Err(format!("fetching upload pair {index}"));
                 }
+                let bytes = dir_bytes(&dir).map_err(|error| error.to_string())?;
+                if bytes > self.gw.cfg.max_push_bytes {
+                    tracing::warn!("upload staging capacity reached");
+                    return Err(CAPACITY_REACHED.to_string());
+                }
                 let mut rev = gitcmd::git_command(&dir, None);
                 let staged_ref = format!("refs/heads/staged-{index}");
                 rev.args(["rev-parse", &staged_ref]);
@@ -2459,18 +2538,29 @@ where
         let (child, stdout, stdin_task) = match result {
             Ok(value) => value,
             Err(error) => {
+                if error == CAPACITY_REACHED {
+                    return staged_capacity();
+                }
                 tracing::error!("multi-want upload staging failed: {error}");
                 return bad_gateway();
             }
         };
-        let staging = staging;
+        let (cancel, cancel_rx) = oneshot::channel();
+        let supervisor = tokio::spawn(supervise_upload(
+            child,
+            staging,
+            stage_permit,
+            stdin_task.abort_handle(),
+            cancel_rx,
+            gitcmd::timeout(),
+        ));
         let stream = HoldSession {
             inner: Box::pin(ChildUploadStream {
-                child: Some(child),
                 stdout,
-                staging,
                 _stdin_task: stdin_task,
-                waiter: None,
+                supervisor,
+                cancel: Some(cancel),
+                eof: false,
                 done: false,
             }),
             _session: s,
@@ -4780,6 +4870,31 @@ MemAvailable:    1048576 kB\n";
     }
 
     #[tokio::test]
+    async fn transient_non_default_rules_failure_does_not_fail_ready() {
+        let (app, _) = gateway(false).await;
+        assert_eq!(info_refs(&app, "claire").await.0, StatusCode::OK);
+        let s = session(&app).await;
+        let identity = AuthenticatedIdentity {
+            person: "claire".into(),
+            external_subject: "sub-claire".into(),
+            issuer: None,
+            email: None,
+            machine: false,
+        };
+        let response = app
+            .branch_view(
+                &s,
+                &identity,
+                "feature/transient",
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(app.ready().await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn status_does_not_use_a_promoted_unmerged_branch() {
         let (app, _) = gateway(false).await;
         let _ = info_refs(&app, "claire").await;
@@ -4830,7 +4945,11 @@ MemAvailable:    1048576 kB\n";
         let _ = std::fs::remove_dir_all(root);
     }
 
-    async fn test_child_upload_stream(dir: PathBuf, script: &str) -> ChildUploadStream {
+    async fn test_child_upload_stream(
+        dir: PathBuf,
+        script: &str,
+        lifetime: Duration,
+    ) -> (ChildUploadStream, Arc<Semaphore>) {
         std::fs::create_dir(&dir).unwrap();
         let mut child = tokio::process::Command::new("sh")
             .args(["-c", script])
@@ -4845,14 +4964,28 @@ MemAvailable:    1048576 kB\n";
             drop(stdin);
         });
         let stdout = child.stdout.take().unwrap();
-        ChildUploadStream {
-            child: Some(child),
-            stdout,
-            staging: StagingDir(Some(dir)),
-            _stdin_task: stdin_task,
-            waiter: None,
-            done: false,
-        }
+        let stages = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&stages).try_acquire_owned().unwrap();
+        let (cancel, cancel_rx) = oneshot::channel();
+        let supervisor = tokio::spawn(supervise_upload(
+            child,
+            StagingDir(Some(dir)),
+            permit,
+            stdin_task.abort_handle(),
+            cancel_rx,
+            lifetime,
+        ));
+        (
+            ChildUploadStream {
+                stdout,
+                _stdin_task: stdin_task,
+                supervisor,
+                cancel: Some(cancel),
+                eof: false,
+                done: false,
+            },
+            stages,
+        )
     }
 
     #[tokio::test]
@@ -4862,7 +4995,9 @@ MemAvailable:    1048576 kB\n";
             std::process::id(),
             UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
         ));
-        let mut stream = Box::pin(test_child_upload_stream(dir.clone(), "printf payload").await);
+        let (stream, stages) =
+            test_child_upload_stream(dir.clone(), "printf payload", Duration::from_secs(2)).await;
+        let mut stream = Box::pin(stream);
         loop {
             let item = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -4877,6 +5012,7 @@ MemAvailable:    1048576 kB\n";
             }
         }
         assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -4886,9 +5022,66 @@ MemAvailable:    1048576 kB\n";
             std::process::id(),
             UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
         ));
-        let stream = test_child_upload_stream(dir.clone(), "sleep 30").await;
+        let (stream, stages) =
+            test_child_upload_stream(dir.clone(), "sleep 30", Duration::from_secs(2)).await;
         drop(stream);
+        for _ in 0..100 {
+            if !dir.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn staged_upload_lifetime_cleans_without_polling_the_stream() {
+        let dir = std::env::temp_dir().join(format!(
+            "git-acl-upload-stream-timeout-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let (_stream, stages) =
+            test_child_upload_stream(dir.clone(), "sleep 30", Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!dir.exists());
+        assert_eq!(stages.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn staged_uploads_are_rejected_when_all_slots_are_taken() {
+        let (app, _) = gateway(false).await;
+        let held = Arc::clone(&app.upload_stages)
+            .try_acquire_many_owned(MAX_CONCURRENT_STAGED_UPLOADS as u32)
+            .unwrap();
+        let request = Request::post("/").body(Body::empty()).unwrap();
+        let (parts, _) = request.into_parts();
+        let response = app
+            .upload_multi_want(session(&app).await, &parts, &[], &[])
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(CAPACITY_REACHED));
+        drop(held);
+    }
+
+    #[test]
+    fn staging_size_limit_detects_total_directory_bytes() {
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-upload-size-test-{}-{}",
+            std::process::id(),
+            UPLOAD_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("objects")).unwrap();
+        std::fs::write(root.join("objects/pack"), vec![0u8; 32]).unwrap();
+        let max_push_bytes = 1;
+        assert!(dir_bytes(&root).unwrap() > max_push_bytes);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(feature = "telemetry")]
