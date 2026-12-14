@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { BookOpen, ChevronRight, ExternalLink, KeyRound, Lock } from "lucide-react";
+import { BookOpen, ChevronRight, ExternalLink, Lock } from "lucide-react";
 import { Markdown } from "@/components/reader/markdown";
+import { PermissionsMenu } from "@/components/reader/permissions-menu";
 import { NodeIcon } from "@/components/reader/reader-sidebar";
 import {
   canReadFile,
@@ -17,6 +18,7 @@ import {
   type Block,
   type ReaderNode,
 } from "@/lib/reader";
+import { folderAccess } from "@/lib/folder-access";
 import { AddYourself } from "@/components/onboarding/add-yourself";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { githubWebUrl } from "@/lib/server/env";
@@ -87,6 +89,8 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
     );
   }
 
+  const access = folderAccess(ctx.model, me, path, node.type);
+
   // A folder shows its README (when readable) and its sub-pages; a file shows its contents.
   const docNode: ReaderNode | null = node.type === "file" ? node : readmeOf(node);
   let doc: Doc | null = null;
@@ -117,13 +121,13 @@ export default async function ReaderPage({ params, searchParams }: { params: Pro
       crumbs={crumbs(path, repoName, link)}
       actions={
         <>
-          <Link
-            href={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}${path ? `?path=${encodeURIComponent(path)}` : ""}`}
-            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground"
-          >
-            <KeyRound className="size-3.5" />
-            Permissions
-          </Link>
+          <PermissionsMenu
+            key={access.dir}
+            access={access}
+            repoName={repoName}
+            url={`/api/org/repos/${ctx.record.id}/permissions`}
+            explorerHref={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}${path ? `?path=${encodeURIComponent(path)}` : ""}`}
+          />
           <a href={githubHref} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
             <ExternalLink className="size-3.5" />
             GitHub

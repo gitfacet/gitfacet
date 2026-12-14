@@ -3,7 +3,7 @@
 // Follows openspec/specs/format-permissions (fields, principals, size) and resolution-droits
 // ("Rights on .permissions files": admin on the folder is required).
 import { isMap, isScalar, parseDocument, type Document, type YAMLMap } from "yaml";
-import type { Org, Role } from "./acl.ts";
+import { isService, type Org, type Role } from "./acl.ts";
 
 export type DesiredGrant = { principal: string; role: Role };
 export type DesiredAccess = { inherit: boolean; grants: DesiredGrant[] };
@@ -25,7 +25,7 @@ export class EditError extends Error {
   }
 }
 
-/** Checks a principal against the format: identity, @all, or an existing group. Returns an error or null. */
+/** Checks a principal against the format: identity, declared service account, @all, or an existing group. Returns an error or null. */
 export function principalError(principal: string, org: Org): string | null {
   if (principal === "@all") return null;
   if (principal.startsWith("@")) {
@@ -33,7 +33,7 @@ export function principalError(principal: string, org: Org): string | null {
     return org.groups[name] ? null : `Unknown group "${name}": create .org/groups/${name}.yaml first`;
   }
   if (!IDENTITY.test(principal)) return `Invalid name "${principal}": use lowercase letters, digits, dots, dashes or underscores`;
-  if (principal.startsWith("agent-")) return `Invalid name "${principal}": the agent- prefix is reserved`;
+  if (principal.startsWith("agent-") && !isService(org, principal)) return `Invalid name "${principal}": the agent- prefix is reserved for the service accounts of this repository`;
   return null;
 }
 
