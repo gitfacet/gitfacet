@@ -231,7 +231,7 @@ jobs:
   build:
     needs: [gate]
     if: needs.gate.outputs.enabled == 'true' && needs.gate.outputs.changed == 'true' && github.event_name == 'workflow_run'
-    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: staging
     permissions:

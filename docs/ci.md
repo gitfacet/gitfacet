@@ -272,10 +272,11 @@ jobs use `${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubunt
 The repository variable `GITFACET_CI_HEAVY_RUNNER` is preferred for those jobs, with
 `GITFACET_CI_RUNNER` retained as a single-label fallback. The exact configurable jobs are
 `ci.yml`'s `build-dist`, `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`, `shard-saas`,
-and `shard-public`, plus `cd-dist.package`, `cd-e2e-live.live`, `cd-saas.build`, and
-`cd-public-pr.prepare`. `cd-railway.build` and `cd-saas.deploy-production` stay on GitHub-hosted
-`ubuntu-latest` because they carry the production environment or package-write permission. Plan,
-aggregate, scope, publish, sync, and all other deployment gates stay on `ubuntu-latest`.
+and `shard-public`, plus `cd-dist.package`, `cd-e2e-live.live`, and `cd-public-pr.prepare`.
+`cd-railway.build`, `cd-saas.build`, and `cd-saas.deploy-production` stay on GitHub-hosted
+`ubuntu-latest` because they carry a deployment environment (`staging`/`production`) or the
+`packages: write` permission. Plan, aggregate, scope, publish, sync, and all other deployment
+gates stay on `ubuntu-latest`.
 
 The workflow installs Node, Rust, the cargo tools, Trivy, actionlint, zizmor and Docker Buildx
 itself, at fixed versions. The rest is expected on the machine, as on GitHub's `ubuntu-latest`;
@@ -285,7 +286,7 @@ provide:
 
 - Ubuntu 22.04 or 24.04 on x86-64, Docker usable by the job's user, and about 14 GB free disk;
 - Docker Engine with the Compose and Buildx plugins, usable by the job's user;
-- passwordless `sudo` for the optional hosted-runner disk cleanup;
+- passwordless `sudo` (enforced by `tests/ci/tasks.sh prereqs` at the start of every CI shard, and used for conditional disk cleanup);
 - `bash git curl python3` (with PyYAML, or `ruby`) `perl openssl jq tar gzip zstd pgrep bc sha256sum
   base64 nc timeout shellcheck awk sed find pipx flock` (`pipx` installs zizmor; `zstd` validates
   promoted `.tar.zst` cache archives; `flock` is the lock of the CPU-heavy step queue).
@@ -322,8 +323,8 @@ per month.
    `blacksmith-4vcpu-ubuntu-2404`. Keep `GITFACET_CI_RUNNER` empty unless a single label for all
    legacy jobs is required. RunsOn uses its assigned label in the same variable.
 3. Re-run CI and the CD workflows. Confirm the listed heavy jobs use the selected label while
-   `plan`, `ci`, scope, publish, `cd-railway.build`, and `cd-saas.deploy-production` remain on
-   `ubuntu-latest`.
+   `plan`, `ci`, scope, publish, `cd-railway.build`, `cd-saas.build`, and
+   `cd-saas.deploy-production` remain on `ubuntu-latest`.
 
 To go back to GitHub's machines, delete both `GITFACET_CI_HEAVY_RUNNER` and `GITFACET_CI_RUNNER`.
 

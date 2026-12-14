@@ -188,12 +188,12 @@ assert "needs.scope.outputs.ship == 'true'" in " ".join(str(deploy.get("if") or 
 )
 deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
 
-# CD routing keeps CPU-heavy build/test jobs configurable while production environments and
+# CD routing keeps CPU-heavy build/test jobs configurable while deployment environments and
 # package pushes remain on GitHub-hosted runners.
 cd_e2e_live = workflows["cd-e2e-live.yml"]
 assert cd_e2e_live["jobs"]["live"].get("runs-on") == heavy_runner, "cd-e2e-live:live heavy runner"
 cd_saas = workflows["cd-saas.yml"]
-assert cd_saas["jobs"]["build"].get("runs-on") == heavy_runner, "cd-saas:build heavy runner"
+assert cd_saas["jobs"]["build"].get("runs-on") == "ubuntu-latest", "cd-saas:build staging/package-write runner"
 assert cd_saas["jobs"]["deploy-production"].get("runs-on") == "ubuntu-latest", "cd-saas:deploy-production production runner"
 cd_public_pr = workflows["cd-public-pr.yml"]
 assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner, "cd-public-pr:prepare heavy runner"

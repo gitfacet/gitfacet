@@ -280,10 +280,10 @@ Start with trusted main and same-repository PRs. Keep untrusted fork PRs on GitH
 until the provider demonstrates VM isolation, token scoping, network egress controls, and complete
 OIDC support. Set `GITFACET_CI_HEAVY_RUNNER` in repository Actions variables to the provider label.
 The value routes `build-dist`, `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`,
-`shard-saas`, `shard-public`, `cd-dist.package`, `cd-e2e-live.live`, `cd-saas.build`, and
-`cd-public-pr.prepare`. `GITFACET_CI_RUNNER` remains a fallback for one-label installations.
-`cd-railway.build` and `cd-saas.deploy-production` stay on `ubuntu-latest` because they carry
-production environment or package-write privileges. Plan, aggregate, scope, publish, and sync
+`shard-saas`, `shard-public`, `cd-dist.package`, `cd-e2e-live.live`, and `cd-public-pr.prepare`.
+`GITFACET_CI_RUNNER` remains a fallback for one-label installations. `cd-railway.build`,
+`cd-saas.build`, and `cd-saas.deploy-production` stay on `ubuntu-latest` because they carry a
+deployment environment or `packages: write` privileges. Plan, aggregate, scope, publish, and sync
 jobs stay on `ubuntu-latest`.
 The measured PR #145 workload is expected to move from roughly 13 minutes wall-clock toward
 9–14 minutes on a warm 4–8 vCPU runner. Reusing the verified PR image saves about 9m28s on the
