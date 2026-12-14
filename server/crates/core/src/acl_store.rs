@@ -8,11 +8,11 @@
 //!
 //! History cutoff (design section 7): the history of permission states up to H is read from
 //! josh alone. Josh's GraphQL endpoint returns, in a single query, the list of rights-view
-//! commits with each one's original commit ID (the commit on `main` where permissions changed);
+//! commits with each one's original commit ID (the commit on a branch tip where permissions changed);
 //! the content of each state comes from the local rules repo, populated by fetching the rights
 //! view pinned at H, which brings its full history. The per-period filter is computed from it
 //! (`acl::RightsHistory::view`). When it has boundaries, the gateway verifies via the same
-//! interface that `main` is linear since the oldest boundary; otherwise 503. The result is
+//! interface that the branch is linear since the oldest boundary; otherwise 503. The result is
 //! cached by `(H, identity)`.
 //!
 //! All caches are keyed by served repository ([`RepoKey`]) first: two workspaces at the same
@@ -29,26 +29,26 @@ use anyhow::Result;
 
 use crate::observe::{self, CacheUse, Probe};
 use crate::traits::PolicyStore;
-use crate::types::{RepoKey, RepoSession};
+use crate::types::{BranchSnapshot, RepoKey, RepoSession};
 
 /// Number of commits whose rules are cached in memory.
-const HEADS_KEPT: usize = 256;
+const HEADS_KEPT: usize = 512;
 /// Number of views `(head, identity)` cached in memory.
 const VIEWS_KEPT: usize = 4096;
 /// Number of heads whose rights history and linearity are cached in memory.
-const HISTORIES_KEPT: usize = 64;
+const HISTORIES_KEPT: usize = 256;
 /// Previously parsed permission states, keyed by rights-view commit.
 const STATES_KEPT: usize = 8192;
 /// Limit on reading the rights history (number of permission changes). Beyond this, older
 /// states are not read and nothing is visible before the oldest read state: narrower view,
 /// never wider.
 pub const MAX_RIGHTS_LOG: usize = 5000;
-/// Commits read per query when walking `main` along first parents.
+/// Commits read per query when walking a branch tip along first parents.
 pub const CHAIN_PAGE: usize = 2000;
 /// Maximum commits walked to verify linearity of a new head (excluding segments already
 /// verified for an earlier head). Beyond this, an unreached boundary returns 503.
 pub const MAX_CHAIN_WALK: usize = 200_000;
-/// Commits read per query when searching for exact renames on `main`.
+/// Commits read per query when searching for exact renames on a branch tip.
 pub const RENAMES_PAGE: usize = 500;
 
 /// Why a commit's rules are unavailable. In both cases: 503.
@@ -91,7 +91,7 @@ impl std::fmt::Display for RulesError {
     }
 }
 
-/// A commit on `main` and its exact renames `(old_path, new_path)`.
+/// A commit on a branch tip and its exact renames `(old_path, new_path)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRenames {
     pub commit: String,
@@ -140,14 +140,14 @@ pub fn pair_renames(
     out
 }
 
-/// A commit in the rights view and the original commit on `main` that produced it.
+/// A commit in the rights view and the original commit on a branch tip that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RightsLogEntry {
     /// Commit ID in the rights view (`…@H:[::**/.permissions,::.org/]`).
     pub filtered: String,
-    /// Original commit ID on `main`.
+    /// Original commit ID on a branch tip.
     pub original: String,
-    /// Original parents (empty: first commit on `main`).
+    /// Original parents (empty: first commit on a branch tip).
     pub parents: Vec<String>,
 }
 
@@ -158,7 +158,7 @@ pub enum ViewError {
     Rules(RulesError),
     /// Filter cannot be constructed (unrepresentable path, too long): 500 or 503.
     Period(PeriodError),
-    /// Merge commit or boundary off `main`'s first-parent chain after the oldest boundary.
+    /// Merge commit or boundary off the branch first-parent chain after the oldest boundary.
     NonLinear { periods: usize },
 }
 
@@ -169,13 +169,13 @@ impl std::fmt::Display for ViewError {
             ViewError::Period(e) => write!(f, "{e}"),
             ViewError::NonLinear { periods } => write!(
                 f,
-                "non-linear history on main after the oldest boundary ({periods} periods)"
+                "non-linear history after the oldest boundary ({periods} periods)"
             ),
         }
     }
 }
 
-/// Linear suffix of `main` below a head: rights commits reached along first parents without
+/// Linear suffix of a branch below a head: rights commits reached along first parents without
 /// crossing a merge (a merge that is itself a rights commit is included).
 #[derive(Debug, Default)]
 struct Chain {
@@ -255,7 +255,7 @@ pub struct AclStore<P> {
     histories: Mutex<Bounded<(RepoKey, String), Arc<RightsHistory>>>,
     /// Permission state by `(repo, rights-view commit)` (`None`: invalid).
     states: Mutex<Bounded<(RepoKey, String), StateEntry>>,
-    /// Linear suffix of `main` by `(repo, head)`.
+    /// Linear first-parent suffix by `(repo, branch tip)`.
     chains: Mutex<Bounded<(RepoKey, String), Arc<Chain>>>,
     /// Read limits (module defaults; lowered by tests).
     pub limits: Limits,
@@ -313,6 +313,18 @@ impl<P: PolicyStore> AclStore<P> {
 
     pub fn upstream_url(&self, s: &RepoSession) -> Option<String> {
         self.source.upstream_url(s)
+    }
+
+    pub async fn branches(&self, s: &RepoSession) -> Result<BranchSnapshot, RulesError> {
+        self.source.branches(s).await.map_err(source_error)
+    }
+
+    pub async fn branches_locked(&self, s: &RepoSession) -> Result<BranchSnapshot, RulesError> {
+        self.source.branches_locked(s).await.map_err(source_error)
+    }
+
+    pub async fn branches_only(&self, s: &RepoSession) -> Result<BranchSnapshot, RulesError> {
+        self.source.branches_only(s).await.map_err(source_error)
     }
 
     /// Repository loading lock, waited for at most `loading_wait` (never unbounded).
@@ -522,7 +534,7 @@ impl<P: PolicyStore> AclStore<P> {
         Ok(view)
     }
 
-    /// History of permission states on `main` up to `head` (whose state is `acl`).
+    /// History of permission states on a branch tip up to `head` (whose state is `acl`).
     async fn history_at(
         &self,
         s: &RepoSession,
@@ -581,9 +593,9 @@ impl<P: PolicyStore> AclStore<P> {
         Ok(history)
     }
 
-    /// Exact renames on `main` from the first read state up to `head`, oldest to newest,
+    /// Exact renames on a branch tip from the first read state up to `head`, oldest to newest,
     /// each tagged with the index of the effective permission state. Walking stops at the
-    /// first state's commit, the root commit of `main`, or a merge (past a merge, no boundary
+    /// first state's commit, the branch root commit, or a merge (past a merge, no boundary
     /// is allowed: `chain_at`). Too long: 503, never a wider view.
     async fn moves_at(
         &self,
@@ -609,20 +621,20 @@ impl<P: PolicyStore> AclStore<P> {
             }
             if page[0].commit != cur {
                 return Err(RulesError::Unavailable(format!(
-                    "inconsistent main history at {cur}"
+                    "inconsistent branch history at {cur}"
                 )));
             }
             let mut next = None;
             for (i, c) in page.iter().enumerate() {
                 if i > 0 && Some(&c.commit) != page[i - 1].parents.first() {
                     return Err(RulesError::Unavailable(format!(
-                        "inconsistent main history after {}",
+                        "inconsistent branch history after {}",
                         page[i - 1].commit
                     )));
                 }
                 if c.parents.len() > 1 {
                     if !c.renames.is_empty() || idx > 0 {
-                        tracing::warn!(commit = %c.commit, "merge on main: earlier moves ignored");
+                        tracing::warn!(commit = %c.commit, "merge on branch: earlier moves ignored");
                     }
                     break 'walk;
                 }
@@ -675,7 +687,7 @@ impl<P: PolicyStore> AclStore<P> {
         Ok(files.into_iter().collect())
     }
 
-    /// All files on `main` at commit `head`.
+    /// All files on a branch tip at commit `head`.
     pub async fn all_paths_at(
         &self,
         s: &RepoSession,
@@ -753,14 +765,14 @@ impl<P: PolicyStore> AclStore<P> {
                 .map_err(unavailable)?;
             if page.first().map(|(c, _)| c.as_str()) != Some(cur.as_str()) {
                 return Err(RulesError::Unavailable(format!(
-                    "inconsistent main history at {cur}"
+                    "inconsistent branch history at {cur}"
                 )));
             }
             let mut next = None;
             for (i, (commit, parents)) in page.iter().enumerate() {
                 if i > 0 && Some(commit) != page[i - 1].1.first() {
                     return Err(RulesError::Unavailable(format!(
-                        "inconsistent main history after {}",
+                        "inconsistent branch history after {}",
                         page[i - 1].0
                     )));
                 }
@@ -783,7 +795,7 @@ impl<P: PolicyStore> AclStore<P> {
                     break 'walk;
                 }
                 if walked >= self.limits.chain_walk {
-                    tracing::error!(%head, limit = self.limits.chain_walk, "main history walk aborted");
+                    tracing::error!(%head, limit = self.limits.chain_walk, "branch history walk aborted");
                     break 'walk;
                 }
                 next = Some(parents[0].clone());
@@ -1071,7 +1083,7 @@ mod tests {
     }
 
     impl Hist {
-        /// Linear `main`: commits 1..=n, permission state given by `state(i)`.
+        /// Linear branch: commits 1..=n, permission state given by `state(i)`.
         fn linear(n: u32, state: impl Fn(u32) -> &'static str) -> Hist {
             let mut parents = HashMap::new();
             let mut rights = HashMap::new();
@@ -1180,7 +1192,7 @@ mod tests {
             v.filter,
             rev(&format!("<{}:exclude[::rh/direction],_:nop", cid(3)))
         );
-        // bob: no change, simple filter, without walking main.
+        // bob: no change, simple filter, without walking the branch.
         let b = store
             .view_at(&sess(), &cid(5), "bob")
             .await
@@ -1378,7 +1390,7 @@ mod tests {
             ));
         }
         *store.source().fail_log.lock().unwrap() = false;
-        // Walk of main fails: only the identity with a boundary is refused.
+        // Walk of branch fails: only the identity with a boundary is refused.
         *store.source().fail_walk.lock().unwrap() = true;
         assert!(store
             .view_at(&sess(), &cid(3), "bob")

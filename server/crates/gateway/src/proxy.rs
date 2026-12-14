@@ -18,6 +18,7 @@ use gitacl_core::{
     JoshRuntime, PolicyStore, RepoKey, RepoPath, RepoSession, RequestTarget, RulesError,
     TenantError, TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };
+use gitacl_reference_repository::BranchSnapshot;
 
 use crate::limits::Limits;
 use crate::pktline::{self, PktError, UploadRequest};
@@ -70,6 +71,16 @@ pub const ENVELOPE_NOTICE: &str =
 /// `(repo, identity, advertised commit SHA)`.
 type AnnounceKey = (RepoKey, String, String);
 
+/// Cached branch-independent result of a Josh view computation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedView {
+    pub tip: Option<String>,
+    pub caps: String,
+    pub filter: String,
+    pub filter_sha256: String,
+    pub bounds: Vec<(String, String)>,
+}
+
 struct CounterGuard(Arc<AtomicUsize>);
 
 impl CounterGuard {
@@ -110,7 +121,8 @@ pub struct App<T, I, P, J> {
     pub gw: Gateway<T, I, P, J>,
     /// `(repo, identity, advertised SHA under refs/heads/<branch>)` → `(commit H, timestamp)`.
     announced: Mutex<Bounded<AnnounceKey, (String, Instant)>>,
-    advertisements: Mutex<Bounded<(RepoKey, String, String), pktline::Advertisement>>,
+    /// Branch-independent pinned views keyed by `(repository, upstream head, filter hash)`.
+    advertisements: Mutex<Bounded<(RepoKey, String, String), PinnedView>>,
     /// Repositories observed through an authorized request. Caller authorization is re-checked
     /// per request on `/status` rather than reusing another caller's upstream access.
     served: Mutex<Bounded<RepoKey, ServedRepo>>,
@@ -127,6 +139,8 @@ pub struct App<T, I, P, J> {
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
     /// `/ready`.
     pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
+    /// Last complete upstream branch snapshot, replaced atomically after synchronization.
+    pub(crate) last_branches: Mutex<Bounded<RepoKey, (BranchSnapshot, Instant)>>,
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
@@ -258,7 +272,26 @@ pub(crate) fn busy() -> Response<Body> {
 /// paths and is only logged at `debug` level).
 pub(crate) fn filter_id(filter: &str) -> String {
     let d = ring::digest::digest(&ring::digest::SHA256, filter.as_bytes());
-    d.as_ref()[..6].iter().map(|b| format!("{b:02x}")).collect()
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn advertisement_caps(body: &[u8]) -> String {
+    pktline::parse(body)
+        .ok()
+        .into_iter()
+        .flatten()
+        .find_map(|packet| match packet {
+            pktline::Pkt::Data(data) => std::str::from_utf8(data).ok().and_then(|line| {
+                line.split_once('\0').map(|(_, caps)| {
+                    caps.split_whitespace()
+                        .filter(|cap| !cap.starts_with("symref="))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+            }),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Response body that holds the session (including the josh lease) until streaming finishes:
@@ -315,6 +348,7 @@ where
             head_checks: Mutex::new(Bounded::new(1024)),
             pushes: Mutex::new(Bounded::new(1024)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
+            last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
             readiness: Readiness::default(),
         }
     }
@@ -614,10 +648,15 @@ where
             }) {
                 Some(value) => value,
                 None => {
-                    let head = match self.gw.policy.head(&session).await {
-                        Ok(head) => head,
+                    let snapshot = match self.gw.policy.branches(&session).await {
+                        Ok(snapshot) => snapshot,
                         Err(_) => continue,
                     };
+                    let head = match snapshot.default_head(session.tenant.default_branch()) {
+                        Some(head) => head.to_string(),
+                        None => continue,
+                    };
+                    self.remember_branches(&session, snapshot);
                     let acl = match self.gw.policy.rules_at(&session, &head).await {
                         Ok(acl) => acl,
                         Err(_) => continue,
@@ -1306,7 +1345,7 @@ where
             .bytes()
             .await
             .map_err(|e| PktError::Encoding(e.to_string()))?;
-        let r = pktline::rewrite_advertisement(&body, &head, &s.tenant.branch).map(|_| ());
+        let r = pktline::rewrite_advertisement(&body, &head, s.tenant.default_branch()).map(|_| ());
         josh_checked(s, &r);
         r
     }
@@ -1368,27 +1407,65 @@ where
             .map(|(h, _)| h)
     }
 
-    pub(crate) async fn current_head(&self, s: &RepoSession) -> Result<String, Response<Body>> {
-        let head = telemetry::timed(Phase::Head, self.gw.policy.head(s), |r| {
-            if r.is_ok() {
-                PhaseOutcome::Ok
-            } else {
-                PhaseOutcome::Error
-            }
-        })
+    /// Publish a complete branch generation and keep the legacy default-head cache aligned.
+    pub(crate) fn remember_branches(&self, s: &RepoSession, snapshot: BranchSnapshot) {
+        let at = Instant::now();
+        self.last_branches
+            .lock()
+            .unwrap()
+            .insert(s.cache_key(), (snapshot.clone(), at));
+        if let Some(head) = snapshot.heads.get(s.tenant.default_branch()) {
+            self.last_head
+                .lock()
+                .unwrap()
+                .insert(s.cache_key(), (head.clone(), at));
+        }
+    }
+
+    async fn resolve_head_check<F>(
+        &self,
+        s: &RepoSession,
+        fetch: F,
+    ) -> Result<String, Response<Body>>
+    where
+        F: std::future::Future<Output = Result<BranchSnapshot, RulesError>>,
+    {
+        let resolved = telemetry::timed(
+            Phase::Head,
+            async {
+                let snapshot = fetch.await?;
+                let Some(head) = snapshot
+                    .default_head(s.tenant.default_branch())
+                    .map(str::to_string)
+                else {
+                    return Err(RulesError::Unavailable(
+                        "upstream default branch is missing".into(),
+                    ));
+                };
+                Ok((snapshot, head))
+            },
+            |r| {
+                if r.is_ok() {
+                    PhaseOutcome::Ok
+                } else {
+                    PhaseOutcome::Error
+                }
+            },
+        )
         .await;
-        match head {
-            Ok(head) => {
+        match resolved {
+            Ok((snapshot, head)) => {
                 Self::record_event(&self.head_checks, &s.cache_key());
-                self.last_head
-                    .lock()
-                    .unwrap()
-                    .insert(s.cache_key(), (head.clone(), Instant::now()));
+                self.remember_branches(s, snapshot);
                 Ok(head)
             }
             Err(e) => {
                 if !matches!(e, RulesError::UpstreamDenied(_)) {
-                    tracing::error!(tenant = %s.tenant.id, "tip of {} unreadable: {e}", s.tenant.branch);
+                    tracing::error!(
+                        tenant = %s.tenant.id,
+                        "tip of {} unreadable: {e}",
+                        s.tenant.default_branch()
+                    );
                 }
                 self.readiness.fail(match &e {
                     RulesError::UpstreamDenied(_) => "upstream unavailable",
@@ -1400,6 +1477,10 @@ where
         }
     }
 
+    pub(crate) async fn current_head(&self, s: &RepoSession) -> Result<String, Response<Body>> {
+        self.resolve_head_check(s, self.gw.policy.branches(s)).await
+    }
+
     /// Head check while the caller owns the shared repository write lock. The reference-backed
     /// policy source uses its lock-aware synchronization path, so this cannot deadlock with a
     /// concurrent maintenance task.
@@ -1407,31 +1488,8 @@ where
         &self,
         s: &RepoSession,
     ) -> Result<String, Response<Body>> {
-        let head = telemetry::timed(Phase::Head, self.gw.policy.head_locked(s), |r| {
-            if r.is_ok() {
-                PhaseOutcome::Ok
-            } else {
-                PhaseOutcome::Error
-            }
-        })
-        .await;
-        match head {
-            Ok(head) => {
-                Self::record_event(&self.head_checks, &s.cache_key());
-                Ok(head)
-            }
-            Err(e) => {
-                if !matches!(e, RulesError::UpstreamDenied(_)) {
-                    tracing::error!(tenant = %s.tenant.id, "tip of {} unreadable: {e}", s.tenant.branch);
-                }
-                self.readiness.fail(match &e {
-                    RulesError::UpstreamDenied(_) => "upstream unavailable",
-                    RulesError::Invalid { .. } => "rules unavailable",
-                    RulesError::Unavailable(_) => "upstream unavailable",
-                });
-                Err(self.rules_failure(s, "-", &e).await)
-            }
-        }
+        self.resolve_head_check(s, self.gw.policy.branches_locked(s))
+            .await
     }
 
     /// Filter for `user` at commit `head` (including history cutoff), or refusal response.
@@ -1540,9 +1598,17 @@ where
         head: &str,
         filter: &str,
     ) -> Result<pktline::Advertisement, Response<Body>> {
-        let cache_key = (s.cache_key(), head.to_string(), filter.to_string());
+        let cache_key = (s.cache_key(), head.to_string(), filter_id(filter));
         if let Some(cached) = self.advertisements.lock().unwrap().get(&cache_key) {
-            return Ok(cached);
+            let body = pktline::build_upload_advertisement(
+                s.tenant.default_branch(),
+                &cached.caps,
+                &[(s.tenant.default_branch(), cached.tip.as_deref())],
+            );
+            return Ok(pktline::Advertisement {
+                body,
+                tip: cached.tip,
+            });
         }
         let url = format!(
             "{}/info/refs?service=git-upload-pack",
@@ -1582,14 +1648,20 @@ where
             return Err(bad_gateway());
         }
         let rewritten = pktline::decode_body(&raw, encoding.as_deref(), MAX_ADVERTISEMENT)
-            .and_then(|b| pktline::rewrite_advertisement(&b, head, &s.tenant.branch));
+            .and_then(|b| pktline::rewrite_advertisement(&b, head, s.tenant.default_branch()));
         josh_checked(s, &rewritten.as_ref().map(|_| ()).map_err(Clone::clone));
         match rewritten {
             Ok(a) => {
-                self.advertisements
-                    .lock()
-                    .unwrap()
-                    .insert(cache_key, a.clone());
+                self.advertisements.lock().unwrap().insert(
+                    (s.cache_key(), head.to_string(), filter_id(filter)),
+                    PinnedView {
+                        tip: a.tip.clone(),
+                        caps: advertisement_caps(&a.body),
+                        filter: filter.to_string(),
+                        filter_sha256: filter_id(filter),
+                        bounds: Vec::new(),
+                    },
+                );
                 Ok(a)
             }
             Err(e @ PktError::NotHardened(_)) => {
@@ -3876,6 +3948,103 @@ MemAvailable:    1048576 kB\n";
         .await;
         assert_eq!(b_snap.0, StatusCode::NOT_FOUND);
         assert_eq!(b_snap, unknown_snap);
+    }
+
+    #[tokio::test]
+    async fn pinned_view_cache_is_branch_independent() {
+        let (app, seen) = gateway(false).await;
+        let main_session = session(&app).await;
+        let main_adv = app
+            .pinned_advertisement(&main_session, "claire", H1, ":/dev")
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(main_adv.tip.is_some());
+        let main_text = String::from_utf8(main_adv.body).unwrap();
+        assert!(main_text.contains("symref=HEAD:refs/heads/main"));
+        assert!(main_text.contains("refs/heads/main\n"));
+
+        let mut release_session = session(&app).await;
+        release_session.tenant.branch = "release".into();
+        let release_adv = app
+            .pinned_advertisement(&release_session, "claire", H1, ":/dev")
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(release_adv.tip, main_adv.tip);
+        let release_text = String::from_utf8(release_adv.body).unwrap();
+        assert!(release_text.contains("symref=HEAD:refs/heads/release"));
+        assert!(release_text.contains("refs/heads/release\n"));
+        assert!(!release_text.contains("refs/heads/main"));
+    }
+
+    #[tokio::test]
+    async fn missing_default_branch_marks_readiness_unready() {
+        use std::collections::BTreeMap;
+
+        struct MissingDefaultPolicy {
+            omit_default: Arc<AtomicBool>,
+        }
+        impl PolicyStore for MissingDefaultPolicy {
+            async fn branches(&self, _s: &RepoSession) -> anyhow::Result<BranchSnapshot> {
+                if self.omit_default.load(Ordering::SeqCst) {
+                    Ok(BranchSnapshot {
+                        heads: BTreeMap::from([("other".into(), H1.into())]),
+                    })
+                } else {
+                    Ok(BranchSnapshot {
+                        heads: BTreeMap::from([("main".into(), H1.into())]),
+                    })
+                }
+            }
+            async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
+                Ok(H1.into())
+            }
+            async fn rules_files(
+                &self,
+                _s: &RepoSession,
+                _head: &str,
+            ) -> anyhow::Result<(String, Vec<(String, String)>)> {
+                Ok((
+                    "t1".into(),
+                    rules("version: 2\ngrants:\n  \"@rh\": write\n"),
+                ))
+            }
+        }
+
+        let omit_default = Arc::new(AtomicBool::new(false));
+        let deny = Arc::new(AtomicBool::new(false));
+        let (josh, _) = fake_josh(false, deny).await;
+        let app = Arc::new(App::new(Gateway {
+            cfg: test_cfg(),
+            tenants: One::default(),
+            identity: Who::default(),
+            policy: AclStore::with_source(MissingDefaultPolicy {
+                omit_default: Arc::clone(&omit_default),
+            }),
+            josh: StaticJosh::new(
+                josh,
+                None,
+                PackMaintenance::new(MaintenanceConfig::default()),
+            ),
+            http: reqwest::Client::new(),
+            telemetry: crate::Telemetry::disabled(),
+            reference_git: None,
+        }));
+
+        let r = resolution();
+        let s = RepoSession {
+            josh: app.gw.josh.lease(&r.tenant, JoshOp::Read).await.unwrap(),
+            tenant: r.tenant,
+            upstream: r.upstream,
+        };
+        app.check_josh(&s).await.unwrap();
+        assert_eq!(app.ready().await.status(), StatusCode::OK);
+
+        omit_default.store(true, Ordering::SeqCst);
+        let err = app.current_head(&s).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(app.ready().await.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[cfg(feature = "telemetry")]
