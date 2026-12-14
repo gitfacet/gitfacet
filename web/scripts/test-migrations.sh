@@ -30,7 +30,12 @@ for _ in $(seq 1 60); do
   docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null 2>&1 && break
   sleep 1
 done
-docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null || fail "Postgres did not start"
+if ! docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null; then
+  # The container is removed on exit: show why it is not answering first.
+  docker inspect -f 'container: {{.State.Status}}, exit code {{.State.ExitCode}}, OOM killed {{.State.OOMKilled}}' "$NAME" >&2 || true
+  docker logs --tail 50 "$NAME" >&2 || true
+  fail "Postgres did not start"
+fi
 # pg_isready sometimes responds before initialization completes: wait for an actual query.
 for _ in $(seq 1 30); do
   docker exec "$NAME" psql -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1 && break
