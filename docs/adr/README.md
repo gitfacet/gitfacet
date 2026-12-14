@@ -25,6 +25,7 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-013](ADR-013-strict-member-directory.md) | Strict member directory | Accepted and implemented; `.org/users.yaml` is a closed repository allowlist, with optional OIDC provider filters | December 10, 2026 |
 | [ADR-014](ADR-014-josh-pool-oss.md) | JoshPool in the single-tenant OSS image and public export | Accepted and implemented in the single-tenant gateway and public export allowlist | December 13, 2026 |
 | [ADR-015](ADR-015-identities-and-service-accounts.md) | `.org/identities.yaml` and service accounts for agents (Clerk machines) | Accepted and implemented with workspace/repository ownership binding | December 13, 2026 |
+| [ADR-016](ADR-016-multi-branch.md) | Multi-branch support with branch-carried permissions | Accepted (specification ready for implementation) | December 14, 2026 |
 
 ## Questions still open
 
