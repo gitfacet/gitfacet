@@ -31,8 +31,10 @@ env:
   RUST_TOOLCHAIN: 1.91.1
   TRIVY_VERSION: 0.76.2
   TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+  TRIVY_SHA256_ARM64: ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c939fc83
   ACTIONLINT_VERSION: 1.7.12
   ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+  ACTIONLINT_SHA256_ARM64: 325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
   ZIZMOR_VERSION: 1.33.1
   TURBO_TELEMETRY_DISABLED: "1"
   DO_NOT_TRACK: "1"
@@ -180,6 +182,7 @@ jobs:
           SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
           PLAN_BUILD: ${{ steps.plan.outputs.run_build_dist }}
+          TARGET_RUNNER: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
         run: |
           set -euo pipefail
           imported=false
@@ -202,7 +205,10 @@ jobs:
             echo "::error::DIST_MANIFEST.txt must not be copied into the image context"
             exit 1
           fi
-          main_input_sha=$(cd "$RUNNER_TEMP/main-dist" && find . -type f ! -name DIST_MANIFEST.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          main_input_sha=$(cd "$RUNNER_TEMP/main-dist" && {
+            printf 'runner=%s\n' "$TARGET_RUNNER"
+            find . -type f ! -name DIST_MANIFEST.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+          } | sha256sum | cut -d' ' -f1)
           heads=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq ".[] | select(.base.ref == \"main\" and .merged_at != null and .head.repo.full_name == \"$REPO\") | .head.sha" 2>/dev/null | sort -u || true)
           for head in $heads; do
             runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&status=success&per_page=10" --jq ".workflow_runs[] | select(.head_repository.full_name == \"$REPO\" and .conclusion == \"success\" and .head_sha == \"$head\") | .id" 2>/dev/null || true)
@@ -566,14 +572,32 @@ jobs:
         if: contains(needs.plan.outputs.fast_tasks, 'workflow-lint')
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
+          case "$(uname -m)" in
+            x86_64)
+              trivy_archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+              trivy_sha="$TRIVY_SHA256"
+              actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+              actionlint_sha="$ACTIONLINT_SHA256"
+              ;;
+            aarch64|arm64)
+              trivy_archive="trivy_${TRIVY_VERSION}_Linux-ARM64.tar.gz"
+              trivy_sha="$TRIVY_SHA256_ARM64"
+              actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_arm64.tar.gz"
+              actionlint_sha="$ACTIONLINT_SHA256_ARM64"
+              ;;
+            *)
+              echo "::error::unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
+          printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
+          printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
           mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
-          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
-          pipx install "zizmor==${ZIZMOR_VERSION}"
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
+          pipx install --force "zizmor==${ZIZMOR_VERSION}"
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
       - run: bash tests/ci/tasks.sh prereqs
       - name: Run fast shard
@@ -673,6 +697,7 @@ jobs:
     permissions: { contents: read }
     env:
       CI_BUILDKIT_CACHE_WRITE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '1' || '0' }}
+      TARGET_RUNNER: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -705,7 +730,10 @@ jobs:
             echo "::error::DIST_MANIFEST.txt must not be copied into the image context"
             exit 1
           fi
-          dist_input_sha=$(cd .ci-out/dist && find . -type f ! -name DIST_MANIFEST.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          dist_input_sha=$(cd .ci-out/dist && {
+            printf 'runner=%s\n' "$TARGET_RUNNER"
+            find . -type f ! -name DIST_MANIFEST.txt -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+          } | sha256sum | cut -d' ' -f1)
           printf '%s\n' "$dist_input_sha" >"$RUNNER_TEMP/DIST_INPUT_SHA256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -762,13 +790,32 @@ jobs:
         if: contains(needs.plan.outputs.dist_tasks, 'dist-checks') || contains(needs.plan.outputs.dist_tasks, 'image-scan') || contains(needs.plan.outputs.dist_tasks, 'sbom')
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
+          case "$(uname -m)" in
+            x86_64)
+              trivy_archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+              trivy_sha="$TRIVY_SHA256"
+              actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+              actionlint_sha="$ACTIONLINT_SHA256"
+              ;;
+            aarch64|arm64)
+              trivy_archive="trivy_${TRIVY_VERSION}_Linux-ARM64.tar.gz"
+              trivy_sha="$TRIVY_SHA256_ARM64"
+              actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_arm64.tar.gz"
+              actionlint_sha="$ACTIONLINT_SHA256_ARM64"
+              ;;
+            *)
+              echo "::error::unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
+          printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
+          printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
           mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
-          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
+          pipx install --force "zizmor==${ZIZMOR_VERSION}"
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
       - run: |
           set -euo pipefail
@@ -957,10 +1004,32 @@ jobs:
       - name: Install public-export scanner
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
+          case "$(uname -m)" in
+            x86_64)
+              trivy_archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+              trivy_sha="$TRIVY_SHA256"
+              actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+              actionlint_sha="$ACTIONLINT_SHA256"
+              ;;
+            aarch64|arm64)
+              trivy_archive="trivy_${TRIVY_VERSION}_Linux-ARM64.tar.gz"
+              trivy_sha="$TRIVY_SHA256_ARM64"
+              actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_arm64.tar.gz"
+              actionlint_sha="$ACTIONLINT_SHA256_ARM64"
+              ;;
+            *)
+              echo "::error::unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
+          printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
+          printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
           mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
+          pipx install --force "zizmor==${ZIZMOR_VERSION}"
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0

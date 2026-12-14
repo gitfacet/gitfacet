@@ -1,7 +1,9 @@
 # CI/CD cost and speed study
 
 Date of the measurements: 2026-12-13. The repository is a private GitHub repository using
-standard Linux runners unless a workflow variable selects another label. Prices below are public
+standard Linux runners unless a workflow variable selects another label. CI heavy jobs support amd64
+and arm64 Linux self-hosted runners. Release packaging remains on an amd64 Linux runner selected
+by `GITFACET_CD_AMD64_RUNNER`. Prices below are public
 list-price estimates, excluding tax and support contracts. Provider prices and quotas change, so a
 purchase decision must be rechecked against the provider's current price sheet and the region used
 by the repository.
@@ -126,8 +128,9 @@ The recorded Plan for PR #90 `df21c376` was 4 HIT and 13 MISS, selecting `build-
 The release-image follow-up removes the main-only cold rebuild. `plan` now verifies a
 same-repository PR image artifact when the merged commit's assembled distributable inputs match the
 PR build (including PRs that changed `server/` or `dist/`). The artifact carries a deterministic
-`DIST_INPUT_SHA256` over the assembled
-files, excluding `DIST_MANIFEST.txt`, so squash merges do not depend on a local PR ref. The merge
+`DIST_INPUT_SHA256` over the selected heavy-runner label and the assembled files, excluding
+`DIST_MANIFEST.txt`, so an arm64 build cannot be reused by an amd64 runner and squash merges do not
+depend on a local PR ref. The merge
 parent must be a valid commit and `.github/workflows/ci.yml`, `turbo.json`, `tests/ci/`, and
 `dist/assemble.sh` must be unchanged across the merge. It is accepted only under the existing
 `GITFACET_CI_IMPORT_PR_CACHE` trust switch and only after its SHA-256 sidecar passes. With that
@@ -278,10 +281,12 @@ EBS, and S3 cache ownership are more important than the smallest migration.
 
 Start with trusted main and same-repository PRs. Keep untrusted fork PRs on GitHub-hosted runners
 until the provider demonstrates VM isolation, token scoping, network egress controls, and complete
-OIDC support. Set `GITFACET_CI_HEAVY_RUNNER` in repository Actions variables to the provider label.
-The value routes `build-dist`, `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`,
-`shard-saas`, `shard-public`, `cd-dist.package`, `cd-e2e-live.live`, and `cd-public-pr.prepare`.
-`GITFACET_CI_RUNNER` remains a fallback for one-label installations. `cd-railway.build`,
+OIDC support. Set `GITFACET_CI_HEAVY_RUNNER` in repository Actions variables to the provider's amd64 or arm64
+Linux label. The value routes `build-dist`, `shard-fast`, `shard-e2e-host`, `shard-dist`,
+`shard-load`, `shard-saas`, `shard-public`, and `cd-public-pr.prepare`. Set
+`GITFACET_CD_AMD64_RUNNER` for the amd64-only `cd-dist.package` and `cd-e2e-live.live` jobs, or
+leave it unset to use `ubuntu-latest`. `GITFACET_CI_RUNNER` remains a fallback for one-label
+installations. `cd-railway.build`,
 `cd-saas.build`, and `cd-saas.deploy-production` stay on `ubuntu-latest` because they carry a
 deployment environment or `packages: write` privileges. Plan, aggregate, scope, publish, and sync
 jobs stay on `ubuntu-latest`.

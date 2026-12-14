@@ -37,8 +37,10 @@ env:
   RUST_TOOLCHAIN: 1.91.1
   TRIVY_VERSION: 0.76.2
   TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+  TRIVY_SHA256_ARM64: ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c939fc83
   ACTIONLINT_VERSION: 1.7.12
   ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+  ACTIONLINT_SHA256_ARM64: 325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
   ZIZMOR_VERSION: 1.33.1
   PUBLIC_REPO: gitfacet/gitfacet-server
   SYNC_BRANCH: sync/oss-main
@@ -123,14 +125,32 @@ jobs:
       - name: Install trivy, actionlint, and zizmor (exact versions, verified checksums)
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
+          case "$(uname -m)" in
+            x86_64)
+              trivy_archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+              trivy_sha="$TRIVY_SHA256"
+              actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+              actionlint_sha="$ACTIONLINT_SHA256"
+              ;;
+            aarch64|arm64)
+              trivy_archive="trivy_${TRIVY_VERSION}_Linux-ARM64.tar.gz"
+              trivy_sha="$TRIVY_SHA256_ARM64"
+              actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_arm64.tar.gz"
+              actionlint_sha="$ACTIONLINT_SHA256_ARM64"
+              ;;
+            *)
+              echo "::error::unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
+          printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
+          printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
           mkdir -p "$HOME/.local/bin"
-          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
-          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
-          pipx install "zizmor==${ZIZMOR_VERSION}"
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
+          pipx install --force "zizmor==${ZIZMOR_VERSION}"
 
       - name: Assemble public export (without .github)
         env:
