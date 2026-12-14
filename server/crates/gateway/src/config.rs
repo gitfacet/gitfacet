@@ -131,7 +131,20 @@ impl GatewayConfig {
             };
             r.with_context(|| format!("cleaning {}", pushes.display()))?;
         }
-        private_dir(&pushes)
+        private_dir(&pushes)?;
+        let uploads = self.state_dir.join("uploads");
+        if let Ok(meta) = std::fs::symlink_metadata(&uploads) {
+            if meta.file_type().is_symlink() {
+                bail!("{} is a symlink: refused", uploads.display());
+            }
+            let r = if meta.is_dir() {
+                std::fs::remove_dir_all(&uploads)
+            } else {
+                std::fs::remove_file(&uploads)
+            };
+            r.with_context(|| format!("cleaning {}", uploads.display()))?;
+        }
+        private_dir(&uploads)
     }
 }
 
@@ -230,6 +243,15 @@ mod tests {
             0
         );
         assert_eq!(mode(&c.state_dir.join("pushes")), 0o700);
+        std::fs::create_dir_all(c.state_dir.join("uploads/123-0-1/objects")).unwrap();
+        c.prepare_state_dir().unwrap();
+        assert_eq!(
+            std::fs::read_dir(c.state_dir.join("uploads"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(mode(&c.state_dir.join("uploads")), 0o700);
         // Overly permissive mode: tightened to 0700.
         std::fs::set_permissions(&c.state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         c.prepare_state_dir().unwrap();
