@@ -389,14 +389,9 @@ task_web_unlocked() {
   compute 6 npx --no-install tsc --noEmit
   npm run lint --if-present
   npm test --if-present
-  # Production build with dummy variables (nothing connects during the build).
-  NEXT_TELEMETRY_DISABLED=1 \
-    BETTER_AUTH_SECRET=ci-dummy-ci-dummy-ci-dummy-ci-dummy \
-    BETTER_AUTH_URL=https://app.example.test \
-    DATABASE_URL=postgres://ci:ci@127.0.0.1:5432/ci \
-    GITACL_PUBLIC_URL=https://gateway.example.test \
-    INTERNAL_API_SECRET=ci-dummy-ci-dummy-ci-dummy-ci-dummy \
-    compute 6 npm run build
+  # Production build without any variable, as in web/Dockerfile: a page that needs the database or a
+  # secret while Next.js prerenders fails here, not in the deployment's image build.
+  NEXT_TELEMETRY_DISABLED=1 compute 6 npm run build
 }
 task_web() { locked web-npm task_web_unlocked; }
 task_idp() {
