@@ -5,7 +5,7 @@ import { ClosingCta } from "../site-chrome";
 export const metadata: Metadata = {
   title: "Manifesto — GitFacet",
   description:
-    "Text files with history are now the default context for people and agents alike. Git itself has no read permissions below the repository.",
+    "Text files with history are now the default context for people and agents alike. Git is the right way to track them but has no read permissions.",
 };
 
 /** /manifesto: why GitFacet exists, and how it compares with the alternatives. */
@@ -16,10 +16,14 @@ export default function ManifestoPage() {
         <div className="gf-container gf-page-hero">
           <p className="gf-label">Manifesto</p>
           <h1 className="gf-manifesto-text" id="manifesto-title">
-            Text files with history are now the default context for people and agents alike.{" "}
+            <span>Text files with history are now the default context for people and agents alike.</span>
+            <span className="gf-dim">Git is the right way to track them but has no read permissions.</span>
             <span className="gf-dim">
-              Git itself has no read permissions below the repository, so teams split repositories, or hand the job to
+              No Git server allows permissions below the repository, so teams split repositories, or hand the job to
               tools that filter too late.
+            </span>
+            <span>
+              Introducing <b className="gf-manifesto-name">GitFacet</b>: a Git server that enforces permissions set in code.
             </span>
           </h1>
         </div>

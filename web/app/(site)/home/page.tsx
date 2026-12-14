@@ -2,15 +2,19 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { auth } from "@clerk/nextjs/server";
 import { redirect } from "next/navigation";
+import { DittoLogo } from "../_components/ditto-logo";
 import { FacetViewer } from "../_components/facet-viewer";
 import { ClosingCta, OSS_REPO_URL } from "../site-chrome";
 
 export const metadata: Metadata = {
-  title: "GitFacet — One Git repository, a facet for every person and every AI agent",
+  title: "GitFacet — A Git server that enforces permissions per folder, not per repo",
   description:
     "GitFacet adds per-folder read permissions to a Git repository. Each person and each AI agent clones only what they may read, history included, with plain git.",
 };
 
+
+/** The "Trusted by" band under the hero: hidden for now, set to true to show it again. */
+const SHOW_TRUSTED_BY = false;
 
 /** Git clients that work with GitFacet unchanged: it is a Git remote like any other. */
 const gitClients = ["git", "VS Code", "JetBrains IDEs", "Claude Code", "Codex", "Cursor", "GitHub Actions", "Any CI runner"];
@@ -44,8 +48,8 @@ const permissionsAsCode = ["Reviewed in pull requests", "Versioned in git log", 
 const steps = [
   {
     n: "01",
-    title: "Connect GitHub",
-    text: "Install the GitFacet app on your GitHub account. Each repository you pick gets a replica in your workspace.",
+    title: "Connect GitHub or GitLab",
+    text: "Connect your GitHub or GitLab account. Each repository you pick gets a replica in your workspace.",
   },
   {
     n: "02",
@@ -76,11 +80,11 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               <li className="gf-term-auth">With authorizations</li>
             </ul>
             <h1>
-              <span>One Git repository.</span>
-              <span className="gf-dim">A facet for every person and every AI agent.</span>
+              <span>A Git server</span>
+              <span className="gf-dim">that enforces permissions per folder, not per repo.</span>
             </h1>
             <p className="gf-lead">
-              Per-folder permissions on a plain Git server. Everyone clones only what they may read.{" "}
+              One repository. Your permissions decide what lands in your clone, for people and AI agents alike.{" "}
               <Link href="/manifesto">Read the manifesto →</Link>
             </p>
             <div className="gf-actions">
@@ -112,11 +116,27 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         </div>
       </section>
 
+      {SHOW_TRUSTED_BY && (
+        <section className="gf-trusted" aria-label="Trusted by">
+          <div className="gf-container">
+            <p className="gf-label">Trusted by</p>
+            <ul>
+              <li>
+                <span className="gf-trusted-wordmark">Ovrsea</span>
+              </li>
+              <li>
+                <DittoLogo />
+              </li>
+            </ul>
+          </div>
+        </section>
+      )}
+
       <section className="gf-section" aria-labelledby="git-server-title">
         <div className="gf-container gf-split">
           <div>
             <p className="gf-label">Just a Git server</p>
-            <h2 id="git-server-title">No new app to adopt. It is a Git server.</h2>
+            <h2 id="git-server-title">If it works with Git, it works with GitFacet.</h2>
             <p className="gf-lead">
               GitFacet speaks the Git protocol over HTTPS. Clone, pull and push as you would with any remote: your
               editor, your agents and your CI keep working as they are. Only what each of them receives changes.
