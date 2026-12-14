@@ -531,42 +531,69 @@ where
         }
     }
 
-    /// Whether `user` may write somewhere, from the rules at the tip last read (memory), or
-    /// at a tip read now when none is known yet.
+    /// Whether `user` may write somewhere, from the default branch rules (loaded if not yet
+    /// cached) plus any cached rules of other known branches in `last_branches`.
+    ///
+    /// On a multi-branch repository, if the default branch is read-only for `user` and another
+    /// known branch is not yet cached in memory, this fails open (`Ok(true)`) only for the
+    /// pre-body `NO_WRITE_BODY_CAP` sizing check (design §2.1 / §6.6); authoritative branch-local
+    /// authorization still runs in `run_push` once the target branch is parsed.
     async fn may_write_somewhere(
         &self,
         s: &RepoSession,
         user: &str,
     ) -> Result<bool, Response<Body>> {
-        if let Some((snapshot, _)) = self.last_branches.lock().unwrap().get(&s.cache_key()) {
-            if !snapshot.heads.is_empty() {
-                let mut all_cached = true;
-                let mut any_write = false;
-                for head in snapshot.heads.values() {
-                    match self.gw.policy.cached_rules(&s.cache_key(), head) {
-                        Some(Ok(acl)) => any_write |= acl.may_write_somewhere(user),
-                        _ => all_cached = false,
+        let repo = s.cache_key();
+        let default_branch = s.tenant.default_branch();
+        let mut snapshot = self
+            .last_branches
+            .lock()
+            .unwrap()
+            .get(&repo)
+            .map(|(snapshot, _)| snapshot);
+        let default_head = match snapshot
+            .as_ref()
+            .and_then(|snap| snap.default_head(default_branch))
+            .map(str::to_string)
+            .or_else(|| self.known_head(s))
+        {
+            Some(head) => head,
+            None => {
+                let head = self.current_head(s).await?;
+                snapshot = self
+                    .last_branches
+                    .lock()
+                    .unwrap()
+                    .get(&repo)
+                    .map(|(snapshot, _)| snapshot);
+                head
+            }
+        };
+        let default_acl = match self.gw.policy.rules_at(s, &default_head).await {
+            Ok(acl) => acl,
+            Err(e) => return Err(self.rules_failure(s, user, &e).await),
+        };
+        if default_acl.may_write_somewhere(user) {
+            return Ok(true);
+        }
+        let Some(snapshot) = snapshot else {
+            return Ok(false);
+        };
+        for (branch, head) in &snapshot.heads {
+            if branch == default_branch || head == &default_head {
+                continue;
+            }
+            match self.gw.policy.cached_rules(&repo, head) {
+                Some(Ok(acl)) => {
+                    if acl.may_write_somewhere(user) {
+                        return Ok(true);
                     }
                 }
-                if any_write {
-                    return Ok(true);
-                }
-                if all_cached {
-                    return Ok(false);
-                }
-                if snapshot.heads.len() > 1 {
-                    return Ok(true);
-                }
+                Some(Err(_)) => {}
+                None => return Ok(true),
             }
         }
-        let head = match self.known_head(s) {
-            Some(h) => h,
-            None => self.current_head(s).await?,
-        };
-        match self.gw.policy.rules_at(s, &head).await {
-            Ok(acl) => Ok(acl.may_write_somewhere(user)),
-            Err(e) => Err(self.rules_failure(s, user, &e).await),
-        }
+        Ok(false)
     }
 
     async fn run_push(
@@ -5003,6 +5030,7 @@ Done\n";
         use std::collections::BTreeMap;
 
         const H3: &str = "3333333333333333333333333333333333333333";
+        const HBAD: &str = "4444444444444444444444444444444444444444";
 
         struct DummyTenants;
         impl TenantResolver for DummyTenants {
@@ -5079,6 +5107,16 @@ Done\n";
                                 ".permissions".into(),
                                 "version: 2\ngrants:\n  alice: write\n  bob: read\n".into(),
                             ),
+                        ],
+                    )),
+                    HBAD => Ok((
+                        "tb".into(),
+                        vec![
+                            (
+                                ".org/users.yaml".into(),
+                                "version: 2\nusers:\n  alice:\n    email: alice@acme.test\n".into(),
+                            ),
+                            (".permissions".into(), "version: 2\nnope: 1\n".into()),
                         ],
                     )),
                     _ => bail!("head {head} must stay uncached"),
@@ -5175,6 +5213,30 @@ Done\n";
         assert_eq!(
             std::str::from_utf8(&denied_body).unwrap().trim_end(),
             ACCESS_DENIED
+        );
+        assert!(!app.may_write_somewhere(&session, "alice").await.unwrap());
+
+        // 4. Default branch rules are always loaded/checked even with uncached extra branches,
+        // and deterministically invalid cached branches do not trigger fail-open.
+        app.remember_branches(
+            &session,
+            BranchSnapshot {
+                heads: BTreeMap::from([("main".into(), HBAD.into()), ("feat".into(), H3.into())]),
+            },
+        );
+        let err = app
+            .may_write_somewhere(&session, "alice")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // `HBAD` is now deterministically cached as `RulesError::Invalid`: when it is only on a
+        // non-default branch and `main` is read-only (`BASE`), pre-check stays strict (`false`).
+        app.remember_branches(
+            &session,
+            BranchSnapshot {
+                heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), HBAD.into())]),
+            },
         );
         assert!(!app.may_write_somewhere(&session, "alice").await.unwrap());
     }

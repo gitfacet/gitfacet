@@ -817,11 +817,17 @@ impl ReferenceRepository {
         snapshot: &BranchSnapshot,
         cause: &'static str,
     ) -> Result<SyncReport> {
-        let fetch = self.fetch_lock.lock().await;
         let default_head = snapshot
             .default_head(self.default_branch())
             .context("upstream default branch is missing")?
             .to_string();
+        if let Some(report) = self
+            .cached_snapshot_sync_report(snapshot, &default_head, cause)
+            .await?
+        {
+            return Ok(report);
+        }
+        let fetch = self.fetch_lock.lock().await;
         self.fetch_snapshot_locked(
             fetch,
             remote_url,
@@ -831,6 +837,30 @@ impl ReferenceRepository {
             cause,
         )
         .await
+    }
+
+    async fn cached_snapshot_sync_report(
+        &self,
+        snapshot: &BranchSnapshot,
+        default_head: &str,
+        cause: &'static str,
+    ) -> Result<Option<SyncReport>> {
+        validate_oid(default_head)?;
+        let start = Instant::now();
+        let remote_oid = parse_oid(default_head).context("invalid upstream head")?;
+        if self.path.join("HEAD").exists() && self.branches.lock().await.as_ref() == Some(snapshot)
+        {
+            let report = SyncReport {
+                before: Some(remote_oid),
+                after: remote_oid,
+                bytes: 0,
+                duration: start.elapsed(),
+                changed: false,
+            };
+            report.log(cause);
+            return Ok(Some(report));
+        }
+        Ok(None)
     }
 
     async fn cached_sync_report(
@@ -916,6 +946,12 @@ impl ReferenceRepository {
         default_head: &str,
         cause: &'static str,
     ) -> Result<SyncReport> {
+        if let Some(report) = self
+            .cached_snapshot_sync_report(snapshot, default_head, cause)
+            .await?
+        {
+            return Ok(report);
+        }
         let start = Instant::now();
         self.prepare_repository().await?;
         let before_heads = self.read_heads().await.unwrap_or_default();
@@ -979,6 +1015,11 @@ impl ReferenceRepository {
             }
         }
         let after = parse_oid(default_head).context("invalid synchronized head")?;
+        let changed = before_heads != snapshot.heads;
+        let synced_default = after_heads
+            .get(self.default_branch())
+            .cloned()
+            .unwrap_or_else(|| default_head.to_string());
         let report = SyncReport {
             before: before_heads
                 .get(self.default_branch())
@@ -990,10 +1031,10 @@ impl ReferenceRepository {
                 .unwrap_or(bytes_before)
                 .saturating_sub(bytes_before),
             duration: start.elapsed(),
-            changed: before_heads != snapshot.heads,
+            changed,
         };
-        *self.head.lock().await = Some(default_head.to_string());
-        *self.branches.lock().await = Some(snapshot.clone());
+        *self.head.lock().await = Some(synced_default);
+        *self.branches.lock().await = Some(BranchSnapshot { heads: after_heads });
         report.log(cause);
         Ok(report)
     }
@@ -1670,12 +1711,16 @@ pub fn parse_pktline_branch_snapshot(
         let Some(branch) = reference.strip_prefix("refs/heads/") else {
             continue;
         };
-        if branch.is_empty() || !valid_branch(branch) {
+        if branch.is_empty() {
             bail!("invalid branch name in upstream response")
         }
         let Some(_) = parse_oid(oid) else {
             bail!("upstream returned an invalid branch head")
         };
+        if !valid_branch(branch) {
+            tracing::debug!("ignoring unsupported upstream branch name");
+            continue;
+        }
         let oid = oid.to_ascii_lowercase();
         if let Some(previous) = heads.get(branch) {
             if previous != &oid {
@@ -1713,10 +1758,14 @@ pub fn parse_ls_remote_branch_snapshot(
         let Some(branch) = reference.strip_prefix("refs/heads/") else {
             continue;
         };
-        if !valid_branch(branch) {
+        if branch.is_empty() {
             bail!("invalid branch name in upstream response")
         }
         validate_oid(oid)?;
+        if !valid_branch(branch) {
+            tracing::debug!("ignoring unsupported upstream branch name");
+            continue;
+        }
         let oid = oid.to_ascii_lowercase();
         if let Some(previous) = heads.insert(branch.to_string(), oid.clone()) {
             if previous != oid {
@@ -3269,6 +3318,20 @@ mod tests {
         assert_eq!(gateway.branch_head("feat").await.unwrap(), f1);
         assert!(gateway.contains_commit(&f1).await.unwrap());
 
+        // Subsequent unchanged snapshot syncs take the lock-free cached fast path even if
+        // `fetch_lock` is contended.
+        let held_fetch = gateway.fetch_lock.lock().await;
+        let fast_report = tokio::time::timeout(
+            Duration::from_millis(200),
+            gateway.fetch_snapshot_if_needed(&remote_url, Some(&auth), &snap1, "action"),
+        )
+        .await
+        .expect("unchanged snapshot sync must skip fetch_lock")
+        .unwrap();
+        assert!(!fast_report.changed);
+        assert_eq!(fast_report.bytes, 0);
+        drop(held_fetch);
+
         // Upstream fast-forwards `feat` to `f2` before a stale snapshot `{main: v1, feat: f1}` syncs.
         command(&upstream_repo, &["update-ref", "refs/heads/feat", &f2]);
         let gateway2 = ReferenceRepository::new(
@@ -3330,5 +3393,49 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn branch_snapshot_ignores_unsupported_branch_names_without_breaking_tenant() {
+        let a = "0123456789012345678901234567890123456789";
+        let b = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let c = "fedcbafedcbafedcbafedcbafedcbafedcbafedc";
+        let pkt_body = [
+            pkt_line(format!("{a} refs/heads/main\n").as_bytes()),
+            pkt_line(format!("{b} refs/heads/_deploy\n").as_bytes()),
+            pkt_line(format!("{c} refs/heads/renovate/pkg@1\n").as_bytes()),
+            pkt_line(format!("{b} refs/heads/feature\n").as_bytes()),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        let pkt_snap = parse_branch_snapshot(&pkt_body, "main").unwrap();
+        assert_eq!(
+            pkt_snap.heads,
+            BTreeMap::from([("main".into(), a.into()), ("feature".into(), b.into())])
+        );
+
+        let ls_body = format!(
+            "{a}\trefs/heads/main\n{b}\trefs/heads/_deploy\n{c}\trefs/heads/renovate/pkg@1\n{b}\trefs/heads/feature\n"
+        );
+        let ls_snap =
+            parse_ls_remote_branch_snapshot(ls_body.as_bytes(), "main", DEFAULT_MAX_BRANCHES)
+                .unwrap();
+        assert_eq!(ls_snap, pkt_snap);
+
+        let bad_oid_pkt = [
+            pkt_line(format!("{a} refs/heads/main\n").as_bytes()),
+            pkt_line(b"not-an-oid refs/heads/_deploy\n".as_slice()),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        assert!(parse_branch_snapshot(&bad_oid_pkt, "main").is_err());
+
+        let bad_oid_ls = format!("{a}\trefs/heads/main\nnot-an-oid\trefs/heads/_deploy\n");
+        assert!(parse_ls_remote_branch_snapshot(
+            bad_oid_ls.as_bytes(),
+            "main",
+            DEFAULT_MAX_BRANCHES
+        )
+        .is_err());
     }
 }

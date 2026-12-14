@@ -1422,28 +1422,50 @@ where
         }
     }
 
-    pub(crate) async fn current_head(&self, s: &RepoSession) -> Result<String, Response<Body>> {
-        let snapshot = telemetry::timed(Phase::Head, self.gw.policy.branches(s), |r| {
-            if r.is_ok() {
-                PhaseOutcome::Ok
-            } else {
-                PhaseOutcome::Error
-            }
-        })
-        .await;
-        match snapshot {
-            Ok(snapshot) => {
-                let head = snapshot
+    async fn resolve_head_check<F>(
+        &self,
+        s: &RepoSession,
+        fetch: F,
+    ) -> Result<String, Response<Body>>
+    where
+        F: std::future::Future<Output = Result<BranchSnapshot, RulesError>>,
+    {
+        let resolved = telemetry::timed(
+            Phase::Head,
+            async {
+                let snapshot = fetch.await?;
+                let Some(head) = snapshot
                     .default_head(s.tenant.default_branch())
-                    .ok_or_else(bad_gateway)?
-                    .to_string();
+                    .map(str::to_string)
+                else {
+                    return Err(RulesError::Unavailable(
+                        "upstream default branch is missing".into(),
+                    ));
+                };
+                Ok((snapshot, head))
+            },
+            |r| {
+                if r.is_ok() {
+                    PhaseOutcome::Ok
+                } else {
+                    PhaseOutcome::Error
+                }
+            },
+        )
+        .await;
+        match resolved {
+            Ok((snapshot, head)) => {
                 Self::record_event(&self.head_checks, &s.cache_key());
                 self.remember_branches(s, snapshot);
                 Ok(head)
             }
             Err(e) => {
                 if !matches!(e, RulesError::UpstreamDenied(_)) {
-                    tracing::error!(tenant = %s.tenant.id, "tip of {} unreadable: {e}", s.tenant.default_branch());
+                    tracing::error!(
+                        tenant = %s.tenant.id,
+                        "tip of {} unreadable: {e}",
+                        s.tenant.default_branch()
+                    );
                 }
                 self.readiness.fail(match &e {
                     RulesError::UpstreamDenied(_) => "upstream unavailable",
@@ -1455,6 +1477,10 @@ where
         }
     }
 
+    pub(crate) async fn current_head(&self, s: &RepoSession) -> Result<String, Response<Body>> {
+        self.resolve_head_check(s, self.gw.policy.branches(s)).await
+    }
+
     /// Head check while the caller owns the shared repository write lock. The reference-backed
     /// policy source uses its lock-aware synchronization path, so this cannot deadlock with a
     /// concurrent maintenance task.
@@ -1462,36 +1488,8 @@ where
         &self,
         s: &RepoSession,
     ) -> Result<String, Response<Body>> {
-        let snapshot = telemetry::timed(Phase::Head, self.gw.policy.branches_locked(s), |r| {
-            if r.is_ok() {
-                PhaseOutcome::Ok
-            } else {
-                PhaseOutcome::Error
-            }
-        })
-        .await;
-        match snapshot {
-            Ok(snapshot) => {
-                let head = snapshot
-                    .default_head(s.tenant.default_branch())
-                    .ok_or_else(bad_gateway)?
-                    .to_string();
-                Self::record_event(&self.head_checks, &s.cache_key());
-                self.remember_branches(s, snapshot);
-                Ok(head)
-            }
-            Err(e) => {
-                if !matches!(e, RulesError::UpstreamDenied(_)) {
-                    tracing::error!(tenant = %s.tenant.id, "tip of {} unreadable: {e}", s.tenant.default_branch());
-                }
-                self.readiness.fail(match &e {
-                    RulesError::UpstreamDenied(_) => "upstream unavailable",
-                    RulesError::Invalid { .. } => "rules unavailable",
-                    RulesError::Unavailable(_) => "upstream unavailable",
-                });
-                Err(self.rules_failure(s, "-", &e).await)
-            }
-        }
+        self.resolve_head_check(s, self.gw.policy.branches_locked(s))
+            .await
     }
 
     /// Filter for `user` at commit `head` (including history cutoff), or refusal response.
@@ -3978,6 +3976,75 @@ MemAvailable:    1048576 kB\n";
         assert!(release_text.contains("symref=HEAD:refs/heads/release"));
         assert!(release_text.contains("refs/heads/release\n"));
         assert!(!release_text.contains("refs/heads/main"));
+    }
+
+    #[tokio::test]
+    async fn missing_default_branch_marks_readiness_unready() {
+        use std::collections::BTreeMap;
+
+        struct MissingDefaultPolicy {
+            omit_default: Arc<AtomicBool>,
+        }
+        impl PolicyStore for MissingDefaultPolicy {
+            async fn branches(&self, _s: &RepoSession) -> anyhow::Result<BranchSnapshot> {
+                if self.omit_default.load(Ordering::SeqCst) {
+                    Ok(BranchSnapshot {
+                        heads: BTreeMap::from([("other".into(), H1.into())]),
+                    })
+                } else {
+                    Ok(BranchSnapshot {
+                        heads: BTreeMap::from([("main".into(), H1.into())]),
+                    })
+                }
+            }
+            async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
+                Ok(H1.into())
+            }
+            async fn rules_files(
+                &self,
+                _s: &RepoSession,
+                _head: &str,
+            ) -> anyhow::Result<(String, Vec<(String, String)>)> {
+                Ok((
+                    "t1".into(),
+                    rules("version: 2\ngrants:\n  \"@rh\": write\n"),
+                ))
+            }
+        }
+
+        let omit_default = Arc::new(AtomicBool::new(false));
+        let deny = Arc::new(AtomicBool::new(false));
+        let (josh, _) = fake_josh(false, deny).await;
+        let app = Arc::new(App::new(Gateway {
+            cfg: test_cfg(),
+            tenants: One::default(),
+            identity: Who::default(),
+            policy: AclStore::with_source(MissingDefaultPolicy {
+                omit_default: Arc::clone(&omit_default),
+            }),
+            josh: StaticJosh::new(
+                josh,
+                None,
+                PackMaintenance::new(MaintenanceConfig::default()),
+            ),
+            http: reqwest::Client::new(),
+            telemetry: crate::Telemetry::disabled(),
+            reference_git: None,
+        }));
+
+        let r = resolution();
+        let s = RepoSession {
+            josh: app.gw.josh.lease(&r.tenant, JoshOp::Read).await.unwrap(),
+            tenant: r.tenant,
+            upstream: r.upstream,
+        };
+        app.check_josh(&s).await.unwrap();
+        assert_eq!(app.ready().await.status(), StatusCode::OK);
+
+        omit_default.store(true, Ordering::SeqCst);
+        let err = app.current_head(&s).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(app.ready().await.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[cfg(feature = "telemetry")]
