@@ -22,7 +22,7 @@ Agents (CI jobs, coding agents, indexers) need to clone and push with their own 
 
 - Revoking a service account is a commit that removes its entry: it takes effect on the next request, whatever tokens are still alive. Deleting the machine at Clerk only stops new tokens.
 - The database binding prevents a workspace administrator from importing another tenant's machine id into a repository, minting its tokens, or deleting it.
-- Tokens live at most an hour. Long-running agents need the machine secret key to mint their own (not exposed by the app yet).
+- Tokens live at most an hour. Long-running agents and CI jobs get theirs through client credentials (change `add-client-credentials`): each service account has a client ID (`gfc_…`) and up to five secrets (`gfcs_…`, stored hashed, revocable one by one) that `POST /api/oauth/token` exchanges for a machine token after checking the account is still in the directory. `gfct` renews it from the credential helper. The Clerk machine secret key is never exposed.
 - The web explorer now treats `@all` as built-in, as the gateway does, minus service accounts.
 
 ## Rejected alternatives

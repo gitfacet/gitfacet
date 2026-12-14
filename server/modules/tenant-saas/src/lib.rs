@@ -2,8 +2,8 @@
 //! Implements [`TenantResolver`] under the name `saas`.
 //!
 //! For each already-authenticated request, the gateway asks `web`
-//! (`POST {GITFACET_CONTROL_URL}/api/internal/repo-token`, interface I4) whether the Clerk
-//! subject (`user_…` or Clerk machine `mch_…`) has access to `owner/repo`, and receives the workspace ID, served branch,
+//! (`POST {GITFACET_CONTROL_URL}/api/internal/repo-token`, interface I4) whether the
+//! subject (`user_…` or machine `mch_…`) has access to `owner/repo`, and receives the workspace ID, served branch,
 //! and a GitHub installation token scoped to that repository.
 //!
 //! Clone URLs name the workspace: `<workspace>/gh/<owner>/<repo>.git` (see [`parse_target`]).
@@ -54,7 +54,7 @@ pub const TOKEN_USER: &str = "x-access-token";
 
 // ------------------------------------------------------------------ configuration
 
-/// Configuration for [`ClerkSaasResolver`]. `Debug` never prints the secret.
+/// Configuration for [`ControlPlaneResolver`]. `Debug` never prints the secret.
 #[derive(Clone)]
 pub struct SaasConfig {
     /// `GITFACET_CONTROL_URL`, without trailing `/`.
@@ -280,15 +280,15 @@ pub fn is_workspace_slug(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// Clerk subject: `^user_[A-Za-z0-9]+$`.
-pub fn is_clerk_user(s: &str) -> bool {
+/// Person subject: `^user_[A-Za-z0-9]+$`.
+pub fn is_user_subject(s: &str) -> bool {
     s.len() <= 255
         && s.strip_prefix("user_")
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_alphanumeric()))
 }
 
-/// Clerk machine subject: `^mch_[A-Za-z0-9]+$`.
-pub fn is_clerk_machine(s: &str) -> bool {
+/// Machine subject: `^mch_[A-Za-z0-9]+$`.
+pub fn is_machine_subject(s: &str) -> bool {
     s.len() <= 255
         && s.strip_prefix("mch_")
             .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_alphanumeric()))
@@ -440,17 +440,17 @@ enum Outcome {
 type Flight = Arc<OnceCell<Outcome>>;
 
 /// SaaS tenant resolver: one request per `(subject, repo)` to `web`, cached.
-pub struct ClerkSaasResolver {
+pub struct ControlPlaneResolver {
     cfg: SaasConfig,
     http: reqwest::Client,
     caches: Mutex<Caches>,
     inflight: Mutex<HashMap<(String, String), Flight>>,
 }
 
-impl std::fmt::Debug for ClerkSaasResolver {
+impl std::fmt::Debug for ControlPlaneResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let c = self.caches.lock().unwrap();
-        f.debug_struct("ClerkSaasResolver")
+        f.debug_struct("ControlPlaneResolver")
             .field("cfg", &self.cfg)
             .field("memberships", &c.memberships.len())
             .field("tokens", &c.tokens.len())
@@ -478,7 +478,7 @@ struct RepoTokenResponse {
     expires_at: Option<String>,
 }
 
-impl ClerkSaasResolver {
+impl ControlPlaneResolver {
     pub fn from_env() -> Result<Self> {
         Self::new(SaasConfig::from_env()?)
     }
@@ -489,7 +489,7 @@ impl ClerkSaasResolver {
             .connect_timeout(cfg.timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(ClerkSaasResolver {
+        Ok(ControlPlaneResolver {
             cfg,
             http,
             caches: Mutex::new(Caches::default()),
@@ -801,7 +801,7 @@ fn describe(e: &reqwest::Error) -> String {
     }
 }
 
-impl TenantResolver for ClerkSaasResolver {
+impl TenantResolver for ControlPlaneResolver {
     fn name(&self) -> &'static str {
         "saas"
     }
@@ -816,9 +816,9 @@ impl TenantResolver for ClerkSaasResolver {
         };
         let subject = identity.external_subject.as_str();
         let valid_subject = if identity.machine {
-            is_clerk_machine(subject)
+            is_machine_subject(subject)
         } else {
-            is_clerk_user(subject)
+            is_user_subject(subject)
         };
         if !valid_subject {
             return Err(TenantError::Unknown);

@@ -7,7 +7,7 @@ import { InstallationTokenError } from "@/lib/github-app";
 import { compareAndSwapBranch, createCommit, GitHubWriteError, headSha, loadRepo, type RepoSource } from "@/lib/github";
 import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
 import { saveFolderAccess } from "@/lib/permissions-save";
-import { currentIdentity, currentSession } from "@/lib/server/clerk";
+import { currentIdentity, currentSession } from "@/lib/server/session";
 import { githubApiUrl, githubWebUrl } from "@/lib/server/env";
 import { tokens } from "@/lib/server/github-token";
 import { findOrgRepoById } from "@/lib/server/repo-access";

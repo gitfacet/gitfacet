@@ -1,6 +1,6 @@
 // DELETE /api/org/installations/[installationId] — admin: detach installation from the organization.
 import { detachOrgInstallation } from "@/lib/org";
-import { currentSession } from "@/lib/server/clerk";
+import { currentSession } from "@/lib/server/session";
 import { tokens } from "@/lib/server/github-token";
 import { jsonNoStore } from "@/lib/server/http";
 import { store } from "@/lib/server/store";

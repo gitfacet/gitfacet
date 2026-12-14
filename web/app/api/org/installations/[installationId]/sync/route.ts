@@ -1,6 +1,6 @@
 // POST /api/org/installations/[installationId]/sync — administrateur : resynchronise depuis GitHub.
 import { syncOrgInstallation } from "@/lib/org";
-import { currentSession } from "@/lib/server/clerk";
+import { currentSession } from "@/lib/server/session";
 import { syncInstallation } from "@/lib/server/github-token";
 import { jsonNoStore } from "@/lib/server/http";
 import { store } from "@/lib/server/store";

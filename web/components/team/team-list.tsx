@@ -23,7 +23,7 @@ export function TeamList({ team, admin, me }: { team: Team; admin: boolean; me: 
       {team.members.map((m) => (
         <li key={m.userId} className="flex items-center gap-3 px-3 py-2.5">
           {m.imageUrl ? (
-            // eslint-disable-next-line @next/next/no-img-element -- Clerk avatar, external host
+            // eslint-disable-next-line @next/next/no-img-element -- remote avatar, external host
             <img src={m.imageUrl} alt="" className="size-8 rounded-full object-cover" />
           ) : (
             <span className="flex size-8 items-center justify-center rounded-full bg-muted text-xs font-medium">{initials(m.name)}</span>

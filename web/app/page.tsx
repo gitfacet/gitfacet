@@ -1,7 +1,7 @@
-import { auth } from "@clerk/nextjs/server";
+import { currentSession } from "@/lib/server/session";
 import { redirect } from "next/navigation";
 import { DashboardView } from "@/components/dashboard/dashboard-view";
-import { getOrg } from "@/lib/server/clerk";
+import { getOrg } from "@/lib/server/session";
 import { store } from "@/lib/server/store";
 import { keepQuery, workspacePath } from "@/lib/workspace-paths";
 
@@ -14,8 +14,9 @@ type Search = Record<string, string | string[] | undefined>;
  * (/<workspace>), keeping the GitHub-install notices; no workspace yet: onboarding.
  */
 export default async function Root({ searchParams }: { searchParams: Promise<Search> }) {
-  const [{ userId, orgId, orgRole }, params] = await Promise.all([auth(), searchParams]);
-  if (!userId) redirect("/home");
+  const [session, params] = await Promise.all([currentSession(), searchParams]);
+  if (!session) redirect("/home");
+  const { orgId, orgRole } = session;
   if (!orgId) redirect("/onboarding");
 
   const ws = await store.getWorkspaceByOrg(orgId);

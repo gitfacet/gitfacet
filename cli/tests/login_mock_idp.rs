@@ -93,7 +93,7 @@ fn login(idp: &Idp, cfg: &Path, user: &str, ssl_cert_file: Option<&str>, yes: bo
         "http://127.0.0.1:9",
         "--issuer",
         &idp.issuer,
-        "--client-id",
+        "--oidc-client-id",
         "gfct-it",
         "--skip-git-config",
     ]);

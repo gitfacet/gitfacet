@@ -17,7 +17,7 @@ const ORG_INST: GhInstallation = {
 };
 const USER_INST: GhInstallation = { id: 101, account: { id: 900, login: "alice", type: "User" }, repository_selection: "all", html_url: "https://x", suspended_at: null };
 
-type Opts = { installations?: GhInstallation[]; role?: string; clerkAdmin?: boolean; ghUserId?: number; failExchange?: boolean };
+type Opts = { installations?: GhInstallation[]; role?: string; orgAdmin?: boolean; ghUserId?: number; failExchange?: boolean };
 
 function setup(o: Opts = {}) {
   const store = memoryStore();
@@ -35,8 +35,8 @@ function setup(o: Opts = {}) {
       getOrgMembership: async () => ({ state: "active", role: o.role ?? "admin" }),
       revokeUserToken: async (t) => void revoked.push(t),
     },
-    isClerkOrgAdmin: async () => o.clerkAdmin ?? true,
-    getClerkOrg: async () => ({ slug: "acme", name: "Acme" }),
+    isOrgAdmin: async () => o.orgAdmin ?? true,
+    getOrg: async () => ({ slug: "acme", name: "Acme" }),
     syncInstallation: async (id) => void synced.push(id),
     stateSecret: SECRET,
     appSlug: "gitfacet",
@@ -90,7 +90,7 @@ test("happy path: workspace and installation written, synced, token revoked", as
   const out = await handleCallback(params(s.state), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?connected=acme");
   assert.equal(s.store.state.workspaces.length, 1);
-  assert.equal(s.store.state.workspaces[0].clerkOrgId, "org_acme");
+  assert.equal(s.store.state.workspaces[0].orgId, "org_acme");
   assert.equal(s.store.state.installations[0].installationId, 100);
   assert.equal(s.store.state.installations[0].accountLogin, "acme");
   assert.deepEqual(s.synced, [100]);
@@ -118,8 +118,8 @@ test("personal account of another GitHub user -> refused", async () => {
   assert.equal(out.redirect, "/?github_error=not_admin");
 });
 
-test("non-admin of Clerk organization -> refused", async () => {
-  const s = setup({ clerkAdmin: false });
+test("non-admin of the organization -> refused", async () => {
+  const s = setup({ orgAdmin: false });
   const out = await handleCallback(params(s.state), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?github_error=not_admin");
   assert.equal(s.store.state.writes, 0);

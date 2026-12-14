@@ -1,6 +1,7 @@
 import "server-only";
 import { InstallationTokenError } from "@/lib/github-app";
 import { compareAndSwapBranch, createCommitFiles, GitHubWriteError, headSha, loadRepo, rawText, type RepoSource } from "@/lib/github";
+import type { ClientSecretStore } from "@/lib/client-credentials";
 import type { IdentityDeps, IdentityReadDeps } from "@/lib/identities-save";
 import type { MachineOwnership } from "@/lib/service-accounts";
 import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
@@ -56,21 +57,33 @@ export function serviceAccountOwnership(repo: RepoRecord): MachineOwnership {
 export async function readableRepo(orgId: string, id: string): Promise<{ repo: RepoRecord; deps: IdentityReadDeps } | Response> {
   const repo = await findOrgRepoById(orgId, id).catch(() => null);
   if (!repo || !repo.enabled) return fail(404, "not_found", "Not found");
-  let src: RepoSource;
   try {
-    const token = await tokens().readToken(repo);
-    const [owner, name] = repo.githubRepo.split("/");
-    src = { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token };
+    return { repo, deps: await readDepsFor(repo) };
   } catch (err) {
     console.error("repo read: token:", (err as Error).message);
     return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
   }
+}
+
+/** Read-only GitHub access to a repository the caller has already been checked against. */
+export async function readDepsFor(repo: RepoRecord): Promise<IdentityReadDeps> {
+  const token = await tokens().readToken(repo);
+  const [owner, name] = repo.githubRepo.split("/");
+  const src: RepoSource = { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token };
   return {
-    repo,
-    deps: {
-      loadHead: () => loadRepo(src),
-      readText: (sha, path) => rawText(src, sha, path),
-      statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
-    },
+    loadHead: () => loadRepo(src),
+    readText: (sha, path) => rawText(src, sha, path),
+    statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
+  };
+}
+
+/** Client secrets of this repository's service accounts. */
+export function clientSecretStore(repo: RepoRecord): ClientSecretStore {
+  const key = { workspaceId: repo.workspaceId, repoId: repo.id };
+  return {
+    clientId: (machineId) => store.serviceAccountClientId({ ...key, machineId }),
+    list: (machineId) => store.listClientSecrets({ ...key, machineId }),
+    add: (input) => store.addClientSecret({ ...key, ...input }),
+    revoke: (machineId, secretId) => store.revokeClientSecret({ ...key, machineId, secretId }),
   };
 }

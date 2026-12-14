@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Production image for web/ (GitFacet control plane). Build context: web/.
-#   docker build -t gitfacet-web --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_live_... web
+#   docker build -t gitfacet-web web
 # Startup: Postgres migrations (unless GITFACET_MIGRATE_ON_START=0), then server.js on [::]:3000.
 
 # node:24-alpine, pinned by digest.
@@ -14,9 +14,6 @@ RUN npm ci --no-audit --no-fund
 FROM ${NODE_IMAGE} AS build
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
-# Baked into the client bundle: this is a publishable key, not a secret.
-ARG NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=""
-ENV NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY}
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 # Authenticated pages are rendered on demand: the build needs no secrets. public/ may have no file

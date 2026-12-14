@@ -17,6 +17,7 @@ const SECTIONS = [
   { id: "org", label: "Admins, groups, users" },
   { id: "view", label: "What people receive" },
   { id: "recipes", label: "Recipes" },
+  { id: "ci", label: "Use GitFacet from CI" },
   { id: "rules", label: "Format rules and limits" },
   { id: "llm", label: "For AI assistants" },
   { id: "connect-claude", label: "Connect Claude" },
@@ -107,7 +108,7 @@ export default function DocsPage() {
           <H2 id="connect-claude">Connect Claude</H2>
           <p>
             Claude can read the same filtered repository view as a GitFacet clone through the read-only MCP connector. Add
-            <Code>{"https://<your-web-host>/<workspace>/mcp"}</Code> as a custom connector, then complete the Clerk sign-in and consent
+            <Code>{"https://<your-web-host>/<workspace>/mcp"}</Code> as a custom connector, then sign in to GitFacet and approve the connection
             screens. Access is checked again on every call, so removing a person from the workspace takes effect immediately.
           </p>
           <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes GitHub.</Note>
@@ -306,7 +307,7 @@ identities:
   agent-ci:
     type: service             # service account (an agent)
     owner: etienne            # optional: the person accountable for it
-    sub: mch_3def             # its Clerk machine`}</Pre>
+    sub: mch_3def             # its machine id`}</Pre>
           <p>
             A service account&apos;s name starts with <Code>agent-</Code>. It signs in with short-lived machine tokens created from
             the team settings, is never a super-admin, is not part of <Code>@all</Code>, can&apos;t join groups, and gets at most{" "}
@@ -373,6 +374,47 @@ inherit: false
 grants: {}`}</Pre>
             </div>
           </div>
+        </section>
+
+        <section className="space-y-4">
+          <H2 id="ci">Use GitFacet from CI</H2>
+          <p>
+            CI jobs and agents clone and push as a <strong>service account</strong> (<Code>agent-…</Code> in{" "}
+            <Code>.org/identities.yaml</Code>), with only the folders you grant it by name. In{" "}
+            <strong>Settings → Team → Identities</strong>, open <strong>Client secrets</strong> on the service account: it shows the
+            account&apos;s client ID and creates secrets, each shown once. Store the secret in your CI&apos;s secret store as{" "}
+            <Code>GITFACET_CLIENT_SECRET</Code>.
+          </p>
+          <p>
+            <Code>gfct auth login</Code> sees <Code>GITFACET_CLIENT_ID</Code> and <Code>GITFACET_CLIENT_SECRET</Code>, exchanges them for a
+            token valid at most an hour, and configures <Code>git</Code>. When the token has under two minutes left, <Code>git</Code>{" "}
+            gets a new one through <Code>gfct</Code>, so jobs longer than an hour keep working. The secret is never written to disk.
+          </p>
+          <div className="grid gap-3 md:grid-cols-2">
+            <Pre title=".github/workflows/sync.yml">{`jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GITFACET_CLIENT_ID: gfc_…
+      GITFACET_CLIENT_SECRET: \${{ secrets.GITFACET_CLIENT_SECRET }}
+    steps:
+      # install gfct on the runner first
+      - run: gfct auth login --url https://git.gitfacet.com
+      - run: git clone https://git.gitfacet.com/acme/brain.git`}</Pre>
+            <Pre title=".gitlab-ci.yml">{`sync:
+  variables:
+    GITFACET_CLIENT_ID: gfc_…
+  # GITFACET_CLIENT_SECRET: masked CI/CD variable
+  script:
+    # install gfct on the runner first
+    - gfct auth login --url https://git.gitfacet.com
+    - git clone https://git.gitfacet.com/acme/brain.git`}</Pre>
+          </div>
+          <Note>
+            Rights belong to the service account, not to the secret: every secret of one account acts as that account. Jobs that need
+            different rights use different service accounts. Give each job its own secret (up to 5 per account) so you can revoke one
+            without the others; a revoked secret stops new tokens at once, and tokens already issued expire within the hour.
+          </Note>
         </section>
 
         <section className="space-y-4">

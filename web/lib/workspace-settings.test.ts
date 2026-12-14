@@ -28,7 +28,7 @@ test("an admin changes the workspace URL", async () => {
   assert.deepEqual(renamed, []);
 });
 
-test("an admin renames the workspace in Clerk and in the store", async () => {
+test("an admin renames the workspace's organization and the store", async () => {
   const { store, org, renamed } = await setup();
   const r = await updateWorkspaceSettings(ctx(admin), { name: "  Facet   Labs " }, store, org);
   assert.equal(r.status, 200);

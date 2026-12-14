@@ -1,0 +1,157 @@
+import "server-only";
+import { randomBytes } from "node:crypto";
+import { betterAuth } from "better-auth";
+import { nextCookies } from "better-auth/next-js";
+import { emailOTP, jwt, organization } from "better-auth/plugins";
+import { oauthDeviceAuthorization, oauthProvider } from "@better-auth/oauth-provider";
+import { dash, sendEmail } from "@better-auth/infra";
+import { getPool } from "@/lib/server/db";
+
+// Better Auth runs inside the web app, on the app's Postgres (migration 0005). The app is also the
+// OIDC issuer at <APP_URL>/api/auth for the gateway, gfct and MCP clients (change switch-to-better-auth):
+// - RS256 keys at /api/auth/jwks, so the gateway's checks (RS256 only) are unchanged;
+// - ID tokens carry email and email_verified and live one hour;
+// - users are `user_…`, organizations `org_…` (the shapes the gateway and tenant resolver expect).
+
+export const APP_NAME = "GitFacet";
+
+/** Public origin of the web app, without trailing slash. */
+export function appUrl(): string {
+  return (process.env.BETTER_AUTH_URL || process.env.APP_URL || "http://localhost:3100").replace(/\/+$/, "");
+}
+
+/** OIDC issuer: the app's Better Auth base path. */
+export const issuerUrl = () => `${appUrl()}/api/auth`;
+
+/** Public OAuth client id of the gfct CLI, seeded by migration 0005 as a trusted native client. */
+export const GFCT_CLIENT_ID = "gfct";
+
+const ID_PREFIX: Record<string, string> = { user: "user_", organization: "org_" };
+
+function newId(model: string): string {
+  return `${ID_PREFIX[model] ?? ""}${randomBytes(18).toString("base64url").replace(/[-_]/g, "").slice(0, 24).padEnd(24, "0")}`;
+}
+
+/**
+ * Email through Better Auth Infrastructure when BETTER_AUTH_API_KEY is set. Without it: logged in
+ * development (codes and links show in the server output), refused in production.
+ */
+async function deliver(what: string, to: string, send: () => Promise<unknown>, devLine: string): Promise<void> {
+  if (process.env.BETTER_AUTH_API_KEY) {
+    await send();
+    return;
+  }
+  // GITFACET_LOG_EMAILS=1: the local Docker harness (scripts/local-env) prints codes instead.
+  if (process.env.NODE_ENV === "production" && process.env.GITFACET_LOG_EMAILS !== "1") throw new Error(`email unavailable: BETTER_AUTH_API_KEY is missing (${what})`);
+  console.info(`[dev email] ${what} to ${to}: ${devLine}`);
+}
+
+function plugins() {
+  const list = [
+    organization({
+      // Any signed-in person may create a workspace (the onboarding flow does it).
+      allowUserToCreateOrganization: true,
+      creatorRole: "owner",
+      invitationExpiresIn: 7 * 24 * 3600,
+      async sendInvitationEmail(data) {
+        const link = `${appUrl()}/accept-invitation/${encodeURIComponent(data.id)}`;
+        await deliver(
+          "invitation",
+          data.email,
+          () =>
+            sendEmail({
+              template: "invitation",
+              to: data.email,
+              variables: {
+                inviteLink: link,
+                inviterName: data.inviter.user.name || data.inviter.user.email,
+                inviterEmail: data.inviter.user.email,
+                organizationName: data.organization.name,
+                role: data.role,
+                appName: APP_NAME,
+                expirationDays: "7",
+              },
+            }),
+          link,
+        );
+      },
+    }),
+    emailOTP({
+      otpLength: 6,
+      expiresIn: 600,
+      // Password accounts confirm their email with a code (the gateway only trusts verified emails).
+      sendVerificationOnSignUp: true,
+      overrideDefaultEmailVerification: true,
+      async sendVerificationOTP({ email, otp, type }) {
+        await deliver(
+          `${type} code`,
+          email,
+          () =>
+            type === "sign-in"
+              ? sendEmail({ template: "sign-in-otp", to: email, variables: { otpCode: otp, userEmail: email, appName: APP_NAME, expirationMinutes: "10" } })
+              : type === "forget-password"
+                ? sendEmail({ template: "reset-password-otp", to: email, variables: { otpCode: otp, userEmail: email, appName: APP_NAME, expirationMinutes: "10" } })
+                : sendEmail({ template: "verify-email-otp", to: email, variables: { otpCode: otp, userEmail: email, appName: APP_NAME, expirationMinutes: "10" } }),
+          otp,
+        );
+      },
+    }),
+    jwt({ jwks: { keyPairConfig: { alg: "RS256", modulusLength: 2048 } } }),
+    oauthProvider({
+      loginPage: "/sign-in",
+      consentPage: "/oauth/consent",
+      accessTokenExpiresIn: 3600,
+      idTokenExpiresIn: 3600,
+      m2mAccessTokenExpiresIn: 3600,
+      cachedTrustedClients: new Set([GFCT_CLIENT_ID]),
+      // MCP clients (Claude and others) register themselves (RFC 7591).
+      allowDynamicClientRegistration: true,
+      allowUnauthenticatedClientRegistration: true,
+      // The gateway reads the person from the ID token: email and email_verified must be in it.
+      customIdTokenClaims: ({ user }) => (user ? { email: user.email, email_verified: user.emailVerified } : {}),
+    }),
+    // gfct --device: the person types the code shown in the terminal at /device.
+    oauthDeviceAuthorization({ verificationUri: "/device" }),
+    nextCookies(),
+  ];
+  if (process.env.BETTER_AUTH_API_KEY) list.unshift(dash({ apiKey: process.env.BETTER_AUTH_API_KEY }) as never);
+  return list;
+}
+
+function google() {
+  const clientId = process.env.GOOGLE_CLIENT_ID;
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+  return clientId && clientSecret ? { google: { clientId, clientSecret } } : {};
+}
+
+function create() {
+  return betterAuth({
+    appName: APP_NAME,
+    baseURL: appUrl(),
+    basePath: "/api/auth",
+    secret: process.env.BETTER_AUTH_SECRET,
+    database: getPool(),
+    trustedOrigins: [appUrl()],
+    emailAndPassword: { enabled: true, minPasswordLength: 10, requireEmailVerification: true },
+    emailVerification: { autoSignInAfterVerification: true },
+    socialProviders: google(),
+    account: { accountLinking: { enabled: true, trustedProviders: ["google", "email-otp"] } },
+    session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
+    // The JWT plugin's /token turns a browser session into a JWT; nothing here needs it.
+    disabledPaths: ["/token"],
+    advanced: {
+      database: { generateId: ({ model }) => newId(model) },
+      cookiePrefix: "gitfacet",
+    },
+    plugins: plugins(),
+  });
+}
+
+type Auth = ReturnType<typeof create>;
+let instance: Auth | null = null;
+
+/** The Better Auth instance (created on first use, so builds without DATABASE_URL still work). */
+export function auth(): Auth {
+  if (!instance) instance = create();
+  return instance;
+}

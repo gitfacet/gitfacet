@@ -37,11 +37,10 @@ fi
 if [[ "$MODE" == saas ]]; then
   SAAS_FILE="$SCRIPT_DIR/.env.saas"
   [[ -f "$SAAS_FILE" ]] || {
-    echo "SaaS mode needs $SAAS_FILE. Copy .env.saas.example there and fill CLERK_*, GITHUB_APP_*, and OIDC_*." >&2
+    echo "SaaS mode needs $SAAS_FILE. Copy .env.saas.example there and fill GITHUB_APP_* (sign-in runs in the web app)." >&2
     exit 2
   }
-  clerk_pub=$(
-    python3 - "$SAAS_FILE" "$SCRIPT_DIR/.work/saas.env" "$SCRIPT_DIR/.work/saas-gateway.env" <<'PY'
+  python3 - "$SAAS_FILE" "$SCRIPT_DIR/.work/saas.env" "$SCRIPT_DIR/.work/saas-gateway.env" <<'PY'
 import os, secrets, sys
 
 src, web_env, gw_env = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -61,7 +60,6 @@ with open(src, encoding="utf-8") as fh:
 
 required = [
     "OIDC_ISSUER",
-    "CLERK_SECRET_KEY",
     "GITHUB_APP_ID",
     "GITHUB_APP_SLUG",
     "GITHUB_APP_CLIENT_ID",
@@ -102,7 +100,9 @@ def write_private_env(path, lines):
         if lines:
             out.write("\n".join(lines) + "\n")
 
-write_private_env(web_env, [f"INTERNAL_API_SECRET={effective_secret}"])
+# Better Auth secret of the web app: generated when left empty (local sessions only).
+auth_secret = vals.get("BETTER_AUTH_SECRET", "") or secrets.token_hex(32)
+write_private_env(web_env, [f"INTERNAL_API_SECRET={effective_secret}", f"BETTER_AUTH_SECRET={auth_secret}"])
 
 gw_allowlist = (
     "OIDC_ISSUER",
@@ -129,15 +129,7 @@ for key in gw_allowlist:
             sys.exit(f"SaaS .env.saas: {key} must not contain newlines.")
         gw_lines.append(f"{key}={val}")
 write_private_env(gw_env, gw_lines)
-
-pub = vals.get("NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY")
-if pub:
-    print(pub)
 PY
-  )
-  if [[ -n "$clerk_pub" ]]; then
-    export NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY="$clerk_pub"
-  fi
 fi
 
 COMPOSE=(docker compose -p gitfacet-local --env-file "$ROOT/tests/phase0/versions.env" --env-file "$ROOT/tests/e2e/versions.env")

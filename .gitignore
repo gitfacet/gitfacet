@@ -1,5 +1,6 @@
 # Local development files (secrets)
 *.local.env
+.env.local
 
 # OpenTofu (infra/): working directories, plans, and local state
 .terraform/

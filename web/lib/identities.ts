@@ -10,7 +10,7 @@ export const IDENTITIES_PATH = ".org/identities.yaml";
 export const USERS_PATH = ".org/users.yaml";
 export const IDENTITIES_VERSION = 3;
 export const SERVICE_PREFIX = "agent-";
-/** Clerk machine ids, the `sub` of a service account's tokens. */
+/** Machine ids, the `sub` of a service account's tokens. */
 export const MACHINE_PREFIX = "mch_";
 
 export type IdentityType = "user" | "service";

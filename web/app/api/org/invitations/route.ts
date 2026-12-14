@@ -1,7 +1,7 @@
 // GET /api/org/invitations — any member: members and pending invitations of the active organization.
 // POST /api/org/invitations — admin: { "emails": [...], "role": "org:member"|"org:admin" }.
 import { getTeam, inviteMembers } from "@/lib/team";
-import { currentSession, teamClient } from "@/lib/server/clerk";
+import { currentSession, teamClient } from "@/lib/server/session";
 import { jsonNoStore } from "@/lib/server/http";
 
 export const dynamic = "force-dynamic";

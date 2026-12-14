@@ -101,7 +101,7 @@ test("identical 403 for all denials; 503 if a dependency fails", async () => {
   assert.deepEqual([...bodies], ['{"error":"forbidden"}']);
   const down = await handleRepoTokenRequest(
     req({ user_id: "user_alice", repo: "acme/docs" }),
-    { ...deps, listUserOrgIds: async () => Promise.reject(new Error("clerk down")) },
+    { ...deps, listUserOrgIds: async () => Promise.reject(new Error("auth store down")) },
     ENV,
   );
   assert.equal(down.status, 503);

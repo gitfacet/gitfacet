@@ -1,6 +1,6 @@
 // GET /api/org/repos — active organization member: installations and repositories.
 import { listOrgRepos } from "@/lib/org";
-import { currentSession } from "@/lib/server/clerk";
+import { currentSession } from "@/lib/server/session";
 import { jsonNoStore } from "@/lib/server/http";
 import { store } from "@/lib/server/store";
 

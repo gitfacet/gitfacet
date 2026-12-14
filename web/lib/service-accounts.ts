@@ -1,4 +1,4 @@
-// Service accounts: a Clerk machine plus a `type: service` entry of `.org/identities.yaml` bound to
+// Service accounts: a machine id (`mch_…`, made by the web app) plus a `type: service` entry of `.org/identities.yaml` bound to
 // it. The machine proves who the agent is (its M2M JWTs carry `sub` = machine id); the directory
 // decides what it may do, like for a person. Creating one creates the machine, then commits the
 // entry; if the commit fails the machine is deleted, so there are never machines the directory
@@ -22,7 +22,7 @@ import {
 } from "./identities-save.ts";
 
 export interface MachineClient {
-  /** Creates a Clerk machine; returns its id (`mch_…`). */
+  /** Makes a new machine id (`mch_…`). */
   create(name: string): Promise<string>;
   remove(machineId: string): Promise<void>;
   /** A JWT M2M token for the machine, valid `seconds`. */
@@ -45,7 +45,7 @@ export async function createServiceAccount(
   ownership: MachineOwnership,
   req: { name: string; owner?: string; caller: Caller; label: string; issuer?: string },
 ): Promise<SaveOutcome & { machineId?: string }> {
-  // Check everything on the current head before creating anything at Clerk.
+  // Check everything on the current head before creating anything.
   let head: { sha: string; model: RepoModel };
   try {
     head = await deps.loadHead();
@@ -85,7 +85,7 @@ function change(req: { name: string; owner?: string; issuer?: string }, sub: str
   return { action: "add_service", name: req.name, owner: req.owner, sub, iss: req.issuer };
 }
 
-/** Removes an identity; for a service account, deletes its Clerk machine once the commit landed. */
+/** Removes an identity; for a service account, removes its machine binding once the commit landed. */
 export async function removeIdentity(
   deps: IdentityDeps,
   machines: MachineClient,
@@ -132,14 +132,3 @@ export async function mintServiceToken(
   return { ok: true, token, expiresAt, name: req.name };
 }
 
-/**
- * Issuer of the Clerk instance, as the gateway sees it (`iss` of its tokens): `OIDC_ISSUER` if set,
- * else decoded from the publishable key (`pk_<env>_<base64 of "<frontend api host>$">`).
- */
-export function clerkIssuer(env: { OIDC_ISSUER?: string; NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY?: string }): string | undefined {
-  if (env.OIDC_ISSUER) return env.OIDC_ISSUER.replace(/\/+$/, "");
-  const m = /^pk_(?:test|live)_([A-Za-z0-9+/=_-]+)$/.exec(env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY ?? "");
-  if (!m) return undefined;
-  const host = Buffer.from(m[1], "base64").toString("utf8").replace(/\$$/, "");
-  return /^[a-z0-9.-]+$/i.test(host) ? `https://${host}` : undefined;
-}

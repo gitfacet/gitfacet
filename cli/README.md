@@ -10,7 +10,7 @@ git clone https://git.acme.test/acme/brain.git
 
 ## `gfct auth login --url <gateway>`
 
-1. **Discovery (RFC 9728):** `GET <gateway>/.well-known/oauth-protected-resource` returns the OIDC issuer (`authorization_servers`) and the CLI OAuth client (`gitfacet_cli_client_id`, gateway env var `OIDC_CLI_CLIENT_ID`). If the gateway does not advertise them: pass `--issuer` and `--client-id`.
+1. **Discovery (RFC 9728):** `GET <gateway>/.well-known/oauth-protected-resource` returns the OIDC issuer (`authorization_servers`) and the CLI OAuth client (`gitfacet_cli_client_id`, gateway env var `OIDC_CLI_CLIENT_ID`). If the gateway does not advertise them: pass `--issuer` and `--oidc-client-id`.
 2. **Sign-in:** authorization code + PKCE (S256), `state`, and `nonce` in the browser (`$BROWSER` if set; `--no-browser` to print the URL only). Loopback callback on `http://127.0.0.1:<port>/callback` (`--callback-port`, ephemeral by default). Scopes: `openid email profile offline_access`; for Google, `openid email` + `access_type=offline`.
 3. **Storage:** identity token and refresh token stored in `~/.config/gitfacet/hosts.json` (mode `0600`, dir `0700`; override with `$GF_CONFIG_DIR` or `$XDG_CONFIG_HOME`), keyed strictly by origin `https://host[:port]`.
 4. **`git` config** (unless `--skip-git-config`): in `~/.gitconfig`, for that origin only:
@@ -24,6 +24,24 @@ git clone https://git.acme.test/acme/brain.git
 `--url` also accepts a bare hostname (`git.acme.test`, implicit HTTPS) or a repository URL (path ignored). Plain `http` is accepted only on loopback (`localhost`, `127.0.0.1`).
 
 When a repository is copied from `gitfacet.com`, pass the gateway origin shown by the web page to `gfct`, such as `https://git.gitfacet.com`. The web URL redirects Git's initial `info/refs` request, while `gfct` discovery and credentials are intentionally bound to the gateway origin and do not follow web redirects.
+
+### Service accounts and CI (client credentials)
+
+When `gfct auth login` finds a service account's client ID and secret, it signs in as that account with no browser: the client ID from `--client-id`, else `GITFACET_CLIENT_ID`; the secret from `--client-secret`, else `GITFACET_CLIENT_SECRET`. With neither, it signs in through the browser; with only one, it fails. Create the client ID and secrets in the web app, under **Settings → Team → Identities → Client secrets**.
+
+```bash
+# CI: GITFACET_CLIENT_SECRET comes from the CI's secret store
+export GITFACET_CLIENT_ID=gfc_…
+gfct auth login --url https://git.gitfacet.com
+git clone https://git.gitfacet.com/acme/brain.git
+```
+
+- The token endpoint comes from the gateway's discovery document (`gitfacet_token_endpoint`). Each exchange returns a machine token valid at most an hour.
+- The credential helper exchanges again when the token has under two minutes left, so long jobs keep working.
+- A secret read from `GITFACET_CLIENT_SECRET` is never written to disk: renewal reads the variable again. A secret passed with `--client-secret` is kept in `hosts.json` (0600) so renewal works, with a warning that the command line can leak through shell history and process lists. `gfct auth logout` removes it.
+- `gfct auth whoami` shows `mode: client_credentials` and the client ID.
+
+The OIDC client overrides used to be `--client-id` and `--client-secret`; they are now `--oidc-client-id` and `--oidc-client-secret`.
 
 ### Device authorization
 
@@ -59,7 +77,7 @@ gfct auth logout --all
 
 ## OAuth Client Configuration at the Provider
 
-Register a **public** client (no confidential secret), with PKCE enabled, loopback redirect URI `http://127.0.0.1/callback` (any port), and refresh enabled. Its client ID must appear in the gateway's `OIDC_AUDIENCES` (or `OIDC_CLI_CLIENT_ID`), as the identity token carries `aud = client_id`. For Google desktop clients, the non-confidential client secret can be published via `OIDC_CLI_CLIENT_SECRET` or passed with `--client-secret`.
+Register a **public** client (no confidential secret), with PKCE enabled, loopback redirect URI `http://127.0.0.1/callback` (any port), and refresh enabled. Its client ID must appear in the gateway's `OIDC_AUDIENCES` (or `OIDC_CLI_CLIENT_ID`), as the identity token carries `aud = client_id`. For Google desktop clients, the non-confidential client secret can be published via `OIDC_CLI_CLIENT_SECRET` or passed with `--oidc-client-secret`.
 
 ## Multiple profiles per gateway
 

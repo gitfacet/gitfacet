@@ -1,7 +1,7 @@
 //! Module `identity-oidc`: "who made this request?" from the token received from `git`.
 //!
 //! The HTTP Basic password is an OpenID Connect ID token (RS256 JWT) signed by the configured
-//! issuer. Works with both Clerk and Google Workspace: discovery, public keys (JWKS), signature,
+//! issuer. Works with the GitFacet issuer (Better Auth, `<app>/api/auth`) and Google Workspace: discovery, public keys (JWKS), signature,
 //! `iss`, `aud`, timestamps, verified email, and organization domain.
 //!
 //! Two-field identity: `person` (identifier used in permission files, local part before `@` of
@@ -28,7 +28,7 @@ use tokio::sync::{Mutex, RwLock};
 
 pub const GOOGLE_ISSUER: &str = "https://accounts.google.com";
 /// Clock skew tolerance (60 s) and default maximum token lifetime (1 h, SEC-08; an issuer with
-/// 24 h tokens, such as Clerk OAuth, requires `OIDC_MAX_LIFETIME_SECS=86400`).
+/// 24 h tokens requires `OIDC_MAX_LIFETIME_SECS=86400`).
 const CLOCK_SKEW: i64 = 60;
 pub const DEFAULT_MAX_LIFETIME: i64 = 3_600;
 /// Maximum response size from the issuer (discovery, keys).
@@ -42,14 +42,14 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct OidcConfig {
-    /// Issuer, over https, without trailing `/`. Clerk: Frontend API URL
-    /// (e.g., `https://clerk.acme.test` or `https://xxx.clerk.accounts.dev`).
+    /// Issuer, over https, without trailing `/`. GitFacet: `<app>/api/auth`
+    /// (e.g., `https://app.gitfacet.com/api/auth`).
     pub issuer: String,
     /// Allowed values for `aud` (the token must carry a single one).
     pub audiences: Vec<String>,
     /// Optional organization domain. When set, verified email and Google `hd` are required to match.
     pub org_domain: Option<String>,
-    /// Clerk: if set, the token's `org_id` claim must match this organization.
+    /// If set, the token's `org_id` claim must match this organization.
     pub org_id: Option<String>,
     /// Public OAuth client for the `gfct` CLI (PKCE, redirect to 127.0.0.1), advertised via
     /// `/.well-known/oauth-protected-resource`. Added to `audiences` if not already present.
@@ -57,6 +57,9 @@ pub struct OidcConfig {
     /// CLI client secret, only for a "desktop application" client whose secret is not
     /// confidential (Google). Published as-is to clients.
     pub cli_client_secret: Option<String>,
+    /// Client credentials token endpoint of the web app (`GITFACET_TOKEN_ENDPOINT`), advertised by
+    /// discovery so `gfct` can exchange a service account's client secret for machine tokens.
+    pub token_endpoint: Option<String>,
     /// Maximum accepted ID token lifetime (`exp - iat`), in seconds.
     pub max_lifetime: i64,
     /// Multiple organizations allowed: membership is verified elsewhere (by the control plane).
@@ -65,13 +68,28 @@ pub struct OidcConfig {
     /// Claim providing `person` (`OIDC_USER_CLAIM`). `None`: local part before `@` of the
     /// verified email.
     pub user_claim: Option<String>,
-    /// Accept machine tokens (Clerk M2M JWTs, `sub` = `mch_…`) as service accounts
+    /// Accept machine tokens (JWTs signed by the issuer with `sub` = `mch_…`) as service accounts
     /// (`OIDC_MACHINE_TOKENS`, default on). They carry no email: only a `type: service` entry
     /// of `.org/identities.yaml` bound to their (`iss`, `sub`) opens a repository.
     pub machine_tokens: bool,
 }
 
-/// Subject prefix of a Clerk machine (M2M token `sub`).
+/// `https://…`, or `http://` on a loopback host (local development). No credentials, query or fragment.
+fn token_endpoint_allowed(raw: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    let loopback = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    let scheme_ok = u.scheme() == "https" || (u.scheme() == "http" && loopback);
+    scheme_ok
+        && u.host_str().is_some()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none()
+}
+
+/// Subject prefix of a machine (service account token `sub`).
 pub const MACHINE_SUBJECT_PREFIX: &str = "mch_";
 
 /// `email` claim (default for `OIDC_USER_CLAIM`).
@@ -148,6 +166,15 @@ impl OidcConfig {
                  \"desktop application\" client whose secret is not confidential"
             );
         }
+        let token_endpoint = match var("GITFACET_TOKEN_ENDPOINT").map(|v| v.trim().to_string()) {
+            None => None,
+            Some(v) => {
+                if !token_endpoint_allowed(&v) {
+                    bail!("invalid configuration: GITFACET_TOKEN_ENDPOINT must be an https URL (http only on loopback): {v:?}");
+                }
+                Some(v)
+            }
+        };
         let max_lifetime = match var("OIDC_MAX_LIFETIME_SECS") {
             None => DEFAULT_MAX_LIFETIME,
             Some(v) => match v.trim().parse::<i64>() {
@@ -182,6 +209,7 @@ impl OidcConfig {
             org_id,
             cli_client_id,
             cli_client_secret,
+            token_endpoint,
             max_lifetime,
             allow_multi_org,
             user_claim,
@@ -207,14 +235,14 @@ const RESERVED_CLAIMS: &[&str] = &[
 /// Fields read from the token. `aud`: string or array; `email_verified`: boolean or string.
 #[derive(Debug, Deserialize)]
 pub struct Claims {
-    /// Absent on machine tokens (Clerk puts the machine's scopes there when present).
+    /// Absent on machine tokens (an issuer may put the machine's scopes there).
     #[serde(default)]
     pub aud: serde_json::Value,
     pub iat: i64,
     pub exp: i64,
     #[serde(default)]
     pub nbf: Option<i64>,
-    /// Subject at the issuer (Clerk: `user_…`): `external_subject`.
+    /// Subject at the issuer (GitFacet: `user_…`): `external_subject`.
     pub sub: String,
     #[serde(default)]
     pub email: Option<String>,
@@ -258,7 +286,7 @@ pub fn check_claims(
     now: i64,
 ) -> Result<AuthenticatedIdentity, String> {
     // Machine token: no email nor organization, and `aud` lists the machines it may call
-    // (Clerk scopes), not us. Signature, issuer and lifetime still apply; the directory decides.
+    // (issuer scopes), not us. Signature, issuer and lifetime still apply; the directory decides.
     let machine = cfg.machine_tokens && c.sub.starts_with(MACHINE_SUBJECT_PREFIX);
     if machine {
         check_times(cfg, c, now)?;
@@ -283,7 +311,7 @@ pub fn check_claims(
         return Err(format!("aud: unexpected audience {}", loggable(aud, 200)));
     }
     check_times(cfg, c, now)?;
-    // Clerk organization (optional; ignored if membership is checked elsewhere).
+    // Organization claim (optional; ignored if membership is checked elsewhere).
     if let (Some(want), false) = (&cfg.org_id, cfg.allow_multi_org) {
         if c.org_id.as_deref() != Some(want.as_str()) {
             return Err(format!(
@@ -322,7 +350,7 @@ pub fn check_claims(
         Some(serde_json::Value::String(s)) if s == "true" => {}
         _ => return Err("email_verified: unverified email".into()),
     }
-    // Domain: Google signs `hd` for a Workspace account; Clerk does not, verified email suffices.
+    // Domain: Google signs `hd` for a Workspace account; GitFacet does not, verified email suffices.
     // If present, `hd` must match the domain (check 15).
     match (&c.hd, &cfg.org_domain) {
         (Some(hd), Some(want)) if hd.to_lowercase() != *want => {
@@ -466,6 +494,7 @@ impl IdentityProvider for Oidc {
             authorization_servers: vec![self.cfg.issuer.clone()],
             gitfacet_cli_client_id: self.cfg.cli_client_id.clone(),
             gitfacet_cli_client_secret: self.cfg.cli_client_secret.clone(),
+            gitfacet_token_endpoint: self.cfg.token_endpoint.clone(),
         })
     }
 }
@@ -744,7 +773,7 @@ mod tests {
     use jsonwebtoken::{encode, EncodingKey, Header};
     use serde_json::json;
 
-    const ISS: &str = "https://clerk.acme.test";
+    const ISS: &str = "https://auth.acme.test";
     const T0: i64 = 1_800_000_000;
 
     fn cfg() -> OidcConfig {
@@ -755,6 +784,7 @@ mod tests {
             org_id: None,
             cli_client_id: None,
             cli_client_secret: None,
+            token_endpoint: None,
             max_lifetime: DEFAULT_MAX_LIFETIME,
             allow_multi_org: false,
             user_claim: None,
@@ -762,7 +792,7 @@ mod tests {
         }
     }
 
-    /// Clerk M2M JWT: machine subject, scopes in `aud`, no email nor organization.
+    /// Machine JWT: machine subject, scopes in `aud`, no email nor organization.
     fn machine_claims() -> serde_json::Value {
         json!({
             "iss": ISS, "sub": "mch_2xYz", "jti": "mt_1", "aud": ["mch_other", "mch_third"],
@@ -894,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn clerk_token_accepted() {
+    fn issuer_token_accepted() {
         assert_eq!(check(base()), alice());
         assert_eq!(check(with("email_verified", json!("true"))), alice());
         assert_eq!(
@@ -943,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn clerk_org_required() {
+    fn org_claim_required() {
         let mut c = cfg();
         c.org_id = Some("org_1".into());
         assert_eq!(check_with(&c, base()), alice());
@@ -1180,7 +1210,7 @@ mod tests {
         assert_eq!(check(base()), alice());
         assert!(refused(check(with("exp", json!(T0 + 3_601)))));
 
-        // Override OIDC_MAX_LIFETIME_SECS=86400 (Clerk OAuth): 24 h accepted.
+        // Override OIDC_MAX_LIFETIME_SECS=86400 (long-lived issuer tokens): 24 h accepted.
         let long = OidcConfig::from_lookup(lookup(&[
             ("OIDC_ISSUER", ISS),
             ("OIDC_AUDIENCES", "https://git.acme.test"),
@@ -1328,5 +1358,49 @@ mod tests {
         assert_eq!(d.authorization_servers, vec![ISS.to_string()]);
         assert_eq!(d.gitfacet_cli_client_id.as_deref(), Some("gfct-cli"));
         assert_eq!(d.gitfacet_cli_client_secret, None);
+        assert_eq!(d.gitfacet_token_endpoint, None);
+    }
+
+    #[test]
+    fn discovery_announces_the_token_endpoint() {
+        let c = OidcConfig::from_lookup(lookup(&[
+            ("OIDC_ISSUER", ISS),
+            ("OIDC_AUDIENCES", "https://git.acme.test"),
+            ("OIDC_ORG_ID", "org_1"),
+            (
+                "GITFACET_TOKEN_ENDPOINT",
+                "https://app.acme.test/api/oauth/token",
+            ),
+        ]))
+        .unwrap();
+        let d = Oidc::new(c)
+            .unwrap()
+            .discovery("https://git.acme.test")
+            .unwrap();
+        assert_eq!(
+            d.gitfacet_token_endpoint.as_deref(),
+            Some("https://app.acme.test/api/oauth/token")
+        );
+        for ok in [
+            "http://localhost:3100/api/oauth/token",
+            "http://127.0.0.1/api/oauth/token",
+        ] {
+            assert!(token_endpoint_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "http://app.acme.test/api/oauth/token",
+            "https://u:p@app.acme.test/t",
+            "https://app.acme.test/t?x=1",
+            "ftp://app.acme.test/t",
+            "not a url",
+        ] {
+            assert!(!token_endpoint_allowed(bad), "{bad}");
+            let refused = OidcConfig::from_lookup(lookup(&[
+                ("OIDC_ISSUER", ISS),
+                ("OIDC_AUDIENCES", "https://git.acme.test"),
+                ("GITFACET_TOKEN_ENDPOINT", bad),
+            ]));
+            assert!(refused.is_err(), "{bad}");
+        }
     }
 }

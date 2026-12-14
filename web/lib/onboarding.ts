@@ -1,5 +1,5 @@
 // Admin onboarding: workspace → GitHub → repositories → team → done.
-// The current step is derived from data (Clerk organization, installations, repos, team):
+// The current step is derived from data (organization, installations, repos, team):
 // nothing is stored, so you always resume where you left off.
 
 export type StepId = "workspace" | "github" | "repos" | "team" | "done";

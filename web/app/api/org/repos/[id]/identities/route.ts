@@ -7,8 +7,9 @@ import { IdentityError, parseRequest } from "@/lib/identities";
 import { fromIdentityError, saveIdentityChange } from "@/lib/identities-save";
 import { checkOrigin } from "@/lib/org";
 import { PUSH_FAILURE_TEXT } from "@/lib/permissions-edit";
-import { clerkIssuer, createServiceAccount, removeIdentity } from "@/lib/service-accounts";
-import { currentIdentity, currentSession, machineClient } from "@/lib/server/clerk";
+import { issuer } from "@/lib/issuer";
+import { createServiceAccount, removeIdentity } from "@/lib/service-accounts";
+import { currentIdentity, currentSession, machineClient } from "@/lib/server/session";
 import { githubWebUrl } from "@/lib/server/env";
 import { fail, noStore, serviceAccountOwnership, writableRepo } from "@/lib/server/repo-write";
 
@@ -41,7 +42,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             owner: request.owner,
             caller,
             label: `${repo.githubRepo}:${request.name}`,
-            issuer: clerkIssuer({ OIDC_ISSUER: process.env.OIDC_ISSUER, NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }),
+            issuer: issuer() || undefined,
           })
         : request.action === "remove"
           ? await removeIdentity(deps, machineClient(), serviceAccountOwnership(repo), { name: request.name, caller })

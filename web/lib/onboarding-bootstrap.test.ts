@@ -26,15 +26,15 @@ test("inspects and plans empty and uninitialized repositories with canonical .or
   const emptyStatus = inspectRepoBootstrap({ hasRootPermissions: false, identity: { sub: "user_1", email: "a@example.com" }, isEmptyRepo: true });
   assert.equal(emptyStatus.status, "empty_repo");
   assert.equal(emptyStatus.directoryPath, null);
-  const emptyFiles = planBootstrapFiles({ status: emptyStatus.status, identity: { sub: "user_1", email: "a@example.com" }, issuerUrl: "https://clerk.example/", username: "alice", isEmptyRepo: true });
+  const emptyFiles = planBootstrapFiles({ status: emptyStatus.status, identity: { sub: "user_1", email: "a@example.com" }, issuerUrl: "https://app.example/api/auth/", username: "alice", isEmptyRepo: true });
   assert.deepEqual(emptyFiles.map((f) => f.path), [".org/identities.yaml", ".permissions", "README.md"]);
   const doc = parseDocument(emptyFiles[0].text).toJS() as { version: number; identities: Record<string, { admin?: boolean; iss?: string; sub?: string; email?: string }> };
   assert.equal(doc.version, 3);
-  assert.deepEqual(doc.identities.alice, { admin: true, iss: "https://clerk.example", sub: "user_1", email: "a@example.com" });
+  assert.deepEqual(doc.identities.alice, { admin: true, iss: "https://app.example/api/auth", sub: "user_1", email: "a@example.com" });
 
   const needsBootstrap = inspectRepoBootstrap({ hasRootPermissions: true, identity: { sub: "user_1" }, isEmptyRepo: false });
   assert.equal(needsBootstrap.status, "needs_bootstrap");
-  const bootstrapFiles = planBootstrapFiles({ status: needsBootstrap.status, hasPermissions: true, identity: { sub: "user_1" }, issuerUrl: "https://clerk.example/", username: "alice" });
+  const bootstrapFiles = planBootstrapFiles({ status: needsBootstrap.status, hasPermissions: true, identity: { sub: "user_1" }, issuerUrl: "https://app.example/api/auth/", username: "alice" });
   assert.deepEqual(bootstrapFiles.map((f) => f.path), [".org/identities.yaml"]);
 });
 
@@ -44,7 +44,7 @@ test("recognizes canonical .org/identities.yaml (with service accounts) and lega
     "identities:",
     "  alice:",
     "    admin: true",
-    "    iss: https://clerk.example/",
+    "    iss: https://app.example/api/auth/",
     "    sub: user_1",
     "  agent-ci:",
     "    type: service",
@@ -52,11 +52,11 @@ test("recognizes canonical .org/identities.yaml (with service accounts) and lega
     "    owner: alice",
     "",
   ].join("\n");
-  const readyCanonical = inspectRepoBootstrap({ identitiesText: canonical, hasRootPermissions: null, identity: { sub: "user_1" }, issuerUrl: "https://clerk.example", isEmptyRepo: false });
+  const readyCanonical = inspectRepoBootstrap({ identitiesText: canonical, hasRootPermissions: null, identity: { sub: "user_1" }, issuerUrl: "https://app.example/api/auth", isEmptyRepo: false });
   assert.deepEqual(readyCanonical, { status: "ready", memberName: "alice", isAdmin: true, hasRootPermissions: null, directoryPath: IDENTITIES_PATH });
 
   const legacy = "version: 2\nusers:\n  bob:\n    email: bob@example.com\n";
-  const readyLegacy = inspectRepoBootstrap({ usersText: legacy, hasRootPermissions: null, identity: { sub: "user_2", emails: ["BOB@example.com"] }, issuerUrl: "https://clerk.example", isEmptyRepo: false });
+  const readyLegacy = inspectRepoBootstrap({ usersText: legacy, hasRootPermissions: null, identity: { sub: "user_2", emails: ["BOB@example.com"] }, issuerUrl: "https://app.example/api/auth", isEmptyRepo: false });
   assert.deepEqual(readyLegacy, { status: "ready", memberName: "bob", isAdmin: false, hasRootPermissions: null, directoryPath: ".org/users.yaml" });
 
   const bothPresent = inspectRepoBootstrap({ identitiesText: canonical, usersText: legacy, hasRootPermissions: null, identity: { sub: "user_1" }, isEmptyRepo: false });

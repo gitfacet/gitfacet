@@ -1,7 +1,8 @@
 //! `gfct auth git-credential get|store|erase`: credential helper invoked by git.
 //!
 //! - `get`: returns the identity token only when protocol, host, and port exactly match a
-//!   stored gateway; refreshes it if it expires within 2 minutes.
+//!   stored gateway; renews it if it expires within 2 minutes (refresh token for a browser sign-in,
+//!   a new client credentials exchange for a service account).
 //! - `erase` (called by git after HTTP 401): clears the rejected identity token. Git does not
 //!   call it on 503, so the token is preserved across outages.
 //! - `store`: no-op, the token is already persisted.
@@ -92,6 +93,21 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
     };
     let token = match host.id_token.clone().filter(|t| fresh(t)) {
         Some(t) => t,
+        None if host.client_credentials => match crate::client_credentials::renew(host) {
+            Ok(t) => {
+                host.id_token = Some(t.clone());
+                st.save()?;
+                t
+            }
+            Err(e) => {
+                eprintln!(
+                    "gfct: could not renew the token of client {} for {origin}: {}",
+                    crate::login::sanitize(&host.client_id),
+                    crate::login::sanitize(&format!("{e:#}"))
+                );
+                return Ok(());
+            }
+        },
         None => {
             if host.refresh_token.is_none() {
                 eprintln!(
@@ -184,6 +200,7 @@ mod tests {
             id_token: Some(jwt(now() + 3000)),
             refresh_token: None,
             email: Some("alice@acme.test".into()),
+            client_credentials: false,
         };
         let mut profiles = std::collections::BTreeMap::new();
         profiles.insert("alice@acme.test".into(), host);

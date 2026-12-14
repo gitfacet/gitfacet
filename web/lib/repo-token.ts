@@ -1,6 +1,6 @@
-// Internal interface I4: "Clerk user + GitHub repository -> repo-scoped installation token".
+// Internal interface I4: "user + GitHub repository -> repo-scoped installation token".
 // Called only by the SaaS gateway (gitacl-tenant-saas), never by a browser.
-// Dependencies are injected so logic can be tested without Clerk, Postgres, or GitHub.
+// Dependencies are injected so logic can be tested without the auth store, Postgres, or GitHub.
 import { ForbiddenError } from "./errors.ts";
 
 /** Exposed repository: `enabled`, from an `active` installation, in a workspace of one of the orgs. */
@@ -16,7 +16,7 @@ export type RepoRow = {
 export type RepoToken = { token: string; expiresAt: string };
 
 export type RepoTokenDeps = {
-  /** Clerk organizations the user belongs to (called on every valid request). */
+  /** Organizations the user belongs to (called on every valid request). */
   listUserOrgIds(userId: string): Promise<string[]>;
   /**
    * Single SQL query, called on every valid request, even with an empty list.
@@ -85,7 +85,7 @@ export async function resolveRepoToken(
 ): Promise<RepoTokenResult> {
   const { user_id: userId, workspace: rawWorkspace = null, repo: rawRepo, refresh = false } = input;
   if (!isValidUserId(userId) && !isValidMachineId(userId)) {
-    return { status: 400, body: { error: "invalid_request", detail: "user_id must be a Clerk user or machine id" } };
+    return { status: 400, body: { error: "invalid_request", detail: "user_id must be a user or machine id" } };
   }
   const repo = typeof rawRepo === "string" ? rawRepo.toLowerCase() : "";
   if (!isValidRepo(repo)) {
@@ -108,7 +108,7 @@ export async function resolveRepoToken(
       row = await deps.findRepoForOrgs(repo, orgIds, workspace);
     }
   } catch (err) {
-    log("repo-token: clerk/postgres unavailable", err);
+    log("repo-token: auth/postgres unavailable", err);
     return UNAVAILABLE;
   }
   if (!row) return FORBIDDEN;

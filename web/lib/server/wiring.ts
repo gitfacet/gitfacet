@@ -1,6 +1,6 @@
 import "server-only";
 import type { RepoTokenDeps } from "@/lib/repo-token";
-import { listUserOrgIds } from "./clerk";
+import { listUserOrgIds } from "./session";
 import { getRepoToken } from "./github-token";
 import { findRepoForMachine, findRepoForOrgs } from "./store";
 

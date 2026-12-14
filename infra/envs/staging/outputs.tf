@@ -14,20 +14,16 @@ output "service_ids" {
   value = module.railway.service_ids
 }
 
+output "oidc_issuer" {
+  value = local.oidc_issuer
+}
+
 output "gfct_client_id" {
-  value = module.clerk.gfct_client_id
-}
-
-output "e2e_org_ids" {
-  value = module.clerk.e2e_org_ids
-}
-
-output "e2e_user_ids" {
-  value = module.clerk.e2e_user_ids
+  value = local.gfct_client_id
 }
 
 output "dns_records" {
-  value = merge(module.dns.record_ids, module.dns_clerk.record_ids)
+  value = module.dns.record_ids
 }
 
 output "variable_names" {

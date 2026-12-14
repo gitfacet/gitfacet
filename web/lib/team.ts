@@ -1,5 +1,5 @@
 // A workspace's team: readable by any member, invitations by `org:admin` only, always scoped
-// to the active Clerk organization. Clerk sits behind the TeamClient interface.
+// to the active organization. Better Auth sits behind the TeamClient interface.
 import { checkOrigin, isAdmin, type ApiResult, type OrgSession } from "./org.ts";
 
 export type Role = "org:member" | "org:admin";

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { resolve } from "./acl.ts";
 import { applyChange, IdentityError, parseIdentities, parseRequest, type IdentityChange } from "./identities.ts";
 import { buildModel } from "./model.ts";
-import { clerkIssuer, createServiceAccount, mintServiceToken, removeIdentity, type MachineClient, type MachineOwnership } from "./service-accounts.ts";
+import { createServiceAccount, mintServiceToken, removeIdentity, type MachineClient, type MachineOwnership } from "./service-accounts.ts";
 import { mayReadDirectory, saveIdentityChange, type IdentityDeps } from "./identities-save.ts";
 
 const LEGACY = "version: 2\n# Directory of people\nusers:\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    email: alice@acme.test\n";
@@ -76,9 +76,9 @@ test("adding a person to a legacy directory renames it, keeping comments", async
 });
 
 test("adding a service account writes type, owner and machine", async () => {
-  const edit = await apply({ ".org/identities.yaml": IDS }, { action: "add_service", name: "agent-bot", owner: "etienne", sub: "mch_bot", iss: "https://clerk.acme.test" });
+  const edit = await apply({ ".org/identities.yaml": IDS }, { action: "add_service", name: "agent-bot", owner: "etienne", sub: "mch_bot", iss: "https://app.acme.test/api/auth" });
   assert.equal(edit.files.length, 1);
-  assert.match(edit.files[0].text!, /  agent-bot:\n    type: service\n    owner: etienne\n    iss: https:\/\/clerk\.acme\.test\n    sub: mch_bot\n/);
+  assert.match(edit.files[0].text!, /  agent-bot:\n    type: service\n    owner: etienne\n    iss: https:\/\/app\.acme\.test\/api\/auth\n    sub: mch_bot\n/);
 });
 
 test("invalid changes are refused", async () => {
@@ -107,13 +107,6 @@ test("requests from the browser never carry a machine id", () => {
   assert.deepEqual(parseRequest({ action: "add_service", name: "agent-x", owner: "" }), { action: "add_service", name: "agent-x" });
   assert.throws(() => parseRequest({ action: "drop_table", name: "x" }), err("invalid"));
   assert.throws(() => parseRequest({ action: "remove" }), err("invalid"));
-});
-
-test("the Clerk issuer comes from OIDC_ISSUER or the publishable key", () => {
-  assert.equal(clerkIssuer({ OIDC_ISSUER: "https://clerk.acme.test/" }), "https://clerk.acme.test");
-  const pk = `pk_test_${Buffer.from("living-terrapin-9026.clerk.accounts.dev$").toString("base64")}`;
-  assert.equal(clerkIssuer({ NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk }), "https://living-terrapin-9026.clerk.accounts.dev");
-  assert.equal(clerkIssuer({}), undefined);
 });
 
 // ---------------------------------------------------------------------------
@@ -211,7 +204,7 @@ test("creating a service account creates the machine, then commits it", async ()
   const { deps, log } = fakeRepo(files);
   const { machines, log: mlog } = fakeMachines();
   const ownership = fakeOwnership();
-  const out = await createServiceAccount(deps, machines, ownership.ownership, { name: "agent-bot", owner: "etienne", caller: etienne, label: "acme/brain:agent-bot", issuer: "https://clerk.acme.test" });
+  const out = await createServiceAccount(deps, machines, ownership.ownership, { name: "agent-bot", owner: "etienne", caller: etienne, label: "acme/brain:agent-bot", issuer: "https://app.acme.test/api/auth" });
   assert.equal(out.ok, true);
   assert.equal(out.machineId, "mch_new");
   assert.deepEqual(mlog, ["create acme/brain:agent-bot"]);
@@ -256,7 +249,7 @@ test("removing a service account deletes its machine after the commit", async ()
   assert.deepEqual(ownership.log, ["owns mch_ci", "unregister mch_ci"]);
 });
 
-test("removeIdentity leaves Clerk and ownership untouched for an unowned machine", async () => {
+test("removeIdentity leaves the machine and ownership untouched for an unowned machine", async () => {
   const { deps } = fakeRepo(files);
   const { machines, log } = fakeMachines();
   const ownership = fakeOwnership({ owned: false });

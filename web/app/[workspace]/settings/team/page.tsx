@@ -10,7 +10,7 @@ import { callerIn, identitiesAt, mayReadDirectory } from "@/lib/identities-save"
 import type { RepoRecord } from "@/lib/store";
 import { cn } from "@/lib/utils";
 import { replicaName } from "@/lib/workspace-paths";
-import { currentIdentity, teamClient } from "@/lib/server/clerk";
+import { currentIdentity, teamClient } from "@/lib/server/session";
 import { gatewayUrl, githubApiUrl } from "@/lib/server/env";
 import { tokens } from "@/lib/server/github-token";
 import { store } from "@/lib/server/store";

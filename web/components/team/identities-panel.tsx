@@ -1,8 +1,8 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { Bot, Check, Copy, ExternalLink, KeyRound, Loader2, Plus, Trash2, User } from "lucide-react";
+import { Bot, Check, Copy, ExternalLink, KeyRound, Loader2, LockKeyhole, Plus, Trash2, User } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
@@ -46,7 +46,8 @@ async function post(url: string, body: unknown): Promise<{ ok: true; data: Recor
 /**
  * People and service accounts of a repository's `.org/identities.yaml`. Every change is one commit
  * pushed to the repository's branch; super-admins of the directory make them. A service account's
- * owner (or a super-admin) creates short-lived tokens for it.
+ * owner (or a super-admin) creates short-lived tokens for it, or client secrets that CI jobs and agents
+ * exchange for tokens themselves.
  */
 export function IdentitiesPanel(props: Props) {
   const { repoId, identities, me, superAdmin } = props;
@@ -56,6 +57,7 @@ export function IdentitiesPanel(props: Props) {
   const [error, setError] = useState<string | null>(null);
   const [committed, setCommitted] = useState<Committed>(null);
   const [token, setToken] = useState<{ name: string; token: string; expiresAt: number } | null>(null);
+  const [secretsFor, setSecretsFor] = useState<string | null>(null);
   const base = `/api/org/repos/${encodeURIComponent(repoId)}/identities`;
   const people = identities.filter((i) => i.type === "user");
 
@@ -123,8 +125,18 @@ export function IdentitiesPanel(props: Props) {
                   <Button variant="ghost" size="sm" disabled={!!busy} onClick={() => mint(i.name, 900)} title="Token valid 15 minutes">
                     15 min
                   </Button>
+                  <Button
+                    variant={secretsFor === i.name ? "secondary" : "outline"}
+                    size="sm"
+                    aria-expanded={secretsFor === i.name}
+                    onClick={() => setSecretsFor(secretsFor === i.name ? null : i.name)}
+                  >
+                    <LockKeyhole />
+                    Client secrets
+                  </Button>
                 </span>
               )}
+              {canMint && secretsFor === i.name && <ClientSecrets account={i.name} base={base} cloneUrl={props.cloneUrl} />}
               {superAdmin && i.name !== me && (
                 <Button
                   variant="ghost"
@@ -132,7 +144,7 @@ export function IdentitiesPanel(props: Props) {
                   disabled={!!busy}
                   aria-label={`Remove ${i.name}`}
                   onClick={() => {
-                    if (confirm(`Remove ${i.name} from ${props.repoName}? This commits to the repository${i.type === "service" ? " and deletes the machine at Clerk" : ""}.`))
+                    if (confirm(`Remove ${i.name} from ${props.repoName}? This commits to the repository${i.type === "service" ? " and revokes its client secrets" : ""}.`))
                       void change(`remove:${i.name}`, { action: "remove", name: i.name });
                   }}
                 >
@@ -246,7 +258,7 @@ function AddService({
         </select>
       </div>
       <p className="text-xs text-muted-foreground">
-        Creates a Clerk machine for it. It gets only the folders you grant it by name: never @all, never Full access. Its owner, if any, can
+        Creates a machine identity for it. It gets only the folders you grant it by name: never @all, never Full access. Its owner, if any, can
         create tokens for it too.
       </p>
       <Button type="submit" size="sm" disabled={busy || !suffix}>
@@ -279,6 +291,155 @@ function TokenBox({ name, token, expiresAt, cloneUrl, onClose }: { name: string;
         >
           {copied ? <Check /> : <Copy />}
           {copied ? "Copied" : "Copy token"}
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onClose}>
+          Done
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+type SecretInfo = { id: string; name: string; createdBy: string; createdAt: string; lastUsedAt: string | null };
+
+const day = (iso: string) => new Date(iso).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+
+/**
+ * Client ID and secrets of one service account. A secret is shown once, right after it is created;
+ * the server only keeps its hash. CI jobs and agents exchange it for short-lived tokens with gfct.
+ */
+function ClientSecrets({ account, base, cloneUrl }: { account: string; base: string; cloneUrl: string }) {
+  const url = `${base}/${encodeURIComponent(account)}/secrets`;
+  const [state, setState] = useState<{ clientId: string; secrets: SecretInfo[] } | { error: string } | null>(null);
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [fresh, setFresh] = useState<{ clientId: string; secret: string; name: string } | null>(null);
+  let gateway = cloneUrl;
+  try {
+    gateway = new URL(cloneUrl).origin;
+  } catch {}
+
+  async function call(method: "GET" | "POST" | "DELETE", body?: unknown) {
+    try {
+      const res = await fetch(url, { method, headers: body ? { "Content-Type": "application/json" } : undefined, body: body ? JSON.stringify(body) : undefined });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return res.ok ? { ok: true as const, data } : { ok: false as const, message: typeof data.message === "string" ? data.message : "That didn't work. Please try again." };
+    } catch {
+      return { ok: false as const, message: "Couldn't reach the server. Check your connection." };
+    }
+  }
+
+  async function load() {
+    const r = await call("GET");
+    setState(r.ok ? { clientId: String(r.data.clientId), secrets: r.data.secrets as SecretInfo[] } : { error: r.message });
+  }
+
+  useEffect(() => {
+    void load();
+    // Loaded once when the section opens; later refreshes follow create and revoke.
+  }, [url]);
+
+  return (
+    <div className="basis-full space-y-3 rounded-lg border bg-muted/30 p-3 text-sm">
+      {!state && (
+        <p className="flex items-center gap-2 text-muted-foreground">
+          <Loader2 className="size-4 animate-spin" /> Loading…
+        </p>
+      )}
+      {state && "error" in state && <p className="text-destructive">{state.error}</p>}
+      {state && "clientId" in state && (
+        <>
+          <div className="space-y-1">
+            <p className="text-xs text-muted-foreground">Client ID (public)</p>
+            <p className="font-mono text-xs">{state.clientId}</p>
+          </div>
+          <ul className="divide-y rounded-lg border bg-background">
+            {state.secrets.length === 0 && <li className="px-3 py-2 text-xs text-muted-foreground">No secrets yet.</li>}
+            {state.secrets.map((s) => (
+              <li key={s.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-medium">{s.name}</p>
+                  <p className="truncate text-xs text-muted-foreground">
+                    Created by {s.createdBy} on {day(s.createdAt)} · {s.lastUsedAt ? `last used ${day(s.lastUsedAt)}` : "never used"}
+                  </p>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={!!busy}
+                  onClick={async () => {
+                    if (!confirm(`Revoke the secret "${s.name}" of ${account}? Jobs using it can't get new tokens; tokens already issued last until they expire.`)) return;
+                    setBusy(`revoke:${s.id}`);
+                    setError(null);
+                    const r = await call("DELETE", { secretId: s.id });
+                    setBusy(null);
+                    if (!r.ok) setError(r.message);
+                    else await load();
+                  }}
+                >
+                  {busy === `revoke:${s.id}` ? <Loader2 className="animate-spin" /> : <Trash2 />}
+                  Revoke
+                </Button>
+              </li>
+            ))}
+          </ul>
+          <form
+            className="flex flex-wrap items-center gap-2"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setBusy("create");
+              setError(null);
+              setFresh(null);
+              const r = await call("POST", { name });
+              setBusy(null);
+              if (!r.ok) return setError(r.message);
+              setFresh({ clientId: String(r.data.clientId), secret: String(r.data.secret), name });
+              setName("");
+              await load();
+            }}
+          >
+            <input aria-label="Secret name" required maxLength={80} value={name} onChange={(e) => setName(e.target.value)} placeholder="github-actions" className={`${inputClass} w-44`} />
+            <Button type="submit" size="sm" disabled={!!busy || !name.trim()}>
+              {busy === "create" ? <Loader2 className="animate-spin" /> : <Plus />}
+              Create secret
+            </Button>
+            <span className="text-xs text-muted-foreground">Up to 5. One per job lets you revoke one without the others.</span>
+          </form>
+        </>
+      )}
+      {error && <p className="text-destructive">{error}</p>}
+      {fresh && <SecretBox {...fresh} gateway={gateway} cloneUrl={cloneUrl} onClose={() => setFresh(null)} />}
+    </div>
+  );
+}
+
+function SecretBox({ clientId, secret, name, gateway, cloneUrl, onClose }: { clientId: string; secret: string; name: string; gateway: string; cloneUrl: string; onClose: () => void }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="space-y-2 rounded-lg border bg-background p-3">
+      <p className="font-medium">
+        Secret <span className="font-mono">{name}</span>
+      </p>
+      <p className="text-xs text-muted-foreground">
+        Copy it now: it isn&apos;t shown again. Store it in your CI&apos;s secrets as <code>GITFACET_CLIENT_SECRET</code>.
+      </p>
+      <textarea readOnly value={secret} rows={2} className="w-full resize-none rounded-lg border bg-muted/40 p-2 font-mono text-xs" onFocus={(e) => e.currentTarget.select()} />
+      <pre className="overflow-x-auto rounded-lg bg-muted/40 p-2 text-xs">{`# In CI: GITFACET_CLIENT_SECRET comes from the CI's secret store
+export GITFACET_CLIENT_ID=${clientId}
+gfct auth login --url ${gateway}
+git clone ${cloneUrl}`}</pre>
+      <div className="flex gap-2">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={async () => {
+            await navigator.clipboard.writeText(secret);
+            setCopied(true);
+          }}
+        >
+          {copied ? <Check /> : <Copy />}
+          {copied ? "Copied" : "Copy secret"}
         </Button>
         <Button size="sm" variant="ghost" onClick={onClose}>
           Done

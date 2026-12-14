@@ -184,7 +184,7 @@ fn shared_web_parity_fixture() {
     assert_eq!(a.dir_role("mallory", "visible"), None);
     assert_eq!(
         a.resolve_person(Claimed {
-            issuer: Some("https://clerk.example"),
+            issuer: Some("https://auth.example"),
             subject: "unknown_sub",
             email: Some("ghost@example"),
             derived: "ghost",

@@ -51,12 +51,6 @@ variable "manage_github" {
   default     = true
 }
 
-variable "oidc_issuer" {
-  description = "OIDC issuer (production Clerk instance, decision D4)."
-  type        = string
-  default     = "https://clerk.gitfacet.com"
-}
-
 variable "web_domain" {
   description = "Canonical public domain for the unified Next.js web application (web/)."
   type        = string
@@ -67,22 +61,6 @@ variable "gateway_domain" {
   description = "Gateway domain."
   type        = string
   default     = "git.gitfacet.com"
-}
-
-variable "clerk_dns_records" {
-  description = "The five CNAMEs of the production Clerk instance, copied once from the Clerk dashboard. Clerk requires them DNS only (proxied = false)."
-  type = map(object({
-    name    = string
-    type    = string
-    data    = string
-    ttl     = optional(number, 1)
-    proxied = optional(bool, false)
-  }))
-  default = {}
-  validation {
-    condition     = alltrue([for r in values(var.clerk_dns_records) : !r.proxied])
-    error_message = "Clerk records must stay DNS only (proxied = false)."
-  }
 }
 
 variable "reviewer_user_ids" {
@@ -141,15 +119,29 @@ variable "ghcr_pull_token" {
   sensitive   = true
 }
 
-variable "clerk_secret_key" {
-  description = "Clerk instance secret key (secret CLERK_SECRET_KEY)."
+variable "better_auth_secret" {
+  description = "Better Auth secret of the web app (secret BETTER_AUTH_SECRET, 32+ random bytes). It signs sessions and encrypts the issuer's signing keys: rotating it signs everyone out."
   type        = string
   sensitive   = true
 }
 
-variable "clerk_publishable_key" {
-  description = "Clerk instance publishable key (NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY)."
+variable "better_auth_api_key" {
+  description = "Better Auth Infrastructure API key (secret BETTER_AUTH_API_KEY): dashboard, audit logs and transactional email. Without it the web app cannot send sign-in codes or invitations."
   type        = string
+  sensitive   = true
+}
+
+variable "google_client_id" {
+  description = "Google OAuth client ID for \"Continue with Google\" (variable GOOGLE_CLIENT_ID). Empty hides nothing but makes Google sign-in fail."
+  type        = string
+  default     = ""
+}
+
+variable "google_client_secret" {
+  description = "Google OAuth client secret (secret GOOGLE_CLIENT_SECRET)."
+  type        = string
+  sensitive   = true
+  default     = ""
 }
 
 variable "github_app" {

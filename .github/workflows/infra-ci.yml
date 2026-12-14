@@ -150,9 +150,9 @@ jobs:
       fail-fast: false
       matrix:
         root: [oss-demo, apex-bridge, staging, prod]
-    # staging and prod read their own Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS from an
-    # environment without human approval, filled by infra/bootstrap/clerk-instance.sh apply. Without
-    # one, the repository-level Clerk keys (another instance) would be planned against.
+    # staging and prod read their own Better Auth secrets and Google client from an environment
+    # without human approval (staging-plan, production-plan), so the plan matches the deployment.
+    # oss-demo still signs in with its Clerk development instance (repository-level values).
     environment: ${{ matrix.root == 'prod' && 'production-plan' || matrix.root == 'staging' && 'staging-plan' || '' }}
     concurrency:
       group: tofu-plan-${{ matrix.root }}-${{ github.ref }}
@@ -164,10 +164,14 @@ jobs:
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
       # Account of the former Cloudflare Pages project, kept by envs/apex-bridge.
       TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      # oss-demo: Clerk; staging and prod: transition only (tofu forgets module.clerk).
       CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
-      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-      CLERK_DNS_RECORDS: ${{ matrix.root == 'oss-demo' && vars.DEMO_CLERK_DNS_RECORDS || vars.CLERK_DNS_RECORDS }}
-      OIDC_ISSUER: ${{ matrix.root == 'oss-demo' && vars.DEMO_OIDC_ISSUER || vars.OIDC_ISSUER }}
+      CLERK_DNS_RECORDS: ${{ matrix.root == 'oss-demo' && vars.DEMO_CLERK_DNS_RECORDS || '' }}
+      OIDC_ISSUER: ${{ matrix.root == 'oss-demo' && vars.DEMO_OIDC_ISSUER || '' }}
+      BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+      BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud settings are supplied by staging-plan/production-plan when
       # configured. Terraform defaults keep oss-demo and unset environments fail-safe.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
@@ -184,8 +188,6 @@ jobs:
       TF_VAR_demo_github_token: ${{ secrets.DEMO_GITHUB_TOKEN }}
       TF_VAR_oidc_org_id: ${{ vars.DEMO_OIDC_ORG_ID }}
       TF_VAR_org_domain: ${{ vars.DEMO_ORG_DOMAIN }}
-      # Read by envs/staging only (same value as cd-saas.yml), so the plan matches the deployment.
-      TF_VAR_e2e_tenants_enabled: ${{ vars.STAGING_E2E_ENABLED == 'true' || vars.STAGING_E2E_TENANTS_ENABLED == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -228,11 +230,11 @@ jobs:
             exit "$rc"
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
-      - name: Clerk settings belong to the staging instance
+      - name: Sign-in settings of the staging plan are complete
         if: steps.tfstate.outputs.skip != 'true' && matrix.root == 'staging'
         env:
-          CLERK_GITHUB_ENVIRONMENT: staging-plan
-        run: bash infra/scripts/assert-clerk-config.sh staging
+          AUTH_GITHUB_ENVIRONMENT: staging-plan
+        run: bash infra/scripts/assert-auth-config.sh staging
       - name: tofu plan
         id: plan
         if: steps.tfstate.outputs.skip != 'true'

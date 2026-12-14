@@ -1,7 +1,7 @@
 // Workspace settings: name and URL (slug). Admins of the active organization only; Origin is checked.
 //
-// The name lives in two places: the Clerk organization (shown by the workspace switcher) and our
-// `workspaces` row (shown on pages). Clerk is written first, so a failure there changes nothing.
+// The name lives in two places: the organization (shown by the workspace switcher) and our
+// `workspaces` row (shown on pages). The organization is written first, so a failure there changes nothing.
 // The slug only lives in `workspaces`; the gateway resolves it on every clone and fetch, so a new
 // URL works immediately and the old one stops working.
 import { checkOrigin, isAdmin, type ApiResult, type OrgSession } from "./org.ts";
@@ -58,7 +58,7 @@ export async function updateWorkspaceSettings(
   }
   if (!fields.slug && !fields.name) return { status: 200, body: { workspace: publicWs(ws) } };
 
-  // A taken slug is refused before anything is written, Clerk included.
+  // A taken slug is refused before anything is written, the organization included.
   if (fields.slug) {
     const other = await store.getWorkspaceBySlug(fields.slug);
     if (other && other.id !== ws.id) return err(409, "slug_taken");

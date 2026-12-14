@@ -14,12 +14,16 @@ output "service_ids" {
   value = module.railway.service_ids
 }
 
+output "oidc_issuer" {
+  value = local.oidc_issuer
+}
+
 output "gfct_client_id" {
-  value = module.clerk.gfct_client_id
+  value = local.gfct_client_id
 }
 
 output "dns_records" {
-  value = merge(module.dns.record_ids, module.dns_clerk.record_ids)
+  value = module.dns.record_ids
 }
 
 output "web_domain" {

@@ -1,12 +1,12 @@
 import { compareAndSwapBranch, createMultiFileCommit, GitHubWriteError, loadAclFilesAt, seedEmptyRepoFiles, tryHeadSha, tryRawText } from "@/lib/github";
 import { InstallationTokenError } from "@/lib/github-app";
 import { handleBootstrapGet, handleBootstrapPost, type BootstrapRouteDeps } from "@/lib/onboarding-bootstrap";
-import { currentIdentity, currentSession, isOrgAdmin } from "@/lib/server/clerk";
+import { currentIdentity, currentSession, isOrgAdmin } from "@/lib/server/session";
 import { appOrigin } from "@/lib/server/http";
 import { githubApiUrl, githubWebUrl, gatewayUrl } from "@/lib/server/env";
 import { tokens } from "@/lib/server/github-token";
 import { findOrgRepoById } from "@/lib/server/repo-access";
-import { issuer } from "@/lib/clerk-issuer";
+import { issuer } from "@/lib/issuer";
 import type { RepoRecord } from "@/lib/store";
 import { store } from "@/lib/server/store";
 

@@ -22,7 +22,7 @@ import {
   publicOrigin,
   workspaceMembership,
   type LoadedRepo,
-  type McpClerkClient,
+  type McpTokenBackend,
   type McpIdentity,
 } from "./mcp.ts";
 import { memoryStore } from "./testing/memory-store.ts";
@@ -78,13 +78,14 @@ const json = (result: { content: [{ text: string }] }) => JSON.parse(result.cont
 test("feature flag and protected-resource metadata", () => {
   assert.equal(enabled({ MCP_CONNECTOR_ENABLED: "0" }), false);
   assert.equal(enabled({ MCP_CONNECTOR_ENABLED: "true" }), true);
-  assert.equal(issuer({ CLERK_DOMAIN: "clerk.example.com" }), "https://clerk.example.com");
-  assert.equal(issuer({ NEXT_PUBLIC_CLERK_FRONTEND_API: "https://clerk.example.com/" }), "https://clerk.example.com");
+  assert.equal(issuer({ BETTER_AUTH_URL: "https://app.example.com/" }), "https://app.example.com/api/auth");
+  assert.equal(issuer({ APP_URL: "https://app.example.com" }), "https://app.example.com/api/auth");
+  assert.equal(issuer({ APP_URL: "https://app.example.com/sub" }), "");
   process.env.APP_URL = "https://app.gitfacet.test/";
-  const response = metadataResponse(new Request("http://0.0.0.0/.well-known/oauth-protected-resource/acme/mcp"), "acme", { MCP_CONNECTOR_ENABLED: "1", APP_URL: process.env.APP_URL, CLERK_ISSUER: "https://clerk.test" });
+  const response = metadataResponse(new Request("http://0.0.0.0/.well-known/oauth-protected-resource/acme/mcp"), "acme", { MCP_CONNECTOR_ENABLED: "1", APP_URL: process.env.APP_URL });
   assert.equal(response.status, 200);
   return response.json().then((body) => {
-    assert.deepEqual(body, { resource: "https://app.gitfacet.test/acme/mcp", authorization_servers: ["https://clerk.test"], bearer_methods_supported: ["header"] });
+    assert.deepEqual(body, { resource: "https://app.gitfacet.test/acme/mcp", authorization_servers: ["https://app.gitfacet.test/api/auth"], bearer_methods_supported: ["header"] });
     assert.equal(publicOrigin(new Request("https://public.test/x"), {}), "https://public.test");
     assert.equal(publicOrigin(new Request("http://0.0.0.0/x"), { APP_URL: "https://app.gitfacet.test/sub/path" }), "https://app.gitfacet.test");
     assert.equal(metadataResponse(new Request("https://public.test/x"), "acme", { MCP_CONNECTOR_ENABLED: "1" }).status, 503);
@@ -92,11 +93,11 @@ test("feature flag and protected-resource metadata", () => {
 });
 
 test("membership returns the same null for non-member, unknown, and invalid slugs", async () => {
-  const deps = { getWorkspaceBySlug: async (slug: string) => slug === "acme" ? { ...workspace, clerkOrgId: "org_acme" } : null, listUserOrgIds: async () => ["org_other"] };
+  const deps = { getWorkspaceBySlug: async (slug: string) => slug === "acme" ? { ...workspace, orgId: "org_acme" } : null, listUserOrgIds: async () => ["org_other"] };
   assert.equal(await workspaceMembership("user", "acme", deps), null);
   assert.equal(await workspaceMembership("user", "nope", deps), null);
   assert.equal(await workspaceMembership("user", "../acme", deps), null);
-  assert.deepEqual(await workspaceMembership("user", "acme", { ...deps, listUserOrgIds: async () => ["org_acme"] }), { ...workspace, clerkOrgId: "org_acme" });
+  assert.deepEqual(await workspaceMembership("user", "acme", { ...deps, listUserOrgIds: async () => ["org_acme"] }), { ...workspace, orgId: "org_acme" });
 });
 
 test("bearer wrapper accepts only OAuth tokens and separates 401 from 403", async () => {
@@ -117,7 +118,7 @@ test("bearer wrapper accepts only OAuth tokens and separates 401 from 403", asyn
   assert.ok(unknown instanceof Response);
   assert.equal(unknown.status, 403);
   assert.deepEqual(await unknown.json(), { error: "no access" });
-  const verifyDown = await authenticateBearer(request, "acme", { verify: async () => { throw new Error("clerk timeout"); }, membership, emails: async () => [] });
+  const verifyDown = await authenticateBearer(request, "acme", { verify: async () => { throw new Error("issuer timeout"); }, membership, emails: async () => [] });
   assert.ok(verifyDown instanceof Response);
   assert.equal(verifyDown.status, 503);
   assert.equal(verifyDown.headers.get("WWW-Authenticate"), null);
@@ -127,7 +128,7 @@ test("bearer wrapper accepts only OAuth tokens and separates 401 from 403", asyn
   assert.equal(dbDown.status, 503);
   assert.equal(dbDown.headers.get("WWW-Authenticate"), null);
   assert.deepEqual(await dbDown.json(), { error: "unavailable, try again" });
-  const emailsDown = await authenticateBearer(request, "acme", { verify: async () => ({ tokenType: "oauth_token", userId: "user" }), membership: async () => ({ ...workspace, clerkOrgId: "org_acme" }), emails: async () => { throw new Error("clerk users down"); } });
+  const emailsDown = await authenticateBearer(request, "acme", { verify: async () => ({ tokenType: "oauth_token", userId: "user" }), membership: async () => ({ ...workspace, orgId: "org_acme" }), emails: async () => { throw new Error("user lookup down"); } });
   assert.ok(emailsDown instanceof Response);
   assert.equal(emailsDown.status, 503);
   assert.equal(emailsDown.headers.get("WWW-Authenticate"), null);
@@ -396,7 +397,7 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
     "tok-session": { tokenType: "session_token", userId: "user_alice" },
   };
 
-  const clerkEmails: Record<string, { emailAddress: string; verification: { status: string } }[]> = {
+  const userEmails: Record<string, { emailAddress: string; verification: { status: string } }[]> = {
     user_alice: [
       { emailAddress: "alice@acme.test", verification: { status: "verified" } },
       { emailAddress: "admin@acme.test", verification: { status: "unverified" } },
@@ -406,18 +407,13 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
     user_outsider: [{ emailAddress: "outsider@globex.test", verification: { status: "verified" } }],
   };
 
-  const getClerkClient = async (): Promise<McpClerkClient> => ({
-    authenticateRequest: async (req) => {
-      const authHeader = req.headers.get("authorization") ?? "";
-      const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
-      if (token === "tok-throw") throw new Error("clerk outage");
+  const backend = async (): Promise<McpTokenBackend> => ({
+    verifyAccessToken: async (token) => {
+      if (token === "tok-throw") throw new Error("issuer keys unavailable");
       const found = tokenDirectory[token];
-      if (!found) return { isAuthenticated: false, tokenType: null, toAuth: () => null };
-      return { isAuthenticated: true, tokenType: found.tokenType, toAuth: () => ({ userId: found.userId }) };
+      return found && found.tokenType === "oauth_token" ? { userId: found.userId } : null;
     },
-    users: {
-      getUser: async (userId) => ({ emailAddresses: clerkEmails[userId] ?? [] }),
-    },
+    verifiedEmails: async (userId) => (userEmails[userId] ?? []).filter((e) => e.verification?.status === "verified").map((e) => e.emailAddress),
   });
 
   const routeUsersYaml = [
@@ -468,7 +464,6 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
   const envEnabled: NodeJS.ProcessEnv = {
     MCP_CONNECTOR_ENABLED: "1",
     APP_URL: "https://app.gitfacet.test",
-    CLERK_ISSUER: "https://clerk.test",
   };
   const envDisabled: NodeJS.ProcessEnv = { ...envEnabled, MCP_CONNECTOR_ENABLED: "0" };
 
@@ -489,7 +484,7 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
         authenticate: (req, s) =>
           authenticateMcpRequest(req, s, {
             env: options.env ?? envEnabled,
-            getClerkClient,
+            backend,
             membership: (uid, wsSlug) =>
               workspaceMembership(uid, wsSlug, {
                 getWorkspaceBySlug: (slugArg) => store.getWorkspaceBySlug(slugArg),
@@ -521,7 +516,7 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
   assert.equal(metaRes.status, 200);
   assert.deepEqual(await metaRes.json(), {
     resource: "https://app.gitfacet.test/acme/mcp",
-    authorization_servers: ["https://clerk.test"],
+    authorization_servers: ["https://app.gitfacet.test/api/auth"],
     bearer_methods_supported: ["header"],
   });
 

@@ -1,5 +1,5 @@
 //! `gitfacet-saas`: multi-tenant SaaS image binary (plan §3.4). Wires
-//! `ClerkSaasResolver` (repositories and tokens from the `web` control plane), multi-org
+//! `ControlPlaneResolver` (repositories and tokens from the `web` control plane), multi-org
 //! OIDC identity (or `identity-dev` with the matching Cargo feature, hermetic test suite only),
 //! `JoshPolicy`, and `JoshPool`, then calls [`gitacl_gateway::serve`].
 
@@ -12,7 +12,7 @@ use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig};
 use gitacl_josh_pool::JoshPool;
 use gitacl_policy_josh::JoshPolicy;
 use gitacl_reference_repository::{reference_root, upstream_base, ReferenceGitService};
-use gitacl_tenant_saas::ClerkSaasResolver;
+use gitacl_tenant_saas::ControlPlaneResolver;
 
 /// Startup error when `OIDC_ORG_ID` is set.
 const ORG_ID_REFUSED: &str = "invalid configuration: OIDC_ORG_ID must remain empty in the SaaS \
@@ -132,7 +132,7 @@ async fn main() -> Result<()> {
 
     let provider = check_startup(var)?;
     let mut cfg = GatewayConfig::from_env()?;
-    let tenants = ClerkSaasResolver::from_env()?;
+    let tenants = ControlPlaneResolver::from_env()?;
     let identity = identity_from_env(provider, &mut cfg).await?;
 
     let http = http_client(&cfg)?;

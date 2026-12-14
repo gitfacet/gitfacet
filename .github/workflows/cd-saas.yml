@@ -10,36 +10,28 @@
 #
 # Repository variables that gate the later stages (infra/README.md):
 # - STAGING_E2E_ENABLED == "true": the two-tenant E2E (e2e-staging) runs. Its prerequisites live
-#   outside this repository (GitHub App installations, web database rows, token minting). It also
-#   makes the staging apply create the E2E test tenants in Clerk (TF_VAR_e2e_tenants_enabled);
-#   STAGING_E2E_TENANTS_ENABLED == "true" creates them alone, before the E2E is switched on.
+#   outside this repository (GitHub App installations, web database rows, token minting).
 # - PROD_INFRA_ENABLED == "true": production may be built, published and deployed, and only
 #   after smoke-staging SUCCEEDED in the same run and e2e-staging either SUCCEEDED or was skipped
 #   because STAGING_E2E_ENABLED != "true" (a failed or cancelled E2E blocks it). infra-ci.yml reads
 #   the same variable to allow the prod plan. deploy-production also refuses a commit that is no
 #   longer the head of main, dist release commits aside (re-run of an old run), and images that
-#   staging no longer runs (re-run of failed jobs after rollback-staging). Before building or
-#   applying, build, deploy-staging and deploy-production run assert-clerk-config.sh: the Clerk
-#   keys and OIDC_ISSUER must name the same instance (production: live keys, and its own DNS
-#   records and GitHub App), because a value missing from a GitHub environment silently falls
-#   back to the repository-level one. The GitHub "production" environment has no
+#   staging no longer runs (re-run of failed jobs after rollback-staging). Before applying,
+#   deploy-staging and deploy-production run assert-auth-config.sh: the Better Auth secrets
+#   (production: and its own GitHub App) must be set, because a value missing from a GitHub
+#   environment silently falls back to the repository-level one. The GitHub "production" environment has no
 #   protection rule (no required reviewers on this plan): these conditions are the only guard.
 #
 # Jobs that deploy use `!cancelled()` rather than `always()`, so cancelling a run stops them;
 # only the rollback jobs keep `always()`.
 #
-# First deployment of an environment: deploy-staging checks that CLERK_DNS_RECORDS is set, creates
-# the Clerk DNS records alone
-# (tofu apply -target=module.dns_clerk), then waits at most 15 minutes for the OIDC issuer, because
-# the gateway's /ready health check needs it. During that wait, run
-# `bash infra/bootstrap/clerk-instance.sh verify <env>` so that Clerk checks the new records (see
-# infra/README.md). If Clerk has not verified its domain in time, the job stops before deploying
-# anything on Railway; resume with `gh run rerun <run id> --failed`.
+# Sign-in and the OIDC issuer live in the web app (Better Auth, https://<web domain>/api/auth):
+# the gateway's /ready health check needs the web service, deployed by the same apply.
 #
 # Private images on ghcr.io: built via docker/build-push-action (push: false, load: true), pushed
 # via `docker push`, then verified private (anonymous pull rejected).
 # The web app is built from web/Dockerfile (context web/) once per environment: Next.js bakes
-# NEXT_PUBLIC_* at build time. The gateway is built once and promoted byte-for-byte. Postgres
+# NEXT_PUBLIC_* at build time (none is environment-specific since Better Auth). The gateway is built once and promoted byte-for-byte. Postgres
 # migrations (web/db/migrate.mjs, bundled in the web image) run as the web service's pre-deploy
 # command against Railway's DATABASE_URL during `tofu apply`: a failure keeps the previous version
 # serving traffic.
@@ -248,14 +240,6 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      # A secret or variable missing from the GitHub environment silently falls back to the
-      # repository-level value: refuse keys and issuer that name different Clerk instances.
-      - name: Clerk settings belong together (before the staging web image is built)
-        env:
-          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
-          OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
-        run: bash infra/scripts/assert-clerk-config.sh staging
       - name: SaaS gateway Dockerfile
         run: |
           if [[ -z "$GATEWAY_SAAS_DOCKERFILE" || ! -f "$GATEWAY_SAAS_DOCKERFILE" ]]; then
@@ -287,10 +271,6 @@ jobs:
           load: true
           tags: ghcr.io/${{ env.WEB_REPO }}:${{ env.SHA }}-staging
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          build-args: |
-            NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-            NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in
-            NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
           cache-from: type=gha,scope=gitfacet-web
           cache-to: type=gha,mode=max,scope=gitfacet-web
       - name: Push to ghcr.io and record digests
@@ -332,8 +312,7 @@ jobs:
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
     runs-on: ubuntu-latest
     # Worst case of a successful run, about 100 minutes on a normal deploy (setup ~5, state database
-    # wait of create-tfstate-db.sh 5, two `tofu init` ~2, state lock wait before Clerk targeted
-    # apply 10 and apply ~2, issuer wait 15, untaint of up to two tainted services 10 lock wait
+    # wait of create-tfstate-db.sh 5, two `tofu init` ~2, untaint of up to two tainted services 10 lock wait
     # each, lock wait before full apply 10 and refresh ~3, up to 15 minutes each for web and
     # gateway health checks 30, deployment check ~2), plus up to ~40 minutes when an initial
     # bootstrap runs a CDN-disabled Phase 1 `tofu apply` (~140 total). 180 leaves room: a timeout
@@ -347,16 +326,17 @@ jobs:
       previous_gateway: ${{ steps.previous.outputs.gateway }}
       previous_web: ${{ steps.previous.outputs.web }}
       apply_started: ${{ steps.applying.outputs.started }}
-      e2e_user_ids: ${{ steps.apply.outputs.e2e_user_ids }}
-      e2e_org_ids: ${{ steps.apply.outputs.e2e_org_ids }}
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      # Transition only: lets tofu forget module.clerk. Remove after the first Better Auth apply.
       CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
-      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-      CLERK_DNS_RECORDS: ${{ vars.CLERK_DNS_RECORDS }}
-      OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
+      BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+      BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
       # for environments that do not configure observability.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
@@ -372,16 +352,13 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
-      TF_VAR_e2e_tenants_enabled: ${{ vars.STAGING_E2E_ENABLED == 'true' || vars.STAGING_E2E_TENANTS_ENABLED == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      - name: Clerk DNS records are set (repository variable CLERK_DNS_RECORDS)
-        run: bash infra/scripts/clerk-dns-records-check.sh
-      - name: Clerk settings belong together (before anything is applied)
-        run: bash infra/scripts/assert-clerk-config.sh staging
+      - name: Sign-in settings are complete (before anything is applied)
+        run: bash infra/scripts/assert-auth-config.sh staging
       - name: Images to deploy
         id: images
         env:
@@ -420,19 +397,6 @@ jobs:
           fi
           echo "gateway=$(jq -r '.gateway // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
           echo "web=$(jq -r '.web // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
-      # The gateway's /ready health check needs the OIDC issuer, which needs the Clerk DNS records:
-      # create them alone first (they depend on nothing from Railway), then wait for the issuer.
-      - name: Clerk DNS records first (targeted apply, no Railway change)
-        env:
-          GW: ${{ steps.images.outputs.gateway_image }}
-          WEB: ${{ steps.images.outputs.web_image }}
-        run: |
-          set -euo pipefail
-          source infra/scripts/tofu-env.sh
-          tofu -chdir=infra/envs/staging apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
-            -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 900 staging
       # A service whose first deployment failed is tainted: untaint it, or every later plan fails
       # ("Railway resource already exists"). See the script.
       - name: Railway services whose first deployment failed are updated, not replaced
@@ -465,18 +429,12 @@ jobs:
           # expects the gateway to announce it.
           # Each value is read into a variable first: inside "echo …=$(…)" a failing tofu output
           # would go unnoticed, and an empty client id would make smoke-deployed.sh skip its check.
-          user_ids=$(tofu -chdir=infra/envs/staging output -json e2e_user_ids | jq -c .)
-          org_ids=$(tofu -chdir=infra/envs/staging output -json e2e_org_ids | jq -c .)
           client_id=$(tofu -chdir=infra/envs/staging output -json gfct_client_id | jq -r '. // empty')
           if [[ -z "$client_id" ]]; then
             echo "::error title=gfct client id missing::tofu output gfct_client_id is empty: smoke-staging could not check that the gateway announces the gfct CLI client."
             exit 1
           fi
-          {
-            echo "e2e_user_ids=$user_ids"
-            echo "e2e_org_ids=$org_ids"
-            echo "gfct_client_id=$client_id"
-          } >> "$GITHUB_OUTPUT"
+          echo "gfct_client_id=$client_id" >> "$GITHUB_OUTPUT"
       # The apply does not wait for a service whose settings did not change: refuse while the latest
       # Railway deployment of a service is FAILED, CRASHED or REMOVED. See the script.
       - name: Latest Railway deployment of each service is not failed
@@ -506,7 +464,7 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       GATEWAY_URL: https://git-staging.gitfacet.com
       WEB_URL: https://staging.gitfacet.com
-      OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      OIDC_ISSUER: https://staging.gitfacet.com/api/auth
       GFCT_CLIENT_ID: ${{ needs.deploy-staging.outputs.gfct_client_id }}
       DOMAINS_WAIT_SECONDS: "2100"
       SMOKE_TIMEOUT: "600"
@@ -547,7 +505,7 @@ jobs:
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$WEB_URL/sign-in")
           [[ "$code" == 200 ]] || { echo "::error::$WEB_URL/sign-in: HTTP $code"; exit 1; }
       - name: Gateway smoke check (/healthz, /ready, issuer in metadata, anonymous git refused)
-        run: bash tests/e2e/smoke-deployed.sh "$GATEWAY_URL" "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" "$GFCT_CLIENT_ID"
+        run: bash tests/e2e/smoke-deployed.sh "$GATEWAY_URL" "$OIDC_ISSUER" "$GFCT_CLIENT_ID"
       # Record the deployed CI commit once staging can no longer roll back: only in smoke-staging
       # when two-tenant E2E is disabled (e2e-staging is skipped); when STAGING_E2E_ENABLED is true,
       # e2e-staging writes this marker after E2E succeeds. Non-fatal on artifact outages so a
@@ -575,6 +533,8 @@ jobs:
 
   # Two-tenant E2E. Off until repository variable STAGING_E2E_ENABLED is "true": its prerequisites
   # (GitHub App installations, web database rows, token minting) are listed in infra/README.md.
+  # Its test tenants and tokens came from Clerk: until run-saas-tenants.sh mints them from the
+  # web app (service accounts with client credentials), leave STAGING_E2E_ENABLED unset.
   # Production depends on this job SUCCEEDING, so while it is skipped production never runs.
   e2e-staging:
     needs: [gate, deploy-staging, smoke-staging]
@@ -583,10 +543,7 @@ jobs:
     timeout-minutes: 60
     environment: staging
     env:
-      CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
       CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
-      E2E_USER_IDS: ${{ needs.deploy-staging.outputs.e2e_user_ids }}
-      E2E_ORG_IDS: ${{ needs.deploy-staging.outputs.e2e_org_ids }}
       GATEWAY_URL: https://git-staging.gitfacet.com
       SAAS_TENANTS_REQUIRED: "1"
     steps:
@@ -639,10 +596,13 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      # Transition only: lets tofu forget module.clerk. Remove after the first Better Auth apply.
       CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
-      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-      CLERK_DNS_RECORDS: ${{ vars.CLERK_DNS_RECORDS }}
-      OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
+      BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+      BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
       # for environments that do not configure observability.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
@@ -658,8 +618,6 @@ jobs:
       GH_APP_WEBHOOK_SECRET: ${{ secrets.GH_APP_WEBHOOK_SECRET }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
-      # Same value as deploy-staging: a rollback must not delete or create the E2E tenants.
-      TF_VAR_e2e_tenants_enabled: ${{ vars.STAGING_E2E_ENABLED == 'true' || vars.STAGING_E2E_TENANTS_ENABLED == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -726,10 +684,13 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      # Transition only: lets tofu forget module.clerk. Remove after the first Better Auth apply.
       CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
-      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-      CLERK_DNS_RECORDS: ${{ vars.CLERK_DNS_RECORDS }}
-      OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
+      BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+      BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
       # for environments that do not configure observability.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
@@ -755,12 +716,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash infra/scripts/assert-main-head.sh "$SHA"
-      # The "production" environment must hold its own live Clerk keys, issuer, DNS records and
-      # GitHub App: a missing one silently falls back to the repository-level (development) value.
-      - name: Clerk settings belong together, live keys and production values present
-        run: bash infra/scripts/assert-clerk-config.sh production
-      - name: Clerk DNS records are set (repository variable CLERK_DNS_RECORDS)
-        run: bash infra/scripts/clerk-dns-records-check.sh
+      # The "production" environment must hold its own Better Auth secrets and GitHub App: a
+      # missing one silently falls back to the repository-level value.
+      - name: Sign-in settings and production values are complete
+        run: bash infra/scripts/assert-auth-config.sh production
       - name: Tool versions
         id: tofu_ver
         run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
@@ -794,10 +753,6 @@ jobs:
           load: true
           tags: ghcr.io/${{ env.WEB_REPO }}:${{ env.SHA }}-production
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          build-args: |
-            NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-            NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in
-            NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
           cache-from: type=gha,scope=gitfacet-web
       - name: Push production web app
         id: push
@@ -843,18 +798,6 @@ jobs:
           fi
           echo "gateway=$(jq -r '.gateway // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
           echo "web=$(jq -r '.web // empty' <<<"$images" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
-      # Same ordering as deploy-staging: Clerk DNS records, then the issuer, then Railway.
-      - name: Clerk DNS records first (targeted apply, no Railway change)
-        env:
-          GW: ${{ steps.images.outputs.gateway_image }}
-          WEB: ${{ steps.images.outputs.web_image }}
-        run: |
-          set -euo pipefail
-          source infra/scripts/tofu-env.sh
-          tofu -chdir=infra/envs/prod apply -target=module.dns_clerk -auto-approve -lock-timeout=10m -no-color \
-            -var "gateway_image=$GW" -var "web_image=$WEB"
-      - name: OIDC issuer answers (Clerk domain verified, at most 15 minutes)
-        run: bash infra/scripts/oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 900 production
       # A service whose first deployment failed is tainted: untaint it, or every later plan fails
       # ("Railway resource already exists"). See the script.
       - name: Railway services whose first deployment failed are updated, not replaced
@@ -906,7 +849,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Gateway smoke check (read-only)
-        run: bash tests/e2e/smoke-deployed.sh https://git.gitfacet.com https://clerk.gitfacet.com
+        run: bash tests/e2e/smoke-deployed.sh https://git.gitfacet.com https://gitfacet.com/api/auth gfct
       # The apex gitfacet.com only serves production once envs/apex-bridge points it at Railway
       # (apex_mode = railway); before that it is still the former Pages site. Reading the position
       # must never fail this job: rollback-production runs when it fails, and a rollback must
@@ -983,10 +926,13 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+      # Transition only: lets tofu forget module.clerk. Remove after the first Better Auth apply.
       CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
-      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ secrets.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY }}
-      CLERK_DNS_RECORDS: ${{ vars.CLERK_DNS_RECORDS }}
-      OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+      # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
+      BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
+      BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
       # for environments that do not configure observability.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}

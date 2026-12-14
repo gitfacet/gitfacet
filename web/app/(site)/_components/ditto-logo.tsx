@@ -1,4 +1,4 @@
-/** Ditto wordmark, inlined: files under public/ would go through Clerk (see web/proxy.ts). */
+/** Ditto wordmark, inlined: files under public/ would go through the session check (see web/proxy.ts). */
 export function DittoLogo() {
   return (
     <svg role="img" aria-label="Ditto" width={120} height={32} viewBox="0 0 120 32" fill="currentColor" xmlns="http://www.w3.org/2000/svg">

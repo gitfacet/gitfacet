@@ -53,8 +53,8 @@ grep -q "database up to date" "$TMP/run2.log" || fail "second pass did not repor
 [ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "3" ] || fail "schema_migrations must contain 3 rows"
 
 echo "== Schema"
-for t in github_installations github_webhook_deliveries workspace_service_accounts schema_migrations; do
-  [ "$(psql_q "SELECT to_regclass('public.$t') IS NOT NULL")" = "t" ] || fail "table $t missing"
+for t in github_installations github_webhook_deliveries workspace_service_accounts schema_migrations user session organization member invitation jwks oauthClient; do
+  [ "$(psql_q "SELECT to_regclass('public.\"$t\"') IS NOT NULL")" = "t" ] || fail "table $t missing"
 done
 for c in github_repo_id default_branch private enabled updated_at; do
   [ "$(psql_q "SELECT count(*) FROM information_schema.columns WHERE table_name='workspace_repos' AND column_name='$c'")" = "1" ] \
@@ -64,8 +64,15 @@ done
   || fail "column workspaces.updated_at missing"
 
 echo "== E6 constraints"
-psql_q "INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ('org_ok', 'acme', 'Acme')" >/dev/null
-if psql_q "INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ('org_bad', 'api', 'Api')" >/dev/null 2>&1; then
+# Each workspace belongs to a Better Auth organization (0005_better_auth.sql).
+for o in org_ok org_bad org_other; do
+  psql_q "INSERT INTO organization (id, name, slug, \"createdAt\") VALUES ('$o', '$o', '$o', now())" >/dev/null
+done
+if psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_missing', 'missing', 'Missing')" >/dev/null 2>&1; then
+  fail "workspace without an organization was accepted"
+fi
+psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_ok', 'acme', 'Acme')" >/dev/null
+if psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_bad', 'api', 'Api')" >/dev/null 2>&1; then
   fail "reserved slug was accepted"
 fi
 WS="$(psql_q "SELECT id FROM workspaces WHERE slug='acme'")"
@@ -76,7 +83,7 @@ for bad in 'acme/..' 'acme/.hidden' 'acme/docs.git'; do
 done
 psql_q "INSERT INTO workspace_repos (workspace_id, github_repo) VALUES ('$WS', 'acme/docs')" >/dev/null
 REPO_ID="$(psql_q "SELECT id FROM workspace_repos WHERE github_repo='acme/docs'")"
-psql_q "INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ('org_other', 'other', 'Other')" >/dev/null
+psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_other', 'other', 'Other')" >/dev/null
 WS_OTHER="$(psql_q "SELECT id FROM workspaces WHERE slug='other'")"
 if psql_q "INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id) VALUES ('user_bad', '$WS', '$REPO_ID')" >/dev/null 2>&1; then
   fail "invalid machine_id was accepted"

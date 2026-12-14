@@ -39,6 +39,8 @@ struct HostSummary {
     gateway: String,
     profile: String,
     active: bool,
+    /// `browser` (OIDC sign-in) or `client_credentials` (service account).
+    mode: String,
     email: String,
     identity: String,
     issuer: String,
@@ -106,12 +108,23 @@ fn summary(gateway: &str, profile: &str, active: bool, host: &Host, current: i64
         (Some(_), Some(e)) => (("valid".into()), Some(rfc3339(e)), relative(e, current)),
         (Some(_), None) => ("expired".into(), None, "unknown".into()),
     };
+    let identity = if host.client_credentials {
+        format!("client {}", sanitize(&host.client_id))
+    } else {
+        email.clone()
+    };
     HostSummary {
         gateway: sanitize(gateway),
         profile: sanitize(profile),
         active,
-        email: email.clone(),
-        identity: email,
+        mode: if host.client_credentials {
+            "client_credentials"
+        } else {
+            "browser"
+        }
+        .into(),
+        email,
+        identity,
         issuer: sanitize(&host.issuer),
         client_id: sanitize(&host.client_id),
         token_status: status,
@@ -183,6 +196,7 @@ pub fn whoami(args: WhoamiArgs) -> Result<()> {
             h.profile,
             if h.active { " (active)" } else { "" }
         );
+        println!("  mode: {}", h.mode);
         println!("  identity: {}", h.identity);
         println!("  email: {}", h.email);
         println!("  issuer: {}", h.issuer);
@@ -436,6 +450,7 @@ mod tests {
             id_token: Some(id.clone()),
             refresh_token: Some("refresh-secret".into()),
             email: None,
+            client_credentials: false,
         };
         let out = serde_json::to_string(&summary(
             "https://git.example",

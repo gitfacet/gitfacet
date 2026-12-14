@@ -1,7 +1,7 @@
 // GET /api/github/install — admin of the active organization: starts installing the GitHub App.
 // `?next=onboarding`: GitHub's callback returns to onboarding instead of the dashboard.
 import { parseNext, retarget, startInstall } from "@/lib/github-install";
-import { currentSession } from "@/lib/server/clerk";
+import { currentSession } from "@/lib/server/session";
 import { installDeps } from "@/lib/server/install-deps";
 import { jsonNoStore, redirectWithCookies } from "@/lib/server/http";
 

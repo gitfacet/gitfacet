@@ -4,7 +4,6 @@ import { Geist, Geist_Mono } from "next/font/google";
 import { cn } from "@/lib/utils";
 import Script from "next/script";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ClerkProvider } from "@clerk/nextjs";
 import { AppHeader } from "@/components/app-header";
 
 const geist = Geist({ subsets: ["latin"], variable: "--font-sans" });
@@ -25,7 +24,6 @@ const themeScript = `(() => {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <ClerkProvider>
     <html lang="en" className={cn("font-sans antialiased", geist.variable, geistMono.variable)} suppressHydrationWarning>
       <body>
         <Script id="theme" strategy="beforeInteractive">
@@ -37,6 +35,5 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         </TooltipProvider>
       </body>
     </html>
-    </ClerkProvider>
   );
 }

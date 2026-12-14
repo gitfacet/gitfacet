@@ -1,10 +1,10 @@
 import Link from "next/link";
-import { auth } from "@clerk/nextjs/server";
+import { currentSession } from "@/lib/server/session";
 import { UserMenu, WorkspaceSwitcher } from "@/components/workspace/workspace-menu";
 
 export async function AppHeader() {
-  const { userId } = await auth();
-  if (!userId) return null;
+  const session = await currentSession();
+  if (!session) return null;
   return (
     <header className="flex items-center justify-between gap-2 border-b px-4 py-2">
       <nav className="flex items-center gap-4 text-sm">

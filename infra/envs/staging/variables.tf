@@ -51,28 +51,6 @@ variable "manage_github" {
   default     = true
 }
 
-variable "oidc_issuer" {
-  description = "OIDC issuer (dedicated GitFacet Staging Clerk Production instance)."
-  type        = string
-  default     = "https://clerk.staging.gitfacet.com"
-}
-
-variable "clerk_dns_records" {
-  description = "The five CNAMEs of the staging Clerk instance, copied once from the Clerk dashboard. Clerk requires them DNS only (proxied = false)."
-  type = map(object({
-    name    = string
-    type    = string
-    data    = string
-    ttl     = optional(number, 1)
-    proxied = optional(bool, false)
-  }))
-  default = {}
-  validation {
-    condition     = alltrue([for r in values(var.clerk_dns_records) : !r.proxied])
-    error_message = "Clerk records must stay DNS only (proxied = false)."
-  }
-}
-
 variable "web_domain" {
   description = "Web app domain."
   type        = string
@@ -83,24 +61,6 @@ variable "gateway_domain" {
   description = "Gateway domain."
   type        = string
   default     = "git-staging.gitfacet.com"
-}
-
-variable "e2e_tenants_enabled" {
-  description = "Create the e2e_tenants in Clerk. True when repository variable STAGING_E2E_ENABLED or STAGING_E2E_TENANTS_ENABLED is \"true\" (set by cd-saas.yml and infra-ci.yml); false otherwise, which also deletes test tenants created earlier."
-  type        = bool
-  default     = false
-}
-
-variable "e2e_tenants" {
-  description = "Test tenants (Clerk organization and admin account)."
-  type = map(object({
-    organization = string
-    email        = string
-  }))
-  default = {
-    tenant-a = { organization = "e2e-tenant-a", email = "e2e-a@gitfacet.test" }
-    tenant-b = { organization = "e2e-tenant-b", email = "e2e-b@gitfacet.test" }
-  }
 }
 
 variable "otel_exporter_otlp_endpoint" {
@@ -153,15 +113,29 @@ variable "ghcr_pull_token" {
   sensitive   = true
 }
 
-variable "clerk_secret_key" {
-  description = "Clerk instance secret key (secret CLERK_SECRET_KEY)."
+variable "better_auth_secret" {
+  description = "Better Auth secret of the web app (secret BETTER_AUTH_SECRET, 32+ random bytes). It signs sessions and encrypts the issuer's signing keys: rotating it signs everyone out."
   type        = string
   sensitive   = true
 }
 
-variable "clerk_publishable_key" {
-  description = "Clerk instance publishable key (NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY)."
+variable "better_auth_api_key" {
+  description = "Better Auth Infrastructure API key (secret BETTER_AUTH_API_KEY): dashboard, audit logs and transactional email. Without it the web app cannot send sign-in codes or invitations."
   type        = string
+  sensitive   = true
+}
+
+variable "google_client_id" {
+  description = "Google OAuth client ID for \"Continue with Google\" (variable GOOGLE_CLIENT_ID). Empty hides nothing but makes Google sign-in fail."
+  type        = string
+  default     = ""
+}
+
+variable "google_client_secret" {
+  description = "Google OAuth client secret (secret GOOGLE_CLIENT_SECRET)."
+  type        = string
+  sensitive   = true
+  default     = ""
 }
 
 variable "github_app" {

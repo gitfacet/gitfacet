@@ -1,32 +1,17 @@
 import type { NextConfig } from "next";
 
-// Clerk Frontend API origin, decoded from the publishable key (pk_<env>_<base64("<host>$")>).
-// Baked in at build time, like the key itself.
-function clerkFrontendApi(): string[] {
-  const key = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY ?? "";
-  const m = key.match(/^pk_(?:test|live)_([A-Za-z0-9+/=_-]+)$/);
-  if (!m) return [];
-  try {
-    const host = Buffer.from(m[1], "base64").toString("utf8").replace(/\$$/, "");
-    return /^[a-z0-9.-]+$/i.test(host) ? [`https://${host}`] : [];
-  } catch {
-    return [];
-  }
-}
-
-const clerk = [...clerkFrontendApi(), "https://*.clerk.accounts.dev", "https://*.clerk.com"];
 const dev = process.env.NODE_ENV !== "production";
 
-// Clerk-compatible Content-Security-Policy (scripts and requests to the Frontend API, images,
-// Cloudflare bot challenge in a frame, blob: workers).
+// Content-Security-Policy. Sign-in runs on our own origin (Better Auth at /api/auth); avatars come
+// from Google and GitHub.
 const csp = [
   "default-src 'self'",
-  `script-src 'self' 'unsafe-inline'${dev ? " 'unsafe-eval'" : ""} ${clerk.join(" ")} https://challenges.cloudflare.com`,
-  `connect-src 'self' ${clerk.join(" ")} https://clerk-telemetry.com https://*.clerk-telemetry.com https://raw.githubusercontent.com`,
-  "img-src 'self' data: https://img.clerk.com https://avatars.githubusercontent.com",
+  `script-src 'self' 'unsafe-inline'${dev ? " 'unsafe-eval'" : ""}`,
+  "connect-src 'self' https://raw.githubusercontent.com",
+  "img-src 'self' data: https://lh3.googleusercontent.com https://avatars.githubusercontent.com",
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self' data:",
-  "frame-src 'self' https://challenges.cloudflare.com",
+  "frame-src 'self'",
   "worker-src 'self' blob:",
   "frame-ancestors 'none'",
   "base-uri 'self'",
@@ -48,6 +33,8 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   // Standalone Docker image (web/Dockerfile): .next/standalone/server.js.
   output: "standalone",
+  // A second dev server in the same folder needs its own build directory (NEXT_DIST_DIR=.next-x).
+  ...(process.env.NEXT_DIST_DIR ? { distDir: process.env.NEXT_DIST_DIR } : {}),
   devIndicators: false,
   poweredByHeader: false,
   async headers() {

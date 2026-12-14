@@ -20,7 +20,7 @@ export default async function WorkspacePage({
   const [{ workspace: slug }, sp] = await Promise.all([params, searchParams]);
   const access = await workspaceAccess(slug);
   if (access.kind === "none") notFound();
-  if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.clerkOrgId} name={access.workspace.name} />;
+  if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.orgId} name={access.workspace.name} />;
 
   const { workspace, orgId, orgRole } = access;
   let view: OrgView;
