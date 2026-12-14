@@ -4,7 +4,7 @@
 
 
 ### Requirement: main branch only
-The gateway SHALL accept `refs/heads/<B>` heads under the branch rules in this delta. The default branch remains protected by the canonical main-branch invariants: it cannot be deleted or force-pushed, while ordinary updates use fast-forward and exact CAS. Tags and every non-`refs/heads/*` namespace MUST remain invisible and impossible to write. Multi-ref pushes such as `git push --all` MUST be refused with `Code::Branch`.
+The gateway SHALL accept `refs/heads/<B>` heads under the branch rules in this delta. The default branch remains protected by the canonical main-branch invariants: it cannot be deleted or force-pushed, while ordinary updates use fast-forward and exact CAS. Tags and every non-`refs/heads/*` namespace MUST remain invisible and impossible to write. Multi-ref pushes such as `git push --all` MUST be refused with `Code::Branch`. (This intentionally supersedes canonical single-branch scenarios `new branch refused` and `existing branch of the upstream repository (16)`, while retaining `tag refused`.)
 
 #### Scenario: default branch deletion refused
 - **WHEN** any identity, including a branch-local super-admin, deletes `refs/heads/main`
@@ -14,14 +14,50 @@ The gateway SHALL accept `refs/heads/<B>` heads under the branch rules in this d
 - **WHEN** an authorized identity pushes one command to `refs/heads/feat/x`
 - **THEN** the gateway evaluates that branch at its own head and does not apply `main`'s ACL state
 
+#### Scenario: tag refused
+- **WHEN** bob runs `git push origin v2`
+- **THEN** the push is refused with the code `branch`
+
 ### Requirement: Check before write
 The gateway SHALL receive a push in a temporary repository created for that push, apply every branch-local check in this capability to each new commit, and write no upstream ref before all checks pass. Branch creation and rewrites may fetch visible source views into isolated work, but MUST NOT borrow objects from `ReferenceRepository`. The result displayed by `git push` SHALL be decided from the upstream write and uncached branch read-back.
+
+#### Scenario: push accepted (04)
+- **GIVEN** bob has cloned and modifies `dev/choix-tech.md` then `dev/notes.md` in two commits
+- **WHEN** he runs `git push origin main`
+- **THEN** `git push` succeeds, the upstream repository advances by two commits on the base commit, only these two files change
+- **AND** the message, author and date of each commit are kept
+
+#### Scenario: no divergence after an accepted push (04, 07)
+- **GIVEN** bob's push has just been accepted
+- **WHEN** bob runs `git fetch`
+- **THEN** `origin/main` is equal to his local commit, and a fresh clone by bob has the same head
 
 ### Requirement: Isolated temporary repository
 The temporary repository that receives a push MUST be created for that push only, in a private folder, and deleted after accepted, refused, errored, or disconnected requests. No object MUST be shared between simultaneous push repositories. Branch creation source fetches and multi-branch replay work use additional private directories with the same cleanup guarantee.
 
+#### Scenario: folder deleted after a refusal
+- **WHEN** bob's push is refused with the code `unauthorized`
+- **THEN** the temporary folder of this push no longer exists
+
+#### Scenario: two simultaneous pushes by different people
+- **GIVEN** carole and bob push at the same time on the same instance
+- **WHEN** one inspects the temporary repository of bob's push during its check
+- **THEN** it contains no object of `rh/direction/`, not even through a reference to another repository
+
 ### Requirement: Rights required to write
 Each modified path MUST respect the permissions state of the target branch's base commit `H_B`: role at least `write` for an ordinary file, role `admin` on `D/.permissions`, and a branch-local super-admin for any file under `.org/`. A caller absent from or `NameTaken` in `B`'s directory is unauthorized for `B`, with no branch-history or hidden-path leak. A caller may be authorized on one branch and unauthorized on another.
+
+#### Scenario: folder admin
+- **WHEN** alice, `admin` on `dev/`, pushes a `dev/.permissions` that adds `"julien": write`
+- **THEN** the push is accepted and julien has `write` on `dev/` at the next operation
+
+#### Scenario: creation of a protected subfolder
+- **WHEN** carole, `admin` on `rh/`, creates `rh/enquetes/.permissions` with `inherit: false` and `"carole": admin`
+- **THEN** the push is accepted, since her role on `rh/enquetes/` is `admin` by inheritance at the base commit
+
+#### Scenario: super-admin who modifies a group
+- **WHEN** etienne adds `julien` to `members` of `.org/groups/rh.yaml` and pushes
+- **THEN** the push is accepted
 
 
 
@@ -66,8 +102,8 @@ Each push is tied to one commit X of its target branch B (`reference-repository`
 ### Requirement: Push result read back from the upstream repository
 After each write attempt, the gateway MUST read back the target branch head upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone:
 - Positive read-back precedence: succeeded if the head is the written commit C or descends from it (walking at most 100 commits above X).
-- Pre-upload stale-lease rollback/conflict rule (#91 `server/crates/gateway/src/push.rs` `conclude`): when `git push --force-with-lease=refs/heads/main:<X>` fails locally before sending any packfile with `[rejected] … (stale info)` and the read-back is non-positive (including when `main` was rolled back to an ancestor X0 older than X, Scenario X16), the push MUST fail with `fetch first` per `"Fast-forward only"`, never `push outcome unknown`.
-- Otherwise, the push is refused (`fetch first` per `"Fast-forward only"` when GitHub's `[remote rejected]` status line for `main` reports `non-fast-forward`, or code `upstream` for any other GitHub `[remote rejected]` status line refusing `main` such as a branch rule or hook) ONLY if the write failed with that status line AND the read-back provably cannot contain C (X read twice at least 1 s apart, or a descendant of X without C); any other outcome MUST fail with `push outcome unknown`, never a refusal.
+- Pre-upload stale-lease rollback/conflict rule (#91 `server/crates/gateway/src/push.rs` `conclude`): when `git push --force-with-lease=refs/heads/<B>:<X>` (or `--force-with-lease=refs/heads/<B>:` on branch creation; `main` is the default-branch specialization) fails locally before sending any packfile with `[rejected] … (stale info)` and the read-back is non-positive (including when target branch `<B>` was rolled back to an ancestor X0 older than X, Scenario X16), the push MUST fail with `fetch first` per `"Fast-forward only"`, never `push outcome unknown`.
+- Otherwise, the push is refused (`fetch first` per `"Fast-forward only"` when GitHub's `[remote rejected]` status line for `refs/heads/<B>` reports `non-fast-forward`, or code `upstream` for any other GitHub `[remote rejected]` status line refusing `refs/heads/<B>` such as a branch rule or hook) ONLY if the write failed with that status line AND the read-back provably cannot contain C (X read twice at least 1 s apart, or a descendant of X without C); any other outcome MUST fail with `push outcome unknown`, never a refusal.
 
 #### Scenario: push written despite a failure reported by josh (19)
 - **GIVEN** the upstream applied bob's write and the write call then reported a failure or lost its answer (name kept from #89: the write no longer goes through josh-proxy)
@@ -136,7 +172,7 @@ After each write attempt, the gateway MUST read back the target branch head upst
 - **THEN** carole's `git push` succeeds, and the served head follows "Rules of a new head that cannot be loaded" (`reference-repository` capability)
 
 ### Requirement: Upstream repository refusal
-When GitHub's status line refuses the target branch for a reason other than a moved head or stale conditional lease (such as a protected-branch or hook rule), the gateway MUST refuse the push with the code `upstream` and the fixed explanation `the upstream repository did not accept the push: try again, then contact the administrator if the failure persists` (the shipped `Code::Upstream` wording in `server/crates/acl/src/push_policy.rs`, rendered as `remote: git-acl: denied: <path>: upstream: <explanation>`), without automatic retry. If GitHub's status line refuses `main` because `main` moved or the `--force-with-lease` value is stale (`non-fast-forward` / `stale info`), "Fast-forward only" takes precedence (`fetch first`, subject to positive read-back precedence). Any other failed write without a GitHub status line refusing `main` (outage, timeout, or service token refused with HTTP 401/403) follows the read-back table (`push outcome unknown`, never `upstream`, matching `fix-truthful-push-outcome` #89). No partial commit MUST remain written; the refusal text is never relayed.
+When GitHub's status line refuses the target branch `refs/heads/<B>` for a reason other than a moved head or stale conditional lease (such as a protected-branch or hook rule), the gateway MUST refuse the push with the code `upstream` and the fixed explanation `the upstream repository did not accept the push: try again, then contact the administrator if the failure persists` (the shipped `Code::Upstream` wording in `server/crates/acl/src/push_policy.rs`, rendered as `remote: git-acl: denied: <path>: upstream: <explanation>`), without automatic retry. If GitHub's status line refuses `refs/heads/<B>` because `<B>` moved or the `--force-with-lease` value is stale (`non-fast-forward` / `stale info`), "Fast-forward only" takes precedence (`fetch first`, subject to positive read-back precedence). Any other failed write without a GitHub status line refusing `refs/heads/<B>` (outage, timeout, or service token refused with HTTP 401/403) follows the read-back table (`push outcome unknown`, never `upstream`, matching `fix-truthful-push-outcome` #89). No partial commit MUST remain written; the refusal text is never relayed.
 
 #### Scenario: GitHub rule that refuses
 - **GIVEN** a GitHub rule refuses writes on `main` during a maintenance
@@ -161,7 +197,7 @@ When GitHub's status line refuses the target branch for a reason other than a mo
 - **THEN** it follows the read-back table, never the code `upstream` on that word alone
 
 ### Requirement: Fast-forward only
-When the author's commit does not start from the tip of its branch view at X, a forced push (`--force`) is attempted on the default branch, or the upstream refuses the target branch write because it is no longer X, the gateway MUST refuse at once with Git's "fetch first" status: from its push advertisement when the client can see it before uploading, otherwise `ng refs/heads/main fetch first` with the fixed line `remote: git-acl: denied: refs/heads/main: fast-forward: run git pull --rebase and push again` (using the gateway's canonical `remote: git-acl: denied: <path>: <code>: <explanation>` refusal format and English `fast-forward` code from `server/crates/acl/src/push_policy.rs`), nothing from the upstream.
+When the author's commit does not start from the tip of its branch view at X, a forced push (`--force`) is attempted on `default_branch` or by a non-super-admin on a non-default branch (guarded non-default super-admin rewrites follow `"Guarded non-fast-forward branch update"`), or the upstream refuses the target branch write because it is no longer X, the gateway MUST refuse at once with Git's "fetch first" status: from its push advertisement when the client can see it before uploading, otherwise `ng refs/heads/<B> fetch first` with the fixed line `remote: git-acl: denied: refs/heads/<B>: fast-forward: run git pull --rebase and push again` (using the gateway's canonical `remote: git-acl: denied: <path>: <code>: <explanation>` refusal format and English `fast-forward` code from `server/crates/acl/src/push_policy.rs`), nothing from the upstream.
 
 #### Scenario: author's view behind before the upload
 - **GIVEN** u02's clone is behind its view because u01 wrote in `f-000/`, which u02 reads

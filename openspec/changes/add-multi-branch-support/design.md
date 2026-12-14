@@ -26,6 +26,14 @@ The parser accepts `HEAD` and symref metadata for diagnostics but stores only he
 
 The shared checker in `reference-repository/src/lib.rs` still coalesces simultaneous checks. Its result is a snapshot plus the generation timestamp. A snapshot is never used after a newer successful check has been selected for the same request. The default branch OID remains available as `remote_head` for #90 readiness compatibility.
 
+To support memory-only push admission (`admit_push` and `may_write_somewhere`) without stale single-branch assumptions, add `last_branches` alongside `App::last_head` in `server/crates/gateway/src/proxy.rs`:
+
+```rust
+last_branches: Mutex<Bounded<RepoKey, (BranchSnapshot, Instant)>>, // capacity HEADS_KEPT (1024)
+```
+
+Every successful branch synchronization (`current_branches`, post-push synchronization, and readiness refresh) atomically replaces `(BranchSnapshot, Instant)` in `last_branches` while updating `last_head` with `snapshot.heads[default_branch]`. Any upstream branch addition, advance, rewind, or deletion immediately invalidates the prior `BranchSnapshot`: deleted branches vanish immediately from `last_branches`, and newly added branches whose heads are not yet cached in `AclStore` immediately cause `admit_push` and `may_write_somewhere` to stay fail-open (never prematurely rejecting an identity or capping at `NO_WRITE_BODY_CAP` before reading the target branch).
+
 ### 2.2 Reference mirror
 
 Replace the single-branch fetch refspec with:

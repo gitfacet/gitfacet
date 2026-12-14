@@ -3,7 +3,7 @@
 > This delta applies to the canonical [`vue-filtree`](../../../../specs/vue-filtree/spec.md) after #90's reference-repository behavior. The exact canonical requirement titles are retained. The default branch preserves the existing fail-closed rules, while branch heads are evaluated independently.
 
 ### Requirement: main branch only
-The gateway SHALL build its reference list from authorized `refs/heads/*` heads rather than exposing the upstream namespace. It SHALL emit `HEAD` with `symref=HEAD:refs/heads/<default_branch>` only when the default branch is visible, followed by lexicographically sorted visible `refs/heads/<B>` lines. Tags and every non-head reference MUST remain invisible and impossible to request. The default branch remains `main` unless tenant configuration supplies another validated default.
+The gateway SHALL build its reference list from authorized `refs/heads/*` heads rather than exposing the upstream namespace. It SHALL emit `HEAD` with `symref=HEAD:refs/heads/<default_branch>` only when the default branch is visible, followed by lexicographically sorted visible `refs/heads/<B>` lines. Tags and every non-head reference MUST remain invisible and impossible to request. The default branch remains `main` unless tenant configuration supplies another validated default. (This replaces the canonical single-branch-only scenarios `advertised references (16)` and `unmerged branch and cut in time (16)`, while preserving tag and hidden-branch non-disclosure.)
 
 #### Scenario: visible branch advertisement
 - **GIVEN** the upstream contains `main`, `feat/x`, hidden `secret`, and tag `v1`
@@ -30,6 +30,39 @@ If resolution is `Unlisted` or `NameTaken` on branch `B`, `B` MUST be omitted wi
 - **WHEN** bob runs `git ls-remote`
 - **THEN** `feat/broken` is omitted, `main` is advertised, and the log contains `ALERT branch rules unavailable` without paths or identities
 
+#### Scenario: carole becomes HR director (06)
+- **GIVEN** carole is added to `.org/groups/rh-directors.yaml` at commit G, while `rh/direction/grille-salaires.md` already has three versions
+- **WHEN** carole clones
+- **THEN** `git log -- rh/direction` starts at commit G and only shows the version present at G
+- **AND** no local object contains the two earlier versions, nor the message of a commit that only touched `rh/direction/` before G
+
+#### Scenario: closed folder deleted
+- **GIVEN** `rh/direction/` (with `inherit: false`) had three versions of `grille-salaires.md`, then carole deletes the whole folder at commit S
+- **WHEN** claire, who reads `rh/` but never read `rh/direction/`, clones
+- **THEN** no object of her clone contains a version of `grille-salaires.md` nor the name `direction` under `rh/`
+
+#### Scenario: .permissions of a closed folder deleted
+- **GIVEN** carole only deletes `rh/direction/.permissions` at commit S, which opens `rh/direction/` to `@all` by inheritance from `rh/`
+- **WHEN** claire clones
+- **THEN** `rh/direction/` appears from commit S, in its state at S
+- **AND** no version of its content prior to S, nor any message of an earlier commit that only touched this folder, is present
+
+#### Scenario: closed folder renamed
+- **GIVEN** carole renames `rh/direction/` to `rh/comite/` at commit S, `.permissions` included
+- **WHEN** claire clones
+- **THEN** neither `rh/direction/` nor `rh/comite/` appear in any commit of her view
+
+#### Scenario: closed folder opened
+- **GIVEN** carole replaces `inherit: false` with `inherit: true` in `rh/direction/.permissions` at commit O
+- **WHEN** claire clones
+- **THEN** `rh/direction/` appears from commit O only, in its state at O
+
+#### Scenario: grant, revocation then new grant (13)
+- **GIVEN** carole reads `rh/direction/` from commit G1, is removed from it at commit R, then is put back at commit G2
+- **WHEN** carole clones
+- **THEN** `rh/direction/` appears at commit G2, in its state at G2
+- **AND** no commit of `rh/direction/` prior to G2 is present: neither content of the period G1 to R, nor the message of a commit from G1 to G2; a file written between R and G2 and still present at G2 only appears in its state at G2
+
 ### Requirement: Served view consistent with the permissions computation
 The view served by a request MUST be the view of the exact branch head `H_B` whose rules and filter were computed for that branch. The gateway SHALL request it through the pinned Josh address `<repository>.git@<H_B in 40 characters><filter>.git`. A branch may advance after its advertisement, but a pack request MUST revalidate its wants against the fresh branch snapshot and either serve the still-authorized pinned view or return HTTP 503 `git-acl: view changed, retry the command`. It MUST NOT serve a newer branch head with a filter computed at an older head.
 
@@ -43,6 +76,17 @@ The view served by a request MUST be the view of the exact branch head `H_B` who
 - **WHEN** `feat/x` remains at `H1`
 - **THEN** the pinned `feat/x` view is served and no `main` object is included
 
+#### Scenario: view pinned on the head of the computation (18)
+- **GIVEN** a request by bob read the head H1 and computed bob's filter on H1
+- **WHEN** a commit H2 arrives on `main` during this request, before the view is served
+- **THEN** bob receives the view of H1, with the same head identifier as a clone made when `main` was H1, and nothing of H2
+
+#### Scenario: right removed during a clone
+- **GIVEN** the gateway computed carole's filter on the head H1, where she reads `rh/direction/`
+- **WHEN** a commit H2 that removes her from `rh-directors` arrives on `main` before the view is served to her
+- **THEN** carole receives the view of H1, or a refusal if her object request arrives after the gateway has read H2
+- **AND** she never receives content of `rh/direction/` modified after H1
+
 ### Requirement: View impossible to compute or to serve
 If a view cannot be computed or served for a technical reason such as a filter that is too long, a Josh error, `ViewError::Period`, or `ViewError::NonLinear`, the gateway MUST answer HTTP 503 for the affected branch or request with the generic unavailable message and MUST NOT serve a wider view. A deterministic failure on `default_branch` also makes `/ready` answer 503, as in the canonical fail-closed behavior. A deterministic failure on a non-default branch MUST omit only that branch and leave healthy branches available. Transient `RulesError::Unavailable` and `UpstreamDenied` remain request-level 503 or 502 outcomes.
 
@@ -50,6 +94,23 @@ If a view cannot be computed or served for a technical reason such as a filter t
 - **GIVEN** `feat/broken` has a non-linear permissions history and `main` is healthy
 - **WHEN** bob fetches
 - **THEN** `main` remains available, `feat/broken` is absent, and a receive-pack request explicitly targeting `feat/broken` gets a generic 503 rules-unavailable response
+
+#### Scenario: filter refused by josh
+- **GIVEN** the filter of zoé, who received rights on many folders in different commits, is refused by josh-proxy because it is too long
+- **WHEN** she clones
+- **THEN** the gateway answers HTTP 503 with this message and zoé receives no object
+- **AND** the other identities read normally
+- **AND** the log gives the cause, the two numbers and the length of the filter, without the filter or any path
+
+#### Scenario: no fallback to a wider view
+- **GIVEN** josh-proxy fails to compute carole's view cut in time
+- **WHEN** carole runs `git fetch`
+- **THEN** the gateway answers HTTP 503 and does not retry with a filter without a cut nor with another identity's filter
+
+#### Scenario: no fixed cap on periods or folders
+- **GIVEN** zoé received, one by one, rights on 51 folders in 51 different commits, and josh-proxy accepts her filter
+- **WHEN** she clones
+- **THEN** she receives her view normally
 
 ## ADDED Requirements
 
