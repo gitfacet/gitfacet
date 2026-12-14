@@ -13,6 +13,7 @@ x-gateway-build: &gateway-build
 
 services:
   upstream:
+    profiles: [sandbox, oidc]
     build:
       context: ../../tests/phase0/upstream
       args:
@@ -30,6 +31,7 @@ services:
       - "127.0.0.1:18081:80"
 
   josh:
+    profiles: [sandbox, oidc]
     image: joshproject/josh-proxy:${JOSH_TAG}@${JOSH_DIGEST}
     environment:
       JOSH_REMOTE: http://upstream:80
@@ -55,12 +57,15 @@ services:
     image: gitfacet-local-idp:local
     command: ["lighttpd", "-D", "-f", "/idp/lighttpd.conf"]
     volumes:
-      - ./.work/oidc:/idp:ro
+      - ./.work/oidc/www:/idp/www:ro
+      - ./.work/oidc/tls:/idp/tls:ro
+      - ./.work/oidc/lighttpd.conf:/idp/lighttpd.conf:ro
     ports:
       - "127.0.0.1:18443:8443"
 
   gateway-init:
-    image: alpine:3.22
+    profiles: [sandbox, oidc]
+    image: alpine@${ALPINE_DIGEST}
     command: ["sh", "-c", "chown 65534:65534 /state /reference && chmod 700 /state /reference"]
     volumes:
       - local_gateway_state:/state
@@ -127,31 +132,18 @@ services:
         JOSH_DIGEST: ${JOSH_DIGEST}
     image: gitfacet-local-saas-gateway:local
     env_file:
-      - .env.saas.example
+      - path: .env.saas
+        required: false
+      - path: .work/saas.env
+        required: false
     environment:
-      IDENTITY_PROVIDER: ${IDENTITY_PROVIDER:-oidc}
-      OIDC_ISSUER: ${OIDC_ISSUER}
-      OIDC_AUDIENCES: ${OIDC_AUDIENCES}
-      OIDC_CLI_CLIENT_ID: ${OIDC_CLI_CLIENT_ID}
-      OIDC_ORG_ID: ${OIDC_ORG_ID}
-      CLERK_ISSUER: ${CLERK_ISSUER}
-      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY}
-      GITHUB_APP_ID: ${GITHUB_APP_ID}
-      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG}
-      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID}
-      GITHUB_APP_CLIENT_SECRET: ${GITHUB_APP_CLIENT_SECRET}
-      GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY}
-      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET}
-      GITHUB_STATE_SECRET: ${GITHUB_STATE_SECRET}
-      MCP_CONNECTOR_ENABLED: ${MCP_CONNECTOR_ENABLED}
-      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
       PORT: "8080"
       GITFACET_CONTROL_URL: http://web:3000
-      DATABASE_URL: postgres://gitfacet:local-gitfacet-password@postgres:5432/gitfacet
       PUBLIC_URL: http://127.0.0.1:18080
       GITACL_REFERENCE_DIR: /cache/reference
       JOSH_POOL_CACHE_DIR: /cache/josh
       GITACL_STATE_DIR: /tmp/git-acl
+      RUST_LOG: info
     depends_on:
       postgres:
         condition: service_healthy
@@ -170,20 +162,12 @@ services:
       args:
         NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-pk_test_local}
     env_file:
-      - .env.saas.example
+      - path: .env.saas
+        required: false
+      - path: .work/saas.env
+        required: false
     environment:
-      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY}
-      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-pk_test_local}
-      GITHUB_APP_ID: ${GITHUB_APP_ID}
-      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG}
-      GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID}
-      GITHUB_APP_CLIENT_SECRET: ${GITHUB_APP_CLIENT_SECRET}
-      GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY}
-      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET}
-      GITHUB_STATE_SECRET: ${GITHUB_STATE_SECRET}
-      MCP_CONNECTOR_ENABLED: ${MCP_CONNECTOR_ENABLED}
       DATABASE_URL: postgres://gitfacet:local-gitfacet-password@postgres:5432/gitfacet
-      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
       APP_URL: http://127.0.0.1:3000
       GITACL_PUBLIC_URL: http://127.0.0.1:18080
       GITFACET_MIGRATE_ON_START: "1"

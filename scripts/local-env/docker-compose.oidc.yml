@@ -8,6 +8,6 @@ services:
       SSL_CERT_FILE: /idp/tls/ca.pem
       PUBLIC_URL: http://127.0.0.1:18080
     volumes:
-      - ./.work/oidc:/idp:ro
+      - ./.work/oidc/tls/ca.pem:/idp/tls/ca.pem:ro
     depends_on:
       - idp

@@ -28,5 +28,8 @@ ssl.pemfile = "/idp/tls/idp.pem"
 ssl.privkey = "/idp/tls/idp.key"
 mimetype.assign = ( ".json" => "application/json" )
 CONF
-chmod -R a+rX "$D"
+chmod 700 "$D/keys"
+chmod 600 "$D/keys/A.pem"
+chmod -R a+rX "$D/www" "$D/tls"
+chmod a+r "$D/lighttpd.conf"
 printf 'IDENTITY_PROVIDER=oidc\nPUBLIC_URL=http://127.0.0.1:18080\n' >"$SCRIPT_DIR/.work/compose.env"
