@@ -19,7 +19,11 @@ The branch itself must be the authority. Each branch head can carry a different 
 
 ### `vue-filtree`
 
-Modify the reference-only advertisement, visibility, per-branch identity resolution, pinned view, arrival revocation, and deterministic failure isolation requirements. The default branch retains the canonical fail-closed behavior. Non-default branch failures are isolated to that branch.
+Modify the reference-only advertisement, visibility, linear history, per-branch identity resolution, pinned view, arrival revocation, and deterministic failure isolation requirements. The default branch retains the canonical fail-closed behavior. Non-default branch failures are isolated to that branch.
+
+### `resolution-droits`
+
+Modify `"A single reference state per request"` so every directory, group, and permission evaluation binds strictly to the target branch head `H_B` (with `main` as the default-branch specialization), preserving canonical read and no-self-elevation invariants.
 
 ### `controle-push`
 

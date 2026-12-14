@@ -166,8 +166,8 @@ There is no `+` and no bare `--force`. Concurrent changes to another branch do n
 `cmd.new == ZERO_ID` is deletion.
 
 - Deleting `default_branch` always returns `Code::Branch`, including for a super-admin.
-- For `B != default_branch`, resolve the person at `H_B`. Only a super-admin at that exact head may continue. Everyone else, including a writer, path-admin, or person absent from `B`'s directory, gets `Code::Unauthorized` with no branch history, hidden-path, or membership detail.
-- Require `cmd.old == V_B`. A mismatch is `Code::FastForward`.
+- For `B != default_branch`, resolve whether `B` exists in the current `BranchSnapshot` at `H_B` and resolve the caller at `H_B`. If `B` is absent from `BranchSnapshot` or the caller is not a branch-local super-admin at `H_B` (including `Unlisted`, `NameTaken`, a writer, or a folder-admin), return one indistinguishable `Code::Unauthorized` refusal with no branch-existence, branch-history, hidden-path, or membership detail.
+- Only after confirming that `B` exists at `H_B` and the caller is a super-admin at `H_B`, check `cmd.old == V_B`; a mismatch returns `Code::FastForward`. This ordering prevents absent, hidden, and unauthorized branches from producing distinguishable error codes.
 - Execute `git push --force-with-lease=refs/heads/<B>:<H_B> :refs/heads/<B>`. The empty destination is a deletion, and the exact lease prevents deleting commits added concurrently.
 - Perform bounded uncached `ls-refs` or `remote_head` read-back across all `refs/heads/*`. Return success only after `<B>` is absent, then prune the local ref. If the command reports failure or interruption, follow the #83 read-back cases. An upstream rejection remains `Code::Upstream` only when the status line and negative read-back prove refusal. An inconclusive result is `push outcome unknown`.
 
@@ -233,7 +233,7 @@ A developer with `read` on `main` and `write` on `feat/x` is therefore never thr
 
 ## 8. Error and observability contract
 
-The public error contract uses `Code::Branch`, `Code::FastForward`, `Code::Merge`, `Code::Unauthorized`, `Code::Format`, `Code::DifferentReaders`, `Code::FileTooLarge`, `Code::PushTooLarge`, `Code::Upstream`, and `Code::RateLimit`, rendered by `push_policy::Refusal`. Hidden branch names, OIDs, permission paths, and identities are excluded from errors and logs. A non-default branch deterministic failure may log the fact that a branch's rules are unavailable, but not its path or member list.
+The public error contract uses `Code::Branch`, `Code::FastForward`, `Code::Merge`, `Code::Unauthorized`, `Code::Format`, `Code::DifferentReaders`, `Code::FileTooLarge`, `Code::PushTooLarge`, `Code::Upstream`, and `Code::RateLimit`, rendered by `push_policy::Refusal`. When a push write attempt has an inconclusive read-back (#83), the gateway emits `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on <B>` (naming target branch `<B>`, so `main` keeps `... on main` and `feat/x` prints `... on feat/x`). Hidden branch names, OIDs, permission paths, and identities are excluded from errors and logs. A non-default branch deterministic failure may log the fact that a branch's rules are unavailable, but not its path or member list.
 
 Each synchronization log records the snapshot count, old and new default heads, bytes, duration, and cause. A branch update log records branch name only after the caller is authorized for that branch. The branch count and envelope status are safe operator metrics because `/status` remains gated by super-admin status at the default branch.
 

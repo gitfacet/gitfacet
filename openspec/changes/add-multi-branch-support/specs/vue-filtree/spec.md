@@ -87,6 +87,25 @@ The view served by a request MUST be the view of the exact branch head `H_B` who
 - **THEN** carole receives the view of H1, or a refusal if her object request arrives after the gateway has read H2
 - **AND** she never receives content of `rh/direction/` modified after H1
 
+### Requirement: Linear history required for the cut
+If target branch `B` contains a merge commit later than the oldest bound of an identity's filter at `H_B` (start of a period or retained move), the gateway SHALL fail closed (`ViewError::NonLinear`): for `default_branch`, it answers HTTP 503 (and `/ready` answers 503) without serving any object; for a non-default branch `B`, it isolates the failure per `"View impossible to compute or to serve"` by omitting `B` from advertisement and refusing direct push targets on `B` with HTTP 503 while leaving healthy branches available.
+
+#### Scenario: branch merged after a grant (06)
+- **GIVEN** while the branch rule was lifted (residual case), a branch started before `rh/direction/` was granted to carole was merged on GitHub after this grant
+- **WHEN** carole runs `git fetch`
+- **THEN** the gateway answers HTTP 503 with this message and carole receives no object
+- **AND** bob, whose view has no cut after the merge, reads normally
+
+#### Scenario: merge prior to the migration commit
+- **GIVEN** an already used repository whose history contains a merge commit prior to the migration commit M
+- **WHEN** bob clones
+- **THEN** the oldest bound of his filter is at the earliest M, the merge is not later than it, and the read is served
+
+#### Scenario: merge after a grant on a feature branch
+- **GIVEN** feature branch `feat/x` has a merge commit after a permission grant to carole, while `main` is clean and linear
+- **WHEN** carole fetches
+- **THEN** `feat/x` is omitted from her advertisement (not widened) while `main` continues to be served cleanly
+
 ### Requirement: View impossible to compute or to serve
 If a view cannot be computed or served for a technical reason such as a filter that is too long, a Josh error, `ViewError::Period`, or `ViewError::NonLinear`, the gateway MUST answer HTTP 503 for the affected branch or request with the generic unavailable message and MUST NOT serve a wider view. A deterministic failure on `default_branch` also makes `/ready` answer 503, as in the canonical fail-closed behavior. A deterministic failure on a non-default branch MUST omit only that branch and leave healthy branches available. Transient `RulesError::Unavailable` and `UpstreamDenied` remain request-level 503 or 502 outcomes.
 
