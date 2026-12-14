@@ -55,6 +55,8 @@ git clone http://claire:claire@127.0.0.1:8080/etdej/git-acl-demo.git
 
 With `IDENTITY_PROVIDER=dev`, the identity is the user name in the address, **without any verification**: reserved for local development and the E2E suite, never exposed.
 
+For a self-contained Docker manual harness covering Sandbox, OIDC, and SaaS wiring, run `bash scripts/local-env/up.sh`. See [`scripts/local-env/README.md`](scripts/local-env/README.md) for modes, personas, reset, and teardown.
+
 ## End-to-end tests
 
 ```bash

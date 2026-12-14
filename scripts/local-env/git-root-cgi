@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+request_uri=${REQUEST_URI:-/}
+uri=${request_uri%%\?*}
+case "$uri" in /acme/*) ;; *) uri="/acme/$uri" ;; esac
+if [ "$request_uri" != "${request_uri#*\?}" ]; then QUERY_STRING=${request_uri#*\?}; export QUERY_STRING; fi
+export GIT_PROJECT_ROOT=/srv/private GIT_HTTP_EXPORT_ALL=1 PATH_INFO="$uri"
+exec /usr/libexec/git-core/git-http-backend
