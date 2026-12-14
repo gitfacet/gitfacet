@@ -349,7 +349,7 @@ sees() {
   for p in "$@"; do
     if [ "$p" = "--" ]; then mode=out; continue; fi
     if [ $mode = in ]; then
-      if grep -Fxq -- "$p" <<<"$list"; then ok; else ko "$1: $p missing from clone" "$list"; fi
+      if grep -Fxq -- "$p" <<<"$list"; then ok; else ko "$dir: $p missing from clone" "$list"; fi
     else
       if grep -Fq -- "$p" <<<"$list" || grep -Fq -- "$p" <<<"$objs" \
         || git -C "$dir" grep -q -F -- "$p" $(git -C "$dir" rev-list --all 2>/dev/null) 2>/dev/null; then
