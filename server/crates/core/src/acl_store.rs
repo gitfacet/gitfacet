@@ -307,6 +307,11 @@ impl<P: PolicyStore> AclStore<P> {
         self.source.push_lock(s)
     }
 
+    /// Shared maintenance lock supplied by the policy source.
+    pub fn maintenance_lock(&self, s: &RepoSession) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        self.source.maintenance_lock(s)
+    }
+
     pub fn reference_path(&self, s: &RepoSession) -> Option<std::path::PathBuf> {
         self.source.reference_path(s)
     }

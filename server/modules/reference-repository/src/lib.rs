@@ -29,7 +29,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::process::{Child, ChildStdout};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::io::ReaderStream;
 
 pub const DEFAULT_HEAD_CHECK_SECS: u64 = 3;
@@ -168,7 +168,15 @@ pub struct ReferenceRepository {
     tenant: TenantContext,
     path: PathBuf,
     config: ReferenceConfig,
-    write_lock: Arc<Mutex<()>>,
+    /// FIFO lock serializing pushes per repository. Held across the full push critical section
+    /// without blocking concurrent `fetch_if_needed` reads.
+    push_lock: Arc<Mutex<()>>,
+    /// Shared/exclusive maintenance gate: readers and active pushes hold read guards; maintenance
+    /// compaction takes an exclusive write guard so `repack`/`prune` never overlaps a fetch or
+    /// push replay.
+    maintenance_lock: Arc<RwLock<()>>,
+    /// Short lock serializing actual local `git fetch` + ref updates on the bare repository.
+    fetch_lock: Arc<Mutex<()>>,
     head: Mutex<Option<String>>,
     http: Client,
     paths: Mutex<Bounded<String, Arc<Vec<String>>>>,
@@ -683,7 +691,9 @@ impl ReferenceRepository {
             tenant,
             path,
             config,
-            write_lock: Arc::new(Mutex::new(())),
+            push_lock: Arc::new(Mutex::new(())),
+            maintenance_lock: Arc::new(RwLock::new(())),
+            fetch_lock: Arc::new(Mutex::new(())),
             head: Mutex::new(None),
             http,
             paths: Mutex::new(Bounded::new(PATH_CACHE_ENTRIES)),
@@ -704,10 +714,16 @@ impl ReferenceRepository {
         self.config
     }
 
-    /// Handle for the repository-wide FIFO write lock. Pushes and maintenance must share this
-    /// lock so a maintenance repack can never overlap a replay or ref update.
+    /// Handle for the repository-wide FIFO push lock. Serializes pushes without blocking readers
+    /// that only fetch updates into the reference repository.
     pub fn write_lock(&self) -> Arc<Mutex<()>> {
-        self.write_lock.clone()
+        self.push_lock.clone()
+    }
+
+    /// Read/write maintenance gate shared between readers/pushers (read guard) and `repack`/`prune`
+    /// maintenance (write guard). Acquire after [`Self::write_lock`] when both are needed.
+    pub fn maintenance_read_lock(&self) -> Arc<RwLock<()>> {
+        self.maintenance_lock.clone()
     }
 
     pub fn head_check_timeout(&self) -> Duration {
@@ -761,12 +777,13 @@ impl ReferenceRepository {
             report.log(cause);
             return Ok(report);
         }
-        let _guard = self.write_lock.lock().await;
-        self.fetch_if_needed_locked(remote_url, authorization, remote_head, cause)
+        let _maint = self.maintenance_lock.read().await;
+        self.fetch_if_needed_under_maintenance_lock(remote_url, authorization, remote_head, cause)
             .await
     }
 
-    /// Synchronize after the caller has acquired [`Self::write_lock`].
+    /// Synchronize after the caller has acquired [`Self::write_lock`] and a shared guard from
+    /// [`Self::maintenance_read_lock`].
     pub async fn fetch_if_needed_locked(
         &self,
         remote_url: &str,
@@ -774,6 +791,18 @@ impl ReferenceRepository {
         remote_head: &str,
         cause: &'static str,
     ) -> Result<SyncReport> {
+        self.fetch_if_needed_under_maintenance_lock(remote_url, authorization, remote_head, cause)
+            .await
+    }
+
+    async fn fetch_if_needed_under_maintenance_lock(
+        &self,
+        remote_url: &str,
+        authorization: Option<&str>,
+        remote_head: &str,
+        cause: &'static str,
+    ) -> Result<SyncReport> {
+        let _fetch = self.fetch_lock.lock().await;
         validate_oid(remote_head)?;
         let start = Instant::now();
         let remote_oid = parse_oid(remote_head).context("invalid upstream head")?;
@@ -1028,10 +1057,24 @@ impl ReferenceRepository {
     }
 
     /// Compact the private object database and discard unreachable objects older than one hour.
-    /// Callers schedule this operation out of band. It takes the same write lock as a sync so a
-    /// maintenance run can never observe or publish a partially updated branch.
+    /// Acquires an exclusive maintenance lock so maintenance never overlaps a reader fetch or a
+    /// push replay.
     pub async fn maintain(&self) -> Result<()> {
-        let _guard = self.write_lock.lock().await;
+        let _maint = self.maintenance_lock.write().await;
+        let _fetch = self.fetch_lock.lock().await;
+        self.maintain_locked().await
+    }
+
+    /// Run maintenance only when no reader fetch or active push holds [`Self::maintenance_lock`].
+    /// Background maintenance uses `try_write` so it never queues ahead of concurrent readers
+    /// while a push holds a read guard.
+    pub async fn try_maintain(&self) -> Result<()> {
+        let Ok(_maint) = self.maintenance_lock.try_write() else {
+            return Ok(());
+        };
+        let Ok(_fetch) = self.fetch_lock.try_lock() else {
+            return Ok(());
+        };
         self.maintain_locked().await
     }
 
@@ -1062,7 +1105,7 @@ impl ReferenceRepository {
         let repository = Arc::clone(self);
         tokio::spawn(async move {
             if repository.maintenance_due().await {
-                if let Err(error) = repository.maintain().await {
+                if let Err(error) = repository.try_maintain().await {
                     tracing::warn!("reference repository maintenance failed: {error}");
                 }
             }
@@ -2451,6 +2494,100 @@ mod tests {
             .unwrap();
         assert_eq!(report.after_hex(), c2);
         assert_eq!(gateway.read_head().await.unwrap(), c2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn reader_fetch_is_not_blocked_while_push_holds_push_and_maintenance_read_locks() {
+        let root = test_repository_root("nonblocking-reader");
+        let source = root.join("source");
+        let upstream_root = root.join("upstream-ref");
+        let local_root = root.join("gateway-ref");
+        std::fs::create_dir_all(&source).unwrap();
+        command(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        command(&source, &["config", "user.email", "test@example.invalid"]);
+        command(&source, &["config", "user.name", "test"]);
+        std::fs::write(source.join("file.txt"), "v1\n").unwrap();
+        command(&source, &["add", "-A"]);
+        command(&source, &["commit", "-qm", "v1"]);
+        let v1 = command(&source, &["rev-parse", "HEAD"]);
+        std::fs::write(source.join("file.txt"), "v2\n").unwrap();
+        command(&source, &["commit", "-qam", "v2"]);
+        let v2 = command(&source, &["rev-parse", "HEAD"]);
+
+        let upstream_repo = upstream_root.join("upstream/org/repo.git");
+        std::fs::create_dir_all(upstream_repo.parent().unwrap()).unwrap();
+        let output = std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                upstream_repo.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        // Keep upstream initially at v1, then advance upstream to v2.
+        command(&upstream_repo, &["update-ref", "refs/heads/main", &v1]);
+
+        let upstream = Arc::new(
+            ReferenceRepository::new(
+                upstream_root,
+                TenantContext {
+                    id: "upstream".into(),
+                    repo: "org/repo".into(),
+                    branch: "main".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let service = ReferenceGitService::bind(0).await.unwrap();
+        let auth = service.register(upstream);
+        let remote_url = format!("{}/org/repo.git", service.base_url());
+
+        let gateway = Arc::new(
+            ReferenceRepository::new(
+                local_root,
+                TenantContext {
+                    id: "gateway".into(),
+                    repo: "org/repo".into(),
+                    branch: "main".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let push_lock = gateway.write_lock();
+        let push_guard = push_lock.lock_owned().await;
+        let maint_lock = gateway.maintenance_read_lock();
+        let maint_guard = maint_lock.read_owned().await;
+        assert_eq!(
+            gateway
+                .fetch_if_needed_locked(&remote_url, Some(&auth), &v1, "action")
+                .await
+                .unwrap()
+                .after_hex(),
+            v1
+        );
+
+        // Upstream advances to v2 while the push still holds push_guard + maint_guard (e.g.
+        // during a slow upstream receive-pack write). Maintenance must not overlap, and a
+        // concurrent reader's `fetch_if_needed` must succeed immediately without waiting on
+        // push_guard.
+        assert!(gateway.maintenance_read_lock().try_write().is_err());
+        gateway.try_maintain().await.unwrap();
+        command(&upstream_repo, &["update-ref", "refs/heads/main", &v2]);
+        let reader_report = tokio::time::timeout(
+            Duration::from_secs(2),
+            gateway.fetch_if_needed(&remote_url, Some(&auth), &v2, "action"),
+        )
+        .await
+        .expect("reader blocked behind push lock")
+        .unwrap();
+        assert_eq!(reader_report.after_hex(), v2);
+        drop((maint_guard, push_guard));
         let _ = std::fs::remove_dir_all(root);
     }
 }

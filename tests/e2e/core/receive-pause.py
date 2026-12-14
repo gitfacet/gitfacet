@@ -1,9 +1,9 @@
-"""HTTP relay for the core suite (scenarios X15/X16) between gateway and josh-proxy: forwards
-everything, and executes a hook command before the first write (`POST .../git-receive-pack` by
-default for X15) or, when prefixed with `PRE_REFS:`, before `GET .../info/refs?service=git-receive-pack`
-for X16.
+"""HTTP relay for the core suite (scenarios X15/X16) between gateway and upstream: forwards
+everything, and executes a hook command before the first direct write (`POST .../git-receive-pack`
+by default for X15) or, when prefixed with `PRE_REFS:`, before
+`GET .../info/refs?service=git-receive-pack` for X16.
 
-Usage: receive-pause.py <josh URL> <port output file> <hook command file>
+Usage: receive-pause.py <upstream URL> <port output file> <hook command file>
 The command file is re-read on every request: if empty, nothing runs (the relay can be re-armed by
 writing a new command). Log (stderr): one line per hook execution and forwarded request.
 """

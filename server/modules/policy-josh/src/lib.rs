@@ -436,6 +436,14 @@ impl PolicyStore for JoshPolicy {
             .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())))
     }
 
+    fn maintenance_lock(&self, s: &RepoSession) -> Arc<tokio::sync::RwLock<()>> {
+        self.reference_for(s)
+            .ok()
+            .flatten()
+            .map(|reference| reference.maintenance_read_lock())
+            .unwrap_or_else(|| Arc::new(tokio::sync::RwLock::new(())))
+    }
+
     fn reference_path(&self, s: &RepoSession) -> Option<PathBuf> {
         self.reference_for(s)
             .ok()

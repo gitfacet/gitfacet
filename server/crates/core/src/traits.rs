@@ -71,10 +71,17 @@ pub trait PolicyStore: Send + Sync {
         self.head(s)
     }
 
-    /// Shared per-repository write lock. Reference-backed sources return the same lock used by
-    /// synchronization and maintenance. Sources without a local repository get a private lock.
+    /// Shared per-repository write lock. Reference-backed sources return the push lock that
+    /// serializes pushes without blocking concurrent reader fetches. Sources without a local
+    /// repository get a private lock.
     fn push_lock(&self, _s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
         Arc::new(tokio::sync::Mutex::new(()))
+    }
+
+    /// Maintenance lock shared between readers/pushers (read guard) and background compaction
+    /// (write guard). Acquire after [`Self::push_lock`] when holding both.
+    fn maintenance_lock(&self, _s: &RepoSession) -> Arc<tokio::sync::RwLock<()>> {
+        Arc::new(tokio::sync::RwLock::new(()))
     }
 
     /// Local reference repository path, when this source has one. Push replay uses it only as an

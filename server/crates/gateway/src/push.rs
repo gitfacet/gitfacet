@@ -566,6 +566,7 @@ where
             }
         };
         let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
+        let _maint_guard = app.gw.policy.maintenance_lock(s).read_owned().await;
         tracing::debug!(
             tenant = %s.tenant.id,
             queue_wait_ms,
@@ -894,7 +895,7 @@ where
                 } else {
                     app.mark_rules_unavailable();
                 }
-                drop(_write_guard);
+                drop((_maint_guard, _write_guard));
                 let note = app.view_check(s, user, &tip, &cmd.new).await;
                 Ok(Verdict::Accepted {
                     head,
