@@ -9,7 +9,7 @@ compile_error!("at least one identity module is required: identity-dev or identi
 #[cfg(not(any(feature = "upstream-github", feature = "upstream-local-git")))]
 compile_error!("at least one upstream module is required: upstream-github or upstream-local-git");
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use gitacl_core::{
     AclStore, IdentityProvider, JoshError, JoshLease, JoshOp, JoshRuntime, MaintenanceConfig,
     PackMaintenance, ProtectedResourceMetadata, RepoSession, TenantContext, TenantResolver,
@@ -267,58 +267,76 @@ async fn main() -> Result<()> {
             return Err(absent("josh-pool"));
         }
     };
-    // Synchronize the private reference before serving traffic. GitHub remains authoritative on
-    // every startup, including when a warm Railway volume is present. The token is handed to Git
-    // through its hardened environment and is never written to the reference volume.
-    let resolution = tenants
-        .probe()
-        .await
-        .map_err(|e| anyhow::anyhow!("upstream access unavailable: {e:?}"))?
-        .context("single-tenant probe returned no repository")?;
-    let remote = upstream_repo_url(var, tenants.tenant())?;
+    // Build the fixed repository from configuration before probing the upstream. A temporary
+    // control-plane outage must leave the process running and unready, so hardening probes can
+    // recover it later instead of aborting startup.
+    let tenant = tenants.tenant().clone();
+    let remote = upstream_repo_url(var, &tenant)?;
     let root = reference_root(var, &cfg.state_dir);
     let reference = Arc::new(ReferenceRepository::with_config(
         root,
-        tenants.tenant().clone(),
+        tenant.clone(),
         cfg.reference,
     )?);
-    if reference
-        .synchronize(
-            &remote,
-            resolution.upstream.authorization.as_deref(),
-            "start",
-        )
-        .await
-        .is_err()
-    {
-        tracing::warn!("initial reference synchronization unavailable");
-    }
+    // Synchronize the private reference before serving traffic when the probe succeeds. GitHub
+    // remains authoritative on every startup, including when a warm Railway volume is present.
+    // The token is handed to Git through its hardened environment and is never written to the
+    // reference volume.
+    let resolution = match tenants.probe().await {
+        Ok(Some(resolution)) => {
+            if reference
+                .synchronize(
+                    &remote,
+                    resolution.upstream.authorization.as_deref(),
+                    "start",
+                )
+                .await
+                .is_err()
+            {
+                tracing::warn!("initial reference synchronization unavailable");
+            }
+            Some(resolution)
+        }
+        Ok(None) => {
+            tracing::warn!("fixed repository probe returned no repository; starting unready");
+            None
+        }
+        Err(error) => {
+            tracing::warn!("initial upstream probe unavailable; starting unready: {error:?}");
+            None
+        }
+    };
+    let authorization = resolution
+        .as_ref()
+        .and_then(|r| r.upstream.authorization.clone());
     let mut policy = AclStore::with_source(JoshPolicy::with_reference(
         cfg.state_dir.clone(),
         http.clone(),
         reference,
         remote,
-        resolution.upstream.authorization.clone(),
+        authorization,
     ));
     // R1 bounds a concurrent permission load independently from the upstream head check.
     policy.limits.loading_wait = cfg.reference.rules_fail;
     // Load the synchronized permission state before the listener is announced. A failure is
     // retained as an unready state by the first probe and never falls back to an old head.
-    if let Ok(lease) = josh.lease(tenants.tenant(), JoshOp::Read).await {
-        let session = RepoSession {
-            tenant: tenants.tenant().clone(),
-            upstream: resolution.upstream.clone(),
-            josh: lease,
-        };
-        if let Ok(head) = policy.head(&session).await {
-            if let Err(error) = policy.rules_at(&session, &head).await {
-                tracing::warn!("initial permission rules unavailable: {error}");
+    if let Some(resolution) = resolution.as_ref() {
+        if let Ok(lease) = josh.lease(&tenant, JoshOp::Read).await {
+            let session = RepoSession {
+                tenant: tenant.clone(),
+                upstream: resolution.upstream.clone(),
+                josh: lease,
+            };
+            if let Ok(head) = policy.head(&session).await {
+                if let Err(error) = policy.rules_at(&session, &head).await {
+                    tracing::warn!("initial permission rules unavailable: {error}");
+                }
             }
         }
     }
     tracing::info!(
-        repo = %tenants.tenant().repo,
-        branch = %tenants.tenant().branch,
+        repo = %tenant.repo,
+        branch = %tenant.branch,
         josh = josh.name(),
         upstream = tenants.upstream().kind(),
         "modules wired"

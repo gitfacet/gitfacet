@@ -44,6 +44,8 @@ const MAX_ADVERTISEMENT: usize = 1 << 20;
 const UPLOAD_BODY_WAIT: Duration = Duration::from_secs(30);
 /// Maximum path + query length (T-DOS-11): far above any real Git URL.
 const MAX_URI_LEN: usize = 8 * 1024;
+const HEALTH_TTL: Duration = Duration::from_secs(30);
+const ENVELOPE_ALERT_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// 404 response for an invalid path or unknown route (before authentication).
 pub const NOT_FOUND: &str = "git-acl: not found";
@@ -85,6 +87,7 @@ impl Drop for CounterGuard {
 
 #[derive(Clone, Debug)]
 struct RepositoryHealth {
+    checked_at: Instant,
     capacity_ok: bool,
     required_bytes: u64,
     available_bytes: u64,
@@ -106,6 +109,7 @@ pub struct App<T, I, P, J> {
     /// access. This bounded table is the source for the authenticated status view.
     served: Mutex<Bounded<RepoKey, (gitacl_core::TenantContext, gitacl_core::UpstreamAccess)>>,
     health: Mutex<Bounded<RepoKey, RepositoryHealth>>,
+    envelope_alerts: Mutex<Bounded<(RepoKey, String), Instant>>,
     requests_in_flight: Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
     pushes_in_flight: Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
     head_checks: Mutex<Bounded<RepoKey, Vec<Instant>>>,
@@ -282,6 +286,7 @@ where
             advertisements: Mutex::new(Bounded::new(ADVERTISEMENTS_KEPT)),
             served: Mutex::new(Bounded::new(1024)),
             health: Mutex::new(Bounded::new(1024)),
+            envelope_alerts: Mutex::new(Bounded::new(4096)),
             requests_in_flight: Mutex::new(Bounded::new(1024)),
             pushes_in_flight: Mutex::new(Bounded::new(1024)),
             head_checks: Mutex::new(Bounded::new(1024)),
@@ -432,7 +437,7 @@ where
             resolution.tenant.cache_key(),
             (resolution.tenant.clone(), resolution.upstream.clone()),
         );
-        let health = self.health_for(&resolution.tenant);
+        let health = self.health_for(&resolution.tenant).await;
         if !health.capacity_ok {
             return text(StatusCode::SERVICE_UNAVAILABLE, CAPACITY_REACHED);
         }
@@ -587,7 +592,7 @@ where
             if !acl.is_admin(&person) {
                 continue;
             }
-            let health = self.health_for(&tenant);
+            let health = self.health_for(&tenant).await;
             let identities = acl.users.len() as u64;
             let grants = acl
                 .perms
@@ -661,19 +666,30 @@ where
         )
     }
 
-    fn health_for(&self, tenant: &gitacl_core::TenantContext) -> RepositoryHealth {
+    async fn health_for(&self, tenant: &gitacl_core::TenantContext) -> RepositoryHealth {
         let key = tenant.cache_key();
         if let Some(value) = self.health.lock().unwrap().get(&key) {
-            return value;
+            if value.checked_at.elapsed() < HEALTH_TTL {
+                return value;
+            }
         }
+        let reference_root = self.reference_storage_path();
+        let state_dir = self.gw.cfg.state_dir.clone();
+        let tenant_id = tenant.id.clone();
+        let tenant_repo = tenant.repo.clone();
+        let usage = tokio::task::spawn_blocking(move || {
+            repository_usage(&reference_root, &state_dir, &tenant_id, &tenant_repo)
+        })
+        .await
+        .unwrap_or((0, 0, u64::MAX));
         let packed_bytes = std::env::var("GITACL_ENVELOPE_PACKED_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| self.repository_usage(tenant).0);
+            .unwrap_or(usage.0);
         let files = std::env::var("GITACL_ENVELOPE_FILES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| self.repository_usage(tenant).1);
+            .unwrap_or(usage.1);
         let packed_limit = std::env::var("GITACL_ENVELOPE_PACKED_LIMIT")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -684,9 +700,11 @@ where
             .unwrap_or(200_000);
         let forced = std::env::var("GITACL_ENVELOPE_EXCEEDED").as_deref() == Ok("1");
         let envelope_exceeded = forced || packed_bytes > packed_limit || files > files_limit;
-        let (required_bytes, available_bytes) = self.resource_capacity(tenant, packed_bytes);
+        let (required_bytes, available_bytes) =
+            self.resource_capacity(tenant, packed_bytes, usage.2);
         let capacity_ok = available_bytes >= required_bytes;
         let health = RepositoryHealth {
+            checked_at: Instant::now(),
             capacity_ok,
             required_bytes,
             available_bytes,
@@ -700,7 +718,7 @@ where
         if !capacity_ok {
             tracing::error!(required_bytes, available_bytes, "ALERT capacity");
         }
-        if envelope_exceeded {
+        if envelope_exceeded && self.should_log_envelope(&key, "storage") {
             tracing::warn!(
                 packed_bytes,
                 packed_limit,
@@ -755,48 +773,11 @@ where
         Self::record_event(&self.pushes, key);
     }
 
-    fn repository_usage(&self, tenant: &gitacl_core::TenantContext) -> (u64, u64) {
-        let mut bytes = 0u64;
-        let mut files = 0u64;
-        let reference_root = std::env::var_os("GITACL_REFERENCE_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| self.gw.cfg.state_dir.join("reference"));
-        let roots = [
-            reference_root
-                .join(&tenant.id)
-                .join(format!("{}.git", tenant.repo)),
-            self.gw
-                .cfg
-                .state_dir
-                .join("acl")
-                .join(&tenant.id)
-                .join(format!("{}.git", tenant.repo)),
-        ];
-        for root in roots {
-            let mut pending = vec![root];
-            while let Some(path) = pending.pop() {
-                let Ok(entries) = fs::read_dir(path) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Ok(meta) = entry.metadata() else { continue };
-                    if meta.is_dir() {
-                        pending.push(path);
-                    } else if meta.is_file() {
-                        bytes = bytes.saturating_add(meta.len());
-                        files = files.saturating_add(1);
-                    }
-                }
-            }
-        }
-        (bytes, files)
-    }
-
     fn resource_capacity(
         &self,
         tenant: &gitacl_core::TenantContext,
         repository_size: u64,
+        detected_free_bytes: u64,
     ) -> (u64, u64) {
         let required = std::env::var("GITACL_CAPACITY_REQUIRED_BYTES")
             .ok()
@@ -809,7 +790,7 @@ where
         let available = std::env::var("GITACL_CAPACITY_AVAILABLE_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| self.free_bytes(&self.reference_storage_path()));
+            .unwrap_or(detected_free_bytes);
         let memory_required = std::env::var("GITACL_CAPACITY_MEMORY_REQUIRED_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -829,19 +810,6 @@ where
         )
     }
 
-    fn free_bytes(&self, path: &std::path::Path) -> u64 {
-        let Ok(path) = CString::new(path.to_string_lossy().as_bytes()) else {
-            return u64::MAX;
-        };
-        let mut stat = unsafe { std::mem::zeroed::<libc::statvfs>() };
-        let result = unsafe { libc::statvfs(path.as_ptr(), &mut stat) };
-        if result == 0 {
-            (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64)
-        } else {
-            u64::MAX
-        }
-    }
-
     fn reference_storage_path(&self) -> std::path::PathBuf {
         let mut path = std::env::var_os("GITACL_REFERENCE_DIR")
             .map(std::path::PathBuf::from)
@@ -856,8 +824,11 @@ where
         path
     }
 
-    pub(crate) fn envelope_notice(&self, tenant: &gitacl_core::TenantContext) -> Option<String> {
-        let health = self.health_for(tenant);
+    pub(crate) async fn envelope_notice(
+        &self,
+        tenant: &gitacl_core::TenantContext,
+    ) -> Option<String> {
+        let health = self.health_for(tenant).await;
         let rules_exceeded = self
             .last_head
             .lock()
@@ -883,8 +854,25 @@ where
             });
         let push_rate_exceeded =
             Self::event_count(&self.pushes, &tenant.cache_key(), Duration::from_secs(60)) > 6;
-        (health.envelope_exceeded || rules_exceeded || push_rate_exceeded)
-            .then(|| ENVELOPE_NOTICE.to_string())
+        let exceeded = health.envelope_exceeded || rules_exceeded || push_rate_exceeded;
+        if exceeded && self.should_log_envelope(&tenant.cache_key(), "rules") {
+            tracing::warn!("ALERT envelope");
+        }
+        exceeded.then(|| ENVELOPE_NOTICE.to_string())
+    }
+
+    fn should_log_envelope(&self, key: &RepoKey, cause: &str) -> bool {
+        let alert_key = (key.clone(), cause.to_string());
+        let now = Instant::now();
+        let mut alerts = self.envelope_alerts.lock().unwrap();
+        if alerts
+            .get(&alert_key)
+            .is_some_and(|at| now.saturating_duration_since(at) < ENVELOPE_ALERT_TTL)
+        {
+            return false;
+        }
+        alerts.insert(alert_key, now);
+        true
     }
 
     /// Name of `identity` in permission rules, according to the directory at the last
@@ -1683,6 +1671,82 @@ where
     }
 }
 
+fn repository_usage(
+    reference_root: &std::path::Path,
+    state_dir: &std::path::Path,
+    tenant_id: &str,
+    tenant_repo: &str,
+) -> (u64, u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let roots = [
+        repository_path(reference_root, tenant_id, tenant_repo),
+        repository_path(&state_dir.join("acl"), tenant_id, tenant_repo),
+    ];
+    for root in roots {
+        let mut pending = vec![root];
+        while let Some(path) = pending.pop() {
+            let Ok(entries) = fs::read_dir(path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.is_dir() {
+                    pending.push(path);
+                } else if meta.is_file() {
+                    bytes = bytes.saturating_add(meta.len());
+                    files = files.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut path = reference_root.to_path_buf();
+    while !path.exists() {
+        let Some(parent) = path.parent() else { break };
+        if parent == path {
+            break;
+        }
+        path = parent.to_path_buf();
+    }
+    let free = free_bytes(&path);
+    (bytes, files, free)
+}
+
+fn repository_path(
+    root: &std::path::Path,
+    tenant_id: &str,
+    tenant_repo: &str,
+) -> std::path::PathBuf {
+    let mut path = root.join(tenant_id);
+    let mut segments = tenant_repo.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segments.peek().is_some() {
+            path.push(segment);
+        } else {
+            path.push(format!("{segment}.git"));
+        }
+    }
+    path
+}
+
+fn free_bytes(path: &std::path::Path) -> u64 {
+    let Ok(path) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return u64::MAX;
+    };
+    let mut stat = unsafe { std::mem::zeroed::<libc::statvfs>() };
+    let result = unsafe { libc::statvfs(path.as_ptr(), &mut stat) };
+    if result == 0 {
+        #[allow(clippy::unnecessary_cast)]
+        let available = stat.f_bavail as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let block_size = stat.f_frsize as u64;
+        available.saturating_mul(block_size)
+    } else {
+        u64::MAX
+    }
+}
+
 fn available_memory_bytes() -> u64 {
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -1799,6 +1863,25 @@ mod tests {
             "git-acl: repository outside the declared envelope: durations not guaranteed"
         );
         assert!(!ENVELOPE_NOTICE.starts_with("remote: "));
+    }
+
+    #[tokio::test]
+    async fn health_refreshes_after_capacity_changes() {
+        let (app, _seen) = gateway(false).await;
+        let tenant = resolution().tenant;
+        std::env::set_var("GITACL_CAPACITY_AVAILABLE_BYTES", "0");
+        let first = app.health_for(&tenant).await;
+        assert!(!first.capacity_ok);
+        {
+            let mut cache = app.health.lock().unwrap();
+            let mut stale = cache.get(&tenant.cache_key()).expect("health cached");
+            stale.checked_at = Instant::now() - HEALTH_TTL - Duration::from_secs(1);
+            cache.insert(tenant.cache_key(), stale);
+        }
+        std::env::set_var("GITACL_CAPACITY_AVAILABLE_BYTES", "1099511627776");
+        let refreshed = app.health_for(&tenant).await;
+        std::env::remove_var("GITACL_CAPACITY_AVAILABLE_BYTES");
+        assert!(refreshed.capacity_ok);
     }
 
     // ---- Full gateway in front of a fake josh (local HTTP server) and fake modules.

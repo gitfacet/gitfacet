@@ -485,7 +485,7 @@ where
             Ok(Verdict::Accepted { head, new, note }) => {
                 tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepted");
                 let mut messages: Vec<String> = note.iter().map(|n| n.to_string()).collect();
-                if let Some(notice) = self.envelope_notice(&s.tenant) {
+                if let Some(notice) = self.envelope_notice(&s.tenant).await {
                     messages.push(notice);
                 }
                 Finished::Report {
@@ -497,7 +497,7 @@ where
                 tracing::warn!(%user, tenant = %s.tenant.id, "push outcome unknown");
                 let mut finished = Finished::unknown();
                 if let Finished::Report { messages, .. } = &mut finished {
-                    if let Some(notice) = self.envelope_notice(&s.tenant) {
+                    if let Some(notice) = self.envelope_notice(&s.tenant).await {
                         messages.push(notice);
                     }
                 }
@@ -507,7 +507,7 @@ where
                 tracing::info!(%user, tenant = %s.tenant.id, "push refused: {}", codes(&r));
                 let mut finished = Finished::refused(&r);
                 if let Finished::Report { messages, .. } = &mut finished {
-                    if let Some(notice) = self.envelope_notice(&s.tenant) {
+                    if let Some(notice) = self.envelope_notice(&s.tenant).await {
                         messages.push(notice);
                     }
                 }
