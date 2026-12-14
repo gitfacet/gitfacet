@@ -1616,8 +1616,19 @@ where
             upstream: resolution.upstream,
             josh: lease,
         };
-        if session.josh.hardening.load(Ordering::SeqCst) != JOSH_HARDENED {
-            return failed("not ready");
+        match session.josh.hardening.load(Ordering::SeqCst) {
+            JOSH_HARDENED => {}
+            JOSH_UNKNOWN => {
+                // Re-verify a freshly spawned josh worker (e.g. after JoshPool idle eviction).
+                if let Err(e) = self.check_josh(&session).await {
+                    tracing::warn!(tenant = %session.tenant.id, "josh hardening unverified on /ready: {e}");
+                    return failed("not ready");
+                }
+                if session.josh.hardening.load(Ordering::SeqCst) != JOSH_HARDENED {
+                    return failed("not ready");
+                }
+            }
+            _ => return failed("not ready"),
         }
         let head = match self.current_head(&session).await {
             Ok(h) => h,
@@ -4494,6 +4505,36 @@ MemAvailable:    1048576 kB\n";
             call(&app, get("/ready", None)).await.0,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn ready_verifies_unknown_josh_hardening_after_worker_restart() {
+        let (app, _) = gateway(false).await;
+        assert_eq!(app.gw.josh.hardening().load(Ordering::SeqCst), JOSH_UNKNOWN);
+        let probe = app.probe_readiness().await;
+        assert!(probe.outcome.is_ok(), "{:?}", probe.outcome);
+        assert_eq!(
+            app.gw.josh.hardening().load(Ordering::SeqCst),
+            JOSH_HARDENED
+        );
+        let (status, body) = call(&app, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+
+        let (unsafe_app, _) = gateway(true).await;
+        assert_eq!(
+            unsafe_app.gw.josh.hardening().load(Ordering::SeqCst),
+            JOSH_UNKNOWN
+        );
+        let probe = unsafe_app.probe_readiness().await;
+        assert!(probe.outcome.is_err());
+        assert_eq!(
+            unsafe_app.gw.josh.hardening().load(Ordering::SeqCst),
+            JOSH_UNSAFE
+        );
+        let (status, body) = call(&unsafe_app, get("/ready", None)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.is_empty());
     }
 
     #[tokio::test]
