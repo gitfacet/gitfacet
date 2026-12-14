@@ -185,7 +185,7 @@ An orphan branch with a zero-parent root commit in a non-empty repository is alw
 
 Resolve source branches in an isolated work repository. Fetch the default branch view first through the fast path. If `cmd.new` is not based on that view, fetch the remaining advertised visible views `V_S` in bounded work. Never borrow objects from `ReferenceRepository`. Run `index-pack --fix-thin --strict` and `is_complete` before inspecting commits.
 
-A zero-commit creation where `cmd.new == V_S` is allowed only when `acl_S.may_write_somewhere(person_S)` is true. A read-only person gets `Code::Unauthorized`.
+A zero-commit creation where `cmd.new == V_S` matches an existing visible branch tip is allowed only when `acl_S.may_write_somewhere(person_S)` is true; a read-only person gets `Code::Unauthorized`. Zero-commit creation applies the exact same source tie-breaker below to resolve the unfiltered upstream source head `H_S`, and writes `H_S:refs/heads/<B>` upstream (never the Josh-filtered commit `V_S`).
 
 For an N-commit creation, compute:
 
@@ -195,19 +195,19 @@ rev-list --reverse --topo-order --parents <cmd.new> --not <all visible V_S>
 
 The result must be a linear single-parent chain `C_1..C_n`. Every `parents.len()` must equal one. A merge is `Code::Merge`. The first parent `P` must equal the current advertised tip `V_S` of an existing visible source branch. If `P` is a strict ancestor of `V_S`, return `Code::FastForward`; this prevents forking from a commit made before the caller's write right was revoked.
 
-When several visible branches have the exact same `V_S == P`, tie-break as follows. If every matching branch points to the same upstream commit, use that `H`. Otherwise choose `default_branch` when it is among the matches. Otherwise fail closed with `Code::Branch` because the source is ambiguous.
+When several visible branches have the exact same `V_S == P` (or `V_S == cmd.new` for zero-commit creation), tie-break as follows. If every matching branch points to the same upstream commit, use that `H`. Otherwise choose `default_branch` when it is among the matches. Otherwise fail closed with `Code::Branch` because the source is ambiguous.
 
-Validate `C_1..C_n` with `check_push` against `H_S`, verify every modified permission file remains valid and retains a super-admin, replay onto `H_S`, and write with create-only CAS:
+For N-commit creation, validate `C_1..C_n` with `check_push` against `H_S`, verify every modified permission file remains valid and retains a super-admin, and replay onto `H_S` to produce target tip `T = replayed tip C`. For zero-commit creation, set `T = H_S` (no new commit to validate or replay). Write with create-only CAS:
 
 ```text
-git push --force-with-lease=refs/heads/<B>: <replayed>:refs/heads/<B>
+git push --force-with-lease=refs/heads/<B>: <T>:refs/heads/<B>
 ```
 
-The empty expected OID asserts that `<B>` must not exist upstream. Bounded uncached read-back must confirm that `<B>` points to `C` or to a descendant of `C`. If a hidden `<B>` already exists, the create-only CAS can fail with `fast-forward` or `fetch first`. This residual branch-name existence oracle is unavoidable because all heads share one upstream namespace. Passive `ls-remote` and fetch never expose that branch's OID or contents.
+The empty expected OID asserts that `<B>` must not exist upstream. Bounded uncached read-back must confirm that `<B>` points to `T` (`H_S` for zero-commit creation, `C` for N-commit creation) or to a descendant of `T`. If a hidden `<B>` already exists, the create-only CAS can fail with `fast-forward` or `fetch first`. This residual branch-name existence oracle is unavoidable because all heads share one upstream namespace. Passive `ls-remote` and fetch never expose that branch's OID or contents.
 
 ### 6.6 Admission and write capability
 
-`may_write_somewhere` in `push.rs` must inspect cached ACLs for all known branches, or inspect the first command's target branch when the command is available. A developer with `read` on `main` and `write` on `feat/x` must not be rejected by the `NO_WRITE_BODY_CAP` 64 KiB pre-body path. The final branch-local check remains authoritative and is performed after the pack is in the isolated repository.
+`may_write_somewhere` in `push.rs` must inspect cached ACLs for all known branches, or inspect the first command's target branch when the command is available. A developer with `read` on `main` and `write` on `feat/x` must not be rejected by the `NO_WRITE_BODY_CAP` (`4 MiB`, `4 << 20`) pre-body path. The final branch-local check remains authoritative and is performed after the pack is in the isolated repository.
 
 ## 7. Cache sizes, keys, and limits
 
