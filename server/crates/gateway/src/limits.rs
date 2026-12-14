@@ -103,25 +103,22 @@ impl Limits {
     /// Non-blocking permit scoped to one repository. A saturated repository cannot affect any
     /// other key.
     pub fn try_push_for_repo(&self, key: &str) -> Option<PushPermit> {
-        let semaphore = {
-            let mut pools = self.pushes.lock().unwrap();
-            if pools.len() >= 1024 && !pools.contains_key(key) {
-                pools.retain(|_, pool| pool.available_permits() < self.cfg.max_concurrent_pushes);
-                if pools.len() >= 1024 {
-                    // Every retained pool has an active permit. Do not evict one and create a
-                    // second pool for the same key, which would break the per-repository bound.
-                    return None;
-                }
+        let mut pools = self.pushes.lock().unwrap();
+        if pools.len() >= 1024 && !pools.contains_key(key) {
+            pools.retain(|_, pool| pool.available_permits() < self.cfg.max_concurrent_pushes);
+            if pools.len() >= 1024 {
+                // Every retained pool has an active permit. Do not evict one and create a
+                // second pool for the same key, which would break the per-repository bound.
+                return None;
             }
-            pools
-                .entry(key.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(self.cfg.max_concurrent_pushes)))
-                .clone()
-        };
-        let repo = match semaphore.try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => return None,
-        };
+        }
+        let semaphore = pools
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(self.cfg.max_concurrent_pushes)))
+            .clone();
+        // Acquire inside the map lock so `retain` cannot evict this pool between lookup and
+        // permit acquisition.
+        let repo = semaphore.try_acquire_owned().ok()?;
         Some(PushPermit { _repo: repo })
     }
 
@@ -319,5 +316,34 @@ mod tests {
             })
             .is_err());
         }
+    }
+
+    #[test]
+    fn eviction_retains_active_pool_and_refuses_overflow() {
+        let l = Limits::new(LimitsConfig {
+            max_concurrent_pushes: 2,
+            ..Default::default()
+        });
+        let held = l.try_push_for_repo("target\0repo").unwrap();
+        for i in 0..1023 {
+            assert!(l.try_push_for_repo(&format!("idle-{i}\0repo")).is_some());
+        }
+        // 1024 pools exist (1 active + 1023 idle); adding another evicts only idle pools.
+        assert!(l.try_push_for_repo("new\0repo").is_some());
+        let second = l.try_push_for_repo("target\0repo").unwrap();
+        assert!(l.try_push_for_repo("target\0repo").is_none());
+        drop((held, second));
+
+        // When all 1024 pools hold active permits, a 1025th repository is refused.
+        let busy = Limits::new(LimitsConfig {
+            max_concurrent_pushes: 1,
+            ..Default::default()
+        });
+        let mut active = Vec::new();
+        for i in 0..1024 {
+            active.push(busy.try_push_for_repo(&format!("busy-{i}\0repo")).unwrap());
+        }
+        assert!(busy.try_push_for_repo("overflow\0repo").is_none());
+        drop(active);
     }
 }

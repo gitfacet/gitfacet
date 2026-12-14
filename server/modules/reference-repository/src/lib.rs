@@ -142,6 +142,11 @@ pub struct SyncReport {
 }
 
 impl SyncReport {
+    /// Hexadecimal commit OID actually present in the local reference repository after sync.
+    pub fn after_hex(&self) -> String {
+        hex_oid(self.after)
+    }
+
     pub fn log(&self, cause: &'static str) {
         let before = self.before.map(hex_oid);
         let after = hex_oid(self.after);
@@ -2371,6 +2376,81 @@ mod tests {
         assert!(cache.get(&heads[1]).is_some());
         assert!(cache.get(&heads[2]).is_some());
         drop(cache);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn fetch_if_needed_locked_returns_fetched_head_when_remote_moves() {
+        let root = test_repository_root("sync-fetched-head");
+        let source = root.join("source");
+        let upstream_root = root.join("upstream-ref");
+        let local_root = root.join("gateway-ref");
+        std::fs::create_dir_all(&source).unwrap();
+        command(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        command(&source, &["config", "user.email", "test@example.invalid"]);
+        command(&source, &["config", "user.name", "test"]);
+        std::fs::write(source.join("file.txt"), "base\n").unwrap();
+        command(&source, &["add", "-A"]);
+        command(&source, &["commit", "-qm", "c0"]);
+        let c0 = command(&source, &["rev-parse", "HEAD"]);
+
+        std::fs::write(source.join("file.txt"), "checked-head\n").unwrap();
+        command(&source, &["commit", "-qam", "c1"]);
+        let c1 = command(&source, &["rev-parse", "HEAD"]);
+
+        command(&source, &["reset", "--hard", &c0]);
+        std::fs::write(source.join("file.txt"), "rewound-concurrent-head\n").unwrap();
+        command(&source, &["commit", "-qam", "c2"]);
+        let c2 = command(&source, &["rev-parse", "HEAD"]);
+        assert_ne!(c1, c2);
+
+        let upstream_repo = upstream_root.join("upstream/org/repo.git");
+        std::fs::create_dir_all(upstream_repo.parent().unwrap()).unwrap();
+        let output = std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                upstream_repo.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        let upstream = Arc::new(
+            ReferenceRepository::new(
+                upstream_root,
+                TenantContext {
+                    id: "upstream".into(),
+                    repo: "org/repo".into(),
+                    branch: "main".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let service = ReferenceGitService::bind(0).await.unwrap();
+        let auth = service.register(upstream);
+        let remote_url = format!("{}/org/repo.git", service.base_url());
+
+        let gateway = ReferenceRepository::new(
+            local_root,
+            TenantContext {
+                id: "gateway".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+        // Simulate `check_head` seeing `c1` before upstream moved non-fast-forward to `c2`.
+        let report = gateway
+            .fetch_if_needed_locked(&remote_url, Some(&auth), &c1, "action")
+            .await
+            .unwrap();
+        assert_eq!(report.after_hex(), c2);
+        assert_eq!(gateway.read_head().await.unwrap(), c2);
         let _ = std::fs::remove_dir_all(root);
     }
 }

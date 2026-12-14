@@ -202,15 +202,15 @@ impl JoshPolicy {
                 None => error,
             })?;
         let authorization = s.upstream.authorization.clone();
-        if cause == "start" {
+        let report = if cause == "start" {
             if locked {
                 reference
                     .fetch_if_needed_locked(&remote, authorization.as_deref(), &remote_head, cause)
-                    .await?;
+                    .await?
             } else {
                 reference
                     .fetch_if_needed(&remote, authorization.as_deref(), &remote_head, cause)
-                    .await?;
+                    .await?
             }
         } else if locked {
             tokio::time::timeout(
@@ -223,17 +223,17 @@ impl JoshPolicy {
                 ),
             )
             .await
-            .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??;
+            .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??
         } else {
             tokio::time::timeout(
                 reference.config().rules_fail,
                 reference.fetch_if_needed(&remote, authorization.as_deref(), &remote_head, cause),
             )
             .await
-            .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??;
-        }
+            .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??
+        };
         reference.schedule_maintenance();
-        Ok(Some(remote_head))
+        Ok(Some(report.after_hex()))
     }
 
     /// Local rules repo for the served repository. Both repo path (`RepoPath`) and workspace ID
