@@ -18,7 +18,7 @@ The SaaS gateway MUST itself launch one josh-proxy per active workspace, on the 
 - **THEN** each answer is 404, the control plane receives no call and no josh-proxy starts
 
 ### Requirement: Hardened launch
-Each josh-proxy MUST be launched with `<JOSH_PROXY_BIN> --local <folder> --remote <JOSH_REMOTE> --port <port> --gc --require-auth`, in its own process group, with an environment cleared then rebuilt: `PATH`, `HOME`, `RUST_LOG`, and the Git settings `uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant`, `uploadpack.allowTipSHA1InWant` set to `false`, `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`. No secret variable MUST NOT be passed to it. The hardening SHALL be checked by the gateway on the first use of each process.
+Each josh-proxy MUST be launched with `<JOSH_PROXY_BIN> --local <folder> --remote <JOSH_REMOTE> --port <port> --gc --require-auth`, in its own process group, with an environment cleared then rebuilt: `PATH`, `HOME`, `RUST_LOG`, and the Git settings `uploadpack.allowAnySHA1InWant`, `uploadpack.allowReachableSHA1InWant`, `uploadpack.allowTipSHA1InWant` set to `false`, `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`. Secret variables MUST NOT be passed to it. The hardening SHALL be checked by the gateway on the first use of each process.
 
 #### Scenario: environment of a josh-proxy
 - **GIVEN** the gateway has received `INTERNAL_API_SECRET` and OIDC variables
@@ -26,7 +26,7 @@ Each josh-proxy MUST be launched with `<JOSH_PROXY_BIN> --local <folder> --remot
 - **THEN** the process environment only contains `PATH`, `HOME`, `RUST_LOG` and the `GIT_CONFIG_*` settings, and no secret
 
 ### Requirement: Rotating ports
-Each launch MUST take the next free port of the range of 64 ports starting at `JOSH_POOL_BASE_PORT`, in rotation, and never the port of a josh-proxy known to the pool. A port is free if nobody listens on it and if listening without address reuse is possible there (the port of a stopped josh stays taken for about a minute). If no port of the range is free, the gateway MUST write an `ALERTE` and set the slot aside for 60 s.
+Each launch MUST take the next free port of the range of 64 ports starting at `JOSH_POOL_BASE_PORT`, in rotation, and never the port of a josh-proxy known to the pool. A port is free if nobody listens on it and if listening without address reuse is possible there (the port of a stopped josh stays taken for about a minute). If no port of the range is free, the gateway MUST write an `ALERT` and set the slot aside for 60 s.
 
 #### Scenario: immediate takeover of a slot
 - **GIVEN** `JOSH_POOL_MAX_WORKERS=1` and A's josh-proxy has just served a clone
@@ -50,12 +50,12 @@ A josh-proxy without a lease for `JOSH_POOL_IDLE_SECS` (default 600) MUST be sto
 - **THEN** no josh-proxy or zombie process remains after the wait, A's folder still exists and the second clone succeeds
 
 ### Requirement: Disk cleanup
-Every 60 s, the gateway MUST measure the usage of the volume that holds `JOSH_POOL_CACHE_DIR`. Above `JOSH_POOL_DISK_HIGH_PCT` (default 80), it SHALL delete workspace folders from the least recently used to the most recent (date of `.gitfacet-last-used`), skipping those that have a lease, until it goes back below `JOSH_POOL_DISK_LOW_PCT` (default 60). Each folder is first renamed to `.trash-<id>-<timestamp>` under exclusivity, then deleted in the background. Above `JOSH_POOL_DISK_CRITICAL_PCT` (default 95), any request for a workspace without a folder MUST receive 503 and an `ALERTE` SHALL be written. At startup, the `.trash-*` folders MUST be deleted.
+Every 60 s, the gateway MUST measure the usage of the volume that holds `JOSH_POOL_CACHE_DIR`. Above `JOSH_POOL_DISK_HIGH_PCT` (default 80), it SHALL delete workspace folders from the least recently used to the most recent (date of `.gitfacet-last-used`), skipping those that have a lease, until it goes back below `JOSH_POOL_DISK_LOW_PCT` (default 60). Each folder is first renamed to `.trash-<id>-<timestamp>` under exclusivity, then deleted in the background. Above `JOSH_POOL_DISK_CRITICAL_PCT` (default 95), any request for a workspace without a folder MUST receive 503 and an `ALERT` SHALL be written. At startup, the `.trash-*` folders MUST be deleted.
 
 #### Scenario: disk at the critical threshold
 - **GIVEN** the volume is 96% full and workspace C has no folder
 - **WHEN** a person from C clones
-- **THEN** the answer is 503, an `ALERTE` line is written, and the workspaces that already have a folder stay served
+- **THEN** the answer is 503, an `ALERT` line is written, and the workspaces that already have a folder stay served
 
 ### Requirement: Pack maintenance per workspace
 Each lease MUST go through `PackMaintenance` for its workspace: repacking one workspace SHALL neither block nor touch any other workspace.

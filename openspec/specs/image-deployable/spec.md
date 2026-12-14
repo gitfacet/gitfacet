@@ -23,7 +23,7 @@ The image SHALL contain the git-acl gateway, josh-proxy at version `r26.08.28` d
 ### Requirement: Unprivileged process
 All the processes of the OSS image MUST run under a non-administrator user, without any additional system capability, and the image MUST work with a read-only file system except for the temporary folder `/tmp`.
 
-The SaaS image starts as root just long enough to prepare its volume (Railway volumes are mounted as root): `entrypoint.sh` MUST only create `/cache/josh`, `/cache/reference`, and the state folder, give them to the `git` user (UID 2001) if they do not already belong to it, then drop its privileges before launching anything else. Once started, no process of the SaaS image MUST NOT run as root; it MUST work with `--cap-drop=ALL` plus only the `CHOWN`, `SETUID` and `SETGID` capabilities, and no binary of the image SHALL keep a setuid or setgid bit.
+The SaaS image starts as root just long enough to prepare its volume (Railway volumes are mounted as root): `entrypoint.sh` MUST only create `/cache/josh`, `/cache/reference`, and the state folder, give them to the `git` user (UID 2001) if they do not already belong to it, then drop its privileges before launching anything else. Once started, processes of the SaaS image MUST NOT run as root; it MUST work with `--cap-drop=ALL` plus only the `CHOWN`, `SETUID` and `SETGID` capabilities, and no binary of the image SHALL keep a setuid or setgid bit.
 
 #### Scenario: container user
 - **WHEN** the OSS image is run with `docker run --read-only --tmpfs /tmp …` (read-only file system, with an in-memory `/tmp` folder as the only writable location) then the processes are listed
@@ -121,7 +121,7 @@ of the discovery). With `dev`, any `OIDC_*` or `ORG_DOMAIN` variable MUST stop t
 - **THEN** the response contains `gitfacet_cli_client_id` equal to `gfct-cli` (`identite` capability)
 
 ### Requirement: Configuration error versus network outage
-A configuration error (missing or malformed variable, non-https address, advertised issuer different from the configured issuer) MUST stop the process with a non-zero code and a message `configuration invalide : …` ("invalid configuration: …") that lists all the errors, without any secret value. A network outage (identity provider or upstream repository unreachable) MUST NOT stop the process: `/ready` and the Git requests that depend on it answer HTTP 503, and the gateway retries.
+A configuration error (missing or malformed variable, non-https address, advertised issuer different from the configured issuer) MUST stop the process with a non-zero code and a message `invalid configuration: …` that lists all the errors, without any secret value. A network outage (identity provider or upstream repository unreachable) MUST NOT stop the process: `/ready` and the Git requests that depend on it answer HTTP 503, and the gateway retries.
 
 #### Scenario: non-https address
 - **GIVEN** the `oidc` provider is active and `OIDC_ISSUER=http://idp.acme.test`
@@ -283,7 +283,7 @@ After putting into service, a direct write on GitHub SHALL remain exceptional an
 - **THEN** the gateway serves the views again from the next operation
 
 ### Requirement: Minimal log
-The instance SHALL write one structured line per operation on the standard output: date, active identity provider (`oidc` or `dev`), identifier or `anonyme` (anonymous), operation (`lecture` (read), `push`, `contrôle` (check)), result, HTTP code, duration, and for a push the upstream heads before and after and the refusal codes. It MUST NOT write any token, file content, path or commit message in it.
+The instance SHALL write one structured line per operation on the standard output: date, active identity provider (`oidc` or `dev`), identifier or `anonymous`, operation (`read`, `push`, `check`), result, HTTP code, duration, and for a push the upstream heads before and after and the refusal codes. It MUST NOT write any token, file content, path or commit message in it.
 
 #### Scenario: refused push logged
 - **WHEN** bob pushes `rh/direction/notes.md` and receives an `unauthorized` refusal

@@ -514,7 +514,7 @@ A `POST git-receive-pack` SHALL go through the push rate limit, then take a push
 #### Scenario: push permit taken (D1)
 - **GIVEN** one push permit, held by a push whose upstream write takes 30 s and has moved the tip
 - **WHEN** 8 other identities push 3 times each
-- **THEN** each gets HTTP 503 with `Retry-After: 15` in less than 1 s, without any tip read, and the holding push succeeds
+- **THEN** each gets HTTP 503 with `Retry-After: 1` in less than 1 s, without any tip read, and the holding push succeeds
 
 ### Requirement: Directory check at admission
 When the rules at the tip last read are in memory, an identity absent from `.org/users.yaml` (or whose name belongs to another account) MUST receive the same HTTP 403 as for a read, before the rate limit and the permit. Admission MUST NOT load the rules: if they are not in memory, the directory check happens after the josh lease, as for any request.
@@ -533,12 +533,12 @@ Per workspace and identity (issuer and subject), at most `GITACL_PUSHES_PER_MINU
 - **THEN** bob gets HTTP 429 with a `Retry-After` between 1 and 60 without taking a permit, git shows him the `rate-limit` refusal line, and alice's push is processed
 
 ### Requirement: Push permit refusal
-Per repository, at most `GITACL_MAX_CONCURRENT_PUSHES` pushes (default 8, queued pushes included) SHALL be admitted at the same time. Beyond, the request MUST be refused before reading its body with HTTP 503 and `Retry-After: 15` in under 1 s. Git's pre-flight request (declared length 4) only checks access and MUST NOT take a permit; its body is capped at 4 bytes and MUST be exactly `0000`.
+Per repository, at most `GITACL_MAX_CONCURRENT_PUSHES` pushes (default 8, queued pushes included) SHALL be admitted at the same time. Beyond, the request MUST be refused before reading its body with HTTP 503 and `Retry-After: 1` in under 1 s. Git's pre-flight request (declared length 4) only checks access and MUST NOT take a permit; its body is capped at 4 bytes and MUST be exactly `0000`.
 
 #### Scenario: one permit
 - **GIVEN** `GITACL_MAX_CONCURRENT_PUSHES=1` and a push in progress
 - **WHEN** another identity pushes
-- **THEN** it gets HTTP 503 with `Retry-After: 15`, while a pre-flight request from the same identity is answered HTTP 200
+- **THEN** it gets HTTP 503 with `Retry-After: 1`, while a pre-flight request from the same identity is answered HTTP 200
 
 ### Requirement: View of the written commit does not decide the push
 Once the head of `main` contains the commit written by the gateway, the push SHALL succeed even if the person's view of that written commit is not the pushed commit; the gateway SHALL then log an alert and send a fixed warning line. No line sent for the push outcome MUST contain text received from josh-proxy or the upstream repository.
@@ -680,7 +680,7 @@ The gateway SHALL write directly to the upstream with X, the commit of the right
 
 ### Requirement: Pushes queued per repository
 The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served, in two distinct stages:
-1. **Pre-body admission (`GITACL_MAX_CONCURRENT_PUSHES`, default `8` per repository, counting both the push holding the write lock and admitted pushes waiting for it)**: using per-repository permits in `limits.rs` (so one workspace's push burst cannot exhaust another repository's permits, while instance-wide load shedding remains governed by `GITACL_MAX_CONNECTIONS`), any push beyond a repository's permits MUST be refused at admission before reading its body with HTTP `503` and `Retry-After: 15` in under `1 s` (per `"Push permit refusal"` and `load-robustness` `"Push saturation"`).
+1. **Pre-body admission (`GITACL_MAX_CONCURRENT_PUSHES`, default `8` per repository, counting both the push holding the write lock and admitted pushes waiting for it)**: using per-repository permits in `limits.rs` (so one workspace's push burst cannot exhaust another repository's permits, while instance-wide load shedding remains governed by `GITACL_MAX_CONNECTIONS`), any push beyond a repository's permits MUST be refused at admission before reading its body with HTTP `503` and `Retry-After: 1` in under `1 s` (per `"Push permit refusal"` and `load-robustness` `"Push saturation"`).
 2. **Post-body write-lock wait (`GITACL_PUSH_QUEUE_SECS`, default `60`)**: once admitted, the gateway reads and indexes the packfile into the isolated temporary repository, starts `#85` keepalive if `side-band` was negotiated and `GITACL_PUSH_KEEPALIVE_SECS > 0`, and waits FIFO on the per-repository write lock for at most `GITACL_PUSH_QUEUE_SECS`. A push's base X SHALL be the head checked upstream when it acquires the write lock, rather than refusing because another write moved `main` while queued. If waiting for the write lock exceeds `GITACL_PUSH_QUEUE_SECS`, the push SHALL abort before any upstream write with the fixed line `git-acl: too many pushes queued: retry in 30 s` (never with the code `upstream`):
    - when `#85` keepalive has already opened the HTTP `200` stream (default `GITACL_PUSH_KEEPALIVE_SECS=5 < GITACL_PUSH_QUEUE_SECS=60` with `side-band`), delivered as a failed side-band Git status (`ng refs/heads/main git-acl: too many pushes queued: retry in 30 s`), per `"HTTP code of an error decided after the push body"`;
    - when keepalive has not opened the HTTP response (client did not negotiate `side-band`, `GITACL_PUSH_KEEPALIVE_SECS=0`, or `GITACL_PUSH_QUEUE_SECS < GITACL_PUSH_KEEPALIVE_SECS`), delivered as HTTP `503` with `Retry-After: 30` and that fixed body.

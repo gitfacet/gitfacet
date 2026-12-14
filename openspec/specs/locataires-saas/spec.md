@@ -13,7 +13,7 @@ For each identified request, the SaaS gateway MUST normalize the repository (two
 | 200 (`workspace_id`, `repo` identical to the request, valid `branch`, `token`, `expires_at`) | repository served with this token |
 | 403 | unknown repository (404) and negative cache entry |
 | 400 | unknown repository (404) and `error` line in the log |
-| 401 | unavailable (503) and `ALERTE` (inconsistent shared secret) |
+| 401 | unavailable (503) and `ALERT` (inconsistent shared secret) |
 | 503, timeout exceeded, network error, unreadable answer | unavailable (503) |
 
 `GITFACET_CONTROL_URL` MUST be an https origin, except for a `.railway.internal` host, a local host or `GITFACET_CONTROL_ALLOW_HTTP=1`. `INTERNAL_API_SECRET` MUST be at least 32 characters long, otherwise the gateway refuses to start.
@@ -29,7 +29,7 @@ For each identified request, the SaaS gateway MUST normalize the repository (two
 - **THEN** `/ready` answers 503, and the request receives 503, neither 401 nor 404
 
 ### Requirement: In-memory caches
-The SaaS gateway MUST keep two caches in memory only: memberships, per `(subject, repository)`, 10,000 entries at most, for `GITFACET_MEMBERSHIP_TTL_SECS` (default 60, from 1 to 300) if positive and 10 s at most if negative; upstream tokens, per `(workspace, repository)`, 2,000 entries at most, for the shorter of `GITFACET_TOKEN_TTL_SECS` (default 2700, 45 min at most) and `expires_at` minus 5 min. The token cache MUST NOT be consulted without a fresh positive membership. Two simultaneous requests for the same key SHALL share a single network call. No token MUST NOT be written to disk or to the log, and the type that carries it has no textual representation.
+The SaaS gateway MUST keep two caches in memory only: memberships, per `(subject, repository)`, 10,000 entries at most, for `GITFACET_MEMBERSHIP_TTL_SECS` (default 60, from 1 to 300) if positive and 10 s at most if negative; upstream tokens, per `(workspace, repository)`, 2,000 entries at most, for the shorter of `GITFACET_TOKEN_TTL_SECS` (default 2700, 45 min at most) and `expires_at` minus 5 min. The token cache MUST NOT be consulted without a fresh positive membership. Two simultaneous requests for the same key SHALL share a single network call. Tokens MUST NOT be written to disk or to the log, and the type that carries it has no textual representation.
 
 #### Scenario: removal of a member (M10)
 - **GIVEN** `GITFACET_MEMBERSHIP_TTL_SECS=2` and alice reads repository A
@@ -49,7 +49,7 @@ When josh reports an upstream refusal (401 or 403), the gateway MUST answer 502 
 - **THEN** the first one receives 502, the control plane then receives a request with `"refresh": true`, and the second one succeeds
 
 ### Requirement: Isolation between organizations
-A repository that is unknown, belongs to another organization, is disabled or whose installation is suspended MUST receive 404 with the body `git-acl: dépôt introuvable ou accès refusé` ("repository not found or access denied"), with identical code, headers and body in all these cases. Without credentials, the answer MUST be 401, identical whatever the requested repository, and the control plane MUST NOT be called. Each upstream repository MUST only be read with the token of its own workspace, and no view SHALL serve an object of another repository.
+A repository that is unknown, belongs to another organization, is disabled or whose installation is suspended MUST receive 404 with the body `git-acl: repository not found or access denied`, with identical code, headers and body in all these cases. Without credentials, the answer MUST be 401, identical whatever the requested repository, and the control plane MUST NOT be called. Each upstream repository MUST only be read with the token of its own workspace, and no view SHALL serve an object of another repository.
 
 #### Scenario: repository of another organization (M02)
 - **WHEN** alice requests repository B, then a repository that does not exist
@@ -68,8 +68,8 @@ A repository that is unknown, belongs to another organization, is disabled or wh
 - **THEN** the upstream log shows that each repository was only read with its own credentials
 
 ### Requirement: Multi-organization configuration
-The `gitfacet-saas` binary MUST refuse to start if `OIDC_ORG_ID` has a value (membership is checked by the control plane, repository by repository), and if `IDENTITY_PROVIDER=dev` while the image was built without the `identity-dev` feature (message `module absent de cette image : identity-dev`). A missing mandatory variable MUST stop the startup with a message that names it, without displaying any secret.
+The `gitfacet-saas` binary MUST refuse to start if `OIDC_ORG_ID` has a value (membership is checked by the control plane, repository by repository), and if `IDENTITY_PROVIDER=dev` while the image was built without the `identity-dev` feature (message `module not included in this image: identity-dev`). A missing mandatory variable MUST stop the startup with a message that names it, without displaying any secret.
 
 #### Scenario: production image run in dev mode
 - **WHEN** `docker run --rm -e IDENTITY_PROVIDER=dev gitfacet-saas:test` is run
-- **THEN** the container stops with a non-zero code and the output contains `module absent de cette image : identity-dev`
+- **THEN** the container stops with a non-zero code and the output contains `module not included in this image: identity-dev`
