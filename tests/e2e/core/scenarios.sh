@@ -91,10 +91,10 @@ sc_L12() {
   for u in antoine bob; do
     g "$u" ls-remote "$URL"; expect_rc0 "ls-remote $u"
     lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
-    if [ "$lines" = "HEAD refs/heads/main " ]; then ok; else ko "$u: advertised refs" "$OUT"; fi
+    if [ "$lines" = "HEAD refs/heads/draft refs/heads/main " ]; then ok; else ko "$u: advertised refs" "$OUT"; fi
   done
   clone bob b
-  gi bob b fetch origin draft; expect_rcfail "fetch draft branch"
+  gi bob b fetch origin draft; expect_rc0 "fetch draft branch"
 }
 sc_L13() {
   local p code
@@ -366,6 +366,133 @@ sc_M14() {
 }
 
 # ---------------------------------------------------------------------------
+# Block M2 — Branch-local upload-pack behavior.
+# ---------------------------------------------------------------------------
+sc_M15() {
+  up_git branch zeta main; up_git branch alpha main
+  local lines
+  g bob ls-remote "$URL"; expect_rc0 "M15 bob advertisement"
+  lines="$(printf '%s\n' "$OUT" | awk '{print $2}' | sort | tr '\n' ' ')"
+  if [ "$lines" = "HEAD refs/heads/alpha refs/heads/main refs/heads/zeta " ]; then
+    ok
+  else
+    ko "M15 sorted visible branches" "$OUT"
+  fi
+  if printf '%s' "$OUT" | grep -q 'refs/tags'; then
+    ko "M15 no tags" "$OUT"
+  else
+    ok
+  fi
+}
+
+sc_M16() {
+  up_exec sh -c 'set -e; rm -rf /tmp/m2-secret; git clone -q /srv/private/depot.git /tmp/m2-secret; cd /tmp/m2-secret; git checkout -q -b secret; printf "version: 3\nidentities:\n  alice:\n    sub: user_alice\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    admin: true\n    sub: user_etienne\n  antoine:\n    admin: true\n    sub: user_antoine\n" > .org/identities.yaml; printf "version: 1\nmembers:\n  - alice\n" > .org/groups/dev.yaml; git add .org; git -c user.name=setup -c user.email=setup@example.test commit -q -m "m2 hidden branch"; git push -q origin HEAD:secret; rm -rf /tmp/m2-secret'
+  local hidden
+  hidden="$(up_git rev-parse secret | tr -d '\r')"
+  g bob ls-remote "$URL"; expect_rc0 "M16 bob advertisement"
+  if printf '%s' "$OUT" | grep -q 'refs/heads/secret'; then
+    ko "M16 hidden branch name absent" "$OUT"
+  else
+    ok
+  fi
+  if printf '%s' "$OUT" | grep -q "$hidden"; then
+    ko "M16 hidden branch oid absent" "$OUT"
+  else
+    ok
+  fi
+  clone bob b
+  gi bob b fetch origin "$hidden"; expect_rcfail "M16 hidden branch object refused"
+  check "M16 object refusal" out_has "unadvertised"
+}
+
+sc_M17() {
+  up_exec sh -c 'set -e
+    rm -rf /tmp/m2-branches
+    git clone -q /srv/private/depot.git /tmp/m2-branches
+    cd /tmp/m2-branches
+    git config user.name setup
+    git config user.email setup@example.test
+    git checkout -q -b feat/closed
+    mkdir -p branch-public branch-secret
+    printf "version: 2\\ninherit: false\\ngrants:\\n  bob: read\\n" > branch-public/.permissions
+    printf "branch public\\n" > branch-public/allowed.md
+    printf "version: 2\\ninherit: false\\ngrants:\\n  alice: read\\n" > branch-secret/.permissions
+    printf "branch secret\\n" > branch-secret/forbidden.md
+    git add -A
+    git commit -q -m "M17 filtered branch"
+    git push -q origin HEAD:feat/closed
+    git checkout -q main
+    git checkout -q -b feat/broken
+    printf "version: 2\\ngrants: [\\n  broken\\n" > rh/.permissions
+    git add rh/.permissions
+    git commit -q -m "M17 broken branch"
+    git push -q origin HEAD:feat/broken
+    rm -rf /tmp/m2-branches'
+  g bob ls-remote "$URL"; expect_rc0 "M17 bob advertisement"
+  if printf '%s' "$OUT" | grep -q 'refs/heads/feat/closed'; then
+    ok
+  else
+    ko "M17 independent-view branch visible" "$OUT"
+  fi
+  if printf '%s' "$OUT" | grep -q 'refs/heads/feat/broken'; then
+    ko "M17 broken branch omitted" "$OUT"
+  else
+    ok
+  fi
+  clone bob b
+  gi bob b fetch origin feat/closed; expect_rc0 "M17 independent branch fetch"
+  local branch_files
+  branch_files="$(git -C "$(D b)" ls-tree -r --name-only FETCH_HEAD)"
+  if printf '%s' "$branch_files" | grep -q '^branch-public/allowed.md$'; then
+    ok
+  else
+    ko "M17 allowed branch file visible" "$branch_files"
+  fi
+  if printf '%s' "$branch_files" | grep -q '^branch-secret/forbidden.md$'; then
+    ko "M17 forbidden branch file leaked" "$branch_files"
+  else
+    ok
+  fi
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' "$GW/ready")"
+  if [ "$code" = 200 ]; then ok; else ko "M17 /ready: expected 200, got $code"; fi
+  up_git update-ref -d refs/heads/feat/closed
+  up_git update-ref -d refs/heads/feat/broken
+  only_main
+}
+
+sc_M18() {
+  local parent
+  parent="$BASE"
+  clone bob b
+  gi bob b fetch origin "$parent"; expect_rcfail "M18 ancestor refused"
+  check "M18 ancestor refusal" out_has "unadvertised"
+}
+
+sc_M19() {
+  clone bob b
+  up_change "M19 main commit" "printf 'main M19\\n' > m19-main.md"
+  up_exec sh -c 'set -e
+    rm -rf /tmp/m2-multi
+    git clone -q /srv/private/depot.git /tmp/m2-multi
+    cd /tmp/m2-multi
+    git config user.name setup
+    git config user.email setup@example.test
+    git checkout -q -b feat/multi
+    printf "feature M19\\n" > m19-feature.md
+    git add m19-feature.md
+    git commit -q -m "M19 feature commit"
+    git push -q origin HEAD:feat/multi
+    rm -rf /tmp/m2-multi'
+  gi bob b fetch origin main feat/multi; expect_rc0 "M19 multi-branch fetch"
+  check "M19 main commit present" git -C "$(D b)" cat-file -e refs/remotes/origin/main:m19-main.md
+  check "M19 feature commit present" git -C "$(D b)" cat-file -e refs/remotes/origin/feat/multi:m19-feature.md
+  check "M19 upload staging cleaned" test -z "$(find "$WORK/state-main/uploads" -mindepth 1 -maxdepth 1 -type d -print)"
+  up_git update-ref -d refs/heads/feat/multi
+  only_main
+}
+
+# ---------------------------------------------------------------------------
 # Block 4 — Collisions.
 # ---------------------------------------------------------------------------
 sc_C01() {
@@ -619,18 +746,31 @@ HOOK
   expect_rcfail X16
   expect_out X16 "remote: git-acl: denied: refs/heads/main: fast-forward"
   expect_out X16 "fetch first"
-  check "X16: not push outcome unknown" bash -c '! printf "%s" "$1" | grep -qi "outcome unknown"' _ "$OUT"
+  if printf '%s' "$OUT" | grep -qi 'outcome unknown'; then
+    ko "X16: not push outcome unknown" "$OUT"
+  else
+    ok
+  fi
   check "X16: hook ran" test -f "$WORK/x16-ran"
-  check "X16: relay logged hook" bash -c 'tail -n +"$1" "$2" | grep -q "HOOK rc=0"' _ "$((log_start + 1))" "$WORK/pause.log"
-  check "X16: lease aborted before POST" bash -c '! tail -n +"$1" "$2" | grep -q "POST .*/git-receive-pack"' _ "$((log_start + 1))" "$WORK/pause.log"
+  if tail -n +"$((log_start + 1))" "$WORK/pause.log" | grep -q 'HOOK rc=0'; then
+    ok
+  else
+    ko "X16: relay logged hook" "$OUT"
+  fi
+  if tail -n +"$((log_start + 1))" "$WORK/pause.log" | grep -q 'POST .*/git-receive-pack'; then
+    ko "X16: lease aborted before POST" "$OUT"
+  else
+    ok
+  fi
   check "X16: HEAD == H0 (rolled back)" test "$(up_head)" = "$h0"
   check "X16: nothing from claire written" absent dev/x16.md
   only_main; linear
 }
 
+# shellcheck disable=SC2034
 SCENARIOS="L01 L02 L03 L04 L05 L06 L07 L08 L09 L10 L11 L12 L13 L14
 A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 A11 A12 A13 A14 A15 A16
 S01 S02 S03 S04 S05 S06 S07 S08 S09 S10 S11
-M01 M02 M03 M04 M05 M06 M07 M08 M09 M10 M11 M12 M13 M14
+M01 M02 M03 M04 M05 M06 M07 M08 M09 M10 M11 M12 M13 M14 M15 M16 M17 M18 M19
 C01 C02 C03 C04 C05 C06 C07 C08 C09 C10 C11 C12
 X01 X02 X03 X04 X05 X06 X07 X08 X09 X10 X11 X12 X13 X14 X15 X16"
