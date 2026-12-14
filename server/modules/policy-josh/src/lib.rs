@@ -145,6 +145,15 @@ impl JoshPolicy {
     }
 
     async fn sync_reference(&self, s: &RepoSession, cause: &'static str) -> Result<Option<String>> {
+        self.sync_reference_inner(s, cause, false).await
+    }
+
+    async fn sync_reference_inner(
+        &self,
+        s: &RepoSession,
+        cause: &'static str,
+        locked: bool,
+    ) -> Result<Option<String>> {
         let Some(reference) = self.reference_for(s)? else {
             return Ok(None);
         };
@@ -193,14 +202,35 @@ impl JoshPolicy {
                 None => error,
             })?;
         let authorization = s.upstream.authorization.clone();
-        let fetch =
-            reference.fetch_if_needed(&remote, authorization.as_deref(), &remote_head, cause);
         if cause == "start" {
-            fetch.await?;
+            if locked {
+                reference
+                    .fetch_if_needed_locked(&remote, authorization.as_deref(), &remote_head, cause)
+                    .await?;
+            } else {
+                reference
+                    .fetch_if_needed(&remote, authorization.as_deref(), &remote_head, cause)
+                    .await?;
+            }
+        } else if locked {
+            tokio::time::timeout(
+                reference.config().rules_fail,
+                reference.fetch_if_needed_locked(
+                    &remote,
+                    authorization.as_deref(),
+                    &remote_head,
+                    cause,
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??;
         } else {
-            tokio::time::timeout(reference.config().rules_fail, fetch)
-                .await
-                .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??;
+            tokio::time::timeout(
+                reference.config().rules_fail,
+                reference.fetch_if_needed(&remote, authorization.as_deref(), &remote_head, cause),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??;
         }
         reference.schedule_maintenance();
         Ok(Some(remote_head))
@@ -392,6 +422,33 @@ pub fn parse_head_response(body: &[u8]) -> Result<String> {
 }
 
 impl PolicyStore for JoshPolicy {
+    async fn head_locked(&self, s: &RepoSession) -> Result<String> {
+        if let Some(head) = self.sync_reference_inner(s, "action", true).await? {
+            return Ok(head);
+        }
+        self.head(s).await
+    }
+    fn push_lock(&self, s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
+        self.reference_for(s)
+            .ok()
+            .flatten()
+            .map(|reference| reference.write_lock())
+            .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())))
+    }
+
+    fn reference_path(&self, s: &RepoSession) -> Option<PathBuf> {
+        self.reference_for(s)
+            .ok()
+            .flatten()
+            .map(|r| r.path().to_path_buf())
+    }
+
+    fn upstream_url(&self, s: &RepoSession) -> Option<String> {
+        self.reference_remote
+            .clone()
+            .or_else(|| upstream_repo_url(|name| std::env::var(name).ok(), &s.tenant).ok())
+    }
+
     async fn head(&self, s: &RepoSession) -> Result<String> {
         if let Some(head) = self.sync_reference(s, "action").await? {
             return Ok(head);

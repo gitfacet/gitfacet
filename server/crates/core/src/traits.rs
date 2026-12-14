@@ -2,6 +2,8 @@
 //! wiring is done via generics.
 
 use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
@@ -63,6 +65,29 @@ pub trait JoshRuntime: Send + Sync {
 /// Rules source (formerly `RulesSource`), taking the repository session as its first parameter.
 /// The last five methods have default implementations (for mock test sources).
 pub trait PolicyStore: Send + Sync {
+    /// Head check for a caller that already owns the repository write lock. Reference-backed
+    /// sources avoid taking that same lock again while fetching the checked delta.
+    fn head_locked(&self, s: &RepoSession) -> impl Future<Output = Result<String>> + Send {
+        self.head(s)
+    }
+
+    /// Shared per-repository write lock. Reference-backed sources return the same lock used by
+    /// synchronization and maintenance. Sources without a local repository get a private lock.
+    fn push_lock(&self, _s: &RepoSession) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::new(tokio::sync::Mutex::new(()))
+    }
+
+    /// Local reference repository path, when this source has one. Push replay uses it only as an
+    /// object alternate and never exposes the path to clients.
+    fn reference_path(&self, _s: &RepoSession) -> Option<PathBuf> {
+        None
+    }
+
+    /// Direct upstream URL used for the one conditional write and read-back checks.
+    fn upstream_url(&self, _s: &RepoSession) -> Option<String> {
+        None
+    }
+
     /// Original commit SHA (40 hex chars) at the tip of the served branch.
     fn head(&self, s: &RepoSession) -> impl Future<Output = Result<String>> + Send;
 

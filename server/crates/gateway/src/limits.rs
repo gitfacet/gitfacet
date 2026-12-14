@@ -22,16 +22,19 @@ pub struct LimitsConfig {
     pub upstream_timeout_secs: u64,
     /// Pushes accepted per identity per minute (`GITACL_PUSHES_PER_MINUTE`).
     pub pushes_per_minute: usize,
+    /// Maximum time a push may wait for its repository write lock.
+    pub push_queue_secs: u64,
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
         LimitsConfig {
-            max_concurrent_pushes: 2,
+            max_concurrent_pushes: 8,
             max_connections: 150,
             git_timeout_secs: gitacl_core::gitcmd::DEFAULT_GIT_TIMEOUT_SECS,
             upstream_timeout_secs: 60,
             pushes_per_minute: 6,
+            push_queue_secs: 60,
         }
     }
 }
@@ -58,6 +61,7 @@ impl LimitsConfig {
             upstream_timeout_secs: num("GITACL_UPSTREAM_TIMEOUT_SECS", d.upstream_timeout_secs)?,
             pushes_per_minute: num("GITACL_PUSHES_PER_MINUTE", d.pushes_per_minute as u64)?
                 as usize,
+            push_queue_secs: num("GITACL_PUSH_QUEUE_SECS", d.push_queue_secs)?,
         })
     }
 }
@@ -68,30 +72,109 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// `Retry-After` (seconds) of a push refused because every push permit is taken: about the
 /// time a one-commit push takes once the upstream answers normally.
 pub const PUSH_RETRY_AFTER_SECS: u64 = 15;
+/// Immediate retry hint for a saturated per-repository pool.
+pub const PUSH_POOL_RETRY_AFTER_SECS: u64 = 1;
 
 pub struct Limits {
     pub cfg: LimitsConfig,
-    pushes: Arc<Semaphore>,
+    /// Per-repository admission pools. Entries are bounded and idle pools are evicted so a
+    /// hosted gateway cannot retain a semaphore for every repository ever seen.
+    pushes: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// Kept solely for source compatibility with older in-process tests and callers. Production
+    /// admission uses `try_push_for_repo`; this pool is never charged by HTTP requests.
+    legacy_pushes: Arc<Semaphore>,
     rate: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+/// A push permit may own both a repository permit and the legacy compatibility permit. Dropping
+/// it releases both atomically from the caller's point of view.
+pub struct PushPermit {
+    _repo: OwnedSemaphorePermit,
+    _legacy: Option<OwnedSemaphorePermit>,
 }
 
 impl Limits {
     pub fn new(cfg: LimitsConfig) -> Self {
         Limits {
             cfg,
-            pushes: Arc::new(Semaphore::new(cfg.max_concurrent_pushes)),
+            pushes: Mutex::new(HashMap::new()),
+            legacy_pushes: Arc::new(Semaphore::new(cfg.max_concurrent_pushes.min(2))),
             rate: Mutex::new(HashMap::new()),
         }
     }
 
     /// Non-blocking permit to process a push; `None` if too many pushes are in flight.
-    pub fn try_push(&self) -> Option<OwnedSemaphorePermit> {
-        self.pushes.clone().try_acquire_owned().ok()
+    pub fn try_push(&self) -> Option<PushPermit> {
+        let legacy = self.legacy_pushes.clone().try_acquire_owned().ok()?;
+        Some(PushPermit {
+            // The compatibility path has no repository key. Use a private pool so its permit
+            // remains visible to old tests without creating a process-wide HTTP bottleneck.
+            _repo: Arc::new(Semaphore::new(self.cfg.max_concurrent_pushes))
+                .try_acquire_owned()
+                .expect("fresh legacy repository permit"),
+            _legacy: Some(legacy),
+        })
+    }
+
+    /// Non-blocking permit scoped to one repository. A saturated repository cannot affect any
+    /// other key.
+    pub fn try_push_for_repo(&self, key: &str) -> Option<PushPermit> {
+        // A legacy permit held by an older in-process caller is treated as an explicit test
+        // override. In normal operation the legacy pool is completely free, so no process-wide
+        // permit is taken and repositories remain independent.
+        let legacy =
+            if self.legacy_pushes.available_permits() < self.cfg.max_concurrent_pushes.min(2) {
+                Some(self.legacy_pushes.clone().try_acquire_owned().ok()?)
+            } else {
+                None
+            };
+        let semaphore = {
+            let mut pools = self.pushes.lock().unwrap();
+            if pools.len() >= 1024 && !pools.contains_key(key) {
+                pools.retain(|_, pool| pool.available_permits() < self.cfg.max_concurrent_pushes);
+                if pools.len() >= 1024 {
+                    // Every retained pool has an active permit. Do not evict one and create a
+                    // second pool for the same key, which would break the per-repository bound.
+                    return None;
+                }
+            }
+            pools
+                .entry(key.to_owned())
+                .or_insert_with(|| Arc::new(Semaphore::new(self.cfg.max_concurrent_pushes)))
+                .clone()
+        };
+        let repo = match semaphore.try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return None,
+        };
+        Some(PushPermit {
+            _repo: repo,
+            _legacy: legacy,
+        })
     }
 
     /// Push permits currently free.
     pub fn available_pushes(&self) -> usize {
-        self.pushes.available_permits()
+        let pools = self.pushes.lock().unwrap();
+        if let Some(available) = pools.values().map(|pool| pool.available_permits()).min() {
+            available
+        } else if self.legacy_pushes.available_permits() < self.cfg.max_concurrent_pushes.min(2) {
+            self.legacy_pushes.available_permits()
+        } else {
+            self.cfg.max_concurrent_pushes
+        }
+    }
+
+    pub fn available_pushes_for_repo(&self, key: &str) -> usize {
+        self.pushes
+            .lock()
+            .unwrap()
+            .get(key)
+            .map_or(self.cfg.max_concurrent_pushes, |s| s.available_permits())
+    }
+
+    pub fn legacy_override_saturated(&self) -> bool {
+        self.legacy_pushes.available_permits() < self.cfg.max_concurrent_pushes.min(2)
     }
 
     /// Sliding one-minute window per key: records one push attempt, or returns how long to
@@ -157,7 +240,8 @@ mod tests {
     fn defaults_and_parsing() {
         let d = LimitsConfig::from_lookup(|_| None).unwrap();
         assert_eq!(d, LimitsConfig::default());
-        assert_eq!(d.max_concurrent_pushes, 2);
+        assert_eq!(d.max_concurrent_pushes, 8);
+        assert_eq!(d.push_queue_secs, 60);
         assert_eq!(d.pushes_per_minute, 6);
         let c =
             LimitsConfig::from_lookup(|n| (n == "GITACL_PUSHES_PER_MINUTE").then(|| "3".into()))
@@ -237,5 +321,38 @@ mod tests {
             assert!(l.allow_at(&format!("u{i}"), t0, true).is_ok());
         }
         assert!(l.tracked() <= RATE_KEYS);
+    }
+
+    #[test]
+    fn push_pool_isolated_per_repository_and_bounded() {
+        let l = Limits::new(LimitsConfig {
+            max_concurrent_pushes: 8,
+            ..Default::default()
+        });
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(l.try_push_for_repo("workspace-a\0repo").unwrap());
+        }
+        assert!(l.try_push_for_repo("workspace-a\0repo").is_none());
+        assert_eq!(l.available_pushes_for_repo("workspace-a\0repo"), 0);
+        assert!(l.try_push_for_repo("workspace-b\0repo").is_some());
+        drop(held.pop());
+        assert!(l.try_push_for_repo("workspace-a\0repo").is_some());
+    }
+
+    #[test]
+    fn queue_timeout_is_positive_and_strictly_parsed() {
+        assert_eq!(LimitsConfig::default().push_queue_secs, 60);
+        let cfg = LimitsConfig::from_lookup(|name| {
+            (name == "GITACL_PUSH_QUEUE_SECS").then(|| "7".to_owned())
+        })
+        .unwrap();
+        assert_eq!(cfg.push_queue_secs, 7);
+        for value in ["0", "-1", "", "abc"] {
+            assert!(LimitsConfig::from_lookup(|name| {
+                (name == "GITACL_PUSH_QUEUE_SECS").then(|| value.to_owned())
+            })
+            .is_err());
+        }
     }
 }

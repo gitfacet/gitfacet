@@ -302,6 +302,19 @@ impl<P: PolicyStore> AclStore<P> {
         &self.source
     }
 
+    /// Shared write lock supplied by the policy source.
+    pub fn push_lock(&self, s: &RepoSession) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        self.source.push_lock(s)
+    }
+
+    pub fn reference_path(&self, s: &RepoSession) -> Option<std::path::PathBuf> {
+        self.source.reference_path(s)
+    }
+
+    pub fn upstream_url(&self, s: &RepoSession) -> Option<String> {
+        self.source.upstream_url(s)
+    }
+
     /// Repository loading lock, waited for at most `loading_wait` (never unbounded).
     async fn lock_loading(
         &self,
@@ -326,6 +339,10 @@ impl<P: PolicyStore> AclStore<P> {
     /// Current branch tip, read through josh on every call.
     pub async fn head(&self, s: &RepoSession) -> Result<String, RulesError> {
         self.source.head(s).await.map_err(source_error)
+    }
+
+    pub async fn head_locked(&self, s: &RepoSession) -> Result<String, RulesError> {
+        self.source.head_locked(s).await.map_err(source_error)
     }
 
     /// Rules at commit `head` if already loaded (valid or invalid), without any read:

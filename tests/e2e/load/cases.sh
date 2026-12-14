@@ -221,7 +221,9 @@ ld_D1() {
 # different identities on folders that do not overlap are both accepted.
 ld_E1() {
   setup_test aio || return
-  local a=u01 b=u02 fa fb ra rb
+  # u01 and u03 own mutually invisible folders. Their independent writes must both be
+  # accepted after the gateway replays each commit onto the checked upstream head.
+  local a=u01 b=u03 fa fb ra rb
   fa="$(first_owned "$a")"; fb="$(first_owned "$b")"
   work_clone "$a" e1a && work_clone "$b" e1b || { fail_reason setup "clone failed"; return; }
   small_commit e1a "$fa" "e1-a-$$" 1024

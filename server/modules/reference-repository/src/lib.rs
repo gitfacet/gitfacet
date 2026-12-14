@@ -699,6 +699,12 @@ impl ReferenceRepository {
         self.config
     }
 
+    /// Handle for the repository-wide FIFO write lock. Pushes and maintenance must share this
+    /// lock so a maintenance repack can never overlap a replay or ref update.
+    pub fn write_lock(&self) -> Arc<Mutex<()>> {
+        self.write_lock.clone()
+    }
+
     pub fn head_check_timeout(&self) -> Duration {
         self.config.head_check
     }
@@ -751,6 +757,21 @@ impl ReferenceRepository {
             return Ok(report);
         }
         let _guard = self.write_lock.lock().await;
+        self.fetch_if_needed_locked(remote_url, authorization, remote_head, cause)
+            .await
+    }
+
+    /// Synchronize after the caller has acquired [`Self::write_lock`].
+    pub async fn fetch_if_needed_locked(
+        &self,
+        remote_url: &str,
+        authorization: Option<&str>,
+        remote_head: &str,
+        cause: &'static str,
+    ) -> Result<SyncReport> {
+        validate_oid(remote_head)?;
+        let start = Instant::now();
+        let remote_oid = parse_oid(remote_head).context("invalid upstream head")?;
         self.prepare_repository().await?;
         let before = self.read_head().await.ok().and_then(|s| parse_oid(&s));
         if before == Some(remote_oid) {

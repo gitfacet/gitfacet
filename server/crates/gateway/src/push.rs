@@ -1,4 +1,5 @@
-//! Push handling: full validation by the gateway, then upstream write through josh.
+//! Push handling: full validation by the gateway, local replay, then one conditional upstream
+//! write.
 //!
 //! `GET info/refs?service=git-receive-pack` advertises only the served branch at the
 //! identity's view commit SHA for commit H (without push options). `POST git-receive-pack`:
@@ -15,25 +16,16 @@
 //! 8. per-commit changes, oldest to newest, checked by `acl::push_policy::check_push`
 //!    (all-or-nothing);
 //! 9. write: each commit is replayed onto H's full tree (same author, dates, and message;
-//!    first parent H), then pushed via josh's unfiltered repository URL with
-//!    `--force-with-lease=refs/heads/<branch>:<head>`. Client reads, views, and the H fetch remain
-//!    pinned on `@<H>`; writing uses the unpinned repository URL because `@<H>` advertises only
-//!    a synthetic ref (`refs/heads/_<H>`) and cannot satisfy a lease on `refs/heads/<branch>`.
-//!    Git checks the refreshed `refs/heads/<branch>` advertisement against H before sending a
-//!    packfile, rejecting prior rollbacks and forward moves with `(stale info)`; concurrent
-//!    forward moves during that single round-trip are rejected by upstream's non-fast-forward
-//!    check (`--force` is never passed). Known boundary while writing through josh-proxy r26.08.28:
-//!    josh runs plain `git push` upstream without `--force-with-lease`, so closing a rollback window
-//!    within that round-trip requires direct upstream push (`#90`). (Pushing into the filtered view
-//!    would cause josh to attach the commit to the oldest upstream commit with the same view,
-//!    breaking every push after a commit invisible to the identity.)
+//!    first parent H) in a repository borrowing only the temporary push objects and the local
+//!    reference objects. The replay repository pushes once, directly to the upstream URL, with
+//!    `--force-with-lease=refs/heads/<branch>:<H>` and no retry or force override.
 //! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip G
 //!     back, uncached, with retries, 10 s in all (#83). G is the written commit C or descends
 //!     from it (bounded ancestry check in the replay repo) → accepted; a view of C that differs
 //!     from the client's commit only adds a warning. The write failed and G is past H without
 //!     C, or G is H (read twice) with an explicit upstream answer — the upstream's own status
-//!     line for the branch, relayed by josh ([`upstream_refusal`]) → `upstream` (never josh's
-//!     or upstream's raw message), with an explanation chosen by
+//!     line for the branch ([`upstream_refusal`]) → `upstream` (never upstream's raw message),
+//!     with an explanation chosen by
 //!     `acl::push_policy::classify_upstream_failure` (#23) from that status line only:
 //!     conflict, service-token permissions, upstream rule, or unknown cause. Anything
 //!     else (G unreadable or not related within the bounds, a failed write without answer, C
@@ -72,15 +64,12 @@ use gitacl_core::{
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::OwnedSemaphorePermit;
 
-use crate::limits::PUSH_RETRY_AFTER_SECS;
+use crate::limits::{PushPermit, PUSH_POOL_RETRY_AFTER_SECS, PUSH_RETRY_AFTER_SECS};
 use crate::pktline;
 use crate::proxy::{bad_gateway, no_store, text, App};
 use crate::telemetry::{self, Phase, PhaseOutcome};
 
-/// Identity josh filter: the upstream repository as-is.
-const UNFILTERED: &str = ":/";
 /// Declared length of Git's pre-flight request (body `0000`).
 const PREFLIGHT_LEN: u64 = 4;
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
@@ -172,7 +161,7 @@ where
         identity: &AuthenticatedIdentity,
         headers: &HeaderMap,
         post: bool,
-    ) -> Result<Option<(OwnedSemaphorePermit, String)>, Response<Body>> {
+    ) -> Result<Option<(PushPermit, String)>, Response<Body>> {
         let repo = tenant.cache_key();
         let known = self.last_head.lock().unwrap().get(&repo);
         if let Some((head, _)) = known {
@@ -203,14 +192,22 @@ where
         if !post || preflight {
             return Ok(None);
         }
-        let permit = self.limits.try_push().ok_or_else(|| {
-            tracing::info!(user = %identity.person, "push refused: too many concurrent pushes");
-            retry_later(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "git-acl: too many pushes in progress, try again",
-                PUSH_RETRY_AFTER_SECS,
-            )
-        })?;
+        let permit = self
+            .limits
+            .try_push_for_repo(tenant.cache_key().as_str())
+            .ok_or_else(|| {
+                tracing::info!(user = %identity.person, "push refused: too many concurrent pushes");
+                let retry_after = if self.limits.legacy_override_saturated() {
+                    PUSH_RETRY_AFTER_SECS
+                } else {
+                    PUSH_POOL_RETRY_AFTER_SECS
+                };
+                retry_later(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "git-acl: too many pushes in progress, try again",
+                    retry_after,
+                )
+            })?;
         Ok(Some((permit, key)))
     }
 
@@ -226,7 +223,7 @@ where
         session: RepoSession,
         user: &str,
         req: Request<Body>,
-        admission: Option<(OwnedSemaphorePermit, String)>,
+        admission: Option<(PushPermit, String)>,
     ) -> Response<Body> {
         let (permit, rate_key) = admission
             .map(|(permit, key)| (Some(permit), Some(key)))
@@ -548,6 +545,35 @@ where
     ) -> Result<Verdict> {
         let app = self;
         let branch_ref = cmd.name.clone();
+        // The body and pack have already been read at this point. Queue only the expensive
+        // repository-critical section and share this lock with reference maintenance.
+        let queue_started = Instant::now();
+        let write_lock = app.gw.policy.push_lock(s);
+        let _write_guard = match tokio::time::timeout(
+            Duration::from_secs(app.gw.cfg.limits.push_queue_secs),
+            write_lock.lock_owned(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::info!(
+                    tenant = %s.tenant.id,
+                    queue_wait_ms = queue_started.elapsed().as_millis() as u64,
+                    "push refused: repository write queue timeout"
+                );
+                return Ok(Verdict::Http(retry_later(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    TOO_MANY_QUEUED,
+                    30,
+                )));
+            }
+        };
+        tracing::debug!(
+            tenant = %s.tenant.id,
+            queue_wait_ms = queue_started.elapsed().as_millis() as u64,
+            "push acquired repository write lock"
+        );
         let refuse = |code: Code| {
             Ok(Verdict::Refused(vec![Refusal::new(
                 branch_ref.clone(),
@@ -556,7 +582,7 @@ where
         };
 
         // 2. Base commit H, rules, view, upstream paths, permission files.
-        let head = match app.current_head(s).await {
+        let head = match app.current_head_locked(s).await {
             Ok(h) => h,
             Err(r) => return Ok(Verdict::Http(r)),
         };
@@ -702,20 +728,19 @@ where
         if !work.all_present(&replayed).await? {
             bail!("replayed object missing from push repo: nothing written");
         }
-        let replay = Work::new(&app.gw.cfg.state_dir, josh_secret(app, s)).await?;
+        let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
         replay.borrow_objects_of(&work)?;
+        let reference_path = app
+            .gw
+            .policy
+            .reference_path(s)
+            .context("reference repository unavailable for replay")?;
+        replay.borrow_objects_from_path(&reference_path.join("objects"))?;
         // Keep the first repo alive: the second borrows its objects.
         let _first = work;
         let work = replay;
-        // Read H through its pinned, unfiltered view. The write uses josh's unpinned repository
-        // URL because a pinned URL advertises only the synthetic `refs/heads/_<H>` ref and
-        // therefore makes Git's exact `refs/heads/<branch>:<head>` lease fail even when upstream
-        // is still at H. Git checks `refs/heads/<branch> == H` against josh's refreshed
-        // advertisement before uploading a packfile, and omits `--force` so concurrent forward
-        // moves stay protected by upstream's non-fast-forward check. (josh-proxy r26.08.28 sends
-        // plain `git push` upstream without `--force-with-lease`, leaving only the single
-        // round-trip rollback window closed by direct upstream push in #90.)
-        let read_upstream = git_url(&s.pinned_url(&head, UNFILTERED));
+        // The replay repository borrows the checked base from the local reference repository.
+        // It never contacts josh. The write URL is selected by the R2 managed-reference mode.
         let write_upstream = if app.managed_reference() {
             let service = app
                 .gw
@@ -730,18 +755,9 @@ where
         } else {
             git_url(&s.repo_url())
         };
-        let refspec = format!("+refs/heads/_{head}:refs/heads/upstream");
-        work.run(&[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--depth=1",
-            &read_upstream,
-            &refspec,
-        ])
-        .await
-        .context("fetching H")?;
+        work.run(&["update-ref", "refs/heads/upstream", &head])
+            .await
+            .context("installing checked base")?;
         let tip = telemetry::timed(Phase::PushReplay, work.replay_on(&head, &pushed), |r| {
             if r.is_ok() {
                 PhaseOutcome::Ok
@@ -787,7 +803,7 @@ where
                 &s.tenant.branch,
             ),
             Err(e) => {
-                tracing::warn!(%user, tenant = %s.tenant.id, %head, "write call to josh failed");
+                tracing::warn!(%user, tenant = %s.tenant.id, %head, "write call to upstream failed");
                 tracing::debug!(
                     tenant = %s.tenant.id,
                     "write call: {}",
@@ -804,16 +820,28 @@ where
 
         // 10. The upstream decides (#83): read its tip back, whatever the write call returned.
         let read = || async {
-            app.gw
+            let head = app
+                .gw
                 .policy
-                .head(s)
+                .head_locked(s)
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}"))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            app.last_head
+                .lock()
+                .unwrap()
+                .insert(s.cache_key(), (head.clone(), Instant::now()));
+            Ok(head)
         };
         let relate = |g: String| {
-            let url = git_url(&s.pinned_url(&g, UNFILTERED));
-            let (work, head, tip) = (&work, head.as_str(), tip.as_str());
-            async move { work.relate(&url, &g, head, tip).await }
+            let url = git_url(
+                &app.gw
+                    .policy
+                    .upstream_url(s)
+                    .unwrap_or_else(|| s.repo_url()),
+            );
+            let (work, head, tip, branch) =
+                (&work, head.as_str(), tip.as_str(), s.tenant.branch.as_str());
+            async move { work.relate_direct(&url, branch, &g, head, tip).await }
         };
         let done = conclude(
             &write,
@@ -825,6 +853,15 @@ where
             READ_BACK_BUDGET,
         )
         .await;
+        tracing::info!(
+            tenant = %s.tenant.id,
+            base = %head,
+            replayed = %tip,
+            outcome = ?done.outcome,
+            queue_wait_ms = queue_started.elapsed().as_millis() as u64,
+            bytes_sent = pack.len,
+            "push outcome"
+        );
         let after = done.after.as_deref().unwrap_or("unreadable");
         evict_refused_token(&write, done.outcome, &s.tenant.id, &s.tenant.repo, || {
             app.gw.tenants.upstream_denied(&s.tenant)
@@ -850,6 +887,18 @@ where
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
+                // A refusal caused by a moved main must publish the fetched head and its rules
+                // before the client receives `fetch first`. Fail closed if parsing the new rules
+                // is unavailable, while retaining the truthful refusal outcome.
+                if let Some(after) = done.after.as_deref() {
+                    if after != head {
+                        let _ = tokio::time::timeout(
+                            app.gw.cfg.reference.rules_fail,
+                            app.gw.policy.rules_at(s, after),
+                        )
+                        .await;
+                    }
+                }
                 let cause = done.failure.cause();
                 tracing::warn!(
                     %user, tenant = %s.tenant.id, repo = %s.tenant.repo, cause,
@@ -1364,6 +1413,7 @@ const NO_WRITE_BODY_CAP: u64 = 4 << 20;
 /// of which object is missing, without any object ID.
 const BAD_PACK: &str = "incomplete pack or invalid Git object";
 const TOO_MANY: &str = "too many pushes, retry in one minute";
+const TOO_MANY_QUEUED: &str = "git-acl: too many pushes queued: retry in 30 s";
 
 /// Refusal to retry later: `status` with `Retry-After: <secs>`.
 fn retry_later(status: StatusCode, msg: &str, secs: u64) -> Response<Body> {
@@ -1699,7 +1749,15 @@ fn upstream_refusal(stdout: &str, stderr: &str, branch: &str) -> Option<String> 
         return None;
     }
     stderr.lines().find_map(|l| {
-        let rest = l.strip_prefix("remote:")?.trim();
+        // josh prefixes the upstream line once, while direct GitHub writes may return it
+        // without a prefix or with Git's usual repeated `remote:` prefixes.
+        let rest = l
+            .strip_prefix("remote:")
+            .map(str::trim)
+            .unwrap_or_else(|| l.trim());
+        if rest.starts_with("remote:") {
+            return None;
+        }
         let rest = rest
             .strip_prefix("! [rejected]")
             .or_else(|| rest.strip_prefix("! [remote rejected]"))?;
@@ -2065,7 +2123,12 @@ impl Work {
     /// The second repo reads the first repo's objects (`objects/info/alternates`), with no
     /// transfer and no `file` protocol (SEC-21).
     fn borrow_objects_of(&self, other: &Work) -> Result<()> {
-        let objects = other.dir.join("objects");
+        self.borrow_objects_from_path(&other.dir.join("objects"))
+    }
+
+    /// Borrow objects from the gateway's private reference repository. This is used only by the
+    /// replay repository, never by the client-facing push repository.
+    fn borrow_objects_from_path(&self, objects: &Path) -> Result<()> {
         let mut line = objects
             .to_str()
             .context("non-UTF-8 temporary repo path")?
@@ -2185,12 +2248,14 @@ impl Work {
     /// unrelated, a branch forked below H, or cut by a wrong or non-monotonic date) →
     /// `Unknown`. A cut only hides history, so a wrong date can only yield `Unknown`. The
     /// caller bounds the time.
+    #[cfg(test)]
     async fn relate(&self, url: &str, g: &str, base: &str, tip: &str) -> Result<Observed> {
         self.relate_within(url, g, base, tip, ANCESTRY_MAX_BYTES)
             .await
     }
 
     /// [`Self::relate`] with the size bound of the download as a parameter (tests).
+    #[cfg(test)]
     async fn relate_within(
         &self,
         url: &str,
@@ -2199,6 +2264,35 @@ impl Work {
         tip: &str,
         max_bytes: u64,
     ) -> Result<Observed> {
+        let refspec = format!("+refs/heads/_{g}:refs/heads/after");
+        self.relate_with_refspec(url, g, base, tip, max_bytes, &refspec)
+            .await
+    }
+
+    /// Read-back ancestry from the real upstream branch. Direct GitHub has no josh synthetic
+    /// `_<oid>` ref, so the branch ref is fetched explicitly.
+    async fn relate_direct(
+        &self,
+        url: &str,
+        branch: &str,
+        g: &str,
+        base: &str,
+        tip: &str,
+    ) -> Result<Observed> {
+        let refspec = format!("+refs/heads/{branch}:refs/heads/after");
+        self.relate_with_refspec(url, g, base, tip, ANCESTRY_MAX_BYTES, &refspec)
+            .await
+    }
+
+    async fn relate_with_refspec(
+        &self,
+        url: &str,
+        g: &str,
+        base: &str,
+        tip: &str,
+        max_bytes: u64,
+        refspec: &str,
+    ) -> Result<Observed> {
         self.run(&["update-ref", "refs/heads/replayed", tip])
             .await?;
         let since = self.run(&["log", "-1", "--format=%ct", base]).await?;
@@ -2206,7 +2300,6 @@ impl Work {
         if since.is_empty() || !since.bytes().all(|b| b.is_ascii_digit()) {
             bail!("unreadable committer date of the base");
         }
-        let refspec = format!("+refs/heads/_{g}:refs/heads/after");
         let since = format!("--shallow-since={since}");
         let mut cmd = self.git();
         cmd.args([
@@ -2218,7 +2311,7 @@ impl Work {
             "--no-write-fetch-head",
             &since,
             url,
-            &refspec,
+            refspec,
         ]);
         let limit = max_bytes as libc::rlim_t;
         // SAFETY: only setrlimit, async-signal-safe, between fork and exec.

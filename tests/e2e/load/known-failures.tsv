@@ -2,6 +2,4 @@
 #   scenario<TAB>allowed reasons (comma separated)<TAB>issue
 # A listed scenario must fail, and only for these reasons, or the suite fails (FAIL for another
 # reason, XPASS when it passes). When a fix lands, remove its line in the same pull request.
-C1	push-bytes,push-slow	https://github.com/gitfacet/gitfacet/issues/80
-E1	concurrent-push-refused	https://github.com/gitfacet/gitfacet/issues/82
 I1	rules-unavailable-under-load	https://github.com/gitfacet/gitfacet/issues/86

@@ -1391,6 +1391,44 @@ where
         }
     }
 
+    /// Head check while the caller owns the shared repository write lock. The reference-backed
+    /// policy source uses its lock-aware synchronization path, so this cannot deadlock with a
+    /// concurrent maintenance task.
+    pub(crate) async fn current_head_locked(
+        &self,
+        s: &RepoSession,
+    ) -> Result<String, Response<Body>> {
+        let head = telemetry::timed(Phase::Head, self.gw.policy.head_locked(s), |r| {
+            if r.is_ok() {
+                PhaseOutcome::Ok
+            } else {
+                PhaseOutcome::Error
+            }
+        })
+        .await;
+        match head {
+            Ok(head) => {
+                Self::record_event(&self.head_checks, &s.cache_key());
+                self.last_head
+                    .lock()
+                    .unwrap()
+                    .insert(s.cache_key(), (head.clone(), Instant::now()));
+                Ok(head)
+            }
+            Err(e) => {
+                if !matches!(e, RulesError::UpstreamDenied(_)) {
+                    tracing::error!(tenant = %s.tenant.id, "tip of {} unreadable: {e}", s.tenant.branch);
+                }
+                self.readiness.fail(match &e {
+                    RulesError::UpstreamDenied(_) => "upstream unavailable",
+                    RulesError::Invalid { .. } => "rules unavailable",
+                    RulesError::Unavailable(_) => "upstream unavailable",
+                });
+                Err(self.rules_failure(s, "-", &e).await)
+            }
+        }
+    }
+
     /// Filter for `user` at commit `head` (including history cutoff), or refusal response.
     pub(crate) async fn filter_at(
         &self,
