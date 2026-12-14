@@ -62,6 +62,12 @@ export type GhRepo = {
   default_branch: string;
 };
 
+/** What a person, not the App, may do on a repository. */
+export type RepoAccess = { id: number; push: boolean; admin: boolean; branchProtected: boolean };
+
+/** Branch rules that stop a direct push. */
+const PUSH_RULES = new Set(["pull_request", "update", "required_status_checks", "required_deployments", "merge_queue", "workflows", "code_scanning", "code_quality"]);
+
 export type GitHubConfig = {
   apiUrl: string;
   webUrl: string;
@@ -161,6 +167,33 @@ export function createGitHubClient(cfg: GitHubConfig) {
       if (res.status === 404 || res.status === 403) return null;
       if (!res.ok) throw new GitHubHttpError(res.status, "membership");
       return (await res.json()) as { state: string; role: string };
+    },
+
+    /** The user's own rights on a repository and its branch; `null` if they can't see it. */
+    async getRepoAccess(userToken: string, githubRepo: string, branch: string): Promise<RepoAccess | null> {
+      const auth = `Bearer ${userToken}`;
+      const repo = `${api}/repos/${githubRepo.split("/").map(encodeURIComponent).join("/")}`;
+      const res = await call(repo, { headers: headers(auth) }, "repository access");
+      if (res.status === 404 || res.status === 403) return null;
+      if (!res.ok) throw new GitHubHttpError(res.status, "repository access");
+      const body = (await res.json()) as { id: number; archived?: boolean; permissions?: { push?: boolean; admin?: boolean } };
+      const access = { id: body.id, push: body.permissions?.push === true && !body.archived, admin: body.permissions?.admin === true, branchProtected: false };
+      if (!access.push || access.admin) return access;
+
+      const name = encodeURIComponent(branch);
+      const [b, rules] = await Promise.all([
+        call(`${repo}/branches/${name}`, { headers: headers(auth) }, "branch"),
+        call(`${repo}/rules/branches/${name}?per_page=100`, { headers: headers(auth) }, "branch rules"),
+      ]);
+      // 404: the repository has no commits yet.
+      if (b.status !== 404) {
+        if (!b.ok) throw new GitHubHttpError(b.status, "branch");
+        access.branchProtected = ((await b.json()) as { protected?: boolean }).protected === true;
+      }
+      // 403 and 404: rulesets don't exist on this plan or server.
+      if (rules.ok) access.branchProtected ||= ((await rules.json()) as { type: string }[]).some((r) => PUSH_RULES.has(r.type));
+      else if (rules.status !== 403 && rules.status !== 404) throw new GitHubHttpError(rules.status, "branch rules");
+      return access;
     },
 
     /** Best-effort revocation of the user token. */

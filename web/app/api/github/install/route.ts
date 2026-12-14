@@ -11,7 +11,7 @@ export async function GET(req: Request) {
   const next = parseNext(new URL(req.url).searchParams.get("next"));
   let deps;
   try {
-    deps = installDeps();
+    deps = installDeps(req);
   } catch {
     return redirectWithCookies(req, retarget("/?github_error=not_configured", next), []);
   }

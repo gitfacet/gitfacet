@@ -6,12 +6,10 @@ import { createHash } from "node:crypto";
 import { isMap, isScalar, isSeq, parseDocument, type Document, type YAMLMap } from "yaml";
 import type { PermFile, RepoModel } from "./acl.ts";
 import { applyChange, IDENTITIES_PATH, IdentityError, parseIdentities, USERS_PATH, type DirectoryFile, type IdentityEdit } from "./identities.ts";
-import { lineDiff, type DiffLine } from "./line-diff.ts";
+import { commitPreview, type CommitPreview, type FileChange } from "./commit-preview.ts";
 import { parseList, parsePermissions } from "./parse.ts";
 
 const GROUP_RE = /^\.org\/groups\/([^/]+)\.ya?ml$/;
-
-export type FileChange = { path: string; from?: string; before: string; after: string };
 
 export type RemovalPlan = {
   edit: IdentityEdit;
@@ -34,14 +32,9 @@ export type RemovalPlan = {
   digest: string;
 };
 
-export type RemovalPreview = { summary: RemovalPlan["summary"]; files: { path: string; from?: string; lines: DiffLine[] }[]; message: string; digest: string };
+export type RemovalPreview = CommitPreview & { summary: RemovalPlan["summary"] };
 
-export const toPreview = (p: RemovalPlan): RemovalPreview => ({
-  summary: p.summary,
-  files: p.changes.map((c) => ({ path: c.path, ...(c.from ? { from: c.from } : {}), lines: lineDiff(c.before, c.after) })),
-  message: p.edit.message,
-  digest: p.digest,
-});
+export const toPreview = (p: RemovalPlan): RemovalPreview => ({ summary: p.summary, ...commitPreview(p.changes, p.edit.message, p.digest) });
 
 function load(path: string, text: string): { doc: Document; root: YAMLMap } {
   const doc = parseDocument(text);
@@ -85,7 +78,7 @@ const grantsTo = (p: PermFile, name: string) => [p.folder, ...Object.values(p.fi
 export async function planRemoval(read: (path: string) => Promise<string>, dir: DirectoryFile | null, model: RepoModel, name: string): Promise<RemovalPlan> {
   const identities = dir ? parseIdentities(dir.text) : [];
   const services = identities.filter((i) => i.owner === name).map((i) => i.name);
-  const base = applyChange(dir, model, { action: "remove", name }); // refuses an unknown name and the last super-admin
+  const base = applyChange(dir, { action: "remove", name }); // refuses an unknown name and the last super-admin
   const service = identities.find((i) => i.name === name)?.type === "service";
   const directory = base.files.find((f) => f.path === IDENTITIES_PATH)!.text!;
   const changes: FileChange[] = [{ path: IDENTITIES_PATH, ...(dir!.path === USERS_PATH ? { from: USERS_PATH } : {}), before: dir!.text, after: directory }];

@@ -1,19 +1,21 @@
 import { notFound } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { flashFrom } from "@/components/dashboard/dashboard-view";
+import { AddYourself } from "@/components/onboarding/add-yourself";
 import { CopyUserId } from "@/components/team/copy-user-id";
 import { InviteForm } from "@/components/team/invite-form";
 import { IdentitiesPanel, type PanelRepo } from "@/components/team/identities-panel";
 import { PeoplePanel } from "@/components/team/people-panel";
 import { AddServiceAccount, ServiceAccountsPanel, type ServiceAccount } from "@/components/team/service-accounts-panel";
 import { TeamTabs } from "@/components/team/team-tabs";
-import { loadRepo, rawText, type RepoSource } from "@/lib/github";
+import { isEmptyRepo, loadRepo, rawText, type RepoSource } from "@/lib/github";
 import { IDENTITIES_PATH, USERS_PATH, type Identity } from "@/lib/identities";
 import { callerIn, identitiesAt, mayReadDirectory } from "@/lib/identities-save";
 import { issuer } from "@/lib/issuer";
 import { mergePeople } from "@/lib/people";
 import type { RepoRecord } from "@/lib/store";
-import { teamTab } from "@/lib/team";
-import { replicaName } from "@/lib/workspace-paths";
+import { teamTab, type TeamTab } from "@/lib/team";
+import { replicaName, workspaceSettingsPath } from "@/lib/workspace-paths";
 import { currentIdentity, teamClient } from "@/lib/server/session";
 import { gatewayUrl, githubApiUrl } from "@/lib/server/env";
 import { tokens } from "@/lib/server/github-token";
@@ -33,15 +35,17 @@ type Directory =
  * root, like `.org/` through the gateway. Rights come from the repository, never the workspace role.
  */
 async function directoryFor(repo: RepoRecord): Promise<Directory> {
+  let src: RepoSource | null = null;
   try {
     const token = await tokens().readToken(repo);
     const [owner, name] = repo.githubRepo.split("/");
-    const src: RepoSource = { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token };
-    const [{ sha, model }, caller] = await Promise.all([loadRepo(src), currentIdentity()]);
+    src = { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token };
+    const source = src;
+    const [{ sha, model }, caller] = await Promise.all([loadRepo(source), currentIdentity()]);
     if (!caller) return { kind: "hidden" };
     const { me, superAdmin } = callerIn(model, caller);
     if (!mayReadDirectory(model, caller)) return { kind: me ? "hidden" : "unlisted" };
-    const identities = await identitiesAt({ readText: (s, p) => rawText(src, s, p) }, sha, model);
+    const identities = await identitiesAt({ readText: (s, p) => rawText(source, s, p) }, sha, model);
     const services = await Promise.all(
       identities
         .filter((i) => i.type === "service")
@@ -54,6 +58,8 @@ async function directoryFor(repo: RepoRecord): Promise<Directory> {
     );
     return { kind: "ok", identities, services, me, superAdmin, legacy: model.org.directoryPath === USERS_PATH };
   } catch (err) {
+    // Nobody is listed in a repository without commits.
+    if (src && (await isEmptyRepo(src))) return { kind: "unlisted" };
     console.error("team: directory:", (err as Error).message);
     return { kind: "error" };
   }
@@ -69,10 +75,11 @@ export default async function TeamSettingsPage({
   searchParams,
 }: {
   params: Promise<{ workspace: string }>;
-  searchParams: Promise<{ tab?: string | string[] }>;
+  searchParams: Promise<{ tab?: string | string[]; setup?: string; github_error?: string }>;
 }) {
   const { workspace: slug } = await params;
-  const initial = teamTab((await searchParams).tab);
+  const sp = await searchParams;
+  const initial = teamTab(sp.tab);
   const access = await workspaceAccess(slug);
   if (access.kind !== "active") notFound();
   const { userId, orgId, orgRole, workspace } = access;
@@ -87,6 +94,7 @@ export default async function TeamSettingsPage({
   const visible = directories.flatMap(({ repo, dir }) => (dir.kind === "ok" ? [{ repo, dir }] : []));
   const names = (kind: Directory["kind"]) => directories.filter(({ dir }) => dir.kind === kind).map(({ repo }) => repo.githubRepo).join(", ");
   const [unlisted, hidden, failed] = [names("unlisted"), names("hidden"), names("error")];
+  const joinable = admin ? directories.filter(({ dir }) => dir.kind === "unlisted").map(({ repo }) => repo) : [];
   const legacy = visible.filter(({ dir }) => dir.legacy && dir.superAdmin).map(({ repo }) => repo.githubRepo).join(", ");
   const panelRepos: PanelRepo[] = visible.map(({ repo, dir }) => ({
     id: repo.id,
@@ -103,11 +111,34 @@ export default async function TeamSettingsPage({
     .filter(({ dir }) => dir.superAdmin)
     .map(({ repo, dir }) => ({ id: repo.id, name: repo.githubRepo, me: dir.me, people: dir.identities.filter((i) => i.type === "user").map((i) => i.name) }));
 
-  /** Repositories left out of the tables below, and why. */
-  const notices = (
+  /** Repositories left out of the tables below, and why. Both tabs are mounted: only the open one resumes a GitHub check. */
+  const notices = (tab: TeamTab) => (
     <>
       {repos.length === 0 && <p className="text-sm text-muted-foreground">No repository is enabled in this workspace yet.</p>}
-      {unlisted && (
+      {joinable.length > 0 && (
+        <div className="space-y-2 rounded-lg border bg-muted/30 px-3 py-2 text-sm">
+          <p>
+            You aren&apos;t set up in {joinable.length === 1 ? "this repository" : "these repositories"} yet, so you can&apos;t clone or see who is. If your GitHub
+            account can write to {joinable.length === 1 ? "it" : "them"}, you can add yourself.
+          </p>
+          <ul className="space-y-1">
+            {joinable.map((repo) => (
+              <li key={repo.id}>
+                <AddYourself
+                  repoId={repo.id}
+                  repoName={repo.githubRepo}
+                  from={`${workspaceSettingsPath(workspace.slug, "team")}?tab=${tab}`}
+                  resume={sp.setup === repo.id && tab === initial}
+                  error={flashFrom({ github_error: sp.github_error })?.text ?? null}
+                >
+                  <span className="min-w-0 truncate font-mono">{repo.githubRepo}</span>
+                </AddYourself>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {unlisted && !admin && (
         <div className="rounded-lg border border-dashed px-3 py-2 text-sm text-muted-foreground">
           <p>
             You aren&apos;t listed in <span className="font-mono">{unlisted}</span>, so you can&apos;t clone from there or see who is. Ask a super-admin to add
@@ -178,7 +209,7 @@ export default async function TeamSettingsPage({
               <CardDescription>Each one belongs to a single repository, and signs in with its client ID and a client secret.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-6">
-              {notices}
+              {notices("services")}
               {visible.map(({ repo, dir }) => (
                 <section key={repo.id} aria-label={repo.githubRepo} className="space-y-2">
                   <h3 className="font-mono text-sm font-medium">{repo.githubRepo}</h3>
@@ -205,7 +236,7 @@ export default async function TeamSettingsPage({
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            {notices}
+            {notices("identities")}
             {legacy && (
               <p className="rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground">
                 Still using <code>{USERS_PATH}</code>: <span className="font-mono">{legacy}</span>. Your first change there renames it to <code>{IDENTITIES_PATH}</code> in

@@ -1,29 +1,34 @@
 // POST /api/org/repos/[id]/identities — changes the repository's directory of identities
 // (.org/identities.yaml) as one commit on the served branch, then moves the branch with a
 // compare-and-swap. Body: { action: "add_user", name, email, admin } | { action: "add_member", name,
-// userId, admin } | { action: "add_service", name, owner? } | { action: "remove", name, digest }
-// (digest from ./removal, the preview the person reviewed). Only a super-admin of the head
+// userId, admin } | { action: "add_service", name, owner? } | { action: "add_users", people:
+// [{ name, email }] } | { action: "remove", name }, with `preview: true` to get the diff without writing
+// anything, or the `digest` of that preview to commit it. Only a super-admin of the head
 // (admin: true in the directory) may do it, whatever their workspace role: the server resolves it
 // from the repository itself.
 import { IdentityError, parseRequest } from "@/lib/identities";
-import { fromIdentityError, saveIdentityChange } from "@/lib/identities-save";
+import { reviewedDigest } from "@/lib/commit-preview";
+import { fromIdentityError, previewIdentityChange, previewRemoval, saveIdentityChange } from "@/lib/identities-save";
 import { checkOrigin } from "@/lib/org";
 import { PUSH_FAILURE_TEXT } from "@/lib/permissions-edit";
 import { issuer } from "@/lib/issuer";
 import { memberChange } from "@/lib/people";
-import { createServiceAccount, removeIdentity } from "@/lib/service-accounts";
+import { change as serviceChange, createServiceAccount, removeIdentity } from "@/lib/service-accounts";
 import { currentIdentity, currentSession, machineClient, teamClient } from "@/lib/server/session";
 import { githubWebUrl } from "@/lib/server/env";
-import { fail, noStore, serviceAccountOwnership, writableRepo } from "@/lib/server/repo-write";
+import { fail, noStore, readableRepo, serviceAccountOwnership, writableRepo } from "@/lib/server/repo-write";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   if (!checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return fail(403, "bad_origin", "Request refused (unexpected origin).");
   const { id } = await ctx.params;
+  const body = (await req.json().catch(() => null)) as { preview?: unknown } | null;
+  const preview = body?.preview === true;
+  const digest = reviewedDigest(body);
   let request;
   try {
-    request = parseRequest(await req.json().catch(() => null));
+    request = parseRequest(body, preview);
   } catch (err) {
     if (err instanceof IdentityError) return fail(422, err.code, err.message);
     throw err;
@@ -33,6 +38,28 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (!session?.orgId) return fail(404, "not_found", "Not found");
   const caller = await currentIdentity();
   if (!caller) return fail(401, "unauthenticated", "Sign in again to save.");
+  if (!preview && !digest) return fail(422, "invalid", "Review the changes before committing.");
+
+  if (preview) {
+    const target = await readableRepo(session.orgId, id);
+    if (target instanceof Response) return target;
+    const { repo, deps } = target;
+    try {
+      const change =
+        request.action === "add_member"
+          ? memberChange(request, await teamClient().listMembers(session.orgId), issuer())
+          : request.action === "add_service"
+            ? serviceChange({ ...request, issuer: issuer() || undefined }, "") // the machine id is made on commit
+            : request;
+      if (!change) return fail(404, "not_found", "This person isn't a member of the workspace.");
+      const out = change.action === "remove" ? await previewRemoval(deps, { name: change.name, caller }) : await previewIdentityChange(deps, { change, caller });
+      return out.ok ? noStore({ ...out.preview, branch: repo.defaultBranch }) : fail(out.status, out.error, out.message);
+    } catch (err) {
+      console.error("identities: preview:", (err as Error).message);
+      return fail(503, "unavailable", PUSH_FAILURE_TEXT.unavailable);
+    }
+  }
+
   const target = await writableRepo(session.orgId, id);
   if (target instanceof Response) return target;
   const { repo, deps } = target;
@@ -48,10 +75,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
             caller,
             label: `${repo.githubRepo}:${request.name}`,
             issuer: issuer() || undefined,
+            digest: digest!,
           })
         : request.action === "remove"
           ? await removeIdentity(deps, machineClient(), serviceAccountOwnership(repo), { name: request.name, digest: request.digest, caller })
-          : await saveIdentityChange(deps, { change: request.action === "add_member" ? member! : request, caller });
+          : await saveIdentityChange(deps, { change: request.action === "add_member" ? member! : request, caller, digest: digest! });
     if (!outcome.ok) {
       if (outcome.status >= 409 && outcome.error !== "exists" && outcome.error !== "changed" && outcome.error !== "last_admin")
         console.error(`identities: save refused (${outcome.error}) on ${repo.githubRepo}`);

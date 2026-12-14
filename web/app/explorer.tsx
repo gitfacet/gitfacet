@@ -15,7 +15,6 @@ import {
   GitBranch,
   GitPullRequest,
   KeyRound,
-  Loader2,
   Lock,
   Package,
   Plus,
@@ -46,6 +45,8 @@ import {
 import { cn } from "@/lib/utils";
 import { blockedReason, droppedKeys, type DesiredGrant } from "../lib/permissions-edit.ts";
 import { Avatar, displayName, PrincipalAvatar, ROLE_PLAIN, RoleSelect } from "@/components/access";
+import { ReviewCommit } from "@/components/commit-dialog";
+import type { CommitPreview } from "@/lib/commit-preview";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -650,7 +651,7 @@ function AccessPanel({
     [ownPerm],
   );
   const [draft, setDraft] = useState<Draft>(original);
-  const [saving, setSaving] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   const [saveError, setSaveError] = useState<SaveError | null>(null);
   const editing = edit.kind === "on" && type === "dir";
   const dirty = editing && !sameDraft(draft, original);
@@ -705,26 +706,6 @@ function AccessPanel({
   const addPrincipal = (principal: string) => {
     setSaveError(null);
     setDraft((d) => (d.grants.some((g) => g.principal === principal) ? d : { ...d, grants: [...d.grants, { principal, role: "read" }] }));
-  };
-
-  const save = async () => {
-    if (edit.kind !== "on") return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const res = await fetch(edit.url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dir: path, baseText: ownPerm?.text ?? null, inherit: draft.inherit, grants: draft.grants }),
-      });
-      const body = (await res.json().catch(() => null)) as (SaveResult & SaveError) | null;
-      if (res.ok && body?.commitSha) onSaved(body);
-      else setSaveError({ error: body?.error ?? "unavailable", message: body?.message ?? `The server answered ${res.status}. Your changes are still here: try again.` });
-    } catch {
-      setSaveError({ error: "unavailable", message: "Couldn't reach GitFacet. Check your connection; your changes are still here." });
-    } finally {
-      setSaving(false);
-    }
   };
 
   const candidates =
@@ -949,28 +930,48 @@ function AccessPanel({
               <span className="ml-auto flex gap-2">
                 <button
                   type="button"
-                  disabled={saving}
                   onClick={() => {
                     setDraft(original);
                     setSaveError(null);
                   }}
-                  className="rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted disabled:opacity-50"
+                  className="rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted"
                 >
                   Discard
                 </button>
                 <button
                   type="button"
-                  disabled={saving}
-                  onClick={save}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
+                  onClick={() => {
+                    setSaveError(null);
+                    setReviewing(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90"
                 >
-                  {saving && <Loader2 className="size-3.5 animate-spin" />}
-                  {saving ? "Saving…" : saveError && (saveError.error === "unavailable" || saveError.error === "moved") ? "Try again" : "Save"}
+                  {saveError && (saveError.error === "unavailable" || saveError.error === "moved") ? "Try again" : "Save"}
                 </button>
               </span>
             </div>
           )}
         </div>
+      )}
+      {reviewing && edit.kind === "on" && (
+        <ReviewCommit<CommitPreview, SaveResult>
+          title={
+            <>
+              Change who has access to <span className="font-mono">{path ? `${path}/` : repo.name}</span>
+            </>
+          }
+          url={edit.url}
+          body={{ dir: path, baseText: ownPerm?.text ?? null, inherit: draft.inherit, grants: draft.grants }}
+          onClose={() => setReviewing(false)}
+          onCommitted={(result) => {
+            setReviewing(false);
+            onSaved(result);
+          }}
+          onRefused={(error, message) => {
+            setReviewing(false);
+            setSaveError({ error, message });
+          }}
+        />
       )}
     </div>
   );

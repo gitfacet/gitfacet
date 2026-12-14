@@ -3,7 +3,6 @@
 // same rules as the gateway (server/crates/acl/src/parse.rs), so an edit the gateway would refuse
 // is refused here first. Comments and order in the file are kept.
 import { isMap, isScalar, parseDocument, type Document, type YAMLMap } from "yaml";
-import type { RepoModel } from "./acl.ts";
 
 export const IDENTITIES_PATH = ".org/identities.yaml";
 /** Legacy location, still read; the first edit from the app moves it to IDENTITIES_PATH. */
@@ -66,12 +65,14 @@ export type IdentityRequest =
   | { action: "add_user"; name: string; email: string; admin: boolean }
   | { action: "add_member"; name: string; userId: string; admin: boolean }
   | { action: "add_service"; name: string; owner?: string }
+  /** Several invited people in one commit. */
+  | { action: "add_users"; people: { name: string; email: string }[] }
   /** `digest` is the one of the preview the person reviewed (lib/identity-removal.ts). */
   | { action: "remove"; name: string; digest: string };
 
 /** A change to apply: a request, with the account or machine identity filled in by the server. */
 export type IdentityChange =
-  | Extract<IdentityRequest, { action: "add_user" }>
+  | Extract<IdentityRequest, { action: "add_user" | "add_users" }>
   | { action: "remove"; name: string }
   /** `email` is only compared with the entries already there, never written. */
   | { action: "add_member"; name: string; admin: boolean; sub: string; iss?: string; email?: string }
@@ -80,8 +81,21 @@ export type IdentityChange =
 /** Changes that only touch the directory; a removal also clears rules (lib/identity-removal.ts). */
 export type DirectoryChange = Exclude<IdentityChange, { action: "remove" }>;
 
-export function parseRequest(body: unknown): IdentityRequest {
+const MAX_PEOPLE = 50;
+
+/** `preview`: the changes are about to be reviewed, so a removal has no digest yet. */
+export function parseRequest(body: unknown, preview = false): IdentityRequest {
   const b = (body ?? {}) as Record<string, unknown>;
+  if (b.action === "add_users") {
+    if (!Array.isArray(b.people) || b.people.length === 0 || b.people.length > MAX_PEOPLE) throw new IdentityError("invalid", `Add between 1 and ${MAX_PEOPLE} people.`);
+    return {
+      action: "add_users",
+      people: b.people.map((p) => {
+        const one = parseRequest({ ...(p as object), action: "add_user" }) as Extract<IdentityRequest, { action: "add_user" }>;
+        return { name: one.name, email: one.email };
+      }),
+    };
+  }
   const name = typeof b.name === "string" ? b.name.trim().toLowerCase() : "";
   if (!name || name.length > MAX_NAME) throw new IdentityError("invalid", "Enter a name.");
   switch (b.action) {
@@ -99,6 +113,7 @@ export function parseRequest(body: unknown): IdentityRequest {
       return owner ? { action: "add_service", name, owner } : { action: "add_service", name };
     }
     case "remove":
+      if (preview) return { action: "remove", name, digest: "" };
       if (typeof b.digest !== "string" || !/^[0-9a-f]{64}$/.test(b.digest)) throw new IdentityError("invalid", "Review the changes before removing.");
       return { action: "remove", name, digest: b.digest };
     default:
@@ -110,13 +125,21 @@ export type DirectoryFile = { path: string; text: string };
 export type IdentityEdit = { files: { path: string; text: string | null }[]; message: string };
 
 /**
- * Applies `change` to the directory as it is at the head (`dir`, `null` if the repository has none),
- * checking it against the rules of that same head. Moves a legacy `.org/users.yaml` to
+ * Applies `change` to the directory as it is at the head (`dir`, `null` if the repository has none).
+ * Moves a legacy `.org/users.yaml` to
  * `.org/identities.yaml` in the same commit. A removal here is only the directory's part: the rules
  * naming the person are cleared by planRemoval (lib/identity-removal.ts), which every removal uses.
  */
-export function applyChange(dir: DirectoryFile | null, model: RepoModel, change: IdentityChange): IdentityEdit {
+export function applyChange(dir: DirectoryFile | null, change: IdentityChange): IdentityEdit {
   if (!dir) throw new IdentityError("no_directory", `This repository has no ${IDENTITIES_PATH}: add one with at least one super-admin first.`);
+  if (change.action === "add_users") {
+    const [first, ...others] = change.people;
+    const edit = applyChange(dir, { action: "add_user", ...first, admin: false });
+    for (const person of others) edit.files[0] = applyChange({ path: IDENTITIES_PATH, text: edit.files[0].text! }, { action: "add_user", ...person, admin: false }).files[0];
+    const details = edit.message.split("\n\n").slice(1); // the rename of a legacy directory
+    if (others.length) edit.message = [`chore(org): add ${change.people.length} people to ${IDENTITIES_PATH}`, change.people.map((p) => `- ${p.name}`).join("\n"), ...details].join("\n\n");
+    return edit;
+  }
   const doc = parseDocument(dir.text);
   if (doc.errors.length) throw new IdentityError("invalid", `${dir.path} can't be read: ${doc.errors[0].message}`);
   const migrated = dir.path === USERS_PATH;

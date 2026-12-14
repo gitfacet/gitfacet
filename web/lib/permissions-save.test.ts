@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildModel } from "./model.ts";
-import { MAX_ATTEMPTS, saveFolderAccess, type SaveDeps } from "./permissions-save.ts";
+import { MAX_ATTEMPTS, previewFolderAccess, saveFolderAccess, type SaveDeps } from "./permissions-save.ts";
 
 class FakeGitHubError extends Error {
   status: number;
@@ -130,4 +130,23 @@ test("main keeps moving: gives up after MAX_ATTEMPTS without writing", async () 
   const out = await saveFolderAccess(deps, req());
   assert.equal(!out.ok && out.error, "moved");
   assert.ok(!log.some((l) => l.startsWith("swap")));
+});
+
+test("folder access: the diff is for people who may change it, and only the reviewed change is committed", async () => {
+  const seen = await previewFolderAccess(fakeRepo([{ sha: "h1", files: base }]).deps, req());
+  assert.ok(seen.ok);
+  assert.ok(seen.preview.files[0].lines.some((l) => l.kind === "add" && /bob.*write/.test(l.text)));
+
+  for (const identity of [{ sub: "user_b", emails: ["bob@acme.test"] }, { sub: "user_z", emails: [] }]) {
+    const out = await previewFolderAccess(fakeRepo([{ sha: "h1", files: base }]).deps, req({ identity }));
+    assert.equal(!out.ok && out.status, 403);
+    assert.ok(!("preview" in out));
+  }
+
+  const ok = fakeRepo([{ sha: "h1", files: base }]);
+  assert.equal((await saveFolderAccess(ok.deps, req({ digest: seen.preview.digest }))).ok, true);
+  const other = fakeRepo([{ sha: "h1", files: base }]);
+  const out = await saveFolderAccess(other.deps, req({ digest: seen.preview.digest, body: { inherit: true, grants: [{ principal: "alice", role: "admin" }, { principal: "bob", role: "admin" }] } }));
+  assert.equal(!out.ok && out.error, "changed");
+  assert.deepEqual(other.log, []);
 });

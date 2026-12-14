@@ -43,7 +43,7 @@ export async function createServiceAccount(
   deps: IdentityDeps,
   machines: MachineClient,
   ownership: MachineOwnership,
-  req: { name: string; owner?: string; caller: Caller; label: string; issuer?: string },
+  req: { name: string; owner?: string; caller: Caller; label: string; issuer?: string; digest?: string },
 ): Promise<SaveOutcome & { machineId?: string }> {
   // Check everything on the current head before creating anything.
   let head: { sha: string; model: RepoModel };
@@ -52,7 +52,7 @@ export async function createServiceAccount(
     const who = mayEditDirectory(head.model, req.caller);
     if (!who.ok) return who;
     const dir = await directoryAt(deps, head.sha, head.model);
-    applyChange(dir, head.model, change(req, "mch_check"));
+    applyChange(dir, change(req, "mch_check"));
   } catch (err) {
     if (err instanceof IdentityError) return fromIdentityError(err);
     return fromGitHubError(deps, err);
@@ -67,7 +67,7 @@ export async function createServiceAccount(
   }
   let outcome: SaveOutcome;
   try {
-    outcome = await saveIdentityChange(deps, { change: change(req, machineId), caller: req.caller });
+    outcome = await saveIdentityChange(deps, { change: change(req, machineId), caller: req.caller, digest: req.digest });
   } catch (err) {
     await ownership.unregister(machineId).catch(() => {});
     await machines.remove(machineId).catch(() => {});
@@ -81,7 +81,8 @@ export async function createServiceAccount(
   return { ...outcome, machineId };
 }
 
-function change(req: { name: string; owner?: string; issuer?: string }, sub: string): DirectoryChange {
+/** The directory entry of a new service account bound to machine `sub`. */
+export function change(req: { name: string; owner?: string; issuer?: string }, sub: string): DirectoryChange {
   return { action: "add_service", name: req.name, owner: req.owner, sub, iss: req.issuer };
 }
 

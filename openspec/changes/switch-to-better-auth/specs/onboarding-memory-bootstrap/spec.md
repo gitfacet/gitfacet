@@ -8,4 +8,4 @@ Bootstrap routes MUST require an enabled workspace repository (`repo.enabled`, r
 
 - **GIVEN** GitHub refuses the direct branch update because the branch is protected
 - **WHEN** the administrator confirms setup
-- **THEN** no branch is overwritten and the UI highlights the copy-pasteable agent prompt with pull-request guidance
+- **THEN** no branch is overwritten and the UI says why GitHub refused the commit

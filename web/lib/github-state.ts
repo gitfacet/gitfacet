@@ -91,3 +91,75 @@ export function verifyClaim(
   if (!p.g || typeof p.g.id !== "number" || typeof p.g.login !== "string") return null;
   return p;
 }
+
+// ---------------------------------------------------------------------------
+// Proof of the caller's own write access to one repository (lib/github-access.ts)
+// ---------------------------------------------------------------------------
+
+/** `r` is GitFacet's repository id, `b` the page to go back to. */
+export type AccessStatePayload = StatePayload & { r: string; b?: string };
+export type AccessProofPayload = { u: string; o: string; r: string; g: { id: number; login: string }; e: number };
+
+export const ACCESS_STATE_PREFIX = "a1";
+
+export function createAccessState(
+  userId: string,
+  orgId: string,
+  repoId: string,
+  secret: string,
+  nowSec: number,
+  back?: string | null,
+  nonce: string = randomBytes(16).toString("base64url"),
+): { state: string; nonce: string } {
+  return { state: seal(ACCESS_STATE_PREFIX, { u: userId, o: orgId, r: repoId, ...(back ? { b: back } : {}), n: nonce, e: nowSec + STATE_TTL_SEC } satisfies AccessStatePayload, secret), nonce };
+}
+
+/** Verifies signature, expiry, cookie nonce, and session user, like `verifyInstallState`. */
+export function verifyAccessState(
+  state: string | null | undefined,
+  opts: { secret: string; nowSec: number; cookieNonce: string | null | undefined; sessionUserId: string },
+): AccessStatePayload | null {
+  const p = open<AccessStatePayload>(ACCESS_STATE_PREFIX, state, opts.secret);
+  if (!p || typeof p.u !== "string" || typeof p.o !== "string" || typeof p.r !== "string" || typeof p.n !== "string" || typeof p.e !== "number") return null;
+  if (p.e <= opts.nowSec || p.u !== opts.sessionUserId || !opts.cookieNonce) return null;
+  const a = Buffer.from(p.n);
+  const b = Buffer.from(opts.cookieNonce);
+  return a.length === b.length && timingSafeEqual(a, b) ? p : null;
+}
+
+export function createAccessProof(userId: string, orgId: string, repoId: string, github: { id: number; login: string }, secret: string, nowSec: number): string {
+  return seal("p1", { u: userId, o: orgId, r: repoId, g: github, e: nowSec + STATE_TTL_SEC } satisfies AccessProofPayload, secret);
+}
+
+/** A proof only counts for the person, workspace and repository it was made for. */
+export function verifyAccessProof(
+  value: string | null | undefined,
+  opts: { secret: string; nowSec: number; userId: string; orgId: string; repoId: string },
+): AccessProofPayload | null {
+  const p = open<AccessProofPayload>("p1", value, opts.secret);
+  if (!p || typeof p.e !== "number" || p.e <= opts.nowSec) return null;
+  if (p.u !== opts.userId || p.o !== opts.orgId || p.r !== opts.repoId) return null;
+  if (!p.g || typeof p.g.id !== "number" || typeof p.g.login !== "string") return null;
+  return p;
+}
+
+/** Connecting GitHub leaves the time to choose repositories before using the proof. */
+export const ACCOUNT_PROOF_TTL_SEC = 1800;
+
+/** `i` is the GitHub installation whose account the person administers, so every repository in it. */
+export type AccountProofPayload = { u: string; o: string; i: number; g: { id: number; login: string }; e: number };
+
+export function createAccountProof(userId: string, orgId: string, installationId: number, github: { id: number; login: string }, secret: string, nowSec: number): string {
+  return seal("p2", { u: userId, o: orgId, i: installationId, g: github, e: nowSec + ACCOUNT_PROOF_TTL_SEC } satisfies AccountProofPayload, secret);
+}
+
+export function verifyAccountProof(
+  value: string | null | undefined,
+  opts: { secret: string; nowSec: number; userId: string; orgId: string; installationId: number },
+): AccountProofPayload | null {
+  const p = open<AccountProofPayload>("p2", value, opts.secret);
+  if (!p || typeof p.e !== "number" || p.e <= opts.nowSec) return null;
+  if (p.u !== opts.userId || p.o !== opts.orgId || p.i !== opts.installationId) return null;
+  if (!p.g || typeof p.g.id !== "number" || typeof p.g.login !== "string") return null;
+  return p;
+}

@@ -1,6 +1,6 @@
 import "server-only";
 import { cache } from "react";
-import { loadRepo, rawText, type RepoSource } from "@/lib/github";
+import { isEmptyRepo, loadRepo, rawText, type RepoSource } from "@/lib/github";
 import { resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
 import type { RepoRecord } from "@/lib/store";
 import { isValidRepo } from "@/lib/repo-token";
@@ -45,14 +45,25 @@ export async function readerContextCore(
   verified: { workspace: { slug: string; name: string }; record: RepoRecord },
 ): Promise<ReaderCoreContext<RepoSource>> {
   return resolveReaderCore(identity, slug, repoFullName, verified, {
-    async buildSource(record) {
-      const token = await tokens().readToken(record);
-      const [o, n] = record.githubRepo.split("/");
-      return { apiUrl: githubApiUrl(), owner: o, name: n, branch: record.defaultBranch, token };
-    },
+    buildSource,
     loadRepo,
     onError: (err) => console.error("reader:", (err as Error).message),
   });
+}
+
+async function buildSource(record: RepoRecord): Promise<RepoSource> {
+  const token = await tokens().readToken(record);
+  const [o, n] = record.githubRepo.split("/");
+  return { apiUrl: githubApiUrl(), owner: o, name: n, branch: record.defaultBranch, token };
+}
+
+/** Whether a repository that couldn't be read simply has no commits yet. */
+export async function isEmptyRecord(record: RepoRecord): Promise<boolean> {
+  try {
+    return await isEmptyRepo(await buildSource(record));
+  } catch {
+    return false;
+  }
 }
 
 const MAX_TEXT = 512 * 1024;

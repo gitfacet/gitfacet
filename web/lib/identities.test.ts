@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { resolve } from "./acl.ts";
 import { applyChange, IdentityError, parseIdentities, parseRequest, type IdentityChange } from "./identities.ts";
 import { buildModel } from "./model.ts";
-import { createServiceAccount, mintServiceToken, removeIdentity, type MachineClient, type MachineOwnership } from "./service-accounts.ts";
-import { mayReadDirectory, previewRemoval, saveIdentityChange, type IdentityDeps } from "./identities-save.ts";
+import { change as serviceChange, createServiceAccount, mintServiceToken, removeIdentity, type MachineClient, type MachineOwnership } from "./service-accounts.ts";
+import { mayReadDirectory, previewIdentityChange, previewRemoval, saveIdentityChange, type IdentityDeps } from "./identities-save.ts";
 
 const LEGACY = "version: 2\n# Directory of people\nusers:\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    email: alice@acme.test\n";
 const IDS =
@@ -24,7 +24,7 @@ const dirFile = (files: Record<string, string>) => {
   const path = files[".org/identities.yaml"] !== undefined ? ".org/identities.yaml" : ".org/users.yaml";
   return { path, text: files[path] };
 };
-const apply = async (files: Record<string, string>, change: IdentityChange) => applyChange(dirFile(files), await model(files), change);
+const apply = async (files: Record<string, string>, change: IdentityChange) => applyChange(dirFile(files), change);
 const err = (code: string) => (e: unknown) => e instanceof IdentityError && e.code === code;
 
 test("reads people and service accounts, current and legacy format", () => {
@@ -307,4 +307,72 @@ test("mintServiceToken refuses an unowned machine without minting", async () => 
   assert.deepEqual(out, { ok: false, status: 404, error: "not_found", message: "No service account agent-ci that you own." });
   assert.deepEqual(log, []);
   assert.deepEqual(ownership.log, ["owns mch_ci"]);
+});
+
+// ---------------------------------------------------------------------------
+// Review: what is committed is what was shown.
+// ---------------------------------------------------------------------------
+
+const zoe = { action: "add_user" as const, name: "zoe", email: "zoe@acme.test", admin: false };
+
+test("a preview shows the commit to super-admins only, and writes nothing", async () => {
+  for (const caller of [alice, bob, stranger]) {
+    const out = await previewIdentityChange(fakeRepo(files).deps, { change: zoe, caller });
+    assert.equal(!out.ok && out.status, 403);
+    assert.ok(!JSON.stringify(out).includes("etienne"), "no directory contents");
+  }
+  const { deps, log } = fakeRepo(files);
+  const out = await previewIdentityChange(deps, { change: zoe, caller: etienne });
+  assert.ok(out.ok);
+  assert.deepEqual(out.preview.files[0].lines.filter((l) => l.kind === "add").map((l) => l.text.trim()), ["zoe:", "email: zoe@acme.test"]);
+  assert.match(out.preview.message, /^chore\(org\): add zoe/);
+  assert.deepEqual(log, []);
+});
+
+test("a reviewed change is committed, one that would differ by now is not", async () => {
+  const seen = await previewIdentityChange(fakeRepo(files).deps, { change: zoe, caller: etienne });
+  assert.ok(seen.ok);
+  const same = fakeRepo(files);
+  assert.equal((await saveIdentityChange(same.deps, { change: zoe, caller: etienne, digest: seen.preview.digest })).ok, true);
+
+  const moved = fakeRepo({ ...files, ".org/identities.yaml": `${IDS}  max:\n    email: max@acme.test\n` });
+  const other = fakeRepo(files);
+  for (const [repo, change] of [[moved, zoe], [other, { ...zoe, admin: true }]] as const) {
+    const out = await saveIdentityChange(repo.deps, { change, caller: etienne, digest: seen.preview.digest });
+    assert.equal(!out.ok && out.error, "changed");
+    assert.deepEqual(repo.log, []);
+  }
+});
+
+test("a service account is reviewed before its machine exists, then committed with the real id", async () => {
+  const req = { name: "agent-bot", owner: "etienne" };
+  const seen = await previewIdentityChange(fakeRepo(files).deps, { change: serviceChange(req, ""), caller: etienne });
+  assert.ok(seen.ok);
+  assert.match(JSON.stringify(seen.preview.files), /sub: mch_assigned-on-commit/);
+  const { deps, log } = fakeRepo(files);
+  const written: string[] = [];
+  const spy = { ...deps, createCommit: (p: string, c: Parameters<typeof deps.createCommit>[1]) => (written.push(c.files[0].text!), deps.createCommit(p, c)) };
+  const out = await createServiceAccount(spy, fakeMachines().machines, fakeOwnership().ownership, { ...req, caller: etienne, label: "x", digest: seen.preview.digest });
+  assert.equal(out.ok, true);
+  assert.match(written[0], /sub: mch_new/);
+  assert.equal(log.length, 2);
+
+  const machines = fakeMachines();
+  const stale = await createServiceAccount(fakeRepo(files).deps, machines.machines, fakeOwnership().ownership, { ...req, caller: etienne, label: "x", digest: "0".repeat(64) });
+  assert.equal(!stale.ok && stale.error, "changed");
+  assert.deepEqual(machines.log, ["create x", "remove mch_new"]);
+});
+
+test("several people are added in one commit, or none of them", async () => {
+  const people = [{ name: "zoe", email: "Zoe@acme.test" }, { name: "max", email: "max@acme.test" }];
+  const request = parseRequest({ action: "add_users", people });
+  assert.deepEqual(request, { action: "add_users", people: [{ name: "zoe", email: "zoe@acme.test" }, people[1]] });
+  const edit = await apply({ ".org/identities.yaml": IDS }, request as IdentityChange);
+  assert.equal(edit.files.length, 1);
+  assert.deepEqual(parseIdentities(edit.files[0].text!).slice(-2).map((i) => [i.name, i.admin]), [["zoe", false], ["max", false]]);
+  assert.match(edit.message, /^chore\(org\): add 2 people to .*\n\n- zoe\n- max$/);
+  const legacy = await apply({ ".org/users.yaml": LEGACY }, request as IdentityChange);
+  assert.deepEqual(legacy.files.map((f) => [f.path, f.text === null]), [[".org/identities.yaml", false], [".org/users.yaml", true]]);
+  await assert.rejects(apply({ ".org/identities.yaml": IDS }, { action: "add_users", people: [people[1], { name: "max", email: "m2@acme.test" }] }), err("exists"));
+  for (const bad of [[], "x", [null], Array(51).fill(people[1])]) assert.throws(() => parseRequest({ action: "add_users", people: bad }), err("invalid"));
 });
