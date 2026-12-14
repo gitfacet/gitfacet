@@ -132,13 +132,12 @@ services:
         JOSH_DIGEST: ${JOSH_DIGEST}
     image: gitfacet-local-saas-gateway:local
     env_file:
-      - path: .env.saas
-        required: false
-      - path: .work/saas.env
+      - path: .work/saas-gateway.env
         required: false
     environment:
       PORT: "8080"
       GITFACET_CONTROL_URL: http://web:3000
+      GITFACET_CONTROL_ALLOW_HTTP: "1"
       PUBLIC_URL: http://127.0.0.1:18080
       GITACL_REFERENCE_DIR: /cache/reference
       JOSH_POOL_CACHE_DIR: /cache/josh

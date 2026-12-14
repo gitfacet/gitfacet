@@ -40,23 +40,24 @@ if [[ "$MODE" == saas ]]; then
     echo "SaaS mode needs $SAAS_FILE. Copy .env.saas.example there and fill CLERK_*, GITHUB_APP_*, and OIDC_*." >&2
     exit 2
   }
-  eval "$(
-    python3 - "$SAAS_FILE" "$SCRIPT_DIR/.work/saas.env" <<'PY'
-import os, secrets, shlex, sys
+  clerk_pub=$(
+    python3 - "$SAAS_FILE" "$SCRIPT_DIR/.work/saas.env" "$SCRIPT_DIR/.work/saas-gateway.env" <<'PY'
+import os, secrets, sys
 
-src, generated = sys.argv[1], sys.argv[2]
+src, web_env, gw_env = sys.argv[1], sys.argv[2], sys.argv[3]
 vals = {}
-for lineno, raw in enumerate(open(src, encoding="utf-8"), 1):
-    line = raw.strip()
-    if not line or line.startswith("#"):
-        continue
-    if "=" not in line:
-        sys.exit(f"SaaS .env.saas line {lineno}: expected KEY=VALUE")
-    k, v = line.split("=", 1)
-    k, v = k.strip(), v.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-        v = v[1:-1]
-    vals[k] = v
+with open(src, encoding="utf-8") as fh:
+    for lineno, raw in enumerate(fh, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            sys.exit(f"SaaS .env.saas line {lineno}: expected KEY=VALUE")
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        vals[k] = v
 
 required = [
     "OIDC_ISSUER",
@@ -72,28 +73,71 @@ required = [
 for key in required:
     if not vals.get(key):
         sys.exit(f"SaaS .env.saas: missing {key}. See .env.saas.example.")
+
+issuer = vals["OIDC_ISSUER"]
+if not issuer.startswith("https://") or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in issuer):
+    sys.exit("SaaS .env.saas: OIDC_ISSUER must be an https:// URL without whitespace or control characters.")
+
+if not vals.get("OIDC_AUDIENCES") and not vals.get("OIDC_CLI_CLIENT_ID"):
+    sys.exit("SaaS .env.saas: OIDC_AUDIENCES or OIDC_CLI_CLIENT_ID must be non-empty.")
+
+if vals.get("OIDC_ORG_ID"):
+    sys.exit("SaaS .env.saas: OIDC_ORG_ID must remain empty in SaaS mode.")
+
 if len(vals["GITHUB_STATE_SECRET"]) < 32:
     sys.exit("SaaS .env.saas: GITHUB_STATE_SECRET must be at least 32 characters.")
+
 secret = vals.get("INTERNAL_API_SECRET", "")
-if secret and len(secret) < 32:
-    sys.exit("SaaS .env.saas: INTERNAL_API_SECRET must be at least 32 characters.")
+if secret:
+    if len(secret) < 32:
+        sys.exit("SaaS .env.saas: INTERNAL_API_SECRET must be at least 32 characters.")
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in secret):
+        sys.exit("SaaS .env.saas: INTERNAL_API_SECRET must not contain whitespace or control characters.")
+effective_secret = secret or secrets.token_hex(32)
 
-lines = []
-if not secret:
-    lines.append(f"INTERNAL_API_SECRET={secrets.token_hex(32)}")
-if not vals.get("IDENTITY_PROVIDER"):
-    lines.append("IDENTITY_PROVIDER=oidc")
+def write_private_env(path, lines):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        if lines:
+            out.write("\n".join(lines) + "\n")
 
-fd = os.open(generated, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    if lines:
-        fh.write("\n".join(lines) + "\n")
+write_private_env(web_env, [f"INTERNAL_API_SECRET={effective_secret}"])
+
+gw_allowlist = (
+    "OIDC_ISSUER",
+    "OIDC_AUDIENCES",
+    "OIDC_CLI_CLIENT_ID",
+    "OIDC_CLI_CLIENT_SECRET",
+    "OIDC_MAX_LIFETIME_SECS",
+    "OIDC_USER_CLAIM",
+    "OIDC_MACHINE_TOKENS",
+    "ORG_DOMAIN",
+    "GITFACET_MEMBERSHIP_TTL_SECS",
+    "GITFACET_TOKEN_TTL_SECS",
+    "GITFACET_CONTROL_TIMEOUT_MS",
+    "JOSH_POOL_MAX_WORKERS",
+)
+gw_lines = [
+    f"IDENTITY_PROVIDER={vals.get('IDENTITY_PROVIDER') or 'oidc'}",
+    f"INTERNAL_API_SECRET={effective_secret}",
+]
+for key in gw_allowlist:
+    val = vals.get(key, "")
+    if val:
+        if "\r" in val or "\n" in val:
+            sys.exit(f"SaaS .env.saas: {key} must not contain newlines.")
+        gw_lines.append(f"{key}={val}")
+write_private_env(gw_env, gw_lines)
 
 pub = vals.get("NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY")
 if pub:
-    print(f"export NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY={shlex.quote(pub)}")
+    print(pub)
 PY
-  )"
+  )
+  if [[ -n "$clerk_pub" ]]; then
+    export NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY="$clerk_pub"
+  fi
 fi
 
 COMPOSE=(docker compose -p gitfacet-local --env-file "$ROOT/tests/phase0/versions.env" --env-file "$ROOT/tests/e2e/versions.env")
@@ -117,12 +161,12 @@ else
   unset IDENTITY_PROVIDER PUBLIC_URL || true
 fi
 
-build_flag=()
-((REBUILD)) && build_flag+=(--build)
-
 if [[ "$MODE" != saas ]]; then
   # Start and seed upstream before josh/gateway start so reference sync never races cold seeding.
-  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" --profile "$MODE" up -d "${build_flag[@]}" upstream
+  upstream_up=(--profile "$MODE" up -d)
+  ((REBUILD)) && upstream_up+=(--build)
+  upstream_up+=(upstream)
+  COMPOSE_PROGRESS=plain BUILDKIT_PROGRESS=plain "${COMPOSE[@]}" "${upstream_up[@]}"
   for _ in $(seq 1 30); do
     if "${COMPOSE[@]}" exec -T upstream test -r /etc/lighttpd/users 2>/dev/null; then break; fi
     sleep 0.25
