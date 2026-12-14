@@ -147,6 +147,12 @@ check "docs only" docs/README.md "" "$ALL"
 for f in .github/workflows/ci.yml turbo.json package.json package-lock.json tests/ci/tasks.sh deny.toml .trivyignore; do
   check "$f" "$f" all
 done
+runner_hashes="$(CI_HEAVY_RUNNER="${CI_HEAVY_RUNNER:-ubuntu-latest}-alt" hashes)"
+runner_changed="$(join <(printf '%s\n' "$base") <(printf '%s\n' "$runner_hashes") | awk '$2 != $3 {print $1}' | tr '\n' ' ')"
+for t in $ALL; do
+  case " $runner_changed " in *" $t "*) ;; *) echo "FAIL CI_HEAVY_RUNNER change: $t must re-run (re-run: $runner_changed)" >&2; fails=$((fails + 1)) ;; esac
+done
+echo "ok  CI_HEAVY_RUNNER change: re-runs all $(printf '%s\n' $ALL | wc -l | tr -d ' ') tasks"
 
 # ci.yml's Plan step (tests/ci/tasks.sh dist-release-edit) on pull request merges built in a
 # scratch repository: base with a dist/release, then one pull request per case merged into it.

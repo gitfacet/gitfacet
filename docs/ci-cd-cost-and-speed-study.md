@@ -1,7 +1,9 @@
 # CI/CD cost and speed study
 
 Date of the measurements: 2026-12-13. The repository is a private GitHub repository using
-standard Linux runners unless a workflow variable selects another label. Prices below are public
+standard Linux runners unless a workflow variable selects another label. CI heavy jobs support amd64
+and arm64 Linux self-hosted runners. Release packaging remains on an amd64 Linux runner selected
+by `GITFACET_CD_AMD64_RUNNER`. Prices below are public
 list-price estimates, excluding tax and support contracts. Provider prices and quotas change, so a
 purchase decision must be rechecked against the provider's current price sheet and the region used
 by the repository.
@@ -78,7 +80,7 @@ cached. A fully cached run took 1.2 minutes. The one-task profile identified `e2
 
 | Workflow | Rust, Docker, or Next work | Reuse today | Cost consequence |
 |---|---|---|---|
-| `ci.yml` | `shard-fast` builds host Rust targets, `build-dist` assembles and builds `git-acl-dist:ci`, `shard-dist` and both load shards reuse that image artifact, `shard-saas` builds `dist/Dockerfile.saas`, and `shard-public` builds and checks the public export image plus Rust crates. | Shards share the distributable image through an artifact. BuildKit scopes are separate for distributable, SaaS, and public images. | A code-changing PR can allocate every image and Rust build even when a prior branch cache exists only on another ref. |
+| `ci.yml` | `shard-fast` builds host Rust targets, `build-dist` assembles and builds `git-acl-dist:ci`, `shard-dist` and both load shards reuse that image artifact, `shard-saas` builds `dist/Dockerfile.saas`, and `shard-public` builds and checks the public export image plus Rust crates. | Shards share the distributable image through an artifact. BuildKit scopes are separate for distributable, SaaS, and public images (with an `-arm64` suffix on arm64 runners so arm64 CI builds do not overwrite the amd64 release cache). | A code-changing PR can allocate every image and Rust build even when a prior branch cache exists only on another ref. |
 | `cd-dist.yml` | Assembles `dist/release`, builds a release image for smoke testing, and saves a verified image artifact. | Writes the `git-acl-dist` GHA BuildKit scope and uploads the distributable plus the two-file image artifact, `git-acl-release.tar.gz` and its one-line `.sha256`. | This is the only chained release-image build. |
 | `cd-e2e-live.yml` | Downloads the `dist-release` and verified release-image artifacts, validates the one-line tarball checksum, loads the image, and separately compiles the `gfct` CLI. Manual dispatch retains the build fallback. | Verifies the image tarball SHA-256 before endurance and live tests. | The release image is tested exactly once after `cd-dist`. |
 | `cd-railway.yml` | Downloads the tested release-image artifact, validates the one-line tarball checksum, loads it, and pushes the same bytes to the private GHCR repository. Manual dispatch retains the build fallback. | Reads the release artifact from the successful `cd-e2e-live` run and keeps the production environment and private-image assertion. | The post-test Docker rebuild is removed from the chained path. |
@@ -126,8 +128,9 @@ The recorded Plan for PR #90 `df21c376` was 4 HIT and 13 MISS, selecting `build-
 The release-image follow-up removes the main-only cold rebuild. `plan` now verifies a
 same-repository PR image artifact when the merged commit's assembled distributable inputs match the
 PR build (including PRs that changed `server/` or `dist/`). The artifact carries a deterministic
-`DIST_INPUT_SHA256` over the assembled
-files, excluding `DIST_MANIFEST.txt`, so squash merges do not depend on a local PR ref. The merge
+`DIST_INPUT_SHA256` over the selected heavy-runner label and the assembled files, excluding
+`DIST_MANIFEST.txt`, so an arm64 build cannot be reused by an amd64 runner and squash merges do not
+depend on a local PR ref. The merge
 parent must be a valid commit and `.github/workflows/ci.yml`, `turbo.json`, `tests/ci/`, and
 `dist/assemble.sh` must be unchanged across the merge. It is accepted only under the existing
 `GITFACET_CI_IMPORT_PR_CACHE` trust switch and only after its SHA-256 sidecar passes. With that
@@ -278,10 +281,12 @@ EBS, and S3 cache ownership are more important than the smallest migration.
 
 Start with trusted main and same-repository PRs. Keep untrusted fork PRs on GitHub-hosted runners
 until the provider demonstrates VM isolation, token scoping, network egress controls, and complete
-OIDC support. Set `GITFACET_CI_HEAVY_RUNNER` in repository Actions variables to the provider label.
-The value routes `build-dist`, `shard-fast`, `shard-e2e-host`, `shard-dist`, `shard-load`,
-`shard-saas`, `shard-public`, `cd-dist.package`, `cd-e2e-live.live`, and `cd-public-pr.prepare`.
-`GITFACET_CI_RUNNER` remains a fallback for one-label installations. `cd-railway.build`,
+OIDC support. Set `GITFACET_CI_HEAVY_RUNNER` in repository Actions variables to the provider's amd64 or arm64
+Linux label. The value routes `build-dist`, `shard-fast`, `shard-e2e-host`, `shard-dist`,
+`shard-load`, `shard-saas`, `shard-public`, and `cd-public-pr.prepare`. Set
+`GITFACET_CD_AMD64_RUNNER` for the amd64-only `cd-dist.package` and `cd-e2e-live.live` jobs (existing installations using an amd64 `GITFACET_CI_HEAVY_RUNNER` should also set it to that amd64 label to stay off `ubuntu-latest`), or
+leave it unset to use `ubuntu-latest`. `GITFACET_CI_RUNNER` remains a fallback for one-label
+installations. `cd-railway.build`,
 `cd-saas.build`, and `cd-saas.deploy-production` stay on `ubuntu-latest` because they carry a
 deployment environment or `packages: write` privileges. Plan, aggregate, scope, publish, and sync
 jobs stay on `ubuntu-latest`.
