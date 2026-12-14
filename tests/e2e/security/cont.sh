@@ -37,7 +37,7 @@ cont_up() {
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     --user 2001:2001 \
-    --pids-limit 256 --memory 1g \
+    --pids-limit 256 --memory 4g \
     --network "${PROJECT}_default" \
     -p 127.0.0.1::8080 \
     -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
