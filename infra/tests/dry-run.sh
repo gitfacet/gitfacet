@@ -1242,8 +1242,9 @@ check "infra-ci.yml: apply-apex-bridge condition (main + dispatch; pages despite
 check "infra-ci.yml: apex_mode dispatch input (default keep) read by the apex-bridge plan and apply only" apex_mode_dispatch_only
 check "infra-ci.yml: plan guard runs between plan and apply" apex_bridge_guard_before_apply
 check "infra-ci.yml: go / no-go probe runs before a railway plan and stops on no go" apex_bridge_probe_before_plan
-# verify-production: reading the apex position never fails the job (rollback-production runs on its
-# failure), and an unreadable position reaches the web check as an empty APEX_MODE.
+# verify-production: reading the apex position and recording the deployed-commit marker never fail
+# the job (rollback-production runs on its failure), and an unreadable position reaches the web
+# check as an empty APEX_MODE.
 # shellcheck disable=SC2016 # literal GitHub expression
 verify_production_position_never_fails() {
   python3 - "$wf/cd-saas.yml" <<'PY2'
@@ -1255,19 +1256,31 @@ except ImportError:
     wf = json.loads(subprocess.check_output(
         ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
 steps = wf["jobs"]["verify-production"]["steps"]
-names = [s.get("name") or s.get("uses", "") for s in steps]
 i = next(k for k, s in enumerate(steps) if s.get("id") == "apex_tofu")
 reading = steps[i:i + 3]
-web = next(s for s in steps if s.get("name") == "Web app smoke check")
-ok = (all(s.get("continue-on-error") is True for s in reading)
+marker = [
+    s for s in steps
+    if s.get("id") == "marker"
+    or (str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        and (s.get("with") or {}).get("name") == "deployed-saas-production")
+]
+web_i = next(k for k, s in enumerate(steps) if s.get("name") == "Web app smoke check")
+web = steps[web_i]
+marker_idx = [k for k, s in enumerate(steps) if s in marker]
+ok = (len(marker) == 2
+      and len(marker_idx) == 2
+      and min(marker_idx) > web_i
+      and steps[marker_idx[0]].get("id") == "marker"
+      and all(s.get("continue-on-error") is True for s in reading)
+      and all(s.get("continue-on-error") is True for s in marker)
       and reading[2].get("id") == "apex"
       and web["env"]["APEX_MODE"] == "${{ steps.apex.outcome == 'success' && steps.apex.outputs.apex_mode || '' }}"
       and "continue-on-error" not in web
-      and all("continue-on-error" not in s for s in steps if s not in reading))
+      and all("continue-on-error" not in s for s in steps if s not in reading and s not in marker))
 sys.exit(0 if ok else 1)
 PY2
 }
-check "cd-saas.yml: verify-production never fails on the apex position read, only on the checks" verify_production_position_never_fails
+check "cd-saas.yml: verify-production never fails on the apex position read or marker upload, only on the checks" verify_production_position_never_fails
 
 # ---------------------------------------------------------------- 12. first deployment ordering
 # The gateway's /ready health check needs the OIDC issuer, which needs the Clerk DNS records.
@@ -1463,7 +1476,9 @@ def run(scenario):
         for k, v in scenario.get("outputs", {}).get(j, {}).items():
             ctx["needs.%s.outputs.%s" % (j, k)] = v
         if j == "gate":
-            ctx["needs.gate.outputs.enabled"] = ctx.get("vars.SAAS_CD_ENABLED") == "true" and "true" or "false"
+            enabled = ctx.get("vars.SAAS_CD_ENABLED") == "true"
+            ctx["needs.gate.outputs.enabled"] = "true" if enabled else "false"
+            ctx["needs.gate.outputs.changed"] = ctx.get("gate.changed", "true" if enabled else "false")
         if j == scenario.get("cancel_after"):
             ctx["CANCELLED"] = True  # the run is cancelled once this job has finished
     return result
@@ -1522,6 +1537,9 @@ expect("manual dispatch, target staging", {"ctx": {**dispatch, "inputs.target": 
        {"deploy-staging": True, **none_prod})
 expect("cd-saas disabled", {"ctx": {**push, "vars.SAAS_CD_ENABLED": "", "vars.STAGING_E2E_ENABLED": "true",
        "vars.PROD_INFRA_ENABLED": "true"}}, {"build": False, "deploy-staging": False, **none_prod})
+expect("docs-only push skipped by gate",
+       {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true", "gate.changed": "false"}},
+       {"build": False, "deploy-staging": False, "smoke-staging": False, "e2e-staging": False, "rollback-staging": False, **none_prod})
 all_on = {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"}
 expect("run cancelled after a successful E2E", {"ctx": all_on, "outputs": started, "cancel_after": "e2e-staging"},
        {"e2e-staging": True, "rollback-staging": False, **none_prod})
@@ -1654,7 +1672,7 @@ for needle in ("smoke-deployed.sh", "/api/health", "railway-domain-status.sh", "
 print("\n".join(failures) if failures else "ok")
 PY2
   ) || gating_out="evaluator crashed: $gating_out"
-  check "cd-saas.yml: production, E2E and rollback gating under 19 scenarios, cancellation included" test "$gating_out" = ok
+  check "cd-saas.yml: production, E2E and rollback gating under 20 scenarios, cancellation included" test "$gating_out" = ok
   if [[ $gating_out != ok ]]; then while IFS= read -r line; do echo "  $line"; done <<<"$gating_out"; fi
 fi
 
