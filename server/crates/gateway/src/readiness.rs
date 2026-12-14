@@ -241,17 +241,19 @@ impl Readiness {
         self.done.notify_waiters();
     }
 
-    /// Record a request-scoped head-check failure. A fixed repository must become unready
-    /// immediately after an action observes an upstream outage or invalid rules.
+    /// Record a request-scoped head-check failure. Only fixed-repository probes (`tip: Some(...)`)
+    /// are downgraded; tip-less SaaS probes leave readiness intact so one tenant's bad rules or
+    /// revoked token cannot fail the shared multi-tenant instance.
     pub fn fail(&self, reason: &'static str) {
         let mut last = self.last.lock().unwrap();
-        if let Some(previous) = last.as_ref() {
-            *last = Some(Probe {
-                at: Instant::now(),
-                tip: previous.tip.clone(),
-                outcome: Err(reason),
-            });
-        }
+        let Some(previous) = last.as_ref().filter(|p| p.tip.is_some()) else {
+            return;
+        };
+        *last = Some(Probe {
+            at: Instant::now(),
+            tip: previous.tip.clone(),
+            outcome: Err(reason),
+        });
         self.done.notify_waiters();
     }
 
@@ -577,5 +579,33 @@ mod tests {
         assert!(r.try_start());
         r.abandon();
         assert!(r.try_start());
+    }
+
+    #[test]
+    fn fail_ignores_tipless_saas_probe_but_fails_fixed_repo_probe() {
+        let r = Readiness::default();
+        assert!(r.try_start());
+        r.finish(Probe {
+            at: Instant::now(),
+            tip: None,
+            outcome: Ok(()),
+        });
+        r.fail("rules unavailable");
+        let last_saas = r.last().unwrap();
+        assert_eq!(last_saas.outcome, Ok(()));
+        assert_eq!(
+            answer_saturated(Some(&last_saas), Tip::Same, None, Instant::now()),
+            Ok(())
+        );
+
+        assert!(r.try_start());
+        r.finish(probe(Instant::now(), Ok(())));
+        r.fail("rules unavailable");
+        let last_fixed = r.last().unwrap();
+        assert_eq!(last_fixed.outcome, Err("rules unavailable"));
+        assert_eq!(
+            answer(Some(&last_fixed), Tip::Same, None, Instant::now()),
+            Err("rules unavailable")
+        );
     }
 }

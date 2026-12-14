@@ -658,7 +658,7 @@ impl ReferenceRepository {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(u64::MAX);
             if kind != Some("blob")
-                || !(path.ends_with(".permissions") || path.starts_with(".org/"))
+                || !(acl::permissions_dir(path).is_some() || path.starts_with(".org/"))
             {
                 continue;
             }
@@ -925,17 +925,37 @@ struct CheckState {
     last: Option<(u64, Result<String, HeadCheckError>)>,
 }
 
+struct GenerationGuard<'a> {
+    checker: &'a SharedHeadChecker,
+    generation: u64,
+    completed: bool,
+}
+
+impl Drop for GenerationGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut state = self.checker.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation == self.generation && state.running {
+            state.running = false;
+            drop(state);
+            self.checker.done.notify_waiters();
+        }
+    }
+}
+
 /// Shared head checks. Calls arriving during generation `g` wait for `g`, then share exactly one
 /// successor check when `g` succeeds. A failed generation is propagated to every waiter without a
 /// retry stampede.
 pub struct SharedHeadChecker {
-    state: Mutex<CheckState>,
+    state: std::sync::Mutex<CheckState>,
     done: Notify,
 }
 impl Default for SharedHeadChecker {
     fn default() -> Self {
         Self {
-            state: Mutex::new(CheckState::default()),
+            state: std::sync::Mutex::new(CheckState::default()),
             done: Notify::new(),
         }
     }
@@ -946,51 +966,70 @@ impl SharedHeadChecker {
         F: Fn() -> Fut + Clone,
         Fut: std::future::Future<Output = Result<String>>,
     {
-        let (arrival_generation, run_now) = {
-            let mut state = self.state.lock().await;
+        let (arrival_generation, leader_guard) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.running {
-                (state.generation, false)
+                (state.generation, None)
             } else {
                 state.running = true;
                 state.generation += 1;
-                (state.generation, true)
+                let generation = state.generation;
+                (
+                    generation,
+                    Some(GenerationGuard {
+                        checker: self,
+                        generation,
+                        completed: false,
+                    }),
+                )
             }
         };
-        if run_now {
-            return self.run_generation(timeout, operation).await;
+        if let Some(guard) = leader_guard {
+            return self.run_generation(guard, timeout, operation).await;
         }
         loop {
             let notified = self.done.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let mut state = self.state.lock().await;
-            if state.running {
-                drop(state);
-                notified.await;
-                continue;
-            }
-            if let Some((generation, result)) = &state.last {
-                if *generation > arrival_generation {
-                    return result.clone().map_err(anyhow::Error::new);
-                }
-                if *generation == arrival_generation {
-                    if let Err(error) = result {
-                        return Err(anyhow::Error::new(error.clone()));
+            let successor_guard = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.running {
+                    None
+                } else {
+                    if let Some((generation, result)) = &state.last {
+                        if *generation > arrival_generation {
+                            return result.clone().map_err(anyhow::Error::new);
+                        }
+                        if *generation == arrival_generation {
+                            if let Err(error) = result {
+                                return Err(anyhow::Error::new(error.clone()));
+                            }
+                        }
                     }
-                    // This waiter is the sole caller that starts the successor. Other waiters
-                    // observe `running=true` and join this generation.
+                    // Start a new generation either as the sole successor after an `Ok` check, or
+                    // to recover if the leader of `arrival_generation` was cancelled mid-flight.
                     state.running = true;
                     state.generation += 1;
-                    drop(state);
-                    return self.run_generation(timeout, operation).await;
+                    Some(GenerationGuard {
+                        checker: self,
+                        generation: state.generation,
+                        completed: false,
+                    })
                 }
+            };
+            if let Some(guard) = successor_guard {
+                return self.run_generation(guard, timeout, operation).await;
             }
-            drop(state);
             notified.await;
         }
     }
 
-    async fn run_generation<F, Fut>(&self, timeout: Duration, operation: F) -> Result<String>
+    async fn run_generation<F, Fut>(
+        &self,
+        mut guard: GenerationGuard<'_>,
+        timeout: Duration,
+        operation: F,
+    ) -> Result<String>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<String>>,
@@ -1003,10 +1042,12 @@ impl SharedHeadChecker {
             .as_ref()
             .map(Clone::clone)
             .map_err(classify_head_error);
-        let mut state = self.state.lock().await;
-        state.last = Some((state.generation, public));
-        state.running = false;
-        drop(state);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.last = Some((guard.generation, public));
+            state.running = false;
+            guard.completed = true;
+        }
         self.done.notify_waiters();
         result
     }
@@ -1306,6 +1347,148 @@ mod tests {
         .unwrap();
         let history = reference.rights_history(&second, 5).await.unwrap();
         assert_eq!(history, vec![(second, vec![first])]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn shared_head_checker_recovers_after_leader_cancelled() {
+        let checker = Arc::new(SharedHeadChecker::default());
+        let started = Arc::new(Notify::new());
+        let leader = {
+            let c = checker.clone();
+            let s = started.clone();
+            tokio::spawn(async move {
+                c.check(Duration::from_secs(10), || {
+                    let s = s.clone();
+                    async move {
+                        s.notify_one();
+                        std::future::pending::<Result<String>>().await
+                    }
+                })
+                .await
+            })
+        };
+        started.notified().await;
+        leader.abort();
+        let _ = leader.await;
+
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(1),
+            checker.check(Duration::from_secs(1), || async { Ok("head-ok".into()) }),
+        )
+        .await
+        .expect("checker must not hang after leader cancellation")
+        .unwrap();
+        assert_eq!(recovered, "head-ok");
+    }
+
+    #[tokio::test]
+    async fn shared_head_checker_waiter_takes_over_when_leader_cancelled() {
+        let checker = Arc::new(SharedHeadChecker::default());
+        let started = Arc::new(Notify::new());
+        let leader = {
+            let c = checker.clone();
+            let s = started.clone();
+            tokio::spawn(async move {
+                c.check(Duration::from_secs(10), || {
+                    let s = s.clone();
+                    async move {
+                        s.notify_one();
+                        std::future::pending::<Result<String>>().await
+                    }
+                })
+                .await
+            })
+        };
+        started.notified().await;
+
+        let waiter = {
+            let c = checker.clone();
+            tokio::spawn(async move {
+                c.check(Duration::from_secs(1), || async {
+                    Ok("takeover-ok".into())
+                })
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        leader.abort();
+        let _ = leader.await;
+
+        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must not hang when leader is cancelled")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, "takeover-ok");
+    }
+
+    #[tokio::test]
+    async fn permission_files_ignore_suffixed_ordinary_files() {
+        let root = test_repository_root("perm-suffix");
+        let source = root.join("source");
+        let bare_root = root.join("reference");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::create_dir_all(source.join(".org")).unwrap();
+        std::fs::create_dir_all(source.join("docs")).unwrap();
+        command(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        command(&source, &["config", "user.email", "test@example.invalid"]);
+        command(&source, &["config", "user.name", "test"]);
+        std::fs::write(source.join(".permissions"), "version: 2\n").unwrap();
+        std::fs::write(source.join("sub/.permissions"), "version: 2\n").unwrap();
+        std::fs::write(source.join(".org/users.yaml"), "version: 2\nusers: {}\n").unwrap();
+        std::fs::write(
+            source.join("docs/report.permissions"),
+            vec![b'x'; acl::push_policy::MAX_RIGHTS_FILE_BYTES as usize + 1024],
+        )
+        .unwrap();
+        command(&source, &["add", "-A"]);
+        command(&source, &["commit", "-qm", "initial"]);
+        let head1 = command(&source, &["rev-parse", "HEAD"]);
+
+        std::fs::write(
+            source.join("docs/report.permissions"),
+            "changed small content\n",
+        )
+        .unwrap();
+        command(&source, &["add", "docs/report.permissions"]);
+        command(&source, &["commit", "-qm", "modify ordinary suffixed file"]);
+        let head2 = command(&source, &["rev-parse", "HEAD"]);
+
+        let bare = bare_root.join("tenant/org/repo.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let reference = ReferenceRepository::new(
+            bare_root,
+            TenantContext {
+                id: "tenant".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+
+        let files1 = reference.permission_files_at(&head1).await.unwrap();
+        let paths1: Vec<&str> = files1.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths1.contains(&".permissions"));
+        assert!(paths1.contains(&"sub/.permissions"));
+        assert!(paths1.contains(&".org/users.yaml"));
+        assert!(!paths1.contains(&"docs/report.permissions"));
+
+        let d1 = reference.permission_tree_digest(&head1).await.unwrap();
+        let d2 = reference.permission_tree_digest(&head2).await.unwrap();
+        assert_eq!(d1, d2);
         let _ = std::fs::remove_dir_all(root);
     }
 }
