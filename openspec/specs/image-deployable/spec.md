@@ -21,11 +21,18 @@ The image SHALL contain the git-acl gateway, josh-proxy at version `r26.08.28` d
 - **AND** the git version written in the startup log is the same in both cases, the one pinned in the image
 
 ### Requirement: Unprivileged process
-All the processes of the image MUST run under a non-administrator user, without any additional system capability, and the image MUST work with a read-only file system except for the temporary folder `/tmp`.
+All the processes of the OSS image MUST run under a non-administrator user, without any additional system capability, and the image MUST work with a read-only file system except for the temporary folder `/tmp`.
+
+The SaaS image starts as root just long enough to prepare its volume (Railway volumes are mounted as root): `entrypoint.sh` MUST only create `/cache/josh`, `/cache/reference`, and the state folder, give them to the `git` user (UID 2001) if they do not already belong to it, then drop its privileges before launching anything else. Once started, processes of the SaaS image MUST NOT run as root; it MUST work with `--cap-drop=ALL` plus only the `CHOWN`, `SETUID` and `SETGID` capabilities, and no binary of the image SHALL keep a setuid or setgid bit.
 
 #### Scenario: container user
-- **WHEN** one runs `docker run --read-only --tmpfs /tmp …` (read-only file system, with an in-memory `/tmp` folder as the only writable one) then lists the processes
+- **WHEN** the OSS image is run with `docker run --read-only --tmpfs /tmp …` (read-only file system, with an in-memory `/tmp` folder as the only writable location) then the processes are listed
 - **THEN** no process runs under the `root` user and the instance becomes ready
+
+#### Scenario: SaaS image after dropping privileges
+- **GIVEN** the SaaS image run with `--cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --security-opt=no-new-privileges:true`
+- **WHEN** the instance is ready and the processes are listed
+- **THEN** process no. 1 is `tini` and all processes, including `gitfacet-saas`, run as UID 2001
 
 ### Requirement: A single exposed port
 The gateway SHALL listen on the address given by `GITACL_LISTEN` (default `0.0.0.0:8080`), on all interfaces. josh-proxy MUST listen only on the container's local interface (`127.0.0.1`) and never be reachable from outside.
@@ -65,17 +72,17 @@ which deletes unreferenced objects, MUST NOT be run: it corrupts this repository
 - **THEN** a single pack file remains, the clones in progress succeed, the view heads keep their identifiers and the next push succeeds
 
 ### Requirement: Repacking never concurrent with a push
-The repack of josh-proxy's internal repository and the forwarding of a push to josh-proxy MUST exclude each other on an instance, through a lock: a repack waits for the end of the pushes being forwarded, and a push waits for the end of the repack in progress. Live repacking is only verified during clones (scenario 19), not during pushes.
+The maintenance of the reference repository (repack, pruning of unreachable objects) and the write of a push MUST exclude each other on an instance, through the per-repository write lock: a maintenance waits for the end of the write in progress, and a write waits for the end of the maintenance. Pushes are no longer forwarded to josh-proxy; the repack of josh-proxy's internal repository only runs alongside reads (scenario 19).
 
 #### Scenario: push arrived during a repack
-- **GIVEN** the gateway has started a repack
-- **WHEN** bob's authorized push is ready to be forwarded to josh-proxy
-- **THEN** the forwarding waits for the end of the repack, then the push succeeds
+- **GIVEN** the gateway has started a maintenance of the reference repository
+- **WHEN** bob's authorized push is ready to be written
+- **THEN** the write waits for the end of the maintenance, then the push succeeds
 
 #### Scenario: simultaneous pushes around a repack
-- **GIVEN** an instance whose josh internal repository has 19 pack files
-- **WHEN** ten people push authorized changes on different folders at the same time
-- **THEN** no push fails because of the repack: each one is accepted, or refused with the code `amont` because `main` has changed
+- **GIVEN** a maintenance of the reference repository is due
+- **WHEN** eight people push authorized changes on mutually invisible folders at the same time (within `GITACL_MAX_CONCURRENT_PUSHES=8`)
+- **THEN** no push fails because of the maintenance: each one is accepted
 
 ### Requirement: Mandatory variables
 The instance MUST always require `GITACL_REPO` (path of the upstream repository on the Git server that josh-proxy relays, for example `acme/company-brain`). With the `oidc` identity provider (`identite` capability), it MUST also require `OIDC_ISSUER` (issuer, in https), `OIDC_AUDIENCES` (accepted values for the token's `aud` recipient, separated by commas) and `ORG_DOMAIN` (domain of the accepted emails, in lowercase). A private upstream repository requires `GITACL_UPSTREAM_TOKEN` (upstream token).
@@ -114,7 +121,7 @@ of the discovery). With `dev`, any `OIDC_*` or `ORG_DOMAIN` variable MUST stop t
 - **THEN** the response contains `gitfacet_cli_client_id` equal to `gfct-cli` (`identite` capability)
 
 ### Requirement: Configuration error versus network outage
-A configuration error (missing or malformed variable, non-https address, advertised issuer different from the configured issuer) MUST stop the process with a non-zero code and a message `configuration invalide : …` ("invalid configuration: …") that lists all the errors, without any secret value. A network outage (identity provider or upstream repository unreachable) MUST NOT stop the process: `/ready` and the Git requests that depend on it answer HTTP 503, and the gateway retries.
+A configuration error (missing or malformed variable, non-https address, advertised issuer different from the configured issuer) MUST stop the process with a non-zero code and a message `invalid configuration: …` that lists all the errors, without any secret value. A network outage (identity provider or upstream repository unreachable) MUST NOT stop the process: `/ready` and the Git requests that depend on it answer HTTP 503, and the gateway retries.
 
 #### Scenario: non-https address
 - **GIVEN** the `oidc` provider is active and `OIDC_ISSUER=http://idp.acme.test`
@@ -140,20 +147,25 @@ A configuration error (missing or malformed variable, non-https address, adverti
 - **THEN** the response is HTTP 200
 
 ### Requirement: Readiness check endpoint
-`GET /ready` SHALL answer HTTP 200 only if: josh-proxy answers locally with the three hardened settings, with `oidc`, the issuer's discovery and keys are loaded, and the upstream repository answers with the upstream token and contains `main`. Otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets.
+`GET /ready` SHALL answer HTTP 200 only if every condition of `"Readiness conditions"` holds; otherwise HTTP 503. The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. The details go into the log, without secrets. Timing, freshness, connection-ceiling exclusion, and probe-cap rules are governed by `"Readiness answered from memory"`, `"Readiness refresh time limit"`, and `"Public probe endpoints"`.
 
 #### Scenario: upstream token revoked
 - **GIVEN** the upstream token has been revoked on GitHub
-- **WHEN** the platform calls `/ready`
-- **THEN** the response is HTTP 503 with an empty body, and the log says `dépôt amont : refusé (401)` ("upstream repository: refused (401)")
+- **WHEN** the platform calls `/ready` after any prior successful action head check is older than `GITACL_READY_CHECK_SECS=10` (or after an action head check fails with HTTP 401)
+- **THEN** the response is HTTP 503 with an empty body, and the log records the upstream refusal reason (HTTP 401) without any secret
 
 #### Scenario: instance ready
 - **WHEN** all the checks succeed
-- **THEN** `/ready` answers HTTP 200 without details, and the log says `josh-proxy r26.08.28`, with `oidc` the issuer, and `dépôt amont : ok` ("upstream repository: ok")
-- **AND** with `dev`, the startup log also contains a JSON line that carries `fournisseur` set to `dev` and the full warning of the `dev` provider (`identite` capability)
+- **THEN** `/ready` answers HTTP 200 without details, and the log records that hardened josh-proxy, the configured identity provider (with `oidc`, the issuer), and the upstream repository check succeeded, without secrets
+- **AND** with `dev`, the startup log also carries the `IDENTITY_PROVIDER=dev` warning (`identite` capability)
+
+#### Scenario: ready under push load
+- **GIVEN** the instance processes as many pushes as allowed and other pushes are being refused, with a head check from within `GITACL_READY_CHECK_SECS` (or a responsive upstream)
+- **WHEN** the platform calls `/ready` every 0.5 s
+- **THEN** each answer comes in less than 1 s (never queued behind pushes, and reusing the shared check)
 
 ### Requirement: Served addresses
-With any provider, the gateway SHALL serve `GET /` and `HEAD /` with a public, repository-neutral landing response, `GET /healthz`, `GET /ready` and, for the repository, `GET /<repository>.git/info/refs?service=git-upload-pack` or `?service=git-receive-pack`, `POST /<repository>.git/git-upload-pack` and `POST /<repository>.git/git-receive-pack`. With `oidc` only, it SHALL also serve `GET /.well-known/oauth-protected-resource` (discovery for the CLI, `identite` capability). No web sign-in page is served: sign-in goes through the `gfct` CLI. Any other address MUST receive HTTP 404 (under `/<repository>.git`, after authentication).
+With any provider, the gateway SHALL serve `GET /` and `HEAD /` with a public, repository-neutral landing response, `GET /healthz`, `GET /ready`, `GET /status` ("Operator status") and, for the repository, `GET /<repository>.git/info/refs?service=git-upload-pack` or `?service=git-receive-pack`, `POST /<repository>.git/git-upload-pack` and `POST /<repository>.git/git-receive-pack`, plus the address of "Discovery address with oidc". No web sign-in page is served: sign-in goes through the `gfct` CLI. Any other address MUST receive HTTP 404 (under `/<repository>.git`, after authentication).
 
 #### Scenario: unknown address
 - **WHEN** one calls `GET /admin` without credentials
@@ -183,10 +195,24 @@ Every response of the gateway MUST carry `Cache-Control: no-store, private` and 
 - **THEN** each HTTP response of the gateway carries `Cache-Control: no-store, private` and `Vary: Authorization`
 
 ### Requirement: No durable state
-The instance MUST NOT use a database, a persistent volume or an external cache. It SHALL only write into the temporary folder, whose loss at restart has no functional consequence, and several instances SHALL be able to serve at the same time. Without a volume (Railway by default), this folder is lost at each restart: the first following clone rebuilds josh's cache.
+The OSS image (`dist/Dockerfile`) MUST NOT require a database, a persistent volume, or an external cache: its reference repository (defaulting to `<GITACL_STATE_DIR>/reference` when `GITACL_REFERENCE_DIR` is unset) and josh-proxy cache live in the rebuildable temporary working folder (`<GITACL_STATE_DIR>` / `/tmp`), whose loss on restart has no functional consequence, and several OSS instances SHALL be able to serve the same upstream repository at the same time, coordinated solely by conditional upstream writes.
+
+The SaaS image (`dist/Dockerfile.saas`), preserving the `saas-josh-pool` exception, mounts a single encrypted-at-rest persistent Railway Volume at `/cache`, holding `/cache/josh` (`JOSH_POOL_CACHE_DIR`) for each workspace's josh cache and `/cache/reference/<tenant>.git` (`GITACL_REFERENCE_DIR=/cache/reference`, mode `0700`, owned by UID 2001, outside `josh-pool`'s `/cache/josh` LRU disk-reclamation scope) for reference repositories, while `GITACL_STATE_DIR=/tmp/git-acl` remains ephemeral for transient push working repositories (`SEC-03`), and the `web` control plane keeps its data in Postgres. The volume MUST remain strictly rebuildable working/cache state: **it MUST NOT hold any token or secret**, at each startup any retained local reference copy MUST be strictly re-synchronized and reset to GitHub's refs (and rebuilt from scratch if missing, empty, or invalid) before `/ready` returns 200, and losing the volume has no correctness consequence (only forfeiting warm startup speed). Because a Railway Volume cannot be shared across replicas, Stage 1 deploys one vertically scaled Railway `gateway` instance (`dist/Dockerfile.saas`), while rolling deploys and stateless conditional-write instances remain safe.
+
+Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
+
+#### Scenario: Railway volume is disposable
+- **GIVEN** the Railway Volume is empty or its rebuildable files are lost
+- **WHEN** the gateway starts
+- **THEN** it rebuilds the reference repository and josh-proxy cache from the upstream before `/ready` returns 200, with no loss of confirmed upstream commits
+
+#### Scenario: SaaS image after loss of the volume
+- **GIVEN** an instance of the SaaS image (`dist/Dockerfile.saas`) whose Railway Volume (`/cache`, holding `/cache/josh` and `/cache/reference`) is new and empty
+- **WHEN** alice clones her organization's repository after startup completes
+- **THEN** the clone succeeds without any other action, and the volume contains only rebuildable josh caches and reference repositories (no token or secret file)
 
 #### Scenario: operations spread over two instances
-- **GIVEN** two new instances behind the same address
+- **GIVEN** two fresh instances of the OSS image behind the same address
 - **WHEN** bob clones on the first one then runs `git fetch` on the second one
 - **THEN** the fetch receives no commit and `origin/main` keeps the same identifier
 
@@ -195,13 +221,22 @@ The instance MUST NOT use a database, a persistent volume or an external cache. 
 - **WHEN** alice clones
 - **THEN** the clone succeeds without any other action
 
+#### Scenario: restart right after an accepted push
+- **GIVEN** bob's push was accepted
+- **WHEN** the instance restarts and loses its temporary folder
+- **THEN** bob's commit is on `main` of the upstream repository and in the next clone
+
 ### Requirement: Confined upstream token
-The upstream token MUST only be used between the instance and the upstream repository: never returned to a client, never written in the log, an error message or a `/ready` response. The credentials sent by a client MUST NOT be forwarded to the upstream repository.
+The upstream token MUST only be used between the gateway and the upstream repository: never returned to a client, never written in the log, an error message or a `/ready` response, and never given to josh-proxy, whose upstream is the gateway's internal service (`reference-repository` capability). The credentials sent by a client MUST NOT be forwarded to the upstream repository.
 
 #### Scenario: upstream repository error
 - **GIVEN** the upstream repository refuses a push by bob
 - **WHEN** the gateway relays the refusal
 - **THEN** neither the response to bob nor the log contain the upstream token, and the upstream repository only saw the upstream token
+
+#### Scenario: josh-proxy without the token
+- **WHEN** one reads the environment and the incoming request headers of josh-proxy in a running instance
+- **THEN** the upstream token appears in neither
 
 ### Requirement: Write on main reserved to the gateway
 The upstream repository MUST carry an active branch rule on `main` that blocks its update, deletion and forced write, requires a linear history, and only exempts the identity with which the gateway writes to the upstream. Without it, the guarantees of push control do not hold. Read access to the GitHub repository MUST be restricted separately to the super-admins and to this identity: the rule does not limit reading.
@@ -248,11 +283,11 @@ After putting into service, a direct write on GitHub SHALL remain exceptional an
 - **THEN** the gateway serves the views again from the next operation
 
 ### Requirement: Minimal log
-The instance SHALL write one structured line per operation on the standard output: date, active identity provider (`oidc` or `dev`), identifier or `anonyme` (anonymous), operation (`lecture` (read), `push`, `contrôle` (check)), result, HTTP code, duration, and for a push the upstream heads before and after and the refusal codes. It MUST NOT write any token, file content, path or commit message in it.
+The instance SHALL write one structured line per operation on the standard output: date, active identity provider (`oidc` or `dev`), identifier or `anonymous`, operation (`read`, `push`, `check`), result, HTTP code, duration, and for a push the upstream heads before and after and the refusal codes. It MUST NOT write any token, file content, path or commit message in it.
 
 #### Scenario: refused push logged
-- **WHEN** bob pushes `rh/direction/notes.md` and receives a `non-autorise` refusal
-- **THEN** the log contains a line with `bob`, `push`, `refusé` (refused), the code `non-autorise`, and does not contain `rh/direction/notes.md`
+- **WHEN** bob pushes `rh/direction/notes.md` and receives an `unauthorized` refusal
+- **THEN** the log contains a line with `bob`, `push`, `refused`, the code `unauthorized`, and does not contain `rh/direction/notes.md`
 
 
 ### Requirement: Private image built from dist/
@@ -273,3 +308,107 @@ The Railway deployment SHALL use the image of `dist/Dockerfile` with `IDENTITY_P
 #### Scenario: dev configuration refused in production
 - **WHEN** someone sets `IDENTITY_PROVIDER=dev` on the Railway service that has `OIDC_*` variables
 - **THEN** the new instance refuses to start (`identite` capability, "dev provider never implicit") and the old one keeps serving
+
+### Requirement: Public probe endpoints
+The host's probes do not send credentials: `/ready` and `/healthz` are therefore public and MUST only return the response code, without a version, issuer or upstream repository state. At most 16 `/ready` probes SHALL wait for a refresh at once. Beyond that, a probe MUST be answered from the last known state without waiting; when no fresh successful state exists, it gets HTTP 503 at once.
+
+#### Scenario: probe without credentials
+- **WHEN** the platform calls `/ready` or `/healthz` without credentials
+- **THEN** the response carries the status code, and neither the version, nor the issuer, nor the state of the upstream repository
+
+#### Scenario: probe flood
+- **GIVEN** 16 `/ready` probes in progress
+- **WHEN** another probe arrives
+- **THEN** it gets the last known status at once, without waiting for a refresh
+- **AND** if no fresh successful state exists, that status is HTTP 503 with an empty body. In multi-tenant mode, a tip-less success is fresh for this fallback only for `READY_TTL` (5 s).
+
+### Requirement: Readiness answered from memory
+`/ready` and `/healthz` MUST NOT count against `GITACL_MAX_CONNECTIONS` (nor queue behind it or the push lock), and `#92`'s 16-probe cap (`"Public probe endpoints"`) remains in force.
+- In **fixed-repository mode**, `/ready` SHALL answer from memory (in under 1 s) using the last head check made by an action if it is younger than `GITACL_READY_CHECK_SECS` (default `10 s`) and the served-head rules are valid, and otherwise join or trigger one shared upstream head check bounded by `"Readiness refresh time limit"`. `/ready` MUST answer HTTP 503 when the last head check failed, when no successful head check is younger than `GITACL_READY_CHECK_SECS=10` and a fresh shared check fails or times out, or when the rules of the served head (or an announced newer head that fails within `GITACL_RULES_FAIL_SECS`) are invalid.
+- In **multi-tenant mode** (no fixed repository, SaaS), normal `/ready` calls MUST check the control plane directly and MUST NEVER reuse a tip-less cached success (`M12`); only the saturated public-probe fallback (`> 16` concurrent probes under `"Public probe endpoints"`) MAY reuse a tip-less successful control-plane check while younger than `READY_TTL` (`5 s`).
+
+#### Scenario: readiness while every push permit is taken (D1)
+- **GIVEN** a ready fixed-repository instance whose push permits (`GITACL_MAX_CONCURRENT_PUSHES`) are occupied or blocked on an upstream write, with a successful action head check younger than `GITACL_READY_CHECK_SECS=10` (or a responsive upstream)
+- **WHEN** the platform probes `/ready` every 0.5 s for 15 s
+- **THEN** every probe answers HTTP 200 in less than 1 s without queuing behind pushes
+
+#### Scenario: probe at the connection ceiling
+- **GIVEN** as many Git requests are in flight as `GITACL_MAX_CONNECTIONS` allows, pushes waiting in the queue included, with a head check within `GITACL_READY_CHECK_SECS` (or a responsive upstream)
+- **WHEN** the platform calls `/ready`
+- **THEN** `/ready` is not blocked by the connection ceiling and answers in less than 1 s (and never more than `GITACL_HEAD_CHECK_SECS` plus local overhead if it triggers a fresh check during an upstream stall)
+
+#### Scenario: invalid rules then fix
+- **GIVEN** a commit with an invalid permission file at the head of `main`
+- **WHEN** a request observes that head and `/ready` is called, then a fixing commit is pushed upstream and a fresh check or `/ready` call runs
+- **THEN** the first call answers HTTP 503 and the second answers HTTP 200
+
+#### Scenario: control plane stopped in multi-tenant mode (M12)
+- **GIVEN** the SaaS image, without a fixed repository, answering `/ready` HTTP 200
+- **WHEN** the control plane stops and `/ready` is called once
+- **THEN** the normal call checks the control plane directly (never reusing a tip-less control-plane success) and answers HTTP 503
+
+### Requirement: Readiness refresh time limit
+In fixed-repository mode, each `/ready` upstream check SHALL join or trigger the shared head check bounded by `GITACL_HEAD_CHECK_SECS` (default `3 s`, connection and answer included): past `GITACL_HEAD_CHECK_SECS`, the check SHALL be cancelled and recorded as failed, `/ready` SHALL answer HTTP 503, and the next probe or action starts a fresh check.
+
+#### Scenario: hung check
+- **GIVEN** an upstream that accepts connections and never answers, and no action head check younger than `GITACL_READY_CHECK_SECS=10`
+- **WHEN** the platform calls `/ready`
+- **THEN** the shared check fails within `GITACL_HEAD_CHECK_SECS` (`3 s`), `/ready` answers HTTP 503 in under 4 s, and the next probe or action starts a new check
+
+### Requirement: Graceful shutdown
+On SIGTERM or SIGINT, the instance MUST refuse new connections at once and SHALL let the requests in flight finish for at most `GITACL_DRAIN_SECS` seconds (default 30, from 1 to 30; any other value stops the startup), then exit with code 0. In the all-in-one image, josh-proxy MUST be stopped only after the gateway has exited.
+
+#### Scenario: read in flight during a restart (G1)
+- **GIVEN** a read in progress that needs about 12 s
+- **WHEN** the container receives SIGTERM 2 s after its start
+- **THEN** the read succeeds, a new request 0.5 s after the signal is refused, and the container exits with code 0
+
+#### Scenario: request that never ends
+- **GIVEN** `GITACL_DRAIN_SECS=30` and a request in flight that does not end
+- **WHEN** the instance receives SIGTERM
+- **THEN** the gateway exits with code 0 about 30 s later, then josh-proxy is stopped
+
+### Requirement: Host stop delay
+The deployment MUST give the instance at least `GITACL_DRAIN_SECS` plus a few seconds between the stop signal and a forced kill. The provided Railway templates (`dist/railway/railway.toml` and `dist/saas/railway.toml`) SHALL set `drainingSeconds = 40` and the provided Compose file `stop_grace_period: 40s`. OpenTofu-managed Railway deployments (`infra/modules/railway`) MUST enforce an equivalent drain delay (configuring it in `infra/modules/railway/main.tf` is tracked as an infra follow-up because the Railway Terraform provider resource currently omits `drainingSeconds`).
+
+#### Scenario: Railway template
+- **WHEN** an instance is deployed from `dist/railway/railway.toml` or `dist/saas/railway.toml` with the default drain
+- **THEN** Railway waits 40 s after SIGTERM before killing it, more than the 30 s drain
+
+### Requirement: Discovery address with oidc
+With `oidc` only, the gateway SHALL also serve `GET /.well-known/oauth-protected-resource` (discovery for the CLI, `identite` capability). No web sign-in page is served: sign-in goes through the `gfct` CLI.
+
+#### Scenario: discovery with oidc
+- **GIVEN** the `oidc` provider is active
+- **WHEN** one calls `GET /.well-known/oauth-protected-resource`
+- **THEN** the response is HTTP 200
+
+### Requirement: Readiness conditions
+The conditions of `/ready` SHALL be: josh-proxy answers locally with the three hardened settings; with `oidc`, the issuer's discovery and keys are loaded; the reference repository is filled and the served head has its rules loaded; the upstream repository answers with the upstream token and contains `main`, per requirements `"Readiness answered from memory"` and `"Readiness refresh time limit"`.
+
+#### Scenario: main missing upstream
+- **GIVEN** the upstream repository answers with the upstream token but no longer contains `main`
+- **WHEN** the platform calls `/ready` after any prior successful action head check is older than `GITACL_READY_CHECK_SECS=10` (or after an action head check observes `main` missing)
+- **THEN** the response is HTTP 503 with an empty body
+
+#### Scenario: josh-proxy not hardened
+- **GIVEN** josh-proxy answers locally without one of its three hardened settings
+- **WHEN** the platform calls `/ready`
+- **THEN** the response is HTTP 503 with an empty body
+
+### Requirement: Operator status
+`GET /status` SHALL list only the repositories of which the authenticated caller is a super-admin, each with its threshold states (`reference-repository`) and its own counters (requests in flight, pushes queued, checks per second, alerts). It MUST contain no path, file name, identity, key or whole-instance figure (those stay in the operator's log and alerts). A caller who is super-admin of none MUST get the same HTTP 404 as an unknown address.
+
+#### Scenario: status refused to a non super-admin
+- **WHEN** bob, who is not a super-admin, or a caller without credentials, calls `GET /status`
+- **THEN** the response is HTTP 404, identical to `GET /admin`
+
+#### Scenario: status for a super-admin
+- **GIVEN** a repository of 2.5 GiB above an envelope limit of 2 GiB
+- **WHEN** antoine, super-admin, calls `GET /status`
+- **THEN** the response gives that repository's guarantee threshold as exceeded with 2.5 GiB and 2 GiB and its counters, and contains no path, file name, identity or key
+
+#### Scenario: two workspaces on one hosted instance
+- **GIVEN** workspaces A and B on one instance, B's repository outside the envelope, and zoe super-admin of A only
+- **WHEN** zoe calls `GET /status`
+- **THEN** the response lists only A's repository and A's counters, nothing in it reveals that B exists, and a caller with no workspace gets the 404 of an unknown address

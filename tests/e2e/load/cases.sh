@@ -4,7 +4,7 @@
 # Each scenario reproduces a defect found by the stress test of Dec 11, 2026 (A..I), locks in
 # what held (J..N), or verifies the managed local-reference path (R2). It reports failures with `fail_reason <token>`: the token is what
 # known-failures.tsv matches, so an expected failure only stays green while it fails for the
-# expected reason. Requirements cited are in openspec/changes/add-load-robustness-requirements/.
+# expected reason. Requirements cited are in openspec/specs/load-robustness/spec.md.
 #
 # "GitHub-like latency" = GITHUB_LATENCY_MS (150 ms) per upstream HTTP request: with it, a no-op
 # command costs 2.0 s and the instance serves 31 commands per minute, the values measured on the

@@ -23,7 +23,7 @@ The client-visible guarantee stays `load-robustness` "Push keepalive" of `add-lo
 
 Requirements already modified by `fix-graceful-shutdown-and-push-admission` (#92) and `fix-truthful-push-outcome` (#89) are not touched.
 
-Related: `openspec/changes/add-load-robustness-requirements/` ([NEW] "Push keepalive" of `load-robustness`, scenario H1). This change meets it with a 5 s interval (H1 removed from `tests/e2e/load/known-failures.tsv`).
+Related: `openspec/changes/archive/2026-12-14-add-load-robustness-requirements/` ([NEW] "Push keepalive" of `load-robustness`, scenario H1). This change meets it with a 5 s interval (H1 removed from `tests/e2e/load/known-failures.tsv`).
 
 ## Impact
 
