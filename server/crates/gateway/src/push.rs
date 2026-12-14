@@ -746,21 +746,25 @@ where
         let _first = work;
         let work = replay;
         // The replay repository borrows the checked base from the local reference repository.
-        // It never contacts josh. The write URL is selected by the R2 managed-reference mode.
-        let write_upstream = if app.managed_reference() {
+        // It never contacts josh. Managed mode resolves the real upstream URL from
+        // `ReferenceGitService`; composed/reference-backed mode uses the policy source's real
+        // upstream URL so upstream writes remain direct CAS writes in both topologies.
+        let direct_upstream = if app.managed_reference() {
             let service = app
                 .gw
                 .reference_git
                 .as_ref()
                 .context("managed reference service unavailable")?;
-            git_url(
-                &service
+            Some(
+                service
                     .upstream_repo_url(&s.tenant)
                     .context("real upstream URL unavailable")?,
             )
         } else {
-            git_url(&s.repo_url())
+            app.gw.policy.upstream_url(s)
         };
+        let direct_write = direct_upstream.is_some();
+        let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
         work.run(&["update-ref", "refs/heads/upstream", &head])
             .await
             .context("installing checked base")?;
@@ -799,13 +803,13 @@ where
             &write_upstream,
             &target,
         ];
-        let write = match if app.managed_reference() {
+        let write = match if direct_write {
             work.output_with_auth(&push_args, upstream_secret(s)).await
         } else {
             work.output(&push_args).await
         } {
             Ok(o) => WriteCall::new(
-                app.managed_reference(),
+                direct_write,
                 o.status.success(),
                 &String::from_utf8_lossy(&o.stdout),
                 &String::from_utf8_lossy(&o.stderr),

@@ -398,14 +398,14 @@ ld_Q1() {
 }
 
 ld_Q2() {
-  setup_test aio GITACL_MAX_CONCURRENT_PUSHES=8 GITACL_PUSH_QUEUE_SECS=3 GITACL_PUSH_KEEPALIVE_SECS=1 || return
+  setup_test aio GITACL_MAX_CONCURRENT_PUSHES=8 GITACL_PUSH_QUEUE_SECS=5 GITACL_PUSH_KEEPALIVE_SECS=1 || return
   local i holder r t0 code pid
   local pids=()
   for i in $(seq 1 9); do
     work_clone "$(printf 'u%02d' "$i")" "q2-$i" || { fail_reason setup "clone $i failed"; return; }
     small_commit "q2-$i" "$(first_owned "$(printf 'u%02d' "$i")")" "q2-$i-$$" 64
   done
-  relay_config upstream '{"hold_receive_pack_s":5,"delay_before_receive_pack_s":25,"fault_count":1}'
+  relay_config upstream '{"delay_before_receive_pack_s":25,"fault_count":1}'
   timed "$WORK/c/$SC/p1" gx u01 -C "$(D q2-1)" push origin HEAD:main & holder=$!
   for i in $(seq 1 60); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.1; done
   [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "queue holder did not reach upstream"; wait "$holder"; return; }
