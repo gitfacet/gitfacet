@@ -495,6 +495,16 @@ async fn busy_port_is_skipped() {
     pool.shutdown().await;
 }
 
+/// A connection accepted by the check's socket would pass for a ready `josh-proxy`.
+#[test]
+fn port_check_socket_refuses_connections() {
+    let f = fixture(1);
+    let port = f.cfg.base_port;
+    let _socket = bind_without_listening(port).unwrap();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invalid_workspace_id_is_refused() {
     let f = fixture(1);
