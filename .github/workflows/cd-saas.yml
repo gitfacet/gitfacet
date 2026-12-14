@@ -535,10 +535,9 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  # Two-tenant E2E. Off until repository variable STAGING_E2E_ENABLED is "true": its prerequisites
-  # (GitHub App installations, web database rows, token minting) are listed in infra/README.md.
-  # Its test tenants and tokens came from Clerk: until run-saas-tenants.sh mints them from the
-  # web app (service accounts with client credentials), leave STAGING_E2E_ENABLED unset.
+  # Two-tenant E2E. Off until repository variable STAGING_E2E_ENABLED is "true" and the
+  # staging environment defines E2E_CLIENT_CREDENTIALS for service accounts registered in the
+  # staging web app for gitfacet/e2e-tenant-a and gitfacet/e2e-tenant-b (see infra/README.md).
   # Production depends on this job SUCCEEDING, so while it is skipped production never runs.
   e2e-staging:
     needs: [gate, deploy-staging, smoke-staging]
@@ -549,6 +548,8 @@ jobs:
     env:
       CD_E2E_GITHUB_TOKEN: ${{ secrets.CD_E2E_GITHUB_TOKEN }}
       GATEWAY_URL: https://git-staging.gitfacet.com
+      OAUTH_TOKEN_ENDPOINT: https://staging.gitfacet.com/api/oauth/token
+      E2E_CLIENT_CREDENTIALS: ${{ secrets.E2E_CLIENT_CREDENTIALS }}
       SAAS_TENANTS_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

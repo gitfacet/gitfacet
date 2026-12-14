@@ -8,7 +8,7 @@
 #
 # Upstream: gitfacet/e2e-tenant-a and gitfacet/e2e-tenant-b, each protected by its own token
 # (A's token cannot read B). Users: alice (org A) and bob (org B), authenticating to the gateway
-# in identity-dev mode with their fake Clerk IDs (user_alice, user_bob: the SaaS gateway only
+# in identity-dev mode with their fake OIDC IDs (user_alice, user_bob: the SaaS gateway only
 # accepts `user_...` subjects).
 #
 # Scenarios M01 to M12 from docs/design/opus-work-packages.md §4.3.

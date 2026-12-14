@@ -8,9 +8,6 @@ set -euo pipefail
 export TF_IN_AUTOMATION=1 TF_INPUT=0
 
 if [[ -n ${RAILWAY_API_TOKEN:-} ]]; then export TF_VAR_railway_token=$RAILWAY_API_TOKEN; fi
-if [[ -n ${CLERK_SECRET_KEY:-} ]]; then
-  export CLERK_API_KEY=$CLERK_SECRET_KEY TF_VAR_clerk_secret_key=$CLERK_SECRET_KEY
-fi
 # Better Auth (web app sign-in and OIDC issuer; staging and prod).
 if [[ -n ${BETTER_AUTH_SECRET:-} ]]; then export TF_VAR_better_auth_secret=$BETTER_AUTH_SECRET; fi
 if [[ -n ${BETTER_AUTH_API_KEY:-} ]]; then export TF_VAR_better_auth_api_key=$BETTER_AUTH_API_KEY; fi

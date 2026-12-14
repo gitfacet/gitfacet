@@ -25,7 +25,7 @@
 #      tasks a change re-runs is checked by tests/ci/verify-task-graph.sh)
 #    - AI reviewer unit tests (scripts/ai-review/tests, standard library only)
 # 3. If VERIFY_DOCKER_IMAGE is set: container smoke tests (without GITACL_REPO, GITHUB_REPO URL
-#    without .git, and Clerk Railway profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
+#    without .git, and hosted OIDC profile with OIDC_ORG_ID without ORG_DOMAIN or OIDC_AUDIENCES).
 #    VERIFY_IMAGE_ONLY=1 runs only this part (the CI task `dist-checks`; parts 1 and 2 run in the
 #    task `workflow-lint`, whose inputs are the workflows).
 set -euo pipefail
@@ -80,6 +80,12 @@ def parse_yaml(path: str):
 
 workflows = {pathlib.Path(p).name: parse_yaml(p) for p in sorted(glob.glob(".github/workflows/*.yml"))}
 assert {"ci.yml", "cd-dist.yml", "cd-demo.yml"}.issubset(workflows.keys()), workflows.keys()
+
+# Legacy hosted-identity secrets must never return to any workflow.
+for workflow_path in glob.glob(".github/workflows/*.yml"):
+    workflow_text = pathlib.Path(workflow_path).read_text(encoding="utf-8")
+    assert "CLERK_SECRET_KEY" not in workflow_text, f"{workflow_path}: legacy secret reference"
+    assert "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" not in workflow_text, f"{workflow_path}: legacy public key reference"
 
 import re
 
@@ -260,6 +266,10 @@ for job_id, job in ci_jobs.items():
 for job_id in ("shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas", "shard-public"):
     assert "needs.plan.outputs" in str(ci_jobs[job_id].get("if") or ""), f"ci.yml:{job_id}: conditional flag"
     assert ci_jobs[job_id].get("timeout-minutes") == (35 if job_id == "shard-e2e-host" else 30)
+for job_id in ("shard-dist", "shard-load"):
+    condition = " ".join(str(ci_jobs[job_id].get("if") or "").split())
+    assert "!cancelled()" in condition, f"ci.yml:{job_id}: missing cancellation guard"
+    assert "needs.plan.result == 'success'" in condition, f"ci.yml:{job_id}: plan must succeed"
 for job_id in ("shard-dist", "shard-load"):
     shard_text = json.dumps(ci_jobs[job_id])
     assert "sha256sum --strict --quiet -c git-acl-dist.tar.gz.sha256" in shard_text, f"ci.yml:{job_id}: image checksum verification"
@@ -1046,7 +1056,7 @@ IMG="${VERIFY_DOCKER_IMAGE:-}"
 if [ -n "$IMG" ]; then
   echo "=== 3. Container smoke tests ($IMG) ==="
   cleanup() {
-    docker rm -f smoke-dev smoke-clerk >/dev/null 2>&1 || true
+    docker rm -f smoke-dev smoke-oidc >/dev/null 2>&1 || true
   }
   trap cleanup EXIT
 
@@ -1077,11 +1087,11 @@ if [ -n "$IMG" ]; then
   [ "$rd" = 503 ] || { docker logs smoke-dev; echo "smoke-dev /ready=$rd"; exit 1; }
   docker rm -f smoke-dev >/dev/null
 
-  # Clerk Railway profile (OIDC_ORG_ID, without ORG_DOMAIN or OIDC_AUDIENCES): /healthz=200, /ready=503,
+  # Hosted OIDC profile (OIDC_ORG_ID, without ORG_DOMAIN or OIDC_AUDIENCES): /healthz=200, /ready=503,
   # discovery 200.
-  docker run -d --name smoke-clerk -p 127.0.0.1:19091:19091 \
+  docker run -d --name smoke-oidc -p 127.0.0.1:19091:19091 \
     -e IDENTITY_PROVIDER=oidc \
-    -e OIDC_ISSUER=https://clerk.example.test \
+    -e OIDC_ISSUER=https://issuer.example.test \
     -e OIDC_CLI_CLIENT_ID=cli-test \
     -e OIDC_ORG_ID=org_test \
     -e GITHUB_REPO=https://github.com/test/repo \
@@ -1091,11 +1101,11 @@ if [ -n "$IMG" ]; then
   hz=$(wait_http http://127.0.0.1:19091/healthz)
   rd=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19091/ready || true)
   wk=$(curl -fsS http://127.0.0.1:19091/.well-known/oauth-protected-resource)
-  if [ "$hz" != 200 ] || [ "$rd" != 503 ] || ! printf '%s' "$wk" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['authorization_servers']==['https://clerk.example.test']; assert d['gitfacet_cli_client_id']=='cli-test'; assert d['resource']=='https://gw.example.test'"; then
-    docker logs smoke-clerk
-    echo "smoke-clerk failed: hz=$hz rd=$rd wk=$wk"
+  if [ "$hz" != 200 ] || [ "$rd" != 503 ] || ! printf '%s' "$wk" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['authorization_servers']==['https://issuer.example.test']; assert d['gitfacet_cli_client_id']=='cli-test'; assert d['resource']=='https://gw.example.test'"; then
+    docker logs smoke-oidc
+    echo "smoke-oidc failed: hz=$hz rd=$rd wk=$wk"
     exit 1
   fi
-  docker rm -f smoke-clerk >/dev/null
-  echo "Container smoke tests OK (no-repo, dev URL repo, Clerk Railway profile)"
+  docker rm -f smoke-oidc >/dev/null
+  echo "Container smoke tests OK (no-repo, dev URL repo, hosted OIDC profile)"
 fi

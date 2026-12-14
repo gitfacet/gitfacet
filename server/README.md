@@ -49,7 +49,7 @@ IDENTITY_PROVIDER=dev GITACL_REPO=etdej/git-acl-demo GITACL_JOSH_URL=http://127.
 git clone http://claire:x@127.0.0.1:8080/etdej/git-acl-demo.git
 ```
 
-With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-token` page of the `web/` frontend and pasted as the password.
+With an OIDC provider: see "Identity" below; the token is obtained from the configured identity service and pasted as the password.
 
 ## Configuration
 
@@ -84,10 +84,10 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
 | `GITACL_REPACK_HARD_PACKS` | `28` | Hard threshold: every new operation waits for the repack to finish (at most 30 s, then `503` with `Retry-After: 5`). |
 | `GITACL_REPACK_TIMEOUT_SECS` | `120` | Maximum duration of a repack (terminated past this, `ALERT maintenance` log line, next retry at least 30 s later). |
 | `IDENTITY_PROVIDER` | `oidc` | `oidc` or `dev`. No fallback from one to the other. |
-| `OIDC_ISSUER` | — (required in `oidc`) | Issuer over https. Clerk: Frontend API URL (`https://<instance>.clerk.accounts.dev` or `https://clerk.<domain>`). Google: `https://accounts.google.com`. |
+| `OIDC_ISSUER` | — (required in `oidc`) | Issuer over https, for example `https://accounts.google.com`. |
 | `OIDC_AUDIENCES` | — | Allowed values for `aud`, comma-separated (e.g. the gateway's public URL). `OIDC_AUDIENCES` or `OIDC_CLI_CLIENT_ID` is required in `oidc`. |
 | `ORG_DOMAIN` | — | Optional verified email domain and Google Workspace `hd` defense-in-depth filter. `.org/users.yaml` remains the strict repository membership allowlist. |
-| `OIDC_ORG_ID` | — | Optional Clerk organization defense-in-depth filter. |
+| `OIDC_ORG_ID` | — | Optional organization claim defense-in-depth filter. |
 | `OIDC_CLI_CLIENT_ID` | — | Public OAuth client for the `gfct` CLI (PKCE, callback on `http://127.0.0.1:<port>/callback`), advertised by `/.well-known/oauth-protected-resource`. Automatically added to accepted `aud` values: tokens obtained by the CLI carry this client as audience. |
 | `OIDC_CLI_CLIENT_SECRET` | — | Only for a "desktop application" client whose secret is non-confidential (Google). **Published verbatim** on discovery. |
 | `OIDC_USER_CLAIM` | `email` | Token claim providing the name used in permission files: `email` (local part before `@` of the verified address) or another claim name, e.g. `preferred_username` (lowercased). The result must match the identifier format, otherwise `401`. Email checks are only mandatory with `email` or when `ORG_DOMAIN` is set. |
@@ -118,12 +118,11 @@ services are in [`docs/observability.md`](../docs/observability.md).
   users:
     etienne:
       admin: true
-      iss: https://living-terrapin-9026.clerk.accounts.dev
+      iss: https://issuer.example.test
       sub: user_3NEw3KXA9sHcDcnpr3aBU6AQy2l
     claire:
       email: claire@acme.test   # pending binding
   ```
-- **Clerk:** a JWT template named `git-acl` (`git-acl-staging` on the instance staging uses; the frontend no longer reads it: the two-tenant end-to-end test, `tests/e2e/run-saas-tenants.sh`, mints its tokens from it and takes its name from `CLERK_GIT_JWT_TEMPLATE`), lifetime 3600 s, with claims `{"aud": "<OIDC_AUDIENCES>", "email": "{{user.primary_email_address}}", "email_verified": "{{user.email_verified}}", "org_id": "{{org.id}}"}`. Clerk signs this token with RS256 using the keys published on its OIDC discovery endpoint.
 - **CLI discovery (RFC 9728):** in `oidc` mode, `GET /.well-known/oauth-protected-resource` returns `resource`, `authorization_servers` (`[OIDC_ISSUER]`) and, if configured, `gitfacet_cli_client_id` / `gitfacet_cli_client_secret`. `gfct auth login --url <gateway>` uses it (see [`cli/README.md`](../cli/README.md)). In `dev` mode: `404`.
 - `GET /` and `HEAD /` return a repository-neutral `GitFacet Git gateway` landing response. They do not reveal the configured repository or any identity detail. Git clone and push URLs still use the explicit `/<owner>/<repo>.git` path.
 - **`dev` identity:** the username from `Authorization: Basic`, **without verification**. Any `OIDC_*`/`ORG_DOMAIN` variable present aborts startup, as does listening outside loopback without `GITACL_DEV_ALLOW_REMOTE=1`. Never in production.

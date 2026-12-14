@@ -11,15 +11,6 @@ resource "railway_project" "this" {
   }
 }
 
-# The Clerk module is forgotten during the one-time Better Auth migration. Keep the Clerk
-# provider until that apply has completed, then remove it from this root and its lock file.
-removed {
-  from = module.clerk
-  lifecycle {
-    destroy = false
-  }
-}
-
 locals {
   oidc_issuer    = "https://gitfacet.com/api/auth"
   gfct_client_id = "gfct"
