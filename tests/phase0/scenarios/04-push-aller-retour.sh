@@ -28,8 +28,8 @@ must "upstream .org/ tree and root .permissions unchanged" \
   "$(up_git git s04 rev-parse "$C8:.org") $(up_git git s04 rev-parse "$C8:.permissions")" \
   "$(up_git git s04 rev-parse main:.org) $(up_git git s04 rev-parse main:.permissions)"
 must "client message, author, and date preserved upstream" \
-  "bob: note and skill v3 / Bob Leroy / $(git -C "$C" log -1 --format=%aI)" \
-  "$(up_git git s04 log -1 --format='%s / %an / %aI' main)"
+  "bob: note and skill v3 / Bob Leroy / $(git -C "$C" log -1 --format=%aI | sed 's/Z$/+00:00/')" \
+  "$(up_git git s04 log -1 --format='%s / %an / %aI' main | sed 's/Z$/+00:00/')"
 
 git -C "$C" fetch -q origin
 must "after push then fetch: remote ref = local commit (no rewrite)" "$local_head" \
