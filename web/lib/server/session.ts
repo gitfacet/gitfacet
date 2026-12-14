@@ -28,7 +28,10 @@ async function memberRole(userId: string, orgId: string): Promise<Role | null> {
 }
 
 async function rawSession() {
-  return auth().api.getSession({ headers: await headers() });
+  // Headers first: reading them marks the page as rendered on demand. The image build has no
+  // DATABASE_URL, so auth() must not run while Next.js prerenders.
+  const requestHeaders = await headers();
+  return auth().api.getSession({ headers: requestHeaders });
 }
 
 /** Current request session, or `null` if no user is signed in. */
