@@ -339,6 +339,8 @@ accepted() {
   BASE="$now"; snap_trees
 }
 # sees <dir> <present paths…> -- <absent paths or forbidden markers…>
+# Here-strings, not pipes: `grep -q` exits on the first match, and with `pipefail` the writer killed
+# by SIGPIPE turns that match into a miss, which would hide a leak.
 sees() {
   local dir; dir="$(D "$1")"; shift
   local list objs; list="$(git -C "$dir" ls-tree -r --name-only HEAD 2>/dev/null)"
@@ -347,9 +349,9 @@ sees() {
   for p in "$@"; do
     if [ "$p" = "--" ]; then mode=out; continue; fi
     if [ $mode = in ]; then
-      if printf '%s\n' "$list" | grep -Fxq -- "$p"; then ok; else ko "$1: $p missing from clone" "$list"; fi
+      if grep -Fxq -- "$p" <<<"$list"; then ok; else ko "$1: $p missing from clone" "$list"; fi
     else
-      if printf '%s\n' "$list" | grep -Fq -- "$p" || printf '%s\n' "$objs" | grep -Fq -- "$p" \
+      if grep -Fq -- "$p" <<<"$list" || grep -Fq -- "$p" <<<"$objs" \
         || git -C "$dir" grep -q -F -- "$p" $(git -C "$dir" rev-list --all 2>/dev/null) 2>/dev/null; then
         ko "$dir: '$p' present (tree, objects, history, or content)"
       else ok; fi
