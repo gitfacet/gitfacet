@@ -55,13 +55,14 @@ steps 2 and 3).
 Full template: `gitfacet-saas.example.env`. Any missing required variable stops startup with a
 message naming the variable, never printing any secret.
 
-### Identity (Clerk)
+### Identity (GitFacet web app)
 
 | Variable | Default | Role |
 |---|---|---|
 | `IDENTITY_PROVIDER` | `oidc` | only `oidc` is accepted. `dev` exits with "module not included in this image: identity-dev" |
-| `OIDC_ISSUER` | required | Clerk issuer, https |
+| `OIDC_ISSUER` | required | the web app's `/api/auth`, https |
 | `OIDC_CLI_CLIENT_ID`, `OIDC_AUDIENCES` | at least one required | accepted token audiences |
+| `GITFACET_TOKEN_ENDPOINT` | unset | the web app's `/api/oauth/token`, https. Advertised to `gfct` for service accounts; unset, client credentials are not offered |
 | `OIDC_ORG_ID` | **empty** | must stay empty in SaaS: the gateway refuses to start otherwise |
 | `OIDC_USER_CLAIM`, `OIDC_MAX_LIFETIME_SECS` | `email`, 3600 | same as the OSS image (`dist/railway/README.md`) |
 | `PUBLIC_URL` | required | public URL of the gateway |

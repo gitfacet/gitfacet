@@ -428,7 +428,10 @@ Set in each GitHub environment (`staging`, `production`, and the plan environmen
 - `GOOGLE_CLIENT_ID` (variable) and `GOOGLE_CLIENT_SECRET` (secret), optional: a Google OAuth web
   client with redirect URI `https://<web domain>/api/auth/callback/google`.
 
-`infra/scripts/assert-auth-config.sh` checks them before every apply. The first apply on Better
+Both roots also give the gateway `GITFACET_TOKEN_ENDPOINT` (`https://<web domain>/api/oauth/token`),
+which `gfct` reads from discovery to sign service accounts in.
+
+`infra/scripts/assert-auth-config.sh` checks the values above before every apply. The first apply on Better
 Auth also forgets the Clerk objects of `module.clerk` (a `removed` block; nothing is deleted at
 Clerk) and destroys the Clerk CNAMEs; it still reads `CLERK_SECRET_KEY` for that. Afterwards,
 drop the `clerk` provider from `envs/staging` and `envs/prod` and `CLERK_SECRET_KEY` from their

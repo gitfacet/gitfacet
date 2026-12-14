@@ -37,8 +37,9 @@ import sys
 # as required.
 SDK_REQUIRED = {
     "web": {
-        "CLERK_SECRET_KEY": "@clerk/nextjs: the middleware and auth() refuse every signed-in request without it",
-        "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY": "@clerk/nextjs: no sign-in page without it (also baked in at build time)",
+        "BETTER_AUTH_SECRET": "better-auth: signs sessions and encrypts the issuer's signing keys",
+        "BETTER_AUTH_API_KEY": "@better-auth/infra: sends sign-in codes and invitations; nobody can verify an email without it",
+        "BETTER_AUTH_URL": "better-auth: base URL of the OIDC issuer the gateway trusts",
     },
     "gateway": {},
 }
@@ -47,9 +48,6 @@ PLATFORM = {
     "web": {
         "PORT": "Next.js standalone server.js: listening port",
         "HOSTNAME": "Next.js standalone server.js: listening address (:: for Railway's private network)",
-        "CLERK_SECRET_KEY": "read by @clerk/nextjs",
-        "NEXT_PUBLIC_CLERK_SIGN_IN_URL": "read by @clerk/nextjs",
-        "NEXT_PUBLIC_CLERK_SIGN_UP_URL": "read by @clerk/nextjs",
     },
     "gateway": {
         "RAILWAY_RUN_UID": "read by Railway: starts the container as root so entrypoint.sh can hand the volume to user git",

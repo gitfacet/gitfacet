@@ -37,6 +37,6 @@
 ## 7. Docs and rollout
 
 - [x] 7.1 Docs: "Use GitFacet from CI" with GitHub Actions and GitLab CI examples; update ADR-015 consequences
-- [ ] 7.2 Deploy the web app, then set `GITFACET_TOKEN_ENDPOINT` on staging and production gateways, then release `gfct`
+- [ ] 7.2 Deploy the web app, then the gateways with `GITFACET_TOKEN_ENDPOINT` (set by `infra/envs/{staging,prod}`, applied after `web`), then release `gfct`
 - [ ] 7.3 On staging: create a secret, run a CI job longer than one hour that clones and pushes, then revoke the secret and check the next exchange fails
 - [ ] 7.4 Add the CI line to the home page terminal

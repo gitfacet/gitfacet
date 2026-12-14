@@ -53,8 +53,10 @@ module "railway" {
     OIDC_ISSUER        = local.oidc_issuer
     OIDC_CLI_CLIENT_ID = local.gfct_client_id
     # ID tokens are issued to gfct (aud = gfct); machine tokens are matched by sub, not aud.
-    OIDC_AUDIENCES     = local.gfct_client_id
-    PUBLIC_URL         = "https://${var.gateway_domain}"
+    OIDC_AUDIENCES = local.gfct_client_id
+    PUBLIC_URL     = "https://${var.gateway_domain}"
+    # Where gfct exchanges a service account's client ID and secret, advertised by discovery.
+    GITFACET_TOKEN_ENDPOINT = "https://${var.web_domain}/api/oauth/token"
   }
   web_variables = {
     GITACL_PUBLIC_URL = "https://${var.gateway_domain}"
