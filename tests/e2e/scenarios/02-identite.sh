@@ -50,7 +50,7 @@ forged="$(printf '%s' "$T_ALICE" | cut -d. -f1).$(claims_person etienne | b64url
 must "issued for someone else: alice's token with email replaced by etienne -> 401" 401 "$(code -u "x:$forged" "$U")"
 must "expired (issued 1h05 ago) -> 401" 401 \
   "$(code -u "x:$(etienne_with "$(printf '{"iat":%s,"exp":%s}' $((NOW - 3900)) $((NOW - 300)))")" "$U")"
-must "24h lifetime (86400s, Clerk) -> 200" 200 \
+must "24h lifetime (86400s, OIDC) -> 200" 200 \
   "$(code -u "x:$(etienne_with "$(printf '{"iat":%s,"exp":%s}' "$NOW" $((NOW + 86400)))")" "$U")"
 must "lifetime > 24h (86401s) -> 401" 401 \
   "$(code -u "x:$(etienne_with "$(printf '{"iat":%s,"exp":%s}' "$NOW" $((NOW + 86401)))")" "$U")"

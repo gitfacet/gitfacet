@@ -79,9 +79,7 @@ resume="gh run rerun <run id> --failed"
 if [[ -n ${GITHUB_RUN_ID:-} && -n ${GITHUB_REPOSITORY:-} ]]; then
   resume="gh run rerun $GITHUB_RUN_ID --failed --repo $GITHUB_REPOSITORY"
 fi
-msg="The OIDC issuer $issuer did not answer within ${timeout_s}s, so the gateway was NOT deployed (its /ready health check needs the issuer). \
-The Clerk DNS records are in place. Have Clerk verify the domain and issue its certificates with \
-'bash infra/bootstrap/clerk-instance.sh verify $env_name' (from a machine logged in to Clerk), then resume with: $resume"
+msg="The OIDC issuer $issuer did not answer within ${timeout_s}s for environment $env_name, so the gateway was NOT deployed (its /ready health check needs the issuer). Check the web application's health and issuer configuration, then resume with: $resume"
 if [[ -n ${GITHUB_ACTIONS:-} ]]; then
   echo "::error title=OIDC issuer not ready::$msg"
 else

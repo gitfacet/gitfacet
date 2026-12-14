@@ -537,8 +537,7 @@ jobs:
 
   # Two-tenant E2E. Off until repository variable STAGING_E2E_ENABLED is "true": its prerequisites
   # (GitHub App installations, web database rows, token minting) are listed in infra/README.md.
-  # Its test tenants and tokens came from Clerk: until run-saas-tenants.sh mints them from the
-  # web app (service accounts with client credentials), leave STAGING_E2E_ENABLED unset.
+  # Its test tenants and tokens come from the web app service accounts with client credentials.
   # Production depends on this job SUCCEEDING, so while it is skipped production never runs.
   e2e-staging:
     needs: [gate, deploy-staging, smoke-staging]

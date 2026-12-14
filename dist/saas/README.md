@@ -1,7 +1,7 @@
 # SaaS Image `gitfacet-saas`
 
 Multi-tenant Git gateway for GitFacet SaaS: a single instance serves repositories across
-multiple Clerk organizations. For each request, it asks the `web` control plane which
+multiple organizations. For each request, it asks the `web` control plane which
 workspace owns the repository, whether the user is a member, and which GitHub token to use.
 It spawns one `josh-proxy` per active workspace (the "josh pool"), each with its own on-disk
 cache.

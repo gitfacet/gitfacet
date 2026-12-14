@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# OIDC + `gfct` CLI + Clerk/Railway compatibility regression E2E suite:
-# - R1: Clerk profile (OIDC_AUDIENCES absent, OIDC_CLI_CLIENT_ID alone, ORG_DOMAIN required
+# OIDC + `gfct` CLI + hosted-provider compatibility regression E2E suite:
+# - R1: hosted OIDC profile (OIDC_AUDIENCES absent, OIDC_CLI_CLIENT_ID alone, ORG_DOMAIN required
 #       since SEC-02: domain of emails signed by the test suite),
 #       GITHUB_REPO as URL without .git, /healthz, /ready, /.well-known/oauth-protected-resource
-# - R2: 24h Clerk OIDC tokens (86400s) accepted with explicit OIDC_MAX_LIFETIME_SECS=86400
+# - R2: 24h OIDC tokens (86400s) accepted with explicit OIDC_MAX_LIFETIME_SECS=86400
 #       (default 3600s since SEC-08), 86401s rejected in real git clone
 # - R3: real `gfct auth git-credential`: 401 -> erase (id_token cleared, refresh_token kept)
 #       -> automatic refresh -> git clone succeeds
@@ -158,20 +158,20 @@ ok() { echo "PASS  $1"; PASS=$((PASS + 1)); }
 ko() { echo "FAIL  $1 ($2)"; FAIL=$((FAIL + 1)); }
 
 GW1_PORT="$(free_port)"
-start_gw clerk "$GW1_PORT" OIDC_MAX_LIFETIME_SECS=86400
+start_gw hosted "$GW1_PORT" OIDC_MAX_LIFETIME_SECS=86400
 GW1="http://127.0.0.1:$GW1_PORT"
 
-# R1: Clerk profile (no OIDC_AUDIENCES, ORG_DOMAIN set), HTTPS GITHUB_REPO without .git, /healthz, /ready, RFC 9728.
+# R1: hosted OIDC profile (no OIDC_AUDIENCES, ORG_DOMAIN set), HTTPS GITHUB_REPO without .git, /healthz, /ready, RFC 9728.
 hz=$(curl -s -o /dev/null -w '%{http_code}' "$GW1/healthz")
 rd=$(curl -s -o /dev/null -w '%{http_code}' "$GW1/ready")
 wk=$(curl -s "$GW1/.well-known/oauth-protected-resource")
 if [ "$hz" = 200 ] && [ "$rd" = 200 ] && printf '%s' "$wk" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['authorization_servers']==['$ISSUER']; assert d['gitfacet_cli_client_id']=='gfct-cli-test'; assert d['resource']=='$GW1'"; then
-  ok "R1 Clerk profile + GITHUB_REPO URL + /healthz /ready RFC9728"
+  ok "R1 hosted OIDC profile + GITHUB_REPO URL + /healthz /ready RFC9728"
 else
-  ko "R1 Clerk profile" "hz=$hz rd=$rd wk=$wk"
+  ko "R1 hosted OIDC profile" "hz=$hz rd=$rd wk=$wk"
 fi
 
-# R2: 24h Clerk token (86400s) accepted, 86401s rejected in real git clone.
+# R2: 24h OIDC token (86400s) accepted, 86401s rejected in real git clone.
 NOW=$(date +%s)
 T_24H=$(sign_claim "{\"iss\":\"$ISSUER\",\"sub\":\"user_alice\",\"aud\":\"gfct-cli-test\",\"email\":\"alice@externe.example\",\"email_verified\":true,\"iat\":$NOW,\"exp\":$((NOW + 86400))}")
 T_OVER=$(sign_claim "{\"iss\":\"$ISSUER\",\"sub\":\"user_alice\",\"aud\":\"gfct-cli-test\",\"email\":\"alice@externe.example\",\"email_verified\":true,\"iat\":$NOW,\"exp\":$((NOW + 86401))}")

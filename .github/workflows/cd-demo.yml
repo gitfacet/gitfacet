@@ -6,7 +6,7 @@
 # - build (GitHub environment production): builds the image of `dist/release/Dockerfile`, pushes it
 #   to the PRIVATE registry image ghcr.io/gitfacet/gitfacet-gateway-oss and checks that an
 #   anonymous pull is refused (infra/scripts/ghcr-assert-private.sh).
-# - deploy (no GitHub environment, so the repository-level Clerk key of the demo is used, as in
+# - deploy (no GitHub environment, using repository-level deployment secrets as in
 #   infra-ci apply-oss-demo): `tofu apply -var gateway_image=<image by digest>` on infra/envs/oss-demo.
 #   OpenTofu waits for the Railway deployment to be healthy (/ready) and fails otherwise.
 #
@@ -250,7 +250,6 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
-      CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}

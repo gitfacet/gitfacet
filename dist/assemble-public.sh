@@ -508,7 +508,6 @@ s# (openspec/changes/mvp-phase-1/design\.md, section 7)\.$#.#
 SED
 redact "$stage/server/README.md" <<'SED'
 s#etdej/git-acl-demo#example/git-acl-demo#g
-s#living-terrapin-9026\.clerk\.accounts\.dev#example.clerk.accounts.dev#g
 s#du front `web/` et se colle#de l'interface web de votre fournisseur et se colle#
 s# Le banc complet, avec un amont local qui bouge, est `tests/e2e/run\.sh` à la racine du dépôt\.$##
 s#of the `web/` frontend and pasted#of your provider's web UI and pasted#

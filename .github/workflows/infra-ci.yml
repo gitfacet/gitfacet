@@ -152,7 +152,6 @@ jobs:
         root: [oss-demo, apex-bridge, staging, prod]
     # staging and prod read their own Better Auth secrets from an environment
     # without human approval (staging-plan, production-plan), so the plan matches the deployment.
-    # oss-demo keeps its transient Clerk provider only while forgetting the old module state.
     environment: ${{ matrix.root == 'prod' && 'production-plan' || matrix.root == 'staging' && 'staging-plan' || '' }}
     concurrency:
       group: tofu-plan-${{ matrix.root }}-${{ github.ref }}
@@ -164,8 +163,7 @@ jobs:
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
       # Account of the former Cloudflare Pages project, kept by envs/apex-bridge.
       TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-      # oss-demo only: staging and prod use Better Auth.
-      CLERK_SECRET_KEY: ${{ matrix.root == 'oss-demo' && secrets.CLERK_SECRET_KEY || '' }}
+      # Staging and production use Better Auth.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
       # Optional Grafana Cloud settings are supplied by staging-plan/production-plan when
@@ -326,7 +324,6 @@ jobs:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
-      CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
       INFRA_GITHUB_TOKEN: ${{ secrets.INFRA_GITHUB_TOKEN }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
       GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}

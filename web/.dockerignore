@@ -4,7 +4,6 @@ node_modules
 .env*
 !.env.example
 *.local.env
-.clerk
 .vercel
 *.tsbuildinfo
 next-env.d.ts

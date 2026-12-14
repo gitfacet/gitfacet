@@ -40,7 +40,7 @@ To run `dist/release/` on your own Railway service instead, `dist/release/railwa
 | `OIDC_AUDIENCES` | yes (or `OIDC_CLI_CLIENT_ID`) | Comma-separated list of accepted token audiences (`aud` claim). |
 | `OIDC_CLI_CLIENT_ID` | no | OAuth client ID for the `gfct` CLI; automatically added to `OIDC_AUDIENCES`. |
 | `ORG_DOMAIN` | one of the two | Allowed email domain (required with Google). |
-| `OIDC_ORG_ID` | one of the two | Clerk: only accept tokens for this organization. Without `ORG_DOMAIN` or `OIDC_ORG_ID`, the gateway refuses to start. |
+| `OIDC_ORG_ID` | one of the two | Optional organization claim filter. Without `ORG_DOMAIN` or `OIDC_ORG_ID`, the gateway refuses to start. |
 | `PUBLIC_URL` | yes | Public URL of the gateway (e.g. `https://git-acl.up.railway.app`), advertised to the CLI. |
 | `GITHUB_REPO` or `GITACL_REPO` | yes | Protected repository, `owner/repo` (a full GitHub URL is also accepted). |
 | `GITHUB_TOKEN` or `GITACL_UPSTREAM_TOKEN` | yes if private repo or push | Service token on that repository with read access (and `contents: write` to allow `git push` upstream). Demo: from the `DEMO_GITHUB_TOKEN` secret; while that secret is absent, the value set in Railway is kept. |
@@ -94,11 +94,11 @@ restarts it (`ON_FAILURE`, Railway's default of 10 retries).
 | `RAILWAY_API_TOKEN` | secret | "Git Facet" workspace token, read by OpenTofu (and the state database). |
 | `GHCR_PULL_USERNAME`, `GHCR_PULL_TOKEN` | variable, secret | Account and classic `read:packages` token Railway uses to pull the private image. |
 | `DEMO_GITHUB_TOKEN` | secret (optional) | The demo gateway's `GITHUB_TOKEN`. Absent: the value set in Railway is kept as is. |
-| `CLOUDFLARE_API_TOKEN`, `CLERK_SECRET_KEY`, `DEMO_*` | secrets, variables | Same as the `apply-oss-demo` job of `infra-ci.yml` (`infra/README.md`). |
+| `CLOUDFLARE_API_TOKEN`, `DEMO_*` | secrets, variables | Same as the `apply-oss-demo` job of `infra-ci.yml` (`infra/README.md`). |
 
 The `build` job (pushes the image, needs `packages: write`) targets the GitHub `production`
-environment; the `deploy` job (`tofu apply`) targets none, so it reads the repository-level Clerk
-key of the demo, like `infra-ci`.
+environment; the `deploy` job (`tofu apply`) targets none and reads the repository-level deployment
+secrets, like `infra-ci`.
 
 ## 5. Manual deployment
 

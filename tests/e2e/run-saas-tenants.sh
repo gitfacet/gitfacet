@@ -4,15 +4,14 @@
 # Two-tenant test against SaaS staging (cd-saas.yml, e2e-staging job):
 #   1. force-push reset of gitfacet/e2e-tenant-a and gitfacet/e2e-tenant-b using the
 #      initial tree from tests/e2e/live/seed.sh plus a per-tenant marker;
-#   2. Git token for each test account (infra/scripts/clerk-mint-git-token.sh);
+#   2. OAuth client-credentials token for each test service account;
 #   3. each tenant clones their own repo with a filtered view; neither can read or write
 #      the other's repo (403/404, never any content); one allowed push and one denied push
 #      per tenant, verified directly on GitHub; zero cross-tenant markers received.
 #
-# Inputs: GATEWAY_URL, CLERK_SECRET_KEY (test instance), CD_E2E_GITHUB_TOKEN,
-#   E2E_USER_IDS (JSON {"tenant-a": "user_...", "tenant-b": "user_..."}, e2e_user_ids output
-#   of the staging root), E2E_ORG_IDS (optional, logs only),
-#   CLERK_GIT_JWT_TEMPLATE (default git-acl-staging), SAAS_TENANTS_REQUIRED=1 (fail instead
+# Inputs: GATEWAY_URL, OAUTH_TOKEN_ENDPOINT, CD_E2E_GITHUB_TOKEN,
+#   E2E_CLIENT_CREDENTIALS (JSON {"tenant-a": {"id": "...", "secret": "..."}, ...}),
+#   SAAS_TENANTS_REQUIRED=1 (fail instead
 #   of SKIP if an input is missing; set by cd-saas.yml).
 # Without these inputs: SKIP, exit 0. --reset-only: reset repos and release locks.
 #
@@ -38,7 +37,7 @@ other_of() { case $1 in tenant-a) echo tenant-b ;; tenant-b) echo tenant-a ;; es
 missing=()
 [[ -n ${CD_E2E_GITHUB_TOKEN:-} ]] || missing+=(CD_E2E_GITHUB_TOKEN)
 if ((!reset_only)); then
-  for v in GATEWAY_URL CLERK_SECRET_KEY E2E_USER_IDS; do [[ -n ${!v:-} ]] || missing+=("$v"); done
+  for v in GATEWAY_URL OAUTH_TOKEN_ENDPOINT E2E_CLIENT_CREDENTIALS; do [[ -n ${!v:-} ]] || missing+=("$v"); done
 fi
 if ((${#missing[@]} > 0)); then
   if [[ ${SAAS_TENANTS_REQUIRED:-0} == 1 ]]; then
@@ -60,7 +59,6 @@ if [[ -n ${GITHUB_ACTIONS:-} ]]; then
   echo "::add-mask::$CD_E2E_GITHUB_TOKEN"
   echo "::add-mask::$basic"
 fi
-template=${CLERK_GIT_JWT_TEMPLATE:-git-acl-staging}
 gateway=${GATEWAY_URL%/}
 url_template=${SAAS_REPO_URL_TEMPLATE:-'{gateway}/{repo}.git'}
 work=$(mktemp -d "${TMPDIR:-/tmp}/gf-saas-tenants.XXXXXX")
@@ -76,7 +74,7 @@ gh_git() {
     GIT_CONFIG_VALUE_0="Authorization: basic $basic" \
     git -c user.name='GitFacet CD' -c user.email=cd@gitfacet.test -c commit.gpgsign=false "$@"
 }
-# Git via gateway, with the tenant's Git token (Clerk JWT).
+# Git via gateway, with the tenant's short-lived service-account token.
 gw_git() { # <jwt> <git args...>
   local jwt=$1
   shift
@@ -160,10 +158,14 @@ run_case() { # <label> <fn> [args]
 }
 
 declare_jwt() { # <tenant> -> file containing the token (never printed)
-  local t=$1 uid
-  uid=$(jq -r --arg t "$t" '.[$t] // empty' <<<"$E2E_USER_IDS")
-  [[ -n $uid ]] || { echo "run-saas-tenants: no account for $t in E2E_USER_IDS" >&2; return 1; }
-  CLERK_SECRET_KEY=$CLERK_SECRET_KEY "$root/infra/scripts/clerk-mint-git-token.sh" "$uid" "$template" >"$work/jwt-$t"
+  local t=$1 client_id client_secret response
+  client_id=$(jq -r --arg t "$t" '.[$t].id // empty' <<<"$E2E_CLIENT_CREDENTIALS")
+  client_secret=$(jq -r --arg t "$t" '.[$t].secret // empty' <<<"$E2E_CLIENT_CREDENTIALS")
+  [[ -n $client_id && -n $client_secret ]] || { echo "run-saas-tenants: no client credentials for $t" >&2; return 1; }
+  response=$(curl -fsS --retry 2 --data-urlencode grant_type=client_credentials \
+    --data-urlencode client_id="$client_id" --data-urlencode client_secret="$client_secret" \
+    "$OAUTH_TOKEN_ENDPOINT") || { echo "run-saas-tenants: token request failed for $t" >&2; return 1; }
+  jq -er '.access_token // empty' <<<"$response" >"$work/jwt-$t"
   chmod 600 "$work/jwt-$t"
 }
 jwt() { cat "$work/jwt-$1"; }

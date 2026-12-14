@@ -60,7 +60,7 @@ Settings to provide in `git-acl.local.env`:
 |---|---|
 | `GITHUB_REPO` | Protected repository, in `owner/repo` form. |
 | `GITHUB_TOKEN` | Service token with access to that repository (read, plus write for push). |
-| `OIDC_ISSUER` | URL of your OpenID Connect identity provider (Google, Clerk, Keycloak...). |
+| `OIDC_ISSUER` | URL of your OpenID Connect identity provider (Google, Keycloak, or another provider). |
 | `OIDC_AUDIENCES` or `OIDC_CLI_CLIENT_ID` | Allowed audiences for ID tokens. |
 | `ORG_DOMAIN` or `OIDC_ORG_ID` | Who is accepted: an email domain or an organization ID. |
 | `PUBLIC_URL` | Public https URL of the gateway. |
