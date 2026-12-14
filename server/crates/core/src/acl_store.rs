@@ -216,6 +216,12 @@ impl<K: Eq + Hash + Clone, V: Clone> Bounded<K, V> {
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
+    pub fn entries(&self) -> Vec<(K, V)> {
+        self.order
+            .iter()
+            .filter_map(|key| self.map.get(key).cloned().map(|value| (key.clone(), value)))
+            .collect()
+    }
     pub fn remove(&mut self, k: &K) -> Option<V> {
         let v = self.map.remove(k)?;
         self.order.retain(|o| o != k);
@@ -391,7 +397,17 @@ impl<P: PolicyStore> AclStore<P> {
             }
         };
         if let Err(e) = &rules {
-            tracing::error!(tenant = %s.tenant.id, "{e}; service refused (503) while head carries these rules");
+            match e {
+                RulesError::Invalid { .. } => {
+                    tracing::error!(tenant = %s.tenant.id, "ALERT rules unavailable; service refused (503) while head carries invalid rules");
+                }
+                RulesError::Unavailable(_) => {
+                    tracing::error!(tenant = %s.tenant.id, "ALERT rules unavailable; service refused (503)");
+                }
+                RulesError::UpstreamDenied(_) => {
+                    tracing::error!(tenant = %s.tenant.id, "ALERT upstream configuration; service refused (502)");
+                }
+            }
         }
         self.by_head.lock().unwrap().insert(hkey, rules.clone());
         rules
@@ -622,6 +638,19 @@ impl<P: PolicyStore> AclStore<P> {
     ) -> Result<Vec<String>, RulesError> {
         self.source
             .all_paths_at(s, head)
+            .await
+            .map_err(source_error)
+    }
+
+    /// Whether permission or organization files changed between two heads.
+    pub async fn permissions_changed(
+        &self,
+        s: &RepoSession,
+        before: &str,
+        after: &str,
+    ) -> Result<bool, RulesError> {
+        self.source
+            .permissions_changed(s, before, after)
             .await
             .map_err(source_error)
     }

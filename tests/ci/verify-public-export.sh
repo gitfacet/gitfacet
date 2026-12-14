@@ -379,7 +379,7 @@ expected = {
     "crates/acl", "crates/core", "crates/gateway",
     "modules/identity-dev", "modules/identity-oidc", "modules/tenant-single",
     "modules/upstream-github", "modules/upstream-local-git", "modules/policy-josh",
-    "modules/josh-pool",
+    "modules/reference-repository", "modules/josh-pool",
 }
 cargo = (export / "server/Cargo.toml").read_text(encoding="utf-8")
 mm = re.search(r"(?m)^members = \[(.*)\]$", cargo)

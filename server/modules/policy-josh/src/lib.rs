@@ -7,14 +7,17 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use acl::ACL_FILTER;
 use anyhow::{bail, Context, Result};
 use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
-    is_commit_id, loggable, pair_renames, private_dir, valid_branch, valid_tenant_id,
-    CommitRenames, PolicyStore, RepoSession, RightsLogEntry, Secret,
+    is_commit_id, loggable, pair_renames, private_dir, valid_branch, valid_tenant_id, Bounded,
+    CommitRenames, PolicyStore, RepoKey, RepoSession, RightsLogEntry, Secret,
+};
+use gitacl_reference_repository::{
+    upstream_repo_url, HeadCheckError, ReferenceConfig, ReferenceRepository, SharedHeadChecker,
 };
 use tokio::process::Command;
 
@@ -33,6 +36,15 @@ pub struct JoshPolicy {
     http: reqwest::Client,
     /// Local bare repositories already initialized.
     ready: Mutex<HashSet<PathBuf>>,
+    /// Optional local reference repository. When present, branch heads and repository metadata
+    /// are read locally after its shared upstream synchronization.
+    reference: Option<Arc<ReferenceRepository>>,
+    reference_remote: Option<String>,
+    reference_checker: Arc<SharedHeadChecker>,
+    reference_root: Option<PathBuf>,
+    reference_config: ReferenceConfig,
+    reference_checkers: Mutex<Bounded<RepoKey, Arc<SharedHeadChecker>>>,
+    reference_repositories: Mutex<Bounded<RepoKey, Arc<ReferenceRepository>>>,
 }
 
 const LOCAL_REF: &str = "refs/git-acl/acl";
@@ -43,7 +55,130 @@ impl JoshPolicy {
             state_dir,
             http,
             ready: Mutex::new(HashSet::new()),
+            reference: None,
+            reference_remote: None,
+            reference_checker: Arc::new(SharedHeadChecker::default()),
+            reference_root: None,
+            reference_config: ReferenceConfig::default(),
+            reference_checkers: Mutex::new(Bounded::new(1024)),
+            reference_repositories: Mutex::new(Bounded::new(1024)),
         }
+    }
+
+    /// Construct a policy source backed by a synchronized local reference repository.
+    pub fn with_reference(
+        state_dir: PathBuf,
+        http: reqwest::Client,
+        reference: Arc<ReferenceRepository>,
+        remote: String,
+        authorization: Option<String>,
+    ) -> Self {
+        let mut policy = Self::new(state_dir, http);
+        policy.reference = Some(reference);
+        policy.reference_remote = Some(remote);
+        // Credentials are intentionally resolved from RepoSession on every request. The argument
+        // remains for source compatibility with callers from the initial R1 wiring.
+        let _ = authorization;
+        policy.reference_checker = Arc::new(SharedHeadChecker::default());
+        policy
+    }
+
+    /// Construct a multi-tenant policy source. A repository and checker are isolated by tenant
+    /// cache key, so one workspace can never read another workspace's bare repository.
+    pub fn with_reference_root(
+        state_dir: PathBuf,
+        http: reqwest::Client,
+        root: PathBuf,
+        config: ReferenceConfig,
+    ) -> Self {
+        let mut policy = Self::new(state_dir, http);
+        policy.reference_root = Some(root);
+        policy.reference_config = config;
+        policy
+    }
+
+    fn reference_for(&self, s: &RepoSession) -> Result<Option<Arc<ReferenceRepository>>> {
+        if let Some(reference) = &self.reference {
+            return Ok(Some(reference.clone()));
+        }
+        let Some(root) = &self.reference_root else {
+            return Ok(None);
+        };
+        let key = s.cache_key();
+        let mut repositories = self.reference_repositories.lock().unwrap();
+        if let Some(reference) = repositories.get(&key) {
+            return Ok(Some(reference));
+        }
+        let reference = Arc::new(ReferenceRepository::with_http(
+            root.clone(),
+            s.tenant.clone(),
+            self.reference_config,
+            self.http.clone(),
+        )?);
+        repositories.insert(key, reference.clone());
+        Ok(Some(reference))
+    }
+
+    async fn sync_reference(&self, s: &RepoSession, cause: &'static str) -> Result<Option<String>> {
+        let Some(reference) = self.reference_for(s)? else {
+            return Ok(None);
+        };
+        let remote = match self.reference_remote.clone() {
+            Some(remote) => remote,
+            None => upstream_repo_url(|name| std::env::var(name).ok(), &s.tenant)?,
+        };
+        let checker = if self.reference.is_some() {
+            self.reference_checker.clone()
+        } else {
+            let key = s.cache_key();
+            let mut checkers = self.reference_checkers.lock().unwrap();
+            if let Some(checker) = checkers.get(&key) {
+                checker
+            } else {
+                let checker = Arc::new(SharedHeadChecker::default());
+                checkers.insert(key, checker.clone());
+                checker
+            }
+        };
+        // Upstream credentials are request-scoped so GitHub App token rotation is observed
+        // without restarting the gateway.
+        let authorization = s.upstream.authorization.clone();
+        let timeout = reference.head_check_timeout();
+        let check_reference = reference.clone();
+        let check_remote = remote.clone();
+        let remote_head = checker
+            .check(timeout, move || {
+                let reference = check_reference.clone();
+                let remote = check_remote.clone();
+                let authorization = authorization.clone();
+                async move {
+                    reference
+                        .check_head(&remote, authorization.as_deref())
+                        .await
+                }
+            })
+            .await
+            .map_err(|error| match error.downcast_ref::<HeadCheckError>() {
+                Some(HeadCheckError::Denied(code)) => anyhow::Error::new(UpstreamDenied(*code)),
+                // Keep one fixed public failure class for network errors and timeouts. The
+                // gateway turns it into the retryable 503 without exposing transport details.
+                Some(HeadCheckError::Unavailable(_reason)) => {
+                    anyhow::anyhow!("upstream unavailable")
+                }
+                None => error,
+            })?;
+        let authorization = s.upstream.authorization.clone();
+        let fetch =
+            reference.fetch_if_needed(&remote, authorization.as_deref(), &remote_head, cause);
+        if cause == "start" {
+            fetch.await?;
+        } else {
+            tokio::time::timeout(reference.config().rules_fail, fetch)
+                .await
+                .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??;
+        }
+        reference.schedule_maintenance();
+        Ok(Some(remote_head))
     }
 
     /// Local rules repo for the served repository. Both repo path (`RepoPath`) and workspace ID
@@ -233,6 +368,9 @@ pub fn parse_head_response(body: &[u8]) -> Result<String> {
 
 impl PolicyStore for JoshPolicy {
     async fn head(&self, s: &RepoSession) -> Result<String> {
+        if let Some(head) = self.sync_reference(s, "action").await? {
+            return Ok(head);
+        }
         let url = s.graphql_url();
         // Branch is validated at config time: no quotes or backslashes.
         if !valid_branch(&s.tenant.branch) {
@@ -271,6 +409,11 @@ impl PolicyStore for JoshPolicy {
         s: &RepoSession,
         head: &str,
     ) -> Result<(String, Vec<(String, String)>)> {
+        if let Some(reference) = self.reference_for(s)? {
+            let files = reference.permission_files_at(head).await?;
+            let tree = reference.permission_tree_digest(head).await?;
+            return Ok((tree, files));
+        }
         if !is_commit_id(head) {
             bail!("invalid commit id: {head:?}");
         }
@@ -302,6 +445,18 @@ impl PolicyStore for JoshPolicy {
         head: &str,
         limit: usize,
     ) -> Result<Vec<RightsLogEntry>> {
+        if let Some(reference) = self.reference_for(s)? {
+            let history = reference.rights_history(head, limit).await?;
+            let mut out = Vec::with_capacity(history.len());
+            for (original, parents) in history {
+                out.push(RightsLogEntry {
+                    filtered: original.clone(),
+                    original,
+                    parents,
+                });
+            }
+            return Ok(out);
+        }
         if !is_commit_id(head) {
             bail!("invalid commit id: {head:?}");
         }
@@ -319,6 +474,14 @@ impl PolicyStore for JoshPolicy {
         s: &RepoSession,
         filtered: &str,
     ) -> Result<(String, Vec<(String, String)>)> {
+        if let Some(reference) = self.reference_for(s)? {
+            if !is_commit_id(filtered) {
+                bail!("invalid commit id: {filtered:?}");
+            }
+            let files = reference.permission_files_at(filtered).await?;
+            let tree = reference.permission_tree_digest(filtered).await?;
+            return Ok((tree, files));
+        }
         if !is_commit_id(filtered) {
             bail!("invalid commit id: {filtered:?}");
         }
@@ -340,6 +503,9 @@ impl PolicyStore for JoshPolicy {
         from: &str,
         limit: usize,
     ) -> Result<Vec<(String, Vec<String>)>> {
+        if let Some(reference) = self.reference_for(s)? {
+            return reference.first_parent_history(from, limit).await;
+        }
         if !is_commit_id(from) {
             bail!("invalid commit id: {from:?}");
         }
@@ -356,6 +522,9 @@ impl PolicyStore for JoshPolicy {
         from: &str,
         limit: usize,
     ) -> Result<Vec<CommitRenames>> {
+        if let Some(reference) = self.reference_for(s)? {
+            return reference.exact_renames_at(from, limit).await;
+        }
         if !is_commit_id(from) {
             bail!("invalid commit id: {from:?}");
         }
@@ -368,12 +537,28 @@ impl PolicyStore for JoshPolicy {
     }
 
     async fn all_paths_at(&self, s: &RepoSession, head: &str) -> Result<Vec<String>> {
+        if let Some(reference) = self.reference_for(s)? {
+            return reference.all_paths_at(head).await;
+        }
         if !is_commit_id(head) {
             bail!("invalid commit id: {head:?}");
         }
         let query = format!("{{ rev(at: \"{head}\") {{ files {{ path }} }} }}");
         let data = self.graphql(s, &query).await.context("main files")?;
         parse_paths(&data)
+    }
+
+    async fn permissions_changed(
+        &self,
+        s: &RepoSession,
+        before: &str,
+        after: &str,
+    ) -> Result<bool> {
+        let Some(reference) = self.reference_for(s)? else {
+            return Ok(true);
+        };
+        Ok(reference.permission_tree_digest(before).await?
+            != reference.permission_tree_digest(after).await?)
     }
 }
 

@@ -609,6 +609,7 @@ dependencies = [
  "gitacl-identity-oidc",
  "gitacl-josh-pool",
  "gitacl-policy-josh",
+ "gitacl-reference-repository",
  "gitacl-tenant-single",
  "gitacl-upstream-github",
  "gitacl-upstream-local-git",
@@ -683,8 +684,22 @@ dependencies = [
  "acl",
  "anyhow",
  "gitacl-core",
+ "gitacl-reference-repository",
  "reqwest",
  "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "gitacl-reference-repository"
+version = "0.1.0"
+dependencies = [
+ "acl",
+ "anyhow",
+ "gitacl-core",
+ "reqwest",
+ "ring",
  "tokio",
  "tracing",
 ]
@@ -745,6 +760,7 @@ dependencies = [
  "gitacl-identity-oidc",
  "gitacl-josh-pool",
  "gitacl-policy-josh",
+ "gitacl-reference-repository",
  "gitacl-tenant-saas",
  "reqwest",
  "tokio",

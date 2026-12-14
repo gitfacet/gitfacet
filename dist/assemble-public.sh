@@ -37,6 +37,7 @@ modules/tenant-single
 modules/upstream-github
 modules/upstream-local-git
 modules/policy-josh
+modules/reference-repository
 modules/josh-pool
 "
 # Files outside cli/ required by `cargo test` in the CLI (mock identity provider, fake
@@ -435,9 +436,11 @@ replace_header "$stage/docker-compose.yml" '^name: git-acl$' <<EOF
 #   GITACL_IMAGE=$PUBLIC_IMAGE:latest docker compose up
 #
 # Hardening: each service runs read-only, with all capabilities dropped, no new privileges,
-# user 2001, and a non-executable in-memory /tmp. /tmp must cover josh's cache plus
-# GITACL_MAX_PUSH_BYTES * GITACL_MAX_CONCURRENT_PUSHES * 3; for a large repository, mount a
-# named volume on /tmp/josh-data (josh cache).
+# user 2001, and a non-executable in-memory /tmp. tmpfs pages count against mem_limit (4g covers
+# the 3g /tmp tmpfs plus process headroom); the default 2 * size + 2 GiB free-space check fits
+# repositories up to ~300 MiB in RAM. For larger repositories (up to the 2 GiB envelope, needing
+# >= 6 GiB free disk), mount named volumes on /tmp/josh-data and /tmp/git-acl/reference (or
+# GITACL_REFERENCE_DIR).
 EOF
 sed_inplace "$stage/docker-compose.yml" \
   -e 's#^    context: \.\.$#    context: .#' \

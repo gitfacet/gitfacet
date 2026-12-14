@@ -136,4 +136,16 @@ pub trait PolicyStore: Send + Sync {
         let _ = (s, head);
         async move { Ok(vec![]) }
     }
+
+    /// Whether permission or organization files changed between two heads. Sources without a
+    /// local history conservatively report a change.
+    fn permissions_changed(
+        &self,
+        s: &RepoSession,
+        before: &str,
+        after: &str,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        let _ = (s, before, after);
+        async { Ok(true) }
+    }
 }

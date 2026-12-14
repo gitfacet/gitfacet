@@ -20,7 +20,7 @@ its own secrets.
 
 | Service | Built from | Public domain | Storage | Healthcheck |
 |---|---|---|---|---|
-| `gateway` | `dist/Dockerfile.saas` | `git.gitfacet.com` (staging: `git-staging.gitfacet.com`) | volume mounted at `/cache/josh` | `/ready` |
+| `gateway` | `dist/Dockerfile.saas` | `git.gitfacet.com` (staging: `git-staging.gitfacet.com`) | volume mounted at `/cache` (`/cache/josh` + `/cache/reference`) | `/ready` |
 | `web` | `web/Dockerfile` | `gitfacet.com` (staging: `staging.gitfacet.com`) | none | `/api/health` |
 | Postgres | Railway-managed | none | managed | — |
 
@@ -36,9 +36,11 @@ its own secrets.
 ## 2. Startup and permissions
 
 1. The container starts as root.
-2. `entrypoint.sh` creates `/cache/josh` and `/tmp/git-acl` if needed and chowns them to user
+2. `entrypoint.sh` creates `/cache/josh`, `/cache/reference`, and `/tmp/git-acl` if needed and chowns them to user
    `git` (UID/GID 2001) if not already owned by `git`: a fresh Railway volume is owned by root.
-   Only the volume root is chowned.
+   Only the volume root is chowned. When upgrading an existing volume previously mounted at
+   `/cache/josh` to the `/cache` mount, `entrypoint.sh` moves legacy top-level workspace cache
+   directories into `/cache/josh` on startup before dropping privileges.
 3. It drops root via `su-exec` (a small utility installed in the image, since the josh image has
    no tool that can switch users) and execs `tini`, which runs `gitfacet-saas`. `tini` stays
    PID 1 and reaps orphaned `git` processes left behind by stopped `josh-proxy` instances. No
@@ -80,6 +82,7 @@ message naming the variable, never printing any secret.
 |---|---|---|
 | `JOSH_POOL_MAX_WORKERS` | 4 | maximum concurrent `josh-proxy` processes (1 to 64) |
 | `JOSH_POOL_CACHE_DIR` | `/cache/josh` | one subdirectory per workspace |
+| `GITACL_REFERENCE_DIR` | `/cache/reference` | private bare reference repository per tenant and repository |
 | `JOSH_POOL_IDLE_SECS` | 600 | idle time before stopping a `josh-proxy` (directory remains) |
 | `JOSH_POOL_BASE_PORT` | 18000 | recommended start of the 64-port local range for `josh-proxy`; keeping it below 32768 avoids overlap with Linux's usual ephemeral range and self-connects in the readiness probe. The ephemeral range is an operating-system setting. |
 | `JOSH_POOL_DISK_HIGH_PCT`, `_LOW_PCT`, `_CRITICAL_PCT` | 80, 60, 95 | evict oldest caches between high and low thresholds; above critical, refuse new workspaces |
