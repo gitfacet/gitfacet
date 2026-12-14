@@ -77,7 +77,7 @@ jobs:
        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     environment: production
     permissions:
@@ -104,6 +104,15 @@ jobs:
         with:
           name: dist-release
           path: ${{ runner.temp }}/dist-release
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download verified release image from cd-e2e-live
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-image
+          path: ${{ runner.temp }}/release-image
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -166,7 +175,20 @@ jobs:
           } >>"$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: github.event_name == 'workflow_dispatch'
+      - name: Verify and load release image from cd-e2e-live
+        if: github.event_name == 'workflow_run'
+        env:
+          IMAGE_DIR: ${{ runner.temp }}/release-image
+          IMAGE_TAG: ghcr.io/${{ env.GATEWAY_REPO }}:${{ env.SHA }}
+        run: |
+          set -euo pipefail
+          (cd "$IMAGE_DIR" && sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256)
+          test "$(sha256sum "$IMAGE_DIR/git-acl-release.tar.gz" | cut -d' ' -f1)" = "$(cat "$IMAGE_DIR/IMAGE_SHA256")"
+          gzip -dc "$IMAGE_DIR/git-acl-release.tar.gz" | docker load
+          docker tag git-acl-release:cd "$IMAGE_TAG"
       - name: Build open-source gateway image from dist/release
+        if: github.event_name == 'workflow_dispatch'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ steps.source.outputs.dir }}

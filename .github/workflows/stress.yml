@@ -122,7 +122,9 @@ jobs:
           tofu_wrapper: false
       - name: Free disk space (dataset and clones)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)
+          if command -v sudo >/dev/null 2>&1; then sudo rm -rf "${paths[@]}" 2>/dev/null || true
+          else rm -rf "${paths[@]}" 2>/dev/null || true; fi
           df -h /
       - name: State database
         env:

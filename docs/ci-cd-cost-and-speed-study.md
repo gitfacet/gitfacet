@@ -52,6 +52,16 @@ No external provider, long-lived credential, or deployment contract is changed.
 | `49165969781` | `cd-railway`, success | 232 s | Rebuilt and pushed the release image after the live chain. |
 | `49165238857` | `cd-e2e-live`, success | 442 s | Release image endurance and live GitHub suite. |
 
+The follow-up measurements for PR #145 are run `49201916488` and its merged `main` run
+`49204092858`. The PR jobs took 8m22s in `build-dist`, 8m31s in `shard-public`, 7m55s in
+`shard-e2e-host`, 6m35s in `shard-saas`, 6m24s in `shard-dist`, 4m53s in `shard-fast`, 4m17s in
+`shard-load-2`, and 3m20s in `shard-load-1`. The merged run spent 9m28s in `build-dist` while the
+only distribution miss was `sbom`, which completed in about one minute. Its `cd-dist` package took
+33s before publish, `cd-e2e-live` spent 3m39s in the live job and failed the live gate, and the
+successful `cd-saas` run spent 9m17s in its build plus 3m31s staging and production deployment
+steps. The scope jobs for `cd-railway` and `cd-public-pr` correctly skipped after the failed live
+gate.
+
 The GitHub API cache inventory at collection contained 291 entries and 10,640,595,440 bytes,
 which is 10.64 GB decimal or 9.91 GiB. BuildKit blobs occupied 4.97 GiB, the `v0` cache family
 4.64 GiB, Node 0.15 GiB, and Turborepo result caches 0.017 GiB. This is at or above the stated
@@ -69,9 +79,9 @@ cached. A fully cached run took 1.2 minutes. The one-task profile identified `e2
 | Workflow | Rust, Docker, or Next work | Reuse today | Cost consequence |
 |---|---|---|---|
 | `ci.yml` | `shard-fast` builds host Rust targets, `build-dist` assembles and builds `git-acl-dist:ci`, `shard-dist` and both load shards reuse that image artifact, `shard-saas` builds `dist/Dockerfile.saas`, and `shard-public` builds and checks the public export image plus Rust crates. | Shards share the distributable image through an artifact. BuildKit scopes are separate for distributable, SaaS, and public images. | A code-changing PR can allocate every image and Rust build even when a prior branch cache exists only on another ref. |
-| `cd-dist.yml` | Assembles `dist/release` and builds a release image for smoke testing. | Writes the `git-acl-dist` GHA BuildKit scope and uploads the distributable artifact. | This is the first release-image build in the chain. |
-| `cd-e2e-live.yml` | Downloads the same `dist-release` artifact, builds the release image again, and separately compiles the `gfct` CLI. | Reads the `git-acl-dist` scope. It does not promote the image digest from `cd-dist`. | Rust and Docker setup are repeated after the artifact boundary. |
-| `cd-railway.yml` | Downloads the `dist-release` artifact and builds the same release image again before pushing the OSS image. | Reads the `git-acl-dist` scope only. | A second post-test release-image rebuild adds minutes and registry transfer. |
+| `cd-dist.yml` | Assembles `dist/release`, builds a release image for smoke testing, and saves a verified image artifact. | Writes the `git-acl-dist` GHA BuildKit scope and uploads the distributable plus image artifacts. | This is the only chained release-image build. |
+| `cd-e2e-live.yml` | Downloads the `dist-release` and verified release-image artifacts, loads the image, and separately compiles the `gfct` CLI. Manual dispatch retains the build fallback. | Verifies the image tarball SHA-256 before endurance and live tests. | The release image is tested exactly once after `cd-dist`. |
+| `cd-railway.yml` | Downloads the tested release-image artifact, verifies its SHA-256, loads it, and pushes the same bytes to the private GHCR repository. Manual dispatch retains the build fallback. | Reads the release artifact from the successful `cd-e2e-live` run and keeps the production environment and private-image assertion. | The post-test Docker rebuild is removed from the chained path. |
 | `cd-saas.yml` | Looks up the newest verified deployed-commit artifact marker (`deployed-saas-production` / `deployed-saas-staging`), compares the full range to the triggering SHA, then builds the SaaS gateway and a staging Next image. The production job builds the Next image again because its Clerk public build argument is different. | Separate GHA BuildKit scopes for gateway and web. Images are pushed by tag and consumed by digest. | The 518 s SaaS build in run `49165168766` happens before production's stale-head refusal. |
 | `cd-public-pr.yml` | Reassembles the public tree, runs all-features Rust checks, builds an export image, and scans it. | Before this branch, no Cargo cache and no prebuilt BuildKit image were supplied. This branch restores both read-only. | The export verification job took 808 s in run `49165969794`. |
 | Public `publish.yml` | Rebuilds the public image for `linux/amd64` and `linux/arm64` with `no-cache: true`. | No cache is intentionally allowed in the public release job. | A verified private export is built again as a multi-arch public release. |
@@ -112,6 +122,26 @@ only post-merge `main` executions), while `false` disables the import.
 The recorded Plan for PR #90 `df21c376` was 4 HIT and 13 MISS, selecting `build-dist`,
 `shard-e2e-host`, `shard-saas`, `shard-public`, `shard-dist`, and both load shards. The aggregate
 `ci` check remains required.
+
+The release-image follow-up removes the main-only cold rebuild. `build-dist` now verifies a
+same-repository PR image artifact when the merged commit has no changes in `server/`, `dist/`, or
+the Docker inputs. The artifact carries a deterministic `DIST_INPUT_SHA256` over the assembled
+files, excluding `DIST_MANIFEST.txt`, so squash merges do not depend on a local PR ref. It is
+accepted only under the existing
+`GITFACET_CI_IMPORT_PR_CACHE` trust switch and only after its SHA-256 sidecar passes. With that
+image available, a main run with an `sbom` miss skips the 9m28s image build and still produces the
+four required CycloneDX files from the loaded image. `strict` and `false` provide immediate
+disable paths and a missing or mismatched artifact falls back to a normal build.
+
+The `build-dist` cleanup now checks `df -BG --output=avail /` and removes hosted-runner directories
+only below 14 GiB free. The measured PR #145 cleanup step took 1m42s, which is skipped on runners
+already above that threshold.
+
+The chained release image is saved once by `cd-dist`, checksum-verified before endurance and live
+GitHub tests in `cd-e2e-live`, then checksum-verified again before the private GHCR push in
+`cd-railway`. Manual dispatch retains its source build fallback. This preserves the existing
+artifact retention, workflow-run guards, production environment, private-image assertion, and
+rollback records while removing two Docker rebuilds from the trusted chain.
 
 ### `cd-saas` run `49165168766`
 
@@ -246,8 +276,13 @@ EBS, and S3 cache ownership are more important than the smallest migration.
 
 Start with trusted main and same-repository PRs. Keep untrusted fork PRs on GitHub-hosted runners
 until the provider demonstrates VM isolation, token scoping, network egress controls, and complete
-OIDC support. The existing `GITFACET_CI_RUNNER` variable is the intended switch and requires no
-workflow contract change.
+OIDC support. Set `GITFACET_CI_HEAVY_RUNNER` in repository Actions variables to the provider label.
+The value routes `build-dist`, the CPU-heavy CI shards, `cd-dist`, `cd-e2e-live`, `cd-railway`,
+the `cd-saas` build, and `cd-public-pr` preparation. `GITFACET_CI_RUNNER` remains a fallback for
+one-label installations. Plan, aggregate, scope, publish, and sync jobs stay on `ubuntu-latest`.
+The measured PR #145 workload is expected to move from roughly 13 minutes wall-clock toward
+9–14 minutes on a warm 4–8 vCPU runner. Reusing the verified PR image saves about 9m28s on the
+main `sbom` path, and digest promotion removes up to two additional release-image builds.
 
 ### Tier 2, distributed cache and zero rebuild CD
 
