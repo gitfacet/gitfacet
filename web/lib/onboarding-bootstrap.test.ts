@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseDocument } from "yaml";
 import { GitHubWriteError, seedEmptyRepoFiles, tryHeadSha } from "./github.ts";
+import { reviewDigest } from "./github-state.ts";
 import type { FileDiff } from "./line-diff.ts";
 import { IDENTITIES_PATH } from "./identities.ts";
 import { BootstrapError, buildBootstrapInspection, buildCreateRepoUrl, deriveDirectoryUsername, executeRepoBootstrap, existingAclProblems, handleBootstrapGet, handleBootstrapPost, inspectRepoBootstrap, planBootstrapFiles, validateDirectoryUsername, validateNewRepoName, type BootstrapExecutionInspection, type BootstrapRouteDeps, type ExecuteRepoBootstrapDeps, type ExistingRepoAcl } from "./onboarding-bootstrap.ts";
@@ -425,6 +426,7 @@ function routeDeps(overrides: Partial<BootstrapRouteDeps> = {}): BootstrapRouteD
     findOrgRepoById: async () => ({ id: "repo_1", installationId: 100, githubRepo: "acme/brain", defaultBranch: "main", enabled: true }),
     readToken: async () => "read-tok",
     repoToken: async () => ({ token: "write-tok" }),
+    reviewDigest: (content) => reviewDigest(content, "k".repeat(32)),
     issuer: () => "https://issuer.example",
     githubApiUrl: () => "https://api.github.com",
     githubWebUrl: () => "https://github.com",
@@ -439,6 +441,12 @@ function routeDeps(overrides: Partial<BootstrapRouteDeps> = {}): BootstrapRouteD
     isNoWriteTokenError: (err) => (err as { noWrite?: boolean })?.noWrite === true,
     ...overrides,
   };
+}
+
+/** Opens the preview, then commits it with its digest, like the pop-up. */
+async function reviewAndCommit(d: BootstrapRouteDeps, body: Record<string, unknown> = {}) {
+  const seen = (await (await handleBootstrapGet(joinRequest(), "repo_1", d)).json()) as { digest?: string };
+  return handleBootstrapPost(joinRequest({ confirm: true, ...body, digest: seen.digest }), "repo_1", d);
 }
 
 test("bootstrap route enforces authorization, ownership, enabled status, origin, and directory isolation", async () => {
@@ -529,7 +537,7 @@ test("bootstrap route enforces authorization, ownership, enabled status, origin,
   assert.equal(okGetBody.canDirectCommit, true);
   assert.deepEqual(okGetBody.proposedFiles.map((f) => f.path), [IDENTITIES_PATH, ".permissions"]);
 
-  const okPost = await handleBootstrapPost(postReq({ confirm: true }), "repo_1", routeDeps({ verifiedAccess: verified }));
+  const okPost = await reviewAndCommit(routeDeps({ verifiedAccess: verified }));
   assert.equal(okPost.status, 200);
   assert.deepEqual(await okPost.json(), {
     ok: true,
@@ -590,7 +598,7 @@ test("a verified writer joins an existing directory with admin on the root, and 
   assert.deepEqual(parseDocument(seen.proposedFiles[0].text).toJS(), { identities: { alice: { iss: "https://issuer.example", sub: "sub_1" } } });
   assert.deepEqual(parseDocument(seen.proposedFiles[1].text).toJS(), { grants: { alice: "admin" } });
 
-  const res = await handleBootstrapPost(joinRequest({ confirm: true, join: true }), "repo_1", d);
+  const res = await reviewAndCommit(d, { join: true });
   assert.equal(res.status, 200);
   assert.equal(commits.length, 1);
   const [directory, permissions] = commits[0].files;
@@ -606,11 +614,11 @@ test("a verified writer joins an existing directory with admin on the root, and 
 
 test("joining keeps inherit: false, creates a missing root file and moves a legacy directory", async () => {
   const closed = joinDeps({ [IDENTITIES_PATH]: JOIN_DIRECTORY, ".permissions": "version: 2\ninherit: false\ngrants: {}\n" });
-  assert.equal((await handleBootstrapPost(joinRequest({ confirm: true, join: true }), "repo_1", closed.d)).status, 200);
+  assert.equal((await reviewAndCommit(closed.d, { join: true })).status, 200);
   assert.deepEqual(parseDocument(closed.commits[0].files[1].text!).toJS(), { version: 2, inherit: false, grants: { alice: "admin" } });
 
   const legacy = joinDeps({ ".org/users.yaml": "version: 2\nusers:\n  owner:\n    admin: true\n    email: o@example.com\n" });
-  assert.equal((await handleBootstrapPost(joinRequest({ confirm: true, join: true }), "repo_1", legacy.d)).status, 200);
+  assert.equal((await reviewAndCommit(legacy.d, { join: true })).status, 200);
   assert.deepEqual(legacy.commits[0].files.map((f) => [f.path, f.text === null]), [[IDENTITIES_PATH, false], [".org/users.yaml", true], [".permissions", false]]);
   assert.deepEqual(parseDocument(legacy.commits[0].files[2].text!).toJS(), { version: 2, grants: { alice: "admin" } });
 });
@@ -637,6 +645,33 @@ test("what is committed is what was reviewed: creating and joining never swap", 
   const res = await handleBootstrapPost(joinRequest({ confirm: true, join: true }), "repo_1", gone.d);
   assert.equal(res.status, 409);
   assert.equal(gone.commits.length, 0, "nobody becomes super-admin by joining");
+});
+
+test("a commit carries the digest of what was reviewed, hidden lines included", async () => {
+  const files: Record<string, string> = { [IDENTITIES_PATH]: JOIN_DIRECTORY, ".permissions": JOIN_PERMISSIONS };
+  const { d, commits } = joinDeps(files);
+  const seen = (await (await handleBootstrapGet(joinRequest(), "repo_1", d)).json()) as { digest: string };
+  const commit = async (digest?: string) => {
+    const res = await handleBootstrapPost(joinRequest({ confirm: true, join: true, digest }), "repo_1", d);
+    return [res.status, ((await res.json()) as { error?: string }).error];
+  };
+  assert.deepEqual(await commit(), [422, "invalid"]);
+
+  // Someone else's line changes meanwhile: the person isn't shown it, and it still stops the commit.
+  files[".permissions"] = JOIN_PERMISSIONS.replace("owner: write", "owner: read");
+  assert.deepEqual(await commit(seen.digest), [409, "changed"]);
+  files[".permissions"] = JOIN_PERMISSIONS;
+  files[IDENTITIES_PATH] = JOIN_DIRECTORY.replace("sub_owner", "sub_other");
+  assert.deepEqual(await commit(seen.digest), [409, "changed"]);
+  assert.equal(commits.length, 0);
+
+  files[IDENTITIES_PATH] = JOIN_DIRECTORY;
+  assert.deepEqual(await commit(seen.digest), [200, undefined]);
+  assert.equal(commits.length, 1);
+
+  // Nothing to commit without a proof: no digest either.
+  const unproven = (await (await handleBootstrapGet(joinRequest(), "repo_1", { ...d, verifiedAccess: () => null })).json()) as { digest?: string };
+  assert.equal(unproven.digest, undefined);
 });
 
 test("a verified writer still can't touch an invalid directory", async () => {

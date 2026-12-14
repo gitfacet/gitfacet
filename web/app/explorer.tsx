@@ -28,6 +28,7 @@ import {
 import {
   baseName,
   dirChain,
+  isService,
   knownUsers,
   parentDir,
   resolve,
@@ -756,7 +757,7 @@ function AccessPanel({
                   avatar={<PrincipalAvatar principal={r.principal} />}
                   name={displayName(r.principal)}
                   sub={r.principal.startsWith("@") ? groupLine(model, r.principal) : undefined}
-                  control={editing ? <RoleSelect role={r.role} onChange={(role) => setRole(r.principal, role)} /> : <RoleSelectLabel role={r.role} />}
+                  control={editing ? <RoleSelect role={r.role} service={isService(model.org, r.principal)} onChange={(role) => setRole(r.principal, role)} /> : <RoleSelectLabel role={r.role} />}
                   source={isNew ? "Added · not saved yet" : `Set on this ${here} · ${ownLayer!.perm.path}`}
                   href={isNew ? undefined : link(ownLayer!.perm.path)(r.line)}
                   changed={editing && (isNew || before?.role !== r.role)}

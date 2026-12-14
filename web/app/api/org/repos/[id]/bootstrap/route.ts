@@ -4,7 +4,7 @@ import { ACCOUNT_PROOF_COOKIE } from "@/lib/github-install";
 import { InstallationTokenError } from "@/lib/github-app";
 import { handleBootstrapGet, handleBootstrapPost, type BootstrapRouteDeps } from "@/lib/onboarding-bootstrap";
 import { currentIdentity, currentSession, isOrgAdmin } from "@/lib/server/session";
-import { checkStateSecret } from "@/lib/github-state";
+import { checkStateSecret, reviewDigest } from "@/lib/github-state";
 import { appOrigin, readCookie } from "@/lib/server/http";
 import { githubApiUrl, githubWebUrl, requireEnv } from "@/lib/server/env";
 import { tokens } from "@/lib/server/github-token";
@@ -31,6 +31,7 @@ function routeDeps(): BootstrapRouteDeps<RepoRecord> {
     findOrgRepoById,
     readToken: (repo) => tokens().readToken(repo),
     repoToken: (repo) => tokens().repoToken(repo),
+    reviewDigest: (content) => reviewDigest(content, checkStateSecret(requireEnv("GITHUB_STATE_SECRET"))),
     issuer,
     githubApiUrl,
     githubWebUrl,

@@ -376,3 +376,11 @@ test("several people are added in one commit, or none of them", async () => {
   await assert.rejects(apply({ ".org/identities.yaml": IDS }, { action: "add_users", people: [people[1], { name: "max", email: "m2@acme.test" }] }), err("exists"));
   for (const bad of [[], "x", [null], Array(51).fill(people[1])]) assert.throws(() => parseRequest({ action: "add_users", people: bad }), err("invalid"));
 });
+
+test("the preview of a change to a legacy directory shows that the old file goes away", async () => {
+  const legacy = { ".org/users.yaml": LEGACY, ".permissions": ROOT };
+  const seen = await previewIdentityChange(fakeRepo(legacy).deps, { change: zoe, caller: etienne });
+  assert.ok(seen.ok);
+  assert.deepEqual(seen.preview.files.map((f) => [f.from, f.path]), [[".org/users.yaml", ".org/identities.yaml"]]);
+  assert.match(seen.preview.message, /Rename .org\/users.yaml to .org\/identities.yaml/);
+});

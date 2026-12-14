@@ -14,6 +14,8 @@ export type Bootstrap = {
   canDirectCommit: boolean;
   diff?: FileDiff[];
   commitMessage?: string;
+  /** Sent back with the commit: only what this preview describes is written. */
+  digest?: string;
   error?: string;
 };
 
@@ -72,12 +74,12 @@ export function AccessDialog({ repoId, repoName, initial, onClose, onCommitted, 
     const response = await fetch(`/api/org/repos/${repoId}/bootstrap`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ confirm: true, join: data.status === "needs_member", username: shown }),
+      body: JSON.stringify({ confirm: true, join: data.status === "needs_member", username: shown, digest: data.digest }),
     }).catch(() => null);
     if (response?.ok) return onCommitted();
     const body = (await response?.json().catch(() => null)) as { message?: string; error?: string } | null;
     const message = body?.message ?? "GitHub refused the commit.";
-    // The directory appeared or went away meanwhile: show the new diff, nothing was written.
+    // The repository changed meanwhile: show the new diff, nothing was written.
     if (body?.error === "forbidden" || body?.error === "changed") {
       const r = await inspectAccess(repoId, shown);
       if ("data" in r && canReview(r.data)) {

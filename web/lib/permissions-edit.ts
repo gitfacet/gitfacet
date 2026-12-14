@@ -48,6 +48,8 @@ export function parseDesired(input: unknown, org: Org): DesiredAccess {
     if (typeof g?.principal !== "string" || typeof g.role !== "string" || !ROLES.has(g.role)) throw new EditError("invalid", "Malformed grant");
     const err = principalError(g.principal, org);
     if (err) throw new EditError("invalid", err);
+    // Same rule as the gateway (server/crates/acl): it could rewrite its own rights.
+    if (g.role === "admin" && isService(org, g.principal)) throw new EditError("invalid", `${g.principal} is a service account: it can't have Full access`);
     if (seen.has(g.principal)) throw new EditError("invalid", `${g.principal} is listed twice`);
     seen.add(g.principal);
     grants.push({ principal: g.principal, role: g.role as Role });

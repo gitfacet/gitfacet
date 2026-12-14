@@ -9,6 +9,7 @@ export function DiffFiles({ files, summary }: { files: FileDiff[]; summary?: str
         <div key={f.path} className="overflow-hidden rounded-lg border">
           <p className="flex items-center gap-2 border-b bg-muted/40 px-3 py-1.5 font-mono text-xs break-all">
             {f.from ? `${f.from} → ${f.path}` : f.path}
+            {f.from && <span className="rounded bg-sky-500/10 px-1.5 font-sans text-sky-800 dark:text-sky-300">renamed</span>}
             {f.created && <span className="rounded bg-emerald-500/10 px-1.5 font-sans text-emerald-800 dark:text-emerald-300">new file</span>}
           </p>
           <div className="overflow-x-auto">

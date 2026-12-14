@@ -609,7 +609,14 @@ function joinInspection(input: Parameters<typeof buildBootstrapInspection>[0], r
   }
 }
 
+/** Everything a bootstrap commit writes, hidden lines included: what the review is bound to. */
+export const reviewedContent = (i: BootstrapExecutionInspection) => JSON.stringify([i.status, i.commitFiles ?? i.proposedFiles, i.commitMessage]);
+
+const CHANGED = "The repository changed since you opened this. Review the new changes, then commit again.";
+
 export type ExecuteRepoBootstrapRequest = {
+  /** What the person reviewed, as given with the preview (the route requires it). */
+  digest?: string;
   /** The person reviewed joining an existing directory, not creating one. */
   join?: boolean;
   username?: string;
@@ -625,6 +632,8 @@ export type ExecuteRepoBootstrapDeps = {
   seedEmptyRepoFiles(files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
   compareAndSwapBranch(before: string, after: string): Promise<void>;
   statusOf?(error: unknown): number | null;
+  /** Digest of what would be committed: checked against the reviewed one on every attempt. */
+  digestOf?(inspection: BootstrapExecutionInspection): string;
   maxAttempts?: number;
 };
 
@@ -659,10 +668,14 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
     // The directory appeared or went away since the preview: never commit something else than reviewed.
     if (inspection.status === "needs_member" && !req.join) return { ok: false, status: 403, error: "forbidden", message: FORBIDDEN_EXISTING_DIRECTORY };
     if (inspection.status === "invalid_directory") return { ok: false, status: 422, error: "invalid_directory", message: inspection.error ?? `Fix ${IDENTITIES_PATH} in Git before bootstrapping.` };
-    if (inspection.status !== "needs_member" && req.join) return { ok: false, status: 409, error: "changed", message: "The repository changed since you opened this. Review the new changes, then commit again." };
+    if (inspection.status !== "needs_member" && req.join) return { ok: false, status: 409, error: "changed", message: CHANGED };
     if (inspection.status === "needs_member" && inspection.error) return { ok: false, status: 422, error: "invalid", message: inspection.error };
     if (!inspection.canDirectCommit || inspection.proposedFiles.length === 0) {
       return { ok: false, status: 403, error: "forbidden", message: FORBIDDEN_EXISTING_DIRECTORY };
+    }
+    if (deps.digestOf) {
+      if (!req.digest) return { ok: false, status: 422, error: "invalid", message: "Review the changes before committing." };
+      if (deps.digestOf(inspection) !== req.digest) return { ok: false, status: 409, error: "changed", message: CHANGED };
     }
     const author = req.authorEmail ? { name: inspection.username, email: req.authorEmail } : undefined;
     try {
@@ -698,6 +711,11 @@ export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteR
   findOrgRepoById(orgId: string, id: string): Promise<Repo | null>;
   readToken(repo: Repo): Promise<string>;
   repoToken(repo: Repo): Promise<{ token: string }>;
+  /**
+   * Keyed digest of what a person reviewed. Keyed because it also covers lines they aren't shown: a
+   * plain hash would let them check guesses about those.
+   */
+  reviewDigest(content: string): string;
   issuer(): string;
   githubApiUrl(): string;
   githubWebUrl(): string;
@@ -781,6 +799,7 @@ export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: R
       proposedFiles: i.proposedFiles,
       diff: i.diff ?? [],
       commitMessage: i.commitMessage,
+      ...(i.canDirectCommit && !i.error ? { digest: deps.reviewDigest(reviewedContent(i)) } : {}),
       ...(i.error ? { error: i.error } : {}),
     });
   } catch (err) {
@@ -798,7 +817,7 @@ export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: R
 /** Handles `POST /api/org/repos/[id]/bootstrap` with exact origin, org-admin, ownership, confirmation, and the caller's own GitHub write access. */
 export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: Request, id: string, deps: BootstrapRouteDeps<Repo>): Promise<Response> {
   if (req.headers.get("origin") !== deps.appOrigin(req)) return bootstrapFail(403, "bad_origin");
-  const body = (await req.json().catch(() => null)) as { confirm?: unknown; username?: unknown; join?: unknown } | null;
+  const body = (await req.json().catch(() => null)) as { confirm?: unknown; username?: unknown; join?: unknown; digest?: unknown } | null;
   if (!body || body.confirm !== true || (body.username !== undefined && typeof body.username !== "string")) {
     return bootstrapFail(400, "invalid_request");
   }
@@ -817,8 +836,9 @@ export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: 
         seedEmptyRepoFiles: (files, message, author) => deps.seedEmptyRepoFiles(c.src, files, message, author),
         compareAndSwapBranch: (before, after) => deps.compareAndSwapBranch(c.src, before, after),
         statusOf: (err) => deps.statusOf(err),
+        digestOf: (i) => deps.reviewDigest(reviewedContent(i)),
       },
-      { join: body.join === true, username: body.username as string | undefined, identity: { sub: c.identity.sub, emails: c.identity.emails }, issuerUrl: deps.issuer(), authorEmail: c.identity.emails[0] },
+      { digest: typeof body.digest === "string" ? body.digest : undefined, join: body.join === true, username: body.username as string | undefined, identity: { sub: c.identity.sub, emails: c.identity.emails }, issuerUrl: deps.issuer(), authorEmail: c.identity.emails[0] },
     );
     if (!result.ok) return bootstrapFail(result.status, result.error, result.message);
     return bootstrapJson({ ok: true, commitSha: result.commitSha, commitUrl: `${deps.githubWebUrl()}/${c.repo.githubRepo}/commit/${result.commitSha}`, files: result.files, memberName: result.memberName });

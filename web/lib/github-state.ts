@@ -163,3 +163,6 @@ export function verifyAccountProof(
   if (!p.g || typeof p.g.id !== "number" || typeof p.g.login !== "string") return null;
   return p;
 }
+
+/** Ties a commit to what was reviewed (lib/onboarding-bootstrap.ts) without revealing anything about it. */
+export const reviewDigest = (content: string, secret: string): string => createHmac("sha256", secret).update(`review.${content}`).digest("base64url");

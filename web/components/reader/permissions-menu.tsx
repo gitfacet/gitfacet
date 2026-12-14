@@ -221,7 +221,7 @@ function Rules({ access, draft, repoName, onChange }: { access: Editable; draft:
             <li key={g.principal} className="flex items-center gap-2 rounded-md py-1 pl-2 hover:bg-muted/40">
               <Principal principal={g.principal} service={isService(g.principal)} />
               <span className="min-w-0 flex-1 truncate font-medium">{displayName(g.principal)}</span>
-              <RoleSelect role={g.role} onChange={(role) => setRole(g.principal, role)} label={`Access of ${displayName(g.principal)}`} />
+              <RoleSelect role={g.role} onChange={(role) => setRole(g.principal, role)} service={isService(g.principal)} label={`Access of ${displayName(g.principal)}`} />
             </li>
           ))}
           {draft.grants.length === 0 && <li className="px-2 py-1.5 text-muted-foreground">No one is added on this folder itself.</li>}
