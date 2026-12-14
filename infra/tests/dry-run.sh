@@ -1264,8 +1264,13 @@ marker = [
     or (str(s.get("uses", "")).startswith("actions/upload-artifact@")
         and (s.get("with") or {}).get("name") == "deployed-saas-production")
 ]
-web = next(s for s in steps if s.get("name") == "Web app smoke check")
+web_i = next(k for k, s in enumerate(steps) if s.get("name") == "Web app smoke check")
+web = steps[web_i]
+marker_idx = [k for k, s in enumerate(steps) if s in marker]
 ok = (len(marker) == 2
+      and len(marker_idx) == 2
+      and min(marker_idx) > web_i
+      and steps[marker_idx[0]].get("id") == "marker"
       and all(s.get("continue-on-error") is True for s in reading)
       and all(s.get("continue-on-error") is True for s in marker)
       and reading[2].get("id") == "apex"
