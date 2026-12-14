@@ -334,7 +334,7 @@ per month.
    scope, publish, `cd-railway.build`, `cd-saas.build`, and `cd-saas.deploy-production` remain on
    `ubuntu-latest`.
 
-To go back to GitHub's machines, delete both `GITFACET_CI_HEAVY_RUNNER` and `GITFACET_CI_RUNNER`.
+To go back to GitHub's machines, delete `GITFACET_CI_HEAVY_RUNNER`, `GITFACET_CI_RUNNER`, and `GITFACET_CD_AMD64_RUNNER`.
 
 ## Limits
 

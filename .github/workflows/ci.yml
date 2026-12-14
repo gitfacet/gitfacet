@@ -815,7 +815,6 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
           tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
-          pipx install --force "zizmor==${ZIZMOR_VERSION}"
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
       - run: |
           set -euo pipefail

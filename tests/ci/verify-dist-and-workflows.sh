@@ -213,7 +213,10 @@ for wf_name, job_id in (("ci.yml", "shard-fast"), ("ci.yml", "shard-dist"), ("ci
     assert '"$RUNNER_TEMP/trivy.tgz"' in scanner_text and '"$RUNNER_TEMP/actionlint.tgz"' in scanner_text, (
         f"{wf_name}:{job_id}: scanner downloads must use RUNNER_TEMP"
     )
-    assert "pipx install --force" in scanner_text, f"{wf_name}:{job_id}: zizmor must be force-installed"
+    if (wf_name, job_id) in (("ci.yml", "shard-fast"), ("ci.yml", "shard-public"), ("cd-public-pr.yml", "prepare")):
+        assert "pipx install --force" in scanner_text, f"{wf_name}:{job_id}: zizmor must be force-installed"
+    else:
+        assert "pipx install" not in scanner_text, f"{wf_name}:{job_id}: unused zizmor install"
 
 ci_env = workflows["ci.yml"].get("env") or {}
 assert ci_env.get("TRIVY_SHA256_ARM64") == "ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c939fc83"
@@ -286,6 +289,7 @@ assert build_dist_env.get("TARGET_RUNNER") == heavy_runner, "ci.yml:build-dist: 
 assert 'printf '"'"'runner=%s\\n'"'"' "$TARGET_RUNNER"' in build_dist_run, "ci.yml:build-dist: runner-aware input hash"
 tasks_text = pathlib.Path("tests/ci/tasks.sh").read_text(encoding="utf-8")
 assert "GITACL_LOAD_PROJECT=gitacl-load-1" in tasks_text and "GITACL_LOAD_PROJECT=gitacl-load-2" in tasks_text, "tasks.sh: load shards need distinct Compose projects"
+assert 'LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-1"' in tasks_text and 'LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-2"' in tasks_text, "tasks.sh: load shards need distinct work directories"
 assert 'export GITACL_CORE_PROJECT="${GITACL_LOAD_PROJECT:-gitacl-load}"' in pathlib.Path("tests/e2e/load/lib.sh").read_text(encoding="utf-8"), "load harness must consume GITACL_LOAD_PROJECT"
 cache_scope_env = os.environ.copy()
 cache_scope_env.pop("CI_BUILDKIT_CACHE_FROM_SCOPES", None)
