@@ -76,17 +76,19 @@ fail() { printf '      ✗ %s\n' "$*"; return 1; }
 # The clone <dir> contains neither hidden paths nor hidden objects anywhere in its history
 # (IDs in HIDDEN_OIDS).
 assert_hidden_absent() {
-  local d="$1" oid
+  local d="$1" oid names objects
   if [ -e "$d/direction" ] || [ -e "$d/rh" ]; then
     fail "$d: direction/ or rh/ present in working tree"
     return 1
   fi
-  if git -C "$d" log --all --name-only --format= | grep -Eq '^(direction|rh)/'; then
+  # Captured output, not a pipe: with pipefail, `grep -q` exiting on the first match kills git by
+  # SIGPIPE and the leak would be reported as absent.
+  names="$(git -C "$d" log --all --name-only --format=)" || { fail "$d: git log --all failed"; return 1; }
+  if grep -Eq '^(direction|rh)/' <<<"$names"; then
     fail "$d: direction/ or rh/ in git log --all"
     return 1
   fi
-  local objects
-  objects="$(git -C "$d" rev-list --objects --all)"
+  objects="$(git -C "$d" rev-list --objects --all)" || { fail "$d: git rev-list --objects failed"; return 1; }
   for oid in $HIDDEN_OIDS; do
     if grep -q "^$oid" <<<"$objects"; then
       fail "$d: hidden object $oid in rev-list --objects"

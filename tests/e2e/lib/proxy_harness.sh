@@ -97,10 +97,15 @@ assert_client_file_exists() { [ -e "$1" ]; }
 assert_client_file_absent() { [ ! -e "$1" ]; }
 assert_client_file_contains() { grep -Fq -- "$2" "$1"; }
 
+# Captured output, not pipes: `grep -q` exits on the first match, and with `pipefail` the writer killed
+# by SIGPIPE turns that match into a miss, which would hide a leak. A history that git cannot read
+# fails the assertion instead of passing as clean.
 assert_client_history_not_contains() {
-  local directory="$1" needle="$2"
-  ! git -C "$directory" rev-list --all --objects | grep -Fq -- "$needle" || return 1
-  ! git -C "$directory" log --all --stat --format='%B' | grep -Fq -- "$needle"
+  local directory="$1" needle="$2" objects history
+  objects="$(git -C "$directory" rev-list --all --objects)" || return 1
+  history="$(git -C "$directory" log --all --stat --format='%B')" || return 1
+  ! grep -Fq -- "$needle" <<<"$objects" || return 1
+  ! grep -Fq -- "$needle" <<<"$history"
 }
 
 compose() {
@@ -120,7 +125,7 @@ assert_upstream_head_changed() { [ "$(upstream_head)" != "$1" ]; }
 assert_upstream_commit_count_equals() { [ "$(upstream_commit_count)" = "$1" ]; }
 assert_upstream_only_main() { [ "$(upstream_branches | sed '/^$/d' | tr -d '\r')" = main ]; }
 assert_upstream_linear_history() { [ -z "$(upstream_merges | sed '/^$/d')" ]; }
-assert_upstream_file_contains() { upstream_file_content "$1" | grep -Fq -- "$2"; }
+assert_upstream_file_contains() { upstream_file_content "$1" | grep -F -- "$2" >/dev/null; }
 assert_upstream_tree_unchanged() { [ "$(upstream_tree_hash "$1")" = "$2" ]; }
 
 report_verdict() {

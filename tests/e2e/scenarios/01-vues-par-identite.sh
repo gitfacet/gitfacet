@@ -46,6 +46,11 @@ ecart ".org/ readable by every human (permission resolution, '.org/ permissions'
   "bob (human outside @employes) sees .org/" "bob does not see .org/: $(files_of "$WORK/v-bob" | grep -c '\.org/' || true) files"
 ecart "agent never reads .org/, @all excludes agents" "agent concept (.org/agents.yaml)" \
   "no agent concept: agent-brain is treated like any name and would receive .org/ if listed in employes.yaml"
+filter_shape() {
+  local logs
+  logs="$(gw_logs)" || { echo "gateway logs unreadable"; return; }
+  if grep -q 'rev(' <<<"$logs"; then echo "contains :rev"; else echo "static filter, no :rev"; fi
+}
 obs "generated filter shape (HEAD rules only, applied to full history)" \
-  "static filter, no :rev" "$(gw_logs | grep -q 'rev(' && echo 'contains :rev' || echo 'static filter, no :rev')"
+  "static filter, no :rev" "$(filter_shape)"
 finish

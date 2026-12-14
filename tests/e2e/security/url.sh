@@ -3,12 +3,12 @@
 
 UPLOAD_Q="service=git-upload-pack"
 
-# josh_seen <pattern>: does the request appear in josh logs since the watermark?
+# josh_logs: josh logs since the watermark.
 josh_log_mark() { JOSH_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; }
-josh_seen() { compose logs --no-color --since "$JOSH_SINCE" josh 2>/dev/null | grep -a -F -q -- "$1"; }
+josh_logs() { compose logs --no-color --since "$JOSH_SINCE" josh 2>/dev/null; }
 
 sc_T_URL_01() {
-  local p
+  local p logs
   josh_log_mark
   for p in "/private/depot.git%2finfo/refs?$UPLOAD_Q" "/private%2fdepot.git/info/refs?$UPLOAD_Q" \
     "/private/depot.git/%2e%2e/other.git/info/refs?$UPLOAD_Q" "/private/depot.git/./info/refs?$UPLOAD_Q" \
@@ -18,7 +18,11 @@ sc_T_URL_01() {
     expect_code "$p" 404
   done
   sleep 1
-  if josh_seen "other.git" || josh_seen "%2f" || josh_seen "PRIVATE"; then
+  # Captured output, not a pipe: with pipefail, `grep -q` exiting on the first match would turn a
+  # smuggled URL into "not seen". Unreadable logs prove nothing either.
+  if ! logs="$(josh_logs)"; then
+    ko "josh logs unreadable"
+  elif grep -a -F -q -e "other.git" -e "%2f" -e "PRIVATE" <<<"$logs"; then
     ko "josh received a smuggled URL"
   else ok; fi
 }
@@ -69,7 +73,7 @@ sc_T_URL_07() {
   raw_get alice "/private/depot.git/info/refs?$UPLOAD_Q" -H "Git-Protocol: version=2" \
     -H "X-Forwarded-Host: evil" -H "Host: evil"
   expect_code "advertisement with hostile headers" 200
-  if head -c 40 "$BODY" | grep -a -q '# service=git-upload-pack'; then ok
+  if head -c 40 "$BODY" | grep -a '# service=git-upload-pack' >/dev/null; then ok
   else ko "non-v0 advertisement" "$(head -c 200 "$BODY")"; fi
   if grep -a -q evil "$BODY" "$HDRS"; then ko "\"evil\" echoed back"; else ok; fi
   if grep -a -q evil "$WORK/gateway-main.log"; then ko "\"evil\" in an outgoing URL"; else ok; fi

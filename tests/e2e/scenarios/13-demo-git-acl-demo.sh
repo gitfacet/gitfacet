@@ -9,6 +9,15 @@ reset_demo
 head0="$(up_git rev-parse main)"
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
+# history_state <dir> <path>: present or absent in the objects and log of every ref; "unreadable" when
+# git fails, so a broken clone never passes as absent.
+history_state() {
+  local objects log
+  objects="$(git -C "$1" rev-list --all --objects)" && log="$(git -C "$1" log --all --stat --format='%B')" \
+    || { echo unreadable; return; }
+  if grep -Fq -- "$2" <<<"$objects" || grep -Fq -- "$2" <<<"$log"; then echo present; else echo absent; fi
+}
+
 check_demo_user() {
   local who="$1" want="$2" hidden="$3" p
   local dir="$WORK/demo-$who"
@@ -19,8 +28,7 @@ check_demo_user() {
   done
   for p in $hidden; do
     must "$who: does not see $p" "absent" "$([ -e "$dir/$p" ] && echo present || echo absent)"
-    must "$who: $p absent from history" "absent" \
-      "$( (git -C "$dir" rev-list --all --objects | grep -Fq -- "$p" || git -C "$dir" log --all --stat --format='%B' | grep -Fq -- "$p") && echo present || echo absent )"
+    must "$who: $p absent from history" "absent" "$(history_state "$dir" "$p")"
   done
 }
 

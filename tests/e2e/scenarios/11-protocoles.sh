@@ -51,5 +51,5 @@ OUT="$(GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 git -C "$d" fetch origin 2>&1)"
 must "fetch with compressed request: succeeded, new commit received" "0 ADR gzip MARQUEUR-DEV-GZIP" \
   "$RC $(git -C "$d" show origin/main:dev/choix-tech.md 2>&1)"
 must "object request was sent gzip-compressed (Content-Encoding: gzip)" "yes" \
-  "$(printf '%s\n' "$OUT" | grep -qi 'Send header: Content-Encoding: gzip' && echo yes || echo no)"
+  "$(grep -qi 'Send header: Content-Encoding: gzip' <<<"$OUT" && echo yes || echo no)"
 finish

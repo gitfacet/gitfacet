@@ -350,8 +350,9 @@ fi
 # lighttpd buffers access logs: wait for reads of both repos.
 for _ in $(seq 1 40); do
   compose exec -T upstream cat /srv/www/access.log >"$WORK/upstream-m06.log"
-  grep -v '^127\.0\.0\.1 ' "$WORK/upstream-m06.log" | grep -q 'e2e-tenant-a\.git.*" 200 ' \
-    && grep -v '^127\.0\.0\.1 ' "$WORK/upstream-m06.log" | grep -q 'e2e-tenant-b\.git.*" 200 ' \
+  remote_reads="$(grep -v '^127\.0\.0\.1 ' "$WORK/upstream-m06.log")"
+  grep -q 'e2e-tenant-a\.git.*" 200 ' <<<"$remote_reads" \
+    && grep -q 'e2e-tenant-b\.git.*" 200 ' <<<"$remote_reads" \
     && break
   sleep 0.5
 done
@@ -422,7 +423,10 @@ for sha in "$head_a_up" "$head_a_seen"; do
     echo "    $sha served to bob" >&2
   fi
 done
-if [ "$m05_ok" = 1 ] && ! git -C "$P/m01-b" log --all -p 2>/dev/null | grep -q MARQUEUR-TENANT-A; then
+# Through a file, not a pipe: with pipefail, `grep -q` exiting on the first match kills git by SIGPIPE
+# and the leak would be reported as absent.
+git -C "$P/m01-b" log --all -p >"$WORK/m05-history" || m05_ok=0
+if [ "$m05_ok" = 1 ] && ! grep -aq MARQUEUR-TENANT-A "$WORK/m05-history"; then
   pass M05 "A's HEAD denied on B, zero objects of A in bob's clone"
 else
   fail M05 "object of A served on B"
@@ -493,7 +497,7 @@ g ls-remote "$(url user_alice "$REPO_A")"; rc1=$RC; out1="$OUT"
 clone user_alice "$REPO_A" "$P/m11-a"; rc2=$RC; out2="$OUT"
 refreshed="$(tail -n +"$((before + 1))" "$WORK/state/calls.log" \
   | python3 -I -c 'import json,sys; print(sum(1 for l in sys.stdin if json.loads(l).get("refresh") is True and json.loads(l).get("repo") == sys.argv[1]))' "$REPO_A")"
-if [ "$rc1" != 0 ] && printf '%s' "$out1" | grep -q 502 && [ "${refreshed:-0}" -ge 1 ] && [ "$rc2" = 0 ]; then
+if [ "$rc1" != 0 ] && grep -q 502 <<<"$out1" && [ "${refreshed:-0}" -ge 1 ] && [ "$rc2" = 0 ]; then
   pass M11 "502 with stale token, then refresh=true request, then clone succeeded"
 else
   fail M11 "1st op $rc1 ($out1), refresh=$refreshed, 2nd op $rc2 ($out2)"
@@ -536,7 +540,7 @@ for i in $(seq 1 14); do
   fi
   n="$(packs "$WS_A" | wc -l | tr -d ' ')"
   [ "$n" -gt "$max_a" ] && max_a=$n
-  if docker logs "$GW" 2>&1 | grep -E 'josh pack repack|regroupement des paquets de josh' | grep -q "$WS_A"; then
+  if docker logs "$GW" 2>&1 | grep -E 'josh pack repack|regroupement des paquets de josh' | grep "$WS_A" >/dev/null; then
     repacked=$((repacked + 1))
     [ "$repacked" -ge 2 ] && break
   fi

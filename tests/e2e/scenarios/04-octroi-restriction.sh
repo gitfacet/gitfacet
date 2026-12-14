@@ -23,7 +23,7 @@ must "nothing prior to grant (design.md §7): salary grid v1 and v2 commit messa
 
 run git -C "$WORK/old" fetch origin
 must "existing clone: git fetch without forced update" "no" \
-  "$(printf '%s' "$OUT" | grep -q 'forced update' && echo yes || echo no)"
+  "$(grep -q 'forced update' <<<"$OUT" && echo yes || echo no)"
 run git -C "$WORK/old" merge --ff-only origin/main
 must "existing clone after grant: fast-forward (git pull --ff-only)" 0 "$RC"
 must "existing clone: old HEAD remains ancestor of new HEAD" "yes" \
@@ -37,7 +37,7 @@ must "immediately after restriction: fresh clone has no rh/direction/ (present o
   "$(list_markers "$WORK/after" 'MARQUEUR-SECRET-GRILLE|MSG-CACHE-GRILLE-V2|read for claire')"
 run git -C "$WORK/new" fetch origin
 must "clone created during grant: git fetch after restriction" "forced update" \
-  "$(printf '%s' "$OUT" | grep -q 'forced update' && echo "forced update" || echo "other ($RC)")"
+  "$(grep -q 'forced update' <<<"$OUT" && echo "forced update" || echo "other ($RC)")"
 must "that clone keeps revoked content on disk (no remote wipe)" "present" \
   "$(git -C "$WORK/new" cat-file -e "$(up_git rev-parse "$G:rh/direction/grille.md")" 2>/dev/null && echo present || echo absent)"
 finish

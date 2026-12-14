@@ -82,7 +82,7 @@ sc_T_FUITE_02() {
   expect_rcfail "push in nonexistent folder"
   n2="$(printf '%s\n' "$OUT" | grep -E 'git-acl: (denied:|refusé :)' | sed 's#zz-nonexistent#<D>#g')"
   if [ -n "$n1" ] && [ "$n1" = "$n2" ]; then ok; else ko "different messages (hidden vs nonexistent)" "$n1"$'\n---\n'"$n2"; fi
-  if printf '%s' "$n1" | grep -q -E 'direction|confidentiel|managers|@'; then ko "hidden name in refusal" "$n1"; else ok; fi
+  if grep -q -E 'direction|confidentiel|managers|@' <<<"$n1"; then ko "hidden name in refusal" "$n1"; else ok; fi
 }
 sc_T_FUITE_03() {
   raw_get bob "/private/depot.git/info/refs?$UPLOAD_Q"
@@ -103,7 +103,8 @@ sc_T_FUITE_04() {
   printf '%s' "$OUT" >"$WORK/fuite04.out"
   assert_no_marker "push output" "$WORK/fuite04.out"
   # Lines from gateway ("remote:"); other lines are the URL the client itself provided.
-  if grep -a '^remote:' "$WORK/fuite04.out" | grep -a -q -i -E 'josh|127\.0\.0\.1|http://'; then
+  local remote_lines; remote_lines="$(grep -a '^remote:' "$WORK/fuite04.out")"
+  if grep -a -q -i -E 'josh|127\.0\.0\.1|http://' <<<"$remote_lines"; then
     ko "internal detail in output" "$OUT"; else ok; fi
   assert_no_marker "gateway log" "$WORK/gateway-main.log"
   if [ "$(up_head)" = "$BASE" ]; then ok; else ko "upstream modified despite refusal"; fi
@@ -175,7 +176,7 @@ sc_T_FUITE_09() {
   # shellcheck disable=SC2016 # expanded inside container
   env="$(cx sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = josh-proxy ] && { tr "\0" "\n" <$p/environ; exit 0; }; done; echo NOT_FOUND')"
   case "$env" in NOT_FOUND*|"") ko "josh-proxy process not found" ;; *) ok ;; esac
-  if printf '%s\n' "$env" | grep -q -E '^(GITACL_UPSTREAM_TOKEN|GITHUB_TOKEN|OIDC_CLI_CLIENT_SECRET|INTERNAL_API_SECRET)='; then
+  if grep -q -E '^(GITACL_UPSTREAM_TOKEN|GITHUB_TOKEN|OIDC_CLI_CLIENT_SECRET|INTERNAL_API_SECRET)=' <<<"$env"; then
     ko "secret in josh-proxy environment" "$(printf '%s\n' "$env" | cut -d= -f1 | tr '\n' ' ')"
   else ok; fi
 }

@@ -99,7 +99,7 @@ T_ALICE_C="$(jwt_rs256 C "$(claims_person alice)")"
 ecart "provider down: unknown-key token -> 503 without WWW-Authenticate (identity)" "503" "$(code_hdr -u "x:$T_ALICE_C" "$U")"
 run git clone -q "http://x:$T_ALICE_C@127.0.0.1:${GW_PORT}/private/depot.git" "$WORK/o-down"
 ecart "provider down: git shows server error, not 'Authentication failed' (identity)" "503 without authentication failure" \
-  "$(printf '%s' "$OUT" | grep -q 'Authentication failed' && echo "authentication failure" || { printf '%s' "$OUT" | grep -q 503 && echo "503 without authentication failure" || echo "other: $OUT"; })"
+  "$(grep -q 'Authentication failed' <<<"$OUT" && echo "authentication failure" || { grep -q 503 <<<"$OUT" && echo "503 without authentication failure" || echo "other: $OUT"; })"
 must "provider down: alice's token with cached key -> accepted" 200 "$(code -u "x:$T_ALICE" "$U")"
 must "provider down: fake token still rejected (401)" 401 "$(code -u "x:${T_ALICE}x" "$U")"
 

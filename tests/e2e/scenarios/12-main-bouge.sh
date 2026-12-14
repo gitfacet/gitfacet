@@ -26,6 +26,13 @@ au_milieu() {
   pause_proxy_stop
 }
 
+# rh_state <dir>: is rh/ in the fetched main? "unreadable" when git fails, never "absent".
+rh_state() {
+  local names
+  names="$(git -C "$1" ls-tree --name-only origin/main)" || { echo "rh unreadable"; return; }
+  if grep -qx rh <<<"$names"; then echo "rh present"; else echo "rh absent"; fi
+}
+
 # --- (a) claire clone; during this clone, commit S closes rh/ and adds a secret there.
 H0="$(up_git rev-parse main)"
 run git clone -q "$(gw_url claire)" "$WORK/ref0"     # claire's view at H0 for comparison
@@ -49,7 +56,7 @@ for v in 2 0; do
   git -C "$d" remote set-url origin "$(gw_url claire)"
   run git -C "$d" fetch origin
   must "v$v: subsequent fetch: view at S (rh/ removed, forced update), still nothing from S" "rh absent|" \
-    "$(git -C "$d" ls-tree --name-only origin/main | grep -qx rh && echo "rh present" || echo "rh absent")|$(list_markers "$d" 'MARQUEUR-SECRET-S|MSG-CACHE-S|layoffs')"
+    "$(rh_state "$d")|$(list_markers "$d" 'MARQUEUR-SECRET-S|MSG-CACHE-S|layoffs')"
 done
 must "log: claire object requests served at advertised commit H0 with H0 filter (ref clone, v2, v0)" "3" \
   "$(gw_logs | grep 'user=claire ' | grep 'rest=git-upload-pack' | grep "head=$H0" | grep 'commit=advertised' | grep -c 'filter=:/:exclude\[::rh/direction\]' || true)"
