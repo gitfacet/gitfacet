@@ -755,7 +755,10 @@ jobs:
   shard-dist:
     name: shard-dist
     needs: [plan, build-dist]
-    if: (needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.full_run == 'true') && (needs.build-dist.result == 'success' || needs.build-dist.result == 'skipped')
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.full_run == 'true') &&
+      (needs.build-dist.result == 'success' || needs.build-dist.result == 'skipped')
     runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }
@@ -861,7 +864,10 @@ jobs:
   shard-load:
     name: shard-load-${{ matrix.part }}
     needs: [plan, build-dist]
-    if: (needs.plan.outputs.run_load == 'true' || needs.plan.outputs.full_run == 'true') && (needs.build-dist.result == 'success' || needs.build-dist.result == 'skipped')
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.run_load == 'true' || needs.plan.outputs.full_run == 'true') &&
+      (needs.build-dist.result == 'success' || needs.build-dist.result == 'skipped')
     runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }

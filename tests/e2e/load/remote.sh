@@ -139,10 +139,10 @@ rs_R0() {
 rs_R1() {
   start_scenario || return
   local i r times="" fails=0
-  work_clone u01 r1 || { fail_reason setup "clone failed"; return; }
+  work_clone u01 clone || { fail_reason setup "clone failed"; return; }
   for i in 1 2 3 4 5 6; do
     r="$WORK/c/$SC/r$i"
-    if [ "$i" -le 3 ]; then timed "$r" gx u01 ls-remote "$URL"; else timed "$r" gx u01 -C "$(D r1)" fetch -q origin; fi
+    if [ "$i" -le 3 ]; then timed "$r" gx u01 ls-remote "$URL"; else timed "$r" gx u01 -C "$(D clone)" fetch -q origin; fi
     [ "$(res_rc "$r")" = 0 ] || fails=$((fails + 1))
     times="$times $(res_secs "$r")"
   done
