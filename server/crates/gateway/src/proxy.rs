@@ -708,7 +708,7 @@ where
             repository_usage(&reference_root, &state_dir, &tenant_id, &tenant_repo)
         })
         .await
-        .unwrap_or((0, 0, u64::MAX));
+        .unwrap_or((0, 0, u64::MAX, u64::MAX));
         let packed_bytes = std::env::var("GITACL_ENVELOPE_PACKED_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -728,7 +728,7 @@ where
         let forced = std::env::var("GITACL_ENVELOPE_EXCEEDED").as_deref() == Ok("1");
         let envelope_exceeded = forced || packed_bytes > packed_limit || files > files_limit;
         let (required_bytes, available_bytes) =
-            self.resource_capacity(tenant, packed_bytes, usage.2);
+            self.resource_capacity(tenant, packed_bytes, usage.2, usage.3);
         let capacity_ok = available_bytes >= required_bytes;
         let health = RepositoryHealth {
             checked_at: Instant::now(),
@@ -810,6 +810,7 @@ where
         tenant: &gitacl_core::TenantContext,
         repository_size: u64,
         detected_free_bytes: u64,
+        detected_memory_bytes: u64,
     ) -> (u64, u64) {
         #[cfg(test)]
         let (override_req, override_avail) = self
@@ -845,7 +846,7 @@ where
         let memory_available = std::env::var("GITACL_CAPACITY_MEMORY_AVAILABLE_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(available_memory_bytes);
+            .unwrap_or(detected_memory_bytes);
         let _ = tenant;
         (
             required,
@@ -1733,7 +1734,7 @@ fn repository_usage(
     state_dir: &std::path::Path,
     tenant_id: &str,
     tenant_repo: &str,
-) -> (u64, u64, u64) {
+) -> (u64, u64, u64, u64) {
     let mut bytes = 0u64;
     let mut files = 0u64;
     let roots = [
@@ -1767,7 +1768,7 @@ fn repository_usage(
         path = parent.to_path_buf();
     }
     let free = free_bytes(&path);
-    (bytes, files, free)
+    (bytes, files, free, available_memory_bytes())
 }
 
 fn repository_path(
@@ -1804,13 +1805,56 @@ fn free_bytes(path: &std::path::Path) -> u64 {
     }
 }
 
+fn parse_meminfo_available(content: &str) -> Option<u64> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|kib| kib.saturating_mul(1024))
+}
+
+fn parse_cgroup_available(limit: &str, current: &str) -> Option<u64> {
+    let limit = limit.trim();
+    if limit == "max" {
+        return None;
+    }
+    let limit = limit.parse::<u64>().ok()?;
+    // cgroup v1 expresses an unlimited memory ceiling as a large sentinel (~2^63).
+    if limit >= (1u64 << 60) {
+        return None;
+    }
+    let current = current.trim().parse::<u64>().ok()?;
+    Some(limit.saturating_sub(current))
+}
+
 fn available_memory_bytes() -> u64 {
-    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if pages > 0 && page_size > 0 {
-        (pages as u64).saturating_mul(page_size as u64)
-    } else {
-        u64::MAX
+    let cgroup_v2 = fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .zip(fs::read_to_string("/sys/fs/cgroup/memory.current").ok())
+        .and_then(|(limit, current)| parse_cgroup_available(&limit, &current));
+    let cgroup_avail = cgroup_v2.or_else(|| {
+        let limit = fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes").ok()?;
+        let current = fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes").ok()?;
+        parse_cgroup_available(&limit, &current)
+    });
+    let proc_avail = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(parse_meminfo_available);
+    match (cgroup_avail, proc_avail) {
+        (Some(cgroup), Some(proc)) => cgroup.min(proc),
+        (Some(cgroup), None) => cgroup,
+        (None, Some(proc)) => proc,
+        (None, None) => {
+            let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if pages > 0 && page_size > 0 {
+                (pages as u64).saturating_mul(page_size as u64)
+            } else {
+                u64::MAX
+            }
+        }
     }
 }
 
@@ -1920,6 +1964,28 @@ mod tests {
             "git-acl: repository outside the declared envelope: durations not guaranteed"
         );
         assert!(!ENVELOPE_NOTICE.starts_with("remote: "));
+    }
+
+    #[test]
+    fn available_memory_parsers_handle_cgroup_and_meminfo() {
+        let meminfo = "\
+MemTotal:        8192000 kB\n\
+MemFree:          128000 kB\n\
+MemAvailable:    1048576 kB\n";
+        assert_eq!(parse_meminfo_available(meminfo), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_meminfo_available("MemTotal: 8192000 kB\n"), None);
+        assert_eq!(parse_meminfo_available("MemAvailable: nope kB\n"), None);
+
+        assert_eq!(
+            parse_cgroup_available("536870912\n", "134217728\n"),
+            Some(402_653_184)
+        );
+        assert_eq!(parse_cgroup_available("max\n", "1024\n"), None);
+        assert_eq!(
+            parse_cgroup_available("9223372036854771712\n", "1024\n"),
+            None
+        );
+        assert_eq!(parse_cgroup_available("1024\n", "2048\n"), Some(0));
     }
 
     #[tokio::test]
