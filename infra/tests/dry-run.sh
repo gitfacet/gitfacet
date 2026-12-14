@@ -743,11 +743,12 @@ prod_domain_contract() {
 import re, sys
 d = sys.argv[1]
 main, outputs = (open(f"{d}/{f}", encoding="utf-8").read() for f in ("main.tf", "outputs.tf"))
+main = re.sub(r" +=", " =", main)  # tofu fmt aligns the equals signs
 railway_outputs = open(sys.argv[2], encoding="utf-8").read()
 needles = [
     'records = { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }',
-    'APP_URL                           = "https://' + '$' + '{var.web_domain}"',
-    'GITHUB_APP_SLUG                   = var.github_app.slug',
+    'APP_URL = "https://' + '$' + '{var.web_domain}"',
+    'GITHUB_APP_SLUG = var.github_app.slug',
     'GITHUB_WEBHOOK_SECRET',
 ]
 forbidden = ['module "edge"', 'cloudflare_zone_setting', '"web-www"', '"web-route"', '"web-verify"', 'canonical_host']
@@ -761,11 +762,12 @@ PY2
 check "prod: no apex record or zone setting, gateway records only, web_domain exported" prod_domain_contract
 web_env_contracts() {
   python3 - "$root/infra/envs/staging/main.tf" "$root/infra/envs/prod/main.tf" "$root/infra/modules/railway/main.tf" <<'PY2'
-import sys
+import re, sys
 staging, prod, railway = [open(p, encoding="utf-8").read() for p in sys.argv[1:]]
+staging, prod = (re.sub(r" +=", " =", t) for t in (staging, prod))  # tofu fmt aligns the equals signs
 web_needles = [
-    'APP_URL                           = "https://' + '$' + '{var.web_domain}"',
-    'GITHUB_APP_SLUG                   = var.github_app.slug',
+    'APP_URL = "https://' + '$' + '{var.web_domain}"',
+    'GITHUB_APP_SLUG = var.github_app.slug',
     'GITHUB_WEBHOOK_SECRET',
 ]
 module_needles = ['GITHUB_STATE_SECRET', 'healthcheck_path     = "/api/health"']
@@ -773,28 +775,44 @@ sys.exit(0 if all(all(n in t for n in web_needles) for t in (staging, prod)) and
 PY2
 }
 check "staging and prod: APP_URL, GitHub slug/webhook secret, state secret, healthcheck" web_env_contracts
-prod_dns_only_contract() {
-  grep -Fq 'module.railway.dns_records' "$root/infra/envs/prod/main.tf" &&
-    grep -Fq 'var.clerk_dns_records' "$root/infra/envs/prod/main.tf" &&
-    grep -Fq 'proxied = false' "$root/infra/envs/prod/variables.tf"
-}
-check "prod: Railway and Clerk records remain DNS only" prod_dns_only_contract
-staging_oidc_issuer_is_dedicated() {
-  python3 - "$root/infra/envs/staging/variables.tf" <<'PY2'
+# Sign-in and the OIDC issuer are the web app of the same environment (Better Auth): the issuer and
+# the token endpoint follow web_domain, and no Clerk object or DNS record is declared any more. The
+# gateway's /ready health check needs the issuer, so it is deployed after the web service.
+auth_contract() {
+  python3 - "$root/infra/envs/staging" "$root/infra/envs/prod" "$root/infra/modules/railway/main.tf" <<'PY2'
 import re, sys
-text = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r'variable "oidc_issuer" \{.*?default\s*=\s*"([^"]*)"', text, re.S)
-sys.exit(0 if m and m.group(1) == "https://clerk.staging.gitfacet.com" else 1)
+problems = []
+web = 'https://' + '$' + '{var.web_domain}'
+for d in sys.argv[1:3]:
+    main, variables = (open(f"{d}/{f}", encoding="utf-8").read() for f in ("main.tf", "variables.tf"))
+    main = re.sub(r" +=", " =", main)
+    for needle in (f'oidc_issuer = "{web}/api/auth"', 'gfct_client_id = "gfct"', 'OIDC_ISSUER = local.oidc_issuer',
+                   'OIDC_CLI_CLIENT_ID = local.gfct_client_id', f'GITFACET_TOKEN_ENDPOINT = "{web}/api/oauth/token"',
+                   f'BETTER_AUTH_URL = "{web}"', 'BETTER_AUTH_SECRET = var.better_auth_secret',
+                   'BETTER_AUTH_API_KEY = var.better_auth_api_key'):
+        if needle not in main:
+            problems.append(f"{d}: missing {needle}")
+    for gone in ('module "clerk"', 'module "dns_clerk"', "var.clerk_", "var.oidc_issuer"):
+        if gone in main:
+            problems.append(f"{d}: {gone} is back")
+    for name in ("better_auth_secret", "better_auth_api_key", "google_client_secret"):
+        block = re.search(r'variable "%s" \{.*?\n\}' % name, variables, re.S)
+        if not block or not re.search(r"sensitive\s*=\s*true", block.group(0)):
+            problems.append(f"{d}: variable {name} must be declared sensitive")
+railway = open(sys.argv[3], encoding="utf-8").read()
+gateway = railway[railway.index('resource "railway_service" "gateway"'):]
+if not re.search(r"depends_on\s*=\s*\[railway_service\.web\]", gateway[:gateway.index("\n}\n")]):
+    problems.append("modules/railway: the gateway must wait for the web service (its OIDC issuer)")
+print("\n".join(problems), file=sys.stderr)
+sys.exit(1 if problems else 0)
 PY2
 }
-check "staging: default oidc_issuer = https://clerk.staging.gitfacet.com" staging_oidc_issuer_is_dedicated
-clerk_dns_merge_everywhere() {
-  for r in staging prod oss-demo; do
-    grep -Fq 'var.clerk_dns_records' "$root/infra/envs/$r/main.tf" || return 1
-    grep -Fq 'proxied = false' "$root/infra/envs/$r/variables.tf" || return 1
-  done
+check "staging and prod: issuer and token endpoint on the web app, no Clerk left, secrets sensitive, gateway after web" auth_contract
+demo_clerk_dns_only() {
+  grep -Fq 'var.clerk_dns_records' "$root/infra/envs/oss-demo/main.tf" &&
+    grep -Fq 'proxied = false' "$root/infra/envs/oss-demo/variables.tf"
 }
-check "staging, prod, oss-demo: merge var.clerk_dns_records (DNS only)" clerk_dns_merge_everywhere
+check "oss-demo: merges var.clerk_dns_records (DNS only)" demo_clerk_dns_only
 # shellcheck disable=SC2016 # variables are evaluated inside the subshell
 tofu_env_maps_clerk_vars() {
   env -i PATH="$PATH" HOME="${HOME:-/tmp}" OIDC_ISSUER="https://clerk.staging.gitfacet.com" \
@@ -805,6 +823,16 @@ tofu_env_maps_clerk_vars() {
     ' _ "$root/infra/scripts/tofu-env.sh"
 }
 check "tofu-env.sh: maps OIDC_ISSUER and CLERK_DNS_RECORDS" tofu_env_maps_clerk_vars
+# shellcheck disable=SC2016 # variables are evaluated inside the subshell
+tofu_env_maps_auth_vars() {
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 \
+    GOOGLE_CLIENT_ID=g1 GOOGLE_CLIENT_SECRET=gs1 bash -c '
+      source "$1"
+      [[ "$TF_VAR_better_auth_secret $TF_VAR_better_auth_api_key" == "s1 k1" ]] &&
+        [[ "$TF_VAR_google_client_id $TF_VAR_google_client_secret" == "g1 gs1" ]]
+    ' _ "$root/infra/scripts/tofu-env.sh"
+}
+check "tofu-env.sh: maps the Better Auth and Google values" tofu_env_maps_auth_vars
 # The apex bridge keeps the addresses of the former site root (same state, in-place updates), takes
 # the Railway target and verification value from the prod state only (no constant), defaults to
 # pages, keeps SSL full in both positions, and never modifies or destroys the Pages project.
@@ -1163,6 +1191,48 @@ clerk_xtrace_silent() { # S2: under bash -x, the secret key never reaches the ou
 }
 check "assert-clerk-config.sh: run under bash -x, prints no secret" clerk_xtrace_silent
 clerk_map=1
+# Sign-in settings of staging and production (assert-auth-config.sh). Fake values only.
+auth_secret=0123456789abcdef0123456789abcdef
+auth_cfg() { # <env> [VAR=value…]: exit code of assert-auth-config.sh; its output in $work/auth.out
+  local env_name=$1 rc=0
+  shift
+  env -i PATH="$PATH" "$@" bash "$root/infra/scripts/assert-auth-config.sh" "$env_name" >"$work/auth.out" 2>&1 || rc=$?
+  echo "$rc"
+}
+auth_values=(BETTER_AUTH_SECRET="$auth_secret" BETTER_AUTH_API_KEY=k)
+auth_prod_values=("${auth_values[@]}" GH_APP_ID=1 GH_APP_SLUG=s GH_APP_PRIVATE_KEY=p GH_APP_WEBHOOK_SECRET=w
+  GH_APP_CLIENT_ID=c GH_APP_CLIENT_SECRET=x)
+check "assert-auth-config.sh: staging with both secrets accepted, Google optional" \
+  test "$(auth_cfg staging "${auth_values[@]}")" = 0
+check "assert-auth-config.sh: production with its own GitHub App accepted" \
+  test "$(auth_cfg production "${auth_prod_values[@]}")" = 0
+auth_missing() { # each required value missing in turn: refused and named
+  local v kv kept
+  for v in BETTER_AUTH_SECRET BETTER_AUTH_API_KEY GH_APP_ID GH_APP_SLUG GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET \
+    GH_APP_CLIENT_ID GH_APP_CLIENT_SECRET; do
+    kept=()
+    for kv in "${auth_prod_values[@]}"; do [[ $kv == "$v="* ]] || kept+=("$kv"); done
+    [[ $(auth_cfg production "${kept[@]}") == 1 ]] && grep -Fq "$v is not set" "$work/auth.out" || return 1
+  done
+}
+check "assert-auth-config.sh: production with any required value missing refused, value named" auth_missing
+auth_short_secret() {
+  [[ $(auth_cfg staging BETTER_AUTH_SECRET=SHORTVALUE BETTER_AUTH_API_KEY=k) == 1 ]] &&
+    grep -Fq 'shorter than 32 characters' "$work/auth.out" && ! grep -Fq SHORTVALUE "$work/auth.out"
+}
+check "assert-auth-config.sh: short secret refused, value never printed" auth_short_secret
+auth_google_pair() {
+  [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g) == 1 ]] &&
+    [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_SECRET=g) == 1 ]] &&
+    [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g GOOGLE_CLIENT_SECRET=g) == 0 ]]
+}
+check "assert-auth-config.sh: Google client ID and secret only together" auth_google_pair
+auth_names_plan_env() {
+  [[ $(auth_cfg staging AUTH_GITHUB_ENVIRONMENT=staging-plan) == 1 ]] &&
+    grep -Fq 'in the GitHub environment "staging-plan"' "$work/auth.out"
+}
+check "assert-auth-config.sh: failure names the GitHub environment given (staging-plan)" auth_names_plan_env
+check "assert-auth-config.sh: unknown environment refused" test "$(auth_cfg stress "${auth_values[@]}")" = 64
 workflows_pinned() {
   local f
   for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml"; do
@@ -1283,11 +1353,10 @@ PY2
 check "cd-saas.yml: verify-production never fails on the apex position read or marker upload, only on the checks" verify_production_position_never_fails
 
 # ---------------------------------------------------------------- 12. first deployment ordering
-# The gateway's /ready health check needs the OIDC issuer, which needs the Clerk DNS records.
-# Proved on the real staging and prod roots (local state, mock Cloudflare): the Clerk records
-# depend on nothing from Railway, the gateway waits for them, and the targeted apply run first by
-# cd-saas.yml creates them alone, records no image, and is a no-op when re-run.
-echo "== 12. first deployment: Clerk DNS records before the gateway"
+# The gateway's /ready health check needs the OIDC issuer, which is the web app. Proved on the real
+# staging and prod roots (local state): the gateway waits for the web service, and the web service
+# waits for nothing from the gateway.
+echo "== 12. first deployment: the web app (OIDC issuer) before the gateway"
 first_deploy_root() { # <staging|prod>: copy of the root with a local backend
   local env=$1 dir=$work/first-deploy-$1 f
   mkdir -p "$dir"
@@ -1296,18 +1365,15 @@ first_deploy_root() { # <staging|prod>: copy of the root with a local backend
     sed "s#\"../../modules/#\"$root/infra/modules/#" "$f" >"$dir/$(basename "$f")"
   done
   cp "$root/infra/envs/$env/.terraform.lock.hcl" "$dir/"
-  jq -n --arg cf "$CLOUDFLARE_API_URL" --arg env "$env" '{
+  jq -n --arg cf "$CLOUDFLARE_API_URL" '{
     cloudflare_api_url: $cf, cloudflare_api_token: "dry-run-token-0000000000000000000000000000",
     cloudflare_zone_id: "0123456789abcdef0123456789abcdef", railway_token: "dry-run", manage_github: false,
     gateway_image: "ghcr.io/gitfacet/gitfacet-gateway-saas@sha256:1111111111111111111111111111111111111111111111111111111111111111",
     web_image: "ghcr.io/gitfacet/gitfacet-web@sha256:2222222222222222222222222222222222222222222222222222222222222222",
-    ghcr_pull_username: "dry-run", ghcr_pull_token: "dry-run", clerk_secret_key: "sk_test_dry_run",
-    clerk_publishable_key: "pk_test_dry_run",
-    github_app: {id: "1", slug: "dry-run", private_key: "k", webhook_secret: "w", client_id: "c", client_secret: "s"},
-    clerk_dns_records: {
-      "clerk-fapi":     {name: "clerk.first-\($env)", type: "CNAME", data: "frontend-api.clerk.services"},
-      "clerk-accounts": {name: "accounts.first-\($env)", type: "CNAME", data: "accounts.clerk.services"}
-    }}' >"$dir/dry.tfvars.json"
+    ghcr_pull_username: "dry-run", ghcr_pull_token: "dry-run",
+    better_auth_secret: "dry-run-dry-run-dry-run-dry-run-00", better_auth_api_key: "dry-run",
+    github_app: {id: "1", slug: "dry-run", private_key: "k", webhook_secret: "w", client_id: "c", client_secret: "s"}
+  }' >"$dir/dry.tfvars.json"
   echo "$dir"
 }
 graph_order_ok() { # <dot file>
@@ -1325,10 +1391,10 @@ def reach(src):
                 todo.append(m)
     return seen
 gateway = "[root] module.railway.railway_service.gateway (expand)"
-clerk = "[root] module.dns_clerk.cloudflare_dns_record.record (expand)"
-ok = gateway in edges and clerk in edges
-ok = ok and clerk in reach(gateway)                               # the gateway waits for the Clerk records
-ok = ok and not any("railway" in n for n in reach(clerk))         # the Clerk records wait for nothing from Railway
+web = "[root] module.railway.railway_service.web (expand)"
+ok = gateway in edges and web in edges
+ok = ok and web in reach(gateway)       # the gateway waits for its issuer
+ok = ok and gateway not in reach(web)   # and the web app never waits for the gateway
 sys.exit(0 if ok else 1)
 PY2
 }
@@ -1337,19 +1403,7 @@ for env in staging prod; do
   ft() { "$tofu_bin" -chdir="$dir" "$@" -no-color >>"$work/tofu.log" 2>&1; }
   check "$env: tofu init (local state)" ft init -input=false -lockfile=readonly
   "$tofu_bin" -chdir="$dir" graph -type=plan -var-file=dry.tfvars.json >"$dir/graph.dot" 2>>"$work/tofu.log" || true
-  check "$env: gateway depends on the Clerk records, Clerk records on nothing from Railway" graph_order_ok "$dir/graph.dot"
-  n=$(ncalls)
-  check "$env: targeted apply of module.dns_clerk" ft apply -target=module.dns_clerk -auto-approve -var-file=dry.tfvars.json
-  check "$env: exactly the two Clerk records created" test "$(since "$n" | jq -s '[.[] | select(.service == "cloudflare" and .method == "POST" and (.path | endswith("/dns_records")))] | map(.body.name) | sort == ["accounts.first-'"$env"'.gitfacet.com", "clerk.first-'"$env"'.gitfacet.com"]')" = true
-  check "$env: no call to any other mock service (Railway, Clerk)" test "$(since "$n" | jq -s '[.[] | select(.service != "cloudflare")] | length')" = 0
-  check "$env: state holds only the Clerk records" test "$("$tofu_bin" -chdir="$dir" state list 2>>"$work/tofu.log" | grep -cv '^module\.dns_clerk\.')" = 0
-  # deployed_images must not report images that were never deployed: a re-run of the job reads it
-  # as the "previous" version for rollbacks.
-  check "$env: no deployed_images output after the targeted apply" \
-    test "$("$tofu_bin" -chdir="$dir" output -json 2>>"$work/tofu.log" | jq 'has("deployed_images")')" = false
-  rc=0
-  ft plan -target=module.dns_clerk -detailed-exitcode -var-file=dry.tfvars.json || rc=$?
-  check "$env: targeted re-run is a no-op (rc=$rc)" test "$rc" = 0
+  check "$env: gateway depends on the web service, not the reverse" graph_order_ok "$dir/graph.dot"
 done
 
 # ---------------------------------------------------------------- 13. OIDC issuer wait
@@ -1408,12 +1462,6 @@ check "timeout message: names the bootstrap verify command" \
 out=$(OIDC_WAIT_ALLOW_HTTP=1 OIDC_WAIT_INTERVAL=1 bash "$wait_sh" "http://127.0.0.1:$dead" 1 production 2>&1) || true
 check "timeout message: the <env> argument names the environment to verify" \
   grep -Fq "'bash infra/bootstrap/clerk-instance.sh verify production'" <<<"$out"
-issuer_wait_bounds() { # 15 minutes, with the environment, in both deploy jobs
-  # shellcheck disable=SC2016 # literal workflow text
-  grep -Fq 'oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.staging.gitfacet.com}" 900 staging' "$root/.github/workflows/cd-saas.yml" &&
-    grep -Fq 'oidc-issuer-wait.sh "${OIDC_ISSUER:-https://clerk.gitfacet.com}" 900 production' "$root/.github/workflows/cd-saas.yml"
-}
-check "cd-saas.yml: issuer wait of 900 s naming the environment, staging and production" issuer_wait_bounds
 rc=0
 bash "$wait_sh" "http://127.0.0.1:$dead" 1 >/dev/null 2>&1 || rc=$?
 check "plain http issuer refused outside tests (rc=$rc)" test "$rc" = 64
@@ -1523,7 +1571,7 @@ expect("prod value other than true", {"ctx": {**push, "vars.STAGING_E2E_ENABLED"
 expect("smoke failed", {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"},
        "outcome": {"smoke-staging": "failure"}, "outputs": started},
        {"e2e-staging": False, "rollback-staging": True, **none_prod})
-expect("issuer not ready: deploy-staging failed before the Railway apply",
+expect("sign-in settings incomplete: deploy-staging failed before the Railway apply",
        {"ctx": {**push, "vars.STAGING_E2E_ENABLED": "true", "vars.PROD_INFRA_ENABLED": "true"},
         "outcome": {"deploy-staging": "failure"}, "outputs": {}},
        {"smoke-staging": False, "e2e-staging": False, "rollback-staging": False, **none_prod})
@@ -1561,13 +1609,12 @@ steps = [s.get("name", "") + "\n" + s.get("run", "") for s in jobs["deploy-stagi
 jobs.setdefault("smoke-staging", {"steps": []})
 def index(needle):
     return next((i for i, s in enumerate(steps) if needle in s), -1)
-checked = index("clerk-dns-records-check.sh")
-targeted, waited, applied = index("-target=module.dns_clerk"), index("oidc-issuer-wait.sh"), index("tofu apply staging")
-if not (0 <= checked < targeted < waited < applied):
-    failures.append("deploy-staging: CLERK_DNS_RECORDS check, Clerk targeted apply, issuer wait, then full apply, in that order")
+checked, applied = index("assert-auth-config.sh"), index("tofu apply staging")
+if not (0 <= checked < applied):
+    failures.append("deploy-staging: sign-in settings check, then the full apply, in that order")
 for j in ("deploy-staging", "deploy-production"):
     if int(jobs[j].get("timeout-minutes", 0)) < 180:
-        failures.append("%s: timeout-minutes below 180 (lock waits, 15-minute issuer wait, untaint, two 15-minute health checks, plus optional Phase 1 initial bootstrap apply)" % j)
+        failures.append("%s: timeout-minutes below 180 (lock waits, untaint, two 15-minute health checks, plus optional Phase 1 initial bootstrap apply)" % j)
 prod_steps = jobs["deploy-production"]["steps"]
 prod_text = [s.get("name", "") + "\n" + s.get("run", "") + "\n" + str(s.get("uses", "")) for s in prod_steps]
 head_i = next((i for i, t in enumerate(prod_text) if "assert-main-head.sh" in t), -1)
@@ -1581,24 +1628,17 @@ def guard_before(job, needle, arg, work_needles):
     if gi < 0 or ("%s %s" % (needle, arg)) not in texts[gi] or not wi or gi > min(wi):
         failures.append("%s: %s %s must run before %s" % (job, needle, arg, " / ".join(work_needles)))
     return gi
-guard_before("build", "assert-clerk-config.sh", "staging", ["docker/build-push-action@"])
-build_guard = next((s for s in jobs["build"]["steps"] if "assert-clerk-config.sh" in s.get("run", "")), {})
-if sorted(build_guard.get("env", {})) != ["CLERK_SECRET_KEY", "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY", "OIDC_ISSUER"]:
-    failures.append("build: assert-clerk-config.sh needs the publishable key, the secret key and OIDC_ISSUER")
-guard_before("deploy-staging", "assert-clerk-config.sh", "staging", ["tofu -chdir=infra/envs/staging apply"])
-clerk_prod_i = guard_before("deploy-production", "assert-clerk-config.sh", "production",
-                            ["docker/build-push-action@", "tofu -chdir=infra/envs/prod apply"])
-if not (0 <= head_i and clerk_prod_i == head_i + 1):
-    failures.append("deploy-production: assert-clerk-config.sh production must come right after assert-main-head.sh")
+guard_before("deploy-staging", "assert-auth-config.sh", "staging", ["tofu -chdir=infra/envs/staging apply"])
+auth_prod_i = guard_before("deploy-production", "assert-auth-config.sh", "production",
+                           ["docker/build-push-action@", "tofu -chdir=infra/envs/prod apply"])
+if not (0 <= head_i and auth_prod_i == head_i + 1):
+    failures.append("deploy-production: assert-auth-config.sh production must come right after assert-main-head.sh")
 # A guard must still count where it stands: no `if:`, no `continue-on-error` (step or job), and a
 # `run:` that is exactly the expected call (nothing appended, such as `|| true`).
 guard_runs = {
-    ("build", "assert-clerk-config.sh"): "bash infra/scripts/assert-clerk-config.sh staging",
-    ("deploy-staging", "clerk-dns-records-check.sh"): "bash infra/scripts/clerk-dns-records-check.sh",
-    ("deploy-staging", "assert-clerk-config.sh"): "bash infra/scripts/assert-clerk-config.sh staging",
+    ("deploy-staging", "assert-auth-config.sh"): "bash infra/scripts/assert-auth-config.sh staging",
     ("deploy-production", "assert-main-head.sh"): 'bash infra/scripts/assert-main-head.sh "$SHA"',
-    ("deploy-production", "assert-clerk-config.sh"): "bash infra/scripts/assert-clerk-config.sh production",
-    ("deploy-production", "clerk-dns-records-check.sh"): "bash infra/scripts/clerk-dns-records-check.sh",
+    ("deploy-production", "assert-auth-config.sh"): "bash infra/scripts/assert-auth-config.sh production",
     ("deploy-production", "assert-staging-runs.sh"): "set -euo pipefail\nsource infra/scripts/tofu-env.sh\n"
         "tofu -chdir=infra/envs/staging init -input=false\n"
         'bash infra/scripts/assert-staging-runs.sh "$STAGED_GW" "$STAGED_WEB"',
@@ -1642,8 +1682,8 @@ for key in ("BASH_ENV", "ENV"):
     if key in (wf.get("env") or {}):
         failures.append("cd-saas.yml: no workflow-level %s" % key)
 for j in ("rollback-staging", "rollback-production"):
-    if "assert-clerk-config.sh" in "\n".join(s.get("run", "") for s in jobs[j]["steps"]):
-        failures.append("%s: a rollback must not be blocked by assert-clerk-config.sh" % j)
+    if "assert-auth-config.sh" in "\n".join(s.get("run", "") for s in jobs[j]["steps"]):
+        failures.append("%s: a rollback must not be blocked by assert-auth-config.sh" % j)
 staged_i = next((i for i, t in enumerate(prod_text) if "assert-staging-runs.sh" in t), -1)
 work_i = [i for i, t in enumerate(prod_text) if "docker/build-push-action@" in t or "tofu -chdir=infra/envs/prod apply" in t]
 if not (0 <= staged_i and work_i and staged_i < min(work_i)):
@@ -1656,11 +1696,10 @@ if jobs["deploy-staging"].get("outputs", {}).get("web_image") != "${{ steps.imag
     failures.append("deploy-staging: output web_image missing")
 if "assert-staging-runs.sh" in "\n".join(s.get("run", "") for s in jobs["rollback-production"]["steps"]):
     failures.append("rollback-production: must not depend on staging (a production rollback restores production's own previous images)")
-if not any("clerk-dns-records-check.sh" in t for t in prod_text[:next((i for i, t in enumerate(prod_text) if "-target=module.dns_clerk" in t), 0)]):
-    failures.append("deploy-production: CLERK_DNS_RECORDS check missing before the targeted apply")
-e2e_flag = [jobs[j].get("env", {}).get("TF_VAR_e2e_tenants_enabled") for j in ("deploy-staging", "rollback-staging")]
-if not e2e_flag[0] or e2e_flag[0] != e2e_flag[1] or "STAGING_E2E_ENABLED" not in e2e_flag[0]:
-    failures.append("deploy-staging and rollback-staging: same TF_VAR_e2e_tenants_enabled, following STAGING_E2E_ENABLED")
+for j in ("deploy-staging", "rollback-staging", "deploy-production", "rollback-production"):
+    for name in ("BETTER_AUTH_SECRET", "BETTER_AUTH_API_KEY", "GOOGLE_CLIENT_SECRET"):
+        if jobs[j].get("env", {}).get(name) != "${{ secrets.%s }}" % name:
+            failures.append("%s: %s must come from the GitHub environment's secrets" % (j, name))
 smoke_env = jobs["smoke-staging"].get("env", {})
 budget = int(smoke_env.get("DOMAINS_WAIT_SECONDS", 10**9)) + int(smoke_env.get("SMOKE_TIMEOUT", 10**9))
 if budget > (int(jobs["smoke-staging"].get("timeout-minutes", 0)) - 10) * 60:
@@ -2662,16 +2701,16 @@ except ImportError:
         ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", sys.argv[1]], text=True))
 job = wf["jobs"]["plan"]
 steps = job["steps"]
-guard = [i for i, s in enumerate(steps) if "assert-clerk-config.sh staging" in s.get("run", "")]
+guard = [i for i, s in enumerate(steps) if "assert-auth-config.sh staging" in s.get("run", "")]
 plan = [i for i, s in enumerate(steps) if "tofu -chdir" in s.get("run", "") and " plan " in s.get("run", "")]
 ok = (len(guard) == 1 and plan and guard[0] < min(plan)
       and "staging" in str(steps[guard[0]].get("if", "")) and "skip" in str(steps[guard[0]].get("if", ""))
-      and steps[guard[0]].get("env", {}).get("CLERK_GITHUB_ENVIRONMENT") == "staging-plan"
+      and steps[guard[0]].get("env", {}).get("AUTH_GITHUB_ENVIRONMENT") == "staging-plan"
       and "'staging-plan'" in str(job.get("environment", "")))
 sys.exit(0 if ok else 1)
 GUARD
 }
-check "infra-ci.yml: staging plan uses staging-plan and runs assert-clerk-config.sh staging before tofu plan" infra_ci_staging_guard
+check "infra-ci.yml: staging plan uses staging-plan and runs assert-auth-config.sh staging before tofu plan" infra_ci_staging_guard
 
 # ---------------------------------------------------------------- 19. Railway inventory
 # railway-inventory.sh against the mock: readable table, one read-only query with no secret-bearing

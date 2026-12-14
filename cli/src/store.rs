@@ -29,6 +29,11 @@ pub struct Host {
     pub refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// Service account signed in with client credentials: `client_id` is its GitFacet client ID,
+    /// `token_endpoint` the client credentials endpoint, `client_secret` set only when it was given
+    /// with `--client-secret` (one from `GITFACET_CLIENT_SECRET` is never stored).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_credentials: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -299,6 +304,7 @@ pub(crate) mod tests {
             id_token: Some("MARKER_ID_TOKEN".into()),
             refresh_token: None,
             email: None,
+            client_credentials: false,
         };
         let mut profiles = BTreeMap::new();
         profiles.insert("default".into(), host);

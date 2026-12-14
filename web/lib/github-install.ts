@@ -34,9 +34,9 @@ export type CookieOp = { name: string; value: string; maxAge: number; path: stri
 export type InstallDeps = {
   store: Store;
   github: Pick<GitHubClient, "exchangeCode" | "getUser" | "listUserInstallations" | "getOrgMembership" | "revokeUserToken">;
-  /** Re-verifies in Clerk that the user is `org:admin` of the organization. */
-  isClerkOrgAdmin(userId: string, orgId: string): Promise<boolean>;
-  getClerkOrg(orgId: string): Promise<{ slug: string | null; name: string }>;
+  /** Re-verifies that the user is `org:admin` of the organization. */
+  isOrgAdmin(userId: string, orgId: string): Promise<boolean>;
+  getOrg(orgId: string): Promise<{ slug: string | null; name: string }>;
   syncInstallation(installationId: number): Promise<unknown>;
   stateSecret: string;
   appSlug: string;
@@ -110,7 +110,7 @@ async function link(
   inst: GhInstallation,
 ): Promise<Outcome> {
   const account = inst.account!;
-  const org = await deps.getClerkOrg(orgId);
+  const org = await deps.getOrg(orgId);
   const result = await deps.store.withTransaction(async (tx) => {
     const ws: WorkspaceRow = await tx.upsertWorkspace(orgId, slugify(org.slug, orgId), org.name);
     return tx.linkInstallation(ws, {
@@ -166,8 +166,8 @@ export async function handleCallback(
 
   let userToken: string | null = null;
   try {
-    // 3. Clerk role, re-verified for the organization in state (not the active org).
-    if (!(await deps.isClerkOrgAdmin(st.u, st.o))) return fail("not_admin");
+    // 3. Organization role, re-verified for the organization in state (not the active org).
+    if (!(await deps.isOrgAdmin(st.u, st.o))) return fail("not_admin");
     // 4. Pending approval request: nothing written.
     if (params.setup_action === "request") return { redirect: "/?github=requested", cookies: cleared };
     if (!params.code) return fail("state");
@@ -201,7 +201,7 @@ export async function handleCallback(
     const claim = createClaim(st.u, st.o, allowed, { id: ghUser.id, login: ghUser.login }, deps.stateSecret, deps.nowSec());
     return { redirect: "/connect/choose", cookies: [...cleared, { name: CLAIM_COOKIE, value: claim, maxAge: 600, path: "/api/github" }] };
   } catch (err) {
-    (deps.log ?? console.error)(`callback: github or clerk unavailable: ${(err as Error).message}`);
+    (deps.log ?? console.error)(`callback: github or auth unavailable: ${(err as Error).message}`);
     return fail("github_unavailable");
   } finally {
     // 10. Best-effort revocation; the token is never stored.
@@ -241,7 +241,7 @@ export async function handleClaim(
   const id = (body as { installation_id?: unknown } | null)?.installation_id;
   if (typeof id !== "number" || !claim.i.includes(id)) return { status: 403, body: { error: "forbidden" }, cookies: [] };
   try {
-    if (!(await deps.isClerkOrgAdmin(claim.u, claim.o))) return { status: 403, body: { error: "not_admin" }, cookies: [] };
+    if (!(await deps.isOrgAdmin(claim.u, claim.o))) return { status: 403, body: { error: "not_admin" }, cookies: [] };
     const inst = await deps.getAppInstallation(id);
     if (!inst || !inst.account) return { status: 403, body: { error: "forbidden" }, cookies: [] };
     // The installer's GitHub identity was proven on callback and signed in the cookie.

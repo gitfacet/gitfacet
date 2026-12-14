@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { auth } from "@clerk/nextjs/server";
+import { requireSession } from "@/lib/server/session";
 import { ArrowRight, CheckCircle2, ExternalLink, FolderGit2, Globe, GitBranch, Lock, PartyPopper, Plus, Users } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
@@ -18,10 +18,10 @@ import { replicaName } from "@/lib/workspace-paths";
 import { onboarding } from "@/lib/onboarding";
 import { loadOrgView, type OrgView } from "@/lib/org";
 import type { Team } from "@/lib/team";
-import { getOrg, listUserOrgIds, teamClient } from "@/lib/server/clerk";
+import { getOrg, listUserOrgIds, teamClient } from "@/lib/server/session";
 import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
-import { currentIdentity } from "@/lib/server/clerk";
+import { currentIdentity } from "@/lib/server/session";
 import { deriveDirectoryUsername } from "@/lib/onboarding-bootstrap";
 
 export const dynamic = "force-dynamic";
@@ -36,7 +36,7 @@ const githubAppConfigured = () =>
 
 export default async function OnboardingPage({ searchParams }: { searchParams: Promise<Search> }) {
   const params = await searchParams;
-  const { userId, orgId, orgRole } = await auth.protect();
+  const { userId, orgId, orgRole } = await requireSession();
   const identity = await currentIdentity();
   // Invited members have nothing to set up and go straight to the dashboard
   // (they may still create a workspace of their own).

@@ -1,10 +1,10 @@
 # web/ — GitFacet control plane
 
-Next.js application linking a **Clerk organization** to **GitHub repositories** via the public `GitFacet` GitHub App, and issuing repository-scoped access tokens to the SaaS gateway.
+Next.js application linking a **workspace** (a Better Auth organization) to **GitHub repositories** via the public `GitFacet` GitHub App, and issuing repository-scoped access tokens to the SaaS gateway.
 
 ## What the application does
 
-1. **Workspace dashboard** (`/<workspace>`): repositories of the active Clerk organization, grouped by GitHub installation. An administrator connects repositories, syncs, enables or disables a repository, or detaches an installation. A member sees the list and commands.
+1. **Workspace dashboard** (`/<workspace>`): repositories of the active workspace, grouped by GitHub installation. An administrator connects repositories, syncs, enables or disables a repository, or detaches an installation. A member sees the list and commands.
 2. **Replica page** (`/<workspace>/gh/<owner>/<repo>`, named `<workspace>/gh/<owner>/<repo>`; the old `/repos/<owner>/<repo>` redirects there). Signed-out visitors to `/` land on the public home page `/home`; signed-in users go to their workspace at `/<workspace>`. The page shows the two commands to copy (`gfct auth login --url …`, then `git clone …`) and the permissions explorer. The clone URL names the replica too: `<gateway>/<workspace>/gh/<owner>/<repo>.git`; the gateway still accepts the older `<gateway>/<owner>/<repo>.git`.
 3. **Internal API** (`POST /api/internal/repo-token`): the gateway asks "can this user read this repository, and with which token?". It sends `workspace` (the slug from the clone URL) when the URL names one, and the lookup is then limited to that workspace. Constant-time response, identical refusal for all negative cases.
 4. **Health** (`GET /api/health`): 200 if Postgres responds, otherwise 503.
@@ -15,21 +15,22 @@ The web repository URL can also be used directly with `git clone`. Its initial `
 
 | Command | Role |
 |---|---|
-| `npm test` | unit and API tests, offline (mocked Clerk, GitHub, Postgres) |
+| `npm test` | unit and API tests, offline (mocked auth store, GitHub, Postgres) |
 | `npm run typecheck` | TypeScript type checking |
 | `npm run migrate` | apply Postgres migrations (`DATABASE_URL` required) |
 | `bash scripts/ci.sh` | full CI pipeline: install, test, typecheck, build |
 | `bash scripts/test-migrations.sh` | migrations against a disposable Postgres in Docker |
-| `docker build -t gitfacet-web --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_... .` | production image |
+| `docker build -t gitfacet-web .` | production image (no build-time secret) |
 
 ## Environment variables
 
 | Variable | Required | Role |
 |---|---|---|
 | `DATABASE_URL` | yes | Postgres. Railway private address: nothing to add; public address: `?sslmode=require` |
-| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | yes, **at build time** | Clerk publishable key, baked into the browser bundle and Content-Security-Policy |
-| `CLERK_SECRET_KEY` | yes | Clerk secret key |
-| `NEXT_PUBLIC_CLERK_SIGN_IN_URL`, `NEXT_PUBLIC_CLERK_SIGN_UP_URL` | no | `/sign-in`, `/sign-up` |
+| `BETTER_AUTH_SECRET` | yes | at least 32 random bytes (`openssl rand -base64 32`): signs sessions and encrypts the issuer's signing keys stored in Postgres. Rotating it signs everyone out |
+| `BETTER_AUTH_URL` | yes | public origin of `web`; the OIDC issuer is `<BETTER_AUTH_URL>/api/auth`. Falls back to `APP_URL` |
+| `BETTER_AUTH_API_KEY` | yes in production | Better Auth Infrastructure: dashboard, audit logs, and the emails (sign-in codes, verification, invitations). Without it, development prints codes in the server output and production refuses email flows |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | no | "Continue with Google"; redirect URI `<BETTER_AUTH_URL>/api/auth/callback/google` |
 | `INTERNAL_API_SECRET` | yes | shared secret with the gateway, at least 32 characters. Shorter: the internal route always returns 401 |
 | `INTERNAL_API_SECRET_PREVIOUS` | no | previous secret, accepted during rotation |
 | `APP_URL` | yes | public origin of `web` (`https://gitfacet.com`); every mutation must come from this origin |
@@ -42,7 +43,7 @@ The web repository URL can also be used directly with `git clone`. Its initial `
 | `GITHUB_API_URL`, `GITHUB_WEB_URL` | no | defaults `https://api.github.com`, `https://github.com` |
 | `GITFACET_MIGRATE_ON_START` | no | `1` by default; `0` skips migrations on container startup |
 | `MCP_CONNECTOR_ENABLED` | no | Set to `1` or `true` to expose the read-only MCP connector and OAuth metadata routes. Unset or any other value keeps them at 404. |
-| `CLERK_ISSUER` | no | Clerk OAuth issuer used in protected-resource metadata. If unset, the configured Clerk frontend API value is used. |
+| `GITFACET_LOG_EMAILS` | no | `1` prints emails instead of sending them in a production build (local Docker harness only) |
 
 A missing required variable stops the affected route with 503 and an error line naming the variable, never its value.
 
@@ -62,21 +63,33 @@ Two apps: `GitFacet` (production, `https://gitfacet.com`) and `GitFacet Staging`
 
 The reference manifest is `infra/github-app/manifest.json`.
 
-## Clerk settings
+## Sign-in (Better Auth)
 
-- Organizations enabled; `org:admin` connects repositories, every member sees them.
-- The ID token used by `gfct` carries `sub = user_...`: this is the identifier the gateway sends in `user_id`.
-- Custom Frontend API domain (production): build the image with the production publishable key so CSP allows it.
+Sign-in runs in this app (`lib/server/auth.ts`, routes under `/api/auth`), with Postgres tables
+from `db/migrations/0005_better_auth.sql`.
 
-### MCP connector OAuth application
+- Email and password with a verified email (6-digit code), email codes, and Google.
+- Workspaces are Better Auth organizations: `owner` and `admin` count as `org:admin` (connect
+  repositories, invite, manage service accounts); every member sees the repositories. Invitations
+  are emailed and accepted at `/accept-invitation/<id>`.
+- The app is the OIDC issuer the gateway trusts (`<BETTER_AUTH_URL>/api/auth`, RS256 keys at
+  `/api/auth/jwks`). `gfct` is a trusted public client (`client_id = gfct`, PKCE, loopback
+  redirect, device flow at `/device`); its ID token carries `sub = user_...`, the identifier the
+  gateway sends in `user_id`. Service account tokens (`sub = mch_...`) are signed by the same keys.
 
-In the Clerk Dashboard, create or enable the OAuth application for the web environment. Enable Client ID Metadata Documents and Dynamic Client Registration so MCP clients such as Claude can register themselves. Set the application consent name to GitFacet and add the connector origin and callback URLs requested by the client. Repeat this in staging and production. Set `MCP_CONNECTOR_ENABLED=1` only after the application is configured. The protected-resource metadata endpoint is `/.well-known/oauth-protected-resource/<workspace>/mcp` and advertises this Clerk issuer.
+### MCP connector
+
+MCP clients such as Claude register themselves (dynamic client registration) and ask the signed-in
+person for consent at `/oauth/consent`. Access tokens are JWTs whose audience is the workspace's
+MCP resource, checked locally against the issuer's keys. Set `MCP_CONNECTOR_ENABLED=1` to expose
+`/<workspace>/mcp` and `/.well-known/oauth-protected-resource/<workspace>/mcp`, which advertises
+this issuer.
 
 ## Security
 
-- All pages and routes go through Clerk and require a session, except sign-in and sign-up. Excluded from Clerk, each with its own auth: `/api/internal/*` (shared secret), `/api/github/webhook` (signature), `/api/health` (public), `/.well-known/oauth-protected-resource/<workspace>/mcp` (public OAuth metadata, gated by `MCP_CONNECTOR_ENABLED`), `/<workspace>/mcp` (Clerk OAuth bearer token, gated by `MCP_CONNECTOR_ENABLED`).
-- Headers on all responses: `Strict-Transport-Security`, Clerk-compatible Content-Security-Policy, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`.
-- Installation: signed `state` (HMAC) bound to the user and a cookie, proof that the installation belongs to the user's GitHub installations, proof of GitHub account admin, Clerk role re-verified. A webhook never binds anything.
+- All pages and routes go through the session check (`proxy.ts`) and require a session, except the public pages, sign-in and sign-up. Excluded from it, each with its own auth: `/api/auth/*` (Better Auth), `/api/internal/*` (shared secret), `/api/github/webhook` (signature), `/api/health` (public), `/.well-known/oauth-protected-resource/<workspace>/mcp` (public OAuth metadata, gated by `MCP_CONNECTOR_ENABLED`), `/<workspace>/mcp` (OAuth bearer token from this issuer, gated by `MCP_CONNECTOR_ENABLED`).
+- Headers on all responses: `Strict-Transport-Security`, Content-Security-Policy (same origin only, plus avatar hosts), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`.
+- Installation: signed `state` (HMAC) bound to the user and a cookie, proof that the installation belongs to the user's GitHub installations, proof of GitHub account admin, organization role re-verified. A webhook never binds anything.
 - Installation tokens: scoped to a single repository, kept in RAM only (50 minutes max), never stored in DB, on disk, or in logs.
 
 ## Checks to verify on the real GitHub App (plan §6)

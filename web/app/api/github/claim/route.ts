@@ -1,7 +1,7 @@
 // POST /api/github/claim — attaches an installation chosen from the signed gf_claim cookie list (§4.3.5).
 import { CLAIM_COOKIE, NEXT_COOKIE, claimCandidates, handleClaim, parseNext, retarget } from "@/lib/github-install";
 import { checkOrigin } from "@/lib/org";
-import { currentSession } from "@/lib/server/clerk";
+import { currentSession } from "@/lib/server/session";
 import { installDeps } from "@/lib/server/install-deps";
 import { jsonNoStore, readCookie } from "@/lib/server/http";
 

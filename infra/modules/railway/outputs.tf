@@ -47,7 +47,7 @@ output "service_ids" {
 
 output "deployed_images" {
   # Read from the services, not from the input variables: a targeted apply that does not touch
-  # the services (cd-saas.yml creates the Clerk DNS records first) must not record images that
+  # the services (for example a -target apply) must not record images that
   # were never deployed, or a re-run would take them for the previous version.
   description = "Applied images, read back by cd-saas for rollbacks."
   value       = { gateway = railway_service.gateway.source.image.image, web = railway_service.web.source.image.image }

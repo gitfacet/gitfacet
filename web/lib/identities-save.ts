@@ -3,7 +3,8 @@
 // rights were checked, and the branch only moves if it still points there. Only a super-admin of
 // that head may change the directory, like a push of `.org/` through the gateway.
 import { directoryName, resolve, type RepoModel } from "./acl.ts";
-import { applyChange, IdentityError, parseIdentities, type DirectoryFile, type Identity, type IdentityChange } from "./identities.ts";
+import { applyChange, IdentityError, parseIdentities, type DirectoryChange, type DirectoryFile, type Identity, type IdentityRequest } from "./identities.ts";
+import { planRemoval, toPreview, type RemovalPreview } from "./identity-removal.ts";
 import { classifyPushFailure, PUSH_FAILURE_TEXT, type PushFailure } from "./permissions-edit.ts";
 
 export const MAX_ATTEMPTS = 3;
@@ -31,7 +32,7 @@ export type SaveOutcome = { ok: true; commitSha: string; attempts: number } | Fa
 
 const FAILURE_STATUS: Record<PushFailure, number> = { conflict: 409, moved: 409, protected: 409, no_write: 403, not_found: 404, unavailable: 503 };
 const failure = (f: PushFailure): Failure => ({ ok: false, status: FAILURE_STATUS[f], error: f, message: PUSH_FAILURE_TEXT[f] });
-const ERROR_STATUS: Record<IdentityError["code"], number> = { invalid: 422, exists: 409, not_found: 404, in_use: 409, last_admin: 409, no_directory: 409 };
+const ERROR_STATUS: Record<IdentityError["code"], number> = { invalid: 422, exists: 409, not_found: 404, changed: 409, last_admin: 409, no_directory: 409 };
 export const fromIdentityError = (e: IdentityError): Failure => ({ ok: false, status: ERROR_STATUS[e.code], error: e.code, message: e.message });
 
 /** The directory at a head, as a file (`null` without one). */
@@ -80,7 +81,31 @@ export function mayMintToken(model: RepoModel, identities: Identity[], caller: C
   return { ok: true, machineId: target.sub, me };
 }
 
-export async function saveIdentityChange(deps: IdentityDeps, req: { change: IdentityChange; caller: Caller }): Promise<SaveOutcome> {
+/**
+ * What removing `name` would change, for a super-admin of the head: the diff is repository content,
+ * so nobody else gets it.
+ */
+export async function previewRemoval(deps: IdentityReadDeps, req: { name: string; caller: Caller }): Promise<{ ok: true; preview: RemovalPreview } | Failure> {
+  try {
+    const head = await deps.loadHead();
+    const who = mayEditDirectory(head.model, req.caller);
+    if (!who.ok) return who;
+    const dir = await directoryAt(deps, head.sha, head.model);
+    return { ok: true, preview: toPreview(await planRemoval((p) => deps.readText(head.sha, p), dir, head.model, req.name)) };
+  } catch (err) {
+    if (err instanceof IdentityError) return fromIdentityError(err);
+    return fromGitHubError(deps, err);
+  }
+}
+
+/**
+ * Commits a change. A removal clears every rule naming the person and needs the digest of the preview
+ * that was reviewed: if the result would differ by now, nothing is written.
+ */
+export async function saveIdentityChange(
+  deps: IdentityDeps,
+  req: { change: DirectoryChange | Extract<IdentityRequest, { action: "remove" }>; caller: Caller },
+): Promise<SaveOutcome> {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let head: { sha: string; model: RepoModel };
     let dir: DirectoryFile | null;
@@ -96,10 +121,14 @@ export async function saveIdentityChange(deps: IdentityDeps, req: { change: Iden
     if (!who.ok) return who;
     let edit;
     try {
-      edit = applyChange(dir, head.model, req.change);
+      if (req.change.action === "remove") {
+        const plan = await planRemoval((p) => deps.readText(head.sha, p), dir, head.model, req.change.name);
+        if (plan.digest !== req.change.digest) throw new IdentityError("changed", "The repository changed since you opened this. Review the new changes, then commit again.");
+        edit = plan.edit;
+      } else edit = applyChange(dir, head.model, req.change);
     } catch (err) {
       if (err instanceof IdentityError) return fromIdentityError(err);
-      throw err;
+      return fromGitHubError(deps, err);
     }
     const email = req.caller.emails[0];
     try {

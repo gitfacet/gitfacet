@@ -1,4 +1,4 @@
-//! Tests for `ClerkSaasResolver` against a fake control plane (axum, loopback).
+//! Tests for `ControlPlaneResolver` against a fake control plane (axum, loopback).
 
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -137,7 +137,7 @@ fn identity_with(subject: &str, machine: bool) -> AuthenticatedIdentity {
 }
 
 async fn resolve_machine(
-    r: &ClerkSaasResolver,
+    r: &ControlPlaneResolver,
     path: &str,
     subject: &str,
 ) -> Result<Resolution, TenantError> {
@@ -150,7 +150,7 @@ async fn resolve_machine(
 }
 
 async fn resolve(
-    r: &ClerkSaasResolver,
+    r: &ControlPlaneResolver,
     path: &str,
     subject: &str,
 ) -> Result<Resolution, TenantError> {
@@ -284,11 +284,11 @@ fn repo_and_subject_validation() {
         assert!(normalize_repo(bad).is_none(), "{bad}");
     }
     assert!(normalize_repo(&format!("{}/x", "a".repeat(39))).is_some());
-    assert!(is_clerk_user("user_2abcDEF"));
-    assert!(is_clerk_machine("mch_2abcDEF"));
-    assert!(!is_clerk_machine("mch_"));
-    assert!(!is_clerk_machine("user_abc"));
-    assert!(!is_clerk_machine(&format!("mch_{}", "a".repeat(256))));
+    assert!(is_user_subject("user_2abcDEF"));
+    assert!(is_machine_subject("mch_2abcDEF"));
+    assert!(!is_machine_subject("mch_"));
+    assert!(!is_machine_subject("user_abc"));
+    assert!(!is_machine_subject(&format!("mch_{}", "a".repeat(256))));
     for bad in [
         "user_",
         "alice",
@@ -297,7 +297,7 @@ fn repo_and_subject_validation() {
         "user_ab\n",
         "org_123",
     ] {
-        assert!(!is_clerk_user(bad), "{bad}");
+        assert!(!is_user_subject(bad), "{bad}");
     }
 }
 
@@ -363,7 +363,7 @@ fn workspace_targets() {
 #[tokio::test]
 async fn workspace_url_sends_the_workspace_and_checks_the_answer() {
     let (fake, url) = start(200, grant_body("acme-inc/handbook", &in_hours(1))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     let res = resolve(&r, "acme/gh/acme-inc/handbook", "user_2abc")
         .await
         .unwrap();
@@ -389,7 +389,7 @@ async fn workspace_url_sends_the_workspace_and_checks_the_answer() {
 #[tokio::test]
 async fn ok_200_gives_resolution_with_basic_token() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     let res = resolve(&r, "Acme/Brain", "user_2abc").await.unwrap();
     assert_eq!(res.tenant.id, WS);
     assert_eq!(res.tenant.repo, "acme/brain");
@@ -430,7 +430,7 @@ async fn ok_200_with_invalid_fields_is_unavailable() {
     cases.push(serde_json::json!({"ok": true}));
     for body in cases {
         let (_fake, url) = start(200, body.clone()).await;
-        let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+        let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
         assert!(
             matches!(
                 resolve(&r, "acme/brain", "user_1").await,
@@ -445,7 +445,7 @@ async fn ok_200_with_invalid_fields_is_unavailable() {
 #[tokio::test]
 async fn forbidden_403_is_unknown_and_cached_negatively() {
     let (fake, url) = start(403, serde_json::json!({"error": "forbidden"})).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     assert!(matches!(
         resolve(&r, "acme/brain", "user_1").await,
         Err(TenantError::Unknown)
@@ -475,7 +475,7 @@ async fn bad_request_400_is_unknown_without_negative_entry() {
         serde_json::json!({"error": "invalid_request", "detail": "x"}),
     )
     .await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     assert!(matches!(
         resolve(&r, "acme/brain", "user_1").await,
         Err(TenantError::Unknown)
@@ -490,7 +490,7 @@ async fn bad_request_400_is_unknown_without_negative_entry() {
 #[tokio::test]
 async fn unauthorized_401_is_unavailable() {
     let (_fake, url) = start(401, serde_json::json!({"error": "unauthorized"})).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     match resolve(&r, "acme/brain", "user_1").await {
         Err(TenantError::Unavailable(why)) => {
             assert!(why.contains("401") && !why.contains(SECRET), "{why}")
@@ -502,7 +502,7 @@ async fn unauthorized_401_is_unavailable() {
 #[tokio::test]
 async fn unavailable_503_timeout_unreadable_and_network_errors() {
     let (_fake, url) = start(503, serde_json::json!({"error": "unavailable"})).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     assert!(matches!(
         resolve(&r, "acme/brain", "user_1").await,
         Err(TenantError::Unavailable(_))
@@ -512,7 +512,7 @@ async fn unavailable_503_timeout_unreadable_and_network_errors() {
     fake.inner.lock().unwrap().delay = Duration::from_millis(800);
     let mut c = cfg(&url);
     c.timeout = Duration::from_millis(200);
-    let r = ClerkSaasResolver::new(c).unwrap();
+    let r = ControlPlaneResolver::new(c).unwrap();
     let t0 = Instant::now();
     assert!(matches!(
         resolve(&r, "acme/brain", "user_1").await,
@@ -523,7 +523,7 @@ async fn unavailable_503_timeout_unreadable_and_network_errors() {
     assert!(t0.elapsed() < Duration::from_millis(1500));
 
     let (_fake, url) = start(200, serde_json::json!("not an object")).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     assert!(matches!(
         resolve(&r, "acme/brain", "user_1").await,
         Err(TenantError::Unavailable(_))
@@ -533,7 +533,7 @@ async fn unavailable_503_timeout_unreadable_and_network_errors() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     drop(l);
-    let r = ClerkSaasResolver::new(cfg(&format!("http://127.0.0.1:{port}"))).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&format!("http://127.0.0.1:{port}"))).unwrap();
     assert!(matches!(
         resolve(&r, "acme/brain", "user_1").await,
         Err(TenantError::Unavailable(_))
@@ -544,7 +544,7 @@ async fn unavailable_503_timeout_unreadable_and_network_errors() {
 #[tokio::test]
 async fn non_conforming_repo_or_subject_is_unknown_without_network() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     for path in ["acme", "a/b/c", "_x/y", "a/b/c/d", "acme/gh/x"] {
         assert!(
             matches!(resolve(&r, path, "user_1").await, Err(TenantError::Unknown)),
@@ -566,7 +566,7 @@ async fn non_conforming_repo_or_subject_is_unknown_without_network() {
 #[tokio::test]
 async fn machine_subjects_are_checked_against_identity_type() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     assert!(resolve_machine(&r, "acme/brain", "mch_agent1")
         .await
         .is_ok());
@@ -586,7 +586,7 @@ async fn machine_subjects_are_checked_against_identity_type() {
 #[tokio::test]
 async fn second_call_within_ttl_has_no_network() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     resolve(&r, "acme/brain", "user_1").await.unwrap();
     resolve(&r, "acme/brain", "user_1").await.unwrap();
     resolve(&r, "ACME/brain", "user_1").await.unwrap();
@@ -601,7 +601,7 @@ async fn expired_membership_calls_again() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
     let mut c = cfg(&url);
     c.membership_ttl = Duration::from_millis(300);
-    let r = ClerkSaasResolver::new(c).unwrap();
+    let r = ControlPlaneResolver::new(c).unwrap();
     resolve(&r, "acme/brain", "user_1").await.unwrap();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -621,7 +621,7 @@ async fn expired_membership_calls_again() {
 #[tokio::test]
 async fn upstream_denied_forces_refresh_on_next_call() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     let res = resolve(&r, "acme/brain", "user_1").await.unwrap();
     r.upstream_denied(&res.tenant).await;
     resolve(&r, "acme/brain", "user_1").await.unwrap();
@@ -639,7 +639,7 @@ async fn upstream_denied_forces_refresh_on_next_call() {
 async fn concurrent_calls_share_one_request() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
     fake.inner.lock().unwrap().delay = Duration::from_millis(200);
-    let r = Arc::new(ClerkSaasResolver::new(cfg(&url)).unwrap());
+    let r = Arc::new(ControlPlaneResolver::new(cfg(&url)).unwrap());
     let mut tasks = vec![];
     for _ in 0..5 {
         let r = r.clone();
@@ -659,7 +659,7 @@ async fn concurrent_calls_share_one_request() {
 async fn token_never_cached_more_than_45_minutes() {
     // Far expiry: capped at 45 min.
     let (_f, url) = start(200, grant_body("acme/brain", &in_hours(10))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     resolve(&r, "acme/brain", "user_1").await.unwrap();
     let life = r.token_life(WS, "acme/brain").unwrap();
     assert!(
@@ -669,7 +669,7 @@ async fn token_never_cached_more_than_45_minutes() {
 
     // Expiry in 20 min: 15 min (minus 5 min margin).
     let (_f, url) = start(200, grant_body("acme/brain", &rfc3339(unix_now() + 1200))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     resolve(&r, "acme/brain", "user_1").await.unwrap();
     let life = r.token_life(WS, "acme/brain").unwrap();
     assert!(
@@ -679,7 +679,7 @@ async fn token_never_cached_more_than_45_minutes() {
 
     // Expiry in 4 min: access returned, token not cached.
     let (fake, url) = start(200, grant_body("acme/brain", &rfc3339(unix_now() + 240))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     resolve(&r, "acme/brain", "user_1").await.unwrap();
     assert!(r.token_life(WS, "acme/brain").is_none());
     resolve(&r, "acme/brain", "user_1").await.unwrap();
@@ -689,7 +689,7 @@ async fn token_never_cached_more_than_45_minutes() {
 #[tokio::test]
 async fn debug_never_shows_the_token_or_secret() {
     let (_f, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     let res = resolve(&r, "acme/brain", "user_1").await.unwrap();
     let d = format!("{r:?} {:?} {:?}", res.upstream, r.config());
     assert!(!d.contains(TOKEN) && !d.contains(SECRET), "{d}");
@@ -701,7 +701,7 @@ async fn debug_never_shows_the_token_or_secret() {
 #[tokio::test]
 async fn probe_follows_health() {
     let (fake, url) = start(200, grant_body("acme/brain", &in_hours(1))).await;
-    let r = ClerkSaasResolver::new(cfg(&url)).unwrap();
+    let r = ControlPlaneResolver::new(cfg(&url)).unwrap();
     assert!(matches!(r.probe().await, Ok(None)));
     fake.inner.lock().unwrap().health = 503;
     assert!(matches!(r.probe().await, Err(TenantError::Unavailable(_))));

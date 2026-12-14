@@ -15,10 +15,10 @@ echo "== tsc --noEmit"
 npx tsc --noEmit
 
 echo "== next build (dummy values)"
-# Dummy publishable key: pk_test_ + base64("clerk.example.com$").
+# Nothing connects during the build: auth (lib/server/auth.ts) is created on first request.
 NEXT_TELEMETRY_DISABLED=1 \
-NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY="pk_test_Y2xlcmsuZXhhbXBsZS5jb20k" \
-CLERK_SECRET_KEY="sk_test_ci_dummy" \
+BETTER_AUTH_SECRET="ci-dummy-ci-dummy-ci-dummy-ci-dummy" \
+BETTER_AUTH_URL="https://app.example.test" \
   npm run build
 
 test -f .next/standalone/server.js || { echo "FAIL: standalone output missing" >&2; exit 1; }

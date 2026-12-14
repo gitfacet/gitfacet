@@ -1,22 +1,25 @@
 // In-memory store for tests: same uniqueness rules as the SQL schema (0001, 0002).
-import { randomUUID } from "node:crypto";
-import type { InstallationRow, RepoRecord, Store, WorkspaceRow } from "../store.ts";
+import { randomBytes, randomUUID } from "node:crypto";
+import type { ClientSecretInfo } from "../client-credentials.ts";
+import type { InstallationRow, RepoRecord, ServiceAccountKey, Store, WorkspaceRow } from "../store.ts";
 
 export type MemoryState = {
   workspaces: WorkspaceRow[];
   installations: InstallationRow[];
   repos: RepoRecord[];
-  serviceAccounts: { machineId: string; workspaceId: string; repoId: string }[];
+  serviceAccounts: (ServiceAccountKey & { clientId: string })[];
+  clientSecrets: (ClientSecretInfo & { machineId: string; secretHash: string })[];
   deliveries: Set<string>;
   writes: number;
   calls: Record<string, number>;
 };
 
 export function memoryState(): MemoryState {
-  return { workspaces: [], installations: [], repos: [], serviceAccounts: [], deliveries: new Set(), writes: 0, calls: {} };
+  return { workspaces: [], installations: [], repos: [], serviceAccounts: [], clientSecrets: [], deliveries: new Set(), writes: 0, calls: {} };
 }
 
 export function memoryStore(s: MemoryState = memoryState()): Store & { state: MemoryState } {
+  const account = (k: ServiceAccountKey) => s.serviceAccounts.find((x) => x.machineId === k.machineId && x.workspaceId === k.workspaceId && x.repoId === k.repoId);
   const count = (name: string) => (s.calls[name] = (s.calls[name] ?? 0) + 1);
   const write = () => s.writes++;
   const store: Store & { state: MemoryState } = {
@@ -27,7 +30,7 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
     },
     async getWorkspaceByOrg(org) {
       count("getWorkspaceByOrg");
-      return s.workspaces.find((w) => w.clerkOrgId === org) ?? null;
+      return s.workspaces.find((w) => w.orgId === org) ?? null;
     },
     async getWorkspaceBySlug(slug) {
       count("getWorkspaceBySlug");
@@ -35,12 +38,12 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
     },
     async upsertWorkspace(org, slug, name) {
       write();
-      const w = s.workspaces.find((x) => x.clerkOrgId === org);
+      const w = s.workspaces.find((x) => x.orgId === org);
       if (w) {
         w.name = name;
         return w;
       }
-      const row = { id: randomUUID(), clerkOrgId: org, slug, name };
+      const row = { id: randomUUID(), orgId: org, slug, name };
       s.workspaces.push(row);
       return row;
     },
@@ -71,7 +74,7 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
         s.installations.push({
           installationId: inst.installationId,
           workspaceId: ws.id,
-          clerkOrgId: ws.clerkOrgId,
+          orgId: ws.orgId,
           accountId: inst.accountId,
           accountLogin: inst.accountLogin,
           accountType: inst.accountType,
@@ -145,7 +148,7 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
     async registerServiceAccount(input) {
       count("registerServiceAccount");
       if (s.serviceAccounts.some((x) => x.machineId === input.machineId)) throw new Error("machine already registered");
-      s.serviceAccounts.push({ ...input });
+      s.serviceAccounts.push({ ...input, clientId: `gfc_${randomBytes(16).toString("hex")}` });
       write();
     },
     async ownsServiceAccount(input) {
@@ -154,8 +157,45 @@ export function memoryStore(s: MemoryState = memoryState()): Store & { state: Me
     },
     async unregisterServiceAccount(input) {
       count("unregisterServiceAccount");
+      const before = s.serviceAccounts.length;
       s.serviceAccounts = s.serviceAccounts.filter((x) => !(x.machineId === input.machineId && x.workspaceId === input.workspaceId && x.repoId === input.repoId));
+      // ON DELETE CASCADE (0004).
+      if (s.serviceAccounts.length < before) s.clientSecrets = s.clientSecrets.filter((c) => c.machineId !== input.machineId);
       write();
+    },
+    async serviceAccountClientId(input) {
+      return account(input)?.clientId ?? null;
+    },
+    async listClientSecrets(input) {
+      if (!account(input)) return [];
+      return s.clientSecrets.filter((c) => c.machineId === input.machineId).map(({ id, name, createdBy, createdAt, lastUsedAt }) => ({ id, name, createdBy, createdAt, lastUsedAt }));
+    },
+    async addClientSecret(input) {
+      count("addClientSecret");
+      if (!account(input)) return null;
+      if (s.clientSecrets.filter((c) => c.machineId === input.machineId).length >= input.max) return "limit";
+      const row = { id: randomUUID(), machineId: input.machineId, name: input.name, secretHash: input.secretHash, createdBy: input.createdBy, createdAt: new Date().toISOString(), lastUsedAt: null };
+      s.clientSecrets.push(row);
+      write();
+      return { id: row.id, createdAt: row.createdAt };
+    },
+    async revokeClientSecret(input) {
+      if (!account(input)) return false;
+      const before = s.clientSecrets.length;
+      s.clientSecrets = s.clientSecrets.filter((c) => !(c.id === input.secretId && c.machineId === input.machineId));
+      write();
+      return s.clientSecrets.length < before;
+    },
+    async findClientCredential(clientId) {
+      const a = s.serviceAccounts.find((x) => x.clientId === clientId);
+      const repo = a && s.repos.find((r) => r.id === a.repoId && r.workspaceId === a.workspaceId && r.enabled);
+      const inst = repo && s.installations.find((i) => i.installationId === repo.installationId && i.status === "active");
+      if (!a || !repo || !inst) return null;
+      return { machineId: a.machineId, repo, secrets: s.clientSecrets.filter((c) => c.machineId === a.machineId).map((c) => ({ id: c.id, secretHash: c.secretHash })) };
+    },
+    async touchClientSecret(secretId) {
+      const c = s.clientSecrets.find((x) => x.id === secretId);
+      if (c) c.lastUsedAt = new Date().toISOString();
     },
     async recordDelivery(id) {
       if (s.deliveries.has(id)) return false;

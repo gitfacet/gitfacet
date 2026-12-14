@@ -9,29 +9,27 @@ resource "railway_project" "saas_prod" {
   }
 }
 
-module "clerk" {
-  source                   = "../../modules/clerk"
-  env_name                 = "production"
-  gateway_public_url       = "https://${var.gateway_domain}"
-  manage_instance_settings = true
-  jwt_template_name        = "git-acl"
-  e2e_tenants              = {}
+# Sign-in runs in the web app (Better Auth, web/lib/server/auth.ts), which is also the OIDC
+# issuer the gateway trusts. gfct is a public client seeded by web/db/migrations/0005_better_auth.sql.
+locals {
+  oidc_issuer    = "https://${var.web_domain}/api/auth"
+  gfct_client_id = "gfct"
 }
 
-# Clerk DNS records, in their own module instance: they depend on nothing from Railway, so
-# cd-saas.yml creates them first (tofu apply -target=module.dns_clerk), waits until the issuer
-# answers, and only then deploys the gateway, whose /ready health check needs the issuer.
-module "dns_clerk" {
-  source  = "../../modules/dns"
-  zone_id = var.cloudflare_zone_id
-  zone    = var.zone
-  records = var.clerk_dns_records
+# Clerk is gone: forget its objects without deleting them at Clerk (nothing is
+# called). Delete the Clerk application by hand once production runs on Better Auth.
+removed {
+  from = module.clerk
+  lifecycle {
+    destroy = false
+  }
 }
+
+# The Clerk CNAMEs are destroyed: nothing points at the old Clerk domain anymore.
 
 module "railway" {
   source                         = "../../modules/railway"
   providers                      = { railway = railway, railwayc = railwayc }
-  depends_on                     = [module.dns_clerk]
   environment_id                 = railway_project.saas_prod.default_environment_id
   gateway_image                  = var.gateway_image
   web_image                      = var.web_image
@@ -47,21 +45,25 @@ module "railway" {
   otel_exporter_otlp_compression = var.otel_exporter_otlp_compression
   gateway_variables = {
     IDENTITY_PROVIDER  = "oidc"
-    OIDC_ISSUER        = var.oidc_issuer
-    OIDC_CLI_CLIENT_ID = module.clerk.gfct_client_id
-    OIDC_AUDIENCES     = "https://${var.gateway_domain}"
-    PUBLIC_URL         = "https://${var.gateway_domain}"
+    OIDC_ISSUER        = local.oidc_issuer
+    OIDC_CLI_CLIENT_ID = local.gfct_client_id
+    # ID tokens are issued to gfct (aud = gfct); machine tokens are matched by sub, not aud.
+    OIDC_AUDIENCES = local.gfct_client_id
+    PUBLIC_URL     = "https://${var.gateway_domain}"
+    # Where gfct exchanges a service account's client ID and secret, advertised by discovery.
+    GITFACET_TOKEN_ENDPOINT = "https://${var.web_domain}/api/oauth/token"
   }
   web_variables = {
-    NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = var.clerk_publishable_key
-    NEXT_PUBLIC_CLERK_SIGN_IN_URL     = "/sign-in"
-    NEXT_PUBLIC_CLERK_SIGN_UP_URL     = "/sign-up"
-    GITACL_PUBLIC_URL                 = "https://${var.gateway_domain}"
-    APP_URL                           = "https://${var.web_domain}"
-    GITHUB_APP_SLUG                   = var.github_app.slug
+    GITACL_PUBLIC_URL = "https://${var.gateway_domain}"
+    APP_URL           = "https://${var.web_domain}"
+    BETTER_AUTH_URL   = "https://${var.web_domain}"
+    GITHUB_APP_SLUG   = var.github_app.slug
+    GOOGLE_CLIENT_ID  = var.google_client_id
   }
   web_secret_variables = {
-    CLERK_SECRET_KEY         = var.clerk_secret_key
+    BETTER_AUTH_SECRET       = var.better_auth_secret
+    BETTER_AUTH_API_KEY      = var.better_auth_api_key
+    GOOGLE_CLIENT_SECRET     = var.google_client_secret
     GITHUB_APP_ID            = var.github_app.id
     GITHUB_APP_PRIVATE_KEY   = var.github_app.private_key
     GITHUB_WEBHOOK_SECRET    = var.github_app.webhook_secret
@@ -70,8 +72,8 @@ module "railway" {
   }
 }
 
-# Public names: git.gitfacet.com serves the Railway gateway with DNS-only records, and Clerk
-# records stay DNS only as Clerk requires. The apex gitfacet.com (the web service custom domain)
+# Public names: git.gitfacet.com serves the Railway gateway with DNS-only records, and the
+# records stay DNS only. The apex gitfacet.com (the web service custom domain)
 # is published by envs/apex-bridge, which owns the apex record, its _railway-verify TXT record,
 # www and the zone edge settings, and reads the web domain values from the web_domain output
 # below. Production therefore declares no apex record and no zone setting.
@@ -103,13 +105,13 @@ module "github" {
   environment_variables = {
     WEB_URL        = "https://${var.web_domain}"
     GATEWAY_URL    = "https://${var.gateway_domain}"
-    OIDC_ISSUER    = var.oidc_issuer
-    GFCT_CLIENT_ID = module.clerk.gfct_client_id
+    OIDC_ISSUER    = local.oidc_issuer
+    GFCT_CLIENT_ID = local.gfct_client_id
   }
 }
 
 # Unprotected environment read by the prod plan on pull requests (infra-ci.yml): holds only the
-# production Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS (infra/bootstrap/clerk-instance.sh apply).
+# production Better Auth secrets and Google client (see infra/README.md).
 resource "github_repository_environment" "plan" {
   count               = var.manage_github ? 1 : 0
   repository          = var.github_repository

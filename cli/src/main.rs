@@ -6,6 +6,7 @@
 //! `gfct auth git-credential` is invoked by git, not manually.
 
 mod auth_status;
+mod client_credentials;
 mod credential;
 mod login;
 mod store;

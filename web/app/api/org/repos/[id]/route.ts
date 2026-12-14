@@ -1,6 +1,6 @@
 // PATCH /api/org/repos/[id] — administrateur : { "enabled": true|false }.
 import { patchRepo } from "@/lib/org";
-import { currentSession } from "@/lib/server/clerk";
+import { currentSession } from "@/lib/server/session";
 import { jsonNoStore } from "@/lib/server/http";
 import { store } from "@/lib/server/store";
 

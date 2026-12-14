@@ -21,7 +21,7 @@ registry of what OpenTofu has created); a **digest** is the `sha256:…` identif
 | `modules/railway` | SaaS web app, gateway, Postgres, and cache inside a Railway environment; `domain_mode` = `custom` (our domains, DNS records) or `railway` (`*.up.railway.app`), optional `gateway_memory_bytes` |
 | `modules/dns` | DNS records in the Cloudflare zone (`cloudflare/cloudflare` v5), DNS only unless `proxied = true` |
 | `modules/site-edge` | Cloudflare edge for the unified public domain: 301 from `www` to the apex (Single Redirect rule) and zone TLS settings |
-| `modules/clerk` | OAuth client for the `gfct` CLI, Git JWT template, test organizations |
+| `modules/clerk` | Clerk OAuth client and Git JWT template, now used by `envs/oss-demo` and `envs/stress` only (staging and prod sign in with Better Auth, see §7) |
 | `modules/github` | GitHub Actions environment, its variables and secrets, `main` ruleset |
 | `envs/oss-demo` | Open-source demo `gitfacet-oss-demo` (`demo.gitfacet.com`) |
 | `envs/apex-bridge` | Public apex `gitfacet.com`: switch between Cloudflare Pages and the production web service, `www` redirect and zone settings (§4) |
@@ -64,7 +64,10 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | GitHub secret or variable | Becomes |
 |---|---|
 | `RAILWAY_API_TOKEN` | `TF_VAR_railway_token` (both Railway providers); `PG_CONN_STR` via bootstrap |
-| `CLERK_SECRET_KEY` | `CLERK_API_KEY` (Clerk provider) and `TF_VAR_clerk_secret_key` |
+| `BETTER_AUTH_SECRET` (environment secret, staging and production) | `TF_VAR_better_auth_secret` → `BETTER_AUTH_SECRET` of the `web` service |
+| `BETTER_AUTH_API_KEY` (environment secret) | `TF_VAR_better_auth_api_key` → `BETTER_AUTH_API_KEY` of `web` (Better Auth Infrastructure: dashboard and email) |
+| `GOOGLE_CLIENT_ID` (environment variable) / `GOOGLE_CLIENT_SECRET` (environment secret) | `TF_VAR_google_client_id` / `TF_VAR_google_client_secret` |
+| `CLERK_SECRET_KEY` | `CLERK_API_KEY` (Clerk provider) and `TF_VAR_clerk_secret_key` (oss-demo and stress; staging and prod only until their first Better Auth apply) |
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `TF_VAR_clerk_publishable_key` |
 | `CLERK_DNS_RECORDS` (env variable) / `DEMO_CLERK_DNS_RECORDS` | `TF_VAR_clerk_dns_records` |
 | `OIDC_ISSUER` (env variable) / `DEMO_OIDC_ISSUER` | `TF_VAR_oidc_issuer` |
@@ -109,11 +112,9 @@ redirects.
 | `gitfacet.com` | Unified Next.js web application (`web/`), served by the production `web` service | CNAME on `@`, proxied, with CNAME flattening, to Cloudflare Pages (`pages`, default) or to the production web custom domain (`railway`), plus the `_railway-verify` TXT once production exists (see below) | `envs/apex-bridge` (the Railway custom domain itself: `envs/prod`) |
 | `www.gitfacet.com` | 301 to `https://gitfacet.com`, path and query string kept | Proxied `AAAA 100::` placeholder plus a Single Redirect rule | `envs/apex-bridge` (`modules/site-edge`) |
 | `git.gitfacet.com` | SaaS gateway | Railway CNAME, DNS only | `envs/prod` |
-| `clerk.gitfacet.com` (+ 4 Clerk CNAMEs) | Production Clerk instance | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/prod` |
 | `demo.gitfacet.com` | Open source demo | CNAME, DNS only | `envs/oss-demo` |
 | `clerk.demo.gitfacet.com` (+ 4 Clerk CNAMEs) | Optional dedicated Clerk Production instance for demo | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/oss-demo` |
 | `staging.gitfacet.com`, `git-staging.gitfacet.com` | Pre-production | CNAME, DNS only | `envs/staging` |
-| `clerk.staging.gitfacet.com` (+ 4 Clerk CNAMEs) | Dedicated Staging Clerk Production instance | Clerk CNAMEs, DNS only (`var.clerk_dns_records`) | `envs/staging` |
 
 - **CNAME flattening.** Cloudflare accepts a CNAME on the zone apex `@` and answers it with the
   target's addresses, so the apex can point at another name like any subdomain.
@@ -406,7 +407,40 @@ Lock files `.terraform.lock.hcl` can be regenerated with
 `cd-saas` runs `build` → `deploy-staging` → `smoke-staging` → `e2e-staging` → `deploy-production`
 → `verify-production`, with `rollback-staging` and `rollback-production` on failure.
 
-### First deployment and the OIDC issuer
+### Sign-in and the OIDC issuer (Better Auth)
+
+Staging and production sign in with Better Auth inside the web app (`web/lib/server/auth.ts`),
+which is also the OIDC issuer the gateway trusts: `https://<web domain>/api/auth` (keys at
+`/api/auth/jwks`). Users, workspaces (organizations), sessions and the issuer's signing keys live
+in the web service's Postgres; the `gfct` public client is seeded by migration
+`0005_better_auth.sql`. There are no Clerk DNS records or issuer wait anymore: the gateway's
+`/ready` check passes once the `web` service of the same apply answers.
+
+Set in each GitHub environment (`staging`, `production`, and the plan environments
+`staging-plan`, `production-plan`), never at repository level:
+
+- `BETTER_AUTH_SECRET` (secret): `openssl rand -base64 32`, a different value per environment. It
+  signs sessions and encrypts the signing keys stored in Postgres: rotating it signs everyone out
+  and makes the stored keys unreadable.
+- `BETTER_AUTH_API_KEY` (secret): from the Better Auth dashboard. Sign-in codes, email
+  verification and invitations are sent through it; production refuses to start an email flow
+  without it.
+- `GOOGLE_CLIENT_ID` (variable) and `GOOGLE_CLIENT_SECRET` (secret), optional: a Google OAuth web
+  client with redirect URI `https://<web domain>/api/auth/callback/google`.
+
+Both roots also give the gateway `GITFACET_TOKEN_ENDPOINT` (`https://<web domain>/api/oauth/token`),
+which `gfct` reads from discovery to sign service accounts in.
+
+`infra/scripts/assert-auth-config.sh` checks the values above before every apply. The first apply on Better
+Auth also forgets the Clerk objects of `module.clerk` (a `removed` block; nothing is deleted at
+Clerk) and destroys the Clerk CNAMEs; it still reads `CLERK_SECRET_KEY` for that. Afterwards,
+drop the `clerk` provider from `envs/staging` and `envs/prod` and `CLERK_SECRET_KEY` from their
+jobs, then delete the Clerk applications by hand.
+
+### First deployment and the OIDC issuer (oss-demo and stress: Clerk)
+
+The rest of this section describes the former Clerk set-up, still used by `envs/oss-demo` and
+`envs/stress`.
 
 The gateway's Railway health check is `/ready`, which answers 200 only once the gateway has read
 the OIDC issuer's discovery document and signing keys. The issuer
@@ -540,7 +574,9 @@ issuer, and an anonymous git request refused with 401 (`tests/e2e/smoke-deployed
    account, so they share one installation and cannot belong to two different workspaces. Either
    move one test repository to another GitHub account (its own installation), or change the
    schema. This is not solved here.
-2. **Clerk test tenants.** The staging apply creates the two test organizations and their
+2. **Test tenants (to be rebuilt).** Staging no longer uses Clerk, so these tenants and the token
+   minting below must move to the web app (service accounts with client credentials) before
+   `STAGING_E2E_ENABLED` is turned on. Formerly: the staging apply created the two test organizations and their
    passwordless users (`e2e_tenants`, addresses in `@gitfacet.test`) only when
    `STAGING_E2E_ENABLED` or `STAGING_E2E_TENANTS_ENABLED` is `true` (OpenTofu variable
    `e2e_tenants_enabled`, set by `cd-saas` and `infra-ci`); otherwise it creates none, and deletes

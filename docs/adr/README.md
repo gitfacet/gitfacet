@@ -27,6 +27,7 @@ This index was audited against the repository at **December 13, 2026**. The cano
 | [ADR-015](ADR-015-identities-and-service-accounts.md) | `.org/identities.yaml` and service accounts for agents (Clerk machines) | Accepted and implemented with workspace/repository ownership binding | December 13, 2026 |
 | [ADR-016](ADR-016-multi-branch.md) | Multi-branch support with branch-carried permissions | Accepted (specification ready for implementation) | December 14, 2026 |
 | [ADR-017](ADR-017-railway-scaling-topology.md) | Railway scaling topology with reconstructible repository caches | Proposed; Stage 1 implemented, Stage 2 designed for OpenTofu rollout | December 14, 2026 |
+| [ADR-018](ADR-018-better-auth.md) | Sign-in with Better Auth, the web app as OIDC issuer | Accepted | December 14, 2026 |
 
 ## Questions still open
 

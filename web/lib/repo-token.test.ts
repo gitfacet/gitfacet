@@ -39,7 +39,7 @@ test("isValidRepo: SEC-24.3 (E5)", () => {
   assert.ok(isValidRepo(`a/${"x".repeat(138)}`)); // 140 characters
 });
 
-test("machine ids use the strict Clerk format", () => {
+test("machine ids use the strict format", () => {
   assert.equal(isValidMachineId("mch_agent1"), true);
   assert.equal(isValidMachineId("mch_"), false);
   assert.equal(isValidMachineId("user_agent1"), false);
@@ -47,10 +47,10 @@ test("machine ids use the strict Clerk format", () => {
 });
 
 test("machine resolution uses only the repository ownership query", async () => {
-  let clerk = 0;
+  let lookups = 0;
   let machine = 0;
   const d = deps({
-    listUserOrgIds: async () => (clerk++, (() => { throw new Error("must not call Clerk"); })()),
+    listUserOrgIds: async () => (lookups++, (() => { throw new Error("must not look up organizations"); })()),
     findRepoForMachine: async (id, repo, workspace) => {
       machine++;
       return id === "mch_agent1" && repo === "acme/docs" && workspace === "acme" ? ROW : null;
@@ -58,7 +58,7 @@ test("machine resolution uses only the repository ownership query", async () => 
   });
   const ok = await resolveRepoToken({ user_id: "mch_agent1", workspace: "acme", repo: "acme/docs" }, d);
   assert.equal(ok.status, 200);
-  assert.equal(clerk, 0);
+  assert.equal(lookups, 0);
   assert.equal(machine, 1);
   assert.equal((await resolveRepoToken({ user_id: "mch_other", workspace: "globex", repo: "acme/docs" }, d)).status, 403);
   assert.equal(machine, 2);
@@ -95,10 +95,10 @@ test("400: malformed user_id, repo, or refresh", async () => {
 
 test("identical 403 and constant cost: unknown, disabled, suspended, non-member", async () => {
   // Disabled and suspended are filtered by the single SQL query: fake Postgres returns null.
-  const calls = { clerk: 0, pg: 0 };
+  const calls = { orgs: 0, pg: 0 };
   const counting = (rowFor: (repo: string, orgs: string[]) => RepoRow | null): RepoTokenDeps =>
     deps({
-      listUserOrgIds: async (u) => (calls.clerk++, u === "user_alice" ? ["org_acme"] : []),
+      listUserOrgIds: async (u) => (calls.orgs++, u === "user_alice" ? ["org_acme"] : []),
       findRepoForOrgs: async (repo, orgs) => (calls.pg++, rowFor(repo, orgs)),
     });
   const cases: [string, RepoTokenDeps, string, string][] = [
@@ -112,7 +112,7 @@ test("identical 403 and constant cost: unknown, disabled, suspended, non-member"
     const before = { ...calls };
     const r = await resolveRepoToken({ user_id: user, repo }, d);
     assert.deepEqual(r, { status: 403, body: { error: "forbidden" } }, name);
-    assert.equal(calls.clerk - before.clerk, 1, `${name}: one Clerk call`);
+    assert.equal(calls.orgs - before.orgs, 1, `${name}: one organization lookup`);
     assert.equal(calls.pg - before.pg, 1, `${name}: one Postgres query`);
     seen.push(JSON.stringify(r));
   }
@@ -127,7 +127,7 @@ test("refresh is forwarded to the token provider", async () => {
   assert.deepEqual(seen, [false, true]);
 });
 
-test("503 if Clerk, Postgres, or GitHub fails; 403 if GitHub forbids", async () => {
+test("503 if the auth store, Postgres, or GitHub fails; 403 if GitHub forbids", async () => {
   const quiet = () => {};
   const boom = async () => {
     throw new Error("down");

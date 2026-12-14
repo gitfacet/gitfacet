@@ -5,7 +5,7 @@ import pg from "pg";
 // (`?sslmode=require` for a public address, nothing for postgres.railway.internal).
 let pool: pg.Pool | null = null;
 
-function getPool(): pg.Pool {
+export function getPool(): pg.Pool {
   if (!pool) {
     const url = process.env.DATABASE_URL;
     if (!url) throw new Error("DATABASE_URL is missing");

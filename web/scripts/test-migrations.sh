@@ -30,7 +30,12 @@ for _ in $(seq 1 60); do
   docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null 2>&1 && break
   sleep 1
 done
-docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null || fail "Postgres did not start"
+if ! docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null; then
+  # The container is removed on exit: show why it is not answering first.
+  docker inspect -f 'container: {{.State.Status}}, exit code {{.State.ExitCode}}, OOM killed {{.State.OOMKilled}}' "$NAME" >&2 || true
+  docker logs --tail 50 "$NAME" >&2 || true
+  fail "Postgres did not start"
+fi
 # pg_isready sometimes responds before initialization completes: wait for an actual query.
 for _ in $(seq 1 30); do
   docker exec "$NAME" psql -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1 && break
@@ -45,16 +50,18 @@ node db/migrate.mjs | tee "$TMP/run1.log"
 grep -q "migration applied: 0001_workspaces" "$TMP/run1.log" || fail "0001 not applied"
 grep -q "migration applied: 0002_github_installations" "$TMP/run1.log" || fail "0002 not applied"
 grep -q "migration applied: 0003_service_accounts" "$TMP/run1.log" || fail "0003 not applied"
+grep -q "migration applied: 0004_client_credentials" "$TMP/run1.log" || fail "0004 not applied"
+grep -q "migration applied: 0005_better_auth" "$TMP/run1.log" || fail "0005 not applied"
 
 echo "== 2nd pass (nothing to apply)"
 node db/migrate.mjs | tee "$TMP/run2.log"
 grep -q "migration applied" "$TMP/run2.log" && fail "second pass applied something"
 grep -q "database up to date" "$TMP/run2.log" || fail "second pass did not report database up to date"
-[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "3" ] || fail "schema_migrations must contain 3 rows"
+[ "$(psql_q 'SELECT count(*) FROM schema_migrations')" = "5" ] || fail "schema_migrations must contain 5 rows"
 
 echo "== Schema"
-for t in github_installations github_webhook_deliveries workspace_service_accounts schema_migrations; do
-  [ "$(psql_q "SELECT to_regclass('public.$t') IS NOT NULL")" = "t" ] || fail "table $t missing"
+for t in github_installations github_webhook_deliveries workspace_service_accounts workspace_service_account_secrets schema_migrations user session organization member invitation jwks oauthClient; do
+  [ "$(psql_q "SELECT to_regclass('public.\"$t\"') IS NOT NULL")" = "t" ] || fail "table $t missing"
 done
 for c in github_repo_id default_branch private enabled updated_at; do
   [ "$(psql_q "SELECT count(*) FROM information_schema.columns WHERE table_name='workspace_repos' AND column_name='$c'")" = "1" ] \
@@ -64,8 +71,15 @@ done
   || fail "column workspaces.updated_at missing"
 
 echo "== E6 constraints"
-psql_q "INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ('org_ok', 'acme', 'Acme')" >/dev/null
-if psql_q "INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ('org_bad', 'api', 'Api')" >/dev/null 2>&1; then
+# Each workspace belongs to a Better Auth organization (0005_better_auth.sql).
+for o in org_ok org_bad org_other; do
+  psql_q "INSERT INTO organization (id, name, slug, \"createdAt\") VALUES ('$o', '$o', '$o', now())" >/dev/null
+done
+if psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_missing', 'missing', 'Missing')" >/dev/null 2>&1; then
+  fail "workspace without an organization was accepted"
+fi
+psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_ok', 'acme', 'Acme')" >/dev/null
+if psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_bad', 'api', 'Api')" >/dev/null 2>&1; then
   fail "reserved slug was accepted"
 fi
 WS="$(psql_q "SELECT id FROM workspaces WHERE slug='acme'")"
@@ -76,7 +90,7 @@ for bad in 'acme/..' 'acme/.hidden' 'acme/docs.git'; do
 done
 psql_q "INSERT INTO workspace_repos (workspace_id, github_repo) VALUES ('$WS', 'acme/docs')" >/dev/null
 REPO_ID="$(psql_q "SELECT id FROM workspace_repos WHERE github_repo='acme/docs'")"
-psql_q "INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ('org_other', 'other', 'Other')" >/dev/null
+psql_q "INSERT INTO workspaces (org_id, slug, name) VALUES ('org_other', 'other', 'Other')" >/dev/null
 WS_OTHER="$(psql_q "SELECT id FROM workspaces WHERE slug='other'")"
 if psql_q "INSERT INTO workspace_service_accounts (machine_id, workspace_id, repo_id) VALUES ('user_bad', '$WS', '$REPO_ID')" >/dev/null 2>&1; then
   fail "invalid machine_id was accepted"

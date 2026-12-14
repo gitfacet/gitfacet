@@ -1,7 +1,7 @@
-// Helpers shared by the custom (headless) Clerk screens.
+// Helpers shared by the sign-in and sign-up screens.
 
 /**
- * Only same-origin paths are accepted as a post-auth destination. Clerk's middleware passes an
+ * Only same-origin paths are accepted as a post-auth destination. The session check passes an
  * absolute `redirect_url`; we keep its path and query when it points at our own origin.
  */
 export function safeRedirect(raw: string | null | undefined, origin: string, fallback: string): string {
@@ -17,8 +17,8 @@ export function safeRedirect(raw: string | null | undefined, origin: string, fal
   }
 }
 
-/** Human-readable message from a Clerk error (FAPI errors carry `longMessage`). */
-export function clerkMessage(err: unknown, fallback = "Something went wrong. Please try again."): string {
-  const e = err as { longMessage?: string; message?: string; errors?: { longMessage?: string; message?: string }[] } | null;
-  return e?.errors?.[0]?.longMessage || e?.errors?.[0]?.message || e?.longMessage || e?.message || fallback;
+/** A readable message from a Better Auth error (`{ message, code }`). */
+export function authMessage(err: unknown, fallback = "Something went wrong. Please try again."): string {
+  const e = err as { message?: string; statusText?: string } | null;
+  return e?.message || e?.statusText || fallback;
 }

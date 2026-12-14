@@ -389,11 +389,10 @@ task_web_unlocked() {
   compute 6 npx --no-install tsc --noEmit
   npm run lint --if-present
   npm test --if-present
-  # Production build with dummy variables (validly formatted dummy Clerk publishable key:
-  # pk_test_ + base64 of "example.clerk.accounts.dev$").
+  # Production build with dummy variables (nothing connects during the build).
   NEXT_TELEMETRY_DISABLED=1 \
-    NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_ZXhhbXBsZS5jbGVyay5hY2NvdW50cy5kZXYk \
-    CLERK_SECRET_KEY=sk_test_dummy \
+    BETTER_AUTH_SECRET=ci-dummy-ci-dummy-ci-dummy-ci-dummy \
+    BETTER_AUTH_URL=https://app.example.test \
     DATABASE_URL=postgres://ci:ci@127.0.0.1:5432/ci \
     GITACL_PUBLIC_URL=https://gateway.example.test \
     INTERNAL_API_SECRET=ci-dummy-ci-dummy-ci-dummy-ci-dummy \

@@ -2,7 +2,7 @@ import "server-only";
 import type { RepoRecord } from "@/lib/store";
 import { store } from "./store";
 
-/** Repository `owner/name` of the active Clerk organization, or `null` (same response if absent or in another org). */
+/** Repository `owner/name` of the active organization, or `null` (same response if absent or in another org). */
 export async function findOrgRepo(orgId: string, fullName: string): Promise<RepoRecord | null> {
   const ws = await store.getWorkspaceByOrg(orgId);
   if (!ws) return null;

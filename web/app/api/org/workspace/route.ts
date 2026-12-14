@@ -1,6 +1,6 @@
 // PATCH /api/org/workspace — admin: { "slug"?: string, "name"?: string } for the active organization's workspace.
 import { updateWorkspaceSettings } from "@/lib/workspace-settings";
-import { currentSession, orgNamer } from "@/lib/server/clerk";
+import { currentSession, orgNamer } from "@/lib/server/session";
 import { jsonNoStore } from "@/lib/server/http";
 import { store } from "@/lib/server/store";
 

@@ -1,7 +1,7 @@
 // Post-auth destinations never leave the site and never loop back to an auth page.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clerkMessage, safeRedirect } from "./auth-redirect.ts";
+import { authMessage, safeRedirect } from "./auth-redirect.ts";
 
 const O = "https://app.gitfacet.com";
 
@@ -16,8 +16,8 @@ test("same-origin paths are kept, everything else falls back", () => {
   assert.equal(safeRedirect(`${O}/sign-in`, O, "/"), "/");
 });
 
-test("clerk error messages", () => {
-  assert.equal(clerkMessage({ errors: [{ longMessage: "Password is incorrect." }] }), "Password is incorrect.");
-  assert.equal(clerkMessage({ message: "boom" }), "boom");
-  assert.equal(clerkMessage(null, "fallback"), "fallback");
+test("auth error messages", () => {
+  assert.equal(authMessage({ message: "Invalid email or password", code: "INVALID_EMAIL_OR_PASSWORD" }), "Invalid email or password");
+  assert.equal(authMessage({ statusText: "Too Many Requests" }), "Too Many Requests");
+  assert.equal(authMessage(null, "fallback"), "fallback");
 });

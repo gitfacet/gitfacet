@@ -4,7 +4,7 @@ import { loadRepo, rawText, type RepoSource } from "@/lib/github";
 import { resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
 import type { RepoRecord } from "@/lib/store";
 import { isValidRepo } from "@/lib/repo-token";
-import { currentIdentity } from "./clerk";
+import { currentIdentity } from "./session";
 import { githubApiUrl } from "./env";
 import { tokens } from "./github-token";
 import { findOrgRepo } from "./repo-access";
@@ -22,7 +22,7 @@ export const readerContext = cache(async (slug: string, owner: string, repo: str
   if (!isValidRepo(fullName)) return { kind: "none" };
   const access = await workspaceAccess(slug);
   if (access.kind === "none") return { kind: "none" };
-  if (access.kind === "switch") return { kind: "switch", orgId: access.workspace.clerkOrgId, name: access.workspace.name };
+  if (access.kind === "switch") return { kind: "switch", orgId: access.workspace.orgId, name: access.workspace.name };
   const record = await findOrgRepo(access.orgId, fullName);
   if (!record) return { kind: "none" };
   const workspace = { slug: access.workspace.slug, name: access.workspace.name };

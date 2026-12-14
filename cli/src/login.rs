@@ -1,7 +1,10 @@
 //! `gfct auth login --url <gateway>`: OIDC sign-in (authorization code + PKCE).
 //!
+//! With a client ID and secret (`--client-id` / `--client-secret`, or `GITFACET_CLIENT_ID` /
+//! `GITFACET_CLIENT_SECRET`), signs in as a service account instead: see `client_credentials`.
+//!
 //! 1. RFC 9728 discovery on the gateway (`/.well-known/oauth-protected-resource`):
-//!    OIDC issuer and CLI OAuth client (`--issuer`, `--client-id` override it).
+//!    OIDC issuer and CLI OAuth client (`--issuer`, `--oidc-client-id` override it).
 //! 2. OIDC discovery on the issuer, browser sign-in, callback on
 //!    `http://127.0.0.1:<port>/callback`, code exchange with the PKCE verifier.
 //! 3. ID token (and refresh token) stored for this gateway only;
@@ -49,10 +52,16 @@ pub struct LoginArgs {
     /// OIDC issuer, if the gateway does not advertise it.
     #[arg(long)]
     pub issuer: Option<String>,
-    /// Public OAuth client for the CLI, if the gateway does not advertise it.
+    /// Public OAuth client for the browser sign-in, if the gateway does not advertise it.
+    #[arg(long)]
+    pub oidc_client_id: Option<String>,
+    /// Secret for a "desktop application" OAuth client (non-confidential, e.g. Google).
+    #[arg(long)]
+    pub oidc_client_secret: Option<String>,
+    /// Service account client ID (else GITFACET_CLIENT_ID). With a secret: no browser.
     #[arg(long)]
     pub client_id: Option<String>,
-    /// Secret for a "desktop application" client (non-confidential, e.g. Google).
+    /// Service account client secret (else GITFACET_CLIENT_SECRET, preferred: kept out of shell history).
     #[arg(long)]
     pub client_secret: Option<String>,
     /// Local port for the login callback (0: chosen by the OS).
@@ -91,6 +100,8 @@ struct ResourceMetadata {
     authorization_servers: Vec<String>,
     gitfacet_cli_client_id: Option<String>,
     gitfacet_cli_client_secret: Option<String>,
+    #[serde(default)]
+    gitfacet_token_endpoint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -244,7 +255,7 @@ fn validate_claims(c: &IdClaims, issuer: &str, client_id: &str, nonce: Option<&s
     Ok(())
 }
 
-fn check_https(u: &str, what: &str) -> Result<()> {
+pub(crate) fn check_https(u: &str, what: &str) -> Result<()> {
     if !u.contains("://") {
         bail!("{what}: full URL expected: {}", sanitize(u));
     }
@@ -596,6 +607,7 @@ fn run_device_flow(
                 id_token: Some(id_token.to_string()),
                 refresh_token: tokens.refresh_token,
                 email: claims.email.clone(),
+                client_credentials: false,
             },
         );
         entry.active = Some(name.clone());
@@ -694,12 +706,33 @@ pub fn run(args: LoginArgs) -> Result<()> {
     let origin = store::origin(&args.url)?;
     let client = http()?;
 
+    // Service account: client ID and secret from the flags or the environment, no browser.
+    let env = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(creds) = crate::client_credentials::resolve(
+        args.client_id.as_deref(),
+        args.client_secret.as_deref(),
+        env,
+    )? {
+        let meta = resource_metadata(&client, &origin)?.unwrap_or_default();
+        return crate::client_credentials::login(
+            &args,
+            &origin,
+            creds,
+            meta.gitfacet_token_endpoint,
+        );
+    }
+
     // 1. Issuer and OAuth client: CLI flags, otherwise advertised by the gateway.
-    let meta = match (&args.issuer, &args.client_id) {
+    let meta = match (&args.issuer, &args.oidc_client_id) {
         (Some(_), Some(_)) => ResourceMetadata::default(),
         _ => resource_metadata(&client, &origin)?.with_context(|| {
             format!(
-                "{origin} does not advertise OIDC configuration; specify --issuer and --client-id"
+                "{origin} does not advertise OIDC configuration; specify --issuer and --oidc-client-id"
             )
         })?,
     };
@@ -713,12 +746,12 @@ pub fn run(args: LoginArgs) -> Result<()> {
     check_https(&issuer, "OIDC issuer")?;
     let issuer = sanitize(&issuer);
     let client_id = args
-        .client_id
+        .oidc_client_id
         .clone()
         .or(meta.gitfacet_cli_client_id)
-        .context("no CLI OAuth client advertised by the gateway; specify --client-id")?;
+        .context("no CLI OAuth client advertised by the gateway; specify --oidc-client-id")?;
     let client_secret = args
-        .client_secret
+        .oidc_client_secret
         .clone()
         .or(meta.gitfacet_cli_client_secret);
 
@@ -847,6 +880,7 @@ pub fn run(args: LoginArgs) -> Result<()> {
                 id_token: Some(id_token),
                 refresh_token: tokens.refresh_token,
                 email: claims.email.clone(),
+                client_credentials: false,
             },
         );
         entry.active = Some(name.clone());
@@ -1164,6 +1198,8 @@ mod tests {
             url: "http://example.test".into(),
             profile: None,
             issuer: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
             client_id: None,
             client_secret: None,
             callback_port: 0,
@@ -1302,6 +1338,8 @@ mod tests {
             url: "http://127.0.0.1:9".into(),
             profile: None,
             issuer: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
             client_id: None,
             client_secret: None,
             callback_port: 0,

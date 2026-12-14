@@ -1,4 +1,4 @@
-import { auth } from "@clerk/nextjs/server";
+import { requireSession } from "@/lib/server/session";
 import { ChooseInstallation } from "./choose";
 
 export const dynamic = "force-dynamic";
@@ -6,7 +6,7 @@ export const dynamic = "force-dynamic";
 // Choose the GitHub account to link (§4.3.5). The list comes from the signed gf_claim cookie,
 // read by GET /api/github/claim: the page never receives a GitHub token.
 export default async function ChoosePage() {
-  await auth.protect();
+  await requireSession();
   return (
     <main className="mx-auto w-full max-w-xl space-y-6 px-4 py-10 sm:px-6">
       <div className="space-y-1">

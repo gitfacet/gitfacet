@@ -5,9 +5,9 @@ import { createRequire } from "node:module";
 import { join, relative, sep } from "node:path";
 import { RESERVED_WORKSPACE_SLUGS } from "./workspace-paths.ts";
 
-// The Clerk middleware's matcher (proxy.ts), compiled by Next.js's own function, exactly as the
+// The session middleware's matcher (proxy.ts), compiled by Next.js's own function, exactly as the
 // build does. proxy.ts is read as text: Next.js reads `config` statically, so the matcher is a
-// literal, and importing proxy.ts would load Clerk.
+// literal, and importing proxy.ts would load Better Auth.
 const web = join(import.meta.dirname, "..");
 const source = readFileSync(join(web, "proxy.ts"), "utf8");
 const literal = source.match(/matcher:\s*\[([\s\S]*?)\]\s*,?\s*\}/)?.[1];
@@ -34,13 +34,14 @@ test("reader URLs that look like static files go through the middleware", () => 
 
 test("pages and API routes go through the middleware", () => {
   for (const p of ["/", "/acme", "/acme/settings", "/onboarding", "/api/org/repos", "/api/org/repos/x.json", "/api/org/repos/1/permissions",
-    "/api/github/install", "/api/healthz", "/api/internalx", "/api/github/webhooks", "/logos", "/logos/ditto.svg", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {
+    "/api/github/install", "/api/healthz", "/api/internalx", "/api/oauth", "/api/oauth/tokens", "/api/oauth/authorize", "/api/authx", "/.well-known/openid-configuration/api/authx", "/api/github/webhooks", "/logos", "/logos/ditto.svg", "/logos/other.svg", "/logos/ditto.svg/x", "/_next"]) {
     assert.ok(runs(p), p);
   }
 });
 
 test("only Next.js internals, real public files and self-authenticated routes skip it", () => {
-  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health",
+  for (const p of ["/_next/static/chunks/chunk.js", "/_next/static/css/app.css", "/_next/image", "/api/internal/repo-token", "/api/github/webhook", "/api/health", "/api/oauth/token", "/api/auth/sign-in/email", "/api/auth/oauth2/token", "/api/auth/jwks",
+    "/.well-known/oauth-authorization-server/api/auth", "/.well-known/openid-configuration/api/auth",
     "/.well-known/oauth-protected-resource/acme/mcp", "/.well-known/oauth-protected-resource/a-2/mcp/",
     "/.well-known/oauth-protected-resource/Acme/mcp", "/.well-known/oauth-protected-resource/Acme/mcp/",
     "/acme/mcp", "/a-2/mcp/", "/Acme/mcp", "/Acme/mcp/"]) {
@@ -74,19 +75,23 @@ test("repository pages, sign-in redirect included, are never cacheable (next.con
   }
 });
 
-test("reserved app and platform segments never bypass Clerk on /<slug>/mcp", () => {
+test("reserved app and platform segments never bypass the session check on /<slug>/mcp", () => {
   for (const slug of RESERVED_WORKSPACE_SLUGS) {
-    assert.ok(runs(`/${slug}/mcp`), `/${slug}/mcp must run through Clerk`);
-    assert.ok(runs(`/${slug}/mcp/`), `/${slug}/mcp/ must run through Clerk`);
-    assert.ok(runs(`/.well-known/oauth-protected-resource/${slug}/mcp`), `/.well-known/oauth-protected-resource/${slug}/mcp must run through Clerk`);
+    assert.ok(runs(`/${slug}/mcp`), `/${slug}/mcp must run through the session check`);
+    assert.ok(runs(`/${slug}/mcp/`), `/${slug}/mcp/ must run through the session check`);
+    assert.ok(runs(`/.well-known/oauth-protected-resource/${slug}/mcp`), `/.well-known/oauth-protected-resource/${slug}/mcp must run through the session check`);
   }
 });
 
-test("every page and route handler under app/ runs through Clerk except the explicit self-authenticated list", () => {
+test("every page and route handler under app/ runs through the session check except the explicit self-authenticated list", () => {
   const selfAuthRoutes = new Set([
     "app/api/internal/repo-token/route.ts",
     "app/api/github/webhook/route.ts",
     "app/api/health/route.ts",
+    "app/api/oauth/token/route.ts",
+    "app/api/auth/[...all]/route.ts",
+    "app/.well-known/oauth-authorization-server/api/auth/route.ts",
+    "app/.well-known/openid-configuration/api/auth/route.ts",
     "app/.well-known/oauth-protected-resource/[workspace]/mcp/route.ts",
     "app/[workspace]/mcp/route.ts",
   ]);
@@ -113,9 +118,9 @@ test("every page and route handler under app/ runs through Clerk except the expl
   assert.ok(found.length > 20, `only ${found.length} routes found under app/`);
   for (const r of found) {
     if (selfAuthRoutes.has(r.file)) {
-      assert.ok(!runs(r.sample), `${r.file} (${r.sample}) is allowlisted as self-authenticated but runs Clerk`);
+      assert.ok(!runs(r.sample), `${r.file} (${r.sample}) is allowlisted as self-authenticated but runs the session check`);
     } else {
-      assert.ok(runs(r.sample), `${r.file} (${r.sample}) unexpectedly skips Clerk middleware`);
+      assert.ok(runs(r.sample), `${r.file} (${r.sample}) unexpectedly skips the session check`);
     }
   }
 });

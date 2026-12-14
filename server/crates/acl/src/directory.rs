@@ -19,7 +19,7 @@ pub struct Claimed<'a> {
     pub email: Option<&'a str>,
     /// Name derived by the provider (email local part, or configured claim).
     pub derived: &'a str,
-    /// Machine token (Clerk M2M): matches service accounts only, never a person.
+    /// Machine token (`sub` = `mch_…`): matches service accounts only, never a person.
     pub machine: bool,
 }
 
@@ -104,7 +104,7 @@ impl Acl {
 mod tests {
     use super::*;
 
-    const ISS: &str = "https://clerk.acme.test";
+    const ISS: &str = "https://auth.acme.test";
 
     fn acl(users: &str) -> Acl {
         let files = vec![
@@ -127,7 +127,7 @@ mod tests {
         }
     }
 
-    const DIR: &str = "version: 2\nusers:\n  etienne:\n    admin: true\n    iss: https://clerk.acme.test/\n    sub: user_1\n    email: Etienne@acme.test\n  claire:\n    email: claire@acme.test\n";
+    const DIR: &str = "version: 2\nusers:\n  etienne:\n    admin: true\n    iss: https://auth.acme.test/\n    sub: user_1\n    email: Etienne@acme.test\n  claire:\n    email: claire@acme.test\n";
 
     #[test]
     fn the_directory_is_required() {
@@ -275,7 +275,7 @@ mod tests {
         assert!(Acl::from_files(vec![(".org/users.yaml", ok)]).is_ok());
     }
 
-    const IDS: &str = "version: 3\nidentities:\n  etienne:\n    admin: true\n    iss: https://clerk.acme.test\n    sub: user_1\n  claire:\n    email: claire@acme.test\n  agent-ci:\n    type: service\n    owner: etienne\n    iss: https://clerk.acme.test\n    sub: mch_1\n";
+    const IDS: &str = "version: 3\nidentities:\n  etienne:\n    admin: true\n    iss: https://auth.acme.test\n    sub: user_1\n  claire:\n    email: claire@acme.test\n  agent-ci:\n    type: service\n    owner: etienne\n    iss: https://auth.acme.test\n    sub: mch_1\n";
 
     fn ids(perms: &str) -> Result<Acl, crate::AclErrors> {
         Acl::from_files(vec![(".org/identities.yaml", IDS), (".permissions", perms)])

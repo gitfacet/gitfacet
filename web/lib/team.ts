@@ -1,11 +1,11 @@
 // A workspace's team: readable by any member, invitations by `org:admin` only, always scoped
-// to the active Clerk organization. Clerk sits behind the TeamClient interface.
+// to the active organization. Better Auth sits behind the TeamClient interface.
 import { checkOrigin, isAdmin, type ApiResult, type OrgSession } from "./org.ts";
 
 export type Role = "org:member" | "org:admin";
 export const ROLES: Role[] = ["org:member", "org:admin"];
 
-export type Member = { userId: string; name: string; email: string | null; role: string; imageUrl: string | null };
+export type Member = { userId: string; name: string; email: string | null; emailVerified?: boolean; role: string; imageUrl: string | null };
 export type Invitation = { id: string; email: string; role: string; createdAt: number };
 export type Team = { members: Member[]; invitations: Invitation[] };
 
@@ -92,3 +92,12 @@ export async function revokeInvitation(ctx: TeamCtx, id: string, client: TeamCli
   await client.revoke(orgId!, id, userId);
   return { status: 200, body: { ok: true } };
 }
+
+/** Sections of the team settings page, in order. The first one opens by default. */
+export const TEAM_TABS = [
+  { id: "people", label: "People" },
+  { id: "services", label: "Service accounts" },
+  { id: "identities", label: "Identities" },
+] as const;
+export type TeamTab = (typeof TEAM_TABS)[number]["id"];
+export const teamTab = (v: unknown): TeamTab => TEAM_TABS.find((t) => t.id === v)?.id ?? "people";

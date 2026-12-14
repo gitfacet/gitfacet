@@ -7,15 +7,15 @@ import { isSafePath, looksBinary, type ReaderCoreContext } from "./reader.ts";
 import { publicOrigin } from "./origin.ts";
 import type { RepoRecord, WorkspaceRow } from "./store.ts";
 import { isReservedWorkspaceSlug } from "./workspace-paths.ts";
-import { issuer } from "./clerk-issuer.ts";
-export { issuer } from "./clerk-issuer.ts";
+import { issuer } from "./issuer.ts";
+export { issuer } from "./issuer.ts";
 
 export const MAX_FILE_BYTES = 512 * 1024;
 const MAX_SEARCH_FILES = 200;
 const MAX_SEARCH_BYTES = 10 * 1024 * 1024;
 
 export type McpIdentity = { userId: string; emails: string[] };
-export type McpWorkspace = Pick<WorkspaceRow, "id" | "slug" | "name"> & { clerkOrgId?: string };
+export type McpWorkspace = Pick<WorkspaceRow, "id" | "slug" | "name"> & { orgId?: string };
 export type McpSource = { owner: string; name: string; branch: string; token?: string };
 export type LoadedRepo = {
   record: RepoRecord;
@@ -400,7 +400,7 @@ export function metadataResponse(request: Request, workspace: string, env: NodeJ
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(workspace) || isReservedWorkspaceSlug(workspace)) return new Response(null, { status: 404 });
   const authIssuer = issuer(env);
   if (!authIssuer) return new Response(null, { status: 503 });
-  return Response.json({ resource: `${publicOrigin(request, env)}/${workspace}/mcp`, authorization_servers: [authIssuer], bearer_methods_supported: ["header"] });
+  return Response.json({ resource: mcpResource(request, workspace, env), authorization_servers: [authIssuer], bearer_methods_supported: ["header"] });
 }
 
 export type MembershipDeps<W extends McpWorkspace = McpWorkspace> = {
@@ -412,7 +412,7 @@ export async function workspaceMembership<W extends McpWorkspace>(userId: string
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/i.test(slug) || isReservedWorkspaceSlug(slug)) return null;
   const workspace = await deps.getWorkspaceBySlug(slug);
   if (!workspace) return null;
-  return (await deps.listUserOrgIds(userId)).includes(workspace.clerkOrgId ?? "") ? workspace : null;
+  return (await deps.listUserOrgIds(userId)).includes(workspace.orgId ?? "") ? workspace : null;
 }
 
 export type BearerVerifier = (request: Request) => Promise<{ tokenType: string; userId: string } | null>;
@@ -438,48 +438,41 @@ export async function authenticateBearer<W extends McpWorkspace>(
   catch { return authUnavailable(); }
 }
 
-export type McpClerkClient = {
-  authenticateRequest: (
-    request: Request,
-    options: { acceptsToken: "oauth_token" },
-  ) => Promise<{
-    isAuthenticated: boolean;
-    tokenType?: string | null;
-    toAuth: () => { userId?: string | null } | null;
-  }>;
-  users: {
-    getUser: (userId: string) => Promise<{
-      emailAddresses: { emailAddress: string; verification?: { status?: string | null } | null }[];
-    }>;
-  };
+/**
+ * Verifies MCP bearer tokens: JWT access tokens from the issuer (lib/server/auth.ts), checked
+ * locally against its keys for one resource. Returns the user id, or `null` for any invalid
+ * token; throws only when the check itself cannot run.
+ */
+export type McpTokenBackend = {
+  verifyAccessToken: (token: string, resource: string) => Promise<{ userId: string } | null>;
+  verifiedEmails: (userId: string) => Promise<string[]>;
 };
+
+/** The MCP resource a workspace's tokens must be issued for (same value as the RFC 9728 document). */
+export const mcpResource = (request: Request, workspace: string, env: NodeJS.ProcessEnv = process.env) => `${publicOrigin(request, env)}/${workspace}/mcp`;
 
 export async function authenticateMcpRequest<W extends McpWorkspace>(
   request: Request,
   workspaceSlug: string,
   deps: {
-    getClerkClient: () => Promise<McpClerkClient>;
+    backend: () => Promise<McpTokenBackend>;
     membership: (userId: string, slug: string) => Promise<W | null>;
     env?: NodeJS.ProcessEnv;
   },
 ): Promise<{ identity: McpIdentity; workspace: W } | Response> {
   try {
-    const clerk = await deps.getClerkClient();
+    const backend = await deps.backend();
     return await authenticateBearer(request, workspaceSlug, {
       env: deps.env,
       verify: async (req) => {
-        const state = await clerk.authenticateRequest(req, { acceptsToken: "oauth_token" });
-        if (!state.isAuthenticated || state.tokenType !== "oauth_token") return null;
-        const auth = state.toAuth();
-        return auth?.userId ? { tokenType: state.tokenType, userId: auth.userId } : null;
+        const header = req.headers.get("authorization") ?? "";
+        const token = /^Bearer [A-Za-z0-9._~+/=-]+$/.test(header) ? header.slice(7) : "";
+        if (!token) return null;
+        const ok = await backend.verifyAccessToken(token, mcpResource(req, workspaceSlug, deps.env));
+        return ok ? { tokenType: "oauth_token", userId: ok.userId } : null;
       },
       membership: deps.membership,
-      emails: async (userId) => {
-        const user = await clerk.users.getUser(userId);
-        return user.emailAddresses
-          .filter((e) => e.verification?.status === "verified")
-          .map((e) => e.emailAddress);
-      },
+      emails: (userId) => backend.verifiedEmails(userId),
     });
   } catch {
     return authUnavailable();

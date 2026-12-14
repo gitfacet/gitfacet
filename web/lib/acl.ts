@@ -44,7 +44,7 @@ export interface Org {
 
 export interface DirectoryEntry {
   name: string;
-  /** Person (default) or service account (`agent-…`, Clerk machine). */
+  /** Person (default) or service account (`agent-…`, machine id `mch_…`). */
   type?: "user" | "service";
   sub?: string;
   email?: string;

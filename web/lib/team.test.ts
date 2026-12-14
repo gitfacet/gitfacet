@@ -1,7 +1,7 @@
 // Team: invitations are reserved to admins of the active organization, Origin is checked.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { getTeam, inviteMembers, isEmail, revokeInvitation, splitEmails, type Invitation, type Member, type TeamClient } from "./team.ts";
+import { getTeam, inviteMembers, isEmail, revokeInvitation, splitEmails, teamTab, type Invitation, type Member, type TeamClient } from "./team.ts";
 
 const APP = "https://gitfacet.com";
 const admin = { userId: "user_ad", orgId: "org_a", orgRole: "org:admin" };
@@ -88,4 +88,9 @@ test("revocation limited to the active organization's invitations", async () => 
   assert.equal((await revokeInvitation(ctx, "../x", client)).status, 404);
   assert.equal((await revokeInvitation(ctx, "orginv_1", client)).status, 200);
   assert.deepEqual(revoked, ["orginv_1"]);
+});
+
+test("an unknown tab in the URL opens People", () => {
+  assert.equal(teamTab("identities"), "identities");
+  for (const v of [undefined, "nope", ["services", "people"]]) assert.equal(teamTab(v), "people");
 });

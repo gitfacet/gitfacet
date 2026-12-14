@@ -2,39 +2,46 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { useOrganizationList } from "@clerk/nextjs";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Field, FormError } from "@/components/auth/ui";
-import { clerkMessage } from "@/lib/auth-redirect";
+import { authClient } from "@/lib/auth-client";
+import { authMessage } from "@/lib/auth-redirect";
+
+/** Organization slugs are unique: the name, then a random suffix. */
+export function orgSlug(name: string): string {
+  const base = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "workspace";
+  return `${base}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 /**
- * Creates a workspace (a Clerk organization) and makes it active, or switches to one the user
- * already belongs to.
+ * Creates a workspace (an organization) and makes it active, or switches to one the user already
+ * belongs to.
  */
 export function CreateWorkspace({ showExisting }: { showExisting: boolean }) {
   const router = useRouter();
-  const { isLoaded, createOrganization, setActive, userMemberships } = useOrganizationList({ userMemberships: { infinite: true } });
+  const { data: organizations, isPending } = authClient.useListOrganizations();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function activate(id: string) {
-    await setActive!({ organization: id });
+    const { error } = await authClient.organization.setActive({ organizationId: id });
+    if (error) throw error;
     router.replace("/onboarding");
     router.refresh();
   }
 
   async function create(e: React.FormEvent) {
     e.preventDefault();
-    if (!createOrganization) return;
     setBusy("create");
     setError(null);
     try {
-      const org = await createOrganization({ name: name.trim() });
-      await activate(org.id);
+      const { data, error } = await authClient.organization.create({ name: name.trim(), slug: orgSlug(name) });
+      if (error || !data) throw error;
+      await activate(data.id);
     } catch (err) {
-      setError(clerkMessage(err, "The workspace couldn't be created. Please try again."));
+      setError(authMessage(err, "The workspace couldn't be created. Please try again."));
       setBusy(null);
     }
   }
@@ -45,12 +52,12 @@ export function CreateWorkspace({ showExisting }: { showExisting: boolean }) {
     try {
       await activate(id);
     } catch (err) {
-      setError(clerkMessage(err));
+      setError(authMessage(err));
       setBusy(null);
     }
   }
 
-  const existing = showExisting ? (userMemberships.data ?? []) : [];
+  const existing = showExisting ? (organizations ?? []) : [];
 
   return (
     <div className="space-y-6">
@@ -58,12 +65,11 @@ export function CreateWorkspace({ showExisting }: { showExisting: boolean }) {
         <div className="space-y-2">
           <p className="text-sm font-medium">Continue with a workspace you belong to</p>
           <ul className="divide-y rounded-lg border">
-            {existing.map((m) => (
-              <li key={m.id} className="flex items-center gap-3 px-3 py-2.5">
-                <span className="min-w-0 flex-1 truncate text-sm">{m.organization.name}</span>
-                <span className="text-xs text-muted-foreground">{m.role === "org:admin" ? "Admin" : "Member"}</span>
-                <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => pick(m.organization.id)}>
-                  {busy === m.organization.id && <Loader2 className="animate-spin" />}
+            {existing.map((o) => (
+              <li key={o.id} className="flex items-center gap-3 px-3 py-2.5">
+                <span className="min-w-0 flex-1 truncate text-sm">{o.name}</span>
+                <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => pick(o.id)}>
+                  {busy === o.id && <Loader2 className="animate-spin" />}
                   Open
                 </Button>
               </li>
@@ -85,7 +91,7 @@ export function CreateWorkspace({ showExisting }: { showExisting: boolean }) {
           onChange={(e) => setName(e.target.value)}
         />
         <FormError message={error} />
-        <Button type="submit" size="lg" disabled={!isLoaded || busy !== null || name.trim().length < 2}>
+        <Button type="submit" size="lg" disabled={isPending || busy !== null || name.trim().length < 2}>
           {busy === "create" ? <Loader2 className="animate-spin" /> : null}
           Create workspace
           <ArrowRight />

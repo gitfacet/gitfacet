@@ -1,12 +1,14 @@
 // Control plane data access interface. Implemented in SQL by lib/server/store.ts,
 // and in memory for tests.
 
+import type { ClientSecretInfo, CredentialRecord } from "./client-credentials.ts";
+
 export type InstallationStatus = "active" | "suspended" | "deleted";
 
 export type InstallationRow = {
   installationId: number;
   workspaceId: string;
-  clerkOrgId: string;
+  orgId: string;
   accountId: number;
   accountLogin: string;
   accountType: "Organization" | "User";
@@ -28,9 +30,11 @@ export type RepoRecord = {
   enabled: boolean;
 };
 
-export type WorkspaceRow = { id: string; clerkOrgId: string; slug: string; name: string };
+export type ServiceAccountKey = { machineId: string; workspaceId: string; repoId: string };
 
-export type NewInstallation = Omit<InstallationRow, "workspaceId" | "clerkOrgId" | "status" | "lastSyncedAt" | "lastSyncError"> & {
+export type WorkspaceRow = { id: string; orgId: string; slug: string; name: string };
+
+export type NewInstallation = Omit<InstallationRow, "workspaceId" | "orgId" | "status" | "lastSyncedAt" | "lastSyncError"> & {
   installedByUserId: string;
   installedByGithubId: number;
   installedByGithubLogin: string;
@@ -42,11 +46,11 @@ export interface Store {
   withTransaction<T>(fn: (tx: Store) => Promise<T>): Promise<T>;
 
   // Workspaces
-  getWorkspaceByOrg(clerkOrgId: string): Promise<WorkspaceRow | null>;
+  getWorkspaceByOrg(orgId: string): Promise<WorkspaceRow | null>;
   /** Looks up a workspace by its URL slug. */
   getWorkspaceBySlug(slug: string): Promise<WorkspaceRow | null>;
-  /** Creates or updates the workspace for the Clerk organization. */
-  upsertWorkspace(clerkOrgId: string, slug: string, name: string): Promise<WorkspaceRow>;
+  /** Creates or updates the workspace for the organization. */
+  upsertWorkspace(orgId: string, slug: string, name: string): Promise<WorkspaceRow>;
   /** Renames the workspace and/or changes its URL. `slug_taken` if another workspace has the slug. */
   updateWorkspace(id: string, fields: { slug?: string; name?: string }): Promise<{ ok: true; workspace: WorkspaceRow } | { ok: false; error: "slug_taken" }>;
 
@@ -78,6 +82,19 @@ export interface Store {
   registerServiceAccount(input: { machineId: string; workspaceId: string; repoId: string }): Promise<void>;
   ownsServiceAccount(input: { machineId: string; workspaceId: string; repoId: string }): Promise<boolean>;
   unregisterServiceAccount(input: { machineId: string; workspaceId: string; repoId: string }): Promise<void>;
+
+  // Client credentials of service accounts (0004). Every method but the token-endpoint ones is
+  // scoped to the account's workspace and repository.
+  serviceAccountClientId(input: ServiceAccountKey): Promise<string | null>;
+  listClientSecrets(input: ServiceAccountKey): Promise<ClientSecretInfo[]>;
+  /** `null`: no such account in this repository; `"limit"`: it already has `max` secrets. */
+  addClientSecret(
+    input: ServiceAccountKey & { name: string; secretHash: string; createdBy: string; max: number },
+  ): Promise<{ id: string; createdAt: string } | "limit" | null>;
+  revokeClientSecret(input: ServiceAccountKey & { secretId: string }): Promise<boolean>;
+  /** Token endpoint: the account behind a client ID, only if its repository is enabled and its installation active. */
+  findClientCredential(clientId: string): Promise<CredentialRecord | null>;
+  touchClientSecret(secretId: string): Promise<void>;
 
   // Webhooks
   /** `true` if the delivery is new. Also purges deliveries older than 7 days. */

@@ -1,18 +1,19 @@
 import "server-only";
 import type { InstallationRow, RepoRecord, Store, WorkspaceRow } from "@/lib/store";
 import type { RepoRow } from "@/lib/repo-token";
+import type { ClientSecretInfo } from "@/lib/client-credentials";
 import { query, withTransaction, type Queryable } from "./db";
 
 type Row = Record<string, unknown>;
 
-const instCols = `installation_id, workspace_id, clerk_org_id, account_id, account_login, account_type,
+const instCols = `installation_id, workspace_id, org_id, account_id, account_login, account_type,
   repository_selection, html_url, status, last_synced_at, last_sync_error`;
 const repoCols = `id, workspace_id, github_app_installation_id, github_repo, github_repo_id, default_branch, private, enabled`;
 
 const toInst = (r: Row): InstallationRow => ({
   installationId: Number(r.installation_id),
   workspaceId: String(r.workspace_id),
-  clerkOrgId: String(r.clerk_org_id),
+  orgId: String(r.org_id),
   accountId: Number(r.account_id),
   accountLogin: String(r.account_login),
   accountType: r.account_type as InstallationRow["accountType"],
@@ -34,7 +35,15 @@ const toRepo = (r: Row): RepoRecord => ({
   enabled: Boolean(r.enabled),
 });
 
-const toWs = (r: Row): WorkspaceRow => ({ id: String(r.id), clerkOrgId: String(r.clerk_org_id), slug: String(r.slug), name: String(r.name) });
+const toSecret = (r: Row): ClientSecretInfo => ({
+  id: String(r.id),
+  name: String(r.name),
+  createdBy: String(r.created_by),
+  createdAt: new Date(r.created_at as string).toISOString(),
+  lastUsedAt: r.last_used_at ? new Date(r.last_used_at as string).toISOString() : null,
+});
+
+const toWs = (r: Row): WorkspaceRow => ({ id: String(r.id), orgId: String(r.org_id), slug: String(r.slug), name: String(r.name) });
 
 function makeStore(db: Queryable, inTx: boolean): Store {
   const q = async (text: string, params: unknown[] = []) => (await db.query(text, params)).rows as Row[];
@@ -44,29 +53,29 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       return withTransaction((client) => fn(makeStore(client, true)));
     },
 
-    async getWorkspaceByOrg(clerkOrgId) {
-      const [r] = await q(`SELECT id, clerk_org_id, slug, name FROM workspaces WHERE clerk_org_id = $1`, [clerkOrgId]);
+    async getWorkspaceByOrg(orgId) {
+      const [r] = await q(`SELECT id, org_id, slug, name FROM workspaces WHERE org_id = $1`, [orgId]);
       return r ? toWs(r) : null;
     },
 
     async getWorkspaceBySlug(slug) {
-      const [r] = await q(`SELECT id, clerk_org_id, slug, name FROM workspaces WHERE slug = $1`, [slug.toLowerCase()]);
+      const [r] = await q(`SELECT id, org_id, slug, name FROM workspaces WHERE slug = $1`, [slug.toLowerCase()]);
       return r ? toWs(r) : null;
     },
 
-    async upsertWorkspace(clerkOrgId, slug, name) {
-      const existing = await store.getWorkspaceByOrg(clerkOrgId);
+    async upsertWorkspace(orgId, slug, name) {
+      const existing = await store.getWorkspaceByOrg(orgId);
       if (existing) {
-        const [r] = await q(`UPDATE workspaces SET name = $2, updated_at = now() WHERE id = $1 RETURNING id, clerk_org_id, slug, name`, [existing.id, name]);
+        const [r] = await q(`UPDATE workspaces SET name = $2, updated_at = now() WHERE id = $1 RETURNING id, org_id, slug, name`, [existing.id, name]);
         return toWs(r);
       }
       // Free slug: append a suffix on collision.
       for (let i = 0; i < 20; i++) {
         const candidate = i === 0 ? slug : `${slug.slice(0, 35)}-${i + 1}`;
         const [r] = await q(
-          `INSERT INTO workspaces (clerk_org_id, slug, name) VALUES ($1, $2, $3)
-           ON CONFLICT (slug) DO NOTHING RETURNING id, clerk_org_id, slug, name`,
-          [clerkOrgId, candidate, name],
+          `INSERT INTO workspaces (org_id, slug, name) VALUES ($1, $2, $3)
+           ON CONFLICT (slug) DO NOTHING RETURNING id, org_id, slug, name`,
+          [orgId, candidate, name],
         );
         if (r) return toWs(r);
       }
@@ -77,7 +86,7 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       try {
         const [r] = await q(
           `UPDATE workspaces SET slug = COALESCE($2, slug), name = COALESCE($3, name), updated_at = now()
-            WHERE id = $1 RETURNING id, clerk_org_id, slug, name`,
+            WHERE id = $1 RETURNING id, org_id, slug, name`,
           [id, f.slug?.toLowerCase() ?? null, f.name ?? null],
         );
         if (!r) throw new Error("workspace not found");
@@ -108,14 +117,14 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       );
       if (other) return "already_linked";
       await q(
-        `INSERT INTO github_installations (installation_id, workspace_id, clerk_org_id, account_id, account_login, account_type,
+        `INSERT INTO github_installations (installation_id, workspace_id, org_id, account_id, account_login, account_type,
            repository_selection, html_url, installed_by_user_id, installed_by_github_id, installed_by_github_login, status)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'active')
          ON CONFLICT (installation_id) DO UPDATE SET account_login = EXCLUDED.account_login,
            repository_selection = EXCLUDED.repository_selection, html_url = EXCLUDED.html_url,
            status = 'active', updated_at = now()`,
         [
-          inst.installationId, ws.id, ws.clerkOrgId, inst.accountId, inst.accountLogin, inst.accountType,
+          inst.installationId, ws.id, ws.orgId, inst.accountId, inst.accountLogin, inst.accountType,
           inst.repositorySelection, inst.htmlUrl, inst.installedByUserId, inst.installedByGithubId, inst.installedByGithubLogin,
         ],
       );
@@ -221,6 +230,82 @@ function makeStore(db: Queryable, inTx: boolean): Store {
       );
     },
 
+    async serviceAccountClientId({ machineId, workspaceId, repoId }) {
+      const [r] = await q(
+        `SELECT client_id FROM workspace_service_accounts
+          WHERE machine_id = $1 AND workspace_id = $2 AND repo_id = $3`,
+        [machineId, workspaceId, repoId],
+      );
+      return r ? String(r.client_id) : null;
+    },
+
+    async listClientSecrets({ machineId, workspaceId, repoId }) {
+      const rows = await q(
+        `SELECT c.id, c.name, c.created_by, c.created_at, c.last_used_at
+           FROM workspace_service_account_secrets c
+           JOIN workspace_service_accounts s ON s.machine_id = c.machine_id
+          WHERE s.machine_id = $1 AND s.workspace_id = $2 AND s.repo_id = $3
+          ORDER BY c.created_at`,
+        [machineId, workspaceId, repoId],
+      );
+      return rows.map(toSecret);
+    },
+
+    async addClientSecret(input) {
+      if (!inTx) return withTransaction((client) => makeStore(client, true).addClientSecret(input));
+      const { machineId, workspaceId, repoId, name, secretHash, createdBy, max } = input;
+      // Locks the account row: two concurrent creations can't both pass the limit.
+      const [acct] = await q(
+        `SELECT machine_id FROM workspace_service_accounts
+          WHERE machine_id = $1 AND workspace_id = $2 AND repo_id = $3 FOR UPDATE`,
+        [machineId, workspaceId, repoId],
+      );
+      if (!acct) return null;
+      const [n] = await q(`SELECT count(*)::int AS n FROM workspace_service_account_secrets WHERE machine_id = $1`, [machineId]);
+      if (Number(n.n) >= max) return "limit" as const;
+      const [r] = await q(
+        `INSERT INTO workspace_service_account_secrets (machine_id, name, secret_hash, created_by)
+         VALUES ($1, $2, $3, $4) RETURNING id, created_at`,
+        [machineId, name, secretHash, createdBy],
+      );
+      return { id: String(r.id), createdAt: new Date(r.created_at as string).toISOString() };
+    },
+
+    async revokeClientSecret({ machineId, workspaceId, repoId, secretId }) {
+      if (!/^[0-9a-f-]{36}$/i.test(secretId)) return false;
+      const rows = await q(
+        `DELETE FROM workspace_service_account_secrets c
+          USING workspace_service_accounts s
+          WHERE c.id = $4 AND c.machine_id = s.machine_id
+            AND s.machine_id = $1 AND s.workspace_id = $2 AND s.repo_id = $3
+          RETURNING c.id`,
+        [machineId, workspaceId, repoId, secretId],
+      );
+      return rows.length === 1;
+    },
+
+    async findClientCredential(clientId) {
+      const rows = await q(
+        `SELECT s.machine_id, ${repoCols.split(", ").map((c) => `r.${c}`).join(", ")}, c.id AS secret_id, c.secret_hash
+           FROM workspace_service_accounts s
+           JOIN workspace_repos r ON r.id = s.repo_id AND r.workspace_id = s.workspace_id
+           JOIN github_installations i ON i.installation_id = r.github_app_installation_id AND i.workspace_id = r.workspace_id
+           LEFT JOIN workspace_service_account_secrets c ON c.machine_id = s.machine_id
+          WHERE s.client_id = $1 AND r.enabled AND r.github_repo_id IS NOT NULL AND i.status = 'active'`,
+        [clientId],
+      );
+      if (!rows.length) return null;
+      return {
+        machineId: String(rows[0].machine_id),
+        repo: toRepo(rows[0]),
+        secrets: rows.filter((r) => r.secret_id).map((r) => ({ id: String(r.secret_id), secretHash: String(r.secret_hash) })),
+      };
+    },
+
+    async touchClientSecret(secretId) {
+      await q(`UPDATE workspace_service_account_secrets SET last_used_at = now() WHERE id = $1`, [secretId]);
+    },
+
     async recordDelivery(id, event, action, installationId) {
       await q(`DELETE FROM github_webhook_deliveries WHERE received_at < now() - interval '7 days'`);
       const rows = await q(
@@ -248,7 +333,7 @@ export async function findRepoForOrgs(repo: string, orgIds: string[], workspace:
           AND r.enabled
           AND r.github_repo_id IS NOT NULL
           AND i.status = 'active'
-          AND w.clerk_org_id = ANY($2::text[])
+          AND w.org_id = ANY($2::text[])
           AND ($3::text IS NULL OR w.slug = $3)
         LIMIT 1`,
       [repo, orgIds, workspace],

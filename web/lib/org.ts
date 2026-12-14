@@ -1,5 +1,5 @@
 // Organization routes (§4.3.2): read by any member, write by `org:admin` only,
-// always scoped to the active Clerk organization.
+// always scoped to the active organization.
 import type { InstallationRow, RepoRecord, Store } from "./store.ts";
 
 export type OrgSession = { userId: string; orgId: string | null; orgRole: string | null };
@@ -22,7 +22,7 @@ export const isAdmin = (s: OrgSession | null) => !!s?.orgId && s.orgRole === "or
 
 export type OrgView = {
   workspace: { id: string; slug: string; name: string } | null;
-  installations: (Omit<InstallationRow, "clerkOrgId" | "workspaceId"> & { repos: Omit<RepoRecord, "workspaceId">[] })[];
+  installations: (Omit<InstallationRow, "orgId" | "workspaceId"> & { repos: Omit<RepoRecord, "workspaceId">[] })[];
 };
 
 export async function loadOrgView(orgId: string, store: Store): Promise<OrgView> {
@@ -33,7 +33,7 @@ export async function loadOrgView(orgId: string, store: Store): Promise<OrgView>
     workspace: { id: ws.id, slug: ws.slug, name: ws.name },
     installations: insts
       .filter((i) => i.status !== "deleted")
-      .map(({ clerkOrgId: _c, workspaceId: _w, ...i }) => ({
+      .map(({ orgId: _c, workspaceId: _w, ...i }) => ({
         ...i,
         repos: repos
           .filter((r) => r.installationId === i.installationId)

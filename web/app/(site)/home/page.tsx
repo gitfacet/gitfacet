@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { auth } from "@clerk/nextjs/server";
+import { currentSession } from "@/lib/server/session";
 import { redirect } from "next/navigation";
 import { DittoLogo } from "../_components/ditto-logo";
 import { FacetViewer } from "../_components/facet-viewer";
@@ -67,7 +67,7 @@ const steps = [
 export default async function HomePage({ searchParams }: { searchParams: Promise<{ preview?: string }> }) {
   // In development, /home?preview shows the page to a signed-in user, to iterate on it.
   const preview = process.env.NODE_ENV !== "production" && (await searchParams).preview !== undefined;
-  if (!preview && (await auth()).userId) redirect("/");
+  if (!preview && (await currentSession())) redirect("/");
 
   return (
     <>

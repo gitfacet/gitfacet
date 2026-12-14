@@ -1,5 +1,5 @@
 import { notFound, redirect } from "next/navigation";
-import { auth } from "@clerk/nextjs/server";
+import { requireSession } from "@/lib/server/session";
 import { store } from "@/lib/server/store";
 import { keepQuery, replicaPath } from "@/lib/workspace-paths";
 
@@ -14,7 +14,7 @@ export default async function LegacyRepoPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const [{ owner, repo }, sp] = await Promise.all([params, searchParams]);
-  const { orgId } = await auth.protect();
+  const { orgId } = await requireSession();
   const ws = orgId ? await store.getWorkspaceByOrg(orgId) : null;
   if (!ws) notFound();
   redirect(`${replicaPath(ws.slug, `${owner}/${repo}`.toLowerCase())}${keepQuery(sp, ["path", "as"])}`);

@@ -1,6 +1,6 @@
 // DELETE /api/org/invitations/[id] — admin: revokes a pending invitation of the active organization.
 import { revokeInvitation } from "@/lib/team";
-import { currentSession, teamClient } from "@/lib/server/clerk";
+import { currentSession, teamClient } from "@/lib/server/session";
 import { jsonNoStore } from "@/lib/server/http";
 
 export const dynamic = "force-dynamic";

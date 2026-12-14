@@ -10,33 +10,27 @@ resource "railway_project" "saas" {
   }
 }
 
-module "clerk" {
-  source                   = "../../modules/clerk"
-  env_name                 = "staging"
-  gateway_public_url       = "https://${var.gateway_domain}"
-  manage_instance_settings = true
-  jwt_template_name        = "git-acl-staging"
-  # Test tenants (organizations and passwordless users) only when the two-tenant E2E needs them:
-  # cd-saas.yml and infra-ci.yml set e2e_tenants_enabled from the repository variables
-  # STAGING_E2E_ENABLED or STAGING_E2E_TENANTS_ENABLED. Off by default, so the first apply on the
-  # Clerk production instance creates no test account.
-  e2e_tenants = { for k, t in var.e2e_tenants : k => t if var.e2e_tenants_enabled }
+# Sign-in runs in the web app (Better Auth, web/lib/server/auth.ts), which is also the OIDC
+# issuer the gateway trusts. gfct is a public client seeded by web/db/migrations/0005_better_auth.sql.
+locals {
+  oidc_issuer    = "https://${var.web_domain}/api/auth"
+  gfct_client_id = "gfct"
 }
 
-# Clerk DNS records, in their own module instance: they depend on nothing from Railway, so
-# cd-saas.yml creates them first (tofu apply -target=module.dns_clerk), waits until the issuer
-# answers, and only then deploys the gateway, whose /ready health check needs the issuer.
-module "dns_clerk" {
-  source  = "../../modules/dns"
-  zone_id = var.cloudflare_zone_id
-  zone    = var.zone
-  records = var.clerk_dns_records
+# Clerk is gone: forget its objects without deleting them at Clerk (nothing is
+# called). Delete the Clerk application by hand once production runs on Better Auth.
+removed {
+  from = module.clerk
+  lifecycle {
+    destroy = false
+  }
 }
+
+# The Clerk CNAMEs are destroyed: nothing points at the old Clerk domain anymore.
 
 module "railway" {
   source                         = "../../modules/railway"
   providers                      = { railway = railway, railwayc = railwayc }
-  depends_on                     = [module.dns_clerk]
   environment_id                 = railway_project.saas.default_environment_id
   gateway_image                  = var.gateway_image
   web_image                      = var.web_image
@@ -56,21 +50,25 @@ module "railway" {
   josh_cache_volume_name = "josh-cache-staging"
   gateway_variables = {
     IDENTITY_PROVIDER  = "oidc"
-    OIDC_ISSUER        = var.oidc_issuer
-    OIDC_CLI_CLIENT_ID = module.clerk.gfct_client_id
-    OIDC_AUDIENCES     = "https://${var.gateway_domain}"
-    PUBLIC_URL         = "https://${var.gateway_domain}"
+    OIDC_ISSUER        = local.oidc_issuer
+    OIDC_CLI_CLIENT_ID = local.gfct_client_id
+    # ID tokens are issued to gfct (aud = gfct); machine tokens are matched by sub, not aud.
+    OIDC_AUDIENCES = local.gfct_client_id
+    PUBLIC_URL     = "https://${var.gateway_domain}"
+    # Where gfct exchanges a service account's client ID and secret, advertised by discovery.
+    GITFACET_TOKEN_ENDPOINT = "https://${var.web_domain}/api/oauth/token"
   }
   web_variables = {
-    NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY = var.clerk_publishable_key
-    NEXT_PUBLIC_CLERK_SIGN_IN_URL     = "/sign-in"
-    NEXT_PUBLIC_CLERK_SIGN_UP_URL     = "/sign-up"
-    GITACL_PUBLIC_URL                 = "https://${var.gateway_domain}"
-    APP_URL                           = "https://${var.web_domain}"
-    GITHUB_APP_SLUG                   = var.github_app.slug
+    GITACL_PUBLIC_URL = "https://${var.gateway_domain}"
+    APP_URL           = "https://${var.web_domain}"
+    BETTER_AUTH_URL   = "https://${var.web_domain}"
+    GITHUB_APP_SLUG   = var.github_app.slug
+    GOOGLE_CLIENT_ID  = var.google_client_id
   }
   web_secret_variables = {
-    CLERK_SECRET_KEY         = var.clerk_secret_key
+    BETTER_AUTH_SECRET       = var.better_auth_secret
+    BETTER_AUTH_API_KEY      = var.better_auth_api_key
+    GOOGLE_CLIENT_SECRET     = var.google_client_secret
     GITHUB_APP_ID            = var.github_app.id
     GITHUB_APP_PRIVATE_KEY   = var.github_app.private_key
     GITHUB_WEBHOOK_SECRET    = var.github_app.webhook_secret
@@ -105,15 +103,15 @@ module "github" {
   environment_variables = {
     WEB_URL        = "https://${var.web_domain}"
     GATEWAY_URL    = "https://${var.gateway_domain}"
-    OIDC_ISSUER    = var.oidc_issuer
-    GFCT_CLIENT_ID = module.clerk.gfct_client_id
+    OIDC_ISSUER    = local.oidc_issuer
+    GFCT_CLIENT_ID = local.gfct_client_id
   }
 }
 
 # Unprotected environment read by the staging plan on pull requests (infra-ci.yml): holds only the
-# staging Clerk keys, OIDC_ISSUER and CLERK_DNS_RECORDS (infra/bootstrap/clerk-instance.sh apply).
+# staging Better Auth secrets and Google client (see infra/README.md).
 # Today neither this resource nor module.github is applied: INFRA_GITHUB_TOKEN is empty, so
-# tofu-env.sh sets manage_github=false. "staging-plan" was created by clerk-instance.sh apply, and
+# tofu-env.sh sets manage_github=false. "staging-plan" was created by hand, and
 # the "staging" environment has no branch rule yet. module.github would limit "staging" to the main
 # branch once INFRA_GITHUB_TOKEN holds a token allowed to administer the repository.
 resource "github_repository_environment" "plan" {

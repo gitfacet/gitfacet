@@ -1,7 +1,7 @@
 import "server-only";
 import type { ClaimDeps } from "@/lib/github-install";
 import { checkStateSecret } from "@/lib/github-state";
-import { getOrg, isOrgAdmin } from "./clerk";
+import { getOrg, isOrgAdmin } from "./session";
 import { githubWebUrl, requireEnv } from "./env";
 import { githubClient, syncInstallation, tokens } from "./github-token";
 import { store } from "./store";
@@ -11,8 +11,8 @@ export function installDeps(): ClaimDeps {
   return {
     store,
     github: githubClient(),
-    isClerkOrgAdmin: isOrgAdmin,
-    getClerkOrg: getOrg,
+    isOrgAdmin: isOrgAdmin,
+    getOrg: getOrg,
     syncInstallation,
     stateSecret,
     appSlug: requireEnv("GITHUB_APP_SLUG"),

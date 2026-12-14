@@ -14,7 +14,7 @@ import { readerPath, replicaName, workspacePath } from "@/lib/workspace-paths";
 import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import Explorer from "@/app/explorer";
 import { directoryName } from "@/lib/acl";
-import { currentIdentity } from "@/lib/server/clerk";
+import { currentIdentity } from "@/lib/server/session";
 
 export const dynamic = "force-dynamic";
 
@@ -31,7 +31,7 @@ export default async function ReplicaPage({
   if (!isValidRepo(fullName)) notFound();
   const access = await workspaceAccess(slug);
   if (access.kind === "none") notFound();
-  if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.clerkOrgId} name={access.workspace.name} />;
+  if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.orgId} name={access.workspace.name} />;
   const { workspace, orgId } = access;
 
   const record = await findOrgRepo(orgId, fullName);

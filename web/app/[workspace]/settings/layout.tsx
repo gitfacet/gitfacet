@@ -12,7 +12,7 @@ export default async function SettingsLayout({ params, children }: { params: Pro
   const { workspace: slug } = (await params) as { workspace: string };
   const access = await workspaceAccess(slug);
   if (access.kind === "none") notFound();
-  if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.clerkOrgId} name={access.workspace.name} />;
+  if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.orgId} name={access.workspace.name} />;
   const { workspace } = access;
 
   return (
