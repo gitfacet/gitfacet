@@ -95,7 +95,7 @@ pub struct AuthenticatedIdentity {
     pub issuer: Option<String>,
     /// Verified email, lowercased, if present.
     pub email: Option<String>,
-    /// Machine identity (Clerk M2M token): only a service account of the directory matches it.
+    /// Machine identity (machine token, `sub` = `mch_…`): only a service account of the directory matches it.
     pub machine: bool,
 }
 
@@ -198,6 +198,8 @@ pub struct ProtectedResourceMetadata {
     pub authorization_servers: Vec<String>,
     pub gitfacet_cli_client_id: Option<String>,
     pub gitfacet_cli_client_secret: Option<String>,
+    /// Client credentials token endpoint for service accounts (`GITFACET_TOKEN_ENDPOINT`).
+    pub gitfacet_token_endpoint: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

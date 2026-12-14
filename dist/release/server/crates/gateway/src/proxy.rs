@@ -1014,6 +1014,9 @@ where
         if let Some(secret) = &doc.gitfacet_cli_client_secret {
             body["gitfacet_cli_client_secret"] = secret.clone().into();
         }
+        if let Some(endpoint) = &doc.gitfacet_token_endpoint {
+            body["gitfacet_token_endpoint"] = endpoint.clone().into();
+        }
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -2809,9 +2812,10 @@ MemAvailable:    1048576 kB\n";
     async fn protected_resource_announces_identity_metadata_at_public_url_only() {
         let meta = ProtectedResourceMetadata {
             resource: String::new(),
-            authorization_servers: vec!["https://clerk.acme.test".into()],
+            authorization_servers: vec!["https://auth.acme.test".into()],
             gitfacet_cli_client_id: Some("gfct-cli".into()),
             gitfacet_cli_client_secret: None,
+            gitfacet_token_endpoint: Some("https://app.acme.test/api/oauth/token".into()),
         };
         // Without PUBLIC_URL: never derive an address from the Host header (SEC-13).
         let who = Who {
@@ -2838,9 +2842,13 @@ MemAvailable:    1048576 kB\n";
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(doc["resource"], "https://git.acme.test");
         assert!(doc.get("bearer_methods_supported").is_none());
-        assert_eq!(doc["authorization_servers"][0], "https://clerk.acme.test");
+        assert_eq!(doc["authorization_servers"][0], "https://auth.acme.test");
         assert_eq!(doc["gitfacet_cli_client_id"], "gfct-cli");
         assert!(doc.get("gitfacet_cli_client_secret").is_none());
+        assert_eq!(
+            doc["gitfacet_token_endpoint"],
+            "https://app.acme.test/api/oauth/token"
+        );
     }
 
     #[tokio::test]
