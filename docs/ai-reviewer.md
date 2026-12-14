@@ -247,7 +247,7 @@ differences:
 - Incremental commit-diff review resumes context from the previous completed head, while no
   Actions-cache session is persisted between pushes; earlier findings are still matched by path and title.
 - Time limit of 10 minutes instead of 45 (investigation) and 55 (publication).
-- No `/deepreview` comment command: re-run the `ci` job instead.
+- No `/deepreview` comment command: re-run the `ai-review` job instead.
 - Concurrency follows `ci.yml` (a newer push cancels the run); Themis queues runs per pull request
   without cancelling.
 - A bot pull request without secrets is skipped green with a warning; Themis turns it red.

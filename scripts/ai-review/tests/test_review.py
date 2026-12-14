@@ -1357,6 +1357,29 @@ class CommandTests(unittest.TestCase):
         self.assertIn("pkg-only = '1.0.0'", lock_user)
         self.assertEqual(model.requests[-1]["body"]["provider"]["quantizations"], ["fp8", "bf16"])
 
+    def test_incremental_pathspecs_treat_magic_and_wildcards_literally(self):
+        prev_head = self.head
+        (self.repo / "web" / "app" / "[id]").mkdir(parents=True)
+        (self.repo / "web" / "app" / "[id]" / "page.tsx").write_text("export default function Page() { return null; }\n")
+        (self.repo / ":(exclude)server").write_text("literal magic filename\n")
+        (self.repo / "server" / "new.rs").write_text("pub fn keep_me() {}\n")
+        git(self.repo, "--literal-pathspecs", "add", "web/app/[id]/page.tsx", ":(exclude)server", "server/new.rs")
+        git(self.repo, "commit", "-q", "-m", "literal pathspecs test")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh = FakeGitHub(self.head, reviews=[prev_head])
+        self.addCleanup(gh.server.close)
+        rc, _ = self.run_main(["prepare", *self.args()], {
+            **self.env(OPENROUTER_API_KEY="k", GH_TOKEN="t", GITHUB_API_URL=gh.server.url, GITHUB_GRAPHQL_URL=gh.server.url + "/graphql")
+        })
+        self.assertEqual(rc, 0)
+        state = json.loads((self.work / "state.json").read_text())
+        self.assertEqual(state["reviewMode"], "incremental")
+        delta = (self.work / "delta.diff").read_text()
+        self.assertIn("web/app/[id]/page.tsx", delta)
+        self.assertIn("server/new.rs", delta)
+        self.assertIn(":(exclude)server", delta)
+
 
 if __name__ == "__main__":
     unittest.main()

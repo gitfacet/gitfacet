@@ -1475,7 +1475,7 @@ def build_publication(
         cause = str(result.get("cause") or "unknown cause").rstrip(".")
         text += [
             f"- No complete review was produced: {cause}.",
-            "- No finding from this run was verified: a human review is required. Re-run the `ci` job to try again.",
+            "- No finding from this run was verified: a human review is required. Re-run the `ai-review` job to try again.",
         ]
         draft = result.get("draft") or {}
         if draft.get("summary") or draft.get("findings"):
@@ -2027,7 +2027,7 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
                                 delta_parts: list[str] = []
                                 if delta_only_paths:
                                     delta_parts.append(_git(
-                                        repo_dir, "--attr-source", merge_base, "-c", "core.quotePath=false", "diff", "--no-ext-diff",
+                                        repo_dir, "--literal-pathspecs", "--attr-source", merge_base, "-c", "core.quotePath=false", "diff", "--no-ext-diff",
                                         "--no-textconv", "--no-color", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/",
                                         prev_head, head, "--", *delta_only_paths,
                                     ).decode("utf-8", errors="replace"))
