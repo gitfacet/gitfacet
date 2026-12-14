@@ -139,12 +139,13 @@ async fn main() -> Result<()> {
     let maintenance = PackMaintenance::new(MaintenanceConfig::from_env()?);
     let josh = JoshPool::from_env(maintenance)?;
     let reference = reference_root(var, &cfg.state_dir);
-    let policy = AclStore::with_source(JoshPolicy::with_reference_root(
+    let mut policy = AclStore::with_source(JoshPolicy::with_reference_root(
         cfg.state_dir.clone(),
         http.clone(),
         reference,
         cfg.reference,
     ));
+    policy.limits.loading_wait = cfg.reference.rules_fail;
     tracing::info!(
         control = %tenants.config().control_url,
         identity = identity.name(),

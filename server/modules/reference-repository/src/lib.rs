@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use gitacl_core::{gitcmd, private_dir, Secret, TenantContext};
+use gitacl_core::{gitcmd, private_dir, Secret, TenantContext, UpstreamDenied};
+use reqwest::{Client, StatusCode};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Notify};
 
@@ -23,6 +24,33 @@ pub fn reference_root(get: impl Fn(&str) -> Option<String>, state_dir: &Path) ->
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| state_dir.join("reference"))
+}
+
+/// Resolve and validate the upstream base URL. The repository path is appended by the caller.
+pub fn upstream_base(get: impl Fn(&str) -> Option<String>) -> Result<String> {
+    let base = get("GITACL_UPSTREAM_URL")
+        .or_else(|| get("JOSH_REMOTE"))
+        .unwrap_or_else(|| "https://github.com".to_string());
+    let base = base.trim().trim_end_matches('/').to_string();
+    if !(base.starts_with("http://") || base.starts_with("https://"))
+        || base.contains('\n')
+        || base.contains('\r')
+        || base.contains('\0')
+    {
+        bail!("invalid upstream URL")
+    }
+    Ok(base)
+}
+
+pub fn upstream_repo_url(
+    get: impl Fn(&str) -> Option<String>,
+    tenant: &TenantContext,
+) -> Result<String> {
+    let base = upstream_base(get)?;
+    if tenant.repo.is_empty() || tenant.repo.split('/').any(|p| !valid_repo_segment(p)) {
+        bail!("invalid repository identifier")
+    }
+    Ok(format!("{base}/{}.git", tenant.repo))
 }
 
 /// Validated timeouts for the reference repository subsystem.
@@ -103,6 +131,7 @@ pub struct ReferenceRepository {
     config: ReferenceConfig,
     write_lock: Arc<Mutex<()>>,
     head: Mutex<Option<String>>,
+    http: Client,
 }
 
 impl std::fmt::Debug for ReferenceRepository {
@@ -123,6 +152,19 @@ impl ReferenceRepository {
         tenant: TenantContext,
         config: ReferenceConfig,
     ) -> Result<Self> {
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building upstream HTTP client")?;
+        Self::with_http(root, tenant, config, http)
+    }
+
+    pub fn with_http(
+        root: PathBuf,
+        tenant: TenantContext,
+        config: ReferenceConfig,
+        http: Client,
+    ) -> Result<Self> {
         if !gitacl_core::valid_tenant_id(&tenant.id) {
             bail!("invalid tenant identifier")
         }
@@ -134,9 +176,25 @@ impl ReferenceRepository {
         {
             bail!("invalid repository identifier")
         }
-        // The tenant ID is the only directory component. Repository names are retained in the
-        // tenant's own namespace, preventing alternates or cross-tenant path traversal.
-        let path = root.join(format!("{}.git", tenant.id));
+        // Every tenant owns a private namespace and every repository segment is validated before
+        // it becomes a path component. This prevents collisions between repositories in one
+        // workspace and prevents alternates from crossing tenant boundaries.
+        let mut path = root.join(&tenant.id);
+        for segment in tenant
+            .repo
+            .split('/')
+            .take(tenant.repo.split('/').count().saturating_sub(1))
+        {
+            if !valid_repo_segment(segment) {
+                bail!("invalid repository identifier")
+            }
+            path.push(segment);
+        }
+        let last = tenant.repo.rsplit('/').next().unwrap();
+        if !valid_repo_segment(last) {
+            bail!("invalid repository identifier")
+        }
+        path.push(format!("{last}.git"));
         Ok(Self {
             root,
             tenant,
@@ -144,6 +202,7 @@ impl ReferenceRepository {
             config,
             write_lock: Arc::new(Mutex::new(())),
             head: Mutex::new(None),
+            http,
         })
     }
 
@@ -170,6 +229,15 @@ impl ReferenceRepository {
     ) -> Result<SyncReport> {
         let _guard = self.write_lock.lock().await;
         private_dir(&self.root)?;
+        let mut parent = self.path.parent().context("reference path has no parent")?;
+        let mut ancestors = Vec::new();
+        while parent != self.root.as_path() {
+            ancestors.push(parent);
+            parent = parent.parent().context("reference path escaped root")?;
+        }
+        for directory in ancestors.into_iter().rev() {
+            private_dir(directory)?;
+        }
         let start = Instant::now();
         let before = self.read_head().await.ok().and_then(|s| parse_oid(&s));
         if !self.path.join("HEAD").exists() {
@@ -186,6 +254,23 @@ impl ReferenceRepository {
         }
         let auth = authorization.map(Secret::new);
         let remote_head = self.remote_head(remote_url, auth.as_ref()).await?;
+        if let Some(before_oid) = before {
+            if let Some(after_oid) = parse_oid(&remote_head) {
+                let before_text = hex_oid(before_oid);
+                let after_text = hex_oid(after_oid);
+                let ancestor = run(self.git(None).args([
+                    "merge-base",
+                    "--is-ancestor",
+                    &before_text,
+                    &after_text,
+                ]))
+                .await
+                .is_ok();
+                if !ancestor && before_oid != after_oid {
+                    tracing::warn!("ALERT upstream rewind detected for reference repository");
+                }
+            }
+        }
         if before == parse_oid(&remote_head) {
             let after = parse_oid(&remote_head).context("invalid upstream head")?;
             let report = SyncReport {
@@ -242,6 +327,27 @@ impl ReferenceRepository {
     }
 
     async fn remote_head(&self, remote_url: &str, auth: Option<&Secret>) -> Result<String> {
+        if remote_url.starts_with("http://") || remote_url.starts_with("https://") {
+            match self.http_ls_refs(remote_url, auth).await {
+                Ok(head) => return Ok(head),
+                Err(error) if error.downcast_ref::<UpstreamDenied>().is_some() => {
+                    return Err(error)
+                }
+                Err(error) if error.to_string().contains("timed out") => return Err(error),
+                Err(_) => {
+                    // GitHub and older Git servers may reject a v2 POST. Retry the standard
+                    // upload-pack advertisement over GET before falling back to Git's transport.
+                    match self.http_info_refs(remote_url, auth).await {
+                        Ok(head) => return Ok(head),
+                        Err(error) if error.downcast_ref::<UpstreamDenied>().is_some() => {
+                            return Err(error)
+                        }
+                        Err(error) if error.to_string().contains("timed out") => return Err(error),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
         let mut cmd = self.git(auth);
         cmd.env("GIT_PROTOCOL", "version=2");
         let out = run(cmd.args([
@@ -267,6 +373,81 @@ impl ReferenceRepository {
         Ok(oid.to_string())
     }
 
+    async fn http_ls_refs(&self, remote_url: &str, auth: Option<&Secret>) -> Result<String> {
+        let mut body = Vec::new();
+        body.extend(pkt_line(b"version=2\n"));
+        body.extend(pkt_line(b"command=ls-refs\n"));
+        body.extend(pkt_line(b"peel\n"));
+        body.extend(pkt_line(b"symrefs\n"));
+        body.extend(pkt_line(
+            format!("ref-prefix refs/heads/{}\n", self.tenant.branch).as_bytes(),
+        ));
+        body.extend_from_slice(b"0000");
+        let endpoint = format!("{}/git-upload-pack", remote_url.trim_end_matches('/'));
+        let mut request = self
+            .http
+            .post(endpoint)
+            .header("Git-Protocol", "version=2")
+            .header("Content-Type", "application/x-git-upload-pack-request")
+            .header("Accept", "application/x-git-upload-pack-result")
+            .body(body);
+        if let Some(auth) = auth {
+            request = request.header("Authorization", auth.expose().to_string());
+        }
+        let (status, body) = tokio::time::timeout(self.config.head_check, async {
+            let response = request
+                .send()
+                .await
+                .context("upstream ls-refs unavailable")?;
+            let status = response.status();
+            let body = response
+                .bytes()
+                .await
+                .context("upstream ls-refs response unavailable")?;
+            Ok::<_, anyhow::Error>((status, body))
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("upstream ls-refs timed out"))??;
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(anyhow::Error::new(UpstreamDenied(status.as_u16())));
+        }
+        if !status.is_success() {
+            bail!("upstream ls-refs returned an unsuccessful status")
+        }
+        parse_advertised_head(&body, &self.tenant.branch)
+    }
+
+    async fn http_info_refs(&self, remote_url: &str, auth: Option<&Secret>) -> Result<String> {
+        let mut request = self
+            .http
+            .get(format!("{remote_url}/info/refs?service=git-upload-pack"))
+            .header("Accept", "application/x-git-upload-pack-advertisement");
+        if let Some(auth) = auth {
+            request = request.header("Authorization", auth.expose().to_string());
+        }
+        let (status, body) = tokio::time::timeout(self.config.head_check, async {
+            let response = request
+                .send()
+                .await
+                .context("upstream advertisement unavailable")?;
+            let status = response.status();
+            let body = response
+                .bytes()
+                .await
+                .context("upstream advertisement response unavailable")?;
+            Ok::<_, anyhow::Error>((status, body))
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("upstream advertisement timed out"))??;
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(anyhow::Error::new(UpstreamDenied(status.as_u16())));
+        }
+        if !status.is_success() {
+            bail!("upstream advertisement returned an unsuccessful status")
+        }
+        parse_advertised_head(&body, &self.tenant.branch)
+    }
+
     pub async fn read_head(&self) -> Result<String> {
         let out = run(self
             .git(None)
@@ -283,6 +464,23 @@ impl ReferenceRepository {
         self.head.lock().await.clone()
     }
 
+    /// Compact the private object database and discard unreachable objects older than one hour.
+    /// Callers schedule this operation out of band. It takes the same write lock as a sync so a
+    /// maintenance run can never observe or publish a partially updated branch.
+    pub async fn maintain(&self) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
+        if !self.path.join("HEAD").exists() {
+            return Ok(());
+        }
+        run(self
+            .git(None)
+            .args(["reflog", "expire", "--expire=1.hour.ago", "--all"]))
+        .await?;
+        run(self.git(None).args(["repack", "-Ad"])).await?;
+        run(self.git(None).args(["prune", "--expire=1.hour.ago"])).await?;
+        Ok(())
+    }
+
     pub async fn all_paths_at(&self, head: &str) -> Result<Vec<String>> {
         validate_oid(head)?;
         let out = run(self.git(None).args(["ls-tree", "-r", "--name-only", head])).await?;
@@ -297,7 +495,7 @@ impl ReferenceRepository {
         validate_oid(head)?;
         let out = run(self
             .git(None)
-            .args(["ls-tree", "-r", "-z", "--full-tree", head]))
+            .args(["ls-tree", "-r", "-z", "-l", "--full-tree", head]))
         .await?;
         let mut files = Vec::new();
         for entry in String::from_utf8(out)?
@@ -309,10 +507,17 @@ impl ReferenceRepository {
             let _mode = fields.next();
             let kind = fields.next();
             let oid = fields.next().context("missing object id")?;
+            let size = fields
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
             if kind != Some("blob")
                 || !(path.ends_with(".permissions") || path == ".org" || path.starts_with(".org/"))
             {
                 continue;
+            }
+            if size > acl::push_policy::MAX_RIGHTS_FILE_BYTES {
+                bail!("permission file exceeds the configured size limit")
             }
             let body = run(self.git(None).args(["cat-file", "blob", oid])).await?;
             files.push((path.to_string(), String::from_utf8(body)?));
@@ -353,11 +558,45 @@ impl ReferenceRepository {
     }
 }
 
+fn pkt_line(value: &[u8]) -> Vec<u8> {
+    let length = value.len() + 4;
+    let mut line = format!("{length:04x}").into_bytes();
+    line.extend_from_slice(value);
+    line
+}
+
+fn parse_advertised_head(body: &[u8], branch: &str) -> Result<String> {
+    let wanted = format!("refs/heads/{branch}");
+    let text = String::from_utf8_lossy(body);
+    for line in text.split('\n') {
+        let line = line.trim_matches('\0').trim();
+        let line = line.get(4..).unwrap_or(line);
+        let mut fields = line.split_whitespace();
+        let Some(oid) = fields.next() else { continue };
+        let Some(reference) = fields.next() else {
+            continue;
+        };
+        if reference == wanted && parse_oid(oid).is_some() {
+            return Ok(oid.to_string());
+        }
+    }
+    bail!("upstream branch is missing")
+}
+
 fn validate_oid(value: &str) -> Result<()> {
     if parse_oid(value).is_none() {
         bail!("invalid commit id")
     }
     Ok(())
+}
+fn valid_repo_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 fn hex_oid(value: [u8; 20]) -> String {
     value.iter().map(|b| format!("{b:02x}")).collect()
@@ -385,9 +624,9 @@ struct CheckState {
     last: Option<(u64, Result<String, String>)>,
 }
 
-/// Shared one-flight head checks. A caller arriving while a check runs waits for that check. A
-/// caller arriving after it completed starts the next check, so no request uses a check that
-/// started before its arrival.
+/// Shared head checks. Calls arriving during generation `g` wait for `g`, then share exactly one
+/// successor check when `g` succeeds. A failed generation is propagated to every waiter without a
+/// retry stampede.
 pub struct SharedHeadChecker {
     state: Mutex<CheckState>,
     done: Notify,
@@ -403,45 +642,68 @@ impl Default for SharedHeadChecker {
 impl SharedHeadChecker {
     pub async fn check<F, Fut>(&self, timeout: Duration, operation: F) -> Result<String>
     where
-        F: FnOnce() -> Fut,
+        F: Fn() -> Fut + Clone,
         Fut: std::future::Future<Output = Result<String>>,
     {
-        let (generation, waiter) = {
+        let (arrival_generation, run_now) = {
             let mut state = self.state.lock().await;
             if state.running {
-                (state.generation, true)
+                (state.generation, false)
             } else {
                 state.running = true;
                 state.generation += 1;
-                (state.generation, false)
+                (state.generation, true)
             }
         };
-        if waiter {
-            loop {
-                let notified = self.done.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let state = self.state.lock().await;
-                if !state.running && state.last.as_ref().is_some_and(|(g, _)| *g == generation) {
-                    return state
-                        .last
-                        .as_ref()
-                        .unwrap()
-                        .1
-                        .clone()
-                        .map_err(anyhow::Error::msg);
-                }
+        if run_now {
+            return self.run_generation(timeout, operation).await;
+        }
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let mut state = self.state.lock().await;
+            if state.running {
                 drop(state);
                 notified.await;
+                continue;
             }
+            if let Some((generation, result)) = &state.last {
+                if *generation > arrival_generation {
+                    return result.clone().map_err(anyhow::Error::msg);
+                }
+                if *generation == arrival_generation {
+                    if let Err(error) = result {
+                        return Err(anyhow::anyhow!(error.clone()));
+                    }
+                    // This waiter is the sole caller that starts the successor. Other waiters
+                    // observe `running=true` and join this generation.
+                    state.running = true;
+                    state.generation += 1;
+                    drop(state);
+                    return self.run_generation(timeout, operation).await;
+                }
+            }
+            drop(state);
+            notified.await;
         }
+    }
+
+    async fn run_generation<F, Fut>(&self, timeout: Duration, operation: F) -> Result<String>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
         let result = tokio::time::timeout(timeout, operation())
             .await
             .map_err(|_| anyhow::anyhow!("upstream head check timed out"))
-            .and_then(|r| r);
-        let public = result.as_ref().map(Clone::clone).map_err(|e| e.to_string());
+            .and_then(|result| result);
+        let public = result
+            .as_ref()
+            .map(Clone::clone)
+            .map_err(|error| error.to_string());
         let mut state = self.state.lock().await;
-        state.last = Some((generation, public));
+        state.last = Some((state.generation, public));
         state.running = false;
         drop(state);
         self.done.notify_waiters();
@@ -468,8 +730,55 @@ mod tests {
             Duration::from_secs(3)
         );
     }
+
+    #[test]
+    fn upstream_url_resolution_rejects_non_http_and_trims() {
+        let tenant = TenantContext {
+            id: "tenant".into(),
+            repo: "org/repo".into(),
+            branch: "main".into(),
+        };
+        assert_eq!(
+            upstream_repo_url(
+                |name| (name == "GITACL_UPSTREAM_URL").then(|| " https://git.example/ ".into()),
+                &tenant
+            )
+            .unwrap(),
+            "https://git.example/org/repo.git"
+        );
+        assert!(upstream_base(|_| Some("file:///tmp/repo".into())).is_err());
+        assert!(upstream_base(|_| Some("ext::ssh host/repo".into())).is_err());
+    }
+
+    #[test]
+    fn repository_path_isolated_by_tenant_and_repository() {
+        let root = PathBuf::from("/cache/reference");
+        let a = ReferenceRepository::new(
+            root.clone(),
+            TenantContext {
+                id: "tenant-a".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+        let b = ReferenceRepository::new(
+            root,
+            TenantContext {
+                id: "tenant-b".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            a.path(),
+            Path::new("/cache/reference/tenant-a/org/repo.git")
+        );
+        assert_ne!(a.path(), b.path());
+    }
     #[tokio::test]
-    async fn shared_check_has_one_operation() {
+    async fn shared_check_starts_one_successor_for_waiters() {
         let checker = Arc::new(SharedHeadChecker::default());
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut tasks = Vec::new();
@@ -477,17 +786,62 @@ mod tests {
             let c = checker.clone();
             let n = calls.clone();
             tasks.push(tokio::spawn(async move {
-                c.check(Duration::from_secs(1), || async move {
-                    n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    Ok("a".into())
+                c.check(Duration::from_secs(1), || {
+                    let n = n.clone();
+                    async move {
+                        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Ok(format!("g{}", n.load(std::sync::atomic::Ordering::SeqCst)))
+                    }
                 })
                 .await
                 .unwrap()
             }));
         }
-        for t in tasks {
-            assert_eq!(t.await.unwrap(), "a");
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(results.len(), 8);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| r.as_ref().unwrap() == "g1")
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| r.as_ref().unwrap() == "g2")
+                .count(),
+            7
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_generation_is_shared_without_retry_stampede() {
+        let checker = Arc::new(SharedHeadChecker::default());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = checker.clone();
+            let n = calls.clone();
+            tasks.push(tokio::spawn(async move {
+                c.check(Duration::from_secs(1), || {
+                    let n = n.clone();
+                    async move {
+                        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Err(anyhow::anyhow!("upstream unavailable"))
+                    }
+                })
+                .await
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.unwrap().is_err());
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }

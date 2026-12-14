@@ -17,7 +17,7 @@ use gitacl_core::{
 };
 use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh, Telemetry};
 use gitacl_policy_josh::JoshPolicy;
-use gitacl_reference_repository::{reference_root, ReferenceRepository};
+use gitacl_reference_repository::{reference_root, upstream_repo_url, ReferenceRepository};
 use gitacl_tenant_single::SingleTenantResolver;
 use std::sync::Arc;
 
@@ -275,35 +275,33 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("upstream access unavailable: {e:?}"))?
         .context("single-tenant probe returned no repository")?;
-    let remote = var("GITACL_UPSTREAM_URL")
-        .unwrap_or_else(|| format!("https://github.com/{}.git", tenants.tenant().repo));
+    let remote = upstream_repo_url(var, tenants.tenant())?;
     let root = reference_root(var, &cfg.state_dir);
     let reference = Arc::new(ReferenceRepository::with_config(
         root,
         tenants.tenant().clone(),
         cfg.reference,
     )?);
-    match tokio::time::timeout(
-        cfg.reference.head_check,
-        reference.synchronize(
+    if reference
+        .synchronize(
             &remote,
             resolution.upstream.authorization.as_deref(),
             "start",
-        ),
-    )
-    .await
+        )
+        .await
+        .is_err()
     {
-        Ok(Ok(_)) => {}
-        Ok(Err(_error)) => tracing::warn!("initial reference synchronization unavailable"),
-        Err(_) => tracing::warn!("initial reference synchronization timed out"),
+        tracing::warn!("initial reference synchronization unavailable");
     }
-    let policy = AclStore::with_source(JoshPolicy::with_reference(
+    let mut policy = AclStore::with_source(JoshPolicy::with_reference(
         cfg.state_dir.clone(),
         http.clone(),
         reference,
         remote,
         resolution.upstream.authorization,
     ));
+    // R1 bounds a concurrent permission load independently from the upstream head check.
+    policy.limits.loading_wait = cfg.reference.rules_fail;
     tracing::info!(
         repo = %tenants.tenant().repo,
         branch = %tenants.tenant().branch,

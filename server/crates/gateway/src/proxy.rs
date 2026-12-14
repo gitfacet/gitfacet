@@ -30,6 +30,9 @@ use crate::Gateway;
 /// commit's rules.
 pub const ANNOUNCE_RETENTION: Duration = Duration::from_secs(300);
 const ANNOUNCES_KEPT: usize = 4096;
+/// Rewritten advertisements are immutable for a `(repository, head, filter)` tuple and can be
+/// reused by no-op `ls-remote` and fetch requests without another josh call.
+const ADVERTISEMENTS_KEPT: usize = 4096;
 /// Repositories whose last seen tip is remembered (`/ready`).
 const HEADS_KEPT: usize = 1024;
 /// Maximum uncompressed size of an upload-pack request (`want` and `have` list).
@@ -66,6 +69,7 @@ pub struct App<T, I, P, J> {
     pub gw: Gateway<T, I, P, J>,
     /// `(repo, identity, advertised SHA under refs/heads/<branch>)` → `(commit H, timestamp)`.
     announced: Mutex<Bounded<AnnounceKey, (String, Instant)>>,
+    advertisements: Mutex<Bounded<(RepoKey, String, String), pktline::Advertisement>>,
     /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
@@ -164,6 +168,26 @@ pub(crate) fn unavailable() -> Response<Body> {
     )
 }
 
+pub(crate) fn upstream_unavailable() -> Response<Body> {
+    let mut r = text(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "git-acl: upstream unavailable, retry in 30 s",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, "30".parse().unwrap());
+    r
+}
+
+fn view_changed() -> Response<Body> {
+    let mut r = text(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "git-acl: view changed, retry the command",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, "1".parse().unwrap());
+    r
+}
+
 pub(crate) fn bad_gateway() -> Response<Body> {
     text(StatusCode::BAD_GATEWAY, "git-acl: Git server unavailable")
 }
@@ -215,6 +239,7 @@ where
             limits: Limits::new(gw.cfg.limits),
             gw,
             announced: Mutex::new(Bounded::new(ANNOUNCES_KEPT)),
+            advertisements: Mutex::new(Bounded::new(ADVERTISEMENTS_KEPT)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             readiness: Readiness::default(),
         }
@@ -779,6 +804,9 @@ where
                 self.upstream_read_denied(s, user, *code).await;
                 bad_gateway()
             }
+            RulesError::Unavailable(reason) if reason.contains("upstream unavailable") => {
+                upstream_unavailable()
+            }
             _ => {
                 tracing::error!(%user, tenant = %s.tenant.id, "{e}");
                 unavailable()
@@ -936,6 +964,10 @@ where
         head: &str,
         filter: &str,
     ) -> Result<pktline::Advertisement, Response<Body>> {
+        let cache_key = (s.cache_key(), head.to_string(), filter_id(filter));
+        if let Some(cached) = self.advertisements.lock().unwrap().get(&cache_key) {
+            return Ok(cached);
+        }
         let url = format!(
             "{}/info/refs?service=git-upload-pack",
             s.pinned_url(head, filter)
@@ -977,7 +1009,13 @@ where
             .and_then(|b| pktline::rewrite_advertisement(&b, head, &s.tenant.branch));
         josh_checked(s, &rewritten.as_ref().map(|_| ()).map_err(Clone::clone));
         match rewritten {
-            Ok(a) => Ok(a),
+            Ok(a) => {
+                self.advertisements
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, a.clone());
+                Ok(a)
+            }
             Err(e @ PktError::NotHardened(_)) => {
                 tracing::error!(%user, "{e}");
                 Err(unavailable())
@@ -1056,10 +1094,21 @@ where
                     .all(|w| self.announced_head(&s, user, w).as_ref() == Some(h))
             });
         let (head, pinned, filter) = match announced {
-            Some(h) => match self.filter_at(&s, user, &h).await {
-                Ok(f) => (h, "advertised", f),
-                Err(r) => return r,
-            },
+            Some(h) => {
+                // The advertisement's head is a lease. Re-check the upstream before sending
+                // objects so a permission revocation cannot race the upload-pack request.
+                let arrival = match self.current_head(&s).await {
+                    Ok(head) => head,
+                    Err(r) => return r,
+                };
+                if arrival != h {
+                    return view_changed();
+                }
+                match self.filter_at(&s, user, &h).await {
+                    Ok(f) => (h, "advertised", f),
+                    Err(r) => return r,
+                }
+            }
             None => {
                 let head = match self.current_head(&s).await {
                     Ok(h) => h,
@@ -1966,12 +2015,11 @@ mod tests {
             .iter()
             .any(|u| u.contains(&format!("depot.git@{H1}{f1}.git/info/refs"))));
 
-        // main advances (H2 closes rh/ to claire) between advertisement and upload-pack:
-        // the request for the advertised tip is served at H1, with H1's rules.
+        // main advances (H2 closes rh/ to claire) between advertisement and upload-pack. The
+        // gateway refuses the stale command before sending any pack data.
         set_head(&app, H2);
-        let (st, out) = upload_req(&app, "claire", &tip1, true).await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(out, format!("pin={H1} filter={f1} wants={tip1}"));
+        let (st, _) = upload_req(&app, "claire", &tip1, true).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 
         // A request matching no advertisement goes to current tip H2, with H2's rules:
         // never H1's filter on H2's content.
@@ -2426,8 +2474,12 @@ mod tests {
             Some(&basic("claire")),
         );
         let blocked =
-            tokio::time::timeout(Duration::from_millis(300), router.clone().oneshot(read));
-        assert!(blocked.await.is_err(), "the slot should be taken");
+            tokio::time::timeout(Duration::from_millis(300), router.clone().oneshot(read))
+                .await
+                .expect("connection ceiling must fail fast")
+                .unwrap();
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(blocked.headers()[header::RETRY_AFTER], "5");
         for path in ["/ready", "/healthz"] {
             let r = tokio::time::timeout(
                 Duration::from_secs(2),

@@ -43,6 +43,7 @@ compose() {
     -f "$E2E_DIR/compose.yaml" -f "$E2E_DIR/compose.dev.yaml" "$@"
 }
 josh_port() { compose port josh 8000 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
+upstream_port() { compose port upstream 80 | sed -nE 's/.*:([0-9]+)$/\1/p'; }
 
 # ---------------------------------------------------------------------------
 # Upstream (direct access, bypassing josh: simulates "a commit written upstream").
@@ -153,6 +154,7 @@ start_gateway() { # start_gateway <name> <josh url> [extra env vars...]
   port="$(free_port)"; state="$WORK/state-$name"
   rm -rf "$state"; mkdir -p "$state"
   env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$port" GITACL_JOSH_URL="$josh" \
+    JOSH_REMOTE="http://127.0.0.1:$(upstream_port)" \
     GITACL_REPO=private/depot GITACL_STATE_DIR="$state" \
     GITACL_UPSTREAM_USER=svc GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
     RUST_LOG="${RUST_LOG:-info}" NO_COLOR=1 "$@" \

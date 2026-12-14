@@ -16,7 +16,9 @@ use gitacl_core::{
     is_commit_id, loggable, pair_renames, private_dir, valid_branch, valid_tenant_id,
     CommitRenames, PolicyStore, RepoSession, RightsLogEntry, Secret,
 };
-use gitacl_reference_repository::{ReferenceConfig, ReferenceRepository, SharedHeadChecker};
+use gitacl_reference_repository::{
+    upstream_repo_url, ReferenceConfig, ReferenceRepository, SharedHeadChecker,
+};
 use tokio::process::Command;
 
 pub use gitacl_core::UpstreamDenied;
@@ -38,7 +40,6 @@ pub struct JoshPolicy {
     /// are read locally after its shared upstream synchronization.
     reference: Option<Arc<ReferenceRepository>>,
     reference_remote: Option<String>,
-    reference_authorization: Option<String>,
     reference_checker: Arc<SharedHeadChecker>,
     reference_root: Option<PathBuf>,
     reference_config: ReferenceConfig,
@@ -55,7 +56,6 @@ impl JoshPolicy {
             ready: Mutex::new(HashSet::new()),
             reference: None,
             reference_remote: None,
-            reference_authorization: None,
             reference_checker: Arc::new(SharedHeadChecker::default()),
             reference_root: None,
             reference_config: ReferenceConfig::default(),
@@ -74,7 +74,9 @@ impl JoshPolicy {
         let mut policy = Self::new(state_dir, http);
         policy.reference = Some(reference);
         policy.reference_remote = Some(remote);
-        policy.reference_authorization = authorization;
+        // Credentials are intentionally resolved from RepoSession on every request. The argument
+        // remains for source compatibility with callers from the initial R1 wiring.
+        let _ = authorization;
         policy.reference_checker = Arc::new(SharedHeadChecker::default());
         policy
     }
@@ -107,10 +109,10 @@ impl JoshPolicy {
                 )?)
             }
         };
-        let remote = self
-            .reference_remote
-            .clone()
-            .unwrap_or_else(|| format!("https://github.com/{}.git", s.tenant.repo));
+        let remote = match self.reference_remote.clone() {
+            Some(remote) => remote,
+            None => upstream_repo_url(|name| std::env::var(name).ok(), &s.tenant)?,
+        };
         let checker = if self.reference.is_some() {
             self.reference_checker.clone()
         } else {
@@ -121,17 +123,21 @@ impl JoshPolicy {
                 .or_insert_with(|| Arc::new(SharedHeadChecker::default()))
                 .clone()
         };
-        let authorization = self
-            .reference_authorization
-            .clone()
-            .or_else(|| s.upstream.authorization.clone());
+        // Upstream credentials are request-scoped so GitHub App token rotation is observed
+        // without restarting the gateway.
+        let authorization = s.upstream.authorization.clone();
         let timeout = reference.head_check_timeout();
         let head = checker
-            .check(timeout, move || async move {
-                reference
-                    .synchronize(&remote, authorization.as_deref(), cause)
-                    .await?;
-                reference.read_head().await
+            .check(timeout, move || {
+                let reference = reference.clone();
+                let remote = remote.clone();
+                let authorization = authorization.clone();
+                async move {
+                    reference
+                        .synchronize(&remote, authorization.as_deref(), cause)
+                        .await?;
+                    reference.read_head().await
+                }
             })
             .await
             .map_err(|_| anyhow::anyhow!("upstream unavailable"))?;

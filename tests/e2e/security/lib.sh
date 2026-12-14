@@ -171,6 +171,7 @@ sec_gateway() {
   port="$(free_port)"; state="${SEC_STATE:-$WORK/state-$name}"
   mkdir -p "$state"
   env IDENTITY_PROVIDER=dev UPSTREAM_BACKEND=local-git GITACL_LISTEN="127.0.0.1:$port" GITACL_JOSH_URL="$JOSH" \
+    JOSH_REMOTE="http://127.0.0.1:$(upstream_port)" \
     GITACL_REPO=private/depot GITACL_STATE_DIR="$state" \
     GITACL_UPSTREAM_USER=svc GITACL_UPSTREAM_TOKEN=jeton-de-service-amont \
     RUST_LOG="${RUST_LOG:-info}" NO_COLOR=1 "$@" \

@@ -695,8 +695,10 @@ dependencies = [
 name = "gitacl-reference-repository"
 version = "0.1.0"
 dependencies = [
+ "acl",
  "anyhow",
  "gitacl-core",
+ "reqwest",
  "tokio",
  "tracing",
 ]

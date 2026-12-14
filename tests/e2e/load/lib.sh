@@ -131,7 +131,7 @@ gw_start() {
     -e UPSTREAM_BACKEND=local-git -e GITACL_UPSTREAM_USER=svc -e GITACL_UPSTREAM_TOKEN=jeton-de-service-amont
     -e GITACL_PUSHES_PER_MINUTE=600)
   if [ "$mode" = composed ]; then
-    envs+=(-e GITACL_JOSH_URL=http://josh-relay:8080)
+    envs+=(-e GITACL_JOSH_URL=http://josh-relay:8080 -e JOSH_REMOTE=http://upstream-relay:8080)
   else
     envs+=(-e JOSH_REMOTE=http://upstream-relay:8080)
   fi

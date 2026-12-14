@@ -279,8 +279,7 @@ use super::*;
         let _ = std::fs::remove_dir_all(&state);
     }
 
-    /// Waiting for a slot of the concurrency limit is measured (`gateway.queue`) and is part of
-    /// the request's duration; what clients get is unchanged.
+    /// A saturated connection ceiling is measured and fails without waiting for a slot.
     #[tokio::test(flavor = "multi_thread")]
     #[cfg(feature = "telemetry")]
     async fn queue_wait_is_part_of_the_request() {
@@ -301,7 +300,8 @@ use super::*;
             .send()
             .await
             .unwrap();
-        assert_eq!(second.status(), 200);
+        assert_eq!(second.status(), 503);
+        assert_eq!(second.headers()[reqwest::header::RETRY_AFTER], "5");
         second.bytes().await.unwrap();
         let first = first.await.unwrap().unwrap();
         assert_eq!(first.status(), 200);
@@ -320,14 +320,12 @@ use super::*;
             d
         };
         let queued = took("gateway.queue");
-        assert_eq!(queued.len(), 2, "{queued:?}");
-        // The second request waited for the first one's slot (about 300 ms).
+        assert_eq!(queued.len(), 1, "{queued:?}");
         assert!(queued[0] < Duration::from_millis(100), "{queued:?}");
-        assert!(queued[1] >= Duration::from_millis(200), "{queued:?}");
-        // Both requests last at least that long: the wait is inside the request span.
+        // The rejected request never waits for the first request's slot.
         let requests = took("gateway.request");
         assert_eq!(requests.len(), 2, "{requests:?}");
-        assert!(requests[0] >= Duration::from_millis(200), "{requests:?}");
+        assert!(requests.iter().all(|duration| *duration < Duration::from_secs(1)), "{requests:?}");
         let _ = std::fs::remove_dir_all(&state);
     }
 
