@@ -1473,7 +1473,7 @@ where
         head: &str,
         filter: &str,
     ) -> Result<pktline::Advertisement, Response<Body>> {
-        let cache_key = (s.cache_key(), head.to_string(), filter_id(filter));
+        let cache_key = (s.cache_key(), head.to_string(), filter.to_string());
         if let Some(cached) = self.advertisements.lock().unwrap().get(&cache_key) {
             return Ok(cached);
         }
