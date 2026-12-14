@@ -274,7 +274,7 @@ where
             Ok(w) => w,
             Err(r) => return r,
         };
-        let work = match Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await {
+        let work = match Work::new(&app.gw.cfg.state_dir, josh_secret(app, s)).await {
             Ok(w) => w,
             Err(e) => {
                 tracing::error!(%user, "push failed: {e:#}");
@@ -702,7 +702,7 @@ where
         if !work.all_present(&replayed).await? {
             bail!("replayed object missing from push repo: nothing written");
         }
-        let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
+        let replay = Work::new(&app.gw.cfg.state_dir, josh_secret(app, s)).await?;
         replay.borrow_objects_of(&work)?;
         // Keep the first repo alive: the second borrows its objects.
         let _first = work;
@@ -716,7 +716,20 @@ where
         // plain `git push` upstream without `--force-with-lease`, leaving only the single
         // round-trip rollback window closed by direct upstream push in #90.)
         let read_upstream = git_url(&s.pinned_url(&head, UNFILTERED));
-        let write_upstream = git_url(&s.repo_url());
+        let write_upstream = if app.managed_reference() {
+            let service = app
+                .gw
+                .reference_git
+                .as_ref()
+                .context("managed reference service unavailable")?;
+            git_url(
+                &service
+                    .upstream_repo_url(&s.tenant)
+                    .context("real upstream URL unavailable")?,
+            )
+        } else {
+            git_url(&s.repo_url())
+        };
         let refspec = format!("+refs/heads/_{head}:refs/heads/upstream");
         work.run(&[
             "fetch",
@@ -753,18 +766,21 @@ where
             tracing::info!(%user, tenant = %s.tenant.id, "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }
-        let write = match work
-            .output(&[
-                "push",
-                "--porcelain",
-                "--no-verify",
-                &lease_arg,
-                &write_upstream,
-                &target,
-            ])
-            .await
-        {
+        let push_args = [
+            "push",
+            "--porcelain",
+            "--no-verify",
+            &lease_arg,
+            &write_upstream,
+            &target,
+        ];
+        let write = match if app.managed_reference() {
+            work.output_with_auth(&push_args, upstream_secret(s)).await
+        } else {
+            work.output(&push_args).await
+        } {
             Ok(o) => WriteCall::new(
+                app.managed_reference(),
                 o.status.success(),
                 &String::from_utf8_lossy(&o.stdout),
                 &String::from_utf8_lossy(&o.stderr),
@@ -888,6 +904,16 @@ where
 /// Session upstream access as a secret value (never passed in git CLI arguments).
 fn upstream_secret(s: &RepoSession) -> Option<Secret> {
     s.upstream.authorization.clone().map(Secret::new)
+}
+
+fn josh_secret<T, I, P, J>(app: &App<T, I, P, J>, s: &RepoSession) -> Option<Secret>
+where
+    T: TenantResolver + 'static,
+    I: IdentityProvider + 'static,
+    P: PolicyStore + 'static,
+    J: JoshRuntime + 'static,
+{
+    app.josh_authorization(s).map(Secret::new)
 }
 
 /// Response for a parsed push: per-ref status report, messages on band 2.
@@ -1597,12 +1623,15 @@ struct WriteCall {
 }
 
 impl WriteCall {
-    fn new(ok: bool, stdout: &str, stderr: &str, branch: &str) -> Self {
+    fn new(direct: bool, ok: bool, stdout: &str, stderr: &str, branch: &str) -> Self {
         let lease_conflict = !ok && lease_refusal(stdout, branch);
         WriteCall {
             ok,
             refusal: if ok {
                 None
+            } else if direct {
+                direct_refusal(stdout, branch)
+                    .or_else(|| lease_conflict.then(|| "stale info".to_string()))
             } else {
                 upstream_refusal(stdout, stderr, branch)
                     .or_else(|| lease_conflict.then(|| "stale info".to_string()))
@@ -1621,6 +1650,29 @@ impl WriteCall {
             lease_conflict: false,
         }
     }
+}
+
+/// A direct upstream push has no josh sideband. Accept only Git's porcelain status for the
+/// requested branch, never free-form stderr, as proof of an explicit upstream refusal.
+fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
+    let full = format!("refs/heads/{branch}");
+    stdout.lines().find_map(|line| {
+        let mut fields = line.split('\t');
+        if fields.next() != Some("!") {
+            return None;
+        }
+        let refs = fields.next()?;
+        let (_, destination) = refs.rsplit_once(':')?;
+        if destination != full {
+            return None;
+        }
+        let status = fields.next()?;
+        status
+            .strip_prefix("[remote rejected] (")
+            .or_else(|| status.strip_prefix("[rejected] ("))
+            .and_then(|reason| reason.strip_suffix(')'))
+            .map(str::to_string)
+    })
 }
 
 /// The upstream's explicit refusal of `branch`, as relayed by josh (#83), or `None`. Two
@@ -1978,9 +2030,24 @@ impl Work {
         String::from_utf8(out).context("non-UTF-8 git output")
     }
 
-    /// Like [`Self::run`], returning exit status and full stderr.
     async fn output(&self, args: &[&str]) -> Result<std::process::Output> {
         gitcmd::output(self.git().args(args), Input::None).await
+    }
+
+    fn command_with_auth(&self, args: &[&str], auth: Option<&Secret>) -> Command {
+        let mut command = gitcmd::git_command(&self.dir, auth);
+        command.args(args);
+        command
+    }
+
+    /// Like [`Self::run`], returning exit status and full stderr.
+    async fn output_with_auth(
+        &self,
+        args: &[&str],
+        auth: Option<Secret>,
+    ) -> Result<std::process::Output> {
+        let mut command = self.command_with_auth(args, auth.as_ref());
+        gitcmd::output(&mut command, Input::None).await
     }
 
     async fn run_bytes(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
@@ -3256,7 +3323,7 @@ mod tests {
     async fn refused_token_is_unknown_with_alert_and_eviction() {
         let (buf, _g) = capture_logs();
         reset_logs(&buf);
-        let write = WriteCall::new(false, OUT_REJECTED, ERR_TOKEN, "main");
+        let write = WriteCall::new(false, false, OUT_REJECTED, ERR_TOKEN, "main");
         assert!(write.refusal.is_none());
         let (c, n, _) = concluded(
             write,
@@ -3267,7 +3334,7 @@ mod tests {
         .await;
         assert_eq!(c.outcome, PushOutcome::Unknown);
         assert!(n >= 3, "{n} reads");
-        let write = WriteCall::new(false, OUT_REJECTED, ERR_TOKEN, "main");
+        let write = WriteCall::new(false, false, OUT_REJECTED, ERR_TOKEN, "main");
         let evicted = std::sync::atomic::AtomicUsize::new(0);
         let did = evict_refused_token(&write, c.outcome, "t1", "acme/repo", || async {
             evicted.fetch_add(1, Ordering::SeqCst);
@@ -3293,7 +3360,7 @@ mod tests {
         // An accepted push or another failure never evicts the token.
         let none = || async { panic!("evicted") };
         assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", "r", none).await);
-        let other = WriteCall::new(false, OUT_REJECTED, ERR_DROPPED, "main");
+        let other = WriteCall::new(false, false, OUT_REJECTED, ERR_DROPPED, "main");
         assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", "r", none).await);
     }
 
@@ -3341,13 +3408,37 @@ mod tests {
         );
         assert_eq!(upstream_refusal(OUT_REJECTED, ERR_CONFLICT, "dev"), None);
         // Write reported ok: never an answer.
-        assert!(WriteCall::new(true, OUT_OK, ERR_OK, "main")
+        assert!(WriteCall::new(false, true, OUT_OK, ERR_OK, "main")
             .refusal
             .is_none());
         // Cause classified from the status line only.
         let cause = |err: &str| classify_upstream_failure(&r(OUT_REJECTED, err).unwrap(), false);
         assert_eq!(cause(ERR_CONFLICT), UpstreamFailure::Conflict);
         assert_eq!(cause(ERR_HOOK), UpstreamFailure::Rejected);
+    }
+
+    #[test]
+    fn direct_upstream_refusal_uses_only_porcelain_for_the_branch() {
+        let rejected = "To https://github.example/org/repo.git\n\
+!\tHEAD:refs/heads/main\t[remote rejected] (pre-receive hook declined)\n\
+Done\n";
+        let write = WriteCall::new(true, false, rejected, "", "main");
+        assert_eq!(write.refusal.as_deref(), Some("pre-receive hook declined"));
+        assert!(!write.lease_conflict);
+
+        let stale = "!\tHEAD:refs/heads/main\t[rejected] (stale info)\n";
+        let write = WriteCall::new(true, false, stale, "", "main");
+        assert_eq!(write.refusal.as_deref(), Some("stale info"));
+        assert!(write.lease_conflict);
+
+        for stderr in [
+            "remote: HTTP 401 Unauthorized\n",
+            "remote: HTTP 403 Forbidden\n",
+            "fatal: cannot lock ref 'refs/heads/main'\n",
+        ] {
+            let write = WriteCall::new(true, false, "", stderr, "main");
+            assert!(write.refusal.is_none(), "unexpected refusal for {stderr:?}");
+        }
     }
 
     /// #91: Josh's receive-pack rejects a stale exact lease locally, so there is no upstream
@@ -3374,7 +3465,7 @@ mod tests {
             "!\tHEAD:refs/heads/dev\t[rejected] (stale info)\n",
             "main"
         ));
-        let write = WriteCall::new(false, out, "", "main");
+        let write = WriteCall::new(false, false, out, "", "main");
         assert_eq!(write.refusal.as_deref(), Some("stale info"));
         assert!(write.lease_conflict);
 
@@ -3395,7 +3486,7 @@ mod tests {
 
     #[test]
     fn lease_accepts_the_checked_tip_and_rejects_a_concurrent_advance() {
-        let accepted = WriteCall::new(true, OUT_OK, ERR_OK, "main");
+        let accepted = WriteCall::new(false, true, OUT_OK, ERR_OK, "main");
         assert!(!accepted.lease_conflict);
         assert_eq!(
             decide_outcome(true, false, Observed::Tip),
@@ -3406,6 +3497,7 @@ mod tests {
         // the replayed commit can be written, regardless of whether Y is ahead or the branch was
         // rolled back below H.
         let advanced = WriteCall::new(
+            false,
             false,
             "!\tHEAD:refs/heads/main\t[rejected] (stale info)\n",
             "",
@@ -3420,7 +3512,7 @@ mod tests {
         let out = "To http://josh/private/depot.git\n\
 !\tHEAD:refs/heads/main\t[rejected] (stale info)\nDone\n";
         let (done_tip, _, _) = concluded(
-            WriteCall::new(false, out, "", "main"),
+            WriteCall::new(false, false, out, "", "main"),
             vec![Some(TIP)],
             None,
             Duration::from_millis(250),
@@ -3430,7 +3522,7 @@ mod tests {
         assert_eq!(done_tip.seen, Observed::Tip);
 
         let (done_desc, _, _) = concluded(
-            WriteCall::new(false, out, "", "main"),
+            WriteCall::new(false, false, out, "", "main"),
             vec![Some("newer")],
             Some(Observed::Descendant),
             Duration::from_millis(250),
@@ -3544,7 +3636,7 @@ mod tests {
     #[tokio::test]
     async fn outcome_from_write_output() {
         let budget = Duration::from_millis(2500);
-        let failed = |err: &str| WriteCall::new(false, OUT_REJECTED, err, "main");
+        let failed = |err: &str| WriteCall::new(false, false, OUT_REJECTED, err, "main");
         // (i) Keyword outside the upstream's status line, tip stays H: unknown, never refused.
         for err in [ERR_JOSH_LOCK, ERR_DROPPED] {
             let (c, n, _) = concluded(failed(err), vec![Some(BASE); 50], None, budget).await;
@@ -3580,13 +3672,13 @@ mod tests {
         let (buf, _g) = capture_logs();
         reset_logs(&buf);
         // Write failed (answer lost), main moved without C: refused, "main changed".
-        let write = WriteCall::new(false, OUT_REJECTED, ERR_DROPPED, "main");
+        let write = WriteCall::new(false, false, OUT_REJECTED, ERR_DROPPED, "main");
         let (c, n, _) = concluded(write, vec![Some(OTHER)], Some(Observed::Moved), budget).await;
         assert_eq!(c.outcome, PushOutcome::Refused { head_moved: true });
         assert_eq!((c.failure, n), (UpstreamFailure::Conflict, 1));
         assert!(!logs(&buf).contains("ALERT"));
         // Write reported ok, H for the whole budget: unknown, with an alert.
-        let ok = || WriteCall::new(true, OUT_OK, ERR_OK, "main");
+        let ok = || WriteCall::new(false, true, OUT_OK, ERR_OK, "main");
         reset_logs(&buf);
         let (c, n, t) = concluded(ok(), vec![Some(BASE); 50], None, budget).await;
         assert_eq!((c.outcome, c.seen), (PushOutcome::Unknown, Observed::Base));
@@ -3818,11 +3910,11 @@ mod tests {
         // C → refused "main changed"; write reported ok, same tip → unknown.
         for (write, want) in [
             (
-                WriteCall::new(false, OUT_REJECTED, ERR_DROPPED, "main"),
+                WriteCall::new(false, false, OUT_REJECTED, ERR_DROPPED, "main"),
                 PushOutcome::Refused { head_moved: true },
             ),
             (
-                WriteCall::new(true, OUT_OK, ERR_OK, "main"),
+                WriteCall::new(false, true, OUT_OK, ERR_OK, "main"),
                 PushOutcome::Unknown,
             ),
         ] {
@@ -4199,5 +4291,43 @@ mod tests {
         drop(work);
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[tokio::test]
+    async fn output_with_auth_none_does_not_reuse_loopback_auth() {
+        let seen = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_request = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = axum::Router::new().fallback(move |request: Request<Body>| {
+            let seen = seen_request.clone();
+            async move {
+                *seen.lock().unwrap() = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        let state =
+            std::env::temp_dir().join(format!("git-acl-output-auth-{}", std::process::id()));
+        let work = Work::new(&state, Some(Secret::new("Basic loopback-secret")))
+            .await
+            .unwrap();
+        let url = format!("http://{address}/repo.git");
+        let output = work
+            .output_with_auth(&["ls-remote", &url], None)
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(*seen.lock().unwrap(), None);
+        drop(work);
+        let _ = std::fs::remove_dir_all(state);
     }
 }

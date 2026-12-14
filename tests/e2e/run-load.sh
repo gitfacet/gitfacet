@@ -22,7 +22,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
 . "$HERE/load/cases.sh"
 
-SMALL="A1 B1 C1 D1 E1 F1 F2 G1 H1 J1 K1 L1 M1 N1"
+SMALL="A1 B1 C1 D1 E1 F1 F2 G1 H1 J1 K1 L1 M1 N1 R2"
 LARGE="$SMALL I1"
 if [ "$#" -gt 0 ]; then
   SCENARIOS="$*"

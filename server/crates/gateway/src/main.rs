@@ -17,7 +17,9 @@ use gitacl_core::{
 };
 use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh, Telemetry};
 use gitacl_policy_josh::JoshPolicy;
-use gitacl_reference_repository::{reference_root, upstream_repo_url, ReferenceRepository};
+use gitacl_reference_repository::{
+    reference_root, upstream_base, upstream_repo_url, ReferenceGitService, ReferenceRepository,
+};
 use gitacl_tenant_single::SingleTenantResolver;
 use std::sync::Arc;
 
@@ -244,6 +246,22 @@ async fn main() -> Result<()> {
     let tenants = SingleTenantResolver::from_env(upstream)?;
     let identity = identity_from_env(&mut cfg).await?;
 
+    let tenant = tenants.tenant().clone();
+    let real_upstream_base = upstream_base(var)?;
+    let remote = upstream_repo_url(var, &tenant)?;
+    let managed_reference = var("GITACL_JOSH_URL").is_none();
+    let reference_git = if managed_reference {
+        Some(
+            ReferenceGitService::bind_with_upstream(
+                cfg.reference.git_port,
+                Some(real_upstream_base.clone()),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     let http = http_client(&cfg)?;
     let maintenance = PackMaintenance::new(MaintenanceConfig::from_env()?);
     let josh = if var("GITACL_JOSH_URL").is_some() {
@@ -253,7 +271,12 @@ async fn main() -> Result<()> {
         #[cfg(feature = "josh-pool")]
         {
             let mut pool_cfg = PoolConfig::from_env()?;
-            pool_cfg.require_auth = tenants.upstream().has_token();
+            if let Some(service) = &reference_git {
+                pool_cfg.remote = service.base_url();
+                pool_cfg.require_auth = true;
+            } else {
+                pool_cfg.require_auth = tenants.upstream().has_token();
+            }
             let pool = JoshPool::from_config(pool_cfg, maintenance)?;
             tracing::info!(
                 max_workers = pool.config().max_workers,
@@ -270,14 +293,15 @@ async fn main() -> Result<()> {
     // Build the fixed repository from configuration before probing the upstream. A temporary
     // control-plane outage must leave the process running and unready, so hardening probes can
     // recover it later instead of aborting startup.
-    let tenant = tenants.tenant().clone();
-    let remote = upstream_repo_url(var, &tenant)?;
     let root = reference_root(var, &cfg.state_dir);
     let reference = Arc::new(ReferenceRepository::with_config(
         root,
         tenant.clone(),
         cfg.reference,
     )?);
+    if let Some(service) = &reference_git {
+        service.register(reference.clone());
+    }
     // Synchronize the private reference before serving traffic when the probe succeeds. GitHub
     // remains authoritative on every startup, including when a warm Railway volume is present.
     // The token is handed to Git through its hardened environment and is never written to the
@@ -349,6 +373,7 @@ async fn main() -> Result<()> {
         josh,
         http,
         telemetry: Telemetry::from_env(),
+        reference_git,
     })
     .await
 }

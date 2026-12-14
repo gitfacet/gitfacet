@@ -11,7 +11,7 @@ use gitacl_core::{
 use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig};
 use gitacl_josh_pool::JoshPool;
 use gitacl_policy_josh::JoshPolicy;
-use gitacl_reference_repository::reference_root;
+use gitacl_reference_repository::{reference_root, upstream_base, ReferenceGitService};
 use gitacl_tenant_saas::ClerkSaasResolver;
 
 /// Startup error when `OIDC_ORG_ID` is set.
@@ -137,13 +137,20 @@ async fn main() -> Result<()> {
 
     let http = http_client(&cfg)?;
     let maintenance = PackMaintenance::new(MaintenanceConfig::from_env()?);
-    let josh = JoshPool::from_env(maintenance)?;
+    let reference_git =
+        ReferenceGitService::bind_with_upstream(cfg.reference.git_port, Some(upstream_base(var)?))
+            .await?;
+    let mut pool_cfg = gitacl_josh_pool::PoolConfig::from_env()?;
+    pool_cfg.remote = reference_git.base_url();
+    pool_cfg.require_auth = true;
+    let josh = JoshPool::from_config(pool_cfg, maintenance)?;
     let reference = reference_root(var, &cfg.state_dir);
-    let mut policy = AclStore::with_source(JoshPolicy::with_reference_root(
+    let mut policy = AclStore::with_source(JoshPolicy::with_reference_root_and_service(
         cfg.state_dir.clone(),
         http.clone(),
         reference,
         cfg.reference,
+        Some(reference_git.clone()),
     ));
     policy.limits.loading_wait = cfg.reference.rules_fail;
     tracing::info!(
@@ -160,6 +167,7 @@ async fn main() -> Result<()> {
         josh,
         http,
         telemetry: gitacl_gateway::Telemetry::from_env(),
+        reference_git: Some(reference_git),
     })
     .await
 }

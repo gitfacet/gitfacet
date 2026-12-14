@@ -17,7 +17,8 @@ use gitacl_core::{
     CommitRenames, PolicyStore, RepoKey, RepoSession, RightsLogEntry, Secret,
 };
 use gitacl_reference_repository::{
-    upstream_repo_url, HeadCheckError, ReferenceConfig, ReferenceRepository, SharedHeadChecker,
+    upstream_repo_url, HeadCheckError, ReferenceConfig, ReferenceGitService, ReferenceRepository,
+    SharedHeadChecker,
 };
 use tokio::process::Command;
 
@@ -45,6 +46,7 @@ pub struct JoshPolicy {
     reference_config: ReferenceConfig,
     reference_checkers: Mutex<Bounded<RepoKey, Arc<SharedHeadChecker>>>,
     reference_repositories: Mutex<Bounded<RepoKey, Arc<ReferenceRepository>>>,
+    reference_git: Option<Arc<ReferenceGitService>>,
 }
 
 const LOCAL_REF: &str = "refs/git-acl/acl";
@@ -62,6 +64,7 @@ impl JoshPolicy {
             reference_config: ReferenceConfig::default(),
             reference_checkers: Mutex::new(Bounded::new(1024)),
             reference_repositories: Mutex::new(Bounded::new(1024)),
+            reference_git: None,
         }
     }
 
@@ -91,9 +94,22 @@ impl JoshPolicy {
         root: PathBuf,
         config: ReferenceConfig,
     ) -> Self {
+        Self::with_reference_root_and_service(state_dir, http, root, config, None)
+    }
+
+    /// Construct a multi-tenant policy source and register each lazily-created repository with
+    /// the managed loopback Git service.
+    pub fn with_reference_root_and_service(
+        state_dir: PathBuf,
+        http: reqwest::Client,
+        root: PathBuf,
+        config: ReferenceConfig,
+        reference_git: Option<Arc<ReferenceGitService>>,
+    ) -> Self {
         let mut policy = Self::new(state_dir, http);
         policy.reference_root = Some(root);
         policy.reference_config = config;
+        policy.reference_git = reference_git;
         policy
     }
 
@@ -115,6 +131,9 @@ impl JoshPolicy {
             self.reference_config,
             self.http.clone(),
         )?);
+        if let Some(service) = &self.reference_git {
+            service.register(reference.clone());
+        }
         repositories.insert(key, reference.clone());
         Ok(Some(reference))
     }
