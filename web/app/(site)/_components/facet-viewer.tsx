@@ -79,7 +79,7 @@ export function FacetViewer() {
         <section className="gf-fv-col gf-fv-facet" aria-labelledby="gf-fv-facet">
           <p className="gf-label">Cloned facet · git clone</p>
           <h3 id="gf-fv-facet" className="gf-fv-col-title">What {identity.principal} receives</h3>
-          <ul className="gf-fv-tree" aria-label="Facet tree">
+          <ul key={`tree-${selected}`} className="gf-fv-tree gf-fv-reveal" aria-label="Facet tree">
             {tree
               .filter((row) => visible(row.scope))
               .map((row, idx) => {
@@ -99,7 +99,7 @@ export function FacetViewer() {
           <p className="gf-label gf-fv-log-title">
             git log · {visibleCommits} of {commits.length} commits
           </p>
-          <ol className="gf-fv-log" aria-label="Facet commit log">
+          <ol key={`log-${selected}`} className="gf-fv-log gf-fv-reveal" aria-label="Facet commit log">
             {commits.map((c, idx) =>
               commitVisibleTo(c, identity) ? (
                 <li key={idx}>

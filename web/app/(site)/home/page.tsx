@@ -3,7 +3,10 @@ import Link from "next/link";
 import { currentSession } from "@/lib/server/session";
 import { redirect } from "next/navigation";
 import { DittoLogo } from "../_components/ditto-logo";
+import { CloneTerminal } from "../_components/clone-terminal";
 import { FacetViewer } from "../_components/facet-viewer";
+import { PermissionsEditor } from "../_components/permissions-editor";
+import { TypedTerminal, type TerminalLine } from "../_components/typed-terminal";
 import { ClosingCta, OSS_REPO_URL } from "../site-chrome";
 
 export const metadata: Metadata = {
@@ -18,6 +21,14 @@ const SHOW_TRUSTED_BY = false;
 
 /** Git clients that work with GitFacet unchanged: it is a Git remote like any other. */
 const gitClients = ["git", "VS Code", "JetBrains IDEs", "Claude Code", "Codex", "Cursor", "GitHub Actions", "Any CI runner"];
+
+/** "Just a Git server" terminal: an ordinary remote, the usual commands. */
+const remoteSession: TerminalLine[] = [
+  { kind: "cmd", text: "git remote -v" },
+  { kind: "out", text: "origin  https://git.gitfacet.com/acme/gh/acme-inc/company.git" },
+  { kind: "cmd", text: "git pull && git push" },
+  { kind: "comment", text: "# Same commands, same tools. Permissions apply on the server." },
+];
 
 /** Knowledge in, memory out: the two directions of the same repository. */
 const knowledgeAndMemory = [
@@ -93,26 +104,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               </Link>
             </div>
           </div>
-          <figure className="gf-terminal" aria-label="Example: a member of finance clones the company repository">
-            <figcaption>Terminal · member of @finance</figcaption>
-            <pre>
-              <code>
-                <span className="tok-comment"># Sign in once</span>
-                {"\n"}
-                <span className="tok-prompt">$ </span>gfct auth login --url https://git.gitfacet.com
-                {"\n"}
-                <span className="tok-ok">✓ git now uses gfct for this host</span>
-                {"\n\n"}
-                <span className="tok-comment"># Clone: you receive your facet, not the whole repository</span>
-                {"\n"}
-                <span className="tok-prompt">$ </span>git clone https://git.gitfacet.com/acme/gh/acme-inc/company.git
-                {"\n"}
-                <span className="tok-prompt">$ </span>ls company
-                {"\n"}
-                <span className="tok-out">finance  product</span>
-              </code>
-            </pre>
-          </figure>
+          <CloneTerminal />
         </div>
       </section>
 
@@ -154,17 +146,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
             </ul>
             <figure className="gf-terminal" aria-label="GitFacet is an ordinary git remote">
               <figcaption>Any existing clone</figcaption>
-              <pre>
-                <code>
-                  <span className="tok-prompt">$ </span>git remote -v
-                  {"\n"}
-                  <span className="tok-out">origin  https://git.gitfacet.com/acme/gh/acme-inc/company.git</span>
-                  {"\n"}
-                  <span className="tok-prompt">$ </span>git pull &amp;&amp; git push
-                  {"\n"}
-                  <span className="tok-comment"># Same commands, same tools. Permissions apply on the server.</span>
-                </code>
-              </pre>
+              <TypedTerminal lines={remoteSession} />
             </figure>
           </div>
         </div>
@@ -184,24 +166,7 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
               ))}
             </ul>
           </div>
-            <figure className="gf-terminal" aria-label="Example .permissions files for the hr folder and its salaries subfolder">
-              <figcaption>hr/.permissions · hr/salaries/.permissions</figcaption>
-              <pre>
-                <code>
-                  <span className="tok-comment">{"# hr/.permissions\n"}</span>
-                  {"version: 2\n"}
-                  {"grants:\n"}
-                  {'  "@all": read\n'}
-                  {'  "@hr": write\n'}
-                  {'  "@hr-directors": admin\n\n'}
-                  <span className="tok-comment">{"# hr/salaries/.permissions: only HR directors\n"}</span>
-                  {"version: 2\n"}
-                  {"inherit: false\n"}
-                  {"grants:\n"}
-                  {'  "@hr-directors": admin'}
-                </code>
-              </pre>
-            </figure>
+          <PermissionsEditor />
         </div>
       </section>
 

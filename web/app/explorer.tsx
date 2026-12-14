@@ -14,7 +14,6 @@ import {
   FolderOpen,
   GitBranch,
   GitPullRequest,
-  Globe,
   KeyRound,
   Loader2,
   Lock,
@@ -46,9 +45,10 @@ import {
 } from "../lib/acl.ts";
 import { cn } from "@/lib/utils";
 import { blockedReason, droppedKeys, type DesiredGrant } from "../lib/permissions-edit.ts";
+import { Avatar, displayName, PrincipalAvatar, ROLE_PLAIN, RoleSelect } from "@/components/access";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -95,18 +95,6 @@ function RoleBadge({ role, compact }: { role: RoleOrNone; compact?: boolean }) {
       </span>
     );
   return <Badge className={cn("rounded-md", ROLE_STYLE[role])}>{ROLE_LABEL[role]}</Badge>;
-}
-
-function Avatar({ name, className }: { name: string; className?: string }) {
-  const hue = [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
-  return (
-    <span
-      className={cn("inline-flex size-6 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white", className)}
-      style={{ background: `oklch(0.62 0.14 ${hue})` }}
-    >
-      {name[0]?.toUpperCase()}
-    </span>
-  );
 }
 
 function Hint({ children, tip }: { children: React.ReactNode; tip: React.ReactNode }) {
@@ -489,12 +477,6 @@ const STEP_ICON: Record<Step["kind"], { icon: typeof Plus; cls: string }> = {
 type PermChain = PermFile[];
 type LinkFn = (file: string) => (line?: number) => string;
 
-const ROLE_PLAIN: Record<Role, { label: string; desc: string }> = {
-  admin: { label: "Full access", desc: "Read, edit, and manage access" },
-  write: { label: "Can edit", desc: "Read and edit" },
-  read: { label: "Can view", desc: "Read only" },
-};
-
 /** One level of rules that applies to the selected path: a folder's .permissions, or a files: entry. */
 type Layer = { perm: PermFile; scope: Scope; where: string; own: boolean };
 
@@ -538,49 +520,6 @@ function RoleSelectLabel({ role, note }: { role: Role; note?: string }) {
   );
 }
 
-const REMOVE = "__remove__";
-const ROLE_ITEMS = [
-  { value: "admin", label: "Full access" },
-  { value: "write", label: "Can edit" },
-  { value: "read", label: "Can view" },
-  { value: REMOVE, label: "Remove" },
-];
-
-/** Editable role: Full access / Can edit / Can view, or Remove. */
-function RoleSelect({ role, onChange }: { role: Role; onChange: (r: Role | null) => void }) {
-  return (
-    <Select items={ROLE_ITEMS} value={role} onValueChange={(v) => onChange(String(v) === REMOVE ? null : (v as Role))}>
-      <SelectTrigger size="sm" className="shrink-0 border-transparent text-muted-foreground shadow-none hover:bg-muted hover:text-foreground">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent alignItemWithTrigger={false} align="end" className="min-w-56">
-        {(["admin", "write", "read"] as const).map((r) => (
-          <SelectItem key={r} value={r}>
-            <span className="flex flex-col items-start">
-              <span>{ROLE_PLAIN[r].label}</span>
-              <span className="text-xs text-muted-foreground">{ROLE_PLAIN[r].desc}</span>
-            </span>
-          </SelectItem>
-        ))}
-        <SelectSeparator />
-        <SelectItem value={REMOVE} className="text-destructive">
-          Remove
-        </SelectItem>
-      </SelectContent>
-    </Select>
-  );
-}
-
-function PrincipalAvatar({ principal }: { principal: string }) {
-  if (principal.startsWith("@"))
-    return (
-      <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground">
-        {principal === "@all" ? <Globe className="size-4" /> : <Users className="size-4" />}
-      </span>
-    );
-  return <Avatar name={principal} className="size-8 text-xs" />;
-}
-
 function groupLine(model: RepoModel, principal: string) {
   if (principal === "@all") return "Everyone signed in to the workspace";
   const members = model.org.groups[principal.slice(1)];
@@ -590,8 +529,6 @@ function groupLine(model: RepoModel, principal: string) {
   const more = members.length > 4 ? ` and ${members.length - 4} more` : "";
   return `Group · ${members.length} ${members.length === 1 ? "member" : "members"}: ${shown}${more}`;
 }
-
-const displayName = (principal: string) => (principal === "@all" ? "Everyone (@all)" : principal);
 
 function AccessRow({
   avatar,
