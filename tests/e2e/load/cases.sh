@@ -221,7 +221,9 @@ ld_D1() {
 # different identities on folders that do not overlap are both accepted.
 ld_E1() {
   setup_test aio || return
-  local a=u01 b=u02 fa fb ra rb
+  # u01 and u03 own mutually invisible folders. Their independent writes must both be
+  # accepted after the gateway replays each commit onto the checked upstream head.
+  local a=u01 b=u03 fa fb ra rb
   fa="$(first_owned "$a")"; fb="$(first_owned "$b")"
   work_clone "$a" e1a && work_clone "$b" e1b || { fail_reason setup "clone failed"; return; }
   small_commit e1a "$fa" "e1-a-$$" 1024
@@ -249,6 +251,216 @@ ld_E1() {
     up_has_token "e1-a-$$" && up_has_token "e1-b-$$" \
       || fail_reason accepted-but-missing "both pushes accepted but a commit is missing upstream"
   fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# E2..E5 — View-tip and upstream-race checks for the local reference repository.
+ld_E2() {
+  setup_test aio || return
+  local a=u01 b=u02 fa fb ra rb first second tok="e2-$$" delta
+  fa="$(first_owned "$a")"; fb="$(first_owned "$b")"
+  work_clone "$a" e2a && work_clone "$b" e2b || { fail_reason setup "clone failed"; return; }
+  small_commit e2a "$fa" "$tok-a" 256; small_commit e2b "$fb" "$tok-b" 256
+  ra="$WORK/c/$SC/a"; rb="$WORK/c/$SC/b"
+  relay_config upstream '{"hold_receive_pack_s":2,"fault_count":1}'
+  timed "$ra" gx "$a" -C "$(D e2a)" push origin HEAD:main &
+  local p1=$!
+  for _ in $(seq 1 60); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.1; done
+  [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "first write did not reach relay"; wait "$p1"; return; }
+  timed "$rb" gx "$b" -C "$(D e2b)" push origin HEAD:main
+  wait "$p1"
+  [ "$(res_rc "$ra")" = 0 ] || { fail_reason push-refused "first push failed"; return; }
+  [ "$(res_rc "$rb")" != 0 ] || { fail_reason missing-fetch-first "second push unexpectedly accepted"; return; }
+  grep -q "fetch first" "$rb.out" && grep -qi "fast-forward" "$rb.out" \
+    || fail_reason wrong-refusal "second push did not report fetch first and fast-forward"
+  delta="$(awk 'NR==1{a=$4} NR==2{d=$4-a; if (d<0)d=-d; print d}' "$ra" "$rb")"
+  fcmp "$delta" le 2.0 || fail_reason queued-too-slow "second response was ${delta}s after first"
+  gx "$b" -C "$(D e2b)" pull --rebase -q origin main >/dev/null \
+    || { fail_reason rebase-failed "pull --rebase failed"; return; }
+  timed "$WORK/c/$SC/retry" gx "$b" -C "$(D e2b)" push origin HEAD:main
+  [ "$(res_rc "$WORK/c/$SC/retry")" = 0 ] || fail_reason retry-refused "rebased second push failed"
+  up_has_token "$tok-a" && up_has_token "$tok-b" || fail_reason accepted-but-missing "both commits missing upstream"
+}
+
+ld_E3() {
+  setup_test aio || return
+  local me=u01 folder tok="e3-$$" holder i hidden before after
+  folder="$(first_owned "$me")"; hidden="$(visible_to wide | grep -v "^$folder$" | head -1)"
+  work_clone "$me" e3 || { fail_reason setup "clone failed"; return; }
+  small_commit e3 "$folder" "$tok" 256
+  relay_config upstream '{"delay_before_receive_pack_s":4,"fault_count":1}'
+  timed "$WORK/c/$SC/first" gx "$me" -C "$(D e3)" push origin HEAD:main & holder=$!
+  for i in $(seq 1 60); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.2; done
+  [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "write hold not reached"; wait "$holder"; return; }
+  up_change "e3-direct" "echo e3 >'$hidden/e3-direct.txt'" \
+    || { fail_reason setup "direct upstream write failed"; wait "$holder"; return; }
+  wait "$holder"
+  grep -q "fetch first" "$WORK/c/$SC/first.out" || fail_reason wrong-refusal "delayed push did not report fetch first"
+  ! up_has_token "$tok" || fail_reason wrote-stale-commit "stale push wrote upstream"
+  up_has_token e3-direct || fail_reason direct-write-missing "direct upstream write missing"
+  before="$(gx "$me" -C "$(D e3)" rev-parse origin/main)"
+  gx "$me" -C "$(D e3)" pull --rebase -q origin main >/dev/null \
+    || { fail_reason pull-failed "pull --rebase failed"; return; }
+  after="$(gx "$me" -C "$(D e3)" rev-parse origin/main)"
+  [ "$before" = "$after" ] || fail_reason unexpected-pull "pull brought an unexpected commit"
+  timed "$WORK/c/$SC/retry" gx "$me" -C "$(D e3)" push origin HEAD:main
+  [ "$(res_rc "$WORK/c/$SC/retry")" = 0 ] || fail_reason retry-refused "second push after pull --rebase failed"
+  up_has_token "$tok" && up_has_token e3-direct || fail_reason accepted-but-missing "retry/direct commits missing"
+}
+
+ld_E4() {
+  setup_test aio || return
+  local me=u01 folder="$(first_owned u01)" tok="e4-$$" before after
+  work_clone "$me" e4 || { fail_reason setup "clone failed"; return; }
+  small_commit e4 "$folder" "$tok" 256
+  before="$(m upstream requests receive-pack)"; timed "$WORK/c/$SC/push" gx "$me" -C "$(D e4)" push origin HEAD:main
+  after="$(m upstream requests receive-pack)"
+  [ "$(res_rc "$WORK/c/$SC/push")" = 0 ] || fail_reason push-refused "unchanged-head push failed"
+  [ "$((after - before))" -eq 1 ] || fail_reason duplicate-write "expected one upstream write, got $((after - before))"
+  up_has_token "$tok" || fail_reason accepted-but-missing "unchanged-head commit missing upstream"
+}
+
+ld_E5() {
+  setup_test aio || return
+  local me=u02 folder="$(first_owned u02)" tok="e5-$$" before after
+  work_clone "$me" e5 || { fail_reason setup "clone failed"; return; }
+  up_change "e5-direct" "echo e5 >$folder/e5-direct.txt" || { fail_reason setup "direct head advance failed"; return; }
+  before="$(m upstream requests receive-pack)"; small_commit e5 "$folder" "$tok" 128
+  timed "$WORK/c/$SC/push" gx "$me" -C "$(D e5)" push origin HEAD:main
+  after="$(m upstream requests receive-pack)"
+  [ "$(res_rc "$WORK/c/$SC/push")" != 0 ] || fail_reason stale-accepted "stale push unexpectedly succeeded"
+  grep -q "fetch first" "$WORK/c/$SC/push.out" || fail_reason wrong-refusal "stale view did not fail fetch first"
+  [ "$after" = "$before" ] || fail_reason pack-uploaded "stale view sent a pack before refusal"
+}
+
+# ---------------------------------------------------------------------------------------------
+# R-RIGHTS, Q1/Q2 and V1 — races involving permissions, the queue and per-view tips.
+ld_R_RIGHTS() {
+  setup_test aio || return
+  local me=u01 folder tok="rr-$$" holder i x0 x1 fb
+  folder="$(first_owned "$me")"; work_clone "$me" rr || { fail_reason setup "clone failed"; return; }
+  small_commit rr "$folder" "$tok" 256
+  relay_config upstream '{"delay_before_receive_pack_s":4,"fault_count":1}'
+  timed "$WORK/c/$SC/held" gx "$me" -C "$(D rr)" push origin HEAD:main & holder=$!
+  for i in $(seq 1 50); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.2; done
+  [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "write hold not reached"; wait "$holder"; return; }
+  up_change "rr-revoke" "grep -v '^  $me: write\$' '$folder/.permissions' >'$folder/.permissions.tmp' && mv '$folder/.permissions.tmp' '$folder/.permissions'" \
+    || { fail_reason setup "permission revocation failed"; wait "$holder"; return; }
+  wait "$holder"
+  grep -q "fetch first" "$WORK/c/$SC/held.out" || fail_reason wrong-refusal "revoked race did not report fetch first"
+  ! up_has_token "$tok" || fail_reason wrote-revoked-commit "revoked race wrote upstream"
+  work_clone "$me" rr2 || { fail_reason setup "fresh clone failed"; return; }
+  small_commit rr2 "$folder" "rr-after-$$" 64
+  timed "$WORK/c/$SC/after" gx "$me" -C "$(D rr2)" push origin HEAD:main
+  [ "$(res_rc "$WORK/c/$SC/after")" != 0 ] && grep -qi unauthorized "$WORK/c/$SC/after.out" \
+    || fail_reason rights-not-revoked "post-revocation push was not unauthorized"
+  ! up_has_token "rr-after-$$" || fail_reason revoked-commit-written "unauthorized commit reached upstream"
+
+  x0="$(up_head)"
+  fb="$(first_owned u03)"
+  up_change "rr-x1" "echo x1 >'$fb/rr-x1.txt'" || { fail_reason setup "rollback setup failed"; return; }
+  work_clone u03 rr_rb || { fail_reason setup "rollback clone failed"; return; }
+  small_commit rr_rb "$fb" "rr-rb-$$" 64
+  relay_config upstream '{"delay_before_info_refs_receive_s":4,"fault_count":1}'
+  timed "$WORK/c/$SC/rollback" gx u03 -C "$(D rr_rb)" push origin HEAD:main & holder=$!
+  for i in $(seq 1 60); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.1; done
+  [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "rollback read did not reach relay"; wait "$holder"; return; }
+  up_git update-ref refs/heads/main "$x0"
+  wait "$holder"
+  [ "$(res_rc "$WORK/c/$SC/rollback")" != 0 ] || fail_reason rollback-accepted "rollback push unexpectedly succeeded"
+  grep -q "fetch first" "$WORK/c/$SC/rollback.out" \
+    || fail_reason rollback-refusal "rollback push did not report fetch first"
+  ! grep -q "push outcome unknown" "$WORK/c/$SC/rollback.out" \
+    || fail_reason rollback-unknown "rollback push outcome was unknown"
+  ! up_has_token "rr-rb-$$" || fail_reason rollback-written "rollback commit reached upstream"
+  [ "$(up_head)" = "$x0" ] || fail_reason rollback-moved "upstream did not remain at rollback base"
+}
+
+ld_Q1() {
+  setup_test aio || return
+  local a=u01 b=u03 fa fb holder queued i
+  fa="$(first_owned "$a")"; fb="$(first_owned "$b")"
+  work_clone "$a" q1a && work_clone "$b" q1b || { fail_reason setup "clone failed"; return; }
+  small_commit q1a "$fa" "q1-a-$$" 128; small_commit q1b "$fb" "q1-b-$$" 128
+  relay_config upstream '{"hold_receive_pack_s":4,"fault_count":1}'
+  timed "$WORK/c/$SC/holder" gx "$a" -C "$(D q1a)" push origin HEAD:main & holder=$!
+  for i in $(seq 1 50); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.2; done
+  timed "$WORK/c/$SC/queued" gx "$b" -C "$(D q1b)" push origin HEAD:main & queued=$!
+  sleep 1
+  up_change "q1-direct" "echo q1 >'$fa/q1-direct.txt'" \
+    || { fail_reason setup "direct write failed"; wait "$holder" "$queued"; return; }
+  wait "$holder" "$queued"
+  [ "$(res_rc "$WORK/c/$SC/holder")" = 0 ] || fail_reason holder-refused "first queued test push failed"
+  [ "$(res_rc "$WORK/c/$SC/queued")" = 0 ] || fail_reason queued-fetch-first "queued push was refused after a direct invisible write"
+  ! grep -q "fetch first" "$WORK/c/$SC/queued.out" || fail_reason queued-stale "queued push saw fetch first"
+  up_has_token "q1-a-$$" && up_has_token "q1-direct" && up_has_token "q1-b-$$" \
+    || fail_reason accepted-but-missing "Q1 commits missing upstream"
+}
+
+ld_Q2() {
+  setup_test aio GITACL_MAX_CONCURRENT_PUSHES=8 GITACL_PUSH_QUEUE_SECS=5 GITACL_PUSH_KEEPALIVE_SECS=1 || return
+  local i holder r t0 code pid
+  local pids=()
+  for i in $(seq 1 9); do
+    work_clone "$(printf 'u%02d' "$i")" "q2-$i" || { fail_reason setup "clone $i failed"; return; }
+    small_commit "q2-$i" "$(first_owned "$(printf 'u%02d' "$i")")" "q2-$i-$$" 64
+  done
+  relay_config upstream '{"delay_before_receive_pack_s":25,"fault_count":1}'
+  timed "$WORK/c/$SC/p1" gx u01 -C "$(D q2-1)" push origin HEAD:main & holder=$!
+  for i in $(seq 1 60); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.1; done
+  [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "queue holder did not reach upstream"; wait "$holder"; return; }
+  for i in $(seq 2 8); do
+    r="$WORK/c/$SC/p$i"; timed "$r" gx "$(printf 'u%02d' "$i")" -C "$(D q2-$i)" push origin HEAD:main &
+    pids+=("$!")
+  done
+  sleep 2.4
+  local cmd
+  cmd="$(printf '%040d %s refs/heads/main' 0 "$(printf '1%.0s' $(seq 40))")"
+  printf '%04x%s\0report-status\n0000' $((${#cmd} + 4 + 15)) "$cmd" >"$WORK/c/$SC/flush.req"
+  local ninth="$WORK/c/$SC/p9" t0 code
+  t0="$(now)"
+  code="$(curl -sS -o "$ninth.out" -D "$ninth.h" -m 5 -w '%{http_code}' \
+    -H "Authorization: Basic $(basic_of u09)" -H 'Content-Type: application/x-git-receive-pack-request' \
+    --data-binary "@$WORK/c/$SC/flush.req" "$URL/git-receive-pack" 2>/dev/null || true)"
+  measure ninth_status "$code"; measure ninth_seconds "$(since "$t0")" s
+  [ "$code" = 503 ] || fail_reason queue-not-503 "ninth push returned HTTP $code"
+  grep -qi '^retry-after:' "$ninth.h" || fail_reason queue-no-retry-after "ninth push lacked Retry-After"
+  fcmp "$(since "$t0")" lt 1.0 || fail_reason queue-slow "ninth push was not immediate"
+  wait "$holder"
+  for pid in "${pids[@]}"; do wait "$pid" || true; done
+  [ "$(res_rc "$WORK/c/$SC/p1")" = 0 ] && up_has_token "q2-1-$$" \
+    || fail_reason queue-holder-failed "first queued push failed"
+  for i in $(seq 2 8); do
+    r="$WORK/c/$SC/p$i"
+    [ "$(res_rc "$r")" != 0 ] || fail_reason queue-accepted "push $i unexpectedly accepted"
+    grep -q "git-acl: too many pushes queued: retry in 30 s" "$r.out" \
+      || fail_reason queue-timeout-message "push $i lacked queue timeout message"
+    ! grep -q ': upstream:' "$r.out" || fail_reason queue-upstream "push $i reported upstream"
+    ! up_has_token "q2-$i-$$" || fail_reason queue-wrote "queued commit $i reached upstream"
+  done
+}
+
+ld_V1() {
+  setup_test aio || return
+  local a=u01 b=u02 c=u03 fb tok="v1-$$" h1 h2 h3 before after
+  fb="$(first_owned "$b")"
+  work_clone "$a" v1a && work_clone "$b" v1b && work_clone "$c" v1c || { fail_reason setup "clone failed"; return; }
+  h1="$(gx "$a" -C "$(D v1a)" rev-parse HEAD)"; h2="$(gx "$b" -C "$(D v1b)" rev-parse HEAD)"; h3="$(gx "$c" -C "$(D v1c)" rev-parse HEAD)"
+  up_change "v1-direct" "echo v1 >'$fb/v1-direct.txt'" || { fail_reason setup "view-tip setup failed"; return; }
+  [ "$(gx "$a" ls-remote "$URL" refs/heads/main | awk '{print $1}')" = "$h1" ] || fail_reason view-tip-moved "u01 view tip changed"
+  [ "$(gx "$b" ls-remote "$URL" refs/heads/main | awk '{print $1}')" != "$h2" ] || fail_reason view-tip-stale "u02 view tip did not change"
+  [ "$(gx "$c" ls-remote "$URL" refs/heads/main | awk '{print $1}')" != "$h3" ] || fail_reason view-tip-stale "u03 view tip did not change"
+  small_commit v1a "$(first_owned "$a")" "$tok" 128
+  timed "$WORK/c/$SC/u01" gx "$a" -C "$(D v1a)" push origin HEAD:main
+  [ "$(res_rc "$WORK/c/$SC/u01")" = 0 ] || fail_reason stale-view-refused "u01 stale push was not accepted on refreshed upstream head"
+  up_has_token "$tok" || fail_reason accepted-but-missing "u01 commit missing upstream"
+  small_commit v1b "$fb" "v1-u02-$$" 128
+  before="$(m upstream requests receive-pack)"
+  timed "$WORK/c/$SC/u02" gx "$b" -C "$(D v1b)" push origin HEAD:main
+  after="$(m upstream requests receive-pack)"
+  [ "$(res_rc "$WORK/c/$SC/u02")" != 0 ] || fail_reason stale-view-accepted "u02 stale push unexpectedly accepted"
+  grep -q "fetch first" "$WORK/c/$SC/u02.out" || fail_reason wrong-refusal "u02 stale push did not report fetch first"
+  [ "$after" = "$before" ] || fail_reason stale-upload "u02 stale push uploaded a pack"
 }
 
 # ---------------------------------------------------------------------------------------------
