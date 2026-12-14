@@ -207,7 +207,12 @@ The empty expected OID asserts that `<B>` must not exist upstream. Bounded uncac
 
 ### 6.6 Admission and write capability
 
-`may_write_somewhere` in `push.rs` must inspect cached ACLs for all known branches, or inspect the first command's target branch when the command is available. A developer with `read` on `main` and `write` on `feat/x` must not be rejected by the `NO_WRITE_BODY_CAP` (`4 MiB`, `4 << 20`) pre-body path. The final branch-local check remains authoritative and is performed after the pack is in the isolated repository.
+`may_write_somewhere` in `push.rs` must inspect `last_branches` and cached `(RepoKey, head)` ACLs for every known branch before choosing the body size cap (`NO_WRITE_BODY_CAP`, `4 MiB`, `4 << 20`):
+
+- It returns `true` (admitting the full `limit`) if `last_branches` is empty or unknown, if any known branch's ACL is not currently cached in memory, or if the caller has write rights on at least one known branch (fail-open only on the pre-body read cap, never on authorization).
+- It returns `false` (applying the `4 MiB` `NO_WRITE_BODY_CAP`) only when `last_branches` is known, every branch has valid cached rules, and the caller has no write rights on any branch.
+
+A developer with `read` on `main` and `write` on `feat/x` is therefore never throttled at `NO_WRITE_BODY_CAP` before the POST body is read, while final target-branch authorization remains strictly branch-local after parsing the isolated packfile.
 
 ## 7. Cache sizes, keys, and limits
 

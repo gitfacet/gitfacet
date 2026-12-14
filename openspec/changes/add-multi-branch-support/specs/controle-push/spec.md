@@ -1,6 +1,6 @@
 ## MODIFIED Requirements
 
-> This delta is applied to the canonical [`controle-push`](../../../../specs/controle-push/spec.md) after #90 `add-local-reference-repository` R1/R2/R3. It retains the complete #90 requirement text, including the #89 read-back table, #91 X15/X16 cases, temporary repository isolation, direct upstream CAS, queueing, and English refusal contract. The branch extensions below are applied after #90 is archived. Archival prerequisite (`tasks.md` 5.0): canonical `openspec/specs/controle-push/spec.md` still has pre-implementation text in its `## Purpose` preamble (lines 7–14: josh write-forwarding on line 7, the `"base commit"` definition `"read at the start of the HTTP request that receives the push"` on line 9, and pre-implementation French refusal lines on line 13) as well as French refusal lines in its unmodified requirements, whereas `server/crates/acl/src/push_policy.rs` already ships English and `#90` establishes `X` when `POST git-receive-pack` takes the write lock; task 5.0 requires refreshing both `## Purpose` (updating line 7 to direct conditional GitHub writes, line 9 `"base commit"` to the upstream head checked when `POST git-receive-pack` acquires the per-repository write lock, and line 13 to the shipped English format/codes) and those unmodified French refusal lines before archiving this change.
+> This delta is applied to the canonical [`controle-push`](../../../../specs/controle-push/spec.md) after `#90` [`add-local-reference-repository`](../../../add-local-reference-repository/proposal.md) R1/R2/R3 is archived. It retains the `#90` read-back decision table, `#91` X15/X16 cases, temporary repository isolation, direct upstream CAS, and English refusal contract while extending them from `main`-only to per-branch heads `<B>`. Ordering dependency: `#90`'s archival prerequisite in [`add-local-reference-repository/tasks.md`](../../../add-local-reference-repository/tasks.md) (task `5.0`) refreshes canonical `openspec/specs/controle-push/spec.md`'s `## Purpose` preamble (lines 7–14: direct conditional GitHub writes, `X` checked when acquiring the per-repository write lock, and shipped English refusal format/codes) and legacy French refusal lines before `#90` is archived; this multi-branch delta assumes that refresh has already landed in canonical `controle-push`.
 
 
 ### Requirement: main branch only
@@ -198,55 +198,23 @@ Each push refusal SHALL be written `remote: git-acl: denied: <path>: <code>: <ex
 - **WHEN** bob creates `rh/direction/x.md` (hidden), then `rh/nimportequoi/x.md` (non-existent), and pushes each
 - **THEN** both refusals have exactly the same code and the same explanation, except for the path
 
-## ADDED Requirements
-
 ### Requirement: Conditional write with an explicit expected value
-The gateway SHALL write directly to the upstream with X, the commit of the rights, as explicit expected value of `main` (`git push --force-with-lease=refs/heads/main:<X>`, no `+` nor `--force`): `main` is updated only if it is still exactly X, checked by the upstream when it applies the update, even if `main` moved after the head check. The expected value MUST NOT be the value advertised at write time nor rely only on fast-forward. Only objects not reachable from X SHALL be sent.
+The gateway SHALL write directly to the upstream with X (target branch tip `H_B` checked when acquiring the write lock, or empty expected value on branch creation), as explicit expected value of the target branch `<B>` (`git push --force-with-lease=refs/heads/<B>:<H_B>` for updates, super-admin deletions, and guarded non-fast-forward rewrites, or `--force-with-lease=refs/heads/<B>:` for branch creation; `main` is the default-branch specialization; no `+` nor bare `--force`): `<B>` is updated only if it matches that expected state when the upstream applies the update, even if `<B>` moved or was created after the head check. The expected value MUST NOT be read from the write-time advertisement nor rely only on fast-forward. Only objects not reachable from `H_B` (or `H_S` on branch creation) SHALL be sent.
 
 #### Scenario: upstream rewound to an ancestor during the push
-- **GIVEN** the checks of claire's push ran at X1, then `main` is moved upstream back to X0, an ancestor of X1
+- **GIVEN** the checks of claire's push on `main` (or another branch `B`) ran at X1, then `B` is moved upstream back to X0, an ancestor of X1
 - **WHEN** the gateway writes with the expected value X1
 - **THEN** git aborts locally with `[rejected] … (stale info)` before uploading (or the upstream refuses the conditioned update if the rewind happened after advertisement), nothing is written, the push fails with `fetch first`, and the gateway follows X0 before answering
 
 #### Scenario: write between the head check and the sending
-- **GIVEN** the upstream advertised `main` = X at the start of the write exchange
-- **WHEN** another writer moves `main` to X' before the gateway's update is applied
+- **GIVEN** the upstream advertised `<B>` = X at the start of the write exchange
+- **WHEN** another writer moves `<B>` to X' before the gateway's update is applied
 - **THEN** the upstream refuses the update expected at X, and nothing of the push is written on X'
 
 #### Scenario: small push on a big repository
-- **GIVEN** a repository of 1.2 GiB and u01 who adds a 1 KiB file
+- **GIVEN** a repository of 1.2 GiB and u01 who adds a 1 KiB file on `<B>`
 - **WHEN** the push is written
 - **THEN** the gateway downloads nothing of the repository from the upstream, and sends only the new commit, its new trees and the new file
-
-### Requirement: Pushes queued per repository
-The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served. A push's base X SHALL be the head checked upstream when it takes the write lock. A push MUST wait for its turn instead of being refused, within `GITACL_MAX_CONCURRENT_PUSHES` pushes in flight per repository (default 8, waiting included, replacing the current process-wide semaphore in `limits.rs` with per-repository permits so one workspace's push queue cannot exhaust another repository's permits; instance-wide load shedding remains governed by `GITACL_MAX_CONNECTIONS`) and `GITACL_PUSH_QUEUE_SECS` of wait (default 60). Beyond a repository's `GITACL_MAX_CONCURRENT_PUSHES` permits, a push SHALL be refused at once before reading its body with HTTP 503 and `Retry-After` in under 1 s; if waiting for the write lock exceeds `GITACL_PUSH_QUEUE_SECS`, the push SHALL abort before any upstream write with `git-acl: too many pushes queued: retry in 30 s` (HTTP 503 with `Retry-After: 30`, or a failed side-band Git status carrying that fixed line if `#85` keepalive already started the HTTP 200 response), never with the code `upstream`.
-
-#### Scenario: two simultaneous pushes on folders invisible to each other
-- **GIVEN** u01 and u03 do not see each other's folders
-- **WHEN** they push at the same time
-- **THEN** both pushes are accepted, one after the other, and neither gets `fetch first`
-
-#### Scenario: outside write during the wait in the queue
-- **GIVEN** u01's push waits in the queue, and a commit in a folder u01 does not see is written directly on GitHub meanwhile
-- **WHEN** u01's push takes the write lock
-- **THEN** it is checked and rebuilt on the new head and accepted, without `fetch first`
-
-#### Scenario: more than six pushes in a minute across identities
-- **GIVEN** six pushes on the repository were written in the last minute (each author within the retained per-identity `GITACL_PUSHES_PER_MINUTE=6` limit)
-- **WHEN** a seventh push arrives from an identity that has not reached its per-identity limit
-- **THEN** it goes through the queue like any push, is written if accepted, and the log carries `ALERT envelope` for the push rate (a seventh push from the same identity in one minute is still refused at admission by the per-identity rate limiter)
-
-#### Scenario: too many pushes
-- **GIVEN** 8 pushes are in flight for a repository
-- **WHEN** a ninth arrives for that same repository
-- **THEN** it gets HTTP 503 with `Retry-After` in under 1 s, its body not read
-- **AND** on a hosted instance with another repository within `GITACL_MAX_CONNECTIONS`, pushes to that other repository still queue and succeed using its own per-repository permits
-
-#### Scenario: wait too long
-- **GIVEN** GitHub is so slow that bob's push waited 60 s for its turn
-- **WHEN** the wait ends
-- **THEN** bob's push aborts before any upstream write with `git-acl: too many pushes queued: retry in 30 s` (HTTP 503 with `Retry-After: 30`, or a failed side-band Git status carrying that line if `#85` keepalive already opened HTTP 200), never with the code `upstream`, and nothing is written
-
 
 ## ADDED Requirements
 
@@ -280,4 +248,4 @@ Deleting a non-default branch SHALL be allowed only to a super-admin resolved at
 A non-fast-forward update SHALL be refused on `default_branch` for every identity and on non-default branches for non-super-admins. A branch-local super-admin may rewrite a non-default branch only after advertisement CAS, exact upstream lease (`--force-with-lease=refs/heads/<B>:<H_B>`), nearest upstream anchor `M` replay (`tip = M` when resetting backwards with zero new commits; orphan histories refused `Code::Branch`), ACL/format/file-size/different-reader/super-admin-retention validation, merge refusal, and history-cutoff checks. A filtered view cannot rewrite hidden commits before its promotion boundary. The read-back table SHALL distinguish positive tip/descendant (`Accepted`), `g == H_B` read twice at least 1 s apart with an explicit upstream refusal status line (`Refused`, classified via `classify_upstream_failure`, or `push outcome unknown` when no explicit refusal status line was received), moved upstream (`Observed::Moved` and `fetch first`), and pre-upload `[rejected] (stale info)` without positive read-back (`fetch first`), using the bounded `relate` shallow date rule from the design.
 
 ### Requirement: Multi-branch write admission
-The pre-body `may_write_somewhere` check SHALL inspect cached rules for every known branch or target the first parsed command where feasible. A caller with write rights only on a feature branch MUST be admitted past `NO_WRITE_BODY_CAP` even when it is read-only on `main`; final authorization remains branch-local after the isolated pack is parsed.
+The pre-body `may_write_somewhere` check SHALL inspect `last_branches` and cached rules for every known branch, admitting past `NO_WRITE_BODY_CAP` (`4 MiB`) unless `last_branches` is known, every branch has valid cached rules, and the caller has no write rights on any branch. A caller with write rights only on a feature branch MUST therefore not be capped at `NO_WRITE_BODY_CAP` when `main` is read-only; final target-branch authorization remains branch-local after the isolated pack is parsed.
