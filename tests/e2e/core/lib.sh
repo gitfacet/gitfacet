@@ -376,14 +376,14 @@ refusal_lines() { printf '%s\n' "$OUT" | grep -cE 'git-acl: (denied:|refusé :)'
 # rebase <identity> <dir>: git pull --rebase (conflicts resolved keeping local work).
 rebase() { gi "$1" "$2" pull -q --rebase -X theirs origin main; }
 
-# Pause relay in front of josh (X15) and gateway using it.
+# Pause relay in front of upstream (X15/X16) and gateway using it as JOSH_REMOTE.
 start_pause_gateway() {
   : >"$WORK/pause-hook"
   rm -f "$WORK/pause-port"
-  python3 "$CORE_DIR/receive-pause.py" "$JOSH" "$WORK/pause-port" "$WORK/pause-hook" 2>"$WORK/pause.log" &
+  python3 "$CORE_DIR/receive-pause.py" "http://127.0.0.1:$(upstream_port)" "$WORK/pause-port" "$WORK/pause-hook" 2>"$WORK/pause.log" &
   PAUSE_PID=$!
   local i
   for i in $(seq 1 50); do [ -s "$WORK/pause-port" ] && break; sleep 0.1; done
-  GW_PAUSE_PORT="$(start_gateway pause "http://127.0.0.1:$(cat "$WORK/pause-port")")" || return 1
+  GW_PAUSE_PORT="$(start_gateway pause "$JOSH" JOSH_REMOTE="http://127.0.0.1:$(cat "$WORK/pause-port")")" || return 1
   URL_PAUSE="http://127.0.0.1:$GW_PAUSE_PORT/private/depot.git"
 }

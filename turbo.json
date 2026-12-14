@@ -47,7 +47,8 @@
     "TRIVY_VERSION",
     "ACTIONLINT_VERSION",
     "ZIZMOR_VERSION",
-    "CI_CACHE_SALT"
+    "CI_CACHE_SALT",
+    "CI_HEAVY_RUNNER"
   ],
   "tasks": {
     "server-rust": {

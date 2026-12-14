@@ -1,4 +1,4 @@
-# ADR-017 — Sign-in with Better Auth, the web app as OIDC issuer
+# ADR-018 — Sign-in with Better Auth, the web app as OIDC issuer
 
 ## Status
 

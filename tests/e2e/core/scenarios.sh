@@ -585,7 +585,7 @@ sc_X14() {
 sc_X15() {
   [ -n "${URL_PAUSE:-}" ] || start_pause_gateway || { ko "X15: pause gateway"; return; }
   clone claire c "$URL_PAUSE"; put c rh/x15.md "claire"; commit c "X15 claire"
-  # Right before josh writes: antoine removes claire from @rh directly upstream.
+  # Right before the direct upstream write: antoine removes claire from @rh directly upstream.
   cat >"$WORK/x15-hook.sh" <<HOOK
 #!/usr/bin/env bash
 . "$CORE_DIR/lib.sh" >/dev/null 2>&1
@@ -594,7 +594,8 @@ HOOK
   printf 'bash %s\n' "$WORK/x15-hook.sh" >"$WORK/pause-hook"
   push claire c
   expect_rcfail X15
-  expect_out X15 "remote: git-acl: denied: refs/heads/main: upstream"
+  expect_out X15 "remote: git-acl: denied: refs/heads/main: fast-forward"
+  expect_out X15 "fetch first"
   check "hook ran" grep -q "HOOK rc=0" "$WORK/pause.log"
   check "HEAD == H2 (revocation)" test "$(up_git log -1 --format=%s main | tr -d '\r')" = "X15 revocation"
   check "nothing from claire written" absent rh/x15.md
@@ -606,7 +607,7 @@ sc_X16() {
   up_change "X16 grant claire dev" "printf 'version: 1\nmembers:\n  - alice\n  - bob\n  - claire\n' > .org/groups/dev.yaml"
   clone claire c "$URL_PAUSE"; put c dev/x16.md "claire rollback attempt"; commit c "X16 claire"
   rm -f "$WORK/x16-ran"
-  # Right after rights check / H fetch, before josh's write ref advertisement: roll main back to h0.
+  # Right after rights check / H fetch, before upstream's write ref advertisement: roll main back to h0.
   cat >"$WORK/x16-hook.sh" <<HOOK
 #!/usr/bin/env bash
 . "$CORE_DIR/lib.sh" >/dev/null 2>&1
@@ -616,7 +617,8 @@ HOOK
   local log_start; log_start="$(wc -l < "$WORK/pause.log" 2>/dev/null || echo 0)"
   push claire c
   expect_rcfail X16
-  expect_out X16 "remote: git-acl: denied: refs/heads/main: upstream"
+  expect_out X16 "remote: git-acl: denied: refs/heads/main: fast-forward"
+  expect_out X16 "fetch first"
   check "X16: not push outcome unknown" bash -c '! printf "%s" "$1" | grep -qi "outcome unknown"' _ "$OUT"
   check "X16: hook ran" test -f "$WORK/x16-ran"
   check "X16: relay logged hook" bash -c 'tail -n +"$1" "$2" | grep -q "HOOK rc=0"' _ "$((log_start + 1))" "$WORK/pause.log"

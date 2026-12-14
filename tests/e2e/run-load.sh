@@ -22,7 +22,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck disable=SC1091
 . "$HERE/load/cases.sh"
 
-SMALL="A1 B1 C1 D1 E1 F1 F2 G1 H1 J1 K1 L1 M1 N1 R2"
+SMALL="A1 B1 C1 D1 E1 E2 E3 E4 E5 R2 R-RIGHTS Q1 Q2 F1 F2 G1 H1 J1 K1 L1 M1 N1 V1"
 LARGE="$SMALL I1"
 if [ "$#" -gt 0 ]; then
   SCENARIOS="$*"
@@ -61,11 +61,16 @@ RESULTS=""
 BAD=0
 T_ALL="$(now)"
 for SC in $SCENARIOS; do
-  if ! declare -F "ld_$SC" >/dev/null; then echo "unknown scenario: $SC" >&2; exit 2; fi
+  case "$SC" in
+    5.9b) fn=ld_Q1 ;;
+    5.10) fn=ld_Q2 ;;
+    *) fn="ld_${SC//-/_}" ;;
+  esac
+  if ! declare -F "$fn" >/dev/null; then echo "unknown scenario: $SC" >&2; exit 2; fi
   echo "== $SC"
   t0="$(now)"
   REASONS=""
-  "ld_$SC"
+  "$fn"
   gw_stop
   secs="$(since "$t0")"
   allowed="$(known_reasons "$SC")"
