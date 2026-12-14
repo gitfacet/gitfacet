@@ -1,9 +1,22 @@
 //! Types shared by the core, gateway, and modules (plan §2.2).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 
 use crate::maintenance::OpGuard;
+
+/// Validated upstream heads for one repository generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchSnapshot {
+    pub heads: BTreeMap<String, String>,
+}
+
+impl BranchSnapshot {
+    pub fn default_head(&self, branch: &str) -> Option<&str> {
+        self.heads.get(branch).map(String::as_str)
+    }
+}
 
 /// Hardening state of a josh process, as seen by the gateway.
 pub const JOSH_UNKNOWN: u8 = 0;
@@ -134,6 +147,13 @@ pub struct TenantContext {
 }
 
 impl TenantContext {
+    /// Validated default branch at the tenant/session boundary. The field remains named
+    /// `branch` for compatibility with the client-credentials migration and defaults to `main`
+    /// in deployed single-tenant configurations.
+    pub fn default_branch(&self) -> &str {
+        &self.branch
+    }
+
     /// Key for all core caches: `<id>\0<repo>`.
     pub fn cache_key(&self) -> RepoKey {
         RepoKey(Arc::from(format!("{}\u{0}{}", self.id, self.repo)))
