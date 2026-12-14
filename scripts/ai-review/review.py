@@ -48,7 +48,8 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Sequence
 
-DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+DEFAULT_PROVIDERS: tuple[str, ...] = ("cloudflare", "deepseek")
 DEFAULT_REASONING_EFFORT = "high"
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_QUANTIZATIONS: tuple[str, ...] = ("fp8", "mxfp8", "fp16", "bf16", "fp32", "unknown")
@@ -991,8 +992,8 @@ def explain_status(status: int) -> str:
         return "OpenRouter refused the request (HTTP 403: key limit, guardrail or moderation)"
     if status in (404, 503):
         return (
-            f"no OpenRouter provider accepts this request (HTTP {status}): only zero-data-retention providers "
-            "that do not collect data and support every request parameter and the allowed quantization policy are allowed"
+            f"no OpenRouter provider accepts this request (HTTP {status}): no configured provider "
+            "satisfies the privacy, request-parameter and quantization policies"
         )
     if status == 429:
         return "OpenRouter rate limit (HTTP 429)"
@@ -1021,7 +1022,7 @@ class OpenRouterClient:
         self.api_key = api_key
         self.model = model
         self.url = base_url.rstrip("/") + "/chat/completions"
-        self.providers = providers or []
+        self.providers = list(DEFAULT_PROVIDERS) if providers is None else list(providers)
         self.quantizations = list(DEFAULT_QUANTIZATIONS) if quantizations is None else list(quantizations)
         self.max_output_tokens = max_output_tokens
         self.reasoning_effort = reasoning_effort
@@ -1034,9 +1035,11 @@ class OpenRouterClient:
         self.providers_seen: set[str] = set()
 
     def provider_preferences(self) -> dict[str, Any]:
-        prefs: dict[str, Any] = {"data_collection": "deny", "zdr": True, "require_parameters": True}
+        prefs: dict[str, Any] = {"data_collection": "allow", "zdr": False, "require_parameters": True}
         if self.providers:
             prefs["only"] = self.providers
+            prefs["order"] = self.providers
+            prefs["allow_fallbacks"] = True
         if self.quantizations:
             prefs["quantizations"] = self.quantizations
         return prefs
@@ -2095,7 +2098,8 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
             quantizations = []
         else:
             quantizations = [item.strip() for item in quant_raw.split(",") if item.strip()]
-        providers = [p.strip() for p in os.environ.get("GITFACET_REVIEW_PROVIDERS", "").split(",") if p.strip()]
+        provider_raw = os.environ.get("GITFACET_REVIEW_PROVIDERS", "").strip()
+        providers = [p.strip() for p in provider_raw.split(",") if p.strip()] if provider_raw else list(DEFAULT_PROVIDERS)
         effort = (os.environ.get("GITFACET_REVIEW_REASONING_EFFORT") or "").strip() or DEFAULT_REASONING_EFFORT
         state.update({
             "status": "ready", "mergeBase": merge_base, "model": (os.environ.get("GITFACET_REVIEW_MODEL") or "").strip() or DEFAULT_MODEL,

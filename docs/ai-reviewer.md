@@ -139,9 +139,9 @@ Repository variables, all optional:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GITFACET_REVIEW_MODEL` | `deepseek/deepseek-v4.1-flash-1017` | OpenRouter model; `deepseek/deepseek-v4-pro-0813` is the stronger, about 15 to 20 times dearer option |
+| `GITFACET_REVIEW_MODEL` | `deepseek/deepseek-v4.1-flash-1214` | OpenRouter model; `deepseek/deepseek-v4-pro-0813` is the stronger, about 15 to 20 times dearer option |
 | `GITFACET_REVIEW_REASONING_EFFORT` | `high` | `reasoning.effort` sent to OpenRouter; `none` omits it |
-| `GITFACET_REVIEW_PROVIDERS` | (any eligible) | Comma-separated OpenRouter provider slugs allowed |
+| `GITFACET_REVIEW_PROVIDERS` | `cloudflare,deepseek` | Ordered comma-separated OpenRouter provider slugs |
 | `GITFACET_REVIEW_QUANTIZATIONS` | `fp8,mxfp8,fp16,bf16,fp32,unknown` | Allowed OpenRouter quantizations (`any` or `none` omits the filter) |
 | `GITFACET_REVIEW_MAX_SECONDS` | `600` | Time limit counted from the launch of the model loop |
 
@@ -154,11 +154,11 @@ submit and `submit_review` becomes mandatory.
 
 ## Data sent to OpenRouter
 
-Every request carries `provider: {data_collection: "deny", zdr: true, require_parameters: true}`
-(plus `quantizations` unless `GITFACET_REVIEW_QUANTIZATIONS` is `any` or `none`):
-OpenRouter routes only to endpoints that neither store nor train on the data and that support
-every parameter of the request (tools, reasoning). If none qualifies, the review is incomplete and
-names this policy. The request contains the system prompt, the repository instructions, the
+Every request carries `provider: {data_collection: "allow", zdr: false, require_parameters: true}`
+with the ordered `cloudflare` and `deepseek` allowlist by default, plus `quantizations` unless
+`GITFACET_REVIEW_QUANTIZATIONS` is `any` or `none`. OpenRouter routes only to endpoints allowed
+by the workspace policy that support every request parameter (tools, reasoning). If none qualifies,
+the review is incomplete and names this policy. The request contains the system prompt, the repository instructions, the
 pull-request title and description, review threads, the diff and the files the model chooses to
 read.
 
@@ -232,8 +232,8 @@ loaded from the merge base for every changed-file directory. Unresolved review t
 root comment and the newest replies, rendering up to the three latest replies in the first prompt.
 
 `GITFACET_REVIEW_QUANTIZATIONS` defaults to `fp8,mxfp8,fp16,bf16,fp32,unknown`. Set it to `any` or
-`none` to omit the filter, or provide a comma-separated list. Every choice keeps strict zero-data
-retention, `data_collection: deny`, and required request parameters.
+`none` to omit the filter, or provide a comma-separated list. The default route allows CI data collection with `zdr: false`, keeps `cloudflare` first and
+uses `deepseek` as the fallback. Set an explicit provider list when a different policy is approved.
 
 ## Differences from Themis' deep review
 
@@ -243,7 +243,7 @@ differences:
 - Runs in its own isolated `ai-review` job inside `ci.yml` instead of its own separate workflow.
 - A standard-library Python loop with read-only tools instead of the Pi coding agent with a
   shell.
-- Strict zero-data-retention routing; Themis allows data collection and pins its providers.
+- The default route uses the same explicit Cloudflare → DeepSeek policy as Themis. GitFacet CI review inputs use the non-ZDR workspace policy (`data_collection: allow`, `zdr: false`).
 - Incremental commit-diff review resumes context from the previous completed head, while no
   Actions-cache session is persisted between pushes; earlier findings are still matched by path and title.
 - Time limit of 10 minutes instead of 45 (investigation) and 55 (publication).
