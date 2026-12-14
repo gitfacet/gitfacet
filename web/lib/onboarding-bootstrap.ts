@@ -1,7 +1,7 @@
-import { isMap, isScalar, isSeq, parseDocument, type YAMLMap } from "yaml";
-import { IDENTITIES_PATH, IDENTITIES_VERSION, MAX_NAME, NAME_RE, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
-import { classifyPushFailure, PUSH_FAILURE_TEXT, type PushFailure } from "./permissions-edit.ts";
-import { replicaName } from "./workspace-paths.ts";
+import { isMap, isScalar, isSeq, parseDocument, stringify, type YAMLMap } from "yaml";
+import { applyChange, IDENTITIES_PATH, IDENTITIES_VERSION, IdentityError, MAX_NAME, NAME_RE, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
+import { blockedReason, classifyPushFailure, EditError, PUSH_FAILURE_TEXT, renderPermissions as editPermissions, type DesiredGrant, type PushFailure } from "./permissions-edit.ts";
+import { lineDiff, ownLinesDiff, type FileDiff } from "./line-diff.ts";
 
 const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const ACL_PRINCIPAL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -410,6 +410,7 @@ export class BootstrapError extends Error {
 }
 
 const FORBIDDEN_EXISTING_DIRECTORY = "This repository already has a GitFacet directory. Only a repository super-admin can add members; workspace roles never widen repository rights.";
+const UNVERIFIED = "Verify your own GitHub access to this repository first.";
 
 function renderIdentities(identity: BootstrapIdentity, issuerUrl: string, username: string, admin = true): string {
   const doc = parseDocument(`version: ${IDENTITIES_VERSION}\nidentities: {}\n`);
@@ -426,11 +427,11 @@ function renderIdentities(identity: BootstrapIdentity, issuerUrl: string, userna
   return doc.toString({ lineWidth: 0 });
 }
 
-function renderPermissions(): string {
+function renderPermissions(username: string): string {
   const doc = parseDocument("version: 2\ngrants: {}\n");
   const root = doc.contents as YAMLMap;
   root.set("version", 2);
-  root.set("grants", doc.createNode({ "@all": "read" }));
+  root.set("grants", doc.createNode({ "@all": "read", [username]: "admin" }));
   return doc.toString({ lineWidth: 0 });
 }
 
@@ -466,77 +467,76 @@ export function planBootstrapFiles(input: {
   selfValidateDirectory(identities, input.identity, input.issuerUrl, input.username);
 
   const files: BootstrapFile[] = [{ path: IDENTITIES_PATH, text: identities }];
-  if (!input.hasPermissions) files.push({ path: ".permissions", text: renderPermissions() });
+  if (!input.hasPermissions) files.push({ path: ".permissions", text: renderPermissions(input.username) });
   if (status === "empty_repo" || input.isEmptyRepo) files.push({ path: "README.md", text: "# Memory repository\n\nThis repository is ready for your team memory.\n" });
   return files;
+}
+
+/** `text: null` deletes the file. */
+export type BootstrapChange = { path: string; text: string | null };
+
+function renderEntry(name: string, value: unknown, key: "identities" | "grants"): string {
+  return stringify({ [key]: { [name]: value } }, { lineWidth: 0 });
+}
+
+/**
+ * Adds the caller to an existing directory, with admin on the root folder and no super-admin flag.
+ * Only for a caller whose own GitHub write access is proven: they could push this change to GitHub
+ * themselves. `preview` holds only the lines about the caller, never what the files already contain.
+ */
+export function planJoinFiles(input: {
+  directory: { path: string; text: string };
+  permissionsText: string | null;
+  identity: BootstrapIdentity;
+  issuerUrl: string;
+  username: string;
+}): { files: BootstrapChange[]; preview: BootstrapFile[]; diff: FileDiff[] } {
+  const iss = normalizeIssuer(input.issuerUrl);
+  const { files } = applyChange(input.directory, {
+    action: "add_member", name: input.username, admin: false, sub: input.identity.sub, ...(iss ? { iss } : {}), email: identityEmails(input.identity)[0],
+  });
+  const blocked = blockedReason(input.permissionsText);
+  if (blocked) throw new EditError("unsupported", blocked);
+  const current = parseDocument(input.permissionsText ?? "").toJS() as { inherit?: boolean; grants?: Record<string, DesiredGrant["role"]> | null } | null;
+  const grants = Object.entries(current?.grants ?? {}).map(([principal, role]) => ({ principal, role }));
+  // A rule left behind for a name nobody holds: taking that name would silently take its rights.
+  if (grants.some((g) => g.principal === input.username)) throw new IdentityError("exists", `${input.username} is already used in this repository. Choose another name.`);
+  const permissions = editPermissions(input.permissionsText, { inherit: current?.inherit !== false, grants: [...grants, { principal: input.username, role: "admin" }] });
+  const preview = [
+    { path: IDENTITIES_PATH, text: renderEntry(input.username, { ...(iss ? { iss } : {}), sub: input.identity.sub }, "identities") },
+    { path: ".permissions", text: renderEntry(input.username, "admin", "grants") },
+  ];
+  // Lines of the caller's own entry, plus the keys every such file has.
+  const bare = (line: string) => line.trim().replaceAll('"', "");
+  const own = new Set([...preview.flatMap((f) => f.text.split("\n").map(bare)), `version: ${IDENTITIES_VERSION}`]);
+  const mine = (line: string) => own.has(bare(line));
+  const directory = files.find((f) => f.path === IDENTITIES_PATH)!.text!;
+  return {
+    files: [...files, { path: ".permissions", text: permissions }],
+    preview,
+    diff: [
+      { path: IDENTITIES_PATH, ...(input.directory.path === USERS_PATH ? { from: USERS_PATH } : {}), ...ownLinesDiff(input.directory.text, directory, mine) },
+      input.permissionsText === null
+        ? { path: ".permissions", created: true, lines: lineDiff("", permissions) }
+        : { path: ".permissions", ...ownLinesDiff(input.permissionsText, permissions, mine) },
+    ],
+  };
 }
 
 export type BootstrapExecutionInspection = RepoBootstrapInspection & {
   sha: string | null;
   username: string;
   canDirectCommit: boolean;
+  /** What the person reviews. When joining, only the added lines. */
   proposedFiles: BootstrapFile[];
+  /** The same changes as a Git diff, for the review pop-up. */
+  diff?: FileDiff[];
+  /** What is committed, when it differs from the preview. Never returned to the browser. */
+  commitFiles?: BootstrapChange[];
   commitMessage: string;
-  agentPrompt: string;
 };
 
-export function buildBootstrapAgentPrompt(input: {
-  mode: "bootstrap" | "needs_member" | "invalid_directory";
-  owner: string;
-  name: string;
-  branch: string;
-  gatewayCloneUrl: string;
-  identity: BootstrapIdentity;
-  issuerUrl: string;
-  username: string;
-  identitiesYaml?: string | null;
-  permissionsYaml?: string | null;
-}): string {
-  const email = (input.identity.email ?? input.identity.emails?.[0] ?? input.identity.verifiedEmails?.[0])?.trim() || "(none)";
-  const normIss = normalizeIssuer(input.issuerUrl) ?? input.issuerUrl.trim();
-  const yamlSnippet = input.mode === "bootstrap"
-    ? (input.identitiesYaml ?? renderIdentities(input.identity, input.issuerUrl, input.username, true))
-    : renderIdentities(input.identity, input.issuerUrl, input.username, false);
-
-  let directoryInstruction: string;
-  if (input.mode === "bootstrap") {
-    directoryInstruction = `Create ${IDENTITIES_PATH} with this exact content:`;
-  } else if (input.mode === "needs_member") {
-    directoryInstruction = `This repository already has a GitFacet directory. Ask a repository super-admin to add your entry to ${IDENTITIES_PATH} (or open a pull request for them to review; if the repository still uses legacy ${USERS_PATH}, migrate it to ${IDENTITIES_PATH} version ${IDENTITIES_VERSION} and remove ${USERS_PATH}):`;
-  } else {
-    directoryInstruction = `The existing directory or access rules have YAML, version/schema, or principal errors. Repair or create ${IDENTITIES_PATH} as version: ${IDENTITIES_VERSION} (removing ${USERS_PATH} if both exist), preserve every valid existing identity and admin entry, declare any principals referenced by existing .permissions or .org/groups/*.yaml files, and ensure this signed-in identity entry is present:`;
-  }
-
-  return [
-    input.mode === "needs_member" ? "Request or add your GitFacet identity in this repository." : "Initialize GitFacet access in this repository.",
-    `Repository: ${input.owner}/${input.name}`,
-    `Branch: ${input.branch}`,
-    `Gateway clone URL: ${input.gatewayCloneUrl}`,
-    "",
-    "The signed-in identity is exact and must be preserved:",
-    `iss: ${normIss}`,
-    `sub: ${input.identity.sub}`,
-    `email: ${email}`,
-    `username: ${input.username}`,
-    "",
-    directoryInstruction,
-    "```yaml",
-    yamlSnippet.trimEnd(),
-    "```",
-    ...(input.mode === "bootstrap" && input.permissionsYaml
-      ? ["", "Create .permissions only when it is missing with this exact content:", "```yaml", input.permissionsYaml.trimEnd(), "```"]
-      : []),
-    "",
-    "Preserve every existing identity and admin entry. Do not overwrite unrelated files. If you lack write rights or the branch is protected, use a pull request.",
-    "Verify with `gfct auth login`, then `git clone` the gateway URL and confirm your account can access the repository.",
-  ].join("\n");
-}
-
 export function buildBootstrapInspection(input: {
-  owner: string;
-  name: string;
-  branch: string;
-  gatewayCloneUrl: string;
   sha: string | null;
   identitiesText?: string | null;
   usersText?: string | null;
@@ -545,6 +545,10 @@ export function buildBootstrapInspection(input: {
   identity: BootstrapIdentity;
   issuerUrl: string;
   username?: string;
+  /** The caller proved their own write access on GitHub (lib/github-access.ts). */
+  verified?: { login: string } | null;
+  /** Root `.permissions`, read only for a verified caller who is joining. */
+  permissionsText?: string | null;
 }): BootstrapExecutionInspection {
   if (!input.issuerUrl.trim()) throw new BootstrapError("issuer_missing", "OIDC issuer is not configured.");
   const memberName = input.username ?? deriveDirectoryUsername(input.identity.email ?? input.identity.emails?.[0] ?? input.identity.verifiedEmails?.[0]);
@@ -557,6 +561,7 @@ export function buildBootstrapInspection(input: {
     isEmptyRepo: !input.sha,
     existingAcl: input.existingAcl,
   });
+  if (result.status === "needs_member" && input.verified) return joinInspection(input, result, memberName);
   const canDirectCommit = result.status === "empty_repo" || result.status === "needs_bootstrap";
   const proposedFiles = canDirectCommit
     ? planBootstrapFiles({
@@ -569,35 +574,51 @@ export function buildBootstrapInspection(input: {
         existingAcl: input.existingAcl,
       })
     : [];
-  const identitiesYaml = canDirectCommit ? proposedFiles.find((f) => f.path === IDENTITIES_PATH)?.text ?? null : null;
-  const permissionsYaml = canDirectCommit ? proposedFiles.find((f) => f.path === ".permissions")?.text ?? null : null;
-  const promptMode = result.status === "needs_member" ? "needs_member" : result.status === "invalid_directory" ? "invalid_directory" : "bootstrap";
-  const agentPrompt = result.status === "ready"
-    ? ""
-    : buildBootstrapAgentPrompt({
-        mode: promptMode,
-        owner: input.owner,
-        name: input.name,
-        branch: input.branch,
-        gatewayCloneUrl: input.gatewayCloneUrl,
-        identity: input.identity,
-        issuerUrl: input.issuerUrl,
-        username: memberName,
-        identitiesYaml,
-        permissionsYaml,
-      });
   return {
     ...result,
     sha: input.sha,
     username: result.memberName ?? memberName,
     canDirectCommit,
     proposedFiles,
+    diff: proposedFiles.map((f) => ({ path: f.path, created: true, lines: lineDiff("", f.text) })),
     commitMessage: canDirectCommit ? `chore(onboarding): initialize GitFacet access for ${memberName}` : "",
-    agentPrompt,
   };
 }
 
+function joinInspection(input: Parameters<typeof buildBootstrapInspection>[0], result: RepoBootstrapInspection, username: string): BootstrapExecutionInspection {
+  const base = {
+    ...result,
+    sha: input.sha,
+    username,
+  };
+  const directory = input.identitiesText != null ? { path: IDENTITIES_PATH, text: input.identitiesText } : { path: USERS_PATH, text: input.usersText! };
+  try {
+    const plan = planJoinFiles({ directory, permissionsText: input.permissionsText ?? null, identity: input.identity, issuerUrl: input.issuerUrl, username });
+    return {
+      ...base,
+      canDirectCommit: true,
+      proposedFiles: plan.preview,
+      diff: plan.diff,
+      commitFiles: plan.files,
+      commitMessage: `chore(org): add ${username} with admin on the root folder\n\nGitHub write access verified for ${input.verified!.login}.`,
+    };
+  } catch (err) {
+    if (!(err instanceof IdentityError || err instanceof EditError)) throw err;
+    // The name can be changed, so the form stays usable.
+    return { ...base, canDirectCommit: err.code === "exists", proposedFiles: [], commitMessage: "", error: err.message };
+  }
+}
+
+/** Everything a bootstrap commit writes, hidden lines included: what the review is bound to. */
+export const reviewedContent = (i: BootstrapExecutionInspection) => JSON.stringify([i.status, i.commitFiles ?? i.proposedFiles, i.commitMessage]);
+
+const CHANGED = "The repository changed since you opened this. Review the new changes, then commit again.";
+
 export type ExecuteRepoBootstrapRequest = {
+  /** What the person reviewed, as given with the preview (the route requires it). */
+  digest?: string;
+  /** The person reviewed joining an existing directory, not creating one. */
+  join?: boolean;
   username?: string;
   identity: BootstrapIdentity;
   issuerUrl: string;
@@ -607,10 +628,12 @@ export type ExecuteRepoBootstrapRequest = {
 export type ExecuteRepoBootstrapDeps = {
   inspect(username?: string): Promise<BootstrapExecutionInspection>;
   tryHeadSha(): Promise<string | null>;
-  createMultiFileCommit(parent: string, files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
+  createMultiFileCommit(parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
   seedEmptyRepoFiles(files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
   compareAndSwapBranch(before: string, after: string): Promise<void>;
   statusOf?(error: unknown): number | null;
+  /** Digest of what would be committed: checked against the reviewed one on every attempt. */
+  digestOf?(inspection: BootstrapExecutionInspection): string;
   maxAttempts?: number;
 };
 
@@ -642,15 +665,22 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
       return bootstrapFailure(status === 0 ? "unavailable" : classifyPushFailure(status, String((error as Error).message ?? "")));
     }
     if (inspection.status === "ready") return { ok: false, status: 409, error: "already_configured", message: "This repository is already configured for your account." };
-    if (inspection.status === "needs_member") return { ok: false, status: 403, error: "forbidden", message: FORBIDDEN_EXISTING_DIRECTORY };
+    // The directory appeared or went away since the preview: never commit something else than reviewed.
+    if (inspection.status === "needs_member" && !req.join) return { ok: false, status: 403, error: "forbidden", message: FORBIDDEN_EXISTING_DIRECTORY };
     if (inspection.status === "invalid_directory") return { ok: false, status: 422, error: "invalid_directory", message: inspection.error ?? `Fix ${IDENTITIES_PATH} in Git before bootstrapping.` };
+    if (inspection.status !== "needs_member" && req.join) return { ok: false, status: 409, error: "changed", message: CHANGED };
+    if (inspection.status === "needs_member" && inspection.error) return { ok: false, status: 422, error: "invalid", message: inspection.error };
     if (!inspection.canDirectCommit || inspection.proposedFiles.length === 0) {
       return { ok: false, status: 403, error: "forbidden", message: FORBIDDEN_EXISTING_DIRECTORY };
+    }
+    if (deps.digestOf) {
+      if (!req.digest) return { ok: false, status: 422, error: "invalid", message: "Review the changes before committing." };
+      if (deps.digestOf(inspection) !== req.digest) return { ok: false, status: 409, error: "changed", message: CHANGED };
     }
     const author = req.authorEmail ? { name: inspection.username, email: req.authorEmail } : undefined;
     try {
       const commit = inspection.sha
-        ? await deps.createMultiFileCommit(inspection.sha, inspection.proposedFiles, inspection.commitMessage, author)
+        ? await deps.createMultiFileCommit(inspection.sha, inspection.commitFiles ?? inspection.proposedFiles, inspection.commitMessage, author)
         : await deps.seedEmptyRepoFiles(inspection.proposedFiles, inspection.commitMessage, author);
       if (!inspection.sha) {
         return { ok: true, commitSha: commit.sha, files: inspection.proposedFiles.map((f) => f.path), memberName: inspection.username, attempts: attempt };
@@ -668,7 +698,7 @@ export async function executeRepoBootstrap(deps: ExecuteRepoBootstrapDeps, req: 
   return bootstrapFailure("moved");
 }
 
-export type BootstrapRouteRepo = { id: string; githubRepo: string; defaultBranch: string; enabled: boolean };
+export type BootstrapRouteRepo = { id: string; installationId: number; githubRepo: string; defaultBranch: string; enabled: boolean };
 export type BootstrapRepoSource = { apiUrl: string; owner: string; name: string; branch: string; token: string };
 
 export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
@@ -676,18 +706,23 @@ export type BootstrapRouteDeps<Repo extends BootstrapRouteRepo = BootstrapRouteR
   currentSession(): Promise<{ userId: string; orgId?: string | null } | null>;
   isOrgAdmin(userId: string, orgId: string): Promise<boolean>;
   currentIdentity(): Promise<{ sub: string; emails: string[] } | null>;
+  /** The caller's own, recent proof of GitHub write access to this repository, if any. */
+  verifiedAccess(req: Request, target: { userId: string; orgId: string; repoId: string; installationId: number }): { login: string } | null;
   findOrgRepoById(orgId: string, id: string): Promise<Repo | null>;
   readToken(repo: Repo): Promise<string>;
   repoToken(repo: Repo): Promise<{ token: string }>;
+  /**
+   * Keyed digest of what a person reviewed. Keyed because it also covers lines they aren't shown: a
+   * plain hash would let them check guesses about those.
+   */
+  reviewDigest(content: string): string;
   issuer(): string;
   githubApiUrl(): string;
   githubWebUrl(): string;
-  gatewayUrl(): string;
-  getWorkspaceSlug(orgId: string): Promise<string | null>;
   tryHeadSha(src: BootstrapRepoSource): Promise<string | null>;
   tryRawText(src: BootstrapRepoSource, sha: string, path: string): Promise<string | null>;
   loadAclFilesAt(src: BootstrapRepoSource, sha: string): Promise<ExistingRepoAcl>;
-  createMultiFileCommit(src: BootstrapRepoSource, parent: string, files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
+  createMultiFileCommit(src: BootstrapRepoSource, parent: string, files: BootstrapChange[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
   seedEmptyRepoFiles(src: BootstrapRepoSource, files: BootstrapFile[], message: string, author?: { name: string; email: string }): Promise<{ sha: string }>;
   compareAndSwapBranch(src: BootstrapRepoSource, before: string, after: string): Promise<void>;
   statusOf(err: unknown): number | null;
@@ -700,20 +735,23 @@ type BootstrapContext<Repo extends BootstrapRouteRepo = BootstrapRouteRepo> = {
   identity: { sub: string; emails: string[] };
   repo: Repo;
   src: BootstrapRepoSource;
+  verified: { login: string } | null;
 };
 
 const bootstrapJson = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store, private" } });
 const bootstrapFail = (status: number, error: string, message?: string) => bootstrapJson({ error, ...(message ? { message } : {}) }, status);
 
-async function bootstrapContext<Repo extends BootstrapRouteRepo>(id: string, write: boolean, deps: BootstrapRouteDeps<Repo>): Promise<BootstrapContext<Repo> | null> {
+async function bootstrapContext<Repo extends BootstrapRouteRepo>(req: Request, id: string, write: boolean, deps: BootstrapRouteDeps<Repo>): Promise<BootstrapContext<Repo> | "unverified" | null> {
   const session = await deps.currentSession();
   if (!session?.orgId || !(await deps.isOrgAdmin(session.userId, session.orgId))) return null;
   const identity = await deps.currentIdentity();
   const repo = await deps.findOrgRepoById(session.orgId, id);
   if (!identity || !repo || !repo.enabled) return null;
+  const verified = deps.verifiedAccess(req, { userId: session.userId, orgId: session.orgId, repoId: repo.id, installationId: repo.installationId });
+  if (write && !verified) return "unverified";
   const token = write ? (await deps.repoToken(repo)).token : await deps.readToken(repo);
   const [owner, name] = repo.githubRepo.split("/");
-  return { orgId: session.orgId, identity, repo, src: { apiUrl: deps.githubApiUrl(), owner, name, branch: repo.defaultBranch, token } };
+  return { orgId: session.orgId, identity, repo, src: { apiUrl: deps.githubApiUrl(), owner, name, branch: repo.defaultBranch, token }, verified };
 }
 
 async function inspectRouteBootstrap<Repo extends BootstrapRouteRepo>(ctx: BootstrapContext<Repo>, deps: BootstrapRouteDeps<Repo>, username?: string): Promise<BootstrapExecutionInspection> {
@@ -723,13 +761,9 @@ async function inspectRouteBootstrap<Repo extends BootstrapRouteRepo>(ctx: Boots
   const [identitiesText, usersText] = sha ? await Promise.all([deps.tryRawText(ctx.src, sha, IDENTITIES_PATH), deps.tryRawText(ctx.src, sha, USERS_PATH)]) : [null, null];
   const needsAclScan = !!sha && identitiesText === null && usersText === null;
   const existingAcl = needsAclScan ? await deps.loadAclFilesAt(ctx.src, sha) : null;
-  const slug = await deps.getWorkspaceSlug(ctx.orgId);
-  const gatewayCloneUrl = slug ? `${deps.gatewayUrl()}/${replicaName(slug, ctx.repo.githubRepo)}.git` : `${deps.gatewayUrl()}/${ctx.repo.githubRepo}.git`;
+  const joining = !!ctx.verified && !!sha && !needsAclScan;
+  const permissionsText = joining ? await deps.tryRawText(ctx.src, sha, ".permissions") : null;
   return buildBootstrapInspection({
-    owner: ctx.src.owner,
-    name: ctx.src.name,
-    branch: ctx.src.branch,
-    gatewayCloneUrl,
     sha,
     identitiesText,
     usersText,
@@ -738,14 +772,16 @@ async function inspectRouteBootstrap<Repo extends BootstrapRouteRepo>(ctx: Boots
     identity: { sub: ctx.identity.sub, emails: ctx.identity.emails },
     issuerUrl,
     username,
+    verified: ctx.verified,
+    permissionsText,
   });
 }
 
 /** Handles `GET /api/org/repos/[id]/bootstrap` with strict org-admin, ownership, and enabled checks. */
 export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: Request, id: string, deps: BootstrapRouteDeps<Repo>): Promise<Response> {
   try {
-    const c = await bootstrapContext(id, false, deps);
-    if (!c) return bootstrapFail(404, "not_found");
+    const c = await bootstrapContext(req, id, false, deps);
+    if (!c || c === "unverified") return bootstrapFail(404, "not_found");
     const rawUsername = new URL(req.url).searchParams.get("username") ?? undefined;
     if (rawUsername !== undefined && validateDirectoryUsername(rawUsername)) {
       return bootstrapFail(400, "invalid_username", validateDirectoryUsername(rawUsername)!);
@@ -753,6 +789,7 @@ export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: R
     const i = await inspectRouteBootstrap(c, deps, rawUsername);
     return bootstrapJson({
       status: i.status,
+      githubLogin: c.verified?.login ?? null,
       branch: c.repo.defaultBranch,
       memberName: i.memberName ?? i.username,
       isAdmin: i.isAdmin,
@@ -760,8 +797,9 @@ export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: R
       directoryPath: i.directoryPath,
       canDirectCommit: i.canDirectCommit,
       proposedFiles: i.proposedFiles,
+      diff: i.diff ?? [],
       commitMessage: i.commitMessage,
-      agentPrompt: i.agentPrompt,
+      ...(i.canDirectCommit && !i.error ? { digest: deps.reviewDigest(reviewedContent(i)) } : {}),
       ...(i.error ? { error: i.error } : {}),
     });
   } catch (err) {
@@ -776,10 +814,10 @@ export async function handleBootstrapGet<Repo extends BootstrapRouteRepo>(req: R
   }
 }
 
-/** Handles `POST /api/org/repos/[id]/bootstrap` with exact origin, org-admin, ownership, and confirmation checks. */
+/** Handles `POST /api/org/repos/[id]/bootstrap` with exact origin, org-admin, ownership, confirmation, and the caller's own GitHub write access. */
 export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: Request, id: string, deps: BootstrapRouteDeps<Repo>): Promise<Response> {
   if (req.headers.get("origin") !== deps.appOrigin(req)) return bootstrapFail(403, "bad_origin");
-  const body = (await req.json().catch(() => null)) as { confirm?: unknown; username?: unknown } | null;
+  const body = (await req.json().catch(() => null)) as { confirm?: unknown; username?: unknown; join?: unknown; digest?: unknown } | null;
   if (!body || body.confirm !== true || (body.username !== undefined && typeof body.username !== "string")) {
     return bootstrapFail(400, "invalid_request");
   }
@@ -787,8 +825,9 @@ export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: 
     return bootstrapFail(400, "invalid_username", validateDirectoryUsername(body.username)!);
   }
   try {
-    const c = await bootstrapContext(id, true, deps);
+    const c = await bootstrapContext(req, id, true, deps);
     if (!c) return bootstrapFail(404, "not_found");
+    if (c === "unverified") return bootstrapFail(403, "unverified", UNVERIFIED);
     const result = await executeRepoBootstrap(
       {
         inspect: (username) => inspectRouteBootstrap(c, deps, username),
@@ -797,8 +836,9 @@ export async function handleBootstrapPost<Repo extends BootstrapRouteRepo>(req: 
         seedEmptyRepoFiles: (files, message, author) => deps.seedEmptyRepoFiles(c.src, files, message, author),
         compareAndSwapBranch: (before, after) => deps.compareAndSwapBranch(c.src, before, after),
         statusOf: (err) => deps.statusOf(err),
+        digestOf: (i) => deps.reviewDigest(reviewedContent(i)),
       },
-      { username: body.username as string | undefined, identity: { sub: c.identity.sub, emails: c.identity.emails }, issuerUrl: deps.issuer(), authorEmail: c.identity.emails[0] },
+      { digest: typeof body.digest === "string" ? body.digest : undefined, join: body.join === true, username: body.username as string | undefined, identity: { sub: c.identity.sub, emails: c.identity.emails }, issuerUrl: deps.issuer(), authorEmail: c.identity.emails[0] },
     );
     if (!result.ok) return bootstrapFail(result.status, result.error, result.message);
     return bootstrapJson({ ok: true, commitSha: result.commitSha, commitUrl: `${deps.githubWebUrl()}/${c.repo.githubRepo}/commit/${result.commitSha}`, files: result.files, memberName: result.memberName });

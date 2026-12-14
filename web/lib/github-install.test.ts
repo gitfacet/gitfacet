@@ -1,8 +1,8 @@
 // Installation callback (§4.3.4) and claim flow (§4.3.5).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CLAIM_COOKIE, NEXT_COOKIE, handleCallback, handleClaim, parseNext, retarget, startInstall, type ClaimDeps } from "./github-install.ts";
-import { createInstallState } from "./github-state.ts";
+import { ACCOUNT_PROOF_COOKIE, CLAIM_COOKIE, NEXT_COOKIE, handleCallback, handleClaim, parseNext, retarget, startInstall, type ClaimDeps } from "./github-install.ts";
+import { createInstallState, verifyAccountProof } from "./github-state.ts";
 import type { GhInstallation } from "./github-app.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 
@@ -40,6 +40,8 @@ function setup(o: Opts = {}) {
     syncInstallation: async (id) => void synced.push(id),
     stateSecret: SECRET,
     appSlug: "gitfacet",
+    clientId: "client",
+    appUrl: "https://app.example",
     webUrl: "https://github.com",
     nowSec: () => NOW,
     log: () => {},
@@ -96,6 +98,9 @@ test("happy path: workspace and installation written, synced, token revoked", as
   assert.deepEqual(s.synced, [100]);
   assert.deepEqual(s.revoked, ["ghu_c0de"]);
   assert.ok(out.cookies.some((c) => c.name === "gf_install" && c.maxAge === 0));
+  const proof = out.cookies.find((c) => c.name === ACCOUNT_PROOF_COOKIE)!;
+  assert.equal(proof.path, "/api/org/repos");
+  assert.equal(verifyAccountProof(proof.value, { secret: SECRET, nowSec: NOW, userId: "user_alice", orgId: "org_acme", installationId: 100 })?.g.login, "alice");
 });
 
 test("installation_id absent from user list -> refused, no writes", async () => {
@@ -138,6 +143,40 @@ test("installation already linked to another organization -> refused", async () 
   assert.deepEqual(s.synced, []);
 });
 
+const UPDATE = { code: null, state: null, installation_id: "100", setup_action: "update" };
+const LINK = {
+  installationId: 100, accountId: 500, accountLogin: "acme", accountType: "Organization", repositorySelection: "selected",
+  htmlUrl: "x", installedByUserId: "user_bob", installedByGithubId: 1, installedByGithubLogin: "bob",
+} as const;
+
+test("update without state: the workspace's own installation is synced", async () => {
+  const s = setup();
+  await s.store.linkInstallation(await s.store.upsertWorkspace("org_acme", "acme", "Acme"), LINK);
+  const alice = { userId: "user_alice", orgId: "org_acme" };
+  assert.equal((await handleCallback(UPDATE, alice, { install: null }, s.deps)).redirect, "/?connected=acme");
+  assert.deepEqual(s.synced, [100]);
+
+  const member = { ...s.deps, isOrgAdmin: async () => false };
+  assert.equal((await handleCallback(UPDATE, alice, { install: null }, member)).redirect, "/?github_error=not_admin");
+  assert.deepEqual(s.synced, [100]);
+});
+
+test("update without state, any other installation: GitHub sign-in first, then already_linked or the chooser", async () => {
+  const s = setup({ installations: [ORG_INST] });
+  const alice = { userId: "user_alice", orgId: "org_acme" };
+  const writes = s.store.state.writes;
+  const out = await handleCallback({ ...UPDATE, code: "untrusted" }, alice, { install: null }, s.deps);
+  const url = new URL(out.redirect);
+  assert.equal(url.pathname, "/login/oauth/authorize");
+  assert.deepEqual(s.revoked, [], "a code without state is never exchanged");
+  assert.equal(s.store.state.writes, writes);
+
+  const back = () => handleCallback({ code: "c0de", state: url.searchParams.get("state"), installation_id: null, setup_action: null }, alice, { install: out.cookies[0].value }, s.deps);
+  assert.equal((await back()).redirect, "/connect/choose");
+  await s.store.linkInstallation(await s.store.upsertWorkspace("org_other", "other", "Other"), LINK);
+  assert.equal((await back()).redirect, "/?github_error=already_linked");
+});
+
 test("setup_action=request -> no writes", async () => {
   const s = setup();
   const out = await handleCallback(params(s.state, { setup_action: "request", installation_id: null, code: null }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
@@ -168,6 +207,7 @@ test("without installation_id: signed chooser, then link via /api/github/claim",
   assert.equal((await handleClaim({ installation_id: 100 }, { userId: "user_alice" }, null, s.deps)).status, 403);
   const ok = await handleClaim({ installation_id: 100 }, { userId: "user_alice" }, cookie.value, s.deps);
   assert.equal(ok.status, 200);
+  assert.ok(ok.cookies.some((c) => c.name === ACCOUNT_PROOF_COOKIE && c.value));
   assert.equal(s.store.state.installations[0].installationId, 100);
   assert.deepEqual(s.synced, [100]);
 });
@@ -176,4 +216,13 @@ test("without installation_id and nothing administrable -> none_found", async ()
   const s = setup({ role: "member", ghUserId: 1 });
   const out = await handleCallback(params(s.state, { installation_id: null }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/?github_error=none_found");
+});
+
+test("no account proof unless the person administers the GitHub account and it was linked", async () => {
+  const refused = [setup({ role: "member", ghUserId: 1 }), setup({ orgAdmin: false }), setup({ installations: [] }), setup({ failExchange: true })];
+  for (const s of refused) {
+    const out = await handleCallback(params(s.state), { userId: "user_alice" }, { install: s.nonce }, s.deps);
+    assert.match(out.redirect, /github_error/);
+    assert.ok(!out.cookies.some((c) => c.name === ACCOUNT_PROOF_COOKIE), out.redirect);
+  }
 });

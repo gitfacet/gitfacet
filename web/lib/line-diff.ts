@@ -3,6 +3,26 @@
 /** `gap`: unchanged lines left out between two hunks. */
 export type DiffLine = { kind: "same" | "add" | "del" | "gap"; text: string };
 
+/** One file of a diff. `hidden`: changed lines left out because the reader has no access to them. */
+export type FileDiff = { path: string; from?: string; created?: boolean; lines: DiffLine[]; hidden?: number };
+
+/**
+ * A diff for someone who can't read the file: only added lines accepted by `mine` are kept. Everything
+ * else becomes a gap, and changed lines among it are counted, not shown.
+ */
+export function ownLinesDiff(before: string, after: string, mine: (line: string) => boolean): Pick<FileDiff, "lines" | "hidden"> {
+  const lines: DiffLine[] = [];
+  let hidden = 0;
+  for (const l of lineDiff(before, after)) {
+    if (l.kind === "add" && mine(l.text)) lines.push(l);
+    else {
+      if (l.kind === "add" || l.kind === "del") hidden++;
+      if (lines.at(-1)?.kind !== "gap") lines.push({ kind: "gap", text: "" });
+    }
+  }
+  return { lines, hidden };
+}
+
 function split(text: string): string[] {
   const lines = text.split("\n");
   if (lines.at(-1) === "") lines.pop();

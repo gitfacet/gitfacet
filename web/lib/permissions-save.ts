@@ -4,6 +4,7 @@
 // between, everything is checked again on the new head; the save only stops when the .permissions
 // file itself changed, or when the branch keeps moving.
 import { directoryName, resolve, type RepoModel } from "./acl.ts";
+import { CHANGED_MESSAGE, commitPreview, digestOf, type CommitPreview, type FileChange } from "./commit-preview.ts";
 import {
   classifyPushFailure,
   commitMessage,
@@ -34,19 +35,65 @@ export type SaveRequest = {
   body: unknown; // { inherit, grants } as sent by the browser
   identity: { sub: string; emails: string[] };
   branch: string;
+  /** Digest of the preview that was reviewed (the route requires it). */
+  digest?: string;
 };
 
-export type SaveOutcome =
-  | { ok: true; commitSha: string; path: string; attempts: number }
-  | { ok: false; status: number; error: string; message: string };
+type Failure = { ok: false; status: number; error: string; message: string };
+export type SaveOutcome = { ok: true; commitSha: string; path: string; attempts: number } | Failure;
 
 const FAILURE_STATUS: Record<PushFailure, number> = { conflict: 409, moved: 409, protected: 409, no_write: 403, not_found: 404, unavailable: 503 };
-const failure = (f: PushFailure): SaveOutcome => ({ ok: false, status: FAILURE_STATUS[f], error: f, message: PUSH_FAILURE_TEXT[f] });
+const failure = (f: PushFailure): Failure => ({ ok: false, status: FAILURE_STATUS[f], error: f, message: PUSH_FAILURE_TEXT[f] });
 
-export async function saveFolderAccess(deps: SaveDeps, req: SaveRequest): Promise<SaveOutcome> {
+/** The commit for a folder's access at a head, or why this person can't make it. */
+function planFolderAccess(model: RepoModel, req: SaveRequest): { ok: true; me: string; path: string; text: string; message: string; changes: FileChange[] } | Failure {
   const { dir, baseText, identity } = req;
   const path = dir ? `${dir}/.permissions` : ".permissions";
+  // Rights and content are checked on the exact commit the new commit will sit on.
+  const me = directoryName(model.org, identity.sub, identity.emails);
+  if (!me) return { ok: false, status: 403, error: "forbidden", message: "Your account isn't in this repository's directory (.org/identities.yaml), so it has no rights to change." };
+  if (dir !== "" && !model.entries.some((e) => e.path === dir && e.type === "dir"))
+    return { ok: false, status: 404, error: "not_found", message: `The folder ${dir}/ no longer exists on ${req.branch}.` };
+  if (resolve(model, me, dir, "dir").role !== "admin")
+    return {
+      ok: false,
+      status: 403,
+      error: "forbidden",
+      message: `Only people with Full access on ${dir ? `${dir}/` : "the repository root"} can change who has access.`,
+    };
+  const perm = model.perms[dir];
+  const currentText = perm?.text ?? null;
+  if (currentText !== baseText) return failure("conflict");
 
+  let text: string;
+  let desired;
+  try {
+    desired = parseDesired(req.body, model.org);
+    text = renderPermissions(currentText, desired);
+  } catch (err) {
+    if (err instanceof EditError) return { ok: false, status: err.code === "no_changes" ? 400 : 422, error: err.code, message: err.message };
+    throw err;
+  }
+
+  const before = { inherit: perm?.folder.inherit ?? true, grants: perm?.folder.grants ?? [] };
+  const message = commitMessage(path, before, desired, me);
+  return { ok: true, me, path, text, message, changes: [{ path, before: currentText, after: text }] };
+}
+
+/** What saving would commit. The file is repository content: only someone who may change it gets the diff. */
+export async function previewFolderAccess(deps: Pick<SaveDeps, "loadHead" | "statusOf">, req: SaveRequest): Promise<{ ok: true; preview: CommitPreview } | Failure> {
+  let head: { sha: string; model: RepoModel };
+  try {
+    head = await deps.loadHead();
+  } catch (err) {
+    return fromGitHubError(deps, err);
+  }
+  const plan = planFolderAccess(head.model, req);
+  return plan.ok ? { ok: true, preview: commitPreview(plan.changes, plan.message) } : plan;
+}
+
+export async function saveFolderAccess(deps: SaveDeps, req: SaveRequest): Promise<SaveOutcome> {
+  const { identity } = req;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let head: { sha: string; model: RepoModel };
     try {
@@ -56,38 +103,17 @@ export async function saveFolderAccess(deps: SaveDeps, req: SaveRequest): Promis
     }
 
     // Rights and content are checked on the exact commit the new commit will sit on.
-    const me = directoryName(head.model.org, identity.sub, identity.emails);
-    if (!me) return { ok: false, status: 403, error: "forbidden", message: "Your account isn't in this repository's directory (.org/identities.yaml), so it has no rights to change." };
-    if (dir !== "" && !head.model.entries.some((e) => e.path === dir && e.type === "dir"))
-      return { ok: false, status: 404, error: "not_found", message: `The folder ${dir}/ no longer exists on ${req.branch}.` };
-    if (resolve(head.model, me, dir, "dir").role !== "admin")
-      return {
-        ok: false,
-        status: 403,
-        error: "forbidden",
-        message: `Only people with Full access on ${dir ? `${dir}/` : "the repository root"} can change who has access.`,
-      };
-    const perm = head.model.perms[dir];
-    const currentText = perm?.text ?? null;
-    if (currentText !== baseText) return failure("conflict");
+    const plan = planFolderAccess(head.model, req);
+    if (!plan.ok) return plan;
+    if (req.digest !== undefined && digestOf(plan.changes, plan.message) !== req.digest) return { ok: false, status: 409, error: "changed", message: CHANGED_MESSAGE };
+    const { me, path, text, message } = plan;
 
-    let text: string;
-    let desired;
-    try {
-      desired = parseDesired(req.body, head.model.org);
-      text = renderPermissions(currentText, desired);
-    } catch (err) {
-      if (err instanceof EditError) return { ok: false, status: err.code === "no_changes" ? 400 : 422, error: err.code, message: err.message };
-      throw err;
-    }
-
-    const before = { inherit: perm?.folder.inherit ?? true, grants: perm?.folder.grants ?? [] };
     const email = identity.emails[0];
     try {
       const commit = await deps.createCommit(head.sha, {
         path,
         text,
-        message: commitMessage(path, before, desired, me),
+        message,
         author: email ? { name: me, email } : undefined,
       });
       await deps.compareAndSwap(head.sha, commit.sha);
@@ -103,7 +129,7 @@ export async function saveFolderAccess(deps: SaveDeps, req: SaveRequest): Promis
   return failure("moved");
 }
 
-function fromGitHubError(deps: SaveDeps, err: unknown): SaveOutcome {
+function fromGitHubError(deps: Pick<SaveDeps, "statusOf">, err: unknown): Failure {
   const status = deps.statusOf(err);
   if (status === null) throw err;
   return failure(status === 0 ? "unavailable" : classifyPushFailure(status, (err as Error).message));

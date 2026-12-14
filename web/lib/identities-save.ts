@@ -3,7 +3,8 @@
 // rights were checked, and the branch only moves if it still points there. Only a super-admin of
 // that head may change the directory, like a push of `.org/` through the gateway.
 import { directoryName, resolve, type RepoModel } from "./acl.ts";
-import { applyChange, IdentityError, parseIdentities, type DirectoryChange, type DirectoryFile, type Identity, type IdentityRequest } from "./identities.ts";
+import { applyChange, IDENTITIES_PATH, IdentityError, parseIdentities, USERS_PATH, type DirectoryChange, type DirectoryFile, type Identity, type IdentityRequest } from "./identities.ts";
+import { CHANGED_MESSAGE, commitPreview, digestOf, type CommitPreview, type FileChange } from "./commit-preview.ts";
 import { planRemoval, toPreview, type RemovalPreview } from "./identity-removal.ts";
 import { classifyPushFailure, PUSH_FAILURE_TEXT, type PushFailure } from "./permissions-edit.ts";
 
@@ -98,13 +99,37 @@ export async function previewRemoval(deps: IdentityReadDeps, req: { name: string
   }
 }
 
+/** Stands for a service account's machine id in a preview: the real one is only made for the commit. */
+const UNASSIGNED = "mch_assigned-on-commit";
+
+/** What a person reviews for a change to the directory alone. */
+function planChange(dir: DirectoryFile | null, change: DirectoryChange): { changes: FileChange[]; message: string } {
+  const edit = applyChange(dir, change.action === "add_service" ? { ...change, sub: UNASSIGNED } : change);
+  const after = edit.files.find((f) => f.path === IDENTITIES_PATH)!.text!;
+  return { changes: [{ path: IDENTITIES_PATH, ...(dir!.path === USERS_PATH ? { from: USERS_PATH } : {}), before: dir!.text, after }], message: edit.message };
+}
+
+/** The commit a change would make, for a super-admin of the head, like `previewRemoval`. */
+export async function previewIdentityChange(deps: IdentityReadDeps, req: { change: DirectoryChange; caller: Caller }): Promise<{ ok: true; preview: CommitPreview } | Failure> {
+  try {
+    const head = await deps.loadHead();
+    const who = mayEditDirectory(head.model, req.caller);
+    if (!who.ok) return who;
+    const { changes, message } = planChange(await directoryAt(deps, head.sha, head.model), req.change);
+    return { ok: true, preview: commitPreview(changes, message) };
+  } catch (err) {
+    if (err instanceof IdentityError) return fromIdentityError(err);
+    return fromGitHubError(deps, err);
+  }
+}
+
 /**
- * Commits a change. A removal clears every rule naming the person and needs the digest of the preview
- * that was reviewed: if the result would differ by now, nothing is written.
+ * Commits a change. A removal clears every rule naming the person. `digest` is the one of the preview
+ * that was reviewed (the routes require it): if the result would differ by now, nothing is written.
  */
 export async function saveIdentityChange(
   deps: IdentityDeps,
-  req: { change: DirectoryChange | Extract<IdentityRequest, { action: "remove" }>; caller: Caller },
+  req: { change: DirectoryChange | Extract<IdentityRequest, { action: "remove" }>; caller: Caller; digest?: string },
 ): Promise<SaveOutcome> {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let head: { sha: string; model: RepoModel };
@@ -123,9 +148,15 @@ export async function saveIdentityChange(
     try {
       if (req.change.action === "remove") {
         const plan = await planRemoval((p) => deps.readText(head.sha, p), dir, head.model, req.change.name);
-        if (plan.digest !== req.change.digest) throw new IdentityError("changed", "The repository changed since you opened this. Review the new changes, then commit again.");
+        if (plan.digest !== req.change.digest) throw new IdentityError("changed", CHANGED_MESSAGE);
         edit = plan.edit;
-      } else edit = applyChange(dir, head.model, req.change);
+      } else {
+        if (req.digest !== undefined) {
+          const { changes, message } = planChange(dir, req.change);
+          if (digestOf(changes, message) !== req.digest) throw new IdentityError("changed", CHANGED_MESSAGE);
+        }
+        edit = applyChange(dir, req.change);
+      }
     } catch (err) {
       if (err instanceof IdentityError) return fromIdentityError(err);
       return fromGitHubError(deps, err);

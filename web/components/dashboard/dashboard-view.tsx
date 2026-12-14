@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { BookOpen, ExternalLink, FolderGit2, GitBranch, Globe, Lock, Plus } from "lucide-react";
+import { BookOpen, ExternalLink, FolderGit2, GitBranch, Globe, KeyRound, Lock, Plus } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,9 +12,13 @@ export type Flash = { kind: "ok" | "info" | "error"; text: string } | null;
 const ERRORS: Record<string, string> = {
   state: "The install link expired or isn't yours. Start again from here.",
   not_admin: "You need to be an admin of both this workspace and the chosen GitHub account.",
-  already_linked: "This GitHub installation is already linked to another workspace.",
+  already_linked: "This GitHub account is already connected to another workspace. Switch to that workspace, or disconnect the account there first.",
   none_found: "None of the GitHub installations you administer is available for this workspace.",
   github_unavailable: "GitHub isn't responding. Try again in a moment.",
+  no_write_access: "Your own GitHub account can't write to this repository, so you can't add yourself. If you're signed in to GitHub with another account, switch accounts there and verify again.",
+  branch_protected: "Your GitHub account can't push directly to this repository's main branch (it is protected). Ask a GitHub admin of the repository, or add yourself through a pull request.",
+  access_declined: "GitHub didn't confirm your access. Verify again to add yourself.",
+  access_expired: "The GitHub check expired or isn't yours. Verify again.",
   not_configured: "The GitHub app isn't configured on this server yet.",
 };
 
@@ -118,7 +122,7 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                   {inst.repos.map((r) => (
                     <li key={r.id} className="flex items-center gap-3 px-3 py-2.5">
                       <div className="min-w-0 flex-1">
-                        <Link href={view.workspace ? replicaPath(view.workspace.slug, r.githubRepo) : "/"} className="block truncate font-mono text-sm font-medium hover:underline">
+                        <Link href={view.workspace ? (r.enabled ? readerPath : replicaPath)(view.workspace.slug, r.githubRepo) : "/"} className="block truncate font-mono text-sm font-medium hover:underline">
                           {view.workspace ? replicaName(view.workspace.slug, r.githubRepo) : r.githubRepo}
                         </Link>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -134,14 +138,24 @@ export function DashboardView({ orgName, view, admin, flash }: { orgName: string
                         </div>
                       </div>
                       {view.workspace && r.enabled && (
-                        <Link
-                          href={readerPath(view.workspace.slug, r.githubRepo)}
-                          aria-label={`Read ${r.githubRepo}`}
-                          title="Read the repository"
-                          className={buttonVariants({ variant: "ghost", size: "icon" })}
-                        >
-                          <BookOpen />
-                        </Link>
+                        <div className="flex items-center">
+                          <Link
+                            href={readerPath(view.workspace.slug, r.githubRepo)}
+                            aria-label={`Read ${r.githubRepo}`}
+                            title="Read the repository"
+                            className={buttonVariants({ variant: "ghost", size: "icon" })}
+                          >
+                            <BookOpen />
+                          </Link>
+                          <Link
+                            href={replicaPath(view.workspace.slug, r.githubRepo)}
+                            aria-label={`Explore the permissions of ${r.githubRepo}`}
+                            title="Permissions explorer"
+                            className={buttonVariants({ variant: "ghost", size: "icon" })}
+                          >
+                            <KeyRound />
+                          </Link>
+                        </div>
                       )}
                       {admin && <RepoToggle repoId={r.id} enabled={r.enabled} name={r.githubRepo} />}
                     </li>

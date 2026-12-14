@@ -11,7 +11,7 @@ export async function POST(req: Request) {
   if (!checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return jsonNoStore({ error: "bad_origin" }, 403);
   let deps;
   try {
-    deps = installDeps();
+    deps = installDeps(req);
   } catch {
     return jsonNoStore({ error: "unavailable" }, 503);
   }
@@ -31,7 +31,7 @@ export async function POST(req: Request) {
 export async function GET(req: Request) {
   let deps;
   try {
-    deps = installDeps();
+    deps = installDeps(req);
   } catch {
     return jsonNoStore({ error: "unavailable" }, 503);
   }

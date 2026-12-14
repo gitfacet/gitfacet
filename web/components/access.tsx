@@ -33,15 +33,15 @@ const ROLE_ITEMS = [
   { value: REMOVE, label: "Remove" },
 ];
 
-/** Editable role: Full access / Can edit / Can view, or Remove. */
-export function RoleSelect({ role, onChange, label }: { role: Role; onChange: (r: Role | null) => void; label?: string }) {
+/** Editable role: Full access / Can edit / Can view, or Remove. A service account never gets Full access. */
+export function RoleSelect({ role, onChange, label, service = false }: { role: Role; onChange: (r: Role | null) => void; label?: string; service?: boolean }) {
   return (
     <Select items={ROLE_ITEMS} value={role} onValueChange={(v) => onChange(String(v) === REMOVE ? null : (v as Role))}>
       <SelectTrigger size="sm" aria-label={label} className="shrink-0 border-transparent text-muted-foreground shadow-none hover:bg-muted hover:text-foreground">
         <SelectValue />
       </SelectTrigger>
       <SelectContent alignItemWithTrigger={false} align="end" className="min-w-56">
-        {(["admin", "write", "read"] as const).map((r) => (
+        {(service ? (["write", "read"] as const) : (["admin", "write", "read"] as const)).map((r) => (
           <SelectItem key={r} value={r}>
             <span className="flex flex-col items-start">
               <span>{ROLE_PLAIN[r].label}</span>

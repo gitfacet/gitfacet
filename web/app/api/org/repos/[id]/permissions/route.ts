@@ -1,12 +1,14 @@
 // POST /api/org/repos/[id]/permissions — saves a folder's access from the explorer as one commit on the
-// served branch. Body: { dir, baseText, inherit, grants: [{ principal, role }] }.
+// served branch. Body: { dir, baseText, inherit, grants: [{ principal, role }] }, with `preview: true`
+// to get the diff without writing anything, or the `digest` of that preview to commit it.
 // The commit is built on the exact head whose rights were checked and the branch is moved with a
 // compare-and-swap (lib/permissions-save.ts), so a concurrent push can never be overwritten or
 // slip in between the check and the write.
 import { InstallationTokenError } from "@/lib/github-app";
 import { compareAndSwapBranch, createCommit, GitHubWriteError, headSha, loadRepo, type RepoSource } from "@/lib/github";
+import { reviewedDigest } from "@/lib/commit-preview";
 import { PUSH_FAILURE_TEXT, type PushFailure } from "@/lib/permissions-edit";
-import { saveFolderAccess } from "@/lib/permissions-save";
+import { previewFolderAccess, saveFolderAccess } from "@/lib/permissions-save";
 import { currentIdentity, currentSession } from "@/lib/server/session";
 import { githubApiUrl, githubWebUrl } from "@/lib/server/env";
 import { tokens } from "@/lib/server/github-token";
@@ -26,10 +28,13 @@ function validDir(dir: unknown): dir is string {
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
-  const body = (await req.json().catch(() => null)) as { dir?: unknown; baseText?: unknown } | null;
+  const body = (await req.json().catch(() => null)) as { dir?: unknown; baseText?: unknown; preview?: unknown } | null;
   if (!body || !validDir(body.dir) || !(body.baseText === null || typeof body.baseText === "string")) {
     return fail(400, "invalid", "Malformed request");
   }
+  const preview = body.preview === true;
+  const digest = reviewedDigest(body);
+  if (!preview && !digest) return fail(422, "invalid", "Review the changes before committing.");
 
   const session = await currentSession();
   if (!session?.orgId) return fail(404, "not_found", "Not found");
@@ -41,7 +46,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
   let src: RepoSource;
   try {
-    const { token } = await tokens().repoToken(repo);
+    const token = preview ? await tokens().readToken(repo) : (await tokens().repoToken(repo)).token;
     const [owner, name] = repo.githubRepo.split("/");
     src = { apiUrl: githubApiUrl(), owner, name, branch: repo.defaultBranch, token };
   } catch (err) {
@@ -50,16 +55,22 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     return fail(f === "no_write" ? 403 : 503, f, PUSH_FAILURE_TEXT[f]);
   }
 
+  const request = { dir: body.dir, baseText: body.baseText as string | null, body, identity, branch: repo.defaultBranch };
+  const statusOf = (err: unknown) => (err instanceof GitHubWriteError ? err.status : null);
   try {
+    if (preview) {
+      const out = await previewFolderAccess({ loadHead: () => loadRepo(src), statusOf }, request);
+      return out.ok ? json({ ...out.preview, branch: repo.defaultBranch }) : fail(out.status, out.error, out.message);
+    }
     const outcome = await saveFolderAccess(
       {
         loadHead: () => loadRepo(src),
         headSha: () => headSha(src),
         createCommit: (parent, file) => createCommit(src, parent, file),
         compareAndSwap: (before, after) => compareAndSwapBranch(src, before, after),
-        statusOf: (err) => (err instanceof GitHubWriteError ? err.status : null),
+        statusOf,
       },
-      { dir: body.dir, baseText: body.baseText as string | null, body, identity, branch: repo.defaultBranch },
+      { ...request, digest: digest! },
     );
     if (!outcome.ok) {
       if (outcome.status >= 409) console.error(`permissions: save refused (${outcome.error}) on ${repo.githubRepo}`);

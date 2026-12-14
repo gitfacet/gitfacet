@@ -2,8 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { Bot, Check, Copy, Loader2, Plus, Trash2 } from "lucide-react";
+import { ReviewCommit } from "@/components/commit-dialog";
 import { Button } from "@/components/ui/button";
-import { identitiesUrl, inputClass, useIdentityChanges } from "./identity-changes";
+import { identitiesUrl, inputClass, useLanded } from "./identity-changes";
 import { RemovalDialog } from "./removal-dialog";
 
 export type ServiceAccount = { name: string; owner?: string; machineId?: string; registered: boolean };
@@ -23,7 +24,7 @@ type Props = {
  * that CI jobs and agents exchange for short-lived tokens.
  */
 export function ServiceAccountsPanel({ repoId, repoName, accounts, me, superAdmin, cloneUrl }: Props) {
-  const { busy, landed, status } = useIdentityChanges();
+  const { landed, status } = useLanded();
   const [removing, setRemoving] = useState<string | null>(null);
 
   return (
@@ -49,7 +50,6 @@ export function ServiceAccountsPanel({ repoId, repoName, accounts, me, superAdmi
                 <Button
                   variant="ghost"
                   size="sm"
-                  disabled={!!busy}
                   aria-label={`Remove ${a.name}`}
                   onClick={() => setRemoving(a.name)}
                 >
@@ -77,7 +77,8 @@ export type AddServiceRepo = {
 
 /** Creates a service account in one of `repos`, those the reader is a super-admin of. */
 export function AddServiceAccount({ repos }: { repos: AddServiceRepo[] }) {
-  const { busy, change, status } = useIdentityChanges();
+  const { landed, status } = useLanded();
+  const [reviewing, setReviewing] = useState(false);
   const [suffix, setSuffix] = useState("");
   const [repoId, setRepoId] = useState(repos[0].id);
   /** `null` until chosen: the reader, by their name in the selected repository. */
@@ -87,9 +88,9 @@ export function AddServiceAccount({ repos }: { repos: AddServiceRepo[] }) {
   return (
     <form
       className="space-y-3"
-      onSubmit={async (e) => {
+      onSubmit={(e) => {
         e.preventDefault();
-        if (await change(repo.id, "add_service", { action: "add_service", name: `agent-${suffix}`, ...(owner ? { owner } : {}) })) setSuffix("");
+        setReviewing(true);
       }}
     >
       <div className="flex flex-wrap items-end gap-3">
@@ -132,15 +133,33 @@ export function AddServiceAccount({ repos }: { repos: AddServiceRepo[] }) {
             ))}
           </select>
         </label>
-        <Button type="submit" disabled={!!busy || !suffix}>
-          {busy ? <Loader2 className="animate-spin" /> : <Plus />}
-          Create and commit
+        <Button type="submit" disabled={!suffix}>
+          <Plus />
+          Create
         </Button>
       </div>
       <p className="text-xs text-muted-foreground">
         It gets only the folders you grant it by name: never @all, never Full access. Its owner, if any, can create client secrets for it too.
       </p>
       {status}
+      {reviewing && (
+        <ReviewCommit
+          title={
+            <>
+              Create <span className="font-mono">agent-{suffix}</span> in <span className="font-mono">{repo.name}</span>
+            </>
+          }
+          url={identitiesUrl(repo.id)}
+          body={{ action: "add_service", name: `agent-${suffix}`, ...(owner ? { owner } : {}) }}
+          note="Its ID (sub) is made when you commit."
+          onClose={() => setReviewing(false)}
+          onCommitted={(commit) => {
+            setReviewing(false);
+            setSuffix("");
+            landed(commit);
+          }}
+        />
+      )}
     </form>
   );
 }

@@ -56,7 +56,7 @@ Two apps: `GitFacet` (production, `https://gitfacet.com`) and `GitFacet Staging`
 | Repository permissions | `Contents`: read & write; `Metadata`: read |
 | Events | `Installation target`, `Repository` (`installation` and `installation_repositories` are always sent) |
 | "Request user authorization (OAuth) during installation" | enabled |
-| Callback URL | `https://gitfacet.com/api/github/callback` |
+| Callback URL | `https://gitfacet.com/api/github/callback` (installation, and the check of a person's own write access before they add themselves to a repository) |
 | Webhook URL | `https://gitfacet.com/api/github/webhook`, with secret `GITHUB_WEBHOOK_SECRET` |
 | User token expiration | enabled |
 

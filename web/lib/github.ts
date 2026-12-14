@@ -57,6 +57,9 @@ export async function tryHeadSha(s: RepoSource): Promise<string | null> {
   return sha;
 }
 
+/** No commit yet. False when GitHub can't tell. */
+export const isEmptyRepo = (s: RepoSource): Promise<boolean> => tryHeadSha(s).then((sha) => sha === null, () => false);
+
 async function tree(s: RepoSource, sha: string): Promise<Entry[]> {
   const res = await fetch(`${base(s)}/git/trees/${sha}?recursive=1`, { headers: headers(s.token), cache: "no-store" });
   if (!res.ok) throw new Error(`GitHub API error: ${res.status}`);
@@ -204,7 +207,7 @@ export async function createCommitFiles(
 export async function createMultiFileCommit(
   s: RepoSource,
   parent: string,
-  files: { path: string; text: string }[],
+  files: { path: string; text: string | null }[],
   message: string,
   author?: { name: string; email: string },
 ): Promise<{ sha: string; nodeId: string }> {

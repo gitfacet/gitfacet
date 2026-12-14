@@ -24,7 +24,7 @@ The onboarding UI MUST direct an administrator to GitHub's repository creation o
 
 ### Requirement: explicit bootstrap confirmation
 
-When a repository has no existing directory (`empty_repo` or `needs_bootstrap`), the UI MUST show the exact proposed files and MUST require an explicit confirmation before any bootstrap commit. It MUST show the branch and offer an agent prompt.
+When a repository has no existing directory (`empty_repo` or `needs_bootstrap`), the UI MUST show the exact proposed files and MUST require an explicit confirmation before any bootstrap commit. It MUST show the branch.
 
 #### Scenario: existing repository needs bootstrap
 
@@ -46,19 +46,56 @@ Generated and validated names MUST match `^[a-z0-9][a-z0-9._-]*$`, be at most 64
 
 Inspection MUST distinguish `ready`, `empty_repo`, `needs_bootstrap`, `needs_member`, and `invalid_directory`, recognizing canonical `.org/identities.yaml` (version 3) and legacy `.org/users.yaml` (version 2). Invalid YAML, schema violations, or simultaneous `.org/identities.yaml` and `.org/users.yaml` MUST return `invalid_directory` and MUST never be overwritten automatically. Before allowing direct bootstrap on a repository without a directory, existing `.permissions` (root and nested) and `.org/groups/*.ya?ml` files MUST be validated against `server/crates/acl/src/parse.rs` rules; ACL syntax/schema errors, unknown `@group` references, or grants/group memberships naming ANY individual principal MUST fail closed as `invalid_directory` (`422`), independent of the caller-chosen `username`.
 
-Workspace `org:admin` roles MUST NEVER read, disclose, or mutate an existing repository directory. When an existing valid directory omits the signed-in caller (`needs_member`) or is malformed (`invalid_directory`), inspection MUST return `canDirectCommit: false`, `proposedFiles: []`, `hasRootPermissions: null`, and `directoryPath: null`, MUST derive the caller's username without consulting existing directory names (preventing a username-existence oracle), MUST NOT include existing directory data in any error or agent prompt, and `POST` MUST refuse direct commits (`403 forbidden` for `needs_member`, `422 invalid_directory` for `invalid_directory`).
+Workspace `org:admin` roles alone MUST NEVER read, disclose, or mutate an existing repository directory; only a caller with a proof of their own GitHub write access may add themselves (see "verified self-onboarding"). Without that proof, when an existing valid directory omits the signed-in caller (`needs_member`) or is malformed (`invalid_directory`), inspection MUST return `canDirectCommit: false`, `proposedFiles: []`, `hasRootPermissions: null`, and `directoryPath: null`, MUST derive the caller's username without consulting existing directory names (preventing a username-existence oracle), MUST NOT include existing directory data in any error, and `POST` MUST refuse direct commits (`403 unverified` without a proof, `403 forbidden` for `needs_member` when the caller did not review joining, `422 invalid_directory` for `invalid_directory`).
 
 #### Scenario: existing directory excludes workspace admin
 
-- **GIVEN** a repository already contains a valid `.org/identities.yaml` or `.org/users.yaml` that does not list the signed-in workspace admin
+- **GIVEN** a repository already contains a valid `.org/identities.yaml` or `.org/users.yaml` that does not list the signed-in workspace admin, who has no proof of GitHub write access
 - **WHEN** the workspace admin opens access setup or sends `POST /api/org/repos/[id]/bootstrap`
-- **THEN** inspection returns `needs_member` with `canDirectCommit: false`, no proposed files, no disclosed member names, a caller-only agent prompt, and `POST` refuses with `403 forbidden`
+- **THEN** inspection returns `needs_member` with `canDirectCommit: false`, no proposed files, no disclosed member names, and `POST` refuses with `403 unverified`
 
 #### Scenario: malformed or conflicting directory
 
 - **GIVEN** `.org/identities.yaml` or `.org/users.yaml` has YAML or version/schema errors, or both files exist together
 - **WHEN** the administrator opens access setup
-- **THEN** the status is `invalid_directory` with `canDirectCommit: false` and the caller-only repair agent prompt is offered without leaking existing file contents
+- **THEN** the status is `invalid_directory` with `canDirectCommit: false` and an error asks to fix the directory in Git, without leaking existing file contents
+
+### Requirement: verified self-onboarding
+
+Every bootstrap commit, in a new or an existing directory, MUST require proof that the signed-in person can write to the repository with their own GitHub account. The proof MUST come from GitHub, asked with that person's user token, and never from the GitHub App's installation or from a workspace role. It MUST be bound to the person, the workspace and the repository, MUST expire after at most ten minutes, and MUST be cancelled by a later refusal. Connecting a GitHub account already proves, with the same kind of user token, that the person administers that account: for thirty minutes this MUST count as proof for the repositories of that installation, for that person and workspace only, so they are not sent to GitHub twice. The user token MUST be revoked after the check and never stored. When the served branch is protected against direct pushes, only a GitHub admin of the repository passes, because the App may be allowed to bypass that protection.
+
+With that proof, a person missing from a valid directory MAY add themselves: an entry without `admin: true`, and an `admin` grant in the root `.permissions`. Every existing entry, grant and comment is kept. The preview is a Git diff in a pop-up, and committing it is the explicit confirmation. For an existing directory it MUST show only the lines about the caller, and MUST say how many other lines the commit rewrites without showing them. The commit MUST carry the digest given with that preview, which covers every line written, hidden ones included; without it the commit is refused (`422`), and if the result would differ nothing is written (`409 changed`). The digest MUST be keyed, so that it can't be used to check guesses about hidden lines. A name already in the directory or in the root grants MUST be refused. In a new directory the caller is super-admin and has an `admin` grant in the root `.permissions` when that file is created.
+
+#### Scenario: a verified writer joins
+
+- **GIVEN** a valid directory without the caller, and a proof that the caller can push to the repository
+- **WHEN** the caller confirms the preview
+- **THEN** one commit adds their entry and their root `admin` grant, and changes nothing else
+
+#### Scenario: GitHub was just connected
+
+- **GIVEN** the caller connected the GitHub account a few minutes ago and enabled one of its repositories
+- **WHEN** they open access setup
+- **THEN** they review the diff directly, without another trip to GitHub
+
+#### Scenario: setup skipped during onboarding
+
+- **GIVEN** a workspace admin who is in no directory entry of an enabled repository, because they skipped setup or the repository is empty
+- **WHEN** they open the repository, its reader, or the Team page
+- **THEN** they are offered to add themselves, and prove their GitHub write access at that point
+- **AND** GitHub sends them back to that same page, where the diff opens or the refusal is shown, never to onboarding
+
+#### Scenario: only the App can write
+
+- **GIVEN** the App's installation can write to the repository but the caller's own GitHub account cannot
+- **WHEN** the caller verifies their access or sends `POST /api/org/repos/[id]/bootstrap`
+- **THEN** no proof is issued and nothing is written
+
+#### Scenario: directory changes after the preview
+
+- **GIVEN** the caller reviewed creating a directory, and one appears before the commit (or the reverse), or any line of the files to commit changes
+- **WHEN** the commit is attempted
+- **THEN** it is refused, and the caller reviews the new changes
 
 ### Requirement: atomicity
 
@@ -78,10 +115,10 @@ For an uninitialized repository with commits, all proposed files MUST be committ
 
 ### Requirement: authorization and no secret leakage
 
-Bootstrap routes MUST require an enabled workspace repository (`repo.enabled`, returning `404 not_found` when disabled). Mutating routes MUST enforce exact origin, current session, Clerk organization-admin re-verification, repository ownership, explicit confirmation, and repository-directory isolation. Installation tokens MUST be least privilege and MUST NOT be logged or returned.
+Bootstrap routes MUST require an enabled workspace repository (`repo.enabled`, returning `404 not_found` when disabled). Mutating routes MUST enforce exact origin, current session, Clerk organization-admin re-verification, repository ownership, the caller's own GitHub write access, explicit confirmation, and repository-directory isolation. Installation tokens MUST be least privilege and MUST NOT be logged or returned.
 
 #### Scenario: protected branch
 
 - **GIVEN** GitHub refuses the direct branch update because the branch is protected
 - **WHEN** the administrator confirms setup
-- **THEN** no branch is overwritten and the UI highlights the copy-pasteable agent prompt with pull-request guidance
+- **THEN** no branch is overwritten and the UI says why GitHub refused the commit

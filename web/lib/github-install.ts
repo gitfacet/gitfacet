@@ -1,11 +1,13 @@
 // GitHub App installation: start, callback, and claim flow (§4.3.3 to §4.3.5, SEC-09 §7.1).
 import type { GhInstallation, GitHubClient } from "./github-app.ts";
-import { createClaim, createInstallState, verifyClaim, verifyInstallState } from "./github-state.ts";
+import { ACCOUNT_PROOF_TTL_SEC, createAccountProof, createClaim, createInstallState, verifyClaim, verifyInstallState } from "./github-state.ts";
 import type { Store, WorkspaceRow } from "./store.ts";
 import { isReservedWorkspaceSlug } from "./workspace-paths.ts";
 
 export const INSTALL_COOKIE = "gf_install";
 export const CLAIM_COOKIE = "gf_claim";
+/** The person who just connected a GitHub account administers it: no second check per repository. */
+export const ACCOUNT_PROOF_COOKIE = "gf_account_proof";
 /** Where to return after installing: `onboarding`, otherwise the dashboard. */
 export const NEXT_COOKIE = "gf_next";
 
@@ -40,12 +42,26 @@ export type InstallDeps = {
   syncInstallation(installationId: number): Promise<unknown>;
   stateSecret: string;
   appSlug: string;
+  clientId: string;
   webUrl: string;
+  /** Public origin of the app: the callback registered on the GitHub App is under it. */
+  appUrl: string;
   nowSec(): number;
   log?: (msg: string) => void;
 };
 
 export type Outcome = { redirect: string; cookies: CookieOp[] };
+
+/** GitHub's sign-in page for the App; it comes back to its single callback with a code and `state`. */
+export function authorizeUrl(deps: { webUrl: string; clientId: string; appUrl: string }, state: string): string {
+  const query = new URLSearchParams({
+    client_id: deps.clientId,
+    redirect_uri: `${deps.appUrl.replace(/\/+$/, "")}/api/github/callback`,
+    state,
+    allow_signup: "false",
+  });
+  return `${deps.webUrl.replace(/\/+$/, "")}/login/oauth/authorize?${query}`;
+}
 
 const clear = (name: string): CookieOp => ({ name, value: "", maxAge: 0, path: "/api/github" });
 
@@ -101,7 +117,7 @@ export function slugify(raw: string | null, fallback: string): string {
   return s;
 }
 
-/** Steps 8 and 9: write in a transaction, then sync. */
+/** Steps 8 and 9: write in a transaction, then sync. The caller has passed `provesAccountAdmin`. */
 async function link(
   deps: InstallDeps,
   userId: string,
@@ -131,7 +147,11 @@ async function link(
   } catch (err) {
     (deps.log ?? console.error)(`callback: sync of ${inst.id} failed: ${(err as Error).message}`);
   }
-  return { redirect: `/?connected=${encodeURIComponent(account.login.toLowerCase())}`, cookies: [] };
+  const proof = createAccountProof(userId, orgId, inst.id, ghUser, deps.stateSecret, deps.nowSec());
+  return {
+    redirect: `/?connected=${encodeURIComponent(account.login.toLowerCase())}`,
+    cookies: [{ name: ACCOUNT_PROOF_COOKIE, value: proof, maxAge: ACCOUNT_PROOF_TTL_SEC, path: "/api/org/repos" }],
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -145,13 +165,37 @@ export type CallbackParams = {
   setup_action: string | null;
 };
 
+/**
+ * GitHub opens the settings page of an App that is already installed, and comes back from it with
+ * `setup_action=update` but without our `state`. Nothing in that URL is trusted: an installation of
+ * the active workspace is only synced, anything else goes through GitHub sign-in to prove who asks.
+ */
+async function handleUpdate(params: CallbackParams, session: { userId: string; orgId?: string | null }, deps: InstallDeps): Promise<Outcome> {
+  const { userId, orgId } = session;
+  try {
+    if (!orgId || !(await deps.isOrgAdmin(userId, orgId))) return { redirect: "/?github_error=not_admin", cookies: [] };
+    const id = /^[0-9]{1,18}$/.test(params.installation_id ?? "") ? Number(params.installation_id) : null;
+    const known = id === null ? null : await deps.store.getInstallation(id);
+    if (known && known.status !== "deleted" && known.orgId === orgId) {
+      await deps.syncInstallation(known.installationId);
+      return { redirect: `/?connected=${encodeURIComponent(known.accountLogin)}`, cookies: [] };
+    }
+  } catch (err) {
+    (deps.log ?? console.error)(`callback: update: ${(err as Error).message}`);
+    return { redirect: "/?github_error=github_unavailable", cookies: [] };
+  }
+  const { state, nonce } = createInstallState(userId, orgId, deps.stateSecret, deps.nowSec());
+  return { redirect: authorizeUrl(deps, state), cookies: [{ name: INSTALL_COOKIE, value: nonce, maxAge: 600, path: "/api/github" }] };
+}
+
 export async function handleCallback(
   params: CallbackParams,
-  session: { userId: string } | null,
+  session: { userId: string; orgId?: string | null } | null,
   cookies: { install: string | null },
   deps: InstallDeps,
 ): Promise<Outcome> {
   if (!session) return { redirect: "/sign-in", cookies: [] };
+  if (!params.state && params.setup_action === "update") return handleUpdate(params, session, deps);
   const cleared = [clear(INSTALL_COOKIE)];
   const fail = (code: string): Outcome => ({ redirect: `/?github_error=${code}`, cookies: cleared });
 
@@ -185,19 +229,20 @@ export async function handleCallback(
       // 7. GitHub account administration check.
       if (!(await provesAccountAdmin(deps, userToken, ghUser, inst))) return fail("not_admin");
       const out = await link(deps, st.u, st.o, ghUser, inst);
-      return { ...out, cookies: cleared };
+      return { ...out, cookies: [...cleared, ...out.cookies] };
     }
 
     // §4.3.5: no installation_id, attach via chooser.
     const allowed: { id: number; login: string; type: string }[] = [];
+    let linked = false;
     for (const inst of mine) {
       const existing = await deps.store.getInstallation(inst.id);
-      if (existing && existing.status !== "deleted") continue;
       if (inst.account && (await provesAccountAdmin(deps, userToken, ghUser, inst))) {
-        allowed.push({ id: inst.id, login: inst.account.login.toLowerCase(), type: inst.account.type });
+        if (existing && existing.status !== "deleted") linked = true;
+        else allowed.push({ id: inst.id, login: inst.account.login.toLowerCase(), type: inst.account.type });
       }
     }
-    if (allowed.length === 0) return fail("none_found");
+    if (allowed.length === 0) return fail(linked ? "already_linked" : "none_found");
     const claim = createClaim(st.u, st.o, allowed, { id: ghUser.id, login: ghUser.login }, deps.stateSecret, deps.nowSec());
     return { redirect: "/connect/choose", cookies: [...cleared, { name: CLAIM_COOKIE, value: claim, maxAge: 600, path: "/api/github" }] };
   } catch (err) {
@@ -246,7 +291,7 @@ export async function handleClaim(
     if (!inst || !inst.account) return { status: 403, body: { error: "forbidden" }, cookies: [] };
     // The installer's GitHub identity was proven on callback and signed in the cookie.
     const out = await link(deps, claim.u, claim.o, claim.g, inst);
-    return { status: 200, body: { redirect: out.redirect }, cookies: [clear(CLAIM_COOKIE)] };
+    return { status: 200, body: { redirect: out.redirect }, cookies: [clear(CLAIM_COOKIE), ...out.cookies] };
   } catch (err) {
     (deps.log ?? console.error)(`claim: unavailable: ${(err as Error).message}`);
     return { status: 503, body: { error: "github_unavailable" }, cookies: [] };

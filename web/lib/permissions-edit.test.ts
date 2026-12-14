@@ -41,6 +41,11 @@ test("parseDesired validates principals and roles", () => {
   assert.throws(() => parseDesired({ inherit: true, grants: [{ principal: "@ghost", role: "read" }] }, org), /Unknown group/);
   assert.throws(() => parseDesired({ inherit: true, grants: [{ principal: "Bob", role: "read" }] }, org), /Invalid name/);
   assert.throws(() => parseDesired({ inherit: true, grants: [{ principal: "agent-ci", role: "read" }] }, org), /reserved/);
+  // A service account of the directory can be given access like anyone else.
+  const withAgent = { ...org, directory: [{ name: "agent-ci", type: "service" as const }] };
+  assert.deepEqual(parseDesired({ inherit: true, grants: [{ principal: "agent-ci", role: "read" }] }, withAgent).grants, [{ principal: "agent-ci", role: "read" }]);
+  // Never admin: the gateway refuses such a file.
+  assert.throws(() => parseDesired({ inherit: true, grants: [{ principal: "agent-ci", role: "admin" }] }, withAgent), /can't have Full access/);
   assert.throws(() => parseDesired({ inherit: true, grants: [{ principal: "bob", role: "owner" }] }, org), /Malformed/);
   assert.throws(() => parseDesired({ inherit: "no", grants: [] }, org), /Malformed/);
 });

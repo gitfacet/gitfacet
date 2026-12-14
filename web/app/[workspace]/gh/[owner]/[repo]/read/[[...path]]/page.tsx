@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { BookOpen, ChevronRight, ExternalLink, FolderTree, Lock } from "lucide-react";
+import { BookOpen, ChevronRight, ExternalLink, Lock } from "lucide-react";
 import { Markdown } from "@/components/reader/markdown";
+import { PermissionsMenu } from "@/components/reader/permissions-menu";
 import { NodeIcon } from "@/components/reader/reader-sidebar";
 import {
   canReadFile,
@@ -17,8 +18,12 @@ import {
   type Block,
   type ReaderNode,
 } from "@/lib/reader";
+import { folderAccess } from "@/lib/folder-access";
+import { AddYourself } from "@/components/onboarding/add-yourself";
+import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { githubWebUrl } from "@/lib/server/env";
 import { readerContext, readFile } from "@/lib/server/reader";
+import { currentSession } from "@/lib/server/session";
 import { readerPath, replicaPath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
@@ -49,7 +54,8 @@ type Doc =
   | { kind: "binary" }
   | { kind: "error" };
 
-export default async function ReaderPage({ params }: { params: Promise<Params> }) {
+export default async function ReaderPage({ params, searchParams }: { params: Promise<Params>; searchParams: Promise<{ setup?: string; github_error?: string }> }) {
+  const sp = await searchParams;
   const { workspace: slug, owner, repo, path: segments = [] } = await params;
   const ctx = await readerContext(slug, owner, repo);
   if (ctx.kind !== "ok") notFound(); // the layout already rendered the reason
@@ -60,6 +66,7 @@ export default async function ReaderPage({ params }: { params: Promise<Params> }
   const path = findNode(ctx.tree, decodedPath) ? decodedPath : rawPath;
   if (!isSafePath(path)) notFound();
   const me = ctx.me ?? "";
+  const canAddSelf = !ctx.me && (await currentSession())?.orgRole === "org:admin";
   const node = pageNode(ctx.tree, ctx.model, me, path);
   const repoName = ctx.record.githubRepo.split("/")[1];
   const link = (p: string, hash = "") => readerPath(ctx.workspace.slug, ctx.record.githubRepo, p) + hash;
@@ -81,6 +88,8 @@ export default async function ReaderPage({ params }: { params: Promise<Params> }
       </Page>
     );
   }
+
+  const access = folderAccess(ctx.model, me, path, node.type);
 
   // A folder shows its README (when readable) and its sub-pages; a file shows its contents.
   const docNode: ReaderNode | null = node.type === "file" ? node : readmeOf(node);
@@ -112,13 +121,13 @@ export default async function ReaderPage({ params }: { params: Promise<Params> }
       crumbs={crumbs(path, repoName, link)}
       actions={
         <>
-          <Link
-            href={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}${path ? `?path=${encodeURIComponent(path)}` : ""}`}
-            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground"
-          >
-            <FolderTree className="size-3.5" />
-            Permissions
-          </Link>
+          <PermissionsMenu
+            key={access.dir}
+            access={access}
+            repoName={repoName}
+            url={`/api/org/repos/${ctx.record.id}/permissions`}
+            explorerHref={`${replicaPath(ctx.workspace.slug, ctx.record.githubRepo)}${path ? `?path=${encodeURIComponent(path)}` : ""}`}
+          />
           <a href={githubHref} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
             <ExternalLink className="size-3.5" />
             GitHub
@@ -154,8 +163,16 @@ export default async function ReaderPage({ params }: { params: Promise<Params> }
 
       {!ctx.me && (
         <Notice>
-          You aren&apos;t in this repository&apos;s directory (<code className="font-mono">.org/identities.yaml</code>) yet, so you have no
-          rights to read its pages. Ask a repository admin to add you.
+          {canAddSelf ? (
+            <AddYourself repoId={ctx.record.id} repoName={ctx.record.githubRepo} from={link("")} resume={sp.setup === ctx.record.id} error={flashFrom({ github_error: sp.github_error })?.text ?? null}>
+              <p>You have no rights to read these pages yet. If you can write to this repository on GitHub, you can add yourself.</p>
+            </AddYourself>
+          ) : (
+            <p>
+              You aren&apos;t in this repository&apos;s directory (<code className="font-mono">.org/identities.yaml</code>) yet, so you have no
+              rights to read its pages. Ask a repository admin to add you.
+            </p>
+          )}
         </Notice>
       )}
 

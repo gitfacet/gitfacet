@@ -1,11 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import { Bot, Loader2, Plus, Trash2 } from "lucide-react";
+import { Bot, Plus, Trash2 } from "lucide-react";
+import { ReviewCommit, type Commit } from "@/components/commit-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { suggestName, type LinkState, type PersonRow } from "@/lib/people";
-import { inputClass, useIdentityChanges } from "./identity-changes";
+import { identitiesUrl, inputClass, useLanded } from "./identity-changes";
 import { Person } from "./person";
 import { RemovalDialog } from "./removal-dialog";
 
@@ -40,7 +41,7 @@ function addable({ member, invitation }: PersonRow) {
 
 /** Who the people and service accounts of the workspace are in each repository: one row each, one column per repository. */
 export function IdentitiesPanel({ people, agents, me, repos }: Props) {
-  const { busy, change, landed, status } = useIdentityChanges();
+  const { landed, status } = useLanded();
   const [removing, setRemoving] = useState<{ repo: PanelRepo; name: string } | null>(null);
   const [adding, setAdding] = useState<{ row: string; repo: string } | null>(null);
 
@@ -77,7 +78,6 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
                     <RepoCell
                       row={row}
                       repo={r}
-                      busy={busy}
                       open={open?.row.key === row.key && open.repo.id === r.id}
                       onAdd={() => setAdding({ row: row.key, repo: r.id })}
                       onRemove={(name) => setRemoving({ repo: r, name })}
@@ -107,7 +107,7 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
                           <p className="font-mono">{agent.name}</p>
                           <p className="text-xs text-muted-foreground">{agent.owner ? `Owned by ${agent.owner}` : "No owner"}</p>
                         </div>
-                        {r.superAdmin && <Remove name={agent.name} repo={r} busy={busy} onClick={() => setRemoving({ repo: r, name: agent.name })} />}
+                        {r.superAdmin && <Remove name={agent.name} repo={r} onClick={() => setRemoving({ repo: r, name: agent.name })} />}
                       </div>
                     ) : (
                       <span className="text-muted-foreground" title="A service account belongs to a single repository">
@@ -124,12 +124,12 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
       {open && (
         <AddPerson
           key={`${open.row.key} ${open.repo.id}`}
-          title={`Add ${open.who.name} to ${open.repo.name}`}
-          suggested={suggestName(open.who, open.repo.takenNames)}
-          busy={busy === "add"}
-          onCancel={() => setAdding(null)}
-          onSubmit={async (b) => {
-            if (await change(open.repo.id, "add", { ...open.who.request, ...b })) setAdding(null);
+          who={open.who}
+          repo={open.repo}
+          onClose={() => setAdding(null)}
+          onCommitted={(commit) => {
+            setAdding(null);
+            landed(commit);
           }}
         />
       )}
@@ -142,9 +142,9 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
   );
 }
 
-function Remove({ name, repo, busy, onClick }: { name: string; repo: PanelRepo; busy: string | null; onClick: () => void }) {
+function Remove({ name, repo, onClick }: { name: string; repo: PanelRepo; onClick: () => void }) {
   return (
-    <Button variant="ghost" size="sm" disabled={!!busy} aria-label={`Remove ${name} from ${repo.name}`} title={`Remove from ${repo.name}`} onClick={onClick}>
+    <Button variant="ghost" size="sm" aria-label={`Remove ${name} from ${repo.name}`} title={`Remove from ${repo.name}`} onClick={onClick}>
       <Trash2 />
     </Button>
   );
@@ -153,14 +153,12 @@ function Remove({ name, repo, busy, onClick }: { name: string; repo: PanelRepo; 
 function RepoCell({
   row,
   repo,
-  busy,
   open,
   onAdd,
   onRemove,
 }: {
   row: PersonRow;
   repo: PanelRepo;
-  busy: string | null;
   open: boolean;
   onAdd: () => void;
   onRemove: (name: string) => void;
@@ -188,7 +186,7 @@ function RepoCell({
         </p>
         {STATE[identity.state] && <p className="text-xs text-muted-foreground">{STATE[identity.state]}</p>}
       </div>
-      {repo.superAdmin && identity.name !== repo.myName && <Remove name={identity.name} repo={repo} busy={busy} onClick={() => onRemove(identity.name)} />}
+      {repo.superAdmin && identity.name !== repo.myName && <Remove name={identity.name} repo={repo} onClick={() => onRemove(identity.name)} />}
     </div>
   );
 }
@@ -201,44 +199,26 @@ function AdminCheckbox({ checked, onChange }: { checked: boolean; onChange: (v: 
   );
 }
 
-function AddPerson({
-  title,
-  suggested,
-  busy,
-  onCancel,
-  onSubmit,
-}: {
-  title: string;
-  suggested: string;
-  busy: boolean;
-  onCancel: () => void;
-  onSubmit: (b: { name: string; admin: boolean }) => Promise<void>;
-}) {
-  const [name, setName] = useState(suggested);
+function AddPerson({ who, repo, onClose, onCommitted }: { who: NonNullable<ReturnType<typeof addable>>; repo: PanelRepo; onClose: () => void; onCommitted: (commit: Commit) => void }) {
+  const [name, setName] = useState(() => suggestName(who, repo.takenNames));
   const [admin, setAdmin] = useState(false);
   return (
-    <form
-      className="space-y-3 rounded-lg border bg-muted/30 p-3"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void onSubmit({ name, admin });
-      }}
+    <ReviewCommit
+      title={
+        <>
+          Add {who.name} to <span className="font-mono">{repo.name}</span>
+        </>
+      }
+      url={identitiesUrl(repo.id)}
+      body={{ ...who.request, name, admin }}
+      onClose={onClose}
+      onCommitted={onCommitted}
     >
-      <p className="text-sm font-medium">{title}</p>
-      <label className="flex flex-wrap items-center gap-2 text-sm">
-        Name in the repository
-        <input autoFocus required value={name} onChange={(e) => setName(e.target.value.toLowerCase())} className={`${inputClass} w-40 bg-background font-mono`} />
+      <label className="block space-y-1">
+        <span className="text-xs text-muted-foreground">Name in the repository</span>
+        <input autoFocus required value={name} onChange={(e) => setName(e.target.value.toLowerCase())} className={`${inputClass} w-full font-mono`} />
       </label>
       <AdminCheckbox checked={admin} onChange={setAdmin} />
-      <span className="flex gap-2">
-        <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button type="submit" size="sm" disabled={busy || !name}>
-          {busy ? <Loader2 className="animate-spin" /> : <Plus />}
-          Add and commit
-        </Button>
-      </span>
-    </form>
+    </ReviewCommit>
   );
 }

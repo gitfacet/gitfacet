@@ -1,18 +1,19 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { requireSession } from "@/lib/server/session";
-import { ArrowRight, CheckCircle2, ExternalLink, FolderGit2, Globe, GitBranch, Lock, PartyPopper, Plus, Users } from "lucide-react";
+import { ArrowRight, CheckCircle2, ExternalLink, FolderGit2, PartyPopper, Plus, Users } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { CopyCommand } from "@/components/dashboard/copy-command";
-import { RepoToggle, SyncButton } from "@/components/dashboard/actions";
+import { SyncButton } from "@/components/dashboard/actions";
 import { flashFrom } from "@/components/dashboard/dashboard-view";
 import { Stepper } from "@/components/onboarding/stepper";
 import { CreateWorkspace } from "@/components/workspace/create-workspace";
 import { InviteForm } from "@/components/team/invite-form";
 import { TeamList } from "@/components/team/team-list";
-import { MemorySetup } from "@/components/onboarding/memory-setup";
+import { CreateMemory } from "@/components/onboarding/create-memory";
+import { RepoRow } from "@/components/onboarding/repo-row";
 import { repoCommands } from "@/lib/commands";
 import { replicaName } from "@/lib/workspace-paths";
 import { onboarding } from "@/lib/onboarding";
@@ -21,12 +22,10 @@ import type { Team } from "@/lib/team";
 import { getOrg, listUserOrgIds, teamClient } from "@/lib/server/session";
 import { gatewayUrl, githubWebUrl } from "@/lib/server/env";
 import { store } from "@/lib/server/store";
-import { currentIdentity } from "@/lib/server/session";
-import { deriveDirectoryUsername } from "@/lib/onboarding-bootstrap";
 
 export const dynamic = "force-dynamic";
 
-type Search = { step?: string; connected?: string; github?: string; github_error?: string };
+type Search = { step?: string; setup?: string; connected?: string; github?: string; github_error?: string };
 
 /** The GitHub App is usable only once all its variables are set. */
 const githubAppConfigured = () =>
@@ -37,7 +36,6 @@ const githubAppConfigured = () =>
 export default async function OnboardingPage({ searchParams }: { searchParams: Promise<Search> }) {
   const params = await searchParams;
   const { userId, orgId, orgRole } = await requireSession();
-  const identity = await currentIdentity();
   // Invited members have nothing to set up and go straight to the dashboard
   // (they may still create a workspace of their own).
   if (orgId && orgRole !== "org:admin" && params.step !== "workspace") redirect("/");
@@ -87,7 +85,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
 
       {current === "workspace" && <WorkspaceStep showExisting={!orgId && hasOtherOrgs} />}
       {current === "github" && <GithubStep view={view} configured={githubAppConfigured()} />}
-      {current === "repos" && <ReposStep view={view} enabledCount={enabled.length} defaultUsername={deriveDirectoryUsername(identity?.emails[0])} />}
+      {current === "repos" && <ReposStep view={view} enabledCount={enabled.length} setup={params.setup} />}
       {current === "team" && <TeamStep team={team} me={userId} />}
       {current === "done" && <DoneStep repos={enabled.map((r) => r.githubRepo)} workspace={view.workspace?.slug ?? null} gateway={gatewayUrl()} invited={team.invitations.length} />}
     </main>
@@ -164,25 +162,16 @@ function GithubStep({ view, configured }: { view: OrgView; configured: boolean }
   );
 }
 
-function ReposStep({ view, enabledCount, defaultUsername }: { view: OrgView; enabledCount: number; defaultUsername: string }) {
-  const allRepos = view.installations.flatMap((i) => i.repos.map((r) => ({ ...r, installationId: i.installationId })));
+function ReposStep({ view, enabledCount, setup }: { view: OrgView; enabledCount: number; setup?: string }) {
   return (
     <Card>
       <CardHeader>
         <CardTitle>Choose the repositories to share</CardTitle>
         <CardDescription>
-          Each enabled repository can be cloned by workspace members, filtered by their rights (<code>.permissions</code> files).
+          Turn on the repositories to serve, then add yourself to each one. Members can clone them, filtered by their rights (<code>.permissions</code> files).
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
-        <MemorySetup
-          installations={view.installations.map((i) => ({ installationId: i.installationId, accountLogin: i.accountLogin, accountType: i.accountType, htmlUrl: i.htmlUrl, repositorySelection: i.repositorySelection }))}
-          repos={allRepos}
-          defaultName={`${view.workspace?.slug ?? "workspace"}-memory`}
-          templateRepo={process.env.GITHUB_MEMORY_TEMPLATE_REPO ?? process.env.NEXT_PUBLIC_GITHUB_MEMORY_TEMPLATE_REPO}
-          webUrl={githubWebUrl()}
-          defaultUsername={defaultUsername}
-        />
         {view.installations.map((inst) => (
           <section key={inst.installationId} className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -201,27 +190,19 @@ function ReposStep({ view, enabledCount, defaultUsername }: { view: OrgView; ena
             ) : (
               <ul className="divide-y rounded-lg border">
                 {inst.repos.map((r) => (
-                  <li key={r.id} className="flex items-center gap-3 px-3 py-2.5">
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate font-mono text-sm font-medium">{r.githubRepo}</p>
-                      <p className="mt-0.5 flex items-center gap-3 text-xs text-muted-foreground">
-                        <span className="inline-flex items-center gap-1">
-                          {r.private ? <Lock className="size-3" /> : <Globe className="size-3" />}
-                          {r.private ? "Private" : "Public"}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <GitBranch className="size-3" />
-                          {r.defaultBranch}
-                        </span>
-                      </p>
-                    </div>
-                    <RepoToggle repoId={r.id} enabled={r.enabled} name={r.githubRepo} />
-                  </li>
+                  <RepoRow key={r.id} repo={r} openSetup={r.id === setup} />
                 ))}
               </ul>
             )}
           </section>
         ))}
+        <CreateMemory
+          installations={view.installations.map((i) => ({ installationId: i.installationId, accountLogin: i.accountLogin, accountType: i.accountType, htmlUrl: i.htmlUrl, repositorySelection: i.repositorySelection }))}
+          defaultName={`${view.workspace?.slug ?? "workspace"}-memory`}
+          templateRepo={process.env.GITHUB_MEMORY_TEMPLATE_REPO ?? process.env.NEXT_PUBLIC_GITHUB_MEMORY_TEMPLATE_REPO}
+          webUrl={githubWebUrl()}
+          defaultOpen={view.installations.every((i) => i.repos.length === 0)}
+        />
       </CardContent>
       <CardFooter className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">
