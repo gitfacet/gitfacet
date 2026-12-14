@@ -1,16 +1,16 @@
 # controle-push — specification
 
-> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/controle-push/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md). Implementation status: **not built** (the gateway still answers `403` to every push); target scenarios `A01`–`A16`, `S01`–`S11`, `M01`–`M14`, `C01`–`C12`, `X01`–`X16`.
+> **Canonical specification** (source of truth). Reconciled on December 14, 2026 with the delivered push-control, readiness, keepalive, load and local reference repository changes.
 
 ## Purpose
 
-Define the checks that the git-acl gateway applies to a `git push` before any write into the upstream repository, the format of refusals, and what these checks do not cover. josh-proxy (the software placed behind the gateway that computes the views) checks nothing before writing, silently ignores a write outside the view (`tests/phase0/scenarios/05-…`), accepts pushes to other branches (16), can overwrite a hidden folder (17), executes the client's push options (18) and can write a push it reports as failed (19): the gateway therefore receives the push itself, checks it entirely, and only then forwards it to josh. The numbers in parentheses refer to the `tests/phase0/scenarios/NN-…` scenarios, which prove the behavior of josh alone.
+Define the checks that the git-acl gateway applies to a `git push` before any write into the upstream repository. The gateway receives and validates the push, rebuilds an accepted commit from the local reference repository, then writes directly to GitHub with one conditional update of `refs/heads/main`; josh-proxy is used for filtered reads and never forwards the write. The gateway therefore owns the write decision, the conditional update and the read-back outcome.
 
-Terms: the "pack" of a push is the compressed set of objects that `git` sends. The "upstream repository" is the GitHub repository that is authoritative. The "base commit" is the head of `main` of the upstream repository read at the start of the HTTP request that receives the push (a `git push` makes two requests: the reference advertisement, then the sending of the commits); all the roles of the push are computed on it (`resolution-droits` capability). A "modified path" is a file added, modified or deleted by a commit compared to its parent; a rename counts as a deletion plus an addition, except for the requirement "Commit made only of moves". An "exact rename" is a file whose path changes without its content changing in the same commit (`git mv` without modification). "Fast-forward": the new commit extends the current head without rewriting it. A "merge commit" has several parents. A "symbolic link" is a file that points to another path; a "submodule" is a Git repository included in another one. Two names "differ only by case" when only upper and lower case change (`Direction` and `direction`); they "differ only by Unicode form" when the same accented character is encoded in two ways (`é` as a single character, or `e` followed by an accent). On a workstation that does not distinguish case (macOS and Windows by default) or that unifies encodings, these two names designate the same file.
+Terms: the "pack" of a push is the compressed set of objects that `git` sends. The "upstream repository" is the GitHub repository that is authoritative. The "base commit" is the head of `main` checked upstream when `POST git-receive-pack` acquires the per-repository write lock; all checks and the replay base of the push are computed on this commit (`reference-repository` and `resolution-droits` capabilities). A "modified path" is a file added, modified or deleted by a commit compared to its parent; a rename counts as a deletion plus an addition, except for the requirement "Commit made only of moves". An "exact rename" is a file whose path changes without its content changing in the same commit (`git mv` without modification). "Fast-forward": the new commit extends the current head without rewriting it. A "merge commit" has several parents. A "symbolic link" is a file that points to another path; a "submodule" is a Git repository included in another one. Two names "differ only by case" when only upper and lower case change (`Direction` and `direction`); they "differ only by Unicode form" when the same accented character is encoded in two ways (`é` as a single character, or `e` followed by an accent). On a workstation that does not distinguish case (macOS and Windows by default) or that unifies encodings, these two names designate the same file.
 
 Size units, those of GitHub's documentation: 1 MiB (mebibyte) = 1,048,576 bytes; 1 GiB (gibibyte) = 1,024 MiB = 1,073,741,824 bytes. The size limits on the repository content are GitHub's, neither stricter nor wider (decision D26 of `design.md`); the only limit of our own is 64 KiB per permission file (`format-permissions` capability, D27).
 
-Refusal format, one line per reason, at most 20 lines then `… et N autres` ("… and N others"): `remote: git-acl: refusé : <path> : <code> : <explanation>`. For the codes `branche` and `push-trop-gros`, `<path>` is the name of the pushed reference. The codes are `branche`, `avance-rapide`, `fusion`, `non-autorise`, `format`, `lecteurs-differents`, `fichier-trop-gros`, `push-trop-gros`, `amont`. Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2 (super-admins `antoine` and `etienne`; built-in `@all`; groups `dev`, `rh`, `rh-directors`, `managers`; folders `company-brain/`, `dev/`, `rh/`, `rh/direction/` closed, `rh/archives/confidentiel/` closed, `users/<name>/`, `juridique/`), also described in the `resolution-droits` capability.
+Refusal format, one line per reason, at most 20 lines then `… and N more`: `remote: git-acl: denied: <path>: <code>: <explanation>`. For the codes `branch` and `push-too-large`, `<path>` is the name of the pushed reference. The codes are `branch`, `fast-forward`, `merge`, `unauthorized`, `format`, `different-readers`, `file-too-large`, `push-too-large`, `upstream`, and `rate-limit`, matching `server/crates/acl/src/push_policy.rs`. Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2, with super-admins `antoine` and `etienne`, built-in `@all`, groups `dev`, `rh`, `rh-directors`, and `managers`, and the folders `company-brain/`, `dev/`, `rh/`, `rh/direction/` closed, `rh/archives/confidentiel/` closed, `users/<name>/`, and `juridique/`, as also described in the `resolution-droits` capability.
 
 ## Requirements
 
@@ -32,7 +32,7 @@ The gateway SHALL receive the push in a temporary repository, apply all the chec
 The temporary repository that receives a push MUST be created for that push only, in a folder of its own, accessible only to the gateway process, and deleted at the end whatever the result (accepted, refused, error, connection cut). No object MUST be shared between the temporary repositories of two pushes by different people, even simultaneous ones.
 
 #### Scenario: folder deleted after a refusal
-- **WHEN** bob's push is refused with the code `non-autorise`
+- **WHEN** bob's push is refused with the code `unauthorized`
 - **THEN** the temporary folder of this push no longer exists
 
 #### Scenario: two simultaneous pushes by different people
@@ -54,33 +54,42 @@ The gateway MUST NOT advertise to the client support for push options (`git push
 - **THEN** the gateway ends the push without writing anything, and josh-proxy receives no option
 
 ### Requirement: Write on the checked head
-The first written commit MUST have as parent the base commit H of the checks. While client reads and views stay pinned on H (`vue-filtree` capability), the gateway SHALL forward the write to `refs/heads/main` only, conditioned on `refs/heads/main` still equaling H via `--force-with-lease=refs/heads/main:<H>` (never `--force`) through josh-proxy's unpinned repository address (`<repository>.git`, because `<repository>.git@<H><filter>.git` advertises only `refs/heads/_<H>`). If `main` has changed (advanced or rolled back before the lease check), nothing MUST be written and the push is refused with the code `amont` and the explanation `main a changé pendant le push : faites git pull --rebase puis poussez à nouveau` ("main changed during the push: run git pull --rebase then push again"), without retry; if a positive read-back proves the replayed commit itself landed concurrently (`Observed::Tip` or `Descendant`), the outcome follows read-back truth (`Accepted`). (Known boundary while relaying through josh-proxy r26.08.28: josh's own upstream `git push` omits `--force-with-lease`, leaving a single-round-trip rollback window between Git's ref advertisement check and upstream push until direct upstream push replaces josh writes; concurrent advances remain blocked atomically by upstream's non-fast-forward rule.)
+Each push is tied to one commit X of `main` (`reference-repository` capability, "One commit per operation"): X is the upstream head of `main` checked when `POST git-receive-pack` acquires the per-repository write lock (not the earlier `GET info/refs` advertisement nor pre-lock arrival). Every check MUST be computed at X, and the first written commit MUST have X as its only parent. Writes go to `refs/heads/main` only. The gateway MUST make a single write attempt per push, never retry it, and never rebase the author's work; a rights decision MUST NOT be reused on another commit.
 
 #### Scenario: upstream head unchanged (18)
-- **GIVEN** the checks of carole's push on `rh/politique-rh.md` read the head H
-- **WHEN** the gateway writes through josh's unpinned repository address with `--force-with-lease=refs/heads/main:<H>` and `main` is still H
-- **THEN** the push is accepted and the written commit has H as parent
+- **GIVEN** the checks of carole's push on `rh/politique-rh.md` ran at X
+- **WHEN** the gateway writes with the expected value X and `main` is still X
+- **THEN** the push is accepted and the written commit has X as its only parent
 
 #### Scenario: upstream head advanced by a hidden commit during the push (18)
-- **GIVEN** the checks of carole's push read the head H, then a commit on `rh/direction/`, hidden for her, becomes the head
-- **WHEN** the gateway writes with `--force-with-lease=refs/heads/main:<H>`
-- **THEN** the write is rejected, the push is refused with the code `amont`, and the upstream repository keeps the hidden commit as head
-
-#### Scenario: upstream head rolled back during the push (#91)
-- **GIVEN** the checks of a push read the head H, then `main` is rolled back on upstream to an ancestor of H before the lease check
-- **WHEN** the gateway writes with `--force-with-lease=refs/heads/main:<H>`
-- **THEN** Git rejects the stale lease `(stale info)`, nothing is written, and if read-back does not observe the replayed commit upstream the push is refused with the code `amont`
+- **GIVEN** the checks of carole's push ran at X, then a commit on `rh/direction/`, hidden for her, is written directly on GitHub (new head X')
+- **WHEN** the upstream refuses the write expected at X
+- **THEN** carole's `git push` fails with `fetch first`, nothing is written, and the hidden commit stays in the history
+- **AND** her `git pull` brings no commit, and her next `git push` is accepted with X' as parent
 
 #### Scenario: two simultaneous pushes
-- **GIVEN** bob pushes on `dev/`; his checks read the head H1
-- **WHEN** alice's push is written into the upstream repository (new head H2) before bob's is written
-- **THEN** bob's `git push` fails with the code `amont` and nothing of his push is written
+- **GIVEN** bob and alice both read `dev/`, and both push at the same time
+- **WHEN** alice's push is written first (new head X2, which changes bob's view)
+- **THEN** bob's `git push` fails at once with `fetch first` and nothing of his push is written
 - **AND** his next `git pull --rebase` then `git push` succeeds
 
 #### Scenario: right removed during a push
-- **GIVEN** the checks of claire's push on `rh/notes.md` read the head H1, where she has `write` on `rh/`
-- **WHEN** a commit that removes this right from her becomes the head before the write
-- **THEN** the push is refused with the code `amont` and nothing is written
+- **GIVEN** the checks of claire's push on `rh/notes.md` ran at X1, where she has `write` on `rh/`
+- **WHEN** a commit written directly on GitHub that removes this right becomes the head X2 before the write
+- **THEN** the write expected at X1 is refused, her `git push` fails with `fetch first` and nothing is written
+- **AND** her next push is checked at X2 and refused with the code `unauthorized`
+
+#### Scenario X15: revocation during an in-flight push (#89/#91)
+- **GIVEN** the checks for claire's push to `rh/` ran at X1, where she has `write`, and an administrator removes that right in a direct GitHub commit X2 before the conditional write
+- **WHEN** the gateway writes with the expected value X1
+- **THEN** GitHub refuses the write, `main` remains X2, and claire's push fails with `fetch first` without writing any of her objects
+- **AND** a subsequent push is checked at X2 and fails with `unauthorized`
+
+#### Scenario X16: branch rollback before the conditional write (#91)
+- **GIVEN** the checks for claire's push ran at X1, then an administrator moves `main` back to ancestor X0 before the gateway sends the conditioned update
+- **WHEN** the gateway writes with `--force-with-lease=refs/heads/main:<X1>`
+- **THEN** git rejects the stale lease locally before uploading any packfile (`[rejected] … (stale info)`) when GitHub advertises X0 (or GitHub rejects the conditioned `<X1> <C>` update if the rollback happened after advertisement), `main` remains X0, and claire's push fails with `fetch first`, never `push outcome unknown`
+- **AND** no object from claire's push is written
 
 ### Requirement: All or nothing
 If a single check fails on a single commit of the push, the gateway MUST refuse the whole push and write no commit into the upstream repository. The refusal SHALL list all the reasons found, in the format of this capability, according to the requirement "A single reason per path".
@@ -88,44 +97,54 @@ If a single check fails on a single commit of the push, the gateway MUST refuse 
 #### Scenario: one faulty commit among three
 - **GIVEN** claire pushes three commits; only the second one modifies `dev/choix-tech.md`, where she only has `read`
 - **WHEN** she runs `git push`
-- **THEN** the push is refused with `remote: git-acl: refusé : dev/choix-tech.md : non-autorise : écriture non autorisée sur ce chemin`
+- **THEN** the push is refused with `remote: git-acl: denied: dev/choix-tech.md: unauthorized: write not allowed on this path`
 - **AND** the upstream repository has received none of the three commits
 
 ### Requirement: A single reason per path
-For each pushed path, the gateway SHALL report at most one reason: the first that applies in this order, `non-autorise` (requirements "Rights required to write", "Paths close to…" and "Case variants…"), then `format` for a reserved name (`format-permissions` capability), then the other checks. The same-readers check MUST only be performed, and its reason returned, if the push contains no `non-autorise` refusal.
+For each pushed path, the gateway SHALL report at most one reason: the first that applies in this order, `unauthorized` (requirements "Rights required to write", "Paths close to…" and "Case variants…"), then `format` for a reserved name (`format-permissions` capability), then the other checks. The same-readers check MUST only be performed, and its reason returned, if the push contains no `unauthorized` refusal.
 
 #### Scenario: case variant of .permissions in a writable folder
 - **GIVEN** `dev/.permissions` exists and alice is `admin` on `dev/`
 - **WHEN** alice pushes `dev/.Permissions`
-- **THEN** the push is refused with a single line: `remote: git-acl: refusé : dev/.Permissions : format : nom réservé, seul .permissions (en minuscules) est accepté`
+- **THEN** the push is refused with a single line: `remote: git-acl: denied: dev/.Permissions: format: reserved name, only lowercase .permissions is accepted`
 
 #### Scenario: case variant of .permissions in a hidden folder
 - **WHEN** claire, who does not see `rh/direction/`, pushes `rh/direction/.Permissions`
-- **THEN** the push is refused with a single line, with the code `non-autorise`
+- **THEN** the push is refused with a single line, with the code `unauthorized`
 
 ### Requirement: main branch only
-The push SHALL only be able to update `refs/heads/main`. Updating, creating or deleting another branch, pushing a tag, or deleting `main` MUST be refused by the gateway with the code `branche`, without forwarding anything to josh-proxy: josh accepts a push to another existing branch, even through an address limited to `main` (scenario 16).
+The push SHALL only be able to update `refs/heads/main`. Updating, creating or deleting another branch, pushing a tag, or deleting `main` MUST be refused by the gateway with the code `branch`, without forwarding anything to josh-proxy: josh accepts a push to another existing branch, even through an address limited to `main` (scenario 16).
 
 #### Scenario: new branch refused
 - **WHEN** alice runs `git push origin HEAD:refs/heads/essai`
-- **THEN** the push is refused with `remote: git-acl: refusé : refs/heads/essai : branche : seule la branche main est acceptée au MVP` ("only the main branch is accepted in the MVP")
+- **THEN** the push is refused with `remote: git-acl: denied: refs/heads/essai: branch: only the main branch is accepted in the MVP`
 
 #### Scenario: existing branch of the upstream repository (16)
 - **GIVEN** the upstream repository contains a branch `brouillon`, which the gateway does not advertise
 - **WHEN** bob runs `git push origin HEAD:refs/heads/brouillon`
-- **THEN** the push is refused with the code `branche` and the `brouillon` branch of the upstream repository is unchanged
+- **THEN** the push is refused with the code `branch` and the `brouillon` branch of the upstream repository is unchanged
 
 #### Scenario: tag refused
 - **WHEN** bob runs `git push origin v2`
-- **THEN** the push is refused with the code `branche`
+- **THEN** the push is refused with the code `branch`
 
 ### Requirement: Fast-forward only
-The new head commit MUST descend from the head of `main` in the person's view at the base commit; otherwise the push is refused with the code `avance-rapide` and the explanation `faites git pull --rebase puis poussez à nouveau` ("run git pull --rebase then push again"). A forced push (`--force`) MUST be refused in the same way.
+When the author's commit does not start from the tip of its view at X, a forced push (`--force`) is attempted, or the upstream refuses the write because `main` is no longer X, the gateway MUST refuse at once with Git's "fetch first" status: from its push advertisement when the client can see it before uploading, otherwise `ng refs/heads/main fetch first` with the fixed line `remote: git-acl: denied: refs/heads/main: fast-forward: run git pull --rebase and push again` (using the gateway's canonical `remote: git-acl: denied: <path>: <code>: <explanation>` refusal format and English `fast-forward` code from `server/crates/acl/src/push_policy.rs`), nothing from the upstream.
 
-#### Scenario: view behind
-- **GIVEN** alice pushed a change of `dev/choix-tech.md` after bob's last `git pull`
-- **WHEN** bob pushes a commit made on the old head
-- **THEN** the push is refused with the code `avance-rapide`
+#### Scenario: author's view behind before the upload
+- **GIVEN** u02's clone is behind its view because u01 wrote in `f-000/`, which u02 reads
+- **WHEN** u02 pushes
+- **THEN** git prints `! [rejected] main -> main (fetch first)` with its usual advice, before sending the pack
+
+#### Scenario: author's view moved while the push was queued
+- **GIVEN** u02's push waits behind u01's push on `f-000/`, which u02 reads
+- **WHEN** u01's push is accepted
+- **THEN** u02's `git push` fails with `! [remote rejected] main -> main (fetch first)` and the fixed line, and nothing of it is written
+
+#### Scenario: refusal answered after the update of the copy
+- **GIVEN** GitHub refused bob's write because `main` moved to X'
+- **WHEN** bob's `git push` returns the refusal
+- **THEN** the served head is already X', and bob's immediate new push is checked at X'
 
 #### Scenario: invisible commit arrived in the meantime (04)
 - **GIVEN** carole pushed a change of `rh/direction/grille-salaires.md` after bob's last `git pull`
@@ -133,12 +152,12 @@ The new head commit MUST descend from the head of `main` in the person's view at
 - **THEN** the push is accepted, since the head of bob's view has not changed, and carole's commit is the parent of bob's commit in the upstream repository
 
 ### Requirement: Linear history
-Each new commit MUST have exactly one parent. A merge commit MUST be refused with the code `fusion` and the explanation `refaites votre travail avec git pull --rebase` ("redo your work with git pull --rebase"), because a merge can reveal content prior to a grant (`vue-filtree` capability).
+Each new commit MUST have exactly one parent. A merge commit MUST be refused with the code `merge` and the explanation `redo your work with git pull --rebase`, because a merge can reveal content prior to a grant (`vue-filtree` capability).
 
 #### Scenario: git pull without rebase then push
 - **GIVEN** bob ran `git pull` without `--rebase`, which created a merge commit
 - **WHEN** he runs `git push`
-- **THEN** the push is refused with the code `fusion`
+- **THEN** the push is refused with the code `merge`
 
 ### Requirement: Rights required to write
 Each modified path MUST respect, in the permissions state of the base commit: role at least `write` for an ordinary file; role `admin` on D for `D/.permissions`; super-admin for any file under `.org/`. Otherwise the path is an unauthorized write.
@@ -156,34 +175,34 @@ Each modified path MUST respect, in the permissions state of the base commit: ro
 - **THEN** the push is accepted
 
 ### Requirement: Single refusal for unauthorized writes
-Any unauthorized write MUST be refused with the code `non-autorise` and the explanation `écriture non autorisée sur ce chemin` ("write not allowed on this path"), identical whatever the role held (`none`, `read`, `write`), whether the path exists or not, and whatever the file (ordinary, `.permissions`, `.org/`). It MUST NOT be silently ignored. This code and this message say neither the role nor whether the path exists (limit: requirement "Hidden name guessable by whoever writes in the folder").
+Any unauthorized write MUST be refused with the code `unauthorized` and the explanation `write not allowed on this path`, identical whatever the role held (`none`, `read`, `write`), whether the path exists or not, and whatever the file (ordinary, `.permissions`, `.org/`). It MUST NOT be silently ignored. This code and this message say neither the role nor whether the path exists (limit: requirement "Hidden name guessable by whoever writes in the folder").
 
 #### Scenario: write into a hidden folder (05)
 - **GIVEN** bob does not see `rh/direction/`
 - **WHEN** he creates `rh/direction/x.md` in his clone and pushes
-- **THEN** the push is refused with `remote: git-acl: refusé : rh/direction/x.md : non-autorise : écriture non autorisée sur ce chemin`
+- **THEN** the push is refused with `remote: git-acl: denied: rh/direction/x.md: unauthorized: write not allowed on this path`
 - **AND** the upstream repository is not modified and his clone does not diverge
 
 #### Scenario: same answer for a folder that does not exist
 - **WHEN** bob, `read` on `rh/`, creates `rh/nimportequoi/x.md` and pushes
-- **THEN** the push is refused with exactly the same line, except for the path: `remote: git-acl: refusé : rh/nimportequoi/x.md : non-autorise : écriture non autorisée sur ce chemin`
+- **THEN** the push is refused with exactly the same line, except for the path: `remote: git-acl: denied: rh/nimportequoi/x.md: unauthorized: write not allowed on this path`
 
 #### Scenario: reader who modifies
 - **WHEN** julien, `read` on `rh/`, pushes a modification of `rh/politique-rh.md`
-- **THEN** the push is refused with the code `non-autorise`
+- **THEN** the push is refused with the code `unauthorized`
 
 #### Scenario: write member who changes the permissions
 - **WHEN** bob, `write` on `dev/`, pushes a `dev/.permissions` that adds `"julien": write`
-- **THEN** the push is refused with `remote: git-acl: refusé : dev/.permissions : non-autorise : écriture non autorisée sur ce chemin`
+- **THEN** the push is refused with `remote: git-acl: denied: dev/.permissions: unauthorized: write not allowed on this path`
 
 #### Scenario: non-super-admin who modifies .org
 - **WHEN** carole adds `julien` to `.org/groups/rh.yaml`, or alice creates `.org/groups/plateforme.yaml`, and pushes
-- **THEN** the push is refused with the code `non-autorise`
+- **THEN** the push is refused with the code `unauthorized`
 
 #### Scenario: modification of a readable file and of an invisible file
 - **GIVEN** the variant without `@all` at the root: `prestataire` writes `company-brain/` and does not see `.org/`
 - **WHEN** they push a commit that modifies `company-brain/SKILL.md` and `.org/users.yaml` (existing file, absent from their view)
-- **THEN** the whole push is refused, with a `non-autorise` line for each of the two paths
+- **THEN** the whole push is refused, with a `unauthorized` line for each of the two paths
 - **AND** nothing is written into the upstream repository
 
 ### Requirement: Hidden name guessable by whoever writes in the folder
@@ -192,7 +211,7 @@ The product MUST NOT promise that a refusal never reveals the existence of a hid
 #### Scenario: claire tests a name in rh/
 - **GIVEN** claire has `write` on `rh/` and does not see `rh/direction/`
 - **WHEN** she pushes `rh/direction/x.md`, then `rh/zzz/x.md`
-- **THEN** the first push is refused with the code `non-autorise` and the second is accepted: claire knows that `rh/direction` exists and is closed to her
+- **THEN** the first push is refused with the code `unauthorized` and the second is accepted: claire knows that `rh/direction` exists and is closed to her
 
 #### Scenario: test without writing anything
 - **GIVEN** claire only has `read` on `dev/`
@@ -201,36 +220,36 @@ The product MUST NOT promise that a refusal never reveals the existence of a hid
 - **AND** the first refusal has only one line (`dev/x.md`), the second has two
 
 ### Requirement: Paths close to a repository path refused
-A pushed path MUST be refused with the code `non-autorise` and the single explanation for unauthorized writes if it or one of its parent folders is equal to a path of the upstream repository that the person cannot read, or if it contains such a path. josh can indeed accept a file with the name of a hidden folder and overwrite that folder (scenario 17).
+A pushed path MUST be refused with the code `unauthorized` and the single explanation for unauthorized writes if it or one of its parent folders is equal to a path of the upstream repository that the person cannot read, or if it contains such a path. josh can indeed accept a file with the name of a hidden folder and overwrite that folder (scenario 17).
 
 #### Scenario: file with the name of a hidden folder (17)
 - **GIVEN** claire has `write` on `rh/` and does not see `rh/direction/`
 - **WHEN** she pushes a file named `rh/direction`
-- **THEN** the push is refused with `remote: git-acl: refusé : rh/direction : non-autorise : écriture non autorisée sur ce chemin`
+- **THEN** the push is refused with `remote: git-acl: denied: rh/direction: unauthorized: write not allowed on this path`
 - **AND** `rh/direction/` and its content stay intact in the upstream repository
 
 ### Requirement: Case variants of an existing path refused
-A pushed path MUST be refused with the code `non-autorise` and the single explanation for unauthorized writes if it or one of its parent folders differs from a path of the upstream repository, readable or not, only by case or Unicode form. This rule does not target a file name that differs from `.permissions` only by case: it is refused with the code `format` (`format-permissions` capability, requirement "A single reason per path").
+A pushed path MUST be refused with the code `unauthorized` and the single explanation for unauthorized writes if it or one of its parent folders differs from a path of the upstream repository, readable or not, only by case or Unicode form. This rule does not target a file name that differs from `.permissions` only by case: it is refused with the code `format` (`format-permissions` capability, requirement "A single reason per path").
 
 #### Scenario: case variant of a hidden folder (17)
 - **WHEN** claire pushes `rh/Direction/plan.md`
-- **THEN** the push is refused with the same `non-autorise` explanation, since the parent folder `rh/Direction` differs from `rh/direction` only by case
+- **THEN** the push is refused with the same `unauthorized` explanation, since the parent folder `rh/Direction` differs from `rh/direction` only by case
 
 #### Scenario: case variant of a readable file
 - **GIVEN** `rh/politique-rh.md` exists and claire has `write` on `rh/`
 - **WHEN** claire pushes `rh/Politique-RH.md`
-- **THEN** the push is refused with the code `non-autorise`
+- **THEN** the push is refused with the code `unauthorized`
 
 ### Requirement: Ambiguous names, symbolic links and submodules refused
-Two paths of the same push that differ only by case or Unicode form MUST be refused with the code `format` and the explanation `nom ambigu` ("ambiguous name"). Symbolic links and submodules (the `.gitmodules` file included) MUST be refused everywhere with the code `format` and the explanation `liens symboliques et sous-modules refusés` ("symbolic links and submodules refused"). josh forwards a symbolic link as is and silently ignores the entry of a submodule (scenario 17).
+Two paths of the same push that differ only by case or Unicode form MUST be refused with the code `format` and the explanation `ambiguous name`. Symbolic links and submodules (the `.gitmodules` file included) MUST be refused everywhere with the code `format` and the explanation `symlinks and submodules are not allowed`. josh forwards a symbolic link as is and silently ignores the entry of a submodule (scenario 17).
 
 #### Scenario: two names that differ only by case
 - **WHEN** bob pushes in the same push `dev/Notes.md` and `dev/notes.md`, absent from the upstream repository
-- **THEN** the push is refused with the code `format` and the explanation `nom ambigu`
+- **THEN** the push is refused with the code `format` and the explanation `ambiguous name`
 
 #### Scenario: symbolic link refused (17)
 - **WHEN** bob pushes `dev/lien` which points to `../rh/direction/grille-salaires.md`
-- **THEN** the push is refused with the code `format` and the explanation `liens symboliques et sous-modules refusés`
+- **THEN** the push is refused with the code `format` and the explanation `symlinks and submodules are not allowed`
 
 #### Scenario: submodule refused (17)
 - **WHEN** bob pushes a `.gitmodules` and a submodule entry `dev/sm`
@@ -248,22 +267,22 @@ Any permission file created or modified MUST respect the `format-permissions` ca
 - **THEN** the push is refused with the code `format` and the explanation `.org/users.yaml is required`
 
 ### Requirement: Same readers for all the paths of a commit
-The paths modified by the same commit MUST have the same readers in the sense of the `resolution-droits` capability, computed in the permissions state produced by that commit; otherwise refusal with the code `lecteurs-differents` and the explanation `séparez ce commit par dossier ; pour déplacer un fichier, renommez-le seul (git mv) puis modifiez-le dans un commit suivant` ("split this commit by folder; to move a file, rename it alone (git mv) then modify it in a following commit"). Only exception: the requirement "Commit made only of moves". This check protects the commit message.
+The paths modified by the same commit MUST have the same readers in the sense of the `resolution-droits` capability, computed in the permissions state produced by that commit; otherwise refusal with the code `different-readers` and the explanation `split this commit by folder; to move a file, rename it alone (git mv) then edit it in a following commit`. Only exception: the requirement "Commit made only of moves". This check protects the commit message.
 
 #### Scenario: open folder and personal folder in the same commit
 - **GIVEN** `dev/` has the readers (true, {}) and `users/alice/` (false, {alice, antoine, etienne})
 - **WHEN** etienne pushes a commit that modifies `dev/notes.md` and `users/alice/notes.md`
-- **THEN** the push is refused with the code `lecteurs-differents`, even for a super-admin
+- **THEN** the push is refused with the code `different-readers`, even for a super-admin
 
 #### Scenario: HR policy and salary grid in the same commit
 - **GIVEN** `rh/` has the readers (true, {}) and `rh/direction/` (false, {antoine, carole, etienne})
 - **WHEN** carole pushes a commit that modifies `rh/politique-rh.md` and `rh/direction/grille-salaires.md`
-- **THEN** the push is refused with `remote: git-acl: refusé : rh/direction/grille-salaires.md : lecteurs-differents : séparez ce commit par dossier ; pour déplacer un fichier, renommez-le seul (git mv) puis modifiez-le dans un commit suivant`
+- **THEN** the push is refused with `remote: git-acl: denied: rh/direction/grille-salaires.md: different-readers: split this commit by folder; to move a file, rename it alone (git mv) then edit it in a following commit`
 - **AND** the same work pushed in two commits, one per folder, is accepted
 
 #### Scenario: move with modification into a closed folder
 - **WHEN** carole moves `rh/notes-direction.md` to `rh/direction/notes.md` and modifies its content in the same commit, then pushes
-- **THEN** the push is refused with the code `lecteurs-differents` and the explanation that says to rename first, alone, then modify in a following commit
+- **THEN** the push is refused with the code `different-readers` and the explanation that says to rename first, alone, then modify in a following commit
 - **AND** a first commit that only does `git mv rh/notes-direction.md rh/direction/notes.md`, followed by a second one that modifies `rh/direction/notes.md`, is accepted (requirement "Commit made only of moves")
 
 #### Scenario: folders with the same readers
@@ -272,15 +291,15 @@ The paths modified by the same commit MUST have the same readers in the sense of
 
 #### Scenario: closing a folder and another change in the same commit
 - **WHEN** carole pushes a commit that creates `rh/enquetes/.permissions` (`inherit: false`, `"carole": admin`) and modifies `rh/politique-rh.md`
-- **THEN** the push is refused with the code `lecteurs-differents`, since in the state produced by this commit `rh/enquetes/` has the readers (false, {antoine, carole, etienne})
+- **THEN** the push is refused with the code `different-readers`, since in the state produced by this commit `rh/enquetes/` has the readers (false, {antoine, carole, etienne})
 
 ### Requirement: Different-readers reason without leak
-The `lecteurs-differents` reason MUST only be returned for a push without any `non-autorise` refusal (requirement "A single reason per path"): each modified path is then a path that the person can write, and therefore read, at the base commit. The line SHALL cite the first modified path of the commit in byte order, and it alone. Otherwise, mixing a free path and a hidden path would give an answer different from that of a mix of two free paths.
+The `different-readers` reason MUST only be returned for a push without any `unauthorized` refusal (requirement "A single reason per path"): each modified path is then a path that the person can write, and therefore read, at the base commit. The line SHALL cite the first modified path of the commit in byte order, and it alone. Otherwise, mixing a free path and a hidden path would give an answer different from that of a mix of two free paths.
 
 #### Scenario: hidden path or free path mixed with a writable path
 - **GIVEN** bob reads `rh/` without writing it, writes `dev/` and does not see `rh/direction/`
 - **WHEN** he pushes a commit that modifies `dev/a.md` and creates `rh/direction/x.md`, then a commit that modifies `dev/a.md` and creates `rh/zzz/x.md`
-- **THEN** both pushes are refused with a single line, `non-autorise`, on the path under `rh/`, without a `lecteurs-differents` line
+- **THEN** both pushes are refused with a single line, `unauthorized`, on the path under `rh/`, without a `different-readers` line
 - **AND** bob cannot deduce from it that `rh/direction/` exists
 
 ### Requirement: Commit made only of moves
@@ -298,16 +317,16 @@ A commit whose changes are all exact renames (detection described in `openspec/c
 
 #### Scenario: rename towards wider readers
 - **WHEN** carole pushes a commit that only does `git mv rh/direction/bilan.md rh/bilan.md`
-- **THEN** the push is refused with the code `lecteurs-differents`, since the readers of `rh/` are not included in those of `rh/direction/`
+- **THEN** the push is refused with the code `different-readers`, since the readers of `rh/` are not included in those of `rh/direction/`
 
 #### Scenario: renames towards destinations with different readers
 - **GIVEN** etienne, super-admin, can write everywhere
 - **WHEN** he pushes a commit that only does two exact renames, `rh/a.md` to `rh/direction/a.md` and `rh/b.md` to `dev/b.md`
-- **THEN** the push is refused with the code `lecteurs-differents`: each destination has readers included in those of its source, but the two destinations do not have the same readers, and the commit message would be visible to the readers of `dev/` who do not read `rh/direction/`
+- **THEN** the push is refused with the code `different-readers`: each destination has readers included in those of its source, but the two destinations do not have the same readers, and the commit message would be visible to the readers of `dev/` who do not read `rh/direction/`
 
 #### Scenario: rename accompanied by another change
 - **WHEN** carole pushes a commit that does `git mv rh/notes-direction.md rh/direction/notes.md` and modifies `rh/politique-rh.md`
-- **THEN** the push is refused with the code `lecteurs-differents`, since not all the changes of the commit are exact renames
+- **THEN** the push is refused with the code `different-readers`, since not all the changes of the commit are exact renames
 
 ### Requirement: Hidden content preserved
 A push MUST NOT modify a path outside the person's view. Deleting all the visible content of a folder SHALL leave its hidden subfolders intact.
@@ -319,26 +338,101 @@ A push MUST NOT modify a path outside the person's view. Deleting all the visibl
 - **AND** `rh/archives/confidentiel/` and its content stay intact in the upstream repository
 
 ### Requirement: Upstream repository refusal
-If the upstream repository or josh-proxy refuses the write (outage, GitHub rule), the gateway MUST refuse the push with the code `amont` and the fixed explanation `le dépôt amont a refusé l'écriture : réessayez après git pull --rebase` ("the upstream repository refused the write: try again after git pull --rebase"), without automatic retry. It MUST NOT relay the text of this refusal, which can contain the filter (hence hidden names) or branch names; the log only keeps its code. No partial commit MUST remain written.
+When GitHub's status line refuses `main` for a reason other than a moved head or stale conditional lease (such as a protected-branch or hook rule), the gateway MUST refuse the push with the code `upstream` and the fixed explanation `the upstream repository did not accept the push: try again, then contact the administrator if the failure persists` (the shipped `Code::Upstream` wording in `server/crates/acl/src/push_policy.rs`, rendered as `remote: git-acl: denied: <path>: upstream: <explanation>`), without automatic retry. If GitHub's status line refuses `main` because `main` moved or the `--force-with-lease` value is stale (`non-fast-forward` / `stale info`), "Fast-forward only" takes precedence (`fetch first`, subject to positive read-back precedence). Any other failed write without a GitHub status line refusing `main` (outage, timeout, or service token refused with HTTP 401/403) follows the read-back table (`push outcome unknown`, never `upstream`, matching `fix-truthful-push-outcome` #89). No partial commit MUST remain written; the refusal text is never relayed.
 
 #### Scenario: GitHub rule that refuses
 - **GIVEN** a GitHub rule refuses writes on `main` during a maintenance
 - **WHEN** bob pushes an authorized change of `dev/choix-tech.md`
-- **THEN** `git push` fails with the code `amont` and the fixed explanation, without the text returned by GitHub or by josh-proxy, nor the service token
-- **AND** the log contains the code `amont` and not this text
+- **THEN** `git push` fails with the code `upstream` and the fixed explanation, without the text returned by GitHub or by josh-proxy, nor the service token
+- **AND** the log contains the code `upstream` and not this text
+
+#### Scenario: service token refused by the upstream repository
+- **GIVEN** GitHub answers HTTP 401 or 403 to the gateway's write (service token refused), without any status line for `main`
+- **WHEN** bob pushes an authorized change of `dev/choix-tech.md`
+- **THEN** bob's `git push` fails with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never with the code `upstream`
+- **AND** the gateway logs the fixed alert, evicts the service token, and relays no upstream text
+
+#### Scenario: write left without an answer
+- **GIVEN** GitHub stops answering while bob's write is being sent
+- **WHEN** the gateway decides the outcome
+- **THEN** it follows "Push result read back from the upstream repository": `push outcome unknown`, never the code `upstream`
+
+#### Scenario: write failed without a status line for main
+- **GIVEN** bob's write fails with a refusal word in its output (for example `cannot lock ref`) but no GitHub status line refusing `main`
+- **WHEN** the gateway decides the outcome
+- **THEN** it follows the read-back table, never the code `upstream` on that word alone
 
 ### Requirement: Push result read back from the upstream repository
-A push that josh-proxy reports as failed may have been written (scenario 19). After each write attempt, the gateway MUST read back the head of `main` of the upstream repository and deduce from it the result announced to the client, never from josh's return code alone: succeeded if the pushed commit is in the person's view for that head; refused (code `amont`) if the head is still the base commit; otherwise refused with the code `amont` and an alert log.
+After each write attempt, the gateway MUST read back the head of `main` upstream, uncached, retrying for 10 s in all, and decide from it, never from a return code alone:
+- Positive read-back precedence: succeeded if the head is the written commit C or descends from it (walking at most 100 commits above X).
+- Pre-upload stale-lease rollback/conflict rule (#91 `server/crates/gateway/src/push.rs` `conclude`): when `git push --force-with-lease=refs/heads/main:<X>` fails locally before sending any packfile with `[rejected] … (stale info)` and the read-back is non-positive (including when `main` was rolled back to an ancestor X0 older than X, Scenario X16), the push MUST fail with `fetch first` per `"Fast-forward only"`, never `push outcome unknown`.
+- Otherwise, the push is refused (`fetch first` per `"Fast-forward only"` when GitHub's `[remote rejected]` status line for `main` reports `non-fast-forward`, or code `upstream` for any other GitHub `[remote rejected]` status line refusing `main` such as a branch rule or hook) ONLY if the write failed with that status line AND the read-back provably cannot contain C (X read twice at least 1 s apart, or a descendant of X without C); any other outcome MUST fail with `push outcome unknown`, never a refusal.
 
 #### Scenario: push written despite a failure reported by josh (19)
-- **GIVEN** josh-proxy returns an error after having written bob's commit into the upstream repository
+- **GIVEN** the upstream applied bob's write and the write call then reported a failure or lost its answer (name kept from #89: the write no longer goes through josh-proxy)
 - **WHEN** the gateway reads back the head of `main`
 - **THEN** bob's `git push` succeeds, and a `git fetch` by bob receives no new commit
 
 #### Scenario: real failure
-- **GIVEN** josh-proxy returns an error and the head of `main` is still the base commit
-- **WHEN** the gateway reads back the head
-- **THEN** bob's `git push` fails with the code `amont` and nothing is written
+- **GIVEN** the write returns GitHub's status line refusing `main` (for example `! [remote rejected] … -> main (protected branch hook declined)`) and the head of `main` is still the base commit
+- **WHEN** the gateway reads back the head twice in a row, at least 1 s apart
+- **THEN** bob's `git push` fails with the code `upstream` and nothing is written
+
+#### Scenario: refusal word outside the upstream status line
+- **GIVEN** the write call failed and its output contains a refusal word (for example `cannot lock ref` or `hook declined`) but no upstream status line refusing `main`
+- **WHEN** the head of `main` stays the base commit for the whole read-back
+- **THEN** bob's `git push` fails with `push outcome unknown`, never with the code `upstream`
+
+#### Scenario: write call failed without an answer
+- **GIVEN** the write call times out or its connection drops, with no answer from the upstream repository
+- **WHEN** the head of `main` stays the base commit for the whole read-back
+- **THEN** bob's `git push` fails with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never with the code `upstream`
+
+#### Scenario: another push lands right after the write
+- **GIVEN** bob's commit was written, then alice's push was written on top of it before the read-back
+- **WHEN** the gateway reads back the head of `main` and finds alice's commit
+- **THEN** it checks, walking at most 100 commits above the base commit and within the 10 s, that bob's commit is an ancestor of that head, and bob's `git push` succeeds
+
+#### Scenario: positive read-back takes precedence over the write error (#89)
+- **GIVEN** the write call reports a failure or a stale-lease refusal after GitHub has accepted bob's commit C
+- **WHEN** the uncached read-back finds C at the head, or finds a descendant whose bounded ancestry contains C
+- **THEN** bob's push succeeds, even if his filtered view does not have C as its tip, and the gateway logs an alert plus the fixed warning without relaying upstream text
+
+#### Scenario: view of the written commit differs from the pushed commit (#89)
+- **GIVEN** the head of `main` contains bob's written commit C, but the filtered view at C is not bob's pushed tip
+- **WHEN** the gateway concludes the push from the positive read-back
+- **THEN** bob's push succeeds, the gateway logs an alert and sends the fixed warning, and no josh-proxy or GitHub text is relayed
+
+#### Scenario: direct upstream write disconnected without a status line (#89)
+- **GIVEN** the direct GitHub write loses its connection without a status line for `main`
+- **WHEN** the bounded read-back cannot prove that C landed
+- **THEN** bob's push ends with `push outcome unknown`, never `upstream`, and no upstream text is relayed
+
+#### Scenario: head read back older than the base commit
+- **GIVEN** the write failed without a pre-upload `[rejected] … (stale info)` lease conflict (or reported accepted), and the head read back is an ancestor of the base commit (stale copy of the upstream repository)
+- **WHEN** the gateway relates it to bob's commit
+- **THEN** it reads again, and if no read is conclusive within 10 s, bob's `git push` fails with `push outcome unknown`, never with the code `upstream` (a pre-upload `[rejected] … (stale info)` on rollback follows Scenario X16 and fails with `fetch first`)
+
+#### Scenario: head unreadable after the write (F2)
+- **GIVEN** bob's write was sent and the upstream stops answering before the gateway can read the head back
+- **WHEN** the read-back still fails after 10 seconds, even if an earlier read had returned the base commit
+- **THEN** bob's `git push` fails with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main` and never with the code `upstream`
+
+#### Scenario: write reported accepted but commit absent
+- **GIVEN** the upstream reported bob's write accepted
+- **WHEN** the head read back stays the base commit for 10 s, or descends from it without bob's commit
+- **THEN** bob's `git push` fails with `push outcome unknown`, never a refusal, and the gateway logs an alert
+
+#### Scenario: service token refused by the upstream repository
+- **GIVEN** GitHub answers HTTP 401 or 403 to the write (service token refused), without any status line for `main`
+- **WHEN** the head of `main` stays the base commit (or cannot be read) for the whole read-back
+- **THEN** bob's `git push` fails with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on main`, never with the code `upstream`
+- **AND** the gateway evicts and renews the service token, logs the fixed alert, and relays no upstream text
+
+#### Scenario: accepted push whose rules cannot be loaded
+- **GIVEN** GitHub accepted carole's push C, and the rules of C fail to load
+- **WHEN** the gateway answers
+- **THEN** carole's `git push` succeeds, and the served head follows "Rules of a new head that cannot be loaded" (`reference-repository` capability)
 
 ### Requirement: Messages without leak
 No refusal, format error or unavailability message MUST name a path, a group or a file that the requester cannot read. The path cited in a push refusal is always a path that the person pushed themselves; a message that cites another file (for example `groupe « rh-directors » encore utilisé par rh/direction/.permissions`) is only possible for a super-admin, who reads everything.
@@ -348,11 +442,11 @@ No refusal, format error or unavailability message MUST name a path, a group or 
 - **THEN** the message cites `rh/direction/notes.md` but does not say whether this folder exists nor who reads it
 
 ### Requirement: File size limited as on GitHub
-A path for which a new commit of the push contains a version of more than 100 MiB (104,857,600 bytes), the threshold at which GitHub refuses a file, MUST be refused with the code `fichier-trop-gros` and the explanation `fichier de plus de 100 Mio, refusé par GitHub (Git LFS non pris en charge)` ("file of more than 100 MiB, refused by GitHub (Git LFS not supported)"), without writing anything. The gateway performs this check itself: it does not relay the text of an upstream refusal. A file of 100 MiB or less SHALL be accepted without warning.
+A path for which a new commit of the push contains a version of more than 100 MiB (104,857,600 bytes), the threshold at which GitHub refuses a file, MUST be refused with the code `file-too-large` and the explanation `file larger than 100 MiB, rejected by GitHub (Git LFS not supported)`, without writing anything. The gateway performs this check itself: it does not relay the text of an upstream refusal. A file of 100 MiB or less SHALL be accepted without warning.
 
 #### Scenario: file just above the threshold
 - **WHEN** bob pushes a commit that adds `dev/demo.mp4` of 104,857,601 bytes (100 MiB and 1 byte)
-- **THEN** the push is refused with `remote: git-acl: refusé : dev/demo.mp4 : fichier-trop-gros : fichier de plus de 100 Mio, refusé par GitHub (Git LFS non pris en charge)`
+- **THEN** the push is refused with `remote: git-acl: denied: dev/demo.mp4: file-too-large: file larger than 100 MiB, rejected by GitHub (Git LFS not supported)`
 - **AND** the upstream repository is not modified
 
 #### Scenario: file at the threshold accepted
@@ -361,18 +455,18 @@ A path for which a new commit of the push contains a version of more than 100 Mi
 
 #### Scenario: big file added then deleted in the same push
 - **WHEN** bob pushes two commits: the first adds `dev/demo.mp4` of 150 MiB, the second deletes it
-- **THEN** the push is refused with the code `fichier-trop-gros` on `dev/demo.mp4`, since GitHub would refuse the file present in the first commit
+- **THEN** the push is refused with the code `file-too-large` on `dev/demo.mp4`, since GitHub would refuse the file present in the first commit
 
 #### Scenario: big file in a hidden folder
 - **WHEN** claire, who does not see `rh/direction/`, pushes `rh/direction/x.bin` of 150 MiB
-- **THEN** the push is refused with a single line, with the code `non-autorise` (requirement "A single reason per path")
+- **THEN** the push is refused with a single line, with the code `unauthorized` (requirement "A single reason per path")
 
 ### Requirement: Push size limited as on GitHub
-A push whose received pack (compressed objects sent by `git`) exceeds 2 GiB (2,147,483,648 bytes), GitHub's limit for a push, MUST be refused with the code `push-trop-gros` and the explanation `push de plus de 2 Gio, refusé par GitHub : poussez en plusieurs fois` ("push of more than 2 GiB, refused by GitHub: push in several steps"), without writing anything into the upstream repository. The bytes received beyond this threshold MUST NOT be stored in the temporary repository. A pack of 2 GiB or less SHALL be checked normally.
+A push whose received pack (compressed objects sent by `git`) exceeds 2 GiB (2,147,483,648 bytes), GitHub's limit for a push, MUST be refused with the code `push-too-large` and the explanation `push too large for the gateway: push in smaller batches`, without writing anything into the upstream repository. The bytes received beyond this threshold MUST NOT be stored in the temporary repository. A pack of 2 GiB or less SHALL be checked normally.
 
 #### Scenario: push just above the threshold
 - **WHEN** bob pushes at once commits on `dev/` whose pack is 2 GiB and 1 MiB, each file being smaller than 100 MiB
-- **THEN** the push is refused with the single line `remote: git-acl: refusé : refs/heads/main : push-trop-gros : push de plus de 2 Gio, refusé par GitHub : poussez en plusieurs fois`
+- **THEN** the push is refused with the single line `remote: git-acl: denied: refs/heads/main: push-too-large: push too large for the gateway: push in smaller batches`
 - **AND** the upstream repository is not modified, and the temporary folder of the push never exceeded 2 GiB of received pack
 
 #### Scenario: push just below the threshold
@@ -395,16 +489,220 @@ The gateway SHALL forward the author and the committer of each commit as they ar
 
 
 ### Requirement: Format and priority of refusals
-Each push refusal SHALL be written `remote: git-acl: refusé : <path> : <code> : <explanation>`, one line per reason. For the same path, the gateway MUST apply the strict priority `non-autorise` > `format` > `lecteurs-differents`: a path that the person cannot write never receives `format`; a push that contains at least one `non-autorise` refusal never receives `lecteurs-differents`. No refusal MUST reveal the existence, the name or the readers of a path, a group or a file that the person does not read (zero information leak). Decision: [ADR-002](../../../docs/adr/ADR-002-controle-push.md).
+Each push refusal SHALL be written `remote: git-acl: denied: <path>: <code>: <explanation>`, one line per reason (up to 20 lines, then `git-acl: … and N more`), using the shipped English codes in `server/crates/acl/src/push_policy.rs`: `branch`, `fast-forward`, `merge`, `unauthorized`, `format`, `different-readers`, `file-too-large`, `push-too-large`, `upstream`, `rate-limit`. For the same path, the gateway MUST apply strict priority `unauthorized` > `format` > `file-too-large` > `different-readers` (per `Code::rank` in `server/crates/acl/src/push_policy.rs`): a path that the person cannot write never receives `format`; a push that contains at least one `unauthorized` refusal never receives `different-readers`. No refusal MUST reveal the existence, the name or the readers of a path, a group or a file that the person does not read (zero information leak). Decision: [ADR-002](../../../docs/adr/ADR-002-controle-push.md).
 
 #### Scenario: non-admin who pushes a broken .permissions (M13)
 - **WHEN** bob, `read` on `rh/`, pushes a `rh/.permissions` with broken YAML
-- **THEN** the push is refused with the single line `remote: git-acl: refusé : rh/.permissions : non-autorise : écriture non autorisée sur ce chemin`, without a `format` line
+- **THEN** the push is refused with the single line `remote: git-acl: denied: rh/.permissions: unauthorized: write not allowed on this path`, without a `format` line
 
 #### Scenario: forbidden path and mixed commit (M07)
 - **WHEN** bob pushes a commit that modifies `dev/notes.md` (`write`) and `rh/politique-rh.md` (`read`)
-- **THEN** the push is refused with a single `non-autorise` line on `rh/politique-rh.md`, never `lecteurs-differents`
+- **THEN** the push is refused with a single `unauthorized` line on `rh/politique-rh.md`, never `different-readers`
 
 #### Scenario: same answer for a hidden folder and a non-existent folder (A11, A12)
 - **WHEN** bob creates `rh/direction/x.md` (hidden), then `rh/nimportequoi/x.md` (non-existent), and pushes each
 - **THEN** both refusals have exactly the same code and the same explanation, except for the path
+
+### Requirement: Push admission before any read
+A `POST git-receive-pack` SHALL go through the push rate limit, then take a push permit, as soon as the identity and the workspace are known: before any call to josh-proxy, any read of the tip, the rules or the identity's name, and before its body is read. An admitted push MUST still be checked in full against a tip read during the push (requirement "Check before write"), and an identity without write access goes through the same admission.
+
+#### Scenario: identity absent from the directory
+- **GIVEN** `GITACL_MAX_CONCURRENT_PUSHES=1`, the rules at the known tip in memory, and an authenticated identity absent from `.org/users.yaml`
+- **WHEN** it sends push requests and pre-flight requests in a loop
+- **THEN** each gets the same HTTP 403 as a read, before the rate limit and the permit, and a member's push is processed
+
+#### Scenario: push permit taken (D1)
+- **GIVEN** one push permit, held by a push whose upstream write takes 30 s and has moved the tip
+- **WHEN** 8 other identities push 3 times each
+- **THEN** each gets HTTP 503 with `Retry-After: 15` in less than 1 s, without any tip read, and the holding push succeeds
+
+### Requirement: Directory check at admission
+When the rules at the tip last read are in memory, an identity absent from `.org/users.yaml` (or whose name belongs to another account) MUST receive the same HTTP 403 as for a read, before the rate limit and the permit. Admission MUST NOT load the rules: if they are not in memory, the directory check happens after the josh lease, as for any request.
+
+#### Scenario: rules not in memory
+- **GIVEN** no tip read since startup
+- **WHEN** an identity absent from the directory pushes
+- **THEN** admission loads nothing, and the request gets HTTP 403 from the directory check made after the josh lease
+
+### Requirement: Push rate limit per identity
+Per workspace and identity (issuer and subject), at most `GITACL_PUSHES_PER_MINUTE` push requests SHALL be admitted per sliding minute (default 6, unlimited with `dev` unless set). Only push requests are counted; the push advertisement and Git's pre-flight request (declared length 4) are checked, not counted. Beyond the limit, the request MUST be refused with HTTP 429 and `Retry-After` set to the seconds until a slot frees, without taking a permit.
+
+#### Scenario: rate limit before the permit
+- **GIVEN** `GITACL_PUSHES_PER_MINUTE=1` and bob, who pushed once in the last minute
+- **WHEN** bob pushes again, then alice pushes
+- **THEN** bob gets HTTP 429 with a `Retry-After` between 1 and 60 without taking a permit, git shows him the `rate-limit` refusal line, and alice's push is processed
+
+### Requirement: Push permit refusal
+Per repository, at most `GITACL_MAX_CONCURRENT_PUSHES` pushes (default 8, queued pushes included) SHALL be admitted at the same time. Beyond, the request MUST be refused before reading its body with HTTP 503 and `Retry-After: 15` in under 1 s. Git's pre-flight request (declared length 4) only checks access and MUST NOT take a permit; its body is capped at 4 bytes and MUST be exactly `0000`.
+
+#### Scenario: one permit
+- **GIVEN** `GITACL_MAX_CONCURRENT_PUSHES=1` and a push in progress
+- **WHEN** another identity pushes
+- **THEN** it gets HTTP 503 with `Retry-After: 15`, while a pre-flight request from the same identity is answered HTTP 200
+
+### Requirement: View of the written commit does not decide the push
+Once the head of `main` contains the commit written by the gateway, the push SHALL succeed even if the person's view of that written commit is not the pushed commit; the gateway SHALL then log an alert and send a fixed warning line. No line sent for the push outcome MUST contain text received from josh-proxy or the upstream repository.
+
+#### Scenario: view of the written commit differs from the pushed commit
+- **GIVEN** the head of `main` contains bob's written commit, but bob's view of that commit is not the commit he pushed
+- **WHEN** the gateway checks the view
+- **THEN** bob's `git push` succeeds with `remote: git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run git pull --rebase before your next push`, and the gateway logs an alert
+
+### Requirement: Upstream refusal text not relayed
+The gateway MUST NOT relay the text of an upstream refusal, which can contain the filter (hence hidden names) or branch names; the log only keeps its code. No partial commit MUST remain written.
+
+#### Scenario: refusal text naming a hidden folder
+- **GIVEN** the upstream repository refuses bob's write with a text naming `rh/direction/`, which bob cannot read
+- **WHEN** the gateway answers bob
+- **THEN** no line sent to bob contains that text, the log keeps only the code `upstream`, and no partial commit is written
+
+### Requirement: Failed write without an upstream status line
+A failed write without the upstream repository's status line refusing `main` (outage, timeout, service token refused with HTTP 401 or 403) MUST follow the push result read back, never a refusal with the code `upstream`. When the cause is the service token, the gateway MUST log a fixed alert and evict the token, without relaying any upstream text.
+
+#### Scenario: josh-proxy unreachable during the write
+- **GIVEN** the write call to the upstream times out with no status line for `main` (scenario name kept from #89; writes go directly to the upstream since #90)
+- **WHEN** the head of `main` stays the base commit for the whole read-back
+- **THEN** bob's `git push` fails with `push outcome unknown`, never with the code `upstream`
+
+### Requirement: Push keepalive interval
+Once the body of a push is fully received and the client negotiated side-band, if its processing lasts longer than `GITACL_PUSH_KEEPALIVE_SECS` (default 5; 0 disables), the gateway SHALL start an HTTP 200 response and send Git's empty side-band packet `0005\x01` at once and then at each interval, until the final status. The packet MUST carry no data. Any value from 1 to 8 meets `load-robustness` "Push keepalive" (data at least every 10 s), leaving two seconds for timer scheduling.
+
+#### Scenario: long push with the default setting (H1)
+- **GIVEN** the default setting and an upstream that holds its answer to the write for 25 s
+- **WHEN** u01 runs `git push`
+- **THEN** a keepalive packet arrives about every 5 s, so the client never waits 10 s without data, the push succeeds, and git prints no error line
+
+### Requirement: Whole response without keepalive
+A push that ends within the keepalive interval, a push from a client that did not negotiate side-band, and every push when `GITACL_PUSH_KEEPALIVE_SECS` is 0 MUST keep their whole response: same HTTP status and body as without keepalive. Refusals decided before the end of the body read (401, 403, 404, 413, 429, 503 of the push permit, pre-flight answer) MUST be unchanged.
+
+#### Scenario: push without side-band
+- **GIVEN** a push whose processing lasts longer than the interval, from a client that did not request `side-band-64k`
+- **WHEN** the processing fails
+- **THEN** the response is the same HTTP error, with the same body, as without keepalive, and no keepalive is sent
+
+#### Scenario: keepalive disabled
+- **GIVEN** `GITACL_PUSH_KEEPALIVE_SECS=0`
+- **WHEN** a push takes longer than 5 s
+- **THEN** no keepalive is sent and the response is whole, without keepalive
+
+### Requirement: HTTP code of an error decided after the push body
+Any requirement that imposes an HTTP code for an error decided after the pushed content is fully read SHALL be met, once the push response has started with keepalive packets, by a failed update in the Git status carrying the same fixed explanation. Until the response has started, the imposed HTTP code MUST still be answered. The requirements concerned are listed in `openspec/changes/archive/2026-12-14-fix-push-keepalive/design.md`.
+
+#### Scenario: view impossible to compute during a long push
+- **GIVEN** a push sending keepalives, whose view cannot be computed for a technical reason (`vue-filtree`, "View impossible to compute or to serve")
+- **WHEN** the gateway answers
+- **THEN** git prints `! [remote rejected] HEAD -> main (git-acl: view unavailable: contact a super-admin)` and exits with code 1
+
+#### Scenario: rules become invalid during a long push
+- **GIVEN** a push sending keepalives, whose permission files at the tip are invalid (`format-permissions`, "Invalid permission files at the head of main")
+- **WHEN** the gateway answers
+- **THEN** git prints `! [remote rejected] HEAD -> main (git-acl: access rules unavailable)` and exits with code 1
+
+#### Scenario: read right lost during a long push
+- **GIVEN** a push sending keepalives, by an identity left without any visible path at the tip (`vue-filtree`, "Empty view")
+- **WHEN** the gateway answers
+- **THEN** git prints `! [remote rejected] HEAD -> main (git-acl: no access to this repository)` and exits with code 1
+
+#### Scenario: same error before the response started
+- **GIVEN** a push whose view cannot be computed, found before the keepalive interval
+- **WHEN** the gateway answers
+- **THEN** the answer is HTTP 503 with the fixed message, as `vue-filtree` requires
+
+### Requirement: Errors after the push response has started
+An error found after a push response has started MUST be sent in the Git status as a failed update of the branch (`ng`, or band 3 without `report-status`), so that `git push` exits with a non-zero code. The message MUST be the fixed `git-acl: ` line of that error, or `git-acl: Git server unavailable` for anything else; no upstream or josh-proxy text SHALL reach the client.
+
+#### Scenario: upstream unavailable after the response started
+- **GIVEN** a push with side-band whose rules read takes longer than the interval, then fails
+- **WHEN** etienne runs `git push`
+- **THEN** git receives keepalives, then `ng refs/heads/main git-acl: Git server unavailable`, prints `! [remote rejected] HEAD -> main (git-acl: Git server unavailable)` and exits with code 1
+
+#### Scenario: interrupted stream
+- **GIVEN** a push response that started with keepalives
+- **WHEN** the connection is cut before the final status
+- **THEN** `git push` fails with a non-zero code and never reports the branch as updated
+
+### Requirement: Push outcome after keepalives
+After keepalives, the accepted, refused and unknown outcomes of a push MUST be sent with the same Git status as without keepalive. A failure of the processing itself MUST give the "push outcome unknown" status and be counted as an error.
+
+#### Scenario: refused push after keepalives
+- **GIVEN** a push refused by the permission rules whose processing lasts longer than the interval
+- **WHEN** the final status is sent
+- **THEN** it is byte for byte the status the client would have received without keepalive
+
+### Requirement: Keepalive does not extend a push
+The keepalive MUST NOT add any wait, retry or deadline to a push, and the push permit SHALL be held until its result, as before. During a shutdown drain, keepalives SHALL continue until the push ends or the drain deadline cuts the stream; the drain SHALL also wait, within the same deadline, for pushes still running without a connection.
+
+#### Scenario: shutdown during a long push
+- **GIVEN** a push sending keepalives when the gateway receives SIGTERM
+- **WHEN** the push is still running at the end of `GITACL_DRAIN_SECS`
+- **THEN** keepalives are sent until that deadline, then the stream is cut and `git push` fails
+
+### Requirement: Client gone during a streamed push
+When a streamed push response is dropped (client gone, end of the shutdown drain) before the upstream write has started, the processing MUST stop like any dropped request. Once the write has started, the processing SHALL run to its outcome (write, then read-back of `main`) within its existing time limits, keep its push permit until then, and log the outcome with fixed text and the workspace identifier. The choice between the two MUST be a single atomic decision: a dropped response and the start of the write never both take effect, and one of them always does. A processing that fails (panic) MUST be logged with fixed text and the workspace identifier, never with the panic's message, and counted as an error.
+
+#### Scenario: client gone before the write
+- **GIVEN** a push response that started with keepalives, still checking the push
+- **WHEN** the client closes the connection
+- **THEN** the processing stops, its temporary repository is removed and its push permit is released
+
+#### Scenario: client gone during the write
+- **GIVEN** a push response that started with keepalives, whose upstream write has started
+- **WHEN** the client closes the connection
+- **THEN** the processing goes on to its outcome, logs `push finished after its response was dropped` with the workspace and the outcome (`accepted`, `refused`, `unknown` or `error`), then releases its push permit
+
+#### Scenario: client gone at the instant the write starts
+- **GIVEN** a push response that started with keepalives, whose processing is about to start the upstream write
+- **WHEN** the client closes the connection at that same instant
+- **THEN** either the write is never started and the processing stops, or the write starts and the processing goes on to its logged outcome; never a write followed by an abort
+
+#### Scenario: processing fails after the client left
+- **GIVEN** a push response dropped after its upstream write started
+- **WHEN** the processing panics
+- **THEN** it logs `push processing task failed: outcome unknown` with the workspace, then `push finished after its response was dropped` with outcome `unknown`, releases its push permit, and `push.run` is recorded as `error`
+
+### Requirement: Conditional write with an explicit expected value
+The gateway SHALL write directly to the upstream with X, the commit of the rights, as explicit expected value of `main` (`git push --force-with-lease=refs/heads/main:<X>`, no `+` nor `--force`): `main` is updated only if it is still exactly X, checked by the upstream when it applies the update, even if `main` moved after the head check. The expected value MUST NOT be the value advertised at write time nor rely only on fast-forward. Only objects not reachable from X SHALL be sent.
+
+#### Scenario: upstream rewound to an ancestor during the push
+- **GIVEN** the checks of claire's push ran at X1, then `main` is moved upstream back to X0, an ancestor of X1
+- **WHEN** the gateway writes with the expected value X1
+- **THEN** git aborts locally with `[rejected] … (stale info)` before uploading (or the upstream refuses the conditioned update if the rewind happened after advertisement), nothing is written, the push fails with `fetch first`, and the gateway follows X0 before answering
+
+#### Scenario: write between the head check and the sending
+- **GIVEN** the upstream advertised `main` = X at the start of the write exchange
+- **WHEN** another writer moves `main` to X' before the gateway's update is applied
+- **THEN** the upstream refuses the update expected at X, and nothing of the push is written on X'
+
+#### Scenario: small push on a big repository
+- **GIVEN** a repository of 1.2 GiB and u01 who adds a 1 KiB file
+- **WHEN** the push is written
+- **THEN** the gateway downloads nothing of the repository from the upstream, and sends only the new commit, its new trees and the new file
+
+### Requirement: Pushes queued per repository
+The gateway SHALL process the checks and the write of the pushes of one repository one after the other, first come first served. A push's base X SHALL be the head checked upstream when it takes the write lock. A push MUST wait for its turn instead of being refused, within `GITACL_MAX_CONCURRENT_PUSHES` pushes in flight per repository (default 8, waiting included, using per-repository permits in `limits.rs` so one workspace's push queue cannot exhaust another repository's permits; instance-wide load shedding remains governed by `GITACL_MAX_CONNECTIONS`) and `GITACL_PUSH_QUEUE_SECS` of wait (default 60). Beyond a repository's `GITACL_MAX_CONCURRENT_PUSHES` permits, a push SHALL be refused at once before reading its body with HTTP 503 and `Retry-After` in under 1 s; if waiting for the write lock exceeds `GITACL_PUSH_QUEUE_SECS`, the push SHALL abort before any upstream write with `git-acl: too many pushes queued: retry in 30 s` (HTTP 503 with `Retry-After: 30`, or a failed side-band Git status carrying that fixed line if `#85` keepalive already started the HTTP 200 response), never with the code `upstream`.
+
+#### Scenario: two simultaneous pushes on folders invisible to each other
+- **GIVEN** u01 and u03 do not see each other's folders
+- **WHEN** they push at the same time
+- **THEN** both pushes are accepted, one after the other, and neither gets `fetch first`
+
+#### Scenario: outside write during the wait in the queue
+- **GIVEN** u01's push waits in the queue, and a commit in a folder u01 does not see is written directly on GitHub meanwhile
+- **WHEN** u01's push takes the write lock
+- **THEN** it is checked and rebuilt on the new head and accepted, without `fetch first`
+
+#### Scenario: more than six pushes in a minute across identities
+- **GIVEN** six pushes on the repository were written in the last minute (each author within the retained per-identity `GITACL_PUSHES_PER_MINUTE=6` limit)
+- **WHEN** a seventh push arrives from an identity that has not reached its per-identity limit
+- **THEN** it goes through the queue like any push, is written if accepted, and the log carries `ALERT envelope` for the push rate (a seventh push from the same identity in one minute is still refused at admission by the per-identity rate limiter)
+
+#### Scenario: too many pushes
+- **GIVEN** 8 pushes are in flight for a repository
+- **WHEN** a ninth arrives for that same repository
+- **THEN** it gets HTTP 503 with `Retry-After` in under 1 s, its body not read
+- **AND** on a hosted instance with another repository within `GITACL_MAX_CONNECTIONS`, pushes to that other repository still queue and succeed using its own per-repository permits
+
+#### Scenario: wait too long
+- **GIVEN** GitHub is so slow that bob's push waited 60 s for its turn
+- **WHEN** the wait ends
+- **THEN** bob's push aborts before any upstream write with `git-acl: too many pushes queued: retry in 30 s` (HTTP 503 with `Retry-After: 30`, or a failed side-band Git status carrying that line if `#85` keepalive already opened HTTP 200), never with the code `upstream`, and nothing is written

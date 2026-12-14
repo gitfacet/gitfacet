@@ -11,10 +11,14 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 | [`format-permissions`](format-permissions/spec.md) | `.permissions` and `.org/` files: syntax, roles, groups, built-in `@all`, folder granularity | Reading in place; push refusals to build with the push |
 | [`resolution-droits`](resolution-droits/spec.md) | Computing an identity's effective role on each folder | In place (`server/crates/acl`), except built-in `@all` |
 | [`vue-filtree`](vue-filtree/spec.md) | What an identity receives on clone and fetch | In place (`server/crates/gateway`) |
-| [`controle-push`](controle-push/spec.md) | Accepting or refusing a push, refusal format | To build: every push answers 403 today |
+| [`controle-push`](controle-push/spec.md) | Accepting or refusing a push, refusal format | In place (`server/crates/gateway/src/push.rs`, `server/crates/acl/src/push_policy.rs`) |
 | [`identite`](identite/spec.md) | Who makes the request: `dev` and `oidc` providers, discovery for the CLI | In place |
 | [`cli`](cli/spec.md) | `gfct auth login` and `git` credential helper | In place (`auth login`, device flow, `whoami`, `logout`, credential helper) |
-| [`image-deployable`](image-deployable/spec.md) | Docker image, configuration, log, Railway deployment | Test suite image in place; private `dist/` image and Railway in progress |
+| [`image-deployable`](image-deployable/spec.md) | Docker image, configuration, log, Railway deployment | In place (`dist/Dockerfile`, `dist/Dockerfile.saas`, Railway) |
+| [`reference-repository`](reference-repository/spec.md) | Local bare reference repo, shared head checks, internal loopback service, capacity & envelope thresholds | In place (`server/modules/reference-repository`) |
+| [`pool-josh`](pool-josh/spec.md) | Managed per-workspace `josh-proxy` process pool and cleanup | In place (`server/modules/josh-pool`) |
+| [`locataires-saas`](locataires-saas/spec.md) | Multi-organization SaaS tenant resolution, caches, and workspace isolation | In place (`server/modules/tenant-saas`) |
+| [`load-robustness`](load-robustness/spec.md) | Latency, concurrency, shutdown, keepalive, restart, and isolation budgets | In place (`tests/e2e/run-load.sh`) |
 | [`banc-e2e`](banc-e2e/spec.md) | Hermetic end-to-end suite and its 72 scenarios | Suite in place (read); catalog to wire up |
 | [`onboarding-memory-bootstrap`](onboarding-memory-bootstrap/spec.md) | Least-privilege empty-memory creation and existing-repository access bootstrap | In place in `web/` |
 
@@ -24,7 +28,7 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 2. `git rm -r` of a visible folder that contains a hidden subfolder: the visible content is deleted, the hidden subfolder is kept as is (S07, [ADR-002](../../docs/adr/ADR-002-controle-push.md)).
 3. Built-in `@all` = any authenticated person; `.org/groups/all.yaml` refused at push time; `.org/` modifiable by super-admins only ([ADR-001](../../docs/adr/ADR-001-modele-acl.md)).
 4. Agents (`agent-*`, `.org/agents.yaml`) out of scope.
-5. Refusals: `remote: git-acl: refusé : <path> : <code> : <explanation>`, priority `non-autorise` > `format` > `lecteurs-differents`, no leak ([ADR-002](../../docs/adr/ADR-002-controle-push.md)).
+5. Refusals: `remote: git-acl: denied: <path>: <code>: <explanation>`, priority `unauthorized` > `format` > `file-too-large` > `different-readers`, no leak ([ADR-002](../../docs/adr/ADR-002-controle-push.md)).
 6. Sign-in through the `gfct` CLI and the `/.well-known/oauth-protected-resource` discovery ([ADR-005](../../docs/adr/ADR-005-authentification-duale.md)).
 7. E2E suite in `dev` in front of a local repository, separate from the Railway deployment in `oidc` with a private image ([ADR-004](../../docs/adr/ADR-004-packaging-docker-railway.md)).
 
