@@ -463,6 +463,7 @@ where
         work: Work,
         pack: &PackFile,
     ) -> Finished {
+        self.record_push(&s.cache_key());
         let pushed = telemetry::timed(
             Phase::PushRun,
             CatchPanic(Box::pin(self.run_push(s, user, command, work, pack))),

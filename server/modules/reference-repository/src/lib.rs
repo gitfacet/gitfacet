@@ -5,6 +5,7 @@
 //! to Git through its environment and are never included in command arguments or logs.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -137,7 +138,8 @@ pub struct ReferenceRepository {
     paths: Mutex<Bounded<String, Vec<String>>>,
     permission_digests: Mutex<Bounded<String, String>>,
     permission_files: Mutex<Bounded<String, Vec<(String, String)>>>,
-    last_maintenance: Mutex<Option<Instant>>,
+    last_maintenance: Mutex<Instant>,
+    maintenance_running: AtomicBool,
 }
 
 impl std::fmt::Debug for ReferenceRepository {
@@ -212,7 +214,8 @@ impl ReferenceRepository {
             paths: Mutex::new(Bounded::new(256)),
             permission_digests: Mutex::new(Bounded::new(256)),
             permission_files: Mutex::new(Bounded::new(256)),
-            last_maintenance: Mutex::new(None),
+            last_maintenance: Mutex::new(Instant::now()),
+            maintenance_running: AtomicBool::new(false),
         })
     }
 
@@ -293,21 +296,6 @@ impl ReferenceRepository {
             return Ok(report);
         }
         let bytes_before = self.object_bytes().await.unwrap_or(0);
-        if let Some(before_oid) = before {
-            let before_text = hex_oid(before_oid);
-            let after_text = hex_oid(remote_oid);
-            let ancestor = run(self.git(None).args([
-                "merge-base",
-                "--is-ancestor",
-                &before_text,
-                &after_text,
-            ]))
-            .await
-            .is_ok();
-            if !ancestor && before_oid != remote_oid {
-                tracing::warn!("ALERT upstream rewind detected for reference repository");
-            }
-        }
         let auth = authorization.map(Secret::new);
         let mut cmd = self.git(auth.as_ref());
         cmd.args([
@@ -337,11 +325,23 @@ impl ReferenceRepository {
                 let _ = run(self.git(None).args(["update-ref", "-d", r])).await;
             }
         }
-        if before.is_some() && self.maintenance_due().await {
-            self.maintain_locked().await?;
-        }
         let after_s = self.read_head().await?;
         let after = parse_oid(&after_s).context("invalid synchronized head")?;
+        if let Some(before_oid) = before {
+            let before_text = hex_oid(before_oid);
+            let after_text = hex_oid(after);
+            let ancestor = run(self.git(None).args([
+                "merge-base",
+                "--is-ancestor",
+                &before_text,
+                &after_text,
+            ]))
+            .await
+            .is_ok();
+            if before_oid != after && !ancestor {
+                tracing::warn!("ALERT upstream rewind detected for reference repository");
+            }
+        }
         let changed = before != Some(after);
         let report = SyncReport {
             before,
@@ -549,15 +549,31 @@ impl ReferenceRepository {
         .await?;
         run(self.git(None).args(["repack", "-Ad"])).await?;
         run(self.git(None).args(["prune", "--expire=1.hour.ago"])).await?;
-        *self.last_maintenance.lock().await = Some(Instant::now());
+        *self.last_maintenance.lock().await = Instant::now();
         Ok(())
     }
 
     async fn maintenance_due(&self) -> bool {
-        self.last_maintenance
-            .lock()
-            .await
-            .is_none_or(|at| at.elapsed() >= MAINTENANCE_INTERVAL)
+        self.last_maintenance.lock().await.elapsed() >= MAINTENANCE_INTERVAL
+    }
+
+    /// Schedule maintenance outside the request's synchronization budget. The task takes the
+    /// same per-repository write lock as fetches, so a maintenance run cannot overlap a write.
+    pub fn schedule_maintenance(self: &Arc<Self>) {
+        if self.maintenance_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let repository = Arc::clone(self);
+        tokio::spawn(async move {
+            if repository.maintenance_due().await {
+                if let Err(error) = repository.maintain().await {
+                    tracing::warn!("reference repository maintenance failed: {error}");
+                }
+            }
+            repository
+                .maintenance_running
+                .store(false, Ordering::Release);
+        });
     }
 
     pub async fn all_paths_at(&self, head: &str) -> Result<Vec<String>> {
@@ -690,8 +706,9 @@ impl ReferenceRepository {
             "--first-parent",
             "--max-count",
             &max_count,
-            "--name-status",
-            "-M",
+            "--raw",
+            "--no-renames",
+            "-z",
             "--format=commit %H %P",
             head,
         ]))
@@ -714,44 +731,50 @@ impl ReferenceRepository {
                 });
             }
         };
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("commit ") {
+        let records: Vec<&str> = text.split('\0').collect();
+        let mut index = 0;
+        while index < records.len() {
+            let record = records[index].trim_start_matches(['\n', '\r']);
+            if let Some(rest) = record.strip_prefix("commit ") {
                 finish(current.take(), &mut result);
                 let mut fields = rest.split_whitespace();
                 let commit = fields.next().context("missing commit id")?.to_string();
                 let parents = fields.map(str::to_string).collect();
                 current = Some((commit, parents, Vec::new(), Vec::new()));
+                index += 1;
                 continue;
             }
             let Some((_, _, deleted, added)) = current.as_mut() else {
+                index += 1;
                 continue;
             };
-            let mut fields = line.split('\t');
-            match fields
-                .next()
-                .unwrap_or_default()
-                .as_bytes()
-                .first()
-                .copied()
-            {
+            if !record.starts_with(':') || index + 1 >= records.len() {
+                index += 1;
+                continue;
+            }
+            let fields: Vec<&str> = record[1..].split_whitespace().collect();
+            if fields.len() < 5 {
+                index += 1;
+                continue;
+            }
+            let old_oid = fields[2];
+            let new_oid = fields[3];
+            let status = fields[4].as_bytes().first().copied();
+            let path = records[index + 1].trim_start_matches(['\n', '\r']);
+            match status {
                 Some(b'R') => {
-                    let from = fields.next().context("rename source missing")?;
-                    let to = fields.next().context("rename destination missing")?;
-                    deleted.push((from.to_string(), String::new()));
-                    added.push((to.to_string(), String::new()));
+                    deleted.push((path.to_string(), old_oid.to_string()));
+                    added.push((path.to_string(), new_oid.to_string()));
                 }
                 Some(b'D') => {
-                    if let Some(path) = fields.next() {
-                        deleted.push((path.to_string(), String::new()));
-                    }
+                    deleted.push((path.to_string(), old_oid.to_string()));
                 }
                 Some(b'A') => {
-                    if let Some(path) = fields.next() {
-                        added.push((path.to_string(), String::new()));
-                    }
+                    added.push((path.to_string(), new_oid.to_string()));
                 }
                 _ => {}
             }
+            index += 2;
         }
         finish(current, &mut result);
         Ok(result)
@@ -764,14 +787,15 @@ impl ReferenceRepository {
     ) -> Result<Vec<(String, Vec<String>)>> {
         validate_oid(head)?;
         let out = run(self.git(None).args([
-            "rev-list",
+            "log",
             "--first-parent",
-            "--parents",
+            "--format=%H %P",
             &format!("--max-count={limit}"),
             head,
             "--",
+            ".permissions",
             ":(glob)**/.permissions",
-            ":(glob).org/**",
+            ".org",
         ]))
         .await?;
         let mut result = Vec::new();
@@ -1157,5 +1181,131 @@ mod tests {
             assert!(task.await.unwrap().is_err());
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    fn command(repo: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git failed: {:?}", args);
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    fn test_repository_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "git-acl-reference-{name}-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[tokio::test]
+    async fn exact_renames_pair_only_equal_blob_content() {
+        let root = test_repository_root("renames");
+        let source = root.join("source");
+        let bare_root = root.join("reference");
+        std::fs::create_dir_all(&source).unwrap();
+        command(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        command(&source, &["config", "user.email", "test@example.invalid"]);
+        command(&source, &["config", "user.name", "test"]);
+        std::fs::write(source.join("a"), "one").unwrap();
+        command(&source, &["add", "a"]);
+        command(&source, &["commit", "-qm", "one"]);
+        std::fs::remove_file(source.join("a")).unwrap();
+        std::fs::write(source.join("b"), "two").unwrap();
+        command(&source, &["add", "-A"]);
+        command(&source, &["commit", "-qm", "different"]);
+        std::fs::remove_file(source.join("b")).unwrap();
+        std::fs::write(source.join("c"), "two").unwrap();
+        command(&source, &["add", "-A"]);
+        command(&source, &["commit", "-qm", "same"]);
+        let head = command(&source, &["rev-parse", "HEAD"]);
+        let bare = bare_root.join("tenant/org/repo.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let reference = ReferenceRepository::new(
+            bare_root,
+            TenantContext {
+                id: "tenant".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+        let history = reference.exact_renames_at(&head, 3).await.unwrap();
+        assert!(history.iter().any(|commit| {
+            commit
+                .renames
+                .iter()
+                .any(|(from, to)| from == "b" && to == "c")
+        }));
+        assert!(!history.iter().any(|commit| {
+            commit
+                .renames
+                .iter()
+                .any(|(from, to)| from == "a" && to == "b")
+        }));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn rights_history_preserves_original_parents_for_root_permissions() {
+        let root = test_repository_root("rights");
+        let source = root.join("source");
+        let bare_root = root.join("reference");
+        std::fs::create_dir_all(&source).unwrap();
+        command(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        command(&source, &["config", "user.email", "test@example.invalid"]);
+        command(&source, &["config", "user.name", "test"]);
+        std::fs::write(source.join("README"), "one").unwrap();
+        command(&source, &["add", "README"]);
+        command(&source, &["commit", "-qm", "one"]);
+        let first = command(&source, &["rev-parse", "HEAD"]);
+        std::fs::write(source.join(".permissions"), "version: 2\n").unwrap();
+        command(&source, &["add", ".permissions"]);
+        command(&source, &["commit", "-qm", "rights"]);
+        let second = command(&source, &["rev-parse", "HEAD"]);
+        let bare = bare_root.join("tenant/org/repo.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let reference = ReferenceRepository::new(
+            bare_root,
+            TenantContext {
+                id: "tenant".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+        let history = reference.rights_history(&second, 5).await.unwrap();
+        assert_eq!(history, vec![(second, vec![first])]);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

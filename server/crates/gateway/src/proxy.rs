@@ -3,7 +3,7 @@
 //! object request at that same H.
 
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -63,10 +63,25 @@ pub const ACCESS_DENIED: &str =
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
 pub const CAPACITY_REACHED: &str = "git-acl: instance capacity reached for this repository";
 pub const ENVELOPE_NOTICE: &str =
-    "remote: git-acl: repository outside the declared envelope: durations not guaranteed";
+    "git-acl: repository outside the declared envelope: durations not guaranteed";
 
 /// `(repo, identity, advertised commit SHA)`.
 type AnnounceKey = (RepoKey, String, String);
+
+struct CounterGuard(Arc<AtomicUsize>);
+
+impl CounterGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for CounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Debug)]
 struct RepositoryHealth {
@@ -81,16 +96,6 @@ struct RepositoryHealth {
     alerts: u64,
 }
 
-impl RepositoryHealth {
-    fn envelope_state(&self) -> &'static str {
-        if self.envelope_exceeded {
-            "exceeded"
-        } else {
-            "ok"
-        }
-    }
-}
-
 /// Running gateway: pluggable modules plus state shared across requests.
 pub struct App<T, I, P, J> {
     pub gw: Gateway<T, I, P, J>,
@@ -101,6 +106,10 @@ pub struct App<T, I, P, J> {
     /// access. This bounded table is the source for the authenticated status view.
     served: Mutex<Bounded<RepoKey, (gitacl_core::TenantContext, gitacl_core::UpstreamAccess)>>,
     health: Mutex<Bounded<RepoKey, RepositoryHealth>>,
+    requests_in_flight: Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
+    pushes_in_flight: Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
+    head_checks: Mutex<Bounded<RepoKey, Vec<Instant>>>,
+    pushes: Mutex<Bounded<RepoKey, Vec<Instant>>>,
     /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
@@ -273,6 +282,10 @@ where
             advertisements: Mutex::new(Bounded::new(ADVERTISEMENTS_KEPT)),
             served: Mutex::new(Bounded::new(1024)),
             health: Mutex::new(Bounded::new(1024)),
+            requests_in_flight: Mutex::new(Bounded::new(1024)),
+            pushes_in_flight: Mutex::new(Bounded::new(1024)),
+            head_checks: Mutex::new(Bounded::new(1024)),
+            pushes: Mutex::new(Bounded::new(1024)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             readiness: Readiness::default(),
         }
@@ -312,7 +325,11 @@ where
             return text(StatusCode::OK, "ok");
         }
         if path == "/status" {
-            return self.status(req.headers().clone()).await;
+            return if req.method() == Method::GET {
+                self.status(req.headers().clone()).await
+            } else {
+                text(StatusCode::NOT_FOUND, NOT_FOUND)
+            };
         }
         if path == "/admin" {
             return text(StatusCode::NOT_FOUND, NOT_FOUND);
@@ -419,6 +436,11 @@ where
         if !health.capacity_ok {
             return text(StatusCode::SERVICE_UNAVAILABLE, CAPACITY_REACHED);
         }
+        let repo_key = resolution.tenant.cache_key();
+        let _request_counter =
+            CounterGuard::new(Self::counter_for(&self.requests_in_flight, &repo_key));
+        let _push_counter = (route == Route::ReceivePack)
+            .then(|| CounterGuard::new(Self::counter_for(&self.pushes_in_flight, &repo_key)));
 
         // Push admission (#81): directory from memory, rate limit and push permit, before
         // josh-proxy and any read.
@@ -515,10 +537,18 @@ where
             Verdict::Person(identity) => identity,
             _ => return text(StatusCode::NOT_FOUND, NOT_FOUND),
         };
-        let entries = {
+        let mut entries = {
             let served = self.served.lock().unwrap();
             served.entries()
         };
+        if entries.is_empty() {
+            if let Ok(Some(resolution)) = self.gw.tenants.probe().await {
+                entries.push((
+                    resolution.tenant.cache_key(),
+                    (resolution.tenant, resolution.upstream),
+                ));
+            }
+        }
         let mut visible = Vec::new();
         for (_key, (tenant, upstream)) in entries {
             let lease = match self.gw.josh.lease(&tenant, JoshOp::Read).await {
@@ -530,13 +560,25 @@ where
                 upstream,
                 josh: lease,
             };
-            let head = match self.gw.policy.head(&session).await {
-                Ok(head) => head,
-                Err(_) => continue,
-            };
-            let acl = match self.gw.policy.rules_at(&session, &head).await {
-                Ok(acl) => acl,
-                Err(_) => continue,
+            let known = self.last_head.lock().unwrap().get(&tenant.cache_key());
+            let (head, acl) = match known.and_then(|(head, _)| {
+                self.gw
+                    .policy
+                    .cached_rules(&tenant.cache_key(), &head)
+                    .and_then(|rules| rules.ok().map(|acl| (head, acl)))
+            }) {
+                Some(value) => value,
+                None => {
+                    let head = match self.gw.policy.head(&session).await {
+                        Ok(head) => head,
+                        Err(_) => continue,
+                    };
+                    let acl = match self.gw.policy.rules_at(&session, &head).await {
+                        Ok(acl) => acl,
+                        Err(_) => continue,
+                    };
+                    (head, acl)
+                }
             };
             let person = match Self::name_in(&acl, &identity) {
                 Ok(person) => person,
@@ -546,11 +588,34 @@ where
                 continue;
             }
             let health = self.health_for(&tenant);
-            let queued = self
-                .limits
-                .cfg
-                .max_concurrent_pushes
-                .saturating_sub(self.limits.available_pushes());
+            let identities = acl.users.len() as u64;
+            let grants = acl
+                .perms
+                .values()
+                .map(|file| {
+                    file.folder.grants.len()
+                        + file
+                            .files
+                            .values()
+                            .map(|scope| scope.grants.len())
+                            .sum::<usize>()
+                })
+                .sum::<usize>() as u64;
+            let checks_per_second = Self::event_count(
+                &self.head_checks,
+                &tenant.cache_key(),
+                Duration::from_secs(1),
+            );
+            let pushes_per_minute =
+                Self::event_count(&self.pushes, &tenant.cache_key(), Duration::from_secs(60));
+            let envelope_exceeded = health.envelope_exceeded
+                || identities > 200
+                || grants > 500
+                || pushes_per_minute > 6;
+            let key = tenant.cache_key();
+            let requests =
+                Self::counter_for(&self.requests_in_flight, &key).load(Ordering::Relaxed);
+            let pushes = Self::counter_for(&self.pushes_in_flight, &key).load(Ordering::Relaxed);
             visible.push(serde_json::json!({
                 "repository": tenant.repo,
                 "head": head,
@@ -560,25 +625,25 @@ where
                     "available_bytes": health.available_bytes
                 },
                 "envelope": {
-                    "state": health.envelope_state(),
+                    "state": if envelope_exceeded { "exceeded" } else { "ok" },
                     "packed_bytes": health.packed_bytes,
                     "packed_limit": health.packed_limit,
                     "files": health.files,
                     "files_limit": health.files_limit,
-                    "identities": 0,
+                    "identities": identities,
                     "identities_limit": 200,
-                    "grants": 0,
+                    "grants": grants,
                     "grants_limit": 500,
                     "clients": 0,
                     "clients_limit": 100,
-                    "pushes_per_minute": 0,
+                    "pushes_per_minute": pushes_per_minute,
                     "pushes_per_minute_limit": 6
                 },
                 "counters": {
-                    "requests_in_flight": 0,
-                    "pushes_queued": queued,
-                    "checks_per_second": 0,
-                    "alerts": health.alerts
+                    "requests_in_flight": requests,
+                    "pushes_queued": pushes,
+                    "checks_per_second": checks_per_second,
+                    "alerts": health.alerts + u64::from(envelope_exceeded && !health.envelope_exceeded)
                 }
             }));
         }
@@ -648,6 +713,48 @@ where
         health
     }
 
+    fn counter_for(
+        table: &Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
+        key: &RepoKey,
+    ) -> Arc<AtomicUsize> {
+        let mut table = table.lock().unwrap();
+        if let Some(counter) = table.get(key) {
+            return counter;
+        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        table.insert(key.clone(), counter.clone());
+        counter
+    }
+
+    fn record_event(table: &Mutex<Bounded<RepoKey, Vec<Instant>>>, key: &RepoKey) {
+        let now = Instant::now();
+        let mut table = table.lock().unwrap();
+        let mut events = table.get(key).unwrap_or_default();
+        events.retain(|at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+        events.push(now);
+        table.insert(key.clone(), events);
+    }
+
+    fn event_count(
+        table: &Mutex<Bounded<RepoKey, Vec<Instant>>>,
+        key: &RepoKey,
+        window: Duration,
+    ) -> usize {
+        let now = Instant::now();
+        table
+            .lock()
+            .unwrap()
+            .get(key)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|at| now.saturating_duration_since(*at) < window)
+            .count()
+    }
+
+    pub(crate) fn record_push(&self, key: &RepoKey) {
+        Self::record_event(&self.pushes, key);
+    }
+
     fn repository_usage(&self, tenant: &gitacl_core::TenantContext) -> (u64, u64) {
         let mut bytes = 0u64;
         let mut files = 0u64;
@@ -702,7 +809,7 @@ where
         let available = std::env::var("GITACL_CAPACITY_AVAILABLE_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| self.free_bytes(&self.gw.cfg.state_dir));
+            .unwrap_or_else(|| self.free_bytes(&self.reference_storage_path()));
         let memory_required = std::env::var("GITACL_CAPACITY_MEMORY_REQUIRED_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -735,9 +842,48 @@ where
         }
     }
 
+    fn reference_storage_path(&self) -> std::path::PathBuf {
+        let mut path = std::env::var_os("GITACL_REFERENCE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.gw.cfg.state_dir.join("reference"));
+        while !path.exists() {
+            let Some(parent) = path.parent() else { break };
+            if parent == path {
+                break;
+            }
+            path = parent.to_path_buf();
+        }
+        path
+    }
+
     pub(crate) fn envelope_notice(&self, tenant: &gitacl_core::TenantContext) -> Option<String> {
-        self.health_for(tenant)
-            .envelope_exceeded
+        let health = self.health_for(tenant);
+        let rules_exceeded = self
+            .last_head
+            .lock()
+            .unwrap()
+            .get(&tenant.cache_key())
+            .and_then(|(head, _)| self.gw.policy.cached_rules(&tenant.cache_key(), &head))
+            .and_then(|rules| rules.ok())
+            .is_some_and(|acl| {
+                acl.users.len() > 200
+                    || acl
+                        .perms
+                        .values()
+                        .map(|file| {
+                            file.folder.grants.len()
+                                + file
+                                    .files
+                                    .values()
+                                    .map(|scope| scope.grants.len())
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>()
+                        > 500
+            });
+        let push_rate_exceeded =
+            Self::event_count(&self.pushes, &tenant.cache_key(), Duration::from_secs(60)) > 6;
+        (health.envelope_exceeded || rules_exceeded || push_rate_exceeded)
             .then(|| ENVELOPE_NOTICE.to_string())
     }
 
@@ -755,7 +901,10 @@ where
             None => self.current_head(s).await?,
         };
         let acl = match self.gw.policy.rules_at(s, &head).await {
-            Ok(a) => a,
+            Ok(a) => {
+                self.readiness.observe(s.cache_key(), head.clone());
+                a
+            }
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
         Self::name_in(&acl, identity)
@@ -851,6 +1000,9 @@ where
                     .unwrap(),
             )
         };
+        if !self.gw.josh.is_ready().await {
+            return not_ready("not ready");
+        }
         // Fixed-repository readiness is answered from the last successful action/refresh check
         // for the configured TTL. Multi-tenant probes have no tip and therefore skip this path.
         let (known, known_tip, tip_read) = self.ready_state();
@@ -863,6 +1015,12 @@ where
                 && probe.outcome.is_ok()
                 && known_tip == Tip::Same
                 && age < self.gw.cfg.reference.ready_check
+                && probe.tip.as_ref().is_some_and(|(key, head)| {
+                    self.gw
+                        .policy
+                        .cached_rules(key, head)
+                        .is_some_and(|rules| rules.is_ok())
+                })
             {
                 return ready();
             }
@@ -871,14 +1029,22 @@ where
         // rather than letting a public probe flood make a healthy instance fail its host check.
         let Ok(_probe) = self.readiness.probes.try_acquire() else {
             let (last, tip, tip_read) = self.ready_state();
-            return match readiness::answer_saturated(last.as_ref(), tip, tip_read, Instant::now()) {
+            let result = if last.as_ref().is_some_and(|probe| probe.tip.is_some()) {
+                readiness::answer_saturated_with_max_age(
+                    last.as_ref(),
+                    tip,
+                    tip_read,
+                    Instant::now(),
+                    self.gw.cfg.reference.ready_check,
+                )
+            } else {
+                readiness::answer_saturated(last.as_ref(), tip, tip_read, Instant::now())
+            };
+            return match result {
                 Ok(()) => ready(),
                 Err(why) => not_ready(why),
             };
         };
-        if !self.gw.josh.is_ready().await {
-            return not_ready("not ready");
-        }
         let now = Instant::now();
         let (last, tip, tip_read) = self.ready_state();
         let previous_refresh_at = last.as_ref().map(|p| p.at);
@@ -896,7 +1062,7 @@ where
                 app.readiness
                     .refresh(
                         async move { probing.probe_readiness().await },
-                        readiness::READY_REFRESH_TIMEOUT,
+                        app.gw.cfg.reference.head_check,
                     )
                     .await;
             });
@@ -1145,11 +1311,11 @@ where
         .await;
         match head {
             Ok(head) => {
+                Self::record_event(&self.head_checks, &s.cache_key());
                 self.last_head
                     .lock()
                     .unwrap()
                     .insert(s.cache_key(), (head.clone(), Instant::now()));
-                self.readiness.observe(s.cache_key(), head.clone());
                 Ok(head)
             }
             Err(e) => {
@@ -1428,8 +1594,8 @@ where
                             }
                             (arrival, "arrival", filter)
                         }
-                        Ok(false) => match self.filter_at(&s, user, &arrival).await {
-                            Ok(filter) => (arrival, "arrival", filter),
+                        Ok(false) => match self.filter_at(&s, user, &h).await {
+                            Ok(filter) => (h, "advertised", filter),
                             Err(response) => return response,
                         },
                         Err(_) => return view_changed(),
@@ -1624,6 +1790,15 @@ mod tests {
         assert_eq!(basic_credentials(&auth(&enc("x:a.b:c"))), c("x", "a.b:c"));
         assert_eq!(basic_credentials(&auth("Bearer abc")), None);
         assert_eq!(basic_credentials(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn envelope_notice_is_prefixed_by_git_only_once() {
+        assert_eq!(
+            ENVELOPE_NOTICE,
+            "git-acl: repository outside the declared envelope: durations not guaranteed"
+        );
+        assert!(!ENVELOPE_NOTICE.starts_with("remote: "));
     }
 
     // ---- Full gateway in front of a fake josh (local HTTP server) and fake modules.

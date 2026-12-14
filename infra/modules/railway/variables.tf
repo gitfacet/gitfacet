@@ -132,7 +132,7 @@ variable "josh_cache_size_mb" {
 }
 
 variable "josh_cache_volume_name" {
-  description = "Railway volume name for the josh cache (mounted at /cache/josh on the gateway)."
+  description = "Railway volume name for the gateway cache (mounted at /cache, with josh under /cache/josh and reference repositories under /cache/reference)."
   type        = string
   default     = "josh-cache"
   nullable    = false

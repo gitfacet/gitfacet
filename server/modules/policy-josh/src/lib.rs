@@ -174,6 +174,7 @@ impl JoshPolicy {
                 .await
                 .map_err(|_| anyhow::anyhow!("rules synchronization timed out"))??;
         }
+        reference.schedule_maintenance();
         Ok(Some(remote_head))
     }
 

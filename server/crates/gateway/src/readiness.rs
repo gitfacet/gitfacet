@@ -83,6 +83,17 @@ pub fn answer(
     tip_read: Option<Instant>,
     now: Instant,
 ) -> Result<(), &'static str> {
+    answer_with_max_age(last, tip, tip_read, now, READY_MAX_AGE)
+}
+
+/// Answer from memory with a caller-provided freshness bound.
+pub fn answer_with_max_age(
+    last: Option<&Probe>,
+    tip: Tip,
+    tip_read: Option<Instant>,
+    now: Instant,
+    max_age: Duration,
+) -> Result<(), &'static str> {
     if tip == Tip::MovedInvalid {
         return Err("rules unavailable");
     }
@@ -96,7 +107,7 @@ pub fn answer(
     if p.tip.is_none() {
         return Err("not ready");
     }
-    if age(p, tip_read, now) >= READY_MAX_AGE {
+    if age(p, tip_read, now) >= max_age {
         return Err("not ready");
     }
     Ok(())
@@ -113,6 +124,16 @@ pub fn answer_saturated(
     tip_read: Option<Instant>,
     now: Instant,
 ) -> Result<(), &'static str> {
+    answer_saturated_with_max_age(last, tip, tip_read, now, READY_MAX_AGE)
+}
+
+pub fn answer_saturated_with_max_age(
+    last: Option<&Probe>,
+    tip: Tip,
+    tip_read: Option<Instant>,
+    now: Instant,
+    max_age: Duration,
+) -> Result<(), &'static str> {
     if tip == Tip::MovedInvalid {
         return Err("rules unavailable");
     }
@@ -126,7 +147,7 @@ pub fn answer_saturated(
         }
         return Ok(());
     }
-    answer(Some(p), tip, tip_read, now)
+    answer_with_max_age(Some(p), tip, tip_read, now, max_age)
 }
 
 /// Age of the most recent successful tip read: the refresh's, or a request's on the same tip.
