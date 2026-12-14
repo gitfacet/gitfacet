@@ -16,7 +16,8 @@ Control API (never forwarded), JSON:
   POST /__relay/reset    zero counters and log (configuration kept)
   POST /__relay/config   merge settings: latency_ms, latency_ms_by_kind {kind: ms},
                          hold_receive_pack_s, drop_receive_pack (bool), fault_count (int, -1 =
-                         every request, default -1)
+                         every request, default -1), delay_before_receive_pack_s and
+                         delay_before_info_refs_receive_s (seconds before forwarding, default 0)
 Only test code talks to the control API; the relay is only published on 127.0.0.1.
 
 Responses are relayed as they arrive (close-delimited), so keepalive bytes sent by the target
@@ -42,7 +43,8 @@ KINDS = ("info-refs-upload", "info-refs-receive", "upload-pack", "receive-pack",
 
 lock = threading.Lock()
 config = {"latency_ms": 0, "latency_ms_by_kind": {}, "hold_receive_pack_s": 0,
-          "drop_receive_pack": False, "fault_count": -1}
+          "drop_receive_pack": False, "fault_count": -1,
+          "delay_before_receive_pack_s": 0, "delay_before_info_refs_receive_s": 0}
 
 
 def fresh_stats():
@@ -182,6 +184,13 @@ class Relay(BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection(TARGET.hostname, TARGET.port or 80, timeout=3600)
         last = time.time()
         try:
+            delay_key = {"receive-pack": "delay_before_receive_pack_s",
+                         "info-refs-receive": "delay_before_info_refs_receive_s"}.get(kind)
+            delay_value = config.get(delay_key, 0) if delay_key else 0
+            delay = float(delay_value or 0)
+            if delay > 0 and take_fault():
+                rec["fault"] = f"delay_before{'_adv' if kind == 'info-refs-receive' else ''} {delay_value}s"
+                time.sleep(delay)
             conn.request(self.command, self.path, body=data if data else None, headers=headers)
             resp = conn.getresponse()
             fault = kind == "receive-pack" and (config.get("hold_receive_pack_s") or

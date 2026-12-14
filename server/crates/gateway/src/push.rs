@@ -65,7 +65,7 @@ use gitacl_core::{
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::limits::{PushPermit, PUSH_POOL_RETRY_AFTER_SECS, PUSH_RETRY_AFTER_SECS};
+use crate::limits::{PushPermit, PUSH_RETRY_AFTER_SECS};
 use crate::pktline;
 use crate::proxy::{bad_gateway, no_store, text, App};
 use crate::telemetry::{self, Phase, PhaseOutcome};
@@ -98,6 +98,7 @@ const ANCESTRY_MAX_COMMITS: usize = 100;
 /// Bytes at most written by the ancestry fetch (#83): file size limit set on the git process
 /// and its children (`RLIMIT_FSIZE`), objects kept in a single pack (`fetch.unpackLimit=1`),
 /// so the limit bounds the whole download. Beyond it, git is stopped and the outcome is unknown.
+#[cfg(test)]
 const ANCESTRY_MAX_BYTES: u64 = 50 << 20;
 
 impl<T, I, P, J> App<T, I, P, J>
@@ -153,7 +154,7 @@ where
     ///    counted. A saturated push permit therefore never burns the identity's quota.
     /// 3. Push permit (`GITACL_MAX_CONCURRENT_PUSHES`), for a push request only, never for the
     ///    advertisement nor the pre-flight request (which only checks access, and whose body
-    ///    `receive` then caps at 4 bytes): `503` with `Retry-After: 15`. It is held until the
+    ///    `receive` then caps at 4 bytes): `503` with `Retry-After: 1`. It is held until the
     ///    push response is built.
     pub(crate) fn admit_push(
         &self,
@@ -197,15 +198,10 @@ where
             .try_push_for_repo(tenant.cache_key().as_str())
             .ok_or_else(|| {
                 tracing::info!(user = %identity.person, "push refused: too many concurrent pushes");
-                let retry_after = if self.limits.legacy_override_saturated() {
-                    PUSH_RETRY_AFTER_SECS
-                } else {
-                    PUSH_POOL_RETRY_AFTER_SECS
-                };
                 retry_later(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "git-acl: too many pushes in progress, try again",
-                    retry_after,
+                    PUSH_RETRY_AFTER_SECS,
                 )
             })?;
         Ok(Some((permit, key)))
@@ -569,9 +565,10 @@ where
                 )));
             }
         };
+        let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
         tracing::debug!(
             tenant = %s.tenant.id,
-            queue_wait_ms = queue_started.elapsed().as_millis() as u64,
+            queue_wait_ms,
             "push acquired repository write lock"
         );
         let refuse = |code: Code| {
@@ -581,6 +578,7 @@ where
             )]))
         };
 
+        let check_started = Instant::now();
         // 2. Base commit H, rules, view, upstream paths, permission files.
         let head = match app.current_head_locked(s).await {
             Ok(h) => h,
@@ -602,6 +600,13 @@ where
             Ok(f) => f,
             Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
         };
+        // `current_head_locked` deliberately does not publish a head before its rules are
+        // available. At this point the base rules have succeeded, so the checked head is safe to
+        // serve while the rest of this push is validated.
+        app.last_head
+            .lock()
+            .unwrap()
+            .insert(s.cache_key(), (head.clone(), Instant::now()));
 
         // 3. Temporary repo (created before reading body): identity's view and pushed objects
         // only, never unfiltered H.
@@ -728,6 +733,7 @@ where
         if !work.all_present(&replayed).await? {
             bail!("replayed object missing from push repo: nothing written");
         }
+        let check_ms = check_started.elapsed().as_millis() as u64;
         let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
         replay.borrow_objects_of(&work)?;
         let reference_path = app
@@ -758,6 +764,7 @@ where
         work.run(&["update-ref", "refs/heads/upstream", &head])
             .await
             .context("installing checked base")?;
+        let replay_started = Instant::now();
         let tip = telemetry::timed(Phase::PushReplay, work.replay_on(&head, &pushed), |r| {
             if r.is_ok() {
                 PhaseOutcome::Ok
@@ -766,6 +773,7 @@ where
             }
         })
         .await?;
+        let replay_ms = replay_started.elapsed().as_millis() as u64;
         let target = format!("{tip}:refs/heads/{}", s.tenant.branch);
         // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
@@ -782,6 +790,7 @@ where
             tracing::info!(%user, tenant = %s.tenant.id, "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }
+        let write_started = Instant::now();
         let push_args = [
             "push",
             "--porcelain",
@@ -812,6 +821,7 @@ where
                 WriteCall::failed()
             }
         };
+        let write_ms = write_started.elapsed().as_millis() as u64;
         if !write.ok && !write.stderr.is_empty() {
             // At warn level, only HTTP status codes reported by josh: the upstream response body
             // is free-form text (T-FUITE-04, SEC-25).
@@ -826,23 +836,13 @@ where
                 .head_locked(s)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            app.last_head
-                .lock()
-                .unwrap()
-                .insert(s.cache_key(), (head.clone(), Instant::now()));
             Ok(head)
         };
         let relate = |g: String| {
-            let url = git_url(
-                &app.gw
-                    .policy
-                    .upstream_url(s)
-                    .unwrap_or_else(|| s.repo_url()),
-            );
-            let (work, head, tip, branch) =
-                (&work, head.as_str(), tip.as_str(), s.tenant.branch.as_str());
-            async move { work.relate_direct(&url, branch, &g, head, tip).await }
+            let (work, head, tip) = (&work, head.as_str(), tip.as_str());
+            async move { work.relate_direct(&g, head, tip).await }
         };
+        let read_back_started = Instant::now();
         let done = conclude(
             &write,
             read,
@@ -853,12 +853,19 @@ where
             READ_BACK_BUDGET,
         )
         .await;
+        let read_back_ms = read_back_started.elapsed().as_millis() as u64;
         tracing::info!(
             tenant = %s.tenant.id,
+            x = %head,
+            c = %tip,
             base = %head,
             replayed = %tip,
             outcome = ?done.outcome,
-            queue_wait_ms = queue_started.elapsed().as_millis() as u64,
+            queue_wait_ms,
+            check_ms,
+            replay_ms,
+            write_ms,
+            read_back_ms,
             bytes_sent = pack.len,
             "push outcome"
         );
@@ -878,6 +885,12 @@ where
                 if done.seen == Observed::Descendant {
                     tracing::info!(%user, tenant = %s.tenant.id, %tip, %after, "replayed commit already below a newer upstream tip");
                 }
+                if let Some(after) = done.after.as_deref() {
+                    let _ = app.install_served_head(s, after).await;
+                } else {
+                    app.mark_rules_unavailable();
+                }
+                drop(_write_guard);
                 let note = app.view_check(s, user, &tip, &cmd.new).await;
                 Ok(Verdict::Accepted {
                     head,
@@ -890,13 +903,18 @@ where
                 // A refusal caused by a moved main must publish the fetched head and its rules
                 // before the client receives `fetch first`. Fail closed if parsing the new rules
                 // is unavailable, while retaining the truthful refusal outcome.
-                if let Some(after) = done.after.as_deref() {
-                    if after != head {
-                        let _ = tokio::time::timeout(
-                            app.gw.cfg.reference.rules_fail,
-                            app.gw.policy.rules_at(s, after),
-                        )
-                        .await;
+                let mut code = Code::Upstream;
+                if done.failure == UpstreamFailure::Conflict {
+                    if matches!(done.outcome, PushOutcome::Refused { head_moved: true }) {
+                        if let Some(after) = done.after.as_deref() {
+                            if after == head || app.install_served_head(s, after).await {
+                                code = Code::FastForward;
+                            }
+                        }
+                    } else if done.after.is_some() {
+                        // An explicit `non-fast-forward`/`stale info` status with G still at X
+                        // needs no head switch, but it has the same standard Git reason.
+                        code = Code::FastForward;
                     }
                 }
                 let cause = done.failure.cause();
@@ -909,11 +927,12 @@ where
                     "git push output: {}",
                     mask_credentials(&write.stderr)
                 );
-                Ok(Verdict::Refused(vec![Refusal::with(
-                    branch_ref,
-                    Code::Upstream,
-                    done.failure.explanation(),
-                )]))
+                let refusal = if code == Code::FastForward {
+                    Refusal::new(branch_ref, Code::FastForward)
+                } else {
+                    Refusal::with(branch_ref, code, done.failure.explanation())
+                };
+                Ok(Verdict::Refused(vec![refusal]))
             }
         }
     }
@@ -948,6 +967,29 @@ where
             }
         }
     }
+
+    /// Installs a freshly synchronized upstream head in the served-tip cache only after its
+    /// permission rules have loaded successfully. Callers hold the repository write lock.
+    async fn install_served_head(&self, s: &RepoSession, head: &str) -> bool {
+        match self.gw.policy.rules_at(s, head).await {
+            Ok(_) => {
+                self.last_head
+                    .lock()
+                    .unwrap()
+                    .insert(s.cache_key(), (head.to_string(), Instant::now()));
+                true
+            }
+            Err(e) => {
+                self.mark_rules_unavailable();
+                tracing::error!(
+                    tenant = %s.tenant.id,
+                    head,
+                    "ALERT rules unavailable after push head synchronization: {e}"
+                );
+                false
+            }
+        }
+    }
 }
 
 /// Session upstream access as a secret value (never passed in git CLI arguments).
@@ -974,11 +1016,7 @@ struct Outcome {
 
 impl Outcome {
     fn respond(&self, refusals: &[Refusal]) -> Response<Body> {
-        let status = if refusals.is_empty() {
-            Ok(())
-        } else {
-            Err(NG_REASON)
-        };
+        let status = refusal_status(refusals);
         self.reply(&render_refusals(refusals), status)
     }
 
@@ -1009,12 +1047,23 @@ impl Outcome {
     }
 }
 
+fn refusal_status(refusals: &[Refusal]) -> Result<(), &'static str> {
+    if refusals.is_empty() {
+        Ok(())
+    } else if refusals.iter().any(|r| r.code == Code::FastForward) {
+        Err(FETCH_FIRST_REASON)
+    } else {
+        Err(NG_REASON)
+    }
+}
+
 /// Git's keepalive packet (`builtin/receive-pack.c`, `copy_to_sideband`): an empty packet on
 /// sideband 1, the data band. It carries no byte of the status report, and git skips it
 /// without printing anything.
 pub(crate) const KEEPALIVE: &[u8] = b"0005\x01";
 /// Message reported in the Git status when an error response cannot be relayed as is (#85).
 const STREAM_ERROR_FALLBACK: &str = "git-acl: Git server unavailable";
+const FETCH_FIRST_REASON: &str = "fetch first";
 /// Longest error message relayed in the Git status.
 const STREAM_ERROR_MAX: usize = 200;
 
@@ -1061,11 +1110,7 @@ impl Finished {
     fn refused(refusals: &[Refusal]) -> Self {
         Finished::Report {
             messages: render_refusals(refusals),
-            status: if refusals.is_empty() {
-                Ok(())
-            } else {
-                Err(NG_REASON)
-            },
+            status: refusal_status(refusals),
         }
     }
 
@@ -1712,11 +1757,11 @@ fn direct_refusal(stdout: &str, branch: &str) -> Option<String> {
             return None;
         }
         let refs = fields.next()?;
-        let (_, destination) = refs.rsplit_once(':')?;
-        if destination != full {
+        let destination = refs.rsplit_once(':').map_or(refs, |(_, dst)| dst);
+        if destination != full && destination != branch {
             return None;
         }
-        let status = fields.next()?;
+        let status = fields.next()?.trim();
         status
             .strip_prefix("[remote rejected] (")
             .or_else(|| status.strip_prefix("[rejected] ("))
@@ -1749,25 +1794,26 @@ fn upstream_refusal(stdout: &str, stderr: &str, branch: &str) -> Option<String> 
         return None;
     }
     stderr.lines().find_map(|l| {
-        // josh prefixes the upstream line once, while direct GitHub writes may return it
-        // without a prefix or with Git's usual repeated `remote:` prefixes.
-        let rest = l
-            .strip_prefix("remote:")
-            .map(str::trim)
-            .unwrap_or_else(|| l.trim());
+        // Josh prefixes the upstream line once. A line without this prefix is not proof that
+        // the upstream itself answered and must remain unknown.
+        let rest = l.strip_prefix("remote:")?.trim();
         if rest.starts_with("remote:") {
             return None;
         }
-        let rest = rest
-            .strip_prefix("! [rejected]")
-            .or_else(|| rest.strip_prefix("! [remote rejected]"))?;
-        let (_, after) = rest.split_once(" -> ")?;
-        let (dst, reason) = after.split_once(" (")?;
-        if dst != branch && dst != full {
-            return None;
-        }
-        reason.strip_suffix(')').map(str::to_string)
+        parse_rejection_line(rest, branch)
     })
+}
+
+fn parse_rejection_line(rest: &str, branch: &str) -> Option<String> {
+    let rest = rest
+        .strip_prefix("! [rejected]")
+        .or_else(|| rest.strip_prefix("! [remote rejected]"))?;
+    let (_, after) = rest.split_once(" -> ")?;
+    let (dst, reason) = after.split_once(" (")?;
+    if dst.trim() != branch && dst.trim() != format!("refs/heads/{branch}") {
+        return None;
+    }
+    reason.strip_suffix(')').map(str::to_string)
 }
 
 /// Whether Git rejected the exact expected-old-oid lease before the remote write. Josh emits the
@@ -2134,7 +2180,13 @@ impl Work {
             .context("non-UTF-8 temporary repo path")?
             .to_string();
         line.push('\n');
-        std::fs::write(self.dir.join("objects/info/alternates"), line)?;
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        let mut alternates = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("objects/info/alternates"))?;
+        alternates.write_all(line.as_bytes())?;
         Ok(())
     }
 
@@ -2269,21 +2321,51 @@ impl Work {
             .await
     }
 
-    /// Read-back ancestry from the real upstream branch. Direct GitHub has no josh synthetic
-    /// `_<oid>` ref, so the branch ref is fetched explicitly.
-    async fn relate_direct(
-        &self,
-        url: &str,
-        branch: &str,
-        g: &str,
-        base: &str,
-        tip: &str,
-    ) -> Result<Observed> {
-        let refspec = format!("+refs/heads/{branch}:refs/heads/after");
-        self.relate_with_refspec(url, g, base, tip, ANCESTRY_MAX_BYTES, &refspec)
-            .await
+    /// Relates a read-back tip using only objects already synchronized into the local
+    /// reference repository. The replay repository borrows those objects through alternates, so
+    /// this check never performs a second network fetch or uses a shallow boundary.
+    async fn relate_direct(&self, g: &str, base: &str, tip: &str) -> Result<Observed> {
+        if g == base {
+            return Ok(Observed::Base);
+        }
+        // A tip older than the checked base, or a rollback that is not connected to it, is not a
+        // proof of either outcome. Test this before the bounded forward walk because X..G is
+        // empty for an ancestor.
+        if self.is_ancestor(g, base).await? {
+            return Ok(Observed::Unknown);
+        }
+        if !self.is_ancestor(base, g).await? {
+            return Ok(Observed::Unknown);
+        }
+        // A merge can be descended from X through one parent while another parent forked below
+        // X. Such a history does not prove a linear outcome for this push.
+        let parents = self.run(&["rev-list", "--parents", "-n", "1", g]).await?;
+        let mut parents = parents.split_whitespace();
+        let _ = parents.next();
+        for parent in parents {
+            if !self.is_ancestor(base, parent).await? {
+                return Ok(Observed::Unknown);
+            }
+        }
+        let max_count = format!("--max-count={}", ANCESTRY_MAX_COMMITS + 1);
+        let count = self
+            .run(&["rev-list", "--count", &max_count, &format!("{base}..{g}")])
+            .await?;
+        let count = count
+            .trim()
+            .parse::<usize>()
+            .context("invalid local ancestry count")?;
+        if count > ANCESTRY_MAX_COMMITS {
+            return Ok(Observed::Unknown);
+        }
+        if self.is_ancestor(tip, g).await? {
+            Ok(Observed::Descendant)
+        } else {
+            Ok(Observed::Moved)
+        }
     }
 
+    #[cfg(test)]
     async fn relate_with_refspec(
         &self,
         url: &str,
@@ -2366,6 +2448,7 @@ impl Work {
     }
 
     /// Removes temporary pack files left by an interrupted fetch.
+    #[cfg(test)]
     fn remove_partial_packs(&self) {
         let pack = self.dir.join("objects").join("pack");
         if let Ok(entries) = std::fs::read_dir(&pack) {
@@ -2670,7 +2753,7 @@ mod tests {
             ),
             (
                 Finished::refused(&[Refusal::new("refs/heads/main", Code::FastForward)]),
-                vec!["unpack ok", "ng refs/heads/main denied by git-acl"],
+                vec!["unpack ok", "ng refs/heads/main fetch first"],
                 vec![],
             ),
             (
@@ -2947,6 +3030,25 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn queued_timeout_has_fixed_http_and_streamed_forms() {
+        let response = retry_later(StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_QUEUED, 30);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+        let done = Finished::http(response).await;
+        let (bytes, outcome) = done.streamed(&main_outcome(true));
+        assert_eq!(outcome, PhaseOutcome::Error);
+        let (status, messages, _) = demux(&bytes);
+        assert_eq!(
+            status,
+            vec![
+                "unpack ok".to_string(),
+                format!("ng refs/heads/main {TOO_MANY_QUEUED}")
+            ]
+        );
+        assert!(messages.is_empty());
     }
 
     /// Yields until `flag` is set (at most about 5 s).
@@ -3534,6 +3636,34 @@ Done\n";
         }
     }
 
+    #[test]
+    fn fast_forward_refusals_use_git_fetch_first_reason() {
+        assert_eq!(
+            refusal_status(&[Refusal::new("refs/heads/main", Code::FastForward)]),
+            Err(FETCH_FIRST_REASON)
+        );
+        assert_eq!(
+            refusal_status(&[Refusal::new("refs/heads/main", Code::Unauthorized)]),
+            Err(NG_REASON)
+        );
+        let ff = Finished::refused(&[Refusal::new("refs/heads/main", Code::FastForward)]);
+        let ordinary = Finished::refused(&[Refusal::new("refs/heads/main", Code::Unauthorized)]);
+        assert!(matches!(
+            ff,
+            Finished::Report {
+                status: Err(FETCH_FIRST_REASON),
+                ..
+            }
+        ));
+        assert!(matches!(
+            ordinary,
+            Finished::Report {
+                status: Err(NG_REASON),
+                ..
+            }
+        ));
+    }
+
     /// #91: Josh's receive-pack rejects a stale exact lease locally, so there is no upstream
     /// status line to relay. That status is still conclusive and must never become "unknown",
     /// including when the branch was rolled back below the commit on which rights were checked.
@@ -3999,6 +4129,40 @@ Done\n";
         // Wrong dates only hide history: unknown, never "moved" nor "accepted" by mistake.
         assert_eq!(rel(w2.clone()).await, Observed::Unknown);
         assert_eq!(rel(x2.clone()).await, Observed::Unknown);
+        // The reference-repository path performs the same proof from already synchronized local
+        // objects, with no fetch or shallow-since option.
+        assert_eq!(
+            work.relate_direct(&d, &h, &c).await.unwrap(),
+            Observed::Descendant
+        );
+        assert_eq!(
+            work.relate_direct(&e, &h, &c).await.unwrap(),
+            Observed::Moved
+        );
+        assert_eq!(
+            work.relate_direct(&h, &h, &c).await.unwrap(),
+            Observed::Base
+        );
+        // Synchronize the remaining candidate tips once. `relate_direct` itself must only use
+        // these local objects and its bounded rev-list walk.
+        for (name, oid) in [("rollback", &h0), ("fork", &merge), ("far", &far)] {
+            let refspec = format!("+refs/heads/_{oid}:refs/heads/{name}");
+            work.run(&["fetch", "--quiet", "--no-tags", &url, &refspec])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            work.relate_direct(&h0, &h, &c).await.unwrap(),
+            Observed::Unknown
+        );
+        assert_eq!(
+            work.relate_direct(&merge, &h, &c).await.unwrap(),
+            Observed::Unknown
+        );
+        assert_eq!(
+            work.relate_direct(&far, &h, &c).await.unwrap(),
+            Observed::Unknown
+        );
         // The whole chain with the real check: write failed (answer lost), main moved without
         // C → refused "main changed"; write reported ok, same tip → unknown.
         for (write, want) in [

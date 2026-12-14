@@ -82,7 +82,7 @@ relay_base() { # relay_base <upstream|josh|client>
 relay_reset() { curl -fsS -m 10 -X POST "$(relay_base "$1")/__relay/reset" >/dev/null; }
 relay_config() { curl -fsS -m 10 -X POST "$(relay_base "$1")/__relay/config" -d "$2" >/dev/null; }
 relay_clean() { # relay_clean <relay>: no latency, no fault, counters reset
-  relay_config "$1" '{"latency_ms":0,"latency_ms_by_kind":{},"hold_receive_pack_s":0,"drop_receive_pack":false,"fault_count":-1}'
+  relay_config "$1" '{"latency_ms":0,"latency_ms_by_kind":{},"hold_receive_pack_s":0,"drop_receive_pack":false,"fault_count":-1,"delay_before_receive_pack_s":0,"delay_before_info_refs_receive_s":0}'
   relay_reset "$1"
 }
 # m <relay> <metric> [arg]: metric from the relay (metrics.py).

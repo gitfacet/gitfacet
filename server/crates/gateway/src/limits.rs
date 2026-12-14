@@ -71,26 +71,19 @@ const RATE_KEYS: usize = 4096;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// `Retry-After` (seconds) of a push refused because every push permit is taken: about the
 /// time a one-commit push takes once the upstream answers normally.
-pub const PUSH_RETRY_AFTER_SECS: u64 = 15;
-/// Immediate retry hint for a saturated per-repository pool.
-pub const PUSH_POOL_RETRY_AFTER_SECS: u64 = 1;
+pub const PUSH_RETRY_AFTER_SECS: u64 = 1;
 
 pub struct Limits {
     pub cfg: LimitsConfig,
     /// Per-repository admission pools. Entries are bounded and idle pools are evicted so a
     /// hosted gateway cannot retain a semaphore for every repository ever seen.
     pushes: Mutex<HashMap<String, Arc<Semaphore>>>,
-    /// Kept solely for source compatibility with older in-process tests and callers. Production
-    /// admission uses `try_push_for_repo`; this pool is never charged by HTTP requests.
-    legacy_pushes: Arc<Semaphore>,
     rate: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
-/// A push permit may own both a repository permit and the legacy compatibility permit. Dropping
-/// it releases both atomically from the caller's point of view.
+/// A push permit owns one permit from the repository-specific pool.
 pub struct PushPermit {
     _repo: OwnedSemaphorePermit,
-    _legacy: Option<OwnedSemaphorePermit>,
 }
 
 impl Limits {
@@ -98,36 +91,18 @@ impl Limits {
         Limits {
             cfg,
             pushes: Mutex::new(HashMap::new()),
-            legacy_pushes: Arc::new(Semaphore::new(cfg.max_concurrent_pushes.min(2))),
             rate: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Non-blocking permit to process a push; `None` if too many pushes are in flight.
+    #[cfg(test)]
     pub fn try_push(&self) -> Option<PushPermit> {
-        let legacy = self.legacy_pushes.clone().try_acquire_owned().ok()?;
-        Some(PushPermit {
-            // The compatibility path has no repository key. Use a private pool so its permit
-            // remains visible to old tests without creating a process-wide HTTP bottleneck.
-            _repo: Arc::new(Semaphore::new(self.cfg.max_concurrent_pushes))
-                .try_acquire_owned()
-                .expect("fresh legacy repository permit"),
-            _legacy: Some(legacy),
-        })
+        self.try_push_for_repo("default\u{0}depot")
     }
 
     /// Non-blocking permit scoped to one repository. A saturated repository cannot affect any
     /// other key.
     pub fn try_push_for_repo(&self, key: &str) -> Option<PushPermit> {
-        // A legacy permit held by an older in-process caller is treated as an explicit test
-        // override. In normal operation the legacy pool is completely free, so no process-wide
-        // permit is taken and repositories remain independent.
-        let legacy =
-            if self.legacy_pushes.available_permits() < self.cfg.max_concurrent_pushes.min(2) {
-                Some(self.legacy_pushes.clone().try_acquire_owned().ok()?)
-            } else {
-                None
-            };
         let semaphore = {
             let mut pools = self.pushes.lock().unwrap();
             if pools.len() >= 1024 && !pools.contains_key(key) {
@@ -147,10 +122,7 @@ impl Limits {
             Ok(permit) => permit,
             Err(_) => return None,
         };
-        Some(PushPermit {
-            _repo: repo,
-            _legacy: legacy,
-        })
+        Some(PushPermit { _repo: repo })
     }
 
     /// Push permits currently free.
@@ -158,8 +130,6 @@ impl Limits {
         let pools = self.pushes.lock().unwrap();
         if let Some(available) = pools.values().map(|pool| pool.available_permits()).min() {
             available
-        } else if self.legacy_pushes.available_permits() < self.cfg.max_concurrent_pushes.min(2) {
-            self.legacy_pushes.available_permits()
         } else {
             self.cfg.max_concurrent_pushes
         }
@@ -171,10 +141,6 @@ impl Limits {
             .unwrap()
             .get(key)
             .map_or(self.cfg.max_concurrent_pushes, |s| s.available_permits())
-    }
-
-    pub fn legacy_override_saturated(&self) -> bool {
-        self.legacy_pushes.available_permits() < self.cfg.max_concurrent_pushes.min(2)
     }
 
     /// Sliding one-minute window per key: records one push attempt, or returns how long to
@@ -254,10 +220,9 @@ mod tests {
     #[test]
     fn push_semaphore() {
         let l = Limits::new(LimitsConfig::default());
-        let a = l.try_push().unwrap();
-        let _b = l.try_push().unwrap();
+        let permits: Vec<_> = (0..8).map(|_| l.try_push().unwrap()).collect();
         assert!(l.try_push().is_none());
-        drop(a);
+        drop(permits);
         assert!(l.try_push().is_some());
     }
 

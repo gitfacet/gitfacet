@@ -273,11 +273,11 @@ task_e2e-security() {
 # profile runs in load.yml (manual).
 task_e2e-load-1() {
   dist_image
-  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh A1 B1 C1 D1 E1 F1 F2
+  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh A1 B1 C1 D1 E1 E2 E3 E4 E5 F1 F2
 }
 task_e2e-load-2() {
   dist_image
-  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh G1 H1 J1 K1 L1 M1 N1 R2
+  LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh G1 H1 J1 K1 L1 M1 N1 R2 R-RIGHTS Q1 Q2 V1
 }
 # security-image: fixable vulnerabilities and secrets in the image.
 task_image-scan() {

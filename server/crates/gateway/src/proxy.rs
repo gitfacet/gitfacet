@@ -1341,6 +1341,12 @@ where
         }
     }
 
+    /// Records a post-write rules failure without changing the client's already truthful push
+    /// outcome. The served head is advanced only after rules have loaded successfully.
+    pub(crate) fn mark_rules_unavailable(&self) {
+        self.readiness.fail("rules unavailable");
+    }
+
     /// Upstream refused a read with the supplied credentials.
     pub(crate) async fn upstream_read_denied(&self, s: &RepoSession, user: &str, code: u16) {
         tracing::error!(
@@ -1409,10 +1415,6 @@ where
         match head {
             Ok(head) => {
                 Self::record_event(&self.head_checks, &s.cache_key());
-                self.last_head
-                    .lock()
-                    .unwrap()
-                    .insert(s.cache_key(), (head.clone(), Instant::now()));
                 Ok(head)
             }
             Err(e) => {
@@ -3036,11 +3038,14 @@ MemAvailable:    1048576 kB\n";
             "permit",
         )
         .await;
-        let held = app.limits.try_push().unwrap();
+        let held = app
+            .limits
+            .try_push_for_repo("default\u{0}private/depot")
+            .unwrap();
         let reads = head_reads(&app);
         let r = respond(&app, push_req("claire", false)).await;
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(r.headers()[header::RETRY_AFTER], "15");
+        assert_eq!(r.headers()[header::RETRY_AFTER], "1");
         // Refused without reading the tip (nor the rules: same tip, already in memory).
         assert_eq!(head_reads(&app), reads);
         drop(held);
@@ -3378,7 +3383,10 @@ MemAvailable:    1048576 kB\n";
             assert_eq!(app.limits.available_pushes(), 1);
         }
         // Refused by the directory, not by the permit: 403 even while the permit is taken.
-        let held = app.limits.try_push().unwrap();
+        let held = app
+            .limits
+            .try_push_for_repo("default\u{0}private/depot")
+            .unwrap();
         let zoe = basic_with("zoe", "oidc:user_z:zoe@gmail.com");
         assert_eq!(
             call(&app, push_req_as(&zoe, false)).await.0,
@@ -3406,7 +3414,10 @@ MemAvailable:    1048576 kB\n";
             "preflight",
         )
         .await;
-        let held = app.limits.try_push().unwrap();
+        let held = app
+            .limits
+            .try_push_for_repo("default\u{0}private/depot")
+            .unwrap();
         // Git's pre-flight request only checks access: answered while the permit is taken.
         assert_eq!(call(&app, push_req("claire", true)).await.0, StatusCode::OK);
         assert_eq!(app.limits.available_pushes(), 0);
@@ -3472,7 +3483,10 @@ MemAvailable:    1048576 kB\n";
             let body = String::from_utf8_lossy(&body);
             assert!(body.contains(": rate-limit: "), "{body}");
         }
-        assert!(app.limits.try_push().is_some());
+        assert!(app
+            .limits
+            .try_push_for_repo("default\u{0}private/depot")
+            .is_some());
         // Per identity: etienne is not limited by claire's pushes.
         assert_ne!(
             call(&app, push_command_req("etienne")).await.0,
