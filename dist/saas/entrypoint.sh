@@ -34,6 +34,32 @@ for d in "$cache_dir" "$reference_dir" "$state_dir"; do
 done
 
 if [ "$(id -u)" = 0 ]; then
+  if [ "$cache_dir" = "/cache/josh" ] && [ "$reference_dir" = "/cache/reference" ] && [ -d /cache ]; then
+    # shellcheck disable=SC2016
+    migrate='
+      umask 077
+      mkdir -p "$1" "$2"
+      for entry in /cache/*; do
+        [ -e "$entry" ] || continue
+        [ -L "$entry" ] && continue
+        base="${entry#/cache/}"
+        case "$base" in
+          josh|reference|lost+found) continue ;;
+        esac
+        if [ ! -e "$1/$base" ]; then
+          mv "$entry" "$1/$base"
+          printf "entrypoint: migrated legacy josh cache entry into %s\n" "$1" >&2
+        fi
+      done
+    '
+    # Legacy deployments mounted the Railway volume at /cache/josh, leaving /cache owned by UID
+    # 2001 with mode 0700; running migration as GIT_UID works even without CAP_DAC_OVERRIDE.
+    if [ "$(stat -c %u /cache)" = "$GIT_UID" ]; then
+      su-exec "$GIT_UID:$GIT_GID" sh -eu -c "$migrate" sh "$cache_dir" "$reference_dir"
+    else
+      sh -eu -c "$migrate" sh "$cache_dir" "$reference_dir"
+    fi
+  fi
   # Only the root directory is chowned, and only if not already owned by git: subdirectories
   # were created by git on a previous boot (a fresh Railway volume is owned by root). chmod
   # before chown, while still owned by root: only CAP_CHOWN, CAP_SETUID, and CAP_SETGID are

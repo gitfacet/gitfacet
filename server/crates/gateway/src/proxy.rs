@@ -1090,6 +1090,16 @@ where
         done.as_mut().enable();
         if plan.refresh && self.readiness.try_start() {
             let app = self.clone();
+            // Upstream head checks stay bounded by `reference.head_check` (3 s) inside
+            // `SharedHeadChecker` (and `/ready` waits at most `READY_WAIT_UNKNOWN` = 3 s), while
+            // the background refresh task keeps enough budget to finish an initial or recovery
+            // reference fetch bounded by `reference.rules_fail` (15 s).
+            let refresh_timeout = app
+                .gw
+                .cfg
+                .reference
+                .head_check
+                .saturating_add(app.gw.cfg.reference.rules_fail);
             tokio::spawn(async move {
                 let probing = app.clone();
                 // Own task and time limit: neither a panic nor a hung network call can leave
@@ -1097,7 +1107,7 @@ where
                 app.readiness
                     .refresh(
                         async move { probing.probe_readiness().await },
-                        app.gw.cfg.reference.head_check,
+                        refresh_timeout,
                     )
                     .await;
             });

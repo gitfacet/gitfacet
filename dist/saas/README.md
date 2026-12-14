@@ -38,7 +38,9 @@ its own secrets.
 1. The container starts as root.
 2. `entrypoint.sh` creates `/cache/josh`, `/cache/reference`, and `/tmp/git-acl` if needed and chowns them to user
    `git` (UID/GID 2001) if not already owned by `git`: a fresh Railway volume is owned by root.
-   Only the volume root is chowned.
+   Only the volume root is chowned. When upgrading an existing volume previously mounted at
+   `/cache/josh` to the `/cache` mount, `entrypoint.sh` moves legacy top-level workspace cache
+   directories into `/cache/josh` on startup before dropping privileges.
 3. It drops root via `su-exec` (a small utility installed in the image, since the josh image has
    no tool that can switch users) and execs `tini`, which runs `gitfacet-saas`. `tini` stays
    PID 1 and reaps orphaned `git` processes left behind by stopped `josh-proxy` instances. No

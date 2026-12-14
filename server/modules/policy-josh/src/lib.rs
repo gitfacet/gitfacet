@@ -5,7 +5,7 @@
 //! `<state_dir>/acl/<workspace>/<repo>.git`. All URLs and upstream credentials come from
 //! [`RepoSession`]; this module reads no environment variables.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +43,7 @@ pub struct JoshPolicy {
     reference_checker: Arc<SharedHeadChecker>,
     reference_root: Option<PathBuf>,
     reference_config: ReferenceConfig,
-    reference_checkers: Mutex<HashMap<String, Arc<SharedHeadChecker>>>,
+    reference_checkers: Mutex<Bounded<RepoKey, Arc<SharedHeadChecker>>>,
     reference_repositories: Mutex<Bounded<RepoKey, Arc<ReferenceRepository>>>,
 }
 
@@ -60,7 +60,7 @@ impl JoshPolicy {
             reference_checker: Arc::new(SharedHeadChecker::default()),
             reference_root: None,
             reference_config: ReferenceConfig::default(),
-            reference_checkers: Mutex::new(HashMap::new()),
+            reference_checkers: Mutex::new(Bounded::new(1024)),
             reference_repositories: Mutex::new(Bounded::new(1024)),
         }
     }
@@ -130,12 +130,15 @@ impl JoshPolicy {
         let checker = if self.reference.is_some() {
             self.reference_checker.clone()
         } else {
-            let key = s.cache_key().as_str().to_string();
+            let key = s.cache_key();
             let mut checkers = self.reference_checkers.lock().unwrap();
-            checkers
-                .entry(key)
-                .or_insert_with(|| Arc::new(SharedHeadChecker::default()))
-                .clone()
+            if let Some(checker) = checkers.get(&key) {
+                checker
+            } else {
+                let checker = Arc::new(SharedHeadChecker::default());
+                checkers.insert(key, checker.clone());
+                checker
+            }
         };
         // Upstream credentials are request-scoped so GitHub App token rotation is observed
         // without restarting the gateway.
