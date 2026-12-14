@@ -20,6 +20,9 @@ pub const DEFAULT_HEAD_CHECK_SECS: u64 = 3;
 pub const DEFAULT_READY_CHECK_SECS: u64 = 10;
 pub const DEFAULT_RULES_FAIL_SECS: u64 = 15;
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const PATH_CACHE_ENTRIES: usize = 2;
+const MAX_CACHED_PATHS_BYTES: usize = 32 * 1024 * 1024;
+const PERMISSION_FILE_CACHE_ENTRIES: usize = 32;
 
 /// Resolve the root holding per-tenant bare repositories.
 pub fn reference_root(get: impl Fn(&str) -> Option<String>, state_dir: &Path) -> PathBuf {
@@ -135,7 +138,7 @@ pub struct ReferenceRepository {
     write_lock: Arc<Mutex<()>>,
     head: Mutex<Option<String>>,
     http: Client,
-    paths: Mutex<Bounded<String, Vec<String>>>,
+    paths: Mutex<Bounded<String, Arc<Vec<String>>>>,
     permission_digests: Mutex<Bounded<String, String>>,
     permission_files: Mutex<Bounded<String, Vec<(String, String)>>>,
     last_maintenance: Mutex<Instant>,
@@ -211,9 +214,9 @@ impl ReferenceRepository {
             write_lock: Arc::new(Mutex::new(())),
             head: Mutex::new(None),
             http,
-            paths: Mutex::new(Bounded::new(256)),
+            paths: Mutex::new(Bounded::new(PATH_CACHE_ENTRIES)),
             permission_digests: Mutex::new(Bounded::new(256)),
-            permission_files: Mutex::new(Bounded::new(256)),
+            permission_files: Mutex::new(Bounded::new(PERMISSION_FILE_CACHE_ENTRIES)),
             last_maintenance: Mutex::new(Instant::now()),
             maintenance_running: AtomicBool::new(false),
         })
@@ -578,22 +581,26 @@ impl ReferenceRepository {
 
     pub async fn all_paths_at(&self, head: &str) -> Result<Vec<String>> {
         validate_oid(head)?;
-        if let Some(paths) = self.paths.lock().await.get(&head.to_string()) {
-            return Ok(paths);
+        let cached = self.paths.lock().await.get(&head.to_string());
+        if let Some(paths) = cached {
+            return Ok((*paths).clone());
         }
         let out = run(self
             .git(None)
             .args(["ls-tree", "-r", "-z", "--name-only", head]))
         .await?;
+        let raw_bytes = out.len();
         let paths: Vec<String> = String::from_utf8(out)?
             .split('\0')
             .filter(|p| !p.is_empty())
             .map(str::to_string)
             .collect();
-        self.paths
-            .lock()
-            .await
-            .insert(head.to_string(), paths.clone());
+        if raw_bytes <= MAX_CACHED_PATHS_BYTES {
+            self.paths
+                .lock()
+                .await
+                .insert(head.to_string(), Arc::new(paths.clone()));
+        }
         Ok(paths)
     }
 
@@ -1541,6 +1548,60 @@ mod tests {
             paths.contains(&"docs/café.txt".to_string()),
             "expected unquoted UTF-8 path in {paths:?}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn path_cache_retains_at_most_two_generations() {
+        let root = test_repository_root("path-cache-cap");
+        let source = root.join("source");
+        let bare_root = root.join("reference");
+        std::fs::create_dir_all(&source).unwrap();
+        command(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        command(&source, &["config", "user.email", "test@example.invalid"]);
+        command(&source, &["config", "user.name", "test"]);
+
+        let mut heads = Vec::new();
+        for n in 1..=3 {
+            std::fs::write(source.join(format!("file-{n}.txt")), format!("{n}\n")).unwrap();
+            command(&source, &["add", "-A"]);
+            command(&source, &["commit", "-qm", &format!("c{n}")]);
+            heads.push(command(&source, &["rev-parse", "HEAD"]));
+        }
+
+        let bare = bare_root.join("tenant/org/repo.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let reference = ReferenceRepository::new(
+            bare_root,
+            TenantContext {
+                id: "tenant".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+
+        for head in &heads {
+            reference.all_paths_at(head).await.unwrap();
+        }
+        let cache = reference.paths.lock().await;
+        assert_eq!(cache.len(), PATH_CACHE_ENTRIES);
+        assert!(cache.get(&heads[0]).is_none());
+        assert!(cache.get(&heads[1]).is_some());
+        assert!(cache.get(&heads[2]).is_some());
+        drop(cache);
         let _ = std::fs::remove_dir_all(root);
     }
 }
