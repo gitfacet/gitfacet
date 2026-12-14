@@ -99,7 +99,7 @@ source_commit="${SOURCE_COMMIT:-}"
 if [ -z "$source_commit" ]; then
   source_commit=$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || printf 'unknown')
 fi
-# Release capability consumed by cd-railway. Keep it in the checksummed manifest so a chained
+# Release capability consumed by cd-demo. Keep it in the checksummed manifest so a chained
 # deploy cannot silently enable the landing smoke assertion for an older image. The presence of
 # this assignment in the assembler is the capability marker. Inspecting handler source here would
 # duplicate implementation details and could silently turn the smoke assertion off after a refactor.
@@ -120,7 +120,7 @@ code and Docker/Railway packaging (no CLI, E2E harnesses, or internal docs).
 
 - Local build: `docker build -t git-acl .`
 - Compose run: `docker compose up --build` (after copying `git-acl.example.env` to `git-acl.local.env`)
-- Railway deployment: `.github/workflows/cd-railway.yml` builds a private image from this directory alone (`Dockerfile`) and deploys it with OpenTofu; `railway.toml` serves a Railway service built from this folder.
+- Railway deployment: `.github/workflows/cd-demo.yml` builds a private image from this directory alone (`Dockerfile`) and deploys it with OpenTofu; `railway.toml` serves a Railway service built from this folder.
 EOF
 
 # 8. Integrity checks on the assembled directory.

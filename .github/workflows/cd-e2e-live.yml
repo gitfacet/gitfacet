@@ -1,12 +1,12 @@
-# CD step 2: live end-to-end test against real GitHub, between `cd-dist` and `cd-railway`.
+# CD step 2: live end-to-end test against real GitHub, between `cd-dist` and `cd-demo`.
 # The image built from the `dist-release` distributable directory is launched as in production in
 # front of https://github.com/gitfacet/git-acl-cd-e2e; `tests/e2e/run-cd-live-github.sh` proves it
 # filters reads and only writes to GitHub what is permitted. On success, `dist-release` is
-# re-uploaded for `cd-railway`. The josh endurance suite (tests/e2e/run-endurance.sh) also runs
+# re-uploaded for `cd-demo`. The josh endurance suite (tests/e2e/run-endurance.sh) also runs
 # here, on the same image, before anything touches GitHub.
 #
 # `scope`: cd-dist uploads `dist-release` only when something shipped changed. Without it there is
-# nothing new to test or deploy, and `live` is skipped (no artifact re-upload, so cd-railway and
+# nothing new to test or deploy, and `live` is skipped (no artifact re-upload, so cd-demo and
 # cd-public-pr stop too).
 #
 # Required secret: CD_E2E_GITHUB_TOKEN (write access to the test repo only). Without it the job
@@ -174,7 +174,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Re-upload dist-release artifact for cd-railway
+      - name: Re-upload dist-release artifact for cd-demo
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -183,7 +183,7 @@ jobs:
           retention-days: 7
           include-hidden-files: true
 
-      - name: Re-upload verified release image for cd-railway
+      - name: Re-upload verified release image for cd-demo
         if: success() && github.event_name == 'workflow_run'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

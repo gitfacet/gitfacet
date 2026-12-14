@@ -8,8 +8,8 @@
 #    - every download-artifact with run-id requires permissions.actions == read
 #    - cd-dist: read-only workflow, read-only package job (persist-credentials: false), publish job
 #      alone has write permission and executes no repo script, include-hidden-files: true
-#    - cd-dist and cd-railway: triggered via workflow_run only after a push to main on this repo;
-#      cd-railway build job in production environment, checksums verified (sha256sum -c)
+#    - cd-dist and cd-demo: triggered via workflow_run only after a push to main on this repo;
+#      cd-demo build job in production environment, checksums verified (sha256sum -c)
 #    - no Docker build pushes to a public registry (push: true forbidden)
 #    - ci.yml: plan, conditional shards, isolated ai-review, and final `ci` job on runners from the GITFACET_CI_RUNNER variable with
 #      rust-toolchain, running every task of tests/ci/tasks.sh through Turborepo; the tasks hold the
@@ -19,7 +19,7 @@
 #      OpenRouter key appears in the start step only, never at job or workflow level
 #    - endurance suite in cd-e2e-live on the release image, before the live suite (gates deploys)
 #    - deploy chain skipped only through an explicit `scope` decision: cd-dist publishes only a
-#      new release, cd-e2e-live/cd-railway/cd-public-pr run their work only when one exists
+#      new release, cd-e2e-live/cd-demo/cd-public-pr run their work only when one exists
 #    - behaviour of the cd-dist release scope, on a scratch repository with a stubbed gh: an
 #      undeployed release is rebuilt, and a commit older than the release is refused (which ci.yml
 #      tasks a change re-runs is checked by tests/ci/verify-task-graph.sh)
@@ -79,11 +79,11 @@ def parse_yaml(path: str):
         return json.loads(out)
 
 workflows = {pathlib.Path(p).name: parse_yaml(p) for p in sorted(glob.glob(".github/workflows/*.yml"))}
-assert {"ci.yml", "cd-dist.yml", "cd-railway.yml"}.issubset(workflows.keys()), workflows.keys()
+assert {"ci.yml", "cd-dist.yml", "cd-demo.yml"}.issubset(workflows.keys()), workflows.keys()
 
 import re
 
-# A workflow started by workflow_run after another workflow_run-started one (cd-e2e-live, cd-railway,
+# A workflow started by workflow_run after another workflow_run-started one (cd-e2e-live, cd-demo,
 # cd-public-pr) only gets read access to the Actions cache: `cache-to` fails its build.
 wr = {wf.get("name"): ((wf.get("on", wf.get(True)) or {}).get("workflow_run") or {}).get("workflows") or [] for wf in workflows.values()}
 for name, wf in workflows.items():
@@ -157,36 +157,36 @@ cd_amd64_runner = "${{ vars.GITFACET_CD_AMD64_RUNNER || 'ubuntu-latest' }}"
 assert package.get("runs-on") == cd_amd64_runner, "cd-dist:package amd64 release runner"
 assert int(package.get("timeout-minutes") or 0) >= 35, "cd-dist:package cold amd64 timeout headroom"
 
-# cd-railway: chained after cd-e2e-live, same branch/repo guards; build (production environment)
+# cd-demo: chained after cd-e2e-live, same branch/repo guards; build (production environment)
 # verifies checksums without re-assembly and builds the image, deploy applies it with OpenTofu.
-cd_railway_wf = workflows["cd-railway.yml"]
-wr_on = cd_railway_wf.get("on", cd_railway_wf.get(True, {})).get("workflow_run") or {}
-assert wr_on.get("workflows") == ["cd-e2e-live"], f"cd-railway must follow cd-e2e-live: {wr_on}"
-build = cd_railway_wf["jobs"]["build"]
-deploy = cd_railway_wf["jobs"]["deploy"]
-guarded("cd-railway.yml", "build", build)
-guarded("cd-railway.yml", "deploy", deploy)
+cd_demo_wf = workflows["cd-demo.yml"]
+wr_on = cd_demo_wf.get("on", cd_demo_wf.get(True, {})).get("workflow_run") or {}
+assert wr_on.get("workflows") == ["cd-e2e-live"], f"cd-demo must follow cd-e2e-live: {wr_on}"
+build = cd_demo_wf["jobs"]["build"]
+deploy = cd_demo_wf["jobs"]["deploy"]
+guarded("cd-demo.yml", "build", build)
+guarded("cd-demo.yml", "deploy", deploy)
 guarded("cd-e2e-live.yml", "live", workflows["cd-e2e-live.yml"]["jobs"]["live"])
 guarded("cd-saas.yml", "gate", workflows["cd-saas.yml"]["jobs"]["gate"])
-assert build.get("environment") == "production", "cd-railway:build production environment"
-assert build.get("runs-on") == "ubuntu-latest", "cd-railway:build stays on GitHub-hosted production runner"
+assert build.get("environment") == "production", "cd-demo:build production environment"
+assert build.get("runs-on") == "ubuntu-latest", "cd-demo:build stays on GitHub-hosted production runner"
 build_runs = " ".join(str(s.get("run") or "") for s in build["steps"])
-assert "sha256sum" in build_runs and "-c DIST_SHA256SUMS" in build_runs, "cd-railway: sha256sum -c"
-assert "assemble.sh" not in build_runs, "cd-railway: no re-assembly"
-assert any(str(s.get("name") or "") == "Download verified release image from cd-e2e-live" for s in build["steps"]), "cd-railway: image promotion download"
+assert "sha256sum" in build_runs and "-c DIST_SHA256SUMS" in build_runs, "cd-demo: sha256sum -c"
+assert "assemble.sh" not in build_runs, "cd-demo: no re-assembly"
+assert any(str(s.get("name") or "") == "Download verified release image from cd-e2e-live" for s in build["steps"]), "cd-demo: image promotion download"
 load_image = [s for s in build["steps"] if str(s.get("name") or "").startswith("Verify and load release image")]
 assert load_image and all(token in str(load_image[0].get("run") or "") for token in (
     "grep -Eq '^[0-9a-f]{64}  git-acl-release\\.tar\\.gz$'",
     "[ \"$(wc -l <\"$IMAGE_DIR/git-acl-release.tar.gz.sha256\")\" -eq 1 ]",
     "sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256",
-)), "cd-railway: strict image checksum verification"
-assert "IMAGE_SHA256" not in build_runs, "cd-railway: no redundant image checksum sidecar"
+)), "cd-demo: strict image checksum verification"
+assert "IMAGE_SHA256" not in build_runs, "cd-demo: no redundant image checksum sidecar"
 build_action = [s for s in build["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action")]
-assert build_action and "workflow_dispatch" in str(build_action[0].get("if") or ""), "cd-railway: chained path must not rebuild"
+assert build_action and "workflow_dispatch" in str(build_action[0].get("if") or ""), "cd-demo: chained path must not rebuild"
 railway_buildx = [s for s in build["steps"] if str(s.get("uses") or "").startswith("docker/setup-buildx-action")]
-assert railway_buildx and "github.event_name == 'workflow_dispatch'" in str(railway_buildx[0].get("if") or ""), "cd-railway: chained path skips buildx setup"
+assert railway_buildx and "github.event_name == 'workflow_dispatch'" in str(railway_buildx[0].get("if") or ""), "cd-demo: chained path skips buildx setup"
 assert "needs.scope.outputs.ship == 'true'" in " ".join(str(deploy.get("if") or "").split()), (
-    "cd-railway:deploy must run only for a new release"
+    "cd-demo:deploy must run only for a new release"
 )
 deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
 
@@ -503,7 +503,7 @@ assert package.get("outputs", {}).get("changed"), "cd-dist:package must output c
 assert "needs.package.outputs.changed == 'true'" in " ".join(str(publish.get("if") or "").split()), (
     "cd-dist:publish only for a new release"
 )
-for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-railway.yml", "build"), ("cd-public-pr.yml", "prepare")):
+for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-demo.yml", "build"), ("cd-public-pr.yml", "prepare")):
     job = workflows[wf_name]["jobs"][job_id]
     assert job.get("needs") in ("scope", ["scope"]), f"{wf_name}:{job_id} needs scope"
     assert "needs.scope.outputs.ship == 'true'" in " ".join(str(job.get("if") or "").split()), (
@@ -512,28 +512,28 @@ for wf_name, job_id in (("cd-e2e-live.yml", "live"), ("cd-railway.yml", "build")
     scope_runs = " ".join(str(s.get("run") or "") for s in workflows[wf_name]["jobs"]["scope"]["steps"])
     assert '"dist-release"' in scope_runs, f"{wf_name}:scope must look for the dist-release artifact"
 
-# cd-dist skips only a release that cd-railway recorded as deployed, and needs full history for
+# cd-dist skips only a release that cd-demo recorded as deployed, and needs full history for
 # the ancestry check against the released commit.
 pkg_checkout = [s for s in package["steps"] if str(s.get("uses") or "").startswith("actions/checkout")]
 assert pkg_checkout and (pkg_checkout[0].get("with") or {}).get("fetch-depth") == 0, "cd-dist:package fetch-depth 0"
-assert (package.get("permissions") or {}).get("actions") == "read", "cd-dist:package reads cd-railway runs"
+assert (package.get("permissions") or {}).get("actions") == "read", "cd-dist:package reads cd-demo runs"
 marker = [s for s in deploy["steps"] if str(s.get("uses") or "").startswith("actions/upload-artifact")]
 assert marker and "deployed-release" in str(marker[0].get("if") or "") + str(marker[0].get("with") or {}) + deploy_runs, (
-    "cd-railway:deploy must record the deployed release"
+    "cd-demo:deploy must record the deployed release"
 )
 # The marker vouches for a release that passed cd-e2e-live: never from a manual run (it deploys the
 # dist/release on main, published before cd-e2e-live), and only once the apply succeeded (OpenTofu
 # waits for the Railway deployment to be healthy).
 record = [s for s in deploy["steps"] if s.get("id") == "marker"]
 assert record and "github.event_name == 'workflow_run'" in str(record[0].get("if") or ""), (
-    "cd-railway: deployed-release marker only for chained (workflow_run) deployments"
+    "cd-demo: deployed-release marker only for chained (workflow_run) deployments"
 )
 deploy_step = [s for s in deploy["steps"] if s.get("id") == "deploy"]
 assert deploy_step and "tofu -chdir=infra/envs/oss-demo apply" in str(deploy_step[0].get("run") or ""), (
-    "cd-railway:deploy must apply infra/envs/oss-demo"
+    "cd-demo:deploy must apply infra/envs/oss-demo"
 )
 assert "steps.deploy.outcome == 'success'" in str(record[0].get("if") or ""), (
-    "cd-railway: marker only after a successful apply"
+    "cd-demo: marker only after a successful apply"
 )
 # AI reviewer: isolated job, immutable base-commit snapshots, and fail-open start.
 review = ci_jobs["ai-review"]
@@ -727,7 +727,7 @@ cat >"$WF_SCRIPTS/bin/gh" <<'STUB'
 [ "${STUB_FAIL:-0}" = 1 ] && { echo "stub gh: API error" >&2; exit 1; }
 url="$2"
 case "$url" in
-  *actions/workflows/cd-railway.yml/runs*) printf '%b' "${STUB_RAILWAY_RUNS:-}" ;;
+  *actions/workflows/cd-demo.yml/runs*) printf '%b' "${STUB_DEMO_RUNS:-}" ;;
   */actions/runs/*/artifacts) printf '%s\n' "${STUB_ARTIFACT:-}" ;;
   *) echo "stub gh: unexpected call $*" >&2; exit 1 ;;
 esac
@@ -765,17 +765,17 @@ dist_scope() { # dist_scope HEAD -> "changed=..." or "exit=N"
   if [ "$rc" -ne 0 ]; then printf 'exit=%s\n' "$rc"; else printf '%s\n' "$o" | grep -E '^changed=' | tail -n 1; fi
 }
 # Finding 2: an unrelated merge skips the rebuild only when S was deployed.
-expect "cd-dist: web only, S deployed" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$web")" changed=false
-expect "cd-dist: web only, last deploy failed" "$(STUB_RAILWAY_RUNS='9 failure\n8 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$web")" changed=true
-expect "cd-dist: web only, deployed release is older" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$c0" dist_scope "$web")" changed=true
+expect "cd-dist: web only, S deployed" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$web")" changed=false
+expect "cd-dist: web only, last deploy failed" "$(STUB_DEMO_RUNS='9 failure\n8 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$web")" changed=true
+expect "cd-dist: web only, deployed release is older" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$c0" dist_scope "$web")" changed=true
 expect "cd-dist: web only, API error" "$(STUB_FAIL=1 dist_scope "$web")" changed=true
 # Finding 1 (cd-dist side): a josh version bump is shipped.
 g checkout -q main
 josh=$(commit_file tests/phase0/versions.env JOSH_TAG=c)
 g update-ref refs/remotes/origin/main "$josh"
-expect "cd-dist: tests/phase0 change" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$josh")" changed=true
+expect "cd-dist: tests/phase0 change" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$josh")" changed=true
 # Finding 4: a re-run on a commit older than the release is refused.
-expect "cd-dist: re-run of an older commit" "$(STUB_RAILWAY_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$c0")" exit=1
+expect "cd-dist: re-run of an older commit" "$(STUB_DEMO_RUNS='9 success\n' STUB_ARTIFACT="deployed-release-$s" dist_scope "$c0")" exit=1
 : "$rel"
 
 echo "=== 2b2. SaaS gate scope (extracted script, stubbed gh) ==="

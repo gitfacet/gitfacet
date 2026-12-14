@@ -8,7 +8,7 @@
 #   the push to main: the pull request plan already covered it, and cd-saas plans again when it
 #   applies.
 # - apply-oss-demo, apply-apex-bridge: manual dispatch on main only with input apply = oss-demo or
-#   apply = apex-bridge. apply-oss-demo keeps the demo image last deployed by cd-railway.yml.
+#   apply = apex-bridge. apply-oss-demo keeps the demo image last deployed by cd-demo.yml.
 #   apex_mode (keep by default = the recorded position, pages or railway) steers the apex-bridge
 #   plan and apply: cutover and rollback of the gitfacet.com apex (infra/README.md). staging and
 #   prod are applied via cd-saas.yml.
@@ -268,7 +268,7 @@ jobs:
             fi
           fi
           if [[ "$ROOT" == oss-demo ]]; then
-            # Gateway image applied by cd-railway, or a placeholder before its first run.
+            # Gateway image applied by cd-demo, or a placeholder before its first run.
             gw=$(tofu -chdir="$dir" output -raw deployed_image 2>/dev/null || true)
             args+=(-var "gateway_image=${gw:-ghcr.io/gitfacet/gitfacet-gateway-oss:bootstrap}")
           fi
@@ -349,7 +349,7 @@ jobs:
           set -euo pipefail
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/oss-demo init -input=false
-          # Keeps the gateway image last applied by cd-railway (cd-railway deploys new images).
+          # Keeps the gateway image last applied by cd-demo (cd-demo deploys new images).
           gw=$(tofu -chdir=infra/envs/oss-demo output -raw deployed_image)
           tofu -chdir=infra/envs/oss-demo apply -auto-approve -lock-timeout=10m -no-color -var "gateway_image=$gw"
 

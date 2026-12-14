@@ -19,7 +19,7 @@ This document says what must be protected, against whom, and where the trust bou
 | Single-tenant OSS | The distributed Docker image: one instance serves a single repository of a single organization. |
 | Multi-tenant SaaS | The planned hosted offering: `https://git.gitfacet.com/<org>/<repo>.git`, several organizations on the same instance. |
 | GitHub App | Public GitHub application `gitfacet` that each customer installs on their repositories. An "installation" is identified by a number (`installation_id`). |
-| CI/CD | The GitHub Actions automations that test (`ci.yml`) then publish and deploy (`cd-dist.yml`, `cd-railway.yml`). |
+| CI/CD | The GitHub Actions automations that test (`ci.yml`) then publish and deploy (`cd-dist.yml`, `cd-demo.yml`). |
 | DoS | Denial of service: making the service unavailable. |
 
 ## 2. Sensitive assets
@@ -101,7 +101,7 @@ Point of attention: in all-in-one mode, josh listens on **all** the container's 
 
 ```text
 PR (fork) ──▶ ci.yml (read-only) ──workflow_run──▶ cd-dist.yml (write to main)
-                                                      └─artifact─▶ cd-railway.yml (RAILWAY_TOKEN) ─▶ production
+                                                      └─artifact─▶ cd-demo.yml (RAILWAY_TOKEN) ─▶ production
 ```
 
 Rule: the code of a PR is never executed by a workflow that holds a write right or a secret. It is not upheld today (SEC-01).

@@ -150,7 +150,7 @@ gate remains blocking.
 
 The CD release image is promoted as the two-file `release-image` artifact, containing only
 `git-acl-release.tar.gz` and its one-line `git-acl-release.tar.gz.sha256` checksum. `cd-e2e-live`
-and `cd-railway` validate that checksum before loading or pushing the image. The former
+and `cd-demo` validate that checksum before loading or pushing the image. The former
 `IMAGE_SHA256` sidecar is intentionally not produced or consumed.
 
 ## Parallel run inside a shard
@@ -286,7 +286,7 @@ runner label when needed. It selects `cd-dist.package` and `cd-e2e-live.live`, a
 `ubuntu-latest` (existing installations that already set an amd64 `GITFACET_CI_HEAVY_RUNNER`
 should also set `GITFACET_CD_AMD64_RUNNER` to that amd64 label to keep release packaging off
 `ubuntu-latest`). `cd-public-pr.prepare` remains on the heavy CI runner because it verifies the
-public export. `cd-railway.build`, `cd-saas.build`, and `cd-saas.deploy-production` stay on
+public export. `cd-demo.build`, `cd-saas.build`, and `cd-saas.deploy-production` stay on
 GitHub-hosted `ubuntu-latest` because they carry a deployment environment (`staging`/`production`)
 or the `packages: write` permission. Plan, aggregate, scope, publish, sync, and all other
 deployment gates stay on `ubuntu-latest`.
@@ -342,7 +342,7 @@ per month.
    Turborepo caches via `CI_HEAVY_RUNNER` (use `full_run=true` or bump `CI_CACHE_SALT` if reusing
    the same label on new hardware). Confirm the seven CI heavy jobs and `cd-public-pr.prepare` use
    the heavy label, `cd-dist.package` and `cd-e2e-live.live` use the amd64 label, and plan, `ci`,
-   scope, publish, `cd-railway.build`, `cd-saas.build`, and `cd-saas.deploy-production` remain on
+   scope, publish, `cd-demo.build`, `cd-saas.build`, and `cd-saas.deploy-production` remain on
    `ubuntu-latest`.
 
 To go back to GitHub's machines, delete `GITFACET_CI_HEAVY_RUNNER`, `GITFACET_CI_RUNNER`, and `GITFACET_CD_AMD64_RUNNER`.

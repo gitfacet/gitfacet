@@ -95,21 +95,21 @@ To be preserved; the security tests must prove it and prevent any regression.
 ### SEC-01 — A fork PR can run its code with write access on `main` then deploy to production
 
 - **Severity:** CRITICAL. **Confidence:** confirmed, under the condition below.
-- **Where:** [cd-dist.yml:9-12, 21-22, 30, 34-43, 74-92](../../.github/workflows/cd-dist.yml); [cd-railway.yml:10-13, 31, 35-42, 59-87](../../.github/workflows/cd-railway.yml).
+- **Where:** [cd-dist.yml:9-12, 21-22, 30, 34-43, 74-92](../../.github/workflows/cd-dist.yml); [cd-demo.yml:10-13, 31, 35-42, 59-87](../../.github/workflows/cd-demo.yml).
 - **Defect.** `cd-dist` triggers when `ci` finishes (`workflow_run`). The filter `branches: [main]` applies to the **name** of the source branch: a `main` branch in a fork matches too. The job only checks `conclusion == 'success'`. It then fetches the fork's commit (`head_sha`, l.36) and **runs its `dist/assemble.sh`** (l.41) with a token that has `contents: write`, left in the runner's `git` configuration.
 - **Scenario.**
   1. The attacker copies the repository, modifies `dist/assemble.sh` on the `main` branch of their copy, opens a PR.
   2. `ci` runs on the PR (the PR's `ci.yml` file can be emptied to succeed fast) and finishes successfully.
   3. `cd-dist` starts in the main repository, runs the attacker's script: theft of the token, or simple modification of the assembled folder.
   4. The job pushes the result to `main` and publishes the `dist-release` artifact.
-  5. `cd-railway` downloads this artifact and deploys it with `RAILWAY_TOKEN`. The attacker's image runs in production with the upstream token and the identity secrets.
+  5. `cd-demo` downloads this artifact and deploys it with `RAILWAY_TOKEN`. The attacker's image runs in production with the upstream token and the identity secrets.
 - **Condition.** CI must run on fork PRs: it is the case by default on a public repository (after approval by a maintainer for a first-time contributor); on a private repository, only if the setting "run workflows from fork pull requests" is enabled. The repository is private today, opening it is planned (ticket #12).
 - **Impact.** Write on `main`, control of production, theft of all runtime secrets.
 - **Fix.**
   1. In both workflows, job condition: `workflow_run.event == 'push'` **and** `workflow_run.head_branch == 'main'` **and** `workflow_run.head_repository.full_name == github.repository`.
   2. Split `cd-dist` into two jobs: `package` (read only, runs `assemble.sh`, publishes the artifact) and `publish` (write, only downloads the artifact and commits, runs no script of the repository).
   3. `persist-credentials: false` on all `actions/checkout`.
-  4. `cd-railway`: `environment: production` with approval and restriction to `main`; `RAILWAY_*` secrets moved into this environment (GitHub setting, to be done by Antoine).
+  4. `cd-demo`: `environment: production` with approval and restriction to `main`; `RAILWAY_*` secrets moved into this environment (GitHub setting, to be done by Antoine).
 
 ### SEC-02 — Identity spoofing: only the part of the email before `@` counts
 
@@ -191,7 +191,7 @@ To be preserved; the security tests must prove it and prevent any regression.
 ### SEC-06 — GitHub Actions and Railway CLI not pinned
 
 - **Severity:** HIGH. **Confidence:** confirmed.
-- **Where:** [ci.yml:33-34, 38, 53-54, 58, 69, 77-78, 88-89, 92, 108-109, 112, 125, 138, 140](../../.github/workflows/ci.yml); [cd-dist.yml:34, 45, 48, 67](../../.github/workflows/cd-dist.yml); [cd-railway.yml:37, 46, 55, 78](../../.github/workflows/cd-railway.yml).
+- **Where:** [ci.yml:33-34, 38, 53-54, 58, 69, 77-78, 88-89, 92, 108-109, 112, 125, 138, 140](../../.github/workflows/ci.yml); [cd-dist.yml:34, 45, 48, 67](../../.github/workflows/cd-dist.yml); [cd-demo.yml:37, 46, 55, 78](../../.github/workflows/cd-demo.yml).
 - **Defect.** All actions are designated by a tag their author can move (`@v5`, `@v2`…), and `dtolnay/rust-toolchain@master` follows a branch. `npm install -g @railway/cli` takes the last published version, in the step that holds `RAILWAY_TOKEN`.
 - **Scenario.** The account of a maintainer of an action or of the npm package is compromised; the next version reads `RAILWAY_TOKEN` or the write token of `cd-dist`.
 - **Impact.** Identical to SEC-01, without any action on our part.
@@ -360,9 +360,9 @@ To be preserved; the security tests must prove it and prevent any regression.
 ### SEC-23 — Manual deployment of any branch, without a protected environment
 
 - **Severity:** MEDIUM. **Confidence:** confirmed.
-- **Where:** [cd-railway.yml:14-19, 31, 44-53](../../.github/workflows/cd-railway.yml); [cd-dist.yml:13-19](../../.github/workflows/cd-dist.yml).
-- **Defect.** Anyone with write permission on the repository can run `cd-railway` by hand on any branch: the branch is assembled and deployed to production. The artifact passed from `cd-dist` to `cd-railway` has neither a verified checksum nor a provenance attestation.
-- **Fix.** Refuse manual triggering outside `refs/heads/main`; protected `production` environment; SHA-256 checksum of the artifact computed by `cd-dist` and verified by `cd-railway`.
+- **Where:** [cd-demo.yml:14-19, 31, 44-53](../../.github/workflows/cd-demo.yml); [cd-dist.yml:13-19](../../.github/workflows/cd-dist.yml).
+- **Defect.** Anyone with write permission on the repository can run `cd-demo` by hand on any branch: the branch is assembled and deployed to production. The artifact passed from `cd-dist` to `cd-demo` has neither a verified checksum nor a provenance attestation.
+- **Fix.** Refuse manual triggering outside `refs/heads/main`; protected `production` environment; SHA-256 checksum of the artifact computed by `cd-dist` and verified by `cd-demo`.
 
 ### SEC-24 — Web: pages open by default, no security headers, validations too broad
 

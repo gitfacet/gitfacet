@@ -15,7 +15,7 @@ The gateway must run next to hardened josh-proxy, in front of the company's GitH
 5. **3-stage CI/CD pipeline** (`.github/workflows/`):
    - **`ci.yml`**: checks the Rust tests (`server/`, `cli/`), the E2E suites (`phase0`, `idp`, `e2e-core`), the `dist/assemble.sh` assembly and the Docker build + smoke test on every PR and push to `main`, without publishing;
    - **`cd-dist.yml`**: after `ci` succeeds on `main`, assembles and publishes the self-contained `dist/release/` folder (and the `dist-release` artifact) after the Docker build is validated;
-   - **`cd-railway.yml`**: after `cd-dist` succeeds on `main`, deploys only `dist/release/` to Railway (`railway up --ci --path-as-root ... dist/release`).
+   - **`cd-demo.yml`**: after `cd-dist` succeeds on `main`, deploys only `dist/release/` to Railway (`railway up --ci --path-as-root ... dist/release`).
 
 ## Consequences
 

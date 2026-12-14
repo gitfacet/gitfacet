@@ -22,13 +22,13 @@ Detailed plan: [`infra-iac-cicd-blueprint.md`](../design/infra-iac-cicd-blueprin
 8. **Open source demo migrated to `gitfacet-oss-demo`** (`https://demo.gitfacet.com`), described by `infra/envs/oss-demo`. It serves the repository `gitfacet/e2e-tenant-a` (variable `demo_github_repo`). The demo's GitHub token is not managed by OpenTofu (set once by hand, kept). The demo refuses to start without `OIDC_ORG_ID` or `ORG_DOMAIN` ([ADR-009](ADR-009-securite-durcissement-et-saas-pool.md), SEC-02).
 9. **Deterministic test repositories in the GitHub organization `gitfacet`.** `gitfacet/git-acl-cd-e2e` for the end-to-end test of the OSS image, `gitfacet/e2e-tenant-a` and `gitfacet/e2e-tenant-b` for the two-tenant SaaS test. Each run puts them back into a known state through a forced push, under a lock, with a final reset even on failure.
 10. **Delivery pipelines.**
-    - OSS image: `ci → cd-dist → cd-e2e-live → cd-railway`. GitHub does not chain more than three workflows through `workflow_run` (trigger at the end of another workflow): the post-deployment check (`tests/e2e/smoke-deployed.sh`) is therefore a step of `cd-railway`. The deployment only happens if the test against the real GitHub succeeded.
+    - OSS image: `ci → cd-dist → cd-e2e-live → cd-demo`. GitHub does not chain more than three workflows through `workflow_run` (trigger at the end of another workflow): the post-deployment check (`tests/e2e/smoke-deployed.sh`) is therefore a step of `cd-demo`. The deployment only happens if the test against the real GitHub succeeded.
     - SaaS: `cd-saas` builds the images, pushes them to the private GHCR registry, then deploys through `tofu apply` with the **exact digest** of each image (`…@sha256:…`, an identifier that never changes for a given content). The same gateway digest validated in staging is promoted to production. Rolling back = re-applying the previous digests. Switch: nothing happens as long as the repository variable `SAAS_CD_ENABLED` is not `true`.
     - `infra-ci`: formatting, validation, `trivy config`, dry run against fake Railway/GoDaddy/Clerk, then plan of each root on every pull request.
 
 ## Consequences
 
-- The `RAILWAY_TOKEN`, `RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` secrets become useless after the migration; `cd-railway` keeps a fallback on them as long as they exist. The old `gitfacet-demo` project is deleted following the list in the infrastructure plan (§4.4).
+- The `RAILWAY_TOKEN`, `RAILWAY_SERVICE_ID`, `RAILWAY_ENVIRONMENT_ID` secrets become useless after the migration; `cd-demo` keeps a fallback on them as long as they exist. The old `gitfacet-demo` project is deleted following the list in the infrastructure plan (§4.4).
 - `lachieh/railway` has only one published version: exact version, versioned lock file, plan on every pull request.
 - Railway does not prevent two simultaneous applies: the state lock and the workflow concurrency groups make up for it.
 - The web production on `gitfacet.com` remains blocked by issue #25; production activation (production Clerk instance, `GHCR_PULL_TOKEN`, GitHub App, `SAAS_CD_ENABLED`, deletion of the old `gitfacet-demo` project) is tracked in issue #27.
@@ -46,5 +46,5 @@ Detailed plan: [`infra-iac-cicd-blueprint.md`](../design/infra-iac-cicd-blueprin
 
 - [`infra-iac-cicd-blueprint.md`](../design/infra-iac-cicd-blueprint.md), [`saas-multitenant-blueprint.md`](../design/saas-multitenant-blueprint.md) §3.6, [`wave2-reconciliation.md`](../design/wave2-reconciliation.md)
 - [`infra/README.md`](../../infra/README.md), [`infra/envs/oss-demo/main.tf`](../../infra/envs/oss-demo/main.tf)
-- Workflows: [`cd-dist.yml`](../../.github/workflows/cd-dist.yml), [`cd-e2e-live.yml`](../../.github/workflows/cd-e2e-live.yml), [`cd-railway.yml`](../../.github/workflows/cd-railway.yml), [`cd-saas.yml`](../../.github/workflows/cd-saas.yml), [`infra-ci.yml`](../../.github/workflows/infra-ci.yml)
+- Workflows: [`cd-dist.yml`](../../.github/workflows/cd-dist.yml), [`cd-e2e-live.yml`](../../.github/workflows/cd-e2e-live.yml), [`cd-demo.yml`](../../.github/workflows/cd-demo.yml), [`cd-saas.yml`](../../.github/workflows/cd-saas.yml), [`infra-ci.yml`](../../.github/workflows/infra-ci.yml)
 - Issues #13, #25, #27
