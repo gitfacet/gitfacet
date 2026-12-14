@@ -5,17 +5,14 @@ import { MAX_NAME, NAME_RE, SERVICE_PREFIX, type Identity, type DirectoryChange,
 import type { Invitation, Member } from "./team.ts";
 
 /**
- * How a directory entry relates to the workspace:
+ * How a directory entry recognizes someone of the workspace:
  * - `linked`: bound to this member's account;
- * - `email`: recognizes this member by their verified email;
- * - `waiting`: names an email nobody in the workspace has verified yet;
- * - `other_issuer`: bound to an account of another sign-in service;
- * - `outside`: bound to an account that isn't a member here;
- * - `incomplete`: has neither an account nor an email, so it matches nobody.
+ * - `email`: by this member's verified email;
+ * - `waiting`: names the email of an invitation, not accepted yet.
  */
-export type LinkState = "linked" | "email" | "waiting" | "other_issuer" | "outside" | "incomplete";
+export type LinkState = "linked" | "email" | "waiting";
 
-export type RepoPerson = { name: string; admin: boolean; email?: string; state: LinkState };
+export type RepoPerson = { name: string; admin: boolean; state: LinkState };
 export type PersonRow = {
   key: string;
   member: Member | null;
@@ -40,41 +37,27 @@ export function identityOf(m: Pick<Member, "userId" | "email" | "emailVerified">
 }
 
 /**
- * One row per person across the repositories: members, then invitations, then directory entries that
- * match neither. Those are the same person when they are bound to the same account or, unbound, name
- * the same email; never because two repositories use the same name.
+ * One row per person of the workspace: members, then invitations. Entries that match neither (someone
+ * never invited, or bound to an account elsewhere) aren't managed by this workspace and are left out.
  */
 export function mergePeople(team: { members: Member[]; invitations: Invitation[] }, repos: RepoDirectory[], issuer: string): PersonRow[] {
   const rows: PersonRow[] = [
     ...team.members.map((m): PersonRow => ({ key: m.userId, member: m, invitation: null, identities: {} })),
     ...team.invitations.map((inv): PersonRow => ({ key: inv.id, member: null, invitation: inv, identities: {} })),
   ];
-  const others = new Map<string, PersonRow>();
   for (const repo of repos) {
     const left = new Map(repo.identities.filter((i) => i.type === "user").map((i) => [i.name, i]));
-    const take = (row: PersonRow, i: Identity | null | undefined, state: LinkState) => {
-      if (!i || !left.delete(i.name)) return;
-      row.identities[repo.id] = { name: i.name, admin: i.admin, email: i.email, state };
-    };
     for (const row of rows) {
-      if (row.member) {
-        const i = identityOf(row.member, [...left.values()], issuer);
-        take(row, i, i?.sub ? "linked" : "email");
-      } else {
-        const email = row.invitation!.email.toLowerCase();
-        take(row, [...left.values()].find((x) => !x.sub && issuerMatches(x, issuer) && x.email === email), "waiting");
-      }
-    }
-    for (const i of [...left.values()]) {
-      const own = `identity:${repo.id}:${i.name}`;
-      let key = i.sub ? `account:${trim(i.iss ?? "")}|${i.sub}` : i.email ? `email:${trim(i.iss ?? "")}|${i.email}` : own;
-      if (others.get(key)?.identities[repo.id]) key = own; // listed twice in one repository
-      const row = others.get(key) ?? { key, member: null, invitation: null, identities: {} };
-      others.set(key, row);
-      take(row, i, !issuerMatches(i, issuer) ? "other_issuer" : i.sub ? "outside" : i.email ? "waiting" : "incomplete");
+      const email = row.invitation?.email.toLowerCase();
+      const i = row.member
+        ? identityOf(row.member, [...left.values()], issuer)
+        : [...left.values()].find((x) => !x.sub && issuerMatches(x, issuer) && x.email === email);
+      if (!i) continue;
+      left.delete(i.name);
+      row.identities[repo.id] = { name: i.name, admin: i.admin, state: !row.member ? "waiting" : i.sub ? "linked" : "email" };
     }
   }
-  return [...rows, ...others.values()];
+  return rows;
 }
 
 /** A free directory name for a member, from their email or name. */

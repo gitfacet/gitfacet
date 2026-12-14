@@ -2,14 +2,17 @@ import { notFound } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { CopyUserId } from "@/components/team/copy-user-id";
 import { InviteForm } from "@/components/team/invite-form";
-import { PeoplePanel, type PanelRepo } from "@/components/team/people-panel";
-import { ServiceAccountsPanel, type ServiceAccount } from "@/components/team/service-accounts-panel";
+import { IdentitiesPanel, type PanelRepo } from "@/components/team/identities-panel";
+import { PeoplePanel } from "@/components/team/people-panel";
+import { AddServiceAccount, ServiceAccountsPanel, type ServiceAccount } from "@/components/team/service-accounts-panel";
+import { TeamTabs } from "@/components/team/team-tabs";
 import { loadRepo, rawText, type RepoSource } from "@/lib/github";
 import { IDENTITIES_PATH, USERS_PATH, type Identity } from "@/lib/identities";
 import { callerIn, identitiesAt, mayReadDirectory } from "@/lib/identities-save";
 import { issuer } from "@/lib/issuer";
 import { mergePeople } from "@/lib/people";
 import type { RepoRecord } from "@/lib/store";
+import { teamTab } from "@/lib/team";
 import { replicaName } from "@/lib/workspace-paths";
 import { currentIdentity, teamClient } from "@/lib/server/session";
 import { gatewayUrl, githubApiUrl } from "@/lib/server/env";
@@ -56,9 +59,20 @@ async function directoryFor(repo: RepoRecord): Promise<Directory> {
   }
 }
 
-/** /<workspace>/settings/team: the workspace's people and who they are in each repository, then each repository's service accounts. */
-export default async function TeamSettingsPage({ params }: { params: Promise<{ workspace: string }> }) {
+/**
+ * /<workspace>/settings/team, in three tabs: the workspace's people, the service accounts with their
+ * client secrets, and who both are in each repository. Names a repository lists that this workspace
+ * doesn't manage are left out.
+ */
+export default async function TeamSettingsPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ workspace: string }>;
+  searchParams: Promise<{ tab?: string | string[] }>;
+}) {
   const { workspace: slug } = await params;
+  const initial = teamTab((await searchParams).tab);
   const access = await workspaceAccess(slug);
   if (access.kind !== "active") notFound();
   const { userId, orgId, orgRole, workspace } = access;
@@ -82,95 +96,133 @@ export default async function TeamSettingsPage({ params }: { params: Promise<{ w
     takenNames: dir.identities.map((i) => i.name),
   }));
   const rows = mergePeople({ members, invitations }, visible.map(({ repo, dir }) => ({ id: repo.id, identities: dir.identities })), issuer());
+  const agents = visible.flatMap(({ repo, dir }) => dir.services.filter((s) => s.registered).map((s) => ({ repoId: repo.id, name: s.name, owner: s.owner })));
 
-  return (
+  /** Where the reader may create service accounts. */
+  const addable = visible
+    .filter(({ dir }) => dir.superAdmin)
+    .map(({ repo, dir }) => ({ id: repo.id, name: repo.githubRepo, me: dir.me, people: dir.identities.filter((i) => i.type === "user").map((i) => i.name) }));
+
+  /** Repositories left out of the tables below, and why. */
+  const notices = (
     <>
-      {admin && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Invite people</CardTitle>
-            <CardDescription>They&apos;ll get an email to join the workspace. You can then add them to repositories.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <InviteForm repos={panelRepos.filter((r) => r.superAdmin)} />
-          </CardContent>
-        </Card>
+      {repos.length === 0 && <p className="text-sm text-muted-foreground">No repository is enabled in this workspace yet.</p>}
+      {unlisted && (
+        <div className="rounded-lg border border-dashed px-3 py-2 text-sm text-muted-foreground">
+          <p>
+            You aren&apos;t listed in <span className="font-mono">{unlisted}</span>, so you can&apos;t clone from there or see who is. Ask a super-admin to add
+            you, with your user ID:
+          </p>
+          <p className="flex items-center gap-1">
+            <code className="text-xs text-foreground">{userId}</code>
+            <CopyUserId id={userId} name="your account" />
+          </p>
+        </div>
       )}
-
-      <Card>
-        <CardHeader>
-          <CardTitle>People</CardTitle>
-          <CardDescription>
-            To get files, someone needs both: a place in the workspace to sign in, and a name in the repository to receive rights.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          {unlisted && (
-            <div className="rounded-lg border border-dashed px-3 py-2 text-sm text-muted-foreground">
-              <p>
-                You aren&apos;t listed in <span className="font-mono">{unlisted}</span>, so you can&apos;t clone from there or see who is. Ask a super-admin to add
-                you, with your user ID:
-              </p>
-              <p className="flex items-center gap-1">
-                <code className="text-xs text-foreground">{userId}</code>
-                <CopyUserId id={userId} name="your account" />
-              </p>
-            </div>
-          )}
-          {hidden && (
-            <p className="text-sm text-muted-foreground">
-              You can&apos;t read the root of <span className="font-mono">{hidden}</span>, so who is listed there isn&apos;t shown to you.
-            </p>
-          )}
-          {failed && (
-            <p className="text-sm text-destructive">
-              Couldn&apos;t read <span className="font-mono">{failed}</span> from GitHub. Try again in a moment.
-            </p>
-          )}
-          {legacy && (
-            <p className="rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground">
-              Still using <code>{USERS_PATH}</code>: <span className="font-mono">{legacy}</span>. Your first change there renames it to <code>{IDENTITIES_PATH}</code> in
-              the same commit.
-            </p>
-          )}
-          <PeoplePanel
-            rows={rows}
-            me={userId}
-            workspaceAdmin={admin}
-            repos={panelRepos}
-          />
-          {visible.length > 0 && (
-            <p className="text-xs text-muted-foreground">
-              Names in a repository come from its <code>{IDENTITIES_PATH}</code>. Each change is one commit pushed to its served branch.
-            </p>
-          )}
-        </CardContent>
-      </Card>
-
-      {visible.length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle>Service accounts</CardTitle>
-            <CardDescription>CI jobs and agents that use a repository without a person signing in. Each one belongs to a single repository.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-6">
-            {visible.map(({ repo, dir }) => (
-              <section key={repo.id} aria-label={repo.githubRepo} className="space-y-2">
-                <h3 className="font-mono text-sm font-medium">{repo.githubRepo}</h3>
-                <ServiceAccountsPanel
-                  repoId={repo.id}
-                  repoName={repo.githubRepo}
-                  accounts={dir.services}
-                  people={dir.identities.filter((i) => i.type === "user").map((i) => i.name)}
-                  me={dir.me}
-                  superAdmin={dir.superAdmin}
-                  cloneUrl={`${gatewayUrl()}/${replicaName(workspace.slug, repo.githubRepo)}.git`}
-                />
-              </section>
-            ))}
-          </CardContent>
-        </Card>
+      {hidden && (
+        <p className="text-sm text-muted-foreground">
+          You can&apos;t read the root of <span className="font-mono">{hidden}</span>, so who is listed there isn&apos;t shown to you.
+        </p>
+      )}
+      {failed && (
+        <p className="text-sm text-destructive">
+          Couldn&apos;t read <span className="font-mono">{failed}</span> from GitHub. Try again in a moment.
+        </p>
       )}
     </>
+  );
+
+  return (
+    <TeamTabs
+      initial={initial}
+      people={
+        <>
+          {admin && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Invite people</CardTitle>
+                <CardDescription>They&apos;ll get an email to join the workspace. You can then add them to repositories.</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <InviteForm repos={panelRepos.filter((r) => r.superAdmin)} />
+              </CardContent>
+            </Card>
+          )}
+          <Card>
+            <CardHeader>
+              <CardTitle>People</CardTitle>
+              <CardDescription>Who can sign in to this workspace. What they can open is set per repository, under Identities.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <PeoplePanel rows={rows} me={userId} workspaceAdmin={admin} />
+            </CardContent>
+          </Card>
+        </>
+      }
+      services={
+        <>
+          {addable.length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Add a service account</CardTitle>
+                <CardDescription>For a CI job or an agent that uses a repository without a person signing in.</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <AddServiceAccount repos={addable} />
+              </CardContent>
+            </Card>
+          )}
+          <Card>
+            <CardHeader>
+              <CardTitle>Service accounts</CardTitle>
+              <CardDescription>Each one belongs to a single repository, and signs in with its client ID and a client secret.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-6">
+              {notices}
+              {visible.map(({ repo, dir }) => (
+                <section key={repo.id} aria-label={repo.githubRepo} className="space-y-2">
+                  <h3 className="font-mono text-sm font-medium">{repo.githubRepo}</h3>
+                  <ServiceAccountsPanel
+                    repoId={repo.id}
+                    repoName={repo.githubRepo}
+                    accounts={dir.services}
+                    me={dir.me}
+                    superAdmin={dir.superAdmin}
+                    cloneUrl={`${gatewayUrl()}/${replicaName(workspace.slug, repo.githubRepo)}.git`}
+                  />
+                </section>
+              ))}
+            </CardContent>
+          </Card>
+        </>
+      }
+      identities={
+        <Card>
+          <CardHeader>
+            <CardTitle>Identities</CardTitle>
+            <CardDescription>
+              Who the people and service accounts of this workspace are in each repository. To get files, a person needs both a place in the workspace and a name in the repository.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {notices}
+            {legacy && (
+              <p className="rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground">
+                Still using <code>{USERS_PATH}</code>: <span className="font-mono">{legacy}</span>. Your first change there renames it to <code>{IDENTITIES_PATH}</code> in
+                the same commit.
+              </p>
+            )}
+            {visible.length > 0 && (
+              <>
+                <IdentitiesPanel people={rows} agents={agents} me={userId} repos={panelRepos} />
+                <p className="text-xs text-muted-foreground">
+                  Names come from each repository&apos;s <code>{IDENTITIES_PATH}</code>. Each change is one commit pushed to its served branch.
+                </p>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      }
+    />
   );
 }

@@ -6,7 +6,7 @@ import { Check, Loader2, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { suggestName } from "@/lib/people";
 import { identitiesUrl, inputClass, post } from "./identity-changes";
-import type { PanelRepo } from "./people-panel";
+import type { PanelRepo } from "./identities-panel";
 
 type Outcome = { email: string; repo: string; error: string | null };
 
@@ -52,7 +52,7 @@ export function AddToRepos({ emails, repos, onClose }: { emails: string[]; repos
     <form onSubmit={submit} className="space-y-3 rounded-lg border bg-muted/30 p-3 text-sm">
       <div>
         <p className="font-medium">Add {emails.length === 1 ? "them" : "these people"} to a repository too?</p>
-        <p className="text-xs text-muted-foreground">Without it they can sign in, but not clone anything. You can also do it later in the People table.</p>
+        <p className="text-xs text-muted-foreground">Without it they can sign in, but not clone anything. You can also do it later in the Identities tab.</p>
       </div>
       <ul className="space-y-2">
         {emails.map((email, i) => (

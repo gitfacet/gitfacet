@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Loader2, Send } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AddToRepos } from "./add-to-repos";
-import type { PanelRepo } from "./people-panel";
+import type { PanelRepo } from "./identities-panel";
 
 type Result = { sent: string[]; skipped: { email: string; reason: "member" | "pending" | "duplicate" }[] };
 

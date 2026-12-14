@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Bot, Check, Copy, Loader2, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { identitiesUrl, inputClass, post, useIdentityChanges } from "./identity-changes";
+import { identitiesUrl, inputClass, useIdentityChanges } from "./identity-changes";
 import { RemovalDialog } from "./removal-dialog";
 
 export type ServiceAccount = { name: string; owner?: string; machineId?: string; registered: boolean };
@@ -12,30 +12,28 @@ type Props = {
   repoId: string;
   repoName: string;
   accounts: ServiceAccount[];
-  /** Names of the people in the directory, who can own a service account. */
-  people: string[];
   me: string | null;
   superAdmin: boolean;
   cloneUrl: string;
 };
 
 /**
- * Service accounts of a repository's `.org/identities.yaml`. Super-admins of the directory add and
- * remove them, one commit each. An account's owner (or a super-admin) creates client secrets for it,
+ * Service accounts of a repository's `.org/identities.yaml`. Super-admins of the directory remove
+ * them, one commit each. An account's owner (or a super-admin) creates client secrets for it,
  * that CI jobs and agents exchange for short-lived tokens.
  */
-export function ServiceAccountsPanel({ repoId, repoName, accounts, people, me, superAdmin, cloneUrl }: Props) {
-  const { busy, change, landed, status } = useIdentityChanges();
+export function ServiceAccountsPanel({ repoId, repoName, accounts, me, superAdmin, cloneUrl }: Props) {
+  const { busy, landed, status } = useIdentityChanges();
   const [removing, setRemoving] = useState<string | null>(null);
 
   return (
     <div className="space-y-4">
-      <ul className="divide-y rounded-lg border">
-        {accounts.length === 0 && <li className="px-3 py-2.5 text-sm text-muted-foreground">No service accounts yet.</li>}
+      <ul className="space-y-6">
+        {accounts.length === 0 && <li className="text-sm text-muted-foreground">No service accounts yet.</li>}
         {accounts.map((a) => {
           const canManage = a.registered && (superAdmin || a.owner === me);
           return (
-            <li key={a.name} className="flex flex-wrap items-center gap-3 px-3 py-2.5">
+            <li key={a.name} className="flex flex-wrap items-center gap-3">
               <span className="flex size-8 items-center justify-center rounded-full bg-muted text-muted-foreground">
                 <Bot className="size-4" />
               </span>
@@ -65,62 +63,84 @@ export function ServiceAccountsPanel({ repoId, repoName, accounts, people, me, s
       </ul>
       {status}
       {removing && <RemovalDialog repoId={repoId} repoName={repoName} name={removing} onClose={() => setRemoving(null)} onCommitted={landed} />}
-      {superAdmin && <AddService busy={busy === "add_service"} people={people} me={me} onSubmit={(b) => change(repoId, "add_service", { action: "add_service", ...b })} />}
     </div>
   );
 }
 
-function AddService({
-  busy,
-  people,
-  me,
-  onSubmit,
-}: {
-  busy: boolean;
+export type AddServiceRepo = {
+  id: string;
+  name: string;
+  /** Names of the people in the directory, who can own a service account. */
   people: string[];
   me: string | null;
-  onSubmit: (b: { name: string; owner?: string }) => Promise<boolean>;
-}) {
+};
+
+/** Creates a service account in one of `repos`, those the reader is a super-admin of. */
+export function AddServiceAccount({ repos }: { repos: AddServiceRepo[] }) {
+  const { busy, change, status } = useIdentityChanges();
   const [suffix, setSuffix] = useState("");
-  const [owner, setOwner] = useState(me && people.includes(me) ? me : "");
+  const [repoId, setRepoId] = useState(repos[0].id);
+  /** `null` until chosen: the reader, by their name in the selected repository. */
+  const [picked, setPicked] = useState<string | null>(null);
+  const repo = repos.find((r) => r.id === repoId) ?? repos[0];
+  const owner = picked ?? (repo.me && repo.people.includes(repo.me) ? repo.me : "");
   return (
     <form
-      className="space-y-2 rounded-lg border p-3"
+      className="space-y-3"
       onSubmit={async (e) => {
         e.preventDefault();
-        if (await onSubmit({ name: `agent-${suffix}`, ...(owner ? { owner } : {}) })) setSuffix("");
+        if (await change(repo.id, "add_service", { action: "add_service", name: `agent-${suffix}`, ...(owner ? { owner } : {}) })) setSuffix("");
       }}
     >
-      <p className="text-sm font-medium">Add a service account</p>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="flex items-center rounded-lg border border-input font-mono text-sm">
-          <span className="pl-2.5 text-muted-foreground">agent-</span>
-          <input
-            aria-label="Service account name"
-            required
-            value={suffix}
-            onChange={(e) => setSuffix(e.target.value.toLowerCase())}
-            placeholder="ci"
-            className="h-8 w-28 bg-transparent pr-2.5 outline-none"
-          />
-        </span>
-        <select aria-label="Owner" value={owner} onChange={(e) => setOwner(e.target.value)} className={inputClass}>
-          <option value="">no owner (super-admins only)</option>
-          {people.map((p) => (
-            <option key={p} value={p}>
-              owner: {p}
-            </option>
-          ))}
-        </select>
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="space-y-1 text-sm">
+          <span className="block font-medium">Name</span>
+          <span className="flex h-8 items-center rounded-lg border border-input font-mono text-sm">
+            <span className="pl-2.5 text-muted-foreground">agent-</span>
+            <input required value={suffix} onChange={(e) => setSuffix(e.target.value.toLowerCase())} placeholder="ci" className="w-28 bg-transparent pr-2.5 outline-none" />
+          </span>
+        </label>
+        <label className="space-y-1 text-sm">
+          <span className="block font-medium">Repository</span>
+          {repos.length > 1 ? (
+            <select
+              value={repo.id}
+              onChange={(e) => {
+                setRepoId(e.target.value);
+                setPicked(null); // owners are people of the selected repository
+              }}
+              className={`${inputClass} max-w-full font-mono`}
+            >
+              {repos.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="flex h-8 items-center font-mono">{repo.name}</span>
+          )}
+        </label>
+        <label className="space-y-1 text-sm">
+          <span className="block font-medium">Owner</span>
+          <select value={owner} onChange={(e) => setPicked(e.target.value)} className={inputClass}>
+            <option value="">No owner (super-admins only)</option>
+            {repo.people.map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
+        </label>
+        <Button type="submit" disabled={!!busy || !suffix}>
+          {busy ? <Loader2 className="animate-spin" /> : <Plus />}
+          Create and commit
+        </Button>
       </div>
       <p className="text-xs text-muted-foreground">
-        Creates a machine identity for it. It gets only the folders you grant it by name: never @all, never Full access. Its owner, if any, can
-        create client secrets for it too.
+        It gets only the folders you grant it by name: never @all, never Full access. Its owner, if any, can create client secrets for it too.
       </p>
-      <Button type="submit" size="sm" disabled={busy || !suffix}>
-        {busy ? <Loader2 className="animate-spin" /> : <Plus />}
-        Create and commit
-      </Button>
+      {status}
     </form>
   );
 }

@@ -30,7 +30,7 @@ identities:
 
 const shape = (rows: ReturnType<typeof mergePeople>) => rows.map((r) => [r.key, Object.fromEntries(Object.entries(r.identities).map(([id, i]) => [id, `${i.name}/${i.state}`]))]);
 
-test("one row per person: members, invitations, then the rest of the directory", () => {
+test("one row per person of the workspace; names it doesn't manage are left out", () => {
   const rows = mergePeople(
     {
       members: [member("user_e", "e@acme.test"), member("user_b", "Bob@acme.test"), member("user_m", "marie@acme.test")],
@@ -44,24 +44,17 @@ test("one row per person: members, invitations, then the rest of the directory",
     ["user_b", { r1: "bob/email" }],
     ["user_m", {}],
     ["orginv_1", { r1: "alice/waiting" }],
-    ["account:https://old.test|user_old", { r1: "etienne/other_issuer" }],
-    ["account:|user_gone", { r1: "gone/outside" }],
-    ["identity:r1:nobody", { r1: "nobody/incomplete" }],
   ]);
 });
 
 test("across repositories a person is one row, whatever their name in each", () => {
-  const second = parseIdentities(
-    `version: 3\nidentities:\n  eti:\n    iss: ${ISS}\n    sub: user_e\n  old-etienne:\n    iss: https://old.test/\n    sub: user_old\n  zoe:\n    email: alice@acme.test\n  nobody:\n`,
-  );
-  const rows = mergePeople({ members: [member("user_e", null)], invitations: [] }, [{ id: "r1", identities: DIR }, { id: "r2", identities: second }], ISS);
-  const got = Object.fromEntries(shape(rows) as [string, Record<string, string>][]);
-  assert.deepEqual(got["user_e"], { r1: "etienne-local/linked", r2: "eti/linked" });
-  assert.deepEqual(got["account:https://old.test|user_old"], { r1: "etienne/other_issuer", r2: "old-etienne/other_issuer" });
-  assert.deepEqual(got["email:|alice@acme.test"], { r1: "alice/waiting", r2: "zoe/waiting" });
-  // The same name alone never merges two people.
-  assert.deepEqual(got["identity:r1:nobody"], { r1: "nobody/incomplete" });
-  assert.deepEqual(got["identity:r2:nobody"], { r2: "nobody/incomplete" });
+  const second = parseIdentities(`version: 3\nidentities:\n  eti:\n    iss: ${ISS}\n    sub: user_e\n  zoe:\n    email: alice@acme.test\n`);
+  const invitations = [{ id: "orginv_1", email: "alice@acme.test", role: "org:member", createdAt: 0 }];
+  const rows = mergePeople({ members: [member("user_e", null)], invitations }, [{ id: "r1", identities: DIR }, { id: "r2", identities: second }], ISS);
+  assert.deepEqual(shape(rows), [
+    ["user_e", { r1: "etienne-local/linked", r2: "eti/linked" }],
+    ["orginv_1", { r1: "alice/waiting", r2: "zoe/waiting" }],
+  ]);
 });
 
 test("without a directory the reader can see, only the workspace's people remain", () => {
