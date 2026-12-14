@@ -581,9 +581,13 @@ impl ReferenceRepository {
         if let Some(paths) = self.paths.lock().await.get(&head.to_string()) {
             return Ok(paths);
         }
-        let out = run(self.git(None).args(["ls-tree", "-r", "--name-only", head])).await?;
+        let out = run(self
+            .git(None)
+            .args(["ls-tree", "-r", "-z", "--name-only", head]))
+        .await?;
         let paths: Vec<String> = String::from_utf8(out)?
-            .lines()
+            .split('\0')
+            .filter(|p| !p.is_empty())
             .map(str::to_string)
             .collect();
         self.paths
@@ -1489,6 +1493,54 @@ mod tests {
         let d1 = reference.permission_tree_digest(&head1).await.unwrap();
         let d2 = reference.permission_tree_digest(&head2).await.unwrap();
         assert_eq!(d1, d2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn all_paths_at_returns_unquoted_non_ascii_paths() {
+        let root = test_repository_root("unquoted-paths");
+        let source = root.join("source");
+        let bare_root = root.join("reference");
+        std::fs::create_dir_all(source.join("docs")).unwrap();
+        command(
+            &root,
+            &["init", "-q", "-b", "main", source.to_str().unwrap()],
+        );
+        command(&source, &["config", "user.email", "test@example.invalid"]);
+        command(&source, &["config", "user.name", "test"]);
+        std::fs::write(source.join("README.md"), "ascii\n").unwrap();
+        std::fs::write(source.join("docs/café.txt"), "utf8\n").unwrap();
+        command(&source, &["add", "-A"]);
+        command(&source, &["commit", "-qm", "utf8 path"]);
+        let head = command(&source, &["rev-parse", "HEAD"]);
+
+        let bare = bare_root.join("tenant/org/repo.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        std::process::Command::new("git")
+            .args([
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let reference = ReferenceRepository::new(
+            bare_root,
+            TenantContext {
+                id: "tenant".into(),
+                repo: "org/repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+
+        let paths = reference.all_paths_at(&head).await.unwrap();
+        assert!(paths.contains(&"README.md".to_string()));
+        assert!(
+            paths.contains(&"docs/café.txt".to_string()),
+            "expected unquoted UTF-8 path in {paths:?}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }
