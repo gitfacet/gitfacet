@@ -514,6 +514,45 @@ GOOD = {"verdict": "needs_attention", "summary": ["Read the ACL change."],
 BAD_ANCHOR = {**GOOD, "findings": [{**GOOD["findings"][0], "line": 77}]}
 
 
+class ReviewEnhancementTests(unittest.TestCase):
+    def test_quantization_policy_and_generated_paths(self):
+        client = review.OpenRouterClient("k", "m")
+        self.assertEqual(client.provider_preferences()["quantizations"], list(review.DEFAULT_QUANTIZATIONS))
+        self.assertNotIn("quantizations", review.OpenRouterClient("k", "m", quantizations=[]).provider_preferences())
+        self.assertTrue(review.is_generated_or_lock_path("Cargo.lock"))
+        self.assertTrue(review.is_generated_or_lock_path("dist/release/app.js"))
+        self.assertFalse(review.is_generated_or_lock_path("src/app.py"))
+
+    def test_incremental_prompt_renders_delta_summary_and_replies(self):
+        files = review.parse_diff(SAMPLE_DIFF)
+        prompt = review.build_user_prompt(
+            {"number": 5, "title": "T", "body": "B", "base": {"ref": "main"}},
+            {"head": HEAD, "mergeBase": HEAD, "reviewMode": "incremental", "deltaText": SAMPLE_DIFF,
+             "previousReviewedHead": "a" * 40, "previousSummary": "Earlier summary", "baseAdvanced": True,
+             "overlapFiles": ["server/src/acl.rs"]},
+            files,
+            [{"path": "server/src/acl.rs", "line": 2, "author": "reviewer", "body": "first",
+              "replies": [{"author": "author", "body": "reply"}]}],
+            review.Budget(), 5,
+        )
+        self.assertIn("## Incremental scope", prompt)
+        self.assertIn("BEGIN PREVIOUS REVIEW SUMMARY", prompt)
+        self.assertIn("reply (author): reply", prompt)
+        self.assertIn("## Diff (incremental commit delta)", prompt)
+
+    def test_thread_prompt_includes_multi_line_body_preserving_dedup_key(self):
+        files = review.parse_diff(SAMPLE_DIFF)
+        prompt = review.build_user_prompt(
+            {"number": 5, "title": "T", "body": "B", "base": {"ref": "main"}},
+            {"head": HEAD, "mergeBase": HEAD},
+            files,
+            [{"path": "server/src/acl.rs", "line": 2, "author": "github-actions",
+              "body": "🟠 **Check misses hidden paths**\n\nAccess check omits nested rules in acl.rs:2."}],
+            review.Budget(), 5,
+        )
+        self.assertIn("Access check omits nested rules in acl.rs:2.", prompt)
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -550,7 +589,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result.turns, 4)
         self.assertEqual(len(result.review["findings"]), 1)
         reqs = self.server.requests
-        self.assertEqual(reqs[0]["body"]["provider"], {"data_collection": "deny", "zdr": True, "require_parameters": True})
+        self.assertEqual(reqs[0]["body"]["provider"], {"data_collection": "deny", "zdr": True, "require_parameters": True,
+                                                          "quantizations": list(review.DEFAULT_QUANTIZATIONS)})
         self.assertEqual(reqs[0]["body"]["reasoning"], {"effort": "high"})
         self.assertEqual(reqs[0]["auth"], "Bearer sk-test")
         self.assertNotIn("temperature", reqs[0]["body"])
@@ -708,12 +748,44 @@ class FakeGitHub:
 
     def route(self, method, path, body):
         if path.startswith("/graphql"):
-            nodes = [{"isResolved": False, "path": p, "line": 1, "originalLine": 1,
-                      "comments": {"nodes": [{"body": b, "author": {"login": a}}]}} for p, b, a in self.threads]
+            nodes = []
+            for item in self.threads:
+                if isinstance(item, dict):
+                    p, b, a, replies = item.get("path", ""), item.get("body", ""), item.get("author", ""), item.get("replies", [])
+                else:
+                    p, b, a = item[:3]
+                    replies = item[3] if len(item) > 3 else []
+                comments = [
+                    {"id": f"c{idx}", "body": comment_body, "author": {"login": comment_author}}
+                    for idx, (comment_author, comment_body) in enumerate(
+                        [(a, b)] + [
+                            (reply.get("author", ""), reply.get("body", "")) if isinstance(reply, dict) else (reply[0], reply[1])
+                            for reply in replies
+                        ],
+                        1,
+                    )
+                ]
+                nodes.append({
+                    "isResolved": False, "path": p, "line": 1, "originalLine": 1,
+                    "firstComment": {"nodes": comments[:1]},
+                    "recentComments": {"nodes": comments[-4:]},
+                })
             return (200, {"data": {"repository": {"pullRequest": {"reviewThreads": {
                 "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}}, {})
         if method == "GET" and path.startswith("/repos/o/r/pulls/5/reviews"):
-            return (200, self.reviews, {})
+            reviews = []
+            for index, item in enumerate(self.reviews, 1):
+                review_item = dict(item) if isinstance(item, dict) else {"commit_id": str(item)}
+                commit_id = str(review_item.get("commit_id") or self.head)
+                review_item.setdefault("id", index)
+                review_item.setdefault("user", {"login": "github-actions[bot]"})
+                review_item.setdefault("body", "\n".join([
+                    review.HEADING, review.VERDICT_LINES.get(review_item.get("verdict", "no_blockers"), review.VERDICT_LINES["no_blockers"]),
+                    "", f"<!-- {review.MARKER_PREFIX}{commit_id} -->",
+                ]))
+                review_item["commit_id"] = commit_id
+                reviews.append(review_item)
+            return (200, reviews, {})
         if method == "GET" and path.startswith("/repos/o/r/pulls/5"):
             return (200, {"head": {"sha": self.head}}, {})
         if method == "GET" and path.startswith("/repos/o/r/issues/5/comments"):
@@ -1031,6 +1103,303 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertFalse(stale.exists())
         self.assertEqual((self.work / "head" / "server" / "acl.rs").read_text(), "fn a() {}\nfn leak() {}\n")
+
+    def test_incremental_linear_run_and_previous_summary_and_replies(self):
+        prev_head = self.head
+        (self.repo / "server" / "helper.rs").write_text("pub fn helper() {}\n")
+        git(self.repo, "add", "server/helper.rs")
+        git(self.repo, "commit", "-q", "-m", "add helper")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        prev_summary_body = "\n".join([
+            review.SUMMARY_MARKER, review.HEADING, "✅ **No blockers identified in this pass** — 0 finding(s)",
+            "", "- Checked acl.rs initially.", "", f"Reviewed head: `{prev_head}`", "<sub>old stats</sub>",
+        ])
+        replies = [("dev", f"Reply note #{i}") for i in range(1, 12)]
+        gh = FakeGitHub(
+            self.head,
+            threads=[("server/acl.rs", "🟠 **Leak remains open**\n\nLook closer at acl.rs.", "github-actions", replies)],
+            reviews=[prev_head],
+            comments=[{"id": 1, "body": prev_summary_body, "user": {"login": "github-actions[bot]"}, "html_url": "https://gh/c/1"}],
+        )
+        self.addCleanup(gh.server.close)
+        # Anchor on server/acl.rs:2 (from prev_head, not in delta.diff) must still succeed against full PR files.
+        finding_on_earlier_commit = {
+            "verdict": "needs_attention",
+            "summary": ["Reviewed incremental delta and helper.rs; tests unavailable in sandbox."],
+            "findings": [{"path": "server/acl.rs", "line": 2, "severity": "medium", "title": "Leak remains open", "body": "Still present at server/acl.rs:2."}],
+        }
+        model = FakeServer([reply(tool_call("submit_review", finding_on_earlier_commit))])
+        self.addCleanup(model.close)
+        rc, out = self.run_main(["run", *self.args()], self.gh_env(model, gh))
+        self.assertEqual(rc, 0, out)
+        state = json.loads((self.work / "state.json").read_text())
+        self.assertEqual(state["reviewMode"], "incremental")
+        self.assertEqual(state["reviewModeReason"], "incremental_delta")
+        self.assertEqual(state["previousReviewedHead"], prev_head)
+        user_prompt = model.requests[0]["body"]["messages"][1]["content"]
+        self.assertIn("## Incremental scope", user_prompt)
+        self.assertIn("Only head lines listed under `commentable head lines` in `## Changed files`", user_prompt)
+        self.assertIn("Checked acl.rs initially.", user_prompt)
+        self.assertNotIn("old stats", user_prompt)
+        self.assertIn("Look closer at acl.rs.", user_prompt)
+        self.assertIn("reply (dev): Reply note #9", user_prompt)
+        self.assertIn("reply (dev): Reply note #11", user_prompt)
+        self.assertNotIn("Reply note #1\n", user_prompt)
+        self.assertNotIn("Reply note #8", user_prompt)
+        self.assertIn("helper.rs", user_prompt)
+        self.assertNotIn("+fn leak() {}", user_prompt.split("## Diff (incremental commit delta)", 1)[1])
+        # Root comment matches Leak remains open so inline thread is deduplicated instead of reposted.
+        self.assertEqual(gh.posted_reviews[0]["comments"], [])
+        self.assertIn("Still open in earlier inline threads, not reposted:", gh.comments[-1]["body"])
+        self.assertIn(f"| mode | incremental (from `{prev_head[:8]}`) |", self.summary.read_text())
+
+    def test_snapshot_isolation_ignores_forged_disk_delta(self):
+        self.work.mkdir()
+        rc, _ = self.run_main(["prepare", *self.args()], self.env(OPENROUTER_API_KEY="k"))
+        self.assertEqual(rc, 0)
+        model = FakeServer([reply(tool_call("submit_review", {"verdict": "no_blockers", "summary": ["Inspected trusted delta."], "findings": []}))])
+        self.addCleanup(model.close)
+        state = json.loads((self.work / "state.json").read_text())
+        state["deadline"] = time.time() + 120
+        state["baseUrl"] = model.url
+        state["reviewMode"] = "incremental"
+        state["reviewModeReason"] = "incremental_delta"
+        state["previousReviewedHead"] = self.head
+        (self.work / "state.json").write_text(json.dumps(state))
+        (self.work / "delta.diff").write_text("diff --git a/trusted_delta.rs b/trusted_delta.rs\n--- /dev/null\n+++ b/trusted_delta.rs\n@@ -0,0 +1 @@\n+trusted\n")
+        (self.work / "previous_summary.md").write_text("TRUSTED_PREV_SUMMARY")
+        archive = review._snapshot_archive(self.work)
+        self.addCleanup(archive.close)
+        dup_fd = os.dup(archive.fileno())
+        (self.work / "delta.diff").write_text("diff --git a/forged_delta.rs b/forged_delta.rs\n--- /dev/null\n+++ b/forged_delta.rs\n@@ -0,0 +1 @@\n+forged\n")
+        (self.work / "previous_summary.md").write_text("FORGED_SUMMARY")
+        with mock.patch.dict(os.environ, {review.TRUSTED_SNAPSHOT_FD_ENV: str(dup_fd)}, clear=False), \
+             mock.patch.object(sys, "stdin", io.StringIO("sk-test\n\n")):
+            review.main(["review", "--work", str(self.work)])
+        user_prompt = model.requests[0]["body"]["messages"][1]["content"]
+        self.assertIn("TRUSTED_PREV_SUMMARY", user_prompt)
+        self.assertIn("trusted_delta.rs", user_prompt)
+        self.assertNotIn("FORGED_SUMMARY", user_prompt)
+        self.assertNotIn("forged_delta.rs", user_prompt)
+
+    def test_incremental_base_advance_excludes_main_and_includes_overlap_full_diff(self):
+        prev_head = self.head
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "main_only.rs").write_text("pub fn main_only() {}\n")
+        (self.repo / "server" / "acl.rs").write_text("// main comment\nfn a() {}\n")
+        git(self.repo, "add", "main_only.rs", "server/acl.rs")
+        git(self.repo, "commit", "-q", "-m", "main advances")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+
+        git(self.repo, "checkout", "-q", "-f", "pr")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "-c", "commit.gpgsign=false", "merge", "--no-commit", "main"],
+            capture_output=True, text=True,
+        )
+        (self.repo / "server" / "acl.rs").write_text("// main comment\nfn a() {}\nfn leak() {}\n")
+        (self.repo / "server" / "pr_only.rs").write_text("pub fn pr_only() {}\n")
+        git(self.repo, "add", "server/acl.rs", "server/pr_only.rs")
+        git(self.repo, "commit", "-q", "-m", "merge main and add pr_only")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh = FakeGitHub(self.head, reviews=[prev_head])
+        self.addCleanup(gh.server.close)
+        rc, _ = self.run_main(["prepare", *self.args()], {
+            **self.env(OPENROUTER_API_KEY="k", GH_TOKEN="t", GITHUB_API_URL=gh.server.url, GITHUB_GRAPHQL_URL=gh.server.url + "/graphql")
+        })
+        self.assertEqual(rc, 0)
+        state = json.loads((self.work / "state.json").read_text())
+        self.assertEqual(state["reviewMode"], "incremental")
+        self.assertTrue(state["baseAdvanced"])
+        self.assertEqual(state["overlapFiles"], ["server/acl.rs"])
+        delta = (self.work / "delta.diff").read_text()
+        self.assertNotIn("main_only.rs", delta)
+        self.assertIn("+pub fn pr_only() {}", delta)
+        self.assertIn("+fn leak() {}", delta)
+
+    def test_incremental_fallbacks_and_reverted_overlap(self):
+        # 1. same_head when --force runs against already-reviewed head
+        gh = FakeGitHub(self.head, reviews=[self.head])
+        self.addCleanup(gh.server.close)
+        env = self.env(OPENROUTER_API_KEY="k", GH_TOKEN="t", GITHUB_API_URL=gh.server.url, GITHUB_GRAPHQL_URL=gh.server.url + "/graphql")
+        self.run_main(["prepare", "--force", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "same_head")
+
+        # 2. previous_commit_missing
+        gh.reviews = ["0" * 40]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "previous_commit_missing")
+
+        # 3. empty_delta (new commit with identical tree)
+        prev_head = self.head
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "empty commit")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        gh.reviews = [prev_head]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "empty_delta")
+
+        # 4. control_or_instruction_change when delta touches AGENTS.md
+        (self.repo / "web").mkdir()
+        (self.repo / "web" / "AGENTS.md").write_text("Web instructions.\n")
+        git(self.repo, "add", "web/AGENTS.md")
+        git(self.repo, "commit", "-q", "-m", "touch web instructions")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "control_or_instruction_change")
+
+        # 5. delta_too_large (> 800 changed lines)
+        prev_head = self.head
+        (self.repo / "server" / "acl.rs").write_text("".join(f"fn f{i}() {{}}\n" for i in range(810)))
+        git(self.repo, "add", "server/acl.rs")
+        git(self.repo, "commit", "-q", "-m", "rewrite acl large")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        gh.reviews = [prev_head]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "delta_too_large")
+
+        # 6. reverted_base_overlap when PR previously edited shared.rs, main also edited it, and head reverted to main
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "shared.rs").write_text("fn v1() {}\n")
+        git(self.repo, "add", "shared.rs")
+        git(self.repo, "commit", "-q", "-m", "main add shared")
+        b1 = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "pr-reverted", b1)
+        (self.repo / "shared.rs").write_text("fn pr_edit() {}\n")
+        git(self.repo, "add", "shared.rs")
+        git(self.repo, "commit", "-q", "-m", "pr edit shared")
+        prev_shared = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "shared.rs").write_text("fn main_v2() {}\n")
+        git(self.repo, "add", "shared.rs")
+        git(self.repo, "commit", "-q", "-m", "main edit shared")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-f", "pr-reverted")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "-c", "commit.gpgsign=false", "merge", "--no-commit", "main"],
+            capture_output=True, text=True,
+        )
+        (self.repo / "shared.rs").write_text("fn main_v2() {}\n")
+        (self.repo / "extra.rs").write_text("fn extra() {}\n")
+        git(self.repo, "add", "shared.rs", "extra.rs")
+        git(self.repo, "commit", "-q", "-m", "merge main accepting main shared.rs and add extra")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        gh.reviews = [prev_shared]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "reverted_base_overlap")
+
+        # 7. base_diverged when prev_head merged a newer main commit than current head's merge_base
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "future_main.rs").write_text("fn future() {}\n")
+        git(self.repo, "add", "future_main.rs")
+        git(self.repo, "commit", "-q", "-m", "future main")
+        future_main = git(self.repo, "rev-parse", "HEAD")
+        self.base = future_main
+        git(self.repo, "checkout", "-q", "-b", "pr-diverged", future_main)
+        (self.repo / "div.rs").write_text("fn div() {}\n")
+        git(self.repo, "add", "div.rs")
+        git(self.repo, "commit", "-q", "-m", "prev on future main")
+        prev_div = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "pr-older", b1)
+        (self.repo / "div.rs").write_text("fn div_older() {}\n")
+        git(self.repo, "add", "div.rs")
+        git(self.repo, "commit", "-q", "-m", "older base head")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        gh.reviews = [prev_div]
+        self.run_main(["prepare", *self.args()], env)
+        self.assertEqual(json.loads((self.work / "state.json").read_text())["reviewModeReason"], "base_diverged")
+
+    def test_lockfile_filtering_scoped_instructions_and_quantization_env(self):
+        # Put web/AGENTS.md at merge_base and modify it in PR; commit a huge Cargo.lock beside web/app.ts.
+        git(self.repo, "checkout", "-q", "-f", "main")
+        (self.repo / "web").mkdir(exist_ok=True)
+        (self.repo / "web" / "AGENTS.md").write_text("Trusted base web rules.\n")
+        git(self.repo, "add", "web/AGENTS.md")
+        git(self.repo, "commit", "-q", "-m", "add base web AGENTS")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "pr-lock")
+        (self.repo / "web" / "AGENTS.md").write_text("Untrusted head web override.\n")
+        (self.repo / "web" / "app.ts").write_text("export const x = 1;\n")
+        (self.repo / "Cargo.lock").write_text("\n".join(f"pkg-{i} = '1.0.0'" for i in range(80)) + "\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "web + lockfile")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+
+        model = FakeServer([reply(tool_call("submit_review", {"verdict": "no_blockers", "summary": ["Checked app.ts and lockfile."], "findings": []}))])
+        self.addCleanup(model.close)
+        gh = FakeGitHub(self.head)
+        self.addCleanup(gh.server.close)
+        env = {
+            **self.gh_env(model, gh),
+            "GITFACET_REVIEW_INLINE_DIFF_CHARS": "400",
+            "GITFACET_REVIEW_QUANTIZATIONS": "any",
+        }
+        rc, out = self.run_main(["run", *self.args()], env)
+        self.assertEqual(rc, 0, out)
+        system_prompt = model.requests[0]["body"]["messages"][0]["content"]
+        user_prompt = model.requests[0]["body"]["messages"][1]["content"]
+        self.assertIn("Trusted base web rules.", system_prompt)
+        self.assertNotIn("Untrusted head web override.", system_prompt)
+        self.assertIn("export const x = 1;", user_prompt)
+        self.assertIn("Lockfiles and generated files omitted from the inline diff", user_prompt)
+        self.assertNotIn("pkg-50", user_prompt)
+        self.assertIn("`Cargo.lock`", user_prompt)
+        provider = model.requests[0]["body"]["provider"]
+        self.assertEqual(provider, {"data_collection": "deny", "zdr": True, "require_parameters": True})
+
+        # Custom quantization list and lockfile-only PR still inlining within limit
+        git(self.repo, "checkout", "-q", "-b", "pr-lock-only", self.base)
+        (self.repo / "Cargo.lock").write_text("pkg-only = '1.0.0'\n")
+        git(self.repo, "add", "Cargo.lock")
+        git(self.repo, "commit", "-q", "-m", "lockfile only")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh.head = self.head
+        model.steps = [reply(tool_call("submit_review", {"verdict": "no_blockers", "summary": ["Checked lockfile."], "findings": []}))]
+        rc, out = self.run_main(["run", *self.args()], {
+            **self.gh_env(model, gh),
+            "GITFACET_REVIEW_QUANTIZATIONS": "fp8, bf16",
+        })
+        self.assertEqual(rc, 0, out)
+        lock_user = model.requests[-1]["body"]["messages"][1]["content"]
+        self.assertIn("pkg-only = '1.0.0'", lock_user)
+        self.assertEqual(model.requests[-1]["body"]["provider"]["quantizations"], ["fp8", "bf16"])
+
+    def test_incremental_pathspecs_treat_magic_and_wildcards_literally(self):
+        prev_head = self.head
+        (self.repo / "web" / "app" / "[id]").mkdir(parents=True)
+        (self.repo / "web" / "app" / "[id]" / "page.tsx").write_text("export default function Page() { return null; }\n")
+        (self.repo / ":(exclude)server").write_text("literal magic filename\n")
+        (self.repo / "server" / "new.rs").write_text("pub fn keep_me() {}\n")
+        git(self.repo, "--literal-pathspecs", "add", "web/app/[id]/page.tsx", ":(exclude)server", "server/new.rs")
+        git(self.repo, "commit", "-q", "-m", "literal pathspecs test")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.write_event()
+        gh = FakeGitHub(self.head, reviews=[prev_head])
+        self.addCleanup(gh.server.close)
+        rc, _ = self.run_main(["prepare", *self.args()], {
+            **self.env(OPENROUTER_API_KEY="k", GH_TOKEN="t", GITHUB_API_URL=gh.server.url, GITHUB_GRAPHQL_URL=gh.server.url + "/graphql")
+        })
+        self.assertEqual(rc, 0)
+        state = json.loads((self.work / "state.json").read_text())
+        self.assertEqual(state["reviewMode"], "incremental")
+        delta = (self.work / "delta.diff").read_text()
+        self.assertIn("web/app/[id]/page.tsx", delta)
+        self.assertIn("server/new.rs", delta)
+        self.assertIn(":(exclude)server", delta)
 
 
 if __name__ == "__main__":

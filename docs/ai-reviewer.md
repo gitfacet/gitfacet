@@ -1,12 +1,12 @@
 # GitFacet AI pull-request reviewer
 
-Every pull request gets a review from a DeepSeek model, called through OpenRouter, inside the main
-`ci` job. The model explores the pull request with read-only tools; the job publishes one summary
+Every pull request gets a review from a DeepSeek model, called through OpenRouter in its own isolated
+`ai-review` job inside `ci.yml`. The model explores the pull request with read-only tools; the job publishes one summary
 comment and one `COMMENT` review per commit. It never approves and never requests changes.
 
 | File | Role |
 |---|---|
-| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Stages the base reviewer, then runs `start` and `publish` in the `ci` job |
+| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Stages the base reviewer, then runs `start` and `publish` in the `ai-review` job |
 | [`scripts/ai-review/review.py`](../scripts/ai-review/review.py) | Standard-library Python: preparation, model loop, OpenRouter client, GitHub publication |
 | [`scripts/ai-review/review-agent.md`](../scripts/ai-review/review-agent.md) | Versioned system prompt with GitFacet's review priorities |
 | [`scripts/ai-review/tests/`](../scripts/ai-review/tests/) | Unit tests against a scratch repository and fake OpenRouter and GitHub servers, run by `tests/ci/verify-dist-and-workflows.sh` |
@@ -142,6 +142,7 @@ Repository variables, all optional:
 | `GITFACET_REVIEW_MODEL` | `deepseek/deepseek-v4.1-flash-1017` | OpenRouter model; `deepseek/deepseek-v4-pro-0813` is the stronger, about 15 to 20 times dearer option |
 | `GITFACET_REVIEW_REASONING_EFFORT` | `high` | `reasoning.effort` sent to OpenRouter; `none` omits it |
 | `GITFACET_REVIEW_PROVIDERS` | (any eligible) | Comma-separated OpenRouter provider slugs allowed |
+| `GITFACET_REVIEW_QUANTIZATIONS` | `fp8,mxfp8,fp16,bf16,fp32,unknown` | Allowed OpenRouter quantizations (`any` or `none` omits the filter) |
 | `GITFACET_REVIEW_MAX_SECONDS` | `600` | Time limit counted from the launch of the model loop |
 
 Other limits (environment of the start step): 60 model turns (`GITFACET_REVIEW_MAX_TURNS`),
@@ -153,7 +154,8 @@ submit and `submit_review` becomes mandatory.
 
 ## Data sent to OpenRouter
 
-Every request carries `provider: {data_collection: "deny", zdr: true, require_parameters: true}`:
+Every request carries `provider: {data_collection: "deny", zdr: true, require_parameters: true}`
+(plus `quantizations` unless `GITFACET_REVIEW_QUANTIZATIONS` is `any` or `none`):
 OpenRouter routes only to endpoints that neither store nor train on the data and that support
 every parameter of the request (tools, reasoning). If none qualifies, the review is incomplete and
 names this policy. The request contains the system prompt, the repository instructions, the
@@ -214,6 +216,25 @@ up to the time limit (10 minutes, $0.06 on a GitHub-hosted runner).
   validated and neutralized before publication. A prompt injection can at worst produce a
   misleading review.
 
+## Incremental reviews and provider policy
+
+After a completed review, a later push can use incremental mode. The reviewer stages `delta.diff`
+from the previously reviewed commit to the current head and `previous_summary.md` when the summary
+belongs to that commit. A merge or rebase that advances `main` includes the full pull-request diff
+for files touched by both sides and excludes unrelated main-only files. Missing commits, a diverged
+base, same-head reruns, control or instruction changes, reverted overlaps, empty or oversized deltas
+fall back to a full review. The job summary includes a `mode` row describing the choice.
+
+Lockfiles and generated files are filtered from the inline diff before the 120,000-character limit
+is applied. They remain in the changed-file table and are available through `get_file_diff` and
+`read_file`, including for inline anchor validation. Scoped `AGENTS.md` and `CLAUDE.md` files are
+loaded from the merge base for every changed-file directory. Unresolved review threads fetch the
+root comment and the newest replies, rendering up to the three latest replies in the first prompt.
+
+`GITFACET_REVIEW_QUANTIZATIONS` defaults to `fp8,mxfp8,fp16,bf16,fp32,unknown`. Set it to `any` or
+`none` to omit the filter, or provide a comma-separated list. Every choice keeps strict zero-data
+retention, `data_collection: deny`, and required request parameters.
+
 ## Differences from Themis' deep review
 
 Behaviour follows Themis' deep review wherever no decision was taken here. Deliberate
@@ -223,9 +244,10 @@ differences:
 - A standard-library Python loop with read-only tools instead of the Pi coding agent with a
   shell.
 - Strict zero-data-retention routing; Themis allows data collection and pins its providers.
-- No session resume between pushes; earlier findings are matched by path and title.
+- Incremental commit-diff review resumes context from the previous completed head, while no
+  Actions-cache session is persisted between pushes; earlier findings are still matched by path and title.
 - Time limit of 10 minutes instead of 45 (investigation) and 55 (publication).
-- No `/deepreview` comment command: re-run the `ci` job instead.
+- No `/deepreview` comment command: re-run the `ai-review` job instead.
 - Concurrency follows `ci.yml` (a newer push cancels the run); Themis queues runs per pull request
   without cancelling.
 - A bot pull request without secrets is skipped green with a warning; Themis turns it red.
@@ -260,5 +282,5 @@ repository.
 GitHub announced on December 16, 2025 a $0.002/min platform fee on third-party and self-hosted
 runners, then suspended it the next day; it does not apply as of this writing.
 
-The reviewer runs on the `ci` job's runner (`ubuntu-latest`); moving it to another provider means
-moving the whole `ci` job.
+The isolated `ai-review` job shares the repository's `GITFACET_CI_RUNNER` workflow variable
+(`ubuntu-latest` by default), so changing that variable moves it alongside the other CI jobs.
