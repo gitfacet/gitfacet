@@ -123,9 +123,10 @@ The recorded Plan for PR #90 `df21c376` was 4 HIT and 13 MISS, selecting `build-
 `shard-e2e-host`, `shard-saas`, `shard-public`, `shard-dist`, and both load shards. The aggregate
 `ci` check remains required.
 
-The release-image follow-up removes the main-only cold rebuild. `build-dist` now verifies a
-same-repository PR image artifact when the merged commit has no changes in `server/`, `dist/`, or
-the Docker inputs. The artifact carries a deterministic `DIST_INPUT_SHA256` over the assembled
+The release-image follow-up removes the main-only cold rebuild. `plan` now verifies a
+same-repository PR image artifact when the merged commit's assembled distributable inputs match the
+PR build (including PRs that changed `server/` or `dist/`). The artifact carries a deterministic
+`DIST_INPUT_SHA256` over the assembled
 files, excluding `DIST_MANIFEST.txt`, so squash merges do not depend on a local PR ref. The merge
 parent must be a valid commit and `.github/workflows/ci.yml`, `turbo.json`, `tests/ci/`, and
 `dist/assemble.sh` must be unchanged across the merge. It is accepted only under the existing

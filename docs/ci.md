@@ -129,8 +129,9 @@ The `plan` job restores `.turbo/cache`, computes the exact dry-run JSON, and upl
 run only those planned misses without restoring `.turbo/cache` (every task is independent, with no
 `dependsOn`). `build-dist` assembles and builds `git-acl-dist:ci` once for the distribution and
 load shards, then uploads a one-day compressed Docker image. On a trusted `main` merge, the plan may
-download and checksum the matching successful same-repository PR image when `server/`, `dist/`, and
-the Docker inputs are unchanged. The image artifact carries `DIST_INPUT_SHA256`, calculated from a
+download and checksum the matching successful same-repository PR image when the merged commit's
+assembled distributable inputs match the PR build (including PRs that modified `server/` or `dist/`).
+The image artifact carries `DIST_INPUT_SHA256`, calculated from a
 sorted hash of the assembled files excluding `DIST_MANIFEST.txt`, plus its tarball checksum. The
 comparison uses the same formula on the current merge, so squash merges do not require a local PR
 Git ref. This reuse is bounded by the same `GITFACET_CI_IMPORT_PR_CACHE` trust switch as result-cache
