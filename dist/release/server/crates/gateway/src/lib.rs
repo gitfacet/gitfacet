@@ -18,7 +18,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, Request, StatusCode};
+use axum::middleware::Next;
+use axum::response::Response;
 use gitacl_core::{AclStore, IdentityProvider, JoshRuntime, PolicyStore, TenantResolver};
+use tokio::sync::Semaphore;
 
 pub use config::{GatewayConfig, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PUSH_BYTES};
 pub use limits::LimitsConfig;
@@ -49,9 +55,9 @@ pub fn http_client(cfg: &GatewayConfig) -> Result<reqwest::Client> {
 
 /// Gateway router: `/healthz` (liveness) and `/ready` (readiness, answered from memory) exempt
 /// from limits, so that the host's probes are answered while requests fill the in-flight
-/// request limit (SEC-05); everything else under that limit. When telemetry is enabled, its
-/// middleware wraps the limit, so that waiting for a slot is measured; it changes nothing a
-/// client sees.
+/// request limit (SEC-05); everything else under that limit. Admission is deliberately
+/// non-blocking. A saturated instance fails fast instead of queueing an unbounded number of
+/// sockets behind the semaphore.
 pub fn router<T, I, P, J>(app: Arc<App<T, I, P, J>>) -> axum::Router
 where
     T: TenantResolver + 'static,
@@ -61,6 +67,7 @@ where
 {
     let max = app.gw.cfg.limits.max_connections;
     let probes = app.clone();
+    let connection_slots = Arc::new(Semaphore::new(max));
     let limited = axum::Router::new()
         .fallback(
             |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, J>>>,
@@ -69,7 +76,10 @@ where
                 app.handle(req).await
             },
         )
-        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(max))
+        .layer(axum::middleware::from_fn_with_state(
+            connection_slots,
+            try_acquire_connection,
+        ))
         .with_state(app.clone());
     // `/ready` is answered from memory, outside the limit, and still counted by telemetry.
     let ready = axum::Router::new().route(
@@ -101,6 +111,26 @@ where
         )
         .merge(ready)
         .merge(limited)
+}
+
+async fn try_acquire_connection(
+    State(slots): State<Arc<Semaphore>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let Ok(permit) = slots.try_acquire_owned() else {
+        let body = Body::from("git-acl: instance busy, retry in 5 s\n");
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::CONTENT_LENGTH, 37)
+            .header(header::RETRY_AFTER, "5")
+            .body(body)
+            .expect("valid busy response");
+    };
+    let response = next.run(request).await;
+    drop(permit);
+    response
 }
 
 /// Listens, serves, shuts down gracefully on SIGINT and SIGTERM, then calls `josh.shutdown()`.

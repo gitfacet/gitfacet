@@ -36,10 +36,10 @@ pub const READY_MAX_AGE: Duration = Duration::from_secs(60);
 /// Longest wait for a refresh in flight when a recent success is known.
 pub const READY_WAIT: Duration = Duration::from_millis(400);
 /// Longest wait for a refresh in flight when no success is known.
-pub const READY_WAIT_UNKNOWN: Duration = Duration::from_secs(5);
+pub const READY_WAIT_UNKNOWN: Duration = Duration::from_secs(3);
 /// Longest duration of one refresh: past it, the refresh is cancelled and recorded as failed,
 /// so that a hung network call cannot leave it running forever.
-pub const READY_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const READY_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 /// Probes allowed to wait for the background refresh. Further probes answer from the last known
 /// state without waiting, so a public flood cannot make a healthy instance fail its host check.
 pub const READY_MAX_PROBES: usize = 16;
@@ -83,6 +83,17 @@ pub fn answer(
     tip_read: Option<Instant>,
     now: Instant,
 ) -> Result<(), &'static str> {
+    answer_with_max_age(last, tip, tip_read, now, READY_MAX_AGE)
+}
+
+/// Answer from memory with a caller-provided freshness bound.
+pub fn answer_with_max_age(
+    last: Option<&Probe>,
+    tip: Tip,
+    tip_read: Option<Instant>,
+    now: Instant,
+    max_age: Duration,
+) -> Result<(), &'static str> {
     if tip == Tip::MovedInvalid {
         return Err("rules unavailable");
     }
@@ -96,7 +107,7 @@ pub fn answer(
     if p.tip.is_none() {
         return Err("not ready");
     }
-    if age(p, tip_read, now) >= READY_MAX_AGE {
+    if age(p, tip_read, now) >= max_age {
         return Err("not ready");
     }
     Ok(())
@@ -113,6 +124,16 @@ pub fn answer_saturated(
     tip_read: Option<Instant>,
     now: Instant,
 ) -> Result<(), &'static str> {
+    answer_saturated_with_max_age(last, tip, tip_read, now, READY_MAX_AGE)
+}
+
+pub fn answer_saturated_with_max_age(
+    last: Option<&Probe>,
+    tip: Tip,
+    tip_read: Option<Instant>,
+    now: Instant,
+    max_age: Duration,
+) -> Result<(), &'static str> {
     if tip == Tip::MovedInvalid {
         return Err("rules unavailable");
     }
@@ -126,7 +147,7 @@ pub fn answer_saturated(
         }
         return Ok(());
     }
-    answer(Some(p), tip, tip_read, now)
+    answer_with_max_age(Some(p), tip, tip_read, now, max_age)
 }
 
 /// Age of the most recent successful tip read: the refresh's, or a request's on the same tip.
@@ -218,6 +239,36 @@ impl Readiness {
         *self.last.lock().unwrap() = Some(probe);
         self.running.store(false, Ordering::SeqCst);
         self.done.notify_waiters();
+    }
+
+    /// Record a request-scoped head-check failure. Only fixed-repository probes (`tip: Some(...)`)
+    /// are downgraded; tip-less SaaS probes leave readiness intact so one tenant's bad rules or
+    /// revoked token cannot fail the shared multi-tenant instance.
+    pub fn fail(&self, reason: &'static str) {
+        let mut last = self.last.lock().unwrap();
+        let Some(previous) = last.as_ref().filter(|p| p.tip.is_some()) else {
+            return;
+        };
+        *last = Some(Probe {
+            at: Instant::now(),
+            tip: previous.tip.clone(),
+            outcome: Err(reason),
+        });
+        self.done.notify_waiters();
+    }
+
+    /// Refresh the fixed-repository readiness timestamp after a successful action. Tip-less
+    /// SaaS readiness is intentionally left untouched to preserve M12's direct control-plane
+    /// probe requirement.
+    pub fn observe(&self, key: RepoKey, head: String) {
+        let mut last = self.last.lock().unwrap();
+        if last.as_ref().is_some_and(|p| p.tip.is_some()) {
+            *last = Some(Probe {
+                at: Instant::now(),
+                tip: Some((key, head)),
+                outcome: Ok(()),
+            });
+        }
     }
 
     /// Ends a refresh that could not complete (task cancelled): lets the next probe retry.
@@ -528,5 +579,33 @@ mod tests {
         assert!(r.try_start());
         r.abandon();
         assert!(r.try_start());
+    }
+
+    #[test]
+    fn fail_ignores_tipless_saas_probe_but_fails_fixed_repo_probe() {
+        let r = Readiness::default();
+        assert!(r.try_start());
+        r.finish(Probe {
+            at: Instant::now(),
+            tip: None,
+            outcome: Ok(()),
+        });
+        r.fail("rules unavailable");
+        let last_saas = r.last().unwrap();
+        assert_eq!(last_saas.outcome, Ok(()));
+        assert_eq!(
+            answer_saturated(Some(&last_saas), Tip::Same, None, Instant::now()),
+            Ok(())
+        );
+
+        assert!(r.try_start());
+        r.finish(probe(Instant::now(), Ok(())));
+        r.fail("rules unavailable");
+        let last_fixed = r.last().unwrap();
+        assert_eq!(last_fixed.outcome, Err("rules unavailable"));
+        assert_eq!(
+            answer(Some(&last_fixed), Tip::Same, None, Instant::now()),
+            Err("rules unavailable")
+        );
     }
 }

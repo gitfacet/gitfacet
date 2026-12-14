@@ -3,10 +3,11 @@
 //! object request at that same H.
 
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use std::{ffi::CString, fs};
 
 use acl::PeriodError;
 use axum::body::Body;
@@ -14,8 +15,8 @@ use axum::http::{header, HeaderMap, HeaderName, Method, Request, Response, Statu
 use base64::Engine;
 use gitacl_core::{
     loggable, parse_git_path, AuthenticatedIdentity, Bounded, IdentityProvider, JoshError, JoshOp,
-    JoshRuntime, PolicyStore, RepoKey, RepoSession, RequestTarget, RulesError, TenantError,
-    TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
+    JoshRuntime, PolicyStore, RepoKey, RepoPath, RepoSession, RequestTarget, RulesError,
+    TenantError, TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };
 
 use crate::limits::Limits;
@@ -30,6 +31,9 @@ use crate::Gateway;
 /// commit's rules.
 pub const ANNOUNCE_RETENTION: Duration = Duration::from_secs(300);
 const ANNOUNCES_KEPT: usize = 4096;
+/// Rewritten advertisements are immutable for a `(repository, head, filter)` tuple and can be
+/// reused by no-op `ls-remote` and fetch requests without another josh call.
+const ADVERTISEMENTS_KEPT: usize = 4096;
 /// Repositories whose last seen tip is remembered (`/ready`).
 const HEADS_KEPT: usize = 1024;
 /// Maximum uncompressed size of an upload-pack request (`want` and `have` list).
@@ -40,6 +44,8 @@ const MAX_ADVERTISEMENT: usize = 1 << 20;
 const UPLOAD_BODY_WAIT: Duration = Duration::from_secs(30);
 /// Maximum path + query length (T-DOS-11): far above any real Git URL.
 const MAX_URI_LEN: usize = 8 * 1024;
+const HEALTH_TTL: Duration = Duration::from_secs(30);
+const ENVELOPE_ALERT_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// 404 response for an invalid path or unknown route (before authentication).
 pub const NOT_FOUND: &str = "git-acl: not found";
@@ -57,15 +63,65 @@ pub const ACCESS_DENIED: &str =
 
 /// CLI discovery (RFC 9728): OIDC issuer and OAuth client for `gfct auth login`.
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
+pub const CAPACITY_REACHED: &str = "git-acl: instance capacity reached for this repository";
+pub const ENVELOPE_NOTICE: &str =
+    "git-acl: repository outside the declared envelope: durations not guaranteed";
 
 /// `(repo, identity, advertised commit SHA)`.
 type AnnounceKey = (RepoKey, String, String);
+
+struct CounterGuard(Arc<AtomicUsize>);
+
+impl CounterGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for CounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ServedRepo {
+    host: String,
+    repo_path: gitacl_core::RepoPath,
+}
+
+#[derive(Clone, Debug)]
+struct RepositoryHealth {
+    checked_at: Instant,
+    capacity_ok: bool,
+    required_bytes: u64,
+    available_bytes: u64,
+    packed_bytes: u64,
+    packed_limit: u64,
+    files: u64,
+    files_limit: u64,
+    envelope_exceeded: bool,
+    alerts: u64,
+}
 
 /// Running gateway: pluggable modules plus state shared across requests.
 pub struct App<T, I, P, J> {
     pub gw: Gateway<T, I, P, J>,
     /// `(repo, identity, advertised SHA under refs/heads/<branch>)` → `(commit H, timestamp)`.
     announced: Mutex<Bounded<AnnounceKey, (String, Instant)>>,
+    advertisements: Mutex<Bounded<(RepoKey, String, String), pktline::Advertisement>>,
+    /// Repositories observed through an authorized request. Caller authorization is re-checked
+    /// per request on `/status` rather than reusing another caller's upstream access.
+    served: Mutex<Bounded<RepoKey, ServedRepo>>,
+    health: Mutex<Bounded<RepoKey, RepositoryHealth>>,
+    #[cfg(test)]
+    capacity_override: Mutex<Option<(Option<u64>, Option<u64>)>>,
+    envelope_alerts: Mutex<Bounded<(RepoKey, String), Instant>>,
+    requests_in_flight: Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
+    pushes_in_flight: Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
+    head_checks: Mutex<Bounded<RepoKey, Vec<Instant>>>,
+    pushes: Mutex<Bounded<RepoKey, Vec<Instant>>>,
     /// Resource limits (concurrent pushes, rate limit).
     pub limits: Limits,
     /// Last tip successfully read, per repository, and when: identity names (`person`) and
@@ -164,6 +220,26 @@ pub(crate) fn unavailable() -> Response<Body> {
     )
 }
 
+pub(crate) fn upstream_unavailable() -> Response<Body> {
+    let mut r = text(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "git-acl: upstream unavailable, retry in 30 s",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, "30".parse().unwrap());
+    r
+}
+
+fn view_changed() -> Response<Body> {
+    let mut r = text(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "git-acl: view changed, retry the command",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, "1".parse().unwrap());
+    r
+}
+
 pub(crate) fn bad_gateway() -> Response<Body> {
     text(StatusCode::BAD_GATEWAY, "git-acl: Git server unavailable")
 }
@@ -215,6 +291,16 @@ where
             limits: Limits::new(gw.cfg.limits),
             gw,
             announced: Mutex::new(Bounded::new(ANNOUNCES_KEPT)),
+            advertisements: Mutex::new(Bounded::new(ADVERTISEMENTS_KEPT)),
+            served: Mutex::new(Bounded::new(1024)),
+            health: Mutex::new(Bounded::new(1024)),
+            #[cfg(test)]
+            capacity_override: Mutex::new(None),
+            envelope_alerts: Mutex::new(Bounded::new(4096)),
+            requests_in_flight: Mutex::new(Bounded::new(1024)),
+            pushes_in_flight: Mutex::new(Bounded::new(1024)),
+            head_checks: Mutex::new(Bounded::new(1024)),
+            pushes: Mutex::new(Bounded::new(1024)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             readiness: Readiness::default(),
         }
@@ -252,6 +338,16 @@ where
         if path == "/healthz" {
             // Liveness (process responds); readiness to serve is `/ready`.
             return text(StatusCode::OK, "ok");
+        }
+        if path == "/status" {
+            return if req.method() == Method::GET {
+                self.status(req.headers().clone()).await
+            } else {
+                text(StatusCode::NOT_FOUND, NOT_FOUND)
+            };
+        }
+        if path == "/admin" {
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
         }
         if path == "/" && matches!(req.method(), &Method::GET | &Method::HEAD) {
             return text(StatusCode::OK, LANDING);
@@ -347,6 +443,22 @@ where
                 return text(StatusCode::SERVICE_UNAVAILABLE, TENANTS_UNAVAILABLE);
             }
         };
+        self.served.lock().unwrap().insert(
+            resolution.tenant.cache_key(),
+            ServedRepo {
+                host,
+                repo_path: repo_path.clone(),
+            },
+        );
+        let health = self.health_for(&resolution.tenant).await;
+        if !health.capacity_ok {
+            return text(StatusCode::SERVICE_UNAVAILABLE, CAPACITY_REACHED);
+        }
+        let repo_key = resolution.tenant.cache_key();
+        let _request_counter =
+            CounterGuard::new(Self::counter_for(&self.requests_in_flight, &repo_key));
+        let _push_counter = (route == Route::ReceivePack)
+            .then(|| CounterGuard::new(Self::counter_for(&self.pushes_in_flight, &repo_key)));
 
         // Push admission (#81): directory from memory, rate limit and push permit, before
         // josh-proxy and any read.
@@ -435,6 +547,382 @@ where
         }
     }
 
+    async fn status(&self, headers: HeaderMap) -> Response<Body> {
+        let Some((basic_user, password)) = basic_credentials(&headers) else {
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+        };
+        let identity = match self.gw.identity.identify(&basic_user, &password).await {
+            Verdict::Person(identity) => identity,
+            _ => return text(StatusCode::NOT_FOUND, NOT_FOUND),
+        };
+        let mut entries = {
+            let served = self.served.lock().unwrap();
+            served.entries()
+        };
+        if entries.is_empty() {
+            if let Ok(Some(resolution)) = self.gw.tenants.probe().await {
+                if let Some(repo_path) = RepoPath::parse(&resolution.tenant.repo) {
+                    entries.push((
+                        resolution.tenant.cache_key(),
+                        ServedRepo {
+                            host: String::new(),
+                            repo_path,
+                        },
+                    ));
+                }
+            }
+        }
+        let mut visible = Vec::new();
+        for (_key, entry) in entries {
+            let target = RequestTarget {
+                host: &entry.host,
+                repo_path: &entry.repo_path,
+            };
+            let Ok(resolved) = self.gw.tenants.resolve(&target, &identity).await else {
+                continue;
+            };
+            let tenant = resolved.tenant;
+            let upstream = resolved.upstream;
+            let lease = match self.gw.josh.lease(&tenant, JoshOp::Read).await {
+                Ok(lease) => lease,
+                Err(_) => continue,
+            };
+            let session = RepoSession {
+                tenant: tenant.clone(),
+                upstream,
+                josh: lease,
+            };
+            let known = self.last_head.lock().unwrap().get(&tenant.cache_key());
+            let (head, acl) = match known.and_then(|(head, _)| {
+                self.gw
+                    .policy
+                    .cached_rules(&tenant.cache_key(), &head)
+                    .and_then(|rules| rules.ok().map(|acl| (head, acl)))
+            }) {
+                Some(value) => value,
+                None => {
+                    let head = match self.gw.policy.head(&session).await {
+                        Ok(head) => head,
+                        Err(_) => continue,
+                    };
+                    let acl = match self.gw.policy.rules_at(&session, &head).await {
+                        Ok(acl) => acl,
+                        Err(_) => continue,
+                    };
+                    (head, acl)
+                }
+            };
+            let person = match Self::name_in(&acl, &identity) {
+                Ok(person) => person,
+                Err(_) => continue,
+            };
+            if !acl.is_admin(&person) {
+                continue;
+            }
+            let health = self.health_for(&tenant).await;
+            let identities = acl.users.len() as u64;
+            let grants = acl
+                .perms
+                .values()
+                .map(|file| {
+                    file.folder.grants.len()
+                        + file
+                            .files
+                            .values()
+                            .map(|scope| scope.grants.len())
+                            .sum::<usize>()
+                })
+                .sum::<usize>() as u64;
+            let checks_per_second = Self::event_count(
+                &self.head_checks,
+                &tenant.cache_key(),
+                Duration::from_secs(1),
+            );
+            let pushes_per_minute =
+                Self::event_count(&self.pushes, &tenant.cache_key(), Duration::from_secs(60));
+            let envelope_exceeded = health.envelope_exceeded
+                || identities > 200
+                || grants > 500
+                || pushes_per_minute > 6;
+            let key = tenant.cache_key();
+            let requests =
+                Self::counter_for(&self.requests_in_flight, &key).load(Ordering::Relaxed);
+            let pushes = Self::counter_for(&self.pushes_in_flight, &key).load(Ordering::Relaxed);
+            visible.push(serde_json::json!({
+                "repository": tenant.repo,
+                "head": head,
+                "resource": {
+                    "state": if health.capacity_ok { "ok" } else { "capacity" },
+                    "required_bytes": health.required_bytes,
+                    "available_bytes": health.available_bytes
+                },
+                "envelope": {
+                    "state": if envelope_exceeded { "exceeded" } else { "ok" },
+                    "packed_bytes": health.packed_bytes,
+                    "packed_limit": health.packed_limit,
+                    "files": health.files,
+                    "files_limit": health.files_limit,
+                    "identities": identities,
+                    "identities_limit": 200,
+                    "grants": grants,
+                    "grants_limit": 500,
+                    "clients": 0,
+                    "clients_limit": 100,
+                    "pushes_per_minute": pushes_per_minute,
+                    "pushes_per_minute_limit": 6
+                },
+                "counters": {
+                    "requests_in_flight": requests,
+                    "pushes_queued": pushes,
+                    "checks_per_second": checks_per_second,
+                    "alerts": health.alerts + u64::from(envelope_exceeded && !health.envelope_exceeded)
+                }
+            }));
+        }
+        if visible.is_empty() {
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+        }
+        no_store(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({"repositories": visible}).to_string(),
+                ))
+                .unwrap(),
+        )
+    }
+
+    async fn health_for(&self, tenant: &gitacl_core::TenantContext) -> RepositoryHealth {
+        let key = tenant.cache_key();
+        if let Some(value) = self.health.lock().unwrap().get(&key) {
+            if value.checked_at.elapsed() < HEALTH_TTL {
+                return value;
+            }
+        }
+        let reference_root = self.reference_storage_path();
+        let state_dir = self.gw.cfg.state_dir.clone();
+        let tenant_id = tenant.id.clone();
+        let tenant_repo = tenant.repo.clone();
+        let usage = tokio::task::spawn_blocking(move || {
+            repository_usage(&reference_root, &state_dir, &tenant_id, &tenant_repo)
+        })
+        .await
+        .unwrap_or((0, 0, u64::MAX, u64::MAX));
+        let packed_bytes = std::env::var("GITACL_ENVELOPE_PACKED_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usage.0);
+        let files = std::env::var("GITACL_ENVELOPE_FILES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usage.1);
+        let packed_limit = std::env::var("GITACL_ENVELOPE_PACKED_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2 * 1024 * 1024 * 1024);
+        let files_limit = std::env::var("GITACL_ENVELOPE_FILES_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200_000);
+        let forced = std::env::var("GITACL_ENVELOPE_EXCEEDED").as_deref() == Ok("1");
+        let envelope_exceeded = forced || packed_bytes > packed_limit || files > files_limit;
+        let (required_bytes, available_bytes) =
+            self.resource_capacity(tenant, packed_bytes, usage.2, usage.3);
+        let capacity_ok = available_bytes >= required_bytes;
+        let health = RepositoryHealth {
+            checked_at: Instant::now(),
+            capacity_ok,
+            required_bytes,
+            available_bytes,
+            packed_bytes,
+            packed_limit,
+            files,
+            files_limit,
+            envelope_exceeded,
+            alerts: u64::from(!capacity_ok) + u64::from(envelope_exceeded),
+        };
+        if !capacity_ok {
+            tracing::error!(required_bytes, available_bytes, "ALERT capacity");
+        }
+        if envelope_exceeded && self.should_log_envelope(&key, "storage") {
+            tracing::warn!(
+                packed_bytes,
+                packed_limit,
+                files,
+                files_limit,
+                "ALERT envelope"
+            );
+        }
+        self.health.lock().unwrap().insert(key, health.clone());
+        health
+    }
+
+    fn counter_for(
+        table: &Mutex<Bounded<RepoKey, Arc<AtomicUsize>>>,
+        key: &RepoKey,
+    ) -> Arc<AtomicUsize> {
+        let mut table = table.lock().unwrap();
+        if let Some(counter) = table.get(key) {
+            return counter;
+        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        table.insert(key.clone(), counter.clone());
+        counter
+    }
+
+    fn record_event(table: &Mutex<Bounded<RepoKey, Vec<Instant>>>, key: &RepoKey) {
+        let now = Instant::now();
+        let mut table = table.lock().unwrap();
+        let mut events = table.get(key).unwrap_or_default();
+        events.retain(|at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+        events.push(now);
+        table.insert(key.clone(), events);
+    }
+
+    fn event_count(
+        table: &Mutex<Bounded<RepoKey, Vec<Instant>>>,
+        key: &RepoKey,
+        window: Duration,
+    ) -> usize {
+        let now = Instant::now();
+        table
+            .lock()
+            .unwrap()
+            .get(key)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|at| now.saturating_duration_since(*at) < window)
+            .count()
+    }
+
+    pub(crate) fn record_push(&self, key: &RepoKey) {
+        Self::record_event(&self.pushes, key);
+    }
+
+    #[cfg(test)]
+    fn set_capacity_override(&self, required: Option<u64>, available: Option<u64>) {
+        *self.capacity_override.lock().unwrap() = Some((required, available));
+    }
+
+    fn resource_capacity(
+        &self,
+        tenant: &gitacl_core::TenantContext,
+        repository_size: u64,
+        detected_free_bytes: u64,
+        detected_memory_bytes: u64,
+    ) -> (u64, u64) {
+        #[cfg(test)]
+        let (override_req, override_avail) = self
+            .capacity_override
+            .lock()
+            .unwrap()
+            .unwrap_or((None, None));
+        #[cfg(not(test))]
+        let (override_req, override_avail): (Option<u64>, Option<u64>) = (None, None);
+
+        let required = override_req
+            .or_else(|| {
+                std::env::var("GITACL_CAPACITY_REQUIRED_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or_else(|| {
+                repository_size
+                    .saturating_mul(2)
+                    .saturating_add(2 * 1024 * 1024 * 1024)
+            });
+        let available = override_avail
+            .or_else(|| {
+                std::env::var("GITACL_CAPACITY_AVAILABLE_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            })
+            .unwrap_or(detected_free_bytes);
+        let memory_required = std::env::var("GITACL_CAPACITY_MEMORY_REQUIRED_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64 * 1024 * 1024);
+        let memory_available = std::env::var("GITACL_CAPACITY_MEMORY_AVAILABLE_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(detected_memory_bytes);
+        let _ = tenant;
+        (
+            required,
+            if memory_available >= memory_required {
+                available
+            } else {
+                0
+            },
+        )
+    }
+
+    fn reference_storage_path(&self) -> std::path::PathBuf {
+        let mut path = std::env::var_os("GITACL_REFERENCE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.gw.cfg.state_dir.join("reference"));
+        while !path.exists() {
+            let Some(parent) = path.parent() else { break };
+            if parent == path {
+                break;
+            }
+            path = parent.to_path_buf();
+        }
+        path
+    }
+
+    pub(crate) async fn envelope_notice(
+        &self,
+        tenant: &gitacl_core::TenantContext,
+    ) -> Option<String> {
+        let health = self.health_for(tenant).await;
+        let rules_exceeded = self
+            .last_head
+            .lock()
+            .unwrap()
+            .get(&tenant.cache_key())
+            .and_then(|(head, _)| self.gw.policy.cached_rules(&tenant.cache_key(), &head))
+            .and_then(|rules| rules.ok())
+            .is_some_and(|acl| {
+                acl.users.len() > 200
+                    || acl
+                        .perms
+                        .values()
+                        .map(|file| {
+                            file.folder.grants.len()
+                                + file
+                                    .files
+                                    .values()
+                                    .map(|scope| scope.grants.len())
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>()
+                        > 500
+            });
+        let push_rate_exceeded =
+            Self::event_count(&self.pushes, &tenant.cache_key(), Duration::from_secs(60)) > 6;
+        let exceeded = health.envelope_exceeded || rules_exceeded || push_rate_exceeded;
+        if exceeded && self.should_log_envelope(&tenant.cache_key(), "rules") {
+            tracing::warn!("ALERT envelope");
+        }
+        exceeded.then(|| ENVELOPE_NOTICE.to_string())
+    }
+
+    fn should_log_envelope(&self, key: &RepoKey, cause: &str) -> bool {
+        let alert_key = (key.clone(), cause.to_string());
+        let now = Instant::now();
+        let mut alerts = self.envelope_alerts.lock().unwrap();
+        if alerts
+            .get(&alert_key)
+            .is_some_and(|at| now.saturating_duration_since(at) < ENVELOPE_ALERT_TTL)
+        {
+            return false;
+        }
+        alerts.insert(alert_key, now);
+        true
+    }
+
     /// Name of `identity` in permission rules, according to the directory at the last
     /// seen tip (read from josh if none yet). A name already assigned to another person is
     /// refused (403): another account never inherits their permissions.
@@ -449,7 +937,10 @@ where
             None => self.current_head(s).await?,
         };
         let acl = match self.gw.policy.rules_at(s, &head).await {
-            Ok(a) => a,
+            Ok(a) => {
+                self.readiness.observe(s.cache_key(), head.clone());
+                a
+            }
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
         Self::name_in(&acl, identity)
@@ -545,18 +1036,51 @@ where
                     .unwrap(),
             )
         };
+        if !self.gw.josh.is_ready().await {
+            return not_ready("not ready");
+        }
+        // Fixed-repository readiness is answered from the last successful action/refresh check
+        // for the configured TTL. Multi-tenant probes have no tip and therefore skip this path.
+        let (known, known_tip, tip_read) = self.ready_state();
+        if let Some(probe) = known.as_ref() {
+            let age = tip_read
+                .map(|at| at.max(probe.at))
+                .unwrap_or(probe.at)
+                .elapsed();
+            if probe.tip.is_some()
+                && probe.outcome.is_ok()
+                && known_tip == Tip::Same
+                && age < self.gw.cfg.reference.ready_check
+                && probe.tip.as_ref().is_some_and(|(key, head)| {
+                    self.gw
+                        .policy
+                        .cached_rules(key, head)
+                        .is_some_and(|rules| rules.is_ok())
+                })
+            {
+                return ready();
+            }
+        }
         // Bound concurrent probes. If all slots are occupied, answer from the last known state
         // rather than letting a public probe flood make a healthy instance fail its host check.
         let Ok(_probe) = self.readiness.probes.try_acquire() else {
             let (last, tip, tip_read) = self.ready_state();
-            return match readiness::answer_saturated(last.as_ref(), tip, tip_read, Instant::now()) {
+            let result = if last.as_ref().is_some_and(|probe| probe.tip.is_some()) {
+                readiness::answer_saturated_with_max_age(
+                    last.as_ref(),
+                    tip,
+                    tip_read,
+                    Instant::now(),
+                    self.gw.cfg.reference.ready_check,
+                )
+            } else {
+                readiness::answer_saturated(last.as_ref(), tip, tip_read, Instant::now())
+            };
+            return match result {
                 Ok(()) => ready(),
                 Err(why) => not_ready(why),
             };
         };
-        if !self.gw.josh.is_ready().await {
-            return not_ready("not ready");
-        }
         let now = Instant::now();
         let (last, tip, tip_read) = self.ready_state();
         let previous_refresh_at = last.as_ref().map(|p| p.at);
@@ -567,6 +1091,16 @@ where
         done.as_mut().enable();
         if plan.refresh && self.readiness.try_start() {
             let app = self.clone();
+            // Upstream head checks stay bounded by `reference.head_check` (3 s) inside
+            // `SharedHeadChecker` (and `/ready` waits at most `READY_WAIT_UNKNOWN` = 3 s), while
+            // the background refresh task keeps enough budget to finish an initial or recovery
+            // reference fetch bounded by `reference.rules_fail` (15 s).
+            let refresh_timeout = app
+                .gw
+                .cfg
+                .reference
+                .head_check
+                .saturating_add(app.gw.cfg.reference.rules_fail);
             tokio::spawn(async move {
                 let probing = app.clone();
                 // Own task and time limit: neither a panic nor a hung network call can leave
@@ -574,7 +1108,7 @@ where
                 app.readiness
                     .refresh(
                         async move { probing.probe_readiness().await },
-                        readiness::READY_REFRESH_TIMEOUT,
+                        refresh_timeout,
                     )
                     .await;
             });
@@ -769,13 +1303,26 @@ where
         user: &str,
         e: &RulesError,
     ) -> Response<Body> {
+        self.readiness.fail(match e {
+            RulesError::UpstreamDenied(_) => "upstream unavailable",
+            RulesError::Invalid { .. } => "rules unavailable",
+            RulesError::Unavailable(_) => "rules unavailable",
+        });
         match e {
             RulesError::UpstreamDenied(code) => {
                 self.upstream_read_denied(s, user, *code).await;
                 bad_gateway()
             }
+            RulesError::Unavailable(reason) if reason.contains("upstream unavailable") => {
+                upstream_unavailable()
+            }
             _ => {
-                tracing::error!(%user, tenant = %s.tenant.id, "{e}");
+                let _ = e;
+                tracing::error!(
+                    %user,
+                    tenant = %s.tenant.id,
+                    "ALERT rules unavailable"
+                );
                 unavailable()
             }
         }
@@ -810,6 +1357,7 @@ where
         .await;
         match head {
             Ok(head) => {
+                Self::record_event(&self.head_checks, &s.cache_key());
                 self.last_head
                     .lock()
                     .unwrap()
@@ -820,6 +1368,11 @@ where
                 if !matches!(e, RulesError::UpstreamDenied(_)) {
                     tracing::error!(tenant = %s.tenant.id, "tip of {} unreadable: {e}", s.tenant.branch);
                 }
+                self.readiness.fail(match &e {
+                    RulesError::UpstreamDenied(_) => "upstream unavailable",
+                    RulesError::Invalid { .. } => "rules unavailable",
+                    RulesError::Unavailable(_) => "upstream unavailable",
+                });
                 Err(self.rules_failure(s, "-", &e).await)
             }
         }
@@ -931,6 +1484,10 @@ where
         head: &str,
         filter: &str,
     ) -> Result<pktline::Advertisement, Response<Body>> {
+        let cache_key = (s.cache_key(), head.to_string(), filter.to_string());
+        if let Some(cached) = self.advertisements.lock().unwrap().get(&cache_key) {
+            return Ok(cached);
+        }
         let url = format!(
             "{}/info/refs?service=git-upload-pack",
             s.pinned_url(head, filter)
@@ -972,7 +1529,13 @@ where
             .and_then(|b| pktline::rewrite_advertisement(&b, head, &s.tenant.branch));
         josh_checked(s, &rewritten.as_ref().map(|_| ()).map_err(Clone::clone));
         match rewritten {
-            Ok(a) => Ok(a),
+            Ok(a) => {
+                self.advertisements
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, a.clone());
+                Ok(a)
+            }
             Err(e @ PktError::NotHardened(_)) => {
                 tracing::error!(%user, "{e}");
                 Err(unavailable())
@@ -1051,10 +1614,45 @@ where
                     .all(|w| self.announced_head(&s, user, w).as_ref() == Some(h))
             });
         let (head, pinned, filter) = match announced {
-            Some(h) => match self.filter_at(&s, user, &h).await {
-                Ok(f) => (h, "advertised", f),
-                Err(r) => return r,
-            },
+            Some(h) => {
+                // The advertisement's head is a lease. Re-check the upstream before sending
+                // objects so a permission revocation cannot race the upload-pack request.
+                let arrival = match self.current_head(&s).await {
+                    Ok(head) => head,
+                    Err(r) => return r,
+                };
+                if arrival != h {
+                    match self.gw.policy.permissions_changed(&s, &h, &arrival).await {
+                        Ok(true) => {
+                            let filter = match self.filter_at(&s, user, &arrival).await {
+                                Ok(filter) => filter,
+                                Err(response) => return response,
+                            };
+                            let advertisement = match self
+                                .pinned_advertisement(&s, user, &arrival, &filter)
+                                .await
+                            {
+                                Ok(advertisement) => advertisement,
+                                Err(response) => return response,
+                            };
+                            if advertisement.tip.as_deref() != Some(wants[0].as_str()) {
+                                return view_changed();
+                            }
+                            (arrival, "arrival", filter)
+                        }
+                        Ok(false) => match self.filter_at(&s, user, &h).await {
+                            Ok(filter) => (h, "advertised", filter),
+                            Err(response) => return response,
+                        },
+                        Err(_) => return view_changed(),
+                    }
+                } else {
+                    match self.filter_at(&s, user, &h).await {
+                        Ok(filter) => (h, "advertised", filter),
+                        Err(response) => return response,
+                    }
+                }
+            }
             None => {
                 let head = match self.current_head(&s).await {
                     Ok(h) => h,
@@ -1128,6 +1726,135 @@ where
             _session: s,
         };
         no_store(builder.body(Body::from_stream(stream)).unwrap())
+    }
+}
+
+fn repository_usage(
+    reference_root: &std::path::Path,
+    state_dir: &std::path::Path,
+    tenant_id: &str,
+    tenant_repo: &str,
+) -> (u64, u64, u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let roots = [
+        repository_path(reference_root, tenant_id, tenant_repo),
+        repository_path(&state_dir.join("acl"), tenant_id, tenant_repo),
+    ];
+    for root in roots {
+        let mut pending = vec![root];
+        while let Some(path) = pending.pop() {
+            let Ok(entries) = fs::read_dir(path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.is_dir() {
+                    pending.push(path);
+                } else if meta.is_file() {
+                    bytes = bytes.saturating_add(meta.len());
+                    files = files.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut path = reference_root.to_path_buf();
+    while !path.exists() {
+        let Some(parent) = path.parent() else { break };
+        if parent == path {
+            break;
+        }
+        path = parent.to_path_buf();
+    }
+    let free = free_bytes(&path);
+    (bytes, files, free, available_memory_bytes())
+}
+
+fn repository_path(
+    root: &std::path::Path,
+    tenant_id: &str,
+    tenant_repo: &str,
+) -> std::path::PathBuf {
+    let mut path = root.join(tenant_id);
+    let mut segments = tenant_repo.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segments.peek().is_some() {
+            path.push(segment);
+        } else {
+            path.push(format!("{segment}.git"));
+        }
+    }
+    path
+}
+
+fn free_bytes(path: &std::path::Path) -> u64 {
+    let Ok(path) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return u64::MAX;
+    };
+    let mut stat = unsafe { std::mem::zeroed::<libc::statvfs>() };
+    let result = unsafe { libc::statvfs(path.as_ptr(), &mut stat) };
+    if result == 0 {
+        #[allow(clippy::unnecessary_cast)]
+        let available = stat.f_bavail as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let block_size = stat.f_frsize as u64;
+        available.saturating_mul(block_size)
+    } else {
+        u64::MAX
+    }
+}
+
+fn parse_meminfo_available(content: &str) -> Option<u64> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|kib| kib.saturating_mul(1024))
+}
+
+fn parse_cgroup_available(limit: &str, current: &str) -> Option<u64> {
+    let limit = limit.trim();
+    if limit == "max" {
+        return None;
+    }
+    let limit = limit.parse::<u64>().ok()?;
+    // cgroup v1 expresses an unlimited memory ceiling as a large sentinel (~2^63).
+    if limit >= (1u64 << 60) {
+        return None;
+    }
+    let current = current.trim().parse::<u64>().ok()?;
+    Some(limit.saturating_sub(current))
+}
+
+fn available_memory_bytes() -> u64 {
+    let cgroup_v2 = fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .zip(fs::read_to_string("/sys/fs/cgroup/memory.current").ok())
+        .and_then(|(limit, current)| parse_cgroup_available(&limit, &current));
+    let cgroup_avail = cgroup_v2.or_else(|| {
+        let limit = fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes").ok()?;
+        let current = fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes").ok()?;
+        parse_cgroup_available(&limit, &current)
+    });
+    let proc_avail = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(parse_meminfo_available);
+    match (cgroup_avail, proc_avail) {
+        (Some(cgroup), Some(proc)) => cgroup.min(proc),
+        (Some(cgroup), None) => cgroup,
+        (None, Some(proc)) => proc,
+        (None, None) => {
+            let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if pages > 0 && page_size > 0 {
+                (pages as u64).saturating_mul(page_size as u64)
+            } else {
+                u64::MAX
+            }
+        }
     }
 }
 
@@ -1228,6 +1955,55 @@ mod tests {
         assert_eq!(basic_credentials(&auth(&enc("x:a.b:c"))), c("x", "a.b:c"));
         assert_eq!(basic_credentials(&auth("Bearer abc")), None);
         assert_eq!(basic_credentials(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn envelope_notice_is_prefixed_by_git_only_once() {
+        assert_eq!(
+            ENVELOPE_NOTICE,
+            "git-acl: repository outside the declared envelope: durations not guaranteed"
+        );
+        assert!(!ENVELOPE_NOTICE.starts_with("remote: "));
+    }
+
+    #[test]
+    fn available_memory_parsers_handle_cgroup_and_meminfo() {
+        let meminfo = "\
+MemTotal:        8192000 kB\n\
+MemFree:          128000 kB\n\
+MemAvailable:    1048576 kB\n";
+        assert_eq!(parse_meminfo_available(meminfo), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_meminfo_available("MemTotal: 8192000 kB\n"), None);
+        assert_eq!(parse_meminfo_available("MemAvailable: nope kB\n"), None);
+
+        assert_eq!(
+            parse_cgroup_available("536870912\n", "134217728\n"),
+            Some(402_653_184)
+        );
+        assert_eq!(parse_cgroup_available("max\n", "1024\n"), None);
+        assert_eq!(
+            parse_cgroup_available("9223372036854771712\n", "1024\n"),
+            None
+        );
+        assert_eq!(parse_cgroup_available("1024\n", "2048\n"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn health_refreshes_after_capacity_changes() {
+        let (app, _seen) = gateway(false).await;
+        let tenant = resolution().tenant;
+        app.set_capacity_override(None, Some(0));
+        let first = app.health_for(&tenant).await;
+        assert!(!first.capacity_ok);
+        {
+            let mut cache = app.health.lock().unwrap();
+            let mut stale = cache.get(&tenant.cache_key()).expect("health cached");
+            stale.checked_at = Instant::now() - HEALTH_TTL - Duration::from_secs(1);
+            cache.insert(tenant.cache_key(), stale);
+        }
+        app.set_capacity_override(None, Some(1099511627776));
+        let refreshed = app.health_for(&tenant).await;
+        assert!(refreshed.capacity_ok);
     }
 
     // ---- Full gateway in front of a fake josh (local HTTP server) and fake modules.
@@ -1507,6 +2283,7 @@ mod tests {
             max_file_bytes: crate::DEFAULT_MAX_FILE_BYTES,
             max_push_bytes: crate::DEFAULT_MAX_PUSH_BYTES,
             limits: Default::default(),
+            reference: gitacl_reference_repository::ReferenceConfig::default(),
             drain_secs: crate::config::DEFAULT_DRAIN_SECS,
             push_keepalive_secs: crate::config::DEFAULT_PUSH_KEEPALIVE_SECS,
         }
@@ -1960,12 +2737,11 @@ mod tests {
             .iter()
             .any(|u| u.contains(&format!("depot.git@{H1}{f1}.git/info/refs"))));
 
-        // main advances (H2 closes rh/ to claire) between advertisement and upload-pack:
-        // the request for the advertised tip is served at H1, with H1's rules.
+        // main advances (H2 closes rh/ to claire) between advertisement and upload-pack. The
+        // gateway refuses the stale command before sending any pack data.
         set_head(&app, H2);
-        let (st, out) = upload_req(&app, "claire", &tip1, true).await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(out, format!("pin={H1} filter={f1} wants={tip1}"));
+        let (st, _) = upload_req(&app, "claire", &tip1, true).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 
         // A request matching no advertisement goes to current tip H2, with H2's rules:
         // never H1's filter on H2's content.
@@ -2420,8 +3196,12 @@ mod tests {
             Some(&basic("claire")),
         );
         let blocked =
-            tokio::time::timeout(Duration::from_millis(300), router.clone().oneshot(read));
-        assert!(blocked.await.is_err(), "the slot should be taken");
+            tokio::time::timeout(Duration::from_millis(300), router.clone().oneshot(read))
+                .await
+                .expect("connection ceiling must fail fast")
+                .unwrap();
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(blocked.headers()[header::RETRY_AFTER], "5");
         for path in ["/ready", "/healthz"] {
             let r = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -2712,6 +3492,226 @@ mod tests {
             ),
         );
         assert_eq!(app.announced_head(&s, "claire", "old"), None);
+    }
+
+    #[tokio::test]
+    async fn status_access_control_and_method_restrictions() {
+        let (app, _) = gateway(false).await;
+        let admin_snap = snapshot(respond(&app, get("/admin", None)).await).await;
+
+        let anon = snapshot(respond(&app, get("/status", None)).await).await;
+        assert_eq!(anon.0, StatusCode::NOT_FOUND);
+        assert_eq!(anon, admin_snap);
+
+        let refused =
+            snapshot(respond(&app, get("/status", Some(&basic_with("etienne", "refuse")))).await)
+                .await;
+        assert_eq!(refused, admin_snap);
+
+        let non_admin = snapshot(respond(&app, get("/status", Some(&basic("claire")))).await).await;
+        assert_eq!(non_admin, admin_snap);
+
+        let wrong_method = snapshot(
+            respond(
+                &app,
+                Request::post("/status")
+                    .header("authorization", basic("etienne"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(wrong_method, admin_snap);
+
+        let resp = respond(&app, get("/status", Some(&basic("etienne")))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store, private")
+        );
+        let raw = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&raw).unwrap();
+        assert!(!text.contains("etienne"));
+        assert!(!text.contains("secret"));
+        assert!(!text.contains("/nonexistent"));
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let repos = json["repositories"].as_array().unwrap();
+        assert_eq!(repos.len(), 1);
+        let entry = &repos[0];
+        assert_eq!(entry["repository"], REPO);
+        assert_eq!(entry["head"], H1);
+        assert!(entry["resource"]["state"].is_string());
+        assert!(entry["envelope"]["state"].is_string());
+        assert!(entry["counters"]["requests_in_flight"].is_number());
+    }
+
+    #[tokio::test]
+    async fn status_isolates_tenants_and_hides_capacity_from_unauthorized() {
+        const REPO_A: &str = "ws-a/gh/org/repo-a";
+        const REPO_B: &str = "ws-b/gh/org/repo-b";
+
+        struct TwoTenants;
+        impl TenantResolver for TwoTenants {
+            fn name(&self) -> &'static str {
+                "two"
+            }
+            async fn resolve(
+                &self,
+                target: &RequestTarget<'_>,
+                identity: &AuthenticatedIdentity,
+            ) -> Result<Resolution, TenantError> {
+                let (id, repo) = match (target.repo_path.as_str(), identity.person.as_str()) {
+                    (REPO_A, "zoe" | "alice") => ("ws-a", REPO_A),
+                    (REPO_B, "alice") => ("ws-b", REPO_B),
+                    _ => return Err(TenantError::Unknown),
+                };
+                Ok(Resolution {
+                    tenant: TenantContext {
+                        id: id.into(),
+                        repo: repo.into(),
+                        branch: "main".into(),
+                    },
+                    upstream: UpstreamAccess::default(),
+                })
+            }
+            async fn upstream_denied(&self, _tenant: &TenantContext) {}
+            async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
+                Ok(None)
+            }
+        }
+
+        struct MultiSrc;
+        impl PolicyStore for MultiSrc {
+            async fn head(&self, _s: &RepoSession) -> anyhow::Result<String> {
+                Ok(H1.into())
+            }
+            async fn rules_files(
+                &self,
+                _s: &RepoSession,
+                _head: &str,
+            ) -> anyhow::Result<(String, Vec<(String, String)>)> {
+                Ok((
+                    "t-multi".into(),
+                    vec![
+                        (
+                            ".org/users.yaml".into(),
+                            "version: 2\nusers:\n  zoe:\n    admin: true\n    email: zoe@acme.test\n  alice:\n    email: alice@acme.test\n".into(),
+                        ),
+                        (
+                            ".permissions".into(),
+                            "version: 2\ngrants:\n  \"@all\": read\n".into(),
+                        ),
+                    ],
+                ))
+            }
+        }
+
+        let deny = Arc::new(AtomicBool::new(false));
+        let (josh, _seen) = fake_josh(false, deny).await;
+        let app = Arc::new(App::new(Gateway {
+            cfg: test_cfg(),
+            tenants: TwoTenants,
+            identity: Who::default(),
+            policy: AclStore::with_source(MultiSrc),
+            josh: StaticJosh::new(
+                josh,
+                None,
+                PackMaintenance::new(MaintenanceConfig::default()),
+            ),
+            http: reqwest::Client::new(),
+            telemetry: crate::Telemetry::disabled(),
+        }));
+        app.set_capacity_override(Some(1024), Some(1024 * 1024));
+
+        // Activate both workspaces as alice.
+        for repo in [REPO_A, REPO_B] {
+            let r = app
+                .handle(
+                    Request::get(format!("/{repo}.git/info/refs?service=git-upload-pack"))
+                        .header("authorization", basic("alice"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            let status = r.status();
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "repo={repo} body={}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        // zoe sees only workspace A on /status (B shares zoe's admin username in ACL, but tenant
+        // resolution isolates B).
+        let zoe_status = app.handle(get("/status", Some(&basic("zoe")))).await;
+        assert_eq!(zoe_status.status(), StatusCode::OK);
+        let raw = axum::body::to_bytes(zoe_status.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&raw).unwrap();
+        assert!(!text.contains("repo-b"));
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let repos = json["repositories"].as_array().unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0]["repository"], REPO_A);
+
+        // Outsider with no authorized workspace gets the same 404 as /admin.
+        let outsider_status =
+            snapshot(app.handle(get("/status", Some(&basic("outsider")))).await).await;
+        let admin_snap = snapshot(app.handle(get("/admin", None)).await).await;
+        assert_eq!(outsider_status, admin_snap);
+
+        // Exhaust capacity: authorized caller on A gets 503; unauthorized caller on B gets the same
+        // 404 as an unknown repo.
+        app.set_capacity_override(None, Some(0));
+        *app.health.lock().unwrap() = Bounded::new(1024);
+
+        let a_cap = app
+            .handle(get(
+                &format!("/{REPO_A}.git/info/refs?service=git-upload-pack"),
+                Some(&basic("zoe")),
+            ))
+            .await;
+        assert_eq!(a_cap.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let a_body = axum::body::to_bytes(a_cap.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&a_body).unwrap().trim_end(),
+            CAPACITY_REACHED
+        );
+
+        let b_snap = snapshot(
+            app.handle(get(
+                &format!("/{REPO_B}.git/info/refs?service=git-upload-pack"),
+                Some(&basic("zoe")),
+            ))
+            .await,
+        )
+        .await;
+        let unknown_snap = snapshot(
+            app.handle(get(
+                "/ws-unknown/gh/org/missing.git/info/refs?service=git-upload-pack",
+                Some(&basic("zoe")),
+            ))
+            .await,
+        )
+        .await;
+        assert_eq!(b_snap.0, StatusCode::NOT_FOUND);
+        assert_eq!(b_snap, unknown_snap);
     }
 
     #[cfg(feature = "telemetry")]

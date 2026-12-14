@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use gitacl_core::private_dir;
 
 use crate::limits::LimitsConfig;
+use gitacl_reference_repository::ReferenceConfig;
 
 /// Default maximum file size: 100 MiB.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 104_857_600;
@@ -40,6 +41,8 @@ pub struct GatewayConfig {
     pub max_push_bytes: u64,
     /// Resource limits (concurrent pushes, connections, timeouts, rate limit).
     pub limits: LimitsConfig,
+    /// Reference repository head, readiness, and rules-load bounds.
+    pub reference: ReferenceConfig,
     /// `GITACL_DRAIN_SECS` (default 30): on SIGTERM or SIGINT, the gateway stops accepting
     /// connections and lets requests in flight finish for at most this long, then exits.
     /// The host's delay before a forced stop must be at least as long.
@@ -83,6 +86,7 @@ impl GatewayConfig {
             max_file_bytes: bytes("GITACL_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES)?,
             max_push_bytes: bytes("GITACL_MAX_PUSH_BYTES", DEFAULT_MAX_PUSH_BYTES)?,
             limits: LimitsConfig::from_lookup(var)?,
+            reference: ReferenceConfig::from_lookup(var)?,
             drain_secs: match var("GITACL_DRAIN_SECS") {
                 None => DEFAULT_DRAIN_SECS,
                 Some(v) => match v.trim().parse::<u64>() {

@@ -60,6 +60,7 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
 | `GITACL_LISTEN` | `0.0.0.0:$PORT`, else `0.0.0.0:8080` | Listen address (`PORT` is provided by Railway). |
 | `GITACL_BRANCH` | `main` | Only served branch; it carries the permission rules. |
 | `GITACL_STATE_DIR` | `$TMPDIR/git-acl` | Private state directory (rules, push working repos). Created or tightened to 0700; rejected if it is a symlink or owned by another account. |
+| `GITACL_REFERENCE_DIR` | `$GITACL_STATE_DIR/reference` | Private per-tenant bare reference repositories. SaaS sets `/cache/reference`. |
 | `UPSTREAM_BACKEND` | `github` | Upstream access: `github` (service token) or `local-git` (local Git server for test suites, no GitHub defaults). |
 | `GITACL_UPSTREAM_TOKEN` / `GITACL_UPSTREAM_USER` | `GITHUB_TOKEN` / `x-access-token` | Credentials sent to Josh for a private upstream (read and write). Never on the command line of `git` processes: passed via environment. In `local-git`: no fallback to `GITHUB_TOKEN` and no default user; a token without a user is rejected at startup. |
 | `GITACL_MAX_FILE_BYTES` | `104857600` (100 MiB) | Maximum size of a pushed file (`file-too-large`). |

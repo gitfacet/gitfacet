@@ -18,9 +18,11 @@
 # (after `docker login ghcr.io` with a token holding read:packages).
 #
 # Hardening (SEC-23): each service runs read-only, with all capabilities dropped, no new
-# privileges, user 2001, and an in-memory /tmp. /tmp must accommodate josh's cache plus
-# GITACL_MAX_PUSH_BYTES * GITACL_MAX_CONCURRENT_PUSHES * 3; for a large repo, mount a named
-# volume on /tmp/josh-data (josh cache).
+# privileges, user 2001, and an in-memory /tmp. tmpfs pages count against mem_limit (4g covers
+# the 3g /tmp tmpfs plus process headroom); the default 2 * size + 2 GiB free-space check fits
+# repositories up to ~300 MiB in RAM. For larger repositories (up to the 2 GiB envelope, needing
+# >= 6 GiB free disk), mount named volumes on /tmp/josh-data and /tmp/git-acl/reference (or
+# GITACL_REFERENCE_DIR).
 # All of /tmp is noexec, including josh's cache: josh-proxy executes nothing there (verified
 # by T-CONT-05).
 name: git-acl
@@ -44,9 +46,9 @@ x-hardening: &hardening
   # Minimal init as PID 1: reaps orphaned child processes from josh-proxy.
   init: true
   pids_limit: 512
-  mem_limit: 2g
+  mem_limit: 4g
   tmpfs:
-    - /tmp:rw,noexec,nosuid,nodev,size=2g,uid=2001,gid=2001,mode=0700
+    - /tmp:rw,noexec,nosuid,nodev,size=3g,uid=2001,gid=2001,mode=0700
   restart: unless-stopped
 
 services:
