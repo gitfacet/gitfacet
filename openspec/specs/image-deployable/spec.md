@@ -239,20 +239,25 @@ The upstream token MUST only be used between the gateway and the upstream reposi
 - **THEN** the upstream token appears in neither
 
 ### Requirement: Write on main reserved to the gateway
-The upstream repository MUST carry an active branch ruleset covering all branches `refs/heads/*` (including `main`) that blocks their update, creation, deletion and forced write, requires a linear history on protected branches, and only exempts the identity with which the gateway writes to the upstream. Without `refs/heads/*` ruleset coverage, direct writes to unprotected branches bypass push control and are served by the gateway as authoritative; without protection on `main`, the guarantees of push control do not hold. Read access to the GitHub repository MUST be restricted separately to the super-admins and to this identity: the rule does not limit reading.
+The upstream repository MUST carry an active branch ruleset covering all branches `refs/heads/*` (including `main`) that blocks their update, creation, deletion and forced write, requires a linear history on every branch in `refs/heads/*`, and only exempts the identity with which the gateway writes to the upstream. Without `refs/heads/*` ruleset coverage, direct writes to unprotected branches bypass push control and are served by the gateway as authoritative; without protection on `main`, the guarantees of push control do not hold. Read access to the GitHub repository MUST be restricted separately to the super-admins and to this identity: the rule does not limit reading.
 
 #### Scenario: direct push by a super-admin
-- **GIVEN** the branch rule is active on `main`
+- **GIVEN** the branch rule is active on `refs/heads/*`
 - **WHEN** etienne, administrator of the GitHub repository, pushes a commit on `main` with his own GitHub account, without going through the gateway
 - **THEN** GitHub refuses the push and `main` is unchanged
 
+#### Scenario: direct push to a non-default branch refused
+- **GIVEN** the branch rule is active on `refs/heads/*`
+- **WHEN** an actor with GitHub write access creates or updates `refs/heads/feat/direct` directly on GitHub, without going through the gateway
+- **THEN** GitHub refuses the write and `refs/heads/feat/direct` is not created or modified
+
 #### Scenario: push through the gateway
-- **GIVEN** the branch rule is active on `main`
+- **GIVEN** the branch rule is active on `refs/heads/*`
 - **WHEN** bob pushes an authorized change of `dev/choix-tech.md` through the gateway
 - **THEN** the push is accepted, since the gateway writes with the exempted identity
 
 #### Scenario: modification through the web interface or merge of a pull request
-- **GIVEN** the branch rule is active on `main`
+- **GIVEN** the branch rule is active on `refs/heads/*`
 - **WHEN** an administrator of the repository modifies a file of `main` in GitHub's web interface, or merges a pull request into `main`
 - **THEN** GitHub refuses the write (to be confirmed by a real test on GitHub.com, which GitHub's documentation does not settle)
 
@@ -260,7 +265,7 @@ The upstream repository MUST carry an active branch ruleset covering all branche
 Putting a repository into service SHALL follow this order: (1) a super-admin makes directly on GitHub the migration commit that adds `.org/` and the `.permissions`; (2) an administrator of the repository enables the branch ruleset covering `refs/heads/*` (including `main`); (3) the gateway starts. After step 2, every branch write (`refs/heads/*`) MUST go through the gateway: no pull request merged on GitHub, no robot or continuous integration that writes directly.
 
 #### Scenario: robot that wrote directly
-- **GIVEN** a continuous integration pushed every night a generated file on `main` with a GitHub token
+- **GIVEN** a continuous integration pushed every night a generated file on `main` or a feature branch with a GitHub token
 - **WHEN** it pushes after step 2
 - **THEN** GitHub refuses its push; to continue, it must push through the gateway (agent accounts are outside the scope of the MVP, ADR-001)
 
