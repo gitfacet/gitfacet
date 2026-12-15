@@ -15,6 +15,12 @@
 #   production only: GH_APP_ID, GH_APP_SLUG, GH_APP_PRIVATE_KEY, GH_APP_WEBHOOK_SECRET,
 #   GH_APP_CLIENT_ID, GH_APP_CLIENT_SECRET.
 #   AUTH_GITHUB_ENVIRONMENT  GitHub environment named in the failure message (default: the env).
+#   AUTH_CHECK_LIVE=1     also ask Better Auth Infrastructure whether BETTER_AUTH_API_KEY is
+#                         accepted (read-only: lists the email templates, sends nothing). A key it
+#                         rejects (HTTP 401/403) fails the check: the web app would answer
+#                         "code sent" while every email is refused. Any other answer, or no answer,
+#                         is only a warning, so an outage at Better Auth does not block a deploy.
+#   BETTER_AUTH_API_URL   Better Auth Infrastructure base URL (default https://dash.better-auth.com).
 # Never prints a secret value. Exit 0 when complete, 1 otherwise (every problem listed), 64 on
 # bad usage.
 { set +x; } 2>/dev/null
@@ -42,6 +48,22 @@ if [[ $env_name == production ]]; then
   for v in GH_APP_ID GH_APP_SLUG GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET GH_APP_CLIENT_ID GH_APP_CLIENT_SECRET; do
     [[ -n ${!v:-} ]] || problems+=("$v is not set")
   done
+fi
+
+# Live key check (cd-saas deploy jobs). The key travels in a header read from stdin, never in argv.
+if [[ ${AUTH_CHECK_LIVE:-0} == 1 && -n ${BETTER_AUTH_API_KEY:-} ]]; then
+  api=${BETTER_AUTH_API_URL:-https://dash.better-auth.com}
+  api=${api%/}
+  [[ $api == */api ]] || api=$api/api
+  code=$(printf 'Authorization: Bearer %s\n' "$BETTER_AUTH_API_KEY" |
+    curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -H @- "$api/v1/email/templates" 2>/dev/null) || code=000
+  case "$code" in
+    2??) echo "Better Auth Infrastructure accepts BETTER_AUTH_API_KEY of ${gh_env}." ;;
+    401 | 403)
+      problems+=("BETTER_AUTH_API_KEY is rejected by Better Auth Infrastructure (HTTP $code): no sign-in code, verification code or invitation can be sent. Create a new key in the Better Auth dashboard (dash.better-auth.com, API keys) and replace the secret")
+      ;;
+    *) echo "::warning title=Sign-in settings (${gh_env})::Could not confirm BETTER_AUTH_API_KEY with Better Auth Infrastructure (HTTP $code)." ;;
+  esac
 fi
 
 if ((${#problems[@]})); then

@@ -1070,6 +1070,42 @@ auth_names_plan_env() {
 }
 check "assert-auth-config.sh: failure names the GitHub environment given (staging-plan)" auth_names_plan_env
 check "assert-auth-config.sh: unknown environment refused" test "$(auth_cfg stress "${auth_values[@]}")" = 64
+# AUTH_CHECK_LIVE=1: a fake curl answers with $FAKE_CURL_CODE and records its argv and stdin.
+auth_fake_bin=$work/auth-fake-bin
+mkdir -p "$auth_fake_bin"
+cat >"$auth_fake_bin/curl" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$FAKE_CURL_LOG.argv"
+cat >"$FAKE_CURL_LOG.stdin"
+[[ ${FAKE_CURL_CODE:-} == fail ]] && exit 7
+printf '%s' "${FAKE_CURL_CODE:-200}"
+FAKE
+chmod +x "$auth_fake_bin/curl"
+auth_live() { # <http code|fail>: exit code of a live staging check through the fake curl
+  local rc=0
+  env -i PATH="$auth_fake_bin:$PATH" FAKE_CURL_LOG="$work/auth-curl" FAKE_CURL_CODE="$1" AUTH_CHECK_LIVE=1 \
+    BETTER_AUTH_SECRET="$auth_secret" BETTER_AUTH_API_KEY=ba_dryrunkey \
+    bash "$root/infra/scripts/assert-auth-config.sh" staging >"$work/auth.out" 2>&1 || rc=$?
+  echo "$rc"
+}
+auth_live_accepted() {
+  [[ $(auth_live 200) == 0 ]] && grep -Fq 'accepts BETTER_AUTH_API_KEY' "$work/auth.out" &&
+    grep -Fxq 'https://dash.better-auth.com/api/v1/email/templates' "$work/auth-curl.argv" &&
+    ! grep -Fq ba_dryrunkey "$work/auth-curl.argv" && grep -Fq 'Authorization: Bearer ba_dryrunkey' "$work/auth-curl.stdin"
+}
+check "assert-auth-config.sh: live check, key accepted, key sent on stdin and never in argv" auth_live_accepted
+auth_live_rejected() {
+  [[ $(auth_live 401) == 1 ]] && grep -Fq 'rejected by Better Auth Infrastructure (HTTP 401)' "$work/auth.out" &&
+    ! grep -Fq ba_dryrunkey "$work/auth.out" && [[ $(auth_live 403) == 1 ]]
+}
+check "assert-auth-config.sh: live check, rejected key refused, value never printed" auth_live_rejected
+auth_live_unsure() {
+  [[ $(auth_live 503) == 0 ]] && grep -Fq '::warning' "$work/auth.out" &&
+    [[ $(auth_live fail) == 0 ]] && grep -Fq '(HTTP 000)' "$work/auth.out"
+}
+check "assert-auth-config.sh: live check, Better Auth unreachable or failing only warns" auth_live_unsure
+check "assert-auth-config.sh: without AUTH_CHECK_LIVE no network call" \
+  test "$(rm -f "$work/auth-curl.argv"; auth_cfg staging PATH="$auth_fake_bin:$PATH" FAKE_CURL_LOG="$work/auth-curl" "${auth_values[@]}"; [[ -e $work/auth-curl.argv ]] && echo called)" = 0
 workflows_pinned() {
   local f
   for f in "$wf/infra-ci.yml" "$wf/cd-saas.yml"; do

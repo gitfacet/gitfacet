@@ -396,6 +396,8 @@ jobs:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
       - name: Sign-in settings are complete (before anything is applied)
+        env:
+          AUTH_CHECK_LIVE: "1"
         run: bash infra/scripts/assert-auth-config.sh staging
       - name: Images to deploy
         id: images
@@ -768,6 +770,8 @@ jobs:
       # The "production" environment must hold its own Better Auth secrets and GitHub App: a
       # missing one silently falls back to the repository-level value.
       - name: Sign-in settings and production values are complete
+        env:
+          AUTH_CHECK_LIVE: "1"
         run: bash infra/scripts/assert-auth-config.sh production
       - name: Tool versions
         id: tofu_ver

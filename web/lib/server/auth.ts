@@ -6,6 +6,7 @@ import { emailOTP, jwt, organization } from "better-auth/plugins";
 import { oauthDeviceAuthorization, oauthProvider } from "@better-auth/oauth-provider";
 import { dash, sendEmail } from "@better-auth/infra";
 import { getPool } from "@/lib/server/db";
+import { deliverEmail } from "@/lib/email-delivery";
 
 // Better Auth runs inside the web app, on the app's Postgres (migration 0005). The app is also the
 // OIDC issuer at <APP_URL>/api/auth for the gateway, gfct and MCP clients (change switch-to-better-auth):
@@ -32,18 +33,20 @@ function newId(model: string): string {
   return `${ID_PREFIX[model] ?? ""}${randomBytes(18).toString("base64url").replace(/[-_]/g, "").slice(0, 24).padEnd(24, "0")}`;
 }
 
-/**
- * Email through Better Auth Infrastructure when BETTER_AUTH_API_KEY is set. Without it: logged in
- * development (codes and links show in the server output), refused in production.
- */
-async function deliver(what: string, to: string, send: () => Promise<unknown>, devLine: string): Promise<void> {
-  if (process.env.BETTER_AUTH_API_KEY) {
-    await send();
-    return;
-  }
-  // GITFACET_LOG_EMAILS=1: the local Docker harness (scripts/local-env) prints codes instead.
-  if (process.env.NODE_ENV === "production" && process.env.GITFACET_LOG_EMAILS !== "1") throw new Error(`email unavailable: BETTER_AUTH_API_KEY is missing (${what})`);
-  console.info(`[dev email] ${what} to ${to}: ${devLine}`);
+/** Email through Better Auth Infrastructure; failures are logged with their reason and thrown. */
+function deliver(what: string, to: string, send: () => Promise<unknown>, devLine: string): Promise<void> {
+  return deliverEmail(
+    {
+      what,
+      to,
+      devLine,
+      apiKey: process.env.BETTER_AUTH_API_KEY,
+      production: process.env.NODE_ENV === "production",
+      // GITFACET_LOG_EMAILS=1: the local Docker harness (scripts/local-env) prints codes instead.
+      logEmails: process.env.GITFACET_LOG_EMAILS === "1",
+    },
+    send,
+  );
 }
 
 function plugins() {
