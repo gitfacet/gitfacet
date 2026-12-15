@@ -10,7 +10,13 @@
 #   --print       outside GitHub Actions, prints the PG_CONN_STR=… line (otherwise silent)
 #
 # Inputs: RAILWAY_API_TOKEN (required), RAILWAY_WORKSPACE_ID, TFSTATE_PROJECT_NAME,
-#         RAILWAY_GRAPHQL_ENDPOINT, TFSTATE_SKIP_WAIT=1 (skip waiting for the database).
+#         RAILWAY_GRAPHQL_ENDPOINT, TFSTATE_SKIP_WAIT=1 (never wait for the database),
+#         TFSTATE_WAIT=1 (wait even when nothing was created), TFSTATE_PSQL (psql binary, default psql).
+#
+# Waiting: only when this run created or first deployed something (or TFSTATE_WAIT=1), the script
+# polls `psql … select 1` for up to 5 minutes. An existing database is not polled: the next step
+# (`tofu init` on the pg backend) connects to it and reports its own error, so routine deploys need
+# no psql on the runner. When a wait is needed and psql is missing, the script fails at once (exit 6).
 # Under GitHub Actions: masks the password and connection string before any other output, then
 # writes PG_CONN_STR to $GITHUB_ENV.
 set -euo pipefail
@@ -129,9 +135,17 @@ if ((in_actions)); then
 fi
 for m in ${messages[@]+"${messages[@]}"}; do echo "create-tfstate-db: $m" >&2; done
 
-if [[ ${TFSTATE_SKIP_WAIT:-0} != 1 && $print_only == 0 ]]; then
+# Something was created or deployed in this run: the database may still be starting.
+wait_needed=0
+if ((${#messages[@]})) || [[ ${TFSTATE_WAIT:-0} == 1 ]]; then wait_needed=1; fi
+if [[ ${TFSTATE_SKIP_WAIT:-0} != 1 && $print_only == 0 && $wait_needed == 1 ]]; then
+  psql_bin=${TFSTATE_PSQL:-psql}
+  if ! command -v "$psql_bin" >/dev/null 2>&1; then
+    echo "create-tfstate-db: $psql_bin not found: it is needed to wait for the newly created state database (install postgresql-client on the runner, or point TFSTATE_PSQL at a psql binary)" >&2
+    exit 6
+  fi
   deadline=$(($(date +%s) + 300))
-  until psql "$conn" -tAc 'select 1' >/dev/null 2>&1; do
+  until "$psql_bin" "$conn" -tAc 'select 1' >/dev/null 2>&1; do
     if (($(date +%s) > deadline)); then
       echo "create-tfstate-db: database did not respond to 'select 1' after 5 minutes" >&2
       exit 5
