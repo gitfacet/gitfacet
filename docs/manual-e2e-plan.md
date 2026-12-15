@@ -1,206 +1,206 @@
-# Plan de test manuel de référence — Onboarding & CLI E2E (`staging` et `demo`)
+# Manual Reference E2E Test Plan — Onboarding & CLI (`staging` and `demo`)
 
-Document de référence à suivre avant chaque validation manuelle sur `staging` et `demo`. Tous les libellés d'interface (en anglais) et commandes CLI (`gfct`, `git`) correspondent au comportement déployé.
+Reference checklist to follow before and during every manual validation pass on `staging` and `demo`. UI labels, workspace routes, and CLI commands match the shipped `web/` and `cli/` implementations.
 
-## Environnements de test
+## Target Environments
 
-| Environnement | Web / émetteur Better Auth | Passerelle Git | Usage |
+| Environment | Web / Better Auth Issuer | Git Gateway | Scope |
 |---|---|---|---|
-| **Staging (principal)** | `https://staging.gitfacet.com` | `https://git-staging.gitfacet.com` | Onboarding complet, UI web, multi-locataires, CLI `gfct` & multi-branches |
-| **Démo OSS** | `https://gitfacet.com` | `https://demo.gitfacet.com` | Smoke test mono-dépôt (`gitfacet/e2e-tenant-a`) authentifié sur l'émetteur prod |
-| **Production** | `https://gitfacet.com` | `https://git.gitfacet.com` | Hors campagne de test destructive ; réservé aux vrais comptes |
+| **Staging (primary)** | `https://staging.gitfacet.com` | `https://git-staging.gitfacet.com` | Full onboarding, web UI, multi-tenant ACLs, `gfct` CLI, and multi-branch checks |
+| **OSS Demo** | `https://gitfacet.com` | `https://demo.gitfacet.com` | Single-tenant smoke check (`gitfacet/e2e-tenant-a`) against the production issuer |
+| **Production** | `https://gitfacet.com` | `https://git.gitfacet.com` | Never used for destructive manual QA |
 
 ---
 
-## 0. Pré-requis et remise à zéro (à faire avant chaque campagne)
+## 0. Prerequisites & Clean Reset (Before Every Campaign)
 
-### 0.1 Outils et santé des services
-- [ ] Vérifier que `gfct` est disponible localement (`gfct --version` ; sinon `cargo install --path cli` depuis la racine du dépôt).
-- [ ] Vérifier que `staging` et `demo` répondent HTTP `200` :
+### 0.1 Tooling & Endpoint Health
+- [ ] Verify `gfct` is available locally (`gfct --version`; otherwise run `cargo install --path cli` from the repository root).
+- [ ] Confirm `staging` and `demo` respond HTTP `200`:
   ```bash
   curl -fsS https://staging.gitfacet.com/api/health && echo
   curl -fsS -o /dev/null -w "git-staging /ready: %{http_code}\n" https://git-staging.gitfacet.com/ready
   curl -fsS -o /dev/null -w "demo /ready: %{http_code}\n" https://demo.gitfacet.com/ready
   ```
 
-### 0.2 Remise à zéro avant de rejouer l'onboarding de zéro
-GitFacet autorise un seul workspace par installation GitHub (sinon l'erreur `already_linked` apparaît). Avant de tester un nouvel onboarding :
+### 0.2 Full Reset Before Re-Running Onboarding from Scratch
+GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise redirecting with `already_linked`). Before starting a fresh onboarding pass:
 
-1. **Déconnecter l'installation dans l'ancien workspace staging** :
-   - [ ] Aller sur `https://staging.gitfacet.com/<ancien-workspace>` → sur la carte de l'installation GitHub, cliquer **Disconnect** → **Confirm**.
-   - [ ] *(Optionnel, pour tester la 1ʳᵉ installation vierge de la GitHub App)* : sur GitHub, ouvrir *Settings → Applications → Installed GitHub Apps → GitFacet Staging* et cliquer **Uninstall**.
-2. **Nettoyer et préparer les dépôts GitHub jetables** :
-   - [ ] Supprimer ou archiver les dépôts jetables des campagnes précédentes (`qa-create-*`, `qa-link-*`).
-   - [ ] Créer un dépôt privé jetable **`<owner>/qa-link-existing`** (pour le scénario 2A) avec un commit initial sur `main` contenant `README.md`, `dev/notes.md` et `direction/secret.md` — **sans** dossier `.org/` ni fichier `.permissions`.
-3. **Isoler le navigateur** :
-   - [ ] Ouvrir une fenêtre de navigation privée (ou se déconnecter de `staging.gitfacet.com`) pour démarrer sans session active.
-4. **Nettoyer le poste local (`gfct` et clones)** :
+1. **Disconnect the previous GitHub installation in staging**:
+   - [ ] Open `https://staging.gitfacet.com/<previous-workspace>` and click **Disconnect** → **Confirm** on the GitHub installation card.
+   - [ ] *(Optional, to test a clean first-time App install)*: on GitHub, open *Settings → Applications → Installed GitHub Apps → GitFacet Staging* and click **Uninstall**.
+2. **Reset disposable GitHub test repositories**:
+   - [ ] Delete or archive disposable repositories from earlier passes (`qa-create-*`, `qa-link-*`).
+   - [ ] Create a private disposable repository **`<owner>/qa-link-existing`** (for Scenario 2.1) with one initial commit on `main` containing `README.md`, `dev/notes.md`, and `direction/secret.md` — **without** `.org/` or `.permissions`.
+3. **Isolate the browser session**:
+   - [ ] Open an incognito/private browser window (or sign out of `staging.gitfacet.com`) so `/sign-up` starts unauthenticated.
+4. **Clear all stored `gfct` profiles and local clones for the test gateways**:
    ```bash
-   gfct auth logout --url https://git-staging.gitfacet.com
-   gfct auth logout --url https://demo.gitfacet.com
+   gfct auth logout --url https://git-staging.gitfacet.com --all
+   gfct auth logout --url https://demo.gitfacet.com --all
    rm -rf /tmp/gfct-manual-*
    gfct auth whoami
    ```
-   - [ ] **Attendu** : aucun profil actif restant sur `git-staging.gitfacet.com` ni sur `demo.gitfacet.com`.
+   - [ ] **Expected**: `--url <gateway> --all` clears every stored profile for that origin and unsets its Git credential helper without affecting other gateways; `gfct auth whoami` shows zero remaining profiles on `git-staging.gitfacet.com` and `demo.gitfacet.com`.
 
 ---
 
-## 1. Onboarding A — Créer un nouveau dépôt (*Create a new repository*)
+## 1. Onboarding A — Create a New Repository (*Create a new repository*)
 
-**Objectif** : valider de bout en bout la création de compte Better Auth, la création de workspace, l'installation de la GitHub App staging et l'initialisation d'un dépôt créé vide depuis l'UI.
+**Goal**: Verify Better Auth sign-up, workspace creation, GitHub App installation, and initialization of a brand-new empty repository created from onboarding.
 
-### 1.1 Compte Better Auth (`/sign-up`)
-- [ ] Ouvrir `https://staging.gitfacet.com/sign-up`.
-- [ ] Saisir prénom/nom, un email de test (ex. `antoine+qa1@…`), un mot de passe (au moins 10 caractères) et valider.
-- [ ] Récupérer le code OTP à 6 chiffres reçu par email et cliquer **Verify and continue**.
-- [ ] **Attendu** : redirection automatique vers `https://staging.gitfacet.com/onboarding` à l'étape **Workspace**.
+### 1.1 Better Auth Sign-Up (`/sign-up`)
+- [ ] Open `https://staging.gitfacet.com/sign-up`.
+- [ ] Enter first/last name, a test email address (e.g. `antoine+qa1@…`), and a password (at least 10 characters), then submit.
+- [ ] Enter the 6-digit email verification code and click **Verify and continue**.
+- [ ] **Expected**: Automatic redirect to `https://staging.gitfacet.com/onboarding` on the **Workspace** step.
 
-### 1.2 Étape `Workspace`
-- [ ] Saisir un nom de workspace (ex. `QA <date>`) et valider.
-- [ ] **Attendu** : création du workspace `<workspace>` et passage automatique à l'étape **GitHub**.
+### 1.2 `Workspace` Step
+- [ ] Enter a workspace name (e.g. `QA <date>`) and submit.
+- [ ] **Expected**: Workspace `<workspace>` is created and onboarding advances to **GitHub**.
 
-### 1.3 Étape `GitHub`
-- [ ] Cliquer **Connect GitHub**.
-- [ ] Sur GitHub, installer **GitFacet Staging** sur le compte ou l'organisation de test (choisir **Only select repositories** si l'on veut valider aussi l'ajout sélectif de dépôts).
-- [ ] **Attendu** : retour sur `/onboarding` avec l'installation affichée en vert, puis clic sur **Choose repositories**.
+### 1.3 `GitHub` Step
+- [ ] Click **Connect GitHub**.
+- [ ] On GitHub, install **GitFacet Staging** on your test account or organization (choose **Only select repositories** if you also want to verify selective repository access).
+- [ ] **Expected**: Redirect back to `/onboarding` with the installation shown as connected (`CheckCircle2`), then click **Choose repositories**.
 
-### 1.4 Étape `Repositories` — chemin « Create a new repository »
-- [ ] Ouvrir le panneau **Create a new repository** (ouvert automatiquement si aucun dépôt n'est accessible).
-- [ ] Sélectionner le compte GitHub, entrer le nom `qa-create-01`, laisser **Private repository** coché.
-- [ ] Suivre les étapes affichées :
-  1. Cliquer **Create it on GitHub** → créer le dépôt **vide** sur GitHub (sans README ni `.gitignore`).
-  2. *(Si l'app est configurée sur `Only select repositories`)* cliquer **Give GitFacet access to it** sur GitHub et ajouter `<owner>/qa-create-01`.
-  3. Revenir sur GitFacet et cliquer **Refresh** → `<owner>/qa-create-01` apparaît dans la liste.
-- [ ] Activer le switch de `<owner>/qa-create-01`.
-- [ ] Cliquer **Set up your access** → valider l'écran **Verify my GitHub access** si GitHub demande la preuve d'accès en écriture.
-- [ ] Dans la modale **Add yourself to `<owner>/qa-create-01`** :
-  - Vérifier le diff (`empty_repo` : `.org/identities.yaml` v3 avec `admin: true` et ton `email`, `.permissions` racine avec `"@all": read` et `<ton-nom>: admin`, et `README.md`).
-  - Cliquer **Commit**.
-- [ ] **Attendu** : le statut passe à `You have access as <ton-nom>` et 3 commits d'initialisation apparaissent sur `main` côté GitHub.
+### 1.4 `Repositories` Step — "Create a new repository" Path
+- [ ] Open **Create a new repository** (opened automatically if no repository is accessible yet).
+- [ ] Select the GitHub account, enter repository name `qa-create-01`, keep **Private repository** checked.
+- [ ] Follow the numbered instructions:
+  1. Click **Create it on GitHub** → create the repository **empty** on GitHub (do not initialize with README or `.gitignore`).
+  2. *(If the App uses `Only select repositories`)* click **Give GitFacet access to it** on GitHub and grant access to `<owner>/qa-create-01`.
+  3. Return to GitFacet and click **Refresh** → `<owner>/qa-create-01` appears in the repository list.
+- [ ] Enable the toggle (`RepoToggle`) on `<owner>/qa-create-01`.
+- [ ] Click **Set up your access** → complete **Verify my GitHub access** on GitHub if prompted.
+- [ ] In the **Add yourself to `<owner>/qa-create-01`** dialog:
+  - Verify the diff preview (`empty_repo`: `.org/identities.yaml` v3 with `admin: true` and your `email`, root `.permissions` with `"@all": read` and `<your-name>: admin`, and `README.md`).
+  - Click **Commit**.
+- [ ] **Expected**: Status changes to `You have access as <your-name>`, and three initialization commits appear on `main` in GitHub.
 
-### 1.5 Étapes `Team` → `Done`
-- [ ] Cliquer **Invite your team**.
-- [ ] *(Recommandé pour le scénario 3)* Inviter un 2ᵉ email de test en membre, sinon cliquer **Skip for now** → **Finish**.
-- [ ] **Attendu** : l'écran **Your workspace is ready** affiche les deux commandes à copier :
+### 1.5 `Team` → `Done` Steps
+- [ ] Click **Invite your team**.
+- [ ] *(Recommended for Section 3)* Invite a second test email address, or click **Skip for now** → **Finish**.
+- [ ] **Expected**: The **Your workspace is ready** screen displays the exact copy-paste commands:
   - `gfct auth login --url https://git-staging.gitfacet.com/<workspace>/gh/<owner>/qa-create-01.git`
   - `git clone https://git-staging.gitfacet.com/<workspace>/gh/<owner>/qa-create-01.git`
 
 ---
 
-## 2. Onboarding B — Lier un dépôt GitHub existant
+## 2. Onboarding B — Link an Existing GitHub Repository
 
-**Objectif** : vérifier qu'un dépôt qui contient déjà des commits s'initialise proprement sans altérer ses fichiers existants ni écraser les permissions d'équipe.
+**Goal**: Verify that connecting a repository with existing history initializes access files cleanly without modifying existing content or overwriting team entries.
 
-### 2.1 Cas A — Dépôt existant sans `.org/` ni `.permissions` (`needs_bootstrap`)
-- [ ] Revenir sur `https://staging.gitfacet.com/onboarding?step=repos` (ou passer par `/<workspace>`).
-- [ ] Cliquer **Add repositories on GitHub** → autoriser `<owner>/qa-link-existing` dans **GitFacet Staging** → revenir et cliquer **Refresh**.
-- [ ] Activer le switch de `<owner>/qa-link-existing`.
-- [ ] Cliquer **Set up your access** (et **Verify my GitHub access** si demandé), vérifier dans le diff que seuls `.org/identities.yaml` et `.permissions` sont créés, puis cliquer **Commit**.
-- [ ] **Attendu** :
-  - Sur GitHub, un commit `chore(onboarding): initialize GitFacet access for <ton-nom>` s'ajoute sur `main`.
-  - `README.md`, `dev/notes.md` et `direction/secret.md` existants sont intacts.
-  - Le statut affiche `You have access as <ton-nom>`.
+### 2.1 Case A — Existing Repository Without `.org/` or `.permissions` (`needs_bootstrap`)
+- [ ] Open `https://staging.gitfacet.com/onboarding?step=repos` (or `/<workspace>`).
+- [ ] Click **Add repositories on GitHub** → grant **GitFacet Staging** access to `<owner>/qa-link-existing` → return and click **Refresh**.
+- [ ] Enable the toggle (`RepoToggle`) on `<owner>/qa-link-existing`.
+- [ ] Click **Set up your access** (and **Verify my GitHub access** if prompted), confirm the preview diff only creates `.org/identities.yaml` and root `.permissions`, then click **Commit**.
+- [ ] **Expected**:
+  - One commit `chore(onboarding): initialize GitFacet access for <your-name>` lands on `main` in GitHub.
+  - Existing `README.md`, `dev/notes.md`, and `direction/secret.md` remain untouched.
+  - Repository status reads `You have access as <your-name>`.
 
-### 2.2 Cas B — Dépôt déjà initialisé où ton compte est absent (`needs_member`)
-- [ ] *(Optionnel)* Activer un dépôt existant qui possède déjà `.org/identities.yaml` (ou `.org/users.yaml` v2) géré par un autre admin, sans ton email.
-- [ ] Cliquer **Set up your access** (ou **Add yourself** sur `/<workspace>/gh/<owner>/<repo>`).
-- [ ] **Attendu** : la modale n'affiche que tes propres lignes ajoutées à `.org/identities.yaml` (sans exposer les autres membres) et t'accorde `admin` sur la racine `.permissions` (sans te marquer `admin: true` super-admin), puis `Commit` pousse sans écraser les autres règles.
+### 2.2 Case B — Repository Already Initialized Missing Your Account (`needs_member`)
+- [ ] *(Optional)* Enable a repository that already has `.org/identities.yaml` (or legacy `.org/users.yaml` v2) managed by another admin, without your email/subject.
+- [ ] Click **Set up your access** (or **Add yourself** on `/<workspace>/gh/<owner>/<repo>`).
+- [ ] **Expected**: The preview shows only your own added lines (without disclosing other existing directory entries) and grants `<your-name>: admin` on root `.permissions` (without setting `admin: true` super-admin in the directory); committing preserves existing rules and members.
 
-### 2.3 Vérification Web (Explorateur & Équipe)
-- [ ] Ouvrir `/<workspace>/gh/<owner>/qa-link-existing` puis parcourir l'arborescence et les liens **Read** (`/read/...`).
-- [ ] Ouvrir `/<workspace>/settings/team` et vérifier les trois onglets :
-  - **People** (`?tab=people`) : liste des membres / invitations.
-  - **Service accounts** (`?tab=services`) : création de comptes `agent-*` et génération/révocation de client secrets.
-  - **Identities** (`?tab=identities`) : correspondance par dépôt dans `.org/identities.yaml`.
+### 2.3 Web Explorer & Team Settings Verification
+- [ ] Open `/<workspace>/gh/<owner>/qa-link-existing` and browse files via `/read/...`.
+- [ ] Open `/<workspace>/settings/team` and verify all three tabs:
+  - **People** (`?tab=people`): workspace members and invitations.
+  - **Service accounts** (`?tab=services`): `agent-*` creation and per-job secret minting/revocation.
+  - **Identities** (`?tab=identities`): per-repository mapping to `.org/identities.yaml`.
 
 ---
 
-## 3. Parcours connecté — Opérations quotidiennes via CLI (`gfct`) sur Staging
+## 3. Signed-In Daily Workflow — CLI Operations (`gfct`) on Staging
 
-**Objectif** : une fois l'onboarding terminé, vérifier tout le cycle Git/CLI avec `gfct`, les contrôles de droits, les refus sans fuite d'information et le support multi-branches (`#118`).
+**Goal**: Once signed in through onboarding, exercise every daily Git and CLI workflow exclusively via `gfct` and `git`: filtered reads, write denials, multi-branch lifecycle (`#118`), profile switching, and logout/revocation.
 
-### 3.1 Connexion CLI
+### 3.1 CLI Sign-In
 ```bash
 URL="https://git-staging.gitfacet.com/<workspace>/gh/<owner>/qa-link-existing.git"
 gfct auth login --url "$URL"
 gfct auth whoami
 ```
-- [ ] **Attendu** :
-  - Le navigateur s'ouvre sur `staging.gitfacet.com` (déjà connecté → retour sur `127.0.0.1` après consentement si demandé).
-  - `gfct auth whoami` indique `token_status: valid`, ton email, mode `browser` et issuer `https://staging.gitfacet.com/api/auth`.
-- [ ] *(Optionnel)* Tester le mode sans callback loopback :
+- [ ] **Expected**:
+  - Browser opens `staging.gitfacet.com` (reuses active session, returns to loopback `127.0.0.1` callback).
+  - `gfct auth whoami` reports `token_status: valid`, your email, mode `browser`, and issuer `https://staging.gitfacet.com/api/auth`.
+- [ ] *(Optional)* Test headless device authorization:
   ```bash
   gfct auth login --url "$URL" --device
   ```
-  puis saisir le code sur `https://staging.gitfacet.com/device`.
+  and submit the displayed code at `https://staging.gitfacet.com/device`.
 
-### 3.2 Préparation des zones ACL et d'une 2ᵉ identité (avec le profil super-admin)
-- [ ] Pour tester un 2ᵉ acteur avec droits restreints, préparer d'abord son compte dans l'UI Web (cela crée un commit dans `.org/identities.yaml` sur GitHub ; il est donc plus simple de cloner ensuite) :
-  - **Option Service Account** *(le plus rapide, sans 2ᵉ navigateur)* : dans `/<workspace>/settings/team?tab=services`, créer `agent-qa`, puis cliquer **Add a secret** et copier `GITFACET_CLIENT_ID` et `GITFACET_CLIENT_SECRET`. *(Note : `@all` exclut les comptes `type: service`, il faut donc explicitement leur donner `read` à la racine et `write` sur `dev/`.)*
-  - **Option 2ᵉ utilisateur** : accepter l'invitation envoyée à l'étape 1.5, puis l'ajouter dans `.org/identities.yaml` (sous `/<workspace>/settings/team?tab=identities` ou directement via Git) avec nom `bob` (sans `admin: true`).
-- [ ] Cloner en super-admin puis configurer et pousser les permissions sur `main` :
+### 3.2 Configure Test ACL Zones & a Second Identity
+- [ ] Create the restricted second identity in the web UI first (so its commit to `.org/identities.yaml` lands on `main` before you clone):
+  - **Option A — Service Account** *(fastest, single-browser)*: open `/<workspace>/settings/team?tab=services`, create `agent-qa`, click **Add a secret**, and save `GITFACET_CLIENT_ID` and `GITFACET_CLIENT_SECRET`. *(Remember: `@all` excludes `type: service` accounts, so you must explicitly grant `agent-qa: read` at the root and `agent-qa: write` on `dev/`.)*
+  - **Option B — Second human user**: accept the workspace invitation from Step 1.5, then add that person to `.org/identities.yaml` (via `?tab=identities` or Git) as `bob` (without `admin: true`).
+- [ ] Clone as your super-admin profile and configure the ACL zones on `main`:
   ```bash
   git clone "$URL" /tmp/gfct-manual-admin
   cd /tmp/gfct-manual-admin
   ```
-  - `/.permissions` : `"@all": read` et `<ton-nom-admin>: admin` (ajouter aussi `agent-qa: read` si option Service Account)
-  - `dev/.permissions` : `version: 2`, `grants: { agent-qa: write }` (ou `bob: write`)
-  - `direction/.permissions` : `version: 2`, `inherit: false`, `grants: { <ton-nom-admin>: admin }`
+  - `/.permissions`: `"@all": read` and `<your-admin-name>: admin` (also add `agent-qa: read` if using Option A)
+  - `dev/.permissions`: `version: 2`, `grants: { agent-qa: write }` (or `bob: write`)
+  - `direction/.permissions`: `version: 2`, `inherit: false`, `grants: { <your-admin-name>: admin }`
   ```bash
   git add -A && git commit -m "setup: qa ACL zones" && git push origin main
   ```
-- [ ] **Attendu** : push accepté sur `main`.
+- [ ] **Expected**: Push accepted on `main`.
 
-### 3.3 Lecture filtrée avec la 2ᵉ identité
-- Avec **Service Account** :
+### 3.3 Filtered Clone as the Second Identity
+- With **Service Account** (`Option A`):
   ```bash
   GITFACET_CLIENT_ID="<id>" GITFACET_CLIENT_SECRET="<secret>" \
     gfct auth login --url "$URL" --profile qa-writer
   gfct auth whoami --url "$URL"
   git clone "$URL" /tmp/gfct-manual-writer
   ```
-- *(Ou avec un 2ᵉ utilisateur humain : `gfct auth login --url "$URL" --profile qa-writer` dans une fenêtre privée, puis `git clone`.)*
-- [ ] **Attendu** :
-  - `README.md` et `dev/notes.md` sont présents dans `/tmp/gfct-manual-writer`.
-  - `direction/` est **absent** du working tree **et** introuvable dans `git -C /tmp/gfct-manual-writer log --all --stat`.
+- *(Or with a second human user: run `gfct auth login --url "$URL" --profile qa-writer` using a private browser session, then `git clone`.)*
+- [ ] **Expected**:
+  - `README.md` and `dev/notes.md` are present in `/tmp/gfct-manual-writer`.
+  - `direction/` is **absent** from both the working tree and `git -C /tmp/gfct-manual-writer log --all --stat`.
 
-### 3.4 Écritures autorisées, refus de sécurité et protection de `main`
-Depuis `/tmp/gfct-manual-writer` (profil `qa-writer`) :
+### 3.4 Authorized Writes, Security Denials, and `main` Protection
+Run from `/tmp/gfct-manual-writer` (`qa-writer` active profile):
 
-1. **Écriture autorisée sur `main`** :
+1. **Authorized write to `main`**:
    ```bash
    cd /tmp/gfct-manual-writer
-   printf 'ligne qa\n' >> dev/notes.md
+   printf 'qa line\n' >> dev/notes.md
    git add dev/notes.md && git commit -m "qa: allowed write in dev/"
    git push origin main
    ```
-   - [ ] **Attendu** : accepté, visible dans `/tmp/gfct-manual-admin` après `git pull`.
-2. **Intrusion hors périmètre** :
+   - [ ] **Expected**: Push accepted and visible in `/tmp/gfct-manual-admin` after `git pull`.
+2. **Unauthorized path write**:
    ```bash
    mkdir -p direction && printf 'secret\n' > direction/intrus.md
    git add direction/intrus.md && git commit -m "qa: intrusion"
    git push origin main
    ```
-   - [ ] **Attendu** : refusé (`remote: git-acl: denied: direction/intrus.md: unauthorized: write not allowed on this path`). Nettoyage local : `git reset --hard HEAD~1`.
-3. **Modification `.permissions` sans droit `admin`** :
+   - [ ] **Expected**: Refused (`remote: git-acl: denied: direction/intrus.md: unauthorized: write not allowed on this path`). Reset locally: `git reset --hard HEAD~1`.
+3. **Editing `.permissions` without `admin` right**:
    ```bash
    printf '\n# edit\n' >> dev/.permissions
    git add dev/.permissions && git commit -m "qa: permissions edit"
    git push origin main
    ```
-   - [ ] **Attendu** : refusé (`unauthorized`). Nettoyage local : `git reset --hard HEAD~1`.
-4. **Refus tag et force-push sur `main`** :
+   - [ ] **Expected**: Refused (`unauthorized`). Reset locally: `git reset --hard HEAD~1`.
+4. **Tag push and force-push on `main`**:
    ```bash
    git push origin HEAD:refs/tags/v-qa
    git commit --amend -m "qa: rewrite" --allow-empty
    git push --force origin HEAD:main
    ```
-   - [ ] **Attendu** : tag refusé (`branch: only valid refs/heads/<branch> names are accepted`), force-push sur `main` refusé (`fetch first`). Nettoyage local : `git reset --hard origin/main`.
+   - [ ] **Expected**: Tag refused (`branch: only valid refs/heads/<branch> names are accepted`), force-push to `main` refused (`fetch first`). Reset locally: `git reset --hard origin/main`.
 
-### 3.5 Cycle multi-branches (`#118`)
-Toujours depuis `/tmp/gfct-manual-writer` (non super-admin) :
+### 3.5 Multi-Branch Lifecycle (`#118`)
+Continuing from `/tmp/gfct-manual-writer` (non-super-admin):
 
-1. **Création de branche feature par un écrivain autorisé** :
+1. **Feature branch creation by authorized writer**:
    ```bash
    git checkout -b feat/qa-branch
    printf 'feature qa\n' >> dev/notes.md
@@ -208,40 +208,43 @@ Toujours depuis `/tmp/gfct-manual-writer` (non super-admin) :
    git push origin HEAD:refs/heads/feat/qa-branch
    git ls-remote origin
    ```
-   - [ ] **Attendu** : création acceptée ; `git ls-remote origin` liste `refs/heads/main` et `refs/heads/feat/qa-branch` (aucun tag). Sur GitHub, `direction/secret.md` est inchangé sur `feat/qa-branch`.
-2. **Suppression de branche refusée pour un non-super-admin** :
+   - [ ] **Expected**: Creation accepted; `git ls-remote origin` lists `refs/heads/main` and `refs/heads/feat/qa-branch` (no tags). On GitHub, `direction/secret.md` remains intact on `feat/qa-branch`.
+2. **Branch deletion denied to non-super-admin**:
    ```bash
    git push origin :refs/heads/feat/qa-branch
    ```
-   - [ ] **Attendu** : refusé (`unauthorized`).
-3. **Suppression acceptée pour le super-admin & protection `main`** :
+   - [ ] **Expected**: Refused (`unauthorized`).
+3. **Super-admin deletion & default-branch protection**:
    ```bash
-   gfct auth switch --url "$URL" --profile <ton-profil-admin>
+   gfct auth switch --url "$URL" --profile <your-admin-profile>
    cd /tmp/gfct-manual-admin
    git fetch origin
    git push origin :refs/heads/feat/qa-branch
    git push origin :main
    ```
-   - [ ] **Attendu** : `:refs/heads/feat/qa-branch` est supprimée (disparaît de `git ls-remote origin` et de GitHub) ; `:main` est refusée (`the default branch cannot be deleted`).
+   - [ ] **Expected**: `:refs/heads/feat/qa-branch` is deleted upstream (`git ls-remote origin` and GitHub show only `main`); `:main` deletion is refused (`the default branch cannot be deleted`).
 
-### 3.6 Déconnexion CLI et révocation Service Account
+### 3.6 CLI Logout & Service Account Revocation
 ```bash
-gfct auth logout --url "$URL"
+gfct auth logout --url "$URL" --all
+gfct auth whoami --url "$URL"
 git -C /tmp/gfct-manual-admin ls-remote origin
 ```
-- [ ] **Attendu** : `git ls-remote` échoue faute de jeton (`401`).
-- [ ] *(Si Service Account testé)* : dans `/<workspace>/settings/team?tab=services`, cliquer **Revoke** sur le secret créé en 3.2 et vérifier que `GITFACET_CLIENT_ID=... GITFACET_CLIENT_SECRET=... gfct auth login --url "$URL"` échoue désormais.
+- [ ] **Expected**:
+  - `--all` removes **both** stored profiles (the admin profile and `qa-writer`) for that gateway origin and unsets its Git credential helper (`gfct auth logout --url "$URL"` without `--all` would fall back to `qa-writer`, keeping Git reads working).
+  - `git ls-remote origin` fails authentication (`401` / credential prompt suppressed).
+- [ ] *(If testing Option A Service Account)*: in `/<workspace>/settings/team?tab=services`, click **Revoke** on the secret created in Section 3.2 and confirm `GITFACET_CLIENT_ID=... GITFACET_CLIENT_SECRET=... gfct auth login --url "$URL"` fails.
 
 ---
 
-## 4. Smoke test sur la Démo OSS (`https://demo.gitfacet.com`)
+## 4. OSS Demo Smoke Test (`https://demo.gitfacet.com`)
 
-**Objectif** : valider que la passerelle démo OSS fonctionne avec Better Auth production (`https://gitfacet.com/api/auth`) et le dépôt `gitfacet/e2e-tenant-a`.
+**Goal**: Confirm the public OSS demo works end to end with the production Better Auth issuer (`https://gitfacet.com/api/auth`) against `gitfacet/e2e-tenant-a`.
 
-1. **Compte Better Auth prod** :
-   - Dans `.org/users.yaml` de `gitfacet/e2e-tenant-a`, `antoine` (`admin: true`) utilise `asauvage2@gmail.com`.
-   - [ ] S'assurer que le compte `asauvage2@gmail.com` existe et est vérifié sur `https://gitfacet.com/sign-up` (ou `/sign-in`).
-2. **CLI + test multi-branches non destructif sur `demo.gitfacet.com`** :
+1. **Production Better Auth account**:
+   - In `gitfacet/e2e-tenant-a`'s `.org/users.yaml`, `antoine` (`admin: true`) is bound to `asauvage2@gmail.com`.
+   - [ ] Ensure `asauvage2@gmail.com` is signed up and verified on `https://gitfacet.com/sign-up` (or `/sign-in`).
+2. **CLI sign-in, filtered clone, and non-destructive multi-branch check**:
    ```bash
    gfct auth login --url https://demo.gitfacet.com
    gfct auth whoami --url https://demo.gitfacet.com
@@ -254,24 +257,24 @@ git -C /tmp/gfct-manual-admin ls-remote origin
    git push origin HEAD:refs/heads/test-demo-qa
    git push origin :refs/heads/test-demo-qa
    ```
-- [ ] **Attendu** : login OIDC prod `OK`, clone `OK`, création puis suppression de `refs/heads/test-demo-qa` acceptées, `main` inchangé.
-- [ ] Nettoyage :
+- [ ] **Expected**: Production OIDC login succeeds, clone succeeds, `test-demo-qa` creation and super-admin deletion both succeed, and `main` stays unchanged.
+- [ ] Clean up demo credentials and temporary clone:
   ```bash
-  gfct auth logout --url https://demo.gitfacet.com
+  gfct auth logout --url https://demo.gitfacet.com --all
   rm -rf /tmp/gfct-manual-demo
   ```
 
 ---
 
-## 5. Nettoyage post-campagne & Journal des campagnes
+## 5. Post-Campaign Cleanup & Campaign Log
 
-### Nettoyage de fin de test
-- [ ] Supprimer les dépôts jetables créés sur GitHub (`qa-create-01`, `qa-link-existing`, ou recréer proprement `qa-link-existing` pour la prochaine passe).
-- [ ] Déconnecter ou archiver le workspace `qa-<date>` sur `staging.gitfacet.com` si inutile.
-- [ ] Vérifier qu'aucun secret/token ne reste en local (`rm -rf /tmp/gfct-manual-*`, `gfct auth whoami`).
+### Post-Campaign Cleanup
+- [ ] Delete disposable GitHub test repositories (`qa-create-01`, `qa-link-existing`, or reset `qa-link-existing` to a clean no-`.org` initial commit for the next campaign).
+- [ ] Disconnect or clean up the temporary `qa-<date>` workspace on `staging.gitfacet.com` if no longer needed.
+- [ ] Confirm zero lingering local clones or tokens (`rm -rf /tmp/gfct-manual-*`, `gfct auth whoami`).
 
-### Journal des campagnes
+### Campaign Log
 
-| Date | SHA / Version | Testeur | Env | Scénario 1 (Création) | Scénario 2 (Liaison) | Scénario 3 (CLI & M1–M3) | Scénario 4 (Démo) | Tickets / Remarques |
+| Date | Commit / Release | Tester | Envs | Onboarding A | Onboarding B | CLI & M1–M3 | Demo | Follow-ups / Issues |
 |---|---|---|---|---|---|---|---|---|
-| 2026-12-15 | `041602b2` | Antoine | `staging` + `demo` | _À exécuter_ | _À exécuter_ | _À exécuter_ | _À exécuter_ | |
+| 2026-12-15 | `041602b2` | Antoine | `staging` + `demo` | _Pending_ | _Pending_ | _Pending_ | _Pending_ | |
