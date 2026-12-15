@@ -842,7 +842,7 @@ sys.exit(0 if ok else 1)
 PY2
 }
 check "prod: no apex record or zone setting, gateway records only, web_domain exported" prod_domain_contract
-# modules/resend publishes what Resend shows for gitfacet.com (eu-west-1): DKIM TXT, and CNAMEs
+# modules/resend publishes what Resend shows for gitfacet.com (eu-west-1): DKIM TXT, a DMARC TXT, and CNAMEs
 # send and rsend (no MX or TXT on send: a CNAME must be alone on its name). No provider needed.
 resend_root=$work/resend-root
 mkdir -p "$resend_root"
@@ -868,13 +868,15 @@ resend_records() {
     TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" apply -auto-approve -input=false -no-color -state="$work/resend.tfstate" >>"$work/tofu.log" 2>&1 &&
     out=$(TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" output -json -state="$work/resend.tfstate") || return 1
   jq -e '
-    (.dkim.value == {"resend-dkim": {name: "resend._domainkey", type: "TXT", data: "p=MIGfDRYRUN", priority: null}}) and
+    (.dkim.value == {
+      "resend-dkim": {name: "resend._domainkey", type: "TXT", data: "p=MIGfDRYRUN", priority: null},
+      "resend-dmarc": {name: "_dmarc", type: "TXT", data: "v=DMARC1; p=none;", priority: null}}) and
     (.return_path.value == {
       "resend-send": {name: "send", type: "CNAME", data: "send.forge.rmta.net", priority: null},
       "resend-rsend": {name: "rsend", type: "CNAME", data: "rsend-euw1.forge.rmta.net", priority: null}}) and
     (.off.value == {})' <<<"$out" >/dev/null
 }
-check "modules/resend: DKIM TXT, CNAMEs send and rsend (eu-west-1), nothing without a DKIM key" resend_records
+check "modules/resend: DKIM and DMARC TXT, CNAMEs send and rsend (eu-west-1), nothing without a DKIM key" resend_records
 resend_region_refused() {
   local data=$work/tfdata-resend
   printf 'module "us" {\n  source = "%s"\n  domain = "gitfacet.com"\n  zone   = "gitfacet.com"\n  region = "us-east-1"\n}\n' \
