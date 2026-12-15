@@ -30,8 +30,9 @@
 #
 # Private images on ghcr.io: built via docker/build-push-action (push: false, load: true), pushed
 # via `docker push`, then verified private (anonymous pull rejected).
-# The web app is built from web/Dockerfile (context web/) once per environment: Next.js bakes
-# NEXT_PUBLIC_* at build time (none is environment-specific since Better Auth). The gateway is built once and promoted byte-for-byte. Postgres
+# The web app is built from web/Dockerfile (context web/) once for staging and promoted
+# byte-for-byte to production: Next.js has no environment-specific build args since Better Auth.
+# The gateway is built once and promoted byte-for-byte. Postgres
 # migrations (web/db/migrate.mjs, bundled in the web image) run as the web service's pre-deploy
 # command against Railway's DATABASE_URL during `tofu apply`: a failure keeps the previous version
 # serving traffic.
@@ -231,7 +232,6 @@ jobs:
       packages: write
     outputs:
       gateway_image: ${{ steps.push.outputs.gateway_image }}
-      web_image: ${{ steps.push.outputs.web_image }}
     env:
       SHA: ${{ needs.gate.outputs.sha }}
       GATEWAY_SAAS_DOCKERFILE: ${{ vars.GATEWAY_SAAS_DOCKERFILE }}
@@ -246,10 +246,6 @@ jobs:
             echo "::error::Repository variable GATEWAY_SAAS_DOCKERFILE is unset or file not found: multi-repo gateway is not delivered yet (infra blueprint §6.7)."
             exit 1
           fi
-          if [[ ! -f web/Dockerfile ]]; then
-            echo "::error::web/Dockerfile not found: web image not delivered by web package (infra blueprint §6.7)."
-            exit 1
-          fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build gateway
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -260,8 +256,55 @@ jobs:
           load: true
           tags: ghcr.io/${{ env.GATEWAY_REPO }}:${{ env.SHA }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=gitfacet-gateway-saas
+          cache-from: |
+            type=gha,scope=gitfacet-gateway-saas
+            type=gha,scope=git-acl-dist
           cache-to: type=gha,mode=max,scope=gitfacet-gateway-saas
+      - name: Push to ghcr.io and record digests
+        id: push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          gw="ghcr.io/$GATEWAY_REPO:$SHA"
+          docker push "$gw"
+          gw_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$gw" | grep -F "ghcr.io/$GATEWAY_REPO@sha256:" | head -n 1 || true)
+          if [[ -z "$gw_ref" ]]; then
+            echo "::error::missing GHCR digest for $gw"
+            exit 1
+          fi
+          echo "gateway_image=$gw_ref" >> "$GITHUB_OUTPUT"
+          echo "gateway: $gw_ref"
+      - name: Assert images are private
+        env:
+          GW_REF: ${{ steps.push.outputs.gateway_image }}
+        run: |
+          set -euo pipefail
+          bash infra/scripts/ghcr-assert-private.sh "$GATEWAY_REPO" "${GW_REF#*@}"
+      - name: Log out of registry
+        if: always()
+        run: docker logout ghcr.io || true
+
+  build-web:
+    needs: [gate]
+    if: needs.gate.outputs.enabled == 'true' && needs.gate.outputs.changed == 'true' && github.event_name == 'workflow_run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      web_image: ${{ steps.push.outputs.web_image }}
+    env:
+      SHA: ${{ needs.gate.outputs.sha }}
+      WEB_REPO: gitfacet/gitfacet-web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build web app (staging)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -273,50 +316,39 @@ jobs:
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha,scope=gitfacet-web
           cache-to: type=gha,mode=max,scope=gitfacet-web
-      - name: Push to ghcr.io and record digests
+      - name: Push to ghcr.io and record digest
         id: push
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          gw="ghcr.io/$GATEWAY_REPO:$SHA"
           web="ghcr.io/$WEB_REPO:$SHA-staging"
-          docker push "$gw"
           docker push "$web"
-          gw_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$gw" | grep -F "ghcr.io/$GATEWAY_REPO@sha256:" | head -n 1 || true)
-          if [[ -z "$gw_ref" ]]; then
-            echo "::error::missing GHCR digest for $gw"
-            exit 1
-          fi
           web_ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$web" | grep -F "ghcr.io/$WEB_REPO@sha256:" | head -n 1 || true)
           if [[ -z "$web_ref" ]]; then
             echo "::error::missing GHCR digest for $web"
             exit 1
           fi
-          echo "gateway_image=$gw_ref" >> "$GITHUB_OUTPUT"
           echo "web_image=$web_ref" >> "$GITHUB_OUTPUT"
-          echo "gateway: $gw_ref"
           echo "web (staging): $web_ref"
-      - name: Assert images are private
+      - name: Assert image is private
         env:
-          GW_REF: ${{ steps.push.outputs.gateway_image }}
           WEB_REF: ${{ steps.push.outputs.web_image }}
         run: |
           set -euo pipefail
-          bash infra/scripts/ghcr-assert-private.sh "$GATEWAY_REPO" "${GW_REF#*@}"
           bash infra/scripts/ghcr-assert-private.sh "$WEB_REPO" "${WEB_REF#*@}"
       - name: Log out of registry
         if: always()
         run: docker logout ghcr.io || true
 
   deploy-staging:
-    needs: [gate, build]
+    needs: [gate, build, build-web]
     # !cancelled() and not always(): runs although build is skipped on a manual dispatch, but
     # never after the run was cancelled.
     if: >-
       !cancelled() && needs.gate.outputs.enabled == 'true' &&
-      ((github.event_name == 'workflow_run' && needs.gate.outputs.changed == 'true' && needs.build.result == 'success') ||
+      ((github.event_name == 'workflow_run' && needs.gate.outputs.changed == 'true' && needs.build.result == 'success' && needs.build-web.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
     runs-on: ubuntu-latest
     # Worst case of a successful run, about 100 minutes on a normal deploy (setup ~5, state database
@@ -369,7 +401,7 @@ jobs:
         id: images
         env:
           BUILT_GW: ${{ needs.build.outputs.gateway_image }}
-          BUILT_WEB: ${{ needs.build.outputs.web_image }}
+          BUILT_WEB: ${{ needs.build-web.outputs.web_image }}
           IN_GW: ${{ inputs.gateway_image }}
           IN_WEB: ${{ inputs.web_image_staging }}
         run: |
@@ -386,10 +418,21 @@ jobs:
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/tf-plugin-cache
+          key: tofu-plugins-v1-${{ runner.os }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-
+      - name: Prepare OpenTofu provider cache
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
+        run: mkdir -p "$TF_PLUGIN_CACHE_DIR"
       - name: State database
         run: bash infra/bootstrap/create-tfstate-db.sh
       - name: Current image digests (for rollback)
         id: previous
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
@@ -406,6 +449,8 @@ jobs:
       # A service whose first deployment failed is tainted: untaint it, or every later plan fails
       # ("Railway resource already exists"). See the script.
       - name: Railway services whose first deployment failed are updated, not replaced
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
@@ -415,6 +460,7 @@ jobs:
         run: echo "started=true" >> "$GITHUB_OUTPUT"
       - name: Prepare Railway resources for the initial web deployment
         env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
           GW: ${{ steps.images.outputs.gateway_image }}
           WEB: ${{ steps.images.outputs.web_image }}
         run: |
@@ -424,6 +470,7 @@ jobs:
       - name: tofu apply staging (including web pre-deploy migrations)
         id: apply
         env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
           GW: ${{ steps.images.outputs.gateway_image }}
           WEB: ${{ steps.images.outputs.web_image }}
         run: |
@@ -675,12 +722,11 @@ jobs:
       vars.PROD_INFRA_ENABLED == 'true'
     runs-on: ubuntu-latest
     # Same waits as deploy-staging (~100 minutes normal, ~140 minutes on an initial two-phase
-    # bootstrap apply), plus the production web image build (~10): 180.
+    # bootstrap apply): 180.
     timeout-minutes: 180
     environment: production
     permissions:
       contents: read
-      packages: write
     outputs:
       previous_gateway: ${{ steps.previous.outputs.gateway }}
       previous_web: ${{ steps.previous.outputs.web }}
@@ -730,6 +776,15 @@ jobs:
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/tf-plugin-cache
+          key: tofu-plugins-v1-${{ runner.os }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-
+      - name: Prepare OpenTofu provider cache
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
+        run: mkdir -p "$TF_PLUGIN_CACHE_DIR"
       - name: State database
         run: bash infra/bootstrap/create-tfstate-db.sh
       # After a rollback-staging, "re-run failed jobs" tests the previous images again but keeps
@@ -737,6 +792,7 @@ jobs:
       # deployed there (staging state, output deployed_images).
       - name: Staging still runs the images this run deployed and tested
         env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
           STAGED_GW: ${{ needs.deploy-staging.outputs.gateway_image }}
           STAGED_WEB: ${{ needs.deploy-staging.outputs.web_image }}
         run: |
@@ -744,54 +800,25 @@ jobs:
           source infra/scripts/tofu-env.sh
           tofu -chdir=infra/envs/staging init -input=false
           bash infra/scripts/assert-staging-runs.sh "$STAGED_GW" "$STAGED_WEB"
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: github.event_name == 'workflow_run'
-      - name: Build web app (production, same commit)
-        if: github.event_name == 'workflow_run'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: web
-          file: web/Dockerfile
-          push: false
-          load: true
-          tags: ghcr.io/${{ env.WEB_REPO }}:${{ env.SHA }}-production
-          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=gitfacet-web
-      - name: Push production web app
-        id: push
-        if: github.event_name == 'workflow_run'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          web="ghcr.io/$WEB_REPO:$SHA-production"
-          docker push "$web"
-          ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$web" | grep -F "ghcr.io/$WEB_REPO@sha256:" | head -n 1 || true)
-          if [[ -z "$ref" ]]; then
-            echo "::error::missing GHCR digest for $web"
-            exit 1
-          fi
-          docker logout ghcr.io
-          bash infra/scripts/ghcr-assert-private.sh "$WEB_REPO" "${ref#*@}"
-          echo "web_image=$ref" >> "$GITHUB_OUTPUT"
       - name: Images to deploy
         id: images
         env:
-          # Gateway validated in staging, byte-for-byte.
+          # Both images were validated in staging and are promoted byte-for-byte.
           STAGED_GW: ${{ needs.deploy-staging.outputs.gateway_image }}
-          BUILT_WEB: ${{ steps.push.outputs.web_image }}
+          STAGED_WEB: ${{ needs.deploy-staging.outputs.web_image }}
           IN_GW: ${{ inputs.gateway_image }}
           IN_WEB: ${{ inputs.web_image_production }}
         run: |
           set -euo pipefail
-          gw=${STAGED_GW:-$IN_GW} web=${BUILT_WEB:-$IN_WEB}
+          gw=${STAGED_GW:-$IN_GW} web=${STAGED_WEB:-$IN_WEB}
           [[ "$gw" =~ ^ghcr\.io/gitfacet/gitfacet-gateway-saas(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid gateway image"; exit 1; }
           [[ "$web" =~ ^ghcr\.io/gitfacet/gitfacet-web(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid web image"; exit 1; }
           echo "gateway_image=$gw" >> "$GITHUB_OUTPUT"
           echo "web_image=$web" >> "$GITHUB_OUTPUT"
       - name: Current image digests (for rollback)
         id: previous
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
@@ -808,6 +835,8 @@ jobs:
       # A service whose first deployment failed is tainted: untaint it, or every later plan fails
       # ("Railway resource already exists"). See the script.
       - name: Railway services whose first deployment failed are updated, not replaced
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
@@ -817,6 +846,7 @@ jobs:
         run: echo "started=true" >> "$GITHUB_OUTPUT"
       - name: Prepare Railway resources for the initial web deployment
         env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
           GW: ${{ steps.images.outputs.gateway_image }}
           WEB: ${{ steps.images.outputs.web_image }}
         run: |
@@ -825,6 +855,7 @@ jobs:
           bash infra/scripts/railway-prepare-apply.sh infra/envs/prod "$GW" "$WEB" josh-cache
       - name: tofu apply prod (including web pre-deploy migrations)
         env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
           GW: ${{ steps.images.outputs.gateway_image }}
           WEB: ${{ steps.images.outputs.web_image }}
         run: |

@@ -159,7 +159,9 @@ jobs:
           push: false
           tags: git-acl-release:cd
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=git-acl-dist
+          cache-from: |
+            type=gha,scope=git-acl-dist
+            type=gha,scope=gitfacet-gateway-saas
           cache-to: type=gha,mode=max,scope=git-acl-dist
 
       - name: Quick smoke check on assembled image
@@ -175,7 +177,11 @@ jobs:
         if: steps.scope.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          docker save git-acl-release:cd | gzip -1 >"$RUNNER_TEMP/git-acl-release.tar.gz"
+          if command -v pigz >/dev/null 2>&1; then
+            docker save git-acl-release:cd | pigz -1 >"$RUNNER_TEMP/git-acl-release.tar.gz"
+          else
+            docker save git-acl-release:cd | gzip -1 >"$RUNNER_TEMP/git-acl-release.tar.gz"
+          fi
           (cd "$RUNNER_TEMP" && sha256sum git-acl-release.tar.gz >git-acl-release.tar.gz.sha256)
 
       - name: Checksums of assembled directory (DIST_SHA256SUMS)
