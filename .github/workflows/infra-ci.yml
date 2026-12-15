@@ -61,25 +61,45 @@ jobs:
   verify:
     # plan and apply-oss-demo need verify, so an inventory dispatch skips them too.
     if: github.event_name != 'workflow_dispatch' || !inputs.inventory
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          tofu_prebaked=false
+          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
+          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
+          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
+          mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
+          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ] && [ -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/
+          fi
+          {
+            echo "tofu_prebaked=$tofu_prebaked"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+          } >> "$GITHUB_OUTPUT"
       - name: Tool versions
         run: |
           grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
           echo "TF_PLUGIN_CACHE_DIR=$RUNNER_TEMP/tofu-plugin-cache" >> "$GITHUB_ENV"
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: steps.runner_env.outputs.tofu_prebaked != 'true'
         with:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
           tofu_wrapper: false
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.runner_env.outputs.tofu_cache_dir == ''
         with:
           path: ${{ runner.temp }}/tofu-plugin-cache
-          key: tofu-plugins-v1-${{ runner.os }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
-          restore-keys: tofu-plugins-v1-${{ runner.os }}-
+          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Formatting
         run: tofu fmt -check -recursive infra
       - name: Warm OpenTofu provider cache
@@ -141,7 +161,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -186,19 +206,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          tofu_prebaked=false
+          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
+          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
+          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
+          mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
+          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ] && [ -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/
+          fi
+          {
+            echo "tofu_prebaked=$tofu_prebaked"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+          } >> "$GITHUB_OUTPUT"
       - name: Tool versions
         run: |
           grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
           echo "TF_PLUGIN_CACHE_DIR=$RUNNER_TEMP/tofu-plugin-cache" >> "$GITHUB_ENV"
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: steps.runner_env.outputs.tofu_prebaked != 'true'
         with:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
           tofu_wrapper: false
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.runner_env.outputs.tofu_cache_dir == ''
         with:
           path: ${{ runner.temp }}/tofu-plugin-cache
-          key: tofu-plugins-v1-${{ runner.os }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
-          restore-keys: tofu-plugins-v1-${{ runner.os }}-
+          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: State database (read-only)
         id: tfstate
         env:
@@ -317,7 +357,7 @@ jobs:
   apply-oss-demo:
     needs: [verify]
     if: github.event_name == 'workflow_dispatch' && inputs.apply == 'oss-demo' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     concurrency:
       group: tofu-apply-oss-demo
@@ -335,15 +375,42 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          tofu_prebaked=false
+          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
+          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
+          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
+          mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
+          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ] && [ -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/
+          fi
+          {
+            echo "tofu_prebaked=$tofu_prebaked"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+          } >> "$GITHUB_OUTPUT"
       - name: Tool versions
         run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: steps.runner_env.outputs.tofu_prebaked != 'true'
         with:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
           tofu_wrapper: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.runner_env.outputs.tofu_cache_dir == ''
+        with:
+          path: ${{ runner.temp }}/tofu-plugin-cache
+          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: State database (create if missing)
         run: bash infra/bootstrap/create-tfstate-db.sh
       - name: tofu apply oss-demo
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tofu-plugin-cache
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
@@ -360,7 +427,7 @@ jobs:
       !cancelled() && github.event_name == 'workflow_dispatch' && inputs.apply == 'apex-bridge' && !inputs.inventory &&
       github.ref == 'refs/heads/main' &&
       (needs.verify.result == 'success' || inputs.apex_mode == 'pages')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     concurrency:
       group: tofu-apply-apex-bridge
@@ -376,16 +443,42 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          tofu_prebaked=false
+          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
+          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
+          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
+          mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
+          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ] && [ -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/
+          fi
+          {
+            echo "tofu_prebaked=$tofu_prebaked"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+          } >> "$GITHUB_OUTPUT"
       - name: Tool versions
         run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: steps.runner_env.outputs.tofu_prebaked != 'true'
         with:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
           tofu_wrapper: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.runner_env.outputs.tofu_cache_dir == ''
+        with:
+          path: ${{ runner.temp }}/tofu-plugin-cache
+          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: State database (create if missing)
         run: bash infra/bootstrap/create-tfstate-db.sh
       - name: tofu apply apex-bridge
         env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tofu-plugin-cache
           REQUESTED_APEX_MODE: ${{ inputs.apex_mode }}
         run: |
           set -euo pipefail
@@ -431,7 +524,7 @@ jobs:
   # Read-only inventory of the Railway workspace, on manual dispatch only.
   inventory:
     if: github.event_name == 'workflow_dispatch' && inputs.inventory
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
