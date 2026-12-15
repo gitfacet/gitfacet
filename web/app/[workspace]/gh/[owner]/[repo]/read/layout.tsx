@@ -6,7 +6,7 @@ import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import { isEmptyRecord, myReadableRepos, readerContext } from "@/lib/server/reader";
 import { currentSession } from "@/lib/server/session";
 import { store } from "@/lib/server/store";
-import { readerPath, replicaPath, workspacePath } from "@/lib/workspace-paths";
+import { readerPath, replicaPath, workspaceIntegrationsPath, workspacePath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
@@ -59,6 +59,7 @@ export default async function ReaderLayout({
         workspaceHref={admin ? workspacePath(ctx.workspace.slug) : null}
         repos={repos.length > 1 ? repos : []}
         current={ctx.record.githubRepo}
+        integrationsHref={workspaceIntegrationsPath(ctx.workspace.slug)}
         me={ctx.me}
       />
       <div className="h-full min-w-0 flex-1">{children}</div>

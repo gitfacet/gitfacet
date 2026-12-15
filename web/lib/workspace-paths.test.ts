@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isReservedWorkspaceSlug, keepQuery, replicaName, replicaPath, slugProblem, workspacePath, workspaceSettingsPath } from "./workspace-paths.ts";
+import { isReservedWorkspaceSlug, keepQuery, replicaName, replicaPath, RESERVED_WORKSPACE_SECTIONS, slugProblem, workspaceIntegrationsPath, workspacePath, workspaceSettingsPath } from "./workspace-paths.ts";
 
 test("workspace and replica paths", () => {
   assert.equal(workspacePath("acme"), "/acme");
@@ -18,6 +18,13 @@ test("app routes can never be workspace slugs", () => {
 test("keepQuery keeps only the listed string params", () => {
   assert.equal(keepQuery({ connected: "acme", other: "x", github: ["a"] }, ["connected", "github"]), "?connected=acme");
   assert.equal(keepQuery({}, ["connected"]), "");
+});
+
+test("integrations path, and the names reserved under a workspace", () => {
+  assert.equal(workspaceIntegrationsPath("acme"), "/acme/integrations");
+  for (const s of ["settings", "integrations"]) assert.ok(RESERVED_WORKSPACE_SECTIONS.has(s), s);
+  // /integrations redirects to the active workspace's page, so it can't be a workspace slug either.
+  assert.ok(isReservedWorkspaceSlug("integrations"));
 });
 
 test("settings paths", () => {

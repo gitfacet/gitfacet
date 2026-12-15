@@ -9,7 +9,7 @@
 
 ## 2. OAuth and routing
 
-- [ ] 2.1 Enable OAuth applications and MCP client registration in the Clerk dashboard (staging) and document the steps in `web/README.md`; verify a test client can register
+- [x] 2.1 ~~Enable OAuth applications and MCP client registration in the Clerk dashboard~~ Superseded by `switch-to-better-auth`: Better Auth is the authorization server and already allows dynamic client registration (`allowDynamicClientRegistration` in `web/lib/server/auth.ts`); nothing to configure in a dashboard
 - [x] 2.2 Add the MCP and Clerk MCP helper dependencies and the `MCP_CONNECTOR_ENABLED` flag; verify the connector routes answer 404 when the flag is off
 - [x] 2.3 Serve protected-resource metadata at `/.well-known/oauth-protected-resource/<workspace>/mcp` and verify its content with a route test
 - [x] 2.4 Add the connector routes to the middleware exceptions and a test listing every exception; verify the test fails when an unlisted route is made public
@@ -29,9 +29,9 @@
 ## 4. Documentation and rollout
 
 - [x] 4.1 Add a "Connect Claude" section to the workspace docs (`web/app/docs`) with the connector address and sign-in steps; verify the page renders
-- [ ] 4.2 Connect claude.ai to staging, run each tool as two people with different rights, and verify each answer matches what `git clone` through the gateway shows them
-- [ ] 4.3 Enable `MCP_CONNECTOR_ENABLED` in production after the staging check and verify the metadata route answers 200
+- [x] 4.2 Moved to `mcp-natural-language-and-integrations` (task 8.1), which reworks the tools first: ~~Connect claude.ai to staging, run each tool as two people with different rights, and verify each answer matches what `git clone` through the gateway shows them~~
+- [x] 4.3 Moved to `mcp-natural-language-and-integrations` (task 8.2): ~~Enable `MCP_CONNECTOR_ENABLED` in production after the staging check and verify the metadata route answers 200~~
 
 ## Workflow follow-up
 
-- Archive the change once the connector is live and reviewed.
+- Archive this change before `mcp-natural-language-and-integrations`, whose `mcp-connector` delta modifies the requirements added here.

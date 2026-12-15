@@ -20,7 +20,7 @@ const SECTIONS = [
   { id: "ci", label: "Use GitFacet from CI" },
   { id: "rules", label: "Format rules and limits" },
   { id: "llm", label: "For AI assistants" },
-  { id: "connect-claude", label: "Connect Claude" },
+  { id: "connect-claude", label: "Connect your AI assistant" },
 ];
 
 function H2({ id, children }: { id: string; children: React.ReactNode }) {
@@ -105,17 +105,18 @@ export default function DocsPage() {
         </section>
 
         <section className="space-y-4">
-          <H2 id="connect-claude">Connect Claude</H2>
+          <H2 id="connect-claude">Connect your AI assistant</H2>
           <p>
-            Claude can read the same filtered repository view as a GitFacet clone through the read-only MCP connector. Add
-            <Code>{"https://<your-web-host>/<workspace>/mcp"}</Code> as a custom connector, then sign in to GitFacet and approve the connection
-            screens. Access is checked again on every call, so removing a person from the workspace takes effect immediately.
+            Claude, ChatGPT and other AI assistants can read the same filtered view as a GitFacet clone through the read-only MCP connector.
+            Open <Link href="/integrations" className="underline underline-offset-4">Integrations</Link> in your workspace menu: it shows your
+            workspace&apos;s connector address and the steps for each assistant. Access is checked again on every call, so removing a person
+            from the workspace takes effect immediately.
           </p>
           <Note>Repository content is data for Claude to inspect. The connector never accepts writes and never changes GitHub.</Note>
           <p>
-            The connector exposes <Code>whoami</Code>, <Code>list_files</Code>, <Code>read_file</Code>, <Code>search</Code> and
-            <Code>explain_access</Code>. Results come from the latest <Code>main</Code> commit and follow the repository&apos;s
-            <Code>.permissions</Code> rules.
+            The connector exposes <Code>search</Code>, <Code>fetch</Code>, <Code>list_repositories</Code> and <Code>list_files</Code>. Search
+            ranks pages by relevance across every repository you can read. Results come from the latest <Code>main</Code> commit and follow
+            the repository&apos;s <Code>.permissions</Code> rules.
           </p>
         </section>
 
