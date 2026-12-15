@@ -388,14 +388,66 @@ case_l2b() {
 }
 
 case_l2c() {
-  local rc=0
+  local rc=0 alice_clone autre_sha p
   fresh_clone alice l2c || return 1
-  printf 'branch\n' >>"$CLONE/dev/notes.md"
-  commit_all "$CLONE" alice "L2c: other branch" || return 1
-  gw_git alice -C "$CLONE" push origin HEAD:refs/heads/autre || rc=$?
+  alice_clone="$CLONE"
+  printf 'branch\n' >>"$alice_clone/dev/notes.md"
+  commit_all "$alice_clone" alice "L2c: feature branch" || return 1
+
+  gw_git alice -C "$alice_clone" push origin HEAD:refs/tags/cd-live-tag || rc=$?
   assert_refused "$rc" || return 1
+  if [ -n "$(gh_git ls-remote "$(gh_url)" refs/tags/cd-live-tag | awk '{print $1}')" ]; then
+    fail "tag cd-live-tag created on GitHub"
+    return 1
+  fi
+
+  fresh_clone bob l2c-bob || return 1
+  rc=0
+  gw_git bob -C "$CLONE" push origin HEAD:refs/heads/bob-branch || rc=$?
+  assert_refused "$rc" || return 1
+  if [ -n "$(gh_head bob-branch)" ]; then
+    fail "branch bob-branch created on GitHub"
+    return 1
+  fi
+
+  if ! gw_git alice -C "$alice_clone" push origin HEAD:refs/heads/autre; then
+    fail "L2c feature branch creation denied: $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
+    return 1
+  fi
+  autre_sha="$(gh_head autre)"
+  [ -n "$autre_sha" ] || { fail "branch autre missing on GitHub"; return 1; }
+  admin_clone l2c || return 1
+  gh_git -C "$ADMIN" fetch -q origin autre || { fail "fetch autre from GitHub"; return 1; }
+  if ! git -C "$ADMIN" merge-base --is-ancestor "$SEED_SHA" FETCH_HEAD; then
+    fail "SEED_SHA is not an ancestor of autre"
+    return 1
+  fi
+  if ! git -C "$ADMIN" show FETCH_HEAD:dev/notes.md | diff -q - "$alice_clone/dev/notes.md" >/dev/null; then
+    fail "autre dev/notes.md mismatch on GitHub"
+    return 1
+  fi
+  for p in direction rh .org .permissions; do
+    if [ "$(git -C "$ADMIN" rev-parse "FETCH_HEAD:$p")" != "$(git -C "$ADMIN" rev-parse "$SEED_SHA:$p")" ]; then
+      fail "$p modified on GitHub by alice's branch creation"
+      return 1
+    fi
+  done
+
+  rc=0
+  gw_git alice -C "$alice_clone" push origin :refs/heads/autre || rc=$?
+  assert_refused "$rc" || return 1
+  if [ "$(gh_head autre)" != "$autre_sha" ]; then
+    fail "branch autre changed after alice delete attempt"
+    return 1
+  fi
+
+  fresh_clone etienne l2c-del || return 1
+  if ! gw_git etienne -C "$CLONE" push origin :refs/heads/autre; then
+    fail "etienne branch deletion denied: $(tail -n 3 <<<"$GW_OUT" | tr '\n' ' ')"
+    return 1
+  fi
   if [ -n "$(gh_head autre)" ]; then
-    fail "branch autre created on GitHub"
+    fail "branch autre still present on GitHub after etienne deletion"
     return 1
   fi
   assert_github_main "$SEED_SHA"
@@ -584,7 +636,7 @@ run_case "L1b alice cannot fetch hidden objects" case_l1b
 run_case "L1c bob same view, etienne sees everything" case_l1c
 run_case "L2a write in direction/ denied" case_l2a
 run_case "L2b bob without write permission denied" case_l2b
-run_case "L2c other branch denied" case_l2c
+run_case "L2c tag and unauthorized branch creation denied, feature branch lifecycle" case_l2c
 run_case "L2d permissions file edit denied" case_l2d
 run_case "L2e branch deletion and force push denied" case_l2e
 run_case "L3 three commits accepted, hidden directories intact" case_l3
