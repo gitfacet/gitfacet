@@ -28,7 +28,14 @@
     "LC_*",
     "XDG_*",
     "HOSTNAME",
-    "SSH_AUTH_SOCK"
+    "SSH_AUTH_SOCK",
+    "SCCACHE_*",
+    "RUSTC_WRAPPER",
+    "GITFACET_LOCAL_*",
+    "GITFACET_BUILDKIT_*",
+    "NPM_CONFIG_*",
+    "TRIVY_CACHE_DIR",
+    "E2E_CORE_JOBS"
   ],
   "globalDependencies": [
     ".github/workflows/ci.yml",
@@ -349,7 +356,49 @@
         "GITFACET_DIST_RELEASE_EDIT"
       ]
     },
-    "e2e-security": {
+    "e2e-security-1": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**",
+        "!**/target/**",
+        "!**/node_modules/**",
+        "!**/.work/**",
+        "!tests/e2e/.cache/**",
+        "!**/__pycache__/**",
+        "!**/*.pyc",
+        "!web/.next/**",
+        "!web/.next-*",
+        "!web/.next-*/**",
+        "!web/.vercel/**",
+        "!web/.clerk/**",
+        "!web/next-env.d.ts",
+        "!**/*.tsbuildinfo",
+        "!web/.env",
+        "!web/.env[!.]*",
+        "!web/.env.[!e]*",
+        "!**/.env.local",
+        "!**/*.local.env",
+        "!**/.terraform/**",
+        "!**/*.tfplan",
+        "!**/plan.bin",
+        "!**/*.tfstate",
+        "!**/*.tfstate.backup",
+        "!**/.ci-out/**",
+        "!**/.turbo/**"
+      ],
+      "outputs": [],
+      "env": [
+        "GITFACET_DIST_RELEASE_EDIT"
+      ]
+    },
+    "e2e-security-2": {
       "inputs": [
         "server/**",
         "cli/**",
@@ -725,6 +774,48 @@
       ]
     },
     "e2e-load-2": {
+      "inputs": [
+        "server/**",
+        "cli/**",
+        "tests/e2e/**",
+        "tests/phase0/**",
+        "deny.toml",
+        "dist/**",
+        "tests/ci/**",
+        ".trivyignore*",
+        "!dist/release/**",
+        "!**/target/**",
+        "!**/node_modules/**",
+        "!**/.work/**",
+        "!tests/e2e/.cache/**",
+        "!**/__pycache__/**",
+        "!**/*.pyc",
+        "!web/.next/**",
+        "!web/.next-*",
+        "!web/.next-*/**",
+        "!web/.vercel/**",
+        "!web/.clerk/**",
+        "!web/next-env.d.ts",
+        "!**/*.tsbuildinfo",
+        "!web/.env",
+        "!web/.env[!.]*",
+        "!web/.env.[!e]*",
+        "!**/.env.local",
+        "!**/*.local.env",
+        "!**/.terraform/**",
+        "!**/*.tfplan",
+        "!**/plan.bin",
+        "!**/*.tfstate",
+        "!**/*.tfstate.backup",
+        "!**/.ci-out/**",
+        "!**/.turbo/**"
+      ],
+      "outputs": [],
+      "env": [
+        "GITFACET_DIST_RELEASE_EDIT"
+      ]
+    },
+    "e2e-load-3": {
       "inputs": [
         "server/**",
         "cli/**",

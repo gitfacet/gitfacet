@@ -107,7 +107,29 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2129
+          local_cache=false; prebaked_node=false; prebaked_rust=false; prebaked_cargo_tools=false; prebaked_cyclonedx=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
+          command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cargo_tools=true
+          command -v cargo >/dev/null 2>&1 && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
+          {
+            echo "local_cache=$local_cache"
+            echo "prebaked_node=$prebaked_node"
+            echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_cargo_tools=$prebaked_cargo_tools"
+            echo "prebaked_cyclonedx=$prebaked_cyclonedx"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "local_registry=${GITFACET_LOCAL_REGISTRY:-}"
+          } >>"$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.runner_env.outputs.prebaked_rust != 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
@@ -115,6 +137,7 @@ jobs:
       # Restore the default-branch Cargo target cache. Verify export seeds its isolated target
       # directory from server/target/debug and cli/target/debug in the next step.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.runner_env.outputs.local_cache != 'true'
         with:
           workspaces: |
             server
@@ -143,14 +166,18 @@ jobs:
               exit 1
               ;;
           esac
-          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
-          printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
-          printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then
+            curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
+            printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
+          fi
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then
+            curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
+            printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
+          fi
           mkdir -p "$HOME/.local/bin"
-          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
-          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
-          pipx install --force "zizmor==${ZIZMOR_VERSION}"
+          command -v trivy >/dev/null 2>&1 || tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
+          command -v actionlint >/dev/null 2>&1 || tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
+          if ! command -v zizmor >/dev/null 2>&1 || ! zizmor --version 2>&1 | grep -qF "$ZIZMOR_VERSION"; then pipx install --force "zizmor==${ZIZMOR_VERSION}"; fi
 
       - name: Assemble public export (without .github)
         env:
@@ -158,8 +185,21 @@ jobs:
         run: ./dist/assemble-public.sh "$RUNNER_TEMP/public-export"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.runner_env.outputs.buildkit_addr == ''
+      - name: Register remote BuildKit builder # zizmor: ignore[github-env]
+        if: steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKit_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: | # zizmor: ignore[github-env]
+          set -euo pipefail
+          builder="gitfacet-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote "$BUILDKit_ADDR"
+          docker buildx use "$builder"
+          echo "BUILDX_BUILDER=$builder" >>"$GITHUB_ENV"
+          echo "GITFACET_BUILDER=$builder" >>"$GITHUB_ENV"
 
       - name: Build public export image with a read-only layer cache
+        if: steps.runner_env.outputs.buildkit_addr == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ runner.temp }}/public-export
@@ -171,6 +211,12 @@ jobs:
           cache-from: |
             type=gha,scope=gitfacet-server-public${{ runner.arch == 'ARM64' && '-arm64' || '' }}
             type=gha,scope=git-acl-dist${{ runner.arch == 'ARM64' && '-arm64' || '' }}
+
+      - name: Build public export image with remote BuildKit
+        if: steps.runner_env.outputs.buildkit_addr != ''
+        run: |
+          set -euo pipefail
+          docker buildx build --load --progress plain -t gitfacet-server-public:verify "$RUNNER_TEMP/public-export"
 
       # Before touching the external token: nothing private, green code, healthy image.
       # Tools installed above are added to this step's PATH only (never written to GITHUB_PATH
@@ -222,6 +268,9 @@ jobs:
           path: ${{ runner.temp }}/public-export-artifact/public-export.tar
           retention-days: 7
           if-no-files-found: error
+      - name: Remove remote BuildKit builder
+        if: always() && steps.runner_env.outputs.buildkit_addr != ''
+        run: docker buildx rm "${GITFACET_BUILDER:-}" || true
 
   sync-pr:
     name: push sync/oss-main and open PR
