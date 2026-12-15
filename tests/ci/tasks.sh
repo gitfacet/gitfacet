@@ -312,7 +312,16 @@ task_image-scan() {
 # CycloneDX inventories for the image, Rust crates and web app (pushes to main only).
 # shellcheck disable=SC2329 # called indirectly via locked
 web_sbom_unlocked() {
-  (cd web && npm ci --prefer-offline --ignore-scripts --no-fund --no-audit && npm sbom --sbom-format cyclonedx >"$1/sbom-web.cdx.json")
+  (
+    cd web
+    lock_sha=$(shasum -a 256 package-lock.json | awk '{print $1}')
+    stamp=node_modules/.gitfacet-lock-sha256
+    if [[ ! -d node_modules || ! -f $stamp || $(<"$stamp") != "$lock_sha" ]]; then
+      npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
+      printf '%s\n' "$lock_sha" >"$stamp"
+    fi
+    npm sbom --sbom-format cyclonedx >"$1/sbom-web.cdx.json"
+  )
 }
 task_sbom() {
   local d f sbom="$OUT/sbom"

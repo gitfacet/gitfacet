@@ -28,7 +28,7 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   parallel_passed=0
   parallel_failed=0
   parallel_pids=()
-  parallel_names=(A B C)
+  parallel_names=(A1 A2 A3 A4 B C)
   parallel_cache=${TF_PLUGIN_CACHE_DIR:-$parallel_root/plugin-cache}
   mkdir -p "$parallel_cache"
   if [[ ${DRY_RUN_CACHE_WARMED:-0} != 1 || -z ${TF_PLUGIN_CACHE_DIR:-} ]] && command -v "${TOFU:-tofu}" >/dev/null 2>&1; then
@@ -71,7 +71,7 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   ((parallel_failed == 0)) || parallel_rc=1
   exit "$parallel_rc"
 fi
-dry_run_group=${DRY_RUN_GROUP:-A}
+dry_run_group=${DRY_RUN_GROUP:-A1}
 tofu_bin=${TOFU:-tofu}
 work=$(mktemp -d "${TMPDIR:-/tmp}/gf-dry-run.XXXXXX")
 mock_pid=''
@@ -96,16 +96,24 @@ mkdir -p "$TF_PLUGIN_CACHE_DIR"
 unset GODADDY_API_TOKEN TF_VAR_godaddy_api_token CLOUDFLARE_API_TOKEN TF_VAR_cloudflare_api_token \
   CLOUDFLARE_ZONE_ID TF_VAR_cloudflare_zone_id
 
-# Step 6 uses the default zone of the dns-fixture root (dryrun.test).
-python3 "$root/infra/tests/mock-apis.py" serve "$work/mock" "$work/ready.json" &
-mock_pid=$!
-for _ in $(seq 1 50); do [[ -s $work/ready.json ]] && break; sleep 0.1; done
-[[ -s $work/ready.json ]] || { echo "dry-run: mock services failed to start" >&2; exit 2; }
+# Step 6 uses the default zone of the dns-fixture root (dryrun.test). Migrations are fully
+# self-contained and do not need the mock HTTP services.
+if [[ $dry_run_group != C ]]; then
+  python3 "$root/infra/tests/mock-apis.py" serve "$work/mock" "$work/ready.json" &
+  mock_pid=$!
+  for _ in $(seq 1 50); do [[ -s $work/ready.json ]] && break; sleep 0.1; done
+  [[ -s $work/ready.json ]] || { echo "dry-run: mock services failed to start" >&2; exit 2; }
+fi
 calls=$work/mock/calls.jsonl
 
 export RAILWAY_API_TOKEN=dry-run RAILWAY_WORKSPACE_ID=ws-dry-run
-RAILWAY_GRAPHQL_ENDPOINT=$(jq -r .railway "$work/ready.json")
-CLOUDFLARE_API_URL=$(jq -r .cloudflare "$work/ready.json")
+if [[ $dry_run_group == C ]]; then
+  RAILWAY_GRAPHQL_ENDPOINT=http://127.0.0.1:1/graphql
+  CLOUDFLARE_API_URL=http://127.0.0.1:1
+else
+  RAILWAY_GRAPHQL_ENDPOINT=$(jq -r .railway "$work/ready.json")
+  CLOUDFLARE_API_URL=$(jq -r .cloudflare "$work/ready.json")
+fi
 export RAILWAY_GRAPHQL_ENDPOINT
 passed=0 failed=0
 ok() { echo "OK     $*"; passed=$((passed + 1)); }
@@ -124,7 +132,7 @@ count_since() { # <n> <jq filter>
 tfstate=$root/infra/bootstrap/create-tfstate-db.sh
 pg_re='^PG_CONN_STR=postgres://tfstate:[0-9a-f]{48}@tfstate\.proxy\.rlwy\.test:54321/tfstate\?sslmode=require$'
 
-if [[ $dry_run_group == A ]]; then
+if [[ $dry_run_group == A1 ]]; then
 
 # ---------------------------------------------------------------- 1. missing database
 echo "== 1. create-tfstate-db.sh --print-only on empty workspace"
@@ -160,6 +168,9 @@ rc=0
 "$root/infra/scripts/railway-ids.sh" gitfacet-tfstate production unknown >/dev/null 2>&1 || rc=$?
 check "unknown name: exit code 4 (rc=$rc)" test "$rc" = 4
 
+fi
+
+if [[ $dry_run_group == A2 ]]; then
 # ---------------------------------------------------------------- 6. dns module
 echo "== 6. dns and site-edge modules against mock Cloudflare"
 fx=$work/dns-fixture
@@ -676,7 +687,7 @@ unset TF_VAR_cloudflare_api_url TF_VAR_cloudflare_api_token TF_VAR_cloudflare_ac
 
 fi
 
-if [[ $dry_run_group == A ]]; then
+if [[ $dry_run_group == A3 ]]; then
 # ---------------------------------------------------------------- 0. curl portability
 echo "== 0. curl script portability (no -H @<(...))"
 no_proc_sub_headers() {
@@ -1204,6 +1215,13 @@ PY2
 }
 check "cd-saas.yml: verify-production never fails on the apex position read or marker upload, only on the checks" verify_production_position_never_fails
 
+fi
+
+if [[ $dry_run_group == A4 ]]; then
+# The later checks consume the first-deployment plans created in this worker.
+wf=$root/.github/workflows
+fake_bin=$work/fake-bin
+mkdir -p "$fake_bin"
 # ---------------------------------------------------------------- 12. first deployment ordering
 # The gateway's /ready health check needs the OIDC issuer, which is the web app. Proved on the real
 # staging and prod roots (local state): the gateway waits for the web service, and the web service

@@ -148,8 +148,13 @@ jobs:
             | jq -e '.name == "GitFacet Staging" and .public == false and .request_oauth_on_install == true'
       - name: Configuration scan (Trivy)
         run: |
-          docker run --rm -v "$PWD:/src:ro" -w /src "aquasec/trivy:${TRIVY_VERSION}" \
-            config --exit-code 1 --severity HIGH,CRITICAL infra
+          set -euo pipefail
+          if command -v trivy >/dev/null 2>&1 && trivy --version | grep -q "Version: ${TRIVY_VERSION}"; then
+            trivy config --exit-code 1 --severity HIGH,CRITICAL infra
+          else
+            docker run --rm -v "$PWD:/src:ro" -w /src "aquasec/trivy:${TRIVY_VERSION}" \
+              config --exit-code 1 --severity HIGH,CRITICAL infra
+          fi
       - name: Dry run against mock services
         env:
           DRY_RUN_CACHE_WARMED: "1"
