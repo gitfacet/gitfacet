@@ -28,7 +28,7 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   parallel_passed=0
   parallel_failed=0
   parallel_pids=()
-  parallel_names=(A B C)
+  parallel_names=(A1 A2 A3 A4 B1 B2 B3 B4 B5 C)
   parallel_cache=${TF_PLUGIN_CACHE_DIR:-$parallel_root/plugin-cache}
   mkdir -p "$parallel_cache"
   if [[ ${DRY_RUN_CACHE_WARMED:-0} != 1 || -z ${TF_PLUGIN_CACHE_DIR:-} ]] && command -v "${TOFU:-tofu}" >/dev/null 2>&1; then
@@ -71,12 +71,14 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   ((parallel_failed == 0)) || parallel_rc=1
   exit "$parallel_rc"
 fi
-dry_run_group=${DRY_RUN_GROUP:-A}
+dry_run_group=${DRY_RUN_GROUP:-A1}
 tofu_bin=${TOFU:-tofu}
 work=$(mktemp -d "${TMPDIR:-/tmp}/gf-dry-run.XXXXXX")
 mock_pid=''
+pg_name=''
 
 cleanup() {
+  if [[ -n $pg_name ]]; then docker rm -f "$pg_name" >/dev/null 2>&1 || true; fi
   if [[ -n $mock_pid ]]; then kill "$mock_pid" 2>/dev/null || true; wait "$mock_pid" 2>/dev/null || true; fi
   if [[ ${KEEP:-0} != 1 ]]; then rm -rf "$work"; else echo "directory kept: $work"; fi
 }
@@ -96,16 +98,24 @@ mkdir -p "$TF_PLUGIN_CACHE_DIR"
 unset GODADDY_API_TOKEN TF_VAR_godaddy_api_token CLOUDFLARE_API_TOKEN TF_VAR_cloudflare_api_token \
   CLOUDFLARE_ZONE_ID TF_VAR_cloudflare_zone_id
 
-# Step 6 uses the default zone of the dns-fixture root (dryrun.test).
-python3 "$root/infra/tests/mock-apis.py" serve "$work/mock" "$work/ready.json" &
-mock_pid=$!
-for _ in $(seq 1 50); do [[ -s $work/ready.json ]] && break; sleep 0.1; done
-[[ -s $work/ready.json ]] || { echo "dry-run: mock services failed to start" >&2; exit 2; }
+# Step 6 uses the default zone of the dns-fixture root (dryrun.test). Migrations are fully
+# self-contained and do not need the mock HTTP services.
+if [[ $dry_run_group != C ]]; then
+  python3 "$root/infra/tests/mock-apis.py" serve "$work/mock" "$work/ready.json" &
+  mock_pid=$!
+  for _ in $(seq 1 50); do [[ -s $work/ready.json ]] && break; sleep 0.1; done
+  [[ -s $work/ready.json ]] || { echo "dry-run: mock services failed to start" >&2; exit 2; }
+fi
 calls=$work/mock/calls.jsonl
 
 export RAILWAY_API_TOKEN=dry-run RAILWAY_WORKSPACE_ID=ws-dry-run
-RAILWAY_GRAPHQL_ENDPOINT=$(jq -r .railway "$work/ready.json")
-CLOUDFLARE_API_URL=$(jq -r .cloudflare "$work/ready.json")
+if [[ $dry_run_group == C ]]; then
+  RAILWAY_GRAPHQL_ENDPOINT=http://127.0.0.1:1/graphql
+  CLOUDFLARE_API_URL=http://127.0.0.1:1
+else
+  RAILWAY_GRAPHQL_ENDPOINT=$(jq -r .railway "$work/ready.json")
+  CLOUDFLARE_API_URL=$(jq -r .cloudflare "$work/ready.json")
+fi
 export RAILWAY_GRAPHQL_ENDPOINT
 passed=0 failed=0
 ok() { echo "OK     $*"; passed=$((passed + 1)); }
@@ -124,7 +134,7 @@ count_since() { # <n> <jq filter>
 tfstate=$root/infra/bootstrap/create-tfstate-db.sh
 pg_re='^PG_CONN_STR=postgres://tfstate:[0-9a-f]{48}@tfstate\.proxy\.rlwy\.test:54321/tfstate\?sslmode=require$'
 
-if [[ $dry_run_group == A ]]; then
+if [[ $dry_run_group == A1 ]]; then
 
 # ---------------------------------------------------------------- 1. missing database
 echo "== 1. create-tfstate-db.sh --print-only on empty workspace"
@@ -205,6 +215,9 @@ rc=0
 "$root/infra/scripts/railway-ids.sh" gitfacet-tfstate production unknown >/dev/null 2>&1 || rc=$?
 check "unknown name: exit code 4 (rc=$rc)" test "$rc" = 4
 
+fi
+
+if [[ $dry_run_group == A2 ]]; then
 # ---------------------------------------------------------------- 6. dns module
 echo "== 6. dns and site-edge modules against mock Cloudflare"
 fx=$work/dns-fixture
@@ -285,7 +298,7 @@ unset TF_VAR_cloudflare_api_url
 
 fi
 
-if [[ $dry_run_group == B ]]; then
+if [[ $dry_run_group == B* ]]; then
 # ---------------------------------------------------------------- 6b. apex-bridge switch
 echo "== 6b. apex-bridge switch: production without and with state, cutover, rollback, guard"
 # The real root with a local state instead of the pg backend, on the mock zone dryrun.test. The
@@ -394,8 +407,9 @@ refused_no_write() { # <requested mode>: the apply fails before any write to Clo
   [[ $rc != 0 && -z $(writes_since "$n") ]]
 }
 txt_kept() { # the TXT record is still in the state with the production value
-  "$tofu_bin" -chdir="$ab" state show -no-color 'module.dns.cloudflare_dns_record.record["landing-verify"]' 2>/dev/null |
-    grep -Fq "$verify_value"
+  local out
+  out=$("$tofu_bin" -chdir="$ab" state show -no-color 'module.dns.cloudflare_dns_record.record["landing-verify"]' 2>/dev/null) || return 1
+  grep -Fq "$verify_value" <<<"$out"
 }
 fields() { grep -E "^($1)=" | cut -d= -f2- | tr '\n' ' '; } # <key|key…>: values of those KEY=value lines
 with_env() { # KEY=value… -- command…: runs the command with those variables exported, in a subshell
@@ -409,6 +423,17 @@ with_env() { # KEY=value… -- command…: runs the command with those variables
   )
 }
 fails() { ! "$@"; }
+cf_zone_ssl() { # <mode>: sets the zone SSL mode directly on the mock (the zone as it is today)
+  curl -sS -o /dev/null -X PATCH -H 'Authorization: Bearer dry-run' -H 'Content-Type: application/json' \
+    -d "{\"value\": \"$1\"}" "$CLOUDFLARE_API_URL/zones/$TF_VAR_cloudflare_zone_id/settings/ssl"
+}
+seed_apex_with_prod() { # silent baseline setup for B2..B5 (pages applied with production TXT record)
+  abt init -input=false -lockfile=readonly || { cat "$work/tofu.log" >&2; return 1; }
+  write_prod_state
+  apply_mode pages || { cat "$work/tofu.log" >&2; return 1; }
+}
+
+if [[ $dry_run_group == B1 ]]; then
 check "apex-bridge: tofu init" abt init -input=false -lockfile=readonly
 
 # Today's state, as the former site root left it: apex proxied to Pages, SSL strict, no TXT.
@@ -416,16 +441,13 @@ n=$(ncalls)
 check "seed: former site state applied" abt apply -auto-approve -var apex_mode=pages \
   -target=cloudflare_pages_domain.landing -target='module.dns.cloudflare_dns_record.record["landing-route"]' \
   -target='module.dns.cloudflare_dns_record.record["landing-www"]' -target=module.edge
-cf_zone_ssl() { # <mode>: sets the zone SSL mode directly on the mock (the zone as it is today)
-  curl -sS -o /dev/null -X PATCH -H 'Authorization: Bearer dry-run' -H 'Content-Type: application/json' \
-    -d "{\"value\": \"$1\"}" "$CLOUDFLARE_API_URL/zones/$TF_VAR_cloudflare_zone_id/settings/ssl"
-}
 check "seed: zone SSL strict, as today" cf_zone_ssl strict
 check "seed: apex proxied to $pages_target" test "$(writes_since "$n" | grep -c "CNAME $pages_target true")" = 1
 
 # Production without state: only pages; no TXT record; railway refused before any write.
+pos_out=$(position)
 check "no prod state: apex-position -> production absent, not read" \
-  test "$(pos_line production)/$(pos_line production_state)" = "absent/"
+  test "$(sed -n 's/^production=//p' <<<"$pos_out")/$(sed -n 's/^production_state=//p' <<<"$pos_out")" = "absent/"
 check "no prod state: pull request plan (keep) = 0 add, 1 change (SSL), 0 destroy" test "$(plan_counts keep)" = "0 1 0"
 check "no prod state: plan guard accepts the first pages apply" guard_accepts pages
 check "no prod state: railway refused, no write to Cloudflare" refused_no_write railway
@@ -472,11 +494,20 @@ for bad in vercel Railway; do
   check "REQUESTED_APEX_MODE='$bad' refused by apex-position.sh" fails with_env REQUESTED_APEX_MODE="$bad" -- position --export
 done
 check "message 'apex_mode must be pages or railway' displayed" grep -q 'apex_mode must be pages or railway' "$work/tofu.log"
+fi
 
 # The way back never depends on production (from railway each time): production unreadable,
 # without its output, for another domain, or without a target. pages still moves the apex back and
 # keeps the TXT record as last applied; railway is refused before any write.
-for case in corrupted no-output other-domain empty-target newer-tofu; do
+ab_cases=()
+case $dry_run_group in
+  B2) ab_cases=(corrupted no-output) ;;
+  B3) ab_cases=(other-domain empty-target) ;;
+  B4) ab_cases=(newer-tofu) ;;
+esac
+if ((${#ab_cases[@]})); then
+seed_apex_with_prod
+for case in "${ab_cases[@]}"; do
   write_prod_state
   apply_mode railway >/dev/null 2>&1 || true
   case $case in
@@ -497,6 +528,9 @@ for case in corrupted no-output other-domain empty-target newer-tofu; do
   check "prod $case: TXT record kept with its value" txt_kept
   check "prod $case: no drift" no_drift pages
 done
+fi
+
+if [[ $dry_run_group == B4 ]]; then
 # Empty verification value from production: never an empty TXT record (kept as last applied here).
 write_prod_state "$(web_domain_json "$railway_target" '')"
 check "prod empty verification value: pages plan, no change" no_drift pages
@@ -659,7 +693,10 @@ check "verify-production, pages: summary says the public front is not cut over" 
 check "verify-production, position unknown: a broken public front only warns" with_env APEX_MODE= STUB_PUBLIC_CODE=404 -- vpw
 check "verify-production, position unknown: the warning is written" grep -q '::warning::apex position unknown' "$work/vpw.log"
 check "verify-production, position unknown: a healthy public front passes" with_env APEX_MODE= -- vpw
+fi
 
+if [[ $dry_run_group == B5 ]]; then
+seed_apex_with_prod
 # The real pg backend (Docker): a state that does not exist prints an empty document, which must
 # read as "no production"; an existing production state is read by apex-position.sh and by
 # terraform_remote_state in a real apex-bridge plan; a state without outputs is "no-output".
@@ -670,9 +707,11 @@ else
   docker run -d --name "$pg_name" -e POSTGRES_PASSWORD=dryrun -e POSTGRES_DB=tfstate -p 127.0.0.1::5432 \
     "${PG_IMAGE:-postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0}" >/dev/null
   pg_port=$(docker port "$pg_name" 5432/tcp | head -n1 | sed 's/.*://')
-  # Over TCP: the entrypoint's temporary init server answers on the Unix socket, then restarts
-  # (web/scripts/test-migrations.sh).
-  for _ in $(seq 1 60); do docker exec "$pg_name" psql -h 127.0.0.1 -U postgres -d tfstate -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
+  for _ in $(seq 1 90); do
+    docker exec "$pg_name" psql -h 127.0.0.1 -U postgres -d tfstate -c 'SELECT 1' >/dev/null 2>&1 && break
+    [[ $(docker inspect -f '{{.State.Running}}' "$pg_name" 2>/dev/null || echo false) == true ]] || break
+    sleep 1
+  done
   pg_conn="postgres://postgres:dryrun@127.0.0.1:$pg_port/tfstate?sslmode=disable"
   pg_src() { printf '{"backend": "pg", "config": {"conn_str": "%s", "schema_name": "%s"}}' "$pg_conn" "$1"; }
   pg_position() { # <apex schema> <prod schema> [--export]
@@ -715,6 +754,8 @@ else
   pg_plan_changes() { local rc=0; pg_plan "$1" || rc=$?; [[ $rc == 2 ]]; } # exit 2 = changes planned
   check "pg: real plan, railway through the pg backend (the apex change is planned)" pg_plan_changes railway
   docker rm -f "$pg_name" >/dev/null 2>&1 || true
+  pg_name=''
+fi
 fi
 adopt pages || true
 unset TF_VAR_cloudflare_api_url TF_VAR_cloudflare_api_token TF_VAR_cloudflare_account_id \
@@ -723,7 +764,7 @@ unset TF_VAR_cloudflare_api_url TF_VAR_cloudflare_api_token TF_VAR_cloudflare_ac
 
 fi
 
-if [[ $dry_run_group == A ]]; then
+if [[ $dry_run_group == A3 ]]; then
 # ---------------------------------------------------------------- 0. curl portability
 echo "== 0. curl script portability (no -H @<(...))"
 no_proc_sub_headers() {
@@ -1394,6 +1435,13 @@ PY2
 }
 check "cd-saas.yml: verify-production never fails on the apex position read or marker upload, only on the checks" verify_production_position_never_fails
 
+fi
+
+if [[ $dry_run_group == A4 ]]; then
+# The later checks consume the first-deployment plans created in this worker.
+wf=$root/.github/workflows
+fake_bin=$work/fake-bin
+mkdir -p "$fake_bin"
 # ---------------------------------------------------------------- 12. first deployment ordering
 # The gateway's /ready health check needs the OIDC issuer, which is the web app. Proved on the real
 # staging and prod roots (local state): the gateway waits for the web service, and the web service
