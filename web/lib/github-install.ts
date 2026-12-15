@@ -29,6 +29,14 @@ export function retarget(redirect: string, next: NextPage | null): string {
   return redirect;
 }
 
+/**
+ * Whether the return choice must survive this redirect: the chooser (with or without a notice in
+ * its query) and another trip to GitHub still need it; every other outcome ends the install.
+ */
+export function keepsNext(redirect: string): boolean {
+  return redirect === "/connect/choose" || redirect.startsWith("/connect/choose?") || /^https?:/.test(redirect);
+}
+
 export type Session = { userId: string; orgId: string | null; orgRole: string | null };
 
 export type CookieOp = { name: string; value: string; maxAge: number; path: string };

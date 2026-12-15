@@ -1,7 +1,7 @@
 // Installation callback (§4.3.4) and claim flow (§4.3.5).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ACCOUNT_PROOF_COOKIE, CLAIM_COOKIE, NEXT_COOKIE, handleCallback, handleClaim, parseNext, retarget, startInstall, type ClaimDeps } from "./github-install.ts";
+import { ACCOUNT_PROOF_COOKIE, CLAIM_COOKIE, NEXT_COOKIE, handleCallback, handleClaim, keepsNext, parseNext, retarget, startInstall, type ClaimDeps } from "./github-install.ts";
 import { createInstallState, verifyAccountProof } from "./github-state.ts";
 import { APP_PERMISSIONS, type GhInstallation } from "./github-app.ts";
 import { memoryStore } from "./testing/memory-store.ts";
@@ -272,6 +272,10 @@ test("chooser: an unchecked organization is left out and the page says why", asy
   const s = setup({ membership: { Acme: APP_PERMISSIONS } });
   const out = await handleCallback(params(s.state, { installation_id: null }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
   assert.equal(out.redirect, "/connect/choose?github_error=app_permissions");
+  // The return to onboarding survives the chooser, notice or not.
+  assert.equal(retarget(out.redirect, "onboarding"), out.redirect);
+  assert.ok(keepsNext(out.redirect) && keepsNext("/connect/choose") && keepsNext("https://github.com/login/oauth/authorize?x=1"));
+  for (const r of ["/", "/?connected=acme", "/?github_error=app_permissions", "/connect/chooser", "/sign-in"]) assert.ok(!keepsNext(r), r);
   const cookie = out.cookies.find((c) => c.name === CLAIM_COOKIE)!;
   assert.equal((await handleClaim({ installation_id: 100 }, { userId: "user_alice" }, cookie.value, s.deps)).status, 403);
   assert.equal((await handleClaim({ installation_id: 101 }, { userId: "user_alice" }, cookie.value, s.deps)).status, 200);

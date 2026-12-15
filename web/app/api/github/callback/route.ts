@@ -1,7 +1,7 @@
 // GET /api/github/callback — GitHub redirect after installation (§4.3.4), and after a person proves
 // their own access to a repository (lib/github-access.ts): the GitHub App has a single callback.
 import { ACCESS_COOKIE, handleAccessCallback, isAccessState } from "@/lib/github-access";
-import { handleCallback, INSTALL_COOKIE, NEXT_COOKIE, parseNext, retarget } from "@/lib/github-install";
+import { handleCallback, INSTALL_COOKIE, keepsNext, NEXT_COOKIE, parseNext, retarget } from "@/lib/github-install";
 import { currentSession } from "@/lib/server/session";
 import { accessDeps, installDeps } from "@/lib/server/install-deps";
 import { readCookie, redirectWithCookies } from "@/lib/server/http";
@@ -40,6 +40,6 @@ export async function GET(req: Request) {
     deps,
   );
   // The return choice survives /connect/choose and another trip to GitHub, which still need it.
-  const cookies = out.redirect === "/connect/choose" || /^https?:/.test(out.redirect) ? out.cookies : [...out.cookies, { name: NEXT_COOKIE, value: "", maxAge: 0, path: "/api/github" }];
+  const cookies = keepsNext(out.redirect) ? out.cookies : [...out.cookies, { name: NEXT_COOKIE, value: "", maxAge: 0, path: "/api/github" }];
   return redirectWithCookies(req, retarget(out.redirect, next), cookies);
 }
