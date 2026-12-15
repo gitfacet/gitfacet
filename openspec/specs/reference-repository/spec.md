@@ -234,8 +234,28 @@ The reference repository SHALL obtain one shared upstream `ls-refs` response wit
 ### Requirement: Branch-count envelope
 The reference repository SHALL enforce `GITACL_MAX_BRANCHES`, default `200`, before publishing a snapshot. A repository with at most `50` heads MAY be inside the declared envelope. Above `50` and at or below `GITACL_MAX_BRANCHES` (including `branches == 200`), it remains served with `ALERT envelope`, `/status` counters, and the fixed push notice so reads, updates to existing branches, and super-admin deletions stay operational. Strictly above `GITACL_MAX_BRANCHES` (`branches > GITACL_MAX_BRANCHES`, reachable only via external upstream writes because gateway creations stop before reaching the ceiling), it returns a generic capacity or rules-unavailable `503` without exposing the branch list.
 
+#### Scenario: 51 to 200 branches remain served with envelope alert
+- **GIVEN** the upstream snapshot has 60 heads (above 50 and within `GITACL_MAX_BRANCHES=200`)
+- **WHEN** a client fetches or pushes and `/status` is queried
+- **THEN** reads and writes remain operational with `ALERT envelope`, `/status` `envelope_exceeded`, and the fixed push notice
+
+#### Scenario: more than GITACL_MAX_BRANCHES returns 503 without leaking names
+- **GIVEN** 201 heads were written externally upstream with default `GITACL_MAX_BRANCHES=200`
+- **WHEN** a client runs `git ls-remote`
+- **THEN** the gateway returns generic HTTP `503` without exposing any branch list
+
 ### Requirement: Branch-aware internal service
 The #90 loopback read-only Git service SHALL serve all synchronized `refs/heads/*` for Josh reads while preserving workspace/repository credential-to-path matching, mode `0700`, no upstream token in Josh, and no receive-pack endpoint. A client-facing request MUST still be authorized against a branch-local view before any object is sent.
 
+#### Scenario: loopback serves synchronized feature branches with workspace isolation
+- **GIVEN** synchronized `main` and `feat/x` in workspace A
+- **WHEN** loopback `josh-proxy` requests `feat/x` with workspace A's internal credential
+- **THEN** objects are served, whereas a `receive-pack` request or a cross-workspace credential is refused
+
 ### Requirement: Multi-want upload staging
 A multi-want upload with at least two distinct `(H, F)` pairs SHALL use a fresh `0700` bare repository below `state_dir/uploads/`, with no alternates to the reference repository. It SHALL fetch each pinned pair through loopback Josh, verify each requested tip with `rev-parse`, and serve `git upload-pack --stateless-rpc` with the hardened configuration described in the design. The staging directory MUST be removed by the upload supervisor when the stream ends, times out, or when `HoldSession`/`ChildUploadStream` is dropped, including cancellation and disconnect.
+
+#### Scenario: two distinct branch views stage in isolated 0700 directory and clean up
+- **GIVEN** a `POST git-upload-pack` wants both `main` and `feat/x` tips with distinct `(H, F)` pairs
+- **WHEN** the gateway fetches both pairs via loopback Josh into `state_dir/uploads/` with no alternates and serves `git upload-pack --stateless-rpc`
+- **THEN** both requested tips are verified via `rev-parse` and the staging directory is deleted on completion or client disconnect

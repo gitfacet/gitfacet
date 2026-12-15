@@ -112,7 +112,7 @@ For each pushed path, the gateway SHALL report at most one reason: the first tha
 - **WHEN** claire, who does not see `rh/direction/`, pushes `rh/direction/.Permissions`
 - **THEN** the push is refused with a single line, with the code `unauthorized`
 
-### Requirement: main branch only
+### Requirement: Branch refs only (refs/heads/*)
 The gateway SHALL accept `refs/heads/<B>` heads under the multi-branch rules in this specification. The default branch remains protected by the canonical main-branch invariants: it cannot be deleted or force-pushed, while ordinary updates use fast-forward and exact CAS. Tags and every non-`refs/heads/*` namespace MUST remain invisible and impossible to write. Multi-ref pushes such as `git push --all` MUST be refused with `Code::Branch`.
 
 #### Scenario: default branch deletion refused
@@ -759,5 +759,20 @@ Deleting `default_branch` is always refused with `Code::Branch`. For any healthy
 ### Requirement: Guarded non-fast-forward branch update
 A non-fast-forward update SHALL be refused on `default_branch` for every identity and on non-default branches for non-super-admins. A branch-local super-admin may rewrite a non-default branch only after advertisement CAS, exact upstream lease (`--force-with-lease=refs/heads/<B>:<H_B>`), nearest upstream anchor `M` replay (`tip = M` when resetting backwards with zero new commits; orphan histories refused `Code::Branch`), ACL/format/file-size/different-reader/super-admin-retention validation, merge refusal, and history-cutoff checks. A filtered view cannot rewrite hidden commits before its promotion boundary. The read-back table SHALL distinguish positive tip/descendant (`Accepted`), `g == H_B` read twice at least 1 s apart with an explicit upstream refusal status line (`Refused`, classified via `classify_upstream_failure`, or `push outcome unknown` when no explicit refusal status line was received), moved upstream (`Observed::Moved` and `fetch first`), and pre-upload `[rejected] (stale info)` without positive read-back (`fetch first`), using the bounded `relate` shallow date rule from the design.
 
+#### Scenario: super-admin rewrites non-default branch while main force-push remains refused
+- **GIVEN** etienne is branch-local super-admin on both `main` and `feat/x`
+- **WHEN** etienne force-pushes `feat/x` with valid CAS and also force-pushes `main`
+- **THEN** `feat/x` is replayed onto its nearest upstream anchor `M` and written with `--force-with-lease=refs/heads/feat/x:<H_B>`, while `main` is refused `fetch first`
+
+#### Scenario: non-super-admin force-push on feature branch refused
+- **GIVEN** alice has `write` (not super-admin) on `feat/x`
+- **WHEN** alice force-pushes `feat/x`
+- **THEN** the gateway refuses the push with `fetch first`
+
 ### Requirement: Multi-branch write admission
 The pre-body `may_write_somewhere` check SHALL inspect `last_branches` and cached rules for every known branch, admitting past `NO_WRITE_BODY_CAP` (`4 MiB`) unless `last_branches` is known, every branch has valid cached rules, and the caller has no write rights on any branch. A caller with write rights only on a feature branch MUST therefore not be capped at `NO_WRITE_BODY_CAP` when `main` is read-only; final target-branch authorization remains branch-local after the isolated pack is parsed. When `may_write_somewhere` returns `false` and an incoming push exceeds `4 MiB` before command parsing, the pre-body `403` refusal intentionally names `refs/heads/<default_branch>` (`remote: git-acl: denied: refs/heads/<default_branch>: unauthorized: write not allowed on this path`); pushes `<= 4 MiB` always proceed to command parsing and report branch-local per-path refusals.
+
+#### Scenario: feature-branch writer admitted past 4 MiB cap while read-only caller refused
+- **GIVEN** `main` is read-only for alice and `feat/x` grants alice `write`, while bob has no write rights on any cached branch
+- **WHEN** both alice and bob push a pack larger than `4 MiB`
+- **THEN** alice's push is admitted past `NO_WRITE_BODY_CAP` for branch-local evaluation on `feat/x`, whereas bob's push is refused pre-body with `403` naming `refs/heads/<default_branch>`

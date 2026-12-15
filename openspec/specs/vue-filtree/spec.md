@@ -19,7 +19,7 @@ The gateway SHALL serve the repository at the single address `/<repository>.git`
 - **WHEN** alice runs `git clone https://git.acme.test/company-brain.git:/.git` with a valid token
 - **THEN** the gateway answers HTTP 404 and `git` displays `repository not found`
 
-### Requirement: main branch only
+### Requirement: Branch refs only (refs/heads/*)
 The gateway SHALL build its reference list from authorized `refs/heads/*` heads rather than exposing the upstream namespace. It SHALL emit `HEAD` with `symref=HEAD:refs/heads/<default_branch>` only when the default branch is visible, followed by lexicographically sorted visible `refs/heads/<B>` lines. Tags and every non-head reference MUST remain invisible and impossible to request. The default branch remains `main` unless tenant configuration supplies another validated default.
 
 #### Scenario: visible branch advertisement
@@ -395,8 +395,28 @@ If a view cannot be computed or served for a technical reason such as a filter t
 ### Requirement: Branch-independent pinned view cache
 The gateway SHALL cache `PinnedView { tip, caps }` by `(RepoKey, head, filter_sha256)` and render branch names dynamically from the caller's visible set. An advertisement cache hit MUST NOT disclose the branch names or identity used to populate another caller's response.
 
+#### Scenario: shared pinned view does not leak other caller branches
+- **GIVEN** alice sees `main` and `feat/x` while bob shares the same `(RepoKey, head, filter_sha256)` on `main` only
+- **WHEN** alice populates the cache and bob runs `git ls-remote`
+- **THEN** bob receives his `main` view from cache with no disclosure of `feat/x` or alice's identity
+
 ### Requirement: Announcement and arrival authorization
 `POST git-upload-pack` SHALL key recent announcements by `(RepoKey, issuer, external_subject, view_tip)` and retain the authorizing branches. Every requested want `W` MUST equal an exact authorized view tip OID — never merely an ancestor or reachable object — by satisfying at least one condition for an existing branch `B` in the current `BranchSnapshot` at arrival head `H_B'`: (1) `W` was recently announced for `(RepoKey, issuer, external_subject, W)` on `B` at head `H_B` and `H_B' == H_B`; (2) `W` was recently announced on `B` at `H_B`, `!permissions_changed(H_B, H_B')`, and the pinned view at `H_B` remains valid; or (3) the caller's fresh recomputed view tip `V_B'` of `B` at `H_B'` equals `W` (`W == V_B'`). If `W` was recently announced for this caller and none of those conditions holds because authorizing branches changed permissions or vanished, return 503 with `Retry-After: 1` and `git-acl: view changed, retry the command`. If `W` was not recently announced and does not equal any currently visible branch's view tip `V_B'` (including non-tip ancestors, unadvertised commits, or hidden-branch objects), return 403 `git-acl: unadvertised object`.
 
+#### Scenario: permissions changed between advertise and upload
+- **GIVEN** `W` was announced to bob for `feat/x` at `H1` and commit `H2` changes permissions before `POST git-upload-pack`
+- **WHEN** bob sends `POST git-upload-pack` requesting `W`
+- **THEN** the gateway returns `503` with `Retry-After: 1` and `git-acl: view changed, retry the command`
+
+#### Scenario: unadvertised ancestor or hidden branch rejected
+- **GIVEN** bob requests a non-tip ancestor or hidden-branch OID not recently announced and not equal to any visible `V_B'`
+- **WHEN** bob sends `POST git-upload-pack`
+- **THEN** the gateway returns `403 git-acl: unadvertised object`
+
 ### Requirement: Multi-want isolation
 A request with one distinct `(H, F)` pair SHALL use the direct pinned Josh fast path. A request with two or more distinct pairs SHALL use an ephemeral `0700` bare repository under `state_dir/uploads/`, no alternates, hardened upload-pack configuration, `protocol.version=0`, and `--stateless-rpc`; the directory is removed by the upload supervisor when the stream ends, times out, or when `HoldSession`/`ChildUploadStream` drops, and staging exceeding the disk limit aborts with HTTP 413.
+
+#### Scenario: multi-want staging enforces disk limit and cleanup
+- **GIVEN** a `POST git-upload-pack` requests two distinct `(H, F)` pairs
+- **WHEN** the isolated `state_dir/uploads/` staging completes or exceeds the staging disk limit
+- **THEN** normal completion cleans up the staging directory via the upload supervisor and exceeding the limit aborts with HTTP `413` and cleans up

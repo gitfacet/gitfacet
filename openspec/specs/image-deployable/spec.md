@@ -238,7 +238,7 @@ The upstream token MUST only be used between the gateway and the upstream reposi
 - **WHEN** one reads the environment and the incoming request headers of josh-proxy in a running instance
 - **THEN** the upstream token appears in neither
 
-### Requirement: Write on main reserved to the gateway
+### Requirement: Branch writes reserved to the gateway
 The upstream repository MUST carry an active branch ruleset covering all branches `refs/heads/*` (including `main`) that blocks their update, creation, deletion and forced write, requires a linear history on every branch in `refs/heads/*`, and only exempts the identity with which the gateway writes to the upstream. Without `refs/heads/*` ruleset coverage, direct writes to unprotected branches bypass push control and are served by the gateway as authoritative; without protection on `main`, the guarantees of push control do not hold. Read access to the GitHub repository MUST be restricted separately to the super-admins and to this identity: the rule does not limit reading.
 
 #### Scenario: direct push by a super-admin
