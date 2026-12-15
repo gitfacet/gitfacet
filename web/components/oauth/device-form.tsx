@@ -5,7 +5,7 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AuthShell, Field, FormError } from "@/components/auth/ui";
 import { authClient } from "@/lib/auth-client";
-import { authMessage } from "@/lib/auth-redirect";
+import { decideDevice } from "@/lib/device-decision";
 
 /** `gfct auth login --device`: the person confirms the code shown in their terminal. */
 export function DeviceForm({ initialCode }: { initialCode: string }) {
@@ -17,10 +17,10 @@ export function DeviceForm({ initialCode }: { initialCode: string }) {
   async function decide(kind: "approve" | "deny") {
     setBusy(kind);
     setError(null);
-    const userCode = code.trim().toUpperCase();
-    const { error } = kind === "approve" ? await authClient.device.approve({ userCode }) : await authClient.device.deny({ userCode });
+    // Better Auth only lets the session that read the code approve or deny it: decideDevice reads it first.
+    const out = await decideDevice(authClient.device, kind, code);
     setBusy(null);
-    if (error) setError(authMessage(error, "That code is unknown or expired. Start again from your terminal."));
+    if (!out.ok) setError(out.message);
     else setDone(kind === "approve" ? "approved" : "denied");
   }
 
