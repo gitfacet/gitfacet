@@ -84,7 +84,8 @@ export async function inviteMembers(ctx: TeamCtx, body: unknown, client: TeamCli
 export async function revokeInvitation(ctx: TeamCtx, id: string, client: TeamClient): Promise<ApiResult> {
   const g = guard(ctx);
   if (g) return g;
-  if (!/^orginv_[A-Za-z0-9]{1,64}$/.test(id)) return err(404, "not_found");
+  // Better Auth ids (24 alphanumerics, lib/server/auth.ts); older ones may carry a prefix.
+  if (!/^[A-Za-z0-9_]{1,64}$/.test(id)) return err(404, "not_found");
   const { orgId, userId } = ctx.session!;
   // The invitation must belong to the active organization.
   const pending = await client.listInvitations(orgId!);
