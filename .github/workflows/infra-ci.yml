@@ -150,7 +150,7 @@ jobs:
       fail-fast: false
       matrix:
         root: [oss-demo, apex-bridge, staging, prod]
-    # staging and prod read their own Better Auth secrets from an environment
+    # staging and prod read their own Better Auth secrets and Google client from an environment
     # without human approval (staging-plan, production-plan), so the plan matches the deployment.
     environment: ${{ matrix.root == 'prod' && 'production-plan' || matrix.root == 'staging' && 'staging-plan' || '' }}
     concurrency:
@@ -166,6 +166,8 @@ jobs:
       # Staging and production use Better Auth.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+      GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud settings are supplied by staging-plan/production-plan when
       # configured. Terraform defaults keep oss-demo and unset environments fail-safe.
       TF_VAR_otel_exporter_otlp_endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}

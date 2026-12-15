@@ -11,6 +11,7 @@
 #   BETTER_AUTH_SECRET    at least 32 characters (openssl rand -base64 32); only its length is read.
 #   BETTER_AUTH_API_KEY   Better Auth Infrastructure key: sign-in codes and invitations are sent
 #                         through it; without it nobody can verify an email.
+#   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET  both or neither ("Continue with Google").
 #   production only: GH_APP_ID, GH_APP_SLUG, GH_APP_PRIVATE_KEY, GH_APP_WEBHOOK_SECRET,
 #   GH_APP_CLIENT_ID, GH_APP_CLIENT_SECRET.
 #   AUTH_GITHUB_ENVIRONMENT  GitHub environment named in the failure message (default: the env).
@@ -34,6 +35,9 @@ elif ((${#secret} < 32)); then
   problems+=("BETTER_AUTH_SECRET is shorter than 32 characters (use: openssl rand -base64 32)")
 fi
 [[ -n ${BETTER_AUTH_API_KEY:-} ]] || problems+=("BETTER_AUTH_API_KEY is not set (Better Auth dashboard, API keys)")
+if [[ -n ${GOOGLE_CLIENT_ID:-} && -z ${GOOGLE_CLIENT_SECRET:-} ]] || [[ -z ${GOOGLE_CLIENT_ID:-} && -n ${GOOGLE_CLIENT_SECRET:-} ]]; then
+  problems+=("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set together")
+fi
 if [[ $env_name == production ]]; then
   for v in GH_APP_ID GH_APP_SLUG GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET GH_APP_CLIENT_ID GH_APP_CLIENT_SECRET; do
     [[ -n ${!v:-} ]] || problems+=("$v is not set")

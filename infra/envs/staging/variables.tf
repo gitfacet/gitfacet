@@ -125,6 +125,19 @@ variable "better_auth_api_key" {
   sensitive   = true
 }
 
+variable "google_client_id" {
+  description = "Google OAuth client ID for \"Continue with Google\" (variable GOOGLE_CLIENT_ID). Empty hides nothing but makes Google sign-in fail."
+  type        = string
+  default     = ""
+}
+
+variable "google_client_secret" {
+  description = "Google OAuth client secret (secret GOOGLE_CLIENT_SECRET)."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
 
 variable "github_app" {
   description = "Environment GitHub App values written by infra/github-app/create-app.sh."

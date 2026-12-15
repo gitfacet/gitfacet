@@ -118,6 +118,12 @@ function plugins() {
   return list;
 }
 
+function google() {
+  const clientId = process.env.GOOGLE_CLIENT_ID;
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+  return clientId && clientSecret ? { google: { clientId, clientSecret } } : {};
+}
+
 function create() {
   return betterAuth({
     appName: APP_NAME,
@@ -128,7 +134,8 @@ function create() {
     trustedOrigins: [appUrl()],
     emailAndPassword: { enabled: true, minPasswordLength: 10, requireEmailVerification: true },
     emailVerification: { autoSignInAfterVerification: true },
-    account: { accountLinking: { enabled: true, trustedProviders: ["email-otp"] } },
+    socialProviders: google(),
+    account: { accountLinking: { enabled: true, trustedProviders: ["google", "email-otp"] } },
     session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600 },
     // The JWT plugin's /token turns a browser session into a JWT; nothing here needs it.
     disabledPaths: ["/token"],

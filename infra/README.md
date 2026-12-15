@@ -65,6 +65,7 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `RAILWAY_API_TOKEN` | `TF_VAR_railway_token` (both Railway providers); `PG_CONN_STR` via bootstrap |
 | `BETTER_AUTH_SECRET` (environment secret, staging and production) | `TF_VAR_better_auth_secret` → `BETTER_AUTH_SECRET` of the `web` service |
 | `BETTER_AUTH_API_KEY` (environment secret) | `TF_VAR_better_auth_api_key` → `BETTER_AUTH_API_KEY` of `web` (Better Auth Infrastructure: dashboard and email) |
+| `GOOGLE_CLIENT_ID` (environment variable) / `GOOGLE_CLIENT_SECRET` (environment secret) | `TF_VAR_google_client_id` / `TF_VAR_google_client_secret` |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
 | `CLOUDFLARE_ACCOUNT_ID` (repository variable) | `TF_VAR_cloudflare_account_id`, set directly by `infra-ci.yml` (`envs/apex-bridge` only) |
@@ -414,6 +415,9 @@ Set in each GitHub environment (`staging`, `production`, and the plan environmen
 - `BETTER_AUTH_API_KEY` (secret): from the Better Auth dashboard. Sign-in codes, email
   verification and invitations are sent through it; production refuses to start an email flow
   without it.
+- `GOOGLE_CLIENT_ID` (variable) and `GOOGLE_CLIENT_SECRET` (secret), optional: a Google OAuth web
+  client with redirect URI `https://<web domain>/api/auth/callback/google`.
+
 Both roots also give the gateway `GITFACET_TOKEN_ENDPOINT` (`https://<web domain>/api/oauth/token`),
 which `gfct` reads from discovery to sign service accounts in.
 
