@@ -12,7 +12,7 @@ function fakeClient() {
     org_a: [{ userId: "user_ad", name: "Ada", email: "ada@acme.io", role: "org:admin", imageUrl: null }],
     org_b: [],
   };
-  const invitations: Record<string, Invitation[]> = { org_a: [{ id: "orginv_1", email: "bob@acme.io", role: "org:member", createdAt: 1 }], org_b: [{ id: "orginv_b", email: "x@b.io", role: "org:member", createdAt: 1 }] };
+  const invitations: Record<string, Invitation[]> = { org_a: [{ id: "Ab3dE5fG7hJ9kL1mN3pQ5rS7", email: "bob@acme.io", role: "org:member", createdAt: 1 }], org_b: [{ id: "Zx9wV7uT5sR3qP1oN9mL7kJ5", email: "x@b.io", role: "org:member", createdAt: 1 }] };
   const sent: { org: string; email: string; role: string }[] = [];
   const revoked: string[] = [];
   const client: TeamClient = {
@@ -40,7 +40,7 @@ test("a member reads the team but can neither invite nor revoke", async () => {
   assert.equal(team.status, 200);
   const ctx = { session: member, origin: APP, appUrl: APP };
   assert.equal((await inviteMembers(ctx, { emails: ["new@acme.io"] }, client)).status, 403);
-  assert.equal((await revokeInvitation(ctx, "orginv_1", client)).status, 403);
+  assert.equal((await revokeInvitation(ctx, "Ab3dE5fG7hJ9kL1mN3pQ5rS7", client)).status, 403);
   assert.deepEqual(sent, []);
   assert.deepEqual(revoked, []);
 });
@@ -84,10 +84,10 @@ test("rejected input: unknown role, invalid address, empty or oversized list", a
 test("revocation limited to the active organization's invitations", async () => {
   const { client, revoked } = fakeClient();
   const ctx = { session: admin, origin: APP, appUrl: APP };
-  assert.equal((await revokeInvitation(ctx, "orginv_b", client)).status, 404);
+  assert.equal((await revokeInvitation(ctx, "Zx9wV7uT5sR3qP1oN9mL7kJ5", client)).status, 404);
   assert.equal((await revokeInvitation(ctx, "../x", client)).status, 404);
-  assert.equal((await revokeInvitation(ctx, "orginv_1", client)).status, 200);
-  assert.deepEqual(revoked, ["orginv_1"]);
+  assert.equal((await revokeInvitation(ctx, "Ab3dE5fG7hJ9kL1mN3pQ5rS7", client)).status, 200);
+  assert.deepEqual(revoked, ["Ab3dE5fG7hJ9kL1mN3pQ5rS7"]);
 });
 
 test("an unknown tab in the URL opens People", () => {
