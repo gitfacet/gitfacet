@@ -441,6 +441,10 @@ jobs:
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      # Resend: API key (secret) and the domain's DKIM key and region (variables).
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      RESEND_DKIM_PUBLIC_KEY: ${{ vars.RESEND_DKIM_PUBLIC_KEY }}
+      RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
@@ -747,6 +751,10 @@ jobs:
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      # Resend: API key (secret) and the domain's DKIM key and region (variables).
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      RESEND_DKIM_PUBLIC_KEY: ${{ vars.RESEND_DKIM_PUBLIC_KEY }}
+      RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
@@ -864,6 +872,10 @@ jobs:
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      # Resend: API key (secret) and the domain's DKIM key and region (variables).
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      RESEND_DKIM_PUBLIC_KEY: ${{ vars.RESEND_DKIM_PUBLIC_KEY }}
+      RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
@@ -1121,6 +1133,10 @@ jobs:
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      # Resend: API key (secret) and the domain's DKIM key and region (variables).
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      RESEND_DKIM_PUBLIC_KEY: ${{ vars.RESEND_DKIM_PUBLIC_KEY }}
+      RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe

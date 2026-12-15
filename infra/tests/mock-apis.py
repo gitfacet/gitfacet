@@ -340,6 +340,8 @@ def cf_record_check(z, body, exclude_id=None):
             return cf_err(400, 9005, f"{k} is required")
     if body["type"] not in CF_TYPES:
         return cf_err(400, 1004, "DNS Validation Error: unsupported type")
+    if body["type"] == "MX" and not isinstance(body.get("priority"), int):
+        return cf_err(400, 9100, "MX records require a priority.")
     ttl = body.get("ttl", 1)
     if not isinstance(ttl, int) or not (ttl == 1 or 60 <= ttl <= 86400):
         return cf_err(400, 9021, "Invalid TTL. Must be between 60 and 86400 seconds, or 1 for Automatic.")
@@ -363,6 +365,8 @@ def cf_record_store(z, body, rid=None, old=None):
         "name": cf_fqdn(body["name"], z["name"]),
         "type": body["type"],
         "content": body["content"],
+        # MX records carry a priority (Cloudflare returns it only for MX, URI and SRV).
+        **({"priority": body.get("priority")} if body["type"] == "MX" else {}),
         "proxiable": body["type"] in CF_PROXIABLE,
         "proxied": proxied,
         # A proxied record always has an automatic TTL.

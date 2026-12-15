@@ -753,7 +753,10 @@ main, outputs = (open(f"{d}/{f}", encoding="utf-8").read() for f in ("main.tf", 
 main = re.sub(r" +=", " =", main)  # tofu fmt aligns the equals signs
 railway_outputs = open(sys.argv[2], encoding="utf-8").read()
 needles = [
-    'records = { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }',
+    # Railway gateway records plus the Resend sending-domain records (resend._domainkey, send):
+    # neither touches the apex, its _railway-verify record or www.
+    '{ for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }',
+    'module.resend.dns_records',
     'APP_URL = "https://' + '$' + '{var.web_domain}"',
     'GITHUB_APP_SLUG = var.github_app.slug',
     'GITHUB_WEBHOOK_SECRET',
@@ -796,12 +799,13 @@ for d in sys.argv[1:3]:
     for needle in (f'oidc_issuer = "{web}/api/auth"', 'gfct_client_id = "gfct"', 'OIDC_ISSUER = local.oidc_issuer',
                    'OIDC_CLI_CLIENT_ID = local.gfct_client_id', f'GITFACET_TOKEN_ENDPOINT = "{web}/api/oauth/token"',
                    f'BETTER_AUTH_URL = "{web}"', 'BETTER_AUTH_SECRET = var.better_auth_secret',
-                   'BETTER_AUTH_API_KEY = var.better_auth_api_key'):
+                   'BETTER_AUTH_API_KEY = var.better_auth_api_key', 'SMTP_PASSWORD = var.resend_api_key',
+                   'records = merge(', 'module.resend.dns_records'):
         if needle not in main:
             problems.append(f"{d}: missing {needle}")
     if 'var.oidc_issuer' in main:
         problems.append(f"{d}: legacy issuer variable is back")
-    for name in ("better_auth_secret", "better_auth_api_key", "google_client_secret"):
+    for name in ("better_auth_secret", "better_auth_api_key", "google_client_secret", "resend_api_key"):
         block = re.search(r'variable "%s" \{.*?\n\}' % name, variables, re.S)
         if not block or not re.search(r"sensitive\s*=\s*true", block.group(0)):
             problems.append(f"{d}: variable {name} must be declared sensitive")
@@ -823,9 +827,10 @@ check "oss-demo: Better Auth issuer and no legacy provider" demo_better_auth_con
 # shellcheck disable=SC2016 # variables are evaluated inside the subshell
 tofu_env_maps_auth_vars() {
   env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 CLERK_SECRET_KEY=legacy \
-    GOOGLE_CLIENT_ID=g1 GOOGLE_CLIENT_SECRET=gs1 bash -c '
+    GOOGLE_CLIENT_ID=g1 GOOGLE_CLIENT_SECRET=gs1 RESEND_API_KEY=r1 RESEND_DKIM_PUBLIC_KEY=p=d1 RESEND_REGION=eu-west-1 bash -c '
     source "$1"
     [[ "$TF_VAR_better_auth_secret $TF_VAR_better_auth_api_key" == "s1 k1" ]] &&
+      [[ "$TF_VAR_resend_api_key $TF_VAR_resend_dkim_public_key $TF_VAR_resend_region" == "r1 p=d1 eu-west-1" ]] &&
       [[ "$TF_VAR_google_client_id $TF_VAR_google_client_secret" == "g1 gs1" ]] &&
       [[ -z "${TF_VAR_clerk_secret_key:-}" && -z "${CLERK_API_KEY:-}" ]]
   ' _ "$root/infra/scripts/tofu-env.sh"
@@ -1045,7 +1050,7 @@ check "assert-auth-config.sh: production with its own GitHub App accepted" \
   test "$(auth_cfg production "${auth_prod_values[@]}")" = 0
 auth_missing() { # each required value missing in turn: refused and named
   local v kv kept
-  for v in BETTER_AUTH_SECRET BETTER_AUTH_API_KEY GH_APP_ID GH_APP_SLUG GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET \
+  for v in BETTER_AUTH_SECRET GH_APP_ID GH_APP_SLUG GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET \
     GH_APP_CLIENT_ID GH_APP_CLIENT_SECRET; do
     kept=()
     for kv in "${auth_prod_values[@]}"; do [[ $kv == "$v="* ]] || kept+=("$kv"); done
@@ -1058,6 +1063,16 @@ auth_short_secret() {
     grep -Fq 'shorter than 32 characters' "$work/auth.out" && ! grep -Fq SHORTVALUE "$work/auth.out"
 }
 check "assert-auth-config.sh: short secret refused, value never printed" auth_short_secret
+auth_email_backend() { # Resend or Better Auth Infrastructure: at least one, Resend with its DKIM key
+  [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret") == 1 ]] &&
+    grep -Fq 'neither RESEND_API_KEY' "$work/auth.out" &&
+    [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r RESEND_DKIM_PUBLIC_KEY=p=abc) == 0 ]] &&
+    [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r) == 1 ]] &&
+    grep -Fq 'RESEND_DKIM_PUBLIC_KEY is not set' "$work/auth.out" &&
+    [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r RESEND_DKIM_PUBLIC_KEY=abc) == 1 ]] &&
+    grep -Fq 'starting with "p="' "$work/auth.out"
+}
+check "assert-auth-config.sh: Resend or Better Auth email required, Resend needs its DKIM key" auth_email_backend
 auth_google_pair() {
   [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g) == 1 ]] &&
     [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_SECRET=g) == 1 ]] &&
@@ -1621,7 +1636,7 @@ if jobs["deploy-staging"].get("outputs", {}).get("web_image") != "${{ steps.imag
 if "assert-staging-runs.sh" in "\n".join(s.get("run", "") for s in jobs["rollback-production"]["steps"]):
     failures.append("rollback-production: must not depend on staging (a production rollback restores production's own previous images)")
 for j in ("deploy-staging", "rollback-staging", "deploy-production", "rollback-production"):
-    for name in ("BETTER_AUTH_SECRET", "BETTER_AUTH_API_KEY", "GOOGLE_CLIENT_SECRET"):
+    for name in ("BETTER_AUTH_SECRET", "BETTER_AUTH_API_KEY", "GOOGLE_CLIENT_SECRET", "RESEND_API_KEY"):
         if jobs[j].get("env", {}).get(name) != "${{ secrets.%s }}" % name:
             failures.append("%s: %s must come from the GitHub environment's secrets" % (j, name))
 smoke_env = jobs["smoke-staging"].get("env", {})
