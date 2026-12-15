@@ -60,28 +60,38 @@ use axum::http::{header, HeaderMap, Request, Response, StatusCode};
 use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
     is_commit_id, mask_credentials, private_dir, AclStore, AuthenticatedIdentity, IdentityProvider,
-    JoshRuntime, PolicyStore, RepoSession, Secret, TenantContext, TenantResolver,
+    JoshRuntime, PolicyStore, RepoSession, RulesError, Secret, TenantContext, TenantResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::limits::{PushPermit, PUSH_RETRY_AFTER_SECS};
 use crate::pktline;
-use crate::proxy::{bad_gateway, no_store, text, App};
+use crate::proxy::{
+    advertisement_caps, bad_gateway, no_store, text, unavailable, App, ACCESS_DENIED,
+};
 use crate::telemetry::{self, Phase, PhaseOutcome};
 
 /// Declared length of Git's pre-flight request (body `0000`).
 const PREFLIGHT_LEN: u64 = 4;
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
+/// Explicit bound for branch names accepted by receive-pack. Git permits longer refnames,
+/// while the gateway keeps names bounded before they enter URLs, logs, or CAS arguments.
+const MAX_BRANCH_NAME_BYTES: usize = 255;
 /// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
 /// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).
 const NG_REASON: &str = "denied by git-acl";
 /// `ng` reason when the outcome of a write is unknown: never worded as a refusal (#83).
 const UNKNOWN_REASON: &str = "push outcome unknown";
-/// Line sent when the upstream tip can neither confirm nor rule out the write (#83).
 const OUTCOME_UNKNOWN: &str =
     "git-acl: push outcome unknown: run git fetch to check whether your commit is on main";
+/// Line sent when the upstream tip can neither confirm nor rule out the write (#83).
+fn outcome_unknown(branch: &str) -> String {
+    format!(
+        "git-acl: push outcome unknown: run git fetch to check whether your commit is on {branch}"
+    )
+}
 /// Warning sent with an accepted push whose view of the written commit is not the client's commit.
 const VIEW_DIFFERS: &str = "git-acl: warning: push accepted, but your view of the written commit differs from the commit you pushed (for example after a permissions change): run git pull --rebase before your next push";
 /// Total time spent reading the upstream tip back after a write attempt (#83).
@@ -108,21 +118,87 @@ where
     P: PolicyStore + 'static,
     J: JoshRuntime + 'static,
 {
+    fn resolve_branch_person(acl: &acl::Acl, identity: &AuthenticatedIdentity) -> Option<String> {
+        let claimed = acl::Claimed {
+            issuer: identity.issuer.as_deref(),
+            subject: &identity.external_subject,
+            email: identity.email.as_deref(),
+            derived: &identity.person,
+            machine: identity.machine,
+        };
+        acl.resolve_person(claimed)
+            .ok()
+            .map(|person| person.name().to_string())
+    }
+
     /// `GET info/refs?service=git-receive-pack`.
-    pub(crate) async fn receive_advertise(&self, s: &RepoSession, user: &str) -> Response<Body> {
-        let head = match self.current_head(s).await {
-            Ok(h) => h,
+    pub(crate) async fn receive_advertise(
+        &self,
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+    ) -> Response<Body> {
+        let snapshot = match self.current_branches(s).await {
+            Ok(snapshot) => snapshot,
             Err(r) => return r,
         };
-        let filter = match self.filter_at(s, user, &head).await {
-            Ok(f) => f,
-            Err(r) => return r,
-        };
-        let adv = match self.pinned_advertisement(s, user, &head, &filter).await {
-            Ok(a) => a,
-            Err(r) => return r,
-        };
-        tracing::info!(%user, tenant = %s.tenant.id, %head, rest = %"info/refs", "push: advertise");
+        let mut refs: Vec<(String, Option<String>)> = Vec::new();
+        let mut listed = 0usize;
+        let mut caps = String::new();
+        for (branch, head) in snapshot.heads {
+            let acl = match self.gw.policy.rules_at(s, &head).await {
+                Ok(acl) => acl,
+                Err(e) if branch != s.tenant.default_branch() => {
+                    if matches!(e, RulesError::Invalid { .. }) {
+                        let _ = self
+                            .rules_failure_scoped(s, &identity.person, &e, false)
+                            .await;
+                        continue;
+                    }
+                    return self
+                        .rules_failure_scoped(s, &identity.person, &e, false)
+                        .await;
+                }
+                Err(e) => return self.rules_failure(s, &identity.person, &e).await,
+            };
+            let person = match Self::resolve_branch_person(&acl, identity) {
+                Some(person) => person,
+                None => continue,
+            };
+            listed += 1;
+            let filter = match self.filter_at_branch(s, &person, &head, &branch).await {
+                Ok(Some(filter)) => filter,
+                Ok(None) => continue,
+                Err(r) => return r,
+            };
+            let adv = match self
+                .pinned_advertisement_for_branch(s, &person, &head, &filter, &branch)
+                .await
+            {
+                Ok(a) => a,
+                Err(r) => return r,
+            };
+            if caps.is_empty() {
+                caps = advertisement_caps(&adv.body);
+            }
+            if let Some(tip) = adv.tip {
+                refs.push((branch, Some(tip)));
+            }
+        }
+        if refs.is_empty() {
+            return if listed == 0 {
+                text(StatusCode::FORBIDDEN, ACCESS_DENIED)
+            } else {
+                text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: no access to this repository",
+                )
+            };
+        }
+        let refs: Vec<(&str, Option<&str>)> = refs
+            .iter()
+            .map(|(branch, tip)| (branch.as_str(), tip.as_deref()))
+            .collect();
+        tracing::info!(user = %identity.person, tenant = %s.tenant.id, branches = refs.len(), rest = %"info/refs", "push: advertise");
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -130,10 +206,12 @@ where
                     header::CONTENT_TYPE,
                     "application/x-git-receive-pack-advertisement",
                 )
-                .body(Body::from(pktline::build_receive_advertisement(
-                    s.tenant.default_branch(),
-                    adv.tip.as_deref(),
-                )))
+                .body(Body::from(
+                    pktline::build_receive_advertisement_for_branches_with_default(
+                        s.tenant.default_branch(),
+                        &refs,
+                    ),
+                ))
                 .unwrap(),
         )
     }
@@ -235,6 +313,7 @@ where
         self: &Arc<Self>,
         session: RepoSession,
         user: &str,
+        identity: &AuthenticatedIdentity,
         req: Request<Body>,
         admission: Option<(PushPermit, String)>,
     ) -> Response<Body> {
@@ -280,7 +359,7 @@ where
         // (b) Write permission, before reading the body: rules at the tip last read (already
         // in memory: the identity's name was resolved from them, `App::person`). It only sizes
         // the body read; the push itself is checked at a tip read afterwards (step 2).
-        let may_write = match app.may_write_somewhere(s, user).await {
+        let may_write = match app.may_write_somewhere(s, identity).await {
             Ok(w) => w,
             Err(r) => return r,
         };
@@ -395,11 +474,31 @@ where
             return outcome.respond(&refs);
         }
 
-        // 1. Commands.
+        // 1. Commands. Namespace and cardinality are checked before any pack is indexed or
+        // upstream state is consulted. The branch name itself is already client supplied, while
+        // no hidden OID, path, or rule detail is used in these refusals.
         let mut refusals = Vec::new();
+        if request.push_options {
+            refusals.push(Refusal::with(
+                branch_ref.clone(),
+                Code::Branch,
+                "push options are not accepted",
+            ));
+        }
+        if request.commands.len() != 1 {
+            refusals.push(Refusal::with(
+                request
+                    .commands
+                    .first()
+                    .map(|c| c.name.clone())
+                    .unwrap_or(branch_ref.clone()),
+                Code::Branch,
+                "only one branch command per push is accepted",
+            ));
+        }
         for c in &request.commands {
-            if request.push_options || c.name != branch_ref || c.is_delete() {
-                refusals.push(Refusal::new(c.name.clone(), Code::Branch));
+            if command_branch(&c.name).is_none() {
+                refusals.push(invalid_branch_ref(&c.name));
             }
         }
         if request.shallow && refusals.is_empty() {
@@ -410,9 +509,13 @@ where
             return outcome.respond(&refusals);
         }
         let command = request.commands[0].clone();
-        if request.commands.len() != 1 {
-            // Two commands targeting the same ref.
-            return outcome.respond(&[Refusal::new(branch_ref, Code::Branch)]);
+        let target_branch = command_branch(&command.name).expect("validated command branch");
+        if command.is_delete() && target_branch == s.tenant.default_branch() {
+            return outcome.respond(&[Refusal::with(
+                command.name,
+                Code::Branch,
+                "the default branch cannot be deleted",
+            )]);
         }
         // Count only a push whose body and command have passed the cheap checks above. The
         // admission check was deliberately non-recording, so a saturated permit or malformed
@@ -433,7 +536,7 @@ where
         let Some(every) = keepalive else {
             // No keepalive (not negotiated, or disabled): the response is built at the end.
             return app
-                .process(s, user, &command, work, &pack)
+                .process(s, user, identity, &command, work, &pack)
                 .await
                 .response(&outcome);
         };
@@ -443,6 +546,7 @@ where
         // its outcome, which is logged ([`PushTask`]).
         let app = Arc::clone(app);
         let who = user.to_string();
+        let caller = identity.clone();
         let tenant = s.tenant.id.to_string();
         let mut task = PushTask::spawn_in(
             &tenant,
@@ -450,7 +554,7 @@ where
                 // Held until the result is known, as when the handler built the whole response.
                 let _permit = permit;
                 let s = session;
-                app.process(&s, &who, &command, work, &pack).await
+                app.process(&s, &who, &caller, &command, work, &pack).await
             }),
         );
         tokio::select! {
@@ -469,6 +573,7 @@ where
         &self,
         s: &RepoSession,
         user: &str,
+        identity: &AuthenticatedIdentity,
         command: &pktline::RefCommand,
         work: Work,
         pack: &PackFile,
@@ -476,7 +581,9 @@ where
         self.record_push(&s.cache_key());
         let pushed = telemetry::timed(
             Phase::PushRun,
-            CatchPanic(Box::pin(self.run_push(s, user, command, work, pack))),
+            CatchPanic(Box::pin(
+                self.run_push(s, user, identity, command, work, pack),
+            )),
             |r| match r {
                 Ok(Ok(Verdict::Accepted { .. })) => PhaseOutcome::Ok,
                 Ok(Ok(Verdict::Refused(_))) => PhaseOutcome::Refused,
@@ -505,7 +612,8 @@ where
             }
             Ok(Verdict::Unknown) => {
                 tracing::warn!(%user, tenant = %s.tenant.id, "push outcome unknown");
-                let mut finished = Finished::unknown();
+                let branch = command_branch(&command.name).unwrap_or(s.tenant.default_branch());
+                let mut finished = Finished::unknown_for(branch);
                 if let Finished::Report { messages, .. } = &mut finished {
                     if let Some(notice) = self.envelope_notice(&s.tenant).await {
                         messages.push(notice);
@@ -541,7 +649,7 @@ where
     async fn may_write_somewhere(
         &self,
         s: &RepoSession,
-        user: &str,
+        identity: &AuthenticatedIdentity,
     ) -> Result<bool, Response<Body>> {
         let repo = s.cache_key();
         let default_branch = s.tenant.default_branch();
@@ -571,25 +679,35 @@ where
         };
         let default_acl = match self.gw.policy.rules_at(s, &default_head).await {
             Ok(acl) => acl,
-            Err(e) => return Err(self.rules_failure(s, user, &e).await),
+            Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
-        if default_acl.may_write_somewhere(user) {
+        let default_person = Self::resolve_branch_person(&default_acl, identity);
+        if default_person
+            .as_deref()
+            .is_some_and(|person| default_acl.may_write_somewhere(person))
+        {
             return Ok(true);
         }
         let Some(snapshot) = snapshot else {
-            return Ok(false);
+            return Ok(true);
         };
+        if snapshot.heads.is_empty() {
+            return Ok(true);
+        }
         for (branch, head) in &snapshot.heads {
             if branch == default_branch || head == &default_head {
                 continue;
             }
             match self.gw.policy.cached_rules(&repo, head) {
                 Some(Ok(acl)) => {
-                    if acl.may_write_somewhere(user) {
+                    if Self::resolve_branch_person(&acl, identity)
+                        .as_deref()
+                        .is_some_and(|person| acl.may_write_somewhere(person))
+                    {
                         return Ok(true);
                     }
                 }
-                Some(Err(_)) => {}
+                Some(Err(_)) => return Ok(true),
                 None => return Ok(true),
             }
         }
@@ -600,6 +718,7 @@ where
         &self,
         s: &RepoSession,
         user: &str,
+        identity: &AuthenticatedIdentity,
         cmd: &pktline::RefCommand,
         work: Work,
         pack: &PackFile,
@@ -644,41 +763,118 @@ where
         };
 
         let check_started = Instant::now();
-        // 2. Base commit H, rules, view, upstream paths, permission files.
-        let head = match app.current_head_locked(s).await {
-            Ok(h) => h,
-            Err(r) => return Ok(Verdict::Http(r)),
-        };
-        let acl = match app.gw.policy.rules_at(s, &head).await {
-            Ok(a) => a,
+        // 2. Base commit H_B, rules, view, upstream paths, permission files. The branch
+        // snapshot is read under the same repository lock as the eventual write, so unrelated
+        // branches do not share a false lease.
+        let target_branch = command_branch(&cmd.name).context("validated branch command")?;
+        let snapshot = match app.gw.policy.branches_locked(s).await {
+            Ok(snapshot) => snapshot,
             Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
         };
-        let filter = match app.filter_at(s, user, &head).await {
-            Ok(f) => f,
+        let max_branches = app.gw.cfg.reference.max_branches;
+        if snapshot.heads.len() > max_branches {
+            tracing::error!(
+                tenant = %s.tenant.id,
+                branches = snapshot.heads.len(),
+                branches_limit = max_branches,
+                "ALERT branches ceiling"
+            );
+            return Ok(Verdict::Http(unavailable()));
+        }
+        let head = match snapshot.heads.get(target_branch) {
+            Some(head) => head.clone(),
+            None if cmd.old == ZERO_ID && !cmd.is_delete() => {
+                return app
+                    .run_branch_creation(s, user, identity, cmd, work, pack, snapshot)
+                    .await;
+            }
+            None => {
+                // An update or deletion of an absent branch has the same generic refusal as an
+                // unauthorized healthy branch. The branch name is the only client-known value.
+                return Ok(Verdict::Refused(vec![Refusal::new(
+                    branch_ref.clone(),
+                    Code::Unauthorized,
+                )]));
+            }
+        };
+        if cmd.is_delete() {
+            return app
+                .run_branch_deletion(s, user, identity, cmd, head, snapshot)
+                .await;
+        }
+        let acl = match app.gw.policy.rules_at(s, &head).await {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(Verdict::Http(
+                    app.rules_failure_scoped(
+                        s,
+                        user,
+                        &e,
+                        target_branch == s.tenant.default_branch(),
+                    )
+                    .await,
+                ))
+            }
+        };
+        let branch_user = match Self::resolve_branch_person(&acl, identity) {
+            Some(person) => person,
+            None => return refuse(Code::Unauthorized),
+        };
+        let filter = match app
+            .filter_at_branch(s, &branch_user, &head, target_branch)
+            .await
+        {
+            Ok(Some(f)) => f,
+            Ok(None) => return refuse(Code::Unauthorized),
             Err(r) => return Ok(Verdict::Http(r)),
         };
         let upstream_paths = match app.gw.policy.all_paths_at(s, &head).await {
             Ok(p) => p,
-            Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
+            Err(e) => {
+                return Ok(Verdict::Http(
+                    app.rules_failure_scoped(
+                        s,
+                        user,
+                        &e,
+                        target_branch == s.tenant.default_branch(),
+                    )
+                    .await,
+                ))
+            }
         };
         let base_rights = match app.gw.policy.rights_files_at(s, &head).await {
             Ok(f) => f,
-            Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
+            Err(e) => {
+                return Ok(Verdict::Http(
+                    app.rules_failure_scoped(
+                        s,
+                        user,
+                        &e,
+                        target_branch == s.tenant.default_branch(),
+                    )
+                    .await,
+                ))
+            }
         };
-        // `current_head_locked` deliberately does not publish a head before its rules are
-        // available. At this point the base rules have succeeded, so the checked head is safe to
-        // serve while the rest of this push is validated.
-        app.last_head
-            .lock()
-            .unwrap()
-            .insert(s.cache_key(), (head.clone(), Instant::now()));
+        // Publish the checked head into `last_head` only for the default branch after its base
+        // rules have loaded; non-default branch tips must never replace the default-branch cache
+        // read by `App::person`, `/status`, and `/ready`.
+        if target_branch == s.tenant.default_branch() {
+            app.last_head
+                .lock()
+                .unwrap()
+                .insert(s.cache_key(), (head.clone(), Instant::now()));
+        }
 
         // 3. Temporary repo (created before reading body): identity's view and pushed objects
         // only, never unfiltered H.
         let pinned = git_url(&s.pinned_url(&head, &filter));
 
         // 4. Identity's view at H.
-        let adv = match app.pinned_advertisement(s, user, &head, &filter).await {
+        let adv = match app
+            .pinned_advertisement_for_branch(s, &branch_user, &head, &filter, target_branch)
+            .await
+        {
             Ok(a) => a,
             Err(r) => return Ok(Verdict::Http(r)),
         };
@@ -730,10 +926,101 @@ where
             return bad_pack();
         }
 
-        // 7. Ancestry and linear history.
-        if let Some(v) = &base {
-            if !work.is_ancestor(v, &cmd.new).await? {
+        // 7. Ancestry and linear history. Rewrites are restricted to branch-local
+        // super-admins on non-default branches and are replayed onto the nearest upstream
+        // anchor, never onto the current branch tip H_B.
+        let mut replay_base = base.clone();
+        let rewrite = match base.as_deref() {
+            Some(v) => !work.is_ancestor(v, &cmd.new).await?,
+            None => false,
+        };
+        if rewrite {
+            if target_branch == s.tenant.default_branch() || !acl.is_admin(&branch_user) {
                 return refuse(Code::FastForward);
+            }
+            if matches!(
+                app.gw.policy.view_at(s, &head, &branch_user).await,
+                Ok(Some(view)) if !view.bounds.is_empty()
+            ) {
+                return refuse(Code::FastForward);
+            }
+            if let Some(path) = app.gw.policy.reference_path(s) {
+                work.borrow_objects_from_path(&path.join("objects"))?;
+            }
+            let upstream_heads: Vec<&str> = snapshot.heads.values().map(String::as_str).collect();
+            let mut anchor = None;
+            for upstream in &upstream_heads {
+                if work.is_ancestor(&cmd.new, upstream).await? {
+                    anchor = Some(cmd.new.clone());
+                    break;
+                }
+            }
+            if anchor.is_none() {
+                let mut args = vec![
+                    "rev-list",
+                    "--reverse",
+                    "--topo-order",
+                    "--parents",
+                    cmd.new.as_str(),
+                    "--not",
+                ];
+                args.extend(upstream_heads.iter().copied());
+                let listing = work.run(&args).await?;
+                let mut lines = listing.lines();
+                let Some(first) = lines.next() else {
+                    return Ok(Verdict::Refused(vec![Refusal::with(
+                        branch_ref.clone(),
+                        Code::Branch,
+                        "orphan history without a common ancestor is not accepted",
+                    )]));
+                };
+                let mut fields = first.split_whitespace();
+                let _id = fields.next().context("empty rewrite history")?;
+                let parents: Vec<_> = fields.collect();
+                if parents.is_empty() {
+                    return Ok(Verdict::Refused(vec![Refusal::with(
+                        branch_ref.clone(),
+                        Code::Branch,
+                        "orphan history without a common ancestor is not accepted",
+                    )]));
+                }
+                if parents.len() > 1 {
+                    return refuse(Code::Merge);
+                }
+                for line in lines {
+                    let mut fields = line.split_whitespace();
+                    let _id = fields.next().context("empty rewrite history")?;
+                    if fields.count() != 1 {
+                        return refuse(Code::Merge);
+                    }
+                }
+                let parent = parents[0];
+                let mut has_upstream_ancestor = false;
+                for upstream in &upstream_heads {
+                    if work.is_ancestor(parent, upstream).await? {
+                        has_upstream_ancestor = true;
+                        break;
+                    }
+                }
+                if !has_upstream_ancestor {
+                    return Ok(Verdict::Refused(vec![Refusal::with(
+                        branch_ref.clone(),
+                        Code::Branch,
+                        "orphan history without a common ancestor is not accepted",
+                    )]));
+                }
+                anchor = Some(parent.to_string());
+            }
+            let anchor = anchor.expect("rewrite anchor checked above");
+            replay_base = Some(anchor.clone());
+            if anchor == cmd.new {
+                let anchor_acl = match app.gw.policy.rules_at(s, &anchor).await {
+                    Ok(acl) => acl,
+                    Err(_) => return refuse(Code::Branch),
+                };
+                if anchor_acl.admins.is_empty() {
+                    return refuse(Code::Unauthorized);
+                }
             }
         }
         let mut list = vec![
@@ -744,7 +1031,7 @@ where
             cmd.new.as_str(),
         ];
         let not_base;
-        if let Some(v) = &base {
+        if let Some(v) = &replay_base {
             not_base = format!("^{v}");
             list.push(&not_base);
         }
@@ -756,11 +1043,11 @@ where
             let parents: Vec<&str> = ids.collect();
             match parents.len() {
                 1 => commits.push((id, Some(parents[0].to_string()))),
-                0 if base.is_none() && i == 0 => commits.push((id, None)),
+                0 if replay_base.is_none() && i == 0 => commits.push((id, None)),
                 _ => return refuse(Code::Merge),
             }
         }
-        if commits.is_empty() {
+        if commits.is_empty() && !rewrite {
             // Nothing new: client already advertises the view.
             return refuse(Code::FastForward);
         }
@@ -774,7 +1061,7 @@ where
             });
         }
         let ctx = PushContext {
-            user,
+            user: &branch_user,
             base: &acl,
             base_rights: &base_rights,
             upstream_paths: &upstream_paths,
@@ -834,21 +1121,30 @@ where
             .await
             .context("installing checked base")?;
         let replay_started = Instant::now();
-        let tip = telemetry::timed(Phase::PushReplay, work.replay_on(&head, &pushed), |r| {
-            if r.is_ok() {
-                PhaseOutcome::Ok
-            } else {
-                PhaseOutcome::Error
-            }
-        })
+        let replay_parent = if rewrite {
+            replay_base.as_deref().unwrap_or(&head)
+        } else {
+            &head
+        };
+        let tip = telemetry::timed(
+            Phase::PushReplay,
+            work.replay_on(replay_parent, &pushed),
+            |r| {
+                if r.is_ok() {
+                    PhaseOutcome::Ok
+                } else {
+                    PhaseOutcome::Error
+                }
+            },
+        )
         .await?;
         let replay_ms = replay_started.elapsed().as_millis() as u64;
-        let target = format!("{tip}:refs/heads/{}", s.tenant.default_branch());
+        let target = format!("{tip}:refs/heads/{target_branch}");
         // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
         // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still
         // accepts if the exact same commit landed concurrently.
-        let lease_arg = force_with_lease(s.tenant.default_branch(), &head);
+        let lease_arg = force_with_lease(target_branch, &head);
         // Full output kept for the decision (#83) and debug logs, never sent to the client. A
         // failed or interrupted call (timeout, josh gone) is a write attempt too: the upstream
         // may have applied it. `--porcelain`: one machine-readable status line per ref.
@@ -878,7 +1174,7 @@ where
                 o.status.success(),
                 &String::from_utf8_lossy(&o.stdout),
                 &String::from_utf8_lossy(&o.stderr),
-                s.tenant.default_branch(),
+                target_branch,
             ),
             Err(e) => {
                 tracing::warn!(%user, tenant = %s.tenant.id, %head, "write call to upstream failed");
@@ -899,16 +1195,20 @@ where
 
         // 10. The upstream decides (#83): read its tip back, whatever the write call returned.
         let read = || async {
-            let head = app
+            let snapshot = app
                 .gw
                 .policy
-                .head_only(s)
+                .branches_only(s)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(head)
+            Ok(snapshot
+                .heads
+                .get(target_branch)
+                .cloned()
+                .unwrap_or_else(|| ZERO_ID.to_string()))
         };
         let sync_cause = if write.ok { "push" } else { "refusal" };
-        let fetch_refspec = format!("+refs/heads/{}:refs/heads/after", s.tenant.default_branch());
+        let fetch_refspec = format!("+refs/heads/{target_branch}:refs/heads/after");
         let relate = |g: String| {
             let (work, policy, head, tip, write_upstream, fetch_refspec) = (
                 &work,
@@ -919,7 +1219,7 @@ where
                 fetch_refspec.as_str(),
             );
             async move {
-                relate_read_back_tip(
+                relate_read_back_tip_mode(
                     work,
                     policy,
                     s,
@@ -930,6 +1230,8 @@ where
                     direct_write,
                     fetch_refspec,
                     sync_cause,
+                    rewrite,
+                    target_branch == s.tenant.default_branch(),
                 )
                 .await
             }
@@ -977,16 +1279,14 @@ where
                 if done.seen == Observed::Descendant {
                     tracing::info!(%user, tenant = %s.tenant.id, %tip, %after, "replayed commit already below a newer upstream tip");
                 }
-                if let Some(after) = done.after.as_deref() {
-                    match app.gw.policy.sync_head(s, after, "push").await {
-                        Ok(synced) => {
-                            let _ = app.install_served_head(s, &synced).await;
-                        }
+                if done.after.is_some() {
+                    match app.gw.policy.branches(s).await {
+                        Ok(snapshot) => app.remember_branches(s, snapshot),
                         Err(_) => {
                             app.mark_rules_unavailable();
                             tracing::warn!(
                                 tenant = %s.tenant.id,
-                                after,
+                                branch = target_branch,
                                 "reference repository synchronization unavailable after accepted push"
                             );
                         }
@@ -995,7 +1295,9 @@ where
                     app.mark_rules_unavailable();
                 }
                 drop(_write_guard);
-                let note = app.view_check(s, user, &tip, &cmd.new).await;
+                let note = app
+                    .view_check(s, &branch_user, &tip, &cmd.new, target_branch)
+                    .await;
                 Ok(Verdict::Accepted {
                     head,
                     new: cmd.new.clone(),
@@ -1013,10 +1315,13 @@ where
                         if let Some(after) = done.after.as_deref() {
                             if after == head {
                                 code = Code::FastForward;
-                            } else if let Ok(synced) =
-                                app.gw.policy.sync_head(s, after, "refusal").await
-                            {
-                                if app.install_served_head(s, &synced).await {
+                            } else if let Ok(snapshot) = app.gw.policy.branches(s).await {
+                                if snapshot
+                                    .heads
+                                    .get(target_branch)
+                                    .is_some_and(|got| got == after)
+                                {
+                                    app.remember_branches(s, snapshot);
                                     code = Code::FastForward;
                                 }
                             }
@@ -1039,12 +1344,761 @@ where
                 );
                 let refusal = if code == Code::FastForward {
                     Refusal::new(branch_ref, Code::FastForward)
+                } else if done.failure == UpstreamFailure::Conflict {
+                    Refusal::with(
+                        branch_ref,
+                        code,
+                        format!(
+                            "{target_branch} changed during the push: run git pull --rebase and push again"
+                        ),
+                    )
                 } else {
                     Refusal::with(branch_ref, code, done.failure.explanation())
                 };
                 Ok(Verdict::Refused(vec![refusal]))
             }
         }
+    }
+
+    /// Deletes a non-default branch after branch-local super-admin authorization and a fresh
+    /// exact lease. Absence, hidden branches, and healthy unauthorized branches intentionally
+    /// share the same refusal line.
+    async fn run_branch_deletion(
+        &self,
+        s: &RepoSession,
+        user: &str,
+        identity: &AuthenticatedIdentity,
+        cmd: &pktline::RefCommand,
+        head: String,
+        _snapshot: gitacl_core::BranchSnapshot,
+    ) -> Result<Verdict> {
+        let branch = command_branch(&cmd.name).context("validated branch command")?;
+        if branch == s.tenant.default_branch() {
+            return Ok(Verdict::Refused(vec![Refusal::with(
+                cmd.name.clone(),
+                Code::Branch,
+                "the default branch cannot be deleted",
+            )]));
+        }
+        let unauthorized = || {
+            Ok(Verdict::Refused(vec![Refusal::new(
+                cmd.name.clone(),
+                Code::Unauthorized,
+            )]))
+        };
+        let acl = match self.gw.policy.rules_at(s, &head).await {
+            Ok(acl) => acl,
+            Err(e @ RulesError::Invalid { .. }) => {
+                return Ok(Verdict::Http(
+                    self.rules_failure_scoped(s, user, &e, false).await,
+                ))
+            }
+            Err(e) => {
+                return Ok(Verdict::Http(
+                    self.rules_failure_scoped(s, user, &e, false).await,
+                ))
+            }
+        };
+        let branch_user = match Self::resolve_branch_person(&acl, identity) {
+            Some(person) => person,
+            None => return unauthorized(),
+        };
+        if !acl.is_admin(&branch_user) {
+            return unauthorized();
+        }
+        let filter = match self.filter_at_branch(s, &branch_user, &head, branch).await {
+            Ok(Some(filter)) => filter,
+            Ok(None) => return unauthorized(),
+            Err(r) => return Ok(Verdict::Http(r)),
+        };
+        let adv = match self
+            .pinned_advertisement_for_branch(s, &branch_user, &head, &filter, branch)
+            .await
+        {
+            Ok(adv) => adv,
+            Err(r) => return Ok(Verdict::Http(r)),
+        };
+        if cmd.old != adv.tip.clone().unwrap_or_else(|| ZERO_ID.to_string()) {
+            return Ok(Verdict::Refused(vec![Refusal::new(
+                cmd.name.clone(),
+                Code::FastForward,
+            )]));
+        }
+        let work = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
+        let direct_upstream = if self.managed_reference() {
+            let service = self
+                .gw
+                .reference_git
+                .as_ref()
+                .context("managed reference service unavailable")?;
+            Some(
+                service
+                    .upstream_repo_url(&s.tenant)
+                    .context("real upstream URL unavailable")?,
+            )
+        } else {
+            self.gw.policy.upstream_url(s)
+        };
+        let direct_write = direct_upstream.is_some();
+        let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
+        let lease_arg = force_with_lease(branch, &head);
+        let push_args = [
+            "push",
+            "--porcelain",
+            "--no-verify",
+            &lease_arg,
+            &write_upstream,
+            &format!(":refs/heads/{branch}"),
+        ];
+        if !write_starting() {
+            return std::future::pending().await;
+        }
+        let write = match if direct_write {
+            work.output_with_auth(&push_args, upstream_secret(s)).await
+        } else {
+            work.output(&push_args).await
+        } {
+            Ok(o) => WriteCall::new(
+                direct_write,
+                o.status.success(),
+                &String::from_utf8_lossy(&o.stdout),
+                &String::from_utf8_lossy(&o.stderr),
+                branch,
+            ),
+            Err(_) => WriteCall::failed(),
+        };
+        let deadline = Instant::now() + READ_BACK_BUDGET;
+        let mut same_head_reads = 0u32;
+        let mut last_present = None;
+        let mut after_absent = false;
+        loop {
+            if let Ok(after) = self.gw.policy.branches_only(s).await {
+                let present = after.heads.get(branch).cloned();
+                last_present = present.clone();
+                if present.is_none() {
+                    after_absent = true;
+                    break;
+                }
+                same_head_reads = if present.as_deref() == Some(head.as_str()) {
+                    same_head_reads + 1
+                } else {
+                    0
+                };
+                if present.as_deref() != Some(head.as_str()) {
+                    break;
+                }
+                if !write.ok && write.refusal.is_some() && same_head_reads >= REFUSAL_READS {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(if same_head_reads > 0 {
+                REFUSAL_READ_GAP
+            } else {
+                READ_BACK_FIRST_DELAY
+            })
+            .await;
+        }
+        let outcome = if after_absent {
+            PushOutcome::Accepted
+        } else {
+            PushOutcome::Unknown
+        };
+        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
+            self.gw.tenants.upstream_denied(&s.tenant)
+        })
+        .await;
+        if last_present
+            .as_deref()
+            .is_some_and(|got| got != head.as_str())
+        {
+            return Ok(Verdict::Refused(vec![Refusal::new(
+                cmd.name.clone(),
+                Code::FastForward,
+            )]));
+        }
+        if after_absent {
+            if let Ok(snapshot) = self.gw.policy.branches(s).await {
+                self.remember_branches(s, snapshot);
+            }
+            return Ok(Verdict::Accepted {
+                head,
+                new: ZERO_ID.to_string(),
+                note: None,
+            });
+        }
+        if !write.ok && write.refusal.is_some() {
+            let failure = write
+                .refusal
+                .as_deref()
+                .map(|reason| {
+                    classify_upstream_failure(
+                        reason,
+                        last_present
+                            .as_deref()
+                            .is_some_and(|got| got != head.as_str()),
+                    )
+                })
+                .unwrap_or(UpstreamFailure::Unknown);
+            let code = if failure == UpstreamFailure::Conflict {
+                Code::FastForward
+            } else {
+                Code::Upstream
+            };
+            return Ok(Verdict::Refused(vec![if code == Code::FastForward {
+                Refusal::new(cmd.name.clone(), Code::FastForward)
+            } else {
+                Refusal::with(cmd.name.clone(), code, failure.explanation())
+            }]));
+        }
+        Ok(Verdict::Unknown)
+    }
+
+    /// Creates a branch from one of the caller's visible source views. The source selection is
+    /// deterministic and the upstream write is create-only (`--force-with-lease=<ref>:`).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_branch_creation(
+        &self,
+        s: &RepoSession,
+        user: &str,
+        identity: &AuthenticatedIdentity,
+        cmd: &pktline::RefCommand,
+        work: Work,
+        pack: &PackFile,
+        snapshot: gitacl_core::BranchSnapshot,
+    ) -> Result<Verdict> {
+        let branch = command_branch(&cmd.name).context("validated branch command")?;
+        let refusal = |code: Code| Ok(Verdict::Refused(vec![Refusal::new(cmd.name.clone(), code)]));
+        let branch_limit = self.gw.cfg.reference.max_branches;
+        if snapshot.heads.len() >= branch_limit {
+            return Ok(Verdict::Refused(vec![Refusal::with(
+                cmd.name.clone(),
+                Code::Branch,
+                "branch limit reached",
+            )]));
+        }
+        let limit = self
+            .gw
+            .cfg
+            .limits
+            .branch_creates_per_hour
+            .or_else(|| (self.gw.identity.name() != "dev").then_some(10));
+        let key = format!(
+            "{}\u{0}{}\u{0}{}",
+            s.cache_key().as_str(),
+            identity.issuer.as_deref().unwrap_or(""),
+            identity.external_subject
+        );
+        let now = Instant::now();
+        if let Some(limit) = limit {
+            let mut table = self.branch_creations.lock().unwrap();
+            let mut events = table.get(&key).unwrap_or_default();
+            events.retain(|at| now.saturating_duration_since(*at) < Duration::from_secs(3600));
+            if events.len() >= limit {
+                return Ok(Verdict::Refused(vec![Refusal::with(
+                    cmd.name.clone(),
+                    Code::RateLimit,
+                    "too many branch creations, retry later",
+                )]));
+            }
+            events.push(now);
+            table.insert(key.clone(), events);
+        }
+
+        // Resolve visible source tips. The default branch is considered first, then other
+        // advertised views only when required by the requested commit.
+        let mut sources: Vec<CreationSource> = Vec::new();
+        for (source_branch, source_head) in &snapshot.heads {
+            let source_acl = match self.gw.policy.rules_at(s, source_head).await {
+                Ok(acl) => acl,
+                Err(e) if source_branch != s.tenant.default_branch() => {
+                    if matches!(e, RulesError::Invalid { .. }) {
+                        let _ = self.rules_failure_scoped(s, user, &e, false).await;
+                        continue;
+                    }
+                    return Ok(Verdict::Http(
+                        self.rules_failure_scoped(s, user, &e, false).await,
+                    ));
+                }
+                Err(e) => {
+                    return Ok(Verdict::Http(
+                        self.rules_failure_scoped(s, user, &e, true).await,
+                    ))
+                }
+            };
+            let Some(source_user) = Self::resolve_branch_person(&source_acl, identity) else {
+                continue;
+            };
+            let filter = match self
+                .filter_at_branch(s, &source_user, source_head, source_branch)
+                .await
+            {
+                Ok(Some(filter)) => filter,
+                Ok(None) => continue,
+                Err(r) => return Ok(Verdict::Http(r)),
+            };
+            let adv = match self
+                .pinned_advertisement_for_branch(
+                    s,
+                    &source_user,
+                    source_head,
+                    &filter,
+                    source_branch,
+                )
+                .await
+            {
+                Ok(adv) => adv,
+                Err(r) => return Ok(Verdict::Http(r)),
+            };
+            if let Some(view) = adv.tip {
+                sources.push(CreationSource {
+                    branch: source_branch.clone(),
+                    head: source_head.clone(),
+                    filter,
+                    view,
+                });
+            }
+        }
+        let mut candidates: Vec<CreationSource> = sources
+            .iter()
+            .filter(|source| source.view == cmd.new)
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            if pack.len == 0 {
+                return refusal(Code::FastForward);
+            }
+            // Seed the isolated repository with the default-branch view before fixing a thin
+            // client pack. This lets `index-pack --fix-thin --strict` resolve the advertised
+            // parent without borrowing the reference repository.
+            if let Some(source) = sources
+                .iter()
+                .find(|source| source.branch == s.tenant.default_branch())
+            {
+                let refspec = format!("+refs/heads/_{}:refs/heads/base", source.head);
+                work.run(&[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    &git_url(&s.pinned_url(&source.head, &source.filter)),
+                    &refspec,
+                ])
+                .await?;
+                let got = work.run(&["rev-parse", "refs/heads/base"]).await?;
+                if got.trim() != source.view {
+                    return refusal(Code::FastForward);
+                }
+            }
+            // A non-empty creation is checked against visible source views after indexing.
+            let mut indexed = work
+                .index_pack(pack, self.gw.cfg.max_push_bytes)
+                .await
+                .is_ok();
+            if !indexed {
+                for (idx, source) in sources
+                    .iter()
+                    .filter(|source| source.branch != s.tenant.default_branch())
+                    .enumerate()
+                {
+                    let refspec = format!("+refs/heads/_{}:refs/heads/src-{idx}", source.head);
+                    if work
+                        .run(&[
+                            "fetch",
+                            "--quiet",
+                            "--no-tags",
+                            "--no-write-fetch-head",
+                            &git_url(&s.pinned_url(&source.head, &source.filter)),
+                            &refspec,
+                        ])
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if work
+                        .index_pack(pack, self.gw.cfg.max_push_bytes)
+                        .await
+                        .is_ok()
+                    {
+                        indexed = true;
+                        break;
+                    }
+                }
+            }
+            if !indexed {
+                return Ok(Verdict::Refused(vec![Refusal::with(
+                    cmd.name.clone(),
+                    Code::Format,
+                    BAD_PACK,
+                )]));
+            }
+            if work.object_type(&cmd.new).await.as_deref() != Some("commit") {
+                return refusal(Code::Branch);
+            }
+            if !work.is_complete(&cmd.new, None).await? {
+                return Ok(Verdict::Refused(vec![Refusal::with(
+                    cmd.name.clone(),
+                    Code::Format,
+                    BAD_PACK,
+                )]));
+            }
+            // Fetch every visible source view into the isolated repository before resolving the
+            // strict first-parent relation. No reference-repository alternate is installed here.
+            for (idx, source) in sources.iter().enumerate() {
+                if !work.has_commit(&source.view).await {
+                    let refspec = format!("+refs/heads/_{}:refs/heads/src-{idx}", source.head);
+                    work.run(&[
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        &git_url(&s.pinned_url(&source.head, &source.filter)),
+                        &refspec,
+                    ])
+                    .await?;
+                }
+            }
+            let mut rev_list = vec![
+                "rev-list",
+                "--reverse",
+                "--topo-order",
+                "--parents",
+                cmd.new.as_str(),
+                "--not",
+            ];
+            rev_list.extend(sources.iter().map(|source| source.view.as_str()));
+            let listing = work.run(&rev_list).await?;
+            let mut lines = listing.lines();
+            let Some(first) = lines.next() else {
+                return refusal(Code::FastForward);
+            };
+            let mut first_fields = first.split_whitespace();
+            let _first_id = first_fields.next().context("empty creation history")?;
+            let first_parents: Vec<_> = first_fields.collect();
+            if first_parents.is_empty() {
+                return Ok(Verdict::Refused(vec![Refusal::with(
+                    cmd.name.clone(),
+                    Code::Branch,
+                    "orphan history without a common ancestor is not accepted",
+                )]));
+            }
+            if first_parents.len() > 1 {
+                return refusal(Code::Merge);
+            }
+            for line in lines {
+                let mut fields = line.split_whitespace();
+                let _id = fields.next().context("empty creation history")?;
+                if fields.count() != 1 {
+                    return refusal(Code::Merge);
+                }
+            }
+            let parent = first_parents[0];
+            candidates = sources
+                .iter()
+                .filter(|source| source.view == parent)
+                .cloned()
+                .collect();
+            if candidates.is_empty() {
+                let mut has_strict_ancestor = false;
+                for source in &sources {
+                    if work.is_ancestor(parent, &source.view).await? {
+                        has_strict_ancestor = true;
+                        break;
+                    }
+                }
+                return refusal(if has_strict_ancestor {
+                    Code::FastForward
+                } else {
+                    Code::Branch
+                });
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(Verdict::Refused(vec![Refusal::with(
+                cmd.name.clone(),
+                Code::Branch,
+                "orphan history without a common ancestor is not accepted",
+            )]));
+        }
+        let chosen = candidates
+            .iter()
+            .find(|candidate| candidate.branch == s.tenant.default_branch())
+            .cloned()
+            .or_else(|| {
+                candidates
+                    .windows(2)
+                    .all(|pair| pair[0].head == pair[1].head)
+                    .then(|| candidates[0].clone())
+            });
+        let Some(chosen) = chosen else {
+            return Ok(Verdict::Refused(vec![Refusal::with(
+                cmd.name.clone(),
+                Code::Branch,
+                "source branch is ambiguous",
+            )]));
+        };
+        let source_head = chosen.head.clone();
+        let source_filter = chosen.filter.clone();
+        let source_view = chosen.view.clone();
+        let acl = match self.gw.policy.rules_at(s, &source_head).await {
+            Ok(acl) => acl,
+            Err(e) => {
+                return Ok(Verdict::Http(
+                    self.rules_failure_scoped(
+                        s,
+                        user,
+                        &e,
+                        chosen.branch == s.tenant.default_branch(),
+                    )
+                    .await,
+                ))
+            }
+        };
+        let Some(source_user) = Self::resolve_branch_person(&acl, identity) else {
+            return refusal(Code::Unauthorized);
+        };
+        if !acl.may_write_somewhere(&source_user) {
+            return refusal(Code::Unauthorized);
+        }
+        let (target, push_work, source_ref) = if cmd.new == source_view {
+            // The filtered client repository may not contain H_S when V_S != H_S. A dedicated
+            // replay repository borrows only the private reference objects, then exposes H_S as
+            // a local ref for the create-only push.
+            let replay = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
+            let reference_path = self
+                .gw
+                .policy
+                .reference_path(s)
+                .context("reference repository unavailable for branch creation")?;
+            replay.borrow_objects_from_path(&reference_path.join("objects"))?;
+            replay
+                .run(&["update-ref", "refs/heads/source", &source_head])
+                .await?;
+            (source_head.clone(), replay, "refs/heads/source".to_string())
+        } else {
+            if !work.has_commit(&source_view).await {
+                let refspec = format!("+refs/heads/_{source_head}:refs/heads/base");
+                work.run(&[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    &git_url(&s.pinned_url(&source_head, &source_filter)),
+                    &refspec,
+                ])
+                .await?;
+            }
+            let mut list = vec![
+                "rev-list",
+                "--reverse",
+                "--topo-order",
+                "--parents",
+                cmd.new.as_str(),
+            ];
+            let not_base = format!("^{source_view}");
+            list.push(&not_base);
+            let listing = work.run(&list).await?;
+            let mut commits = Vec::new();
+            for line in listing.lines() {
+                let mut fields = line.split_whitespace();
+                let id = fields.next().context("empty creation history")?;
+                let parents: Vec<_> = fields.collect();
+                if parents.len() != 1 {
+                    return refusal(if parents.len() > 1 {
+                        Code::Merge
+                    } else {
+                        Code::Branch
+                    });
+                }
+                commits.push((id.to_string(), parents[0].to_string()));
+            }
+            if commits.first().map(|(_, p)| p.as_str()) != Some(source_view.as_str()) {
+                return refusal(Code::FastForward);
+            }
+            let mut pushed = Vec::with_capacity(commits.len());
+            for (id, parent) in &commits {
+                pushed.push(PushCommit {
+                    id: id.clone(),
+                    changes: work.changes(Some(parent), id).await?,
+                });
+            }
+            let upstream_paths = self
+                .gw
+                .policy
+                .all_paths_at(s, &source_head)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let rights = self
+                .gw
+                .policy
+                .rights_files_at(s, &source_head)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let ctx = PushContext {
+                user: &source_user,
+                base: &acl,
+                base_rights: &rights,
+                upstream_paths: &upstream_paths,
+                max_file_bytes: self.gw.cfg.max_file_bytes,
+            };
+            let refusals = check_push(&ctx, &pushed);
+            if !refusals.is_empty() {
+                return Ok(Verdict::Refused(refusals));
+            }
+            let replay = Work::new(&self.gw.cfg.state_dir, upstream_secret(s)).await?;
+            replay.borrow_objects_of(&work)?;
+            if let Some(path) = self.gw.policy.reference_path(s) {
+                replay.borrow_objects_from_path(&path.join("objects"))?;
+            }
+            let target = replay.replay_on(&source_head, &pushed).await?;
+            (target, replay, String::new())
+        };
+        let direct_upstream = if self.managed_reference() {
+            Some(
+                self.gw
+                    .reference_git
+                    .as_ref()
+                    .context("managed reference service unavailable")?
+                    .upstream_repo_url(&s.tenant)
+                    .context("real upstream URL unavailable")?,
+            )
+        } else {
+            self.gw.policy.upstream_url(s)
+        };
+        let direct_write = direct_upstream.is_some();
+        let write_upstream = git_url(direct_upstream.as_deref().unwrap_or(&s.repo_url()));
+        let lease = force_with_lease(branch, "");
+        let target_ref = if source_ref.is_empty() {
+            format!("{target}:refs/heads/{branch}")
+        } else {
+            format!("{source_ref}:refs/heads/{branch}")
+        };
+        let push_args = [
+            "push",
+            "--porcelain",
+            "--no-verify",
+            &lease,
+            &write_upstream,
+            &target_ref,
+        ];
+        if !write_starting() {
+            return std::future::pending().await;
+        }
+        let write = match if direct_write {
+            push_work
+                .output_with_auth(&push_args, upstream_secret(s))
+                .await
+        } else {
+            push_work.output(&push_args).await
+        } {
+            Ok(o) => WriteCall::new(
+                direct_write,
+                o.status.success(),
+                &String::from_utf8_lossy(&o.stdout),
+                &String::from_utf8_lossy(&o.stderr),
+                branch,
+            ),
+            Err(_) => WriteCall::failed(),
+        };
+        let deadline = Instant::now() + READ_BACK_BUDGET;
+        let mut refusal_missing_reads = 0u32;
+        loop {
+            if let Ok(after) = self.gw.policy.branches_only(s).await {
+                let got = after.heads.get(branch).cloned();
+                let descendant = match got.as_deref() {
+                    Some(got) if got != target => {
+                        if !push_work.has_commit(got).await {
+                            let refspec = format!("+refs/heads/{branch}:refs/heads/readback");
+                            let _ = push_work
+                                .fetch_ref_direct(
+                                    &write_upstream,
+                                    &refspec,
+                                    direct_write,
+                                    upstream_secret(s),
+                                )
+                                .await;
+                        }
+                        push_work
+                            .is_bounded_descendant(&target, got)
+                            .await
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                if got.as_deref() == Some(target.as_str()) || descendant {
+                    if let Ok(synced) = self.gw.policy.branches(s).await {
+                        self.remember_branches(s, synced);
+                    }
+                    evict_refused_token(
+                        &write,
+                        PushOutcome::Accepted,
+                        &s.tenant.id,
+                        &s.tenant.repo,
+                        || self.gw.tenants.upstream_denied(&s.tenant),
+                    )
+                    .await;
+                    return Ok(Verdict::Accepted {
+                        head: source_head,
+                        new: cmd.new.clone(),
+                        note: None,
+                    });
+                }
+                if !write.ok && write.refusal.is_some() {
+                    if write.lease_conflict && got.is_some() {
+                        break;
+                    }
+                    if got.is_none() {
+                        refusal_missing_reads += 1;
+                        if refusal_missing_reads >= REFUSAL_READS {
+                            break;
+                        }
+                    } else {
+                        refusal_missing_reads = 0;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(if refusal_missing_reads > 0 {
+                REFUSAL_READ_GAP
+            } else {
+                Duration::from_millis(250)
+            })
+            .await;
+        }
+        let outcome = if write.ok {
+            PushOutcome::Unknown
+        } else if write.refusal.is_some() {
+            PushOutcome::Refused {
+                head_moved: write.lease_conflict,
+            }
+        } else {
+            PushOutcome::Unknown
+        };
+        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
+            self.gw.tenants.upstream_denied(&s.tenant)
+        })
+        .await;
+        if !write.ok {
+            if let Some(reason) = write.refusal.as_deref() {
+                let failure = classify_upstream_failure(reason, write.lease_conflict);
+                let code = if failure == UpstreamFailure::Conflict {
+                    Code::FastForward
+                } else {
+                    Code::Upstream
+                };
+                return Ok(Verdict::Refused(vec![if code == Code::FastForward {
+                    Refusal::new(cmd.name.clone(), Code::FastForward)
+                } else {
+                    Refusal::with(cmd.name.clone(), code, failure.explanation())
+                }]));
+            }
+        }
+        Ok(Verdict::Unknown)
     }
 
     /// After an accepted push: the identity's view of the written commit C (`tip`) should be
@@ -1057,10 +2111,15 @@ where
         user: &str,
         tip: &str,
         new: &str,
+        branch: &str,
     ) -> Option<&'static str> {
-        let view = match self.filter_at(s, user, tip).await {
-            Ok(f) => self.pinned_advertisement(s, user, tip, &f).await.ok(),
+        let view = match self.filter_at_branch(s, user, tip, branch).await {
+            Ok(Some(f)) => self
+                .pinned_advertisement_for_branch(s, user, tip, &f, branch)
+                .await
+                .ok(),
             Err(_) => None,
+            Ok(None) => None,
         };
         match view {
             None => {
@@ -1077,33 +2136,6 @@ where
             }
         }
     }
-
-    /// Installs a freshly synchronized upstream head in the served-tip cache only after its
-    /// permission rules have loaded successfully. Callers hold the repository write lock.
-    async fn install_served_head(&self, s: &RepoSession, head: &str) -> bool {
-        match self.gw.policy.rules_at(s, head).await {
-            Ok(_) => {
-                if let Ok(snapshot) = self.gw.policy.branches_locked(s).await {
-                    self.remember_branches(s, snapshot);
-                } else {
-                    self.last_head
-                        .lock()
-                        .unwrap()
-                        .insert(s.cache_key(), (head.to_string(), Instant::now()));
-                }
-                true
-            }
-            Err(e) => {
-                self.mark_rules_unavailable();
-                tracing::error!(
-                    tenant = %s.tenant.id,
-                    head,
-                    "ALERT rules unavailable after push head synchronization: {e}"
-                );
-                false
-            }
-        }
-    }
 }
 
 /// Ensures `g` is readable from `work` before evaluating commit ancestry: prefers the fast
@@ -1111,6 +2143,7 @@ where
 /// direct fetch into the push's isolated replay repository when a concurrent reader holds the
 /// reference fetch lock so read-back never waits behind `GITACL_RULES_FAIL_SECS`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn relate_read_back_tip<P: PolicyStore + 'static>(
     work: &Work,
     policy: &AclStore<P>,
@@ -1123,13 +2156,47 @@ async fn relate_read_back_tip<P: PolicyStore + 'static>(
     fetch_refspec: &str,
     sync_cause: &'static str,
 ) -> Result<Observed> {
-    if !work.has_commit(g).await
+    relate_read_back_tip_mode(
+        work,
+        policy,
+        s,
+        g,
+        head,
+        tip,
+        write_upstream,
+        direct_write,
+        fetch_refspec,
+        sync_cause,
+        false,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relate_read_back_tip_mode<P: PolicyStore + 'static>(
+    work: &Work,
+    policy: &AclStore<P>,
+    s: &RepoSession,
+    g: &str,
+    head: &str,
+    tip: &str,
+    write_upstream: &str,
+    direct_write: bool,
+    fetch_refspec: &str,
+    sync_cause: &'static str,
+    rewrite: bool,
+    use_shared_head: bool,
+) -> Result<Observed> {
+    let local = work.has_commit(g).await;
+    let shared = !local
+        && use_shared_head
         && policy
             .try_sync_head(s, g, sync_cause)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?
-            .is_none()
-    {
+            .is_some();
+    if !local && !shared {
         work.fetch_ref_direct(
             write_upstream,
             fetch_refspec,
@@ -1138,7 +2205,11 @@ async fn relate_read_back_tip<P: PolicyStore + 'static>(
         )
         .await?;
     }
-    work.relate_direct(g, head, tip).await
+    if rewrite {
+        work.relate_direct_rewrite(g, head, tip).await
+    } else {
+        work.relate_direct(g, head, tip).await
+    }
 }
 
 /// Session upstream access as a secret value (never passed in git CLI arguments).
@@ -1164,6 +2235,13 @@ struct Outcome {
 }
 
 impl Outcome {
+    fn unknown_message(&self) -> String {
+        self.refs
+            .first()
+            .and_then(|reference| command_branch(reference))
+            .map_or_else(|| OUTCOME_UNKNOWN.to_string(), outcome_unknown)
+    }
+
     fn respond(&self, refusals: &[Refusal]) -> Response<Body> {
         let status = refusal_status(refusals);
         self.reply(&render_refusals(refusals), status)
@@ -1249,9 +2327,9 @@ impl Finished {
         }
     }
 
-    fn unknown() -> Self {
+    fn unknown_for(branch: &str) -> Self {
         Finished::Report {
-            messages: vec![OUTCOME_UNKNOWN.to_string()],
+            messages: vec![outcome_unknown(branch)],
             status: Err(UNKNOWN_REASON),
         }
     }
@@ -1299,7 +2377,7 @@ impl Finished {
             Finished::Http { parts, body } => Response::from_parts(parts, Body::from(body)),
             Finished::Failed => {
                 telemetry::carry().set_outcome(PhaseOutcome::Error);
-                outcome.reply(&[OUTCOME_UNKNOWN.to_string()], Err(UNKNOWN_REASON))
+                outcome.reply(&[outcome.unknown_message()], Err(UNKNOWN_REASON))
             }
         }
     }
@@ -1321,7 +2399,7 @@ impl Finished {
                 Self::report_outcome(status),
             ),
             Finished::Failed => (
-                outcome.result(&[OUTCOME_UNKNOWN.to_string()], Err(UNKNOWN_REASON)),
+                outcome.result(&[outcome.unknown_message()], Err(UNKNOWN_REASON)),
                 PhaseOutcome::Error,
             ),
             Finished::Http { parts, body } => {
@@ -1812,6 +2890,49 @@ fn too_big(branch_ref: &str) -> Response<Body> {
     )
 }
 
+/// Returns the short branch name only for a single, valid `refs/heads/<B>` ref.
+/// This mirrors `git check-ref-format --branch` for the refname grammar used by the gateway.
+fn command_branch(name: &str) -> Option<&str> {
+    let branch = name.strip_prefix("refs/heads/")?;
+    if branch.is_empty()
+        || branch == "@"
+        || branch.len() > MAX_BRANCH_NAME_BYTES
+        || branch.starts_with('-')
+    {
+        return None;
+    }
+    if branch.contains("..") || branch.contains("@{") || branch.ends_with('.') {
+        return None;
+    }
+    if branch.bytes().any(|b| {
+        b.is_ascii_control() || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+    }) {
+        return None;
+    }
+    let components = branch.split('/');
+    if components.clone().any(|part| {
+        part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.starts_with('.')
+            || part.ends_with(".lock")
+    }) {
+        return None;
+    }
+    if branch.starts_with('/') || branch.ends_with('/') {
+        return None;
+    }
+    Some(branch)
+}
+
+fn invalid_branch_ref(name: &str) -> Refusal {
+    Refusal::with(
+        name,
+        Code::Branch,
+        "only valid refs/heads/<branch> names are accepted",
+    )
+}
+
 enum Verdict {
     /// Written: the upstream tip is the replayed commit. `note`: fixed warning for the client.
     Accepted {
@@ -1823,6 +2944,14 @@ enum Verdict {
     /// A write was attempted and the upstream tip could not confirm or rule it out (#83).
     Unknown,
     Http(Response<Body>),
+}
+
+#[derive(Clone)]
+struct CreationSource {
+    branch: String,
+    head: String,
+    filter: String,
+    view: String,
 }
 
 /// What the upstream tip G, read back after a write attempt, says about the written commit C
@@ -2478,6 +3607,15 @@ impl Work {
             .map(|t| t.trim().to_string())
     }
 
+    #[cfg(test)]
+    async fn commit_date(&self, id: &str) -> Result<i64> {
+        self.run(&["log", "-1", "--format=%ct", id])
+            .await?
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| anyhow::anyhow!("unreadable committer date"))
+    }
+
     /// Relates the upstream tip `g` to the written commit `tip` (C) and the base `base` (H),
     /// in the replay repo (unfiltered: never the identity's repo, SEC-03) (#83). Fetches `g`
     /// from josh (`url` pinned at `g`) cut at H's committer date (`--shallow-since`), C and H
@@ -2554,6 +3692,24 @@ impl Work {
         }
     }
 
+    async fn relate_direct_rewrite(&self, g: &str, base: &str, tip: &str) -> Result<Observed> {
+        if g == tip {
+            return Ok(Observed::Tip);
+        }
+        if self.is_ancestor(tip, g).await? {
+            if self.is_bounded_descendant(tip, g).await? {
+                return Ok(Observed::Descendant);
+            }
+            // A positive ancestry proof beyond the bounded read-back window means the
+            // commit may have landed, but we cannot classify it safely as a descendant.
+            return Ok(Observed::Unknown);
+        }
+        if g == base {
+            return Ok(Observed::Base);
+        }
+        Ok(Observed::Moved)
+    }
+
     #[cfg(test)]
     async fn relate_with_refspec(
         &self,
@@ -2566,12 +3722,22 @@ impl Work {
     ) -> Result<Observed> {
         self.run(&["update-ref", "refs/heads/replayed", tip])
             .await?;
-        let since = self.run(&["log", "-1", "--format=%ct", base]).await?;
-        let since = since.trim();
-        if since.is_empty() || !since.bytes().all(|b| b.is_ascii_digit()) {
-            bail!("unreadable committer date of the base");
-        }
-        let since = format!("--shallow-since={since}");
+        let base_date = self.commit_date(base).await?;
+        let tip_date = self.commit_date(tip).await?;
+        let merge = match self.output(&["merge-base", base, tip]).await {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+            _ => self
+                .run(&["rev-parse", &format!("{tip}^")])
+                .await
+                .unwrap_or_else(|_| tip.to_string()),
+        };
+        let merge_date = self.commit_date(&merge).await?;
+        let since = format!(
+            "--shallow-since={}",
+            base_date.min(tip_date).min(merge_date)
+        );
         let mut cmd = self.git();
         cmd.args([
             "-c",
@@ -2660,6 +3826,20 @@ impl Work {
             Some(1) => Ok(false),
             _ => bail!("git merge-base failed"),
         }
+    }
+
+    async fn is_bounded_descendant(&self, base: &str, tip: &str) -> Result<bool> {
+        if !self.is_ancestor(base, tip).await? {
+            return Ok(false);
+        }
+        let max = format!("--max-count={}", ANCESTRY_MAX_COMMITS + 1);
+        let count = self
+            .run(&["rev-list", "--count", &max, &format!("{base}..{tip}")])
+            .await?
+            .trim()
+            .parse::<usize>()
+            .context("invalid ancestry count")?;
+        Ok(count <= ANCESTRY_MAX_COMMITS)
     }
 
     /// Changes in `commit` relative to `parent` (or the empty tree).
@@ -2946,7 +4126,7 @@ mod tests {
                 vec![],
             ),
             (
-                Finished::unknown(),
+                Finished::unknown_for("main"),
                 vec!["unpack ok", "ng refs/heads/main push outcome unknown"],
                 vec![OUTCOME_UNKNOWN],
             ),
@@ -3102,7 +4282,7 @@ mod tests {
         .streamed(&outcome);
         let (_, refused) = Finished::refused(&[Refusal::new("refs/heads/main", Code::FastForward)])
             .streamed(&outcome);
-        let (_, unknown) = Finished::unknown().streamed(&outcome);
+        let (_, unknown) = Finished::unknown_for("main").streamed(&outcome);
         assert_eq!(accepted, PhaseOutcome::Ok);
         assert_eq!(refused, PhaseOutcome::Refused);
         assert_eq!(unknown, PhaseOutcome::Error);
@@ -3138,7 +4318,7 @@ mod tests {
         let task = PushTask::spawn(async move {
             let _flag = flag;
             tokio::time::sleep(Duration::from_secs(60)).await;
-            Finished::unknown()
+            Finished::unknown_for("main")
         });
         let r = Streamed::response(
             task,
@@ -3440,7 +4620,7 @@ mod tests {
                                 _ => {
                                     // Never ends: the response is cut below.
                                     tokio::time::sleep(Duration::from_secs(3600)).await;
-                                    Finished::unknown()
+                                    Finished::unknown_for("main")
                                 }
                             }
                         });
@@ -4422,6 +5602,107 @@ Done\n";
         let _ = std::fs::remove_dir_all(&state);
     }
 
+    #[test]
+    fn command_branch_matches_single_head_ref_rules() {
+        for branch in ["main", "feature/topic", "x.y", "x-y", "x_1"] {
+            assert_eq!(
+                command_branch(&format!("refs/heads/{branch}")),
+                Some(branch)
+            );
+        }
+        for name in [
+            "refs/tags/v1",
+            "refs/heads/",
+            "refs/heads/../x",
+            "refs/heads/x..y",
+            "refs/heads/x@{y}",
+            "refs/heads/x.lock",
+            "refs/heads/-lead",
+            "refs/heads/@",
+            "refs/heads/has space",
+            "refs/heads/control\nchar",
+        ] {
+            assert!(
+                command_branch(name).is_none(),
+                "accepted invalid ref {name:?}"
+            );
+        }
+        let long = format!("refs/heads/{}", "a".repeat(MAX_BRANCH_NAME_BYTES + 1));
+        assert!(command_branch(&long).is_none());
+    }
+
+    #[tokio::test]
+    async fn relate_direct_rewrite_preserves_unknown_for_deep_descendants() {
+        let state = std::env::temp_dir().join(format!("git-acl-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let work = Work::new(&state, None).await.unwrap();
+        let tree = String::from_utf8(work.run_bytes(&["mktree"], b"").await.unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
+        let commit = |parent: Option<&str>, message: &str| {
+            let mut body = format!("tree {tree}\n");
+            if let Some(parent) = parent {
+                body.push_str(&format!("parent {parent}\n"));
+            }
+            body.push_str(&format!(
+                "author A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\n{message}\n"
+            ));
+            let work = &work;
+            async move {
+                String::from_utf8(
+                    work.run_bytes(
+                        &["hash-object", "-t", "commit", "-w", "--stdin"],
+                        body.as_bytes(),
+                    )
+                    .await
+                    .unwrap(),
+                )
+                .unwrap()
+                .trim()
+                .to_string()
+            }
+        };
+        let base = commit(None, "base").await;
+        let tip = commit(Some(&base), "tip").await;
+        let descendant = commit(Some(&tip), "descendant").await;
+        let moved = commit(Some(&base), "moved").await;
+        assert_eq!(
+            work.relate_direct_rewrite(&tip, &base, &tip).await.unwrap(),
+            Observed::Tip
+        );
+        assert_eq!(
+            work.relate_direct_rewrite(&descendant, &base, &tip)
+                .await
+                .unwrap(),
+            Observed::Descendant
+        );
+        assert_eq!(
+            work.relate_direct_rewrite(&base, &base, &tip)
+                .await
+                .unwrap(),
+            Observed::Base
+        );
+        assert_eq!(
+            work.relate_direct_rewrite(&moved, &base, &tip)
+                .await
+                .unwrap(),
+            Observed::Moved
+        );
+        let mut deep = tip.clone();
+        for i in 0..=ANCESTRY_MAX_COMMITS {
+            deep = commit(Some(&deep), &format!("deep-{i}")).await;
+        }
+        assert_eq!(
+            work.relate_direct_rewrite(&deep, &base, &tip)
+                .await
+                .unwrap(),
+            Observed::Unknown
+        );
+        drop(work);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
     /// Every file path under `dir`.
     fn walk(dir: &Path) -> Vec<String> {
         let mut out = Vec::new();
@@ -5169,6 +6450,13 @@ Done\n";
             email: Some("bob@acme.test".into()),
             machine: false,
         };
+        let alice = AuthenticatedIdentity {
+            person: "alice".into(),
+            external_subject: "alice".into(),
+            issuer: None,
+            email: None,
+            machine: false,
+        };
 
         // Populate cache for BASE (main) and TIP (feat); keep H3 uncached.
         app.gw.policy.rules_at(&session, BASE).await.unwrap();
@@ -5184,7 +6472,7 @@ Done\n";
             },
         );
         assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
-        assert!(app.may_write_somewhere(&session, "alice").await.unwrap());
+        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
 
         // 2. Multi-branch snapshot all cached where feat grants bob membership and alice write.
         app.remember_branches(
@@ -5194,7 +6482,7 @@ Done\n";
             },
         );
         assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
-        assert!(app.may_write_somewhere(&session, "alice").await.unwrap());
+        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
 
         // 3. Branch deletion drops feat immediately without waiting for any TTL.
         app.remember_branches(
@@ -5214,7 +6502,7 @@ Done\n";
             std::str::from_utf8(&denied_body).unwrap().trim_end(),
             ACCESS_DENIED
         );
-        assert!(!app.may_write_somewhere(&session, "alice").await.unwrap());
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
 
         // 4. Default branch rules are always loaded/checked even with uncached extra branches,
         // and deterministically invalid cached branches do not trigger fail-open.
@@ -5224,20 +6512,17 @@ Done\n";
                 heads: BTreeMap::from([("main".into(), HBAD.into()), ("feat".into(), H3.into())]),
             },
         );
-        let err = app
-            .may_write_somewhere(&session, "alice")
-            .await
-            .unwrap_err();
+        let err = app.may_write_somewhere(&session, &alice).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        // `HBAD` is now deterministically cached as `RulesError::Invalid`: when it is only on a
-        // non-default branch and `main` is read-only (`BASE`), pre-check stays strict (`false`).
+        // `HBAD` is now deterministically cached as `RulesError::Invalid`: it is not a valid
+        // rules cache entry, so pre-body admission stays fail-open.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), HBAD.into())]),
             },
         );
-        assert!(!app.may_write_somewhere(&session, "alice").await.unwrap());
+        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
     }
 }

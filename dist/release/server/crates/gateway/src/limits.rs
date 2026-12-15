@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Settings read by `GatewayConfig` (`GITACL_*` variables).
@@ -24,6 +24,10 @@ pub struct LimitsConfig {
     pub pushes_per_minute: usize,
     /// Maximum time a push may wait for its repository write lock.
     pub push_queue_secs: u64,
+    /// Branch creations per credential and rolling hour. `None` keeps the development
+    /// identity unlimited when the variable is absent. Production defaults to ten in the
+    /// handler, while an explicit variable is always represented here.
+    pub branch_creates_per_hour: Option<usize>,
 }
 
 impl Default for LimitsConfig {
@@ -35,6 +39,7 @@ impl Default for LimitsConfig {
             upstream_timeout_secs: 60,
             pushes_per_minute: 6,
             push_queue_secs: 60,
+            branch_creates_per_hour: None,
         }
     }
 }
@@ -62,6 +67,18 @@ impl LimitsConfig {
             pushes_per_minute: num("GITACL_PUSHES_PER_MINUTE", d.pushes_per_minute as u64)?
                 as usize,
             push_queue_secs: num("GITACL_PUSH_QUEUE_SECS", d.push_queue_secs)?,
+            branch_creates_per_hour: match var("GITACL_BRANCH_CREATES_PER_HOUR") {
+                None => None,
+                Some(v) => Some(
+                    v.trim()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .with_context(|| {
+                            "invalid GITACL_BRANCH_CREATES_PER_HOUR: positive integer expected"
+                        })?,
+                ),
+            },
         })
     }
 }
@@ -206,12 +223,22 @@ mod tests {
         assert_eq!(d.max_concurrent_pushes, 8);
         assert_eq!(d.push_queue_secs, 60);
         assert_eq!(d.pushes_per_minute, 6);
+        assert_eq!(d.branch_creates_per_hour, None);
         let c =
             LimitsConfig::from_lookup(|n| (n == "GITACL_PUSHES_PER_MINUTE").then(|| "3".into()))
                 .unwrap();
         assert_eq!(c.pushes_per_minute, 3);
         assert!(LimitsConfig::from_lookup(|_| Some("0".into())).is_err());
         assert!(LimitsConfig::from_lookup(|_| Some("x".into())).is_err());
+        let c = LimitsConfig::from_lookup(|n| {
+            (n == "GITACL_BRANCH_CREATES_PER_HOUR").then(|| "7".into())
+        })
+        .unwrap();
+        assert_eq!(c.branch_creates_per_hour, Some(7));
+        assert!(LimitsConfig::from_lookup(|n| {
+            (n == "GITACL_BRANCH_CREATES_PER_HOUR").then(|| "0".into())
+        })
+        .is_err());
     }
 
     #[test]
