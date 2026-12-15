@@ -80,7 +80,9 @@ test("return to onboarding: cookie set or cleared, redirects rewritten", () => {
   assert.equal(parseNext("onboarding"), "onboarding");
   for (const raw of [null, "", "/evil", "https://evil.com", "dashboard"]) assert.equal(parseNext(raw), null, String(raw));
 
-  assert.equal(retarget("/?connected=acme", "onboarding"), "/onboarding?connected=acme");
+  assert.equal(retarget("/?connected=acme", "onboarding"), "/onboarding?step=github&connected=acme");
+  assert.equal(retarget("/?github=requested", "onboarding"), "/onboarding?github=requested");
+  assert.equal(retarget("/?connected=acme", null), "/?connected=acme");
   assert.equal(retarget("/", "onboarding"), "/onboarding");
   assert.equal(retarget("/connect/choose", "onboarding"), "/connect/choose");
   assert.equal(retarget("/sign-in", "onboarding"), "/sign-in");

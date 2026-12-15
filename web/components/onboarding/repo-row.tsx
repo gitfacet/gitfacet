@@ -48,6 +48,19 @@ export function RepoRow({ repo, openSetup }: { repo: Repo; openSetup: boolean })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openSetup]);
 
+  // After a reload, the row still says whether the person already has access, without opening.
+  useEffect(() => {
+    if (!repo.enabled || openSetup || access) return;
+    let stale = false;
+    void inspectAccess(repo.id).then((r) => {
+      if (!stale && "data" in r) setAccess((cur) => cur ?? r.data);
+    });
+    return () => {
+      stale = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repo.id, repo.enabled]);
+
   return (
     <li className="px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-3">
@@ -62,6 +75,12 @@ export function RepoRow({ repo, openSetup }: { repo: Repo; openSetup: boolean })
               <GitBranch className="size-3" />
               {repo.defaultBranch}
             </span>
+            {repo.enabled && access?.status === "ready" && (
+              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                <Check className="size-3" />
+                You have access as <span className="font-mono">{access.memberName}</span>
+              </span>
+            )}
           </p>
         </div>
         {repo.enabled && (

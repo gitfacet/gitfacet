@@ -79,8 +79,8 @@ export function CommitDialog({ title, branch, preview, summary, stale = false, e
                 Cancel
               </Button>
               <Button variant={destructive ? "destructive" : "default"} size="sm" disabled={busy || stale || !preview?.files.length} onClick={onCommit}>
-                {busy ? <Loader2 className="animate-spin" /> : <GitCommitHorizontal />}
-                Commit to {branch}
+                {busy || (!preview && !error) ? <Loader2 className="animate-spin" /> : <GitCommitHorizontal />}
+                {busy ? `Committing to ${branch}…` : `Commit to ${branch}`}
               </Button>
             </div>
           </div>

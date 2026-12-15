@@ -183,6 +183,8 @@ function ClientSecrets({ account, base, cloneUrl }: { account: string; base: str
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [fresh, setFresh] = useState<{ clientId: string; secret: string; name: string } | null>(null);
+  /** Secret whose revocation is waiting for a second click. */
+  const [confirming, setConfirming] = useState<string | null>(null);
   let gateway = cloneUrl;
   try {
     gateway = new URL(cloneUrl).origin;
@@ -198,9 +200,12 @@ function ClientSecrets({ account, base, cloneUrl }: { account: string; base: str
     }
   }
 
-  async function load() {
+  /** `created`: a secret just made, kept in the list even if the refresh doesn't show it yet. */
+  async function load(created?: SecretInfo) {
     const r = await call("GET");
-    setState(r.ok ? { clientId: String(r.data.clientId), secrets: r.data.secrets as SecretInfo[] } : { error: r.message });
+    if (!r.ok) return setState({ error: r.message });
+    const secrets = r.data.secrets as SecretInfo[];
+    setState({ clientId: String(r.data.clientId), secrets: created && !secrets.some((x) => x.id === created.id) ? [...secrets, created] : secrets });
   }
 
   useEffect(() => {
@@ -242,7 +247,7 @@ function ClientSecrets({ account, base, cloneUrl }: { account: string; base: str
             )}
           </div>
           <ul className="divide-y rounded-lg border bg-background">
-            {state.secrets.length === 0 && <li className="px-3 py-2 text-xs text-muted-foreground">No secrets yet.</li>}
+            {state.secrets.length === 0 && !fresh && <li className="px-3 py-2 text-xs text-muted-foreground">No secrets yet.</li>}
             {state.secrets.map((s) => (
               <li key={s.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
                 <div className="min-w-0 flex-1">
@@ -251,23 +256,36 @@ function ClientSecrets({ account, base, cloneUrl }: { account: string; base: str
                     Created by {s.createdBy} on {day(s.createdAt)} · {s.lastUsedAt ? `last used ${day(s.lastUsedAt)}` : "never used"}
                   </p>
                 </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={!!busy}
-                  onClick={async () => {
-                    if (!confirm(`Revoke the secret "${s.name}" of ${account}? Jobs using it can't get new tokens; tokens already issued last until they expire.`)) return;
-                    setBusy(`revoke:${s.id}`);
-                    setError(null);
-                    const r = await call("DELETE", { secretId: s.id });
-                    setBusy(null);
-                    if (!r.ok) setError(r.message);
-                    else await load();
-                  }}
-                >
-                  {busy === `revoke:${s.id}` ? <Loader2 className="animate-spin" /> : <Trash2 />}
-                  Revoke
-                </Button>
+                {confirming === s.id ? (
+                  <div role="group" aria-label={`Confirm revoking ${s.name}`} className="flex basis-full flex-wrap items-center justify-end gap-2 sm:basis-auto">
+                    <span className="text-xs text-muted-foreground">Jobs using it can&apos;t get new tokens; issued tokens last until they expire.</span>
+                    <Button variant="ghost" size="sm" disabled={!!busy} onClick={() => setConfirming(null)}>
+                      Cancel
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      disabled={!!busy}
+                      onClick={async () => {
+                        setBusy(`revoke:${s.id}`);
+                        setError(null);
+                        const r = await call("DELETE", { secretId: s.id });
+                        setBusy(null);
+                        setConfirming(null);
+                        if (!r.ok) setError(r.message);
+                        else await load();
+                      }}
+                    >
+                      {busy === `revoke:${s.id}` ? <Loader2 className="animate-spin" /> : <Trash2 />}
+                      Revoke {s.name}
+                    </Button>
+                  </div>
+                ) : (
+                  <Button variant="ghost" size="sm" disabled={!!busy} onClick={() => setConfirming(s.id)}>
+                    <Trash2 />
+                    Revoke
+                  </Button>
+                )}
               </li>
             ))}
           </ul>
@@ -283,7 +301,10 @@ function ClientSecrets({ account, base, cloneUrl }: { account: string; base: str
                 if (!r.ok) return setError(r.message);
                 setFresh({ clientId: String(r.data.clientId), secret: String(r.data.secret), name });
                 setName(null);
-                await load();
+                // Listed at once from the answer, then with a fresh list that keeps it.
+                const info = r.data.info as SecretInfo | undefined;
+                if (info) setState((cur) => (cur && "secrets" in cur && !cur.secrets.some((x) => x.id === info.id) ? { ...cur, secrets: [...cur.secrets, info] } : cur));
+                await load(info);
               }}
             >
               <input
