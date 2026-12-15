@@ -65,8 +65,8 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 | `RAILWAY_API_TOKEN` | `TF_VAR_railway_token` (both Railway providers); `PG_CONN_STR` via bootstrap |
 | `BETTER_AUTH_SECRET` (environment secret, staging and production) | `TF_VAR_better_auth_secret` → `BETTER_AUTH_SECRET` of the `web` service |
 | `BETTER_AUTH_API_KEY` (environment secret, optional with Resend) | `TF_VAR_better_auth_api_key` → `BETTER_AUTH_API_KEY` of `web` (Better Auth Infrastructure: dashboard, and email when Resend is off) |
-| `RESEND_API_KEY` (environment secret) | `TF_VAR_resend_api_key` → `SMTP_PASSWORD` of `web` (Resend SMTP relay), plus `EMAIL_FROM` = `GitFacet <no-reply@<web domain>>` |
-| `RESEND_DKIM_PUBLIC_KEY` / `RESEND_REGION` (environment variables) | `TF_VAR_resend_dkim_public_key` / `TF_VAR_resend_region` → Resend DNS records in Cloudflare (`modules/resend`) |
+| `RESEND_API_KEY` (environment secret, one key per environment) | `TF_VAR_resend_api_key` → `SMTP_PASSWORD` of `web` (Resend SMTP relay), plus `EMAIL_FROM` = `GitFacet <no-reply@gitfacet.com>` (production) or `GitFacet Staging <no-reply@gitfacet.com>` (staging) |
+| `RESEND_DKIM_PUBLIC_KEY` / `RESEND_REGION` (production environment variables) | `TF_VAR_resend_dkim_public_key` / `TF_VAR_resend_region` (default `eu-west-1`) → Resend DNS records in Cloudflare (`modules/resend`, production only) |
 | `GOOGLE_CLIENT_ID` (environment variable) / `GOOGLE_CLIENT_SECRET` (environment secret) | `TF_VAR_google_client_id` / `TF_VAR_google_client_secret` |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
@@ -415,36 +415,57 @@ Set in each GitHub environment (`staging`, `production`, and the plan environmen
   signs sessions and encrypts the signing keys stored in Postgres: rotating it signs everyone out
   and makes the stored keys unreadable.
 - Email, at least one of:
-  - `RESEND_API_KEY` (secret, preferred): a Resend API key with sending access. The web app sends
-    sign-in codes, email verification and invitations through `smtp.resend.com` with it, as
-    `GitFacet <no-reply@<web domain>>`. Requires `RESEND_DKIM_PUBLIC_KEY` (see "Resend" below).
+  - `RESEND_API_KEY` (secret, preferred): a Resend API key with sending access, one per
+    environment. The web app sends sign-in codes, email verification and invitations through
+    `smtp.resend.com` with it, as `GitFacet <no-reply@gitfacet.com>` (production) or
+    `GitFacet Staging <no-reply@gitfacet.com>` (staging). In production it requires
+    `RESEND_DKIM_PUBLIC_KEY` (see "Resend" below).
   - `BETTER_AUTH_API_KEY` (secret): from the Better Auth dashboard. Also turns on the dashboard and
     audit logs; used for email only when `RESEND_API_KEY` is not set.
-  Production refuses to start an email flow with neither.
-- `RESEND_DKIM_PUBLIC_KEY` (variable): the DKIM TXT value Resend shows for the environment's
-  domain. `RESEND_REGION` (variable, optional): the domain's Resend region, default `us-east-1`.
+  Production refuses to start an email flow with neither. Without `RESEND_API_KEY` the check
+  only warns: Better Auth Infrastructure sends no email on its free plan.
+- `RESEND_DKIM_PUBLIC_KEY` (variable, production only): the DKIM TXT value Resend shows for
+  `gitfacet.com`. `RESEND_REGION` (variable, optional): the domain's Resend region, default
+  `eu-west-1`, the only region `modules/resend` knows.
 - `GOOGLE_CLIENT_ID` (variable) and `GOOGLE_CLIENT_SECRET` (secret), optional: a Google OAuth web
   client with redirect URI `https://<web domain>/api/auth/callback/google`.
 
 ### Resend
 
-Each environment sends from its own web domain, so the two states never share a DNS name:
-`gitfacet.com` (production) and `staging.gitfacet.com` (staging). Resend has no maintained OpenTofu
-provider, so the domain itself is added once in Resend; OpenTofu owns its DNS records:
+One sending domain, `gitfacet.com`, registered once in Resend (region `eu-west-1`). Production
+owns its DNS records; staging sends from the same domain with its own API key and the sender
+`GitFacet Staging <no-reply@gitfacet.com>`, and publishes nothing (Resend's free plan allows one
+domain, and two states must never manage the same DNS name). Resend has no maintained OpenTofu
+provider, so the domain itself is added in Resend; OpenTofu owns its DNS records:
 
-1. In Resend, Domains → Add domain: `gitfacet.com` (or `staging.gitfacet.com`), in the region you
-   want (`RESEND_REGION`, default `us-east-1`).
-2. Copy the TXT value of `resend._domainkey` (starts with `p=`) into the environment variable
-   `RESEND_DKIM_PUBLIC_KEY`. Do not add the records by hand in Cloudflare.
-3. Create an API key with "Sending access", restricted to that domain, and store it as the
-   environment secret `RESEND_API_KEY`.
-4. Deploy. `modules/resend` publishes, relative to the domain: `resend._domainkey` (TXT, DKIM),
-   `send` (MX `feedback-smtp.<region>.amazonses.com`, priority 10) and `send` (TXT SPF). Then press
-   Verify in Resend.
+1. In Resend, Domains → Add domain: `gitfacet.com`, region `eu-west-1` (`RESEND_REGION`).
+2. Copy the TXT value of `resend._domainkey` (starts with `p=`) into the variable
+   `RESEND_DKIM_PUBLIC_KEY` of the `production` and `production-plan` environments. Do not add the
+   records by hand in Cloudflare.
+3. For each environment, create an API key with "Sending access", restricted to that domain
+   (`resend api-keys create --name <env> --permission sending_access --domain-id <id>`), and store
+   it as the secret `RESEND_API_KEY` of `staging` and `staging-plan`, or of `production` and
+   `production-plan`. Bump `secrets_version` of that root in the same change: Railway secrets are
+   write-only and are only re-sent on a bump.
+4. Deploy. `envs/prod` publishes, relative to the zone and DNS only (not proxied):
+   `resend._domainkey` (TXT, DKIM) in `module.dns`, then `send` (CNAME `send.forge.rmta.net`) and
+   `rsend` (CNAME `rsend-euw1.forge.rmta.net`) in `module.dns_resend`. A CNAME must be alone on its
+   name and Cloudflare refuses to create one while another record exists there, so
+   `module.dns_resend` depends on `module.dns`: records that sat on `send` before (the MX and TXT of
+   the first version of `modules/resend`) are deleted first, in the same apply.
+5. Start the verification in Resend (Verify, or `resend domains verify <id>`), then wait for
+   `resend domains get <id>` to show every record verified. Until then Resend refuses mail from the
+   domain, and the web app logs each refusal.
+
+Before each apply, `cd-saas` checks that Resend accepts the environment's `RESEND_API_KEY`
+(`AUTH_CHECK_LIVE=1`): an SMTP login on `smtp.resend.com`, which a key restricted to sending
+passes, followed by NOOP, so no message is sent. A refused login fails the deploy; an unreachable
+relay is only a warning. The web app logs every email it could not send (`[email] email not sent:
+…`, with the reason, the recipient masked and never the code), whether Resend or Better Auth
+Infrastructure refused it, and never falls back from a Resend failure to Better Auth.
 
 No DMARC record is managed: a second `_dmarc` record would invalidate the first, so add one only
-where none exists (for example `v=DMARC1; p=none;` on `_dmarc.gitfacet.com`). Secret variables are
-write-only on Railway: changing `RESEND_API_KEY` later needs a bump of `secrets_version`.
+where none exists (for example `v=DMARC1; p=none;` on `_dmarc.gitfacet.com`).
 
 Both roots also give the gateway `GITFACET_TOKEN_ENDPOINT` (`https://<web domain>/api/oauth/token`),
 which `gfct` reads from discovery to sign service accounts in.

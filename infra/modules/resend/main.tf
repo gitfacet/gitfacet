@@ -1,9 +1,12 @@
 # DNS records Resend needs to send from var.domain, in the shape of modules/dns `records`.
 # No provider and no API call: Resend generates the DKIM key when the domain is added (dashboard or
-# API) and the caller passes it in. Records, relative to the zone:
-#   resend._domainkey.<domain>  TXT  DKIM public key (signs the From: domain)
-#   send.<domain>               MX   feedback-smtp.<region>.amazonses.com, bounces (Return-Path)
-#   send.<domain>               TXT  SPF for the Return-Path domain
+# API) and the caller passes it in. Records, relative to the zone (Resend, Domains > <domain>):
+#   resend._domainkey.<domain>  TXT    DKIM public key (signs the From: domain)        -> dns_records
+#   send.<domain>               CNAME  send.forge.rmta.net (Return-Path, SPF)           -> return_path_records
+#   rsend.<domain>              CNAME  rsend-<region code>.forge.rmta.net (SPF, region) -> return_path_records
+# The two CNAMEs are a separate output so that the caller can apply them in a second modules/dns
+# instance that depends on the first one: a CNAME must be alone on its name, and Cloudflare refuses
+# to create it while an older record (the former MX and TXT on `send`) still exists there.
 # No DMARC record here: a second _dmarc record on the same name invalidates both, so DMARC stays
 # with whoever owns the domain's mail policy.
 locals {
@@ -13,11 +16,16 @@ locals {
   label = local.domain == local.zone ? "" : trimsuffix(local.domain, ".${local.zone}")
   under = local.label == "" ? "" : ".${local.label}"
   dkim  = trimspace(var.dkim_public_key)
-  # Same attributes on every record, so the map has a single object type.
-  records = {
+  # Region code in the rsend target, as Resend shows it. Only the regions whose target was read in
+  # Resend are listed (variables.tf refuses the others).
+  region_code = { "eu-west-1" = "euw1" }[var.region]
+  # Same attributes on every record, so each map has a single object type. DNS only (not proxied).
+  dkim_records = {
     resend-dkim = { name = "resend._domainkey${local.under}", type = "TXT", data = local.dkim, priority = null }
-    resend-mx   = { name = "send${local.under}", type = "MX", data = "feedback-smtp.${var.region}.amazonses.com", priority = 10 }
-    resend-spf  = { name = "send${local.under}", type = "TXT", data = "v=spf1 include:amazonses.com ~all", priority = null }
+  }
+  return_path_records = {
+    resend-send  = { name = "send${local.under}", type = "CNAME", data = "send.forge.rmta.net", priority = null }
+    resend-rsend = { name = "rsend${local.under}", type = "CNAME", data = "rsend-${local.region_code}.forge.rmta.net", priority = null }
   }
 }
 
