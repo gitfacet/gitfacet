@@ -11,12 +11,18 @@
 #
 # Inputs: RAILWAY_API_TOKEN (required), RAILWAY_WORKSPACE_ID, TFSTATE_PROJECT_NAME,
 #         RAILWAY_GRAPHQL_ENDPOINT, TFSTATE_SKIP_WAIT=1 (never wait for the database),
-#         TFSTATE_WAIT=1 (wait even when nothing was created), TFSTATE_PSQL (psql binary, default psql).
+#         TFSTATE_WAIT=1 (wait even when nothing was created), TFSTATE_PSQL (psql binary, default psql),
+#         TFSTATE_DOCKER (docker binary, default docker), TFSTATE_CLIENT_IMAGE (psql image used
+#         when psql is missing; default postgres:17-alpine pinned by digest),
+#         TFSTATE_WAIT_SECONDS (default 300).
 #
 # Waiting: only when this run created or first deployed something (or TFSTATE_WAIT=1), the script
-# polls `psql … select 1` for up to 5 minutes. An existing database is not polled: the next step
-# (`tofu init` on the pg backend) connects to it and reports its own error, so routine deploys need
-# no psql on the runner. When a wait is needed and psql is missing, the script fails at once (exit 6).
+# polls `select 1` for up to 5 minutes, with psql, or with psql in a throwaway container when psql
+# is missing (self-hosted runners guarantee docker, not psql: tests/ci/tasks.sh, PREREQS). The
+# connection, password included, goes through libpq's PG* environment variables, never a command
+# line. An existing database is not polled: the next step (`tofu init` on the pg backend) connects
+# to it and reports its own error. When a wait is needed and neither psql nor docker is installed,
+# the script fails at once (exit 6); on timeout it prints the last probe error (exit 5).
 # Under GitHub Actions: masks the password and connection string before any other output, then
 # writes PG_CONN_STR to $GITHUB_ENV.
 set -euo pipefail
@@ -140,18 +146,36 @@ wait_needed=0
 if ((${#messages[@]})) || [[ ${TFSTATE_WAIT:-0} == 1 ]]; then wait_needed=1; fi
 if [[ ${TFSTATE_SKIP_WAIT:-0} != 1 && $print_only == 0 && $wait_needed == 1 ]]; then
   psql_bin=${TFSTATE_PSQL:-psql}
-  if ! command -v "$psql_bin" >/dev/null 2>&1; then
-    echo "create-tfstate-db: $psql_bin not found: it is needed to wait for the newly created state database (install postgresql-client on the runner, or point TFSTATE_PSQL at a psql binary)" >&2
+  docker_bin=${TFSTATE_DOCKER:-docker}
+  # Same multi-arch index (linux/amd64, linux/arm64) as web/scripts/test-migrations.sh.
+  client_image=${TFSTATE_CLIENT_IMAGE:-postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0}
+  # Exported by the shell itself (not through `env NAME=value`, whose own arguments would show).
+  export PGHOST=$host PGPORT=$port PGUSER=tfstate PGPASSWORD=$password PGDATABASE=tfstate \
+    PGSSLMODE=require PGCONNECT_TIMEOUT=10
+  if command -v "$psql_bin" >/dev/null 2>&1; then
+    probe() { "$psql_bin" -tAc 'select 1'; }
+  elif command -v "$docker_bin" >/dev/null 2>&1; then
+    echo "create-tfstate-db: $psql_bin not found, waiting through a postgres client container" >&2
+    probe() {
+      "$docker_bin" run --rm -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD \
+        -e PGDATABASE -e PGSSLMODE -e PGCONNECT_TIMEOUT --entrypoint psql "$client_image" -tAc 'select 1'
+    }
+  else
+    echo "create-tfstate-db: $psql_bin not found: it is needed to wait for the newly created state database (install postgresql-client or docker on the runner, or point TFSTATE_PSQL at a psql binary)" >&2
     exit 6
   fi
-  deadline=$(($(date +%s) + 300))
-  until "$psql_bin" "$conn" -tAc 'select 1' >/dev/null 2>&1; do
+  wait_seconds=${TFSTATE_WAIT_SECONDS:-300}
+  deadline=$(($(date +%s) + wait_seconds))
+  last_error=''
+  until last_error=$(probe 2>&1 >/dev/null); do
     if (($(date +%s) > deadline)); then
-      echo "create-tfstate-db: database did not respond to 'select 1' after 5 minutes" >&2
+      echo "create-tfstate-db: database did not respond to 'select 1' after $wait_seconds seconds" >&2
+      [[ -z $last_error ]] || printf 'create-tfstate-db: last error: %s\n' "$(tail -n 3 <<<"$last_error")" >&2
       exit 5
     fi
-    sleep 10
+    sleep "${TFSTATE_WAIT_INTERVAL:-10}"
   done
+  unset PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGSSLMODE PGCONNECT_TIMEOUT
 fi
 
 if ((in_actions)); then

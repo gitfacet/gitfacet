@@ -181,11 +181,56 @@ tfstate_forced_wait() {
 check "TFSTATE_WAIT=1: waits with psql" tfstate_forced_wait
 tfstate_missing_psql() {
   local rc=0 start=$SECONDS
-  TFSTATE_WAIT=1 TFSTATE_PSQL=$work/no-such-psql "$tfstate" >/dev/null 2>"$work/psql.err" || rc=$?
+  TFSTATE_WAIT=1 TFSTATE_PSQL=$work/no-such-psql TFSTATE_DOCKER=$work/no-such-docker "$tfstate" >/dev/null 2>"$work/psql.err" || rc=$?
   [[ $rc == 6 ]] && ((SECONDS - start < 30)) && grep -Fq "needed to wait for the newly created state database" "$work/psql.err" &&
     ! grep -Fq TFSTATE_SKIP_WAIT "$work/psql.err"
 }
 check "wait needed without psql: exit 6 at once, reason named" tfstate_missing_psql
+
+# ---------------------------------------------------------------- 3b. readiness probe
+echo "== 3b. create-tfstate-db.sh readiness probe (psql, docker fallback, last error)"
+probe_bin=$work/probe-bin
+mkdir -p "$probe_bin"
+cat >"$probe_bin/psql-ok" <<'SH'
+#!/usr/bin/env bash
+printf 'psql %s\n' "$*" >>"$PROBE_LOG"; printf '%s %s\n' "$PGHOST:$PGPORT" "$PGPASSWORD" >"$PROBE_LOG.env"; echo 1
+SH
+cat >"$probe_bin/psql-refused" <<'SH'
+#!/usr/bin/env bash
+echo 'psql: error: connection to server failed: Connection refused' >&2; exit 2
+SH
+cat >"$probe_bin/docker" <<'SH'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >>"$PROBE_LOG"; printf '%s %s\n' "$PGHOST:$PGPORT" "$PGPASSWORD" >"$PROBE_LOG.env"; echo 1
+SH
+chmod +x "$probe_bin"/*
+export PROBE_LOG=$work/probe.log
+expected_password=${first#PG_CONN_STR=postgres://tfstate:}
+expected_password=${expected_password%%@*}
+expected_env="tfstate.proxy.rlwy.test:54321 $expected_password"
+not_in_file() { ! grep -qF -- "$1" "$2"; }
+: >"$PROBE_LOG"
+out=$(TFSTATE_WAIT=1 TFSTATE_PSQL="$probe_bin/psql-ok" TFSTATE_DOCKER="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
+check "psql installed: probed with psql, docker unused" test "$(cat "$PROBE_LOG")" = "psql -tAc select 1"
+check "psql installed: password kept off the psql command line" not_in_file "$expected_password" "$PROBE_LOG"
+check "psql installed: host, port and password passed through PG* variables" test "$(cat "$PROBE_LOG.env")" = "$expected_env"
+check "psql installed: connection string printed" test "$out" = "$first"
+: >"$PROBE_LOG"
+out=$(TFSTATE_WAIT=1 TFSTATE_PSQL=gf-dry-run-no-psql TFSTATE_DOCKER="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
+check "psql missing: probed through a digest-pinned postgres client container" \
+  grep -Eq '^docker run --rm (-e PG[A-Z_]+ )+--entrypoint psql postgres:17-alpine@sha256:[0-9a-f]{64} -tAc select 1$' "$PROBE_LOG"
+check "psql missing: password kept off the docker command line" not_in_file "$expected_password" "$PROBE_LOG"
+check "psql missing: container receives host, port and password" test "$(cat "$PROBE_LOG.env")" = "$expected_env"
+check "psql missing: connection string printed" test "$out" = "$first"
+rc=0
+out=$(TFSTATE_WAIT=1 TFSTATE_PSQL=gf-dry-run-no-psql TFSTATE_DOCKER=gf-dry-run-no-docker "$tfstate" --print 2>&1) || rc=$?
+check "no psql and no docker: immediate exit 6 (rc=$rc)" test "$rc" = 6
+check "no psql and no docker: message names what to install" grep -q 'needed to wait for the newly created state database (install postgresql-client or docker' <<<"$out"
+rc=0
+out=$(TFSTATE_WAIT=1 TFSTATE_PSQL="$probe_bin/psql-refused" TFSTATE_WAIT_SECONDS=0 TFSTATE_WAIT_INTERVAL=1 "$tfstate" --print 2>&1) || rc=$?
+check "database unreachable: exit 5 after the wait (rc=$rc)" test "$rc" = 5
+check "database unreachable: last psql error shown" grep -q 'last error: psql: error: .*Connection refused' <<<"$out"
+unset PROBE_LOG
 
 # ---------------------------------------------------------------- 4. IDs by name
 echo "== 4. railway-ids.sh"
