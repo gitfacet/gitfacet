@@ -10,9 +10,19 @@
 #   --print       outside GitHub Actions, prints the PG_CONN_STR=… line (otherwise silent)
 #
 # Inputs: RAILWAY_API_TOKEN (required), RAILWAY_WORKSPACE_ID, TFSTATE_PROJECT_NAME,
-#         RAILWAY_GRAPHQL_ENDPOINT, TFSTATE_SKIP_WAIT=1 (skip waiting for the database),
-#         TFSTATE_WAIT_SECONDS (default 300), TFSTATE_CLIENT_IMAGE (psql image used when psql is
-#         not installed; default: postgres:17-alpine pinned by digest).
+#         RAILWAY_GRAPHQL_ENDPOINT, TFSTATE_SKIP_WAIT=1 (never wait for the database),
+#         TFSTATE_WAIT=1 (wait even when nothing was created), TFSTATE_PSQL (psql binary, default psql),
+#         TFSTATE_DOCKER (docker binary, default docker), TFSTATE_CLIENT_IMAGE (psql image used
+#         when psql is missing; default postgres:17-alpine pinned by digest),
+#         TFSTATE_WAIT_SECONDS (default 300).
+#
+# Waiting: only when this run created or first deployed something (or TFSTATE_WAIT=1), the script
+# polls `select 1` for up to 5 minutes, with psql, or with psql in a throwaway container when psql
+# is missing (self-hosted runners guarantee docker, not psql: tests/ci/tasks.sh, PREREQS). The
+# connection, password included, goes through libpq's PG* environment variables, never a command
+# line. An existing database is not polled: the next step (`tofu init` on the pg backend) connects
+# to it and reports its own error. When a wait is needed and neither psql nor docker is installed,
+# the script fails at once (exit 6); on timeout it prints the last probe error (exit 5).
 # Under GitHub Actions: masks the password and connection string before any other output, then
 # writes PG_CONN_STR to $GITHUB_ENV.
 set -euo pipefail
@@ -131,14 +141,13 @@ if ((in_actions)); then
 fi
 for m in ${messages[@]+"${messages[@]}"}; do echo "create-tfstate-db: $m" >&2; done
 
-if [[ ${TFSTATE_SKIP_WAIT:-0} != 1 && $print_only == 0 ]]; then
-  # Readiness probe. GitHub-hosted runners ship psql; self-hosted runners only guarantee docker
-  # (tests/ci/tasks.sh, PREREQS), so the probe falls back to a throwaway psql container. Either
-  # way the connection, password included, travels in libpq's PG* environment variables, never on
-  # a command line (visible to every process on the machine). The image is pinned by digest (same
-  # multi-arch index as web/scripts/test-migrations.sh: linux/amd64 and linux/arm64).
-  psql_bin=${TFSTATE_PSQL_BIN:-psql}
-  docker_bin=${TFSTATE_DOCKER_BIN:-docker}
+# Something was created or deployed in this run: the database may still be starting.
+wait_needed=0
+if ((${#messages[@]})) || [[ ${TFSTATE_WAIT:-0} == 1 ]]; then wait_needed=1; fi
+if [[ ${TFSTATE_SKIP_WAIT:-0} != 1 && $print_only == 0 && $wait_needed == 1 ]]; then
+  psql_bin=${TFSTATE_PSQL:-psql}
+  docker_bin=${TFSTATE_DOCKER:-docker}
+  # Same multi-arch index (linux/amd64, linux/arm64) as web/scripts/test-migrations.sh.
   client_image=${TFSTATE_CLIENT_IMAGE:-postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0}
   # Exported by the shell itself (not through `env NAME=value`, whose own arguments would show).
   export PGHOST=$host PGPORT=$port PGUSER=tfstate PGPASSWORD=$password PGDATABASE=tfstate \
@@ -146,14 +155,14 @@ if [[ ${TFSTATE_SKIP_WAIT:-0} != 1 && $print_only == 0 ]]; then
   if command -v "$psql_bin" >/dev/null 2>&1; then
     probe() { "$psql_bin" -tAc 'select 1'; }
   elif command -v "$docker_bin" >/dev/null 2>&1; then
-    echo "create-tfstate-db: psql not installed, probing through a postgres client container" >&2
+    echo "create-tfstate-db: $psql_bin not found, waiting through a postgres client container" >&2
     probe() {
       "$docker_bin" run --rm -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD \
         -e PGDATABASE -e PGSSLMODE -e PGCONNECT_TIMEOUT --entrypoint psql "$client_image" -tAc 'select 1'
     }
   else
-    echo "create-tfstate-db: neither psql nor docker is installed, cannot check the database" >&2
-    exit 5
+    echo "create-tfstate-db: $psql_bin not found: it is needed to wait for the newly created state database (install postgresql-client or docker on the runner, or point TFSTATE_PSQL at a psql binary)" >&2
+    exit 6
   fi
   wait_seconds=${TFSTATE_WAIT_SECONDS:-300}
   deadline=$(($(date +%s) + wait_seconds))

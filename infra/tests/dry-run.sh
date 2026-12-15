@@ -146,9 +146,15 @@ check "no mutation under --print-only" test "$(count_since 0 '.kind == "mutation
 
 # ---------------------------------------------------------------- 2. creation
 echo "== 2. create-tfstate-db.sh --print (creation)"
+# Stand-in psql: records each call and answers at once (waits are counted, never slept).
+psql_stub=$work/psql-stub
+printf '#!/usr/bin/env bash\necho called >>"%s.calls"\nexit 0\n' "$psql_stub" >"$psql_stub"
+chmod +x "$psql_stub"
 n=$(ncalls)
-first=$(TFSTATE_SKIP_WAIT=1 "$tfstate" --print 2>"$work/step2.err") || { cat "$work/step2.err" >&2; first=''; }
+rm -f "$psql_stub.calls"
+first=$(TFSTATE_PSQL=$psql_stub "$tfstate" --print 2>"$work/step2.err") || { cat "$work/step2.err" >&2; first=''; }
 check "connection string matches expected format" grep -Eq "$pg_re" <<<"$first"
+check "creation run waits for the new database (one psql call)" test "$(wc -l <"$psql_stub.calls" 2>/dev/null || echo 0)" -eq 1
 for op in ProjectCreate ServiceCreate VolumeCreate TcpProxyCreate ServiceInstanceDeployV2; do
   check "mutation $op sent" test "$(count_since "$n" ".operation == \"$op\"")" = 1
 done
@@ -161,6 +167,25 @@ check "no mutation on second run" test "$(count_since "$n" '.kind == "mutation"'
 check "identical connection string" test "$first" = "$second"
 third=$("$tfstate" --print-only --print 2>/dev/null) || third=''
 check "--print-only returns the same connection string" test "$first" = "$third"
+# Waiting for the database (psql select 1) happens only when this run created something: routine
+# deploys need no psql on the runner, and a missing psql fails at once instead of after 5 minutes.
+tfstate_no_wait() {
+  rm -f "$psql_stub.calls"
+  TFSTATE_PSQL=$psql_stub "$tfstate" >/dev/null 2>&1 && [[ ! -e $psql_stub.calls ]]
+}
+check "existing database: no psql wait" tfstate_no_wait
+tfstate_forced_wait() {
+  rm -f "$psql_stub.calls"
+  TFSTATE_WAIT=1 TFSTATE_PSQL=$psql_stub "$tfstate" >/dev/null 2>&1 && [[ $(wc -l <"$psql_stub.calls") -eq 1 ]]
+}
+check "TFSTATE_WAIT=1: waits with psql" tfstate_forced_wait
+tfstate_missing_psql() {
+  local rc=0 start=$SECONDS
+  TFSTATE_WAIT=1 TFSTATE_PSQL=$work/no-such-psql TFSTATE_DOCKER=$work/no-such-docker "$tfstate" >/dev/null 2>"$work/psql.err" || rc=$?
+  [[ $rc == 6 ]] && ((SECONDS - start < 30)) && grep -Fq "needed to wait for the newly created state database" "$work/psql.err" &&
+    ! grep -Fq TFSTATE_SKIP_WAIT "$work/psql.err"
+}
+check "wait needed without psql: exit 6 at once, reason named" tfstate_missing_psql
 
 # ---------------------------------------------------------------- 3b. readiness probe
 echo "== 3b. create-tfstate-db.sh readiness probe (psql, docker fallback, last error)"
@@ -185,24 +210,24 @@ expected_password=${expected_password%%@*}
 expected_env="tfstate.proxy.rlwy.test:54321 $expected_password"
 not_in_file() { ! grep -qF -- "$1" "$2"; }
 : >"$PROBE_LOG"
-out=$(TFSTATE_PSQL_BIN="$probe_bin/psql-ok" TFSTATE_DOCKER_BIN="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
+out=$(TFSTATE_WAIT=1 TFSTATE_PSQL="$probe_bin/psql-ok" TFSTATE_DOCKER="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
 check "psql installed: probed with psql, docker unused" test "$(cat "$PROBE_LOG")" = "psql -tAc select 1"
 check "psql installed: password kept off the psql command line" not_in_file "$expected_password" "$PROBE_LOG"
 check "psql installed: host, port and password passed through PG* variables" test "$(cat "$PROBE_LOG.env")" = "$expected_env"
 check "psql installed: connection string printed" test "$out" = "$first"
 : >"$PROBE_LOG"
-out=$(TFSTATE_PSQL_BIN=gf-dry-run-no-psql TFSTATE_DOCKER_BIN="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
+out=$(TFSTATE_WAIT=1 TFSTATE_PSQL=gf-dry-run-no-psql TFSTATE_DOCKER="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
 check "psql missing: probed through a digest-pinned postgres client container" \
   grep -Eq '^docker run --rm (-e PG[A-Z_]+ )+--entrypoint psql postgres:17-alpine@sha256:[0-9a-f]{64} -tAc select 1$' "$PROBE_LOG"
 check "psql missing: password kept off the docker command line" not_in_file "$expected_password" "$PROBE_LOG"
 check "psql missing: container receives host, port and password" test "$(cat "$PROBE_LOG.env")" = "$expected_env"
 check "psql missing: connection string printed" test "$out" = "$first"
 rc=0
-out=$(TFSTATE_PSQL_BIN=gf-dry-run-no-psql TFSTATE_DOCKER_BIN=gf-dry-run-no-docker "$tfstate" --print 2>&1) || rc=$?
-check "no psql and no docker: immediate exit 5 (rc=$rc)" test "$rc" = 5
-check "no psql and no docker: message names the missing tools" grep -q 'neither psql nor docker is installed' <<<"$out"
+out=$(TFSTATE_WAIT=1 TFSTATE_PSQL=gf-dry-run-no-psql TFSTATE_DOCKER=gf-dry-run-no-docker "$tfstate" --print 2>&1) || rc=$?
+check "no psql and no docker: immediate exit 6 (rc=$rc)" test "$rc" = 6
+check "no psql and no docker: message names what to install" grep -q 'needed to wait for the newly created state database (install postgresql-client or docker' <<<"$out"
 rc=0
-out=$(TFSTATE_PSQL_BIN="$probe_bin/psql-refused" TFSTATE_WAIT_SECONDS=0 TFSTATE_WAIT_INTERVAL=1 "$tfstate" --print 2>&1) || rc=$?
+out=$(TFSTATE_WAIT=1 TFSTATE_PSQL="$probe_bin/psql-refused" TFSTATE_WAIT_SECONDS=0 TFSTATE_WAIT_INTERVAL=1 "$tfstate" --print 2>&1) || rc=$?
 check "database unreachable: exit 5 after the wait (rc=$rc)" test "$rc" = 5
 check "database unreachable: last psql error shown" grep -q 'last error: psql: error: .*Connection refused' <<<"$out"
 unset PROBE_LOG
