@@ -249,12 +249,14 @@ ci_wf = workflows["ci.yml"]
 ci_jobs = ci_wf["jobs"]
 assert set(ci_jobs) == {"ci", "ai-review"}, f"ci.yml: expected only ci and ai-review jobs, got {set(ci_jobs)}"
 heavy_runner = "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
-review_runner = "${{ vars.GITFACET_CI_RUNNER || vars.GITFACET_CI_HEAVY_RUNNER || 'ubuntu-latest' }}"
+review_runner = "${{ vars.GITFACET_REVIEW_RUNNER || 'ubuntu-latest' }}"
+assert review_runner != heavy_runner, "ci.yml: ai-review must stay isolated from the PR-code runner"
 ci_job = ci_jobs["ci"]
 review_job = ci_jobs["ai-review"]
+assert ci_wf.get("permissions") == {"contents": "read"}
 assert ci_job.get("name") == "ci" and ci_job.get("runs-on") == heavy_runner
-assert ci_job.get("timeout-minutes") == 45
-assert ci_job.get("permissions") == {"contents": "read", "actions": "read"}
+assert ci_job.get("timeout-minutes") == 90
+assert ci_job.get("permissions") == {"contents": "read"}
 assert review_job.get("runs-on") == review_runner and review_job.get("timeout-minutes") == 60
 assert review_job.get("permissions") == {"contents": "read", "pull-requests": "write"}
 assert "github.event_name == 'pull_request'" in str(review_job.get("if") or "")
@@ -275,6 +277,7 @@ for needle in (
     "bash tests/ci/tasks.sh install-scripts", "npm ci --prefer-offline --ignore-scripts", "bash tests/ci/tasks.sh prereqs",
     "./node_modules/.bin/turbo run --help", "--cache-dir", "GITFACET_TURBO_CACHE_DIR", "TURBO_CACHE_DIR",
     "turbo run", "--concurrency=20", "--log-order=grouped", "--output-logs=new-only", "--summarize", "--continue",
+    "--cache=local:r", "--cache=local:rw", "-mtime +14 -delete",
     "GITFACET_DIST_RELEASE_EDIT", "actions/cache/restore", "actions/cache/save", "runner.os", "runner.arch",
     "/ci-cache/turbo", "docker buildx create", "--driver remote", "docker buildx rm", "docker/setup-buildx-action",
     "CI_BUILDKIT_CACHE_WRITE", "GITHUB_STEP_SUMMARY", "Task | Status | Cache | Duration", "actions/upload-artifact",

@@ -6,11 +6,13 @@ only job with `pull-requests: write` and `OPENROUTER_API_KEY`. It stages the rev
 from the trusted base Git object and runs only the standard-library reviewer snapshot.
 
 The heavy runner is selected with `GITFACET_CI_HEAVY_RUNNER`, then `GITFACET_CI_RUNNER`, and finally
-`ubuntu-latest`. An Apple-silicon M1 runner can set `GITFACET_LOCAL_CACHE=1` and use persistent
-`/ci-cache/turbo`, BuildKit's `buildkitd` endpoint through `GITFACET_BUILDKIT_ADDR`, and a prewarmed
-`sccache`. The workflow detects matching Node, Rust, cargo tools, Trivy, actionlint, and zizmor
-versions and skips downloads when they are already installed. GitHub Actions cache is used for
-`.turbo/cache` on the hosted fallback, keyed by operating system and architecture.
+`ubuntu-latest`. The isolated reviewer uses `GITFACET_REVIEW_RUNNER` and defaults to ephemeral
+`ubuntu-latest`, keeping it off the PR-code runner. An Apple-silicon M1 runner can set
+`GITFACET_LOCAL_CACHE=1` and use persistent `/ci-cache/turbo`, BuildKit's `buildkitd` endpoint
+through `GITFACET_BUILDKIT_ADDR`, and a prewarmed `sccache`. The workflow detects matching Node,
+Rust, cargo tools, Trivy, actionlint, and zizmor versions and skips downloads when they are already
+installed. GitHub Actions cache is used for `.turbo/cache` on the hosted fallback, keyed by
+operating system and architecture.
 
 - Task commands live in [`tests/ci/tasks.sh`](../tests/ci/tasks.sh).
 - The task graph and strict environment are in [`turbo.json`](../turbo.json).
@@ -54,10 +56,14 @@ The manual `profile` input adds Turborepo's `--profile` flag. `full_run` adds `-
 
 The workflow first runs `turbo run --help` to confirm the installed Turbo 2.11.13 cache option.
 When `/ci-cache/turbo` (or `GITFACET_TURBO_CACHE_DIR`) is writable on a local runner, the task
-cache is stored there and `.turbo/runs/*.json` remains in the workspace for the summary. The hosted
-fallback restores and saves `.turbo/cache` with an OS-and-architecture key. `GITFACET_TURBO_CACHE_DIR`
-and `TURBO_CACHE_DIR` are pass-through variables in `turbo.json`, so changing cache placement does
-not invalidate task results.
+cache is stored there and `.turbo/runs/*.json` remains in the workspace for the summary. Pull
+requests run with `--cache=local:r` (or `--cache=local:` on non-`main` `full_run`) so untrusted PRs
+can read `main`'s cache hits without writing into `/ci-cache/turbo`, whereas trusted `main` runs
+use `--cache=local:rw` (`--cache=local:w` on `full_run` or `sbom`) and prune cache entries older
+than 14 days (`-mtime +14 -delete`). The hosted fallback restores and saves `.turbo/cache` with an
+OS-and-architecture key (saving only on `main`). `GITFACET_TURBO_CACHE_DIR` and `TURBO_CACHE_DIR`
+are pass-through variables in `turbo.json`, so changing cache placement does not invalidate task
+results.
 
 After the run, the job writes a Markdown table with Task, Status, Cache, and Duration to the step
 summary. Pushes to `main` upload `.ci-out/sbom` as the 90-day `sbom` artifact.
@@ -65,9 +71,9 @@ summary. Pushes to `main` upload `.ci-out/sbom` as the 90-day `sbom` artifact.
 ## Security boundaries
 
 The `ai-review` job checks out with `persist-credentials: false`, reads reviewer files from the
-base commit, and scopes `OPENROUTER_API_KEY` to the reviewer start step. It never invokes scripts
-from the pull-request tree. The `ci` job has `contents: read` and `actions: read`, uses one checkout,
-and runs with no permissive error handling.
+base commit, and scopes `OPENROUTER_API_KEY` to the reviewer start step on `GITFACET_REVIEW_RUNNER || 'ubuntu-latest'`.
+It never invokes scripts from the pull-request tree. The `ci` job has `contents: read`, uses one
+checkout, and runs with no permissive error handling.
 
 All third-party actions are pinned to full commit SHAs. Scanner archives select the checksum for
 `x86_64` or `aarch64|arm64`, download into `$RUNNER_TEMP`, and reject unsupported architectures.
@@ -80,7 +86,7 @@ with an `always()` cleanup step. Otherwise it uses the pinned setup-buildx actio
 npm ci --ignore-scripts
 bash tests/ci/tasks.sh install-scripts
 bash tests/ci/tasks.sh prereqs
-npx turbo run "$(bash tests/ci/tasks.sh list)" --concurrency=20 --log-order=grouped --output-logs=new-only --summarize --continue
+npx turbo run $(bash tests/ci/tasks.sh list) --concurrency=20 --log-order=grouped --output-logs=new-only --summarize --continue
 ```
 
 To force every task, add `--force`. To inspect resource use, add `--profile` and read the generated

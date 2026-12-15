@@ -18,7 +18,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
@@ -44,7 +43,7 @@ jobs:
   ai-review:
     name: ai-review
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.GITFACET_CI_RUNNER || vars.GITFACET_CI_HEAVY_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_REVIEW_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -287,10 +286,9 @@ jobs:
   ci:
     name: ci
     runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
-      actions: read
     env:
       TASKS: ''
       FULL_RUN: ${{ inputs.full_run || false }}
@@ -470,16 +468,28 @@ jobs:
         run: |
           set -u -o pipefail
           read -ra task_array <<<"$TASKS"
-          args=(--concurrency=20 --log-order=grouped --output-logs=new-only --summarize --continue --cache-dir="$TURBO_CACHE_DIR")
-          [ "$FULL_RUN" = true ] && args+=(--force)
-          [ "$PROFILE_RUN" = true ] && args+=(--profile)
           main_push=false
           { [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; } && main_push=true
+          trusted_main=false
+          if { [ "$GITHUB_EVENT_NAME" = push ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; } && [ "$GITHUB_REF" = refs/heads/main ]; then
+            trusted_main=true
+          fi
+          if [ "$trusted_main" = true ]; then
+            if [ "$FULL_RUN" = true ]; then cache_flag="--cache=local:w"; else cache_flag="--cache=local:rw"; fi
+          else
+            if [ "$FULL_RUN" = true ]; then cache_flag="--cache=local:"; else cache_flag="--cache=local:r"; fi
+          fi
+          args=(--concurrency=20 --log-order=grouped --output-logs=new-only --summarize --continue "$cache_flag" --cache-dir="$TURBO_CACHE_DIR")
+          [ "$PROFILE_RUN" = true ] && args+=(--profile)
           task_rc=0
           npx --no-install turbo run "${task_array[@]}" "${args[@]}" || task_rc=$?
           sbom_rc=0
           if [ "$main_push" = true ] || [ "$FULL_RUN" = true ]; then
-            npx --no-install turbo run sbom --force --log-order=grouped --output-logs=new-only --summarize --cache-dir="$TURBO_CACHE_DIR" || sbom_rc=$?
+            if [ "$trusted_main" = true ]; then sbom_cache_flag="--cache=local:w"; else sbom_cache_flag="--cache=local:"; fi
+            npx --no-install turbo run sbom --log-order=grouped --output-logs=new-only --summarize "$sbom_cache_flag" --cache-dir="$TURBO_CACHE_DIR" || sbom_rc=$?
+          fi
+          if [ "$trusted_main" = true ] && [ -d "$TURBO_CACHE_DIR" ]; then
+            find "$TURBO_CACHE_DIR" -type f -mtime +14 -delete 2>/dev/null || true
           fi
           [ "$task_rc" -eq 0 ] || exit "$task_rc"
           [ "$sbom_rc" -eq 0 ] || exit "$sbom_rc"
@@ -548,7 +558,7 @@ jobs:
           if-no-files-found: error
 
       - name: Save Turborepo cache
-        if: always() && steps.turbo_help.outputs.turbo_cache_mode == 'gha' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: always() && steps.turbo_help.outputs.turbo_cache_mode == 'gha' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .turbo/cache
