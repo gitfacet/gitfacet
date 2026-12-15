@@ -709,14 +709,19 @@ check "workflow image digests: GHCR repository filtering is fail-closed" workflo
 # shellcheck disable=SC2016 # literal workflow expressions are matched by grep
 iac_auth_cleanup_invariants() {
   local wf="$root/.github/workflows"
-  ! grep -REq 'google_client|GOOGLE_CLIENT' \
-    "$root/infra/envs/staging" "$root/infra/envs/prod" "$wf/cd-saas.yml" &&
+  local env
+  for env in staging prod; do
+    grep -Fq 'GOOGLE_CLIENT_ID  = var.google_client_id' "$root/infra/envs/$env/main.tf" &&
+      grep -Fq 'GOOGLE_CLIENT_SECRET     = var.google_client_secret' "$root/infra/envs/$env/main.tf" || return 1
+  done
+  [[ $(grep -Fc 'GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}' "$wf/cd-saas.yml") == 4 ]] &&
+    grep -Fq 'GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}' "$wf/infra-ci.yml" &&
     grep -Fq 'if [[ -n "${TF_VAR_otel_exporter_otlp_endpoint:-}" && -z "${TF_VAR_otel_exporter_otlp_headers:-}" ]]' "$wf/infra-ci.yml" &&
     grep -Fq 'export TF_VAR_otel_exporter_otlp_headers=plan' "$wf/infra-ci.yml" &&
     grep -Fq 'from = module.dns.restapi_object.record' "$root/infra/envs/staging/main.tf" &&
     grep -Fq 'from = module.dns.restapi_object.record' "$root/infra/envs/prod/main.tf"
 }
-check "staging/prod and workflows: legacy identity configuration is gone" iac_auth_cleanup_invariants
+check "staging/prod and workflows: Google client wired, legacy identity configuration gone" iac_auth_cleanup_invariants
 # ---------------------------------------------------------------- 8. roots and unified Railway web contract
 echo "== 8. OpenTofu root validity and unified Railway web contract"
 validate_root() {
@@ -796,7 +801,7 @@ for d in sys.argv[1:3]:
             problems.append(f"{d}: missing {needle}")
     if 'var.oidc_issuer' in main:
         problems.append(f"{d}: legacy issuer variable is back")
-    for name in ("better_auth_secret", "better_auth_api_key"):
+    for name in ("better_auth_secret", "better_auth_api_key", "google_client_secret"):
         block = re.search(r'variable "%s" \{.*?\n\}' % name, variables, re.S)
         if not block or not re.search(r"sensitive\s*=\s*true", block.group(0)):
             problems.append(f"{d}: variable {name} must be declared sensitive")
@@ -817,13 +822,15 @@ demo_better_auth_contract() {
 check "oss-demo: Better Auth issuer and no legacy provider" demo_better_auth_contract
 # shellcheck disable=SC2016 # variables are evaluated inside the subshell
 tofu_env_maps_auth_vars() {
-  env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 CLERK_SECRET_KEY=legacy bash -c '
+  env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 CLERK_SECRET_KEY=legacy \
+    GOOGLE_CLIENT_ID=g1 GOOGLE_CLIENT_SECRET=gs1 bash -c '
     source "$1"
     [[ "$TF_VAR_better_auth_secret $TF_VAR_better_auth_api_key" == "s1 k1" ]] &&
+      [[ "$TF_VAR_google_client_id $TF_VAR_google_client_secret" == "g1 gs1" ]] &&
       [[ -z "${TF_VAR_clerk_secret_key:-}" && -z "${CLERK_API_KEY:-}" ]]
   ' _ "$root/infra/scripts/tofu-env.sh"
 }
-check "tofu-env.sh: maps Better Auth values without legacy provider variables" tofu_env_maps_auth_vars
+check "tofu-env.sh: maps Better Auth and Google values without legacy provider variables" tofu_env_maps_auth_vars
 # The apex bridge keeps the addresses of the former site root (same state, in-place updates), takes
 # the Railway target and verification value from the prod state only (no constant), defaults to
 # pages, keeps SSL full in both positions, and never modifies or destroys the Pages project.
@@ -1032,7 +1039,7 @@ auth_cfg() { # <env> [VAR=value…]: exit code of assert-auth-config.sh; its out
 auth_values=(BETTER_AUTH_SECRET="$auth_secret" BETTER_AUTH_API_KEY=k)
 auth_prod_values=("${auth_values[@]}" GH_APP_ID=1 GH_APP_SLUG=s GH_APP_PRIVATE_KEY=p GH_APP_WEBHOOK_SECRET=w
   GH_APP_CLIENT_ID=c GH_APP_CLIENT_SECRET=x)
-check "assert-auth-config.sh: staging with Better Auth secrets accepted" \
+check "assert-auth-config.sh: staging with Better Auth secrets accepted, Google optional" \
   test "$(auth_cfg staging "${auth_values[@]}")" = 0
 check "assert-auth-config.sh: production with its own GitHub App accepted" \
   test "$(auth_cfg production "${auth_prod_values[@]}")" = 0
@@ -1051,6 +1058,12 @@ auth_short_secret() {
     grep -Fq 'shorter than 32 characters' "$work/auth.out" && ! grep -Fq SHORTVALUE "$work/auth.out"
 }
 check "assert-auth-config.sh: short secret refused, value never printed" auth_short_secret
+auth_google_pair() {
+  [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g) == 1 ]] &&
+    [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_SECRET=g) == 1 ]] &&
+    [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g GOOGLE_CLIENT_SECRET=g) == 0 ]]
+}
+check "assert-auth-config.sh: Google client ID and secret only together" auth_google_pair
 auth_names_plan_env() {
   [[ $(auth_cfg staging AUTH_GITHUB_ENVIRONMENT=staging-plan) == 1 ]] &&
     grep -Fq 'in the GitHub environment "staging-plan"' "$work/auth.out"
@@ -1521,7 +1534,7 @@ if jobs["deploy-staging"].get("outputs", {}).get("web_image") != "${{ steps.imag
 if "assert-staging-runs.sh" in "\n".join(s.get("run", "") for s in jobs["rollback-production"]["steps"]):
     failures.append("rollback-production: must not depend on staging (a production rollback restores production's own previous images)")
 for j in ("deploy-staging", "rollback-staging", "deploy-production", "rollback-production"):
-    for name in ("BETTER_AUTH_SECRET", "BETTER_AUTH_API_KEY"):
+    for name in ("BETTER_AUTH_SECRET", "BETTER_AUTH_API_KEY", "GOOGLE_CLIENT_SECRET"):
         if jobs[j].get("env", {}).get(name) != "${{ secrets.%s }}" % name:
             failures.append("%s: %s must come from the GitHub environment's secrets" % (j, name))
 smoke_env = jobs["smoke-staging"].get("env", {})

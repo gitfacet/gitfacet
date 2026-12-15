@@ -11,6 +11,8 @@ if [[ -n ${RAILWAY_API_TOKEN:-} ]]; then export TF_VAR_railway_token=$RAILWAY_AP
 # Better Auth (web app sign-in and OIDC issuer; staging and prod).
 if [[ -n ${BETTER_AUTH_SECRET:-} ]]; then export TF_VAR_better_auth_secret=$BETTER_AUTH_SECRET; fi
 if [[ -n ${BETTER_AUTH_API_KEY:-} ]]; then export TF_VAR_better_auth_api_key=$BETTER_AUTH_API_KEY; fi
+if [[ -n ${GOOGLE_CLIENT_ID:-} ]]; then export TF_VAR_google_client_id=$GOOGLE_CLIENT_ID; fi
+if [[ -n ${GOOGLE_CLIENT_SECRET:-} ]]; then export TF_VAR_google_client_secret=$GOOGLE_CLIENT_SECRET; fi
 if [[ -n ${CLOUDFLARE_API_TOKEN:-} ]]; then export TF_VAR_cloudflare_api_token=$CLOUDFLARE_API_TOKEN; fi
 if [[ -n ${CLOUDFLARE_ZONE_ID:-} ]]; then export TF_VAR_cloudflare_zone_id=$CLOUDFLARE_ZONE_ID; fi
 if [[ -n ${GHCR_PULL_TOKEN:-} ]]; then export TF_VAR_ghcr_pull_token=$GHCR_PULL_TOKEN; fi
