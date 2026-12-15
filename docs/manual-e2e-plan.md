@@ -127,7 +127,7 @@ gfct auth whoami
 ```
 - [ ] **Expected**:
   - Browser opens `staging.gitfacet.com` (reuses active session, returns to loopback `127.0.0.1` callback).
-  - `gfct auth whoami` reports `token_status: valid`, your email, mode `browser`, and issuer `https://staging.gitfacet.com/api/auth`.
+  - `gfct auth whoami` prints `token: valid`, `email: <your-email>`, `mode: browser`, and `issuer: https://staging.gitfacet.com/api/auth`.
 - [ ] *(Optional)* Test headless device authorization:
   ```bash
   gfct auth login --url "$URL" --device
@@ -231,7 +231,7 @@ gfct auth whoami --url "$URL"
 GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-remote origin
 ```
 - [ ] **Expected**:
-  - `--all` removes **both** stored profiles (the admin profile and `qa-writer`) for that gateway origin and unsets its Git credential helper (`gfct auth logout --url "$URL"` without `--all` would fall back to `qa-writer`, keeping Git reads working).
+  - `--all` removes **both** stored profiles (the admin profile and `qa-writer`) for that gateway origin and unsets its Git credential helper (`gfct auth logout --url "$URL"` without `--all` would fall back to `qa-writer`, keeping Git reads working); `gfct auth whoami --url "$URL"` exits non-zero with `not logged in to https://git-staging.gitfacet.com`.
   - `GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-remote origin` fails authentication (`401` / terminal prompt suppressed, without falling back to an OS keychain helper).
 - [ ] *(If testing Option A Service Account)*: in `/<workspace>/settings/team?tab=services`, click **Revoke** on the secret created in Section 3.2 and confirm `GITFACET_CLIENT_ID=... GITFACET_CLIENT_SECRET=... gfct auth login --url "$URL"` fails.
 
