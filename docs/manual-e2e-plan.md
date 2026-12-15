@@ -228,11 +228,11 @@ Continuing from `/tmp/gfct-manual-writer` (non-super-admin):
 ```bash
 gfct auth logout --url "$URL" --all
 gfct auth whoami --url "$URL"
-git -C /tmp/gfct-manual-admin ls-remote origin
+GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-remote origin
 ```
 - [ ] **Expected**:
   - `--all` removes **both** stored profiles (the admin profile and `qa-writer`) for that gateway origin and unsets its Git credential helper (`gfct auth logout --url "$URL"` without `--all` would fall back to `qa-writer`, keeping Git reads working).
-  - `git ls-remote origin` fails authentication (`401` / credential prompt suppressed).
+  - `GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-remote origin` fails authentication (`401` / terminal prompt suppressed, without falling back to an OS keychain helper).
 - [ ] *(If testing Option A Service Account)*: in `/<workspace>/settings/team?tab=services`, click **Revoke** on the secret created in Section 3.2 and confirm `GITFACET_CLIENT_ID=... GITFACET_CLIENT_SECRET=... gfct auth login --url "$URL"` fails.
 
 ---
