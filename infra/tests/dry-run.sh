@@ -151,6 +151,27 @@ check "no mutation on second run" test "$(count_since "$n" '.kind == "mutation"'
 check "identical connection string" test "$first" = "$second"
 third=$("$tfstate" --print-only --print 2>/dev/null) || third=''
 check "--print-only returns the same connection string" test "$first" = "$third"
+# Waiting for the database (psql select 1) happens only when this run created something: routine
+# deploys need no psql on the runner, and a missing psql fails at once instead of after 5 minutes.
+psql_stub=$work/psql-stub
+printf '#!/usr/bin/env bash\necho called >>"%s.calls"\nexit 0\n' "$psql_stub" >"$psql_stub"
+chmod +x "$psql_stub"
+tfstate_no_wait() {
+  rm -f "$psql_stub.calls"
+  TFSTATE_PSQL=$psql_stub "$tfstate" >/dev/null 2>&1 && [[ ! -e $psql_stub.calls ]]
+}
+check "existing database: no psql wait" tfstate_no_wait
+tfstate_forced_wait() {
+  rm -f "$psql_stub.calls"
+  TFSTATE_WAIT=1 TFSTATE_PSQL=$psql_stub "$tfstate" >/dev/null 2>&1 && [[ $(wc -l <"$psql_stub.calls") -eq 1 ]]
+}
+check "TFSTATE_WAIT=1: waits with psql" tfstate_forced_wait
+tfstate_missing_psql() {
+  local rc=0 start=$SECONDS
+  TFSTATE_WAIT=1 TFSTATE_PSQL=$work/no-such-psql "$tfstate" >/dev/null 2>"$work/psql.err" || rc=$?
+  [[ $rc == 6 ]] && ((SECONDS - start < 30)) && grep -Fq "needed to wait for the newly created state database" "$work/psql.err"
+}
+check "wait needed without psql: exit 6 at once, reason named" tfstate_missing_psql
 
 # ---------------------------------------------------------------- 4. IDs by name
 echo "== 4. railway-ids.sh"
