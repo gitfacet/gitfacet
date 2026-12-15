@@ -15,12 +15,38 @@ ARG JOSH_DIGEST=sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786
 # Dependencies are compiled in their own layer (cargo-chef), keyed on the Cargo manifests,
 # lock file and features only: a change to the gateway's own sources reuses it. Same flags in
 # both steps, so the final binary is the one a single `cargo build` gives.
-FROM rust:${RUST_TAG}@${RUST_DIGEST} AS chef
+FROM --platform=$BUILDPLATFORM rust:${RUST_TAG}@${RUST_DIGEST} AS chef-base
 ARG CARGO_CHEF_VERSION
+# Build stages only (never in the final image): musl headers for ring, pinned cargo-chef.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
- --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
- apk add --no-cache musl-dev \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    apk add --no-cache musl-dev \
  && cargo install --locked "cargo-chef@${CARGO_CHEF_VERSION}"
+
+FROM chef-base AS chef
+ARG BUILDARCH TARGETARCH
+RUN if [ -n "$BUILDARCH" ] && [ -n "$TARGETARCH" ] && [ "$BUILDARCH" != "$TARGETARCH" ]; then \
+      apk add --no-cache zig; \
+      case "$TARGETARCH" in \
+        amd64) rust_target=x86_64-unknown-linux-musl; zig_target=x86_64-linux-musl ;; \
+        arm64) rust_target=aarch64-unknown-linux-musl; zig_target=aarch64-linux-musl ;; \
+        *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+      esac; \
+      rustup target add "$rust_target"; \
+      printf '#!/bin/sh\nn=$#\nwhile [ "$n" -gt 0 ]; do\n  arg=$1\n  shift\n  n=$((n - 1))\n  case "$arg" in\n    --target=*) ;;\n    *) set -- "$@" "$arg" ;;\n  esac\ndone\nexec zig cc -target %s "$@"\n' "$zig_target" > /usr/local/bin/cross-cc; \
+      printf '#!/bin/sh\nexec zig ar "$@"\n' > /usr/local/bin/cross-ar; \
+      chmod +x /usr/local/bin/cross-cc /usr/local/bin/cross-ar; \
+      target_key=$(printf '%s' "$rust_target" | tr '-' '_'); \
+      target_upper=$(printf '%s' "$target_key" | tr '[:lower:]' '[:upper:]'); \
+      { \
+        printf 'export RUST_TARGET=%s\n' "$rust_target"; \
+        printf 'export CC_%s=/usr/local/bin/cross-cc\n' "$target_key"; \
+        printf 'export AR_%s=/usr/local/bin/cross-ar\n' "$target_key"; \
+        printf 'export CARGO_TARGET_%s_LINKER=/usr/local/bin/cross-cc\n' "$target_upper"; \
+        printf 'export CARGO_TARGET_%s_RUSTFLAGS=%s\n' "$target_upper" '"-C link-self-contained=no -C target-feature=+crt-static"'; \
+        printf 'export ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache\n'; \
+      } > /etc/cross-env; \
+    fi
 WORKDIR /src
 
 FROM chef AS plan
@@ -33,13 +59,19 @@ ARG CARGO_FEATURES=""
 COPY --from=plan /src/recipe.json recipe.json
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=zig-cache,target=/tmp/zig-cache,sharing=locked \
+    if [ -f /etc/cross-env ]; then . /etc/cross-env; fi; \
     cargo chef cook --release --locked -p gitfacet-saas ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
+    ${RUST_TARGET:+--target "$RUST_TARGET"} \
     --recipe-path recipe.json
 COPY server/ ./
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=zig-cache,target=/tmp/zig-cache,sharing=locked \
+    if [ -f /etc/cross-env ]; then . /etc/cross-env; fi; \
     cargo build --release --locked -p gitfacet-saas ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
- && install -D -m 0755 target/release/gitfacet-saas /out/gitfacet-saas \
+    ${RUST_TARGET:+--target "$RUST_TARGET"} \
+ && install -D -m 0755 "target/${RUST_TARGET:+$RUST_TARGET/}release/gitfacet-saas" /out/gitfacet-saas \
  && rm -rf /src/target
 
 # --- Runtime: official josh-proxy image (Alpine 3.22, git in /opt/git-install/bin;

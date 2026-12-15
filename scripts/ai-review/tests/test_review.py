@@ -487,7 +487,7 @@ class FakeServer:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     def close(self):
         self.httpd.shutdown()
@@ -1074,7 +1074,7 @@ class CommandTests(unittest.TestCase):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
         self.addCleanup(sleeper.kill)
         state = {"status": "ready", "repo": "o/r", "pr": 5, "head": self.head, "pid": sleeper.pid,
-                 "deadline": time.time() + 2, "budget": {"max_seconds": 600}, "model": "m"}
+                 "deadline": time.time() + 0.5, "budget": {"max_seconds": 600}, "model": "m"}
         (self.work / "state.json").write_text(json.dumps(state))
         rc, out = self.run_main(["publish", "--dry-run", *self.args()], self.env())
         self.assertEqual(rc, 1)
