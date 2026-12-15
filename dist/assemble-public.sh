@@ -374,7 +374,7 @@ cp "$repo_root/dist/docker-compose.yml" "$stage/docker-compose.yml"
 cp "$repo_root/dist/railway/railway.toml" "$stage/railway.toml"
 
 replace_header "$stage/Dockerfile" '^ARG RUST_TAG=' <<EOF
-# syntax=docker/dockerfile:1
+# BuildKit is required for RUN --mount=type=cache (Docker 23+ default, or DOCKER_BUILDKIT=1).
 
 # gitfacet-server image: Rust gateway (server/) + hardened josh-proxy in a single image.
 # Built from the root of this repository:

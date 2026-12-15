@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # GitFacet multi-tenant SaaS image: gitfacet-saas gateway + josh-proxy pool
 # (one process per active workspace, spawned by the gateway). Built from the repository root:
 #   docker build -f dist/Dockerfile.saas -t gitfacet-saas .

@@ -547,7 +547,7 @@ All the jobs below: `permissions: contents: read`, actions pinned by digest (A3)
 | `security-config` | `trivy config --exit-code 1 --severity HIGH,CRITICAL dist/`; same command on `infra/` **if the folder exists** (`if [ -d infra ]`); `actionlint`; `zizmor .github/workflows` (static analysis of the workflows) | High or critical Docker/compose misconfiguration; dangerous workflow (including the pattern of SEC-01) |
 | `security-image` (steps added to `dist-docker-build`, after the build of `git-acl-dist:ci`) | `trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore git-acl-dist:ci`; `trivy image --scanners secret --exit-code 1 git-acl-dist:ci` | High or critical **fixable** vulnerability in the image; secret in a layer |
 | `sbom` (same job) | `trivy image --format cyclonedx --output sbom-image.cdx.json git-acl-dist:ci`; `cargo cyclonedx --format json` in `server/` and `cli/`; `npm sbom --sbom-format cyclonedx > sbom-web.cdx.json` in `web/`; upload of the `sbom` artifact (retention 90 days) | File missing or empty |
-| `e2e-security` | Rust toolchain (same form as `e2e-core`), build of the image, `bash tests/e2e/run-security.sh` | A test fails |
+| `e2e-security-1` / `e2e-security-2` | Rust toolchain (same form as `e2e-core`), build of the image, `bash tests/e2e/run-security.sh` | A test fails |
 | `web` | See E9 | Compilation, types or lint failing |
 
 "SBOM": inventory of all the software components of a deliverable. "CycloneDX": the standard format of this inventory.
@@ -567,7 +567,7 @@ All the jobs below: `permissions: contents: read`, actions pinned by digest (A3)
 
 ### Adapt `tests/ci/verify-dist-and-workflows.sh`
 
-Add: presence of the jobs `security-rust`, `security-npm`, `security-config`, `e2e-security` in `ci.yml`; none of their steps has `continue-on-error: true`; `e2e-security` installs `dtolnay/rust-toolchain`.
+Add: presence of the consolidated `ci` job and isolated `ai-review` job in `ci.yml`; none of their steps has `continue-on-error: true`; the `ci` task graph includes `e2e-security-1` and `e2e-security-2`.
 
 ---
 
