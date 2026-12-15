@@ -1341,8 +1341,9 @@ else:
         failures = ["cd-saas.yml: build and build-web must use the same if condition"]
     else:
         failures = []
-    if build.get("runs-on") != "ubuntu-latest" or build_web.get("runs-on") != "ubuntu-latest":
-        failures.append("cd-saas.yml: build and build-web must run on ubuntu-latest")
+    expected_runner = "${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
+    if build.get("runs-on") != expected_runner or build_web.get("runs-on") != expected_runner:
+        failures.append("cd-saas.yml: build and build-web must run on the configurable CD runner")
     if build.get("outputs", {}).get("gateway_image") != "${{ steps.push.outputs.gateway_image }}" or \
        "web_image" in build.get("outputs", {}):
         failures.append("cd-saas.yml: build must output only gateway_image")

@@ -40,7 +40,7 @@ concurrency:
 jobs:
   build:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -53,7 +53,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: | # zizmor: ignore[github-env]
+          set -euo pipefail
+          local_cache=false; [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          {
+            echo "local_cache=$local_cache"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Use remote BuildKit
+        id: remote_buildkit
+        if: steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKIT_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: |
+          set -euo pipefail
+          builder="gitfacet-cd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote --use "$BUILDKIT_ADDR"
+          echo "builder=$builder" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.runner_env.outputs.buildkit_addr == ''
       - name: Assemble standalone distributable directory
         run: ./dist/assemble.sh "$RUNNER_TEMP/dist"
       - name: Build open-source gateway image
@@ -63,9 +86,14 @@ jobs:
           file: ${{ runner.temp }}/dist/Dockerfile
           push: false
           load: true
+          platforms: linux/amd64
           tags: ghcr.io/${{ env.GATEWAY_REPO }}:stress-${{ github.sha }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=git-acl-dist
+          cache-from: ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=git-acl-dist' || '' }}
+      - name: Verify linux/amd64 gateway image before push
+        env:
+          TAG: ghcr.io/${{ env.GATEWAY_REPO }}:stress-${{ github.sha }}
+        run: test "$(docker image inspect --format '{{.Architecture}}' "$TAG")" = amd64
       - name: Push to ghcr.io and record digest
         id: push
         env:
@@ -90,10 +118,16 @@ jobs:
         if: always()
         run: docker logout ghcr.io || true
 
+      - name: Remove remote BuildKit builder
+        if: always() && steps.remote_buildkit.outputs.builder != ''
+        env:
+          BUILDER: ${{ steps.remote_buildkit.outputs.builder }}
+        run: docker buildx rm "$BUILDER" || true
+
   stress:
     needs: [build]
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 200
     environment: stress
     permissions:
@@ -110,12 +144,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: | # zizmor: ignore[github-env]
+          set -euo pipefail
+          tofu_prebaked=false
+          grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
+          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
+          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
+          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
+          mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
+          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ]; then cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ || true; fi
+          { echo "tofu_prebaked=$tofu_prebaked"; echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"; } >> "$GITHUB_OUTPUT"
       - name: Tool versions
         run: grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: steps.runner_env.outputs.tofu_prebaked != 'true'
         with:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
           tofu_wrapper: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.runner_env.outputs.tofu_cache_dir == ''
+        with:
+          path: ${{ runner.temp }}/tofu-plugin-cache
+          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Free disk space (dataset and clones)
         run: |
           paths=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL)

@@ -159,7 +159,8 @@ assert "IMAGE_SHA256" not in pkg_text, "cd-dist: no redundant image checksum sid
 cd_dist_build = [s for s in package["steps"] if str(s.get("uses") or "").startswith("docker/build-push-action")]
 assert cd_dist_build and "org.opencontainers.image.source=https://github.com/${{ github.repository }}" in str(cd_dist_build[0].get("with") or {}), "cd-dist: OCI source label"
 heavy_runner = "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
-cd_amd64_runner = "${{ vars.GITFACET_CD_AMD64_RUNNER || 'ubuntu-latest' }}"
+cd_amd64_runner = "${{ vars.GITFACET_CD_AMD64_RUNNER || vars.GITFACET_CD_RUNNER || 'ubuntu-latest' }}"
+cd_runner = "${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
 assert package.get("runs-on") == cd_amd64_runner, "cd-dist:package amd64 release runner"
 assert int(package.get("timeout-minutes") or 0) >= 35, "cd-dist:package cold amd64 timeout headroom"
 
@@ -175,7 +176,7 @@ guarded("cd-demo.yml", "deploy", deploy)
 guarded("cd-e2e-live.yml", "live", workflows["cd-e2e-live.yml"]["jobs"]["live"])
 guarded("cd-saas.yml", "gate", workflows["cd-saas.yml"]["jobs"]["gate"])
 assert build.get("environment") == "production", "cd-demo:build production environment"
-assert build.get("runs-on") == "ubuntu-latest", "cd-demo:build stays on GitHub-hosted production runner"
+assert build.get("runs-on") == cd_runner, "cd-demo:build M1 runner"
 build_runs = " ".join(str(s.get("run") or "") for s in build["steps"])
 assert "sha256sum" in build_runs and "-c DIST_SHA256SUMS" in build_runs, "cd-demo: sha256sum -c"
 assert "assemble.sh" not in build_runs, "cd-demo: no re-assembly"
@@ -201,8 +202,8 @@ deploy_runs = " ".join(str(s.get("run") or "") for s in deploy["steps"])
 cd_e2e_live = workflows["cd-e2e-live.yml"]
 assert cd_e2e_live["jobs"]["live"].get("runs-on") == cd_amd64_runner, "cd-e2e-live:live amd64 release runner"
 cd_saas = workflows["cd-saas.yml"]
-assert cd_saas["jobs"]["build"].get("runs-on") == "ubuntu-latest", "cd-saas:build staging/package-write runner"
-assert cd_saas["jobs"]["deploy-production"].get("runs-on") == "ubuntu-latest", "cd-saas:deploy-production production runner"
+assert cd_saas["jobs"]["build"].get("runs-on") == cd_runner, "cd-saas:build M1 runner"
+assert cd_saas["jobs"]["deploy-production"].get("runs-on") == cd_runner, "cd-saas:deploy-production M1 runner"
 cd_public_pr = workflows["cd-public-pr.yml"]
 assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner, "cd-public-pr:prepare heavy runner"
 

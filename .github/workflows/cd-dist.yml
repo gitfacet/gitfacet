@@ -56,7 +56,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
-    runs-on: ${{ vars.GITFACET_CD_AMD64_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_CD_AMD64_RUNNER || vars.GITFACET_CD_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 35
     permissions:
       contents: read
@@ -70,6 +70,32 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
+
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_cache=false; [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          rust_prebaked=false; command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF '1.91.1' && rust_prebaked=true
+          {
+            echo "local_cache=$local_cache"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "tofu_prebaked=false"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+            echo "rust_prebaked=$rust_prebaked"
+          } >> "$GITHUB_OUTPUT"
+      - name: Use remote BuildKit
+        id: remote_buildkit
+        if: steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKIT_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: |
+          set -euo pipefail
+          builder="gitfacet-cd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote --use "$BUILDKIT_ADDR"
+          echo "builder=$builder" >> "$GITHUB_OUTPUT"
 
       - name: Is a new release needed (shipped change, or last release not deployed)?
         id: scope
@@ -147,7 +173,7 @@ jobs:
           docker compose -f /tmp/git-acl-dist-release/docker-compose.yml --profile compose config -q
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.scope.outputs.changed == 'true'
+        if: steps.scope.outputs.changed == 'true' && steps.runner_env.outputs.buildkit_addr == ''
 
       - name: Build Docker image from distributable directory
         if: steps.scope.outputs.changed == 'true'
@@ -157,12 +183,17 @@ jobs:
           file: /tmp/git-acl-dist-release/Dockerfile
           load: true
           push: false
+          platforms: linux/amd64
           tags: git-acl-release:cd
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: |
-            type=gha,scope=git-acl-dist
-            type=gha,scope=gitfacet-gateway-saas
-          cache-to: type=gha,mode=max,scope=git-acl-dist
+            ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=git-acl-dist' || '' }}
+            ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=gitfacet-gateway-saas' || '' }}
+          cache-to: ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,mode=max,scope=git-acl-dist' || '' }}
+
+      - name: Verify release image is linux/amd64
+        if: steps.scope.outputs.changed == 'true'
+        run: test "$(docker image inspect --format '{{.Architecture}}' git-acl-release:cd)" = amd64
 
       - name: Quick smoke check on assembled image
         if: steps.scope.outputs.changed == 'true'
@@ -213,6 +244,12 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      - name: Remove remote BuildKit builder
+        if: always() && steps.remote_buildkit.outputs.builder != ''
+        env:
+          BUILDER: ${{ steps.remote_buildkit.outputs.builder }}
+        run: docker buildx rm "$BUILDER" || true
+
   publish:
     needs: package
     if: >-
@@ -222,7 +259,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: write
