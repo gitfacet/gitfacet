@@ -239,7 +239,7 @@ The upstream token MUST only be used between the gateway and the upstream reposi
 - **THEN** the upstream token appears in neither
 
 ### Requirement: Branch writes reserved to the gateway
-The upstream repository MUST carry an active branch ruleset covering all branches `refs/heads/*` (including `main`) that blocks their update, creation, deletion and forced write, requires a linear history on every branch in `refs/heads/*`, and only exempts the identity with which the gateway writes to the upstream. Without `refs/heads/*` ruleset coverage, direct writes to unprotected branches bypass push control and are served by the gateway as authoritative; without protection on `main`, the guarantees of push control do not hold. Read access to the GitHub repository MUST be restricted separately to the super-admins and to this identity: the rule does not limit reading.
+As an operational prerequisite configured manually by the administrator of each served upstream GitHub repository (not provisioned automatically by the gateway or by `infra/modules/github`, which only manages GitFacet's own source repository), the upstream repository MUST carry an active branch ruleset covering all branches `refs/heads/*` (including `main`) that blocks their update, creation, deletion and forced write, requires a linear history on every branch in `refs/heads/*`, and only exempts the identity with which the gateway writes to the upstream. Any branch in `refs/heads/*` left uncovered allows direct GitHub writes that bypass push control and are served by the gateway as authoritative; without protection on `main`, the guarantees of push control do not hold. Read access to the GitHub repository MUST be restricted separately to the super-admins and to this identity: the rule does not limit reading.
 
 #### Scenario: direct push by a super-admin
 - **GIVEN** the branch rule is active on `refs/heads/*`
@@ -262,7 +262,7 @@ The upstream repository MUST carry an active branch ruleset covering all branche
 - **THEN** GitHub refuses the write (to be confirmed by a real test on GitHub.com, which GitHub's documentation does not settle)
 
 ### Requirement: Order of putting into service
-Putting a repository into service SHALL follow this order: (1) a super-admin makes directly on GitHub the migration commit that adds `.org/` and the `.permissions`; (2) an administrator of the repository enables the branch ruleset covering `refs/heads/*` (including `main`); (3) the gateway starts. After step 2, every branch write (`refs/heads/*`) MUST go through the gateway: no pull request merged on GitHub, no robot or continuous integration that writes directly.
+Putting a repository into service SHALL follow this order: (1) a super-admin makes directly on GitHub the migration commit that adds `.org/` and the `.permissions`; (2) an administrator of the served upstream GitHub repository manually configures and enables the branch ruleset covering `refs/heads/*` (including `main`); (3) the gateway starts. After step 2, every branch write (`refs/heads/*`) MUST go through the gateway: no pull request merged on GitHub, no robot or continuous integration that writes directly.
 
 #### Scenario: robot that wrote directly
 - **GIVEN** a continuous integration pushed every night a generated file on `main` or a feature branch with a GitHub token

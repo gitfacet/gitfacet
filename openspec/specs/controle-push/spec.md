@@ -485,7 +485,7 @@ Git LFS (an extension that stores big files outside the repository) is not suppo
 - **THEN** the pointer is checked and written as an ordinary file, and the upload of the content to `/company-brain.git/info/lfs/…` receives HTTP 404
 
 ### Requirement: Authors not checked
-The gateway SHALL forward the author and the committer of each commit as they are, without comparing them to the authenticated identity; the reliable record of who pushed is its log (`image-deployable` capability). A commit written outside the gateway, only possible if an administrator of the GitHub repository lifts the upstream branch ruleset covering `refs/heads/*` (`image-deployable` capability), escapes all the checks of this capability.
+The gateway SHALL forward the author and the committer of each commit as they are, without comparing them to the authenticated identity; the reliable record of who pushed is its log (`image-deployable` capability). A commit written outside the gateway, possible if the served upstream GitHub repository lacks or lifts the operator-configured branch ruleset covering `refs/heads/*` (`image-deployable` capability), escapes all the checks of this capability.
 
 #### Scenario: declared author different
 - **WHEN** bob pushes a commit whose declared author is "Carole Petit"
