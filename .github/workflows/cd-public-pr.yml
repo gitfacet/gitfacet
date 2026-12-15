@@ -175,8 +175,8 @@ jobs:
             printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
           fi
           mkdir -p "$HOME/.local/bin"
-          command -v trivy >/dev/null 2>&1 || tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
-          command -v actionlint >/dev/null 2>&1 || tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy; fi
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint; fi
           if ! command -v zizmor >/dev/null 2>&1 || ! zizmor --version 2>&1 | grep -qF "$ZIZMOR_VERSION"; then pipx install --force "zizmor==${ZIZMOR_VERSION}"; fi
 
       - name: Assemble public export (without .github)
