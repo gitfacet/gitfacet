@@ -1,5 +1,5 @@
 // GitHub App installation: start, callback, and claim flow (§4.3.3 to §4.3.5, SEC-09 §7.1).
-import type { GhInstallation, GitHubClient } from "./github-app.ts";
+import { APP_PERMISSIONS, type GhInstallation, type GitHubClient } from "./github-app.ts";
 import { ACCOUNT_PROOF_TTL_SEC, createAccountProof, createClaim, createInstallState, verifyClaim, verifyInstallState } from "./github-state.ts";
 import type { Store, WorkspaceRow } from "./store.ts";
 import { isReservedWorkspaceSlug } from "./workspace-paths.ts";
@@ -91,18 +91,22 @@ export function startInstall(
 // Proofs
 // ---------------------------------------------------------------------------
 
-/** Step 7: the user administers the installation's GitHub account. */
+/**
+ * Step 7: the user administers the installation's GitHub account. `app_permissions` when GitHub
+ * refused to tell, because the App lacks the organization permission `Members: read`.
+ */
 async function provesAccountAdmin(
   deps: InstallDeps,
   userToken: string,
   ghUser: { id: number; login: string },
   inst: GhInstallation,
-): Promise<boolean> {
+): Promise<boolean | typeof APP_PERMISSIONS> {
   const account = inst.account;
   if (!account) return false;
   if (account.type === "User") return account.id === ghUser.id;
   if (account.type === "Organization") {
     const m = await deps.github.getOrgMembership(userToken, account.login);
+    if (m === APP_PERMISSIONS) return APP_PERMISSIONS;
     return !!m && m.state === "active" && m.role === "admin";
   }
   return false;
@@ -227,7 +231,9 @@ export async function handleCallback(
       const inst = mine.find((i) => i.id === id);
       if (!inst) return fail("not_admin");
       // 7. GitHub account administration check.
-      if (!(await provesAccountAdmin(deps, userToken, ghUser, inst))) return fail("not_admin");
+      const proof = await provesAccountAdmin(deps, userToken, ghUser, inst);
+      if (proof === APP_PERMISSIONS) return fail(APP_PERMISSIONS);
+      if (proof !== true) return fail("not_admin");
       const out = await link(deps, st.u, st.o, ghUser, inst);
       return { ...out, cookies: [...cleared, ...out.cookies] };
     }
@@ -235,16 +241,23 @@ export async function handleCallback(
     // §4.3.5: no installation_id, attach via chooser.
     const allowed: { id: number; login: string; type: string }[] = [];
     let linked = false;
+    let unchecked = false;
     for (const inst of mine) {
       const existing = await deps.store.getInstallation(inst.id);
-      if (inst.account && (await provesAccountAdmin(deps, userToken, ghUser, inst))) {
+      if (!inst.account) continue;
+      const proof = await provesAccountAdmin(deps, userToken, ghUser, inst);
+      if (proof === APP_PERMISSIONS) unchecked = true;
+      else if (proof) {
         if (existing && existing.status !== "deleted") linked = true;
         else allowed.push({ id: inst.id, login: inst.account.login.toLowerCase(), type: inst.account.type });
       }
     }
-    if (allowed.length === 0) return fail(linked ? "already_linked" : "none_found");
+    // An organization GitHub wouldn't let us check is the likelier target than one already linked.
+    if (allowed.length === 0) return fail(unchecked ? APP_PERMISSIONS : linked ? "already_linked" : "none_found");
     const claim = createClaim(st.u, st.o, allowed, { id: ghUser.id, login: ghUser.login }, deps.stateSecret, deps.nowSec());
-    return { redirect: "/connect/choose", cookies: [...cleared, { name: CLAIM_COOKIE, value: claim, maxAge: 600, path: "/api/github" }] };
+    // Some organizations couldn't be checked: the chooser says why they are missing.
+    const choose = unchecked ? `/connect/choose?github_error=${APP_PERMISSIONS}` : "/connect/choose";
+    return { redirect: choose, cookies: [...cleared, { name: CLAIM_COOKIE, value: claim, maxAge: 600, path: "/api/github" }] };
   } catch (err) {
     (deps.log ?? console.error)(`callback: github or auth unavailable: ${(err as Error).message}`);
     return fail("github_unavailable");

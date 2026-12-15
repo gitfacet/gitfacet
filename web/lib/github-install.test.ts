@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ACCOUNT_PROOF_COOKIE, CLAIM_COOKIE, NEXT_COOKIE, handleCallback, handleClaim, parseNext, retarget, startInstall, type ClaimDeps } from "./github-install.ts";
 import { createInstallState, verifyAccountProof } from "./github-state.ts";
-import type { GhInstallation } from "./github-app.ts";
+import { APP_PERMISSIONS, type GhInstallation } from "./github-app.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 
 const SECRET = "state-secret-0123456789abcdef0123456789";
@@ -17,7 +17,16 @@ const ORG_INST: GhInstallation = {
 };
 const USER_INST: GhInstallation = { id: 101, account: { id: 900, login: "alice", type: "User" }, repository_selection: "all", html_url: "https://x", suspended_at: null };
 
-type Opts = { installations?: GhInstallation[]; role?: string; orgAdmin?: boolean; ghUserId?: number; failExchange?: boolean };
+type Membership = Awaited<ReturnType<ClaimDeps["github"]["getOrgMembership"]>>;
+type Opts = {
+  installations?: GhInstallation[];
+  role?: string;
+  /** Overrides the membership GitHub reports, by organization login. */
+  membership?: Record<string, Membership>;
+  orgAdmin?: boolean;
+  ghUserId?: number;
+  failExchange?: boolean;
+};
 
 function setup(o: Opts = {}) {
   const store = memoryStore();
@@ -32,7 +41,8 @@ function setup(o: Opts = {}) {
       },
       getUser: async () => ({ id: o.ghUserId ?? 900, login: "alice" }),
       listUserInstallations: async () => o.installations ?? [ORG_INST, USER_INST],
-      getOrgMembership: async () => ({ state: "active", role: o.role ?? "admin" }),
+      getOrgMembership: async (_token, login) =>
+        o.membership && login in o.membership ? o.membership[login] : { state: "active", role: o.role ?? "admin" },
       revokeUserToken: async (t) => void revoked.push(t),
     },
     isOrgAdmin: async () => o.orgAdmin ?? true,
@@ -225,4 +235,50 @@ test("no account proof unless the person administers the GitHub account and it w
     assert.match(out.redirect, /github_error/);
     assert.ok(!out.cookies.some((c) => c.name === ACCOUNT_PROOF_COOKIE), out.redirect);
   }
+});
+
+test("organization admin proven by GitHub -> linked", async () => {
+  const s = setup({ membership: { Acme: { state: "active", role: "admin" } } });
+  const out = await handleCallback(params(s.state), { userId: "user_alice" }, { install: s.nonce }, s.deps);
+  assert.equal(out.redirect, "/?connected=acme");
+  assert.equal(s.store.state.installations.length, 1);
+});
+
+test("not a member of the GitHub organization (404) -> not_admin", async () => {
+  const s = setup({ membership: { Acme: null } });
+  const out = await handleCallback(params(s.state), { userId: "user_alice" }, { install: s.nonce }, s.deps);
+  assert.equal(out.redirect, "/?github_error=not_admin");
+  assert.equal(s.store.state.writes, 0);
+});
+
+test("App missing Members: read (403) -> app_permissions, not not_admin, nothing written", async () => {
+  const s = setup({ membership: { Acme: APP_PERMISSIONS } });
+  const out = await handleCallback(params(s.state), { userId: "user_alice" }, { install: s.nonce }, s.deps);
+  assert.equal(out.redirect, "/?github_error=app_permissions");
+  assert.equal(s.store.state.writes, 0);
+  assert.ok(!out.cookies.some((c) => c.name === ACCOUNT_PROOF_COOKIE));
+  assert.deepEqual(s.revoked, ["ghu_c0de"]);
+  assert.equal(retarget(out.redirect, "onboarding"), "/onboarding?github_error=app_permissions");
+});
+
+test("chooser: only organizations GitHub wouldn't check -> app_permissions", async () => {
+  const s = setup({ installations: [ORG_INST], membership: { Acme: APP_PERMISSIONS } });
+  const out = await handleCallback(params(s.state, { installation_id: null }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
+  assert.equal(out.redirect, "/?github_error=app_permissions");
+  assert.ok(!out.cookies.some((c) => c.name === CLAIM_COOKIE));
+});
+
+test("chooser: an unchecked organization is left out and the page says why", async () => {
+  const s = setup({ membership: { Acme: APP_PERMISSIONS } });
+  const out = await handleCallback(params(s.state, { installation_id: null }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
+  assert.equal(out.redirect, "/connect/choose?github_error=app_permissions");
+  const cookie = out.cookies.find((c) => c.name === CLAIM_COOKIE)!;
+  assert.equal((await handleClaim({ installation_id: 100 }, { userId: "user_alice" }, cookie.value, s.deps)).status, 403);
+  assert.equal((await handleClaim({ installation_id: 101 }, { userId: "user_alice" }, cookie.value, s.deps)).status, 200);
+});
+
+test("chooser: a non-member organization stays none_found", async () => {
+  const s = setup({ installations: [ORG_INST], membership: { Acme: null } });
+  const out = await handleCallback(params(s.state, { installation_id: null }), { userId: "user_alice" }, { install: s.nonce }, s.deps);
+  assert.equal(out.redirect, "/?github_error=none_found");
 });
