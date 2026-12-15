@@ -51,6 +51,14 @@ NONBLOCKING_TASKS="${CI_NONBLOCKING_TASKS:-}"
 
 # --- Helpers -------------------------------------------------------------------------------------
 
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
 # locked <name> <command...>: runs the command while holding a lock shared by every task.
 locked() {
   local name=$1
@@ -228,15 +236,28 @@ task_cli-rust() {
   cargo test --locked
 }
 task_rust-deps() {
-  local ignores=() id d
+  local ignores=() id d audit_log audit_rc try
   while IFS= read -r id; do
     ignores+=(--ignore "$id")
   done < <(grep -o 'id = "RUSTSEC-[0-9]*-[0-9]*"' deny.toml | grep -o 'RUSTSEC-[0-9-]*')
-  for d in server cli; do
-    group "cargo audit $d"
-    (cd "$d" && cargo audit --deny warnings "${ignores[@]}")
-    endgroup
+  group "cargo audit server"
+  audit_log="$OUT/cargo-audit-server.log"
+  audit_rc=0
+  for try in 1 2 3; do
+    audit_rc=0
+    (cd server && cargo audit --deny warnings "${ignores[@]}") 2>&1 | tee "$audit_log" || audit_rc=$?
+    if [ "$audit_rc" -eq 0 ] || [ "$try" -eq 3 ] || ! grep -Fq "couldn't fetch advisory database" "$audit_log"; then
+      break
+    fi
+    echo "cargo audit fetch failed (attempt $try/3), retrying in 3s..." >&2
+    sleep 3
   done
+  rm -f "$audit_log"
+  [ "$audit_rc" -eq 0 ] || return "$audit_rc"
+  endgroup
+  group "cargo audit cli"
+  (cd cli && cargo audit --no-fetch --deny warnings "${ignores[@]}")
+  endgroup
   for d in server cli; do
     cargo deny --manifest-path "$d/Cargo.toml" --config deny.toml check advisories bans licenses sources
   done
@@ -309,17 +330,22 @@ task_image-scan() {
   trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore git-acl-dist:ci
   trivy image --scanners secret --exit-code 1 git-acl-dist:ci
 }
+# Shared web/ npm ci helper (caller must hold the web-npm lock and run inside web/).
+web_npm_ci_unlocked() {
+  local lock_sha stamp=node_modules/.gitfacet-lock-sha256
+  lock_sha=$(file_sha256 package-lock.json)
+  if [[ ! -d node_modules || ! -f $stamp || $(<"$stamp") != "$lock_sha" ]]; then
+    npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
+    printf '%s\n' "$lock_sha" >"$stamp"
+  fi
+}
+
 # CycloneDX inventories for the image, Rust crates and web app (pushes to main only).
 # shellcheck disable=SC2329 # called indirectly via locked
 web_sbom_unlocked() {
   (
     cd web
-    lock_sha=$(shasum -a 256 package-lock.json | awk '{print $1}')
-    stamp=node_modules/.gitfacet-lock-sha256
-    if [[ ! -d node_modules || ! -f $stamp || $(<"$stamp") != "$lock_sha" ]]; then
-      npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
-      printf '%s\n' "$lock_sha" >"$stamp"
-    fi
+    web_npm_ci_unlocked
     npm sbom --sbom-format cyclonedx >"$1/sbom-web.cdx.json"
   )
 }
@@ -406,7 +432,7 @@ task_workflow-lint() {
 task_web_unlocked() {
   cd web
   # No dependency install scripts (none is needed: the lock file marks no package with one).
-  npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
+  web_npm_ci_unlocked
   npm audit --omit=dev --audit-level=high
   npm audit signatures
   compute 6 npx --no-install tsc --noEmit
