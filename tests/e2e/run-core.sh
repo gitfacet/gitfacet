@@ -36,7 +36,10 @@ if [ "$jobs" -gt 1 ] && [ "$(wc -w <<<"$ids" | tr -d ' ')" -gt 1 ]; then
   for bucket in $(seq 0 $((jobs - 1))); do
     bucket_file="$parallel_root/bucket-$bucket"; [ -s "$bucket_file" ] || continue
     log="$parallel_root/worker-$bucket.log"; logs="$logs $log"
-    mapfile -t worker_ids <"$bucket_file"
+    worker_ids=()
+    while IFS= read -r worker_id; do
+      worker_ids[${#worker_ids[@]}]="$worker_id"
+    done <"$bucket_file"
     E2E_CORE_JOBS=1 GITACL_CORE_PROJECT="${parallel_project}-w${bucket}" CORE_WORK="$parallel_root/w${bucket}" \
       bash "$0" "${worker_ids[@]}" >"$log" 2>&1 &
     pids="$pids $!"

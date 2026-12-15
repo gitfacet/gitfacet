@@ -59,6 +59,7 @@ jobs:
       run_dist: ${{ steps.plan.outputs.run_dist }}
       run_security: ${{ steps.plan.outputs.run_security }}
       security_tasks: ${{ steps.plan.outputs.security_tasks }}
+      security_parts: ${{ steps.plan.outputs.security_parts }}
       run_load: ${{ steps.plan.outputs.run_load }}
       load_parts: ${{ steps.plan.outputs.load_parts }}
       run_saas: ${{ steps.plan.outputs.run_saas }}
@@ -165,6 +166,7 @@ jobs:
           run_load=false; (has e2e-load-1 || has e2e-load-2 || has e2e-load-3) && run_load=true
           load_parts="[1,2,3]"
           load_parts="[$(for p in 1 2 3; do has "e2e-load-$p" && printf '%s,' "$p"; done | sed 's/,$//')]"
+          security_parts="[$(for p in 1 2; do has "e2e-security-$p" && printf '%s,' "$p"; done | sed 's/,$//')]"
           run_saas=false; flag_group "$saas" && run_saas=true
           run_public=false; flag_group "$public" && run_public=true
           build=false; { [ "$run_dist" = true ] || [ "$run_security" = true ] || [ "$run_load" = true ]; } && build=true
@@ -174,6 +176,7 @@ jobs:
             echo "run_fast=$run_fast"; echo "run_e2e_host=$run_host"; echo "run_build_dist=$build"
             echo "run_dist=$run_dist"; echo "run_load=$run_load"; echo "load_parts=$load_parts"
             echo "run_security=$run_security"; echo "security_tasks=$security_run"
+            echo "security_parts=$security_parts"
             echo "run_saas=$run_saas"; echo "run_public=$run_public"
             echo "fast_tasks=$fast_run"; echo "e2e_host_tasks=$host_run"; echo "dist_tasks=$dist_run"
           } >>"$GITHUB_OUTPUT"
@@ -1058,7 +1061,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2]
+        part: ${{ fromJson(needs.plan.outputs.security_parts || '[1,2]') }}
     env:
       TASKS: e2e-security-${{ matrix.part }}
       FULL_RUN: ${{ needs.plan.outputs.full_run }}
