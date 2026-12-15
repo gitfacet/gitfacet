@@ -155,10 +155,11 @@ submit and `submit_review` becomes mandatory.
 ## Data sent to OpenRouter
 
 Every request carries `provider: {data_collection: "deny", zdr: true, require_parameters: true}`
-with the ordered `cloudflare` and `inferact-vllm` allowlist by default, plus `quantizations` unless
-`GITFACET_REVIEW_QUANTIZATIONS` is `any` or `none`. OpenRouter routes only to endpoints allowed
-by the workspace policy that support every request parameter (tools, reasoning). If none qualifies,
-the review is incomplete and names this policy. The request contains the system prompt, the repository instructions, the
+plus the provider allowlist and order (`cloudflare`, then `inferact-vllm` by default) and
+`quantizations` unless `GITFACET_REVIEW_QUANTIZATIONS` is `any` or `none`. OpenRouter routes only
+to allowlisted endpoints that neither store nor train on the data and that support every parameter
+of the request (tools, reasoning). If none qualifies, the review is incomplete and names this
+policy. The request contains the system prompt, the repository instructions, the
 pull-request title and description, review threads, the diff and the files the model chooses to
 read.
 
@@ -232,8 +233,10 @@ loaded from the merge base for every changed-file directory. Unresolved review t
 root comment and the newest replies, rendering up to the three latest replies in the first prompt.
 
 `GITFACET_REVIEW_QUANTIZATIONS` defaults to `fp8,mxfp8,fp16,bf16,fp32,unknown`. Set it to `any` or
-`none` to omit the filter, or provide a comma-separated list. The default route disables provider data collection with `zdr: true`, keeps `cloudflare` first and
-uses `inferact-vllm` as the fallback. Set an explicit provider list when a different policy is approved.
+`none` to omit the filter, or provide a comma-separated list. `GITFACET_REVIEW_PROVIDERS` defaults
+to `cloudflare,inferact-vllm`, tried in that order; an override replaces the allowlist and its
+order. Every choice keeps strict zero-data retention, `data_collection: deny`, and required request
+parameters.
 
 ## Differences from Themis' deep review
 
@@ -243,7 +246,6 @@ differences:
 - Runs in its own isolated `ai-review` job inside `ci.yml` instead of its own separate workflow.
 - A standard-library Python loop with read-only tools instead of the Pi coding agent with a
   shell.
-- The default route uses the same explicit Cloudflare → Inferact policy as Themis. GitFacet CI review inputs use the ZDR policy (`data_collection: deny`, `zdr: true`).
 - Incremental commit-diff review resumes context from the previous completed head, while no
   Actions-cache session is persisted between pushes; earlier findings are still matched by path and title.
 - Time limit of 10 minutes instead of 45 (investigation) and 55 (publication).

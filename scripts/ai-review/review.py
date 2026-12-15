@@ -2098,9 +2098,7 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
             quantizations = []
         else:
             quantizations = [item.strip() for item in quant_raw.split(",") if item.strip()]
-        provider_raw = os.environ.get("GITFACET_REVIEW_PROVIDERS", "").strip()
-        providers = [p.strip() for p in provider_raw.split(",") if p.strip()] if provider_raw else []
-        providers = providers or list(DEFAULT_PROVIDERS)
+        providers = [p.strip() for p in os.environ.get("GITFACET_REVIEW_PROVIDERS", "").split(",") if p.strip()] or list(DEFAULT_PROVIDERS)
         effort = (os.environ.get("GITFACET_REVIEW_REASONING_EFFORT") or "").strip() or DEFAULT_REASONING_EFFORT
         state.update({
             "status": "ready", "mergeBase": merge_base, "model": (os.environ.get("GITFACET_REVIEW_MODEL") or "").strip() or DEFAULT_MODEL,
