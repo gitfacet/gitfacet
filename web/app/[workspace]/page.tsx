@@ -4,12 +4,17 @@ import { ActivateWorkspace } from "@/components/workspace/activate-workspace";
 import { loadOrgView, type OrgView } from "@/lib/org";
 import { workspaceAccess } from "@/lib/server/workspace";
 import { store } from "@/lib/server/store";
+import { myReadableRepos } from "@/lib/server/reader";
+import { readerPath } from "@/lib/workspace-paths";
 
 export const dynamic = "force-dynamic";
 
 type Search = { connected?: string; github?: string; github_error?: string };
 
-/** /<workspace>: the workspace dashboard (its GitHub accounts and replicated repositories). */
+/**
+ * /<workspace>. An admin gets the workspace dashboard (its GitHub accounts and replicated
+ * repositories); a member goes straight to the reader of the first repository they can read.
+ */
 export default async function WorkspacePage({
   params,
   searchParams,
@@ -23,6 +28,18 @@ export default async function WorkspacePage({
   if (access.kind === "switch") return <ActivateWorkspace orgId={access.workspace.orgId} name={access.workspace.name} />;
 
   const { workspace, orgId, orgRole } = access;
+  if (orgRole !== "org:admin") {
+    const [first] = await myReadableRepos(workspace);
+    if (first) redirect(readerPath(workspace.slug, first.githubRepo));
+    return (
+      <main className="mx-auto mt-[15vh] max-w-xl space-y-2 p-8">
+        <h1 className="text-xl font-semibold">Nothing to read yet</h1>
+        <p className="text-muted-foreground">
+          You don&apos;t have rights in any of {workspace.name}&apos;s repositories yet. Ask a workspace admin to give you access.
+        </p>
+      </main>
+    );
+  }
   let view: OrgView;
   try {
     view = await loadOrgView(orgId, store);
