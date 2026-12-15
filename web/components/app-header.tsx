@@ -1,12 +1,14 @@
 import Link from "next/link";
 import { currentSession } from "@/lib/server/session";
 import { UserMenu, WorkspaceSwitcher } from "@/components/workspace/workspace-menu";
+import { RememberWorkspace } from "@/components/workspace/remember-workspace";
 
 export async function AppHeader() {
   const session = await currentSession();
   if (!session) return null;
   return (
     <header className="flex items-center justify-between gap-2 border-b px-4 py-2">
+      {session.orgId && <RememberWorkspace orgId={session.orgId} />}
       <nav className="flex items-center gap-4 text-sm">
         <Link href="/" className="flex items-center gap-2 font-semibold">
           <span className="flex size-6 items-center justify-center rounded-md bg-primary text-[10px] font-bold text-primary-foreground">GF</span>
