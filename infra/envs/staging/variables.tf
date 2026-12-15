@@ -128,29 +128,15 @@ variable "better_auth_api_key" {
 }
 
 variable "resend_api_key" {
-  description = "Resend API key with sending access (secret RESEND_API_KEY), given to the web app as SMTP_PASSWORD for the smtp.resend.com relay. Empty: SMTP off, email goes through Better Auth Infrastructure."
+  description = "Resend API key of staging with sending access (secret RESEND_API_KEY), given to the web app as SMTP_PASSWORD for the smtp.resend.com relay. Empty: SMTP off, email goes through Better Auth Infrastructure. Changing it needs a secrets_version bump."
   type        = string
   sensitive   = true
   default     = ""
   nullable    = false
 }
 
-variable "resend_dkim_public_key" {
-  description = "DKIM public key Resend shows for the web domain (variable RESEND_DKIM_PUBLIC_KEY, the \"p=...\" TXT value of resend._domainkey). Empty: no Resend DNS record."
-  type        = string
-  default     = ""
-  nullable    = false
-}
-
-variable "resend_region" {
-  description = "Resend region chosen when adding the domain (variable RESEND_REGION)."
-  type        = string
-  default     = "us-east-1"
-  nullable    = false
-}
-
 variable "email_from" {
-  description = "Sender of transactional email (EMAIL_FROM). Null: \"GitFacet <no-reply@<web_domain>>\"."
+  description = "Sender of transactional email (EMAIL_FROM). Null: \"GitFacet Staging <no-reply@<zone>>\", the production domain verified in Resend."
   type        = string
   default     = null
 }
@@ -185,7 +171,7 @@ variable "github_app" {
 variable "secrets_version" {
   description = "Bump to re-send secret variables to Railway."
   type        = string
-  default     = "3"
+  default     = "4"
 }
 
 variable "web_cdn_enabled" {

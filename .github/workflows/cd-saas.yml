@@ -19,7 +19,8 @@
 #   staging no longer runs (re-run of failed jobs after rollback-staging). Before applying,
 #   deploy-staging and deploy-production run assert-auth-config.sh: the Better Auth secrets
 #   (production: and its own GitHub App) must be set, because a value missing from a GitHub
-#   environment silently falls back to the repository-level one. The GitHub "production" environment has no
+#   environment silently falls back to the repository-level one, and Resend must accept the
+#   environment's RESEND_API_KEY when one is set. The GitHub "production" environment has no
 #   protection rule (no required reviewers on this plan): these conditions are the only guard.
 #
 # Jobs that deploy use `!cancelled()` rather than `always()`, so cancelling a run stops them;
@@ -486,7 +487,10 @@ jobs:
             echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
             echo "rust_prebaked=false"
           } >> "$GITHUB_OUTPUT"
+      # AUTH_CHECK_LIVE: Resend must accept RESEND_API_KEY (SMTP login, no message sent).
       - name: Sign-in settings are complete (before anything is applied)
+        env:
+          AUTH_CHECK_LIVE: "1"
         run: bash infra/scripts/assert-auth-config.sh staging
       - name: Images to deploy
         id: images
@@ -908,6 +912,8 @@ jobs:
       # The "production" environment must hold its own Better Auth secrets and GitHub App: a
       # missing one silently falls back to the repository-level value.
       - name: Sign-in settings and production values are complete
+        env:
+          AUTH_CHECK_LIVE: "1"
         run: bash infra/scripts/assert-auth-config.sh production
 
       - name: Detect local runner environment
