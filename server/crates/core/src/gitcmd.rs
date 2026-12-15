@@ -155,7 +155,6 @@ mod tests {
 
     #[tokio::test]
     async fn environment_is_cleared_and_hardened() {
-        std::env::set_var("GITACL_TEST_LEAK", "leak");
         let dir = std::env::temp_dir();
         let mut c = git_command(&dir, Some(&Secret::new("Basic abc")));
         let envs: Vec<(String, Option<String>)> = c

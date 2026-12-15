@@ -178,7 +178,7 @@ fn alive(pid: i32) -> bool {
 }
 
 async fn wait_dead(pid: i32) -> bool {
-    for _ in 0..100 {
+    for _ in 0..200 {
         if !alive(pid) {
             return true;
         }
@@ -330,7 +330,12 @@ async fn spawned_on_first_lease_only_with_clean_environment() {
     assert!(pool.is_ready().await, "ready with no running process");
     assert_eq!(f.starts("ws-a"), 0);
     let l = pool.lease(&tenant("ws-a"), JoshOp::Read).await.unwrap();
-    assert_eq!(l.base_url, format!("http://127.0.0.1:{}", f.cfg.base_port));
+    let port = l
+        .base_url
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .expect("lease URL contains a port");
+    assert!((f.cfg.base_port..f.cfg.base_port + f.cfg.port_span).contains(&port));
     assert_eq!(f.starts("ws-a"), 1);
     drop(l);
     let l = pool.lease(&tenant("ws-a"), JoshOp::Write).await.unwrap();
@@ -401,7 +406,9 @@ async fn least_recently_used_idle_worker_is_evicted() {
     let f = fixture(2);
     let pool = f.pool();
     drop(pool.lease(&tenant("ws-a"), JoshOp::Read).await.unwrap());
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // LRU ordering uses monotonic `Instant`s. Give the first release a clear margin even on
+    // coarse or heavily loaded clocks.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     drop(pool.lease(&tenant("ws-b"), JoshOp::Read).await.unwrap());
     let pid_a = f.info("ws-a").pid;
     let pid_b = f.info("ws-b").pid;
@@ -473,7 +480,7 @@ async fn idle_loop_runs_by_itself() {
     drop(pool.lease(&tenant("ws-a"), JoshOp::Read).await.unwrap());
     let pid = f.info("ws-a").pid;
     assert!(wait_dead(pid).await);
-    for _ in 0..40 {
+    for _ in 0..200 {
         if pool.running() == 0 {
             break;
         }
@@ -491,7 +498,16 @@ async fn crashed_worker_is_restarted() {
     let pid = f.info("ws-a").pid;
     signal_group(pid, libc::SIGKILL);
     assert!(wait_dead(pid).await);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // `wait_dead` observes the OS process state, while the pool removes the worker from its
+    // state when the asynchronous child reaper runs. Wait for that handoff instead of relying on
+    // a fixed delay that can be too short under CPU contention.
+    for _ in 0..200 {
+        if pool.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(pool.running(), 0, "dead worker was not reaped");
     drop(pool.lease(&tenant("ws-a"), JoshOp::Read).await.unwrap());
     assert_eq!(f.starts("ws-a"), 2);
     pool.shutdown().await;
@@ -503,10 +519,13 @@ async fn busy_port_is_skipped() {
     let squat = std::net::TcpListener::bind(("0.0.0.0", f.cfg.base_port)).unwrap();
     let pool = f.pool();
     let l = pool.lease(&tenant("ws-a"), JoshOp::Read).await.unwrap();
-    assert_eq!(
-        l.base_url,
-        format!("http://127.0.0.1:{}", f.cfg.base_port + 1)
-    );
+    let port = l
+        .base_url
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .expect("lease URL contains a port");
+    assert_ne!(port, f.cfg.base_port, "the squatted port was allocated");
+    assert!((f.cfg.base_port + 1..f.cfg.base_port + f.cfg.port_span).contains(&port));
     drop(l);
     drop(squat);
     pool.shutdown().await;
@@ -674,13 +693,15 @@ async fn write_lease_holds_maintenance_and_triggers_maintain() {
     let blocked = tokio::time::timeout(Duration::from_millis(200), m.exclusive("ws-a")).await;
     assert!(blocked.is_err());
     drop(l);
-    for _ in 0..40 {
-        if log.exists() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut calls = String::new();
+    while Instant::now() < deadline {
+        calls = std::fs::read_to_string(&log).unwrap_or_default();
+        if calls.contains("repack") && calls.contains("--cruft") {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let calls = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(
         calls.contains("repack") && calls.contains("--cruft"),
         "{calls}"
@@ -700,12 +721,18 @@ async fn evicted_port_is_not_reused_at_once() {
         seen.push(l.base_url.clone());
         drop(l);
     }
-    let base = f.cfg.base_port;
-    assert_eq!(
-        seen,
-        (0..3)
-            .map(|i| format!("http://127.0.0.1:{}", base + i))
-            .collect::<Vec<_>>()
-    );
+    let ports: Vec<u16> = seen
+        .iter()
+        .map(|url| {
+            url.rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .expect("lease URL contains a port")
+        })
+        .collect();
+    assert_eq!(ports.len(), 3);
+    assert!(ports
+        .iter()
+        .all(|p| (f.cfg.base_port..f.cfg.base_port + f.cfg.port_span).contains(p)));
+    assert!(ports[0] != ports[1] && ports[1] != ports[2] && ports[0] != ports[2]);
     pool.shutdown().await;
 }

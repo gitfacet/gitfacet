@@ -190,7 +190,7 @@ mod tests {
     fn with_store<F: FnOnce()>(f: F) {
         let _g = crate::store::tests::env_lock();
         let dir = crate::store::tests::temp_config_dir("cred");
-        std::env::set_var("GF_CONFIG_DIR", &dir);
+        let _env = crate::store::tests::set_config_dir(&dir);
         let mut st = Store::default();
         let host = Host {
             issuer: "https://idp.acme.test".into(),
