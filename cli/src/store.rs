@@ -280,6 +280,23 @@ pub fn origin(raw: &str) -> Result<String> {
 pub(crate) mod tests {
     use super::*;
 
+    pub(crate) struct ConfigDirGuard(Option<std::ffi::OsString>);
+
+    impl Drop for ConfigDirGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("GF_CONFIG_DIR", value),
+                None => std::env::remove_var("GF_CONFIG_DIR"),
+            }
+        }
+    }
+
+    pub(crate) fn set_config_dir(dir: &Path) -> ConfigDirGuard {
+        let previous = std::env::var_os("GF_CONFIG_DIR");
+        std::env::set_var("GF_CONFIG_DIR", dir);
+        ConfigDirGuard(previous)
+    }
+
     /// Tests share the process environment (`GF_CONFIG_DIR`): serialize them.
     pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -363,7 +380,7 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt;
         let _g = env_lock();
         let dir = temp_config_dir("d1");
-        std::env::set_var("GF_CONFIG_DIR", &dir);
+        let _env = set_config_dir(&dir);
         let _l = Store::lock().unwrap();
         sample().save().unwrap();
         let dmode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
@@ -403,7 +420,7 @@ pub(crate) mod tests {
     fn d1_refuses_symlinked_hosts_json() {
         let _g = env_lock();
         let dir = temp_config_dir("d1-link");
-        std::env::set_var("GF_CONFIG_DIR", &dir);
+        let _env = set_config_dir(&dir);
         ensure_dir(&dir).unwrap();
         let victim = dir.join("victim.txt");
         fs::write(&victim, "intact").unwrap();
@@ -421,7 +438,7 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt;
         let _g = env_lock();
         let dir = temp_config_dir("d2");
-        std::env::set_var("GF_CONFIG_DIR", &dir);
+        let _env = set_config_dir(&dir);
         sample().save().unwrap();
         let p = dir.join("hosts.json");
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
@@ -439,7 +456,7 @@ pub(crate) mod tests {
         use std::os::unix::io::AsRawFd;
         let _g = env_lock();
         let dir = temp_config_dir("d3");
-        std::env::set_var("GF_CONFIG_DIR", &dir);
+        let _env = set_config_dir(&dir);
         let held = Store::lock().unwrap();
         let other = fs::OpenOptions::new()
             .read(true)
