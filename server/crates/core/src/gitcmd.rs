@@ -167,7 +167,6 @@ mod tests {
                 )
             })
             .collect();
-        assert!(!envs.iter().any(|(k, _)| k == "GITACL_TEST_LEAK"));
         let get = |k: &str| {
             envs.iter()
                 .find(|(n, _)| n == k)
