@@ -51,7 +51,7 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 
 ### 1.1 Better Auth Sign-Up (`/sign-up`)
 - [ ] Open `https://staging.gitfacet.com/sign-up`.
-- [ ] Enter first/last name, a test email address (e.g. `antoine+qa1@…`), and a password (at least 10 characters), then submit.
+- [ ] Enter first/last name, a test email address (e.g. `qa+1@example.com`), and a password (at least 10 characters), then submit.
 - [ ] Enter the 6-digit email verification code and click **Verify and continue**.
 - [ ] **Expected**: Automatic redirect to `https://staging.gitfacet.com/onboarding` on the **Workspace** step.
 
@@ -136,7 +136,7 @@ gfct auth whoami
 
 ### 3.2 Configure Test ACL Zones & a Second Identity
 - [ ] Create the restricted second identity in the web UI first (so its commit to `.org/identities.yaml` lands on `main` before you clone):
-  - **Option A — Service Account** *(fastest, single-browser)*: open `/<workspace>/settings/team?tab=services`, create `agent-qa`, click **Add a secret**, and save `GITFACET_CLIENT_ID` and `GITFACET_CLIENT_SECRET`. *(Remember: `@all` excludes `type: service` accounts, so you must explicitly grant `agent-qa: read` at the root and `agent-qa: write` on `dev/`.)*
+  - **Option A — Service Account** *(fastest, single-browser)*: open `/<workspace>/settings/team?tab=services`, select the repository and owner, enter only the suffix `qa` in the **Name** input (the `agent-` prefix is fixed and produces `agent-qa`), submit to commit, then click **Add a secret** and save `GITFACET_CLIENT_ID` and `GITFACET_CLIENT_SECRET`. *(Remember: `@all` excludes `type: service` accounts, so you must explicitly grant `agent-qa: read` at the root and `agent-qa: write` on `dev/`.)*
   - **Option B — Second human user**: accept the workspace invitation from Step 1.5, then add that person to `.org/identities.yaml` (via `?tab=identities` or Git) as `bob` (without `admin: true`).
 - [ ] Clone as your super-admin profile and configure the ACL zones on `main`:
   ```bash
@@ -242,8 +242,8 @@ GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-rem
 **Goal**: Confirm the public OSS demo works end to end with the production Better Auth issuer (`https://gitfacet.com/api/auth`) against `gitfacet/e2e-tenant-a`.
 
 1. **Production Better Auth account**:
-   - In `gitfacet/e2e-tenant-a`'s `.org/users.yaml`, `antoine` (`admin: true`) is bound to `asauvage2@gmail.com`.
-   - [ ] Ensure `asauvage2@gmail.com` is signed up and verified on `https://gitfacet.com/sign-up` (or `/sign-in`).
+   - Use a verified maintainer email listed with `admin: true` in `gitfacet/e2e-tenant-a`'s `.org/users.yaml` (so the tester has super-admin rights to create and delete temporary test branches).
+   - [ ] Ensure that maintainer email is signed up and verified on `https://gitfacet.com/sign-up` (or `/sign-in`).
 2. **CLI sign-in, filtered clone, and non-destructive multi-branch check**:
    ```bash
    gfct auth login --url https://demo.gitfacet.com
@@ -277,4 +277,4 @@ GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-rem
 
 | Date | Commit / Release | Tester | Envs | Onboarding A | Onboarding B | CLI & M1–M3 | Demo | Follow-ups / Issues |
 |---|---|---|---|---|---|---|---|---|
-| 2026-12-15 | `041602b2` | Antoine | `staging` + `demo` | _Pending_ | _Pending_ | _Pending_ | _Pending_ | |
+| 2026-12-15 | `041602b2` | `<tester>` | `staging` + `demo` | _Pending_ | _Pending_ | _Pending_ | _Pending_ | |
