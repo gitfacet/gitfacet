@@ -288,7 +288,7 @@ ld_E3() {
   folder="$(first_owned "$me")"; hidden="$(visible_to wide | grep -v "^$folder$" | head -1)"
   work_clone "$me" e3 || { fail_reason setup "clone failed"; return; }
   small_commit e3 "$folder" "$tok" 256
-  relay_config upstream '{"delay_before_receive_pack_s":4,"fault_count":1}'
+  relay_config upstream '{"delay_before_receive_pack_s":12,"fault_count":1}'
   timed "$WORK/c/$SC/first" gx "$me" -C "$(D e3)" push origin HEAD:main & holder=$!
   for i in $(seq 1 60); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.2; done
   [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "write hold not reached"; wait "$holder"; return; }
@@ -340,7 +340,7 @@ ld_R_RIGHTS() {
   local me=u01 folder tok="rr-$$" holder i x0 x1 fb
   folder="$(first_owned "$me")"; work_clone "$me" rr || { fail_reason setup "clone failed"; return; }
   small_commit rr "$folder" "$tok" 256
-  relay_config upstream '{"delay_before_receive_pack_s":4,"fault_count":1}'
+  relay_config upstream '{"delay_before_receive_pack_s":12,"fault_count":1}'
   timed "$WORK/c/$SC/held" gx "$me" -C "$(D rr)" push origin HEAD:main & holder=$!
   for i in $(seq 1 50); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.2; done
   [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "write hold not reached"; wait "$holder"; return; }
@@ -361,7 +361,7 @@ ld_R_RIGHTS() {
   up_change "rr-x1" "echo x1 >'$fb/rr-x1.txt'" || { fail_reason setup "rollback setup failed"; return; }
   work_clone u03 rr_rb || { fail_reason setup "rollback clone failed"; return; }
   small_commit rr_rb "$fb" "rr-rb-$$" 64
-  relay_config upstream '{"delay_before_info_refs_receive_s":4,"fault_count":1}'
+  relay_config upstream '{"delay_before_info_refs_receive_s":12,"fault_count":1}'
   timed "$WORK/c/$SC/rollback" gx u03 -C "$(D rr_rb)" push origin HEAD:main & holder=$!
   for i in $(seq 1 60); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.1; done
   [ "$(m upstream faults)" -ge 1 ] || { fail_reason setup "rollback read did not reach relay"; wait "$holder"; return; }
@@ -382,7 +382,7 @@ ld_Q1() {
   fa="$(first_owned "$a")"; fb="$(first_owned "$b")"
   work_clone "$a" q1a && work_clone "$b" q1b || { fail_reason setup "clone failed"; return; }
   small_commit q1a "$fa" "q1-a-$$" 128; small_commit q1b "$fb" "q1-b-$$" 128
-  relay_config upstream '{"hold_receive_pack_s":4,"fault_count":1}'
+  relay_config upstream '{"hold_receive_pack_s":12,"fault_count":1}'
   timed "$WORK/c/$SC/holder" gx "$a" -C "$(D q1a)" push origin HEAD:main & holder=$!
   for i in $(seq 1 50); do [ "$(m upstream faults)" -ge 1 ] && break; sleep 0.2; done
   timed "$WORK/c/$SC/queued" gx "$b" -C "$(D q1b)" push origin HEAD:main & queued=$!

@@ -207,7 +207,7 @@ cd_public_pr = workflows["cd-public-pr.yml"]
 assert cd_public_pr["jobs"]["prepare"].get("runs-on") == heavy_runner, "cd-public-pr:prepare heavy runner"
 
 # Scanner archives must follow the runner architecture and stay in the per-job temporary directory.
-for wf_name, job_id in (("ci.yml", "shard-fast"), ("ci.yml", "shard-dist"), ("ci.yml", "shard-public"), ("cd-public-pr.yml", "prepare")):
+for wf_name, job_id in (("ci.yml", "ci"), ("cd-public-pr.yml", "prepare")):
     job = workflows[wf_name]["jobs"][job_id]
     scanner_text = " ".join(str(step.get("run") or "") for step in job.get("steps") or []) + json.dumps(job)
     assert "TRIVY_SHA256_ARM64" in scanner_text and "ACTIONLINT_SHA256_ARM64" in scanner_text, (
@@ -220,10 +220,7 @@ for wf_name, job_id in (("ci.yml", "shard-fast"), ("ci.yml", "shard-dist"), ("ci
     assert '"$RUNNER_TEMP/trivy.tgz"' in scanner_text and '"$RUNNER_TEMP/actionlint.tgz"' in scanner_text, (
         f"{wf_name}:{job_id}: scanner downloads must use RUNNER_TEMP"
     )
-    if (wf_name, job_id) in (("ci.yml", "shard-fast"), ("ci.yml", "shard-public"), ("cd-public-pr.yml", "prepare")):
-        assert "pipx install --force" in scanner_text, f"{wf_name}:{job_id}: zizmor must be force-installed"
-    else:
-        assert "pipx install" not in scanner_text, f"{wf_name}:{job_id}: unused zizmor install"
+    assert "pipx install --force" in scanner_text, f"{wf_name}:{job_id}: zizmor must be force-installed"
 
 ci_env = workflows["ci.yml"].get("env") or {}
 public_env = workflows["cd-public-pr.yml"].get("env") or {}
@@ -247,76 +244,57 @@ assert "[ \"$(wc -l <\"$IMAGE_DIR/git-acl-release.tar.gz.sha256\")\" -eq 1 ]" in
 assert "sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256" in live_runs
 assert "IMAGE_SHA256" not in live_runs, "cd-e2e-live: no redundant image checksum sidecar"
 
-# ci.yml: plan, conditional shards, isolated reviewer, and final blocking ci job.
+# ci.yml: one blocking Turborepo job and an isolated reviewer.
 ci_wf = workflows["ci.yml"]
 ci_jobs = ci_wf["jobs"]
-expected = {"plan", "shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-security", "shard-load", "shard-saas", "shard-public", "ai-review", "ci"}
-assert expected.issubset(ci_jobs), f"ci.yml: missing jobs {expected - set(ci_jobs)}"
+assert set(ci_jobs) == {"ci", "ai-review"}, f"ci.yml: expected only ci and ai-review jobs, got {set(ci_jobs)}"
+heavy_runner = "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
+review_runner = "${{ vars.GITFACET_REVIEW_RUNNER || 'ubuntu-latest' }}"
+assert review_runner != heavy_runner, "ci.yml: ai-review must stay isolated from the PR-code runner"
+ci_job = ci_jobs["ci"]
+review_job = ci_jobs["ai-review"]
+assert ci_wf.get("permissions") == {"contents": "read"}
+assert ci_job.get("name") == "ci" and ci_job.get("runs-on") == heavy_runner
+assert ci_job.get("timeout-minutes") == 90
+assert ci_job.get("permissions") == {"contents": "read"}
+assert review_job.get("runs-on") == review_runner and review_job.get("timeout-minutes") == 60
+assert review_job.get("permissions") == {"contents": "read", "pull-requests": "write"}
+assert "github.event_name == 'pull_request'" in str(review_job.get("if") or "")
 for job_id, job in ci_jobs.items():
     assert job.get("continue-on-error") in (None, False), f"ci.yml:{job_id} continue-on-error"
-    if job_id in {"plan", "ai-review", "ci"}:
-        assert job.get("runs-on") == "ubuntu-latest", f"ci.yml:{job_id}: light runner"
-    elif job_id in {"shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-security", "shard-load", "shard-saas", "shard-public"}:
-        assert job.get("runs-on") == "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}", f"ci.yml:{job_id}: heavy runner"
     for step in job.get("steps") or []:
         assert step.get("continue-on-error") in (None, False), f"ci.yml:{job_id}: step continue-on-error"
         if str(step.get("uses") or "").startswith("actions/checkout"):
             assert (step.get("with") or {}).get("persist-credentials") is False, f"ci.yml:{job_id}: checkout credentials"
         assert "${{" not in str(step.get("run") or ""), f"ci.yml:{job_id}: direct interpolation in run"
-for job_id in ("shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-security", "shard-load", "shard-saas", "shard-public"):
-    assert "needs.plan.outputs" in str(ci_jobs[job_id].get("if") or ""), f"ci.yml:{job_id}: conditional flag"
-    assert ci_jobs[job_id].get("timeout-minutes") == (35 if job_id == "shard-e2e-host" else 30)
-for job_id in ("shard-dist", "shard-security", "shard-load"):
-    condition = " ".join(str(ci_jobs[job_id].get("if") or "").split())
-    assert "!cancelled()" in condition, f"ci.yml:{job_id}: missing cancellation guard"
-    assert "needs.plan.result == 'success'" in condition, f"ci.yml:{job_id}: plan must succeed"
-for job_id in ("shard-dist", "shard-security", "shard-load"):
-    shard_text = json.dumps(ci_jobs[job_id])
-    assert "sha256sum --strict --quiet -c git-acl-dist.tar.gz.sha256" in shard_text, f"ci.yml:{job_id}: image checksum verification"
-assert not any(str(s.get("uses") or "").startswith("docker/setup-buildx-action") for s in ci_jobs["shard-load"].get("steps") or []), "ci.yml:shard-load: no buildx setup"
-dist_cache = next(s for s in ci_jobs["shard-dist"].get("steps") or [] if str(s.get("uses") or "").startswith("Swatinem/rust-cache"))
-assert "contains(needs.plan.outputs.dist_tasks, 'sbom')" in str(dist_cache.get("if") or ""), "ci.yml:shard-dist: Rust cache only for sbom"
-assert ci_jobs["ai-review"].get("timeout-minutes") == 60, "ci.yml:ai-review: timeout headroom for GITFACET_REVIEW_MAX_SECONDS"
-assert ci_jobs["ci"].get("name") == "ci" and ci_jobs["ci"].get("if") == "always()"
-assert set(ci_jobs["ci"].get("needs") or []) == expected - {"ci"}
-assert ci_jobs["ci"].get("permissions") == {"contents": "read"}
-plan = ci_jobs["plan"]
-plan_runs = " ".join(str(s.get("run") or "") for s in plan.get("steps") or [])
-assert plan.get("outputs", {}).get("run_fast") and plan.get("outputs", {}).get("run_build_dist")
-assert "tasks.sh install-scripts" in plan_runs and "npm ci --prefer-offline --ignore-scripts" in plan_runs
-assert "turbo run" in plan_runs and "--dry=json" in plan_runs
-assert "published" in plan_runs and "imported" in plan_runs and "rm -f .turbo/cache" in plan_runs
-assert "GITFACET_CI_IMPORT_PR_CACHE" in json.dumps(plan)
-import_image = next((s for s in plan.get("steps") or [] if s.get("id") == "import-dist-image"), None)
-assert import_image, "ci.yml:plan: image import step"
-assert (import_image.get("env") or {}).get("BEFORE") == "${{ github.event.before }}", "ci.yml:plan: image import previous-commit guard input"
-import_if = " ".join(str(import_image.get("if") or "").split())
-for guard in ("vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'", "steps.plan.outputs.full_run != 'true'", "steps.plan.outputs.run_dist == 'true'", "steps.plan.outputs.run_load == 'true'"):
-    assert guard in import_if, f"ci.yml:plan: image import missing guard {guard}"
-import_run = str(import_image.get("run") or "")
-assert "DIST_INPUT_SHA256" in import_run and "sha256sum --strict --quiet -c" in import_run and "assemble.sh" in import_run, "ci.yml:plan: image input checksum validation"
-assert 'git cat-file -e "$BEFORE^{commit}"' in import_run, "ci.yml:plan: image import validates previous commit"
-assert 'git diff --quiet "$BEFORE" "$SHA" -- .github/workflows/ci.yml turbo.json tests/ci/ dist/assemble.sh' in import_run, "ci.yml:plan: image import workflow-change guard"
-assert 'echo "run_build_dist=$run_build_dist" >>"$GITHUB_OUTPUT"' in import_run, "ci.yml:plan: guarded image import preserves build flag"
-assert "run_build_dist=$run_build_dist" in import_run, "ci.yml:plan: image import controls build-dist"
+        uses = str(step.get("uses") or "")
+        if uses and not uses.startswith(("./", "docker://")):
+            assert SHA.match(uses), f"ci.yml:{job_id}: action not pinned by SHA: {uses}"
 
-# A distributable image is reusable only when assembled inputs and target runner match.
-assert (import_image.get("env") or {}).get("TARGET_RUNNER") == heavy_runner, "ci.yml:plan: image import runner input"
-assert 'printf '"'"'runner=%s\\n'"'"' "$TARGET_RUNNER"' in import_run, "ci.yml:plan: runner-aware input hash"
-build_dist_run = " ".join(str(step.get("run") or "") for step in ci_jobs["build-dist"].get("steps") or [])
-build_dist_env = ci_jobs["build-dist"].get("env") or {}
-assert build_dist_env.get("TARGET_RUNNER") == heavy_runner, "ci.yml:build-dist: image build runner input"
-assert 'printf '"'"'runner=%s\\n'"'"' "$TARGET_RUNNER"' in build_dist_run, "ci.yml:build-dist: runner-aware input hash"
-assert 'dist_scope="git-acl-dist${arch_suffix}"' in build_dist_run and "aarch64|arm64" in build_dist_run, "ci.yml:build-dist: arch-scoped BuildKit cache"
+ci_text = json.dumps(ci_job)
+review_text = json.dumps(review_job)
+for needle in (
+    "bash tests/ci/tasks.sh install-scripts", "npm ci --prefer-offline --ignore-scripts", "bash tests/ci/tasks.sh prereqs",
+    "./node_modules/.bin/turbo run --help", "--cache-dir", "GITFACET_TURBO_CACHE_DIR", "TURBO_CACHE_DIR",
+    "turbo run", "--concurrency=20", "--log-order=grouped", "--output-logs=new-only", "--summarize", "--continue",
+    "--cache=local:r", "--cache=local:rw", "-mtime +14 -delete",
+    "GITFACET_DIST_RELEASE_EDIT", "actions/cache/restore", "actions/cache/save", "runner.os", "runner.arch",
+    "/ci-cache/turbo", "docker buildx create", "--driver remote", "docker buildx rm", "docker/setup-buildx-action",
+    "CI_BUILDKIT_CACHE_WRITE", "GITHUB_STEP_SUMMARY", "Task | Status | Cache | Duration", "actions/upload-artifact",
+    '"name": "sbom"', '"retention-days": 90',
+):
+    assert needle in ci_text, f"ci.yml:ci missing {needle}"
+for needle in (
+    "OPENROUTER_API_KEY", "ai-review-stage", "ai-review-start", "scripts/ai-review/review.py",
+    "scripts/ai-review/review-agent.md", "github.event.pull_request.base.sha", "git show",
+):
+    assert needle in review_text, f"ci.yml:ai-review missing {needle}"
+start_steps = [s for s in review_job.get("steps") or [] if s.get("id") == "ai-review-start"]
+assert len(start_steps) == 1 and "OPENROUTER_API_KEY" in json.dumps(start_steps[0].get("env") or {})
+assert all("OPENROUTER_API_KEY" not in json.dumps(s) for s in review_job.get("steps") or [] if s not in start_steps)
+
+# The task graph remains complete, strict, and independent because one Turborepo invocation owns the run.
 tasks_text = pathlib.Path("tests/ci/tasks.sh").read_text(encoding="utf-8")
-assert "GITACL_LOAD_PROJECT=gitacl-load-1" in tasks_text and "GITACL_LOAD_PROJECT=gitacl-load-2" in tasks_text, "tasks.sh: load shards need distinct Compose projects"
-assert 'LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-1"' in tasks_text and 'LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-2"' in tasks_text, "tasks.sh: load shards need distinct work directories"
-assert 'export GITACL_CORE_PROJECT="${GITACL_LOAD_PROJECT:-gitacl-load}"' in pathlib.Path("tests/e2e/load/lib.sh").read_text(encoding="utf-8"), "load harness must consume GITACL_LOAD_PROJECT"
-assert "docker_arch_suffix()" in tasks_text and 'scoped="${scope}${arch_suffix}"' in tasks_text and 'scope=${extra_scope}${arch_suffix}' in tasks_text, "tasks.sh: arch-scoped BuildKit caches"
-cache_scope_env = os.environ.copy()
-cache_scope_env.pop("CI_BUILDKIT_CACHE_FROM_SCOPES", None)
-cache_scope_test = subprocess.run(["bash", "tests/ci/tasks.sh", "cache-scopes"], env=cache_scope_env, text=True, capture_output=True)
-assert cache_scope_test.returncode == 0 and cache_scope_test.stdout == "", "tasks.sh: cache scopes tolerate set -u without environment"
 all_tasks = subprocess.check_output(["bash", "tests/ci/tasks.sh", "list"], text=True).split() + ["sbom"]
 turbo_tasks = json.loads(pathlib.Path("turbo.json").read_text(encoding="utf-8"))["tasks"]
 scripts = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["scripts"]
@@ -324,6 +302,7 @@ assert set(turbo_tasks) == set(all_tasks), "turbo.json task graph mismatch"
 for t in all_tasks:
     assert scripts.get(t) == f"bash tests/ci/tasks.sh run {t}", f"package.json script {t}"
     assert re.search(rf"^task_{re.escape(t)}\(\)", tasks_text, re.M), f"task_{t} missing"
+    assert not turbo_tasks[t].get("dependsOn"), f"turbo.json:{t}: one-job tasks must be independent"
 uncached = subprocess.check_output(["bash", "tests/ci/tasks.sh", "uncached"], text=True).split()
 for t, cfg in turbo_tasks.items():
     if "cache" in cfg:
@@ -346,141 +325,7 @@ assert all(f in tasks_text for f in lockfiles), f"LOCKFILES missing {sorted(lock
 all_ci_text = json.dumps(ci_wf) + tasks_text
 for needle in ("cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor", "run-security.sh", "trivy image --exit-code 1", "--scanners secret", "cyclonedx", "verify-public-export.sh", "e2e-load-1", "e2e-load-2", "e2e-load-3", "e2e-security-1", "e2e-security-2", "CI_BUILDKIT_CACHE_WRITE", "cache-from", "ignore-error=true"):
     assert needle in all_ci_text, f"ci.yml/tasks: missing {needle}"
-assert "plan-check.sh check" in json.dumps(ci_jobs["ci"])
-assert "plan-check.sh export" in json.dumps(ci_jobs["ci"])
-assert "merged.json" in json.dumps(ci_jobs["ci"])
-assert "-mtime +14 -delete" in json.dumps(ci_jobs["ci"])
-assert "plan-check.sh check forced" in json.dumps(ci_jobs["ci"])
-assert "IMPORT_MODE" not in json.dumps(ci_jobs["ci"]) and "gh run download" not in json.dumps(ci_jobs["ci"])
-ci_plan_downloads = [
-    (job_id, step.get("with") or {})
-    for job_id, job in ci_jobs.items()
-    for step in (job.get("steps") or [])
-    if str(step.get("uses") or "").startswith("actions/download-artifact") and (step.get("with") or {}).get("name") == "ci-plan"
-]
-assert len(ci_plan_downloads) >= 7, f"ci.yml: expected >= 7 ci-plan downloads, got {len(ci_plan_downloads)}"
-for job_id, w in ci_plan_downloads:
-    assert w.get("path") == ".ci-out", f"ci.yml:{job_id}: ci-plan must download into .ci-out (LCA stripping), got {w!r}"
-for t, cfg in turbo_tasks.items():
-    assert not cfg.get("dependsOn"), f"turbo.json:{t}: sharded CI requires independent tasks (no dependsOn)"
 
-def step_indices(job, pred):
-    return [i for i, s in enumerate(job.get("steps") or []) if pred(s)]
-
-# plan ordering & strict shard partitioning
-p_install = step_indices(plan, lambda s: "tasks.sh install-scripts" in str(s.get("run") or ""))
-p_npm = step_indices(plan, lambda s: "npm ci --prefer-offline --ignore-scripts" in str(s.get("run") or ""))
-p_restore = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/cache/restore"))
-p_import = step_indices(plan, lambda s: s.get("name") == "Import merged pull request cache")
-p_dry = step_indices(plan, lambda s: "--dry=json" in str(s.get("run") or ""))
-p_upload_plan = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
-assert p_install and p_npm and p_install[0] < p_npm[0], "ci.yml:plan: install-scripts must precede npm ci"
-assert p_restore and p_import and p_dry and p_upload_plan, "ci.yml:plan: missing cache/plan steps"
-assert len(p_restore) == 1, f"ci.yml:plan: expected exactly one cache restore, got {len(p_restore)}"
-assert (plan["steps"][p_restore[0]].get("id") == "restore-cache"), "ci.yml:plan: restore must expose id restore-cache"
-assert p_restore[0] < p_import[0] < p_dry[0], "ci.yml:plan: restore -> import -> dry-run order violated"
-plan_import_if = " ".join(str(plan["steps"][p_import[0]].get("if") or "").split())
-for guard in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'"):
-    assert guard in plan_import_if, f"ci.yml:plan: import missing guard {guard}"
-plan_upload_path = str((plan["steps"][p_upload_plan[0]].get("with") or {}).get("path") or "")
-assert ".turbo/cache" not in plan_upload_path and ".ci-out/imported\n" not in (plan_upload_path + "\n") and ".ci-out/imported-hashes" in plan_upload_path, "ci.yml:plan: ci-plan must upload imported-hashes only, never .turbo/cache or .ci-out/imported"
-# Promoted PR cache is a separate, short-lived artifact and is enabled only for trusted main pushes.
-p_promote_stage = step_indices(plan, lambda s: s.get("id") == "promote-cache")
-p_upload_promoted = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "ci-plan-promoted-cache")
-assert p_promote_stage and p_upload_promoted, "ci.yml:plan: missing promoted cache stage/upload"
-stage_if = " ".join(str(plan["steps"][p_promote_stage[0]].get("if") or "").split())
-upload_promoted = plan["steps"][p_upload_promoted[0]]
-upload_if = " ".join(str(upload_promoted.get("if") or "").split())
-for cond in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'"):
-    assert cond in stage_if and cond in upload_if, f"ci.yml:plan: promoted cache missing guard {cond}"
-assert "steps.promote-cache.outputs.has_promoted == 'true'" in upload_if
-assert (upload_promoted.get("with") or {}).get("retention-days") == 1
-assert (upload_promoted.get("with") or {}).get("include-hidden-files") is True
-assert (upload_promoted.get("with") or {}).get("if-no-files-found") == "error"
-stage_env = plan["steps"][p_promote_stage[0]].get("env") or {}
-assert stage_env.get("BEFORE") == "${{ github.event.before }}" and stage_env.get("SHA") == "${{ github.sha }}"
-stage_run = str(plan["steps"][p_promote_stage[0]].get("run") or "")
-for needle in ('git diff --quiet "$BEFORE" "$SHA" -- .github/workflows/ci.yml turbo.json tests/ci/ package.json package-lock.json', "plan-check.sh stage-promoted .ci-out/promoted-cache"):
-    assert needle in stage_run, f"ci.yml:plan: promotion missing {needle}"
-assert "has_promoted_cache" in (plan.get("outputs") or {}), "ci.yml:plan: missing has_promoted_cache output"
-
-plan_miss_steps = [s for s in (plan.get("steps") or []) if s.get("id") == "plan"]
-assert len(plan_miss_steps) == 1, "ci.yml:plan: missing plan id step"
-plan_miss_run = str(plan_miss_steps[0].get("run") or "")
-assert 'select(.cache.status != "HIT")' in plan_miss_run and "select_group" in plan_miss_run, "ci.yml:plan: must filter shard tasks to cache misses"
-assigned = ["e2e-load-1", "e2e-load-2", "e2e-load-3"]
-for grp in ("fast", "host", "dist", "security", "saas", "public"):
-    m = re.search(rf'^{grp}="([^"]+)"$', plan_miss_run, re.M)
-    assert m, f"ci.yml:plan: missing {grp} shard task list"
-    assigned.extend(m.group(1).split())
-assert len(assigned) == len(set(assigned)), f"ci.yml:plan: duplicate tasks across shards: {assigned}"
-assert set(assigned) == set(all_tasks), f"ci.yml:plan: shard partition mismatch: diff={set(all_tasks) ^ set(assigned)}"
-
-# Task shard dependency & step ordering
-for job_id in ("shard-fast", "shard-e2e-host", "shard-dist", "shard-security", "shard-load", "shard-saas", "shard-public"):
-    j = ci_jobs[job_id]
-    needs = j.get("needs") if isinstance(j.get("needs"), list) else [j.get("needs")]
-    assert "plan" in needs, f"ci.yml:{job_id}: must need plan (install-scripts gate)"
-    s_dl = step_indices(j, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
-    s_env = step_indices(j, lambda s: "cat .ci-out/flags.env" in str(s.get("run") or ""))
-    s_run = step_indices(j, lambda s: "turbo run" in str(s.get("run") or ""))
-    s_pack = step_indices(j, lambda s: s.get("name") == "Pack shard outputs")
-    s_up = step_indices(j, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and str((s.get("with") or {}).get("name") or "").startswith("ci-shard-"))
-    assert s_dl and s_env and s_run and s_pack and s_up, f"ci.yml:{job_id}: missing shard lifecycle step"
-    assert s_dl[0] < s_env[0] < s_run[0] < s_pack[0] < s_up[0], f"ci.yml:{job_id}: shard step order violated"
-    assert 'select(.cache.status != "HIT")' in str(j["steps"][s_pack[0]].get("run") or ""), f"ci.yml:{job_id}: Pack shard outputs must pack only misses"
-
-# Final ci job ordering
-ci_job = ci_jobs["ci"]
-c_dl_plan = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("name") == "ci-plan")
-c_dl_promoted = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("name") == "ci-plan-promoted-cache")
-c_restore = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/cache/restore"))
-c_dl_shards = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/download-artifact") and (s.get("with") or {}).get("pattern") == "ci-shard-*")
-c_merge = step_indices(ci_job, lambda s: "merged.json" in str(s.get("run") or ""))
-c_check = step_indices(ci_job, lambda s: "plan-check.sh check" in str(s.get("run") or ""))
-c_sbom_replay = step_indices(ci_job, lambda s: "turbo run sbom --dry=json" in str(s.get("run") or ""))
-c_sbom_upload = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "sbom" and (s.get("with") or {}).get("if-no-files-found") == "error")
-c_promote = step_indices(ci_job, lambda s: s.get("name") == "Promote validated pull request cache")
-c_prune = step_indices(ci_job, lambda s: "-mtime +14 -delete" in str(s.get("run") or ""))
-c_save = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/cache/save"))
-c_export = step_indices(ci_job, lambda s: "plan-check.sh export" in str(s.get("run") or ""))
-c_up_cache = step_indices(ci_job, lambda s: str(s.get("uses") or "").startswith("actions/upload-artifact") and (s.get("with") or {}).get("name") == "turbo-cache")
-assert all([c_dl_plan, c_restore, c_dl_shards, c_merge, c_check, c_sbom_replay, c_sbom_upload, c_promote, c_prune, c_save, c_export, c_up_cache]), "ci.yml:ci: missing final job step"
-assert len(c_restore) == 1, f"ci.yml:ci: expected exactly one cache restore, got {len(c_restore)}"
-assert c_dl_plan[0] < c_merge[0] and c_restore[0] < c_merge[0] and c_dl_shards[0] < c_merge[0], "ci.yml:ci: downloads/restore must precede merge"
-assert c_dl_promoted and c_dl_promoted[0] < c_promote[0]
-promoted_dl_if = " ".join(str(ci_job["steps"][c_dl_promoted[0]].get("if") or "").split())
-promote_if = " ".join(str(ci_job["steps"][c_promote[0]].get("if") or "").split())
-for cond in ("github.event_name == 'push'", "github.ref == 'refs/heads/main'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'false'", "vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict'", "needs.plan.outputs.has_promoted_cache == 'true'"):
-    assert cond in promoted_dl_if and cond in promote_if, f"ci.yml:ci: promoted cache missing guard {cond}"
-merge_run = str((ci_job["steps"][c_merge[0]]).get("run") or "")
-assert "Missing shard results" in merge_run and "imported-hashes" in merge_run, "ci.yml:ci: merge must verify shard execution or cache proof before marking HIT"
-assert c_merge[0] < c_check[0] < c_sbom_replay[0] < c_sbom_upload[0] < c_promote[0] < c_prune[0] < c_save[0], "ci.yml:ci: merge -> plan-check -> sbom replay/upload -> promote -> prune -> save order violated"
-promote_run = str(ci_job["steps"][c_promote[0]].get("run") or "")
-assert "plan-check.sh promote .ci-promoted" in promote_run, f"ci.yml:ci: unexpected promote run: {promote_run!r}"
-plan_check_text = pathlib.Path("tests/ci/plan-check.sh").read_text(encoding="utf-8")
-for needle in ("stage-promoted", "promote", "outputs", "turbo-[a-z0-9-]+\\.log", "zstd", "is_symlink", "shutil.copy2"):
-    assert needle in plan_check_text, f"tests/ci/plan-check.sh missing {needle}"
-assert "ci-plan-promoted-cache" not in json.dumps({k:v for k,v in ci_jobs.items() if k.startswith("shard-")}), "ci.yml: shards must not download promoted cache"
-assert c_check[0] < c_export[0] < c_up_cache[0], "ci.yml:ci: plan-check -> export -> upload turbo-cache order violated"
-for idx in (c_prune[0], c_save[0]):
-    cond = " ".join(str(ci_job["steps"][idx].get("if") or "").split())
-    assert "refs/heads/main" in cond and cond == "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'", f"ci.yml:ci: main cache step not strictly gated on main: {cond!r}"
-# Cargo cache sharing is deliberate. Only shard-fast may save, and only when Rust is planned on main.
-rust_steps = [
-    (job_id, step) for job_id, job in ci_jobs.items() for step in (job.get("steps") or [])
-    if str(step.get("uses") or "").startswith("Swatinem/rust-cache")
-]
-assert len(rust_steps) == 5, f"ci.yml: expected four rust-cache steps, got {len(rust_steps)}"
-assert not any(job_id == "shard-load" for job_id, _ in rust_steps), "ci.yml: load shards must not install or cache Rust"
-for job_id, step in rust_steps:
-    with_ = step.get("with") or {}
-    assert with_.get("shared-key") == "rust-server-cli", f"ci.yml:{job_id}: shared Rust cache key"
-    save = str(with_.get("save-if") or "")
-    if job_id == "shard-fast":
-        assert "github.ref == 'refs/heads/main'" in save and "server-rust" in save and "cli-rust" in save
-    else:
-        assert with_.get("save-if") in (False, "false"), f"ci.yml:{job_id}: only shard-fast may save Rust cache"
 public_prepare = workflows["cd-public-pr.yml"]["jobs"]["prepare"]
 public_rust = [s for s in public_prepare.get("steps") or [] if str(s.get("uses") or "").startswith("Swatinem/rust-cache")]
 assert len(public_rust) == 1 and (public_rust[0].get("with") or {}).get("shared-key") == "rust-server-cli"

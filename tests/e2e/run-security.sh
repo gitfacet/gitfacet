@@ -31,7 +31,18 @@ ALL_TESTS="$(for f in "$HERE"/security/[a-z]*.sh; do sed -nE "s/^sc_(T_[A-Z]+_[0
 # T-FUITE-05 scans all recorded logs and response bodies: always runs last.
 ALL_TESTS="$(printf '%s' "$ALL_TESTS" | sed 's/T-FUITE-05 //') T-FUITE-05"
 part=""
-if [ "${1:-}" = --part ]; then part="${2:-}"; shift 2; fi
+if [ "${1:-}" = --part ]; then
+  if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+    echo "usage error: --part requires 1 or 2" >&2
+    exit 2
+  fi
+  part="$2"
+  case "$part" in
+    1|2) ;;
+    *) echo "usage error: --part must be 1 or 2 (got $part)" >&2; exit 2 ;;
+  esac
+  shift 2
+fi
 if [ -n "$part" ] && [ -z "${*:-}" ]; then
   base_tests="$(printf '%s' "$ALL_TESTS" | sed 's/ T-FUITE-05$//')"
   read -ra base_array <<<"$base_tests"

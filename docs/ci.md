@@ -1,468 +1,93 @@
 # Continuous integration
 
-`.github/workflows/ci.yml` computes one Turborepo plan and runs blocking checks in conditional shards on
-configurable Linux runners. The final `ci` job merges shard summaries and fails unless every
-planned task and the isolated pull-request reviewer succeeded. Shards start only when their plan
-contains a cache miss, so an all-HIT run uses only the plan and final jobs.
+`.github/workflows/ci.yml` has two jobs. The required `ci` check runs the complete
+Turborepo task list on one runner. The `ai-review` job is parallel and isolated because it is the
+only job with `pull-requests: write` and `OPENROUTER_API_KEY`. It stages the reviewer implementation
+from the trusted base Git object and runs only the standard-library reviewer snapshot.
 
-- Task commands: [`tests/ci/tasks.sh`](../tests/ci/tasks.sh) (one `task_<name>` function each).
-- Task graph, inputs, environment: [`turbo.json`](../turbo.json).
-- Invariants (every task wired, strict environment, shard conditions, cache rules):
-  [`tests/ci/verify-dist-and-workflows.sh`](../tests/ci/verify-dist-and-workflows.sh) and
-  [`tests/ci/verify-task-graph.sh`](../tests/ci/verify-task-graph.sh), run by the `workflow-lint`
-  task.
+The heavy runner is selected with `GITFACET_CI_HEAVY_RUNNER`, then `GITFACET_CI_RUNNER`, and finally
+`ubuntu-latest`. The isolated reviewer uses `GITFACET_REVIEW_RUNNER` and defaults to ephemeral
+`ubuntu-latest`, keeping it off the PR-code runner. An Apple-silicon M1 runner can set
+`GITFACET_LOCAL_CACHE=1` and use persistent `/ci-cache/turbo`, BuildKit's `buildkitd` endpoint
+through `GITFACET_BUILDKIT_ADDR`, and a prewarmed `sccache`. The workflow detects matching Node,
+Rust, cargo tools, Trivy, actionlint, and zizmor versions and skips downloads when they are already
+installed. GitHub Actions cache is used for `.turbo/cache` on the hosted fallback, keyed by
+operating system and architecture.
+
+- Task commands live in [`tests/ci/tasks.sh`](../tests/ci/tasks.sh).
+- The task graph and strict environment are in [`turbo.json`](../turbo.json).
+- Workflow and graph invariants are checked by [`tests/ci/verify-dist-and-workflows.sh`](../tests/ci/verify-dist-and-workflows.sh)
+and [`tests/ci/verify-task-graph.sh`](../tests/ci/verify-task-graph.sh).
 
 ## Tasks
 
 | task | what it checks |
 |---|---|
 | `server-rust` | `server/`: fmt, clippy, tests |
-| `cli-rust` | `cli/`: fmt, tests (no clippy, as before) |
-| `rust-deps` | `server/` and `cli/` dependencies: cargo-audit, cargo-deny (`deny.toml`) |
-| `e2e-phase0` | josh filter feasibility suite (`tests/phase0`) |
-| `e2e-core` | gateway end-to-end suite, permissions and data scenarios (`tests/e2e/run-core.sh`) |
-| `e2e-oidc` | OIDC login suite (`tests/e2e`) |
-| `e2e-multitenant` | SaaS image, tenant isolation (`tests/e2e/run-multitenant-e2e.sh`) |
-| `dist-checks` | distributable image: packaging, startup, `verify-dist-and-workflows.sh` image part |
-| `e2e-security-1` / `e2e-security-2` | parallel halves of the attack suite, each ending with T-FUITE-05 |
-| `e2e-load-1` | J1 D1 A1 B1 C1 E4 |
-| `e2e-load-2` | Q2 H1 R-RIGHTS E1 E2 E5 |
-| `e2e-load-3` | F2 L1 Q1 E3 M1 R2 K1 V1 G1 N1 F1 |
-| `image-scan` | Trivy scan of the distributable image: fixable HIGH/CRITICAL vulnerabilities, secrets in its layers (the only secret scan of this workflow, as before) |
-| `public-export` | open-source export: assembly, Rust checks of the export, image smoke test |
-| `public-sync` | public repository synchronisation scripts (stubbed GitHub) |
-| `workflow-lint` | Trivy config, actionlint, zizmor, workflow invariants, task graph test |
-| `web` | `web/`: npm audit, signatures, types, lint, tests, build |
-| `idp` | test identity provider (`tests/idp`) |
-| `sbom` | CycloneDX bill of materials (pushes to `main` only, uploaded as an artifact) |
+| `cli-rust` | `cli/`: fmt and tests |
+| `rust-deps` | cargo-audit and cargo-deny |
+| `e2e-phase0` | josh filter feasibility suite |
+| `e2e-core` | gateway end-to-end permissions and data scenarios |
+| `e2e-oidc` | OIDC login suite |
+| `e2e-multitenant` | SaaS image and tenant isolation |
+| `dist-checks` | distributable image packaging and startup checks |
+| `e2e-security-1` / `e2e-security-2` | parallel halves of the security suite, each ending with T-FUITE-05 |
+| `e2e-load-1` / `e2e-load-2` / `e2e-load-3` | the three load-suite groups |
+| `image-scan` | Trivy vulnerability and secret scans |
+| `public-export` | open-source export, Rust checks, and image smoke test |
+| `public-sync` | public repository synchronization checks |
+| `workflow-lint` | actionlint, zizmor, Trivy configuration, and CI invariants |
+| `web` | web audit, signatures, types, lint, tests, and build |
+| `idp` | test identity provider checks |
+| `sbom` | CycloneDX inventory, added on pushes to `main` and full manual runs |
 
-The security and permission suites (`e2e-core`, `e2e-security-1`, `server-rust`, `image-scan`, ...)
-are blocking like every other task: any failure fails the job.
+Every task is blocking. Turborepo runs the task array with concurrency 20. The task helpers use
+locks and a priority queue for CPU-heavy Rust and image work, while isolated Docker and network
+suites run concurrently on the same host. A single Docker daemon and shared `server/target/` are
+used, so no image tarballs or registry transfers are needed between shards.
 
-## What runs: inputs and result cache
+## Task selection and cache behavior
 
-Each task lists its `inputs` in `turbo.json` (glob patterns). Turborepo hashes those files, the
-files every task depends on (`globalDependencies`: `ci.yml`, `turbo.json`, `package*.json`,
-`tasks.sh`, `deny.toml`, `.trivyignore*`, and Cargo's or rustup's root configuration
-`.cargo/config.toml`, `rust-toolchain.toml`, `rust-toolchain` should they appear) and the tool versions (`globalEnv`). A task whose hash
-matches a run that passed is **not run again**: its log is replayed from the cache.
+Pull requests and ordinary pushes build the list from `bash tests/ci/tasks.sh list`. A push to
+`main`, or a manual run with `full_run` enabled, adds `sbom`. `GITFACET_DIST_RELEASE_EDIT` is set
+from `tasks.sh dist-release-edit` for pull requests, preserving the distribution-release behavior.
+The manual `profile` input adds Turborepo's `--profile` flag. `full_run` adds `--force`, and a
+`main` push forces `sbom` so its release artifact is always produced.
 
-- Change only `web/`: `web` runs (and `sbom` on `main` when `web/package*.json` changes), the rest is cached.
-- Change `server/`: every Rust and image task runs; `web`, `idp`, `e2e-phase0` are cached.
-- Change only documentation outside the inputs: every task is cached.
-- Change a global file (`ci.yml`, `turbo.json`, `tasks.sh`, ...): everything runs.
-- `dist/release/` is regenerated by `cd-dist` after every merge, so on its own it re-runs only
-  `workflow-lint`. A pull request that changes it by hand re-runs the distribution checks
-  (`dist-checks`, `e2e-security-1`, `e2e-security-2`, `e2e-load-1`, `e2e-load-2`, `e2e-load-3`, `image-scan`): the Plan step compares the merge with
-  its base and passes the edit to those tasks (`GITFACET_DIST_RELEASE_EDIT`, part of their hash).
+The workflow first runs `turbo run --help` to confirm the installed Turbo 2.11.13 cache option.
+When `/ci-cache/turbo` (or `GITFACET_TURBO_CACHE_DIR`) is writable on a local runner, the task
+cache is stored there and `.turbo/runs/*.json` remains in the workspace for the summary. Pull
+requests run with `--cache=local:r` (or `--cache=local:` on non-`main` `full_run`) so untrusted PRs
+can read `main`'s cache hits without writing into `/ci-cache/turbo`, whereas trusted `main` runs
+use `--cache=local:rw` (`--cache=local:w` on `full_run` or `sbom`) and prune cache entries older
+than 14 days (`-mtime +14 -delete`). The hosted fallback restores and saves `.turbo/cache` with an
+OS-and-architecture key (saving only on `main`). `GITFACET_TURBO_CACHE_DIR` and `TURBO_CACHE_DIR`
+are pass-through variables in `turbo.json`, so changing cache placement does not invalidate task
+results.
 
-Files Git ignores are never inputs: each task's `inputs` end with the patterns of every
-`.gitignore` (`target/`, `node_modules/`, suite work directories `.work/`, `tests/e2e/.cache/`,
-`web/.next/`, local environment files, `.turbo/`, `.ci-out/`, ...). Otherwise a Rust build or a
-suite run would change the hashes between the Plan step and the run, and the cache would be saved
-under hashes no later run asks for. A new entry in a `.gitignore` needs the same pattern in
-`turbo.json`: `verify-task-graph.sh` creates a file for every `.gitignore` pattern (checking that Git
-ignores it) and fails if any hash changes.
+After the run, the job writes a Markdown table with Task, Status, Cache, and Duration to the step
+summary. Pushes to `main` upload `.ci-out/sbom` as the 90-day `sbom` artifact.
 
-`verify-task-graph.sh` checks these cases on a throwaway copy of the repository.
+## Security boundaries
 
-After the run, the step *Plan and run agree* (`tests/ci/plan-check.sh check`) compares every task's
-hash in the Plan (`.ci-out/plan.json`) with the run (`.turbo/runs/*.json`), and the tasks announced
-as running with the tasks that ran; any difference fails the job and names the tasks. The step
-summary gives the counts (announced, ran, from the cache). A pull request exports to the
-`turbo-cache` artifact one entry per task of its run, by the hash the run used
-(`plan-check.sh export`); a task that passed without an entry fails the job.
+The `ai-review` job checks out with `persist-credentials: false`, reads reviewer files from the
+base commit, and scopes `OPENROUTER_API_KEY` to the reviewer start step on `GITFACET_REVIEW_RUNNER || 'ubuntu-latest'`.
+It never invokes scripts from the pull-request tree. The `ci` job has `contents: read`, uses one
+checkout, and runs with no permissive error handling.
 
-**Published tasks** (`PUBLISHED_TASKS` in `tasks.sh`: `sbom`, uploaded as the release inventory)
-always run on `main`: if the cache imported from the merged pull request holds them, the Plan step
-drops those entries and plans again. They come from `main`'s own cache only.
-
-**Install scripts.** Every `npm ci` runs with `--ignore-scripts`. The step *Lockfiles — no package
-with an install script* (`tasks.sh install-scripts`) fails, naming the lockfile and package, if
-`package-lock.json`, `web/package-lock.json` or `tests/idp/package-lock.json` holds a package that
-declares one (`hasInstallScript`): such a package would be installed without the script it expects.
-Review it, then replace it or change this rule here.
-
-The cache (`.turbo/cache`) is kept between runs with `actions/cache`. The `plan` job restores
-`.turbo/cache` solely to compute cache hits and misses and dispatches only cache-miss tasks to the
-shards. Shards do not restore `.turbo/cache` (avoiding mid-run races with concurrent pushes to
-`main` and relying on independent tasks with no `dependsOn`, enforced by
-[`verify-dist-and-workflows.sh`](../tests/ci/verify-dist-and-workflows.sh)). A pull request's
-cache is not readable from `main`, so a push to `main` may download the `turbo-cache` artifact of
-the merged pull request and merge entries whose hashes the plan validates. Published tasks (`sbom`)
-are always invalidated when PR cache entries are imported. Imported entries stay strictly inside
-`plan`'s ephemeral workspace (`ci-plan` uploads only `plan.json`, `flags.env`, and the 16-character
-hash IDs in `imported-hashes`, never `.turbo/cache`), while `plan` separately stages validated
-entries into `ci-plan-promoted-cache` when CI workflow and task-graph definitions did not change
-between `github.event.before` and `github.sha`. Because every cached task except `sbom` declares
-`"outputs": []`, this default promotion persists the pass/fail verdicts of **all 17
-non-`published` tasks** (Rust tests/clippy, E2E suites, image scans, public export, web, idp,
-workflow lint) from a merged same-repository PR into `main`'s `turbo-v1-*` cache for up to 14 days
-(until pruned or invalidated by an input change, `CI_CACHE_SALT`, or a forced manual run).
-`plan-check.sh`'s `outputs: []` and log-only `.tar.zst` check guarantees that promoted entries cannot
-write workspace or release-artifact files on replay; the trust boundary for the pass/fail verdicts
-rests on this being a private repository with forks disabled, write-access authors, a merged
-`head_sha` from a successful `pull_request` run, unchanged CI/task-graph definitions, and `main`
-already trusting those exact hashes to gate the merge run. The final `ci` job restores `main`'s
-`.turbo/cache` directly (preserving entry `mtime`s for 14-day pruning), verifies that every unrun
-task has a matching cache entry in `.turbo/cache` or `imported-hashes` on `push` (failing on any
-missing shard execution or unbacked HIT), merges only shard MISS outputs, verifies
-`plan-check.sh check`, replays and uploads the `sbom` artifact on non-PR runs (even when `sbom` is a
-cache HIT), promotes validated log-only entries from `ci-plan-promoted-cache` via
-`plan-check.sh promote` (no-clobber, validating meta/manifest/tar.zst contents), and prunes
-entries older than 14 days and saves `main`'s `turbo-v1-*` cache only on `refs/heads/main`. Operators
-who want `main`'s saved cache to retain only post-merge `main` executions can set
-`GITFACET_CI_IMPORT_PR_CACHE=strict` (which imports for the single merge run without persisting
-promoted entries), or `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import altogether. Fork pull
-requests are disabled in this repository and authors of repository pull requests already have write
-access, which is the trust model for this optimization. Entries older than 14 days are pruned.
-
-To run everything regardless of the cache: **Actions → ci → Run workflow** with *Run every task*
-checked (unchecked by default: a manual run then reuses the cache). To ignore every cached result
-from now on, set or change the repository variable `CI_CACHE_SALT` (Settings → Secrets and variables
-→ Actions → Variables): it is hashed into every task.
-
-## Parallel shards
-
-The `plan` job restores `.turbo/cache`, computes the exact dry-run JSON, and uploads `plan.json`,
-`flags.env`, and `imported-hashes` (`ci-plan`). `shard-fast`, `shard-e2e-host`, `shard-dist`,
-`shard-security`, `shard-load`, `shard-saas`, and `shard-public` start only when their task group contains a miss and
-run only those planned misses without restoring `.turbo/cache` (every task is independent, with no
-`dependsOn`). `build-dist` assembles and builds `git-acl-dist:ci` once for the distribution and
-load shards, then uploads a one-day compressed Docker image. On a trusted `main` merge, the plan may
-download and checksum the matching successful same-repository PR image when the merged commit's
-assembled distributable inputs match the PR build (including PRs that modified `server/` or `dist/`).
-The image artifact carries `DIST_INPUT_SHA256`, calculated from the selected heavy-runner label
-and a sorted hash of the assembled files excluding `DIST_MANIFEST.txt`, plus its tarball checksum.
-The comparison uses the same formula on the current merge, so switching between amd64 and arm64
-heavy runners never imports an image built for another architecture, and squash merges do not
-require a local PR Git ref. This reuse is bounded by the same `GITFACET_CI_IMPORT_PR_CACHE` trust switch as result-cache
-import. The merge commit's parent must be available and the CI, task-graph, and dist assembly files
-must be unchanged from that parent. Both `strict` and `false` disable it, and an invalid or missing
-sidecar falls back to a normal build. The `shard-load` jobs run only Docker and network scenarios
-and do not install Rust. `shard-saas` builds
-and tests the full `release` SaaS image (`dist/Dockerfile.saas`) in parallel with `shard-public`
-(`public-export`). Host gateway and CLI binaries are protected by one per-run lock and marker, so
-the E2E and security tasks do not invoke repeated Cargo builds. The final `ci` job restores `main`'s
-`.turbo/cache` directly, merges shard summaries and cache-MISS entries, verifies cache proof for
-any unrun HITs, runs `plan-check.sh`, replays and uploads `sbom` on non-PR runs, and prunes (>14
-days) and saves the result cache when running on `refs/heads/main`. Every task and every security
-gate remains blocking.
-
-The CD release image is promoted as the two-file `release-image` artifact, containing only
-`git-acl-release.tar.gz` and its one-line `git-acl-release.tar.gz.sha256` checksum. `cd-e2e-live`
-and `cd-demo` validate that checksum before loading or pushing the image. The former
-`IMAGE_SHA256` sidecar is intentionally not produced or consumed.
-
-## Parallel run inside a shard
-
-Tasks within a running shard start together (`--concurrency` is set by Turborepo). Most suites
-spend their time waiting for containers, network round trips, or timers, so the limit is memory
-and isolation. Separate shards provide cross-runner parallelism.
-
-What would compete for the CPU goes through a **compute queue** (`compute <priority> <command>` in
-`tasks.sh`): one heavy step at a time, in priority order (1 host binaries, 2 distributable image,
-3 SaaS image, 4 clippy and test builds, 5 public export checks, 6 web build). Shared results are
-built once per run and reused: the gateway and CLI binaries, the distributable image
-(`git-acl-dist:ci`, used by `dist-checks`, `e2e-security-1`, `e2e-security-2`, `e2e-load-1`, `e2e-load-2`, `e2e-load-3`, `image-scan`, `sbom`),
-the export image. Docker images use BuildKit's layer cache in the GitHub Actions cache, so an
-unchanged Rust build inside an image is not compiled again. Both Dockerfiles compile the Rust
-dependencies in their own layer (cargo-chef, keyed on the Cargo manifests and lock file), so a
-change to `server/` sources recompiles only the workspace crates, not the dependencies.
-
-Isolation between suites that run together:
-
-- each suite has its own Docker Compose project (`GITACL_E2E_PROJECT`, `GITACL_*_PROJECT`), its
-  own host ports (chosen free at start) and its own working directory;
-- Trivy (one shared database) and image builds take a lock (`locked`);
-- `web/node_modules` is taken under a lock (`web-npm`) so `web` and `sbom` never race when run locally in the same checkout;
-- the load suite's thresholds are unchanged; its timing scenarios measure the gateway, which runs
-  in its own container.
-
-When Turborepo stops a run (cancellation), each task stops its whole process tree, so no orphaned
-suite keeps the step open.
-
-## Measuring a task
-
-**Actions → ci → Run workflow** with *profile* checked runs tasks one at a time within each shard
-(`--concurrency=1` on independent 2-core shard runners, so each task is measured alone on its own
-runner without contention from other tasks, while shards run in parallel) and records, per task, its
-duration, the machine's CPU time during the task (containers included), the average number of busy
-cores, and the peak memory added ([`tests/ci/measure.sh`](../tests/ci/measure.sh)).
-The job summary shows the tables (tasks, machine use, compute queue). Locally:
-
-```sh
-npm ci
-CI_MEASURE=1 npx turbo run e2e-phase0 --force --concurrency=1
-cat .ci-out/measures.tsv
-```
-
-## Measures
-
-Measured on GitHub's `ubuntu-latest` (private repository: 2 cores, 7.9 GB memory, 14 GB free
-disk), December 11, 2026, on the earlier single-runner workflow (all tasks on one 2-core VM) before
-splitting execution across parallel shards.
-
-**Whole run** (job duration, setup included):
-
-| run | what ran | duration | run id |
-|---|---|---|---|
-| before (one job, steps in sequence) | everything, `server/` changed | 44.3 min | 48821091455 |
-| after, everything forced, `server/` changed (Rust builds in images not cached) | 17 tasks | 26.1 min | 48838872702 |
-| after, pull request after merging `main` (`server/`, `web/`, workflows changed) | 13 tasks, 3 cached | 25.2 min | 48838884166 |
-| after, one task at a time (profile) | 17 tasks | 29.0 min | 48843812279 |
-| after, pull request, every task run (`ci.yml` changed), image layers cached, AI reviewer | 16 tasks | 13.4 min | 48857608541 |
-| after, everything forced, image layers cached | 17 tasks | 15.9 min | 48857614134 |
-| after, nothing changed since the last run | 17 tasks cached | 1.2 min | 48860655784 |
-
-With `server/` changed, the two cores are busy all along (1.85 busy cores on average, 2,700 s of
-CPU time): the Rust release builds inside the SaaS image (about 800 s) and the export image
-(about 360 s) set the duration. When those builds come from the layer cache, the tasks add up to
-1,320 s of CPU time (one at a time) and the two load shards to about 225 s each; run together on
-two cores they last 12 to 15 min (measured above), the job 13 to 16 min.
-
-In run 48857608541 the AI reviewer's publish step waited 5 s: the review (81 to 287 s measured by
-its author) had finished during the tasks. When the tasks come from the cache (about 1 min), the
-review sets the duration of a pull request's run: about 2 to 6 min.
-
-**Per task** (profile run 48843812279, one task at a time, image layers cached):
-
-| task | duration | CPU time | busy cores | peak memory added | mostly |
-|---|---|---|---|---|---|
-| e2e-load-1 / e2e-load-2 / e2e-load-3 | ~90–110 s each | split timers | parallel | 225 MiB | waiting (timers, network) |
-| e2e-core | 360 s | 411 s | 1.14 | 331 MiB | mixed |
-| e2e-security-1 / e2e-security-2 | 262 s | 194 s | 0.74 | 262 MiB | waiting |
-| e2e-phase0 | 193 s | 141 s | 0.73 | 123 MiB | waiting |
-| public-export | 95 s | 91 s | 0.96 | 448 MiB | compute (Rust checks) |
-| e2e-multitenant | 58 s | 30 s | 0.53 | 101 MiB | waiting |
-| server-rust | 47 s | 75 s | 1.60 | 515 MiB | compute |
-| web | 37 s | 59 s | 1.61 | 829 MiB | compute |
-| image-scan | 24 s | 16 s | 0.65 | 121 MiB | waiting (scan) |
-| idp | 17 s | 16 s | 0.93 | 244 MiB | mixed |
-| sbom | 15 s | 20 s | 1.37 | 830 MiB | compute |
-| e2e-oidc | 10 s | 5 s | 0.57 | 78 MiB | waiting |
-| dist-checks | 10 s | 5 s | 0.52 | 99 MiB | waiting |
-| workflow-lint | 9 s | 15 s | 1.68 | 129 MiB | compute |
-| rust-deps | 6 s | 7 s | 1.16 | 66 MiB | compute |
-| cli-rust | 4 s | 5 s | 1.22 | 200 MiB | compute |
-| public-sync | 4 s | 4 s | 1.02 | 1 MiB | compute |
-
-Cold builds (not in the table, `server/` changed): SaaS image about 800 s, export image about
-360 s, server clippy and test builds about 80 s, on two cores.
-
-With every task at once, the peak memory added was 1.35 GB: memory is not the limit on 8 GB.
-The load suite passed with its thresholds unchanged in every parallel run (same expected failures,
-same passes as alone). Its timing limits on passing cases, against the values measured alone
-(main, run 48821091455) and in parallel runs:
-
-| case | limit | alone | parallel (4 runs) |
-|---|---|---|---|
-| K1 propagation | 10 s | 3.0 s | 3.1 to 3.5 s |
-| L1 no-op after new commits | 1.25 x before + 0.2 s | 1.91 s (limit 2.59 s) | 1.95 to 2.28 s (limits 2.6 to 3.1 s) |
-| L1 first read after new commits | before + 5 s | 3.5 s (limit 6.9 s) | 3.7 to 6.1 s (limits 6.9 to 7.3 s) |
-| N1 first clone of a wide view | 30 s | 4.7 s | 4.7 to 8.2 s |
-
-L1's first read is the closest to its limit (6.1 s for 7.3 s in a run where every task was
-rebuilt, `server/` and both images included). If it fails a run that does not touch the gateway,
-running the load shards after the builds (a `compute` slot for the whole task) removes the
-contention, at the cost of about 7 minutes on runs that rebuild.
-
-## Switching to another machine
-
-The light jobs `plan`, `ai-review`, and the aggregate `ci` check stay on `ubuntu-latest`. The seven
-heavy CI jobs use `${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}`.
-`GITFACET_CI_HEAVY_RUNNER` is preferred, with `GITFACET_CI_RUNNER` retained as a fallback. These
-Linux jobs support amd64 and arm64 self-hosted labels, including Ubuntu 24.04 arm64 VMs on Apple
-silicon hosts. Their pinned Trivy and actionlint archives are selected from `uname -m` and checked
-before installation. The load tasks set separate Compose project names so concurrent load shards do
-not collide. `CI_HEAVY_RUNNER` is hashed into Turborepo's `globalEnv` (and `DIST_INPUT_SHA256`), so
-switching `GITFACET_CI_HEAVY_RUNNER` automatically invalidates cached task results and executes the
-suites on the new runner; if you replace the hardware or architecture behind an unchanged runner
-label, bump `CI_CACHE_SALT` or trigger `workflow_dispatch` with `full_run=true`. BuildKit GitHub
-Actions caches also append `-arm64` on arm64 runners so arm64 CI builds never overwrite the amd64
-`git-acl-dist` release cache.
-
-Railway release packaging stays strictly amd64. Set `GITFACET_CD_AMD64_RUNNER` to an amd64 Linux
-runner label when needed. It selects `cd-dist.package` and `cd-e2e-live.live`, and defaults to
-`ubuntu-latest` (existing installations that already set an amd64 `GITFACET_CI_HEAVY_RUNNER`
-should also set `GITFACET_CD_AMD64_RUNNER` to that amd64 label to keep release packaging off
-`ubuntu-latest`). `cd-public-pr.prepare` remains on the heavy CI runner because it verifies the
-public export. `cd-demo.build`, `cd-saas.build`, and `cd-saas.deploy-production` stay on
-GitHub-hosted `ubuntu-latest` because they carry a deployment environment (`staging`/`production`)
-or the `packages: write` permission. Plan, aggregate, scope, publish, sync, and all other
-deployment gates stay on `ubuntu-latest`.
-
-The workflow installs Node, Rust, the cargo tools, Trivy, actionlint, zizmor and Docker Buildx
-itself, at fixed versions. The rest is expected on the machine, as on GitHub's `ubuntu-latest`;
-the *Machine* step checks it (`tests/ci/tasks.sh prereqs`) and fails the job at its start, naming
-what is missing, rather than letting a check fail later or be skipped. A third-party image must
-provide:
-
-- Ubuntu 22.04 or 24.04 on amd64 or arm64 Linux, Docker usable by the job's user, and about 14 GB free disk;
-- Docker Engine with the Compose and Buildx plugins, usable by the job's user;
-- passwordless `sudo` (enforced by `tests/ci/tasks.sh prereqs` at the start of every CI shard, and used for conditional disk cleanup);
-- `bash git curl python3` (with PyYAML, or `ruby`) `perl openssl jq tar gzip zstd pgrep bc sha256sum
-  base64 nc timeout shellcheck awk sed find pipx flock` (`pipx` installs zizmor; `zstd` validates
-  promoted `.tar.zst` cache archives; `flock` is the lock of the CPU-heavy step queue).
-
-`build-dist` reports free space on `/` and removes the large hosted-runner directories only below
-14 GiB. On the measured PR #145 run, unconditional cleanup took 1m42s before Docker started, so a
-runner with at least 14 GiB free skips that delay.
-
-### Is a larger machine worth it?
-
-Yes. Every run that executes the suites is limited by CPU on two cores (1.77 to 1.85 cores busy on
-average), most of all when `server/` changes, since cargo uses every core. Estimates from the
-measures above:
-
-| machine | `server/` changed | image layers cached | price per minute | cost of a `server/` run |
-|---|---|---|---|---|
-| GitHub `ubuntu-latest`, 2 cores (now) | 25 min (measured) | 13 to 16 min (measured) | $0.006 (above free minutes) | ~$0.15 |
-| Blacksmith 4 vCPU, 16 GB | ~14 min | ~9 min | $0.008 | ~$0.11 |
-| Blacksmith 8 vCPU, 32 GB | ~9 min | ~8 min | $0.016 | ~$0.14 |
-| GitHub larger runner, 8 cores | ~9 min | ~8 min | $0.022 (Team or Enterprise plan) | ~$0.20 |
-
-Below about 8 minutes, the load suite shards (mostly timers) sets the duration
-whatever the machine. Before this change, one run cost about 44 minutes (~$0.27).
-
-Prices are the public list prices of December 2026; Blacksmith includes 3,000 free 2-vCPU minutes
-per month.
-
-### How to switch (Blacksmith)
-
-1. Sign in at <https://app.blacksmith.sh> with GitHub and install the Blacksmith GitHub app on the
-   organisation, for this repository only.
-2. In the repository, open Settings → Secrets and variables → Actions → **Variables** and add
-   `GITFACET_CI_HEAVY_RUNNER` with the selected amd64 or arm64 Linux runner label. Keep
-   `GITFACET_CI_RUNNER` empty unless a single label for all legacy jobs is required. RunsOn uses its
-   assigned label in the same variable. For release packaging, set `GITFACET_CD_AMD64_RUNNER` to
-   an amd64 label or leave it unset for `ubuntu-latest` (existing installations already on an amd64
-   `GITFACET_CI_HEAVY_RUNNER` should also set `GITFACET_CD_AMD64_RUNNER` to keep release packaging
-   off `ubuntu-latest`).
-3. Re-run CI and the CD workflows. Switching `GITFACET_CI_HEAVY_RUNNER` automatically invalidates
-   Turborepo caches via `CI_HEAVY_RUNNER` (use `full_run=true` or bump `CI_CACHE_SALT` if reusing
-   the same label on new hardware). Confirm the seven CI heavy jobs and `cd-public-pr.prepare` use
-   the heavy label, `cd-dist.package` and `cd-e2e-live.live` use the amd64 label, and plan, `ci`,
-   scope, publish, `cd-demo.build`, `cd-saas.build`, and `cd-saas.deploy-production` remain on
-   `ubuntu-latest`.
-
-To go back to GitHub's machines, delete `GITFACET_CI_HEAVY_RUNNER`, `GITFACET_CI_RUNNER`, and `GITFACET_CD_AMD64_RUNNER`.
-
-## Limits
-
-- **Result cache imported from a pull request.** The plan imports only a successful `pull_request`
-  artifact for the merged head from this repository, then validates every imported hash. Because
-  every cached task in `turbo.json` except `sbom` declares `"outputs": []`, default promotion
-  persists the pass/fail verdicts of **all 17 non-`published` tasks** (Rust tests/clippy, E2E
-  suites, image scans, public export, web, idp, workflow lint) from that merged PR into `main`'s
-  `turbo-v1-*` cache for up to 14 days (until pruned or invalidated by an input change,
-  `CI_CACHE_SALT`, or a forced manual run). Within that widened trust model — built on this private
-  repository with forks disabled, write-access authors, unchanged CI workflow/task-graph definitions
-  between `github.event.before` and `github.sha`, and `main` already trusting those hashes on the
-  merge run — `plan-check.sh`'s `outputs: []` and log-only `.tar.zst` validation ensures promoted
-  entries carry no symlinks or workspace/artifact files on replay, only task log output. Operators who
-  want `main`'s saved cache to hold only post-merge `main` executions can set
-  `GITFACET_CI_IMPORT_PR_CACHE=strict` (merge run only, never persisted), or
-  `GITFACET_CI_IMPORT_PR_CACHE=false` to disable the import entirely.
-- **SaaS multi-tenant E2E build profile.** `shard-saas` builds `dist/Dockerfile.saas` in `release`
-  mode (with `identity-dev` for the hermetic test harness) on its own dedicated runner in parallel
-  with the other shards, keeping `CARGO_PROFILE=release` under test before every merge as well as
-  in `cd-saas.yml`.
-- **Public export inputs.** The inputs of `public-export` and `public-sync` list the files the
-  export scripts read, not every Rust source published; as before this change, `cd-public-pr`
-  checks the export again before anything is published.
-- **Manual runs reuse the cache.** A manual run with *Run every task* unchecked (`full_run` false)
-  answers unchanged tasks from the cache. Outside pull requests `dist/release` is not part of any
-  hash (`GITFACET_DIST_RELEASE_EDIT` is set only for pull requests), so such a run does not detect a
-  hand edit of `dist/release`: check *Run every task* for that.
-- **`dist/release` content is not tested.** No task reads the files under `dist/release`: when a
-  pull request edits it, the distribution checks run again on the image assembled from the sources
-  (`dist/`, `server/`, `cli/`), as on `main` before this change. They do not test the edited
-  release files themselves; `cd-dist` regenerates them after the merge.
-- **Order of heavy steps.** The compute queue orders waiting steps by priority, then lets one run at
-  a time under a `flock` lock. A step that arrives while another holds the lock may still take the
-  lock before a waiting step of higher priority (`flock` does not queue fairly): the priority is a
-  preference, not a guarantee. It changes durations only, never results.
-- **Checks against outside databases.** `cargo audit`, `cargo deny`, Trivy and `npm audit` compare
-  with advisory databases that change without any change in the repository. Their cached result
-  can be reused for up to 14 days (cache pruning); a forced run (*Run every task*) checks against
-  the current databases.
-
-## Adding a task
-
-1. Add `task_<name>()` to `tests/ci/tasks.sh` and the name to `TASKS`; add what it needs to
-   install to `needs()`.
-2. Add `"<name>": "bash tests/ci/tasks.sh run <name>"` to the `package.json` scripts.
-3. Add the task to `turbo.json` with its `inputs` and `"outputs": []`.
-4. Put CPU-heavy commands behind `compute <priority>`; give the task its own Compose project and
-   ports if it starts containers.
-5. Add a case to `verify-task-graph.sh` if its inputs are not obvious.
-
-`verify-dist-and-workflows.sh` fails if one of steps 1 to 3 is missing.
-
-## AI reviewer
-
-On pull requests, `ai-review` runs on its own runner in parallel with `plan`. It stages `review.py`
-and `review-agent.md` from the base commit with `/usr/bin/git show`, starts the trusted model in an
-`env -i` environment with `OPENROUTER_API_KEY` available only to that start step, then publishes
-from the same job after waiting for the model deadline. No pull-request test or build runs on this
-runner. Its failure is blocking in the final `ci` job, and the trust model is documented in
-[`docs/ai-reviewer.md`](ai-reviewer.md).
-
-## Adding a task that calls an outside service
-
-The reviewer could also be written as a task. Such a task fits the same model: it starts with the other tasks, needs no
-build, uses almost no CPU, and so does not lengthen the run unless it is the longest task.
-
-1. **Task.** Add it as above, with `dependsOn` empty and no `compute`. Its inputs are what it
-   reviews (for example `["**"]`, or the diff it reads).
-2. **Never cached.** Add its name to `UNCACHED_TASKS` in `tasks.sh` and set `"cache": false` in
-   `turbo.json`: it runs on every commit and again on a re-run of the same commit (GitHub
-   **Re-run jobs**: the other tasks then come from the cache, the reviewer runs again). Only
-   `UNCACHED_TASKS` may set `cache`.
-3. **Secret visible to this task only.** `turbo.json` uses `"envMode": "strict"`: a task receives
-   only the variables of `globalPassThroughEnv` and `globalEnv`, plus its own `passThroughEnv`
-   (and a few system ones: `PATH`, `HOME`, `npm_*`, `TURBO_*`). Declare the key on the task only:
-
-   ```json
-   "reviewer": {
-     "cache": false,
-     "inputs": ["**"],
-     "outputs": [],
-     "passThroughEnv": ["REVIEWER_API_KEY"]
-   }
-   ```
-
-   and give it to the *Run tasks* step of `ci.yml` (`REVIEWER_API_KEY: ${{ secrets.<name> }}` in
-   its `env:`). The test suites then do not see it. `verify-dist-and-workflows.sh` fails if a
-   per-task variable also matches a shared pattern (`GITHUB_*`, `CI_*`, ...) or is declared by
-   two tasks, so pick a name outside those patterns.
-4. **Missing key.** Pull requests from Dependabot or forks get no secrets: the task should print
-   a notice and exit 0 when the key is empty. As it is never cached, the next run with the key
-   reviews again.
-5. **Blocking or not.** By default the task is blocking: its failure fails the job. The run uses
-   `--continue`, so a failure does not stop or hide the test suites: they finish and show their
-   result. To make it non-blocking, add its name to `CI_NONBLOCKING_TASKS` in the *Run tasks*
-   step: a failure then becomes a warning in the job summary and the job stays green (honoured
-   only for `UNCACHED_TASKS`; a test suite's failure always fails the job).
-6. **Duration.** The isolated `ai-review` job has `timeout-minutes: 60` (task shards use 30–35
-   minutes); a task or reviewer budget approaching its job's timeout leaves little margin after
-   setup and may need a higher limit.
-
-**Limit of the filtering.** Turborepo's filtering keeps the key out of the suites' environment; it
-is not a security boundary. Every task runs as the same user on the same machine, so code from
-the pull request (run by the suites) could read another process's environment
-(`/proc/<pid>/environ`) while the reviewer runs, and a same-repository pull request can edit
-`ci.yml` itself. GitHub withholds secrets from fork and Dependabot pull requests; for
-same-repository pull requests, the protection is that their authors already have write access.
+All third-party actions are pinned to full commit SHAs. Scanner archives select the checksum for
+`x86_64` or `aarch64|arm64`, download into `$RUNNER_TEMP`, and reject unsupported architectures.
+When `GITFACET_BUILDKIT_ADDR` is set, CI creates an ephemeral remote BuildKit builder and removes it
+with an `always()` cleanup step. Otherwise it uses the pinned setup-buildx action.
 
 ## Running locally
 
 ```sh
-npm ci                                   # installs turbo (root package.json)
-npx turbo run e2e-phase0 idp public-sync # any tasks; cached when their inputs did not change
-npx turbo run web --force                # ignore the cache
+npm ci --ignore-scripts
+bash tests/ci/tasks.sh install-scripts
+bash tests/ci/tasks.sh prereqs
+npx turbo run $(bash tests/ci/tasks.sh list) --concurrency=20 --log-order=grouped --output-logs=new-only --summarize --continue
 ```
 
-Tasks need the same tools as in CI (Docker, Rust for the Rust tasks, Trivy, actionlint, zizmor
-for `workflow-lint`). Results go to `.ci-out/` and `.turbo/` (both ignored by Git).
+To force every task, add `--force`. To inspect resource use, add `--profile` and read the generated
+`.turbo/runs/*.json` files and `.ci-out` measurements.

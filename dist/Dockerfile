@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Distributable git-acl image: Rust gateway (server/) + hardened josh-proxy in a single
 # PRIVATE image (private GHCR, never public). Built from the repository root:
 #   docker build -f dist/Dockerfile -t git-acl .
