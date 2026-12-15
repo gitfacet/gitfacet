@@ -2,7 +2,7 @@
 
 ## Why
 
-Agents need their own identity and rights to clone and push. Today the directory only knows people (`.org/users.yaml`), `agent-` names are reserved, and the gateway only accepts people's OIDC tokens. Adding a person also means editing YAML by hand. See [ADR-014](../../../docs/adr/ADR-014-identities-and-service-accounts.md).
+Agents need their own identity and rights to clone and push. Today the directory only knows people (`.org/users.yaml`), `agent-` names are reserved, and the gateway only accepts people's OIDC tokens. Adding a person also means editing YAML by hand. See [ADR-015](../../../docs/adr/ADR-015-identities-and-service-accounts.md).
 
 ## What Changes
 

@@ -1,6 +1,6 @@
 ## MODIFIED Requirements
 
-> This delta applies to the canonical [`vue-filtree`](../../../../specs/vue-filtree/spec.md) after #90's reference-repository behavior. The exact canonical requirement titles are retained. The default branch preserves the existing fail-closed rules, while branch heads are evaluated independently.
+> This delta applies to the canonical [`vue-filtree`](../../../../../specs/vue-filtree/spec.md) after #90's reference-repository behavior. The exact canonical requirement titles are retained. The default branch preserves the existing fail-closed rules, while branch heads are evaluated independently.
 
 ### Requirement: main branch only
 The gateway SHALL build its reference list from authorized `refs/heads/*` heads rather than exposing the upstream namespace. It SHALL emit `HEAD` with `symref=HEAD:refs/heads/<default_branch>` only when the default branch is visible, followed by lexicographically sorted visible `refs/heads/<B>` lines. Tags and every non-head reference MUST remain invisible and impossible to request. The default branch remains `main` unless tenant configuration supplies another validated default. (This replaces the canonical single-branch-only scenarios `advertised references (16)` and `unmerged branch and cut in time (16)`, while preserving tag and hidden-branch non-disclosure.)
