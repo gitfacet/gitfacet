@@ -8,6 +8,7 @@ import { dash, sendEmail } from "@better-auth/infra";
 import { getPool } from "@/lib/server/db";
 import { sendSmtp, smtpEnabled } from "@/lib/server/mailer";
 import { invitationEmail, otpEmail, type EmailMessage } from "@/lib/email";
+import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/lib/email-delivery";
 
 // Better Auth runs inside the web app, on the app's Postgres (migration 0005). The app is also the
 // OIDC issuer at <APP_URL>/api/auth for the gateway, gfct and MCP clients (change switch-to-better-auth):
@@ -35,24 +36,30 @@ function newId(model: string): string {
 }
 
 /**
- * Email, first match wins:
+ * Email, first match wins (lib/email-delivery.ts logs and throws every failure, never falls back):
  * 1. SMTP relay (Resend by default) when SMTP_PASSWORD is set, with our own message bodies;
  * 2. Better Auth Infrastructure templates when BETTER_AUTH_API_KEY is set;
  * 3. otherwise logged in development (codes and links show in the server output), refused in production.
  */
 async function deliver(what: string, to: string, message: EmailMessage, sendInfra: () => Promise<unknown>, devLine: string): Promise<void> {
-  if (smtpEnabled()) {
-    await sendSmtp(to, message);
-    return;
+  let backend: EmailBackend;
+  try {
+    backend = emailBackend({ smtp: smtpEnabled(), betterAuthApiKey: process.env.BETTER_AUTH_API_KEY });
+  } catch (e) {
+    // SMTP_PASSWORD set without a valid EMAIL_FROM or SMTP_PORT.
+    throw emailFailure(what, to, e instanceof Error ? e.message : String(e));
   }
-  if (process.env.BETTER_AUTH_API_KEY) {
-    await sendInfra();
-    return;
-  }
-  // GITFACET_LOG_EMAILS=1: the local Docker harness (scripts/local-env) prints codes instead.
-  if (process.env.NODE_ENV === "production" && process.env.GITFACET_LOG_EMAILS !== "1")
-    throw new Error(`email unavailable: neither SMTP_PASSWORD nor BETTER_AUTH_API_KEY is set (${what})`);
-  console.info(`[dev email] ${what} to ${to}: ${devLine}`);
+  await deliverEmail(
+    {
+      what,
+      to,
+      devLine,
+      backend,
+      production: process.env.NODE_ENV === "production",
+      logEmails: process.env.GITFACET_LOG_EMAILS === "1",
+    },
+    { smtp: () => sendSmtp(to, message), betterAuth: sendInfra },
+  );
 }
 
 function plugins() {

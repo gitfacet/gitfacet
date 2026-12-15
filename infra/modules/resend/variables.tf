@@ -1,5 +1,5 @@
 variable "domain" {
-  description = "Sending domain registered in Resend (e.g. gitfacet.com, staging.gitfacet.com). It must be the zone or a name inside it."
+  description = "Sending domain registered in Resend (e.g. gitfacet.com). It must be the zone or a name inside it."
   type        = string
 }
 
@@ -27,12 +27,16 @@ variable "dkim_public_key" {
 }
 
 variable "region" {
-  description = "Resend region of the domain (the MX target is feedback-smtp.<region>.amazonses.com)."
+  description = <<-EOT
+    Resend region of the domain, as chosen when adding it (the rsend CNAME target depends on it).
+    Only eu-west-1, the region of gitfacet.com, is known here: for another region, read the rsend
+    target in Resend and add its code to local.region_code in main.tf.
+  EOT
   type        = string
-  default     = "us-east-1"
+  default     = "eu-west-1"
   nullable    = false
   validation {
-    condition     = contains(["us-east-1", "eu-west-1", "sa-east-1", "ap-northeast-1"], var.region)
-    error_message = "region is one of us-east-1, eu-west-1, sa-east-1, ap-northeast-1 (as chosen when adding the domain in Resend)."
+    condition     = contains(["eu-west-1"], var.region)
+    error_message = "region must be eu-west-1 (the region of gitfacet.com in Resend); add the rsend target of another region to modules/resend first."
   }
 }
