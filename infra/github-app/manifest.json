@@ -15,7 +15,8 @@
   "public": true,
   "default_permissions": {
     "contents": "write",
-    "metadata": "read"
+    "metadata": "read",
+    "members": "read"
   },
   "default_events": ["repository"]
 }

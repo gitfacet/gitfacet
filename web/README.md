@@ -58,6 +58,7 @@ Two apps: `GitFacet` (production, `https://gitfacet.com`) and `GitFacet Staging`
 |---|---|
 | Visibility | public |
 | Repository permissions | `Contents`: read & write; `Metadata`: read |
+| Organization permissions | `Members`: read (checks that the person installing the app administers the GitHub organization) |
 | Events | `Installation target`, `Repository` (`installation` and `installation_repositories` are always sent) |
 | "Request user authorization (OAuth) during installation" | enabled |
 | Callback URL | `https://gitfacet.com/api/github/callback` (installation, and the check of a person's own write access before they add themselves to a repository) |
@@ -116,6 +117,6 @@ caller can read, so hidden content never changes a result, and a hidden file is 
 
 | # | Assumed fact | If false |
 |---|---|---|
-| V1 | `GET /user/memberships/orgs/<login>` responds with the app's user token | add the `Members: read` organization permission, no code change needed |
+| V1 | `GET /user/memberships/orgs/<login>` responds with the app's user token | False: GitHub answers 403 "Resource not accessible by integration" without the `Members: read` organization permission. The manifest now requests it; the callback reports `github_error=app_permissions` and logs the reason when it is missing |
 | V2 | With OAuth during installation, GitHub returns `code`, `state`, and `installation_id` | the chooser flow (`/connect/choose`) covers the fallback |
 | V3 | Railway's public ingress adds `X-Forwarded-For`, private networking never does | N/A here: Next.js itself adds this header on every request, so the check is omitted; the shared secret is the control |
