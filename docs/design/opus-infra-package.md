@@ -116,8 +116,15 @@ create-tfstate-db.sh [--print-only] [--print]
   RAILWAY_WORKSPACE_ID       default 0bd3c23c-5f19-401e-9671-801c378e8e30
   TFSTATE_PROJECT_NAME       default gitfacet-tfstate
   RAILWAY_GRAPHQL_ENDPOINT   default Railway API
-  TFSTATE_SKIP_WAIT=1        do not wait for the database (dry run)
+  TFSTATE_SKIP_WAIT=1        never wait for the database (dry run)
+  TFSTATE_WAIT=1             wait even when nothing was created (manual recovery)
+  TFSTATE_PSQL               psql binary used for the wait, default psql
 ```
+
+Waiting: the script polls `psql … select 1` for up to 5 minutes only when the run created or first
+deployed something (or `TFSTATE_WAIT=1`). An existing database is not polled: the next step's
+`tofu init` on the pg backend connects to it. Exit codes: 3 (`--print-only`, database missing),
+4 (inconsistent Railway state), 5 (no answer after 5 minutes), 6 (a wait is needed and psql is missing).
 
 Verifiable requirements:
 

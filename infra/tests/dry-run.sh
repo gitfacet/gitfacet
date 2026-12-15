@@ -136,9 +136,15 @@ check "no mutation under --print-only" test "$(count_since 0 '.kind == "mutation
 
 # ---------------------------------------------------------------- 2. creation
 echo "== 2. create-tfstate-db.sh --print (creation)"
+# Stand-in psql: records each call and answers at once (waits are counted, never slept).
+psql_stub=$work/psql-stub
+printf '#!/usr/bin/env bash\necho called >>"%s.calls"\nexit 0\n' "$psql_stub" >"$psql_stub"
+chmod +x "$psql_stub"
 n=$(ncalls)
-first=$(TFSTATE_SKIP_WAIT=1 "$tfstate" --print 2>"$work/step2.err") || { cat "$work/step2.err" >&2; first=''; }
+rm -f "$psql_stub.calls"
+first=$(TFSTATE_PSQL=$psql_stub "$tfstate" --print 2>"$work/step2.err") || { cat "$work/step2.err" >&2; first=''; }
 check "connection string matches expected format" grep -Eq "$pg_re" <<<"$first"
+check "creation run waits for the new database (one psql call)" test "$(wc -l <"$psql_stub.calls" 2>/dev/null || echo 0)" -eq 1
 for op in ProjectCreate ServiceCreate VolumeCreate TcpProxyCreate ServiceInstanceDeployV2; do
   check "mutation $op sent" test "$(count_since "$n" ".operation == \"$op\"")" = 1
 done
@@ -153,9 +159,6 @@ third=$("$tfstate" --print-only --print 2>/dev/null) || third=''
 check "--print-only returns the same connection string" test "$first" = "$third"
 # Waiting for the database (psql select 1) happens only when this run created something: routine
 # deploys need no psql on the runner, and a missing psql fails at once instead of after 5 minutes.
-psql_stub=$work/psql-stub
-printf '#!/usr/bin/env bash\necho called >>"%s.calls"\nexit 0\n' "$psql_stub" >"$psql_stub"
-chmod +x "$psql_stub"
 tfstate_no_wait() {
   rm -f "$psql_stub.calls"
   TFSTATE_PSQL=$psql_stub "$tfstate" >/dev/null 2>&1 && [[ ! -e $psql_stub.calls ]]
@@ -169,7 +172,8 @@ check "TFSTATE_WAIT=1: waits with psql" tfstate_forced_wait
 tfstate_missing_psql() {
   local rc=0 start=$SECONDS
   TFSTATE_WAIT=1 TFSTATE_PSQL=$work/no-such-psql "$tfstate" >/dev/null 2>"$work/psql.err" || rc=$?
-  [[ $rc == 6 ]] && ((SECONDS - start < 30)) && grep -Fq "needed to wait for the newly created state database" "$work/psql.err"
+  [[ $rc == 6 ]] && ((SECONDS - start < 30)) && grep -Fq "needed to wait for the newly created state database" "$work/psql.err" &&
+    ! grep -Fq TFSTATE_SKIP_WAIT "$work/psql.err"
 }
 check "wait needed without psql: exit 6 at once, reason named" tfstate_missing_psql
 

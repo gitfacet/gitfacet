@@ -141,7 +141,7 @@ if ((${#messages[@]})) || [[ ${TFSTATE_WAIT:-0} == 1 ]]; then wait_needed=1; fi
 if [[ ${TFSTATE_SKIP_WAIT:-0} != 1 && $print_only == 0 && $wait_needed == 1 ]]; then
   psql_bin=${TFSTATE_PSQL:-psql}
   if ! command -v "$psql_bin" >/dev/null 2>&1; then
-    echo "create-tfstate-db: $psql_bin not found: it is needed to wait for the newly created state database (install postgresql-client, or set TFSTATE_SKIP_WAIT=1)" >&2
+    echo "create-tfstate-db: $psql_bin not found: it is needed to wait for the newly created state database (install postgresql-client on the runner, or point TFSTATE_PSQL at a psql binary)" >&2
     exit 6
   fi
   deadline=$(($(date +%s) + 300))
