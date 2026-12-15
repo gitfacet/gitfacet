@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (specification ready for implementation), December 14, 2026. The maintainers settled the six decisions recorded here for GitHub Issue [#118](https://github.com/gitfacet/gitfacet/issues/118). This ADR is the architectural basis for OpenSpec change [`add-multi-branch-support`](../../openspec/changes/add-multi-branch-support/proposal.md). It extends ADR-015's directory compatibility rules and is implemented after the local reference repository work in #90.
+Implemented, December 15, 2026 (PR #158, PR #162, PR #169). The maintainers settled the six decisions recorded here for GitHub Issue [#118](https://github.com/gitfacet/gitfacet/issues/118). This ADR is the architectural basis for OpenSpec change [`add-multi-branch-support`](../../openspec/changes/archive/2026-12-15-add-multi-branch-support/proposal.md). It extends ADR-015's directory compatibility rules and is implemented after the local reference repository work in #90.
 
 ## Context
 
@@ -49,7 +49,7 @@ The identity directory follows ADR-015. New repositories use `.org/identities.ya
 - [GitHub Issue #118](https://github.com/gitfacet/gitfacet/issues/118)
 - [ADR-015 — `.org/identities.yaml` and service accounts](ADR-015-identities-and-service-accounts.md)
 - [ADR-002 — Push control](ADR-002-controle-push.md)
-- [OpenSpec proposal](../../openspec/changes/add-multi-branch-support/proposal.md)
+- [OpenSpec proposal](../../openspec/changes/archive/2026-12-15-add-multi-branch-support/proposal.md)
 - [#90 local reference repository proposal](../../openspec/changes/add-local-reference-repository/proposal.md)
 - [`proxy.rs`](../../server/crates/gateway/src/proxy.rs), [`push.rs`](../../server/crates/gateway/src/push.rs), [`pktline.rs`](../../server/crates/gateway/src/pktline.rs)
 - [`ReferenceRepository`](../../server/modules/reference-repository/src/lib.rs), [`AclStore`](../../server/crates/core/src/acl_store.rs), [`push_policy.rs`](../../server/crates/acl/src/push_policy.rs)

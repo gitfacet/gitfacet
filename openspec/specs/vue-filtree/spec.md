@@ -1,12 +1,12 @@
 # vue-filtree — specification
 
-> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/vue-filtree/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md). Implementation status: filtered read in place in `server/` (two passes on the same head, `main` only, cut in time); scenarios `L01`–`L14`, `X13`, `X14`.
+> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/vue-filtree/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) and the scenarios of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md). Implementation status: filtered read in place in `server/` with branch-local heads, pinned views and first-parent cut-in-time checks; scenarios `L01`–`L14`, `X13`, `X14`.
 
 ## Purpose
 
-Define what an identity receives when it reads the repository with `git clone`, `git fetch` or `git pull` through the gateway: which references, which files, which commits, which objects, since when, and what happens when a right is granted or removed. Also state what the product cannot guarantee on the person's workstation.
+Define what an identity receives when it reads the repository with `git clone`, `git fetch` or `git pull` through the gateway: which branch references, which files, which commits, which objects, since when, and what happens when a right is granted or removed. Also state what the product cannot guarantee on the person's workstation.
 
-Terms: a "move" is, in a commit of `main`, a file whose path changes without its content changing (exact rename, `git mv` without modification); a moved folder counts as one move per file. A Git "object" is an element stored in a repository (file content, listing of a folder, commit); its "identifier" is a 40-character fingerprint computed on its content. The "view" of an identity is the filtered repository it receives; its commits have identifiers specific to the view. josh-proxy is the software placed behind the gateway that computes the views; a "filter" is the expression that tells it what to keep. The "permissions state" of a commit is the content of its permission files (`.org/` and the `.permissions`); the permissions states of `main` are read by following the first parent of each commit, from the root of the history to the head. A "folder with its own permissions" is a folder that carries a `.permissions` in at least one permissions state of this history, even if it no longer carries one at the head. A "period" of an identity's filter starts at each commit where a new path becomes visible to it. A "closed folder" is a folder whose `.permissions` contains `inherit: false`. "Fast-forward": the new version extends the history already received without rewriting it. "Forced update": the received history is replaced. A "Git operation" is a complete `clone`, `fetch` or `push` (`resolution-droits` capability). HTTP codes cited: 403 forbidden, 404 not found, 503 service unavailable.
+Terms: a "move" is, in a commit on branch `B`, a file whose path changes without its content changing (exact rename, `git mv` without modification); a moved folder counts as one move per file. A Git "object" is an element stored in a repository (file content, listing of a folder, commit); its "identifier" is a 40-character fingerprint computed on its content. The "view" of an identity is the filtered repository it receives; its commits have identifiers specific to the view. josh-proxy is the software placed behind the gateway that computes the views; a "filter" is the expression that tells it what to keep. The "permissions state" of a commit is the content of its permission files (`.org/` and the `.permissions`); the permissions states of branch `B` are read by following the first parent of each commit, from the root of that branch's history to its head. A "folder with its own permissions" is a folder that carries a `.permissions` in at least one permissions state of this history, even if it no longer carries one at the head. A "period" of an identity's filter starts at each commit where a new path becomes visible to it. A "closed folder" is a folder whose `.permissions` contains `inherit: false`. "Fast-forward": the new version extends the history already received without rewriting it. "Forced update": the received history is replaced. A "Git operation" is a complete `clone`, `fetch` or `push` (`resolution-droits` capability). HTTP codes cited: 403 forbidden, 404 not found, 503 service unavailable.
 
 The numbers in parentheses refer to `tests/phase0/scenarios/NN-…`. Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2 (super-admins `antoine` and `etienne`; built-in `@all`; groups `dev`, `rh`, `rh-directors`, `managers`; folders `company-brain/`, `dev/`, `rh/`, `rh/direction/` closed, `rh/archives/confidentiel/` closed, `users/<name>/`, `juridique/`), also described in the `resolution-droits` capability. Repository address in the examples: `https://git.acme.test/company-brain.git`.
 
@@ -19,21 +19,33 @@ The gateway SHALL serve the repository at the single address `/<repository>.git`
 - **WHEN** alice runs `git clone https://git.acme.test/company-brain.git:/.git` with a valid token
 - **THEN** the gateway answers HTTP 404 and `git` displays `repository not found`
 
-### Requirement: main branch only
-The gateway SHALL build itself the list of references advertised to the client: exactly `HEAD` and `refs/heads/main`, whatever the branches and tags of the upstream repository. Any other reference MUST remain invisible and impossible to request. josh, for its part, advertises and serves through a view all the branches and tags, and an unmerged branch escapes the cut in time (scenario 16).
+### Requirement: Branch refs only (refs/heads/*)
+The gateway SHALL build its reference list from authorized `refs/heads/*` heads rather than exposing the upstream namespace. It SHALL emit `HEAD` with `symref=HEAD:refs/heads/<default_branch>` only when the default branch is visible, followed by lexicographically sorted visible `refs/heads/<B>` lines. Tags and every non-head reference MUST remain invisible and impossible to request. The default branch remains `main` unless tenant configuration supplies another validated default.
 
-#### Scenario: advertised references (16)
-- **GIVEN** the upstream repository also contains a branch `brouillon` and a tag `v1`
+#### Scenario: visible branch advertisement
+- **GIVEN** the upstream contains `main`, `feat/x`, hidden `secret`, and tag `v1`
 - **WHEN** bob runs `git ls-remote https://git.acme.test/company-brain.git`
-- **THEN** the output contains exactly `HEAD` and `refs/heads/main`
+- **THEN** the output contains only the visible head lines, `HEAD` only when `main` is visible, and no tag
 
-#### Scenario: unmerged branch and cut in time (16)
-- **GIVEN** a branch `brouillon`, created before `rh/direction/` was granted to carole at commit G and never merged, modifies `rh/direction/grille-salaires.md`
-- **WHEN** carole clones then runs `git fetch origin brouillon`
-- **THEN** the fetch fails, and no object of her clone contains content of `rh/direction/` prior to G
+#### Scenario: hidden branch name is not advertised
+- **GIVEN** `secret` exists upstream but bob has no listed identity or read view at its head
+- **WHEN** bob runs `git ls-remote`
+- **THEN** `secret` is absent and no response reveals its OID or history
 
 ### Requirement: Visibility rule
-A path SHALL be visible in a commit of an identity's view if and only if it has the right to read it (role at least `read`) in the permissions state of that commit **and** in all the following permissions states up to the head, **and** if it is not masked as the old path of a moved file (requirement "File moved to an invisible path"). The gateway MUST take into account all the folders with their own permissions in the history, not only those of the head.
+A path SHALL be visible in a commit of an identity's branch view if and only if it has the right to read it in that branch's permission state and all following valid states up to that branch head, and it is not masked as the old path of a moved file. The gateway MUST evaluate `.org/identities.yaml` v3 or the `.org/users.yaml` v2 fallback, `.org/groups/*.yaml`, and every `**/.permissions` file at that branch's current head `H_B`; no directory or permission state may be borrowed from `main` or another branch. `acl.resolve_person(claimed)` SHALL be performed at `H_B` before the view is compiled.
+
+If resolution is `Unlisted` or `NameTaken` on branch `B`, `B` MUST be omitted without revealing the branch. If every served branch rejects the caller this way, the gateway returns `403 ACCESS_DENIED`. If the caller is listed on at least one branch but every listed branch computes an empty view (`None`), it returns `403 git-acl: no access to this repository`. `NameTaken` on one branch does not fail a branch that resolves cleanly elsewhere.
+
+#### Scenario: permissions carried by a feature branch
+- **GIVEN** `main` removes alice from `.org/identities.yaml` but `feat/x` still lists alice and carries a readable folder
+- **WHEN** alice fetches
+- **THEN** `feat/x` may be advertised and served according to its own head, while `main` is omitted
+
+#### Scenario: directory failure on one branch
+- **GIVEN** `feat/broken` has deterministic invalid rules and `main` is valid and visible
+- **WHEN** bob runs `git ls-remote`
+- **THEN** `feat/broken` is omitted, `main` is advertised, and the log contains `ALERT branch rules unavailable` without paths or identities
 
 #### Scenario: carole becomes HR director (06)
 - **GIVEN** carole is added to `.org/groups/rh-directors.yaml` at commit G, while `rh/direction/grille-salaires.md` already has three versions
@@ -95,7 +107,17 @@ A commit that modifies at least one visible path SHALL appear, reduced to its vi
 - **THEN** he sees this commit with its message "secret v3 et autre", reduced to the change of `dev/autre.md`
 
 ### Requirement: Served view consistent with the permissions computation
-The view served by a request MUST be that of the head commit H of `main` read by this request, which was used to compute the filter (`resolution-droits` capability, requirement "A single reference state per request"). The gateway SHALL request it from josh-proxy through the address pinned on H, `<repository>.git@<H in 40 characters><filter>.git`, which serves the view of H even if `main` has advanced (scenario 18). It MUST NOT serve a more recent head with a filter computed on an older one.
+The view served by a request MUST be the view of the exact branch head `H_B` whose rules and filter were computed for that branch. The gateway SHALL request it through the pinned Josh address `<repository>.git@<H_B in 40 characters><filter>.git`. A branch may advance after its advertisement, but a pack request MUST revalidate its wants against the fresh branch snapshot and either serve the still-authorized pinned view or return HTTP 503 `git-acl: view changed, retry the command`. It MUST NOT serve a newer branch head with a filter computed at an older head.
+
+#### Scenario: view pinned to one branch head
+- **GIVEN** bob receives `feat/x` at `H1` and a commit `H2` lands on `feat/x` before the pack request
+- **WHEN** the arrival check finds that the permissions changed and the old view is no longer authorized
+- **THEN** the pack request returns 503 with `Retry-After: 1` and sends no newly hidden object
+
+#### Scenario: independent branch advance
+- **GIVEN** `main` advances without changing permissions and bob fetches `feat/x`
+- **WHEN** `feat/x` remains at `H1`
+- **THEN** the pinned `feat/x` view is served and no `main` object is included
 
 #### Scenario: view pinned on the head of the computation (18)
 - **GIVEN** a request by bob read the head H1 and computed bob's filter on H1
@@ -109,12 +131,17 @@ The view served by a request MUST be that of the head commit H of `main` read by
 - **AND** she never receives content of `rh/direction/` modified after H1
 
 ### Requirement: No object obtained by its identifier
-An object request that is not the head of the view computed by the request (the one advertised for `main`) MUST be refused, even if the requester knows the identifier of a hidden object.
+An object request (`POST git-upload-pack` want) MUST equal an exact authorized view tip advertised or recomputed for a visible `refs/heads/<B>` branch per `"Announcement and arrival authorization"`, never a non-tip ancestor, an arbitrary reachable commit, or an object from a hidden branch. Any other identifier MUST be refused (`403 git-acl: unadvertised object`), even if the requester knows the identifier of a hidden object or an upstream commit.
 
 #### Scenario: direct request for a hidden object (12)
 - **GIVEN** bob knows the identifier of an old content of `rh/direction/grille-salaires.md` and that of a commit of the upstream repository
 - **WHEN** he runs `git fetch origin <identifier>` for each
 - **THEN** both requests fail (`not our ref` or `unadvertised object`) and no object is received
+
+#### Scenario: direct request for a non-tip ancestor or hidden-branch tip
+- **GIVEN** `feat/x` is visible to bob at view tip `V_feat` (with parent commit `P_feat`), and hidden branch `secret` is at view tip `V_secret`
+- **WHEN** bob sends `POST git-upload-pack` requesting `P_feat` or `V_secret`
+- **THEN** the gateway refuses the request with HTTP 403 `git-acl: unadvertised object` and sends no object
 
 ### Requirement: Invalid permissions states in the history
 For the visibility rule, in an invalid permissions state (refused by the `format-permissions` capability) that is not the head, an identity SHALL read a path if and only if it reads it in the previous valid state **and** in the next valid state; without a previous valid state, it reads nothing. This is a second-line defense: such a state can only arise outside the gateway, if the branch rule of the upstream repository is lifted. An invalid head falls under the `format-permissions` capability.
@@ -297,7 +324,7 @@ Only an exact rename is a move in the sense of the requirement "File moved to an
 - **THEN** his view still contains the versions of `rh/notes-direction.md` prior to its deletion
 
 ### Requirement: Linear history required for the cut
-If `main` contains a merge commit later than the oldest bound of an identity's filter (start of a period or retained move), the gateway MUST refuse reading to this identity with HTTP 503 and the message `historique non linéaire sur main : coupure dans le temps non sûre` ("non-linear history on main: cut in time not safe"), because a merged branch can then show content prior to the bound: the filter only follows the ancestors of each bound.
+If target branch `B` contains a merge commit later than the oldest bound of an identity's filter at `H_B` (start of a period or retained move), the gateway SHALL fail closed (`ViewError::NonLinear`): for `default_branch`, it answers HTTP 503 (and `/ready` answers 503) without serving any object; for a non-default branch `B`, it isolates the failure per `"View impossible to compute or to serve"` by omitting `B` from advertisement and refusing direct push targets on `B` with HTTP 503 while leaving healthy branches available.
 
 #### Scenario: branch merged after a grant (06)
 - **GIVEN** while the branch rule was lifted (residual case), a branch started before `rh/direction/` was granted to carole was merged on GitHub after this grant
@@ -310,6 +337,11 @@ If `main` contains a merge commit later than the oldest bound of an identity's f
 - **WHEN** bob clones
 - **THEN** the oldest bound of his filter is at the earliest M, the merge is not later than it, and the read is served
 
+#### Scenario: merge after a grant on a feature branch
+- **GIVEN** feature branch `feat/x` has a merge commit after a permission grant to carole, while `main` is clean and linear
+- **WHEN** carole fetches
+- **THEN** `feat/x` is omitted from her advertisement (not widened) while `main` continues to be served cleanly
+
 ### Requirement: Stable commit identifiers
 For the same state of the upstream repository, an identity's view SHALL have the same commit identifiers at each operation, whatever the container instance and including after a restart from scratch.
 
@@ -319,16 +351,29 @@ For the same state of the upstream repository, an identity's view SHALL have the
 - **THEN** the command receives no commit and `origin/main` keeps the same identifier
 
 ### Requirement: Empty view
-If an authenticated identity has no visible path at the head, the gateway MUST answer HTTP 403 with the message `aucun droit de lecture sur ce dépôt` ("no read right on this repository"), without querying josh-proxy (which would serve an empty repository). `.org/` MUST NOT be served alone: it does not count as a visible path for this rule.
+When an authenticated identity has no visible branch to advertise across the repository's served branches (without querying josh-proxy to serve an empty repository), the gateway MUST answer HTTP 403 using the shipped English refusal messages in `server/crates/gateway/src/proxy.rs`:
+- If `acl.resolve_person(claimed)` returns `Err(DirectoryError::{Unlisted, NameTaken})` on every served branch, the gateway answers HTTP 403 with `ACCESS_DENIED` (`git-acl: access denied: account not authorized for this repository`).
+- If the identity is listed on at least one served branch, but every listed branch computes an empty view (`None` — `.org/` MUST NOT be served alone and does not count as a visible path), the gateway answers HTTP 403 with `git-acl: no access to this repository`.
+- If at least one served branch computes a non-empty visible view, any empty or unlisted branch is omitted and only the non-empty visible branches are advertised.
 
 #### Scenario: identity without any right (L03)
-- **GIVEN** the variant without `@all` at the root of `tests/e2e/SCENARIOS.md` (`/.permissions` with `grants: {}`)
+- **GIVEN** the variant without `@all` at the root of `tests/e2e/SCENARIOS.md` (`/.permissions` with `grants: {}`) where `fantome` is listed in the branch directory with no group or grants
 - **WHEN** `fantome`, authenticated and member of no group, runs `git clone`
-- **THEN** the gateway answers HTTP 403 with this message
+- **THEN** the gateway answers HTTP 403 with `git-acl: no access to this repository`
 - **AND** no empty repository is served and `.org/` is not exposed
 
+#### Scenario: identity unlisted on every served branch
+- **GIVEN** an authenticated identity returns `Unlisted` or `NameTaken` across every served branch in `BranchSnapshot`
+- **WHEN** the identity runs `git clone` or `git ls-remote`
+- **THEN** the gateway answers HTTP 403 with `git-acl: access denied: account not authorized for this repository`
+
 ### Requirement: View impossible to compute or to serve
-If an identity's view cannot be computed or served for a technical reason (filter too long for josh-proxy, josh error or timeout), the gateway MUST answer HTTP 503 to this identity only with the message `vue indisponible : prévenez un super-admin` ("view unavailable: notify a super-admin"), without serving anything, and MUST NOT serve a wider view nor another filter. The log SHALL give the cause, the number of folders with their own permissions and of periods, the length of the filter, without the filter or any path.
+If a view cannot be computed or served for a technical reason such as a filter that is too long, a Josh error, `ViewError::Period`, or `ViewError::NonLinear`, the gateway MUST answer HTTP 503 for the affected branch or request with the generic unavailable message and MUST NOT serve a wider view. A deterministic failure on `default_branch` also makes `/ready` answer 503, as in the canonical fail-closed behavior. A deterministic failure on a non-default branch MUST omit only that branch and leave healthy branches available. Transient `RulesError::Unavailable` and `UpstreamDenied` remain request-level 503 or 502 outcomes.
+
+#### Scenario: non-default failure does not DoS main
+- **GIVEN** `feat/broken` has a non-linear permissions history and `main` is healthy
+- **WHEN** bob fetches
+- **THEN** `main` remains available, `feat/broken` is absent, and a receive-pack request explicitly targeting `feat/broken` gets a generic 503 rules-unavailable response
 
 #### Scenario: filter refused by josh
 - **GIVEN** the filter of zoé, who received rights on many folders in different commits, is refused by josh-proxy because it is too long
@@ -346,3 +391,32 @@ If an identity's view cannot be computed or served for a technical reason (filte
 - **GIVEN** zoé received, one by one, rights on 51 folders in 51 different commits, and josh-proxy accepts her filter
 - **WHEN** she clones
 - **THEN** she receives her view normally
+
+### Requirement: Branch-independent pinned view cache
+The gateway SHALL cache `PinnedView { tip, caps }` by `(RepoKey, head, filter_sha256)` and render branch names dynamically from the caller's visible set. An advertisement cache hit MUST NOT disclose the branch names or identity used to populate another caller's response.
+
+#### Scenario: shared pinned view does not leak other caller branches
+- **GIVEN** alice sees `main` and `feat/x` while bob shares the same `(RepoKey, head, filter_sha256)` on `main` only
+- **WHEN** alice populates the cache and bob runs `git ls-remote`
+- **THEN** bob receives his `main` view from cache with no disclosure of `feat/x` or alice's identity
+
+### Requirement: Announcement and arrival authorization
+`POST git-upload-pack` SHALL key recent announcements by `(RepoKey, issuer, external_subject, view_tip)` and retain the authorizing branches. Every requested want `W` MUST equal an exact authorized view tip OID — never merely an ancestor or reachable object — by satisfying at least one condition for an existing branch `B` in the current `BranchSnapshot` at arrival head `H_B'`: (1) `W` was recently announced for `(RepoKey, issuer, external_subject, W)` on `B` at head `H_B` and `H_B' == H_B`; (2) `W` was recently announced on `B` at `H_B`, `!permissions_changed(H_B, H_B')`, and the pinned view at `H_B` remains valid; or (3) the caller's fresh recomputed view tip `V_B'` of `B` at `H_B'` equals `W` (`W == V_B'`). If `W` was recently announced for this caller and none of those conditions holds because authorizing branches changed permissions or vanished, return 503 with `Retry-After: 1` and `git-acl: view changed, retry the command`. If `W` was not recently announced and does not equal any currently visible branch's view tip `V_B'` (including non-tip ancestors, unadvertised commits, or hidden-branch objects), return 403 `git-acl: unadvertised object`.
+
+#### Scenario: permissions changed between advertise and upload
+- **GIVEN** `W` was announced to bob for `feat/x` at `H1` and commit `H2` changes permissions before `POST git-upload-pack`
+- **WHEN** bob sends `POST git-upload-pack` requesting `W`
+- **THEN** the gateway returns `503` with `Retry-After: 1` and `git-acl: view changed, retry the command`
+
+#### Scenario: unadvertised ancestor or hidden branch rejected
+- **GIVEN** bob requests a non-tip ancestor or hidden-branch OID not recently announced and not equal to any visible `V_B'`
+- **WHEN** bob sends `POST git-upload-pack`
+- **THEN** the gateway returns `403 git-acl: unadvertised object`
+
+### Requirement: Multi-want isolation
+A request with one distinct `(H, F)` pair SHALL use the direct pinned Josh fast path. A request with two or more distinct pairs SHALL use an ephemeral `0700` bare repository under `state_dir/uploads/`, no alternates, hardened upload-pack configuration, `protocol.version=0`, and `--stateless-rpc`; the directory is removed by the upload supervisor when the stream ends, times out, or when `HoldSession`/`ChildUploadStream` drops, and staging exceeding the disk limit aborts with HTTP 413.
+
+#### Scenario: multi-want staging enforces disk limit and cleanup
+- **GIVEN** a `POST git-upload-pack` requests two distinct `(H, F)` pairs
+- **WHEN** the isolated `state_dir/uploads/` staging completes or exceeds the staging disk limit
+- **THEN** normal completion cleans up the staging directory via the upload supervisor and exceeding the limit aborts with HTTP `413` and cleans up
