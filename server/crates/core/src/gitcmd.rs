@@ -156,7 +156,12 @@ mod tests {
     #[tokio::test]
     async fn environment_is_cleared_and_hardened() {
         let dir = std::env::temp_dir();
-        let mut c = git_command(&dir, Some(&Secret::new("Basic abc")));
+        let inherited = std::env::vars().find(|(key, _)| {
+            !KEPT_ENV.contains(&key.as_str())
+                && !key.starts_with("GIT_CONFIG_")
+                && !matches!(key.as_str(), "PWD" | "OLDPWD" | "SHLVL" | "_")
+        });
+        let c = git_command(&dir, Some(&Secret::new("Basic abc")));
         let envs: Vec<(String, Option<String>)> = c
             .as_std()
             .get_envs()
@@ -191,7 +196,25 @@ mod tests {
             .as_std()
             .get_args()
             .any(|a| a.to_string_lossy().contains("abc")));
-        let out = output(c.arg("--version"), Input::None).await.unwrap();
+        // Run a Git alias that prints the actual child environment. This verifies env_clear
+        // without mutating the test process environment or racing other tests.
+        let mut env_cmd = git_command(&dir, None);
+        env_cmd.args(["-c", "alias.print-env=!env", "print-env"]);
+        let env_out = output(&mut env_cmd, Input::None).await.unwrap();
+        assert!(env_out.status.success());
+        if let Some((key, value)) = inherited {
+            let line = format!("{key}={value}");
+            assert!(
+                !String::from_utf8_lossy(&env_out.stdout)
+                    .lines()
+                    .any(|candidate| candidate == line),
+                "inherited environment leaked into git child: {key}"
+            );
+        }
+        let mut version_cmd = git_command(&dir, Some(&Secret::new("Basic abc")));
+        let out = output(version_cmd.arg("--version"), Input::None)
+            .await
+            .unwrap();
         assert!(out.status.success());
     }
 
