@@ -259,10 +259,10 @@ HEAD_AFTER="$(up_git rev-parse refs/heads/main | tr -d '\r')"
 up_exec rm -f "$REPO_PATH/hooks/pre-receive"
 
 # #23: upstream write denial classified (contact administrator, no "pull --rebase").
-if printf '%s' "$push_out" | grep -Eq 'git-acl: (denied: refs/heads/main: upstream:|refusé : refs/heads/main : amont :)' && \
-  printf '%s' "$push_out" | grep -Eq "contact the administrator|prévenez l'administrateur" && \
-  ! printf '%s' "$push_out" | grep -q 'pull --rebase' && \
-  ! printf '%s' "$push_out" | grep -qE 'secret-amont-interdit-xyz|jeton-de-service-amont|127\.0\.0\.1:'"$JOSH_PORT" && \
+if grep -Eq 'git-acl: (denied: refs/heads/main: upstream:|refusé : refs/heads/main : amont :)' <<<"$push_out" && \
+  grep -Eq "contact the administrator|prévenez l'administrateur" <<<"$push_out" && \
+  ! grep -q 'pull --rebase' <<<"$push_out" && \
+  ! grep -qE 'secret-amont-interdit-xyz|jeton-de-service-amont|127\.0\.0\.1:'"$JOSH_PORT" <<<"$push_out" && \
   [ "$HEAD_BEFORE" = "$HEAD_AFTER" ]; then
   ok "R5 upstream push denial: upstream code, HEAD intact, zero secret/URL leak"
 else

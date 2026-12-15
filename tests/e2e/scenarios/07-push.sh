@@ -34,7 +34,7 @@ must "upstream: one new commit, parent == previous HEAD" "$head0" "$(up_git rev-
 head1="$(up_git rev-parse main | tr -d '\r')"
 pousse bob rh/new.md main
 must "bob (outside rh/): push in rh/ refused" "refused" "$([ "$RC" != 0 ] && echo refused || echo accepted)"
-must "bob: git-acl denial reason displayed" "yes" "$(printf '%s\n' "$OUT" | grep -Eq 'git-acl: (denied:|refusé :)' && echo yes || echo no)"
+must "bob: git-acl denial reason displayed" "yes" "$(grep -Eq 'git-acl: (denied:|refusé :)' <<<"$OUT" && echo yes || echo no)"
 must "bob: no hidden path leaked" "" "$(printf '%s\n' "$OUT" | grep -Eo 'grille|direction|MARQUEUR-SECRET' || true)"
 say "evidence: $(grep1 'git-acl: (denied:|refusé :)')"
 must "upstream unchanged after refusal" "$head1" "$(up_git rev-parse main | tr -d '\r')"

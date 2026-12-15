@@ -24,7 +24,7 @@ must "info/refs: 503 for super-admin" 503 "$(code -u "$(basic_as etienne)" "$U")
 must "info/refs: 503 for unknown identity" 503 "$(code -u "$(basic_as mallory)" "$U")"
 must "/ready: 503" 503 "$(code "$GATEWAY/ready")"
 must "log: clear reason (commit, offending file)" "yes" \
-  "$(gw_logs | grep -E 'invalid permission files at commit|fichiers de droits invalides au commit' | grep "$INV" | grep -q 'dev/.permissions' && echo yes || echo no)"
+  "$(gw_logs | grep -E 'invalid permission files at commit|fichiers de droits invalides au commit' | grep "$INV" | grep 'dev/.permissions' >/dev/null && echo yes || echo no)"
 say "log: $(gw_logs | grep -m1 -E 'invalid permission files|fichiers de droits invalides' | sed 's/.*ERROR//' | cut -c1-220)"
 
 # Gateway restarted cold while HEAD is invalid: same refusal.

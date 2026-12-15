@@ -220,13 +220,17 @@ declare_jwt() { # <tenant> -> file containing the token (never printed)
 jwt() { cat "$work/jwt-$1"; }
 
 case_clone_own() {
-  local t=$1 o dir=$work/clone-$1
+  local t=$1 o dir=$work/clone-$1 objects=$work/objects-$1
   o=$(other_of "$t")
   rm -rf "$dir"
-  gw_git "$(jwt "$t")" clone -q "$(gw_url "$t")" "$dir"
-  [[ -f $dir/README.md ]]
-  [[ ! -e $dir/rh ]]
-  ! git -C "$dir" rev-list --objects --all | git -C "$dir" cat-file --batch 2>/dev/null | grep -aq "$(marker_of "$o")"
+  # run_case calls this function in an `if`, which disables `set -e`: every step returns explicitly.
+  gw_git "$(jwt "$t")" clone -q "$(gw_url "$t")" "$dir" || return 1
+  [[ -f $dir/README.md ]] || { echo "README.md missing from clone"; return 1; }
+  [[ ! -e $dir/rh ]] || { echo "rh/ present in clone"; return 1; }
+  # Through a file, not a pipe: with pipefail, `grep -q` exiting on the first match kills git by
+  # SIGPIPE and the leak would be reported as absent.
+  git -C "$dir" cat-file --batch-all-objects --batch >"$objects" || { echo "clone objects unreadable"; return 1; }
+  if grep -aFq "$(marker_of "$o")" "$objects"; then echo "marker of $o found in clone objects"; return 1; fi
 }
 
 case_other_denied() {

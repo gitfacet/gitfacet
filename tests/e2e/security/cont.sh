@@ -153,8 +153,9 @@ sc_T_CONT_10() {
   docker logs "$CONT" >"$WORK/cont10.log" 2>&1
   assert_no_marker "container log" "$WORK/cont10.log"
   if grep -q 'TRACE' "$WORK/cont10.log"; then ko "TRACE lines in log"; else ok; fi
-  if grep '^entrypoint:.*josh' "$WORK/cont10.log" | grep -q '127\.0\.0\.1'; then
-    ko "josh startup line claims 127.0.0.1" "$(grep '^entrypoint:.*josh' "$WORK/cont10.log")"
+  local startup; startup="$(grep '^entrypoint:.*josh' "$WORK/cont10.log")"
+  if grep -q '127\.0\.0\.1' <<<"$startup"; then
+    ko "josh startup line claims 127.0.0.1" "$startup"
   else ok; fi
   if grep -q 'starting git-acl-gateway with JoshPool' "$WORK/cont10.log" \
     || grep -q 'josh-proxy listens on all interfaces' "$WORK/cont10.log"; then ok

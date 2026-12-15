@@ -549,7 +549,7 @@ case_l4a() {
     fail "admin commit lost"
     return 1
   fi
-  if ! git -C "$ADMIN" log --format=%s "$head" | grep -qxF "$L4A_MSG"; then
+  if ! git -C "$ADMIN" log --format=%s "$head" | grep -xF "$L4A_MSG" >/dev/null; then
     fail "alice commit missing from GitHub history"
     return 1
   fi
@@ -598,11 +598,16 @@ case_l5() {
 }
 
 case_l6() {
-  local d hits=0
+  local d hits=0 objects="$WORK/l6-objects"
   for d in "$WORK"/c/alice-* "$WORK"/c/bob-*; do
     [ -d "$d/.git" ] || continue
-    if git -C "$d" cat-file --batch-all-objects --batch 2>/dev/null |
-      grep -aqE 'MARQUEUR_DIRECTION_7f3a|MARQUEUR_SALAIRES_42'; then
+    # Through a file, not a pipe: with pipefail, `grep -q` exiting on the first match kills git by
+    # SIGPIPE and the leak would be reported as absent.
+    # git exits 0 with no output when the object store is empty: that proves nothing either.
+    if ! git -C "$d" cat-file --batch-all-objects --batch >"$objects" || [ ! -s "$objects" ]; then
+      fail "objects of $d unreadable or empty"
+      hits=1
+    elif grep -aqE 'MARQUEUR_DIRECTION_7f3a|MARQUEUR_SALAIRES_42' "$objects"; then
       fail "marker found in objects of $d"
       hits=1
     fi

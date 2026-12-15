@@ -32,7 +32,7 @@ must "stable views: bob's HEAD does not change after granting to claire" "$h0_bo
 old="$(git -C "$WORK/avant-claire" rev-parse HEAD)"
 run git -C "$WORK/avant-claire" fetch origin
 must "claire fetch after grant: no forced update" "no" \
-  "$(printf '%s' "$OUT" | grep -q 'forced update' && echo yes || echo no)"
+  "$(grep -q 'forced update' <<<"$OUT" && echo yes || echo no)"
 must "claire fetch after grant: old HEAD is ancestor of new HEAD" "yes" \
   "$(git -C "$WORK/avant-claire" merge-base --is-ancestor "$old" origin/main && echo yes || echo no)"
 run git -C "$WORK/avant-claire" merge -q --ff-only origin/main; must "claire git pull --ff-only after grant" 0 "$RC"
@@ -143,10 +143,17 @@ must "bob: dev/ absent from full history (restricted at HEAD)" "" \
   "$(list_markers "$WORK/fin-bob" 'MARQUEUR-DEV-V[0-9]|MSG-DEV-V2|tech choices')"
 must "bob: rh/ visible from G2 onward (policy v1 as at G2, then v2)" \
   "MARQUEUR-POLITIQUE-V1 MARQUEUR-POLITIQUE-V2 " "$(list_markers "$WORK/fin-bob" 'MARQUEUR-POLITIQUE-V[0-9]')"
+# has_period <identity>: does the last logged filter split history by period?
+has_period() {
+  local filter; filter="$(last_filter "$1")"
+  if [ -z "$filter" ]; then echo "no filter logged"
+  elif grep -q ':rev(' <<<"$filter"; then echo yes
+  else echo no; fi
+}
 for u in alice carole agent-brain; do
   head_of "$u" >/dev/null
   must "$u (no permission changes): simple filter, no period" "no" \
-    "$(last_filter "$u" | grep -q ':rev(' && echo yes || echo no)"
+    "$(has_period "$u")"
 done
 
 # Stable views: ordinary fetch on clones made before all changes.

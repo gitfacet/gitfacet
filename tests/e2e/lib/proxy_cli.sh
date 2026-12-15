@@ -271,7 +271,7 @@ self_test() {
   local fixture_directory
   for fixture_directory in company-brain dev direction rh users; do
     upstream_exec git -C /srv/private/depot.git ls-tree -d --name-only main \
-      | grep -Fxq "$fixture_directory" || die "missing fixture: $fixture_directory"
+      | grep -Fx "$fixture_directory" >/dev/null || die "missing fixture: $fixture_directory"
   done
 
   local port

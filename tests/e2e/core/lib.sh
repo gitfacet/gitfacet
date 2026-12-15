@@ -55,7 +55,8 @@ up_tree() { up_git rev-parse "main:$1" 2>/dev/null | tr -d '\r'; }
 up_show() { up_git show "main:$1" 2>/dev/null; }
 up_has() { up_git cat-file -e "main:$1" 2>/dev/null; }
 absent() { ! up_has "$1"; }
-up_contains() { up_show "$1" | grep -q -- "$2"; }
+# Reads the whole file: with pipefail, `grep -q` would close the pipe early and fail the pipeline.
+up_contains() { up_show "$1" | grep -- "$2" >/dev/null; }
 up_refs() { up_git for-each-ref --format='%(refname)' | tr -d '\r' | sed '/^$/d'; }
 up_count() { up_git rev-list --count main | tr -d '\r'; }
 up_merges() { up_git rev-list --merges main | tr -d '\r' | sed '/^$/d'; }
