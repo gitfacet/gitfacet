@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { authClient } from "@/lib/auth-client";
-import { Check, ChevronsUpDown, Loader2, LogOut, Plus, Settings, Users } from "lucide-react";
+import { Check, ChevronsUpDown, Loader2, LogOut, PlugZap, Plus, Settings, Users } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 /** Closes a popover on outside click or Escape. */
@@ -85,6 +85,9 @@ export function WorkspaceSwitcher() {
               </button>
               <button role="menuitem" type="button" className={item} onClick={() => go("/team")}>
                 <Users className="size-4" /> Team
+              </button>
+              <button role="menuitem" type="button" className={item} onClick={() => go("/integrations")}>
+                <PlugZap className="size-4" /> Integrations
               </button>
               <div className="my-1 h-px bg-border" />
             </>

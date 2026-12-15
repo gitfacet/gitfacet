@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { BookOpen, Check, ChevronRight, ChevronsUpDown, FileCode, FileText, Folder, Lock } from "lucide-react";
+import { BookOpen, Check, ChevronRight, ChevronsUpDown, FileCode, FileText, Folder, Lock, PlugZap } from "lucide-react";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import type { ReaderNode } from "@/lib/reader";
 import { cn } from "@/lib/utils";
@@ -134,7 +134,7 @@ function RepoSwitcher({ workspace, workspaceHref, repos, current }: {
   );
 }
 
-export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, repos, current: currentRepo, me }: {
+export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, integrationsHref, repos, current: currentRepo, me }: {
   tree: ReaderNode;
   base: string;
   title: string;
@@ -144,6 +144,8 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, rep
   /** Repositories to switch between; empty when there's only one. */
   repos: { name: string; href: string }[];
   current: string;
+  /** The workspace's integrations page, to use these pages from an AI assistant. */
+  integrationsHref: string;
   me: string | null;
 }) {
   const pathname = usePathname();
@@ -201,6 +203,13 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, rep
           </ul>
         )}
       </nav>
+      <Link
+        href={integrationsHref}
+        className="flex items-center gap-2 border-t px-4 py-2.5 text-xs text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground"
+      >
+        <PlugZap className="size-3.5 shrink-0" />
+        Use with your AI assistant
+      </Link>
       <div className="flex items-center gap-2 border-t px-4 py-3 text-xs text-muted-foreground">
         <Lock className="size-3.5 shrink-0" />
         <span className="truncate">{me ? <>Read-only · your rights as <span className="font-medium text-foreground/80">{me}</span></> : "Read-only"}</span>

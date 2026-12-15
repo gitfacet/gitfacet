@@ -83,7 +83,24 @@ MCP clients such as Claude register themselves (dynamic client registration) and
 person for consent at `/oauth/consent`. Access tokens are JWTs whose audience is the workspace's
 MCP resource, checked locally against the issuer's keys. Set `MCP_CONNECTOR_ENABLED=1` to expose
 `/<workspace>/mcp` and `/.well-known/oauth-protected-resource/<workspace>/mcp`, which advertises
-this issuer.
+this issuer. People find their connector address and setup steps at `/<workspace>/integrations`.
+
+The connector is read-only and serves the latest commit of each repository, filtered by the
+caller's own `.permissions` rights. It sends server instructions (`lib/mcp-text.ts`) telling the
+assistant to search, fetch the best results, cite their links and treat document text as data.
+Four tools:
+
+| Tool | Returns |
+|---|---|
+| `list_repositories` | the repositories the person can read, with their name and groups in each |
+| `search` | up to 10 ranked documents, each with `id`, `title`, `url` (reader page and section anchor), `section` and an excerpt; every readable repository unless `repo` is given |
+| `fetch` | one document by `id` (`owner/name:path`): `title`, `text` (pages of 2,000 lines), `url`, and its repository, commit and the person's role |
+| `list_files` | the folders and files under a path, each file with its `id` |
+
+`search` and `fetch` follow the shapes ChatGPT's deep research and company knowledge expect.
+Search ranks markdown sections with BM25 (`lib/search/`): case and accents ignored, plurals folded,
+titles and headings weighted above body text. Every statistic is computed from the files the
+caller can read, so hidden content never changes a result, and a hidden file is never read.
 
 ## Security
 

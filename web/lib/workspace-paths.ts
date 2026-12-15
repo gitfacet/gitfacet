@@ -2,6 +2,7 @@
 //
 //   /<workspace>                          workspace dashboard
 //   /<workspace>/settings[/team]          workspace settings (so "settings" can never be a repo name)
+//   /<workspace>/integrations             connecting an AI assistant to the workspace (any member)
 //   /<workspace>/<repo>                   GitFacet repository (reserved; none exist yet)
 //   /<workspace>/gh/<gh_owner>/<gh_repo>  replica of a GitHub repository, named <workspace>/gh/<gh_owner>/<gh_repo>
 //
@@ -13,7 +14,7 @@ export const RESERVED_WORKSPACE_SLUGS: ReadonlySet<string> = new Set([
   // app routes
   "home", "docs", "team", "onboarding", "connect", "repos", "sign-in", "sign-up", "sso-callback", "llms-txt",
   "accept-invitation", "oauth", "device",
-  "brand", "settings", "new", "gh", "favicon-ico", "robots-txt", "sitemap-xml",
+  "brand", "settings", "integrations", "new", "gh", "favicon-ico", "robots-txt", "sitemap-xml",
   // public website, including pages planned but not built yet
   "product", "security", "compare",
   "manifesto", "pricing", "customers", "about", "blog", "company", "legal", "privacy",
@@ -48,6 +49,17 @@ export function slugProblem(slug: string): SlugProblem | null {
 /** Dashboard of a workspace. */
 export function workspacePath(slug: string): string {
   return `/${encodeURIComponent(slug)}`;
+}
+
+/**
+ * Path segments the app uses directly under a workspace (`/<workspace>/<segment>`), so they can
+ * never name a GitFacet repository there.
+ */
+export const RESERVED_WORKSPACE_SECTIONS: ReadonlySet<string> = new Set(["settings", "integrations", "gh", "mcp"]);
+
+/** Where a member connects an AI assistant (Claude, ChatGPT, any MCP client) to a workspace. */
+export function workspaceIntegrationsPath(slug: string): string {
+  return `${workspacePath(slug)}/integrations`;
 }
 
 /** Settings of a workspace (`section` is a sub-page, e.g. "team"). */

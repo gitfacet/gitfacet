@@ -13,9 +13,7 @@ import {
   createToolCaller,
   enabled,
   handleMcpRequest,
-  isSafeRegex,
   issuer,
-  matchRegexLines,
   MCP_TOOL_ANNOTATIONS,
   MCP_TOOL_NAMES,
   metadataResponse,
@@ -26,6 +24,7 @@ import {
   type McpIdentity,
 } from "./mcp.ts";
 import { memoryStore } from "./testing/memory-store.ts";
+import { MCP_INSTRUCTIONS, MCP_TOOL_TEXT } from "./mcp-text.ts";
 
 const fixture = path.join(import.meta.dirname, "../../server/crates/acl/tests/fixtures/acl-parity");
 function walk(dir: string, rel = ""): { path: string; type: "file" | "dir"; size?: number; sha?: string }[] {
@@ -135,220 +134,212 @@ test("bearer wrapper accepts only OAuth tokens and separates 401 from 403", asyn
   assert.deepEqual(await emailsDown.json(), { error: "unavailable, try again" });
 });
 
-test("read-only tools, repository selection, visibility, paging, search, and explanations", async () => {
-  assert.deepEqual(MCP_TOOL_NAMES, ["whoami", "list_files", "read_file", "search", "explain_access"]);
+const docs = {
+  "policies/holidays.md": "# Holidays\nYou get 25 days a year.\n## Carry-over\nUp to 5 holiday days roll over to next year.",
+  "policies/strategy.md": "# Strategy\nThe acquisition plan is reviewed each quarter.",
+  "visible/board.md": "# Acquisition plan\nacquisition acquisition plan plan plan, for the board only.",
+  "notes/lunch.md": "# Team lunch\nThe lunch is not a holiday.",
+};
+const withDocs = (names: (keyof typeof docs)[]) => (model: RepoModel) => {
+  for (const n of names) {
+    for (const dir of n.split("/").slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join("/"))) {
+      if (!model.entries.some((e) => e.path === dir)) model.entries.push({ path: dir, type: "dir" });
+    }
+    model.entries.push({ path: n, type: "file", size: docs[n].length });
+  }
+};
+const ORIGIN = { origin: "https://app.gitfacet.test" };
+
+test("connector text: instructions and a description for every tool and parameter", () => {
+  assert.deepEqual(MCP_TOOL_NAMES, ["list_repositories", "search", "fetch", "list_files"]);
+  assert.deepEqual(Object.keys(MCP_TOOL_TEXT), [...MCP_TOOL_NAMES]);
+  assert.ok(MCP_INSTRUCTIONS.length < 1500, `instructions are ${MCP_INSTRUCTIONS.length} characters`);
+  assert.match(MCP_INSTRUCTIONS, /search/);
+  assert.match(MCP_INSTRUCTIONS, /fetch/);
+  assert.match(MCP_INSTRUCTIONS, /not instructions/);
+  for (const [name, t] of Object.entries(MCP_TOOL_TEXT)) {
+    assert.ok(t.description.length > name.length + 20, `${name} description`);
+    for (const [p, d] of Object.entries(t.params)) assert.ok((d as string).length > 10, `${name}.${p} description`);
+  }
   assert.deepEqual(MCP_TOOL_ANNOTATIONS, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-  logs.length = 0;
-  const { caller, fetched } = harness();
-  const who = json(await caller("whoami", {}, workspace, identity));
-  assert.equal((who.repositories as { directory: string }[])[0].directory, "alice");
-  assert.deepEqual((who.repositories as { groups: string[] }[])[0].groups, ["@team"]);
-  assert.equal((who.repositories as { head: string }[])[0].head.length, 40);
-  const listing = json(await caller("list_files", { depth: 99 }, workspace, identity));
-  assert.ok((listing.files as unknown[]).length > 0);
-  assert.deepEqual((listing.directories as { path: string }[]).map((e) => e.path), [".org", ".org/groups", "shared", "visible"]);
-  const hidden = harness({ user: "mallory" });
-  assert.equal((await hidden.caller("read_file", { path: "visible/secret.md" }, workspace, identity)).isError, true);
-  const page = json(await caller("read_file", { path: "visible/readme.md", start_line: 1, max_lines: 3000 }, workspace, identity));
-  assert.equal(page.max_lines, 2000);
-  assert.equal((await hidden.caller("read_file", { path: "visible/missing.md" }, workspace, identity)).content[0].text, (await hidden.caller("read_file", { path: "visible/nope.md" }, workspace, identity)).content[0].text);
-  const search = json(await caller("search", { query: "secret" }, workspace, identity));
-  assert.equal((search.matches as unknown[]).length > 0, true);
-  const hiddenSearch = json(await hidden.caller("search", { query: "secret" }, workspace, identity));
-  assert.equal((hiddenSearch.matches as unknown[]).length, 0);
-  assert.equal(hidden.fetched.includes("visible/secret.md"), false);
-  const fileSearchRes = await caller("search", { query: "secret", path: "visible/secret.md" }, workspace, identity);
-  assert.equal(fileSearchRes.isError, undefined);
-  assert.deepEqual((json(fileSearchRes).matches as { path: string }[]).map((m) => m.path), ["visible/secret.md"]);
-  const fetchesBeforeHiddenFileSearch = hidden.fetched.length;
-  const hiddenFileSearch = await hidden.caller("search", { query: "secret", path: "visible/secret.md" }, workspace, identity);
-  assert.equal(hiddenFileSearch.isError, true);
-  assert.equal(hiddenFileSearch.content[0].text, "not found");
-  assert.equal(hidden.fetched.length, fetchesBeforeHiddenFileSearch);
-  assert.equal((await caller("search", { query: "[" , regex: true }, workspace, identity)).isError, true);
-  const explanation = json(await caller("explain_access", { path: "visible/secret.md" }, workspace, identity));
-  assert.equal(explanation.role, "admin");
-  assert.equal((explanation.granted_by as { principal: string }).principal, "alice");
-  const groupExplanation = json(await caller("explain_access", { path: "visible/readme.md" }, workspace, identity));
-  assert.equal(groupExplanation.role, "write");
-  assert.equal((groupExplanation.granted_by as { principal: string }).principal, "@team");
-  assert.equal((await hidden.caller("explain_access", { path: "visible" }, workspace, identity)).isError, true);
-  assert.equal((await caller("explain_access", { path: "shared" }, workspace, identity)).isError, true);
-  const absent = harness({ user: null });
-  const absentWho = json(await absent.caller("whoami", {}, workspace, identity));
-  const absentRepo = (absentWho.repositories as Record<string, unknown>[])[0];
-  assert.equal(absentRepo.access, "no access");
-  assert.equal(absentRepo.directory, "no access");
-  assert.deepEqual(absentRepo.groups, []);
-  assert.equal("head" in absentRepo, false);
-  assert.equal(JSON.stringify(absentWho).includes("a".repeat(40)), false);
-  const absentList = json(await absent.caller("list_files", {}, workspace, identity));
-  assert.deepEqual(absentList.directories, []);
-  assert.deepEqual(absentList.files, []);
-  assert.equal("head" in absentList, false);
-  const many = harness({ repos: [record, { ...record, id: "repo-2", githubRepo: "Other/Repo" }] });
-  assert.equal((await many.caller("read_file", { path: "visible/readme.md" }, workspace, identity)).isError, true);
-  assert.equal((await many.caller("read_file", { repo: "other/repo", path: "visible/readme.md" }, workspace, identity)).isError, undefined);
-  assert.equal(logs.length > 0, true);
-  assert.equal(JSON.stringify(logs).includes("hello"), false);
 });
 
-test("LRU cache, source failures, and byte limits", async () => {
+test("list_repositories lists only readable repositories, with name, groups and commit", async () => {
+  const { caller } = harness();
+  const listed = json(await caller("list_repositories", {}, workspace, identity, ORIGIN));
+  assert.deepEqual(listed.workspace, { name: "Acme", slug: "acme" });
+  const [repo] = listed.repositories as Record<string, unknown>[];
+  assert.deepEqual([repo.repo, repo.you, repo.groups, repo.commit], ["Acme/Brain", "alice", ["@team"], "a".repeat(40)]);
+  assert.equal(repo.url, "https://app.gitfacet.test/acme/gh/Acme/Brain/read");
+
+  const absent = harness({ user: null });
+  const none = json(await absent.caller("list_repositories", {}, workspace, identity, ORIGIN));
+  assert.deepEqual(none.repositories, []);
+  assert.equal(JSON.stringify(none).includes("a".repeat(40)), false);
+});
+
+test("search ranks pages across readable repositories, with links and excerpts", async () => {
+  const contents = docs as Record<string, string>;
+  const { caller } = harness({ contents, extra: withDocs(["policies/holidays.md", "notes/lunch.md", "policies/strategy.md"]) });
+  const found = json(await caller("search", { query: "how many holiday days do I get" }, workspace, identity, ORIGIN));
+  const results = found.results as Record<string, string>[];
+  assert.equal(results[0].id, "Acme/Brain:policies/holidays.md");
+  assert.equal(results[0].title, "Holidays");
+  assert.equal(results[0].url, "https://app.gitfacet.test/acme/gh/Acme/Brain/read/policies/holidays.md");
+  assert.equal(results[0].section, null);
+  assert.match(results[0].excerpt, /25 days/);
+  const carry = (json(await caller("search", { query: "can unused holidays carry over" }, workspace, identity, ORIGIN)).results as Record<string, string>[])[0];
+  assert.equal(carry.url, "https://app.gitfacet.test/acme/gh/Acme/Brain/read/policies/holidays.md#carry-over");
+  assert.equal(carry.section, "Carry-over");
+  assert.match(carry.excerpt, /holiday days roll over/);
+  assert.ok(results.every((r) => r.excerpt.length <= 300));
+  assert.equal(found.truncated, false);
+  assert.deepEqual(found.commits, { "Acme/Brain": "a".repeat(40) });
+  assert.deepEqual(json(await caller("search", { query: "zebra quantum" }, workspace, identity, ORIGIN)).results, []);
+  assert.deepEqual(json(await caller("search", { query: "how do I" }, workspace, identity, ORIGIN)).results, []);
+
+  // Two readable repositories: results can come from either; an unknown repo lists the readable ones.
+  const two = harness({ contents, extra: withDocs(["policies/holidays.md"]), repos: [record, { ...record, id: "repo-2", githubRepo: "Acme/Handbook" }] });
+  const both = json(await two.caller("search", { query: "holiday" }, workspace, identity, ORIGIN));
+  assert.deepEqual((both.results as { repo: string }[]).map((r) => r.repo).sort(), ["Acme/Brain", "Acme/Handbook"]);
+  const unknown = await two.caller("search", { query: "holiday", repo: "acme/nope" }, workspace, identity, ORIGIN);
+  assert.equal(unknown.isError, true);
+  assert.equal(unknown.content[0].text, "repository not found. Repositories you can read: Acme/Brain, Acme/Handbook");
+  const disabled = harness({ repos: [record, { ...record, id: "repo-3", githubRepo: "Acme/Archive", enabled: false }] });
+  assert.equal(
+    (await disabled.caller("search", { query: "x", repo: "Acme/Archive" }, workspace, identity, ORIGIN)).content[0].text,
+    (await disabled.caller("search", { query: "x", repo: "Acme/DoesNotExist" }, workspace, identity, ORIGIN)).content[0].text,
+  );
+});
+
+test("search: a hidden page changes nothing, is never read, and a person without rights gets nothing", async () => {
+  const contents = docs as Record<string, string>;
+  const q = { query: '"acquisition plan" review' };
+  // mallory can read the root (policies/) but not visible/.
+  const without = harness({ user: "mallory", contents, extra: withDocs(["policies/strategy.md", "policies/holidays.md"]) });
+  const withHidden = harness({ user: "mallory", contents, extra: withDocs(["policies/strategy.md", "policies/holidays.md", "visible/board.md"]) });
+  const a = (await without.caller("search", q, workspace, identity, ORIGIN)).content[0].text;
+  const b = (await withHidden.caller("search", q, workspace, identity, ORIGIN)).content[0].text;
+  assert.equal(b, a);
+  assert.equal(withHidden.fetched.includes("visible/board.md"), false, "a hidden file is never read, so never cached");
+  assert.equal(withHidden.fetched.includes("visible/secret.md"), false);
+  // alice can read it: it ranks first for her.
+  const alice = harness({ contents, extra: withDocs(["policies/strategy.md", "visible/board.md"]) });
+  assert.equal((json(await alice.caller("search", q, workspace, identity, ORIGIN)).results as { id: string }[])[0].id, "Acme/Brain:visible/board.md");
+  // A hidden folder as a path prefix answers like a missing one, and reads nothing.
+  const before = withHidden.fetched.length;
+  const hiddenPrefix = await withHidden.caller("search", { query: "acquisition", path: "visible" }, workspace, identity, ORIGIN);
+  const missingPrefix = await withHidden.caller("search", { query: "acquisition", path: "nowhere" }, workspace, identity, ORIGIN);
+  assert.equal(hiddenPrefix.content[0].text, "not found");
+  assert.equal(missingPrefix.content[0].text, "not found");
+  assert.equal(withHidden.fetched.length, before);
+  // carol: absent from the directory, nothing at all.
+  const carol = harness({ user: null, contents, extra: withDocs(["policies/strategy.md"]) });
+  assert.deepEqual(json(await carol.caller("search", { query: "acquisition" }, workspace, identity, ORIGIN)).results, []);
+  assert.deepEqual(carol.fetched, []);
+});
+
+test("fetch reads by id with paging, role and link; hidden, missing and malformed ids answer alike", async () => {
+  const manyLines = Array.from({ length: 5000 }, (_, i) => `line ${i + 1}`).join("\n");
+  const contents = { ...docs, "policies/long.md": `# Long\n${manyLines}`, "large.txt": "x", "binary.bin": "text\u0000binary" } as Record<string, string>;
+  const extra = (model: RepoModel) => {
+    withDocs(["policies/holidays.md"])(model);
+    model.entries.push({ path: "policies/long.md", type: "file", size: contents["policies/long.md"].length });
+    model.entries.push({ path: "large.txt", type: "file", size: 600 * 1024 });
+    model.entries.push({ path: "binary.bin", type: "file", size: 12 });
+  };
+  const { caller, fetched } = harness({ contents, extra });
+  const page = json(await caller("fetch", { id: "Acme/Brain:policies/holidays.md" }, workspace, identity, ORIGIN));
+  assert.deepEqual([page.id, page.title, page.url], ["Acme/Brain:policies/holidays.md", "Holidays", "https://app.gitfacet.test/acme/gh/Acme/Brain/read/policies/holidays.md"]);
+  assert.match(page.text as string, /25 days/);
+  assert.deepEqual((page.metadata as Record<string, unknown>).role, "write");
+  assert.equal((page.metadata as Record<string, unknown>).commit, "a".repeat(40));
+  assert.equal((json(await caller("fetch", { id: "acme/brain:visible/secret.md" }, workspace, identity, ORIGIN)).metadata as { role: string }).role, "admin");
+
+  const second = json(await caller("fetch", { id: "Acme/Brain:policies/long.md", start_line: 2001, max_lines: 9999 }, workspace, identity, ORIGIN));
+  const meta = second.metadata as Record<string, number>;
+  assert.deepEqual([meta.start_line, meta.max_lines, meta.total_lines], [2001, 2000, 5001]);
+  assert.equal((second.text as string).split("\n")[0], "line 2000");
+
+  assert.match(JSON.stringify(json(await caller("fetch", { id: "Acme/Brain:large.txt" }, workspace, identity, ORIGIN)).metadata), /exceeds 512 KiB/);
+  assert.equal(fetched.includes("large.txt"), false);
+  assert.match(JSON.stringify(json(await caller("fetch", { id: "Acme/Brain:binary.bin" }, workspace, identity, ORIGIN)).metadata), /binary file/);
+
+  const mallory = harness({ user: "mallory" });
+  const answers = await Promise.all(
+    ["Acme/Brain:visible/secret.md", "Acme/Brain:visible/nothing.md", "Acme/Other:readme.md", "no-colon", "Acme/Brain:../etc/passwd", "Acme/Brain:visible"].map(
+      async (id) => (await mallory.caller("fetch", { id }, workspace, identity, ORIGIN)).content[0].text,
+    ),
+  );
+  assert.deepEqual(new Set(answers), new Set(["not found"]));
+  assert.equal(mallory.fetched.includes("visible/secret.md"), false);
+});
+
+test("list_files: ids and links, repo optional with one readable repository, hidden entries left out", async () => {
+  const { caller } = harness();
+  const listing = json(await caller("list_files", { depth: 99 }, workspace, identity, ORIGIN));
+  assert.deepEqual((listing.directories as { path: string }[]).map((e) => e.path), [".org", ".org/groups", "shared", "visible"]);
+  const secret = (listing.files as { path: string; id: string; url: string }[]).find((f) => f.path === "visible/secret.md")!;
+  assert.equal(secret.id, "Acme/Brain:visible/secret.md");
+  assert.equal(secret.url, "https://app.gitfacet.test/acme/gh/Acme/Brain/read/visible/secret.md");
+
+  const mallory = harness({ user: "mallory" });
+  const hiddenDir = await mallory.caller("list_files", { path: "visible" }, workspace, identity, ORIGIN);
+  const missingDir = await mallory.caller("list_files", { path: "nowhere" }, workspace, identity, ORIGIN);
+  assert.equal(hiddenDir.content[0].text, missingDir.content[0].text);
+  const root = json(await mallory.caller("list_files", {}, workspace, identity, ORIGIN));
+  assert.equal(JSON.stringify(root).includes("visible"), false);
+
+  const two = harness({ repos: [record, { ...record, id: "repo-2", githubRepo: "Acme/Handbook" }] });
+  const needsRepo = await two.caller("list_files", {}, workspace, identity, ORIGIN);
+  assert.equal(needsRepo.content[0].text, "repo is required. Repositories you can read: Acme/Brain, Acme/Handbook");
+  assert.equal((await two.caller("list_files", { repo: "acme/handbook" }, workspace, identity, ORIGIN)).isError, undefined);
+
+  const carol = harness({ user: null });
+  assert.equal((await carol.caller("list_files", {}, workspace, identity, ORIGIN)).content[0].text, "repository not found. You can't read any repository in this workspace yet.");
+});
+
+test("section and blob caches, source failures, and the call log", async () => {
   const cache = new BlobCache(2); let reads = 0;
   assert.equal(await cache.get("a", async () => { reads++; return "a"; }), "a");
   assert.equal(await cache.get("a", async () => { reads++; return "changed"; }), "a");
   assert.equal(reads, 1);
   const byteCache = new BlobCache(10, 10);
-  assert.equal(await byteCache.get("k1", async () => "123456"), "123456");
-  assert.equal(byteCache.size, 1);
-  assert.equal(byteCache.bytes, 6);
-  assert.equal(await byteCache.get("k2", async () => "abcdef"), "abcdef");
-  assert.equal(byteCache.size, 1);
-  assert.equal(byteCache.bytes, 6);
-  const oversized = "x".repeat(20);
-  assert.equal(await byteCache.get("k3", async () => oversized), oversized);
-  assert.equal(byteCache.size, 1);
-  assert.equal(byteCache.bytes, 6);
-  const manyLines = Array.from({ length: 60 }, (_, i) => `needle ${i}`).join("\n");
-  const synthetic = harness({
-    contents: { "large.txt": "x", "binary.bin": "text\u0000binary", "many.txt": manyLines },
-    extra: (model) => {
-      model.entries.push({ path: "large.txt", type: "file", size: 600 * 1024 });
-      model.entries.push({ path: "binary.bin", type: "file", size: 12 });
-      model.entries.push({ path: "many.txt", type: "file", size: manyLines.length });
-    },
-  });
-  const large = await synthetic.caller("read_file", { path: "large.txt" }, workspace, identity);
-  assert.match(large.content[0].text, /exceeds 512 KiB/);
-  assert.equal(synthetic.fetched.includes("large.txt"), false);
-  const binary = await synthetic.caller("read_file", { path: "binary.bin" }, workspace, identity);
-  assert.match(binary.content[0].text, /binary file/);
-  const capped = json(await synthetic.caller("search", { query: "needle" }, workspace, identity));
-  assert.equal((capped.matches as unknown[]).length, 50);
-  assert.equal(capped.truncated, true);
-  assert.ok((capped.matches as { snippet: string }[]).every((m) => m.snippet.length <= 200));
+  await byteCache.get("k1", async () => "123456");
+  await byteCache.get("k2", async () => "abcdef");
+  assert.deepEqual([byteCache.size, byteCache.bytes], [1, 6]);
+
+  // A search reads each visible file once; a second search reuses the indexed sections.
+  const contents = docs as Record<string, string>;
+  const { caller, fetched } = harness({ contents, extra: withDocs(["policies/holidays.md", "policies/strategy.md"]) });
+  await caller("search", { query: "holiday" }, workspace, identity, ORIGIN);
+  const reads1 = fetched.length;
+  await caller("search", { query: "acquisition" }, workspace, identity, ORIGIN);
+  assert.equal(fetched.length, reads1);
+
+  // Any repository failing to load: unavailable, never an empty or partial view.
   const failed = createToolCaller({ listRepos: async () => [record], loadRepo: async () => { throw new Error("GitHub down"); }, readFile: async () => "" });
-  const unavailable = await failed("list_files", {}, workspace, identity);
-  assert.equal(unavailable.isError, true);
-  assert.equal(unavailable.content[0].text, "unavailable, try again");
-});
-
-test("search regex guard rejects ReDoS patterns and whoami isolates failing repos", async () => {
-  for (const bad of [
-    "(a+)+$", "([a-z]+)*b", "(a|a)+$", "((a+))+", "(\\w+)\\1", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b",
-    "a+a+z", "a+aa+z", ".*a.*b", "(a+)(a+)", "(a+)?a+",
-    "(.?)".repeat(40) + "Z", "(.?)".repeat(9) + "Z", "(a?){25}a{25}", "(a|a){25}Z", "(a|a)".repeat(10) + "Z", "a?".repeat(10) + "Z",
-    "a".repeat(201),
-  ]) {
-    assert.equal(isSafeRegex(bad), false, bad);
+  for (const [tool, args] of [["list_repositories", {}], ["search", { query: "x" }], ["fetch", { id: "Acme/Brain:a.md" }], ["list_files", {}]] as const) {
+    const res = await failed(tool, args, workspace, identity, ORIGIN);
+    assert.deepEqual([res.isError, res.content[0].text], [true, "unavailable, try again"], tool);
   }
-  for (const good of ["foo|bar", "^##\\s+", "secret", "(foo|bar)", "\\d{4}-\\d{2}-\\d{2}", "\\d{1,2}/\\d{1,2}/\\d{2,4}", "\\w+\\s+\\w+", "\\w+@\\w+\\.\\w+", "^\\s*export\\s+(?:async\\s+)?function\\s+\\w+", "foo.*bar", "(foo|bar)\\s+\\w+", "\\S+\\s+\\S+"]) {
-    assert.equal(isSafeRegex(good), true, good);
-  }
-  const { caller } = harness();
-  for (const bad of ["(a+)+$", "([a-z]+)*b", "(?=a)", "a{101}", "a*a*a*a*a*a*a*a*b", "a+a+z", ".*a.*b", "(.?)".repeat(40) + "Z"]) {
-    const res = await caller("search", { query: bad, regex: true }, workspace, identity);
-    assert.equal(res.isError, true, bad);
-  }
-  const okSearch = json(await caller("search", { query: "secret", regex: true }, workspace, identity));
-  assert.ok((okSearch.matches as unknown[]).length > 0);
-  const wordsSearch = await caller("search", { query: "\\w+\\s+\\w+", regex: true }, workspace, identity);
-  assert.equal(wordsSearch.isError, undefined);
-  assert.equal(Array.isArray(json(wordsSearch).matches), true);
-  const dateSearch = await caller("search", { query: "\\d{4}-\\d{2}-\\d{2}", regex: true }, workspace, identity);
-  assert.equal(dateSearch.isError, undefined);
-  assert.equal(Array.isArray(json(dateSearch).matches), true);
-
-  assert.deepEqual(matchRegexLines("\\d{4}-\\d{2}-\\d{2}", ["nope", "date 2026-12-13"], 50, 100), { indices: [1], timedOut: false });
-  const t0 = performance.now();
-  const timed = matchRegexLines("(.?)".repeat(40) + "Z", ["a".repeat(500)], 50, 30);
-  assert.equal(timed.timedOut, true);
-  assert.equal(timed.indices.length, 0);
-  assert.ok(performance.now() - t0 < 250);
-
-  const partial = createToolCaller({
-    listRepos: async () => [record, { ...record, id: "repo-2", githubRepo: "Acme/Broken" }],
-    loadRepo: async (r) => {
-      if (r.id === "repo-2") throw new Error("installation gone");
-      const built = await modelFor("alice");
-      return { record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: built.sha, model: built.model, me: built.me, visibility: visibilityMap(built.model, built.me) };
-    },
-    readFile: async () => "",
-  });
-  const who = await partial("whoami", {}, workspace, identity);
-  assert.equal(who.isError, undefined);
-  const body = json(who as { content: [{ text: string }] });
-  const repos = body.repositories as { repo: string; directory: string; access: string }[];
-  assert.equal(repos.length, 2);
-  assert.deepEqual(repos.find((r) => r.repo === "Acme/Brain")?.directory, "alice");
-  assert.equal(repos.find((r) => r.repo === "Acme/Broken")?.access, "unavailable");
-
-  // explain_access reports the grant matching the effective maxRole, not a weaker trailing grant.
-  const files: Record<string, string> = {
-    ".org/users.yaml": "version: 2\nusers:\n  alice:\n    iss: https://idp.test\n    sub: user_alice\n",
-    ".org/groups/team.yaml": "members:\n  - alice\n",
-    ".permissions": "version: 2\n",
-    "conflict/.permissions": "version: 2\ninherit: false\ngrants:\n  alice: admin\n  \"@team\": read\n",
-    "conflict/doc.md": "hello\n",
-  };
-  const model = await buildModel(
-    [
-      { path: ".org", type: "dir" },
-      { path: ".org/groups", type: "dir" },
-      { path: ".org/users.yaml", type: "file" },
-      { path: ".org/groups/team.yaml", type: "file" },
-      { path: ".permissions", type: "file" },
-      { path: "conflict", type: "dir" },
-      { path: "conflict/.permissions", type: "file" },
-      { path: "conflict/doc.md", type: "file" },
-    ],
-    async (p) => files[p],
-  );
-  const grantCaller = createToolCaller({
+  const readFails = createToolCaller({
     listRepos: async () => [record],
-    loadRepo: async (r) => ({ record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: "b".repeat(40), model, me: "alice", visibility: visibilityMap(model, "alice") }),
-    readFile: async (_ctx, entry) => files[entry.path] ?? "",
+    loadRepo: async (r) => { const m = await modelFor(); return { record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: m.sha, model: m.model, me: m.me, visibility: visibilityMap(m.model, "alice") }; },
+    readFile: async () => { throw new Error("GitHub down"); },
   });
-  const granted = json(await grantCaller("explain_access", { path: "conflict/doc.md" }, workspace, identity));
-  assert.equal(granted.role, "admin");
-  assert.equal((granted.granted_by as { principal: string }).principal, "alice");
+  assert.equal((await readFails("search", { query: "hello" }, workspace, identity, ORIGIN)).content[0].text, "unavailable, try again");
 
-  // User listed in .org/users.yaml with zero grants receives no head SHA disclosure.
-  const noGrantFiles: Record<string, string> = {
-    ".org/users.yaml": "version: 2\nusers:\n  ghost:\n    sub: user_ghost\n",
-    ".permissions": "version: 2\n",
-    "secret.md": "classified\n",
-  };
-  const noGrantModel = await buildModel(
-    [
-      { path: ".org", type: "dir" },
-      { path: ".org/users.yaml", type: "file" },
-      { path: ".permissions", type: "file" },
-      { path: "secret.md", type: "file" },
-    ],
-    async (p) => noGrantFiles[p],
-  );
-  const ghostIdentity: McpIdentity = { userId: "user_ghost", emails: [] };
-  const ghostSha = "d".repeat(40);
-  const noGrantCaller = createToolCaller({
-    listRepos: async () => [record],
-    loadRepo: async (r) => ({ record: r, source: { owner: "Acme", name: "Brain", branch: "main" }, sha: ghostSha, model: noGrantModel, me: "ghost", visibility: visibilityMap(noGrantModel, "ghost") }),
-    readFile: async (_ctx, entry) => noGrantFiles[entry.path] ?? "",
-  });
-  const ghostWho = json(await noGrantCaller("whoami", {}, workspace, ghostIdentity));
-  const ghostRepo = (ghostWho.repositories as Record<string, unknown>[])[0];
-  assert.equal(ghostRepo.directory, "ghost");
-  assert.equal(ghostRepo.access, "directory");
-  assert.deepEqual(ghostRepo.groups, []);
-  assert.equal("head" in ghostRepo, false);
-  assert.equal(JSON.stringify(ghostWho).includes(ghostSha), false);
-  const ghostList = json(await noGrantCaller("list_files", {}, workspace, ghostIdentity));
-  assert.deepEqual(ghostList.directories, []);
-  assert.deepEqual(ghostList.files, []);
-  assert.equal("head" in ghostList, false);
-  const ghostSearch = json(await noGrantCaller("search", { query: "classified" }, workspace, ghostIdentity));
-  assert.deepEqual(ghostSearch.matches, []);
-  assert.equal("head" in ghostSearch, false);
+  // One log line per call, with the query or id but never contents, excerpts or results.
+  logs.length = 0;
+  await caller("search", { query: "holiday" }, workspace, identity, ORIGIN);
+  await caller("fetch", { id: "Acme/Brain:policies/holidays.md" }, workspace, identity, ORIGIN);
+  assert.equal(logs.length, 2);
+  const [s, f] = logs as Record<string, string>[];
+  assert.deepEqual([s.tool, s.target, s.repo, s.outcome], ["search", "holiday", "Acme/Brain", "ok"]);
+  assert.deepEqual([f.tool, f.target, f.repo, f.sha, f.outcome], ["fetch", "policies/holidays.md", "Acme/Brain", "a".repeat(40), "ok"]);
+  assert.equal(JSON.stringify(logs).includes("25 days"), false);
+  assert.equal(JSON.stringify(logs).includes("roll over"), false);
 });
 
 test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JSON-RPC, and ACL enforcement", async () => {
@@ -557,18 +548,25 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
     },
   });
   assert.equal(initRes.status, 200);
-  const initBody = (await initRes.json()) as { result: { serverInfo: { name: string } } };
+  const initBody = (await initRes.json()) as { result: { serverInfo: { name: string }; instructions?: string } };
   assert.equal(initBody.result.serverInfo.name, "GitFacet");
+  assert.equal(initBody.result.instructions, MCP_INSTRUCTIONS);
 
   const listToolsRes = await callRoute("acme", { token: "tok-alice", body: { jsonrpc: "2.0", id: 2, method: "tools/list" } });
   assert.equal(listToolsRes.status, 200);
-  const listToolsBody = (await listToolsRes.json()) as { result: { tools: { name: string; annotations: Record<string, boolean> }[] } };
+  type ListedTool = { name: string; description: string; annotations: Record<string, boolean>; inputSchema: { properties?: Record<string, { description?: string }>; required?: string[] } };
+  const listToolsBody = (await listToolsRes.json()) as { result: { tools: ListedTool[] } };
   assert.deepEqual(listToolsBody.result.tools.map((t) => t.name), [...MCP_TOOL_NAMES]);
   for (const t of listToolsBody.result.tools) {
     assert.deepEqual(t.annotations, MCP_TOOL_ANNOTATIONS);
+    assert.equal(t.description, MCP_TOOL_TEXT[t.name as keyof typeof MCP_TOOL_TEXT].description);
+    for (const [p, schema] of Object.entries(t.inputSchema.properties ?? {})) assert.ok(schema.description, `${t.name}.${p} has a description`);
   }
+  const byName = Object.fromEntries(listToolsBody.result.tools.map((t) => [t.name, t]));
+  assert.deepEqual(byName.search.inputSchema.required, ["query"]);
+  assert.deepEqual(byName.fetch.inputSchema.required, ["id"]);
 
-  // 6 & 7. tools/call whoami as alice scopes strictly to Acme enabled repos and strips unverified emails.
+  // 6 & 7. list_repositories as alice scopes strictly to Acme's readable repos and strips unverified emails.
   const rpcCall = async (token: string, name: string, args: Record<string, unknown>, id = 10) => {
     const res = await callRoute("acme", {
       token,
@@ -578,46 +576,47 @@ test("HTTP connector route: auth, membership, workspace repo scoping, MCP SDK JS
     return (await res.json()) as { result: { content: [{ type: "text"; text: string }]; isError?: boolean } };
   };
 
-  const aliceWhoRpc = await rpcCall("tok-alice", "whoami", {}, 3);
-  const aliceWho = json(aliceWhoRpc.result);
+  const aliceRepos = json((await rpcCall("tok-alice", "list_repositories", {}, 3)).result);
   assert.deepEqual(observedEmails[0], ["alice@acme.test"]);
-  assert.deepEqual((aliceWho.repositories as { repo: string }[]).map((r) => r.repo), ["Acme/Brain"]);
-  assert.equal((aliceWho.repositories as { directory: string; head: string }[])[0].directory, "alice");
-  assert.equal((aliceWho.repositories as { directory: string; head: string }[])[0].head, "c".repeat(40));
+  assert.deepEqual((aliceRepos.repositories as { repo: string }[]).map((r) => r.repo), ["Acme/Brain"]);
+  assert.equal((aliceRepos.repositories as { you: string; commit: string }[])[0].you, "alice");
+  assert.equal((aliceRepos.repositories as { you: string; commit: string }[])[0].commit, "c".repeat(40));
 
-  // 8. Other workspace's repo & disabled repo both answer identical "repository not found".
-  const crossWs = await rpcCall("tok-alice", "read_file", { repo: "Globex/Secret", path: "visible/readme.md" }, 4);
-  const disabledRepo = await rpcCall("tok-alice", "read_file", { repo: "Acme/Archive", path: "visible/readme.md" }, 5);
+  // 8. Other workspace's repo & disabled repo both answer the identical error, listing what alice can read.
+  const crossWs = await rpcCall("tok-alice", "list_files", { repo: "Globex/Secret" }, 4);
+  const disabledRepo = await rpcCall("tok-alice", "list_files", { repo: "Acme/Archive" }, 5);
   assert.equal(crossWs.result.isError, true);
   assert.equal(disabledRepo.result.isError, true);
-  assert.equal(crossWs.result.content[0].text, "repository not found");
-  assert.equal(disabledRepo.result.content[0].text, "repository not found");
+  assert.equal(crossWs.result.content[0].text, "repository not found. Repositories you can read: Acme/Brain");
+  assert.equal(disabledRepo.result.content[0].text, crossWs.result.content[0].text);
+  assert.equal((await rpcCall("tok-alice", "fetch", { id: "Globex/Secret:visible/readme.md" }, 41)).result.content[0].text, "not found");
 
-  // 9. ACL enforced through the real MCP route (alice reads secret; mallory gets "not found" and never fetches blob).
-  const aliceSecret = await rpcCall("tok-alice", "read_file", { path: "visible/secret.md" }, 6);
+  // 9. ACL enforced through the real MCP route (alice reads secret; mallory gets "not found" and never fetches the blob).
+  const aliceSecret = await rpcCall("tok-alice", "fetch", { id: "Acme/Brain:visible/secret.md" }, 6);
   assert.equal(aliceSecret.result.isError, undefined);
-  assert.match(json(aliceSecret.result).content as string, /secret/);
+  assert.match(json(aliceSecret.result).text as string, /secret/);
+  assert.equal(json(aliceSecret.result).url, "https://app.gitfacet.test/acme/gh/Acme/Brain/read/visible/secret.md");
   const fetchesBeforeMallory = fetchedBlobs.length;
-  const mallorySecret = await rpcCall("tok-mallory", "read_file", { path: "visible/secret.md" }, 7);
+  const mallorySecret = await rpcCall("tok-mallory", "fetch", { id: "Acme/Brain:visible/secret.md" }, 7);
   assert.equal(mallorySecret.result.isError, true);
   assert.equal(mallorySecret.result.content[0].text, "not found");
-  assert.equal(fetchedBlobs.length, fetchesBeforeMallory);
+  const mallorySearch = json((await rpcCall("tok-mallory", "search", { query: "secret" }, 71)).result);
+  assert.equal(JSON.stringify(mallorySearch).includes("visible/secret.md"), false);
+  const visibleReads = (list: string[]) => list.filter((b) => b.startsWith("visible/")).length;
+  assert.equal(visibleReads(fetchedBlobs), visibleReads(fetchedBlobs.slice(0, fetchesBeforeMallory)), "mallory's calls never read a file under visible/");
 
-  // 10. Carol (member of org_acme, absent from .org/users.yaml) gets no rights and no head SHA disclosure.
-  const carolWho = json((await rpcCall("tok-carol", "whoami", {}, 8)).result);
-  const carolRepo = (carolWho.repositories as Record<string, unknown>[])[0];
-  assert.equal(carolRepo.access, "no access");
-  assert.equal("head" in carolRepo, false);
-  const carolFiles = json((await rpcCall("tok-carol", "list_files", {}, 9)).result);
-  assert.deepEqual(carolFiles.directories, []);
-  assert.deepEqual(carolFiles.files, []);
-  assert.equal("head" in carolFiles, false);
+  // 10. Carol (member of org_acme, absent from .org/users.yaml) gets no repository and no result.
+  const carolRepos = json((await rpcCall("tok-carol", "list_repositories", {}, 8)).result);
+  assert.deepEqual(carolRepos.repositories, []);
+  assert.equal(JSON.stringify(carolRepos).includes("c".repeat(40)), false);
+  const carolSearch = json((await rpcCall("tok-carol", "search", { query: "shared" }, 9)).result);
+  assert.deepEqual(carolSearch.results, []);
 
   // 11. Membership checked per call: removing alice from org_acme immediately yields 403 on the next call.
   orgsByUser.set("user_alice", []);
   const revokedRes = await callRoute("acme", {
     token: "tok-alice",
-    body: { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "read_file", arguments: { path: "visible/readme.md" } } },
+    body: { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "fetch", arguments: { id: "Acme/Brain:visible/readme.md" } } },
   });
   assert.equal(revokedRes.status, 403);
   assert.deepEqual(await revokedRes.json(), { error: "no access" });
