@@ -590,6 +590,9 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(len(result.review["findings"]), 1)
         reqs = self.server.requests
         self.assertEqual(reqs[0]["body"]["provider"], {"data_collection": "deny", "zdr": True, "require_parameters": True,
+                                                          "only": ["cloudflare", "inferact-vllm"],
+                                                          "order": ["cloudflare", "inferact-vllm"],
+                                                          "allow_fallbacks": True,
                                                           "quantizations": list(review.DEFAULT_QUANTIZATIONS)})
         self.assertEqual(reqs[0]["body"]["reasoning"], {"effort": "high"})
         self.assertEqual(reqs[0]["auth"], "Bearer sk-test")
@@ -649,7 +652,7 @@ class AgentTests(unittest.TestCase):
         agent = self.agent([(503, {"error": {"code": 503, "message": "No endpoints"}}, {})] * 3)
         with self.assertRaises(review.ReviewFailure) as ctx:
             agent.run()
-        self.assertIn("zero-data-retention", str(ctx.exception))
+        self.assertIn("no configured provider", str(ctx.exception))
 
     def test_final_statuses_are_not_retried(self):
         for status, words in ((401, "rejected the key"), (402, "credit exhausted"), (404, "no OpenRouter provider")):
@@ -719,6 +722,8 @@ class AgentTests(unittest.TestCase):
     def test_provider_allowlist_and_env_budget(self):
         client = review.OpenRouterClient("k", "m", providers=["deepinfra", "nebius"])
         self.assertEqual(client.provider_preferences()["only"], ["deepinfra", "nebius"])
+        self.assertEqual(client.provider_preferences()["order"], ["deepinfra", "nebius"])
+        self.assertTrue(client.provider_preferences()["allow_fallbacks"])
         self.assertEqual(review.Budget.from_env({"GITFACET_REVIEW_MAX_TURNS": "12"}).max_turns, 12)
         self.assertEqual(review.Budget().max_seconds, 600)
         with self.assertRaises(review.ReviewFailure):
@@ -1358,7 +1363,7 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("pkg-50", user_prompt)
         self.assertIn("`Cargo.lock`", user_prompt)
         provider = model.requests[0]["body"]["provider"]
-        self.assertEqual(provider, {"data_collection": "deny", "zdr": True, "require_parameters": True})
+        self.assertEqual(provider, {"data_collection": "deny", "zdr": True, "require_parameters": True, "only": ["cloudflare", "inferact-vllm"], "order": ["cloudflare", "inferact-vllm"], "allow_fallbacks": True})
 
         # Custom quantization list and lockfile-only PR still inlining within limit
         git(self.repo, "checkout", "-q", "-b", "pr-lock-only", self.base)
