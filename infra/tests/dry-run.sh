@@ -152,6 +152,46 @@ check "identical connection string" test "$first" = "$second"
 third=$("$tfstate" --print-only --print 2>/dev/null) || third=''
 check "--print-only returns the same connection string" test "$first" = "$third"
 
+# ---------------------------------------------------------------- 3b. readiness probe
+echo "== 3b. create-tfstate-db.sh readiness probe (psql, docker fallback, last error)"
+probe_bin=$work/probe-bin
+mkdir -p "$probe_bin"
+cat >"$probe_bin/psql-ok" <<'SH'
+#!/usr/bin/env bash
+echo psql >>"$PROBE_LOG"; echo 1
+SH
+cat >"$probe_bin/psql-refused" <<'SH'
+#!/usr/bin/env bash
+echo 'psql: error: connection to server failed: Connection refused' >&2; exit 2
+SH
+cat >"$probe_bin/docker" <<'SH'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >>"$PROBE_LOG"; printf '%s\n' "$TFSTATE_CONN" >"$PROBE_LOG.conn"; echo 1
+SH
+chmod +x "$probe_bin"/*
+export PROBE_LOG=$work/probe.log
+expected_conn=${first#PG_CONN_STR=}
+: >"$PROBE_LOG"
+out=$(TFSTATE_PSQL_BIN="$probe_bin/psql-ok" TFSTATE_DOCKER_BIN="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
+check "psql installed: probed with psql, docker unused" test "$(cat "$PROBE_LOG")" = psql
+check "psql installed: connection string printed" test "$out" = "$first"
+: >"$PROBE_LOG"
+out=$(TFSTATE_PSQL_BIN=gf-dry-run-no-psql TFSTATE_DOCKER_BIN="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
+check "psql missing: probed through a postgres client container" grep -q '^docker run --rm -e TFSTATE_CONN .* postgres:17-alpine ' "$PROBE_LOG"
+not_in_file() { ! grep -qF -- "$1" "$2"; }
+check "psql missing: connection string kept off the docker command line" not_in_file "$expected_conn" "$PROBE_LOG"
+check "psql missing: container receives the connection string" test "$(cat "$PROBE_LOG.conn")" = "$expected_conn"
+check "psql missing: connection string printed" test "$out" = "$first"
+rc=0
+out=$(TFSTATE_PSQL_BIN=gf-dry-run-no-psql TFSTATE_DOCKER_BIN=gf-dry-run-no-docker "$tfstate" --print 2>&1) || rc=$?
+check "no psql and no docker: immediate exit 5 (rc=$rc)" test "$rc" = 5
+check "no psql and no docker: message names the missing tools" grep -q 'neither psql nor docker is installed' <<<"$out"
+rc=0
+out=$(TFSTATE_PSQL_BIN="$probe_bin/psql-refused" TFSTATE_WAIT_SECONDS=0 TFSTATE_WAIT_INTERVAL=1 "$tfstate" --print 2>&1) || rc=$?
+check "database unreachable: exit 5 after the wait (rc=$rc)" test "$rc" = 5
+check "database unreachable: last psql error shown" grep -q 'last error: psql: error: .*Connection refused' <<<"$out"
+unset PROBE_LOG
+
 # ---------------------------------------------------------------- 4. IDs by name
 echo "== 4. railway-ids.sh"
 ids=$("$root/infra/scripts/railway-ids.sh" gitfacet-tfstate production postgres 2>&1) || ids=''

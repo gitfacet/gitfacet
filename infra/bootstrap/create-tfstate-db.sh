@@ -10,7 +10,9 @@
 #   --print       outside GitHub Actions, prints the PG_CONN_STR=… line (otherwise silent)
 #
 # Inputs: RAILWAY_API_TOKEN (required), RAILWAY_WORKSPACE_ID, TFSTATE_PROJECT_NAME,
-#         RAILWAY_GRAPHQL_ENDPOINT, TFSTATE_SKIP_WAIT=1 (skip waiting for the database).
+#         RAILWAY_GRAPHQL_ENDPOINT, TFSTATE_SKIP_WAIT=1 (skip waiting for the database),
+#         TFSTATE_WAIT_SECONDS (default 300), TFSTATE_CLIENT_IMAGE (psql image used when psql is
+#         not installed; default postgres:17-alpine).
 # Under GitHub Actions: masks the password and connection string before any other output, then
 # writes PG_CONN_STR to $GITHUB_ENV.
 set -euo pipefail
@@ -130,13 +132,33 @@ fi
 for m in ${messages[@]+"${messages[@]}"}; do echo "create-tfstate-db: $m" >&2; done
 
 if [[ ${TFSTATE_SKIP_WAIT:-0} != 1 && $print_only == 0 ]]; then
-  deadline=$(($(date +%s) + 300))
-  until psql "$conn" -tAc 'select 1' >/dev/null 2>&1; do
+  # Readiness probe. GitHub-hosted runners ship psql; self-hosted runners only guarantee docker
+  # (tests/ci/tasks.sh, PREREQS), so the probe falls back to a throwaway psql container. The
+  # connection string reaches the container through its environment, never its command line.
+  psql_bin=${TFSTATE_PSQL_BIN:-psql}
+  docker_bin=${TFSTATE_DOCKER_BIN:-docker}
+  client_image=${TFSTATE_CLIENT_IMAGE:-postgres:17-alpine}
+  if command -v "$psql_bin" >/dev/null 2>&1; then
+    probe() { PGCONNECT_TIMEOUT=10 "$psql_bin" "$conn" -tAc 'select 1'; }
+  elif command -v "$docker_bin" >/dev/null 2>&1; then
+    echo "create-tfstate-db: psql not installed, probing through a $client_image container" >&2
+    # shellcheck disable=SC2016 # expanded inside the container
+    probe() { TFSTATE_CONN=$conn "$docker_bin" run --rm -e TFSTATE_CONN -e PGCONNECT_TIMEOUT=10 \
+      --entrypoint sh "$client_image" -c 'exec psql "$TFSTATE_CONN" -tAc "select 1"'; }
+  else
+    echo "create-tfstate-db: neither psql nor docker is installed, cannot check the database" >&2
+    exit 5
+  fi
+  wait_seconds=${TFSTATE_WAIT_SECONDS:-300}
+  deadline=$(($(date +%s) + wait_seconds))
+  last_error=''
+  until last_error=$(probe 2>&1 >/dev/null); do
     if (($(date +%s) > deadline)); then
-      echo "create-tfstate-db: database did not respond to 'select 1' after 5 minutes" >&2
+      echo "create-tfstate-db: database did not respond to 'select 1' after $wait_seconds seconds" >&2
+      [[ -z $last_error ]] || printf 'create-tfstate-db: last error: %s\n' "$(tail -n 3 <<<"$last_error")" >&2
       exit 5
     fi
-    sleep 10
+    sleep "${TFSTATE_WAIT_INTERVAL:-10}"
   done
 fi
 
