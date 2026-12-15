@@ -158,7 +158,7 @@ probe_bin=$work/probe-bin
 mkdir -p "$probe_bin"
 cat >"$probe_bin/psql-ok" <<'SH'
 #!/usr/bin/env bash
-echo psql >>"$PROBE_LOG"; echo 1
+printf 'psql %s\n' "$*" >>"$PROBE_LOG"; printf '%s %s\n' "$PGHOST:$PGPORT" "$PGPASSWORD" >"$PROBE_LOG.env"; echo 1
 SH
 cat >"$probe_bin/psql-refused" <<'SH'
 #!/usr/bin/env bash
@@ -166,21 +166,26 @@ echo 'psql: error: connection to server failed: Connection refused' >&2; exit 2
 SH
 cat >"$probe_bin/docker" <<'SH'
 #!/usr/bin/env bash
-printf 'docker %s\n' "$*" >>"$PROBE_LOG"; printf '%s\n' "$TFSTATE_CONN" >"$PROBE_LOG.conn"; echo 1
+printf 'docker %s\n' "$*" >>"$PROBE_LOG"; printf '%s %s\n' "$PGHOST:$PGPORT" "$PGPASSWORD" >"$PROBE_LOG.env"; echo 1
 SH
 chmod +x "$probe_bin"/*
 export PROBE_LOG=$work/probe.log
-expected_conn=${first#PG_CONN_STR=}
+expected_password=${first#PG_CONN_STR=postgres://tfstate:}
+expected_password=${expected_password%%@*}
+expected_env="tfstate.proxy.rlwy.test:54321 $expected_password"
+not_in_file() { ! grep -qF -- "$1" "$2"; }
 : >"$PROBE_LOG"
 out=$(TFSTATE_PSQL_BIN="$probe_bin/psql-ok" TFSTATE_DOCKER_BIN="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
-check "psql installed: probed with psql, docker unused" test "$(cat "$PROBE_LOG")" = psql
+check "psql installed: probed with psql, docker unused" test "$(cat "$PROBE_LOG")" = "psql -tAc select 1"
+check "psql installed: password kept off the psql command line" not_in_file "$expected_password" "$PROBE_LOG"
+check "psql installed: host, port and password passed through PG* variables" test "$(cat "$PROBE_LOG.env")" = "$expected_env"
 check "psql installed: connection string printed" test "$out" = "$first"
 : >"$PROBE_LOG"
 out=$(TFSTATE_PSQL_BIN=gf-dry-run-no-psql TFSTATE_DOCKER_BIN="$probe_bin/docker" "$tfstate" --print 2>/dev/null) || out=''
-check "psql missing: probed through a postgres client container" grep -q '^docker run --rm -e TFSTATE_CONN .* postgres:17-alpine ' "$PROBE_LOG"
-not_in_file() { ! grep -qF -- "$1" "$2"; }
-check "psql missing: connection string kept off the docker command line" not_in_file "$expected_conn" "$PROBE_LOG"
-check "psql missing: container receives the connection string" test "$(cat "$PROBE_LOG.conn")" = "$expected_conn"
+check "psql missing: probed through a digest-pinned postgres client container" \
+  grep -Eq '^docker run --rm (-e PG[A-Z_]+ )+--entrypoint psql postgres:17-alpine@sha256:[0-9a-f]{64} -tAc select 1$' "$PROBE_LOG"
+check "psql missing: password kept off the docker command line" not_in_file "$expected_password" "$PROBE_LOG"
+check "psql missing: container receives host, port and password" test "$(cat "$PROBE_LOG.env")" = "$expected_env"
 check "psql missing: connection string printed" test "$out" = "$first"
 rc=0
 out=$(TFSTATE_PSQL_BIN=gf-dry-run-no-psql TFSTATE_DOCKER_BIN=gf-dry-run-no-docker "$tfstate" --print 2>&1) || rc=$?
