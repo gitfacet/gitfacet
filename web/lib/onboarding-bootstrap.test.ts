@@ -14,6 +14,10 @@ test("derives safe, unique directory names", () => {
   assert.equal(name, "alice-team-2");
   assert.match(name, /^[a-z0-9][a-z0-9._-]*$/);
   assert.equal(validateDirectoryUsername("agent-ci"), "The agent- prefix is reserved.");
+  // Same base as the gateway's name for that email (issue #187).
+  assert.equal(deriveDirectoryUsername("ASauvage2+QA@gmail.com"), "asauvage2-qa");
+  assert.equal(deriveDirectoryUsername("agent-x@example.com"), "member");
+  assert.equal(deriveDirectoryUsername("a+@example.com", ["a-"]), "a--2");
 });
 
 test("validates repository names and builds least-privilege GitHub URLs", () => {

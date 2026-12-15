@@ -200,6 +200,49 @@ mod tests {
         );
     }
 
+    /// Issue #187: `a+b@…` and `a-b@…` both derive `a-b`. The derived name is only a hint: each
+    /// account gets the entry bound to its own subject or exact email, never the other's.
+    #[test]
+    fn a_shared_derived_name_never_shares_rights() {
+        let dir = "version: 3\nidentities:\n  asauvage2-qa:\n    admin: true\n    iss: https://auth.acme.test\n    sub: user_qa\n    email: asauvage2+qa@gmail.com\n  a-b:\n    email: a-b@other.test\n";
+        let a = Acl::from_files(vec![(".org/identities.yaml", dir)]).unwrap();
+        assert_eq!(
+            a.resolve_person(who(
+                "user_qa",
+                Some("asauvage2+qa@gmail.com"),
+                "asauvage2-qa"
+            )),
+            Ok(Person::Bound("asauvage2-qa".into()))
+        );
+        // Another account deriving the same name: refused, even with a similar address.
+        assert_eq!(
+            a.resolve_person(who(
+                "user_other",
+                Some("asauvage2-qa@gmail.com"),
+                "asauvage2-qa"
+            )),
+            Err(DirectoryError::NameTaken("asauvage2-qa".into()))
+        );
+        // `a+b@other.test` derives `a-b` but is not the pending `a-b@other.test`.
+        assert_eq!(
+            a.resolve_person(who("user_ab", Some("a+b@other.test"), "a-b")),
+            Err(DirectoryError::NameTaken("a-b".into()))
+        );
+        assert_eq!(
+            a.resolve_person(who("user_ab", Some("a-b@other.test"), "a-b")),
+            Ok(Person::Pending("a-b".into()))
+        );
+        // Same local part at another domain: a different person, refused.
+        assert_eq!(
+            a.resolve_person(who(
+                "user_x",
+                Some("asauvage2+qa@other.test"),
+                "asauvage2-qa"
+            )),
+            Err(DirectoryError::NameTaken("asauvage2-qa".into()))
+        );
+    }
+
     #[test]
     fn issuerless_provider_keeps_its_name() {
         let a = acl(DIR);

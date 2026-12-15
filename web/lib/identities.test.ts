@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { resolve } from "./acl.ts";
-import { applyChange, IdentityError, parseIdentities, parseRequest, type IdentityChange } from "./identities.ts";
+import { applyChange, IdentityError, MAX_NAME, NAME_RE, parseIdentities, parseRequest, personIdFromEmail, SERVICE_PREFIX, type IdentityChange } from "./identities.ts";
 import { buildModel } from "./model.ts";
 import { change as serviceChange, createServiceAccount, mintServiceToken, removeIdentity, type MachineClient, type MachineOwnership } from "./service-accounts.ts";
 import { mayReadDirectory, previewIdentityChange, previewRemoval, saveIdentityChange, type IdentityDeps } from "./identities-save.ts";
@@ -10,6 +12,20 @@ const LEGACY = "version: 2\n# Directory of people\nusers:\n  etienne:\n    admin
 const IDS =
   "version: 3\nidentities:\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    email: alice@acme.test\n  bob:\n    sub: user_b\n  agent-ci:\n    type: service\n    owner: alice\n    sub: mch_ci\n";
 const ROOT = 'version: 2\ngrants:\n  "@all": read\n';
+
+// Shared with the gateway (server/crates/core/src/types.rs): an email gives the same name on both
+// sides, so `asauvage2+qa@gmail.com` is `asauvage2-qa` everywhere (issue #187).
+test("derives the gateway's name from any email", () => {
+  const vectors = JSON.parse(readFileSync(join(import.meta.dirname, "../../server/crates/core/src/person_id_vectors.json"), "utf8")) as { cases: { email: string; name: string }[] };
+  assert.ok(vectors.cases.length > 20);
+  for (const { email, name } of vectors.cases) {
+    const got = personIdFromEmail(email);
+    assert.equal(got, name, email);
+    assert.ok(NAME_RE.test(got) && got.length <= MAX_NAME && !got.startsWith(SERVICE_PREFIX), `${email} → ${got}`);
+  }
+  assert.equal(personIdFromEmail(null), "member");
+  assert.equal(personIdFromEmail("+@acme.test", "claire"), "claire");
+});
 const PRIVATE = 'version: 2\ninherit: false\ngrants:\n  etienne: admin\n';
 
 async function model(files: Record<string, string>) {

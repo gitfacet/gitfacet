@@ -41,6 +41,7 @@ Generated and validated names MUST match `^[a-z0-9][a-z0-9._-]*$`, be at most 64
 - **GIVEN** an email local part contains uppercase or punctuation and the base name is in a caller-supplied list
 - **WHEN** onboarding derives a username
 - **THEN** it returns a normalized valid name with a free numeric suffix
+- **AND** the base name is the one the gateway derives from the same email (`asauvage2+qa@gmail.com` → `asauvage2-qa`), with the shared rule of `server/crates/core/src/person_id_vectors.json`
 
 ### Requirement: status inspection and directory isolation
 

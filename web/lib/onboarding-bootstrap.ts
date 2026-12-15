@@ -1,5 +1,5 @@
 import { isMap, isScalar, isSeq, parseDocument, stringify, type YAMLMap } from "yaml";
-import { applyChange, IDENTITIES_PATH, IDENTITIES_VERSION, IdentityError, MAX_NAME, NAME_RE, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
+import { applyChange, FALLBACK_NAME, IDENTITIES_PATH, IDENTITIES_VERSION, IdentityError, MAX_NAME, NAME_RE, personIdFromEmail, SERVICE_PREFIX, USERS_PATH, type Identity } from "./identities.ts";
 import { blockedReason, classifyPushFailure, EditError, PUSH_FAILURE_TEXT, renderPermissions as editPermissions, type DesiredGrant, type PushFailure } from "./permissions-edit.ts";
 import { lineDiff, ownLinesDiff, type FileDiff } from "./line-diff.ts";
 
@@ -27,17 +27,12 @@ export type RepoBootstrapInspection = {
   error?: string;
 };
 
-function cleanName(raw: string, fallback: string): string {
-  let name = raw.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[._-]+/, "");
-  if (!name || name.startsWith(SERVICE_PREFIX)) name = fallback;
-  name = name.replace(/[^a-z0-9][^a-z0-9._-]*$/g, "").slice(0, MAX_NAME);
-  if (!name || !/^[a-z0-9]/.test(name) || name.startsWith(SERVICE_PREFIX)) name = fallback;
-  return name.slice(0, MAX_NAME);
-}
-
-/** Derives a stable ACL identity and makes it unique against existing directory keys. */
-export function deriveDirectoryUsername(email: string | null | undefined, existingNames: Iterable<string> = [], fallback = "member"): string {
-  const base = cleanName((email ?? "").split("@")[0], cleanName(fallback, "member"));
+/**
+ * Derives a stable ACL identity and makes it unique against existing directory keys. The base is the
+ * gateway's own name for that email (`personIdFromEmail`), suffixed `-2`, `-3`… when already taken.
+ */
+export function deriveDirectoryUsername(email: string | null | undefined, existingNames: Iterable<string> = [], fallback = FALLBACK_NAME): string {
+  const base = personIdFromEmail(email, personIdFromEmail(fallback));
   const taken = new Set([...existingNames].map((n) => n.toLowerCase()));
   if (!taken.has(base)) return base;
   for (let i = 2; i < 10000; i++) {

@@ -26,8 +26,8 @@ pub use maintenance::{
 pub use secret::{loggable, mask_credentials, Secret};
 pub use traits::{IdentityProvider, JoshRuntime, PolicyStore, TenantResolver, UpstreamBackend};
 pub use types::{
-    is_external_subject, is_person_id, parse_git_path, valid_tenant_id, AuthenticatedIdentity,
-    BranchSnapshot, JoshError, JoshLease, JoshOp, ProtectedResourceMetadata, RepoKey, RepoPath,
-    RepoSession, RequestTarget, Resolution, TenantContext, TenantError, UpstreamAccess,
-    UpstreamDenied, Verdict, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
+    is_external_subject, is_person_id, parse_git_path, person_id_from_email_local, valid_tenant_id,
+    AuthenticatedIdentity, BranchSnapshot, JoshError, JoshLease, JoshOp, ProtectedResourceMetadata,
+    RepoKey, RepoPath, RepoSession, RequestTarget, Resolution, TenantContext, TenantError,
+    UpstreamAccess, UpstreamDenied, Verdict, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };

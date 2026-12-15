@@ -434,10 +434,10 @@ The raw HTTP path, **not decoded**, must have the form `/<repo_path>.git<suffix>
 
 | Value | `person` |
 |---|---|
-| absent or `email` (default) | part before `@` of the verified address, in lowercase (current behavior) |
+| absent or `email` (default) | part before `@` of the verified address, in lowercase, made a valid identifier by `person_id_from_email_local` (`asauvage2+qa` → `asauvage2-qa`, issue #187); never refused |
 | any other name, for example `preferred_username` | value of this claim, in lowercase |
 
-In both cases the result must pass `is_person_id`, otherwise `Refused`. The checks on `email`, `email_verified`, `hd` and `ORG_DOMAIN` remain mandatory only if the chosen claim is `email` or if `ORG_DOMAIN` is defined.
+With another claim, the result must pass `is_person_id`, otherwise `Refused`. The checks on `email`, `email_verified`, `hd` and `ORG_DOMAIN` remain mandatory only if the chosen claim is `email` or if `ORG_DOMAIN` is defined.
 
 **Verified compatibility with the `gfct` client** (`cli/`) and the Clerk instance `https://glorious-leech-9328.clerk.accounts.dev`:
 
@@ -461,7 +461,7 @@ In both cases the result must pass `is_person_id`, otherwise `Refused`. The chec
 | `ORG_DOMAIN`, `OIDC_AUDIENCES` | not defined |
 | `PUBLIC_URL` | `https://git.gitfacet.com` (`https://git-staging.gitfacet.com` in preproduction) |
 
-**Known risk.** With `OIDC_USER_CLAIM=email`, two members of the same organization whose addresses have the same part before `@` (`alice@a.com` and `alice@b.com`) are the same `person` in the permission files. The risk is limited to the inside of an organization, whose administrator invites the members themselves. `OIDC_USER_CLAIM=preferred_username` removes it if user names are enabled in Clerk. See open point O1 (§6).
+**Known risk (superseded by ADR-013 and ADR-015).** Rights now follow the directory entry bound to the account's (`iss`, `sub`) or exact verified email, so the derived `person` is only a readable name: two addresses giving the same one never share rights. Original text: with `OIDC_USER_CLAIM=email`, two members of the same organization whose addresses have the same part before `@` (`alice@a.com` and `alice@b.com`) are the same `person` in the permission files. The risk is limited to the inside of an organization, whose administrator invites the members themselves. `OIDC_USER_CLAIM=preferred_username` removes it if user names are enabled in Clerk. See open point O1 (§6).
 
 **Clerk token template `git-acl`.** It is no longer used: it only fed the `/git-token` page, removed (§4.6). If it is kept for another use, it must carry `aud`, `email`, `email_verified`; `sub` is added automatically by Clerk.
 
