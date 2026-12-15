@@ -1325,6 +1325,92 @@ except ImportError:
 jobs = wf["jobs"]
 order = list(jobs)  # declaration order is topological in this file
 
+# SaaS gateway and web images build in parallel after the same gate. Each job owns one image,
+# pushes it, and verifies that GHCR kept it private. Production promotes both staging digests and
+# never rebuilds the web image.
+build = jobs.get("build", {})
+build_web = jobs.get("build-web", {})
+if not build_web:
+    failures = ["cd-saas.yml: missing parallel build-web job"]
+else:
+    build_if = str(build.get("if") or "")
+    web_if = str(build_web.get("if") or "")
+    if build.get("needs") != ["gate"] or build_web.get("needs") != ["gate"]:
+        failures = ["cd-saas.yml: build and build-web must both need gate"]
+    elif build_if != web_if:
+        failures = ["cd-saas.yml: build and build-web must use the same if condition"]
+    else:
+        failures = []
+    if build.get("runs-on") != "ubuntu-latest" or build_web.get("runs-on") != "ubuntu-latest":
+        failures.append("cd-saas.yml: build and build-web must run on ubuntu-latest")
+    if build.get("outputs", {}).get("gateway_image") != "${{ steps.push.outputs.gateway_image }}" or \
+       "web_image" in build.get("outputs", {}):
+        failures.append("cd-saas.yml: build must output only gateway_image")
+    if build_web.get("outputs", {}).get("web_image") != "${{ steps.push.outputs.web_image }}" or \
+       "gateway_image" in build_web.get("outputs", {}):
+        failures.append("cd-saas.yml: build-web must output only web_image")
+    build_text = "\n".join(str(s.get("run", "")) + "\n" + str(s.get("name", "")) for s in build.get("steps", []))
+    web_text = "\n".join(str(s.get("run", "")) + "\n" + str(s.get("name", "")) for s in build_web.get("steps", []))
+    if 'ghcr-assert-private.sh "$GATEWAY_REPO"' not in build_text or 'ghcr-assert-private.sh "$WEB_REPO"' in build_text:
+        failures.append("cd-saas.yml: build must push and assert only the private gateway image")
+    if 'ghcr-assert-private.sh "$WEB_REPO"' not in web_text:
+        failures.append("cd-saas.yml: build-web must assert the private web image")
+    build_steps = json.dumps(build.get("steps", []))
+    web_steps = json.dumps(build_web.get("steps", []))
+    if 'scope=git-acl-dist' not in build_steps or 'scope=gitfacet-gateway-saas' not in build_steps:
+        failures.append("cd-saas.yml: gateway build must read both GHA cache scopes")
+    if 'scope=gitfacet-web' not in web_steps or 'scope=gitfacet-gateway-saas' in web_steps:
+        failures.append("cd-saas.yml: web build must use its own GHA cache scope")
+
+staging = jobs.get("deploy-staging", {})
+staging_needs = staging.get("needs", [])
+if not all(n in staging_needs for n in ("gate", "build", "build-web")):
+    failures.append("cd-saas.yml: deploy-staging must need gate, build, and build-web")
+if "needs.build-web.result == 'success'" not in str(staging.get("if") or ""):
+    failures.append("cd-saas.yml: deploy-staging must require build-web on workflow_run")
+staging_images = next((s for s in staging.get("steps", []) if s.get("id") == "images"), {})
+if (staging_images.get("env", {}) or {}).get("BUILT_GW") != "${{ needs.build.outputs.gateway_image }}" or \
+   (staging_images.get("env", {}) or {}).get("BUILT_WEB") != "${{ needs.build-web.outputs.web_image }}":
+    failures.append("cd-saas.yml: deploy-staging must consume both parallel build outputs")
+
+production = jobs.get("deploy-production", {})
+production_text = "\n".join(str(s.get("run", "")) + "\n" + str(s.get("name", "")) + "\n" + str(s.get("uses", "")) for s in production.get("steps", []))
+if "docker/build-push-action@" in production_text or "docker/setup-buildx-action@" in production_text:
+    failures.append("cd-saas.yml: deploy-production must not rebuild or publish the web image")
+prod_images = next((s for s in production.get("steps", []) if s.get("id") == "images"), {})
+prod_image_env = prod_images.get("env", {}) or {}
+if prod_image_env.get("STAGED_GW") != "${{ needs.deploy-staging.outputs.gateway_image }}" or \
+   prod_image_env.get("STAGED_WEB") != "${{ needs.deploy-staging.outputs.web_image }}":
+    failures.append("cd-saas.yml: deploy-production must promote both staging image outputs")
+if "${{ inputs.gateway_image }}" not in str(prod_image_env.get("IN_GW")) or \
+   "${{ inputs.web_image_production }}" not in str(prod_image_env.get("IN_WEB")):
+    failures.append("cd-saas.yml: production manual image inputs must remain available")
+for job_name in ("deploy-staging", "deploy-production"):
+    job = jobs.get(job_name, {})
+    tofu_steps = [s for s in job.get("steps", [])
+                  if "tofu -chdir" in str(s.get("run", "")) or
+                  "untaint-railway-services.sh" in str(s.get("run", "")) or
+                  "railway-prepare-apply.sh" in str(s.get("run", ""))]
+    if not tofu_steps or any((s.get("env", {}) or {}).get("TF_PLUGIN_CACHE_DIR") != "${{ runner.temp }}/tf-plugin-cache" for s in tofu_steps):
+        failures.append("cd-saas.yml: %s must set TF_PLUGIN_CACHE_DIR on every OpenTofu step" % job_name)
+    cache_steps = [s for s in job.get("steps", []) if str(s.get("uses", "")).startswith("actions/cache@")]
+    if not cache_steps or "infra/**/.terraform.lock.hcl" not in str(cache_steps[0].get("with", {}).get("key", "")):
+        failures.append("cd-saas.yml: %s must cache OpenTofu providers by lockfiles" % job_name)
+
+try:
+    import yaml
+    cd_dist = yaml.safe_load(open(str(__import__('pathlib').Path(sys.argv[1]).with_name("cd-dist.yml")), encoding="utf-8"))
+except (ImportError, FileNotFoundError):
+    cd_dist = None
+if cd_dist:
+    dist_build = next((s for s in cd_dist["jobs"]["package"]["steps"] if str(s.get("uses", "")).startswith("docker/build-push-action@")), {})
+    dist_cache = str(dist_build.get("with", {}).get("cache-from", ""))
+    if "scope=git-acl-dist" not in dist_cache or "scope=gitfacet-gateway-saas" not in dist_cache:
+        failures.append("cd-dist.yml: package must read both GHA cache scopes")
+    package_script = "\n".join(str(s.get("run", "")) for s in cd_dist["jobs"]["package"]["steps"])
+    if "command -v pigz" not in package_script or "gzip -1" not in package_script or "git-acl-release.tar.gz.sha256" not in package_script:
+        failures.append("cd-dist.yml: package must use pigz with gzip fallback and preserve the checksum artifact")
+
 def needs(j):
     n = jobs[j].get("needs", [])
     return [n] if isinstance(n, str) else n
@@ -1374,7 +1460,7 @@ push = {"github.event_name": "workflow_run", "github.event.workflow_run.conclusi
         "github.repository": "gitfacet/gitfacet", "vars.SAAS_CD_ENABLED": "true"}
 started = {"deploy-staging": {"apply_started": "true"}, "deploy-production": {"apply_started": "true"}}
 prod_jobs = [j for j in order if jobs[j].get("environment") == "production"]
-failures = []
+failures = globals().get("failures", [])
 def expect(name, scenario, want):
     got = run(scenario)
     for j, w in want.items():
