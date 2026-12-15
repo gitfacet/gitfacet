@@ -38,7 +38,9 @@ import sys
 SDK_REQUIRED = {
     "web": {
         "BETTER_AUTH_SECRET": "better-auth: signs sessions and encrypts the issuer's signing keys",
-        "BETTER_AUTH_API_KEY": "@better-auth/infra: sends sign-in codes and invitations; nobody can verify an email without it",
+        # "A or B": one of the two. Email goes through Resend's SMTP relay (SMTP_PASSWORD) or Better
+        # Auth Infrastructure (BETTER_AUTH_API_KEY); with neither, nobody can verify an email.
+        "BETTER_AUTH_API_KEY or SMTP_PASSWORD": "sign-in codes and invitations are sent through one of them",
         "BETTER_AUTH_URL": "better-auth: base URL of the OIDC issuer the gateway trusts",
     },
     "gateway": {},
@@ -151,7 +153,7 @@ def main():
             problems.append(f"{service}: no required variable found in the code: is the scan broken?")
         names = set(given[service])
         have = names | image_env
-        for group in required + [(n,) for n in SDK_REQUIRED[service]]:
+        for group in required + [tuple(n.split(" or ")) for n in SDK_REQUIRED[service]]:
             if not have & set(group):
                 problems.append(f"{service}: the image requires {' or '.join(group)}, which the {service} service does not set")
         for n in sorted(names - read - set(PLATFORM[service])):

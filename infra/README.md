@@ -64,7 +64,9 @@ bash infra/bootstrap/create-tfstate-db.sh --print-only --print   # connection st
 |---|---|
 | `RAILWAY_API_TOKEN` | `TF_VAR_railway_token` (both Railway providers); `PG_CONN_STR` via bootstrap |
 | `BETTER_AUTH_SECRET` (environment secret, staging and production) | `TF_VAR_better_auth_secret` → `BETTER_AUTH_SECRET` of the `web` service |
-| `BETTER_AUTH_API_KEY` (environment secret) | `TF_VAR_better_auth_api_key` → `BETTER_AUTH_API_KEY` of `web` (Better Auth Infrastructure: dashboard and email) |
+| `BETTER_AUTH_API_KEY` (environment secret, optional with Resend) | `TF_VAR_better_auth_api_key` → `BETTER_AUTH_API_KEY` of `web` (Better Auth Infrastructure: dashboard, and email when Resend is off) |
+| `RESEND_API_KEY` (environment secret) | `TF_VAR_resend_api_key` → `SMTP_PASSWORD` of `web` (Resend SMTP relay), plus `EMAIL_FROM` = `GitFacet <no-reply@<web domain>>` |
+| `RESEND_DKIM_PUBLIC_KEY` / `RESEND_REGION` (environment variables) | `TF_VAR_resend_dkim_public_key` / `TF_VAR_resend_region` → Resend DNS records in Cloudflare (`modules/resend`) |
 | `GOOGLE_CLIENT_ID` (environment variable) / `GOOGLE_CLIENT_SECRET` (environment secret) | `TF_VAR_google_client_id` / `TF_VAR_google_client_secret` |
 | `CLOUDFLARE_API_TOKEN` (secret) | `TF_VAR_cloudflare_api_token` (Cloudflare provider; token scoped to the `gitfacet.com` zone) |
 | `CLOUDFLARE_ZONE_ID` (repository variable) | `TF_VAR_cloudflare_zone_id` |
@@ -412,11 +414,37 @@ Set in each GitHub environment (`staging`, `production`, and the plan environmen
 - `BETTER_AUTH_SECRET` (secret): `openssl rand -base64 32`, a different value per environment. It
   signs sessions and encrypts the signing keys stored in Postgres: rotating it signs everyone out
   and makes the stored keys unreadable.
-- `BETTER_AUTH_API_KEY` (secret): from the Better Auth dashboard. Sign-in codes, email
-  verification and invitations are sent through it; production refuses to start an email flow
-  without it.
+- Email, at least one of:
+  - `RESEND_API_KEY` (secret, preferred): a Resend API key with sending access. The web app sends
+    sign-in codes, email verification and invitations through `smtp.resend.com` with it, as
+    `GitFacet <no-reply@<web domain>>`. Requires `RESEND_DKIM_PUBLIC_KEY` (see "Resend" below).
+  - `BETTER_AUTH_API_KEY` (secret): from the Better Auth dashboard. Also turns on the dashboard and
+    audit logs; used for email only when `RESEND_API_KEY` is not set.
+  Production refuses to start an email flow with neither.
+- `RESEND_DKIM_PUBLIC_KEY` (variable): the DKIM TXT value Resend shows for the environment's
+  domain. `RESEND_REGION` (variable, optional): the domain's Resend region, default `us-east-1`.
 - `GOOGLE_CLIENT_ID` (variable) and `GOOGLE_CLIENT_SECRET` (secret), optional: a Google OAuth web
   client with redirect URI `https://<web domain>/api/auth/callback/google`.
+
+### Resend
+
+Each environment sends from its own web domain, so the two states never share a DNS name:
+`gitfacet.com` (production) and `staging.gitfacet.com` (staging). Resend has no maintained OpenTofu
+provider, so the domain itself is added once in Resend; OpenTofu owns its DNS records:
+
+1. In Resend, Domains → Add domain: `gitfacet.com` (or `staging.gitfacet.com`), in the region you
+   want (`RESEND_REGION`, default `us-east-1`).
+2. Copy the TXT value of `resend._domainkey` (starts with `p=`) into the environment variable
+   `RESEND_DKIM_PUBLIC_KEY`. Do not add the records by hand in Cloudflare.
+3. Create an API key with "Sending access", restricted to that domain, and store it as the
+   environment secret `RESEND_API_KEY`.
+4. Deploy. `modules/resend` publishes, relative to the domain: `resend._domainkey` (TXT, DKIM),
+   `send` (MX `feedback-smtp.<region>.amazonses.com`, priority 10) and `send` (TXT SPF). Then press
+   Verify in Resend.
+
+No DMARC record is managed: a second `_dmarc` record would invalidate the first, so add one only
+where none exists (for example `v=DMARC1; p=none;` on `_dmarc.gitfacet.com`). Secret variables are
+write-only on Railway: changing `RESEND_API_KEY` later needs a bump of `secrets_version`.
 
 Both roots also give the gateway `GITFACET_TOKEN_ENDPOINT` (`https://<web domain>/api/oauth/token`),
 which `gfct` reads from discovery to sign service accounts in.

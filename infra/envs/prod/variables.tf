@@ -126,9 +126,39 @@ variable "better_auth_secret" {
 }
 
 variable "better_auth_api_key" {
-  description = "Better Auth Infrastructure API key (secret BETTER_AUTH_API_KEY): dashboard, audit logs and transactional email. Without it the web app cannot send sign-in codes or invitations."
+  description = "Better Auth Infrastructure API key (secret BETTER_AUTH_API_KEY): dashboard and audit logs, and transactional email when Resend is not configured. Empty: not sent to Railway."
   type        = string
   sensitive   = true
+  default     = ""
+  nullable    = false
+}
+
+variable "resend_api_key" {
+  description = "Resend API key with sending access (secret RESEND_API_KEY), given to the web app as SMTP_PASSWORD for the smtp.resend.com relay. Empty: SMTP off, email goes through Better Auth Infrastructure."
+  type        = string
+  sensitive   = true
+  default     = ""
+  nullable    = false
+}
+
+variable "resend_dkim_public_key" {
+  description = "DKIM public key Resend shows for the web domain (variable RESEND_DKIM_PUBLIC_KEY, the \"p=...\" TXT value of resend._domainkey). Empty: no Resend DNS record."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "resend_region" {
+  description = "Resend region chosen when adding the domain (variable RESEND_REGION)."
+  type        = string
+  default     = "us-east-1"
+  nullable    = false
+}
+
+variable "email_from" {
+  description = "Sender of transactional email (EMAIL_FROM). Null: \"GitFacet <no-reply@<web_domain>>\"."
+  type        = string
+  default     = null
 }
 
 variable "google_client_id" {
@@ -161,7 +191,7 @@ variable "github_app" {
 variable "secrets_version" {
   description = "Bump to re-send secret variables to Railway."
   type        = string
-  default     = "3"
+  default     = "4"
 }
 
 variable "web_cdn_enabled" {

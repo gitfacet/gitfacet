@@ -9,8 +9,11 @@
 #
 # Reads (environment variables, as the workflow passes them):
 #   BETTER_AUTH_SECRET    at least 32 characters (openssl rand -base64 32); only its length is read.
-#   BETTER_AUTH_API_KEY   Better Auth Infrastructure key: sign-in codes and invitations are sent
-#                         through it; without it nobody can verify an email.
+#   RESEND_API_KEY or BETTER_AUTH_API_KEY  at least one: sign-in codes and invitations go through
+#                         Resend's SMTP relay (preferred) or Better Auth Infrastructure; with neither,
+#                         nobody can verify an email.
+#   RESEND_DKIM_PUBLIC_KEY  with RESEND_API_KEY: the DKIM TXT value Resend shows for the domain
+#                         ("p=..."), so the sending domain's DNS records exist and Resend accepts mail.
 #   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET  both or neither ("Continue with Google").
 #   production only: GH_APP_ID, GH_APP_SLUG, GH_APP_PRIVATE_KEY, GH_APP_WEBHOOK_SECRET,
 #   GH_APP_CLIENT_ID, GH_APP_CLIENT_SECRET.
@@ -34,7 +37,17 @@ if [[ -z $secret ]]; then
 elif ((${#secret} < 32)); then
   problems+=("BETTER_AUTH_SECRET is shorter than 32 characters (use: openssl rand -base64 32)")
 fi
-[[ -n ${BETTER_AUTH_API_KEY:-} ]] || problems+=("BETTER_AUTH_API_KEY is not set (Better Auth dashboard, API keys)")
+if [[ -z ${RESEND_API_KEY:-} && -z ${BETTER_AUTH_API_KEY:-} ]]; then
+  problems+=("neither RESEND_API_KEY (Resend, API keys) nor BETTER_AUTH_API_KEY (Better Auth dashboard) is set: no email can be sent")
+fi
+if [[ -n ${RESEND_API_KEY:-} ]]; then
+  dkim=${RESEND_DKIM_PUBLIC_KEY:-}
+  if [[ -z $dkim ]]; then
+    problems+=("RESEND_DKIM_PUBLIC_KEY is not set (Resend, Domains, the TXT value of resend._domainkey)")
+  elif [[ $dkim != p=* ]]; then
+    problems+=("RESEND_DKIM_PUBLIC_KEY must be the TXT value of resend._domainkey, starting with \"p=\"")
+  fi
+fi
 if [[ -n ${GOOGLE_CLIENT_ID:-} && -z ${GOOGLE_CLIENT_SECRET:-} ]] || [[ -z ${GOOGLE_CLIENT_ID:-} && -n ${GOOGLE_CLIENT_SECRET:-} ]]; then
   problems+=("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set together")
 fi

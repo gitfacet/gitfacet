@@ -13,6 +13,8 @@ locals {
       # A proxied record always has an automatic TTL on Cloudflare.
       ttl     = r.proxied ? 1 : r.ttl
       proxied = r.proxied
+      # Only MX records carry a priority (lower is preferred).
+      priority = r.type == "MX" ? r.priority : null
     }
   }
 }
@@ -25,4 +27,5 @@ resource "cloudflare_dns_record" "record" {
   content  = each.value.content
   ttl      = each.value.ttl
   proxied  = each.value.proxied
+  priority = each.value.priority
 }
