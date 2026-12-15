@@ -352,7 +352,7 @@ jobs:
           TRUSTED_REVIEW_AGENT_GZIP_B64: ${{ steps.ai-review-stage.outputs.review_agent_gzip_b64 }}
           GITFACET_REVIEW_MODEL: ${{ vars.GITFACET_REVIEW_MODEL }}
           GITFACET_REVIEW_REASONING_EFFORT: ${{ vars.GITFACET_REVIEW_REASONING_EFFORT }}
-          GITFACET_REVIEW_PROVIDERS: ${{ vars.GITFACET_REVIEW_PROVIDERS || 'cloudflare,deepseek' }}
+          GITFACET_REVIEW_PROVIDERS: ${{ vars.GITFACET_REVIEW_PROVIDERS || 'cloudflare,inferact-vllm' }}
           GITFACET_REVIEW_QUANTIZATIONS: ${{ vars.GITFACET_REVIEW_QUANTIZATIONS }}
           GITFACET_REVIEW_MAX_SECONDS: ${{ vars.GITFACET_REVIEW_MAX_SECONDS }}
         run: |

@@ -49,7 +49,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Sequence
 
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
-DEFAULT_PROVIDERS: tuple[str, ...] = ("cloudflare", "deepseek")
+DEFAULT_PROVIDERS: tuple[str, ...] = ("cloudflare", "inferact-vllm")
 DEFAULT_REASONING_EFFORT = "high"
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_QUANTIZATIONS: tuple[str, ...] = ("fp8", "mxfp8", "fp16", "bf16", "fp32", "unknown")
@@ -1035,7 +1035,7 @@ class OpenRouterClient:
         self.providers_seen: set[str] = set()
 
     def provider_preferences(self) -> dict[str, Any]:
-        prefs: dict[str, Any] = {"data_collection": "allow", "zdr": False, "require_parameters": True}
+        prefs: dict[str, Any] = {"data_collection": "deny", "zdr": True, "require_parameters": True}
         if self.providers:
             prefs["only"] = self.providers
             prefs["order"] = self.providers

@@ -589,9 +589,9 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(result.turns, 4)
         self.assertEqual(len(result.review["findings"]), 1)
         reqs = self.server.requests
-        self.assertEqual(reqs[0]["body"]["provider"], {"data_collection": "allow", "zdr": False, "require_parameters": True,
-                                                          "only": ["cloudflare", "deepseek"],
-                                                          "order": ["cloudflare", "deepseek"],
+        self.assertEqual(reqs[0]["body"]["provider"], {"data_collection": "deny", "zdr": True, "require_parameters": True,
+                                                          "only": ["cloudflare", "inferact-vllm"],
+                                                          "order": ["cloudflare", "inferact-vllm"],
                                                           "allow_fallbacks": True,
                                                           "quantizations": list(review.DEFAULT_QUANTIZATIONS)})
         self.assertEqual(reqs[0]["body"]["reasoning"], {"effort": "high"})
@@ -1363,7 +1363,7 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("pkg-50", user_prompt)
         self.assertIn("`Cargo.lock`", user_prompt)
         provider = model.requests[0]["body"]["provider"]
-        self.assertEqual(provider, {"data_collection": "allow", "zdr": False, "require_parameters": True, "only": ["cloudflare", "deepseek"], "order": ["cloudflare", "deepseek"], "allow_fallbacks": True})
+        self.assertEqual(provider, {"data_collection": "deny", "zdr": True, "require_parameters": True, "only": ["cloudflare", "inferact-vllm"], "order": ["cloudflare", "inferact-vllm"], "allow_fallbacks": True})
 
         # Custom quantization list and lockfile-only PR still inlining within limit
         git(self.repo, "checkout", "-q", "-b", "pr-lock-only", self.base)
