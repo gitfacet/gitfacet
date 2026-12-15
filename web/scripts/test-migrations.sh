@@ -26,19 +26,24 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 docker run -d --name "$NAME" -e POSTGRES_PASSWORD="$PASS" -e POSTGRES_DB=gitfacet -p 127.0.0.1::5432 "$PG_IMAGE" >/dev/null
 PORT="$(docker port "$NAME" 5432/tcp | head -1 | sed 's/.*://')"
+# Probe over TCP, never the Unix socket: the image's entrypoint first runs a temporary server
+# (socket only) to create the database, stops it, then starts the real one. A socket probe can
+# succeed on the temporary server and the next one land in the restart gap (seen on the slower
+# self-hosted runners). Only the final server listens on TCP.
+ready() { docker exec "$NAME" pg_isready -h 127.0.0.1 -U postgres -d gitfacet; }
 for _ in $(seq 1 60); do
-  docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null 2>&1 && break
+  ready >/dev/null 2>&1 && break
   sleep 1
 done
-if ! docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null; then
+if ! ready >/dev/null; then
   # The container is removed on exit: show why it is not answering first.
   docker inspect -f 'container: {{.State.Status}}, exit code {{.State.ExitCode}}, OOM killed {{.State.OOMKilled}}' "$NAME" >&2 || true
   docker logs --tail 50 "$NAME" >&2 || true
   fail "Postgres did not start"
 fi
-# pg_isready sometimes responds before initialization completes: wait for an actual query.
+# Then wait for an actual query, over TCP too.
 for _ in $(seq 1 30); do
-  docker exec "$NAME" psql -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1 && break
+  docker exec "$NAME" psql -h 127.0.0.1 -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1 && break
   sleep 1
 done
 export DATABASE_URL="postgresql://postgres:${PASS}@127.0.0.1:${PORT}/gitfacet"

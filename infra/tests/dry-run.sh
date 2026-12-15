@@ -670,7 +670,9 @@ else
   docker run -d --name "$pg_name" -e POSTGRES_PASSWORD=dryrun -e POSTGRES_DB=tfstate -p 127.0.0.1::5432 \
     "${PG_IMAGE:-postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0}" >/dev/null
   pg_port=$(docker port "$pg_name" 5432/tcp | head -n1 | sed 's/.*://')
-  for _ in $(seq 1 60); do docker exec "$pg_name" psql -U postgres -d tfstate -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
+  # Over TCP: the entrypoint's temporary init server answers on the Unix socket, then restarts
+  # (web/scripts/test-migrations.sh).
+  for _ in $(seq 1 60); do docker exec "$pg_name" psql -h 127.0.0.1 -U postgres -d tfstate -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
   pg_conn="postgres://postgres:dryrun@127.0.0.1:$pg_port/tfstate?sslmode=disable"
   pg_src() { printf '{"backend": "pg", "config": {"conn_str": "%s", "schema_name": "%s"}}' "$pg_conn" "$1"; }
   pg_position() { # <apex schema> <prod schema> [--export]
