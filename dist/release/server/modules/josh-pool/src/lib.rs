@@ -472,15 +472,24 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Port usable by a new `josh-proxy`: nothing listens on it locally, and binding without
-/// `SO_REUSEADDR` (like `josh-proxy`) succeeds on all interfaces, so no recent connections are in
-/// `TIME_WAIT`.
+/// Port usable by a new `josh-proxy`: nothing listens on it locally, and it can be bound on all
+/// interfaces.
 fn port_free(port: u16) -> bool {
     let local = SocketAddr::from(([127, 0, 0, 1], port));
     if TcpStream::connect_timeout(&local, Duration::from_millis(200)).is_ok() {
         return false;
     }
-    std::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).is_ok()
+    bind_without_listening(port).is_ok()
+}
+
+/// Never listens, unlike `std::net::TcpListener::bind`: a process forked meanwhile by another
+/// thread briefly inherits the socket, and a listening one would answer the readiness probe before
+/// `josh-proxy` has started. `SO_REUSEADDR` is what `TcpListener::bind` sets too.
+fn bind_without_listening(port: u16) -> std::io::Result<tokio::net::TcpSocket> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(SocketAddr::from(([0, 0, 0, 0], port)))?;
+    Ok(socket)
 }
 
 fn signal_group(pgid: i32, sig: i32) {
