@@ -165,8 +165,8 @@ jobs:
           run_security=false; flag_group "$security" && run_security=true
           run_load=false; (has e2e-load-1 || has e2e-load-2 || has e2e-load-3) && run_load=true
           load_parts="[1,2,3]"
-          load_parts="[$(for p in 1 2 3; do has "e2e-load-$p" && printf '%s,' "$p"; done | sed 's/,$//')]"
-          security_parts="[$(for p in 1 2; do has "e2e-security-$p" && printf '%s,' "$p"; done | sed 's/,$//')]"
+          load_parts="[$(for p in 1 2 3; do has "e2e-load-$p" && printf '%s,' "$p" || true; done | sed 's/,$//')]"
+          security_parts="[$(for p in 1 2; do has "e2e-security-$p" && printf '%s,' "$p" || true; done | sed 's/,$//')]"
           run_saas=false; flag_group "$saas" && run_saas=true
           run_public=false; flag_group "$public" && run_public=true
           build=false; { [ "$run_dist" = true ] || [ "$run_security" = true ] || [ "$run_load" = true ]; } && build=true
