@@ -2099,7 +2099,8 @@ def prepare(args: argparse.Namespace, has_key: bool) -> dict[str, Any]:
         else:
             quantizations = [item.strip() for item in quant_raw.split(",") if item.strip()]
         provider_raw = os.environ.get("GITFACET_REVIEW_PROVIDERS", "").strip()
-        providers = [p.strip() for p in provider_raw.split(",") if p.strip()] if provider_raw else list(DEFAULT_PROVIDERS)
+        providers = [p.strip() for p in provider_raw.split(",") if p.strip()] if provider_raw else []
+        providers = providers or list(DEFAULT_PROVIDERS)
         effort = (os.environ.get("GITFACET_REVIEW_REASONING_EFFORT") or "").strip() or DEFAULT_REASONING_EFFORT
         state.update({
             "status": "ready", "mergeBase": merge_base, "model": (os.environ.get("GITFACET_REVIEW_MODEL") or "").strip() or DEFAULT_MODEL,
@@ -2168,7 +2169,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             key,
             state["model"],
             base_url=state.get("baseUrl") or DEFAULT_BASE_URL,
-            providers=state.get("providers") or [],
+            providers=state.get("providers"),
             quantizations=state.get("quantizations", DEFAULT_QUANTIZATIONS),
             max_output_tokens=budget.max_output_tokens,
             reasoning_effort=state.get("effort", DEFAULT_REASONING_EFFORT),
