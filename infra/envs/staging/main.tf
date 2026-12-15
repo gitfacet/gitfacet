@@ -16,26 +16,20 @@ locals {
   oidc_issuer    = "https://${var.web_domain}/api/auth"
   gfct_client_id = "gfct"
 
-  # Transactional email: Resend's SMTP relay when RESEND_API_KEY is set (web/lib/server/mailer.ts),
-  # sending from the web domain; Better Auth Infrastructure otherwise. EMAIL_FROM is only set with
-  # SMTP on, and empty optional secrets are left out rather than sent to Railway as "".
+  # Transactional email: Resend's SMTP relay when RESEND_API_KEY is set (web/lib/server/mailer.ts);
+  # Better Auth Infrastructure otherwise. Staging has its own Resend key but sends from the
+  # production domain (gitfacet.com, one verified domain in Resend), so it publishes no DNS record:
+  # envs/prod owns the Resend records. EMAIL_FROM is only set with SMTP on, and empty optional
+  # secrets are left out rather than sent to Railway as "".
   smtp_enabled = nonsensitive(var.resend_api_key != "")
 
   web_email_variables = {
-    for k, v in { EMAIL_FROM = coalesce(var.email_from, "GitFacet <no-reply@${var.web_domain}>") } : k => v if local.smtp_enabled
+    for k, v in { EMAIL_FROM = coalesce(var.email_from, "GitFacet Staging <no-reply@${var.zone}>") } : k => v if local.smtp_enabled
   }
 
   web_optional_secrets = {
     for k, v in { BETTER_AUTH_API_KEY = var.better_auth_api_key, SMTP_PASSWORD = var.resend_api_key } : k => v if v != ""
   }
-}
-
-module "resend" {
-  source          = "../../modules/resend"
-  domain          = var.web_domain
-  zone            = var.zone
-  dkim_public_key = var.resend_dkim_public_key
-  region          = var.resend_region
 }
 
 module "railway" {
@@ -90,7 +84,7 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  records = merge(module.railway.dns_records, module.resend.dns_records)
+  records = module.railway.dns_records
 }
 
 # Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy

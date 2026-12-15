@@ -793,10 +793,14 @@ main, outputs = (open(f"{d}/{f}", encoding="utf-8").read() for f in ("main.tf", 
 main = re.sub(r" +=", " =", main)  # tofu fmt aligns the equals signs
 railway_outputs = open(sys.argv[2], encoding="utf-8").read()
 needles = [
-    # Railway gateway records plus the Resend sending-domain records (resend._domainkey, send):
-    # neither touches the apex, its _railway-verify record or www.
+    # Railway gateway records plus the Resend sending-domain records (resend._domainkey, then send
+    # and rsend in a second dns instance applied after the first): none touches the apex, its
+    # _railway-verify record or www.
     '{ for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }',
     'module.resend.dns_records',
+    'module "dns_resend"',
+    'records = module.resend.return_path_records',
+    'depends_on = [module.dns]',
     'APP_URL = "https://' + '$' + '{var.web_domain}"',
     'GITHUB_APP_SLUG = var.github_app.slug',
     'GITHUB_WEBHOOK_SECRET',
@@ -810,6 +814,48 @@ sys.exit(0 if ok else 1)
 PY2
 }
 check "prod: no apex record or zone setting, gateway records only, web_domain exported" prod_domain_contract
+# modules/resend publishes what Resend shows for gitfacet.com (eu-west-1): DKIM TXT, and CNAMEs
+# send and rsend (no MX or TXT on send: a CNAME must be alone on its name). No provider needed.
+resend_root=$work/resend-root
+mkdir -p "$resend_root"
+cat >"$resend_root/main.tf" <<EOF
+module "resend" {
+  source          = "$root/infra/modules/resend"
+  domain          = "gitfacet.com"
+  zone            = "gitfacet.com"
+  dkim_public_key = "p=MIGfDRYRUN"
+}
+module "off" {
+  source = "$root/infra/modules/resend"
+  domain = "gitfacet.com"
+  zone   = "gitfacet.com"
+}
+output "dkim" { value = module.resend.dns_records }
+output "return_path" { value = module.resend.return_path_records }
+output "off" { value = merge(module.off.dns_records, module.off.return_path_records) }
+EOF
+resend_records() {
+  local data=$work/tfdata-resend out
+  TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" init -backend=false -input=false -no-color >>"$work/tofu.log" 2>&1 &&
+    TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" apply -auto-approve -input=false -no-color -state="$work/resend.tfstate" >>"$work/tofu.log" 2>&1 &&
+    out=$(TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" output -json -state="$work/resend.tfstate") || return 1
+  jq -e '
+    (.dkim.value == {"resend-dkim": {name: "resend._domainkey", type: "TXT", data: "p=MIGfDRYRUN", priority: null}}) and
+    (.return_path.value == {
+      "resend-send": {name: "send", type: "CNAME", data: "send.forge.rmta.net", priority: null},
+      "resend-rsend": {name: "rsend", type: "CNAME", data: "rsend-euw1.forge.rmta.net", priority: null}}) and
+    (.off.value == {})' <<<"$out" >/dev/null
+}
+check "modules/resend: DKIM TXT, CNAMEs send and rsend (eu-west-1), nothing without a DKIM key" resend_records
+resend_region_refused() {
+  local data=$work/tfdata-resend
+  printf 'module "us" {\n  source = "%s"\n  domain = "gitfacet.com"\n  zone   = "gitfacet.com"\n  region = "us-east-1"\n}\n' \
+    "$root/infra/modules/resend" >"$resend_root/region.tf"
+  TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" init -backend=false -input=false -no-color >>"$work/tofu.log" 2>&1 || return 1
+  ! TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" validate -no-color >"$work/resend-region.out" 2>&1 &&
+    grep -Fq 'region must be eu-west-1' "$work/resend-region.out"
+}
+check "modules/resend: region without a known rsend target refused" resend_region_refused
 web_env_contracts() {
   python3 - "$root/infra/envs/staging/main.tf" "$root/infra/envs/prod/main.tf" "$root/infra/modules/railway/main.tf" <<'PY2'
 import re, sys
@@ -839,10 +885,20 @@ for d in sys.argv[1:3]:
     for needle in (f'oidc_issuer = "{web}/api/auth"', 'gfct_client_id = "gfct"', 'OIDC_ISSUER = local.oidc_issuer',
                    'OIDC_CLI_CLIENT_ID = local.gfct_client_id', f'GITFACET_TOKEN_ENDPOINT = "{web}/api/oauth/token"',
                    f'BETTER_AUTH_URL = "{web}"', 'BETTER_AUTH_SECRET = var.better_auth_secret',
-                   'BETTER_AUTH_API_KEY = var.better_auth_api_key', 'SMTP_PASSWORD = var.resend_api_key',
-                   'records = merge(', 'module.resend.dns_records'):
+                   'BETTER_AUTH_API_KEY = var.better_auth_api_key', 'SMTP_PASSWORD = var.resend_api_key'):
         if needle not in main:
             problems.append(f"{d}: missing {needle}")
+    # Resend: one domain (gitfacet.com) whose DNS records only production publishes; staging
+    # sends from it with its own key and a sender of its own.
+    if d.endswith("/prod"):
+        for needle in ('records = merge(', 'module.resend.dns_records', 'module.resend.return_path_records'):
+            if needle not in main:
+                problems.append(f"{d}: missing {needle}")
+    else:
+        if 'module.resend' in main or 'module "resend"' in main or 'resend_dkim_public_key' in variables:
+            problems.append(f"{d}: staging must not publish Resend DNS records (envs/prod owns them)")
+        if '"GitFacet Staging <no-reply@' + '$' + '{var.zone}>"' not in main:
+            problems.append(f"{d}: staging sender must be GitFacet Staging <no-reply@<zone>>")
     if 'var.oidc_issuer' in main:
         problems.append(f"{d}: legacy issuer variable is back")
     for name in ("better_auth_secret", "better_auth_api_key", "google_client_secret", "resend_api_key"):
@@ -1103,16 +1159,103 @@ auth_short_secret() {
     grep -Fq 'shorter than 32 characters' "$work/auth.out" && ! grep -Fq SHORTVALUE "$work/auth.out"
 }
 check "assert-auth-config.sh: short secret refused, value never printed" auth_short_secret
-auth_email_backend() { # Resend or Better Auth Infrastructure: at least one, Resend with its DKIM key
+auth_prod_resend=(BETTER_AUTH_SECRET="$auth_secret" GH_APP_ID=1 GH_APP_SLUG=s GH_APP_PRIVATE_KEY=p GH_APP_WEBHOOK_SECRET=w
+  GH_APP_CLIENT_ID=c GH_APP_CLIENT_SECRET=x RESEND_API_KEY=r)
+auth_email_backend() { # Resend or Better Auth Infrastructure: at least one; production Resend needs its DKIM key
   [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret") == 1 ]] &&
     grep -Fq 'neither RESEND_API_KEY' "$work/auth.out" &&
-    [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r RESEND_DKIM_PUBLIC_KEY=p=abc) == 0 ]] &&
-    [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r) == 1 ]] &&
+    [[ $(auth_cfg production "${auth_prod_resend[@]}" RESEND_DKIM_PUBLIC_KEY=p=abc) == 0 ]] &&
+    [[ $(auth_cfg production "${auth_prod_resend[@]}") == 1 ]] &&
     grep -Fq 'RESEND_DKIM_PUBLIC_KEY is not set' "$work/auth.out" &&
-    [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r RESEND_DKIM_PUBLIC_KEY=abc) == 1 ]] &&
+    [[ $(auth_cfg production "${auth_prod_resend[@]}" RESEND_DKIM_PUBLIC_KEY=abc) == 1 ]] &&
     grep -Fq 'starting with "p="' "$work/auth.out"
 }
-check "assert-auth-config.sh: Resend or Better Auth email required, Resend needs its DKIM key" auth_email_backend
+check "assert-auth-config.sh: Resend or Better Auth email required, production Resend needs its DKIM key" auth_email_backend
+auth_staging_resend() { # staging sends from the production domain: no DKIM value, no warning
+  [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r) == 0 ]] && ! grep -Fq '::' "$work/auth.out"
+}
+check "assert-auth-config.sh: staging with Resend needs no DKIM value" auth_staging_resend
+auth_better_auth_only_warns() {
+  [[ $(auth_cfg staging "${auth_values[@]}") == 0 ]] && grep -Fq '::warning' "$work/auth.out" &&
+    grep -Fq 'RESEND_API_KEY is not set' "$work/auth.out"
+}
+check "assert-auth-config.sh: Better Auth Infrastructure alone only warns" auth_better_auth_only_warns
+# AUTH_CHECK_LIVE=1: SMTP login against a local fake relay (accepts one key, refuses any other),
+# through a curl wrapper that records its arguments.
+auth_live_bin=$work/auth-live-bin
+mkdir -p "$auth_live_bin"
+auth_real_curl=$(command -v curl)
+cat >"$auth_live_bin/curl" <<FAKE
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"\$FAKE_CURL_LOG"
+exec "$auth_real_curl" "\$@"
+FAKE
+chmod +x "$auth_live_bin/curl"
+cat >"$work/fake-smtp.py" <<'PY3'
+import base64, socket, sys
+good, port_file = sys.argv[1], sys.argv[2]
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen()
+open(port_file, "w").write(str(srv.getsockname()[1]))
+while True:
+    c, _ = srv.accept()
+    f = c.makefile("rwb")
+    def w(line):
+        f.write(line.encode() + b"\r\n"); f.flush()
+    w("220 fake relay")
+    while True:
+        line = f.readline().decode().strip()
+        if not line:
+            break
+        cmd = line.split(" ")[0].upper()
+        if cmd == "EHLO":
+            w("250-fake"); w("250 AUTH PLAIN LOGIN")
+        elif cmd == "AUTH":
+            parts = line.split(" ")
+            if len(parts) > 2:
+                data = parts[2]
+            else:
+                w("334 "); data = f.readline().decode().strip()
+            w("235 ok" if base64.b64decode(data).split(b"\0")[-1].decode() == good else "535 Authentication credentials invalid")
+        elif cmd == "NOOP":
+            w("250 ok")
+        elif cmd == "QUIT":
+            w("221 bye"); break
+        else:
+            w("502 not here")
+    c.close()
+PY3
+python3 "$work/fake-smtp.py" 're_live"key\x' "$work/fake-smtp.port" >/dev/null 2>&1 &
+auth_smtp_pid=$!
+for _ in $(seq 50); do [[ -s $work/fake-smtp.port ]] && break; sleep 0.1; done
+auth_smtp_url=smtp://127.0.0.1:$(cat "$work/fake-smtp.port" 2>/dev/null)
+auth_live() { # <key> [url]: exit code of a live staging check through the curl wrapper
+  local rc=0
+  env -i PATH="$auth_live_bin:$PATH" FAKE_CURL_LOG="$work/auth-curl.argv" AUTH_CHECK_LIVE=1 \
+    RESEND_SMTP_URL="${2:-$auth_smtp_url}" BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY="$1" \
+    bash "$root/infra/scripts/assert-auth-config.sh" staging >"$work/auth.out" 2>&1 || rc=$?
+  echo "$rc"
+}
+auth_live_accepted() {
+  [[ $(auth_live 're_live"key\x') == 0 ]] && grep -Fq 'Resend accepts RESEND_API_KEY' "$work/auth.out" &&
+    grep -Fxq NOOP "$work/auth-curl.argv" && ! grep -Fq re_live "$work/auth-curl.argv"
+}
+check "assert-auth-config.sh: live check, Resend key accepted at SMTP login (NOOP, nothing sent), key never in argv" auth_live_accepted
+auth_live_refused() {
+  [[ $(auth_live re_refusedvalue) == 1 ]] && grep -Fq 'refused by Resend at SMTP login' "$work/auth.out" &&
+    ! grep -Fq re_refusedvalue "$work/auth.out" && ! grep -Fq re_refusedvalue "$work/auth-curl.argv"
+}
+check "assert-auth-config.sh: live check, refused Resend key fails, value never printed" auth_live_refused
+auth_live_unreachable() {
+  [[ $(auth_live re_any smtp://127.0.0.1:1) == 0 ]] && grep -Fq '::warning' "$work/auth.out" &&
+    grep -Fq 'Could not reach the Resend SMTP relay' "$work/auth.out"
+}
+check "assert-auth-config.sh: live check, relay unreachable only warns" auth_live_unreachable
+check "assert-auth-config.sh: without AUTH_CHECK_LIVE no network call" \
+  test "$(rm -f "$work/auth-curl.argv"; auth_cfg staging PATH="$auth_live_bin:$PATH" FAKE_CURL_LOG="$work/auth-curl.argv" BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r; [[ -e $work/auth-curl.argv ]] && echo called)" = 0
+kill "$auth_smtp_pid" 2>/dev/null || true
+wait "$auth_smtp_pid" 2>/dev/null || true
 auth_google_pair() {
   [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g) == 1 ]] &&
     [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_SECRET=g) == 1 ]] &&

@@ -134,7 +134,7 @@ variable "better_auth_api_key" {
 }
 
 variable "resend_api_key" {
-  description = "Resend API key with sending access (secret RESEND_API_KEY), given to the web app as SMTP_PASSWORD for the smtp.resend.com relay. Empty: SMTP off, email goes through Better Auth Infrastructure."
+  description = "Resend API key with sending access (secret RESEND_API_KEY), given to the web app as SMTP_PASSWORD for the smtp.resend.com relay. Empty: SMTP off, email goes through Better Auth Infrastructure. Changing it needs a secrets_version bump."
   type        = string
   sensitive   = true
   default     = ""
@@ -149,9 +149,9 @@ variable "resend_dkim_public_key" {
 }
 
 variable "resend_region" {
-  description = "Resend region chosen when adding the domain (variable RESEND_REGION)."
+  description = "Resend region chosen when adding the domain (variable RESEND_REGION, optional): gitfacet.com is in eu-west-1."
   type        = string
-  default     = "us-east-1"
+  default     = "eu-west-1"
   nullable    = false
 }
 
@@ -191,7 +191,7 @@ variable "github_app" {
 variable "secrets_version" {
   description = "Bump to re-send secret variables to Railway."
   type        = string
-  default     = "4"
+  default     = "5"
 }
 
 variable "web_cdn_enabled" {

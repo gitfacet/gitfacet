@@ -16,8 +16,9 @@ locals {
   gfct_client_id = "gfct"
 
   # Transactional email: Resend's SMTP relay when RESEND_API_KEY is set (web/lib/server/mailer.ts),
-  # sending from the web domain; Better Auth Infrastructure otherwise. EMAIL_FROM is only set with
-  # SMTP on, and empty optional secrets are left out rather than sent to Railway as "".
+  # sending from the web domain (gitfacet.com, whose DNS records this root owns); Better Auth
+  # Infrastructure otherwise. EMAIL_FROM is only set with SMTP on, and empty optional secrets are
+  # left out rather than sent to Railway as "".
   smtp_enabled = nonsensitive(var.resend_api_key != "")
 
   web_email_variables = {
@@ -90,11 +91,23 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  # Resend records sit on resend._domainkey and send, names apex-bridge does not own.
+  # The Resend DKIM record sits on resend._domainkey, a name apex-bridge does not own.
   records = merge(
     { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") },
     module.resend.dns_records,
   )
+}
+
+# Resend Return-Path CNAMEs (send, rsend), also names apex-bridge does not own. A CNAME must be
+# alone on its name and Cloudflare refuses to create one while another record exists there, so
+# these wait for module.dns: in the same apply, the MX and TXT records that sat on `send` before
+# (keys resend-mx and resend-spf of module.dns) are deleted first, then the CNAMEs are created.
+module "dns_resend" {
+  source     = "../../modules/dns"
+  zone_id    = var.cloudflare_zone_id
+  zone       = var.zone
+  records    = module.resend.return_path_records
+  depends_on = [module.dns]
 }
 
 # Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy
