@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Distributable git-acl image: Rust gateway (server/) + hardened josh-proxy in a single
 # PRIVATE image (private GHCR, never public). Built from the repository root:
 #   docker build -t git-acl .
@@ -20,7 +21,9 @@ ARG JOSH_DIGEST=sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786
 FROM rust:${RUST_TAG}@${RUST_DIGEST} AS chef
 ARG CARGO_CHEF_VERSION
 # Build stages only (never in the final image): musl headers for ring, pinned cargo-chef.
-RUN apk add --no-cache musl-dev \
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+ --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+ apk add --no-cache musl-dev \
  && cargo install --locked "cargo-chef@${CARGO_CHEF_VERSION}"
 WORKDIR /src
 
@@ -30,12 +33,16 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build
 COPY --from=plan /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked -p git-acl-gateway --no-default-features \
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    cargo chef cook --release --locked -p git-acl-gateway --no-default-features \
     --features "tenant-single,policy-josh,josh-pool,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
     --recipe-path recipe.json
 COPY server/ ./
 # The public image deliberately omits the gateway's private `telemetry` feature.
-RUN cargo build --release --locked -p git-acl-gateway --no-default-features \
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    cargo build --release --locked -p git-acl-gateway --no-default-features \
     --features "tenant-single,policy-josh,josh-pool,identity-dev,identity-oidc,upstream-github,upstream-local-git" \
  && install -D -m 0755 target/release/git-acl-gateway /out/git-acl-gateway \
  && rm -rf /src/target

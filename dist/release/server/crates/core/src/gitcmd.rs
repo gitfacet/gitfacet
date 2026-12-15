@@ -155,9 +155,8 @@ mod tests {
 
     #[tokio::test]
     async fn environment_is_cleared_and_hardened() {
-        std::env::set_var("GITACL_TEST_LEAK", "leak");
         let dir = std::env::temp_dir();
-        let mut c = git_command(&dir, Some(&Secret::new("Basic abc")));
+        let c = git_command(&dir, Some(&Secret::new("Basic abc")));
         let envs: Vec<(String, Option<String>)> = c
             .as_std()
             .get_envs()
@@ -168,7 +167,6 @@ mod tests {
                 )
             })
             .collect();
-        assert!(!envs.iter().any(|(k, _)| k == "GITACL_TEST_LEAK"));
         let get = |k: &str| {
             envs.iter()
                 .find(|(n, _)| n == k)
@@ -193,7 +191,43 @@ mod tests {
             .as_std()
             .get_args()
             .any(|a| a.to_string_lossy().contains("abc")));
-        let out = output(c.arg("--version"), Input::None).await.unwrap();
+        // Run a Git alias that prints the actual child environment. This verifies env_clear
+        // without mutating the test process environment or racing other tests.
+        let mut env_cmd = git_command(&dir, None);
+        env_cmd.args(["-c", "alias.print-env=!env", "print-env"]);
+        let env_out = output(&mut env_cmd, Input::None).await.unwrap();
+        assert!(env_out.status.success());
+        let env_text = String::from_utf8_lossy(&env_out.stdout);
+        let unexpected: Vec<&str> = env_text
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+            .filter(|key| {
+                !KEPT_ENV.contains(key)
+                    && !key.starts_with("GIT_CONFIG_")
+                    && !matches!(
+                        *key,
+                        "PWD"
+                            | "OLDPWD"
+                            | "SHLVL"
+                            | "_"
+                            | "LANG"
+                            | "GIT_TERMINAL_PROMPT"
+                            | "GIT_ALLOW_PROTOCOL"
+                            | "GIT_DIR"
+                            | "GIT_EXEC_PATH"
+                            | "GIT_PREFIX"
+                            | "__CF_USER_TEXT_ENCODING"
+                    )
+            })
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "inherited environment leaked into git child: {unexpected:?}"
+        );
+        let mut version_cmd = git_command(&dir, Some(&Secret::new("Basic abc")));
+        let out = output(version_cmd.arg("--version"), Input::None)
+            .await
+            .unwrap();
         assert!(out.status.success());
     }
 
