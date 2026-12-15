@@ -78,24 +78,10 @@ jobs:
         run: |
           set -euo pipefail
           local_cache=false; [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
-          rust_prebaked=false; command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF '1.91.1' && rust_prebaked=true
           {
             echo "local_cache=$local_cache"
             echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
-            echo "tofu_prebaked=false"
-            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
-            echo "rust_prebaked=$rust_prebaked"
           } >> "$GITHUB_OUTPUT"
-      - name: Use remote BuildKit
-        id: remote_buildkit
-        if: steps.runner_env.outputs.buildkit_addr != ''
-        env:
-          BUILDKIT_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
-        run: |
-          set -euo pipefail
-          builder="gitfacet-cd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
-          docker buildx create --name "$builder" --driver remote --use "$BUILDKIT_ADDR"
-          echo "builder=$builder" >> "$GITHUB_OUTPUT"
 
       - name: Is a new release needed (shipped change, or last release not deployed)?
         id: scope
@@ -171,6 +157,17 @@ jobs:
           ./dist/assemble.sh /tmp/git-acl-dist-release
           docker compose -f /tmp/git-acl-dist-release/docker-compose.yml config -q
           docker compose -f /tmp/git-acl-dist-release/docker-compose.yml --profile compose config -q
+
+      - name: Use remote BuildKit
+        id: remote_buildkit
+        if: steps.scope.outputs.changed == 'true' && steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKIT_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: |
+          set -euo pipefail
+          builder="gitfacet-cd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote --use "$BUILDKIT_ADDR"
+          echo "builder=$builder" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         if: steps.scope.outputs.changed == 'true' && steps.runner_env.outputs.buildkit_addr == ''

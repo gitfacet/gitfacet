@@ -71,15 +71,16 @@ jobs:
       - name: Detect local runner environment
         id: runner_env
         shell: bash
-        run: | # zizmor: ignore[github-env]
+        run: |
           set -euo pipefail
           tofu_prebaked=false
-          grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
           expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
           current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
           [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
           mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
-          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ]; then cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ || true; fi
+          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ] && [ -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/
+          fi
           {
             echo "tofu_prebaked=$tofu_prebaked"
             echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
@@ -209,15 +210,16 @@ jobs:
       - name: Detect local runner environment
         id: runner_env
         shell: bash
-        run: | # zizmor: ignore[github-env]
+        run: |
           set -euo pipefail
           tofu_prebaked=false
-          grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
           expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
           current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
           [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
           mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
-          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ]; then cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ || true; fi
+          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ] && [ -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/
+          fi
           {
             echo "tofu_prebaked=$tofu_prebaked"
             echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
@@ -377,15 +379,16 @@ jobs:
       - name: Detect local runner environment
         id: runner_env
         shell: bash
-        run: | # zizmor: ignore[github-env]
+        run: |
           set -euo pipefail
           tofu_prebaked=false
-          grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
           expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
           current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
           [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
           mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
-          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ]; then cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ || true; fi
+          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ] && [ -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/
+          fi
           {
             echo "tofu_prebaked=$tofu_prebaked"
             echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
@@ -406,6 +409,8 @@ jobs:
       - name: State database (create if missing)
         run: bash infra/bootstrap/create-tfstate-db.sh
       - name: tofu apply oss-demo
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tofu-plugin-cache
         run: |
           set -euo pipefail
           source infra/scripts/tofu-env.sh
@@ -442,15 +447,16 @@ jobs:
       - name: Detect local runner environment
         id: runner_env
         shell: bash
-        run: | # zizmor: ignore[github-env]
+        run: |
           set -euo pipefail
           tofu_prebaked=false
-          grep -E '^[A-Z_]+=' infra/versions.tofu.env >> "$GITHUB_ENV"
           expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
           current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
           [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
           mkdir -p "$RUNNER_TEMP/tofu-plugin-cache"
-          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ]; then cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ || true; fi
+          if [ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" ] && [ -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tofu-plugin-cache"/
+          fi
           {
             echo "tofu_prebaked=$tofu_prebaked"
             echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
@@ -472,6 +478,7 @@ jobs:
         run: bash infra/bootstrap/create-tfstate-db.sh
       - name: tofu apply apex-bridge
         env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tofu-plugin-cache
           REQUESTED_APEX_MODE: ${{ inputs.apex_mode }}
         run: |
           set -euo pipefail

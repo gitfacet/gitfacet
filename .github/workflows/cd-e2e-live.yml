@@ -93,7 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           local_cache=false; [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
-          rust_prebaked=false; command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF '1.91.1' && rust_prebaked=true
+          rust_prebaked=false; command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && rust_prebaked=true
           {
             echo "local_cache=$local_cache"
             echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
