@@ -753,7 +753,10 @@ main, outputs = (open(f"{d}/{f}", encoding="utf-8").read() for f in ("main.tf", 
 main = re.sub(r" +=", " =", main)  # tofu fmt aligns the equals signs
 railway_outputs = open(sys.argv[2], encoding="utf-8").read()
 needles = [
-    'records = { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }',
+    # Railway gateway records plus the Resend sending-domain records (resend._domainkey, send):
+    # neither touches the apex, its _railway-verify record or www.
+    '{ for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }',
+    'module.resend.dns_records',
     'APP_URL = "https://' + '$' + '{var.web_domain}"',
     'GITHUB_APP_SLUG = var.github_app.slug',
     'GITHUB_WEBHOOK_SECRET',
