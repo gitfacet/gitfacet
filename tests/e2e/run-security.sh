@@ -8,7 +8,7 @@ set -u -o pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export GITACL_CORE_PROJECT="${GITACL_E2E_PROJECT:-gitacl-security}"
-export CORE_WORK="$HERE/.work/security"
+export CORE_WORK="${SECURITY_WORK:-$HERE/.work/security}"
 rm -rf "$CORE_WORK"
 # shellcheck disable=SC1091
 . "$HERE/core/lib.sh"
@@ -19,6 +19,9 @@ for f in "$HERE"/security/[a-z]*.sh; do
   # shellcheck disable=SC1090
   . "$f"
 done
+# Security shards run concurrently, so replace the legacy fixed helper container name with a
+# project-scoped name after loading the shared helper (the helper itself remains unchanged).
+CONT="${PROJECT}-sec"
 
 for tool in docker cargo git curl python3 openssl gzip; do
   command -v "$tool" >/dev/null || { echo "missing prerequisite: $tool" >&2; exit 1; }
@@ -27,12 +30,28 @@ done
 ALL_TESTS="$(for f in "$HERE"/security/[a-z]*.sh; do sed -nE "s/^sc_(T_[A-Z]+_[0-9]+)\(\).*/\1/p" "$f"; done | tr _ - | tr "\n" " ")"
 # T-FUITE-05 scans all recorded logs and response bodies: always runs last.
 ALL_TESTS="$(printf '%s' "$ALL_TESTS" | sed 's/T-FUITE-05 //') T-FUITE-05"
-ids="${*:-$ALL_TESTS}"
+part=""
+if [ "${1:-}" = --part ]; then part="${2:-}"; shift 2; fi
+if [ -n "$part" ] && [ -z "${*:-}" ]; then
+  base_tests="$(printf '%s' "$ALL_TESTS" | sed 's/ T-FUITE-05$//')"
+  read -ra base_array <<<"$base_tests"
+  midpoint=$(((${#base_array[@]} + 1) / 2))
+  ids=""
+  for i in "${!base_array[@]}"; do
+    if { [ "$part" = 1 ] && [ "$i" -lt "$midpoint" ]; } ||
+       { [ "$part" = 2 ] && [ "$i" -ge "$midpoint" ]; }; then
+      ids="$ids ${base_array[$i]}"
+    fi
+  done
+  ids="${ids# } T-FUITE-05"
+else
+  ids="${*:-$ALL_TESTS}"
+fi
 
 security_down() {
   sec_stop_all
   [ -n "${IDP_PID:-}" ] && kill "$IDP_PID" 2>/dev/null
-  docker rm -f gitacl-sec "${PROJECT}-josh-vanilla" >/dev/null 2>&1
+  docker rm -f "$CONT" "${PROJECT}-josh-vanilla" >/dev/null 2>&1
   core_down
   [ -z "${KEEP:-}" ] && rm -rf "$CORE_WORK"
 }
@@ -62,7 +81,7 @@ for ID in $ids; do
 done
 
 echo
-printf '%s' "$RESULTS" | column -t
+if command -v column >/dev/null 2>&1; then column -t <<<"$RESULTS"; else printf '%s' "$RESULTS"; fi
 echo
 echo "security: $passed/$total tests OK ($CHECKS checks, $FAILS failed)"
 [ "$failed" -eq 0 ]

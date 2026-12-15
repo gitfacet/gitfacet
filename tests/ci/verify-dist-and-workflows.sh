@@ -250,32 +250,32 @@ assert "IMAGE_SHA256" not in live_runs, "cd-e2e-live: no redundant image checksu
 # ci.yml: plan, conditional shards, isolated reviewer, and final blocking ci job.
 ci_wf = workflows["ci.yml"]
 ci_jobs = ci_wf["jobs"]
-expected = {"plan", "shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas", "shard-public", "ai-review", "ci"}
+expected = {"plan", "shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-security", "shard-load", "shard-saas", "shard-public", "ai-review", "ci"}
 assert expected.issubset(ci_jobs), f"ci.yml: missing jobs {expected - set(ci_jobs)}"
 for job_id, job in ci_jobs.items():
     assert job.get("continue-on-error") in (None, False), f"ci.yml:{job_id} continue-on-error"
     if job_id in {"plan", "ai-review", "ci"}:
         assert job.get("runs-on") == "ubuntu-latest", f"ci.yml:{job_id}: light runner"
-    elif job_id in {"shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas", "shard-public"}:
+    elif job_id in {"shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-security", "shard-load", "shard-saas", "shard-public"}:
         assert job.get("runs-on") == "${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}", f"ci.yml:{job_id}: heavy runner"
     for step in job.get("steps") or []:
         assert step.get("continue-on-error") in (None, False), f"ci.yml:{job_id}: step continue-on-error"
         if str(step.get("uses") or "").startswith("actions/checkout"):
             assert (step.get("with") or {}).get("persist-credentials") is False, f"ci.yml:{job_id}: checkout credentials"
         assert "${{" not in str(step.get("run") or ""), f"ci.yml:{job_id}: direct interpolation in run"
-for job_id in ("shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-load", "shard-saas", "shard-public"):
+for job_id in ("shard-fast", "shard-e2e-host", "build-dist", "shard-dist", "shard-security", "shard-load", "shard-saas", "shard-public"):
     assert "needs.plan.outputs" in str(ci_jobs[job_id].get("if") or ""), f"ci.yml:{job_id}: conditional flag"
     assert ci_jobs[job_id].get("timeout-minutes") == (35 if job_id == "shard-e2e-host" else 30)
-for job_id in ("shard-dist", "shard-load"):
+for job_id in ("shard-dist", "shard-security", "shard-load"):
     condition = " ".join(str(ci_jobs[job_id].get("if") or "").split())
     assert "!cancelled()" in condition, f"ci.yml:{job_id}: missing cancellation guard"
     assert "needs.plan.result == 'success'" in condition, f"ci.yml:{job_id}: plan must succeed"
-for job_id in ("shard-dist", "shard-load"):
+for job_id in ("shard-dist", "shard-security", "shard-load"):
     shard_text = json.dumps(ci_jobs[job_id])
     assert "sha256sum --strict --quiet -c git-acl-dist.tar.gz.sha256" in shard_text, f"ci.yml:{job_id}: image checksum verification"
 assert not any(str(s.get("uses") or "").startswith("docker/setup-buildx-action") for s in ci_jobs["shard-load"].get("steps") or []), "ci.yml:shard-load: no buildx setup"
 dist_cache = next(s for s in ci_jobs["shard-dist"].get("steps") or [] if str(s.get("uses") or "").startswith("Swatinem/rust-cache"))
-assert "contains(needs.plan.outputs.dist_tasks, 'e2e-security')" in str(dist_cache.get("if") or ""), "ci.yml:shard-dist: Rust cache only for security"
+assert "contains(needs.plan.outputs.dist_tasks, 'sbom')" in str(dist_cache.get("if") or ""), "ci.yml:shard-dist: Rust cache only for sbom"
 assert ci_jobs["ai-review"].get("timeout-minutes") == 60, "ci.yml:ai-review: timeout headroom for GITFACET_REVIEW_MAX_SECONDS"
 assert ci_jobs["ci"].get("name") == "ci" and ci_jobs["ci"].get("if") == "always()"
 assert set(ci_jobs["ci"].get("needs") or []) == expected - {"ci"}
@@ -283,7 +283,7 @@ assert ci_jobs["ci"].get("permissions") == {"contents": "read"}
 plan = ci_jobs["plan"]
 plan_runs = " ".join(str(s.get("run") or "") for s in plan.get("steps") or [])
 assert plan.get("outputs", {}).get("run_fast") and plan.get("outputs", {}).get("run_build_dist")
-assert "tasks.sh install-scripts" in plan_runs and "npm ci --ignore-scripts" in plan_runs
+assert "tasks.sh install-scripts" in plan_runs and "npm ci --prefer-offline --ignore-scripts" in plan_runs
 assert "turbo run" in plan_runs and "--dry=json" in plan_runs
 assert "published" in plan_runs and "imported" in plan_runs and "rm -f .turbo/cache" in plan_runs
 assert "GITFACET_CI_IMPORT_PR_CACHE" in json.dumps(plan)
@@ -344,7 +344,7 @@ assert "sbom" in published, "tests/ci/tasks.sh: sbom is published"
 lockfiles = set(subprocess.check_output(["git", "ls-files", "*package-lock.json", "package-lock.json"], text=True).split())
 assert all(f in tasks_text for f in lockfiles), f"LOCKFILES missing {sorted(lockfiles)}"
 all_ci_text = json.dumps(ci_wf) + tasks_text
-for needle in ("cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor", "run-security.sh", "trivy image --exit-code 1", "--scanners secret", "cyclonedx", "verify-public-export.sh", "e2e-load-1", "e2e-load-2", "CI_BUILDKIT_CACHE_WRITE", "cache-from", "ignore-error=true"):
+for needle in ("cargo audit", "cargo deny", "npm audit", "trivy config", "actionlint", "zizmor", "run-security.sh", "trivy image --exit-code 1", "--scanners secret", "cyclonedx", "verify-public-export.sh", "e2e-load-1", "e2e-load-2", "e2e-load-3", "e2e-security-1", "e2e-security-2", "CI_BUILDKIT_CACHE_WRITE", "cache-from", "ignore-error=true"):
     assert needle in all_ci_text, f"ci.yml/tasks: missing {needle}"
 assert "plan-check.sh check" in json.dumps(ci_jobs["ci"])
 assert "plan-check.sh export" in json.dumps(ci_jobs["ci"])
@@ -369,7 +369,7 @@ def step_indices(job, pred):
 
 # plan ordering & strict shard partitioning
 p_install = step_indices(plan, lambda s: "tasks.sh install-scripts" in str(s.get("run") or ""))
-p_npm = step_indices(plan, lambda s: "npm ci --ignore-scripts" in str(s.get("run") or ""))
+p_npm = step_indices(plan, lambda s: "npm ci --prefer-offline --ignore-scripts" in str(s.get("run") or ""))
 p_restore = step_indices(plan, lambda s: str(s.get("uses") or "").startswith("actions/cache/restore"))
 p_import = step_indices(plan, lambda s: s.get("name") == "Import merged pull request cache")
 p_dry = step_indices(plan, lambda s: "--dry=json" in str(s.get("run") or ""))
@@ -408,8 +408,8 @@ plan_miss_steps = [s for s in (plan.get("steps") or []) if s.get("id") == "plan"
 assert len(plan_miss_steps) == 1, "ci.yml:plan: missing plan id step"
 plan_miss_run = str(plan_miss_steps[0].get("run") or "")
 assert 'select(.cache.status != "HIT")' in plan_miss_run and "select_group" in plan_miss_run, "ci.yml:plan: must filter shard tasks to cache misses"
-assigned = ["e2e-load-1", "e2e-load-2"]
-for grp in ("fast", "host", "dist", "saas", "public"):
+assigned = ["e2e-load-1", "e2e-load-2", "e2e-load-3"]
+for grp in ("fast", "host", "dist", "security", "saas", "public"):
     m = re.search(rf'^{grp}="([^"]+)"$', plan_miss_run, re.M)
     assert m, f"ci.yml:plan: missing {grp} shard task list"
     assigned.extend(m.group(1).split())
@@ -417,7 +417,7 @@ assert len(assigned) == len(set(assigned)), f"ci.yml:plan: duplicate tasks acros
 assert set(assigned) == set(all_tasks), f"ci.yml:plan: shard partition mismatch: diff={set(all_tasks) ^ set(assigned)}"
 
 # Task shard dependency & step ordering
-for job_id in ("shard-fast", "shard-e2e-host", "shard-dist", "shard-load", "shard-saas", "shard-public"):
+for job_id in ("shard-fast", "shard-e2e-host", "shard-dist", "shard-security", "shard-load", "shard-saas", "shard-public"):
     j = ci_jobs[job_id]
     needs = j.get("needs") if isinstance(j.get("needs"), list) else [j.get("needs")]
     assert "plan" in needs, f"ci.yml:{job_id}: must need plan (install-scripts gate)"
@@ -471,7 +471,7 @@ rust_steps = [
     (job_id, step) for job_id, job in ci_jobs.items() for step in (job.get("steps") or [])
     if str(step.get("uses") or "").startswith("Swatinem/rust-cache")
 ]
-assert len(rust_steps) == 4, f"ci.yml: expected four rust-cache steps, got {len(rust_steps)}"
+assert len(rust_steps) == 5, f"ci.yml: expected four rust-cache steps, got {len(rust_steps)}"
 assert not any(job_id == "shard-load" for job_id, _ in rust_steps), "ci.yml: load shards must not install or cache Rust"
 for job_id, step in rust_steps:
     with_ = step.get("with") or {}

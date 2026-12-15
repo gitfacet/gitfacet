@@ -57,6 +57,9 @@ jobs:
       run_e2e_host: ${{ steps.plan.outputs.run_e2e_host }}
       run_build_dist: ${{ steps.import-dist-image.outputs.run_build_dist || steps.plan.outputs.run_build_dist }}
       run_dist: ${{ steps.plan.outputs.run_dist }}
+      run_security: ${{ steps.plan.outputs.run_security }}
+      security_tasks: ${{ steps.plan.outputs.security_tasks }}
+      security_parts: ${{ steps.plan.outputs.security_parts }}
       run_load: ${{ steps.plan.outputs.run_load }}
       load_parts: ${{ steps.plan.outputs.load_parts }}
       run_saas: ${{ steps.plan.outputs.run_saas }}
@@ -75,10 +78,11 @@ jobs:
         with:
           node-version: "24"
           cache: npm
+          cache-dependency-path: package-lock.json
       - name: Lockfiles — no package with an install script
         run: bash tests/ci/tasks.sh install-scripts
       - name: Install Turborepo
-        run: npm ci --ignore-scripts --no-fund --no-audit
+        run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         id: restore-cache
         with:
@@ -148,26 +152,31 @@ jobs:
           has() { case " $run " in *" $1 "*) return 0;; esac; return 1; }
           fast="server-rust cli-rust rust-deps workflow-lint web idp public-sync"
           host="e2e-phase0 e2e-core e2e-oidc"
-          dist="dist-checks e2e-security image-scan sbom"
+          dist="dist-checks image-scan sbom"
+          security="e2e-security-1 e2e-security-2"
           saas="e2e-multitenant"
           public="public-export"
           select_group() { local group="$1" t out=""; for t in $group; do has "$t" && out="$out $t"; done; printf '%s' "${out# }"; }
-          fast_run=$(select_group "$fast"); host_run=$(select_group "$host"); dist_run=$(select_group "$dist")
+          fast_run=$(select_group "$fast"); host_run=$(select_group "$host"); dist_run=$(select_group "$dist"); security_run=$(select_group "$security")
           flag_group() { local group="$1" t; for t in $group; do has "$t" && return 0; done; return 1; }
           run_fast=false; flag_group "$fast" && run_fast=true
           run_host=false; flag_group "$host" && run_host=true
           run_dist=false; flag_group "$dist" && run_dist=true
-          run_load=false; (has e2e-load-1 || has e2e-load-2) && run_load=true
-          load_parts="[1,2]"
-          if has e2e-load-1 && ! has e2e-load-2; then load_parts="[1]"; elif ! has e2e-load-1 && has e2e-load-2; then load_parts="[2]"; fi
+          run_security=false; flag_group "$security" && run_security=true
+          run_load=false; (has e2e-load-1 || has e2e-load-2 || has e2e-load-3) && run_load=true
+          load_parts="[1,2,3]"
+          load_parts="[$(for p in 1 2 3; do has "e2e-load-$p" && printf '%s,' "$p" || true; done | sed 's/,$//')]"
+          security_parts="[$(for p in 1 2; do has "e2e-security-$p" && printf '%s,' "$p" || true; done | sed 's/,$//')]"
           run_saas=false; flag_group "$saas" && run_saas=true
           run_public=false; flag_group "$public" && run_public=true
-          build=false; { [ "$run_dist" = true ] || [ "$run_load" = true ]; } && build=true
+          build=false; { [ "$run_dist" = true ] || [ "$run_security" = true ] || [ "$run_load" = true ]; } && build=true
           {
             echo "full_run=$full"
             echo "profile_run=$profile"
             echo "run_fast=$run_fast"; echo "run_e2e_host=$run_host"; echo "run_build_dist=$build"
             echo "run_dist=$run_dist"; echo "run_load=$run_load"; echo "load_parts=$load_parts"
+            echo "run_security=$run_security"; echo "security_tasks=$security_run"
+            echo "security_parts=$security_parts"
             echo "run_saas=$run_saas"; echo "run_public=$run_public"
             echo "fast_tasks=$fast_run"; echo "e2e_host_tasks=$host_run"; echo "dist_tasks=$dist_run"
           } >>"$GITHUB_OUTPUT"
@@ -176,7 +185,7 @@ jobs:
           { echo "### CI plan"; echo; cat .ci-out/plan-table; } >>"$GITHUB_STEP_SUMMARY"
       - name: Import verified distributable image from merged pull request
         id: import-dist-image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict' && steps.plan.outputs.full_run != 'true' && (steps.plan.outputs.run_dist == 'true' || steps.plan.outputs.run_load == 'true')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'false' && vars.GITFACET_CI_IMPORT_PR_CACHE != 'strict' && steps.plan.outputs.full_run != 'true' && (steps.plan.outputs.run_dist == 'true' || steps.plan.outputs.run_security == 'true' || steps.plan.outputs.run_load == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -546,19 +555,48 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2129
+          local_cache=false
+          prebaked_node=false
+          prebaked_rust=false
+          prebaked_cargo_tools=false
+          prebaked_cyclonedx=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
+          command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cargo_tools=true
+          command -v cargo >/dev/null 2>&1 && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
+          {
+            echo "local_cache=$local_cache"
+            echo "prebaked_node=$prebaked_node"
+            echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_cargo_tools=$prebaked_cargo_tools"
+            echo "prebaked_cyclonedx=$prebaked_cyclonedx"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "local_registry=${GITFACET_LOCAL_REGISTRY:-}"
+          } >>"$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: npm }
-      - run: npm ci --ignore-scripts --no-fund --no-audit
+        if: steps.runner_env.outputs.prebaked_node != 'true'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        if: contains(needs.plan.outputs.fast_tasks, 'server-rust') || contains(needs.plan.outputs.fast_tasks, 'cli-rust') || contains(needs.plan.outputs.fast_tasks, 'rust-deps') || needs.plan.outputs.full_run == 'true'
+        if: (contains(needs.plan.outputs.fast_tasks, 'server-rust') || contains(needs.plan.outputs.fast_tasks, 'cli-rust') || contains(needs.plan.outputs.fast_tasks, 'rust-deps') || needs.plan.outputs.full_run == 'true') && steps.runner_env.outputs.prebaked_rust != 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: contains(needs.plan.outputs.fast_tasks, 'server-rust') || contains(needs.plan.outputs.fast_tasks, 'cli-rust') || contains(needs.plan.outputs.fast_tasks, 'rust-deps') || needs.plan.outputs.full_run == 'true'
+        if: (contains(needs.plan.outputs.fast_tasks, 'server-rust') || contains(needs.plan.outputs.fast_tasks, 'cli-rust') || contains(needs.plan.outputs.fast_tasks, 'rust-deps') || needs.plan.outputs.full_run == 'true') && steps.runner_env.outputs.local_cache != 'true'
         with:
           workspaces: |
             server
@@ -566,7 +604,7 @@ jobs:
           shared-key: rust-server-cli
           save-if: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && (contains(needs.plan.outputs.fast_tasks, 'server-rust') || contains(needs.plan.outputs.fast_tasks, 'cli-rust') || needs.plan.outputs.full_run == 'true') }}
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        if: contains(needs.plan.outputs.fast_tasks, 'rust-deps')
+        if: contains(needs.plan.outputs.fast_tasks, 'rust-deps') && steps.runner_env.outputs.prebaked_cargo_tools != 'true'
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.1,cargo-cyclonedx@0.5.10
       - name: Install fast-shard scanners
@@ -591,14 +629,18 @@ jobs:
               exit 1
               ;;
           esac
-          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
-          printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
-          printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then
+            curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
+            printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
+          fi
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then
+            curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
+            printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
+          fi
           mkdir -p "$HOME/.local/bin"
-          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
-          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
-          pipx install --force "zizmor==${ZIZMOR_VERSION}"
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy; fi
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint; fi
+          if ! command -v zizmor >/dev/null 2>&1 || ! zizmor --version 2>&1 | grep -qF "$ZIZMOR_VERSION"; then pipx install --force "zizmor==${ZIZMOR_VERSION}"; fi
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
       - run: bash tests/ci/tasks.sh prereqs
       - name: Run fast shard
@@ -644,17 +686,48 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2129
+          local_cache=false
+          prebaked_node=false
+          prebaked_rust=false
+          prebaked_cargo_tools=false
+          prebaked_cyclonedx=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
+          command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cargo_tools=true
+          command -v cargo >/dev/null 2>&1 && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
+          {
+            echo "local_cache=$local_cache"
+            echo "prebaked_node=$prebaked_node"
+            echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_cargo_tools=$prebaked_cargo_tools"
+            echo "prebaked_cyclonedx=$prebaked_cyclonedx"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "local_registry=${GITFACET_LOCAL_REGISTRY:-}"
+          } >>"$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: npm }
-      - run: npm ci --ignore-scripts --no-fund --no-audit
+        if: steps.runner_env.outputs.prebaked_node != 'true'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.runner_env.outputs.prebaked_rust != 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.runner_env.outputs.local_cache != 'true'
         with:
           workspaces: |
             server
@@ -696,12 +769,39 @@ jobs:
     runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions: { contents: read }
+    outputs:
+      local_image_ref: ${{ steps.build.outputs.local_image_ref }}
     env:
       CI_BUILDKIT_CACHE_WRITE: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && '1' || '0' }}
       TARGET_RUNNER: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2129
+          local_cache=false
+          prebaked_node=false
+          prebaked_rust=false
+          prebaked_cargo_tools=false
+          prebaked_cyclonedx=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
+          command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cargo_tools=true
+          command -v cargo >/dev/null 2>&1 && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
+          {
+            echo "local_cache=$local_cache"
+            echo "prebaked_node=$prebaked_node"
+            echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_cargo_tools=$prebaked_cargo_tools"
+            echo "prebaked_cyclonedx=$prebaked_cyclonedx"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "local_registry=${GITFACET_LOCAL_REGISTRY:-}"
+          } >>"$GITHUB_OUTPUT"
       - name: Free disk space
         run: |
           set -euo pipefail
@@ -716,8 +816,24 @@ jobs:
             echo "Free disk cleanup not needed"
           fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.runner_env.outputs.buildkit_addr == ''
+      - name: Register remote BuildKit builder # zizmor: ignore[github-env]
+        if: steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKit_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: | # zizmor: ignore[github-env]
+          set -euo pipefail
+          builder="gitfacet-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote "$BUILDKit_ADDR"
+          docker buildx use "$builder"
+          echo "BUILDX_BUILDER=$builder" >>"$GITHUB_ENV"
+          echo "GITFACET_BUILDER=$builder" >>"$GITHUB_ENV"
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
       - name: Assemble and build distributable image
+        id: build
+        env:
+          BUILDKit_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+          LOCAL_REGISTRY: ${{ steps.runner_env.outputs.local_registry }}
         run: |
           set -euo pipefail
           rm -rf .ci-out/dist
@@ -729,9 +845,24 @@ jobs:
             *) echo "::error::unsupported architecture: $(uname -m)"; exit 1 ;;
           esac
           dist_scope="git-acl-dist${arch_suffix}"
-          cache_args=(--cache-from "type=gha,scope=${dist_scope}")
-          if [ "${CI_BUILDKIT_CACHE_WRITE:-0}" = 1 ]; then cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=${dist_scope}"); fi
+          cache_args=()
+          if [ -z "$BUILDKit_ADDR" ]; then
+            cache_args+=(--cache-from "type=gha,scope=${dist_scope}")
+            if [ "${CI_BUILDKIT_CACHE_WRITE:-0}" = 1 ]; then cache_args+=(--cache-to "type=gha,mode=max,ignore-error=true,scope=${dist_scope}"); fi
+          fi
           docker buildx build --load --progress plain "${cache_args[@]}" -t git-acl-dist:ci .ci-out/dist
+          local_image_ref=""
+          if [ -n "$LOCAL_REGISTRY" ]; then
+            local_image_ref="${LOCAL_REGISTRY}/ci/git-acl-dist:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            docker tag git-acl-dist:ci "$local_image_ref"
+            pushed=false
+            for attempt in 1 2 3; do
+              if docker push "$local_image_ref"; then pushed=true; break; fi
+              sleep "$attempt"
+            done
+            if [ "$pushed" != true ]; then echo "::warning::local registry unavailable, using artifact handoff"; local_image_ref=""; fi
+          fi
+          echo "local_image_ref=$local_image_ref" >>"$GITHUB_OUTPUT"
           docker save git-acl-dist:ci | gzip -1 >"$RUNNER_TEMP/git-acl-dist.tar.gz"
           (cd "$RUNNER_TEMP" && sha256sum git-acl-dist.tar.gz >git-acl-dist.tar.gz.sha256)
           if grep -Eq '^COPY[^#]*DIST_MANIFEST\.txt' .ci-out/dist/Dockerfile; then
@@ -751,6 +882,9 @@ jobs:
             ${{ runner.temp }}/git-acl-dist.tar.gz.sha256
             ${{ runner.temp }}/DIST_INPUT_SHA256
           retention-days: 1
+      - name: Remove remote BuildKit builder
+        if: always() && steps.runner_env.outputs.buildkit_addr != ''
+        run: docker buildx rm "${GITFACET_BUILDER:-}" || true
 
   shard-dist:
     name: shard-dist
@@ -768,25 +902,73 @@ jobs:
       PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
       CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
       CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
+      LOCAL_IMAGE_REF: ${{ needs.build-dist.outputs.local_image_ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2129
+          local_cache=false
+          prebaked_node=false
+          prebaked_rust=false
+          prebaked_cargo_tools=false
+          prebaked_cyclonedx=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
+          command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cargo_tools=true
+          command -v cargo >/dev/null 2>&1 && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
+          {
+            echo "local_cache=$local_cache"
+            echo "prebaked_node=$prebaked_node"
+            echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_cargo_tools=$prebaked_cargo_tools"
+            echo "prebaked_cyclonedx=$prebaked_cyclonedx"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "local_registry=${GITFACET_LOCAL_REGISTRY:-}"
+          } >>"$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: npm }
-      - run: npm ci --ignore-scripts --no-fund --no-audit
+        if: steps.runner_env.outputs.prebaked_node != 'true'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - name: Pull distributable image from local registry when available
+        id: local_image
+        if: always()
+        env:
+          LOCAL_IMAGE_REF: ${{ needs.build-dist.outputs.local_image_ref }}
+        run: |
+          set -euo pipefail
+          pulled=false
+          if [ -n "${LOCAL_IMAGE_REF:-}" ] && [ -n "${GITFACET_LOCAL_REGISTRY:-}" ]; then
+            if docker pull "$LOCAL_IMAGE_REF" && docker tag "$LOCAL_IMAGE_REF" git-acl-dist:ci; then
+              mkdir -p .ci-out
+              : >".ci-out/image-git-acl-dist:ci.${CI_IMAGE_STAMP}"
+              pulled=true
+            fi
+          fi
+          echo "pulled=$pulled" >>"$GITHUB_OUTPUT"
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        if: steps.local_image.outputs.pulled != 'true'
         with:
           name: ci-dist-image
           path: ${{ runner.temp }}
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: (contains(needs.plan.outputs.dist_tasks, 'sbom') || needs.plan.outputs.full_run == 'true') && steps.runner_env.outputs.prebaked_rust != 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: ${{ (contains(needs.plan.outputs.dist_tasks, 'e2e-security') || needs.plan.outputs.full_run == 'true') && 'rustfmt, clippy' || '' }}
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: contains(needs.plan.outputs.dist_tasks, 'e2e-security') || needs.plan.outputs.full_run == 'true'
+        if: (contains(needs.plan.outputs.dist_tasks, 'sbom') || needs.plan.outputs.full_run == 'true') && steps.runner_env.outputs.local_cache != 'true'
         with:
           workspaces: |
             server
@@ -794,7 +976,7 @@ jobs:
           shared-key: rust-server-cli
           save-if: false
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        if: contains(needs.plan.outputs.dist_tasks, 'sbom')
+        if: contains(needs.plan.outputs.dist_tasks, 'sbom') && steps.runner_env.outputs.prebaked_cyclonedx != 'true'
         with:
           tool: cargo-cyclonedx@0.5.10
       - name: Install distribution scanners
@@ -819,15 +1001,20 @@ jobs:
               exit 1
               ;;
           esac
-          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
-          printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
-          printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then
+            curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
+            printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
+          fi
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then
+            curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
+            printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
+          fi
           mkdir -p "$HOME/.local/bin"
-          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
-          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy; fi
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint; fi
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      - run: |
+      - if: steps.local_image.outputs.pulled != 'true'
+        run: |
           set -euo pipefail
           (cd "$RUNNER_TEMP" && sha256sum --strict --quiet -c git-acl-dist.tar.gz.sha256)
           gzip -dc "$RUNNER_TEMP/git-acl-dist.tar.gz" | docker load
@@ -861,6 +1048,134 @@ jobs:
           include-hidden-files: true
           retention-days: 1
 
+  shard-security:
+    name: shard-security-${{ matrix.part }}
+    needs: [plan, build-dist]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.run_security == 'true' || needs.plan.outputs.full_run == 'true') &&
+      (needs.build-dist.result == 'success' || needs.build-dist.result == 'skipped')
+    runs-on: ${{ vars.GITFACET_CI_HEAVY_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.plan.outputs.security_parts || '[1,2]') }}
+    env:
+      TASKS: e2e-security-${{ matrix.part }}
+      FULL_RUN: ${{ needs.plan.outputs.full_run }}
+      PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
+      CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
+      CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
+      LOCAL_IMAGE_REF: ${{ needs.build-dist.outputs.local_image_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2129
+          local_cache=false
+          prebaked_node=false
+          prebaked_rust=false
+          prebaked_cargo_tools=false
+          prebaked_cyclonedx=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
+          command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cargo_tools=true
+          command -v cargo >/dev/null 2>&1 && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
+          {
+            echo "local_cache=$local_cache"
+            echo "prebaked_node=$prebaked_node"
+            echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_cargo_tools=$prebaked_cargo_tools"
+            echo "prebaked_cyclonedx=$prebaked_cyclonedx"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "local_registry=${GITFACET_LOCAL_REGISTRY:-}"
+          } >>"$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.runner_env.outputs.prebaked_node != 'true'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        with: { name: ci-plan, path: .ci-out }
+      - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.runner_env.outputs.prebaked_rust != 'true'
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.runner_env.outputs.local_cache != 'true'
+        with:
+          workspaces: |
+            server
+            cli
+          shared-key: rust-server-cli
+          save-if: false
+      - name: Pull distributable image from local registry when available
+        id: local_image
+        if: always()
+        env:
+          LOCAL_IMAGE_REF: ${{ needs.build-dist.outputs.local_image_ref }}
+        run: |
+          set -euo pipefail
+          pulled=false
+          if [ -n "${LOCAL_IMAGE_REF:-}" ] && [ -n "${GITFACET_LOCAL_REGISTRY:-}" ]; then
+            if docker pull "$LOCAL_IMAGE_REF" && docker tag "$LOCAL_IMAGE_REF" git-acl-dist:ci; then
+              mkdir -p .ci-out
+              : >".ci-out/image-git-acl-dist:ci.${CI_IMAGE_STAMP}"
+              pulled=true
+            fi
+          fi
+          echo "pulled=$pulled" >>"$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        if: steps.local_image.outputs.pulled != 'true'
+        with:
+          name: ci-dist-image
+          path: ${{ runner.temp }}
+      - if: steps.local_image.outputs.pulled != 'true'
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP" && sha256sum --strict --quiet -c git-acl-dist.tar.gz.sha256)
+          gzip -dc "$RUNNER_TEMP/git-acl-dist.tar.gz" | docker load
+          mkdir -p .ci-out
+          : >".ci-out/image-git-acl-dist:ci.${CI_IMAGE_STAMP}"
+      - run: bash tests/ci/tasks.sh prereqs
+      - run: |
+          set -euo pipefail
+          read -ra task_array <<<"$TASKS"
+          args=(--log-order=grouped --output-logs=new-only --summarize --continue)
+          [ "$FULL_RUN" = true ] && args+=(--force)
+          [ "$PROFILE_RUN" = true ] && args+=(--concurrency=1)
+          npx --no-install turbo run "${task_array[@]}" "${args[@]}"
+      - name: Pack shard outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out/shard-out/cache .ci-out/shard-out/runs
+          : >.ci-out/shard-out/.marker
+          cp .turbo/runs/*.json .ci-out/shard-out/runs/ 2>/dev/null || true
+          for h in $(jq -r '.tasks[] | select(.cache.status != "HIT") | .hash' .turbo/runs/*.json 2>/dev/null | sort -u); do
+            cp .turbo/cache/"$h"* .ci-out/shard-out/cache/ 2>/dev/null || true
+          done
+          cp .ci-out/measures.tsv .ci-out/shard-out/ 2>/dev/null || true
+          cp .ci-out/compute.tsv .ci-out/shard-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ci-shard-security-${{ matrix.part }}
+          path: .ci-out/shard-out
+          include-hidden-files: true
+          retention-days: 1
+
   shard-load:
     name: shard-load-${{ matrix.part }}
     needs: [plan, build-dist]
@@ -874,27 +1189,75 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJson(needs.plan.outputs.load_parts || '[1,2]') }}
+        part: ${{ fromJson(needs.plan.outputs.load_parts || '[1,2,3]') }}
     env:
       TASKS: e2e-load-${{ matrix.part }}
       FULL_RUN: ${{ needs.plan.outputs.full_run }}
       PROFILE_RUN: ${{ needs.plan.outputs.profile_run }}
       CI_MEASURE: ${{ needs.plan.outputs.profile_run == 'true' && '1' || '' }}
       CI_IMAGE_STAMP: ${{ github.run_id }}-${{ github.run_attempt }}
+      LOCAL_IMAGE_REF: ${{ needs.build-dist.outputs.local_image_ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2129
+          local_cache=false
+          prebaked_node=false
+          prebaked_rust=false
+          prebaked_cargo_tools=false
+          prebaked_cyclonedx=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
+          command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cargo_tools=true
+          command -v cargo >/dev/null 2>&1 && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
+          {
+            echo "local_cache=$local_cache"
+            echo "prebaked_node=$prebaked_node"
+            echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_cargo_tools=$prebaked_cargo_tools"
+            echo "prebaked_cyclonedx=$prebaked_cyclonedx"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "local_registry=${GITFACET_LOCAL_REGISTRY:-}"
+          } >>"$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: npm }
-      - run: npm ci --ignore-scripts --no-fund --no-audit
+        if: steps.runner_env.outputs.prebaked_node != 'true'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
+      - name: Pull distributable image from local registry when available
+        id: local_image
+        if: always()
+        env:
+          LOCAL_IMAGE_REF: ${{ needs.build-dist.outputs.local_image_ref }}
+        run: |
+          set -euo pipefail
+          pulled=false
+          if [ -n "${LOCAL_IMAGE_REF:-}" ] && [ -n "${GITFACET_LOCAL_REGISTRY:-}" ]; then
+            if docker pull "$LOCAL_IMAGE_REF" && docker tag "$LOCAL_IMAGE_REF" git-acl-dist:ci; then
+              mkdir -p .ci-out
+              : >".ci-out/image-git-acl-dist:ci.${CI_IMAGE_STAMP}"
+              pulled=true
+            fi
+          fi
+          echo "pulled=$pulled" >>"$GITHUB_OUTPUT"
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
+        if: steps.local_image.outputs.pulled != 'true'
         with:
           name: ci-dist-image
           path: ${{ runner.temp }}
-      - run: |
+      - if: steps.local_image.outputs.pulled != 'true'
+        run: |
           set -euo pipefail
           (cd "$RUNNER_TEMP" && sha256sum --strict --quiet -c git-acl-dist.tar.gz.sha256)
           gzip -dc "$RUNNER_TEMP/git-acl-dist.tar.gz" | docker load
@@ -945,13 +1308,54 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2129
+          local_cache=false
+          prebaked_node=false
+          prebaked_rust=false
+          prebaked_cargo_tools=false
+          prebaked_cyclonedx=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
+          command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cargo_tools=true
+          command -v cargo >/dev/null 2>&1 && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
+          {
+            echo "local_cache=$local_cache"
+            echo "prebaked_node=$prebaked_node"
+            echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_cargo_tools=$prebaked_cargo_tools"
+            echo "prebaked_cyclonedx=$prebaked_cyclonedx"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "local_registry=${GITFACET_LOCAL_REGISTRY:-}"
+          } >>"$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: npm }
-      - run: npm ci --ignore-scripts --no-fund --no-audit
+        if: steps.runner_env.outputs.prebaked_node != 'true'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.runner_env.outputs.buildkit_addr == ''
+      - name: Register remote BuildKit builder # zizmor: ignore[github-env]
+        if: steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKit_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: | # zizmor: ignore[github-env]
+          set -euo pipefail
+          builder="gitfacet-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote "$BUILDKit_ADDR"
+          docker buildx use "$builder"
+          echo "BUILDX_BUILDER=$builder" >>"$GITHUB_ENV"
+          echo "GITFACET_BUILDER=$builder" >>"$GITHUB_ENV"
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
       - run: bash tests/ci/tasks.sh prereqs
       - run: |
@@ -980,6 +1384,9 @@ jobs:
           path: .ci-out/shard-out
           include-hidden-files: true
           retention-days: 1
+      - name: Remove remote BuildKit builder
+        if: always() && steps.runner_env.outputs.buildkit_addr != ''
+        run: docker buildx rm "${GITFACET_BUILDER:-}" || true
 
   shard-public:
     name: shard-public
@@ -998,16 +1405,47 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2129
+          local_cache=false
+          prebaked_node=false
+          prebaked_rust=false
+          prebaked_cargo_tools=false
+          prebaked_cyclonedx=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          command -v node >/dev/null 2>&1 && node -v | grep -Eq '^v24\.' && prebaked_node=true
+          if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1; then prebaked_rust=true; fi
+          command -v cargo >/dev/null 2>&1 && cargo audit --version 2>/dev/null | grep -qF '0.23.0' && cargo deny --version 2>/dev/null | grep -qF '0.22.1' && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cargo_tools=true
+          command -v cargo >/dev/null 2>&1 && cargo cyclonedx --version 2>/dev/null | grep -qF '0.5.10' && prebaked_cyclonedx=true
+          {
+            echo "local_cache=$local_cache"
+            echo "prebaked_node=$prebaked_node"
+            echo "prebaked_rust=$prebaked_rust"
+            echo "prebaked_cargo_tools=$prebaked_cargo_tools"
+            echo "prebaked_cyclonedx=$prebaked_cyclonedx"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "local_registry=${GITFACET_LOCAL_REGISTRY:-}"
+          } >>"$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: npm }
-      - run: npm ci --ignore-scripts --no-fund --no-audit
+        if: steps.runner_env.outputs.prebaked_node != 'true'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: .ci-out }
       - run: cat .ci-out/flags.env >>"$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.runner_env.outputs.prebaked_rust != 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.runner_env.outputs.local_cache != 'true'
         with:
           workspaces: |
             server
@@ -1035,16 +1473,32 @@ jobs:
               exit 1
               ;;
           esac
-          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
-          printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
-          curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
-          printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then
+            curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$trivy_archive"
+            printf '%s  %s\n' "$trivy_sha" "$RUNNER_TEMP/trivy.tgz" | sha256sum --strict -c -
+          fi
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then
+            curl -fsSL -o "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$actionlint_archive"
+            printf '%s  %s\n' "$actionlint_sha" "$RUNNER_TEMP/actionlint.tgz" | sha256sum --strict -c -
+          fi
           mkdir -p "$HOME/.local/bin"
-          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy
-          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint
-          pipx install --force "zizmor==${ZIZMOR_VERSION}"
+          if ! command -v trivy >/dev/null 2>&1 || ! trivy --version 2>/dev/null | grep -qF "Version: $TRIVY_VERSION"; then tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$HOME/.local/bin" trivy; fi
+          if ! command -v actionlint >/dev/null 2>&1 || ! actionlint -version 2>&1 | grep -qF "$ACTIONLINT_VERSION"; then tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$HOME/.local/bin" actionlint; fi
+          if ! command -v zizmor >/dev/null 2>&1 || ! zizmor --version 2>&1 | grep -qF "$ZIZMOR_VERSION"; then pipx install --force "zizmor==${ZIZMOR_VERSION}"; fi
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.runner_env.outputs.buildkit_addr == ''
+      - name: Register remote BuildKit builder # zizmor: ignore[github-env]
+        if: steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKit_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: | # zizmor: ignore[github-env]
+          set -euo pipefail
+          builder="gitfacet-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote "$BUILDKit_ADDR"
+          docker buildx use "$builder"
+          echo "BUILDX_BUILDER=$builder" >>"$GITHUB_ENV"
+          echo "GITFACET_BUILDER=$builder" >>"$GITHUB_ENV"
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
       - run: bash tests/ci/tasks.sh prereqs
       - run: |
@@ -1073,10 +1527,13 @@ jobs:
           path: .ci-out/shard-out
           include-hidden-files: true
           retention-days: 1
+      - name: Remove remote BuildKit builder
+        if: always() && steps.runner_env.outputs.buildkit_addr != ''
+        run: docker buildx rm "${GITFACET_BUILDER:-}" || true
 
   ci:
     name: ci
-    needs: [plan, shard-fast, shard-e2e-host, build-dist, shard-dist, shard-load, shard-saas, shard-public, ai-review]
+    needs: [plan, shard-fast, shard-e2e-host, build-dist, shard-dist, shard-security, shard-load, shard-saas, shard-public, ai-review]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1088,6 +1545,7 @@ jobs:
       HOST_RESULT: ${{ needs.shard-e2e-host.result }}
       BUILD_RESULT: ${{ needs.build-dist.result }}
       DIST_RESULT: ${{ needs.shard-dist.result }}
+      SECURITY_RESULT: ${{ needs.shard-security.result }}
       LOAD_RESULT: ${{ needs.shard-load.result }}
       SAAS_RESULT: ${{ needs.shard-saas.result }}
       PUBLIC_RESULT: ${{ needs.shard-public.result }}
@@ -1099,8 +1557,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with: { node-version: "24", cache: npm }
-      - run: npm ci --ignore-scripts --no-fund --no-audit
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
         with: { name: ci-plan, path: .ci-out }
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
@@ -1115,7 +1576,7 @@ jobs:
           key: turbo-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: turbo-v1-
       - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v6.0.0
-        if: needs.plan.outputs.run_fast == 'true' || needs.plan.outputs.run_e2e_host == 'true' || needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.run_load == 'true' || needs.plan.outputs.run_saas == 'true' || needs.plan.outputs.run_public == 'true' || needs.plan.outputs.full_run == 'true'
+        if: needs.plan.outputs.run_fast == 'true' || needs.plan.outputs.run_e2e_host == 'true' || needs.plan.outputs.run_dist == 'true' || needs.plan.outputs.run_security == 'true' || needs.plan.outputs.run_load == 'true' || needs.plan.outputs.run_saas == 'true' || needs.plan.outputs.run_public == 'true' || needs.plan.outputs.full_run == 'true'
         with: { pattern: ci-shard-*, path: .ci-shards, merge-multiple: false }
       - name: Validate shard results and merge caches
         run: |
@@ -1163,7 +1624,7 @@ jobs:
           missing_out.write_text("\n".join(missing) + ("\n" if missing else ""))
           PY
           test "$PLAN_RESULT" = success
-          for result in "$FAST_RESULT" "$HOST_RESULT" "$BUILD_RESULT" "$DIST_RESULT" "$LOAD_RESULT" "$SAAS_RESULT" "$PUBLIC_RESULT"; do
+          for result in "$FAST_RESULT" "$HOST_RESULT" "$BUILD_RESULT" "$DIST_RESULT" "$SECURITY_RESULT" "$LOAD_RESULT" "$SAAS_RESULT" "$PUBLIC_RESULT"; do
             case "$result" in success|skipped) ;; *) echo "required shard failed: $result" >&2; exit 1;; esac
           done
           if [ "$EVENT_NAME" = pull_request ] && [ "$AI_RESULT" != success ]; then echo "AI review failed" >&2; exit 1; fi

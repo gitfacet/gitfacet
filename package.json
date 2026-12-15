@@ -12,7 +12,6 @@
     "e2e-oidc": "bash tests/ci/tasks.sh run e2e-oidc",
     "e2e-multitenant": "bash tests/ci/tasks.sh run e2e-multitenant",
     "dist-checks": "bash tests/ci/tasks.sh run dist-checks",
-    "e2e-security": "bash tests/ci/tasks.sh run e2e-security",
     "e2e-load-1": "bash tests/ci/tasks.sh run e2e-load-1",
     "e2e-load-2": "bash tests/ci/tasks.sh run e2e-load-2",
     "image-scan": "bash tests/ci/tasks.sh run image-scan",
@@ -21,7 +20,10 @@
     "public-sync": "bash tests/ci/tasks.sh run public-sync",
     "workflow-lint": "bash tests/ci/tasks.sh run workflow-lint",
     "web": "bash tests/ci/tasks.sh run web",
-    "idp": "bash tests/ci/tasks.sh run idp"
+    "idp": "bash tests/ci/tasks.sh run idp",
+    "e2e-security-1": "bash tests/ci/tasks.sh run e2e-security-1",
+    "e2e-security-2": "bash tests/ci/tasks.sh run e2e-security-2",
+    "e2e-load-3": "bash tests/ci/tasks.sh run e2e-load-3"
   },
   "devDependencies": {
     "turbo": "2.11.13"

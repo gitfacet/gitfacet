@@ -22,7 +22,7 @@ mkdir -p "$OUT/locks"
 
 # Every task of a full run (pull request); `sbom` is added on pushes to main.
 TASKS="server-rust cli-rust rust-deps e2e-phase0 e2e-core e2e-oidc e2e-multitenant dist-checks
-e2e-security e2e-load-1 e2e-load-2 image-scan public-export public-sync workflow-lint web idp"
+e2e-security-1 e2e-security-2 e2e-load-1 e2e-load-2 e2e-load-3 image-scan public-export public-sync workflow-lint web idp"
 
 # Commands the tasks expect on the machine (GitHub's ubuntu-latest has them all). The workflow
 # installs the rest itself (Node, Rust, cargo tools, Trivy, actionlint, zizmor, buildx); `prereqs`
@@ -142,6 +142,10 @@ docker_arch_suffix() {
 docker_build() {
   local prio=$1 scope=$2
   shift 2
+  if [ -n "${GITFACET_BUILDKIT_ADDR:-}" ] && docker buildx version >/dev/null 2>&1; then
+    compute "$prio" docker buildx build --load --progress plain "$@"
+    return
+  fi
   if [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && docker buildx version >/dev/null 2>&1; then
     local arch_suffix scoped
     arch_suffix=$(docker_arch_suffix)
@@ -185,8 +189,8 @@ build_image_unlocked() {
   if [ -n "$stamp" ]; then : >"$OUT/image-$tag.$stamp"; fi
 }
 
-# Distributable image (dist/assemble.sh output), shared by dist-checks, e2e-security, e2e-load-1,
-# e2e-load-2, image-scan and sbom.
+# Distributable image (dist/assemble.sh output), shared by dist-checks, e2e-security-1,
+# e2e-security-2, e2e-load-1, e2e-load-2, e2e-load-3, image-scan and sbom.
 DIST_IMAGE=git-acl-dist:ci
 dist_image() {
   locked "image-$DIST_IMAGE" dist_image_unlocked
@@ -243,7 +247,8 @@ task_rust-deps() {
 task_e2e-phase0() { tests/phase0/run.sh; }
 task_e2e-core() {
   host_binaries
-  GITACL_E2E_PROJECT=gitacl-core bash tests/e2e/run-core.sh
+  : "${E2E_CORE_JOBS:=$([ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && echo 4 || echo 2)}"
+  E2E_CORE_JOBS="$E2E_CORE_JOBS" GITACL_E2E_PROJECT=gitacl-core bash tests/e2e/run-core.sh
 }
 task_e2e-oidc() {
   host_binaries
@@ -273,21 +278,30 @@ task_dist-checks() {
   # Container smoke tests only: the static checks of this script run in workflow-lint.
   VERIFY_IMAGE_ONLY=1 VERIFY_DOCKER_IMAGE=git-acl-dist:ci bash tests/ci/verify-dist-and-workflows.sh
 }
-task_e2e-security() {
+task_e2e-security-1() {
   host_binaries
   dist_image
-  SECURITY_IMAGE=git-acl-dist:ci GITACL_E2E_PROJECT=gitacl-security bash tests/e2e/run-security.sh
+  SECURITY_IMAGE=git-acl-dist:ci SECURITY_WORK="$REPO_ROOT/tests/e2e/.work/security-1" GITACL_E2E_PROJECT=gitacl-security-1 bash tests/e2e/run-security.sh --part 1
+}
+task_e2e-security-2() {
+  host_binaries
+  dist_image
+  SECURITY_IMAGE=git-acl-dist:ci SECURITY_WORK="$REPO_ROOT/tests/e2e/.work/security-2" GITACL_E2E_PROJECT=gitacl-security-2 bash tests/e2e/run-security.sh --part 2
 }
 # Load and robustness (quick profile): scenarios A1-I1 reproduce the defects of the Dec 11, 2026
 # stress test and are strict expected failures (tests/e2e/load/known-failures.tsv); the large
 # profile runs in load.yml (manual).
 task_e2e-load-1() {
   dist_image
-  GITACL_LOAD_PROJECT=gitacl-load-1 LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-1" LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh A1 B1 C1 D1 E1 E2 E3 E4 E5 F1 F2
+  GITACL_LOAD_PROJECT=gitacl-load-1 LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-1" LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh J1 D1 A1 B1 C1 E4
 }
 task_e2e-load-2() {
   dist_image
-  GITACL_LOAD_PROJECT=gitacl-load-2 LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-2" LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh G1 H1 J1 K1 L1 M1 N1 R2 R-RIGHTS Q1 Q2 V1
+  GITACL_LOAD_PROJECT=gitacl-load-2 LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-2" LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh Q2 H1 R-RIGHTS E1 E2 E5
+}
+task_e2e-load-3() {
+  dist_image
+  GITACL_LOAD_PROJECT=gitacl-load-3 LOAD_WORK="$REPO_ROOT/tests/e2e/.work/load-3" LOAD_IMAGE=git-acl-dist:ci bash tests/e2e/run-load.sh F2 L1 Q1 E3 M1 R2 K1 V1 G1 N1 F1
 }
 # security-image: fixable vulnerabilities and secrets in the image.
 task_image-scan() {
@@ -298,7 +312,7 @@ task_image-scan() {
 # CycloneDX inventories for the image, Rust crates and web app (pushes to main only).
 # shellcheck disable=SC2329 # called indirectly via locked
 web_sbom_unlocked() {
-  (cd web && npm ci --ignore-scripts --no-fund && npm sbom --sbom-format cyclonedx >"$1/sbom-web.cdx.json")
+  (cd web && npm ci --prefer-offline --ignore-scripts --no-fund --no-audit && npm sbom --sbom-format cyclonedx >"$1/sbom-web.cdx.json")
 }
 task_sbom() {
   local d f sbom="$OUT/sbom"
@@ -383,7 +397,7 @@ task_workflow-lint() {
 task_web_unlocked() {
   cd web
   # No dependency install scripts (none is needed: the lock file marks no package with one).
-  npm ci --ignore-scripts --no-fund
+  npm ci --prefer-offline --ignore-scripts --no-fund --no-audit
   npm audit --omit=dev --audit-level=high
   npm audit signatures
   compute 6 npx --no-install tsc --noEmit
@@ -395,7 +409,7 @@ task_web_unlocked() {
 }
 task_web() { locked web-npm task_web_unlocked; }
 task_idp() {
-  (cd tests/idp && npm ci --ignore-scripts --no-fund && npm audit --omit=dev --audit-level=high && npm audit signatures)
+  (cd tests/idp && npm ci --prefer-offline --ignore-scripts --no-fund --no-audit && npm audit --omit=dev --audit-level=high && npm audit signatures)
   tests/idp/run.sh
 }
 
@@ -406,7 +420,7 @@ needs() {
     rust-deps) echo rust cargo-tools ;;
     e2e-phase0 | e2e-multitenant | public-sync) echo docker ;;
     dist-checks) echo rust buildx scanners ;;
-    e2e-security | e2e-load-1 | e2e-load-2) echo rust buildx ;;
+    e2e-security-1 | e2e-security-2 | e2e-load-1 | e2e-load-2 | e2e-load-3) echo rust buildx ;;
     image-scan) echo buildx scanners ;;
     sbom) echo rust cargo-tools buildx scanners node ;;
     public-export) echo rust buildx scanners ;;
