@@ -139,7 +139,7 @@ Repository variables, all optional:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GITFACET_REVIEW_MODEL` | `deepseek/deepseek-v4.1-flash-1214` | OpenRouter model; `deepseek/deepseek-v4-pro-0813` is the stronger, about 15 to 20 times dearer option |
+| `GITFACET_REVIEW_MODEL` | `deepseek/deepseek-v4.1-flash-1214` | OpenRouter model; `deepseek/deepseek-v4-pro-0813` is the stronger, about 15 to 20 times dearer option. Cloudflare and Inferact vLLM do not serve it, so switching to it also requires a `GITFACET_REVIEW_PROVIDERS` list of providers that do |
 | `GITFACET_REVIEW_REASONING_EFFORT` | `high` | `reasoning.effort` sent to OpenRouter; `none` omits it |
 | `GITFACET_REVIEW_PROVIDERS` | `cloudflare,inferact-vllm` | Ordered comma-separated OpenRouter provider slugs |
 | `GITFACET_REVIEW_QUANTIZATIONS` | `fp8,mxfp8,fp16,bf16,fp32,unknown` | Allowed OpenRouter quantizations (`any` or `none` omits the filter) |
