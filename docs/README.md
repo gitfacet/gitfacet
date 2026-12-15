@@ -29,6 +29,7 @@ Everything in [`docs/archive/`](archive/README.md) is historical (kept verbatim 
 | [`cli/README.md`](../cli/README.md) | `gfct` manual |
 | [`tests/README.md`](../tests/README.md) | Test suites: Phase 0, mock identity provider, E2E |
 | [`tests/e2e/SCENARIOS.md`](../tests/e2e/SCENARIOS.md) | Catalog of the 72 scenarios of the E2E suite |
+| [`manual-e2e-plan.md`](manual-e2e-plan.md) | Reference manual E2E test plan (onboarding, CLI `gfct`, multi-branch, and OSS demo verification) |
 
 ## Status as of December 9, 2026
 
