@@ -2,12 +2,14 @@ import "server-only";
 import { cache } from "react";
 import { isEmptyRepo, loadRepo, rawText, type RepoSource } from "@/lib/github";
 import { resolveReaderCore, type ReaderCoreContext } from "@/lib/reader";
+import { readableRepos } from "@/lib/member-home";
 import type { RepoRecord } from "@/lib/store";
 import { isValidRepo } from "@/lib/repo-token";
 import { currentIdentity } from "./session";
 import { githubApiUrl } from "./env";
 import { tokens } from "./github-token";
 import { findOrgRepo } from "./repo-access";
+import { store } from "./store";
 import { workspaceAccess } from "./workspace";
 
 export type ReaderContext = ReaderCoreContext<RepoSource> | { kind: "switch"; orgId: string; name: string };
@@ -35,6 +37,20 @@ export const readerContext = cache(async (slug: string, owner: string, repo: str
     console.error("reader:", (err as Error).message);
     return { kind: "error", workspace, record };
   }
+});
+
+/**
+ * The workspace's repositories in which the signed-in person can read at least one page, by their
+ * own `.permissions` rights (the same resolution as the reader itself). Once per request.
+ */
+export const myReadableRepos = cache(async (workspace: { id: string; slug: string; name: string }): Promise<RepoRecord[]> => {
+  const identity = await currentIdentity();
+  if (!identity) return [];
+  const records = await store.listWorkspaceRepos(workspace.id);
+  return readableRepos(records, async (record) => {
+    const ctx = await readerContextCore(identity, workspace.slug, record.githubRepo, { workspace, record });
+    return ctx.kind === "ok" && ctx.me !== null && (ctx.tree.children?.length ?? 0) > 0;
+  });
 });
 
 /** Session-free reader core. The browser-session wrapper above delegates here. */

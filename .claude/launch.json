@@ -16,6 +16,14 @@
       "port": 3100
     },
     {
+      "name": "web-local",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "web/scripts/dev-local/dev.sh"
+      ],
+      "port": 3100
+    },
+    {
       "name": "josh",
       "runtimeExecutable": "env",
       "runtimeArgs": [

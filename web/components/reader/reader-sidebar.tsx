@@ -3,7 +3,8 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { BookOpen, ChevronRight, FileCode, FileText, Folder, Lock } from "lucide-react";
+import { BookOpen, Check, ChevronRight, ChevronsUpDown, FileCode, FileText, Folder, Lock } from "lucide-react";
+import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import type { ReaderNode } from "@/lib/reader";
 import { cn } from "@/lib/utils";
 
@@ -91,12 +92,58 @@ function Row({ node, depth, base, current, open, toggle }: {
   );
 }
 
-export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, me }: {
+/** Switches between the repositories the person can read (shown only when there are several). */
+function RepoSwitcher({ workspace, workspaceHref, repos, current }: {
+  workspace: string;
+  workspaceHref: string | null;
+  repos: { name: string; href: string }[];
+  current: string;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger className="flex w-full items-center justify-between gap-1 rounded px-2 py-0.5 text-xs text-muted-foreground hover:bg-foreground/[0.055] hover:text-foreground data-popup-open:bg-foreground/[0.055]">
+        <span className="truncate">{workspace}</span>
+        <ChevronsUpDown className="size-3.5 shrink-0" />
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-60">
+        <PopoverTitle className="px-2 py-1.5 text-xs text-muted-foreground">Repositories</PopoverTitle>
+        <ul>
+          {repos.map((r) => (
+            <li key={r.name}>
+              <Link
+                href={r.href}
+                onClick={() => setOpen(false)}
+                aria-current={r.name === current ? "page" : undefined}
+                className="flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-muted"
+              >
+                <BookOpen className="size-4 shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1 truncate">{r.name}</span>
+                {r.name === current && <Check className="size-4 shrink-0" />}
+              </Link>
+            </li>
+          ))}
+        </ul>
+        {workspaceHref && (
+          <Link href={workspaceHref} onClick={() => setOpen(false)} className="mt-1 block border-t px-2 pt-2 pb-1.5 text-xs text-muted-foreground hover:text-foreground">
+            Workspace dashboard
+          </Link>
+        )}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, repos, current: currentRepo, me }: {
   tree: ReaderNode;
   base: string;
   title: string;
   workspace: string;
-  workspaceHref: string;
+  /** Workspace dashboard, for admins; `null` for members, who only have the reader. */
+  workspaceHref: string | null;
+  /** Repositories to switch between; empty when there's only one. */
+  repos: { name: string; href: string }[];
+  current: string;
   me: string | null;
 }) {
   const pathname = usePathname();
@@ -123,9 +170,15 @@ export function ReaderSidebar({ tree, base, title, workspace, workspaceHref, me 
   return (
     <aside className="hidden h-full w-64 shrink-0 flex-col border-r bg-muted/40 md:flex">
       <div className="px-3 pt-3 pb-2">
-        <Link href={workspaceHref} className="block truncate px-2 text-xs text-muted-foreground hover:text-foreground">
-          {workspace}
-        </Link>
+        {repos.length > 1 ? (
+          <RepoSwitcher workspace={workspace} workspaceHref={workspaceHref} repos={repos} current={currentRepo} />
+        ) : workspaceHref ? (
+          <Link href={workspaceHref} className="block truncate px-2 text-xs text-muted-foreground hover:text-foreground">
+            {workspace}
+          </Link>
+        ) : (
+          <p className="truncate px-2 text-xs text-muted-foreground">{workspace}</p>
+        )}
         <Link
           href={base}
           className={cn(
