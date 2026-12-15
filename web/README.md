@@ -29,7 +29,10 @@ The web repository URL can also be used directly with `git clone`. Its initial `
 | `DATABASE_URL` | yes | Postgres. Railway private address: nothing to add; public address: `?sslmode=require` |
 | `BETTER_AUTH_SECRET` | yes | at least 32 random bytes (`openssl rand -base64 32`): signs sessions and encrypts the issuer's signing keys stored in Postgres. Rotating it signs everyone out |
 | `BETTER_AUTH_URL` | yes | public origin of `web`; the OIDC issuer is `<BETTER_AUTH_URL>/api/auth`. Falls back to `APP_URL` |
-| `BETTER_AUTH_API_KEY` | yes in production | Better Auth Infrastructure: dashboard, audit logs, and the emails (sign-in codes, verification, invitations). Without it, development prints codes in the server output and production refuses email flows |
+| `BETTER_AUTH_API_KEY` | yes in production, unless SMTP is set | Better Auth Infrastructure: dashboard, audit logs, and the emails (sign-in codes, verification, invitations) when SMTP is not configured. Without it or SMTP, development prints codes in the server output and production refuses email flows |
+| `SMTP_PASSWORD` | no | enables email over SMTP, which then takes precedence over Better Auth Infrastructure. With the default Resend relay: a Resend API key (`re_…`) with sending access |
+| `EMAIL_FROM` | with `SMTP_PASSWORD` | sender, e.g. `GitFacet <no-reply@gitfacet.com>` (staging: `GitFacet Staging <no-reply@gitfacet.com>`); its domain must be verified in Resend. Every email that is not sent is logged as `[email] email not sent: …` with the reason (recipient masked, never the code); a Resend failure never falls back to Better Auth Infrastructure |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` | no | defaults `smtp.resend.com`, `465` (implicit TLS; other ports use STARTTLS), `resend` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | no | "Continue with Google"; redirect URI `<BETTER_AUTH_URL>/api/auth/callback/google` |
 | `INTERNAL_API_SECRET` | yes | shared secret with the gateway, at least 32 characters. Shorter: the internal route always returns 401 |
 | `INTERNAL_API_SECRET_PREVIOUS` | no | previous secret, accepted during rotation |

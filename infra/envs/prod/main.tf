@@ -14,6 +14,28 @@ resource "railway_project" "saas_prod" {
 locals {
   oidc_issuer    = "https://${var.web_domain}/api/auth"
   gfct_client_id = "gfct"
+
+  # Transactional email: Resend's SMTP relay when RESEND_API_KEY is set (web/lib/server/mailer.ts),
+  # sending from the web domain (gitfacet.com, whose DNS records this root owns); Better Auth
+  # Infrastructure otherwise. EMAIL_FROM is only set with SMTP on, and empty optional secrets are
+  # left out rather than sent to Railway as "".
+  smtp_enabled = nonsensitive(var.resend_api_key != "")
+
+  web_email_variables = {
+    for k, v in { EMAIL_FROM = coalesce(var.email_from, "GitFacet <no-reply@${var.web_domain}>") } : k => v if local.smtp_enabled
+  }
+
+  web_optional_secrets = {
+    for k, v in { BETTER_AUTH_API_KEY = var.better_auth_api_key, SMTP_PASSWORD = var.resend_api_key } : k => v if v != ""
+  }
+}
+
+module "resend" {
+  source          = "../../modules/resend"
+  domain          = var.web_domain
+  zone            = var.zone
+  dkim_public_key = var.resend_dkim_public_key
+  region          = var.resend_region
 }
 
 module "railway" {
@@ -42,23 +64,22 @@ module "railway" {
     # Where gfct exchanges a service account's client ID and secret, advertised by discovery.
     GITFACET_TOKEN_ENDPOINT = "https://${var.web_domain}/api/oauth/token"
   }
-  web_variables = {
+  web_variables = merge({
     GITACL_PUBLIC_URL = "https://${var.gateway_domain}"
     APP_URL           = "https://${var.web_domain}"
     BETTER_AUTH_URL   = "https://${var.web_domain}"
     GITHUB_APP_SLUG   = var.github_app.slug
     GOOGLE_CLIENT_ID  = var.google_client_id
-  }
-  web_secret_variables = {
+  }, local.web_email_variables)
+  web_secret_variables = merge({
     BETTER_AUTH_SECRET       = var.better_auth_secret
-    BETTER_AUTH_API_KEY      = var.better_auth_api_key
     GOOGLE_CLIENT_SECRET     = var.google_client_secret
     GITHUB_APP_ID            = var.github_app.id
     GITHUB_APP_PRIVATE_KEY   = var.github_app.private_key
     GITHUB_WEBHOOK_SECRET    = var.github_app.webhook_secret
     GITHUB_APP_CLIENT_ID     = var.github_app.client_id
     GITHUB_APP_CLIENT_SECRET = var.github_app.client_secret
-  }
+  }, local.web_optional_secrets)
 }
 
 # Public names: git.gitfacet.com serves the Railway gateway with DNS-only records, and the
@@ -70,7 +91,23 @@ module "dns" {
   source  = "../../modules/dns"
   zone_id = var.cloudflare_zone_id
   zone    = var.zone
-  records = { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }
+  # The Resend DKIM record sits on resend._domainkey, a name apex-bridge does not own.
+  records = merge(
+    { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") },
+    module.resend.dns_records,
+  )
+}
+
+# Resend Return-Path CNAMEs (send, rsend), also names apex-bridge does not own. A CNAME must be
+# alone on its name and Cloudflare refuses to create one while another record exists there, so
+# these wait for module.dns: in the same apply, the MX and TXT records that sat on `send` before
+# (keys resend-mx and resend-spf of module.dns) are deleted first, then the CNAMEs are created.
+module "dns_resend" {
+  source     = "../../modules/dns"
+  zone_id    = var.cloudflare_zone_id
+  zone       = var.zone
+  records    = module.resend.return_path_records
+  depends_on = [module.dns]
 }
 
 # Migration from GoDaddy (Mastercard/restapi) to Cloudflare: records created through the GoDaddy

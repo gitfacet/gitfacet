@@ -28,7 +28,7 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   parallel_passed=0
   parallel_failed=0
   parallel_pids=()
-  parallel_names=(A B C)
+  parallel_names=(A1 A2 A3 A4 B1 B2 B3 B4 B5 C)
   parallel_cache=${TF_PLUGIN_CACHE_DIR:-$parallel_root/plugin-cache}
   mkdir -p "$parallel_cache"
   if [[ ${DRY_RUN_CACHE_WARMED:-0} != 1 || -z ${TF_PLUGIN_CACHE_DIR:-} ]] && command -v "${TOFU:-tofu}" >/dev/null 2>&1; then
@@ -71,12 +71,14 @@ if [[ ${DRY_RUN_WORKER:-0} != 1 && -z ${DRY_RUN_GROUP:-} ]]; then
   ((parallel_failed == 0)) || parallel_rc=1
   exit "$parallel_rc"
 fi
-dry_run_group=${DRY_RUN_GROUP:-A}
+dry_run_group=${DRY_RUN_GROUP:-A1}
 tofu_bin=${TOFU:-tofu}
 work=$(mktemp -d "${TMPDIR:-/tmp}/gf-dry-run.XXXXXX")
 mock_pid=''
+pg_name=''
 
 cleanup() {
+  if [[ -n $pg_name ]]; then docker rm -f "$pg_name" >/dev/null 2>&1 || true; fi
   if [[ -n $mock_pid ]]; then kill "$mock_pid" 2>/dev/null || true; wait "$mock_pid" 2>/dev/null || true; fi
   if [[ ${KEEP:-0} != 1 ]]; then rm -rf "$work"; else echo "directory kept: $work"; fi
 }
@@ -96,16 +98,24 @@ mkdir -p "$TF_PLUGIN_CACHE_DIR"
 unset GODADDY_API_TOKEN TF_VAR_godaddy_api_token CLOUDFLARE_API_TOKEN TF_VAR_cloudflare_api_token \
   CLOUDFLARE_ZONE_ID TF_VAR_cloudflare_zone_id
 
-# Step 6 uses the default zone of the dns-fixture root (dryrun.test).
-python3 "$root/infra/tests/mock-apis.py" serve "$work/mock" "$work/ready.json" &
-mock_pid=$!
-for _ in $(seq 1 50); do [[ -s $work/ready.json ]] && break; sleep 0.1; done
-[[ -s $work/ready.json ]] || { echo "dry-run: mock services failed to start" >&2; exit 2; }
+# Step 6 uses the default zone of the dns-fixture root (dryrun.test). Migrations are fully
+# self-contained and do not need the mock HTTP services.
+if [[ $dry_run_group != C ]]; then
+  python3 "$root/infra/tests/mock-apis.py" serve "$work/mock" "$work/ready.json" &
+  mock_pid=$!
+  for _ in $(seq 1 50); do [[ -s $work/ready.json ]] && break; sleep 0.1; done
+  [[ -s $work/ready.json ]] || { echo "dry-run: mock services failed to start" >&2; exit 2; }
+fi
 calls=$work/mock/calls.jsonl
 
 export RAILWAY_API_TOKEN=dry-run RAILWAY_WORKSPACE_ID=ws-dry-run
-RAILWAY_GRAPHQL_ENDPOINT=$(jq -r .railway "$work/ready.json")
-CLOUDFLARE_API_URL=$(jq -r .cloudflare "$work/ready.json")
+if [[ $dry_run_group == C ]]; then
+  RAILWAY_GRAPHQL_ENDPOINT=http://127.0.0.1:1/graphql
+  CLOUDFLARE_API_URL=http://127.0.0.1:1
+else
+  RAILWAY_GRAPHQL_ENDPOINT=$(jq -r .railway "$work/ready.json")
+  CLOUDFLARE_API_URL=$(jq -r .cloudflare "$work/ready.json")
+fi
 export RAILWAY_GRAPHQL_ENDPOINT
 passed=0 failed=0
 ok() { echo "OK     $*"; passed=$((passed + 1)); }
@@ -124,7 +134,7 @@ count_since() { # <n> <jq filter>
 tfstate=$root/infra/bootstrap/create-tfstate-db.sh
 pg_re='^PG_CONN_STR=postgres://tfstate:[0-9a-f]{48}@tfstate\.proxy\.rlwy\.test:54321/tfstate\?sslmode=require$'
 
-if [[ $dry_run_group == A ]]; then
+if [[ $dry_run_group == A1 ]]; then
 
 # ---------------------------------------------------------------- 1. missing database
 echo "== 1. create-tfstate-db.sh --print-only on empty workspace"
@@ -136,9 +146,15 @@ check "no mutation under --print-only" test "$(count_since 0 '.kind == "mutation
 
 # ---------------------------------------------------------------- 2. creation
 echo "== 2. create-tfstate-db.sh --print (creation)"
+# Stand-in psql: records each call and answers at once (waits are counted, never slept).
+psql_stub=$work/psql-stub
+printf '#!/usr/bin/env bash\necho called >>"%s.calls"\nexit 0\n' "$psql_stub" >"$psql_stub"
+chmod +x "$psql_stub"
 n=$(ncalls)
-first=$(TFSTATE_SKIP_WAIT=1 "$tfstate" --print 2>"$work/step2.err") || { cat "$work/step2.err" >&2; first=''; }
+rm -f "$psql_stub.calls"
+first=$(TFSTATE_PSQL=$psql_stub "$tfstate" --print 2>"$work/step2.err") || { cat "$work/step2.err" >&2; first=''; }
 check "connection string matches expected format" grep -Eq "$pg_re" <<<"$first"
+check "creation run waits for the new database (one psql call)" test "$(wc -l <"$psql_stub.calls" 2>/dev/null || echo 0)" -eq 1
 for op in ProjectCreate ServiceCreate VolumeCreate TcpProxyCreate ServiceInstanceDeployV2; do
   check "mutation $op sent" test "$(count_since "$n" ".operation == \"$op\"")" = 1
 done
@@ -151,6 +167,25 @@ check "no mutation on second run" test "$(count_since "$n" '.kind == "mutation"'
 check "identical connection string" test "$first" = "$second"
 third=$("$tfstate" --print-only --print 2>/dev/null) || third=''
 check "--print-only returns the same connection string" test "$first" = "$third"
+# Waiting for the database (psql select 1) happens only when this run created something: routine
+# deploys need no psql on the runner, and a missing psql fails at once instead of after 5 minutes.
+tfstate_no_wait() {
+  rm -f "$psql_stub.calls"
+  TFSTATE_PSQL=$psql_stub "$tfstate" >/dev/null 2>&1 && [[ ! -e $psql_stub.calls ]]
+}
+check "existing database: no psql wait" tfstate_no_wait
+tfstate_forced_wait() {
+  rm -f "$psql_stub.calls"
+  TFSTATE_WAIT=1 TFSTATE_PSQL=$psql_stub "$tfstate" >/dev/null 2>&1 && [[ $(wc -l <"$psql_stub.calls") -eq 1 ]]
+}
+check "TFSTATE_WAIT=1: waits with psql" tfstate_forced_wait
+tfstate_missing_psql() {
+  local rc=0 start=$SECONDS
+  TFSTATE_WAIT=1 TFSTATE_PSQL=$work/no-such-psql "$tfstate" >/dev/null 2>"$work/psql.err" || rc=$?
+  [[ $rc == 6 ]] && ((SECONDS - start < 30)) && grep -Fq "needed to wait for the newly created state database" "$work/psql.err" &&
+    ! grep -Fq TFSTATE_SKIP_WAIT "$work/psql.err"
+}
+check "wait needed without psql: exit 6 at once, reason named" tfstate_missing_psql
 
 # ---------------------------------------------------------------- 4. IDs by name
 echo "== 4. railway-ids.sh"
@@ -160,6 +195,9 @@ rc=0
 "$root/infra/scripts/railway-ids.sh" gitfacet-tfstate production unknown >/dev/null 2>&1 || rc=$?
 check "unknown name: exit code 4 (rc=$rc)" test "$rc" = 4
 
+fi
+
+if [[ $dry_run_group == A2 ]]; then
 # ---------------------------------------------------------------- 6. dns module
 echo "== 6. dns and site-edge modules against mock Cloudflare"
 fx=$work/dns-fixture
@@ -240,7 +278,7 @@ unset TF_VAR_cloudflare_api_url
 
 fi
 
-if [[ $dry_run_group == B ]]; then
+if [[ $dry_run_group == B* ]]; then
 # ---------------------------------------------------------------- 6b. apex-bridge switch
 echo "== 6b. apex-bridge switch: production without and with state, cutover, rollback, guard"
 # The real root with a local state instead of the pg backend, on the mock zone dryrun.test. The
@@ -349,8 +387,9 @@ refused_no_write() { # <requested mode>: the apply fails before any write to Clo
   [[ $rc != 0 && -z $(writes_since "$n") ]]
 }
 txt_kept() { # the TXT record is still in the state with the production value
-  "$tofu_bin" -chdir="$ab" state show -no-color 'module.dns.cloudflare_dns_record.record["landing-verify"]' 2>/dev/null |
-    grep -Fq "$verify_value"
+  local out
+  out=$("$tofu_bin" -chdir="$ab" state show -no-color 'module.dns.cloudflare_dns_record.record["landing-verify"]' 2>/dev/null) || return 1
+  grep -Fq "$verify_value" <<<"$out"
 }
 fields() { grep -E "^($1)=" | cut -d= -f2- | tr '\n' ' '; } # <key|key…>: values of those KEY=value lines
 with_env() { # KEY=value… -- command…: runs the command with those variables exported, in a subshell
@@ -364,6 +403,17 @@ with_env() { # KEY=value… -- command…: runs the command with those variables
   )
 }
 fails() { ! "$@"; }
+cf_zone_ssl() { # <mode>: sets the zone SSL mode directly on the mock (the zone as it is today)
+  curl -sS -o /dev/null -X PATCH -H 'Authorization: Bearer dry-run' -H 'Content-Type: application/json' \
+    -d "{\"value\": \"$1\"}" "$CLOUDFLARE_API_URL/zones/$TF_VAR_cloudflare_zone_id/settings/ssl"
+}
+seed_apex_with_prod() { # silent baseline setup for B2..B5 (pages applied with production TXT record)
+  abt init -input=false -lockfile=readonly || { cat "$work/tofu.log" >&2; return 1; }
+  write_prod_state
+  apply_mode pages || { cat "$work/tofu.log" >&2; return 1; }
+}
+
+if [[ $dry_run_group == B1 ]]; then
 check "apex-bridge: tofu init" abt init -input=false -lockfile=readonly
 
 # Today's state, as the former site root left it: apex proxied to Pages, SSL strict, no TXT.
@@ -371,16 +421,13 @@ n=$(ncalls)
 check "seed: former site state applied" abt apply -auto-approve -var apex_mode=pages \
   -target=cloudflare_pages_domain.landing -target='module.dns.cloudflare_dns_record.record["landing-route"]' \
   -target='module.dns.cloudflare_dns_record.record["landing-www"]' -target=module.edge
-cf_zone_ssl() { # <mode>: sets the zone SSL mode directly on the mock (the zone as it is today)
-  curl -sS -o /dev/null -X PATCH -H 'Authorization: Bearer dry-run' -H 'Content-Type: application/json' \
-    -d "{\"value\": \"$1\"}" "$CLOUDFLARE_API_URL/zones/$TF_VAR_cloudflare_zone_id/settings/ssl"
-}
 check "seed: zone SSL strict, as today" cf_zone_ssl strict
 check "seed: apex proxied to $pages_target" test "$(writes_since "$n" | grep -c "CNAME $pages_target true")" = 1
 
 # Production without state: only pages; no TXT record; railway refused before any write.
+pos_out=$(position)
 check "no prod state: apex-position -> production absent, not read" \
-  test "$(pos_line production)/$(pos_line production_state)" = "absent/"
+  test "$(sed -n 's/^production=//p' <<<"$pos_out")/$(sed -n 's/^production_state=//p' <<<"$pos_out")" = "absent/"
 check "no prod state: pull request plan (keep) = 0 add, 1 change (SSL), 0 destroy" test "$(plan_counts keep)" = "0 1 0"
 check "no prod state: plan guard accepts the first pages apply" guard_accepts pages
 check "no prod state: railway refused, no write to Cloudflare" refused_no_write railway
@@ -427,11 +474,20 @@ for bad in vercel Railway; do
   check "REQUESTED_APEX_MODE='$bad' refused by apex-position.sh" fails with_env REQUESTED_APEX_MODE="$bad" -- position --export
 done
 check "message 'apex_mode must be pages or railway' displayed" grep -q 'apex_mode must be pages or railway' "$work/tofu.log"
+fi
 
 # The way back never depends on production (from railway each time): production unreadable,
 # without its output, for another domain, or without a target. pages still moves the apex back and
 # keeps the TXT record as last applied; railway is refused before any write.
-for case in corrupted no-output other-domain empty-target newer-tofu; do
+ab_cases=()
+case $dry_run_group in
+  B2) ab_cases=(corrupted no-output) ;;
+  B3) ab_cases=(other-domain empty-target) ;;
+  B4) ab_cases=(newer-tofu) ;;
+esac
+if ((${#ab_cases[@]})); then
+seed_apex_with_prod
+for case in "${ab_cases[@]}"; do
   write_prod_state
   apply_mode railway >/dev/null 2>&1 || true
   case $case in
@@ -452,6 +508,9 @@ for case in corrupted no-output other-domain empty-target newer-tofu; do
   check "prod $case: TXT record kept with its value" txt_kept
   check "prod $case: no drift" no_drift pages
 done
+fi
+
+if [[ $dry_run_group == B4 ]]; then
 # Empty verification value from production: never an empty TXT record (kept as last applied here).
 write_prod_state "$(web_domain_json "$railway_target" '')"
 check "prod empty verification value: pages plan, no change" no_drift pages
@@ -614,7 +673,10 @@ check "verify-production, pages: summary says the public front is not cut over" 
 check "verify-production, position unknown: a broken public front only warns" with_env APEX_MODE= STUB_PUBLIC_CODE=404 -- vpw
 check "verify-production, position unknown: the warning is written" grep -q '::warning::apex position unknown' "$work/vpw.log"
 check "verify-production, position unknown: a healthy public front passes" with_env APEX_MODE= -- vpw
+fi
 
+if [[ $dry_run_group == B5 ]]; then
+seed_apex_with_prod
 # The real pg backend (Docker): a state that does not exist prints an empty document, which must
 # read as "no production"; an existing production state is read by apex-position.sh and by
 # terraform_remote_state in a real apex-bridge plan; a state without outputs is "no-output".
@@ -625,7 +687,11 @@ else
   docker run -d --name "$pg_name" -e POSTGRES_PASSWORD=dryrun -e POSTGRES_DB=tfstate -p 127.0.0.1::5432 \
     "${PG_IMAGE:-postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0}" >/dev/null
   pg_port=$(docker port "$pg_name" 5432/tcp | head -n1 | sed 's/.*://')
-  for _ in $(seq 1 60); do docker exec "$pg_name" psql -U postgres -d tfstate -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
+  for _ in $(seq 1 90); do
+    docker exec "$pg_name" psql -h 127.0.0.1 -U postgres -d tfstate -c 'SELECT 1' >/dev/null 2>&1 && break
+    [[ $(docker inspect -f '{{.State.Running}}' "$pg_name" 2>/dev/null || echo false) == true ]] || break
+    sleep 1
+  done
   pg_conn="postgres://postgres:dryrun@127.0.0.1:$pg_port/tfstate?sslmode=disable"
   pg_src() { printf '{"backend": "pg", "config": {"conn_str": "%s", "schema_name": "%s"}}' "$pg_conn" "$1"; }
   pg_position() { # <apex schema> <prod schema> [--export]
@@ -668,6 +734,8 @@ else
   pg_plan_changes() { local rc=0; pg_plan "$1" || rc=$?; [[ $rc == 2 ]]; } # exit 2 = changes planned
   check "pg: real plan, railway through the pg backend (the apex change is planned)" pg_plan_changes railway
   docker rm -f "$pg_name" >/dev/null 2>&1 || true
+  pg_name=''
+fi
 fi
 adopt pages || true
 unset TF_VAR_cloudflare_api_url TF_VAR_cloudflare_api_token TF_VAR_cloudflare_account_id \
@@ -676,7 +744,7 @@ unset TF_VAR_cloudflare_api_url TF_VAR_cloudflare_api_token TF_VAR_cloudflare_ac
 
 fi
 
-if [[ $dry_run_group == A ]]; then
+if [[ $dry_run_group == A3 ]]; then
 # ---------------------------------------------------------------- 0. curl portability
 echo "== 0. curl script portability (no -H @<(...))"
 no_proc_sub_headers() {
@@ -753,7 +821,14 @@ main, outputs = (open(f"{d}/{f}", encoding="utf-8").read() for f in ("main.tf", 
 main = re.sub(r" +=", " =", main)  # tofu fmt aligns the equals signs
 railway_outputs = open(sys.argv[2], encoding="utf-8").read()
 needles = [
-    'records = { for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }',
+    # Railway gateway records plus the Resend sending-domain records (resend._domainkey, then send
+    # and rsend in a second dns instance applied after the first): none touches the apex, its
+    # _railway-verify record or www.
+    '{ for k, r in module.railway.dns_records : k => r if startswith(k, "gateway-") }',
+    'module.resend.dns_records',
+    'module "dns_resend"',
+    'records = module.resend.return_path_records',
+    'depends_on = [module.dns]',
     'APP_URL = "https://' + '$' + '{var.web_domain}"',
     'GITHUB_APP_SLUG = var.github_app.slug',
     'GITHUB_WEBHOOK_SECRET',
@@ -767,6 +842,48 @@ sys.exit(0 if ok else 1)
 PY2
 }
 check "prod: no apex record or zone setting, gateway records only, web_domain exported" prod_domain_contract
+# modules/resend publishes what Resend shows for gitfacet.com (eu-west-1): DKIM TXT, and CNAMEs
+# send and rsend (no MX or TXT on send: a CNAME must be alone on its name). No provider needed.
+resend_root=$work/resend-root
+mkdir -p "$resend_root"
+cat >"$resend_root/main.tf" <<EOF
+module "resend" {
+  source          = "$root/infra/modules/resend"
+  domain          = "gitfacet.com"
+  zone            = "gitfacet.com"
+  dkim_public_key = "p=MIGfDRYRUN"
+}
+module "off" {
+  source = "$root/infra/modules/resend"
+  domain = "gitfacet.com"
+  zone   = "gitfacet.com"
+}
+output "dkim" { value = module.resend.dns_records }
+output "return_path" { value = module.resend.return_path_records }
+output "off" { value = merge(module.off.dns_records, module.off.return_path_records) }
+EOF
+resend_records() {
+  local data=$work/tfdata-resend out
+  TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" init -backend=false -input=false -no-color >>"$work/tofu.log" 2>&1 &&
+    TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" apply -auto-approve -input=false -no-color -state="$work/resend.tfstate" >>"$work/tofu.log" 2>&1 &&
+    out=$(TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" output -json -state="$work/resend.tfstate") || return 1
+  jq -e '
+    (.dkim.value == {"resend-dkim": {name: "resend._domainkey", type: "TXT", data: "p=MIGfDRYRUN", priority: null}}) and
+    (.return_path.value == {
+      "resend-send": {name: "send", type: "CNAME", data: "send.forge.rmta.net", priority: null},
+      "resend-rsend": {name: "rsend", type: "CNAME", data: "rsend-euw1.forge.rmta.net", priority: null}}) and
+    (.off.value == {})' <<<"$out" >/dev/null
+}
+check "modules/resend: DKIM TXT, CNAMEs send and rsend (eu-west-1), nothing without a DKIM key" resend_records
+resend_region_refused() {
+  local data=$work/tfdata-resend
+  printf 'module "us" {\n  source = "%s"\n  domain = "gitfacet.com"\n  zone   = "gitfacet.com"\n  region = "us-east-1"\n}\n' \
+    "$root/infra/modules/resend" >"$resend_root/region.tf"
+  TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" init -backend=false -input=false -no-color >>"$work/tofu.log" 2>&1 || return 1
+  ! TF_DATA_DIR=$data "$tofu_bin" -chdir="$resend_root" validate -no-color >"$work/resend-region.out" 2>&1 &&
+    grep -Fq 'region must be eu-west-1' "$work/resend-region.out"
+}
+check "modules/resend: region without a known rsend target refused" resend_region_refused
 web_env_contracts() {
   python3 - "$root/infra/envs/staging/main.tf" "$root/infra/envs/prod/main.tf" "$root/infra/modules/railway/main.tf" <<'PY2'
 import re, sys
@@ -796,12 +913,23 @@ for d in sys.argv[1:3]:
     for needle in (f'oidc_issuer = "{web}/api/auth"', 'gfct_client_id = "gfct"', 'OIDC_ISSUER = local.oidc_issuer',
                    'OIDC_CLI_CLIENT_ID = local.gfct_client_id', f'GITFACET_TOKEN_ENDPOINT = "{web}/api/oauth/token"',
                    f'BETTER_AUTH_URL = "{web}"', 'BETTER_AUTH_SECRET = var.better_auth_secret',
-                   'BETTER_AUTH_API_KEY = var.better_auth_api_key'):
+                   'BETTER_AUTH_API_KEY = var.better_auth_api_key', 'SMTP_PASSWORD = var.resend_api_key'):
         if needle not in main:
             problems.append(f"{d}: missing {needle}")
+    # Resend: one domain (gitfacet.com) whose DNS records only production publishes; staging
+    # sends from it with its own key and a sender of its own.
+    if d.endswith("/prod"):
+        for needle in ('records = merge(', 'module.resend.dns_records', 'module.resend.return_path_records'):
+            if needle not in main:
+                problems.append(f"{d}: missing {needle}")
+    else:
+        if 'module.resend' in main or 'module "resend"' in main or 'resend_dkim_public_key' in variables:
+            problems.append(f"{d}: staging must not publish Resend DNS records (envs/prod owns them)")
+        if '"GitFacet Staging <no-reply@' + '$' + '{var.zone}>"' not in main:
+            problems.append(f"{d}: staging sender must be GitFacet Staging <no-reply@<zone>>")
     if 'var.oidc_issuer' in main:
         problems.append(f"{d}: legacy issuer variable is back")
-    for name in ("better_auth_secret", "better_auth_api_key", "google_client_secret"):
+    for name in ("better_auth_secret", "better_auth_api_key", "google_client_secret", "resend_api_key"):
         block = re.search(r'variable "%s" \{.*?\n\}' % name, variables, re.S)
         if not block or not re.search(r"sensitive\s*=\s*true", block.group(0)):
             problems.append(f"{d}: variable {name} must be declared sensitive")
@@ -823,9 +951,10 @@ check "oss-demo: Better Auth issuer and no legacy provider" demo_better_auth_con
 # shellcheck disable=SC2016 # variables are evaluated inside the subshell
 tofu_env_maps_auth_vars() {
   env -i PATH="$PATH" HOME="${HOME:-/tmp}" BETTER_AUTH_SECRET=s1 BETTER_AUTH_API_KEY=k1 CLERK_SECRET_KEY=legacy \
-    GOOGLE_CLIENT_ID=g1 GOOGLE_CLIENT_SECRET=gs1 bash -c '
+    GOOGLE_CLIENT_ID=g1 GOOGLE_CLIENT_SECRET=gs1 RESEND_API_KEY=r1 RESEND_DKIM_PUBLIC_KEY=p=d1 RESEND_REGION=eu-west-1 bash -c '
     source "$1"
     [[ "$TF_VAR_better_auth_secret $TF_VAR_better_auth_api_key" == "s1 k1" ]] &&
+      [[ "$TF_VAR_resend_api_key $TF_VAR_resend_dkim_public_key $TF_VAR_resend_region" == "r1 p=d1 eu-west-1" ]] &&
       [[ "$TF_VAR_google_client_id $TF_VAR_google_client_secret" == "g1 gs1" ]] &&
       [[ -z "${TF_VAR_clerk_secret_key:-}" && -z "${CLERK_API_KEY:-}" ]]
   ' _ "$root/infra/scripts/tofu-env.sh"
@@ -1045,7 +1174,7 @@ check "assert-auth-config.sh: production with its own GitHub App accepted" \
   test "$(auth_cfg production "${auth_prod_values[@]}")" = 0
 auth_missing() { # each required value missing in turn: refused and named
   local v kv kept
-  for v in BETTER_AUTH_SECRET BETTER_AUTH_API_KEY GH_APP_ID GH_APP_SLUG GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET \
+  for v in BETTER_AUTH_SECRET GH_APP_ID GH_APP_SLUG GH_APP_PRIVATE_KEY GH_APP_WEBHOOK_SECRET \
     GH_APP_CLIENT_ID GH_APP_CLIENT_SECRET; do
     kept=()
     for kv in "${auth_prod_values[@]}"; do [[ $kv == "$v="* ]] || kept+=("$kv"); done
@@ -1058,6 +1187,103 @@ auth_short_secret() {
     grep -Fq 'shorter than 32 characters' "$work/auth.out" && ! grep -Fq SHORTVALUE "$work/auth.out"
 }
 check "assert-auth-config.sh: short secret refused, value never printed" auth_short_secret
+auth_prod_resend=(BETTER_AUTH_SECRET="$auth_secret" GH_APP_ID=1 GH_APP_SLUG=s GH_APP_PRIVATE_KEY=p GH_APP_WEBHOOK_SECRET=w
+  GH_APP_CLIENT_ID=c GH_APP_CLIENT_SECRET=x RESEND_API_KEY=r)
+auth_email_backend() { # Resend or Better Auth Infrastructure: at least one; production Resend needs its DKIM key
+  [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret") == 1 ]] &&
+    grep -Fq 'neither RESEND_API_KEY' "$work/auth.out" &&
+    [[ $(auth_cfg production "${auth_prod_resend[@]}" RESEND_DKIM_PUBLIC_KEY=p=abc) == 0 ]] &&
+    [[ $(auth_cfg production "${auth_prod_resend[@]}") == 1 ]] &&
+    grep -Fq 'RESEND_DKIM_PUBLIC_KEY is not set' "$work/auth.out" &&
+    [[ $(auth_cfg production "${auth_prod_resend[@]}" RESEND_DKIM_PUBLIC_KEY=abc) == 1 ]] &&
+    grep -Fq 'starting with "p="' "$work/auth.out"
+}
+check "assert-auth-config.sh: Resend or Better Auth email required, production Resend needs its DKIM key" auth_email_backend
+auth_staging_resend() { # staging sends from the production domain: no DKIM value, no warning
+  [[ $(auth_cfg staging BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r) == 0 ]] && ! grep -Fq '::' "$work/auth.out"
+}
+check "assert-auth-config.sh: staging with Resend needs no DKIM value" auth_staging_resend
+auth_better_auth_only_warns() {
+  [[ $(auth_cfg staging "${auth_values[@]}") == 0 ]] && grep -Fq '::warning' "$work/auth.out" &&
+    grep -Fq 'RESEND_API_KEY is not set' "$work/auth.out"
+}
+check "assert-auth-config.sh: Better Auth Infrastructure alone only warns" auth_better_auth_only_warns
+# AUTH_CHECK_LIVE=1: SMTP login against a local fake relay (accepts one key, refuses any other),
+# through a curl wrapper that records its arguments.
+auth_live_bin=$work/auth-live-bin
+mkdir -p "$auth_live_bin"
+auth_real_curl=$(command -v curl)
+cat >"$auth_live_bin/curl" <<FAKE
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"\$FAKE_CURL_LOG"
+exec "$auth_real_curl" "\$@"
+FAKE
+chmod +x "$auth_live_bin/curl"
+cat >"$work/fake-smtp.py" <<'PY3'
+import base64, socket, sys
+good, port_file = sys.argv[1], sys.argv[2]
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen()
+open(port_file, "w").write(str(srv.getsockname()[1]))
+while True:
+    c, _ = srv.accept()
+    f = c.makefile("rwb")
+    def w(line):
+        f.write(line.encode() + b"\r\n"); f.flush()
+    w("220 fake relay")
+    while True:
+        line = f.readline().decode().strip()
+        if not line:
+            break
+        cmd = line.split(" ")[0].upper()
+        if cmd == "EHLO":
+            w("250-fake"); w("250 AUTH PLAIN LOGIN")
+        elif cmd == "AUTH":
+            parts = line.split(" ")
+            if len(parts) > 2:
+                data = parts[2]
+            else:
+                w("334 "); data = f.readline().decode().strip()
+            w("235 ok" if base64.b64decode(data).split(b"\0")[-1].decode() == good else "535 Authentication credentials invalid")
+        elif cmd == "NOOP":
+            w("250 ok")
+        elif cmd == "QUIT":
+            w("221 bye"); break
+        else:
+            w("502 not here")
+    c.close()
+PY3
+python3 "$work/fake-smtp.py" 're_live"key\x' "$work/fake-smtp.port" >/dev/null 2>&1 &
+auth_smtp_pid=$!
+for _ in $(seq 50); do [[ -s $work/fake-smtp.port ]] && break; sleep 0.1; done
+auth_smtp_url=smtp://127.0.0.1:$(cat "$work/fake-smtp.port" 2>/dev/null)
+auth_live() { # <key> [url]: exit code of a live staging check through the curl wrapper
+  local rc=0
+  env -i PATH="$auth_live_bin:$PATH" FAKE_CURL_LOG="$work/auth-curl.argv" AUTH_CHECK_LIVE=1 \
+    RESEND_SMTP_URL="${2:-$auth_smtp_url}" BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY="$1" \
+    bash "$root/infra/scripts/assert-auth-config.sh" staging >"$work/auth.out" 2>&1 || rc=$?
+  echo "$rc"
+}
+auth_live_accepted() {
+  [[ $(auth_live 're_live"key\x') == 0 ]] && grep -Fq 'Resend accepts RESEND_API_KEY' "$work/auth.out" &&
+    grep -Fxq NOOP "$work/auth-curl.argv" && ! grep -Fq re_live "$work/auth-curl.argv"
+}
+check "assert-auth-config.sh: live check, Resend key accepted at SMTP login (NOOP, nothing sent), key never in argv" auth_live_accepted
+auth_live_refused() {
+  [[ $(auth_live re_refusedvalue) == 1 ]] && grep -Fq 'refused by Resend at SMTP login' "$work/auth.out" &&
+    ! grep -Fq re_refusedvalue "$work/auth.out" && ! grep -Fq re_refusedvalue "$work/auth-curl.argv"
+}
+check "assert-auth-config.sh: live check, refused Resend key fails, value never printed" auth_live_refused
+auth_live_unreachable() {
+  [[ $(auth_live re_any smtp://127.0.0.1:1) == 0 ]] && grep -Fq '::warning' "$work/auth.out" &&
+    grep -Fq 'Could not reach the Resend SMTP relay' "$work/auth.out"
+}
+check "assert-auth-config.sh: live check, relay unreachable only warns" auth_live_unreachable
+check "assert-auth-config.sh: without AUTH_CHECK_LIVE no network call" \
+  test "$(rm -f "$work/auth-curl.argv"; auth_cfg staging PATH="$auth_live_bin:$PATH" FAKE_CURL_LOG="$work/auth-curl.argv" BETTER_AUTH_SECRET="$auth_secret" RESEND_API_KEY=r; [[ -e $work/auth-curl.argv ]] && echo called)" = 0
+kill "$auth_smtp_pid" 2>/dev/null || true
+wait "$auth_smtp_pid" 2>/dev/null || true
 auth_google_pair() {
   [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_ID=g) == 1 ]] &&
     [[ $(auth_cfg staging "${auth_values[@]}" GOOGLE_CLIENT_SECRET=g) == 1 ]] &&
@@ -1189,6 +1415,13 @@ PY2
 }
 check "cd-saas.yml: verify-production never fails on the apex position read or marker upload, only on the checks" verify_production_position_never_fails
 
+fi
+
+if [[ $dry_run_group == A4 ]]; then
+# The later checks consume the first-deployment plans created in this worker.
+wf=$root/.github/workflows
+fake_bin=$work/fake-bin
+mkdir -p "$fake_bin"
 # ---------------------------------------------------------------- 12. first deployment ordering
 # The gateway's /ready health check needs the OIDC issuer, which is the web app. Proved on the real
 # staging and prod roots (local state): the gateway waits for the web service, and the web service
@@ -1341,8 +1574,9 @@ else:
         failures = ["cd-saas.yml: build and build-web must use the same if condition"]
     else:
         failures = []
-    if build.get("runs-on") != "ubuntu-latest" or build_web.get("runs-on") != "ubuntu-latest":
-        failures.append("cd-saas.yml: build and build-web must run on ubuntu-latest")
+    expected_runner = "${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}"
+    if build.get("runs-on") != expected_runner or build_web.get("runs-on") != expected_runner:
+        failures.append("cd-saas.yml: build and build-web must run on the configurable CD runner")
     if build.get("outputs", {}).get("gateway_image") != "${{ steps.push.outputs.gateway_image }}" or \
        "web_image" in build.get("outputs", {}):
         failures.append("cd-saas.yml: build must output only gateway_image")
@@ -1620,7 +1854,7 @@ if jobs["deploy-staging"].get("outputs", {}).get("web_image") != "${{ steps.imag
 if "assert-staging-runs.sh" in "\n".join(s.get("run", "") for s in jobs["rollback-production"]["steps"]):
     failures.append("rollback-production: must not depend on staging (a production rollback restores production's own previous images)")
 for j in ("deploy-staging", "rollback-staging", "deploy-production", "rollback-production"):
-    for name in ("BETTER_AUTH_SECRET", "BETTER_AUTH_API_KEY", "GOOGLE_CLIENT_SECRET"):
+    for name in ("BETTER_AUTH_SECRET", "BETTER_AUTH_API_KEY", "GOOGLE_CLIENT_SECRET", "RESEND_API_KEY"):
         if jobs[j].get("env", {}).get(name) != "${{ secrets.%s }}" % name:
             failures.append("%s: %s must come from the GitHub environment's secrets" % (j, name))
 smoke_env = jobs["smoke-staging"].get("env", {})

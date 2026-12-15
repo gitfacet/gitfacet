@@ -18,14 +18,16 @@ variable "records" {
     name is "@" for the zone apex, a label relative to the zone ("www", "_railway-verify.app")
     or a fully qualified name. ttl = 1 means automatic. proxied defaults to false (DNS only):
     Railway then issues and renews the TLS certificate itself, and git traffic avoids the
-    100 MB request body limit of the Cloudflare Free proxy.
+    100 MB request body limit of the Cloudflare Free proxy. priority is required for MX records
+    and ignored for every other type.
   EOT
   type = map(object({
-    name    = string
-    type    = string
-    data    = string
-    ttl     = optional(number, 1)
-    proxied = optional(bool, false)
+    name     = string
+    type     = string
+    data     = string
+    ttl      = optional(number, 1)
+    proxied  = optional(bool, false)
+    priority = optional(number)
   }))
   validation {
     condition     = alltrue([for r in values(var.records) : !(r.proxied && !contains(["A", "AAAA", "CNAME"], r.type))])
@@ -34,5 +36,9 @@ variable "records" {
   validation {
     condition     = alltrue([for r in values(var.records) : r.ttl == 1 || (r.ttl >= 60 && r.ttl <= 86400)])
     error_message = "Cloudflare requires ttl = 1 (automatic) or 60 <= ttl <= 86400."
+  }
+  validation {
+    condition     = alltrue([for r in values(var.records) : r.type != "MX" || try(r.priority >= 0 && r.priority <= 65535, false)])
+    error_message = "MX records need a priority between 0 and 65535."
   }
 }

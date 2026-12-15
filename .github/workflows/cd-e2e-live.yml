@@ -41,7 +41,7 @@ jobs:
        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       ship: ${{ steps.artifact.outputs.ship }}
@@ -78,13 +78,29 @@ jobs:
        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_run') &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository))
-    runs-on: ${{ vars.GITFACET_CD_AMD64_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ vars.GITFACET_CD_AMD64_RUNNER || vars.GITFACET_CD_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
+
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_cache=false; [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          rust_prebaked=false; command -v rustc >/dev/null 2>&1 && rustc --version | grep -qF "$RUST_TOOLCHAIN" && rust_prebaked=true
+          {
+            echo "local_cache=$local_cache"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "tofu_prebaked=false"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+            echo "rust_prebaked=$rust_prebaked"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download dist-release artifact from cd-dist
         if: github.event_name == 'workflow_run'
@@ -115,6 +131,7 @@ jobs:
           (cd "$IMAGE_DIR" && sha256sum --strict --quiet -c git-acl-release.tar.gz.sha256)
           gzip -dc "$IMAGE_DIR/git-acl-release.tar.gz" | docker load
           docker tag git-acl-release:cd git-acl-release:live
+          test "$(docker image inspect --format '{{.Architecture}}' git-acl-release:live)" = amd64
 
       - name: Assemble distributable directory (manual dispatch)
         if: github.event_name == 'workflow_dispatch'
@@ -123,10 +140,12 @@ jobs:
         run: ./dist/assemble.sh /tmp/git-acl-dist-live
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.runner_env.outputs.rust_prebaked != 'true'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.runner_env.outputs.local_cache != 'true'
         with:
           workspaces: cli
           save-if: false
@@ -134,8 +153,18 @@ jobs:
       - name: Build gfct
         run: cargo build --release --locked --manifest-path cli/Cargo.toml
 
+      - name: Use remote BuildKit
+        id: remote_buildkit
+        if: github.event_name == 'workflow_dispatch' && steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKIT_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: |
+          set -euo pipefail
+          builder="gitfacet-cd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote --use "$BUILDKIT_ADDR"
+          echo "builder=$builder" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && steps.runner_env.outputs.buildkit_addr == ''
 
       - name: Build image from distributable directory
         if: github.event_name == 'workflow_dispatch'
@@ -145,8 +174,13 @@ jobs:
           file: /tmp/git-acl-dist-live/Dockerfile
           load: true
           push: false
+          platforms: linux/amd64
           tags: git-acl-release:live
-          cache-from: type=gha,scope=git-acl-dist
+          cache-from: ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=git-acl-dist' || '' }}
+
+      - name: Verify manual release image is linux/amd64
+        if: github.event_name == 'workflow_dispatch'
+        run: test "$(docker image inspect --format '{{.Architecture}}' git-acl-release:live)" = amd64
 
       # 45 clones and 45 pushes, never more than 28 packfiles in josh's internal repo (#16).
       # Moved from ci (pull requests): it gates deployments, not merges.
@@ -193,3 +227,9 @@ jobs:
             ${{ runner.temp }}/release-image/git-acl-release.tar.gz.sha256
           retention-days: 7
           if-no-files-found: error
+
+      - name: Remove remote BuildKit builder
+        if: always() && steps.remote_buildkit.outputs.builder != ''
+        env:
+          BUILDER: ${{ steps.remote_buildkit.outputs.builder }}
+        run: docker buildx rm "$BUILDER" || true

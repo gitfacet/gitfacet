@@ -26,21 +26,22 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 docker run -d --name "$NAME" -e POSTGRES_PASSWORD="$PASS" -e POSTGRES_DB=gitfacet -p 127.0.0.1::5432 "$PG_IMAGE" >/dev/null
 PORT="$(docker port "$NAME" 5432/tcp | head -1 | sed 's/.*://')"
-for _ in $(seq 1 60); do
-  docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null 2>&1 && break
+# Poll TCP on 127.0.0.1 with an actual query so temporary initdb socket startup never triggers a false ready/restart race.
+pg_ready=0
+for _ in $(seq 1 90); do
+  if docker exec "$NAME" psql -h 127.0.0.1 -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1; then
+    pg_ready=1
+    break
+  fi
+  [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || echo false)" = "true" ] || break
   sleep 1
 done
-if ! docker exec "$NAME" pg_isready -U postgres -d gitfacet >/dev/null; then
+if [ "$pg_ready" != "1" ]; then
   # The container is removed on exit: show why it is not answering first.
   docker inspect -f 'container: {{.State.Status}}, exit code {{.State.ExitCode}}, OOM killed {{.State.OOMKilled}}' "$NAME" >&2 || true
   docker logs --tail 50 "$NAME" >&2 || true
   fail "Postgres did not start"
 fi
-# pg_isready sometimes responds before initialization completes: wait for an actual query.
-for _ in $(seq 1 30); do
-  docker exec "$NAME" psql -U postgres -d gitfacet -c 'SELECT 1' >/dev/null 2>&1 && break
-  sleep 1
-done
 export DATABASE_URL="postgresql://postgres:${PASS}@127.0.0.1:${PORT}/gitfacet"
 
 psql_q() { docker exec "$NAME" psql -U postgres -d gitfacet -tAc "$1"; }

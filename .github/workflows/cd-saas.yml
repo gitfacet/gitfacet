@@ -19,7 +19,8 @@
 #   staging no longer runs (re-run of failed jobs after rollback-staging). Before applying,
 #   deploy-staging and deploy-production run assert-auth-config.sh: the Better Auth secrets
 #   (production: and its own GitHub App) must be set, because a value missing from a GitHub
-#   environment silently falls back to the repository-level one. The GitHub "production" environment has no
+#   environment silently falls back to the repository-level one, and Resend must accept the
+#   environment's RESEND_API_KEY when one is set. The GitHub "production" environment has no
 #   protection rule (no required reviewers on this plan): these conditions are the only guard.
 #
 # Jobs that deploy use `!cancelled()` rather than `always()`, so cancelling a run stops them;
@@ -93,7 +94,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       enabled: ${{ steps.gate.outputs.enabled }}
@@ -224,7 +225,7 @@ jobs:
   build:
     needs: [gate]
     if: needs.gate.outputs.enabled == 'true' && needs.gate.outputs.changed == 'true' && github.event_name == 'workflow_run'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 60
     environment: staging
     permissions:
@@ -240,13 +241,36 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_cache=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          {
+            echo "local_cache=$local_cache"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Use remote BuildKit
+        id: remote_buildkit
+        if: steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKIT_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: |
+          set -euo pipefail
+          builder="gitfacet-cd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote --use "$BUILDKIT_ADDR"
+          echo "builder=$builder" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.runner_env.outputs.buildkit_addr == ''
       - name: SaaS gateway Dockerfile
         run: |
           if [[ -z "$GATEWAY_SAAS_DOCKERFILE" || ! -f "$GATEWAY_SAAS_DOCKERFILE" ]]; then
             echo "::error::Repository variable GATEWAY_SAAS_DOCKERFILE is unset or file not found: multi-repo gateway is not delivered yet (infra blueprint §6.7)."
             exit 1
           fi
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build gateway
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -254,12 +278,17 @@ jobs:
           file: ${{ env.GATEWAY_SAAS_DOCKERFILE }}
           push: false
           load: true
+          platforms: linux/amd64
           tags: ghcr.io/${{ env.GATEWAY_REPO }}:${{ env.SHA }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: |
-            type=gha,scope=gitfacet-gateway-saas
-            type=gha,scope=git-acl-dist
-          cache-to: type=gha,mode=max,scope=gitfacet-gateway-saas
+            ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=gitfacet-gateway-saas' || '' }}
+            ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=git-acl-dist' || '' }}
+          cache-to: ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,mode=max,scope=gitfacet-gateway-saas' || '' }}
+      - name: Verify linux/amd64 image before push
+        env:
+          TAG: ghcr.io/${{ env.GATEWAY_REPO }}:${{ env.SHA }}
+        run: test "$(docker image inspect --format '{{.Architecture}}' "$TAG")" = amd64
       - name: Push to ghcr.io and record digests
         id: push
         env:
@@ -286,10 +315,15 @@ jobs:
         if: always()
         run: docker logout ghcr.io || true
 
+      - name: Remove remote BuildKit builder
+        if: always() && steps.remote_buildkit.outputs.builder != ''
+        env:
+          BUILDER: ${{ steps.remote_buildkit.outputs.builder }}
+        run: docker buildx rm "$BUILDER" || true
   build-web:
     needs: [gate]
     if: needs.gate.outputs.enabled == 'true' && needs.gate.outputs.changed == 'true' && github.event_name == 'workflow_run'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -304,7 +338,32 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_cache=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          {
+            echo "local_cache=$local_cache"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Use remote BuildKit
+        id: remote_buildkit
+        if: steps.runner_env.outputs.buildkit_addr != ''
+        env:
+          BUILDKIT_ADDR: ${{ steps.runner_env.outputs.buildkit_addr }}
+        run: |
+          set -euo pipefail
+          builder="gitfacet-cd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          docker buildx create --name "$builder" --driver remote --use "$BUILDKIT_ADDR"
+          echo "builder=$builder" >> "$GITHUB_OUTPUT"
+      - name: web Dockerfile precondition
+        run: test -f web/Dockerfile
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.runner_env.outputs.buildkit_addr == ''
       - name: Build web app (staging)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -312,10 +371,15 @@ jobs:
           file: web/Dockerfile
           push: false
           load: true
+          platforms: linux/amd64
           tags: ghcr.io/${{ env.WEB_REPO }}:${{ env.SHA }}-staging
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha,scope=gitfacet-web
-          cache-to: type=gha,mode=max,scope=gitfacet-web
+          cache-from: ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,scope=gitfacet-web' || '' }}
+          cache-to: ${{ steps.runner_env.outputs.local_cache != 'true' && 'type=gha,mode=max,scope=gitfacet-web' || '' }}
+      - name: Verify linux/amd64 web image before push
+        env:
+          TAG: ghcr.io/${{ env.WEB_REPO }}:${{ env.SHA }}-staging
+        run: test "$(docker image inspect --format '{{.Architecture}}' "$TAG")" = amd64
       - name: Push to ghcr.io and record digest
         id: push
         env:
@@ -342,6 +406,11 @@ jobs:
         if: always()
         run: docker logout ghcr.io || true
 
+      - name: Remove remote BuildKit builder
+        if: always() && steps.remote_buildkit.outputs.builder != ''
+        env:
+          BUILDER: ${{ steps.remote_buildkit.outputs.builder }}
+        run: docker buildx rm "$BUILDER" || true
   deploy-staging:
     needs: [gate, build, build-web]
     # !cancelled() and not always(): runs although build is skipped on a manual dispatch, but
@@ -350,7 +419,7 @@ jobs:
       !cancelled() && needs.gate.outputs.enabled == 'true' &&
       ((github.event_name == 'workflow_run' && needs.gate.outputs.changed == 'true' && needs.build.result == 'success' && needs.build-web.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.target == 'staging'))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     # Worst case of a successful run, about 100 minutes on a normal deploy (setup ~5, state database
     # wait of create-tfstate-db.sh 5, two `tofu init` ~2, untaint of up to two tainted services 10 lock wait
     # each, lock wait before full apply 10 and refresh ~3, up to 15 minutes each for web and
@@ -373,6 +442,10 @@ jobs:
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      # Resend: API key (secret) and the domain's DKIM key and region (variables).
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      RESEND_DKIM_PUBLIC_KEY: ${{ vars.RESEND_DKIM_PUBLIC_KEY }}
+      RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
@@ -395,7 +468,29 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_cache=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          tofu_prebaked=false
+          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
+          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
+          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
+          {
+            echo "local_cache=$local_cache"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "tofu_prebaked=$tofu_prebaked"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+            echo "rust_prebaked=false"
+          } >> "$GITHUB_OUTPUT"
+      # AUTH_CHECK_LIVE: Resend must accept RESEND_API_KEY (SMTP login, no message sent).
       - name: Sign-in settings are complete (before anything is applied)
+        env:
+          AUTH_CHECK_LIVE: "1"
         run: bash infra/scripts/assert-auth-config.sh staging
       - name: Images to deploy
         id: images
@@ -413,16 +508,23 @@ jobs:
           echo "web_image=$web" >> "$GITHUB_OUTPUT"
       - name: Tool versions
         id: tofu_ver
-        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/tf-plugin-cache"
+          if [[ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" && -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tf-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tf-plugin-cache"/
+          fi
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: steps.runner_env.outputs.tofu_prebaked != 'true'
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.runner_env.outputs.tofu_cache_dir == ''
         with:
           path: ${{ runner.temp }}/tf-plugin-cache
-          key: tofu-plugins-v1-${{ runner.os }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
-          restore-keys: tofu-plugins-v1-${{ runner.os }}-
+          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Prepare OpenTofu provider cache
         env:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
@@ -510,7 +612,7 @@ jobs:
   smoke-staging:
     needs: [gate, deploy-staging]
     if: "!cancelled() && needs.deploy-staging.result == 'success'"
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 60
     environment: staging
     env:
@@ -591,7 +693,7 @@ jobs:
   e2e-staging:
     needs: [gate, deploy-staging, smoke-staging]
     if: "!cancelled() && needs.smoke-staging.result == 'success' && vars.STAGING_E2E_ENABLED == 'true'"
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 60
     environment: staging
     env:
@@ -643,7 +745,7 @@ jobs:
       always() && needs.gate.outputs.enabled == 'true' &&
       (needs.e2e-staging.result == 'failure' || needs.smoke-staging.result == 'failure' ||
        (needs.deploy-staging.result == 'failure' && needs.deploy-staging.outputs.apply_started == 'true'))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     environment: staging
     env:
@@ -653,6 +755,10 @@ jobs:
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      # Resend: API key (secret) and the domain's DKIM key and region (variables).
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      RESEND_DKIM_PUBLIC_KEY: ${{ vars.RESEND_DKIM_PUBLIC_KEY }}
+      RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
@@ -675,17 +781,49 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_cache=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          tofu_prebaked=false
+          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
+          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
+          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
+          {
+            echo "local_cache=$local_cache"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "tofu_prebaked=$tofu_prebaked"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+            echo "rust_prebaked=false"
+          } >> "$GITHUB_OUTPUT"
       - name: Tool versions
         id: tofu_ver
-        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/tf-plugin-cache"
+          if [[ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" && -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tf-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tf-plugin-cache"/
+          fi
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: steps.runner_env.outputs.tofu_prebaked != 'true'
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.runner_env.outputs.tofu_cache_dir == ''
+        with:
+          path: ${{ runner.temp }}/tf-plugin-cache
+          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: State database
         run: bash infra/bootstrap/create-tfstate-db.sh
       - name: Re-apply previous image digests
         env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
           GW: ${{ needs.deploy-staging.outputs.previous_gateway }}
           WEB: ${{ needs.deploy-staging.outputs.previous_web }}
         run: |
@@ -720,7 +858,7 @@ jobs:
       (needs.e2e-staging.result == 'success' ||
       (needs.e2e-staging.result == 'skipped' && vars.STAGING_E2E_ENABLED != 'true')) &&
       vars.PROD_INFRA_ENABLED == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     # Same waits as deploy-staging (~100 minutes normal, ~140 minutes on an initial two-phase
     # bootstrap apply): 180.
     timeout-minutes: 180
@@ -738,6 +876,10 @@ jobs:
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      # Resend: API key (secret) and the domain's DKIM key and region (variables).
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      RESEND_DKIM_PUBLIC_KEY: ${{ vars.RESEND_DKIM_PUBLIC_KEY }}
+      RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
@@ -761,26 +903,56 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+
       - name: Commit is still the head of main (before anything is built or published)
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash infra/scripts/assert-main-head.sh "$SHA"
+
       # The "production" environment must hold its own Better Auth secrets and GitHub App: a
       # missing one silently falls back to the repository-level value.
       - name: Sign-in settings and production values are complete
+        env:
+          AUTH_CHECK_LIVE: "1"
         run: bash infra/scripts/assert-auth-config.sh production
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_cache=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          tofu_prebaked=false
+          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
+          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
+          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
+          {
+            echo "local_cache=$local_cache"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "tofu_prebaked=$tofu_prebaked"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+            echo "rust_prebaked=false"
+          } >> "$GITHUB_OUTPUT"
       - name: Tool versions
         id: tofu_ver
-        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/tf-plugin-cache"
+          if [[ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" && -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tf-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tf-plugin-cache"/
+          fi
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: steps.runner_env.outputs.tofu_prebaked != 'true'
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.runner_env.outputs.tofu_cache_dir == ''
         with:
           path: ${{ runner.temp }}/tf-plugin-cache
-          key: tofu-plugins-v1-${{ runner.os }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
-          restore-keys: tofu-plugins-v1-${{ runner.os }}-
+          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Prepare OpenTofu provider cache
         env:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
@@ -879,7 +1051,7 @@ jobs:
   verify-production:
     needs: [gate, deploy-production]
     if: "!cancelled() && needs.deploy-production.result == 'success'"
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     environment: production
     steps:
@@ -957,7 +1129,7 @@ jobs:
       always() && needs.gate.outputs.enabled == 'true' && vars.PROD_INFRA_ENABLED == 'true' &&
       (needs.verify-production.result == 'failure' ||
        (needs.deploy-production.result == 'failure' && needs.deploy-production.outputs.apply_started == 'true'))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GITFACET_CD_RUNNER || vars.GITFACET_CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     environment: production
     env:
@@ -967,6 +1139,10 @@ jobs:
       # Web app sign-in (Better Auth): set in each GitHub environment, never at repository level.
       BETTER_AUTH_SECRET: ${{ secrets.BETTER_AUTH_SECRET }}
       BETTER_AUTH_API_KEY: ${{ secrets.BETTER_AUTH_API_KEY }}
+      # Resend: API key (secret) and the domain's DKIM key and region (variables).
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      RESEND_DKIM_PUBLIC_KEY: ${{ vars.RESEND_DKIM_PUBLIC_KEY }}
+      RESEND_REGION: ${{ vars.RESEND_REGION }}
       GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
       GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
       # Optional Grafana Cloud OTLP settings. Empty values keep telemetry disabled and are safe
@@ -989,17 +1165,49 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
+
+      - name: Detect local runner environment
+        id: runner_env
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_cache=false
+          [ "${GITFACET_LOCAL_CACHE:-0}" = 1 ] && local_cache=true
+          tofu_prebaked=false
+          expected_tofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env | head -n1)
+          current_tofu=$(tofu version -json 2>/dev/null | jq -r '.terraform_version // empty' 2>/dev/null || true)
+          [ "$current_tofu" = "$expected_tofu" ] && tofu_prebaked=true
+          {
+            echo "local_cache=$local_cache"
+            echo "buildkit_addr=${GITFACET_BUILDKIT_ADDR:-}"
+            echo "tofu_prebaked=$tofu_prebaked"
+            echo "tofu_cache_dir=${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}"
+            echo "rust_prebaked=false"
+          } >> "$GITHUB_OUTPUT"
       - name: Tool versions
         id: tofu_ver
-        run: echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "opentofu=$(sed -n 's/^OPENTOFU_VERSION=//p' infra/versions.tofu.env)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/tf-plugin-cache"
+          if [[ -n "${GITFACET_TOFU_PLUGIN_CACHE_DIR:-}" && -d "$GITFACET_TOFU_PLUGIN_CACHE_DIR" ]]; then
+            cp -al "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tf-plugin-cache"/ 2>/dev/null || cp -a "$GITFACET_TOFU_PLUGIN_CACHE_DIR"/. "$RUNNER_TEMP/tf-plugin-cache"/
+          fi
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: steps.runner_env.outputs.tofu_prebaked != 'true'
         with:
           tofu_version: ${{ steps.tofu_ver.outputs.opentofu }}
           tofu_wrapper: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.runner_env.outputs.tofu_cache_dir == ''
+        with:
+          path: ${{ runner.temp }}/tf-plugin-cache
+          key: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('infra/**/.terraform.lock.hcl') }}
+          restore-keys: tofu-plugins-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: State database
         run: bash infra/bootstrap/create-tfstate-db.sh
       - name: Re-apply previous image digests
         env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
           GW: ${{ needs.deploy-production.outputs.previous_gateway }}
           WEB: ${{ needs.deploy-production.outputs.previous_web }}
         run: |
