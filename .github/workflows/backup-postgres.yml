@@ -20,12 +20,12 @@ on:
 permissions: {}
 
 jobs:
-  backup:
+  backup-staging:
     # Repository-level variable (evaluated before `environment` attachment, matching PROD_INFRA_ENABLED).
-    if: github.event_name == 'workflow_dispatch' || vars.PG_BACKUP_ENABLED == 'true'
+    if: (github.event_name == 'schedule' && vars.PG_BACKUP_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.environment == 'staging')
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'production' }}
+    environment: staging
     permissions:
       contents: read
     steps:
@@ -33,7 +33,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Create and upload encrypted backup
+      - name: Create and upload encrypted staging backup
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
@@ -43,17 +43,16 @@ jobs:
           S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
           BACKUP_S3_PREFIX: ${{ vars.BACKUP_S3_PREFIX }}
           BACKUP_RETAIN_DAYS: ${{ vars.BACKUP_RETAIN_DAYS }}
-          BACKUP_ENV_NAME: ${{ github.event_name == 'workflow_dispatch' && (inputs.environment == 'production' && 'prod' || 'staging') || 'prod' }}
         run: |
           set -euo pipefail
           retain_days="${BACKUP_RETAIN_DAYS:-30}"
           bash infra/scripts/pg-backup.sh \
-            --output "$RUNNER_TEMP/postgres-backup" \
-            --env-name "$BACKUP_ENV_NAME" \
+            --output "$RUNNER_TEMP/postgres-backup-staging" \
+            --env-name staging \
             --upload \
             --retain-days "$retain_days"
 
-      - name: Verify the latest uploaded backup in a disposable database
+      - name: Verify the latest uploaded staging backup in a disposable database
         if: github.event_name == 'schedule' || inputs.verify_restore == true
         env:
           BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
@@ -62,29 +61,47 @@ jobs:
           S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
           S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
           BACKUP_S3_PREFIX: ${{ vars.BACKUP_S3_PREFIX }}
+        run: bash infra/scripts/pg-verify-restore.sh --env-name staging
+
+  backup-production:
+    # Repository-level variable (evaluated before `environment` attachment, matching PROD_INFRA_ENABLED).
+    if: (github.event_name == 'schedule' && vars.PG_BACKUP_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create and upload encrypted production backup
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+          BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+          BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          BACKUP_S3_PREFIX: ${{ vars.BACKUP_S3_PREFIX }}
           BACKUP_RETAIN_DAYS: ${{ vars.BACKUP_RETAIN_DAYS }}
-          BACKUP_ENV_NAME: ${{ github.event_name == 'workflow_dispatch' && (inputs.environment == 'production' && 'prod' || 'staging') || 'prod' }}
         run: |
           set -euo pipefail
-          name="gitfacet-backup-verify-${GITHUB_RUN_ID}"
-          password="verify-${GITHUB_RUN_ID}-${RANDOM}"
-          cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
-          trap cleanup EXIT
-          image='postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0'
-          docker run -d --name "$name" -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=restore -p 127.0.0.1::5432 "$image" >/dev/null
-          pg_ready=0
-          for _ in $(seq 1 90); do
-            if docker exec "$name" psql -h 127.0.0.1 -U postgres -d restore -c 'SELECT 1' >/dev/null 2>&1; then
-              pg_ready=1
-              break
-            fi
-            [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || echo false)" = "true" ] || break
-            sleep 1
-          done
-          if [ "$pg_ready" != "1" ]; then
-            docker logs --tail 50 "$name" >&2 || true
-            exit 1
-          fi
-          port="$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')"
-          export DATABASE_URL="postgresql://postgres:${password}@127.0.0.1:${port}/restore"
-          bash infra/scripts/pg-restore.sh --from-s3 --latest --env-name "$BACKUP_ENV_NAME"
+          retain_days="${BACKUP_RETAIN_DAYS:-30}"
+          bash infra/scripts/pg-backup.sh \
+            --output "$RUNNER_TEMP/postgres-backup-prod" \
+            --env-name prod \
+            --upload \
+            --retain-days "$retain_days"
+
+      - name: Verify the latest uploaded production backup in a disposable database
+        if: github.event_name == 'schedule' || inputs.verify_restore == true
+        env:
+          BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+          BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+          BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          BACKUP_S3_PREFIX: ${{ vars.BACKUP_S3_PREFIX }}
+        run: bash infra/scripts/pg-verify-restore.sh --env-name prod

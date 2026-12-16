@@ -51,26 +51,84 @@ INSERT INTO workspace_service_account_secrets (id, machine_id, name, secret_hash
 
 cat >"$tmp/mock-s3.py" <<'PY'
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
 from xml.sax.saxutils import escape
-import datetime as datetime_module
-import sys
+import hashlib
+import hmac
+import re
 store = {}
+ACCESS_KEY = 'test-access'
+SECRET_KEY = 'test-secret'
+REGION = 'auto'
+SERVICE = 's3'
+AUTH_RE = re.compile(
+    r'^AWS4-HMAC-SHA256 Credential=([^/]+)/([^/]+)/([^/]+)/([^/]+)/aws4_request,\s*'
+    r'SignedHeaders=([^,]+),\s*Signature=([0-9a-f]{64})$'
+)
+
+def sig_sign(key_bytes, msg):
+    return hmac.new(key_bytes, msg.encode(), hashlib.sha256).digest()
+
 class Handler(BaseHTTPRequestHandler):
     def key(self):
-        parts = unquote(urlparse(self.path).path).split('/', 2)
+        parts = unquote(urlsplit(self.path).path).split('/', 2)
         return parts[2] if len(parts) > 2 else ''
+    def verify_sigv4(self, body):
+        auth = self.headers.get('Authorization', '')
+        m = AUTH_RE.match(auth)
+        if not m:
+            return False
+        access, cred_date, region, service, signed_names, sig = m.groups()
+        if access != ACCESS_KEY or region != REGION or service != SERVICE:
+            return False
+        amz_date = self.headers.get('x-amz-date', '')
+        payload_hash = self.headers.get('x-amz-content-sha256', '')
+        if not amz_date.startswith(cred_date):
+            return False
+        if payload_hash != hashlib.sha256(body).hexdigest():
+            return False
+        header_list = signed_names.split(';')
+        if not {'host', 'x-amz-content-sha256', 'x-amz-date'}.issubset(set(header_list)):
+            return False
+        canonical_headers = ''.join(f'{h}:{self.headers.get(h, "").strip()}\n' for h in header_list)
+        parsed = urlsplit(self.path)
+        canonical_path = quote(unquote(parsed.path), safe='/-_.~')
+        canonical_query = '&'.join(
+            f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
+            for k, v in sorted(parse_qsl(parsed.query, keep_blank_values=True))
+        )
+        canonical_request = '\n'.join([self.command, canonical_path, canonical_query, canonical_headers, signed_names, payload_hash])
+        scope = f'{cred_date}/{region}/{service}/aws4_request'
+        string_to_sign = '\n'.join([
+            'AWS4-HMAC-SHA256',
+            amz_date,
+            scope,
+            hashlib.sha256(canonical_request.encode()).hexdigest(),
+        ])
+        k_date = sig_sign(('AWS4' + SECRET_KEY).encode(), cred_date)
+        k_region = sig_sign(k_date, region)
+        k_service = sig_sign(k_region, service)
+        signing_key = sig_sign(k_service, 'aws4_request')
+        expected = hmac.new(signing_key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, sig)
+    def deny(self):
+        self.send_response(403); self.end_headers()
     def do_PUT(self):
-        key = self.key(); store[key] = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        if not self.verify_sigv4(body):
+            self.deny(); return
+        store[self.key()] = body
         self.send_response(200); self.end_headers()
     def do_GET(self):
-        parsed = urlparse(self.path); query = parse_qs(parsed.query)
+        if not self.verify_sigv4(b''):
+            self.deny(); return
+        parsed = urlsplit(self.path); query = parse_qs(parsed.query)
         if query.get('list-type') == ['2']:
             prefix = query.get('prefix', [''])[0]
             rows = []
             for key, value in sorted(store.items()):
                 if key.startswith(prefix):
-                    stamp = '2000-01-01T00:00:00.000Z' if 'old-object' in key else '2099-01-01T00:00:00.000Z'
+                    stamp = '2000-01-01T00:00:00.000Z' if 'old-object' in key or 'only-old' in key else '2099-01-01T00:00:00.000Z'
                     rows.append(f'<Contents><Key>{escape(key)}</Key><Size>{len(value)}</Size><LastModified>{stamp}</LastModified></Contents>')
             body = ('<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' + ''.join(rows) + '</ListBucketResult>').encode()
         else:
@@ -79,6 +137,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(404); self.end_headers(); return
         self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_DELETE(self):
+        if not self.verify_sigv4(b''):
+            self.deny(); return
         store.pop(self.key(), None); self.send_response(204); self.end_headers()
     def log_message(self, *_args): pass
 server = HTTPServer(('127.0.0.1', 0), Handler)
@@ -94,8 +154,12 @@ export BACKUP_S3_BUCKET='test-bucket'
 export S3_ACCESS_KEY_ID='test-access'
 export S3_SECRET_ACCESS_KEY='test-secret'
 export BACKUP_S3_PREFIX='drill-backups'
-# Seed an old object so retention pruning has a real deletion to verify.
-curl -fsS -X PUT "$BACKUP_S3_ENDPOINT/$BACKUP_S3_BUCKET/drill-backups/staging/old-object.pgbak" --data-binary old >/dev/null
+# Verify mock S3 enforces AWS SigV4 (unsigned requests must receive HTTP 403).
+unsigned_status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$BACKUP_S3_ENDPOINT/$BACKUP_S3_BUCKET/drill-backups/staging/unsigned.pgbak" --data-binary bad)
+[[ $unsigned_status == 403 ]] || fail "mock S3 allowed unsigned request (status=$unsigned_status)"
+# Seed an old object using SigV4 so retention pruning has a real deletion to verify.
+printf 'old' >"$tmp/old.bin"
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-put --key 'drill-backups/staging/old-object.pgbak' --file "$tmp/old.bin"
 
 bash "$root/infra/scripts/pg-backup.sh" --output "$tmp/backup" --env-name staging --upload --retain-days 30
 backup="$tmp/backup.pgbak"
@@ -156,6 +220,46 @@ for tail in (b"\x01", b"\x02"):
     outs.append(out.read_bytes())
 assert outs[0] != outs[1], "OpenSSL truncated hex passphrase starting with NUL/LF bytes"
 PY
+
+# Regression: Docker pg_restore container fallback with -i reads custom dump from stdin.
+python3 "$root/infra/scripts/pg-backup-crypto.py" decrypt --input "$tmp/download.pgbak" --output "$tmp/stdin-check.dump"
+docker run --rm -i "$pg_image" pg_restore --list <"$tmp/stdin-check.dump" >"$tmp/stdin-list.txt"
+grep -q 'TABLE DATA public workspaces' "$tmp/stdin-list.txt" || fail 'Docker -i pg_restore did not read dump from stdin'
+
+# Regression: KDF parameters stored in the authenticated header keep older backups decryptable across constant changes.
+python3 - "$root/infra/scripts/pg-backup-crypto.py" "$tmp" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("pg_backup_crypto", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+tmp = Path(sys.argv[2])
+plain = tmp / "kdf-plain.bin"
+enc = tmp / "kdf-custom.pgbak"
+dec = tmp / "kdf-dec.bin"
+plain.write_bytes(b"kdf-header-regression-payload" * 3)
+orig_pbkdf2, orig_ossl = mod.PBKDF2_ITERATIONS, mod.OPENSSL_PBKDF2_ITERATIONS
+mod.PBKDF2_ITERATIONS = 5000
+mod.OPENSSL_PBKDF2_ITERATIONS = 500
+mod.encrypt_file(plain, enc, b"kdf-secret")
+mod.PBKDF2_ITERATIONS = orig_pbkdf2
+mod.OPENSSL_PBKDF2_ITERATIONS = orig_ossl
+mod.decrypt_file(enc, dec, b"kdf-secret")
+assert dec.read_bytes() == plain.read_bytes(), "decrypted output differed across KDF constant change"
+PY
+
+# Regression: prune rejects --retain-days 0 and never deletes the newest backup object.
+if bash "$root/infra/scripts/pg-backup.sh" --output "$tmp/zero" --retain-days 0 >/dev/null 2>"$tmp/zero.err"; then
+  fail '--retain-days 0 was accepted'
+fi
+grep -q 'positive integer' "$tmp/zero.err" || fail '--retain-days 0 error message was not actionable'
+printf 'backup' >"$tmp/only-old.pgbak"
+printf '{}' >"$tmp/only-old.json"
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-put --key 'drill-backups/prune-guard/only-old.pgbak' --file "$tmp/only-old.pgbak"
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-put --key 'drill-backups/prune-guard/only-old.json' --file "$tmp/only-old.json"
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-prune --prefix 'drill-backups/prune-guard/' --retain-days 1
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-list --prefix 'drill-backups/prune-guard/' | grep -q 'only-old\.pgbak' || fail 's3-prune deleted newest backup object'
+python3 "$root/infra/scripts/pg-backup-crypto.py" s3-list --prefix 'drill-backups/prune-guard/' | grep -q 'only-old\.json' || fail 's3-prune deleted newest backup manifest'
 
 # Regression: multi-chunk (> 2 MiB) streaming S3 upload and download match byte-for-byte.
 python3 -c 'import os, sys; open(sys.argv[1], "wb").write(os.urandom(2_500_000))' "$tmp/large.bin"

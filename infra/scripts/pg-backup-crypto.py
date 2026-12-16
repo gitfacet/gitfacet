@@ -11,6 +11,7 @@ import json
 import os
 import secrets
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,8 @@ PBKDF2_ITERATIONS = 600_000
 # derive_keys already stretches the master secret with 600k PBKDF2-HMAC-SHA256 iterations over
 # the full 16-byte salt; OpenSSL enc -S accepts at most 8 bytes of salt.
 OPENSSL_PBKDF2_ITERATIONS = 1000
+KDF_HEADER_STRUCT = struct.Struct(">II")
+MAX_KDF_ITERATIONS = 10_000_000
 CHUNK_SIZE = 1024 * 1024
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
@@ -53,8 +56,8 @@ def read_key(key_file: str | None) -> bytes:
     return value
 
 
-def derive_keys(password: bytes, salt: bytes) -> tuple[bytes, bytes]:
-    material = hashlib.pbkdf2_hmac("sha256", password, salt, PBKDF2_ITERATIONS, dklen=64)
+def derive_keys(password: bytes, salt: bytes, iterations: int = PBKDF2_ITERATIONS) -> tuple[bytes, bytes]:
+    material = hashlib.pbkdf2_hmac("sha256", password, salt, iterations, dklen=64)
     return material[:32], material[32:]
 
 
@@ -111,15 +114,17 @@ def copy_stream(source: BinaryIO, destination: BinaryIO, mac: hmac.HMAC | None =
 def encrypt_file(source: Path, destination: Path, password: bytes) -> None:
     salt = secrets.token_bytes(SALT_BYTES)
     iv = secrets.token_bytes(IV_BYTES)
-    enc_key, mac_key = derive_keys(password, salt)
+    pbkdf2_iterations = PBKDF2_ITERATIONS
+    openssl_iterations = OPENSSL_PBKDF2_ITERATIONS
+    enc_key, mac_key = derive_keys(password, salt, pbkdf2_iterations)
     passphrase = enc_key.hex().encode("ascii")
-    header = MAGIC + salt + iv
+    header = MAGIC + KDF_HEADER_STRUCT.pack(pbkdf2_iterations, openssl_iterations) + salt + iv
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix=".pgbak-cipher-", dir=destination.parent, mode="w+b") as cipher:
         os.chmod(cipher.name, 0o600)
         with source.open("rb") as source_file:
             openssl_with_passphrase(
-                ["-aes-256-cbc", "-pbkdf2", "-iter", str(OPENSSL_PBKDF2_ITERATIONS), "-S", salt[:8].hex(), "-iv", iv.hex()],
+                ["-aes-256-cbc", "-pbkdf2", "-iter", str(openssl_iterations), "-S", salt[:8].hex(), "-iv", iv.hex()],
                 passphrase,
                 source_file,
                 cipher,
@@ -143,21 +148,27 @@ def encrypt_file(source: Path, destination: Path, password: bytes) -> None:
                 temporary.unlink(missing_ok=True)
 
 
-def read_and_verify(source: Path, password: bytes) -> tuple[bytes, bytes, bytes, Path]:
+def read_and_verify(source: Path, password: bytes) -> tuple[bytes, bytes, bytes, int, Path]:
     size = source.stat().st_size
-    minimum = len(MAGIC) + SALT_BYTES + IV_BYTES + TAG_BYTES + 16
+    header_len = len(MAGIC) + KDF_HEADER_STRUCT.size + SALT_BYTES + IV_BYTES
+    minimum = header_len + TAG_BYTES + 16
     if size < minimum:
         fail("backup is truncated")
     with source.open("rb") as source_file:
-        header = source_file.read(len(MAGIC) + SALT_BYTES + IV_BYTES)
+        header = source_file.read(header_len)
         if not header.startswith(MAGIC):
             fail("unsupported backup magic header")
-        salt = header[len(MAGIC) : len(MAGIC) + SALT_BYTES]
+        kdf_offset = len(MAGIC)
+        salt_offset = kdf_offset + KDF_HEADER_STRUCT.size
+        pbkdf2_iterations, openssl_iterations = KDF_HEADER_STRUCT.unpack(header[kdf_offset:salt_offset])
+        if not (1 <= pbkdf2_iterations <= MAX_KDF_ITERATIONS and 1 <= openssl_iterations <= MAX_KDF_ITERATIONS):
+            fail("invalid KDF parameters in backup header")
+        salt = header[salt_offset : salt_offset + SALT_BYTES]
         iv = header[-IV_BYTES:]
         ciphertext_length = size - len(header) - TAG_BYTES
         if ciphertext_length <= 0 or ciphertext_length % 16 != 0:
             fail("invalid ciphertext length")
-        enc_key, mac_key = derive_keys(password, salt)
+        enc_key, mac_key = derive_keys(password, salt, pbkdf2_iterations)
         calculated = hmac.new(mac_key, digestmod=hashlib.sha256)
         calculated.update(header)
         temporary: Path | None = None
@@ -178,21 +189,21 @@ def read_and_verify(source: Path, password: bytes) -> tuple[bytes, bytes, bytes,
                     fail("authentication tag mismatch; refusing to decrypt")
             verified = temporary
             temporary = None
-            return salt, iv, enc_key, verified
+            return salt, iv, enc_key, openssl_iterations, verified
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
 
 def decrypt_file(source: Path, destination: Path, password: bytes) -> None:
-    salt, iv, enc_key, verified_cipher = read_and_verify(source, password)
+    salt, iv, enc_key, openssl_iterations, verified_cipher = read_and_verify(source, password)
     passphrase = enc_key.hex().encode("ascii")
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with verified_cipher.open("rb") as cipher, destination.open("wb") as output:
             destination.chmod(0o600)
             openssl_with_passphrase(
-                ["-d", "-aes-256-cbc", "-pbkdf2", "-iter", str(OPENSSL_PBKDF2_ITERATIONS), "-S", salt[:8].hex(), "-iv", iv.hex()],
+                ["-d", "-aes-256-cbc", "-pbkdf2", "-iter", str(openssl_iterations), "-S", salt[:8].hex(), "-iv", iv.hex()],
                 passphrase,
                 cipher,
                 output,
@@ -408,18 +419,30 @@ def s3_command(args: argparse.Namespace) -> None:
         objects = [x for x in client.list(args.prefix) if str(x["key"]).endswith(".pgbak")]
         if not objects:
             fail(f"no backup objects found under prefix {args.prefix!r}")
-        objects.sort(key=lambda x: str(x["last_modified"]))
+        objects.sort(key=lambda x: (str(x["last_modified"]), str(x["key"])))
         print(str(objects[-1]["key"]))
     elif args.s3_command == "prune":
+        if args.retain_days < 1:
+            fail("--retain-days must be at least 1")
+        items = client.list(args.prefix)
+        backups = [x for x in items if str(x["key"]).endswith(".pgbak")]
+        protected = set(args.keep_key)
+        if backups:
+            backups.sort(key=lambda x: (str(x["last_modified"]), str(x["key"])))
+            newest = str(backups[-1]["key"])
+            protected.add(newest)
+            protected.add(newest[:-6] + ".json")
         cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.retain_days)
-        for item in client.list(args.prefix):
+        for item in items:
+            key = str(item["key"])
+            if key in protected:
+                continue
             modified = str(item["last_modified"])
             try:
                 when = dt.datetime.fromisoformat(modified.replace("Z", "+00:00"))
             except ValueError:
                 continue
             if when < cutoff:
-                key = str(item["key"])
                 client.delete(key)
                 print(key)
 
@@ -445,6 +468,7 @@ def parser() -> argparse.ArgumentParser:
             p.add_argument("--prefix", default="")
         if name == "prune":
             p.add_argument("--retain-days", required=True, type=int)
+            p.add_argument("--keep-key", action="append", default=[])
     return root
 
 

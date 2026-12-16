@@ -10,7 +10,7 @@ This runbook covers the GitFacet SaaS PostgreSQL logical backups, encrypted off-
 | production | Railway `postgres` volume and logical dump | `postgres-backups/prod/` | 24 hours | 4 hours |
 | `gitfacet-tfstate` | Railway `postgres` volume native backup | N/A | 24 hours | 4 hours |
 
-The scheduled GitHub workflow runs at 03:00 UTC when the repository variable `PG_BACKUP_ENABLED=true` is set (matching `PROD_INFRA_ENABLED` and `SAAS_CD_ENABLED`, because GitHub evaluates job-level `if:` before attaching the Environment). A manual dispatch can run either environment and can skip the restore verification only when an operator has a documented reason.
+The scheduled GitHub workflow runs daily at 03:00 UTC for both `staging` and `production` when the repository variable `PG_BACKUP_ENABLED=true` is set (matching `PROD_INFRA_ENABLED` and `SAAS_CD_ENABLED`, because GitHub evaluates job-level `if:` before attaching the Environment). A manual dispatch targets either `staging` or `production` and can skip the restore verification only when an operator has a documented reason.
 
 ## One-time Railway native backup toggle
 

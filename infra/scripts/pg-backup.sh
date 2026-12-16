@@ -35,8 +35,8 @@ if [[ -n $env_name && $env_name != staging && $env_name != prod ]]; then
   echo 'pg-backup.sh: --env-name must be staging or prod' >&2
   exit 64
 fi
-if [[ -n $retain_days && ! $retain_days =~ ^[0-9]+$ ]]; then
-  echo 'pg-backup.sh: --retain-days must be a non-negative integer' >&2
+if [[ -n $retain_days && ! $retain_days =~ ^[1-9][0-9]*$ ]]; then
+  echo 'pg-backup.sh: --retain-days must be a positive integer (>= 1)' >&2
   exit 64
 fi
 if ((upload == 1)) && [[ -z ${BACKUP_S3_ENDPOINT:-${S3_ENDPOINT:-${R2_ENDPOINT:-}}} ]]; then
@@ -150,7 +150,8 @@ if ((upload == 1)); then
   python3 "$crypto" s3-put --key "$object_key" --file "$backup"
   python3 "$crypto" s3-put --key "$manifest_key" --file "$manifest"
   if [[ -n $retain_days ]]; then
-    python3 "$crypto" s3-prune --prefix "$prefix/" --retain-days "$retain_days" >/dev/null
+    python3 "$crypto" s3-prune --prefix "$prefix/" --retain-days "$retain_days" \
+      --keep-key "$object_key" --keep-key "$manifest_key" >/dev/null
   fi
   printf 'uploaded backup object: %s\nuploaded manifest object: %s\n' "$object_key" "$manifest_key"
 fi

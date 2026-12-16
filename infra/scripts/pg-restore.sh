@@ -124,8 +124,8 @@ run_restore() {
   if ((major >= 17)); then
     pg_restore "${flags[@]}" --dbname="$PGDATABASE" "$dump"
   else
-    cat "$dump" | docker run --rm --network host --env-file "$tmp/docker.env" "$pg_image" \
-      pg_restore "${flags[@]}" --dbname="$PGDATABASE" -
+    docker run --rm -i --network host --env-file "$tmp/docker.env" "$pg_image" \
+      pg_restore "${flags[@]}" --dbname="$PGDATABASE" <"$dump"
   fi
 }
 
