@@ -85,7 +85,7 @@ export default function TeamsPage() {
             <p className="gf-label">Personal space</p>
             <h2 id="personal-title">A folder of your own.</h2>
             <p className="gf-lead">Private drafts, with history. Ready? Move it to your team&apos;s folder.</p>
-            <p className="gf-note">Super-admins can still read every folder.</p>
+            <p className="gf-note">Not even repository admins read it, unless the folder lets them in.</p>
           </div>
         </div>
       </section>

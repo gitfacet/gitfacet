@@ -3,12 +3,13 @@
 
 Builds, with `git fast-import`, a repository shaped like a company "brain":
 
-  .org/users.yaml           super-admin `admin` and identities u01..uNN
-  .permissions              root without grants: a folder is visible only through its own grants
+  .org/users.yaml           identities `admin` and u01..uNN
+  .permissions              root granting only `admin: admin` (the repository admin, ADR-019): a
+                            folder is visible to u01..uNN only through its own grants
   f-NNN/                    one folder per index: written by owner(N), read by reader(N);
                             MARK.txt holds a marker unique to the folder, doc-*.txt filler files
-  bulk-NN/                  heavy folders (incompressible binary files) visible to super-admins
-                            and to `wide` only: they make the repository big without being in
+  bulk-NN/                  heavy folders (incompressible binary files) visible to the repository
+                            admin and to `wide` only: they make the repository big without being in
                             the view of u01..uNN
   `wide`                    also reads the first `wide_folders` folders: a large view (~22
                             folders and the bulk data, like the biggest stress-tested view)
@@ -36,6 +37,9 @@ import random
 import shutil
 import subprocess
 import sys
+
+# Dataset format: 2 = repository admin granted in the root .permissions (ADR-019).
+GEN_FORMAT = 2
 
 PROFILES = {
     # Every pull request: seconds to build, ~70 MiB, a few hundred files.
@@ -89,11 +93,12 @@ def main():
         return rnd.randbytes(n // 2).hex().encode()[:n]
 
     files = []  # (path, mark)
-    users = ["version: 2", "users:", "  admin:", "    admin: true", "    sub: user_admin"]
+    users = ["version: 2", "users:", "  admin:", "    sub: user_admin"]
     for u in ids + ["wide"]:
         users += [f"  {u}:", f"    sub: user_{u}"]
     files.append((".org/users.yaml", blob(("\n".join(users) + "\n").encode())))
-    files.append((".permissions", blob(b"version: 2\ngrants: {}\n")))
+    # Folders all inherit, so the repository admin sees the whole tree (full-clone cases).
+    files.append((".permissions", blob(b"version: 2\ngrants:\n  admin: admin\n")))
     files.append(("README.md", blob(b"Synthetic repository for the GitFacet load suite.\n")))
     manifest = []
     width = max(3, len(str(p["folders"])))
@@ -104,7 +109,7 @@ def main():
             reader = ids[0]
         marker = f"MARK-{folder}-{rnd.randbytes(6).hex()}"
         extra = ["wide"] if n < p["wide_folders"] else []
-        perms = f"version: 2\ngrants:\n  {owner}: write\n  {reader}: read\n"
+        perms = f"version: 2\ninherit: true\ngrants:\n  {owner}: write\n  {reader}: read\n"
         perms += "".join(f"  {e}: read\n" for e in extra)
         files.append((f"{folder}/.permissions", blob(perms.encode())))
         files.append((f"{folder}/MARK.txt", blob(f"{marker}\n".encode())))
@@ -115,7 +120,7 @@ def main():
     for b in range(p["bulk_folders"]):
         folder = f"bulk-{b:02d}"
         bulk.append(folder)
-        files.append((f"{folder}/.permissions", blob(b"version: 2\ngrants:\n  wide: read\n")))
+        files.append((f"{folder}/.permissions", blob(b"version: 2\ninherit: true\ngrants:\n  wide: read\n")))
         for i in range(p["bulk_files"]):
             files.append((f"{folder}/blob-{i:04d}.bin", blob(rnd.randbytes(p["bulk_file_bytes"]))))
 
@@ -149,6 +154,8 @@ def main():
     size = os.path.getsize(os.path.join(out, "seed.bundle"))
     with open(os.path.join(out, "profile.env"), "w") as f:
         f.write(f"GEN_PROFILE={a.profile}\n")
+        # Bumped whenever the dataset's rules change, so load/lib.sh rebuilds a stale cache.
+        f.write(f"GEN_FORMAT={GEN_FORMAT}\n")
         for k, v in p.items():
             f.write(f"GEN_{k.upper()}={v}\n")
         f.write(f"GEN_IDENTITIES='{' '.join(ids)}'\n")

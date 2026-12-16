@@ -10,7 +10,7 @@ Terms: the "pack" of a push is the compressed set of objects that `git` sends. T
 
 Size units, those of GitHub's documentation: 1 MiB (mebibyte) = 1,048,576 bytes; 1 GiB (gibibyte) = 1,024 MiB = 1,073,741,824 bytes. The size limits on the repository content are GitHub's, neither stricter nor wider (decision D26 of `design.md`); the only limit of our own is 64 KiB per permission file (`format-permissions` capability, D27).
 
-Refusal format, one line per reason, at most 20 lines then `… and N more`: `remote: git-acl: denied: <path>: <code>: <explanation>`. For the codes `branch` and `push-too-large`, `<path>` is the name of the pushed reference. The codes are `branch`, `fast-forward`, `merge`, `unauthorized`, `format`, `different-readers`, `file-too-large`, `push-too-large`, `upstream`, and `rate-limit`, matching `server/crates/acl/src/push_policy.rs`. Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2, with super-admins `antoine` and `etienne`, built-in `@all`, groups `dev`, `rh`, `rh-directors`, and `managers`, and the folders `company-brain/`, `dev/`, `rh/`, `rh/direction/` closed, `rh/archives/confidentiel/` closed, `users/<name>/`, and `juridique/`, as also described in the `resolution-droits` capability.
+Refusal format, one line per reason, at most 20 lines then `… and N more`: `remote: git-acl: denied: <path>: <code>: <explanation>`. For the codes `branch` and `push-too-large`, `<path>` is the name of the pushed reference. The codes are `branch`, `fast-forward`, `merge`, `unauthorized`, `format`, `different-readers`, `file-too-large`, `push-too-large`, `upstream`, and `rate-limit`, matching `server/crates/acl/src/push_policy.rs`. Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2, with repository admins `antoine` and `etienne`, built-in `@all`, groups `dev`, `rh`, `rh-directors`, and `managers`, and the folders `company-brain/`, `dev/`, `rh/`, `rh/direction/` closed, `rh/archives/confidentiel/` closed, `users/<name>/`, and `juridique/`, as also described in the `resolution-droits` capability.
 
 ## Requirements
 
@@ -116,7 +116,7 @@ For each pushed path, the gateway SHALL report at most one reason: the first tha
 The gateway SHALL accept `refs/heads/<B>` heads under the multi-branch rules in this specification. The default branch remains protected by the canonical main-branch invariants: it cannot be deleted or force-pushed, while ordinary updates use fast-forward and exact CAS. Tags and every non-`refs/heads/*` namespace MUST remain invisible and impossible to write. Multi-ref pushes such as `git push --all` MUST be refused with `Code::Branch`.
 
 #### Scenario: default branch deletion refused
-- **WHEN** any identity, including a branch-local super-admin, deletes `refs/heads/main`
+- **WHEN** any identity, including a branch-local repository admin, deletes `refs/heads/main`
 - **THEN** the gateway returns `Code::Branch` and leaves `main` unchanged
 
 #### Scenario: non-default branch update is explicit
@@ -128,7 +128,7 @@ The gateway SHALL accept `refs/heads/<B>` heads under the multi-branch rules in 
 - **THEN** the push is refused with the code `branch`
 
 ### Requirement: Fast-forward only
-When the author's commit does not start from the tip of its branch view at X, a forced push (`--force`) is attempted on `default_branch` or by a non-super-admin on a non-default branch (guarded non-default super-admin rewrites follow `"Guarded non-fast-forward branch update"`), or the upstream refuses the target branch write because it is no longer X, the gateway MUST refuse at once with Git's "fetch first" status: from its push advertisement when the client can see it before uploading, otherwise `ng refs/heads/<B> fetch first` with the fixed line `remote: git-acl: denied: refs/heads/<B>: fast-forward: run git pull --rebase and push again` (using the gateway's canonical `remote: git-acl: denied: <path>: <code>: <explanation>` refusal format and English `fast-forward` code from `server/crates/acl/src/push_policy.rs`), nothing from the upstream.
+When the author's commit does not start from the tip of its branch view at X, a forced push (`--force`) is attempted on `default_branch` or by a non-repository-admin on a non-default branch (guarded non-default repository admin rewrites follow `"Guarded non-fast-forward branch update"`), or the upstream refuses the target branch write because it is no longer X, the gateway MUST refuse at once with Git's "fetch first" status: from its push advertisement when the client can see it before uploading, otherwise `ng refs/heads/<B> fetch first` with the fixed line `remote: git-acl: denied: refs/heads/<B>: fast-forward: run git pull --rebase and push again` (using the gateway's canonical `remote: git-acl: denied: <path>: <code>: <explanation>` refusal format and English `fast-forward` code from `server/crates/acl/src/push_policy.rs`), nothing from the upstream.
 
 #### Scenario: author's view behind before the upload
 - **GIVEN** u02's clone is behind its view because u01 wrote in `f-000/`, which u02 reads
@@ -159,7 +159,7 @@ Each new commit MUST have exactly one parent. A merge commit MUST be refused wit
 - **THEN** the push is refused with the code `merge`
 
 ### Requirement: Rights required to write
-Each modified path MUST respect the permissions state of the target branch's base commit `H_B`: role at least `write` for an ordinary file, role `admin` on `D/.permissions`, and a branch-local super-admin for any file under `.org/`. A caller absent from or `NameTaken` in `B`'s directory is unauthorized for `B`, with no branch-history or hidden-path leak. A caller may be authorized on one branch and unauthorized on another.
+Each modified path MUST respect the permissions state of the target branch's base commit `H_B`: role at least `write` for an ordinary file, role `admin` on `D/.permissions`, and a branch-local repository admin for any file under `.org/`. A caller absent from or `NameTaken` in `B`'s directory is unauthorized for `B`, with no branch-history or hidden-path leak. A caller may be authorized on one branch and unauthorized on another.
 
 #### Scenario: folder admin
 - **WHEN** alice, `admin` on `dev/`, pushes a `dev/.permissions` that adds `"julien": write`
@@ -169,7 +169,7 @@ Each modified path MUST respect the permissions state of the target branch's bas
 - **WHEN** carole, `admin` on `rh/`, creates `rh/enquetes/.permissions` with `inherit: false` and `"carole": admin`
 - **THEN** the push is accepted, since her role on `rh/enquetes/` is `admin` by inheritance at the base commit
 
-#### Scenario: super-admin who modifies a group
+#### Scenario: repository admin who modifies a group
 - **WHEN** etienne adds `julien` to `members` of `.org/groups/rh.yaml` and pushes
 - **THEN** the push is accepted
 
@@ -194,7 +194,7 @@ Any unauthorized write MUST be refused with the code `unauthorized` and the expl
 - **WHEN** bob, `write` on `dev/`, pushes a `dev/.permissions` that adds `"julien": write`
 - **THEN** the push is refused with `remote: git-acl: denied: dev/.permissions: unauthorized: write not allowed on this path`
 
-#### Scenario: non-super-admin who modifies .org
+#### Scenario: non-repository-admin who modifies .org
 - **WHEN** carole adds `julien` to `.org/groups/rh.yaml`, or alice creates `.org/groups/plateforme.yaml`, and pushes
 - **THEN** the push is refused with the code `unauthorized`
 
@@ -271,7 +271,7 @@ The paths modified by the same commit MUST have the same readers in the sense of
 #### Scenario: open folder and personal folder in the same commit
 - **GIVEN** `dev/` has the readers (true, {}) and `users/alice/` (false, {alice, antoine, etienne})
 - **WHEN** etienne pushes a commit that modifies `dev/notes.md` and `users/alice/notes.md`
-- **THEN** the push is refused with the code `different-readers`, even for a super-admin
+- **THEN** the push is refused with the code `different-readers`, even for a repository admin
 
 #### Scenario: HR policy and salary grid in the same commit
 - **GIVEN** `rh/` has the readers (true, {}) and `rh/direction/` (false, {antoine, carole, etienne})
@@ -319,7 +319,7 @@ A commit whose changes are all exact renames (detection described in `openspec/c
 - **THEN** the push is refused with the code `different-readers`, since the readers of `rh/` are not included in those of `rh/direction/`
 
 #### Scenario: renames towards destinations with different readers
-- **GIVEN** etienne, super-admin, can write everywhere
+- **GIVEN** etienne, repository admin, can write everywhere
 - **WHEN** he pushes a commit that only does two exact renames, `rh/a.md` to `rh/direction/a.md` and `rh/b.md` to `dev/b.md`
 - **THEN** the push is refused with the code `different-readers`: each destination has readers included in those of its source, but the two destinations do not have the same readers, and the commit message would be visible to the readers of `dev/` who do not read `rh/direction/`
 
@@ -439,7 +439,7 @@ After each write attempt, the gateway MUST read back the target branch head upst
 - **THEN** bob's `git push` fails with `remote: git-acl: push outcome unknown: run git fetch to check whether your commit is on feat/x`, never with the code `upstream`
 
 ### Requirement: Messages without leak
-No refusal, format error or unavailability message MUST name a path, a group or a file that the requester cannot read. The path cited in a push refusal is always a path that the person pushed themselves; a message that cites another file (for example `groupe « rh-directors » encore utilisé par rh/direction/.permissions`) is only possible for a super-admin, who reads everything.
+No refusal, format error or unavailability message MUST name a path, a group or a file that the requester cannot read. The path cited in a push refusal is always a path that the person pushed themselves; a message that cites another file (for example `groupe « rh-directors » encore utilisé par rh/direction/.permissions`) is only possible for a repository admin, who reads everything.
 
 #### Scenario: refusal of a push outside the view
 - **WHEN** bob pushes `rh/direction/notes.md`
@@ -595,7 +595,7 @@ Any requirement that imposes an HTTP code for an error decided after the pushed 
 #### Scenario: view impossible to compute during a long push
 - **GIVEN** a push sending keepalives, whose view cannot be computed for a technical reason (`vue-filtree`, "View impossible to compute or to serve")
 - **WHEN** the gateway answers
-- **THEN** git prints `! [remote rejected] HEAD -> main (git-acl: view unavailable: contact a super-admin)` and exits with code 1
+- **THEN** git prints `! [remote rejected] HEAD -> main (git-acl: view unavailable: contact a repository admin)` and exits with code 1
 
 #### Scenario: rules become invalid during a long push
 - **GIVEN** a push sending keepalives, whose permission files at the tip are invalid (`format-permissions`, "Invalid permission files at the head of main")
@@ -665,7 +665,7 @@ When a streamed push response is dropped (client gone, end of the shutdown drain
 - **THEN** it logs `push processing task failed: outcome unknown` with the workspace, then `push finished after its response was dropped` with outcome `unknown`, releases its push permit, and `push.run` is recorded as `error`
 
 ### Requirement: Conditional write with an explicit expected value
-The gateway SHALL write directly to the upstream with X (target branch tip `H_B` checked when acquiring the write lock, or empty expected value on branch creation), as explicit expected value of the target branch `<B>` (`git push --force-with-lease=refs/heads/<B>:<H_B>` for updates, super-admin deletions, and guarded non-fast-forward rewrites, or `--force-with-lease=refs/heads/<B>:` for branch creation; `main` is the default-branch specialization; no `+` nor bare `--force`): `<B>` is updated only if it matches that expected state when the upstream applies the update, even if `<B>` moved or was created after the head check. The expected value MUST NOT be read from the write-time advertisement nor rely only on fast-forward. Only objects not reachable from `H_B` (or `H_S` on branch creation) SHALL be sent.
+The gateway SHALL write directly to the upstream with X (target branch tip `H_B` checked when acquiring the write lock, or empty expected value on branch creation), as explicit expected value of the target branch `<B>` (`git push --force-with-lease=refs/heads/<B>:<H_B>` for updates, repository admin deletions, and guarded non-fast-forward rewrites, or `--force-with-lease=refs/heads/<B>:` for branch creation; `main` is the default-branch specialization; no `+` nor bare `--force`): `<B>` is updated only if it matches that expected state when the upstream applies the update, even if `<B>` moved or was created after the head check. The expected value MUST NOT be read from the write-time advertisement nor rely only on fast-forward. Only objects not reachable from `H_B` (or `H_S` on branch creation) SHALL be sent.
 
 #### Scenario: upstream rewound to an ancestor during the push
 - **GIVEN** the checks of claire's push on `main` (or another branch `B`) ran at X1, then `B` is moved upstream back to X0, an ancestor of X1
@@ -731,7 +731,7 @@ For an update of branch `B`, the gateway SHALL evaluate identity, directory, gro
 - **THEN** both writes are checked and conditionally written without a cross-branch `fetch first`
 
 ### Requirement: Branch creation from a visible current tip
-A branch creation (`cmd.old == ZERO_ID`, `cmd.new != ZERO_ID`) SHALL check under the per-repository `write_lock` that `snapshot.heads.len() < GITACL_MAX_BRANCHES` (refusing creation at or above `GITACL_MAX_BRANCHES` with `Code::Branch` `branch limit reached` while keeping reads, existing-branch updates, and super-admin deletions operational), then enforce the per-caller hourly creation limit `GITACL_BRANCH_CREATES_PER_HOUR` (default `10` creations per `(RepoKey, issuer, external_subject)` per rolling hour, inactive in `dev` unless explicitly set, refusing excess attempts with `Code::RateLimit` `too many branch creations, retry later`). It SHALL use a visible source view `V_S` and branch-local ACL at `H_S`. Exact-tip zero-commit creation (`cmd.new == V_S`) is allowed only when `may_write_somewhere` is true, resolves the unfiltered upstream head `H_S` via the source tie-breaker, and writes `H_S` (never `V_S`) upstream. A non-empty creation MUST be a linear chain whose first parent equals the current advertised `V_S`, never a strict ancestor, and whose commits pass `check_push` and retain a valid directory with at least one super-admin, replayed onto `H_S` to produce `C`. Both creation forms MUST use create-only `--force-with-lease=refs/heads/<B>:`, and bounded uncached read-back MUST confirm `H_S` (or a descendant) for zero-commit creation and `C` (or a descendant) for N-commit creation. The zero-commit replay uses an isolated repository and the checked local reference object store, while non-empty creation fetches the visible source view into isolated work. Orphan roots, merges, ambiguous source branches, invalid names, hidden namespaces, and stale source tips are refused with the codes specified by the design.
+A branch creation (`cmd.old == ZERO_ID`, `cmd.new != ZERO_ID`) SHALL check under the per-repository `write_lock` that `snapshot.heads.len() < GITACL_MAX_BRANCHES` (refusing creation at or above `GITACL_MAX_BRANCHES` with `Code::Branch` `branch limit reached` while keeping reads, existing-branch updates, and repository admin deletions operational), then enforce the per-caller hourly creation limit `GITACL_BRANCH_CREATES_PER_HOUR` (default `10` creations per `(RepoKey, issuer, external_subject)` per rolling hour, inactive in `dev` unless explicitly set, refusing excess attempts with `Code::RateLimit` `too many branch creations, retry later`). It SHALL use a visible source view `V_S` and branch-local ACL at `H_S`. Exact-tip zero-commit creation (`cmd.new == V_S`) is allowed only when `may_write_somewhere` is true, resolves the unfiltered upstream head `H_S` via the source tie-breaker, and writes `H_S` (never `V_S`) upstream. A non-empty creation MUST be a linear chain whose first parent equals the current advertised `V_S`, never a strict ancestor, and whose commits pass `check_push` and retain a valid directory with at least one repository admin, replayed onto `H_S` to produce `C`. Both creation forms MUST use create-only `--force-with-lease=refs/heads/<B>:`, and bounded uncached read-back MUST confirm `H_S` (or a descendant) for zero-commit creation and `C` (or a descendant) for N-commit creation. The zero-commit replay uses an isolated repository and the checked local reference object store, while non-empty creation fetches the visible source view into isolated work. Orphan roots, merges, ambiguous source branches, invalid names, hidden namespaces, and stale source tips are refused with the codes specified by the design.
 
 #### Scenario: stale source tip refused
 - **GIVEN** a caller's new chain starts at an ancestor strictly below a visible `V_S`
@@ -740,32 +740,37 @@ A branch creation (`cmd.old == ZERO_ID`, `cmd.new != ZERO_ID`) SHALL check under
 
 #### Scenario: branch ceiling blocks creation without locking out updates or deletions
 - **GIVEN** the repository currently has `GITACL_MAX_BRANCHES` (200) heads in `BranchSnapshot`
-- **WHEN** a writer attempts to create branch `feat/overflow`, an authorized writer pushes an update to `feat/existing`, and a branch-local super-admin deletes `feat/old`
-- **THEN** `feat/overflow` is refused with `Code::Branch` (`remote: git-acl: denied: refs/heads/feat/overflow: branch: branch limit reached`), while reads, the existing-branch update, and the super-admin deletion proceed normally
+- **WHEN** a writer attempts to create branch `feat/overflow`, an authorized writer pushes an update to `feat/existing`, and a branch-local repository admin deletes `feat/old`
+- **THEN** `feat/overflow` is refused with `Code::Branch` (`remote: git-acl: denied: refs/heads/feat/overflow: branch: branch limit reached`), while reads, the existing-branch update, and the repository admin deletion proceed normally
 
 #### Scenario: per-caller branch creation rate limit
 - **GIVEN** `GITACL_BRANCH_CREATES_PER_HOUR` is set to 10 for OIDC callers (or explicitly configured)
 - **WHEN** an authenticated writer attempts an 11th branch creation in the same rolling hour
 - **THEN** the gateway refuses the creation with `Code::RateLimit` (`too many branch creations, retry later`) before writing upstream
 
-### Requirement: Branch deletion by branch-local super-admin
-Deleting `default_branch` is always refused with `Code::Branch`. For any healthy non-default branch `B`, if `B` does not exist in `BranchSnapshot` or the caller is not a super-admin resolved at `H_B` (including writers, folder-admins, and users absent from or `NameTaken` in `B`'s directory), the gateway MUST return one indistinguishable `Code::Unauthorized` refusal so absent, hidden, and unauthorized healthy branches produce the exact same response. Only after confirming that `B` exists at `H_B` and the caller is a super-admin at `H_B` SHALL the gateway verify `cmd.old == V_B` (`Code::FastForward` on mismatch). The upstream write MUST be `--force-with-lease=refs/heads/<B>:<H_B> :refs/heads/<B>`. A bounded uncached all-head read-back MUST prove the ref is absent before local pruning. An inconclusive read-back follows #83 `push outcome unknown` naming `<B>`. Two bounded residual side channels remain due to branch-local rule loading: an existing non-default branch with deterministically invalid rules (`RulesError::Invalid`) yields generic HTTP `503` rather than `Code::Unauthorized` (alongside transient `503`/`502`), and resolving uncached existing branches has a different timing class than an immediate absent-branch lookup; hidden OIDs, paths, permission files, and directory members are never disclosed.
+### Requirement: Branch deletion by branch-local repository admin
+Deleting `default_branch` is always refused with `Code::Branch`. For any healthy non-default branch `B`, if `B` does not exist in `BranchSnapshot` or the caller is not a repository admin resolved at `H_B` (including writers, folder-admins, and users absent from or `NameTaken` in `B`'s directory), the gateway MUST return one indistinguishable `Code::Unauthorized` refusal so absent, hidden, and unauthorized healthy branches produce the exact same response. Only after confirming that `B` exists at `H_B` and the caller is a repository admin at `H_B` SHALL the gateway verify `cmd.old == V_B` (`Code::FastForward` on mismatch). The upstream write MUST be `--force-with-lease=refs/heads/<B>:<H_B> :refs/heads/<B>`. A bounded uncached all-head read-back MUST prove the ref is absent before local pruning. An inconclusive read-back follows #83 `push outcome unknown` naming `<B>`. Two bounded residual side channels remain due to branch-local rule loading: an existing non-default branch with deterministically invalid rules (`RulesError::Invalid`) yields generic HTTP `503` rather than `Code::Unauthorized` (alongside transient `503`/`502`), and resolving uncached existing branches has a different timing class than an immediate absent-branch lookup; hidden OIDs, paths, permission files, and directory members are never disclosed.
 
 #### Scenario: deleting nonexistent, hidden, and unauthorized branches is indistinguishable
-- **GIVEN** `feat/nonexistent` does not exist, and healthy branches `feat/secret` (without alice) and `feat/team` (granting alice `write` but not super-admin) both have valid permission rules
+- **GIVEN** `feat/nonexistent` does not exist, and healthy branches `feat/secret` (without alice) and `feat/team` (granting alice `write` but not repository admin) both have valid permission rules
 - **WHEN** alice attempts to delete each branch (`cmd.new == ZERO_ID`) with any `cmd.old`
 - **THEN** all three attempts return the exact same `Code::Unauthorized` line (`remote: git-acl: denied: refs/heads/<target>: unauthorized: write not allowed on this path`) without leaking branch existence, OIDs, paths, or history
 
 ### Requirement: Guarded non-fast-forward branch update
-A non-fast-forward update SHALL be refused on `default_branch` for every identity and on non-default branches for non-super-admins. A branch-local super-admin may rewrite a non-default branch only after advertisement CAS, exact upstream lease (`--force-with-lease=refs/heads/<B>:<H_B>`), nearest upstream anchor `M` replay (`tip = M` when resetting backwards with zero new commits; orphan histories refused `Code::Branch`), ACL/format/file-size/different-reader/super-admin-retention validation, merge refusal, and history-cutoff checks. A filtered view cannot rewrite hidden commits before its promotion boundary. The read-back table SHALL distinguish positive tip/descendant (`Accepted`), `g == H_B` read twice at least 1 s apart with an explicit upstream refusal status line (`Refused`, classified via `classify_upstream_failure`, or `push outcome unknown` when no explicit refusal status line was received), moved upstream (`Observed::Moved` and `fetch first`), and pre-upload `[rejected] (stale info)` without positive read-back (`fetch first`), using the bounded `relate` shallow date rule from the design.
+A non-fast-forward update SHALL be refused on `default_branch` for every identity and on non-default branches for non-repository-admins. A branch-local repository admin may rewrite a non-default branch only after advertisement CAS, exact upstream lease (`--force-with-lease=refs/heads/<B>:<H_B>`), nearest upstream anchor `M` replay (`tip = M` when resetting backwards with zero new commits; orphan histories refused `Code::Branch`), ACL/format/file-size/different-reader/repository admin-retention validation, merge refusal, and history-cutoff checks. A filtered view cannot rewrite hidden commits before its promotion boundary. A rewrite also needs a view of the whole tree (filter `:/`, no history cutoff): since ADR-019 a repository admin may not see folders that don't inherit, and is then refused with `Code::FastForward` and the message `rewriting history needs a view of the whole repository; push the change as a new commit`. The read-back table SHALL distinguish positive tip/descendant (`Accepted`), `g == H_B` read twice at least 1 s apart with an explicit upstream refusal status line (`Refused`, classified via `classify_upstream_failure`, or `push outcome unknown` when no explicit refusal status line was received), moved upstream (`Observed::Moved` and `fetch first`), and pre-upload `[rejected] (stale info)` without positive read-back (`fetch first`), using the bounded `relate` shallow date rule from the design.
 
-#### Scenario: super-admin rewrites non-default branch while main force-push remains refused
-- **GIVEN** etienne is branch-local super-admin on both `main` and `feat/x`
+#### Scenario: repository admin rewrites non-default branch while main force-push remains refused
+- **GIVEN** etienne is branch-local repository admin on both `main` and `feat/x`, and sees the whole tree
 - **WHEN** etienne force-pushes `feat/x` with valid CAS and also force-pushes `main`
 - **THEN** `feat/x` is replayed onto its nearest upstream anchor `M` and written with `--force-with-lease=refs/heads/feat/x:<H_B>`, while `main` is refused `fetch first`
 
-#### Scenario: non-super-admin force-push on feature branch refused
-- **GIVEN** alice has `write` (not super-admin) on `feat/x`
+#### Scenario: repository admin with a filtered view can't rewrite (M26)
+- **GIVEN** antoine is a repository admin but doesn't see `rh/direction/` (`inherit: false`, not granted to him)
+- **WHEN** he force-pushes an amended commit to `feat/m3-admin`
+- **THEN** the push is refused with `refs/heads/feat/m3-admin: fast-forward: rewriting history needs a view of the whole repository; push the change as a new commit`, and the branch is unchanged
+
+#### Scenario: non-repository-admin force-push on feature branch refused
+- **GIVEN** alice has `write` (not repository admin) on `feat/x`
 - **WHEN** alice force-pushes `feat/x`
 - **THEN** the gateway refuses the push with `fetch first`
 

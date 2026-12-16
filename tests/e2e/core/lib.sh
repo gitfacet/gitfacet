@@ -77,22 +77,22 @@ write() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" >"$1"; }
 seed_build() { # seed_build <dir> <root .permissions> <@all line for rh/.permissions>
   local d="$1" root="$2" rh_all="$3"
   rm -rf "$d"; git init -q "$d"
-  write "$d/.org/identities.yaml" $'version: 3\nidentities:\n  alice:\n    sub: user_alice\n  antoine:\n    admin: true\n    sub: user_antoine\n  bob:\n    sub: user_bob\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    admin: true\n    sub: user_etienne\n  julien:\n    sub: user_julien\n  prestataire:\n    sub: user_prestataire'
+  write "$d/.org/identities.yaml" $'version: 3\nidentities:\n  alice:\n    sub: user_alice\n  antoine:\n    sub: user_antoine\n  bob:\n    sub: user_bob\n  carole:\n    sub: user_carole\n  claire:\n    sub: user_claire\n  etienne:\n    sub: user_etienne\n  julien:\n    sub: user_julien\n  prestataire:\n    sub: user_prestataire'
   write "$d/.org/groups/dev.yaml" $'version: 1\nmembers:\n  - alice\n  - bob\n  - prestataire'
   write "$d/.org/groups/rh.yaml" $'version: 1\nmembers:\n  - carole\n  - claire'
   write "$d/.org/groups/rh-directors.yaml" $'version: 1\nmembers:\n  - carole'
   write "$d/.org/groups/managers.yaml" $'version: 1\nmembers:\n  - alice\n  - julien'
   write "$d/.permissions" "$root"
   write "$d/README.md" "Reference repository MARQUEUR-README"
-  write "$d/company-brain/.permissions" $'version: 2\ngrants:\n  "@dev": write'
+  write "$d/company-brain/.permissions" $'version: 2\ninherit: true\ngrants:\n  "@dev": write'
   write "$d/company-brain/SKILL.md" "Skill MARQUEUR-SKILL"
-  write "$d/dev/.permissions" $'version: 2\ngrants:\n  "@dev": write\n  alice: admin'
+  write "$d/dev/.permissions" $'version: 2\ninherit: true\ngrants:\n  "@dev": write\n  alice: admin'
   write "$d/dev/choix-tech.md" "Tech choices MARQUEUR-CHOIX"
   write "$d/dev/notes.md" "Dev notes MARQUEUR-DEV-NOTES"
   write "$d/dev/sous-dossier/guide.md" "Guide MARQUEUR-GUIDE"
-  write "$d/dev/archives/.permissions" $'version: 2\ngrants:\n  bob: read'
+  write "$d/dev/archives/.permissions" $'version: 2\ninherit: true\ngrants:\n  bob: read'
   write "$d/dev/archives/2025.md" "Dev archives MARQUEUR-DEV-ARCH"
-  write "$d/rh/.permissions" "version: 2"$'\ngrants:'"$rh_all"$'\n  "@rh": write\n  "@rh-directors": admin'
+  write "$d/rh/.permissions" "version: 2"$'\ninherit: true\ngrants:'"$rh_all"$'\n  "@rh": write\n  "@rh-directors": admin'
   write "$d/rh/politique-rh.md" "HR policy MARQUEUR-POLITIQUE"
   write "$d/rh/note-interne.md" "Internal note MARQUEUR-NOTE-INTERNE"
   write "$d/rh/direction/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@rh-directors": admin'
@@ -106,18 +106,20 @@ seed_build() { # seed_build <dir> <root .permissions> <@all line for rh/.permiss
   write "$d/users/alice/notes.md" "Alice notes MARQUEUR-ALICE"
   write "$d/users/bob/.permissions" $'version: 2\ninherit: false\ngrants:\n  bob: admin'
   write "$d/users/bob/notes.md" "Bob notes MARQUEUR-BOB"
-  write "$d/juridique/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@managers": read'
+  write "$d/juridique/.permissions" $'version: 2\ninherit: false\ngrants:\n  "@managers": read\n  etienne: admin'
   write "$d/juridique/statuts.md" "Bylaws MARQUEUR-STATUTS"
   git -C "$d" add -A
   GIT_AUTHOR_DATE='2026-01-01T09:00:00Z' GIT_COMMITTER_DATE='2026-01-01T09:00:00Z' \
     git -C "$d" -c user.name=Etienne -c user.email=etienne@example.test commit -q -m "init: reference dataset"
   git -C "$d" bundle create "$d.bundle" main >/dev/null 2>&1
 }
+# Repository admins (ADR-019) are antoine and etienne, granted `admin` in the root .permissions in
+# both variants; they see nothing inside a closed folder (`inherit: false`) that doesn't grant them.
 # "without @all" variant: SCENARIOS.md (§2.3) expects `-` on `rh/` for prestataire and an empty
 # view (403) for fantome; `@all: read` is therefore removed from rh/.permissions as well as root.
 seed_all() {
-  seed_build "$WORK/seed" $'version: 2\ngrants:\n  "@all": read' $'\n  "@all": read'
-  seed_build "$WORK/seed-sans-all" $'version: 2\ngrants: {}' ""
+  seed_build "$WORK/seed" $'version: 2\ngrants:\n  "@all": read\n  antoine: admin\n  etienne: admin' $'\n  "@all": read'
+  seed_build "$WORK/seed-sans-all" $'version: 2\ngrants:\n  antoine: admin\n  etienne: admin' ""
 }
 # reset_depot [sans-all]: reset upstream to reference dataset (or its no-@all variant).
 reset_depot() {

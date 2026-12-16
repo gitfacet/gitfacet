@@ -30,12 +30,14 @@ export TZ=UTC
 put() { mkdir -p "$(dirname "$dir/$1")"; printf '%b' "$2" >"$dir/$1"; }
 
 # Note: fixture contents and commit message below are intentionally immutable so the
-# resulting commit SHA stays pinned to tests/e2e/live/SEED_SHA.
-put .org/users.yaml              'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  bob:\n    email: bob@externe.example\n  etienne:\n    admin: true\n    email: etienne@externe.example\n'
+# resulting commit SHA stays pinned to tests/e2e/live/SEED_SHA (update both together).
+# etienne is the repository admin (admin in the root .permissions, ADR-019) and the local admin
+# of the two closed folders, so he still sees them.
+put .org/users.yaml              'version: 2\nusers:\n  alice:\n    email: alice@externe.example\n  bob:\n    email: bob@externe.example\n  etienne:\n    email: etienne@externe.example\n'
 put .org/groups/dev.yaml         'version: 1\nmembers:\n  - alice\n'
-put .permissions                 'version: 2\ngrants:\n  "@all": read\n'
+put .permissions                 'version: 2\ngrants:\n  "@all": read\n  etienne: admin\n'
 put README.md                    '# git-acl-cd-e2e\n\nDépôt de test du banc cd-e2e-live de GitFacet.\nIl est remis à zéro à chaque exécution : ne rien y garder.\n'
-put dev/.permissions             'version: 2\ngrants:\n  "@dev": write\n'
+put dev/.permissions             'version: 2\ninherit: true\ngrants:\n  "@dev": write\n'
 put dev/notes.md                 'Notes de l équipe dev\n'
 put dev/a-supprimer.md           'Fichier supprimé par le scénario L3\n'
 put direction/.permissions       'version: 2\ninherit: false\ngrants:\n  etienne: admin\n'

@@ -207,9 +207,6 @@ impl Acl {
     /// Applies this state's permissions across the whole history; time-based cutoffs are
     /// computed by [`crate::RightsHistory::view`].
     pub fn compile(&self, user: &str) -> Result<Option<String>, CompileError> {
-        if self.is_admin(user) {
-            return Ok(Some(ALL.to_string()));
-        }
         let items = self
             .cell_tree()
             .items(&|d| self.dir_role(user, d).is_some(), &|f| {

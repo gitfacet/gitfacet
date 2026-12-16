@@ -63,10 +63,11 @@ fn roles_like_the_web_explorer() {
         Some(Role::Read)
     );
     assert_eq!(a.file_role("julien", "direction/strategie-2027.md"), None);
-    assert_eq!(
-        a.file_role("etienne", "users/alice/notes.md"),
-        Some(Role::Admin)
-    );
+    // etienne is the repository admin (admin in the root .permissions), yet a personal space
+    // that does not inherit stays closed to him.
+    assert!(a.is_admin("etienne"));
+    assert_eq!(a.dir_role("etienne", ""), Some(Role::Admin));
+    assert_eq!(a.file_role("etienne", "users/alice/notes.md"), None);
     assert_eq!(a.file_role("bob", "users/alice/notes.md"), None);
 }
 
@@ -74,7 +75,11 @@ fn roles_like_the_web_explorer() {
 fn demo_filters() {
     let a = demo();
     let f = |u: &str| a.compile(u).unwrap();
-    assert_eq!(f("etienne").as_deref(), Some(":/"));
+    // The repository admin only sees what the rules grant him.
+    assert_eq!(
+        f("etienne").as_deref(),
+        Some(":/:exclude[::rh/grille-salaires.md,::rh/confidentiel,::users/alice,::users/bob]")
+    );
     assert_eq!(
         f("alice").as_deref(),
         Some(":[:/:exclude[::direction,::rh/grille-salaires.md,::rh/confidentiel,::users/bob],::direction/annonce-reorg.md]")
@@ -113,7 +118,10 @@ fn company_filters_without_root_rules() {
     );
     assert_eq!(f("carole").as_deref(), Some(":[::hr/,::skills/]"));
     assert_eq!(f("alice").as_deref(), Some(":[::skills/,::users/alice/]"));
-    assert_eq!(f("antoine").as_deref(), Some(":/"));
+    // No root .permissions: nobody is a repository admin, whatever `admin: true` the directory
+    // still carries, and antoine, granted nothing, sees nothing.
+    assert!(a.admins.is_empty());
+    assert_eq!(f("antoine"), None);
     assert_eq!(f("nobody"), None);
 }
 
@@ -178,7 +186,10 @@ fn shared_web_parity_fixture() {
     assert_eq!(a.file_role("alice", "visible/readme.md"), Some(Role::Write));
     assert_eq!(a.file_role("alice", "visible/secret.md"), Some(Role::Admin));
     assert_eq!(a.file_role("bob", "visible/readme.md"), None);
-    assert_eq!(a.file_role("admin", "visible/secret.md"), Some(Role::Admin));
+    // `admin` carries only the legacy `admin: true` directory flag: no repository admin, no
+    // right beyond the rules.
+    assert!(!a.is_admin("admin"));
+    assert_eq!(a.file_role("admin", "visible/secret.md"), None);
     assert_eq!(a.file_role("mallory", "hidden.md"), Some(Role::Read));
     assert_eq!(a.file_role("mallory", "visible/readme.md"), None);
     assert_eq!(a.dir_role("mallory", "visible"), None);

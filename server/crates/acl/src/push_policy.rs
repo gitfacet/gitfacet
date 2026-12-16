@@ -374,7 +374,7 @@ impl Readers {
     }
 }
 
-/// All identities named by rules: super-admins, group members, principals.
+/// All identities named by rules: repository admins, group members, principals.
 fn universe(acl: &Acl) -> BTreeSet<String> {
     let mut u: BTreeSet<String> = acl.admins.iter().cloned().collect();
     for m in acl.groups.values() {
@@ -675,9 +675,20 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             })
             .collect();
         let valid = rights.values().all(|t| matches!(t, RightsText::Text(_)));
+        // Who administers the repository can change with the root rules, a group or the
+        // directory: such a commit must leave at least one repository admin.
+        let touches_admins = commit
+            .changes
+            .iter()
+            .any(|c| c.path == ".permissions" || c.path.starts_with(".org/"));
         states.push(if valid {
             match Acl::from_files(texts) {
-                Ok(acl) => Some(acl),
+                Ok(acl) => {
+                    if touches_admins && acl.admins.is_empty() {
+                        reasons.add(Refusal::with(".permissions", Code::Format, NO_ADMIN));
+                    }
+                    Some(acl)
+                }
                 Err(e) => {
                     // The directory links files together (every cited name must be declared):
                     // its errors are refusals, otherwise the pushed tip would make the repo unavailable.
@@ -816,10 +827,10 @@ fn validate_change(
         .collect();
     let map = yaml_map(text)?;
     match kind {
-        RightsKind::Permissions => validate_permissions(&map, &groups),
+        RightsKind::Permissions => validate_permissions(&map, &groups, path == ".permissions"),
         RightsKind::Group(name) => validate_group(&name, &map),
         // Names, subjects, emails and owners are checked with the whole state (declared names)
-        // by `Acl::from_files`; here the shape and the super-admins.
+        // by `Acl::from_files`; here the shape and the repository admins.
         RightsKind::Directory => validate_directory(path, &map),
     }
 }
@@ -922,7 +933,7 @@ fn unsupported(key: &str) -> Option<&'static str> {
             "key \"history_on_grant\" is not supported in the MVP (nothing prior to the grant is shown)",
         ),
         "owners" => Some(
-            "key \"owners\" is not supported in the MVP (only super-admins modify .org/)",
+            "key \"owners\" is not supported in the MVP (only repository admins modify .org/)",
         ),
         _ => None,
     }
@@ -952,14 +963,22 @@ fn check_version(map: &Map, expected: u64) -> Result<(), String> {
     }
 }
 
-fn validate_permissions(map: &Map, groups: &BTreeSet<String>) -> Result<(), String> {
+/// `root`: the repository root's `.permissions`, which has nothing to inherit from.
+fn validate_permissions(map: &Map, groups: &BTreeSet<String>, root: bool) -> Result<(), String> {
     check_keys(map, &["version", "inherit", "grants"])?;
     check_version(map, 2)?;
     match get(map, "inherit") {
         None | Some(Value::Bool(_)) => {}
         Some(_) => return Err("inherit must be true or false".into()),
     }
+    // Repository admins don't see inside a folder that doesn't inherit: without an admin of its
+    // own, nobody could ever change who has access there.
+    let closed = matches!(get(map, "inherit"), Some(Value::Bool(false)));
+    // Said out loud below the root: whether a folder opens to its parents' rules is never a default.
+    let missing_inherit = !root && get(map, "inherit").is_none();
     let grants = match get(map, "grants") {
+        None if closed => return Err(NO_LOCAL_ADMIN.into()),
+        None if missing_inherit => return Err(NO_INHERIT.into()),
         None => return Ok(()),
         Some(Value::Mapping(g)) => g,
         Some(_) => return Err("grants must be a mapping (write grants: {} to grant none)".into()),
@@ -996,6 +1015,12 @@ fn validate_permissions(map: &Map, groups: &BTreeSet<String>) -> Result<(), Stri
             }
         }
     }
+    if closed && !grants.values().any(|v| v.as_str() == Some("admin")) {
+        return Err(NO_LOCAL_ADMIN.into());
+    }
+    if missing_inherit {
+        return Err(NO_INHERIT.into());
+    }
     Ok(())
 }
 
@@ -1023,6 +1048,17 @@ fn id_list(map: &Map, key: &str, required: bool) -> Result<Vec<String>, String> 
     }
 }
 
+/// A folder's `.permissions` must say whether it inherits.
+pub(crate) const NO_INHERIT: &str = "inherit is required: write inherit: true or inherit: false";
+
+/// A folder that doesn't inherit and names no admin of its own.
+pub(crate) const NO_LOCAL_ADMIN: &str =
+    "inherit: false needs at least one admin in this file: repository admins don't see inside";
+
+/// A commit that would leave nobody to change `.org/` or the root rules.
+pub(crate) const NO_ADMIN: &str =
+    "the root .permissions must grant admin to at least one person (the repository admins)";
+
 fn validate_directory(path: &str, map: &Map) -> Result<(), String> {
     let (key, version) = if path == IDENTITIES_PATH {
         ("identities", crate::parse::IDENTITIES_VERSION)
@@ -1035,32 +1071,23 @@ fn validate_directory(path: &str, map: &Map) -> Result<(), String> {
         Some(Value::Mapping(u)) => u,
         _ => return Err(format!("{key} must be a map of name → entry")),
     };
-    let mut admins = 0;
     for (name, entry) in entries {
         let name = name.as_str().unwrap_or_default();
         let Value::Mapping(entry) = entry else {
             return Err(format!("entry \"{name}\" must be a map"));
         };
-        let service = matches!(entry.get("type"), Some(Value::String(t)) if t == "service");
         match entry.get("type") {
             None => {}
             Some(Value::String(t)) if t == "user" || t == "service" => {}
             Some(_) => return Err(format!("\"{name}\": type must be user or service")),
         }
         // Unknown keys, names, subjects, emails and owners: refused by `Acl::from_files`.
+        // `admin` is a legacy flag that grants nothing: repository admins come from the root
+        // `.permissions`. Still accepted so that existing directories stay valid.
         match entry.get("admin") {
-            None | Some(Value::Bool(false)) => {}
-            Some(Value::Bool(true)) if service => {
-                return Err(format!("service account \"{name}\" cannot be admin"))
-            }
-            Some(Value::Bool(true)) => admins += 1,
+            None | Some(Value::Bool(_)) => {}
             Some(_) => return Err(format!("\"{name}\": admin must be true or false")),
         }
-    }
-    if admins == 0 {
-        return Err(format!(
-            "{key} must contain at least one entry with admin: true"
-        ));
     }
     Ok(())
 }
@@ -1116,17 +1143,17 @@ fn validate_group(name: &str, map: &Map) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Directory of the fixture: antoine and etienne are super-admins.
+    /// Directory of the fixture.
     fn users_yaml(names: &[&str]) -> String {
         let mut out = String::from("version: 2\nusers:\n");
         for (i, n) in names.iter().enumerate() {
             out.push_str(&format!("  {n}:\n    sub: user_{i}\n"));
-            if matches!(*n, "antoine" | "etienne") {
-                out.push_str("    admin: true\n");
-            }
         }
         out
     }
+    /// Root rules of the fixture: antoine and etienne are the repository admins.
+    const ROOT: &str =
+        "version: 2\ngrants:\n  \"@all\": read\n  antoine: admin\n  etienne: admin\n";
     const NAMES: &[&str] = &[
         "alice",
         "antoine",
@@ -1164,7 +1191,7 @@ mod tests {
                 ".org/groups/managers.yaml",
                 "version: 1\nmembers:\n  - alice\n  - julien\n".into(),
             ),
-            (".permissions", perms("  \"@all\": read\n", true)),
+            (".permissions", ROOT.into()),
             (
                 "company-brain/.permissions",
                 perms("  \"@dev\": write\n", true),
@@ -1351,19 +1378,21 @@ mod tests {
                 .any(|l| l.contains("replaced by .org/identities.yaml")),
             "{r:?}"
         );
-        // A service account cannot be a super-admin.
-        let r = lines(
-            &f,
-            "antoine",
-            vec![commit(vec![
-                del(".org/users.yaml", "a"),
-                add_text(
-                    ".org/identities.yaml",
-                    &identities_yaml(&format!("{bot}    admin: true\n")),
-                ),
-            ])],
+        // The legacy `admin: true` flag is accepted, even on a service account: it grants nothing.
+        assert_eq!(
+            lines(
+                &f,
+                "antoine",
+                vec![commit(vec![
+                    del(".org/users.yaml", "a"),
+                    add_text(
+                        ".org/identities.yaml",
+                        &identities_yaml(&format!("{bot}    admin: true\n")),
+                    ),
+                ])],
+            ),
+            Vec::<String>::new()
         );
-        assert!(r.iter().any(|l| l.contains("cannot be admin")), "{r:?}");
         // The former agents file is refused: service accounts live in the directory.
         assert_eq!(
             lines(
@@ -1425,20 +1454,9 @@ mod tests {
             vec![commit(vec![modify_text(".org/users.yaml", &partial)])],
         );
         assert!(r.iter().any(|l| l.contains("\"bob\" missing")), "{r:?}");
-        // No super-admin left: refused.
-        let r = lines(
-            &f,
-            admin,
-            vec![commit(vec![modify_text(
-                ".org/users.yaml",
-                &ok.replace("    admin: true\n", ""),
-            )])],
-        );
-        assert!(
-            r.iter()
-                .any(|l| l.contains("at least one entry with admin: true")),
-            "{r:?}"
-        );
+        // The repository admins are named by the root rules, not by the directory: a directory
+        // without any `admin: true` is fine.
+        assert!(!ok.contains("admin"));
         // Old format: refused.
         let r = lines(
             &f,
@@ -1449,7 +1467,7 @@ mod tests {
             )])],
         );
         assert!(r.iter().any(|l| l.contains("version must be 2")), "{r:?}");
-        // Only a super-admin writes the directory.
+        // Only a repository admin writes the directory.
         assert!(!check(
             &f,
             "bob",
@@ -1471,6 +1489,96 @@ mod tests {
     }
 
     #[test]
+    fn the_last_repository_admin_cannot_be_removed() {
+        let f = fx();
+        let refused = || vec![format!("git-acl: denied: .permissions: format: {NO_ADMIN}")];
+        // Root rules without any admin grant: refused.
+        assert_eq!(
+            lines(
+                &f,
+                "antoine",
+                vec![commit(vec![modify_text(
+                    ".permissions",
+                    "version: 2\ngrants:\n  \"@all\": read\n"
+                )])]
+            ),
+            refused()
+        );
+        // Admin only to a service account: refused (a service account never holds admin).
+        let bot = "  agent-ci:\n    type: service\n    owner: etienne\n    sub: mch_1\n";
+        let r = lines(
+            &f,
+            "antoine",
+            vec![commit(vec![
+                del(".org/users.yaml", "a"),
+                add_text(".org/identities.yaml", &identities_yaml(bot)),
+                modify_text(
+                    ".permissions",
+                    "version: 2\ngrants:\n  \"@all\": read\n  agent-ci: admin\n",
+                ),
+            ])],
+        );
+        assert!(r.iter().any(|l| l.contains("cannot have admin")), "{r:?}");
+        // Emptying the group that carries the only admin grant: refused on the root rules.
+        let ops = "version: 1\nmembers:\n  - antoine\n";
+        let via_group = "version: 2\ngrants:\n  \"@all\": read\n  \"@ops\": admin\n";
+        assert!(check(
+            &f,
+            "antoine",
+            vec![commit(vec![
+                add_text(".org/groups/ops.yaml", ops),
+                modify_text(".permissions", via_group),
+            ])]
+        )
+        .is_empty());
+        let mut g = fx();
+        g.rights.insert(".org/groups/ops.yaml".into(), ops.into());
+        g.rights.insert(".permissions".into(), via_group.into());
+        g.acl = Acl::from_files(g.rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+        assert!(g.acl.is_admin("antoine") && !g.acl.is_admin("etienne"));
+        assert_eq!(
+            lines(
+                &g,
+                "antoine",
+                vec![commit(vec![modify_text(
+                    ".org/groups/ops.yaml",
+                    "version: 1\nmembers: []\n"
+                )])]
+            ),
+            refused()
+        );
+        // Handing the role over to someone else is fine.
+        assert!(check(
+            &f,
+            "antoine",
+            vec![commit(vec![modify_text(
+                ".permissions",
+                "version: 2\ngrants:\n  \"@all\": read\n  claire: admin\n"
+            )])]
+        )
+        .is_empty());
+        // A push that touches neither the root rules nor .org/ is never refused for this, even
+        // on a base without any admin.
+        let mut h = fx();
+        h.rights.insert(
+            ".permissions".into(),
+            "version: 2\ngrants:\n  \"@all\": read\n".into(),
+        );
+        h.acl = Acl::from_files(h.rights.iter().map(|(p, t)| (p.as_str(), t.as_str()))).unwrap();
+        assert!(h.acl.admins.is_empty());
+        assert!(check(&h, "bob", vec![commit(vec![add("dev/nouveau.md", "x")])]).is_empty());
+        assert!(check(
+            &h,
+            "alice",
+            vec![commit(vec![add_text(
+                "dev/secret/.permissions",
+                "version: 2\ninherit: false\ngrants:\n  alice: admin\n"
+            )])]
+        )
+        .is_empty());
+    }
+
+    #[test]
     fn additions() {
         let f = fx();
         for (u, p) in [
@@ -1481,7 +1589,8 @@ mod tests {
             ("alice", "dev/adr.md"),
             ("carole", "rh/direction/budget.md"),
             ("alice", "users/alice/todo.md"),
-            ("antoine", "juridique/annexe.md"),
+            ("antoine", "note-racine.md"),
+            ("antoine", "rh/x.md"),
         ] {
             assert!(
                 check(&f, u, vec![commit(vec![add(p, "x")])]).is_empty(),
@@ -1498,6 +1607,10 @@ mod tests {
             ("bob", "rh/direction/x.md"),
             ("alice", "users/bob/x.md"),
             ("claire", "rh/direction/x.md"),
+            // A repository admin writes only where the rules let them: juridique/ and
+            // rh/direction/ do not inherit the root grants.
+            ("antoine", "juridique/annexe.md"),
+            ("etienne", "rh/direction/x.md"),
         ] {
             assert_eq!(
                 check(&f, u, vec![commit(vec![add(p, "x")])]),
@@ -1710,6 +1823,12 @@ mod tests {
             "unknown group \"fantome\""
         );
         assert_eq!(msg("version: 1\ngrants: {}\n"), "version must be 2");
+        // A folder that doesn't inherit names its own admin: repository admins don't see inside.
+        assert_eq!(msg("version: 2\ninherit: false\n"), NO_LOCAL_ADMIN);
+        assert_eq!(
+            msg("version: 2\ninherit: false\ngrants:\n  \"@managers\": read\n"),
+            NO_LOCAL_ADMIN
+        );
         assert_eq!(
             msg("version: 2\ninherit: yes\n"),
             "inherit must be true or false"
@@ -1723,9 +1842,14 @@ mod tests {
             "invalid principal \"Bob\" (lowercase only)"
         );
         assert!(msg("version: 2\ngrants: {}\ngrants: {}\n").contains("grants"));
-        assert!(
-            push("version: 2\ngrants:\n  \"@all\": read\n  \"@dev\": write\n  alice: admin\n")
-                .is_empty()
+        assert!(push(
+            "version: 2\ninherit: true\ngrants:\n  \"@all\": read\n  \"@dev\": write\n  alice: admin\n"
+        )
+        .is_empty());
+        // Below the root, inherit is written out.
+        assert_eq!(
+            msg("version: 2\ngrants:\n  \"@all\": read\n  alice: admin\n"),
+            NO_INHERIT
         );
         // Too big.
         let ctx = PushContext {
@@ -1797,7 +1921,7 @@ mod tests {
         );
         assert_eq!(
             lines(&f, "antoine", vec![commit(vec![modify_text(".org/users.yaml", "version: 2\nusers: {}\n")])]),
-            vec!["git-acl: denied: .org/users.yaml: format: users must contain at least one entry with admin: true"]
+            vec!["git-acl: denied: .org/users.yaml: format: .org/groups/dev.yaml: \"alice\" missing from .org/users.yaml"]
         );
         assert_eq!(
             lines(
@@ -1822,8 +1946,8 @@ mod tests {
             "version: 1\nmembers: [julien]\n",
         );
         let p = modify_text(
-            "juridique/.permissions",
-            "version: 2\ninherit: false\ngrants:\n  \"@marketing\": read\n",
+            "dev/archives/.permissions",
+            "version: 2\ninherit: true\ngrants:\n  \"@marketing\": read\n",
         );
         assert!(check(
             &f,
@@ -1833,7 +1957,7 @@ mod tests {
         .is_empty());
         assert_eq!(
             check(&f, "antoine", vec![commit(vec![p]), commit(vec![g])]),
-            one("juridique/.permissions", Format)
+            one("dev/archives/.permissions", Format)
         );
         // Unused group deleted.
         let mut f2 = fx();
@@ -2025,15 +2149,18 @@ mod tests {
         assert_eq!(
             check(
                 &f,
-                "antoine",
+                "carole",
                 vec![commit(vec![
                     del("rh/note-interne.md", "a"),
                     add("rh/direction/note-interne.md", "a"),
                     del("rh/politique-rh.md", "b"),
-                    add("dev/politique-rh.md", "b"),
+                    add("rh/direction/annonce-publique/politique-rh.md", "b"),
                 ])]
             ),
-            one("dev/politique-rh.md", DifferentReaders)
+            one(
+                "rh/direction/annonce-publique/politique-rh.md",
+                DifferentReaders
+            )
         );
     }
 
@@ -2063,7 +2190,8 @@ mod tests {
         assert_eq!(readers(&f.acl, &u, "dev/notes.md"), Readers::All);
         assert_eq!(
             readers(&f.acl, &u, "rh/direction/x.md"),
-            Readers::Only(["antoine", "carole", "etienne"].map(String::from).into())
+            // The repository admins (antoine, etienne) are not readers of a closed folder.
+            Readers::Only(["carole"].map(String::from).into())
         );
         assert!(readers_subset(&f.acl, "rh/direction/x.md", "rh/x.md"));
         assert!(!readers_subset(&f.acl, "rh/x.md", "rh/direction/x.md"));

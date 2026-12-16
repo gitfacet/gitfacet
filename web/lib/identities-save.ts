@@ -1,12 +1,13 @@
 // Saving a change to the directory of identities as one commit on the served branch, with the same
 // compare-and-swap as folder access (permissions-save.ts): the commit sits on the exact head whose
-// rights were checked, and the branch only moves if it still points there. Only a super-admin of
+// rights were checked, and the branch only moves if it still points there. Only a repository admin of
 // that head may change the directory, like a push of `.org/` through the gateway.
 import { directoryName, resolve, type RepoModel } from "./acl.ts";
-import { applyChange, IDENTITIES_PATH, IdentityError, parseIdentities, USERS_PATH, type DirectoryChange, type DirectoryFile, type Identity, type IdentityRequest } from "./identities.ts";
+import { applyChange, IDENTITIES_PATH, IdentityError, parseIdentities, USERS_PATH, type DirectoryChange, type DirectoryFile, type Identity, type IdentityEdit, type IdentityRequest } from "./identities.ts";
 import { CHANGED_MESSAGE, commitPreview, digestOf, type CommitPreview, type FileChange } from "./commit-preview.ts";
 import { planRemoval, toPreview, type RemovalPreview } from "./identity-removal.ts";
-import { classifyPushFailure, PUSH_FAILURE_TEXT, type PushFailure } from "./permissions-edit.ts";
+import { parseDocument } from "yaml";
+import { blockedReason, classifyPushFailure, PUSH_FAILURE_TEXT, renderPermissions, type DesiredGrant, type PushFailure } from "./permissions-edit.ts";
 
 export const MAX_ATTEMPTS = 3;
 
@@ -42,14 +43,14 @@ export async function directoryAt(deps: Pick<IdentityDeps, "readText">, sha: str
   return path ? { path, text: await deps.readText(sha, path) } : null;
 }
 
-/** Who the caller is in the directory of this head, and whether they are a super-admin. */
+/** Who the caller is in the directory of this head, and whether they are a repository admin. */
 export function callerIn(model: RepoModel, caller: Caller): { me: string | null; superAdmin: boolean } {
   const me = directoryName(model.org, caller.sub, caller.emails);
   return { me, superAdmin: !!me && model.org.admins.includes(me) };
 }
 
 const NOT_IN_DIRECTORY: Failure = { ok: false, status: 403, error: "forbidden", message: "Your account isn't in this repository's directory, so it can't change it." };
-const NOT_SUPER_ADMIN: Failure = { ok: false, status: 403, error: "forbidden", message: "Only super-admins (admin: true in the directory) can change identities." };
+const NOT_SUPER_ADMIN: Failure = { ok: false, status: 403, error: "forbidden", message: "Only repository admins (Full access to the root folder) can change identities." };
 
 /**
  * May the caller see the directory: `.org/` is readable by whoever reads the repository root
@@ -60,7 +61,7 @@ export function mayReadDirectory(model: RepoModel, caller: Caller): boolean {
   return !!me && (superAdmin || resolve(model, me, "", "dir").role !== "none");
 }
 
-/** Super-admin of this head, or the reason they can't change the directory. */
+/** Repository admin of this head, or the reason they can't change the directory. */
 export function mayEditDirectory(model: RepoModel, caller: Caller): { ok: true; me: string } | Failure {
   const { me, superAdmin } = callerIn(model, caller);
   if (!me) return NOT_IN_DIRECTORY;
@@ -69,7 +70,7 @@ export function mayEditDirectory(model: RepoModel, caller: Caller): { ok: true; 
 }
 
 /**
- * May the caller mint a token for service account `name`: its owner (if any), or a super-admin. Returns the
+ * May the caller mint a token for service account `name`: its owner (if any), or a repository admin. Returns the
  * machine id the token is for.
  */
 export function mayMintToken(model: RepoModel, identities: Identity[], caller: Caller, name: string): { ok: true; machineId: string; me: string } | Failure {
@@ -83,7 +84,7 @@ export function mayMintToken(model: RepoModel, identities: Identity[], caller: C
 }
 
 /**
- * What removing `name` would change, for a super-admin of the head: the diff is repository content,
+ * What removing `name` would change, for a repository admin of the head: the diff is repository content,
  * so nobody else gets it.
  */
 export async function previewRemoval(deps: IdentityReadDeps, req: { name: string; caller: Caller }): Promise<{ ok: true; preview: RemovalPreview } | Failure> {
@@ -102,20 +103,65 @@ export async function previewRemoval(deps: IdentityReadDeps, req: { name: string
 /** Stands for a service account's machine id in a preview: the real one is only made for the commit. */
 const UNASSIGNED = "mch_assigned-on-commit";
 
-/** What a person reviews for a change to the directory alone. */
-function planChange(dir: DirectoryFile | null, change: DirectoryChange): { changes: FileChange[]; message: string } {
-  const edit = applyChange(dir, change.action === "add_service" ? { ...change, sub: UNASSIGNED } : change);
-  const after = edit.files.find((f) => f.path === IDENTITIES_PATH)!.text!;
-  return { changes: [{ path: IDENTITIES_PATH, ...(dir!.path === USERS_PATH ? { from: USERS_PATH } : {}), before: dir!.text, after }], message: edit.message };
+const ROOT_PERMISSIONS = ".permissions";
+
+/** The root grants a change adds: what each person added gets on the root folder. */
+function newGrants(change: DirectoryChange): DesiredGrant[] {
+  if (change.action === "add_users") return change.access === "none" ? [] : change.people.map((p) => ({ principal: p.name, role: change.access as DesiredGrant["role"] }));
+  if (change.action === "add_user" || change.action === "add_member") return change.access === "none" ? [] : [{ principal: change.name, role: change.access }];
+  return [];
 }
 
-/** The commit a change would make, for a super-admin of the head, like `previewRemoval`. */
+/**
+ * The root `.permissions` with `added` granted, keeping every other grant. `admin` there is what makes
+ * someone a repository admin, for the gateway (server/crates/acl) as for the app.
+ */
+export function grantRoot(text: string | null, added: DesiredGrant[]): string {
+  const blocked = blockedReason(text);
+  if (blocked) throw new IdentityError("invalid", blocked);
+  const current = parseDocument(text ?? "").toJS() as { inherit?: boolean; grants?: Record<string, DesiredGrant["role"]> | null } | null;
+  const names = added.map((g) => g.principal);
+  const grants = Object.entries(current?.grants ?? {})
+    .filter(([principal]) => !names.includes(principal))
+    .map(([principal, role]) => ({ principal, role }));
+  return renderPermissions(text, { inherit: current?.inherit !== false, grants: [...grants, ...added] }, true);
+}
+
+/** The root `.permissions` with `admin` granted to `names`. */
+export const grantRootAdmin = (text: string | null, names: string[]) => grantRoot(text, names.map((principal) => ({ principal, role: "admin" as const })));
+
+/** The root `.permissions` at a head, `null` without one. */
+const rootAt = (deps: Pick<IdentityDeps, "readText">, sha: string, model: RepoModel) => (model.perms[""] ? deps.readText(sha, ROOT_PERMISSIONS) : Promise.resolve(null));
+
+/** A change to the directory, plus the root `admin` grant when it makes repository admins. */
+function editFor(dir: DirectoryFile | null, change: DirectoryChange, root: string | null): IdentityEdit {
+  const edit = applyChange(dir, change);
+  const grants = newGrants(change);
+  return grants.length ? { ...edit, files: [...edit.files, { path: ROOT_PERMISSIONS, text: grantRoot(root, grants) }] } : edit;
+}
+
+/** What a person reviews for a change to the directory (and the root rules, for an admin). */
+function planChange(dir: DirectoryFile | null, change: DirectoryChange, root: string | null): { changes: FileChange[]; message: string } {
+  const edit = editFor(dir, change.action === "add_service" ? { ...change, sub: UNASSIGNED } : change, root);
+  const after = edit.files.find((f) => f.path === IDENTITIES_PATH)!.text!;
+  const rootAfter = edit.files.find((f) => f.path === ROOT_PERMISSIONS)?.text;
+  return {
+    changes: [
+      { path: IDENTITIES_PATH, ...(dir!.path === USERS_PATH ? { from: USERS_PATH } : {}), before: dir!.text, after },
+      ...(rootAfter !== undefined && rootAfter !== null ? [{ path: ROOT_PERMISSIONS, before: root ?? "", after: rootAfter }] : []),
+    ],
+    message: edit.message,
+  };
+}
+
+/** The commit a change would make, for a repository admin of the head, like `previewRemoval`. */
 export async function previewIdentityChange(deps: IdentityReadDeps, req: { change: DirectoryChange; caller: Caller }): Promise<{ ok: true; preview: CommitPreview } | Failure> {
   try {
     const head = await deps.loadHead();
     const who = mayEditDirectory(head.model, req.caller);
     if (!who.ok) return who;
-    const { changes, message } = planChange(await directoryAt(deps, head.sha, head.model), req.change);
+    const [dir, root] = await Promise.all([directoryAt(deps, head.sha, head.model), newGrants(req.change).length ? rootAt(deps, head.sha, head.model) : null]);
+    const { changes, message } = planChange(dir, req.change, root);
     return { ok: true, preview: commitPreview(changes, message) };
   } catch (err) {
     if (err instanceof IdentityError) return fromIdentityError(err);
@@ -151,11 +197,12 @@ export async function saveIdentityChange(
         if (plan.digest !== req.change.digest) throw new IdentityError("changed", CHANGED_MESSAGE);
         edit = plan.edit;
       } else {
+        const root = newGrants(req.change).length ? await rootAt(deps, head.sha, head.model) : null;
         if (req.digest !== undefined) {
-          const { changes, message } = planChange(dir, req.change);
+          const { changes, message } = planChange(dir, req.change, root);
           if (digestOf(changes, message) !== req.digest) throw new IdentityError("changed", CHANGED_MESSAGE);
         }
-        edit = applyChange(dir, req.change);
+        edit = editFor(dir, req.change, root);
       }
     } catch (err) {
       if (err instanceof IdentityError) return fromIdentityError(err);

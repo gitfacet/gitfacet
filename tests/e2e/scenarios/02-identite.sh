@@ -22,7 +22,7 @@ view_of() { # view_of <dir>
   [ -f "$1/dev/choix-tech.md" ] && v="$v dev"
   echo "view:${v}"
 }
-# RS256 token signed by key A for etienne (super-admin), with overridden claims.
+# RS256 token signed by key A for etienne (repository admin), with overridden claims.
 etienne_with() { jwt_rs256 A "$(claims_person etienne "$1")"; }
 
 wait_ready "$GATEWAY" || "${COMPOSE[@]}" logs --tail 30 passerelle idp >&2
@@ -32,7 +32,7 @@ T_ALICE="$(token_for alice)"
 T_ETIENNE="$(token_for etienne)"
 
 must "control: valid etienne token -> 200 (subsequent denials are not harness errors)" 200 "$(code -u "x:$T_ETIENNE" "$U")"
-# None of these tokens should grant access: each claims to be etienne (super-admin).
+# None of these tokens should grant access: each claims to be etienne (repository admin).
 must "no token -> 401 + WWW-Authenticate" "401 +WWW-Authenticate" "$(code_hdr "$U")"
 run git clone -q "http://127.0.0.1:${GW_PORT}/private/depot.git" "$WORK/anon"
 must "git clone without credentials -> refused" "refused" "$([ "$RC" != 0 ] && echo refused || echo accepted)"
@@ -72,7 +72,11 @@ must "wrong domain: subdomain (etienne@x.acme.test) -> 401" 401 "$(code -u "x:$(
 run git clone -q "$(gw_url alice etienne)" "$WORK/o-alice"
 must "valid alice token, username etienne -> alice's view" "view: rh dev" "$(view_of "$WORK/o-alice")"
 run git clone -q "$(gw_url etienne)" "$WORK/o-etienne"
-must "valid etienne token -> super-admin view" "view: rh direction dev" "$(view_of "$WORK/o-etienne")"
+# A repository admin doesn't see rh/direction/ (inherit: false, not granted to him): ADR-019.
+must "valid etienne token -> repository admin view" "view: rh dev" "$(view_of "$WORK/o-etienne")"
+# etienne's and alice's views now match: a bearer whose view differs from the username's.
+run git clone -q "$(gw_url bob etienne)" "$WORK/o-bob-as-etienne"
+must "valid bob token, username etienne -> bob's view" "view: dev" "$(view_of "$WORK/o-bob-as-etienne")"
 must "uppercase email (Bob@acme.test) -> bob identity" "view: dev" \
   "$(git clone -q "http://x:$(jwt_rs256 A "$(claims_person x '{"email":"Bob@acme.test"}')")@127.0.0.1:${GW_PORT}/private/depot.git" "$WORK/o-bob" 2>/dev/null; view_of "$WORK/o-bob")"
 must "unknown identity (mallory, listed nowhere) -> 403" 403 "$(code -u "$(basic_as mallory)" "$U")"

@@ -11,7 +11,7 @@ Terms: the **identity building block** recognizes the bearer of a request; a **p
 ## Requirements
 
 ### Requirement: Identity building block interface
-For each Git request, the gateway SHALL ask the identity building block a single question, with the HTTP Basic user name and password as its only inputs. The building block MUST return exactly one of three answers: a person (identifier), a refusal (HTTP 401 with `WWW-Authenticate: Basic`), or "unavailable" (HTTP 503 **without** `WWW-Authenticate`, without falling back to another provider). The building block MUST NOT decide any permission nor read the repository: groups, `@all` and super-admins stay in the core. The reason for a refusal goes to the log, never to the client.
+For each Git request, the gateway SHALL ask the identity building block a single question, with the HTTP Basic user name and password as its only inputs. The building block MUST return exactly one of three answers: a person (identifier), a refusal (HTTP 401 with `WWW-Authenticate: Basic`), or "unavailable" (HTTP 503 **without** `WWW-Authenticate`, without falling back to another provider). The building block MUST NOT decide any permission nor read the repository: groups, `@all` and repository admins stay in the core. The reason for a refusal goes to the log, never to the client.
 
 #### Scenario: refusal by the building block (L01, L02)
 - **WHEN** a request arrives without an `Authorization` header, or with invalid credentials
@@ -64,7 +64,7 @@ An instance SHALL use a single provider, chosen by `IDENTITY_PROVIDER`: `oidc` i
 - **THEN** the process stops with a non-zero code and a message that cites `IDENTITY_PROVIDER`
 
 ### Requirement: dev provider, reserved for the E2E suite and local development
-With the `dev` provider, the identity SHALL be the HTTP Basic user name, taken as is, without any verification; the password is ignored. The E2E suite sends `Authorization: Basic <user>:<user>`. A name not matching the identity shape MUST be refused (HTTP 401). `dev` never returns "unavailable". It SHALL only be used for the hermetic E2E suite (`tests/e2e/`), local development and demonstrations on a controlled network: anyone who reaches the instance can take any identity there, super-admin included.
+With the `dev` provider, the identity SHALL be the HTTP Basic user name, taken as is, without any verification; the password is ignored. The E2E suite sends `Authorization: Basic <user>:<user>`. A name not matching the identity shape MUST be refused (HTTP 401). `dev` never returns "unavailable". It SHALL only be used for the hermetic E2E suite (`tests/e2e/`), local development and demonstrations on a controlled network: anyone who reaches the instance can take any identity there, repository admin included.
 
 #### Scenario: suite identity
 - **GIVEN** the `dev` provider is active
@@ -72,9 +72,9 @@ With the `dev` provider, the identity SHALL be the HTTP Basic user name, taken a
 - **THEN** the clone succeeds with the identity `claire` and her permissions
 
 #### Scenario: anyone can take any identity
-- **GIVEN** the `dev` provider is active and `etienne` is a super-admin
+- **GIVEN** the `dev` provider is active and `etienne` is a repository admin
 - **WHEN** any client that reaches the instance presents itself as `etienne`
-- **THEN** it obtains etienne's super-admin rights; this is the reason for the following requirements
+- **THEN** it obtains etienne's repository admin rights; this is the reason for the following requirements
 
 ### Requirement: dev provider never implicit
 The `dev` provider MUST NOT be chosen by default, nor as a fallback when `oidc` is misconfigured or the issuer is unreachable. With `dev`, the presence of an `OIDC_*` variable or of `ORG_DOMAIN` MUST stop the startup with a message that names them, so that a production configuration switched by mistake does not start. A production instance (Railway) MUST NOT run in `dev` (`image-deployable` capability).

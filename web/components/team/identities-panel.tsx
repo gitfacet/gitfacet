@@ -1,18 +1,29 @@
 "use client";
 
 import { useState } from "react";
-import { Bot, Plus, Trash2 } from "lucide-react";
+import { Bot, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import { ReviewCommit, type Commit } from "@/components/commit-dialog";
 import { Badge } from "@/components/ui/badge";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
 import { suggestName, type LinkState, type PersonRow } from "@/lib/people";
 import { identitiesUrl, inputClass, useLanded } from "./identity-changes";
+import { AccessSelect, defaultAccess, outlook } from "./add-to-repos";
 import { Person } from "./person";
+import type { RootAccess } from "@/lib/identities";
 import { RemovalDialog } from "./removal-dialog";
 
 const STATE: Record<LinkState, string> = { linked: "", email: "Recognized by email", waiting: "Waiting for first sign-in" };
 
-export type PanelRepo = { id: string; name: string; superAdmin: boolean; myName: string | null; takenNames: string[] };
+export type PanelRepo = {
+  id: string;
+  name: string;
+  superAdmin: boolean;
+  myName: string | null;
+  takenNames: string[];
+  /** Repository admins only: whether someone newly listed, without rules of their own, sees anything (through `@all`). */
+  newcomerSees?: boolean;
+};
 
 /** A service account: it belongs to one repository, so the same name elsewhere is another account. */
 export type AgentRow = { repoId: string; name: string; owner?: string };
@@ -28,7 +39,7 @@ type Props = {
 };
 
 const rowClass = "[&>*]:border-b last:[&>*]:border-b-0";
-const stickyCell = "bg-card sm:sticky sm:left-0 sm:z-10";
+const stickyCell = "bg-card sm:sticky sm:left-0 sm:z-20";
 const nameCell = `px-3 py-2.5 font-normal ${stickyCell}`;
 const repoCell = "border-l px-3 py-2.5";
 
@@ -71,7 +82,7 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
             {people.map((row) => (
               <tr key={row.key} className={rowClass}>
                 <th scope="row" className={nameCell}>
-                  <Person row={row} me={me} />
+                  <Person row={row} me={me} showSub />
                 </th>
                 {repos.map((r) => (
                   <td key={r.id} className={repoCell}>
@@ -94,7 +105,7 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
                       <Bot className="size-4" />
                     </span>
                     <div className="min-w-0">
-                      <p className="truncate font-mono">{agent.name}</p>
+                      <p className="truncate font-mono text-xs font-medium">{agent.name}</p>
                       <p className="text-xs text-muted-foreground">Service account</p>
                     </div>
                   </div>
@@ -102,9 +113,9 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
                 {repos.map((r) => (
                   <td key={r.id} className={repoCell}>
                     {r.id === agent.repoId ? (
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="group/cell flex items-center justify-between gap-2">
                         <div className="min-w-0">
-                          <p className="font-mono">{agent.name}</p>
+                          <p className="font-mono text-xs font-medium">{agent.name}</p>
                           <p className="text-xs text-muted-foreground">{agent.owner ? `Owned by ${agent.owner}` : "No owner"}</p>
                         </div>
                         {r.superAdmin && <Remove name={agent.name} repo={r} onClick={() => setRemoving({ repo: r, name: agent.name })} />}
@@ -136,17 +147,37 @@ export function IdentitiesPanel({ people, agents, me, repos }: Props) {
       {status}
       {removing && <RemovalDialog repoId={removing.repo.id} repoName={removing.repo.name} name={removing.name} onClose={() => setRemoving(null)} onCommitted={landed} />}
       {repos.some((r) => !r.superAdmin) && (
-        <p className="text-xs text-muted-foreground">Only a repository&apos;s super-admins can add or remove identities there.</p>
+        <p className="text-xs text-muted-foreground">Only a repository&apos;s admins can add or remove identities there.</p>
       )}
     </div>
   );
 }
 
+/** A "…" button, shown while its cell (`group/cell`) is hovered or focused, with the removal in its menu. */
 function Remove({ name, repo, onClick }: { name: string; repo: PanelRepo; onClick: () => void }) {
+  const [open, setOpen] = useState(false);
   return (
-    <Button variant="ghost" size="sm" aria-label={`Remove ${name} from ${repo.name}`} title={`Remove from ${repo.name}`} onClick={onClick}>
-      <Trash2 />
-    </Button>
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        aria-label={`More actions for ${name} in ${repo.name}`}
+        className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover/cell:opacity-100 data-popup-open:bg-muted data-popup-open:opacity-100"
+      >
+        <MoreHorizontal className="size-4" />
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-auto min-w-44">
+        <button
+          type="button"
+          onClick={() => {
+            setOpen(false);
+            onClick();
+          }}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-destructive hover:bg-destructive/10"
+        >
+          <Trash2 className="size-3.5" />
+          Remove from {repo.name}
+        </button>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -178,11 +209,15 @@ function RepoCell({
       </div>
     );
   return (
-    <div className="flex items-center justify-between gap-2">
+    <div className="group/cell flex items-center justify-between gap-2">
       <div className="min-w-0">
         <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="font-mono">{identity.name}</span>
-          {identity.admin && <Badge variant="secondary">Super-admin</Badge>}
+          <span className="font-mono text-xs font-medium">{identity.name}</span>
+          {identity.admin && (
+            <Badge variant="secondary" title="Full access to the root folder: a repository admin, who can add people">
+              Full access
+            </Badge>
+          )}
         </p>
         {STATE[identity.state] && <p className="text-xs text-muted-foreground">{STATE[identity.state]}</p>}
       </div>
@@ -191,17 +226,9 @@ function RepoCell({
   );
 }
 
-function AdminCheckbox({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
-  return (
-    <label className="flex items-center gap-2 text-xs text-muted-foreground">
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} /> Super-admin (every right, edits .org/)
-    </label>
-  );
-}
-
 function AddPerson({ who, repo, onClose, onCommitted }: { who: NonNullable<ReturnType<typeof addable>>; repo: PanelRepo; onClose: () => void; onCommitted: (commit: Commit) => void }) {
   const [name, setName] = useState(() => suggestName(who, repo.takenNames));
-  const [admin, setAdmin] = useState(false);
+  const [access, setAccess] = useState<RootAccess>(() => defaultAccess(repo));
   return (
     <ReviewCommit
       title={
@@ -210,7 +237,7 @@ function AddPerson({ who, repo, onClose, onCommitted }: { who: NonNullable<Retur
         </>
       }
       url={identitiesUrl(repo.id)}
-      body={{ ...who.request, name, admin }}
+      body={{ ...who.request, name, access }}
       onClose={onClose}
       onCommitted={onCommitted}
     >
@@ -218,7 +245,13 @@ function AddPerson({ who, repo, onClose, onCommitted }: { who: NonNullable<Retur
         <span className="text-xs text-muted-foreground">Name in the repository</span>
         <input autoFocus required value={name} onChange={(e) => setName(e.target.value.toLowerCase())} className={`${inputClass} w-full font-mono`} />
       </label>
-      <AdminCheckbox checked={admin} onChange={setAdmin} />
+      <div className="space-y-1">
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          Access to the root folder
+          <AccessSelect repo={repo} value={access} onChange={setAccess} />
+        </label>
+        <p className="text-xs text-muted-foreground">{outlook(repo, access)}</p>
+      </div>
     </ReviewCommit>
   );
 }

@@ -19,8 +19,8 @@ type Props = {
 };
 
 /**
- * Service accounts of a repository's `.org/identities.yaml`. Super-admins of the directory remove
- * them, one commit each. An account's owner (or a super-admin) creates client secrets for it,
+ * Service accounts of a repository's `.org/identities.yaml`. Repository admins of the directory remove
+ * them, one commit each. An account's owner (or a repository admin) creates client secrets for it,
  * that CI jobs and agents exchange for short-lived tokens.
  */
 export function ServiceAccountsPanel({ repoId, repoName, accounts, me, superAdmin, cloneUrl }: Props) {
@@ -75,7 +75,7 @@ export type AddServiceRepo = {
   me: string | null;
 };
 
-/** Creates a service account in one of `repos`, those the reader is a super-admin of. */
+/** Creates a service account in one of `repos`, those the reader is a repository admin of. */
 export function AddServiceAccount({ repos }: { repos: AddServiceRepo[] }) {
   const { landed, status } = useLanded();
   const [reviewing, setReviewing] = useState(false);
@@ -125,7 +125,7 @@ export function AddServiceAccount({ repos }: { repos: AddServiceRepo[] }) {
         <label className="space-y-1 text-sm">
           <span className="block font-medium">Owner</span>
           <select value={owner} onChange={(e) => setPicked(e.target.value)} className={inputClass}>
-            <option value="">No owner (super-admins only)</option>
+            <option value="">No owner (repository admins only)</option>
             {repo.people.map((p) => (
               <option key={p} value={p}>
                 {p}

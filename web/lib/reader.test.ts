@@ -4,9 +4,9 @@ import { buildModel } from "./model.ts";
 import { canReadFile, findNode, isSafePath, pageNode, pageTitle, parseInline, parseMarkdown, readmeOf, resolveRelative, visibleTree } from "./reader.ts";
 
 const FILES: Record<string, string> = {
-  ".org/users.yaml": "version: 2\nusers:\n  root:\n    admin: true\n",
+  ".org/users.yaml": "version: 2\nusers:\n  root:\n    sub: user_r\n",
   ".org/groups/eng.yaml": "members:\n  - alice\n",
-  ".permissions": "version: 2\ngrants:\n  \"@eng\": read\n",
+  ".permissions": "version: 2\ngrants:\n  \"@eng\": read\n  root: admin\n", // root is the repository admin
   "README.md": "# Acme\n",
   "hr/.permissions": "version: 2\ninherit: false\ngrants:\n  bob: read\nfiles:\n  shared.md:\n    grants:\n      alice: read\n",
   "hr/salaries.md": "secret",
@@ -42,7 +42,10 @@ test("file rights come from the resolver", () => {
   assert.equal(canReadFile(model, "alice", "hr/shared.md"), true);
   assert.equal(canReadFile(model, "bob", "hr/salaries.md"), true);
   assert.equal(canReadFile(model, "nobody", "README.md"), false);
-  assert.equal(canReadFile(model, "root", "hr/salaries.md"), true);
+  // A repository admin reads everything except `inherit: false` folders that don't grant them.
+  assert.deepEqual(model.org.admins, ["root"]);
+  assert.equal(canReadFile(model, "root", "README.md"), true);
+  assert.equal(canReadFile(model, "root", "hr/salaries.md"), false);
 });
 
 test("reader page: a hidden path and a missing one get the same answer, whatever the extension", () => {

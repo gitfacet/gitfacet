@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # git push through the gateway: accepted in folders where the identity has write permission
-# (super-admin everywhere), refused elsewhere and off main, without leaking hidden paths;
+# (a repository admin everywhere except closed folders that don't grant him), refused elsewhere
+# and off main, without leaking hidden paths;
 # upstream always stays linear.
 . "$(dirname "$0")/../lib/e2e.sh"
 scenario 07 "MUST HOLD" "git push: accepted where identity writes, refused elsewhere and off main, without leaks; linear upstream"
@@ -39,10 +40,18 @@ must "bob: no hidden path leaked" "" "$(printf '%s\n' "$OUT" | grep -Eo 'grille|
 say "evidence: $(grep1 'git-acl: (denied:|refusé :)')"
 must "upstream unchanged after refusal" "$head1" "$(up_git rev-parse main | tr -d '\r')"
 
+pousse etienne rh/new.md main
+must "etienne (repository admin): push in rh/ accepted" 0 "$RC"
+must "upstream: rh/new.md written" "written by etienne MARQUEUR-PUSH" \
+  "$(up_git show main:rh/new.md | tr -d '\r')"
+
+# A repository admin has no override in a closed folder that doesn't grant him (ADR-019).
+head_admin="$(up_git rev-parse main | tr -d '\r')"
 pousse etienne rh/direction/new.md main
-must "etienne (super-admin): push in rh/direction/ accepted" 0 "$RC"
-must "upstream: rh/direction/new.md written" "written by etienne MARQUEUR-PUSH" \
-  "$(up_git show main:rh/direction/new.md | tr -d '\r')"
+must "etienne (repository admin): push in rh/direction/ (inherit: false, not granted) refused" "refused" \
+  "$([ "$RC" != 0 ] && echo refused || echo accepted)"
+must "etienne: refused as unauthorized" "yes" "$(grep -Eq 'rh/direction/new.md: (unauthorized|non-autorise)' <<<"$OUT" && echo yes || echo no)"
+must "upstream unchanged after etienne's refusal" "$head_admin" "$(up_git rev-parse main | tr -d '\r')"
 
 head2="$(up_git rev-parse main | tr -d '\r')"
 pousse alice dev/branch.md refs/heads/hack

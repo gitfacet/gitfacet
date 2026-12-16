@@ -927,7 +927,7 @@ where
         }
 
         // 7. Ancestry and linear history. Rewrites are restricted to branch-local
-        // super-admins on non-default branches and are replayed onto the nearest upstream
+        // repository admins on non-default branches and are replayed onto the nearest upstream
         // anchor, never onto the current branch tip H_B.
         let mut replay_base = base.clone();
         let rewrite = match base.as_deref() {
@@ -938,11 +938,16 @@ where
             if target_branch == s.tenant.default_branch() || !acl.is_admin(&branch_user) {
                 return refuse(Code::FastForward);
             }
-            if matches!(
-                app.gw.policy.view_at(s, &head, &branch_user).await,
-                Ok(Some(view)) if !view.bounds.is_empty()
-            ) {
-                return refuse(Code::FastForward);
+            // A rewrite is replayed onto upstream commits, which only a view of the whole tree
+            // shares: since ADR-019 a repository admin may not see folders that don't inherit.
+            // `filter` is this person's view at H, read above: a history cutoff or a hidden path
+            // makes it anything but `:/`, and a failure to compute it was already answered there.
+            if filter != acl::ALL {
+                return Ok(Verdict::Refused(vec![Refusal::with(
+                    branch_ref.clone(),
+                    Code::FastForward,
+                    REWRITE_NEEDS_FULL_VIEW,
+                )]));
             }
             if let Some(path) = app.gw.policy.reference_path(s) {
                 work.borrow_objects_from_path(&path.join("objects"))?;
@@ -1360,7 +1365,7 @@ where
         }
     }
 
-    /// Deletes a non-default branch after branch-local super-admin authorization and a fresh
+    /// Deletes a non-default branch after branch-local repository admin authorization and a fresh
     /// exact lease. Absence, hidden branches, and healthy unauthorized branches intentionally
     /// share the same refusal line.
     async fn run_branch_deletion(
@@ -3110,6 +3115,10 @@ fn lease_refusal(stdout: &str, branch: &str) -> bool {
     })
 }
 
+/// A rewrite (force push) by a repository admin whose view isn't the whole tree.
+const REWRITE_NEEDS_FULL_VIEW: &str =
+    "rewriting history needs a view of the whole repository; push the change as a new commit";
+
 fn force_with_lease(branch: &str, head: &str) -> String {
     format!("--force-with-lease=refs/heads/{branch}:{head}")
 }
@@ -4213,9 +4222,9 @@ mod tests {
             (
                 text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl: view unavailable: contact a super-admin",
+                    "git-acl: view unavailable: contact a repository admin",
                 ),
-                "git-acl: view unavailable: contact a super-admin",
+                "git-acl: view unavailable: contact a repository admin",
                 PhaseOutcome::Error,
             ),
             (

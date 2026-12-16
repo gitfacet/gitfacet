@@ -18,6 +18,7 @@ function fakeClient() {
   };
   const invitations: Record<string, Invitation[]> = { org_a: [{ id: "Ab3dE5fG7hJ9kL1mN3pQ5rS7", email: "bob@acme.io", role: "org:member", createdAt: 1 }], org_b: [{ id: "Zx9wV7uT5sR3qP1oN9mL7kJ5", email: "x@b.io", role: "org:member", createdAt: 1 }] };
   const sent: { org: string; email: string; role: string }[] = [];
+  const reserved: string[] = [];
   const revoked: string[] = [];
   const roles: { org: string; userId: string; role: string }[] = [];
   const client: TeamClient = {
@@ -28,6 +29,7 @@ function fakeClient() {
       sent.push({ org, email, role });
       return "ok";
     },
+    reserveAccount: async (email) => void reserved.push(email),
     revoke: async (_o, id) => void revoked.push(id),
     setRole: async (org, userId, role) => {
       roles.push({ org, userId, role });
@@ -35,7 +37,7 @@ function fakeClient() {
       if (m) m.role = role;
     },
   };
-  return { client, sent, revoked, roles };
+  return { client, sent, reserved, revoked, roles };
 }
 
 test("splitting and validating addresses", () => {
@@ -131,4 +133,17 @@ test("role changes: refused to members, on yourself, on the owner, across worksp
   assert.equal((await changeMemberRole(ctx, "user_m", { role: "owner" }, client)).status, 400);
   assert.equal((await changeMemberRole(ctx, "user_m", null, client)).status, 400);
   assert.deepEqual(roles, []);
+});
+
+test("each invitation sent reserves an account for its email, and only those", async () => {
+  const { client, sent, reserved } = fakeClient();
+  const ctx = { session: admin, origin: APP, appUrl: APP };
+  const out = await inviteMembers(ctx, { emails: ["new@acme.io, bob@acme.io, max@acme.io, taken@acme.io"] }, client);
+  assert.equal(out.status, 200);
+  assert.deepEqual(sent.map((s) => s.email), ["new@acme.io"]);
+  // Already a member, already invited, or refused by Better Auth: no account made.
+  assert.deepEqual(reserved, ["new@acme.io"]);
+  const member = { session: { userId: "user_m", orgId: "org_a", orgRole: "org:member" }, origin: APP, appUrl: APP };
+  await inviteMembers(member, { emails: ["other@acme.io"] }, client);
+  assert.deepEqual(reserved, ["new@acme.io"], "a member can't make accounts");
 });

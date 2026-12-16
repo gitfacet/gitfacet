@@ -151,7 +151,21 @@ function create() {
     secret: process.env.BETTER_AUTH_SECRET,
     database: getPool(),
     trustedOrigins: [appUrl()],
-    emailAndPassword: { enabled: true, minPasswordLength: 10, requireEmailVerification: true },
+    emailAndPassword: {
+      enabled: true,
+      minPasswordLength: 10,
+      requireEmailVerification: true,
+      // Someone invited has an account already (made at invite time, lib/server/session.ts reserveAccount),
+      // so signing up answers like for any existing email and creates nothing. Send them the code the
+      // sign-up form then asks for: entering it proves the email and signs them in. Their password is not
+      // kept: an account must not get a password from someone who hasn't proved the email yet.
+      async onExistingUserSignUp({ user }) {
+        if (user.emailVerified) return;
+        const { rowCount } = await getPool().query(`SELECT 1 FROM "account" WHERE "userId" = $1`, [user.id]);
+        if (rowCount) return;
+        await auth().api.sendVerificationOTP({ body: { email: user.email, type: "email-verification" } });
+      },
+    },
     emailVerification: { autoSignInAfterVerification: true },
     // Google only with both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET; the auth pages read the same decision.
     socialProviders: socialProvidersConfig(),

@@ -42,7 +42,7 @@ seed() {
   users="$(
     {
       printf 'version: 2\nusers:\n'
-      printf '  admin:\n    admin: true\n    iss: %s\n    sub: user_admin\n    email: admin@stress.gitfacet.test\n' "$STRESS_OIDC_ISSUER"
+      printf '  admin:\n    iss: %s\n    sub: user_admin\n    email: admin@stress.gitfacet.test\n' "$STRESS_OIDC_ISSUER"
       for id in $GEN_IDENTITIES wide; do
         printf '  %s:\n    iss: %s\n    sub: user_%s\n    email: %s@stress.gitfacet.test\n' \
           "$id" "$STRESS_OIDC_ISSUER" "$id" "$id"

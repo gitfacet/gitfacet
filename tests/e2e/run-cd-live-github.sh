@@ -454,7 +454,7 @@ case_l2c() {
 case_l2d() {
   local rc=0
   fresh_clone alice l2d || return 1
-  printf 'version: 2\ngrants:\n  "@all": write\n' >"$CLONE/dev/.permissions"
+  printf 'version: 2\ninherit: true\ngrants:\n  "@all": write\n' >"$CLONE/dev/.permissions"
   commit_all "$CLONE" alice "L2d: widens dev/.permissions" || return 1
   gw_git alice -C "$CLONE" push origin HEAD:main || rc=$?
   assert_refused "$rc" && assert_github_main "$SEED_SHA"

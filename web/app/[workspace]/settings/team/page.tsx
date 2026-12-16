@@ -8,6 +8,7 @@ import { IdentitiesPanel, type PanelRepo } from "@/components/team/identities-pa
 import { PeoplePanel } from "@/components/team/people-panel";
 import { AddServiceAccount, ServiceAccountsPanel, type ServiceAccount } from "@/components/team/service-accounts-panel";
 import { TeamTabs } from "@/components/team/team-tabs";
+import { allSeesSomething } from "@/lib/acl";
 import { isEmptyRepo, loadRepo, rawText, type RepoSource } from "@/lib/github";
 import { IDENTITIES_PATH, USERS_PATH, type Identity } from "@/lib/identities";
 import { callerIn, identitiesAt, mayReadDirectory } from "@/lib/identities-save";
@@ -25,7 +26,16 @@ import { workspaceAccess } from "@/lib/server/workspace";
 export const dynamic = "force-dynamic";
 
 type Directory =
-  | { kind: "ok"; identities: Identity[]; services: ServiceAccount[]; me: string | null; superAdmin: boolean; legacy: boolean }
+  | {
+      kind: "ok";
+      identities: Identity[];
+      services: ServiceAccount[];
+      me: string | null;
+      superAdmin: boolean;
+      legacy: boolean;
+      /** For a repository admin only, who may read every rule: does a newly listed person see anything? */
+      newcomerSees?: boolean;
+    }
   | { kind: "unlisted" }
   | { kind: "hidden" }
   | { kind: "error" };
@@ -45,7 +55,8 @@ async function directoryFor(repo: RepoRecord): Promise<Directory> {
     if (!caller) return { kind: "hidden" };
     const { me, superAdmin } = callerIn(model, caller);
     if (!mayReadDirectory(model, caller)) return { kind: me ? "hidden" : "unlisted" };
-    const identities = await identitiesAt({ readText: (s, p) => rawText(source, s, p) }, sha, model);
+    // Admin: granted Full access to the root folder (the directory's own `admin` flag is legacy).
+    const identities = (await identitiesAt({ readText: (s, p) => rawText(source, s, p) }, sha, model)).map((i) => ({ ...i, admin: model.org.admins.includes(i.name) }));
     const services = await Promise.all(
       identities
         .filter((i) => i.type === "service")
@@ -56,7 +67,7 @@ async function directoryFor(repo: RepoRecord): Promise<Directory> {
           registered: i.sub ? await store.ownsServiceAccount({ machineId: i.sub, workspaceId: repo.workspaceId, repoId: repo.id }) : false,
         })),
     );
-    return { kind: "ok", identities, services, me, superAdmin, legacy: model.org.directoryPath === USERS_PATH };
+    return { kind: "ok", identities, services, me, superAdmin, legacy: model.org.directoryPath === USERS_PATH, ...(superAdmin ? { newcomerSees: allSeesSomething(model) } : {}) };
   } catch (err) {
     // Nobody is listed in a repository without commits.
     if (src && (await isEmptyRepo(src))) return { kind: "unlisted" };
@@ -102,6 +113,7 @@ export default async function TeamSettingsPage({
     superAdmin: dir.superAdmin,
     myName: dir.me,
     takenNames: dir.identities.map((i) => i.name),
+    ...(dir.newcomerSees !== undefined ? { newcomerSees: dir.newcomerSees } : {}),
   }));
   const rows = mergePeople({ members, invitations }, visible.map(({ repo, dir }) => ({ id: repo.id, identities: dir.identities })), issuer());
   const agents = visible.flatMap(({ repo, dir }) => dir.services.filter((s) => s.registered).map((s) => ({ repoId: repo.id, name: s.name, owner: s.owner })));
@@ -141,7 +153,7 @@ export default async function TeamSettingsPage({
       {unlisted && !admin && (
         <div className="rounded-lg border border-dashed px-3 py-2 text-sm text-muted-foreground">
           <p>
-            You aren&apos;t listed in <span className="font-mono">{unlisted}</span>, so you can&apos;t clone from there or see who is. Ask a super-admin to add
+            You aren&apos;t listed in <span className="font-mono">{unlisted}</span>, so you can&apos;t clone from there or see who is. Ask a repository admin to add
             you, with your user ID:
           </p>
           <p className="flex items-center gap-1">
@@ -172,7 +184,7 @@ export default async function TeamSettingsPage({
             <Card>
               <CardHeader>
                 <CardTitle>Invite people</CardTitle>
-                <CardDescription>They&apos;ll get an email to join the workspace. You can then add them to repositories.</CardDescription>
+                <CardDescription>They&apos;ll get an email to join the workspace, and are added to the repositories you pick.</CardDescription>
               </CardHeader>
               <CardContent>
                 <InviteForm repos={panelRepos.filter((r) => r.superAdmin)} />

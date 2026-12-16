@@ -35,6 +35,7 @@ export interface PermFile {
 }
 
 export interface Org {
+  /** Repository admins: the people granted `admin` in the root `.permissions` (see `rootAdmins`). */
   admins: string[];
   groups: Record<string, string[]>; // name (without @) -> members
   directory?: DirectoryEntry[]; // directory entries, to recognize the signed-in person
@@ -53,6 +54,23 @@ export interface DirectoryEntry {
 
 /** True for a service account of the directory. */
 export const isService = (org: Org, name: string) => (org.directory ?? []).some((e) => e.name === name && e.type === "service");
+
+/**
+ * Repository admins, with the gateway's rule (server/crates/acl): the people granted `admin` in the
+ * root `.permissions`, by name, through a group, or through `@all` (everyone in the directory).
+ * Never a service account. They alone change `.org/`; they get no right the rules don't give them.
+ */
+export function rootAdmins(root: PermFile | undefined, groups: Record<string, string[]>, directory: DirectoryEntry[]): string[] {
+  const out = new Set<string>();
+  for (const g of root?.folder.grants ?? []) {
+    if (g.role !== "admin") continue;
+    if (g.principal === "@all") directory.forEach((e) => out.add(e.name));
+    else if (g.principal.startsWith("@")) (groups[g.principal.slice(1)] ?? []).forEach((m) => out.add(m));
+    else out.add(g.principal);
+  }
+  const services = new Set(directory.filter((e) => e.type === "service").map((e) => e.name));
+  return [...out].filter((n) => !services.has(n)).sort();
+}
 
 /**
  * Name of the signed-in person in the directory, with the gateway's rule: the entry bound to
@@ -82,7 +100,7 @@ export interface RepoModel {
 }
 
 export interface Step {
-  kind: "superadmin" | "reset" | "grant";
+  kind: "reset" | "grant";
   source: string; // path to .permissions
   line?: number;
   text: string;
@@ -165,14 +183,6 @@ export function resolve(repo: RepoModel, user: string, path: string, type: Entry
   }
 
   const dirPath = repo.org.directoryPath ?? ".org/identities.yaml";
-  if (repo.org.admins.includes(user)) {
-    return {
-      role: "admin",
-      steps: [{ kind: "superadmin", source: dirPath, text: `${user} is a super-admin (admin: true in ${dirPath})` }, ...acc.steps],
-      pushMode,
-      historyOnGrant,
-    };
-  }
   // A service account reads and writes at most: admin would let it change its own rights.
   if (acc.role === "admin" && isService(repo.org, user)) {
     acc.steps.push({ kind: "reset", source: dirPath, text: `${user} is a service account: capped at write` });
@@ -181,7 +191,12 @@ export function resolve(repo: RepoModel, user: string, path: string, type: Entry
   return { role: acc.role, steps: acc.steps, pushMode, historyOnGrant };
 }
 
-/** All known users: group members, super-admins, and principals named in grants. */
+/** Whether `@all` is granted anything anywhere: a person newly listed in the directory, with no rule of their own, sees something. */
+export function allSeesSomething(repo: RepoModel): boolean {
+  return Object.values(repo.perms).some((p) => [p.folder, ...Object.values(p.files)].some((s) => s.grants.some((g) => g.principal === "@all")));
+}
+
+/** All known users: group members, repository admins, and principals named in grants. */
 export function knownUsers(repo: RepoModel): string[] {
   const users = new Set<string>(repo.org.admins);
   for (const members of Object.values(repo.org.groups)) members.forEach((m) => users.add(m));

@@ -3,22 +3,32 @@
 // compare-and-swap. Body: { action: "add_user", name, email, admin } | { action: "add_member", name,
 // userId, admin } | { action: "add_service", name, owner? } | { action: "add_users", people:
 // [{ name, email }] } | { action: "remove", name }, with `preview: true` to get the diff without writing
-// anything, or the `digest` of that preview to commit it. Only a super-admin of the head
-// (admin: true in the directory) may do it, whatever their workspace role: the server resolves it
-// from the repository itself.
+// anything, or the `digest` of that preview to commit it. Only a repository admin of the head
+// (admin on the root .permissions) may do it, whatever their workspace role: the server resolves it
+// from the repository itself. People added by email get their account id (`sub`) when the workspace
+// knows it: a member, or a pending invitation, which made the account.
 import { IdentityError, parseRequest } from "@/lib/identities";
 import { reviewedDigest } from "@/lib/commit-preview";
 import { fromIdentityError, previewIdentityChange, previewRemoval, saveIdentityChange } from "@/lib/identities-save";
 import { checkOrigin } from "@/lib/org";
 import { PUSH_FAILURE_TEXT } from "@/lib/permissions-edit";
 import { issuer } from "@/lib/issuer";
-import { memberChange } from "@/lib/people";
+import { bindAccounts, memberChange } from "@/lib/people";
 import { change as serviceChange, createServiceAccount, removeIdentity } from "@/lib/service-accounts";
 import { currentIdentity, currentSession, machineClient, teamClient } from "@/lib/server/session";
 import { githubWebUrl } from "@/lib/server/env";
 import { fail, noStore, readableRepo, serviceAccountOwnership, writableRepo } from "@/lib/server/repo-write";
 
 export const dynamic = "force-dynamic";
+
+/** People added by email are written with their account id when the workspace knows it (lib/people.ts). */
+async function withAccounts<R>(request: R, orgId: string): Promise<R> {
+  const r = request as { action?: string };
+  if (r.action !== "add_user" && r.action !== "add_users") return request;
+  const team = teamClient();
+  const [members, invitations] = await Promise.all([team.listMembers(orgId), team.listInvitations(orgId)]);
+  return bindAccounts(request as never, { members, invitations }, issuer()) as R;
+}
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   if (!checkOrigin(req.headers.get("origin"), process.env.APP_URL)) return fail(403, "bad_origin", "Request refused (unexpected origin).");
@@ -50,7 +60,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           ? memberChange(request, await teamClient().listMembers(session.orgId), issuer())
           : request.action === "add_service"
             ? serviceChange({ ...request, issuer: issuer() || undefined }, "") // the machine id is made on commit
-            : request;
+            : await withAccounts(request, session.orgId);
       if (!change) return fail(404, "not_found", "This person isn't a member of the workspace.");
       const out = change.action === "remove" ? await previewRemoval(deps, { name: change.name, caller }) : await previewIdentityChange(deps, { change, caller });
       return out.ok ? noStore({ ...out.preview, branch: repo.defaultBranch }) : fail(out.status, out.error, out.message);
@@ -79,7 +89,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
           })
         : request.action === "remove"
           ? await removeIdentity(deps, machineClient(), serviceAccountOwnership(repo), { name: request.name, digest: request.digest, caller })
-          : await saveIdentityChange(deps, { change: request.action === "add_member" ? member! : request, caller, digest: digest! });
+          : await saveIdentityChange(deps, { change: request.action === "add_member" ? member! : await withAccounts(request, session.orgId), caller, digest: digest! });
     if (!outcome.ok) {
       if (outcome.status >= 409 && outcome.error !== "exists" && outcome.error !== "changed" && outcome.error !== "last_admin")
         console.error(`identities: save refused (${outcome.error}) on ${repo.githubRepo}`);

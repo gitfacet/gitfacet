@@ -6,14 +6,14 @@
 
 Define the single algorithm that gives the effective role of an identity on a path of the repository, in a given permissions state, as well as the rules specific to the `.org/` folder, to the `.permissions` files and to the set of readers of a path. Reading (`vue-filtree` capability) and writing (`controle-push` capability) both use this algorithm.
 
-Terms: a "role" is `none`, `read` (read), `write` (read and modify) or `admin` (read, modify and change permissions). A "super-admin" is a directory identity with administrator status in the branch-local `.org/identities.yaml` v3, or the `.org/users.yaml` v2 compatibility format. "Inherit" means that a folder receives the permissions of its parent folders. The "permissions state" of a commit is the content of all its permission files (`.org/` and the `.permissions`). A "Git operation" is a complete `git clone`, `git fetch` (or `git pull`) or `git push`, which `git` performs in several HTTP requests. The "base commit" of a push is the head of its target branch in the upstream repository read at the start of the request that receives the pushed commits.
+Terms: a "role" is `none`, `read` (read), `write` (read and modify) or `admin` (read, modify and change permissions). A "repository admin" is a person granted `admin` in the branch-local root `.permissions`, by name, through a group or through `@all`; a service account never is one (ADR-019). "Inherit" means that a folder receives the permissions of its parent folders. The "permissions state" of a commit is the content of all its permission files (`.org/` and the `.permissions`). A "Git operation" is a complete `git clone`, `git fetch` (or `git pull`) or `git push`, which `git` performs in several HTTP requests. The "base commit" of a push is the head of its target branch in the upstream repository read at the start of the request that receives the pushed commits.
 
-Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2. In short: super-admins `antoine` and `etienne`; built-in `@all`; groups `dev` = {alice, bob, prestataire}, `rh` = {carole, claire}, `rh-directors` = {carole}, `managers` = {alice, julien}; `/.permissions` gives `@all: read`; `company-brain/` gives `@dev: write`; `dev/` gives `@dev: write` and `alice: admin`; `dev/archives/` gives `bob: read`; `rh/` gives `@all: read`, `@rh: write`, `@rh-directors: admin`; `rh/direction/` has `inherit: false` and gives `@rh-directors: admin`; `rh/direction/annonce-publique/` has `inherit: false` and gives `@managers: read`, `@rh-directors: admin`; `rh/archives/confidentiel/` has `inherit: false` and gives `@rh-directors: admin`; `users/<name>/` has `inherit: false` and gives `<name>: admin`; `juridique/` has `inherit: false` and gives `@managers: read`. `zoe` is authenticated and appears in no file.
+Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2. In short: repository admins `antoine` and `etienne` (granted `admin` in `/.permissions`); built-in `@all`; groups `dev` = {alice, bob, prestataire}, `rh` = {carole, claire}, `rh-directors` = {carole}, `managers` = {alice, julien}; `/.permissions` gives `@all: read`, `antoine: admin` and `etienne: admin`; `company-brain/` gives `@dev: write`; `dev/` gives `@dev: write` and `alice: admin`; `dev/archives/` gives `bob: read`; `rh/` gives `@all: read`, `@rh: write`, `@rh-directors: admin`; `rh/direction/` has `inherit: false` and gives `@rh-directors: admin`; `rh/direction/annonce-publique/` has `inherit: false` and gives `@managers: read`, `@rh-directors: admin`; `rh/archives/confidentiel/` has `inherit: false` and gives `@rh-directors: admin`; `users/<name>/` has `inherit: false` and gives `<name>: admin`; `juridique/` has `inherit: false` and gives `@managers: read`. `zoe` is authenticated and appears in no file.
 
 ## Requirements
 
 ### Requirement: Resolution algorithm
-The role of identity U on path P in a permissions state SHALL be computed as follows: if U is a super-admin, `admin`; otherwise, with D = P if P is a folder, or the folder that contains P, start from `none` and walk each folder from the root down to D: if it contains a `.permissions`, reset to `none` when `inherit` is `false`, then keep the maximum with the `grants` entries that designate U. On read only, a historical `files:` entry (`format-permissions` capability, read compatibility) then applies to the file it names.
+The role of identity U on path P in a permissions state SHALL be computed as follows, for every identity alike, repository admins included: with D = P if P is a folder, or the folder that contains P, start from `none` and walk each folder from the root down to D: if it contains a `.permissions`, reset to `none` when `inherit` is `false`, then keep the maximum with the `grants` entries that designate U. On read only, a historical `files:` entry (`format-permissions` capability, read compatibility) then applies to the file it names.
 
 #### Scenario: reference matrix (SCENARIOS §2.3)
 - **GIVEN** the reference set at the head of `main`
@@ -36,7 +36,7 @@ Roles SHALL be ordered `none` < `read` < `write` < `admin`, each role including 
 - **THEN** it obtains `write`, inherited from `dev/.permissions`
 
 ### Requirement: No access by default
-An identity that no `grants` entry designates and that is not a super-admin MUST have the role `none`.
+An identity that no `grants` entry designates MUST have the role `none`, even a repository admin.
 
 #### Scenario: identity without a group, without @all at the root (L03)
 - **GIVEN** the variant without `@all` at the root (`/.permissions` with `grants: {}`)
@@ -44,7 +44,7 @@ An identity that no `grants` entry designates and that is not a super-admin MUST
 - **THEN** it obtains `none`
 
 ### Requirement: Inheritance cut
-When a `.permissions` contains `inherit: false`, the roles inherited from parent folders MUST be ignored for that folder and its subfolders; only its own `grants`, those of its subfolders and the super-admins apply. Modifying a parent's `.permissions` never lifts this cut.
+When a `.permissions` contains `inherit: false`, the roles inherited from parent folders MUST be ignored for that folder and its subfolders; only its own `grants`, those of its subfolders and the repository admins apply. Modifying a parent's `.permissions` never lifts this cut.
 
 #### Scenario: HR management folder
 - **WHEN** the gateway computes the role of claire (`write` on `rh/`) on `rh/direction/grille-salaires.md`
@@ -66,13 +66,18 @@ An `@g` entry SHALL designate exactly the identifiers listed in `members` of `.o
 - **WHEN** the gateway computes zoe's role on `rh/politique-rh.md`
 - **THEN** it obtains `read`, granted by `@all` in `rh/.permissions`
 
-### Requirement: Super-admins
-A name with `admin: true` in `.org/users.yaml` SHALL have the role `admin` on any path outside `.org/`, including under a folder with `inherit: false`, and all rights on `.org/`.
+### Requirement: Repository admins
+The repository admins SHALL be the people granted `admin` in the root `.permissions`. They have the role the resolution algorithm gives them, like everyone (`admin` from the root down, until a folder with `inherit: false` that doesn't grant them), and all rights on `.org/`. An `admin: true` in the directory is accepted and grants nothing.
 
-#### Scenario: super-admin in a cut folder (A08)
-- **GIVEN** antoine is cited in no `.permissions`
-- **WHEN** the gateway computes his role on `juridique/statuts.md`
-- **THEN** it obtains `admin`
+#### Scenario: repository admin in a cut folder (A08)
+- **GIVEN** antoine has `admin` on `/` and is cited in no other `.permissions`
+- **WHEN** the gateway computes his role on `juridique/statuts.md` (`juridique/` has `inherit: false`)
+- **THEN** it obtains `none`
+
+#### Scenario: legacy flag only
+- **GIVEN** zoe has `admin: true` in the directory and no grant in any `.permissions`
+- **WHEN** the gateway computes her rights
+- **THEN** she is not a repository admin and her role on `dev/` is the one `@all` gives
 
 ### Requirement: Rights on .permissions files
 A `D/.permissions` file SHALL be readable by any identity that has at least `read` on D, and by it alone. Creating, modifying or deleting it MUST require the `admin` role on D, computed in the permissions state of the base commit.
@@ -86,7 +91,7 @@ A `D/.permissions` file SHALL be readable by any identity that has at least `rea
 - **THEN** the first push is refused (`non-autorise`), the second accepted
 
 ### Requirement: Rights on .org
-The `grants` of the `.permissions` MUST NOT apply to `.org/`. `.org/` SHALL be readable by an identity if and only if it has at least `read` on the root `/` or is a super-admin; it MUST NOT be served to an identity whose view is empty (HTTP 403, `vue-filtree` capability). In the view, it appears from the first valid permissions state of the history. Only super-admins MUST be able to create, modify or delete a file under `.org/`.
+The `grants` of the `.permissions` MUST NOT apply to `.org/`. `.org/` SHALL be readable by an identity if and only if it has at least `read` on the root `/`; it MUST NOT be served to an identity whose view is empty (HTTP 403, `vue-filtree` capability). In the view, it appears from the first valid permissions state of the history. Only repository admins MUST be able to create, modify or delete a file under `.org/`.
 
 #### Scenario: member who modifies their own group (M14a)
 - **WHEN** carole adds `julien` in `.org/groups/rh.yaml` and pushes
@@ -101,16 +106,20 @@ The `grants` of the `.permissions` MUST NOT apply to `.org/`. `.org/` SHALL be r
 - **WHEN** zoe clones the main set
 - **THEN** her view contains `.org/users.yaml` and all the `.org/groups/*.yaml` files
 
-### Requirement: Folder without a local admin
-A folder for which no `.permissions` gives `admin` to anyone SHALL be accepted, including with `inherit: false`: the super-admins administer it. The presence of at least one super-admin MUST remain guaranteed by the format of `.org/users.yaml` (at least one `admin: true` entry).
+### Requirement: Who administers a folder
+A folder that inherits SHALL be administered by whoever has `admin` on it through the chain, repository admins included. A folder with `inherit: false` is administered only by the principals its own `.permissions` (or a deeper one) grants `admin`; a pushed `.permissions` with `inherit: false` and no `admin` grant is refused (`format-permissions`). Every push that changes the root `.permissions` or `.org/` MUST leave at least one repository admin (code `format`, message `the root .permissions must grant admin to at least one person (the repository admins)`).
 
-#### Scenario: folder administered by the super-admins only
-- **GIVEN** `juridique/.permissions` contains `inherit: false` and `"@managers": read`, without any `admin`
-- **WHEN** alice tries to modify `juridique/.permissions`, then antoine
-- **THEN** alice is refused (`non-autorise`), antoine is accepted
+#### Scenario: closed folder needs its own admin
+- **WHEN** antoine pushes a `juridique/.permissions` with `inherit: false` and only `"@managers": read`
+- **THEN** the push is refused with the `format` code
+
+#### Scenario: closed folder kept by its own admin
+- **GIVEN** `juridique/.permissions` contains `inherit: false`, `"@managers": read` and `julien: admin`
+- **WHEN** julien modifies `juridique/.permissions`, then antoine
+- **THEN** julien is accepted, antoine is refused (`non-autorise`)
 
 ### Requirement: Set of readers of a path
-The set of readers of a path P in a permissions state SHALL be the pair (A, S): A is true if `@all` gives at least `read` on P through the effective inheritance chain; S is the set of identifiers that have at least `read` on P (members of the cited groups, cited identifiers, super-admins), and S is empty when A is true (everyone already reads). Two paths MUST have the same readers if and only if their pairs are equal. The readers of `.org/` are those of the root `/`.
+The set of readers of a path P in a permissions state SHALL be the pair (A, S): A is true if `@all` gives at least `read` on P through the effective inheritance chain; S is the set of identifiers that have at least `read` on P (members of the cited groups, cited identifiers, repository admins), and S is empty when A is true (everyone already reads). Two paths MUST have the same readers if and only if their pairs are equal. The readers of `.org/` are those of the root `/`.
 
 #### Scenario: readers of the reference set
 - **WHEN** the gateway computes the set of readers

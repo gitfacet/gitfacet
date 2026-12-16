@@ -25,8 +25,7 @@ export type RemovalPlan = {
     folders: string[];
     /** Service accounts left without an owner. */
     services: string[];
-    /** Folders only super-admins can open once the commit is in. */
-    closed: string[];
+    /** Folders only repository admins can open once the commit is in. */
   };
   /** Identifies the exact result, so what is committed is what was reviewed. */
   digest: string;
@@ -78,7 +77,11 @@ const grantsTo = (p: PermFile, name: string) => [p.folder, ...Object.values(p.fi
 export async function planRemoval(read: (path: string) => Promise<string>, dir: DirectoryFile | null, model: RepoModel, name: string): Promise<RemovalPlan> {
   const identities = dir ? parseIdentities(dir.text) : [];
   const services = identities.filter((i) => i.owner === name).map((i) => i.name);
-  const base = applyChange(dir, { action: "remove", name }); // refuses an unknown name and the last super-admin
+  const base = applyChange(dir, { action: "remove", name }); // refuses an unknown name
+  // Every rule and group naming them goes too: repository admins after this commit are those of
+  // the root .permissions without them. The gateway refuses a state with none.
+  if (model.org.admins.includes(name) && model.org.admins.every((a) => a === name))
+    throw new IdentityError("last_admin", `${name} is the last repository admin: give someone else Full access to the root folder first.`);
   const service = identities.find((i) => i.name === name)?.type === "service";
   const directory = base.files.find((f) => f.path === IDENTITIES_PATH)!.text!;
   const changes: FileChange[] = [{ path: IDENTITIES_PATH, ...(dir!.path === USERS_PATH ? { from: USERS_PATH } : {}), before: dir!.text, after: directory }];
@@ -99,14 +102,26 @@ export async function planRemoval(read: (path: string) => Promise<string>, dir: 
     changes.push({ path, before, after });
   });
 
-  const closed: string[] = [];
+  const changedPerms = new Map<string, PermFile>();
   perms.forEach((p, i) => {
     const after = dropFromPermissions(p.path, permTexts[i], name);
     const now = parsePermissions(p.dir, p.path, after);
     if (grantsTo(now, name)) throw new IdentityError("invalid", `${p.path} can't be edited here: fix it in Git first.`);
-    if (!now.folder.inherit && now.folder.grants.length === 0 && Object.values(now.files).every((f) => f.grants.length === 0)) closed.push(p.dir);
+    changedPerms.set(p.path, now);
     changes.push({ path: p.path, before: permTexts[i], after });
   });
+  // Repository admins don't see inside a folder that doesn't inherit: one left without anybody
+  // holding Full access in its own file, directly or through a group this removal doesn't empty,
+  // could never be opened again from GitFacet.
+  const gone = (principal: string) => principal === name || (principal.startsWith("@") && emptied.includes(principal.slice(1)));
+  for (const p of Object.values(model.perms)) {
+    const now = changedPerms.get(p.path) ?? p;
+    if (now.folder.inherit) continue;
+    const before = p.folder.grants.some((g) => g.role === "admin" && gone(g.principal));
+    const after = now.folder.grants.some((g) => g.role === "admin" && !gone(g.principal));
+    if (before && !after)
+      throw new IdentityError("last_admin", `Nobody else has Full access to ${p.dir || "/"}, which doesn't inherit: give someone else Full access there first.`);
+  }
 
   const folders = perms.map((p) => p.dir);
   const details = [
@@ -118,6 +133,6 @@ export async function planRemoval(read: (path: string) => Promise<string>, dir: 
   const message = [subject.replace(` from ${IDENTITIES_PATH}`, " from the repository"), ...(details.length ? [details.join("\n")] : []), ...rest].join("\n\n");
   const files = [...base.files, ...changes.slice(1).map((c) => ({ path: c.path, text: c.after }))];
   const digest = createHash("sha256").update(JSON.stringify([name, changes])).digest("hex");
-  return { edit: { files, message }, changes, summary: { name, service, groups, emptied, folders, services, closed }, digest };
+  return { edit: { files, message }, changes, summary: { name, service, groups, emptied, folders, services }, digest };
 }
 

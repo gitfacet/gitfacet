@@ -49,9 +49,10 @@ export function mergePeople(team: { members: Member[]; invitations: Invitation[]
     const left = new Map(repo.identities.filter((i) => i.type === "user").map((i) => [i.name, i]));
     for (const row of rows) {
       const email = row.invitation?.email.toLowerCase();
+      const userId = row.invitation?.userId;
       const i = row.member
         ? identityOf(row.member, [...left.values()], issuer)
-        : [...left.values()].find((x) => !x.sub && issuerMatches(x, issuer) && x.email === email);
+        : [...left.values()].find((x) => issuerMatches(x, issuer) && (x.sub ? !!userId && x.sub === userId : x.email === email));
       if (!i) continue;
       left.delete(i.name);
       row.identities[repo.id] = { name: i.name, admin: i.admin, state: !row.member ? "waiting" : i.sub ? "linked" : "email" };
@@ -80,13 +81,30 @@ export function suggestName(m: Pick<Member, "name" | "email">, taken: string[]):
  * The change adding a member of the workspace to a directory. The browser only names the member: the
  * account and its email come from the workspace's own member list. `null` if they aren't a member.
  */
+/**
+ * Fills in the account of each person added by email, when this workspace knows it: a member with that
+ * verified email, or a pending invitation (which made the account, lib/team.ts). Anyone else stays an
+ * email-only entry. Never reads an account from the request.
+ */
+export function bindAccounts<C extends Extract<DirectoryChange, { action: "add_user" | "add_users" }>>(change: C, team: { members: Member[]; invitations: Invitation[] }, issuer: string): C {
+  const byEmail = new Map<string, string>();
+  for (const inv of team.invitations) if (inv.userId) byEmail.set(inv.email.toLowerCase(), inv.userId);
+  for (const m of team.members) if (m.email && m.emailVerified) byEmail.set(m.email.toLowerCase(), m.userId);
+  const bind = <P extends { email: string; account?: unknown }>(p: P): P => {
+    const { account: _fromRequest, ...rest } = p; // only ever the server's
+    const sub = byEmail.get(p.email.toLowerCase());
+    return (sub ? { ...rest, account: { sub, ...(issuer ? { iss: issuer } : {}) } } : rest) as P;
+  };
+  return (change.action === "add_users" ? { ...change, people: change.people.map(bind) } : bind(change)) as C;
+}
+
 export function memberChange(req: Extract<IdentityRequest, { action: "add_member" }>, members: Member[], issuer: string): DirectoryChange | null {
   const m = members.find((x) => x.userId === req.userId);
   if (!m) return null;
   return {
     action: "add_member",
     name: req.name,
-    admin: req.admin,
+    access: req.access,
     sub: m.userId,
     ...(issuer ? { iss: issuer } : {}),
     ...(m.email && m.emailVerified ? { email: m.email.toLowerCase() } : {}),

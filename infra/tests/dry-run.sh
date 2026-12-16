@@ -2718,7 +2718,9 @@ seed_bound() {
     grep -Fq 'iss: https://stress-dry-run-oidc.example' "$seed_dir/users.yaml" &&
     grep -Fq 'sub: user_u01' "$seed_dir/users.yaml" &&
     grep -Fq 'email: u01@stress.gitfacet.test' "$seed_dir/users.yaml" &&
-    grep -Fq 'admin: true' "$seed_dir/users.yaml"
+    ! grep -Fq 'admin: true' "$seed_dir/users.yaml" &&
+    # The repository admin is granted in the root .permissions (ADR-019).
+    git -C "$seed_dir/target.git" show main:.permissions | grep -Fxq '  admin: admin'
 }
 check "remote.sh seed: deterministic OIDC identities with verified emails" seed_bound
 check "remote.sh seed: one commit on top of the generated dataset" test "$(git -C "$seed_dir/target.git" rev-list --count main 2>/dev/null)" = 22

@@ -12,8 +12,7 @@ itself, in YAML files. Follow these rules exactly; anything not listed here is r
 ## Files that carry rules
 
 - \`.org/identities.yaml\`: the directory of people and service accounts (required): links names
-  to login identities and marks the super-admins (\`admin: true\`). Older repositories may still
-  have \`.org/users.yaml\` instead (never both).
+  to login identities. Older repositories may still have \`.org/users.yaml\` instead (never both).
 - \`.org/groups/<name>.yaml\`: one file per group.
 - \`<folder>/.permissions\`: rules for a folder and everything below it. Any folder outside
   \`.org/\` may have one, including the repository root (\`/.permissions\`).
@@ -23,14 +22,17 @@ itself, in YAML files. Follow these rules exactly; anything not listed here is r
 
 \`\`\`yaml
 version: 2            # required, must be 2
-inherit: true         # optional, default true; false cuts off rights from parent folders
+inherit: true         # required below the root: true adds to the parents' rights, false cuts them off
 grants:               # optional map of principal -> role; use {} for none
   "@dev": write
   alice: admin
   "@all": read
 \`\`\`
 
-Allowed keys: \`version\`, \`inherit\`, \`grants\`. Nothing else.
+Allowed keys: \`version\`, \`inherit\`, \`grants\`. Nothing else. Every folder's file says
+\`inherit: true\` or \`inherit: false\`; only the root \`/.permissions\` may leave it out. A file with
+\`inherit: false\` must grant \`admin\` to at least one principal: repository admins don't see
+inside it, so nobody else could change it.
 
 ## .org/groups/<name>.yaml
 
@@ -47,7 +49,6 @@ Group file names match \`^[a-z0-9][a-z0-9-]*$\` and must not be \`all\`.
 version: 3
 identities:
   etienne:
-    admin: true                       # super-admin; optional, default false
     sub: user_1xyz
   alice:
     iss: https://issuer.example.com   # optional
@@ -59,12 +60,17 @@ identities:
     sub: mch_3def                     # required: its machine identity
 \`\`\`
 
-Allowed entry keys: \`type\` (\`user\` by default, or \`service\`), \`admin\`, \`iss\`, \`sub\`,
-\`email\`, \`owner\` (services only). At least one person has \`admin: true\`. A service account has
-no email, is never admin, is not part of \`@all\`, can't be a group member and is never granted
+Allowed entry keys: \`type\` (\`user\` by default, or \`service\`), \`iss\`, \`sub\`, \`email\`,
+\`owner\` (services only). A legacy \`admin: true\` is accepted and ignored: don't write it. A service
+account has no email, is not part of \`@all\`, can't be a group member and is never granted
 \`admin\`. A legacy \`.org/users.yaml\` (\`version: 2\`, \`users:\`, people only) is still read.
 Every username used anywhere in \`.org/\` or in \`grants\` must be declared in it. The file can't be
-deleted. There is no \`.org/admins.yaml\` any more: super-admins are the \`admin: true\` entries.
+deleted. There is no \`.org/admins.yaml\` any more.
+
+Repository admins are the people granted \`admin\` in the root \`/.permissions\` (by name, group or
+\`@all\`; never a service account). Only they change \`.org/\`. They have no other special right: an
+\`inherit: false\` folder is closed to them unless it grants them access. A change must leave at least
+one repository admin.
 
 ## Principals (keys of grants)
 
@@ -83,16 +89,15 @@ There is no "deny" role. To take away an inherited right, use \`inherit: false\`
 
 ## How access is computed (for user U on path P)
 
-1. If U has \`admin: true\` in \`.org/identities.yaml\`, U is admin everywhere (even under \`inherit: false\`).
-2. Otherwise start at "none" and walk every folder from the root down to P's folder.
-3. At each folder that has a \`.permissions\`: if \`inherit: false\`, reset to "none"; then keep the
+1. Start at "none" and walk every folder from the root down to P's folder.
+2. At each folder that has a \`.permissions\`: if \`inherit: false\`, reset to "none"; then keep the
    strongest role among the \`grants\` entries that match U (directly, through a group, or \`@all\`).
-4. The result is U's role. The strongest role always wins; a deeper folder can never lower a role
+3. The result is U's role. The strongest role always wins; a deeper folder can never lower a role
    except through \`inherit: false\`.
 
 Rights apply to whole folders. To protect a single file, move it into a subfolder whose
 \`.permissions\` has \`inherit: false\`.
-\`.org/\` is readable by whoever can read the root folder; only super-admins can change it.
+\`.org/\` is readable by whoever can read the root folder; only repository admins can change it.
 
 ## Strict format rules
 
@@ -109,10 +114,10 @@ Rights apply to whole folders. To protect a single file, move it into a subfolde
 
 - Output complete files with their full path as a heading, ready to commit.
 - Prefer the smallest change. Reuse existing groups instead of listing many usernames.
-- To give a team access, prefer a group: create \`.org/groups/<team>.yaml\` (needs a super-admin)
+- To give a team access, prefer a group: create \`.org/groups/<team>.yaml\` (needs a repository admin)
   and grant \`"@<team>"\` in the folder.
 - A username that is not yet in \`.org/identities.yaml\` must be added there in the same change
-  (needs a super-admin).
+  (needs a repository admin).
 - To make a folder private, set \`inherit: false\` and list who keeps access.
 - Explain in one or two sentences who gains or loses access, folder by folder.
 - If a request needs per-file rules, deny rules, nested groups or push approval rules, say it is
@@ -144,10 +149,10 @@ or an internal identity provider that is not exposed to the Internet.
 Tree:
 \`\`\`
 /.permissions                 version: 2, grants: {"@all": read}
-/dev/.permissions             version: 2, grants: {"@dev": write, alice: admin}
+/dev/.permissions             version: 2, inherit: true, grants: {"@dev": write, alice: admin}
 /rh/.permissions              version: 2, inherit: false, grants: {"@rh": write, carole: admin}
 /rh/direction/.permissions    version: 2, inherit: false, grants: {carole: admin}
 \`\`\`
 Result: everyone reads the root and \`dev/\`; the dev group writes \`dev/\`; only the HR group
-sees \`rh/\`; only carole (and super-admins) see \`rh/direction/\`.
+sees \`rh/\`; only carole sees \`rh/direction/\`.
 `;

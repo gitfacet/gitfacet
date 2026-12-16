@@ -52,7 +52,8 @@ pub struct PermFile {
 /// All rules for a commit: `.org/` + every `**/.permissions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Acl {
-    /// Super-admins: the directory's user entries with `admin: true`.
+    /// Repository admins: the people granted `admin` in the root `.permissions` (by name, group or
+    /// `@all`; never a service account). Computed by `Acl::from_files`. They alone change `.org/`.
     pub admins: BTreeSet<String>,
     /// Group name (without `@`) → members.
     pub groups: BTreeMap<String, BTreeSet<String>>,
@@ -72,7 +73,7 @@ pub enum IdentityKind {
     #[default]
     User,
     /// A service account (`agent-…`): a machine identity, owned by a person, that never holds
-    /// `admin`, never is a super-admin and is not part of `@all`.
+    /// `admin`, is never a repository admin and is not part of `@all`.
     Service,
 }
 
@@ -84,7 +85,8 @@ pub struct UserEntry {
     pub kind: IdentityKind,
     /// Service account: the person accountable for it (a user entry of the directory), if any.
     pub owner: Option<String>,
-    /// Super-admin: every right everywhere, and the only one who writes `.org/`.
+    /// Legacy `admin: true` flag: still accepted, grants nothing (repository admins come from the
+    /// root `.permissions`).
     pub admin: bool,
     /// OIDC issuer. Absent: any issuer accepted by the gateway.
     pub iss: Option<String>,

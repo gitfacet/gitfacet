@@ -11,8 +11,9 @@ class FakeGitHubError extends Error {
   }
 }
 
-const USERS = "version: 2\nusers:\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    email: alice@acme.test\n  bob:\n    email: bob@acme.test\n";
-const ROOT = 'version: 2\ngrants:\n  "@all": read\n';
+const USERS = "version: 2\nusers:\n  etienne:\n    sub: user_e\n  alice:\n    email: alice@acme.test\n  bob:\n    email: bob@acme.test\n";
+// etienne is the repository admin: admin on the root folder, so on dev/ too.
+const ROOT = 'version: 2\ngrants:\n  "@all": read\n  etienne: admin\n';
 const DEV = 'version: 2\ngrants:\n  "alice": admin\n  "bob": read\n';
 
 async function model(files: Record<string, string>) {
@@ -93,12 +94,15 @@ test("a push in between that removes the editor's admin: refused, nothing swappe
   assert.ok(!log.some((l) => l.startsWith("swap")));
 });
 
-test("a push in between that removes the editor's super-admin flag is caught on the new head", async () => {
+test("a push in between that removes the editor's repository admin grant is caught on the new head", async () => {
+  const etienne = { sub: "user_e", emails: [] };
+  const allowed = fakeRepo([{ sha: "h1", files: base }]);
+  assert.equal((await saveFolderAccess(allowed.deps, req({ identity: etienne }))).ok, true, "admin on the root first");
   const { deps, log } = fakeRepo([
     { sha: "h1", files: base },
-    { sha: "h2", files: { ...base, ".org/users.yaml": USERS.replace("admin: true", "admin: false") } },
+    { sha: "h2", files: { ...base, ".permissions": ROOT.replace("  etienne: admin\n", "") } },
   ]);
-  const out = await saveFolderAccess(deps, req({ identity: { sub: "user_e", emails: [] } }));
+  const out = await saveFolderAccess(deps, req({ identity: etienne }));
   assert.equal(!out.ok && out.error, "forbidden");
   assert.ok(!log.some((l) => l.startsWith("swap")));
 });
@@ -149,4 +153,26 @@ test("folder access: the diff is for people who may change it, and only the revi
   const out = await saveFolderAccess(other.deps, req({ digest: seen.preview.digest, body: { inherit: true, grants: [{ principal: "alice", role: "admin" }, { principal: "bob", role: "admin" }] } }));
   assert.equal(!out.ok && out.error, "changed");
   assert.deepEqual(other.log, []);
+});
+
+test("a folder that doesn't inherit must keep someone with Full access", async () => {
+  const { deps, log } = fakeRepo([{ sha: "h1", files: base }]);
+  const out = await saveFolderAccess(deps, req({ body: { inherit: false, grants: [{ principal: "bob", role: "read" }] } }));
+  assert.equal(!out.ok && out.status, 422);
+  assert.match(!out.ok ? out.message : "", /doesn't inherit needs someone with Full access/);
+  assert.deepEqual(log, []);
+  const ok = await saveFolderAccess(deps, req({ body: { inherit: false, grants: [{ principal: "alice", role: "admin" }] } }));
+  assert.equal(ok.ok, true);
+});
+
+test("the root keeps at least one repository admin", async () => {
+  const etienne = { sub: "user_e", emails: [] };
+  const { deps, log } = fakeRepo([{ sha: "h1", files: base }]);
+  const out = await saveFolderAccess(deps, req({ dir: "", baseText: ROOT, identity: etienne, body: { inherit: true, grants: [{ principal: "@all", role: "read" }] } }));
+  assert.equal(!out.ok && out.status, 422);
+  assert.match(!out.ok ? out.message : "", /repository admins/);
+  assert.deepEqual(log, []);
+  // Handing it over to someone else is fine.
+  const handed = await saveFolderAccess(deps, req({ dir: "", baseText: ROOT, identity: etienne, body: { inherit: true, grants: [{ principal: "@all", role: "read" }, { principal: "alice", role: "admin" }] } }));
+  assert.equal(handed.ok, true);
 });

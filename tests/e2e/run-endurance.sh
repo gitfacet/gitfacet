@@ -57,7 +57,8 @@ fi
 echo "Starting upstream ($PROJECT)..."
 compose up -d --build --quiet-pull upstream >"$WORK/compose-up.log" 2>&1 \
   || { cat "$WORK/compose-up.log" >&2; fail "upstream startup"; }
-seed_build "$WORK/seed" $'version: 2\ngrants:\n  "@all": read' $'\n  "@all": read'
+# Same root as core/lib.sh's seed_all: antoine and etienne are the repository admins (ADR-019).
+seed_build "$WORK/seed" $'version: 2\ngrants:\n  "@all": read\n  antoine: admin\n  etienne: admin' $'\n  "@all": read'
 up_exec new-repo private depot >/dev/null 2>&1 || compose exec -T upstream new-repo private depot >/dev/null
 up_exec sh -c "cat >/tmp/seed.bundle && git -C $REPO_PATH fetch -q /tmp/seed.bundle '+main:refs/heads/main' && rm -f /tmp/seed.bundle" \
   <"$WORK/seed.bundle" || fail "dataset loading"

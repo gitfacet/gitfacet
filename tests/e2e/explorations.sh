@@ -78,7 +78,7 @@ echo "new upstream HEAD: $NEW"
 cmd 'graphql immediately after'; gq '{ rev(at: "refs/heads/main") { hash } }'
 write "$SEED_DIR/dev/fraicheur.md" "fresh 2"; NEW2="$(advance 41 "dev: freshness 2" "Bob Leroy")"
 cmd "unfiltered git ls-remote immediately after (HEAD $NEW2)"; git ls-remote "$J/private/depot.git" | head -1
-write "$SEED_DIR/dev/.permissions" $'version: 2\ngrants:\n  "@dev": write\n# freshness 3'; NEW3="$(advance 42 "dev: permissions updated (freshness 3)" "Bob Leroy")"
+write "$SEED_DIR/dev/.permissions" $'version: 2\ninherit: true\ngrants:\n  "@dev": write\n# freshness 3'; NEW3="$(advance 42 "dev: permissions updated (freshness 3)" "Bob Leroy")"
 cmd "git fetch of $FD view immediately after a commit changing dev/.permissions (HEAD $NEW3)"
 git -C "$WORK/d2" fetch -q origin 2>&1; echo "latest commit in permissions view: $(git -C "$WORK/d2" log -1 --format=%s origin/main)"
 n1="$(josh_fetches)"; git -C "$WORK/d2" fetch -q origin; n2="$(josh_fetches)"
@@ -115,7 +115,7 @@ restart_josh() { "${COMPOSE[@]}" rm -sfv josh >/dev/null 2>&1; "${COMPOSE[@]}" u
 restart_josh; mesure "small repo, cold josh:"; mesure "small repo, warm josh:"
 echo "building bulk repo (seed_bulk, ~47 MiB, 250 commits) + rules..."
 new_depot; rm -rf "$WORK/bulk"; seed_bulk "$WORK/bulk"
-write "$WORK/bulk/.org/users.yaml" $'version: 2\nusers:\n  etienne:\n    admin: true\n    email: etienne@externe.example'
+write "$WORK/bulk/.org/users.yaml" $'version: 2\nusers:\n  etienne:\n    email: etienne@externe.example'
 write "$WORK/bulk/.permissions" $'version: 2\ngrants:\n  "etienne": admin'
 reset_tick 900; det_commit "$WORK/bulk" "rules" >/dev/null
 up_push "$WORK/bulk"

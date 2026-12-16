@@ -84,8 +84,8 @@ export default function DocsPage() {
           <p>Three kinds of files carry the rules:</p>
           <ul className="list-disc space-y-1 pl-6">
             <li>
-              <Code>.org/identities.yaml</Code> (required): every person and service account, linked to a sign-in identity; entries with{" "}
-              <Code>admin: true</Code> are the super-admins, who can see and change everything.
+              <Code>.org/identities.yaml</Code> (required): every person and service account, linked to a sign-in identity. It says who
+              people are, not what they can do.
             </li>
             <li>
               <Code>.org/groups/&lt;name&gt;.yaml</Code>: named groups of people, used as <Code>@name</Code>.
@@ -142,6 +142,7 @@ export default function DocsPage() {
 grants:
   "@all": read`}</Pre>
             <Pre title="dev/.permissions">{`version: 2
+inherit: true
 grants:
   "@dev": write
   alice: admin`}</Pre>
@@ -157,7 +158,7 @@ grants:
           </div>
           <p>
             Result: everyone reads <Code>/</Code>, <Code>docs/</Code> and <Code>dev/</Code>; the <Code>dev</Code> group also writes{" "}
-            <Code>dev/</Code>; only the <Code>rh</Code> group sees <Code>rh/</Code>; only carole (and super-admins) see{" "}
+            <Code>dev/</Code>; only the <Code>rh</Code> group sees <Code>rh/</Code>; only carole sees{" "}
             <Code>rh/direction/</Code>.
           </p>
         </section>
@@ -184,10 +185,12 @@ grants:
                 </tr>
                 <tr>
                   <td className="px-3 py-2"><Code>inherit</Code></td>
-                  <td className="px-3 py-2"><Code>true</Code> / <Code>false</Code>, default <Code>true</Code></td>
+                  <td className="px-3 py-2"><Code>true</Code> / <Code>false</Code>, required except in the root file</td>
                   <td className="px-3 py-2">
-                    <Code>false</Code> ignores every right coming from parent folders: only this file&apos;s grants (and super-admins) apply here
-                    and below.
+                    <Code>true</Code> adds this file&apos;s grants to the ones coming from parent folders. <Code>false</Code> ignores
+                    every right coming from parent folders: only this file&apos;s grants apply here and below, and the file must grant{" "}
+                    <Code>admin</Code> to someone, since nobody else can change it. The root file has nothing to inherit from and may
+                    leave it out.
                   </td>
                 </tr>
                 <tr>
@@ -253,12 +256,7 @@ grants:
           </p>
           <ol className="list-decimal space-y-2 pl-6">
             <li>
-              If <em>U</em> has <Code>admin: true</Code> in <Code>.org/identities.yaml</Code>, <em>U</em> is <Code>admin</Code> everywhere, including inside
-              folders with <Code>inherit: false</Code>.
-            </li>
-            <li>
-              Otherwise start with <strong>no access</strong>, and walk every folder from the root down to the folder that contains{" "}
-              <em>P</em>.
+              Start with <strong>no access</strong>, and walk every folder from the root down to the folder that contains <em>P</em>.
             </li>
             <li>
               At each folder that has a <Code>.permissions</Code>: if it says <Code>inherit: false</Code>, reset to no access; then keep
@@ -279,7 +277,11 @@ grants:
         <section className="space-y-4">
           <H2 id="org">Admins, groups and users</H2>
           <p>
-            Everything under <Code>.org/</Code> is changed by super-admins only. It is readable by whoever can read the root folder.
+            The <strong>repository admins</strong> are the people with <Code>admin</Code> in the root <Code>.permissions</Code> (by name, through a
+            group, or <Code>@all</Code>; never a service account). Only they change <Code>.org/</Code>: people, service accounts and groups.
+            They get no other special right: like everyone, they don&apos;t see inside a folder with <Code>inherit: false</Code> unless it grants them
+            access. There must always be at least one. <Code>.org/</Code> is readable by whoever can read the root folder. An{" "}
+            <Code>admin: true</Code> left in an older directory is accepted and ignored.
           </p>
           <div className="grid gap-3 md:grid-cols-2">
             <Pre title=".org/groups/rh.yaml">{`version: 1
@@ -294,13 +296,12 @@ members: [carole, claire]`}</Pre>
           </ul>
           <p>
             <Code>.org/identities.yaml</Code> is required. It declares every person and service account, links each name to a
-            sign-in identity and marks the super-admins. Every name used in groups or grants must be declared there, and at least one
-            person must have <Code>admin: true</Code>:
+            sign-in identity. Every name used in groups or grants must be declared there. Who administers the repository is not said
+            here but in the root <Code>.permissions</Code> (see below):
           </p>
           <Pre title=".org/identities.yaml">{`version: 3
 identities:
   etienne:
-    admin: true               # super-admin; default false
     sub: user_1xyz
   alice:
     sub: user_2abc            # identity provider subject
@@ -311,7 +312,7 @@ identities:
     sub: mch_3def             # its machine id`}</Pre>
           <p>
             A service account&apos;s name starts with <Code>agent-</Code>. It signs in with short-lived machine tokens created from
-            the team settings, is never a super-admin, is not part of <Code>@all</Code>, can&apos;t join groups, and gets at most{" "}
+            the team settings, is never a repository admin, is not part of <Code>@all</Code>, can&apos;t join groups, and gets at most{" "}
             <Code>write</Code>: grant it folders by name. Repositories created before this format may still have{" "}
             <Code>.org/users.yaml</Code> (<Code>version: 2</Code>, <Code>users:</Code>); it keeps working, and the first change from the
             app renames it.
@@ -345,6 +346,7 @@ identities:
             <div className="space-y-2">
               <h3 className="font-medium">Give a team write access to a folder</h3>
               <Pre title="product/.permissions">{`version: 2
+inherit: true
 grants:
   "@product": write
   "@all": read`}</Pre>
@@ -369,10 +371,12 @@ grants:
   alice: admin`}</Pre>
             </div>
             <div className="space-y-2">
-              <h3 className="font-medium">Archive a folder (super-admins only)</h3>
+              <h3 className="font-medium">Archive a folder</h3>
+              <p>Close it to everyone but the person who keeps it:</p>
               <Pre title="archives/.permissions">{`version: 2
 inherit: false
-grants: {}`}</Pre>
+grants:
+  etienne: admin`}</Pre>
             </div>
           </div>
         </section>
@@ -443,7 +447,7 @@ grants: {}`}</Pre>
           </ul>
           <Note>
             If an invalid rules file reaches <Code>main</Code>, GitFacet stops serving the repository until it is fixed, rather than guess.
-            Super-admins see which file is at fault. Older demo repositories that still use <Code>version: 1</Code> or <Code>files:</Code>{" "}
+            Repository admins see which file is at fault. Older demo repositories that still use <Code>version: 1</Code> or <Code>files:</Code>{" "}
             are read for compatibility.
           </Note>
         </section>

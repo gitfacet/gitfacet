@@ -146,7 +146,6 @@ identities:
   bob:
     email: bob@externe.example
   etienne:
-    admin: true
     email: etienne@externe.example
   $(identity_of "$t"):
     type: service
@@ -154,7 +153,7 @@ identities:
     sub: $mid
 EOF
     printf '  %s: read\n' "$(identity_of "$t")" >>"$dir/.permissions"
-    printf 'version: 2\ngrants:\n  %s: write\n' "$(identity_of "$t")" >"$dir/tenant/.permissions"
+    printf 'version: 2\ninherit: true\ngrants:\n  %s: write\n' "$(identity_of "$t")" >"$dir/tenant/.permissions"
   fi
   printf 'Workspace for tenant %s.\n' "$t" >"$dir/tenant/README.md"
   git -C "$dir" add -A

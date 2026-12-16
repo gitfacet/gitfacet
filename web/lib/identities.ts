@@ -59,6 +59,7 @@ export function parseIdentities(text: string): Identity[] {
   return Object.entries(map).map(([name, e]) => ({
     name,
     type: e?.type === "service" ? "service" : "user",
+    /** Legacy `admin: true` flag: grants nothing, repository admins come from the root `.permissions`. */
     admin: e?.admin === true,
     iss: str(e?.iss),
     sub: str(e?.sub),
@@ -81,20 +82,48 @@ export class IdentityError extends Error {
  * member's `userId` is only looked up among the workspace's members.
  */
 export type IdentityRequest =
-  | { action: "add_user"; name: string; email: string; admin: boolean }
-  | { action: "add_member"; name: string; userId: string; admin: boolean }
+  | { action: "add_user"; name: string; email: string; access: RootAccess; account?: Account }
+  | { action: "add_member"; name: string; userId: string; access: RootAccess }
   | { action: "add_service"; name: string; owner?: string }
-  /** Several invited people in one commit. */
-  | { action: "add_users"; people: { name: string; email: string }[] }
+  /** Several invited people in one commit, all with the same `access`. */
+  | { action: "add_users"; people: { name: string; email: string; account?: Account }[]; access: RootAccess }
   /** `digest` is the one of the preview the person reviewed (lib/identity-removal.ts). */
   | { action: "remove"; name: string; digest: string };
+
+/**
+ * What a person added to the directory gets on the root folder, as a grant in the root `.permissions`
+ * (lib/identities-save.ts): "none" adds no grant, "admin" makes them a repository admin (ADR-019).
+ */
+export type RootAccess = "none" | "read" | "write" | "admin";
+export const ROOT_ACCESS: RootAccess[] = ["none", "read", "write", "admin"];
+
+/** `access` from a request; a legacy `admin: true` means "admin". */
+function accessOf(b: Record<string, unknown>): RootAccess {
+  if (b.access === undefined) return b.admin === true ? "admin" : "none";
+  if (typeof b.access !== "string" || !ROOT_ACCESS.includes(b.access as RootAccess)) throw new IdentityError("invalid", "Unknown access level.");
+  return b.access as RootAccess;
+}
+
+/** " with edit access to the root folder", for a commit message. */
+export function accessNote(access: RootAccess, many = false): string {
+  if (access === "admin") return many ? " as repository admins" : " as repository admin";
+  if (access === "write") return " with edit access to the root folder";
+  if (access === "read") return " with view access to the root folder";
+  return "";
+}
+
+/**
+ * The GitFacet account an email belongs to, looked up by the server (lib/people.ts `bindAccounts`), never
+ * taken from a request: written as `sub` instead of the email.
+ */
+export type Account = { sub: string; iss?: string };
 
 /** A change to apply: a request, with the account or machine identity filled in by the server. */
 export type IdentityChange =
   | Extract<IdentityRequest, { action: "add_user" | "add_users" }>
   | { action: "remove"; name: string }
   /** `email` is only compared with the entries already there, never written. */
-  | { action: "add_member"; name: string; admin: boolean; sub: string; iss?: string; email?: string }
+  | { action: "add_member"; name: string; access: RootAccess; sub: string; iss?: string; email?: string }
   | { action: "add_service"; name: string; owner?: string; sub: string; iss?: string };
 
 /** Changes that only touch the directory; a removal also clears rules (lib/identity-removal.ts). */
@@ -113,6 +142,7 @@ export function parseRequest(body: unknown, preview = false): IdentityRequest {
         const one = parseRequest({ ...(p as object), action: "add_user" }) as Extract<IdentityRequest, { action: "add_user" }>;
         return { name: one.name, email: one.email };
       }),
+      access: accessOf(b),
     };
   }
   const name = typeof b.name === "string" ? b.name.trim().toLowerCase() : "";
@@ -120,12 +150,12 @@ export function parseRequest(body: unknown, preview = false): IdentityRequest {
   switch (b.action) {
     case "add_user": {
       const email = typeof b.email === "string" ? b.email.trim().toLowerCase() : "";
-      return { action: "add_user", name, email, admin: b.admin === true };
+      return { action: "add_user", name, email, access: accessOf(b) };
     }
     case "add_member": {
       const userId = typeof b.userId === "string" ? b.userId : "";
       if (!USER_ID_RE.test(userId)) throw new IdentityError("invalid", "Unknown member.");
-      return { action: "add_member", name, userId, admin: b.admin === true };
+      return { action: "add_member", name, userId, access: accessOf(b) };
     }
     case "add_service": {
       const owner = typeof b.owner === "string" ? b.owner.trim() : "";
@@ -150,13 +180,19 @@ export type IdentityEdit = { files: { path: string; text: string | null }[]; mes
  * naming the person are cleared by planRemoval (lib/identity-removal.ts), which every removal uses.
  */
 export function applyChange(dir: DirectoryFile | null, change: IdentityChange): IdentityEdit {
-  if (!dir) throw new IdentityError("no_directory", `This repository has no ${IDENTITIES_PATH}: add one with at least one super-admin first.`);
+  if (!dir) throw new IdentityError("no_directory", `This repository has no ${IDENTITIES_PATH}: add one with at least one repository admin first.`);
   if (change.action === "add_users") {
     const [first, ...others] = change.people;
-    const edit = applyChange(dir, { action: "add_user", ...first, admin: false });
-    for (const person of others) edit.files[0] = applyChange({ path: IDENTITIES_PATH, text: edit.files[0].text! }, { action: "add_user", ...person, admin: false }).files[0];
+    const edit = applyChange(dir, { action: "add_user", ...first, access: change.access });
+    for (const person of others)
+      edit.files[0] = applyChange({ path: IDENTITIES_PATH, text: edit.files[0].text! }, { action: "add_user", ...person, access: change.access }).files[0];
     const details = edit.message.split("\n\n").slice(1); // the rename of a legacy directory
-    if (others.length) edit.message = [`chore(org): add ${change.people.length} people to ${IDENTITIES_PATH}`, change.people.map((p) => `- ${p.name}`).join("\n"), ...details].join("\n\n");
+    if (others.length)
+      edit.message = [
+        `chore(org): add ${change.people.length} people to ${IDENTITIES_PATH}${accessNote(change.access, true)}`,
+        change.people.map((p) => `- ${p.name}`).join("\n"),
+        ...details,
+      ].join("\n\n");
     return edit;
   }
   const doc = parseDocument(dir.text);
@@ -174,8 +210,11 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
       if (!EMAIL_RE.test(change.email) || change.email.length > 254) throw new IdentityError("invalid", "Enter a valid email address.");
       const taken = current.find((i) => i.email === change.email);
       if (taken) throw new IdentityError("exists", `${change.email} is already used by ${taken.name}.`);
-      entries.set(change.name, doc.createNode(change.admin ? { admin: true, email: change.email } : { email: change.email }));
-      message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as super-admin" : ""}`;
+      const { account } = change;
+      if (account && current.some((i) => i.sub === account.sub)) throw new IdentityError("exists", `${change.email} is already in the directory under another name.`);
+      // Admin or not is said by the root .permissions (lib/identities-save.ts), never here.
+      entries.set(change.name, doc.createNode(account ? { ...(account.iss ? { iss: account.iss } : {}), sub: account.sub } : { email: change.email }));
+      message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${accessNote(change.access)}`;
       break;
     }
     case "add_member": {
@@ -185,8 +224,8 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
         (i) => i.type === "user" && (!i.iss || i.iss.replace(/\/+$/, "") === change.iss) && (i.sub ? i.sub === change.sub : !!change.email && i.email === change.email),
       );
       if (taken) throw new IdentityError("exists", `This person is already in the directory as ${taken.name}.`);
-      entries.set(change.name, doc.createNode({ ...(change.admin ? { admin: true } : {}), ...(change.iss ? { iss: change.iss } : {}), sub: change.sub }));
-      message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${change.admin ? " as super-admin" : ""}`;
+      entries.set(change.name, doc.createNode({ ...(change.iss ? { iss: change.iss } : {}), sub: change.sub }));
+      message = `chore(org): add ${change.name} to ${IDENTITIES_PATH}${accessNote(change.access)}`;
       break;
     }
     case "add_service": {
@@ -211,8 +250,6 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
     case "remove": {
       const target = byName.get(change.name);
       if (!target) throw new IdentityError("not_found", `${change.name} isn't in the directory.`);
-      if (target.type === "user" && target.admin && current.filter((i) => i.type === "user" && i.admin).length === 1)
-        throw new IdentityError("last_admin", `${change.name} is the last super-admin: make someone else super-admin first.`);
       for (const item of entries.items) if (isMap(item.value) && item.value.get("owner") === change.name) item.value.delete("owner");
       keepComment(entries, change.name);
       entries.delete(change.name);

@@ -33,7 +33,7 @@ The suite and the Railway deployment SHALL use the same gateway code, but never 
 - **THEN** none is found
 
 ### Requirement: Reference data set
-The catalog scenarios SHALL start from the same initial repository, described in `tests/e2e/SCENARIOS.md` §2 (super-admins `antoine` and `etienne`, groups `@dev`, `@rh`, `@rh-directors`, `@managers`, built-in `@all`; tree `/`, `company-brain/`, `dev/`, `dev/archives/`, `rh/`, `rh/direction/`, `rh/archives/confidentiel/`, `users/alice/`, `users/bob/`, `juridique/`; variant without `@all` at the root for L03, L08 and A05), in the format described by the `format-permissions` capability (folder granularity, no agent). The upstream SHALL be reset to this state between two scenarios that write.
+The catalog scenarios SHALL start from the same initial repository, described in `tests/e2e/SCENARIOS.md` §2 (repository admins `antoine` and `etienne`, groups `@dev`, `@rh`, `@rh-directors`, `@managers`, built-in `@all`; tree `/`, `company-brain/`, `dev/`, `dev/archives/`, `rh/`, `rh/direction/`, `rh/archives/confidentiel/`, `users/alice/`, `users/bob/`, `juridique/`; variant without `@all` at the root for L03, L08 and A05), in the format described by the `format-permissions` capability (folder granularity, no agent). The upstream SHALL be reset to this state between two scenarios that write.
 
 #### Scenario: reset between two write scenarios
 - **GIVEN** scenario A04 has just added a file in `dev/`

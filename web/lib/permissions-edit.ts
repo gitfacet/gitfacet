@@ -93,7 +93,11 @@ function quotedKey(doc: Document, principal: string) {
  * New content of the .permissions file: the old text with `version: 2`, `inherit` and `grants` set to
  * the desired access. Comments and the order of unchanged grants are kept; keys without effect are removed.
  */
-export function renderPermissions(oldText: string | null, desired: DesiredAccess): string {
+/**
+ * `root`: the repository root's file, which has nothing to inherit from. Below it, `inherit` is always
+ * written out: the gateway (server/crates/acl) refuses a folder's file that leaves it implicit.
+ */
+export function renderPermissions(oldText: string | null, desired: DesiredAccess, isRoot = false): string {
   const blocked = blockedReason(oldText);
   if (blocked) throw new EditError("unsupported", blocked);
   const doc = parseDocument(oldText?.trim() ? oldText : "version: 2\n");
@@ -103,9 +107,12 @@ export function renderPermissions(oldText: string | null, desired: DesiredAccess
   root.set("version", 2);
   for (const k of NO_EFFECT_KEYS) root.delete(k);
 
-  // inherit: true is the default; keep it written only if the file already said it.
-  if (!desired.inherit) root.set("inherit", false);
-  else if (root.has("inherit")) root.set("inherit", true);
+  if (root.has("inherit")) root.set("inherit", desired.inherit);
+  else if (!desired.inherit || !isRoot) {
+    // Right after `version`, where people look for it.
+    const at = root.items.findIndex((p) => isScalar(p.key) && p.key.value === "version");
+    root.items.splice(at + 1, 0, doc.createPair("inherit", desired.inherit));
+  }
 
   const found: unknown = root.get("grants", true);
   let map: YAMLMap;

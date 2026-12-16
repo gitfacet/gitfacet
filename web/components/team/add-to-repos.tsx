@@ -6,103 +6,193 @@ import { Check, Plus } from "lucide-react";
 import { ReviewCommit, type Commit } from "@/components/commit-dialog";
 import { Button } from "@/components/ui/button";
 import { suggestName } from "@/lib/people";
+import type { RootAccess } from "@/lib/identities";
 import { identitiesUrl, inputClass } from "./identity-changes";
 import type { PanelRepo } from "./identities-panel";
 
+/** A repository to add people to, and what they get on its root folder. */
+export type RepoPick = { id: string; access: RootAccess };
+
+/** Folder roles keep their usual labels (format-permissions spec); "none" depends on what @all gets. */
+const ACCESS_LABEL: Record<Exclude<RootAccess, "none">, string> = { read: "Can view", write: "Can edit", admin: "Full access" };
+const noneLabel = (repo: PanelRepo) => (repo.newcomerSees === false ? "No access" : "What everyone gets");
+
+/** Picking a repository starts with access to something: nothing more where @all already gives some. */
+export const defaultAccess = (repo: PanelRepo): RootAccess => (repo.newcomerSees === false ? "read" : "none");
+
+/** " with edit access", for a line of text. */
+function accessText(access: RootAccess): string {
+  return access === "admin" ? " as admin" : access === "write" ? " with edit access" : access === "read" ? " with view access" : "";
+}
+
+/** Someone just invited, and the repositories picked for them. */
+export type Invitee = { email: string; picks: RepoPick[] };
+
+/** What someone added to `repo` will see there once they sign in. */
+export function outlook(repo: PanelRepo, access: RootAccess): string {
+  const closed = "except folders that don't inherit";
+  if (access === "admin") return `Reads, edits and manages access from the root folder down, ${closed}, and can add people.`;
+  if (access === "write") return `Reads and edits from the root folder down, ${closed}.`;
+  if (access === "read") return `Reads from the root folder down, ${closed}.`;
+  if (repo.newcomerSees === false) return "Sees nothing until a rule grants them access: @all has no rights here.";
+  return "Sees what @all can see.";
+}
+
+/** "acme/finance (admin), acme/handbook", or "no repository". */
+export function describePicks(picks: RepoPick[], repos: PanelRepo[]): string {
+  const named = repos.flatMap((r) => {
+    const pick = picks.find((p) => p.id === r.id);
+    return pick ? [`${r.name}${pick.access === "none" ? "" : ` (${ACCESS_LABEL[pick.access].toLowerCase()})`}`] : [];
+  });
+  return named.length ? named.join(", ") : "no repository";
+}
+
+/** What someone added to `repo` gets on its root folder. */
+export function AccessSelect({ repo, value, onChange }: { repo: PanelRepo; value: RootAccess; onChange: (access: RootAccess) => void }) {
+  return (
+    <select aria-label={`Access to ${repo.name}`} value={value} onChange={(e) => onChange(e.target.value as RootAccess)} className="h-7 rounded-md border bg-background px-2 text-xs">
+      <option value="none">{noneLabel(repo)}</option>
+      <option value="read">{ACCESS_LABEL.read}</option>
+      <option value="write">{ACCESS_LABEL.write}</option>
+      <option value="admin">{ACCESS_LABEL.admin}</option>
+    </select>
+  );
+}
+
+/** One checkbox per repository, and what they get on its root folder once it is picked. */
+export function RepoPicker({ repos, picked, onChange }: { repos: PanelRepo[]; picked: RepoPick[]; onChange: (picked: RepoPick[]) => void }) {
+  const set = (id: string, pick: RepoPick | null) => onChange(pick ? [...picked.filter((p) => p.id !== id), pick] : picked.filter((p) => p.id !== id));
+  return (
+    <ul className="space-y-1.5">
+      {repos.map((r) => {
+        const pick = picked.find((p) => p.id === r.id);
+        return (
+          <li key={r.id} className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <label className="flex min-w-0 items-center gap-2 font-mono text-xs">
+                <input type="checkbox" checked={!!pick} onChange={(e) => set(r.id, e.target.checked ? { id: r.id, access: defaultAccess(r) } : null)} />
+                <span className="truncate">{r.name}</span>
+              </label>
+              {pick && <AccessSelect repo={r} value={pick.access} onChange={(access) => set(r.id, { id: r.id, access })} />}
+            </div>
+            {pick && <p className="pl-6 text-xs text-muted-foreground">{outlook(r, pick.access)}</p>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** One commit: these people, added to this repository, with the same access. */
+type Group = { key: string; repo: PanelRepo; access: RootAccess; emails: string[] };
+
+function groupsOf(people: Invitee[], repos: PanelRepo[]): Group[] {
+  return repos.flatMap((repo) =>
+    (["admin", "write", "read", "none"] as RootAccess[]).flatMap((access) => {
+      const emails = people.filter((p) => p.picks.some((k) => k.id === repo.id && k.access === access)).map((p) => p.email);
+      return emails.length ? [{ key: `${repo.id}:${access}`, repo, access, emails }] : [];
+    }),
+  );
+}
+
 /**
- * Asked right after an invitation: add the invited people to repositories too? Each repository
- * recognizes them by email once they sign in. One commit per repository, reviewed one after the other.
+ * After an invitation: adds the invited people to the repositories picked for each of them. Each
+ * repository recognizes them by email once they sign in. One commit per repository (two when some are
+ * admins there and some aren't), reviewed one after the other.
  */
-export function AddToRepos({ emails, repos, onClose }: { emails: string[]; repos: PanelRepo[]; onClose: () => void }) {
+export function AddToRepos({ people, repos, onClose }: { people: Invitee[]; repos: PanelRepo[]; onClose: () => void }) {
   const router = useRouter();
   const [, startTransition] = useTransition();
   const [names, setNames] = useState<string[]>(() => {
     const taken = repos.flatMap((r) => r.takenNames);
-    return emails.map((email) => {
+    return people.map(({ email }) => {
       const name = suggestName({ name: email, email }, taken);
       taken.push(name);
       return name;
     });
   });
-  const [picked, setPicked] = useState<string[]>([]);
-  /** Repositories left to review; the first one is on screen. */
+  const groups = groupsOf(people, repos);
+  /** Commits left to review; the first one is on screen. */
   const [queue, setQueue] = useState<string[]>([]);
-  const [added, setAdded] = useState<{ repo: string; commit: Commit }[]>([]);
-  const current = repos.find((r) => r.id === queue[0]);
-  const people = emails.map((email, i) => ({ name: names[i], email }));
+  const [added, setAdded] = useState<{ key: string; commit: Commit }[]>([]);
+  const left = groups.filter((g) => !added.some((a) => a.key === g.key));
+  const current = groups.find((g) => g.key === queue[0]);
+  const nameOf = (email: string) => names[people.findIndex((p) => p.email === email)];
+  const who = (emails: string[]) => (emails.length === 1 ? emails[0] : `${emails.length} people`);
 
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        setQueue(picked);
+        setQueue(left.map((g) => g.key));
       }}
       className="space-y-3 rounded-lg border bg-muted/30 p-3 text-sm"
     >
       <div>
-        <p className="font-medium">Add {emails.length === 1 ? "them" : "these people"} to a repository too?</p>
-        <p className="text-xs text-muted-foreground">Without it they can sign in, but not clone anything. You can also do it later in the Identities tab.</p>
+        <p className="font-medium">Add them to repositories</p>
+        <p className="text-xs text-muted-foreground">Check each name, then review one commit per repository. Each person is written with the account made for their invitation, which becomes theirs when they first sign in with that email.</p>
       </div>
       <ul className="space-y-2">
-        {emails.map((email, i) => (
-          <li key={email} className="flex flex-wrap items-center gap-2">
-            <span className="min-w-0 flex-1 basis-40 truncate">{email}</span>
+        {people.map(({ email, picks }, i) => (
+          <li key={email} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="min-w-0 basis-40 truncate">{email}</span>
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
-              Name in repositories
+              Name
               <input
                 required
+                aria-label={`Name of ${email} in repositories`}
                 value={names[i]}
                 onChange={(e) => setNames(names.map((n, j) => (j === i ? e.target.value.toLowerCase() : n)))}
-                className={`${inputClass} w-36 bg-background font-mono text-foreground`}
+                className={`${inputClass} w-32 bg-background font-mono text-foreground`}
               />
             </label>
+            <span className="min-w-0 flex-1 basis-48 font-mono text-xs text-muted-foreground">{describePicks(picks, repos)}</span>
           </li>
         ))}
       </ul>
-      <fieldset className="space-y-1.5">
-        <legend className="mb-1 text-xs text-muted-foreground">Repositories</legend>
-        {repos.filter((r) => !added.some((a) => a.repo === r.name)).map((r) => (
-          <label key={r.id} className="flex items-center gap-2 font-mono text-xs">
-            <input type="checkbox" checked={picked.includes(r.id)} onChange={(e) => setPicked(e.target.checked ? [...picked, r.id] : picked.filter((id) => id !== r.id))} />
-            {r.name}
-          </label>
-        ))}
-      </fieldset>
       <ul aria-live="polite" className="space-y-1 text-xs">
-        {added.map(({ repo, commit }) => (
-          <li key={repo} className="flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-            <Check className="size-3" />
-            Added to {repo}
-            <a href={commit.commitUrl} target="_blank" rel="noreferrer" className="font-mono underline">
-              {commit.commitSha.slice(0, 7)}
-            </a>
-          </li>
-        ))}
+        {groups.map((g) => {
+          const done = added.find((a) => a.key === g.key);
+          return (
+            <li key={g.key} className={`flex flex-wrap items-center gap-1 ${done ? "text-emerald-700 dark:text-emerald-400" : "text-muted-foreground"}`}>
+              {done && <Check className="size-3" />}
+              {done ? "Added" : "To add:"} {who(g.emails)} to <span className="font-mono">{g.repo.name}</span>
+              {accessText(g.access)}
+              {done && (
+                <a href={done.commit.commitUrl} target="_blank" rel="noreferrer" className="font-mono underline">
+                  {done.commit.commitSha.slice(0, 7)}
+                </a>
+              )}
+            </li>
+          );
+        })}
       </ul>
       <div className="flex gap-2">
-        <Button type="submit" size="sm" disabled={picked.length === 0 || names.some((n) => !n)}>
-          <Plus />
-          Add
-        </Button>
+        {left.length > 0 && (
+          <Button type="submit" size="sm" disabled={names.some((n) => !n)}>
+            <Plus />
+            {left.length === 1 ? "Review the commit" : `Review ${left.length} commits`}
+          </Button>
+        )}
         <Button type="button" variant="ghost" size="sm" onClick={onClose}>
           {added.length ? "Done" : "Not now"}
         </Button>
       </div>
       {current && (
         <ReviewCommit
-          key={current.id}
+          key={current.key}
           title={
             <>
-              Add {emails.length === 1 ? emails[0] : `${emails.length} people`} to <span className="font-mono">{current.name}</span>
+              Add {who(current.emails)} to <span className="font-mono">{current.repo.name}</span>
+              {accessText(current.access)}
             </>
           }
-          note={queue.length > 1 ? `Then ${queue.length - 1} more ${queue.length === 2 ? "repository" : "repositories"}` : undefined}
-          url={identitiesUrl(current.id)}
-          body={{ action: "add_users", people }}
+          note={queue.length > 1 ? `Then ${queue.length - 1} more ${queue.length === 2 ? "commit" : "commits"}` : undefined}
+          url={identitiesUrl(current.repo.id)}
+          body={{ action: "add_users", people: current.emails.map((email) => ({ name: nameOf(email), email })), access: current.access }}
           onClose={() => setQueue([])}
           onCommitted={(commit) => {
-            setAdded([...added, { repo: current.name, commit }]);
-            setPicked(picked.filter((id) => id !== current.id));
+            setAdded([...added, { key: current.key, commit }]);
             setQueue(queue.slice(1));
             startTransition(() => router.refresh());
           }}

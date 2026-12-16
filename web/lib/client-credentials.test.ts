@@ -18,8 +18,9 @@ import type { MachineOwnership } from "./service-accounts.ts";
 import { memoryStore } from "./testing/memory-store.ts";
 
 const IDS =
-  "version: 3\nidentities:\n  etienne:\n    admin: true\n    sub: user_e\n  alice:\n    sub: user_a\n  bob:\n    sub: user_b\n  agent-ci:\n    type: service\n    owner: alice\n    sub: mch_ci\n";
-const ROOT = 'version: 2\ngrants:\n  "@all": read\n';
+  "version: 3\nidentities:\n  etienne:\n    sub: user_e\n  alice:\n    sub: user_a\n  bob:\n    sub: user_b\n  agent-ci:\n    type: service\n    owner: alice\n    sub: mch_ci\n";
+// etienne is the repository admin: admin on the root folder.
+const ROOT = 'version: 2\ngrants:\n  "@all": read\n  etienne: admin\n';
 
 function repoDeps(files: Record<string, string>): IdentityReadDeps {
   return {
@@ -101,6 +102,10 @@ test("a member without rights gets the same not-found as for a missing account, 
     const revoked = await revokeClientSecret(repoDeps(files), ownership, secrets, { account, secretId: "s", caller: bob });
     for (const r of [created, listed, revoked]) assert.deepEqual(r.ok ? null : [r.status, r.error], [404, "not_found"]);
   }
+  // The legacy `admin: true` flag grants nothing without `admin` on the root folder.
+  const flagged = { ...files, ".org/identities.yaml": IDS.replace("  bob:\n", "  bob:\n    admin: true\n") };
+  const legacy = await listClientSecrets(repoDeps(flagged), ownership, secrets, { account: "agent-ci", caller: bob });
+  assert.deepEqual(legacy.ok ? null : [legacy.status, legacy.error], [404, "not_found"]);
   assert.equal(store.state.clientSecrets.length, 0);
 });
 

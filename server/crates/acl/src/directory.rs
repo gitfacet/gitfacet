@@ -143,9 +143,22 @@ mod tests {
     }
 
     #[test]
-    fn admins_come_from_the_directory() {
+    fn admins_come_from_the_root_permissions() {
         let a = acl(DIR);
         assert!(a.is_admin("etienne"));
+        assert!(!a.is_admin("claire"));
+        // A legacy `admin: true` entry without an `admin` grant at the root is not an admin.
+        let dir = "version: 2\nusers:\n  etienne:\n    admin: true\n    sub: user_1\n  claire:\n    admin: true\n    email: claire@acme.test\n";
+        let a = acl(dir);
+        assert!(a.is_admin("etienne"));
+        assert!(!a.is_admin("claire"));
+        // `admin` granted only below the root does not make a repository admin.
+        let a = Acl::from_files(vec![
+            (".org/users.yaml", DIR),
+            (".permissions", "version: 2\ngrants:\n  etienne: admin\n"),
+            ("dev/.permissions", "version: 2\ngrants:\n  claire: admin\n"),
+        ])
+        .unwrap();
         assert!(!a.is_admin("claire"));
         // A legacy .org/admins.yaml grants nothing.
         let a = Acl::from_files(vec![
@@ -346,6 +359,34 @@ mod tests {
     }
 
     #[test]
+    fn group_and_all_admin_grants_at_the_root_make_admins_but_never_service_accounts() {
+        let a = Acl::from_files([
+            (".org/identities.yaml", IDS),
+            (".org/groups/ops.yaml", "version: 1\nmembers:\n  - claire\n"),
+            (".permissions", "version: 2\ngrants:\n  \"@ops\": admin\n"),
+        ])
+        .unwrap();
+        assert!(a.is_admin("claire"));
+        assert!(!a.is_admin("etienne"));
+        assert!(!a.is_admin("agent-ci"));
+        let a = ids("version: 2\ngrants:\n  \"@all\": admin\n").unwrap();
+        assert!(a.is_admin("claire"));
+        assert!(a.is_admin("etienne"));
+        assert!(!a.is_admin("agent-ci"));
+        // A group granted admin below the root only: nobody is a repository admin.
+        let a = Acl::from_files([
+            (".org/identities.yaml", IDS),
+            (".org/groups/ops.yaml", "version: 1\nmembers:\n  - claire\n"),
+            (
+                "dev/.permissions",
+                "version: 2\ngrants:\n  \"@ops\": admin\n",
+            ),
+        ])
+        .unwrap();
+        assert!(a.admins.is_empty());
+    }
+
+    #[test]
     fn service_accounts_cannot_be_group_members() {
         let e = Acl::from_files([
             (".org/identities.yaml", IDS),
@@ -399,10 +440,6 @@ mod tests {
                 "cannot have an email",
             ),
             (
-                "  agent-x:\n    type: service\n    owner: etienne\n    sub: m\n    admin: true\n",
-                "cannot be admin",
-            ),
-            (
                 "  bob:\n    owner: etienne\n    sub: s\n",
                 "owner is only for type: service",
             ),
@@ -417,6 +454,14 @@ mod tests {
         // The owner is optional.
         let text = format!("{IDS}  agent-x:\n    type: service\n    sub: mch_2\n");
         assert!(Acl::from_files(vec![(".org/identities.yaml", text.as_str())]).is_ok());
+        // The legacy `admin` flag is accepted on a service account too, and grants nothing.
+        let text = format!("{IDS}  agent-x:\n    type: service\n    sub: mch_2\n    admin: true\n");
+        let a = Acl::from_files(vec![
+            (".org/identities.yaml", text.as_str()),
+            (".permissions", "version: 2\ngrants:\n  etienne: admin\n"),
+        ])
+        .unwrap();
+        assert!(!a.is_admin("agent-x"));
         let e = Acl::from_files(vec![(
             ".org/identities.yaml",
             "version: 2\nidentities: {}\n",

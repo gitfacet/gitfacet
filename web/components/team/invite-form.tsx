@@ -2,12 +2,17 @@
 
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, Send } from "lucide-react";
+import { Loader2, Plus, Send, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AddToRepos } from "./add-to-repos";
+import { AddToRepos, describePicks, RepoPicker, type Invitee, type RepoPick } from "./add-to-repos";
+import { inputClass } from "./identity-changes";
 import type { PanelRepo } from "./identities-panel";
 
 type Result = { sent: string[]; skipped: { email: string; reason: "member" | "pending" | "duplicate" }[] };
+type Role = "org:member" | "org:admin";
+
+/** One person to invite. From the second row on, `same` takes the access of the row above. */
+type Row = { key: number; email: string; same: boolean; role: Role; picks: RepoPick[] };
 
 const REASONS: Record<string, string> = {
   member: "already a member",
@@ -23,16 +28,44 @@ const ERRORS: Record<string, string> = {
   unavailable: "The invitation service isn't responding. Try again in a moment.",
 };
 
-/** Invites people to the workspace, then asks whether to add them to `repos` (those the reader may change). */
+const ROLES: Record<Role, string> = { "org:member": "Workspace member", "org:admin": "Workspace admin" };
+
+const selectClass =
+  "block h-8 rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30";
+
+let nextKey = 1;
+const newRow = (same: boolean): Row => ({ key: nextKey++, email: "", same, role: "org:member", picks: [] });
+
+/** The access a row ends up with: its own, or the one of the row above when `same`. */
+function accessOf(rows: Row[], i: number): { role: Role; picks: RepoPick[] } {
+  for (let j = i; j >= 0; j--) if (j === 0 || !rows[j].same) return { role: rows[j].role, picks: rows[j].picks };
+  return { role: "org:member", picks: [] };
+}
+
+/**
+ * Invites people to the workspace, one row each: their workspace role, and the repositories to add
+ * them to (those the reader is an admin of), with what they get on each root folder. A row can take the access of the row
+ * above. Each repository then takes one reviewed commit.
+ */
 export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
   const router = useRouter();
   const [, startTransition] = useTransition();
-  const [emails, setEmails] = useState("");
-  const [role, setRole] = useState("org:member");
+  const [rows, setRows] = useState<Row[]>(() => [newRow(false)]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<Result | null>(null);
-  const [invited, setInvited] = useState<string[]>([]);
+  const [invited, setInvited] = useState<Invitee[]>([]);
+
+  const update = (key: number, change: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...change } : r)));
+  const filled = rows.filter((r) => r.email.trim());
+
+  /** Pasting several addresses into one row makes one row each, with the same access. */
+  function paste(i: number, e: React.ClipboardEvent<HTMLInputElement>) {
+    const emails = e.clipboardData.getData("text").split(/[\s,;]+/).filter(Boolean);
+    if (emails.length < 2) return;
+    e.preventDefault();
+    setRows((rs) => [...rs.slice(0, i), { ...rs[i], email: emails[0] }, ...emails.slice(1).map((email) => ({ ...newRow(true), email })), ...rs.slice(i + 1)]);
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -40,27 +73,39 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
     setError(null);
     setResult(null);
     setInvited([]);
+    const people = rows.map((r, i) => ({ email: r.email.trim(), ...accessOf(rows, i) })).filter((p) => p.email);
+    const merged: Result = { sent: [], skipped: [] };
     try {
-      const res = await fetch("/api/org/invitations", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ emails: [emails], role }),
-      });
-      const data = (await res.json().catch(() => ({}))) as Result & { error?: string; invalid?: string[]; max?: number };
-      if (res.ok) {
-        setResult(data);
-        setInvited(data.sent);
-        if (data.sent.length) setEmails("");
-        startTransition(() => router.refresh());
-      } else if (data.error === "invalid_email") {
-        setError(`Invalid address${data.invalid!.length > 1 ? "es" : ""}: ${data.invalid!.join(", ")}`);
-      } else if (data.error === "too_many") {
-        setError(`You can send at most ${data.max} invitations at once.`);
-      } else {
-        setError(ERRORS[data.error ?? ""] ?? "Sending failed. Please try again.");
+      // One request per workspace role.
+      for (const role of Object.keys(ROLES) as Role[]) {
+        const emails = people.filter((p) => p.role === role).map((p) => p.email);
+        if (!emails.length) continue;
+        const res = await fetch("/api/org/invitations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ emails, role }),
+        });
+        const data = (await res.json().catch(() => ({}))) as Result & { error?: string; invalid?: string[]; max?: number };
+        if (!res.ok) {
+          if (data.error === "invalid_email") setError(`Invalid address${data.invalid!.length > 1 ? "es" : ""}: ${data.invalid!.join(", ")}`);
+          else if (data.error === "too_many") setError(`You can send at most ${data.max} invitations at once.`);
+          else setError(ERRORS[data.error ?? ""] ?? "Sending failed. Please try again.");
+          break;
+        }
+        merged.sent.push(...data.sent);
+        merged.skipped.push(...data.skipped);
       }
     } catch {
       setError("Couldn't reach the server. Check your connection.");
+    }
+    if (merged.sent.length || merged.skipped.length) {
+      setResult(merged);
+      const sent = new Set(merged.sent.map((s) => s.toLowerCase()));
+      setInvited(people.filter((p) => sent.has(p.email.toLowerCase()) && p.picks.length > 0).map((p) => ({ email: p.email.toLowerCase(), picks: p.picks })));
+      // Keep only the rows that weren't sent, to fix and send again.
+      const left = rows.filter((r) => r.email.trim() && !sent.has(r.email.trim().toLowerCase()));
+      setRows(left.length ? left.map((r, i) => (i === 0 ? { ...r, ...accessOf(rows, rows.indexOf(r)), same: false } : r)) : [newRow(false)]);
+      startTransition(() => router.refresh());
     }
     setBusy(false);
   }
@@ -68,40 +113,74 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
   return (
     <div className="space-y-3">
       <form onSubmit={submit} className="space-y-3">
-        <div className="space-y-1.5">
-          <label htmlFor="invite-emails" className="text-sm font-medium">
-            Email addresses
-          </label>
-          <textarea
-            id="invite-emails"
-            value={emails}
-            onChange={(e) => setEmails(e.target.value)}
-            rows={3}
-            placeholder={"alice@acme.io, bob@acme.io"}
-            className="w-full resize-y rounded-lg border border-input bg-transparent px-3 py-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
-          />
-          <p className="text-xs text-muted-foreground">Separate addresses with commas or new lines.</p>
-        </div>
-        <div className="flex flex-wrap items-end gap-3">
-          <div className="space-y-1.5">
-            <label htmlFor="invite-role" className="text-sm font-medium">
-              Role
-            </label>
-            <select
-              id="invite-role"
-              value={role}
-              onChange={(e) => setRole(e.target.value)}
-              className="block h-8 rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
-            >
-              <option value="org:member">Member: clones what their rights allow</option>
-              <option value="org:admin">Admin: manages repositories and team</option>
-            </select>
-          </div>
-          <Button type="submit" disabled={busy || !emails.trim()}>
+        <ul className="space-y-3">
+          {rows.map((row, i) => (
+            <li key={row.key} className="space-y-2 rounded-lg border p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="email"
+                  aria-label={`Email address of person ${i + 1}`}
+                  value={row.email}
+                  onChange={(e) => update(row.key, { email: e.target.value })}
+                  onPaste={(e) => paste(i, e)}
+                  placeholder="name@company.com"
+                  className={`${inputClass} min-w-0 flex-1 basis-56`}
+                />
+                {!(i > 0 && row.same) && (
+                  <select aria-label={`Workspace role of person ${i + 1}`} value={row.role} onChange={(e) => update(row.key, { role: e.target.value as Role })} className={selectClass}>
+                    <option value="org:member">Workspace member</option>
+                    <option value="org:admin">Workspace admin</option>
+                  </select>
+                )}
+                {rows.length > 1 && (
+                  <Button type="button" variant="ghost" size="icon-sm" aria-label={`Remove person ${i + 1}`} onClick={() => setRows(rows.filter((r) => r.key !== row.key).map((r, j) => (j === 0 ? { ...r, same: false } : r)))}>
+                    <X />
+                  </Button>
+                )}
+              </div>
+              {i > 0 && (
+                <label className="flex flex-wrap items-center gap-x-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={row.same}
+                    // Unticked: start from the access above, to change it from there.
+                    onChange={(e) => update(row.key, e.target.checked ? { same: true } : { same: false, ...accessOf(rows, i - 1) })}
+                  />
+                  Same access as above
+                  {row.same && (
+                    <span className="text-muted-foreground">
+                      : {ROLES[accessOf(rows, i).role]}
+                      {repos.length > 0 && <span className="font-mono">, {describePicks(accessOf(rows, i).picks, repos)}</span>}
+                    </span>
+                  )}
+                </label>
+              )}
+              {!(i > 0 && row.same) && repos.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-muted-foreground">Repository access:</p>
+                  <RepoPicker repos={repos} picked={row.picks} onChange={(picks) => update(row.key, { picks })} />
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+        {repos.length === 0 && (
+          <p className="text-xs text-muted-foreground">
+            You aren&apos;t an admin of any repository here, so you can&apos;t add them to one. A repository admin can, in the Identities tab. Without a repository they can sign in, but see
+            nothing.
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => setRows([...rows, newRow(true)])}>
+            <Plus />
+            Add another person
+          </Button>
+          <Button type="submit" size="sm" disabled={busy || filled.length === 0}>
             {busy ? <Loader2 className="animate-spin" /> : <Send />}
-            Send invitations
+            {filled.length > 1 ? `Send ${filled.length} invitations` : "Send invitation"}
           </Button>
         </div>
+        <p className="text-xs text-muted-foreground">Paste several addresses into one line to make a line each. You review each repository commit after sending.</p>
         <div aria-live="polite" className="space-y-1 text-sm">
           {error && <p className="text-destructive">{error}</p>}
           {result && result.sent.length > 0 && (
@@ -117,7 +196,7 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
           )}
         </div>
       </form>
-      {invited.length > 0 && repos.length > 0 && <AddToRepos key={invited.join()} emails={invited} repos={repos} onClose={() => setInvited([])} />}
+      {invited.length > 0 && repos.length > 0 && <AddToRepos key={invited.map((p) => p.email).join()} people={invited} repos={repos} onClose={() => setInvited([])} />}
     </div>
   );
 }
