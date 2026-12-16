@@ -41,7 +41,7 @@ By family:
 
 The points below matter most before you adopt.
 
-1. **Only the default branch exists.** No other branch and no tag is listed, served or writable ([P-13](hard-problems.md#p-13--branch-names-tags-and-the-reference-list), [P-33](hard-problems.md#p-33--rules-that-differ-between-branches)).
+1. **Only the default branch is served.** Other branches and tags may exist on the host, but GitFacet never lists or serves them, and no push through GitFacet can create, update or delete them ([P-13](hard-problems.md#p-13--branch-names-tags-and-the-reference-list), [P-33](hard-problems.md#p-33--rules-that-differ-between-branches)).
 2. **History must stay linear.** Merge commits are refused at push. A merge made directly on the host can make the repository unavailable to the people it affects ([P-04](hard-problems.md#p-04--merge-commits)).
 3. **Commit messages are not rewritten.** A commit that changes a file you can read shows its full original message, even if the same commit also touched hidden folders. Pushes through GitFacet refuse such commits, but commits made directly on the host, and commits whose folders got different readers later, keep their message ([P-02](hard-problems.md#p-02--commit-messages-and-metadata-cross-folder-boundaries)).
 4. **Revoking access does not erase what was already cloned.** It stops what is served next ([P-30](hard-problems.md#p-30--a-revoke-must-take-effect-before-the-next-read), [P-32](hard-problems.md#p-32--users-and-agents-must-survive-a-rewritten-history)).
