@@ -71,7 +71,7 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
   1. Click **Create it on GitHub** → create the repository **empty** on GitHub (do not initialize with README or `.gitignore`).
   2. *(If the App uses `Only select repositories`)* click **Give GitFacet access to it** on GitHub and grant access to `<owner>/qa-create-01`.
   3. Return to GitFacet and click **Refresh** → `<owner>/qa-create-01` appears in the repository list.
-- [ ] Enable the toggle (`RepoToggle`) on `<owner>/qa-create-01`.
+- [ ] Enable the toggle (`RepoToggle`) on `<owner>/qa-create-01`. With **Only select repositories**, it is already on: repositories you chose on GitHub are served as soon as they appear (by design, `web/lib/github-sync.ts`).
 - [ ] Click **Set up your access** → complete **Verify my GitHub access** on GitHub if prompted.
 - [ ] In the **Add yourself to `<owner>/qa-create-01`** dialog:
   - Verify the diff preview (`empty_repo`: `.org/identities.yaml` v3 with `admin: true` and your `email`, root `.permissions` with `"@all": read` and `<your-name>: admin`, and `README.md`).

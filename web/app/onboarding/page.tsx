@@ -85,7 +85,7 @@ export default async function OnboardingPage({ searchParams }: { searchParams: P
 
       {current === "workspace" && <WorkspaceStep showExisting={!orgId && hasOtherOrgs} />}
       {current === "github" && <GithubStep view={view} configured={githubAppConfigured()} />}
-      {current === "repos" && <ReposStep view={view} enabledCount={enabled.length} setup={params.setup} />}
+      {current === "repos" && <ReposStep view={view} enabledCount={enabled.length} setup={params.setup} viewer={{ userId, workspaceId: view.workspace?.id ?? "" }} />}
       {current === "team" && <TeamStep team={team} me={userId} />}
       {current === "done" && <DoneStep repos={enabled.map((r) => r.githubRepo)} workspace={view.workspace?.slug ?? null} gateway={gatewayUrl()} invited={team.invitations.length} />}
     </main>
@@ -162,7 +162,7 @@ function GithubStep({ view, configured }: { view: OrgView; configured: boolean }
   );
 }
 
-function ReposStep({ view, enabledCount, setup }: { view: OrgView; enabledCount: number; setup?: string }) {
+function ReposStep({ view, enabledCount, setup, viewer }: { view: OrgView; enabledCount: number; setup?: string; viewer: { userId: string; workspaceId: string } }) {
   return (
     <Card>
       <CardHeader>
@@ -190,7 +190,7 @@ function ReposStep({ view, enabledCount, setup }: { view: OrgView; enabledCount:
             ) : (
               <ul className="divide-y rounded-lg border">
                 {inst.repos.map((r) => (
-                  <RepoRow key={r.id} repo={r} openSetup={r.id === setup} />
+                  <RepoRow key={r.id} repo={r} openSetup={r.id === setup} viewer={viewer} />
                 ))}
               </ul>
             )}

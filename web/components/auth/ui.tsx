@@ -54,6 +54,16 @@ export function FormError({ message }: { message: string | null }) {
   );
 }
 
+/** A short confirmation, e.g. after a code was sent again. */
+export function FormNotice({ message }: { message: string | null }) {
+  if (!message) return null;
+  return (
+    <p role="status" className="rounded-lg border bg-muted px-3 py-2 text-sm">
+      {message}
+    </p>
+  );
+}
+
 export function Divider({ label }: { label: string }) {
   return (
     <div className="flex items-center gap-3 text-xs text-muted-foreground">

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { Check, GitBranch, Globe, Loader2, Lock, UserPlus } from "lucide-react";
 import { RepoToggle } from "@/components/dashboard/actions";
 import { Button, buttonVariants } from "@/components/ui/button";
+import { recallAccess, rememberAccess } from "@/lib/access-memory";
 import { AccessDialog, canReview, inspectAccess, type Bootstrap } from "./access-dialog";
 
 type Repo = { id: string; githubRepo: string; defaultBranch: string; private: boolean; enabled: boolean };
@@ -18,7 +19,7 @@ const STATUS: Record<string, string> = {
 const checkUrl = (repoId: string) => `/api/github/access?repo=${encodeURIComponent(repoId)}`;
 
 /** One repository of the onboarding list: served or not, and the signed-in person's own access to it. */
-export function RepoRow({ repo, openSetup }: { repo: Repo; openSetup: boolean }) {
+export function RepoRow({ repo, openSetup, viewer }: { repo: Repo; openSetup: boolean; viewer: { userId: string; workspaceId: string } }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -48,6 +49,18 @@ export function RepoRow({ repo, openSetup }: { repo: Repo; openSetup: boolean })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openSetup]);
 
+  // After a reload, the row still says the person has access: remembered for this tab, this user and
+  // workspace, for a few minutes (lib/access-memory.ts), rather than one GitHub inspection per
+  // repository on every visit. A click re-checks.
+  const scope = { ...viewer, repoId: repo.id };
+  const [remembered, setRemembered] = useState<string | null>(null);
+  useEffect(() => setRemembered(recallAccess(scope)), [viewer.userId, viewer.workspaceId, repo.id]);
+  useEffect(() => {
+    if (access) rememberAccess(scope, access.status === "ready" ? access.memberName : null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewer.userId, viewer.workspaceId, repo.id, access]);
+  const readyAs = access ? (access.status === "ready" ? access.memberName : null) : remembered;
+
   return (
     <li className="px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-3">
@@ -62,6 +75,12 @@ export function RepoRow({ repo, openSetup }: { repo: Repo; openSetup: boolean })
               <GitBranch className="size-3" />
               {repo.defaultBranch}
             </span>
+            {repo.enabled && readyAs && (
+              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                <Check className="size-3" />
+                You have access as <span className="font-mono">{readyAs}</span>
+              </span>
+            )}
           </p>
         </div>
         {repo.enabled && (
@@ -77,7 +96,7 @@ export function RepoRow({ repo, openSetup }: { repo: Repo; openSetup: boolean })
             }}
           >
             {loading ? <Loader2 className="animate-spin" /> : <UserPlus />}
-            {access?.status === "ready" ? "Your access" : "Set up your access"}
+            {readyAs ? "Your access" : "Set up your access"}
           </Button>
         )}
         <RepoToggle repoId={repo.id} enabled={repo.enabled} name={repo.githubRepo} />

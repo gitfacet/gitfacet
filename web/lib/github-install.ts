@@ -25,6 +25,9 @@ export function parseNext(raw: string | null | undefined): NextPage | null {
 export function retarget(redirect: string, next: NextPage | null): string {
   if (next !== "onboarding") return redirect;
   if (redirect === "/") return "/onboarding";
+  // A new connection lands on the GitHub step, which shows it, rather than on the first unfinished
+  // step: repositories chosen on GitHub are enabled at once, which would skip straight to Team.
+  if (redirect.startsWith("/?connected=")) return `/onboarding?step=github&${redirect.slice(2)}`;
   if (redirect.startsWith("/?")) return `/onboarding${redirect.slice(1)}`;
   return redirect;
 }

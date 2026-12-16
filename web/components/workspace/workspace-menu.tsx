@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { authClient } from "@/lib/auth-client";
 import { Check, ChevronsUpDown, Loader2, LogOut, PlugZap, Plus, Settings, Users } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { clearAccessMemory } from "@/lib/access-memory";
 
 /** Closes a popover on outside click or Escape. */
 function usePopover() {
@@ -159,6 +160,7 @@ export function UserMenu() {
             disabled={busy}
             onClick={async () => {
               setBusy(true);
+              clearAccessMemory();
               await authClient.signOut();
               window.location.href = "/home";
             }}
