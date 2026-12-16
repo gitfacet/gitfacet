@@ -2713,7 +2713,10 @@ where
                     drop(stage_permit);
                     return stage_too_large();
                 }
-                tracing::error!(error_kind = "upload_staging_failed", "upload staging failed");
+                tracing::error!(
+                    error_kind = "upload_staging_failed",
+                    "upload staging failed"
+                );
                 return bad_gateway();
             }
         };
