@@ -145,6 +145,7 @@ mod tests {
             issuer: None,
             email: None,
             machine: false,
+            secret_id: None,
         }
     }
 

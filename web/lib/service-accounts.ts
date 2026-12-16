@@ -26,7 +26,7 @@ export interface MachineClient {
   create(name: string): Promise<string>;
   remove(machineId: string): Promise<void>;
   /** A JWT M2M token for the machine, valid `seconds`. */
-  mintJwt(machineId: string, seconds: number): Promise<{ token: string; expiresAt: number }>;
+  mintJwt(machineId: string, seconds: number, secretId?: string): Promise<{ token: string; expiresAt: number }>;
 }
 
 export interface MachineOwnership {

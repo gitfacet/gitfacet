@@ -6,7 +6,7 @@ Define multi-organization SaaS repository resolution, caching and workspace isol
 ## Requirements
 
 ### Requirement: Resolution by the control plane
-For each identified request, the SaaS gateway MUST normalize the repository (two segments, lowercase) and check that the person's subject matches `^user_[A-Za-z0-9]+$`; otherwise it SHALL answer as for an unknown repository, without any network call. It SHALL then call `POST {GITFACET_CONTROL_URL}/api/internal/repo-token` with `Authorization: Bearer <INTERNAL_API_SECRET>` and the body `{"user_id", "repo", "refresh"}`, unless its caches answer (next requirement). The answers from `web` MUST be handled as follows:
+For each identified request, the SaaS gateway MUST normalize the repository (two segments, lowercase) and check that the person's subject matches `^user_[A-Za-z0-9]+$`; otherwise it SHALL answer as for an unknown repository, without any network call. It SHALL then call `POST {GITFACET_CONTROL_URL}/api/internal/repo-token` with `Authorization: Bearer <INTERNAL_API_SECRET>`, `X-Gitfacet-Timestamp`, and `X-Gitfacet-Signature`. The signature is an HMAC-SHA256 over `METHOD\npath_and_query\ntimestamp\nsha256(body)` and the timestamp MUST be within +/- 60 seconds. A signature is accepted only once. The body is `{"user_id", "repo", "refresh"}`, unless its caches answer (next requirement). The answers from `web` MUST be handled as follows:
 
 | Answer from `web` | Result |
 |---|---|
@@ -16,7 +16,7 @@ For each identified request, the SaaS gateway MUST normalize the repository (two
 | 401 | unavailable (503) and `ALERT` (inconsistent shared secret) |
 | 503, timeout exceeded, network error, unreadable answer | unavailable (503) |
 
-`GITFACET_CONTROL_URL` MUST be an https origin, except for a `.railway.internal` host, a local host or `GITFACET_CONTROL_ALLOW_HTTP=1`. `INTERNAL_API_SECRET` MUST be at least 32 characters long, otherwise the gateway refuses to start.
+`GITFACET_CONTROL_URL` MUST be an https origin, except for a `.railway.internal` host, a local host or `GITFACET_CONTROL_ALLOW_HTTP=1`. `INTERNAL_API_SECRET` MUST be at least 32 characters long, otherwise the gateway refuses to start. `INTERNAL_API_SIGNING_REQUIRED` defaults to `1`. During a zero-downtime gateway rollout it MAY be set to `0` on web, then restored to `1` after all gateways sign requests.
 
 #### Scenario: each person reads their organization's repository (M01)
 - **GIVEN** alice is a member of organization A, bob of organization B

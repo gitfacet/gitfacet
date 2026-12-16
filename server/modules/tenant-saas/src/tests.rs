@@ -119,6 +119,7 @@ fn cfg(url: &str) -> SaasConfig {
         membership_ttl: DEFAULT_MEMBERSHIP_TTL,
         token_ttl: DEFAULT_TOKEN_TTL,
         timeout: Duration::from_millis(1500),
+        signing_required: true,
     }
 }
 
@@ -133,6 +134,7 @@ fn identity_with(subject: &str, machine: bool) -> AuthenticatedIdentity {
         issuer: None,
         email: None,
         machine,
+        secret_id: None,
     }
 }
 

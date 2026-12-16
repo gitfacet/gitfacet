@@ -63,18 +63,21 @@ function setup() {
 
 function exchangeDeps(store: ReturnType<typeof memoryStore>, dirFiles: Record<string, string> = files) {
   const minted: string[] = [];
+  const secretIds: string[] = [];
   const deps: ExchangeDeps = {
     lookup: (id) => store.findClientCredential(id),
     repoDeps: async () => repoDeps(dirFiles),
     machines: {
-      async mintJwt(machineId, seconds) {
+      async mintJwt(machineId, seconds, secretId) {
         minted.push(`${machineId} ${seconds}`);
+        if (secretId) secretIds.push(secretId);
         return { token: `jwt-${machineId}`, expiresAt: 0 };
       },
     },
     touch: (id) => store.touchClientSecret(id),
+    revokeAccount: (record) => store.unregisterServiceAccount({ machineId: record.machineId, workspaceId: record.repo.workspaceId, repoId: record.repo.id }),
   };
-  return { deps, minted };
+  return { deps, minted, secretIds };
 }
 
 test("the owner creates a secret: shown once, stored as a hash, listed without it", async () => {
@@ -147,11 +150,27 @@ test("a valid secret is exchanged for a machine token, and its last use is recor
   const made = await createClientSecret(repoDeps(files), ownership, secrets, { account: "agent-ci", name: "ci", caller: alice });
   assert.ok(made.ok);
   if (!made.ok) return;
-  const { deps, minted } = exchangeDeps(store);
+  const { deps, minted, secretIds } = exchangeDeps(store);
   const out = await exchangeClientCredentials(deps, { clientId: made.clientId, clientSecret: made.secret, expiresIn: 3600 });
   assert.deepEqual(out, { ok: true, accessToken: "jwt-mch_ci", expiresIn: 3600 });
   assert.deepEqual(minted, ["mch_ci 3600"]);
+  assert.deepEqual(secretIds, [store.state.clientSecrets[0].id]);
   assert.ok(store.state.clientSecrets[0].lastUsedAt);
+});
+
+test("Git removal purges old secrets and re-adding the name cannot resurrect them", async () => {
+  const { ownership, secrets, store } = setup();
+  const made = await createClientSecret(repoDeps(files), ownership, secrets, { account: "agent-ci", name: "ci", caller: alice });
+  assert.ok(made.ok);
+  if (!made.ok) return;
+  const removed = { ".org/identities.yaml": IDS.replace(/  agent-ci:[\s\S]*$/, ""), ".permissions": ROOT };
+  const { deps } = exchangeDeps(store, removed);
+  assert.deepEqual(await exchangeClientCredentials(deps, { clientId: made.clientId, clientSecret: made.secret, expiresIn: 3600 }), { ok: false, status: 401, error: "invalid_client" });
+  assert.equal(store.state.clientSecrets.length, 0);
+  assert.equal(store.state.serviceAccounts.length, 0);
+  await store.registerServiceAccount({ machineId: "mch_ci", workspaceId: WS, repoId: REPO });
+  assert.equal(await store.findClientCredential(made.clientId), null);
+  assert.equal((await exchangeClientCredentials(deps, { clientId: made.clientId, clientSecret: made.secret, expiresIn: 3600 })).status, 401);
 });
 
 test("every refusal is the same invalid_client, without minting a token", async () => {

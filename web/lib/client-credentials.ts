@@ -160,6 +160,9 @@ export interface ExchangeDeps {
   repoDeps(repo: RepoRecord): Promise<IdentityReadDeps>;
   machines: Pick<MachineClient, "mintJwt">;
   touch(secretId: string): Promise<void>;
+  /** Remove the account binding and all of its secrets after Git removes its directory entry. */
+  revokeAccount?(record: CredentialRecord): Promise<void>;
+  log?(fields: { event: string; machine_id: string; secret_id: string }): void;
 }
 
 export async function exchangeClientCredentials(
@@ -179,13 +182,22 @@ export async function exchangeClientCredentials(
     const repo = await deps.repoDeps(record.repo);
     const head = await repo.loadHead();
     const declared = (await identitiesAt(repo, head.sha, head.model)).some((i) => i.type === "service" && i.sub === record.machineId);
-    if (!declared) return INVALID_CLIENT;
+    if (!declared) {
+      try {
+        await deps.revokeAccount?.(record);
+      } catch (err) {
+        console.error("client credentials: removed account purge failed:", (err as Error).message);
+        return { ok: false, status: 503, error: "temporarily_unavailable" };
+      }
+      return INVALID_CLIENT;
+    }
   } catch (err) {
     console.error("client credentials: directory check:", (err as Error).message);
     return { ok: false, status: 503, error: "temporarily_unavailable" };
   }
 
-  const { token } = await deps.machines.mintJwt(record.machineId, req.expiresIn);
+  const { token } = await deps.machines.mintJwt(record.machineId, req.expiresIn, match);
+  (deps.log ?? ((fields) => console.info(JSON.stringify(fields))))({ event: "oauth_token_exchange", machine_id: record.machineId, secret_id: match });
   await deps.touch(match).catch((err) => console.error("client credentials: last use not saved:", (err as Error).message));
   return { ok: true, accessToken: token, expiresIn: req.expiresIn };
 }
