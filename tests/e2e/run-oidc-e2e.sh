@@ -53,6 +53,8 @@ trap cleanup EXIT
 rm -rf "$WORK"
 # shellcheck disable=SC1091
 . "$HERE/lib/work_marker.sh"
+# shellcheck disable=SC1091
+. "$HERE/lib/mock_idp.sh"
 ensure_e2e_work_marker "$HERE/.work"
 mkdir -p "$WORK/idp" "$WORK/gf"
 
@@ -78,11 +80,7 @@ GFCT_BIN="$REPO_ROOT/cli/target/debug/gfct"
 echo "Starting mock OIDC provider and Docker infrastructure ($PROJECT)…"
 python3 "$HERE/oidc/mock-idp.py" serve "$WORK/idp" "$WORK/idp/ready.json" >"$WORK/idp.log" 2>&1 &
 IDP_PID=$!
-for _ in $(seq 1 60); do
-  [ -s "$WORK/idp/ready.json" ] && break
-  sleep 0.1
-done
-[ -s "$WORK/idp/ready.json" ] || { echo "mock-idp not ready" >&2; exit 1; }
+wait_mock_idp "$WORK/idp/ready.json" "$IDP_PID" "$WORK/idp.log" || exit 1
 
 ISSUER=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))['issuer'])")
 TOKEN_ENDPOINT=$(python3 -c "import json; print(json.load(open('$WORK/idp/ready.json'))['token_endpoint'])")
