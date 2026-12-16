@@ -162,7 +162,7 @@ variable "email_from" {
 }
 
 variable "google_client_id" {
-  description = "Google OAuth client ID for \"Continue with Google\" (variable GOOGLE_CLIENT_ID). Empty hides nothing but makes Google sign-in fail."
+  description = "Google OAuth client ID for \"Continue with Google\" (variable GOOGLE_CLIENT_ID). Empty (or without the secret) hides the button and offers email sign-in only."
   type        = string
   default     = ""
 }
