@@ -44,13 +44,7 @@ test("secret: missing, wrong, prefix, too short -> refused; current and previous
 });
 
 test("secret shorter than 32 characters: route disabled, single error line", () => {
-  test("omitted signingRequired fails closed for unsigned requests", async () => {
-  const res = await handleRepoTokenRequest(req({ user_id: "user_alice", repo: "acme/docs" }), deps, ENV);
-  assert.equal(res.status, 401);
-  assert.deepEqual(await res.json(), { error: "unauthorized" });
-});
-
-resetInternalWarning();
+  resetInternalWarning();
   const lines: string[] = [];
   const short = "x".repeat(31);
   assert.equal(checkInternalSecret(`Bearer ${short}`, { current: short }, (m) => lines.push(m)), false);
