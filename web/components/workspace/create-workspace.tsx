@@ -16,9 +16,9 @@ export function orgSlug(name: string): string {
 
 /**
  * Creates a workspace (an organization) and makes it active, or switches to one the user already
- * belongs to.
+ * belongs to. Creating one needs a GitFacet enrollment (`canCreate`); the server checks it again.
  */
-export function CreateWorkspace({ showExisting }: { showExisting: boolean }) {
+export function CreateWorkspace({ showExisting, canCreate }: { showExisting: boolean; canCreate: boolean }) {
   const router = useRouter();
   const { data: organizations } = authClient.useListOrganizations();
   const [name, setName] = useState("");
@@ -75,29 +75,32 @@ export function CreateWorkspace({ showExisting }: { showExisting: boolean }) {
               </li>
             ))}
           </ul>
-          <p className="pt-2 text-sm font-medium">Or create a new one</p>
+          {canCreate && <p className="pt-2 text-sm font-medium">Or create a new one</p>}
         </div>
       )}
-      <form onSubmit={create} className="space-y-4">
-        <Field
-          id="workspace-name"
-          label="Workspace name"
-          placeholder="Acme Engineering"
-          autoComplete="organization"
-          autoFocus={existing.length === 0}
-          required
-          maxLength={64}
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-        />
-        <FormError message={error} />
-        {/* Not held back while the list of existing workspaces loads: that list is only a shortcut. */}
-        <Button type="submit" size="lg" disabled={busy !== null || name.trim().length < 2}>
-          {busy === "create" && <Loader2 className="animate-spin" />}
-          {busy === "create" ? "Creating workspace…" : "Create workspace"}
-          {busy !== "create" && <ArrowRight />}
-        </Button>
-      </form>
+      {canCreate && (
+        <form onSubmit={create} className="space-y-4">
+          <Field
+            id="workspace-name"
+            label="Workspace name"
+            placeholder="Acme Engineering"
+            autoComplete="organization"
+            autoFocus={existing.length === 0}
+            required
+            maxLength={64}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          <FormError message={error} />
+          {/* Not held back while the list of existing workspaces loads: that list is only a shortcut. */}
+          <Button type="submit" size="lg" disabled={busy !== null || name.trim().length < 2}>
+            {busy === "create" && <Loader2 className="animate-spin" />}
+            {busy === "create" ? "Creating workspace…" : "Create workspace"}
+            {busy !== "create" && <ArrowRight />}
+          </Button>
+        </form>
+      )}
+      {!canCreate && <FormError message={error} />}
     </div>
   );
 }

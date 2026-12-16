@@ -19,6 +19,9 @@ if [[ -n ${GOOGLE_CLIENT_ID:-} ]]; then export TF_VAR_google_client_id=$GOOGLE_C
 if [[ -n ${GOOGLE_CLIENT_SECRET:-} ]]; then export TF_VAR_google_client_secret=$GOOGLE_CLIENT_SECRET; fi
 if [[ -n ${GITHUB_OAUTH_CLIENT_ID:-} ]]; then export TF_VAR_github_oauth_client_id=$GITHUB_OAUTH_CLIENT_ID; fi
 if [[ -n ${GITHUB_OAUTH_CLIENT_SECRET:-} ]]; then export TF_VAR_github_oauth_client_secret=$GITHUB_OAUTH_CLIENT_SECRET; fi
+# Invite-only beta: Slack bot for "request access", and GitFacet's own workspace (its admins run /admin).
+if [[ -n ${SLACK_BOT_TOKEN:-} ]]; then export TF_VAR_slack_bot_token=$SLACK_BOT_TOKEN; fi
+if [[ -n ${GITFACET_ADMIN_ORG_ID:-} ]]; then export TF_VAR_gitfacet_admin_org_id=$GITFACET_ADMIN_ORG_ID; fi
 if [[ -n ${CLOUDFLARE_API_TOKEN:-} ]]; then export TF_VAR_cloudflare_api_token=$CLOUDFLARE_API_TOKEN; fi
 if [[ -n ${CLOUDFLARE_ZONE_ID:-} ]]; then export TF_VAR_cloudflare_zone_id=$CLOUDFLARE_ZONE_ID; fi
 if [[ -n ${GHCR_PULL_TOKEN:-} ]]; then export TF_VAR_ghcr_pull_token=$GHCR_PULL_TOKEN; fi

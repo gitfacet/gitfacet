@@ -55,6 +55,13 @@ export async function requireSession(): Promise<Session> {
   return s;
 }
 
+/** The signed-in person, or `null` without a session. */
+export async function currentUser(): Promise<{ id: string; email: string; emailVerified: boolean; name: string } | null> {
+  const s = await rawSession();
+  if (!s) return null;
+  return { id: s.user.id, email: s.user.email, emailVerified: s.user.emailVerified, name: s.user.name };
+}
+
 /** The signed-in person's id and verified emails, or `null` without a session. */
 export async function currentIdentity(): Promise<{ sub: string; emails: string[] } | null> {
   const s = await rawSession();

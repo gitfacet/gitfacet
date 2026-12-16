@@ -86,3 +86,17 @@ export function invitationEmail(
     ),
   };
 }
+
+/** GitFacet enrollment email: the link lets the client create an account and their workspace. */
+export function enrollmentEmail(appName: string, enroll: { link: string; inviter: string; expiresDays: number }): EmailMessage {
+  const lead = `${enroll.inviter} invited you to ${appName}. Create your account and set up your organization's workspace.`;
+  const outro = `The link works once, for this email address, and expires in ${enroll.expiresDays} days. If you weren't expecting it, you can ignore this email.`;
+  return {
+    subject: `You're invited to ${appName}`,
+    text: `${lead}\n\nGet started: ${enroll.link}\n\n${outro}\n`,
+    html: layout([lead], undefined, { href: enroll.link, label: "Create your workspace" }).replace(
+      "</body>",
+      `<p style="margin:0;color:#666">${escapeHtml(outro)}</p></body>`,
+    ),
+  };
+}

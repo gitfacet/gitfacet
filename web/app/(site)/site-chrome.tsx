@@ -79,7 +79,7 @@ export async function SiteHeader() {
           <Link className="gf-header-button" href="/sign-in">
             Sign in
           </Link>
-          <Link className="gf-header-button gf-header-button-primary" href="/sign-up">
+          <Link className="gf-header-button gf-header-button-primary" href="/request-access">
             Create a workspace
           </Link>
         </div>
@@ -120,7 +120,7 @@ export function ClosingCta({ title, text }: { title: string; text: string }) {
           <p>{text}</p>
         </div>
         <div className="gf-actions">
-          <Link className="gf-button gf-button-primary" href="/sign-up">
+          <Link className="gf-button gf-button-primary" href="/request-access">
             Create a workspace
           </Link>
           <a className="gf-button" href={OSS_REPO_URL} rel="noopener">

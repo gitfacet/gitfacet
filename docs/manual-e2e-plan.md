@@ -33,7 +33,7 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
    - [ ] Delete or archive disposable repositories from earlier passes (`qa-create-*`, `qa-link-*`).
    - [ ] Create a private disposable repository **`<owner>/qa-link-existing`** (for Scenario 2.1) with one initial commit on `main` containing `README.md`, `dev/notes.md`, and `direction/secret.md` — **without** `.org/` or `.permissions`.
 3. **Isolate the browser session**:
-   - [ ] Open an incognito/private browser window (or sign out of `staging.gitfacet.com`) so `/sign-up` starts unauthenticated.
+   - [ ] Open an incognito/private browser window (or sign out of `staging.gitfacet.com`) so the enrollment link starts unauthenticated.
 4. **Clear all stored `gfct` profiles and local clones for the test gateways**:
    ```bash
    gfct auth logout --url https://git-staging.gitfacet.com --all
@@ -49,22 +49,30 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
 
 **Goal**: Verify Better Auth sign-up, workspace creation, GitHub App installation, and initialization of a brand-new empty repository created from onboarding.
 
-### 1.1 Better Auth Sign-Up (`/sign-up`)
-- [ ] Open `https://staging.gitfacet.com/sign-up`.
-- [ ] Enter first/last name, a test email address (e.g. `qa+1@example.com`), and a password (at least 10 characters), then submit.
+### 1.1 Invite-Only Gate
+- [ ] Signed out, open `https://staging.gitfacet.com/sign-up`.
+- [ ] **Expected**: Redirect to `/request-access`. Submitting an email (and optionally a reason) shows **You're on the list** and posts the request to the form-submissions Slack channel.
+- [ ] On `/sign-in`, choose **Email me a sign-in code instead** with an address that has no invitation, then enter the code.
+- [ ] **Expected**: "GitFacet is invite-only during the beta…" and no account is created.
+
+### 1.2 Enrollment and Sign-Up (`/admin` → `/enroll/<id>`)
+- [ ] As a GitFacet admin (owner or admin of the workspace pinned by `GITFACET_ADMIN_ORG_ID`), open `https://staging.gitfacet.com/admin` and enroll a test email address (e.g. `qa+1@example.com`).
+- [ ] **Expected**: The enrollment is listed as **Pending**; the email arrives (or use **Copy link**).
+- [ ] Signed out, open the enrollment link, then **Create an account** with that same address.
+- [ ] Enter first/last name and a password (at least 10 characters), then submit.
 - [ ] Enter the 6-digit email verification code and click **Verify and continue**.
 - [ ] **Expected**: Automatic redirect to `https://staging.gitfacet.com/onboarding` on the **Workspace** step.
 
-### 1.2 `Workspace` Step
+### 1.3 `Workspace` Step
 - [ ] Enter a workspace name (e.g. `QA <date>`) and submit.
-- [ ] **Expected**: Workspace `<workspace>` is created and onboarding advances to **GitHub**.
+- [ ] **Expected**: Workspace `<workspace>` is created and onboarding advances to **GitHub**; on `/admin` the enrollment shows **Workspace created**. The same account cannot create a second workspace.
 
-### 1.3 `GitHub` Step
+### 1.4 `GitHub` Step
 - [ ] Click **Connect GitHub**.
 - [ ] On GitHub, install **GitFacet Staging** on your test account or organization (choose **Only select repositories** if you also want to verify selective repository access).
 - [ ] **Expected**: Redirect back to `/onboarding` with the installation shown as connected (`CheckCircle2`), then click **Choose repositories**.
 
-### 1.4 `Repositories` Step — "Create a new repository" Path
+### 1.5 `Repositories` Step — "Create a new repository" Path
 - [ ] Open **Create a new repository** (opened automatically if no repository is accessible yet).
 - [ ] Select the GitHub account, enter repository name `qa-create-01`, keep **Private repository** checked.
 - [ ] Follow the numbered instructions:
@@ -78,7 +86,7 @@ GitFacet enforces a one-workspace-per-GitHub-installation binding (otherwise red
   - Click **Commit**.
 - [ ] **Expected**: Status changes to `You have access as <your-name>`, and three initialization commits appear on `main` in GitHub.
 
-### 1.5 `Team` → `Done` Steps
+### 1.6 `Team` → `Done` Steps
 - [ ] Click **Invite your team**.
 - [ ] *(Recommended for Section 3)* Invite a second test email address, or click **Skip for now** → **Finish**.
 - [ ] **Expected**: The **Your workspace is ready** screen displays the exact copy-paste commands:
@@ -137,7 +145,7 @@ gfct auth whoami
 ### 3.2 Configure Test ACL Zones & a Second Identity
 - [ ] Create the restricted second identity in the web UI first (so its commit to `.org/identities.yaml` lands on `main` before you clone):
   - **Option A — Service Account** *(fastest, single-browser)*: open `/<workspace>/settings/team?tab=services`, select the repository and owner, enter only the suffix `qa` in the **Name** input (the `agent-` prefix is fixed and produces `agent-qa`), submit to commit, then click **Add a secret** and save `GITFACET_CLIENT_ID` and `GITFACET_CLIENT_SECRET`. *(Remember: `@all` excludes `type: service` accounts, so you must explicitly grant `agent-qa: read` at the root and `agent-qa: write` on `dev/`.)*
-  - **Option B — Second human user**: accept the workspace invitation from Step 1.5, then add that person to `.org/identities.yaml` (via `?tab=identities` or Git) as `bob`, without Full access on the root `.permissions`.
+  - **Option B — Second human user**: accept the workspace invitation from Step 1.6, then add that person to `.org/identities.yaml` (via `?tab=identities` or Git) as `bob`, without Full access on the root `.permissions`.
 - [ ] Clone as your repository admin profile and configure the ACL zones on `main`:
   ```bash
   git clone "$URL" /tmp/gfct-manual-admin
@@ -243,7 +251,7 @@ GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C /tmp/gfct-manual-admin ls-rem
 
 1. **Production Better Auth account**:
    - Use a verified maintainer email listed in `gitfacet/e2e-tenant-a`'s `.org/users.yaml` whose name has `admin` in the root `.permissions` (so the tester is a repository admin and can create and delete temporary test branches).
-   - [ ] Ensure that maintainer email is signed up and verified on `https://gitfacet.com/sign-up` (or `/sign-in`).
+   - [ ] Ensure that maintainer email is signed up and verified on `https://gitfacet.com` (invite-only: through a workspace invitation or an enrollment from `/admin`).
 2. **CLI sign-in, filtered clone, and non-destructive multi-branch check**:
    ```bash
    gfct auth login --url https://demo.gitfacet.com

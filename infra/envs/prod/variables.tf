@@ -213,3 +213,16 @@ variable "web_cdn_enabled" {
   default     = true
   nullable    = false
 }
+
+variable "slack_bot_token" {
+  description = "Slack bot token (secret SLACK_BOT_TOKEN, xoxb-..., scope chat:write) that posts \"request access\" submissions to the form-submissions channel. Empty: the form answers with an error."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "gitfacet_admin_org_id" {
+  description = "Organization id (org_...) of GitFacet's own workspace (variable GITFACET_ADMIN_ORG_ID). Its owners and admins are the GitFacet admins: they reach /admin and enroll clients during the invite-only beta. An id, not a slug: slugs can be renamed and reused. Empty: nobody is a GitFacet admin."
+  type        = string
+  default     = ""
+}
