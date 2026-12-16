@@ -17,7 +17,7 @@ export async function isPlatformAdminUser(userId: string, emailVerified: boolean
   return isPlatformAdmin({ adminOrgId: orgId, emailVerified, roleInAdminOrg: rows[0]?.role });
 }
 
-const PENDING = "revoked_at IS NULL AND used_at IS NULL AND expires_at > now()";
+const PENDING = "revoked_at IS NULL AND used_at IS NULL AND organization_id IS NULL AND expires_at > now()";
 
 /** A pending invitation to join an existing workspace. */
 export async function hasPendingOrgInvitation(email: string): Promise<boolean> {
@@ -46,14 +46,27 @@ export async function claimEnrollment(email: string): Promise<string | null> {
   return rows[0]?.id ?? null;
 }
 
-/** Records the workspace created with the enrollment `email` used last. */
-export async function recordEnrolledWorkspace(email: string, organizationId: string): Promise<void> {
-  await query(
-    `UPDATE workspace_enrollments SET organization_id = $2
-      WHERE id = (SELECT id FROM workspace_enrollments WHERE lower(email) = lower($1) AND used_at IS NOT NULL AND organization_id IS NULL
-                   ORDER BY used_at DESC LIMIT 1)`,
-    [email, organizationId],
-  );
+/**
+ * Records the workspace created with enrollment `enrollmentId` (read back from the organization's
+ * metadata, see ENROLLMENT_METADATA_KEY). Matching by id, not by email or time: an enrollment is
+ * only ever tied to the workspace its own claim produced, even if a resend re-armed it meanwhile.
+ */
+export async function recordEnrolledWorkspace(enrollmentId: string, organizationId: string): Promise<void> {
+  await query(`UPDATE workspace_enrollments SET organization_id = $2, used_at = coalesce(used_at, now()) WHERE id = $1 AND organization_id IS NULL`, [enrollmentId, organizationId]);
+}
+
+/** Key of the organization metadata entry naming the enrollment a workspace was created with. */
+export const ENROLLMENT_METADATA_KEY = "enrollmentId";
+
+/** The enrollment a workspace was created with, from its stored metadata; null for none. */
+export async function enrollmentOfWorkspace(organizationId: string): Promise<string | null> {
+  const { rows } = await query<{ metadata: string | null }>(`SELECT metadata FROM "organization" WHERE id = $1`, [organizationId]);
+  try {
+    const value = rows[0]?.metadata ? (JSON.parse(rows[0].metadata) as Record<string, unknown>)[ENROLLMENT_METADATA_KEY] : null;
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 type Row = {
@@ -107,17 +120,14 @@ export async function revokeEnrollment(id: string): Promise<boolean> {
 }
 
 /**
- * A workspace the enrollment's email owns, created after the claim (`e` is the enrollment row). A
- * few minutes of slack: Better Auth stamps the organization with the app's clock, the claim uses
- * the database's.
+ * The workspace created with enrollment `e` (the enrollment row): the one whose metadata names it.
+ * Better Auth writes metadata with JSON.stringify, so the entry reads `"enrollmentId":"<id>"`.
  */
-const WORKSPACE_AFTER_CLAIM = `SELECT o.id FROM "organization" o
-     JOIN "member" m ON m."organizationId" = o.id AND m.role LIKE '%owner%'
-     JOIN "user" u ON u.id = m."userId"
-    WHERE lower(u.email) = lower(e.email) AND o."createdAt" >= e.used_at - interval '5 minutes'
+const WORKSPACE_OF_ENROLLMENT = `SELECT o.id FROM "organization" o
+    WHERE position(('"${ENROLLMENT_METADATA_KEY}":' || to_json(e.id)::text) in coalesce(o.metadata, '')) > 0
     ORDER BY o."createdAt" LIMIT 1`;
 
-/** A claim this recent may belong to a workspace creation still running: never re-armed. */
+/** A claim this recent may belong to a workspace creation still running: not re-armed yet. */
 const CLAIM_SETTLED = `(e.used_at IS NULL OR e.used_at < now() - interval '1 minute')`;
 
 export type RenewResult =
@@ -137,8 +147,8 @@ export type RenewResult =
  */
 export async function renewEnrollment(id: string): Promise<RenewResult> {
   const recorded = await query(
-    `UPDATE workspace_enrollments e SET organization_id = (${WORKSPACE_AFTER_CLAIM})
-      WHERE e.id = $1 AND e.organization_id IS NULL AND e.used_at IS NOT NULL AND EXISTS (${WORKSPACE_AFTER_CLAIM})`,
+    `UPDATE workspace_enrollments e SET organization_id = (${WORKSPACE_OF_ENROLLMENT}), used_at = coalesce(e.used_at, now())
+      WHERE e.id = $1 AND e.organization_id IS NULL AND EXISTS (${WORKSPACE_OF_ENROLLMENT})`,
     [id],
   );
   if (recorded.rowCount) return { status: "recorded" };

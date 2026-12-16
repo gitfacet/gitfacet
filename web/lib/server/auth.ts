@@ -14,7 +14,7 @@ import { enrollmentEmail, invitationEmail, otpEmail, type EmailMessage } from "@
 import { deliverEmail, emailBackend, emailFailure, type EmailBackend } from "@/lib/email-delivery";
 import { socialProvidersConfig } from "@/lib/social-providers";
 import { ENROLLMENT_DAYS, INVITE_ONLY_CODE, INVITE_ONLY_MESSAGE, mayCreateAccount, mayCreateWorkspace } from "@/lib/enrollment";
-import { claimEnrollment, hasPendingEnrollment, hasPendingOrgInvitation, isPlatformAdminUser, recordEnrolledWorkspace } from "@/lib/server/enrollment";
+import { claimEnrollment, ENROLLMENT_METADATA_KEY, enrollmentOfWorkspace, hasPendingEnrollment, hasPendingOrgInvitation, isPlatformAdminUser, recordEnrolledWorkspace } from "@/lib/server/enrollment";
 import { oidcIdTokenClaims, requireActiveWorkspaceMembership, trustedAccountLinkingProviders } from "@/lib/oauth-membership";
 
 // Better Auth runs inside the web app, on the app's Postgres (migration 0005). The app is also the
@@ -161,13 +161,26 @@ function plugins() {
       allowUserToCreateOrganization: async (user) =>
         mayCreateWorkspace({ emailVerified: user.emailVerified, platformAdmin: await isPlatformAdminUser(user.id, user.emailVerified), pendingEnrollment: await hasPendingEnrollment(user.email) }),
       organizationHooks: {
-        async beforeCreateOrganization({ user }) {
-          if (await isPlatformAdminUser(user.id, user.emailVerified)) return;
+        async beforeCreateOrganization({ organization, user }) {
+          // The enrollment marker is ours alone: never taken from the request.
+          const { [ENROLLMENT_METADATA_KEY]: _forged, ...metadata } = (organization.metadata ?? {}) as Record<string, unknown>;
+          if (await isPlatformAdminUser(user.id, user.emailVerified)) return { data: { ...organization, metadata } };
           // Two creations racing on one enrollment: only one claims it.
-          if (!user.emailVerified || !(await claimEnrollment(user.email))) throw new APIError("FORBIDDEN", { message: INVITE_ONLY_MESSAGE });
+          const enrollmentId = user.emailVerified ? await claimEnrollment(user.email) : null;
+          if (!enrollmentId) throw new APIError("FORBIDDEN", { message: INVITE_ONLY_MESSAGE });
+          // The workspace carries the enrollment it used, so the two are tied by id, not by timing.
+          return { data: { ...organization, metadata: { ...metadata, [ENROLLMENT_METADATA_KEY]: enrollmentId } } };
         },
-        async afterCreateOrganization({ organization, user }) {
-          await recordEnrolledWorkspace(user.email, organization.id);
+        async afterCreateOrganization({ organization }) {
+          const enrollmentId = (organization.metadata as Record<string, unknown> | undefined)?.[ENROLLMENT_METADATA_KEY];
+          if (typeof enrollmentId === "string") await recordEnrolledWorkspace(enrollmentId, organization.id);
+        },
+        // An update replaces the metadata wholesale: keep the enrollment marker as it was stored.
+        async beforeUpdateOrganization({ organization, member }) {
+          if (!organization.metadata) return;
+          const { [ENROLLMENT_METADATA_KEY]: _forged, ...metadata } = organization.metadata as Record<string, unknown>;
+          const stored = await enrollmentOfWorkspace(member.organizationId);
+          return { data: { ...organization, metadata: stored ? { ...metadata, [ENROLLMENT_METADATA_KEY]: stored } : metadata } };
         },
       },
       creatorRole: "owner",
