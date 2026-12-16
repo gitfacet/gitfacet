@@ -756,9 +756,10 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                             if !rights.keys().any(|p| is_directory_path(p)) {
                                 continue;
                             }
+                            let text = sanitize_directory_error(acl, user, msg);
                             reasons.add(
                                 Some(&commit.id),
-                                Refusal::with(directory_in(&rights), Code::Format, msg.clone()),
+                                Refusal::with(directory_in(&rights), Code::Format, text),
                             );
                         } else if let Some((dir, why)) = service_admin_error(msg) {
                             // Needs the directory to tell a service account: refused here.
@@ -1176,10 +1177,24 @@ fn validate_directory(path: &str, map: &Map) -> Result<(), String> {
     Ok(())
 }
 
+/// Splits an error prefixed with `/{dir}: <why>` from `Acl::from_files`.
+fn split_folder_error(msg: &str) -> Option<(&str, &str)> {
+    msg.strip_prefix('/')?.split_once(": ")
+}
+
+/// Strips the leading `/{dir}: ` from a directory reference error when `user` cannot read `dir`.
+fn sanitize_directory_error(acl: &Acl, user: &str, msg: &str) -> String {
+    if let Some((dir, why)) = split_folder_error(msg) {
+        if acl.dir_role(user, dir).is_none() {
+            return why.to_string();
+        }
+    }
+    msg.to_string()
+}
+
 /// Folder and explanation of a "service account … cannot have admin" error from `Acl::from_files`.
 fn service_admin_error(msg: &str) -> Option<(&str, &str)> {
-    let rest = msg.strip_prefix('/')?;
-    let (dir, why) = rest.split_once(": ")?;
+    let (dir, why) = split_folder_error(msg)?;
     (why.starts_with("service account") && why.ends_with("cannot have admin")).then_some((dir, why))
 }
 
@@ -2079,6 +2094,53 @@ mod tests {
         );
         for line in &r {
             assert!(!line.contains("direction"), "{line}");
+        }
+    }
+
+    #[test]
+    fn hidden_folder_name_never_leaks_on_missing_identity_refusal() {
+        let f = fx();
+        assert_eq!(f.acl.dir_role("antoine", "users/alice"), None);
+
+        let r = lines(
+            &f,
+            "antoine",
+            vec![commit(vec![
+                modify_text(
+                    ".org/users.yaml",
+                    &users_yaml(&[
+                        "antoine",
+                        "bob",
+                        "carole",
+                        "claire",
+                        "etienne",
+                        "julien",
+                        "prestataire",
+                    ]),
+                ),
+                modify_text(
+                    ".org/groups/dev.yaml",
+                    "version: 1\nmembers:\n  - bob\n  - prestataire\n",
+                ),
+                modify_text(
+                    ".org/groups/managers.yaml",
+                    "version: 1\nmembers:\n  - julien\n",
+                ),
+                modify_text(
+                    "dev/.permissions",
+                    "version: 2\ninherit: true\ngrants:\n  \"@dev\": write\n",
+                ),
+            ])],
+        );
+        assert!(
+            r.iter().any(|l| {
+                l.contains(".org/users.yaml: format:")
+                    && l.contains("\"alice\" missing from .org/users.yaml")
+            }),
+            "{r:?}"
+        );
+        for line in &r {
+            assert!(!line.contains("users/alice"), "{line}");
         }
     }
 
