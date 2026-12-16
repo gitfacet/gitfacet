@@ -139,7 +139,7 @@ export function AddServiceAccount({ repos }: { repos: AddServiceRepo[] }) {
         </Button>
       </div>
       <p className="text-xs text-muted-foreground">
-        It gets only the folders you grant it by name: never @all, never Full access. Its owner, if any, can create client secrets for it too.
+        It follows the same folder, group, and @all grants as any member, capped at Write (never Full access). Its owner, if any, can create client secrets for it too.
       </p>
       {status}
       {reviewing && (

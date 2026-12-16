@@ -345,10 +345,10 @@ mod tests {
     }
 
     #[test]
-    fn service_accounts_are_not_in_all_and_never_admin() {
+    fn service_accounts_are_in_all_and_never_admin() {
         let a = ids("version: 2\ngrants:\n  \"@all\": read\n  etienne: admin\n").unwrap();
         assert_eq!(a.dir_role("claire", ""), Some(crate::Role::Read));
-        assert_eq!(a.dir_role("agent-ci", ""), None);
+        assert_eq!(a.dir_role("agent-ci", ""), Some(crate::Role::Read));
         let e = ids("version: 2\ngrants:\n  agent-ci: admin\n")
             .unwrap_err()
             .to_string();
@@ -387,8 +387,8 @@ mod tests {
     }
 
     #[test]
-    fn service_accounts_cannot_be_group_members() {
-        let e = Acl::from_files([
+    fn service_accounts_can_be_group_members() {
+        let a = Acl::from_files([
             (".org/identities.yaml", IDS),
             (
                 ".org/groups/ci.yaml",
@@ -396,12 +396,8 @@ mod tests {
             ),
             (".permissions", "version: 2\ngrants:\n  \"@ci\": write\n"),
         ])
-        .unwrap_err()
-        .to_string();
-        assert!(
-            e.contains("service account \"agent-ci\" cannot be a group member"),
-            "{e}"
-        );
+        .unwrap();
+        assert_eq!(a.dir_role("agent-ci", ""), Some(crate::Role::Write));
     }
 
     #[test]

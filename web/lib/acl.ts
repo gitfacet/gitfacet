@@ -129,12 +129,12 @@ export function dirChain(path: string, type: EntryType): string[] {
 }
 
 function matches(rule: GrantRule, user: string, org: Org) {
-  // @all is a built-in group in the Rust ACL engine. An empty user is the
-  // sentinel used for a person absent from the directory and must never
-  // receive this grant. Service accounts are also excluded from @all.
-  if (rule.principal === "@all") return user.length > 0 && !isService(org, user);
+  // @all is a built-in group in the Rust ACL engine. It covers every identity
+  // declared in the directory, including service accounts. An empty user is
+  // the sentinel used for an identity absent from the directory.
+  if (rule.principal === "@all") return user.length > 0;
 
-  if (rule.principal.startsWith("@")) return !isService(org, user) && (org.groups[rule.principal.slice(1)]?.includes(user) ?? false);
+  if (rule.principal.startsWith("@")) return org.groups[rule.principal.slice(1)]?.includes(user) ?? false;
   return rule.principal === user;
 }
 

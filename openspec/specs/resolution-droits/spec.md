@@ -1,6 +1,6 @@
 # resolution-droits — specification
 
-> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/resolution-droits/spec.md`, consolidated on December 9, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) (ADR-001) and the role matrix of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md), section 2.3. Implementation status: algorithm in place in `server/crates/acl` (`resolve.rs`); `@all` is still a file-defined group there, to be replaced by the built-in group.
+> **Canonical specification** (source of truth). Derived from `openspec/changes/mvp-phase-1/specs/resolution-droits/spec.md`, consolidated on December 16, 2026 with the decisions in [`docs/adr/`](../../../docs/adr/README.md) (ADR-001) and the role matrix of [`tests/e2e/SCENARIOS.md`](../../../tests/e2e/SCENARIOS.md), section 2.3. Implementation status: algorithm in place in `server/crates/acl` (`resolve.rs`); `@all` is implemented as a built-in group and includes humans and service accounts.
 
 ## Purpose
 
@@ -60,7 +60,7 @@ When a `.permissions` contains `inherit: false`, the roles inherited from parent
 - **THEN** it still obtains `none`
 
 ### Requirement: Group membership
-An `@g` entry SHALL designate exactly the identifiers listed in `members` of `.org/groups/g.yaml`. `@all` SHALL designate any authenticated identity, without a file (`format-permissions` capability, "Built-in @all group"). The comparison of identifiers MUST be exact.
+An `@g` entry SHALL designate exactly the identifiers listed in `members` of `.org/groups/g.yaml`, including service accounts. `@all` SHALL designate every authenticated directory identity, including service accounts, without a file (`format-permissions` capability, "Built-in @all group"). The comparison of identifiers MUST be exact.
 
 #### Scenario: identity without a group covered by @all (L09)
 - **WHEN** the gateway computes zoe's role on `rh/politique-rh.md`
@@ -119,7 +119,7 @@ A folder that inherits SHALL be administered by whoever has `admin` on it throug
 - **THEN** julien is accepted, antoine is refused (`non-autorise`)
 
 ### Requirement: Set of readers of a path
-The set of readers of a path P in a permissions state SHALL be the pair (A, S): A is true if `@all` gives at least `read` on P through the effective inheritance chain; S is the set of identifiers that have at least `read` on P (members of the cited groups, cited identifiers, repository admins), and S is empty when A is true (everyone already reads). Two paths MUST have the same readers if and only if their pairs are equal. The readers of `.org/` are those of the root `/`.
+The set of readers of a path P in a permissions state SHALL be the pair (A, S): A is true if `@all` gives at least `read` on P through the effective inheritance chain; S is the set of identifiers that have at least `read` on P (members of the cited groups, cited identifiers, repository admins), and S is empty when A is true (everyone already reads). Two paths MUST have the same readers if and only if their pairs are equal. The readers of `.org/` are those of the root `/`, and a service account with root read access can read `.org/`.
 
 #### Scenario: readers of the reference set
 - **WHEN** the gateway computes the set of readers

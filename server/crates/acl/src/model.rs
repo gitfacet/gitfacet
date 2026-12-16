@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-/// Built-in group: every authenticated person. `.org/groups/all.yaml` is ignored on read
+/// Built-in group: every authenticated directory identity. `.org/groups/all.yaml` is ignored on read
 /// (backwards compatibility) and rejected on push.
 pub const ALL_GROUP: &str = "all";
 
@@ -59,7 +59,7 @@ pub struct Acl {
     pub groups: BTreeMap<String, BTreeSet<String>>,
     /// Folder (`""` = root, without trailing `/`) → rules.
     pub perms: BTreeMap<String, PermFile>,
-    /// Directory (required): name → identity at the provider, people and service accounts.
+    /// Directory (required): name → identity at the provider, users and service accounts.
     /// Read from `.org/identities.yaml`, or from the legacy `.org/users.yaml`.
     pub users: BTreeMap<String, UserEntry>,
     /// Path of the directory this state was read from (`""` when there is none).
@@ -72,8 +72,9 @@ pub enum IdentityKind {
     /// A person, signed in through the identity provider.
     #[default]
     User,
-    /// A service account (`agent-…`): a machine identity, owned by a person, that never holds
-    /// `admin`, is never a repository admin and is not part of `@all`.
+    /// A service account (`agent-…`): a machine identity, optionally owned by a person. Service
+    /// accounts can use the same grants, groups, and built-in `@all` group as people, but never
+    /// hold `admin`.
     Service,
 }
 

@@ -312,8 +312,8 @@ identities:
     sub: mch_3def             # its machine id`}</Pre>
           <p>
             A service account&apos;s name starts with <Code>agent-</Code>. It signs in with short-lived machine tokens created from
-            the team settings, is never a repository admin, is not part of <Code>@all</Code>, can&apos;t join groups, and gets at most{" "}
-            <Code>write</Code>: grant it folders by name. Repositories created before this format may still have{" "}
+            the team settings, is never a repository admin, gets at most <Code>write</Code> (even through <Code>@all</Code> or a group),
+            and can join groups and inherit <Code>@all</Code> grants just like a person. Repositories created before this format may still have{" "}
             <Code>.org/users.yaml</Code> (<Code>version: 2</Code>, <Code>users:</Code>); it keeps working, and the first change from the
             app renames it.
           </p>
