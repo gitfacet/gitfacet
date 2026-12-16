@@ -14,11 +14,23 @@ const ROLE_HINTS: Record<RoleKind, string> = {
 
 const roleKind = (role: string | undefined, owner?: boolean): RoleKind => (owner ? "owner" : role === "org:admin" ? "org:admin" : "org:member");
 
-/** Shows what a workspace role allows on hover or focus. */
-export function RoleHint({ role, owner, children }: { role: string | undefined; owner?: boolean; children: ReactNode }) {
+/**
+ * Shows what a workspace role allows on hover or focus. `focusable` puts a plain badge in the tab order
+ * so keyboard users reach the hint too; a picker inside is focusable on its own and needs no extra stop.
+ */
+export function RoleHint({ role, owner, focusable, children }: { role: string | undefined; owner?: boolean; focusable?: boolean; children: ReactNode }) {
   return (
     <Tooltip>
-      <TooltipTrigger render={<span className="inline-flex cursor-default" />}>{children}</TooltipTrigger>
+      <TooltipTrigger
+        render={
+          <span
+            tabIndex={focusable ? 0 : undefined}
+            className="inline-flex cursor-default rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          />
+        }
+      >
+        {children}
+      </TooltipTrigger>
       <TooltipContent>{ROLE_HINTS[roleKind(role, owner)]}</TooltipContent>
     </Tooltip>
   );

@@ -46,7 +46,7 @@ function Workspace({ row, admin, me }: { row: PersonRow; admin: boolean; me: str
       {row.member && editable ? (
         <MemberRole userId={row.member.userId} name={row.member.name} role={row.member.role} />
       ) : row.member ? (
-        <RoleHint role={role} owner={row.member.owner}>
+        <RoleHint role={role} owner={row.member.owner} focusable>
           <Badge variant={role === "org:admin" ? "secondary" : "outline"}>
             {row.member.owner ? "Workspace owner" : role === "org:admin" ? "Workspace admin" : "Workspace member"}
           </Badge>
