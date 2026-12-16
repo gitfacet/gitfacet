@@ -1,0 +1,231 @@
+//! Fail-closed freshness decisions and revocation fences.
+
+use crate::{layout::FacetRepository, periods_codec, refs, EngineConfig, EngineError};
+use gitacl_core::{
+    Checkpoint, FacetKey, FreshnessDecision, FreshnessRequest, NeverServeReason, Oid, PeriodRule,
+};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+#[derive(Clone, Default)]
+pub struct FreshnessGate {
+    fences: Arc<RwLock<HashSet<FacetKey>>>,
+}
+
+impl std::fmt::Debug for FreshnessGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreshnessGate")
+            .field("fenced_facets", &self.fenced_facets())
+            .finish()
+    }
+}
+
+impl FreshnessGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn arm_fence(&self, key: &FacetKey) {
+        self.fences.write().expect("fence lock").insert(key.clone());
+    }
+    pub fn clear_fence(&self, key: &FacetKey) {
+        self.fences.write().expect("fence lock").remove(key);
+    }
+    pub fn is_fenced(&self, key: &FacetKey) -> bool {
+        self.fences.read().expect("fence lock").contains(key)
+    }
+    pub fn fenced_facets(&self) -> usize {
+        self.fences.read().expect("fence lock").len()
+    }
+
+    pub fn check(
+        &self,
+        main_repo: &Path,
+        facets_repo: &Path,
+        request: &FreshnessRequest,
+        config: &EngineConfig,
+    ) -> Result<FreshnessDecision, EngineError> {
+        if self.is_fenced(&request.key) {
+            return Ok(FreshnessDecision::NeverServe {
+                reason: NeverServeReason::FenceArmed,
+                requires_rebuild: false,
+            });
+        }
+        if request.identity_binding_version == u64::MAX {
+            return Ok(FreshnessDecision::NeverServe {
+                reason: NeverServeReason::IdentityUnboundOrReassigned,
+                requires_rebuild: true,
+            });
+        }
+        if request.periods.filter_hash != request.key.filter_hash {
+            return Ok(FreshnessDecision::NeverServe {
+                reason: NeverServeReason::InvalidRules,
+                requires_rebuild: true,
+            });
+        }
+        let main = gix::open(main_repo).map_err(|_| EngineError::Internal)?;
+        let periods_id = refs::ref_oid(facets_repo, &refs::periods_ref(&request.key.filter_hash))?;
+        let Some(periods_id) = periods_id else {
+            return Ok(FreshnessDecision::UpdateFirst {
+                previous_tip: None,
+                checkpoint: None,
+            });
+        };
+        let stored = match cat_blob(facets_repo, periods_id).and_then(|bytes| {
+            periods_codec::decode_and_verify(
+                &bytes,
+                request.key.filter_hash,
+                config.max_periods,
+                config.max_rule_bytes,
+            )
+        }) {
+            Ok(periods) => periods,
+            Err(_) => {
+                return Ok(FreshnessDecision::NeverServe {
+                    reason: NeverServeReason::CorruptMetadata,
+                    requires_rebuild: true,
+                });
+            }
+        };
+        let (expected, expected_hash) = periods_codec::encode(&request.periods.rules);
+        if expected != request.periods.canonical_blob || expected_hash != request.key.filter_hash {
+            return Ok(FreshnessDecision::NeverServe {
+                reason: NeverServeReason::InvalidRules,
+                requires_rebuild: true,
+            });
+        }
+        let f2m = refs::ref_oid(facets_repo, &refs::f2m_ref(&request.key.filter_hash))?;
+        let m2f = refs::ref_oid(facets_repo, &refs::m2f_ref(&request.key.filter_hash))?;
+        if let (Some(f2m), Some(m2f)) = (f2m, m2f) {
+            if crate::mapping::validate(facets_repo, f2m).is_err()
+                || crate::mapping::validate(facets_repo, m2f).is_err()
+            {
+                return Ok(FreshnessDecision::NeverServe {
+                    reason: NeverServeReason::CorruptMetadata,
+                    requires_rebuild: true,
+                });
+            }
+        } else {
+            return Ok(FreshnessDecision::NeverServe {
+                reason: NeverServeReason::CorruptMetadata,
+                requires_rebuild: true,
+            });
+        }
+        let upstream = refs::ref_oid(
+            facets_repo,
+            &refs::upstream_ref(&request.key.filter_hash, &request.branch),
+        )?;
+        let facet = refs::ref_oid(
+            facets_repo,
+            &refs::branch_ref(&request.key.filter_hash, &request.branch),
+        )?;
+        let Some(upstream_tip) = upstream else {
+            return Ok(FreshnessDecision::UpdateFirst {
+                previous_tip: facet,
+                checkpoint: None,
+            });
+        };
+        if !is_commit(&main, upstream_tip) {
+            return Ok(FreshnessDecision::NeverServe {
+                reason: NeverServeReason::CorruptMetadata,
+                requires_rebuild: true,
+            });
+        }
+        // Semantic equality is checked for every decision that could otherwise expose or retain
+        // stored content. A changed pre-boundary revoke or retained move always fails closed.
+        if !rules_semantically_equal(&main, &stored.rules, &request.periods.rules, upstream_tip) {
+            let narrowed = request
+                .periods
+                .rules
+                .iter()
+                .any(|rule| rule.history_no_splice || !rule.exclude_paths.is_empty());
+            return Ok(FreshnessDecision::NeverServe {
+                reason: if narrowed {
+                    NeverServeReason::RetainedMove
+                } else {
+                    NeverServeReason::Revoked
+                },
+                requires_rebuild: true,
+            });
+        }
+        let checkpoint = Some(Checkpoint {
+            last_upstream: upstream_tip,
+            facet_tip: facet,
+            periods_blob_oid: periods_id,
+            periods_hash: stored.filter_hash,
+        });
+        if upstream_tip == request.remote_head || request.allow_content_lag {
+            Ok(FreshnessDecision::ServeNow {
+                facet_tip: facet,
+                upstream_tip,
+            })
+        } else {
+            Ok(FreshnessDecision::UpdateFirst {
+                previous_tip: facet,
+                checkpoint,
+            })
+        }
+    }
+}
+
+fn cat_blob(repo: &Path, oid: Oid) -> Result<Vec<u8>, EngineError> {
+    let repository = gix::open(repo).map_err(|_| EngineError::Internal)?;
+    let blob = repository
+        .find_blob(gix::ObjectId::from_bytes_or_panic(oid.as_bytes()))
+        .map_err(|_| EngineError::CorruptMetadata)?;
+    Ok(blob.data.to_vec())
+}
+
+fn is_commit(repo: &gix::Repository, oid: Oid) -> bool {
+    repo.find_commit(gix::ObjectId::from_bytes_or_panic(oid.as_bytes()))
+        .is_ok()
+}
+
+/// Compare effective rules through a checkpoint. Every period that starts at the root or at an
+/// ancestor of `boundary` contributes to the comparison.
+pub fn rules_semantically_equal(
+    main_repo: &gix::Repository,
+    old: &[PeriodRule],
+    new: &[PeriodRule],
+    boundary: Oid,
+) -> bool {
+    fn effective<'a>(
+        repo: &gix::Repository,
+        rules: &'a [PeriodRule],
+        boundary: Oid,
+    ) -> Vec<&'a PeriodRule> {
+        rules
+            .iter()
+            .filter(|rule| {
+                rule.start_main
+                    .is_none_or(|start| crate::project::is_ancestor(repo, start, boundary))
+            })
+            .collect()
+    }
+    let old = effective(main_repo, old, boundary);
+    let new = effective(main_repo, new, boundary);
+    old.iter()
+        .map(|rule| {
+            (
+                rule.start_main,
+                &rule.include_dirs,
+                &rule.include_files,
+                &rule.exclude_paths,
+                rule.history_no_splice,
+            )
+        })
+        .eq(new.iter().map(|rule| {
+            (
+                rule.start_main,
+                &rule.include_dirs,
+                &rule.include_files,
+                &rule.exclude_paths,
+                rule.history_no_splice,
+            )
+        }))
+}
+
+pub fn fresh_gate_for(repo: &FacetRepository) -> FreshnessGate {
+    let _ = repo.path();
+    FreshnessGate::new()
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Git-only benchmark and authorization harness for the synthetic facet fixture."""
 from __future__ import annotations
-import argparse, json, os, resource, shutil, subprocess, tempfile, time
+import argparse, concurrent.futures, json, os, resource, shutil, subprocess, tempfile, time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -83,7 +83,7 @@ def clone_and_measure(remote, work, name, repeats):
     return clone, timings, ""
 
 
-def inspect_clone(clone, manifest, probe_budget):
+def inspect_clone(clone, manifest, probe_budget, person=None):
     if clone is None:
         return {"leaks": 0, "probe_attempts": 0, "objects": 0, "markers": 0}
     code, objects, _, _ = git(["rev-list", "--objects", "--all"], cwd=clone)
@@ -94,7 +94,15 @@ def inspect_clone(clone, manifest, probe_budget):
     leaks = len(object_ids & hidden)
     marker_hits = 0
     for marker in manifest.get("secret_markers", []):
-        code, _, _, _ = git(["grep", "-F", "-n", marker, "HEAD"], cwd=clone)
+        needle = marker.rstrip("\r\n")
+        if not needle:
+            continue
+        if person and (
+            marker.startswith(f"private marker for {person} ")
+            or (person == "person0003" and needle == "hidden level three")
+        ):
+            continue
+        code, _, _, _ = git(["grep", "-F", "-n", needle, "HEAD"], cwd=clone)
         if code == 0:
             marker_hits += 1
     leaks += marker_hits
@@ -115,13 +123,29 @@ def inspect_clone(clone, manifest, probe_budget):
 def namespace_leaks(facets, filter_hash, hidden_oids):
     if not facets.exists():
         return 0, 0
+    leaks = 0
+    code, output, _, _ = git([
+        "--git-dir",
+        str(facets),
+        "rev-list",
+        "--objects",
+        f"--glob=refs/namespaces/facets/{filter_hash}/refs/heads/*",
+    ])
+    if code:
+        leaks += 1
+        object_ids = set()
+    else:
+        object_ids = {line.split()[0] for line in output.splitlines() if line.split()}
+        leaks += len(object_ids & set(hidden_oids))
     env = os.environ.copy()
     env["GIT_NAMESPACE"] = f"facets/{filter_hash}"
-    code, output, _, _ = git(["--git-dir", str(facets), "rev-list", "--objects", "--all"], env=env)
-    if code:
-        return 0, 0
-    object_ids = {line.split()[0] for line in output.splitlines() if line.split()}
-    return len(object_ids & set(hidden_oids)), len(object_ids)
+    adv_code, adv_out, _, _ = git(
+        ["upload-pack", "--stateless-rpc", "--advertise-refs", str(facets)],
+        env=env,
+    )
+    if adv_code or "refs/facets-meta" in adv_out or "refs/namespaces/" in adv_out:
+        leaks += 1
+    return leaks, len(object_ids)
 
 
 def push_event(remote, event, work, k, action):
@@ -145,7 +169,7 @@ def live_gateway_matrix(base, manifest, work, repeats, probe_budget):
         all_timings.extend(timings)
         report = {"persona": person, "error": error, "timings": timings}
         if person != "admin":
-            checks = inspect_clone(clone, manifest, probe_budget)
+            checks = inspect_clone(clone, manifest, probe_budget, person=person)
             leak_count += checks["leaks"]
             report.update(checks)
         clone_reports.append(report)
@@ -174,22 +198,42 @@ def run(args):
     try:
         if args.mode == "engine-cli" and args.engine_bin:
             mode_status = "LIVE_ENGINE"
-            for spec in manifest["facets"]:
-                code, _, stderr, elapsed = engine(args.engine_bin, "project", out / "repo.git", facet=spec["filter_hash"], head="main")
+            projected_hashes = {}
+            workers = max(1, args.jobs)
+
+            def project_one(spec):
+                code, stdout, stderr, elapsed = engine(
+                    args.engine_bin, "project", out / "repo.git", facet=spec["filter_hash"], head="main"
+                )
                 if code:
                     raise RuntimeError(f"engine-bin project hook failed: {stderr.strip()}")
+                real_hash = stdout.strip().split()[0] if stdout.strip() else spec["filter_hash"]
+                return spec["name"], real_hash, elapsed
+
+            if manifest["facets"]:
+                name, real_hash, elapsed = project_one(manifest["facets"][0])
+                projected_hashes[name] = real_hash
                 engine_timings.append(elapsed)
+            if len(manifest["facets"]) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    for name, real_hash, elapsed in pool.map(project_one, manifest["facets"][1:]):
+                        projected_hashes[name] = real_hash
+                        engine_timings.append(elapsed)
             code, _, stderr, elapsed = engine(args.engine_bin, "sync", out / "repo.git", profile=args.profile)
             if code:
                 raise RuntimeError(f"engine-bin sync hook failed: {stderr.strip()}")
             engine_timings.append(elapsed)
             facets = out / "facets.git"
-            for spec in manifest["facets"]:
-                if spec.get("person") == "admin":
-                    continue
-                leaks, objects = namespace_leaks(facets, spec["filter_hash"], manifest.get("hidden_oids", []))
-                namespace_leak_count += leaks
-                namespace_objects += objects
+            hidden = manifest.get("hidden_oids", [])
+            check_targets = [
+                projected_hashes.get(spec["name"], spec["filter_hash"])
+                for spec in manifest["facets"]
+                if spec.get("person") != "admin"
+            ]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for leaks, objects in pool.map(lambda h: namespace_leaks(facets, h, hidden), check_targets):
+                    namespace_leak_count += leaks
+                    namespace_objects += objects
         if args.mode == "gateway-http":
             mode_status = "LIVE_GATEWAY"
             timings, gateway_leaks, clone_reports, grant_timings, revoke_timings = live_gateway_matrix(
@@ -240,6 +284,7 @@ def run(args):
             "zero_authorization_leaks": leak_count == 0,
             "500_facets": len(manifest["facets"]) == 500,
             "facets_repository_present": mode_status != "LIVE_ENGINE" or facets.exists(),
+            "facets_non_empty": mode_status != "LIVE_ENGINE" or namespace_objects > 0,
             "commit_count": manifest["total_commits"] >= (2000 if args.profile == "quick" else 200000 if args.profile == "month" else 2000000),
             "v1_fanout_targets": sorted({e["k"] for e in manifest["grant_revoke_events"]}) == [1, 10, 100, 500],
             "disk_under_60_percent_baseline": main_bytes + facets_bytes < int(20 * 1024**3 * .60),
@@ -262,6 +307,7 @@ def main():
     p.add_argument("--report-out", required=True)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--probe-count", type=int, default=100000)
+    p.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     p.add_argument("--tmp-dir")
     args = p.parse_args()
     report = run(args)

@@ -14,40 +14,40 @@ Each task names its implementation targets, OpenSpec contract and verification c
 
 ## T1 — Storage and native policy
 
-- [ ] **T1.1** Implement `MainRepository` and `FacetRepository` in
+- [x] **T1.1** Implement `MainRepository` and `FacetRepository` in
   `server/crates/facet-engine/src/layout.rs` with `/cache/<tenant>/<repo>` validation and
   alternates. Contracts: `facet-engine` storage and isolation. Verify with
   `cargo test -p gitfacet-engine --test storage_tests`.
-- [ ] **T1.2** Implement `NativePolicyStore` in `server/crates/facet-engine/src/policy_store.rs`.
+- [x] **T1.2** Implement `NativePolicyStore` in `server/crates/facet-engine/src/policy_store.rs`.
   Contracts: `reference-repository`, `vue-filtree`. Verify with
   `cargo test -p gitfacet-engine --test policy_store_tests`.
-- [ ] **T1.3** Implement `GF-FACET-PERIODS\0v1\0` encode/decode and hash validation in
+- [x] **T1.3** Implement `GF-FACET-PERIODS\0v1\0` encode/decode and hash validation in
   `server/crates/facet-engine/src/periods_codec.rs`. Contracts: `facet-engine` period codec. Verify with
   `cargo test -p gitfacet-engine --test storage_tests`.
-- [ ] **T1.4** Implement ref transactions, metadata validation and crash recovery in
+- [x] **T1.4** Implement ref transactions, metadata validation and crash recovery in
   `server/crates/facet-engine/src/refs.rs`. Contracts: `facet-engine` atomicity and recovery. Verify with
   `cargo test -p gitfacet-engine --test storage_tests` and a forced-crash fixture.
 
 ## T2 — Projection and freshness
 
-- [ ] **T2.1** Implement `filter_tree` and memoization in `server/crates/facet-engine/src/tree.rs`. Contracts: `facet-engine`
+- [x] **T2.1** Implement `filter_tree` and memoization in `server/crates/facet-engine/src/tree.rs`. Contracts: `facet-engine`
   tree filtering and `vue-filtree` visibility. Verify with `cargo test -p gitfacet-engine --test projection_tests`.
-- [ ] **T2.2** Implement deterministic commits, f2m/m2f and DAG merge projection in
+- [x] **T2.2** Implement deterministic commits, f2m/m2f and DAG merge projection in
   `server/crates/facet-engine/src/commit.rs` and `src/project.rs`. Contracts: `facet-engine` projection. Verify with
   `cargo test -p gitfacet-engine --test projection_tests`.
-- [ ] **T2.3** Implement six event classes, semantic checkpoint reuse and V1 update-all fan-out in
+- [x] **T2.3** Implement six event classes, semantic checkpoint reuse and V1 update-all fan-out in
   `server/crates/facet-engine/src/project.rs`, `src/fanout.rs` and `src/singleflight.rs`. Contracts: `facet-engine` fan-out. Verify with
   `cargo test -p gitfacet-engine --test projection_tests`.
-- [ ] **T2.4** Implement Freshness Gate and pre-unlock revocation fence in `server/crates/facet-engine/src/freshness.rs`.
+- [x] **T2.4** Implement Freshness Gate and pre-unlock revocation fence in `server/crates/facet-engine/src/freshness.rs`.
   Contracts: `facet-engine`, `vue-filtree`, `controle-push`. Verify with
   `cargo test -p gitfacet-engine --test projection_tests`.
 
 ## T3 — Property and benchmark suites
 
-- [ ] **T3.1** Add `tests/oracle/josh/` and `server/crates/facet-engine/tests/three_way_property.rs` three-way property tests for incremental, rebuild and Josh
+- [x] **T3.1** Add `tests/oracle/josh/` and `server/crates/facet-engine/tests/three_way_property.rs` three-way property tests for incremental, rebuild and Josh
   oracle trees. Contracts: `facet-engine` oracle and `banc-e2e`. Verify with
   `JOSH_ORACLE=1 cargo test -p gitfacet-engine --test three_way_property`.
-- [ ] **T3.2** Add deterministic 400–500 facet generator and Git-only K=1/10/100/500 benchmark in `tests/facet-engine/`.
+- [x] **T3.2** Add deterministic 400–500 facet generator and Git-only K=1/10/100/500 benchmark in `tests/facet-engine/`.
   Contracts: `facet-engine`, `load-robustness`. Verify with
   `tests/facet-engine/run.sh --profile quick`.
 - [ ] **T3.3** Add security attempts for full, abbreviated, ancestor, tree, gitlink and multi-want

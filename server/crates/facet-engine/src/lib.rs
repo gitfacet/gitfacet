@@ -1,17 +1,27 @@
 //! Native Git materialized facet engine.
 
+pub mod commit;
 mod error;
+pub mod fanout;
+pub mod freshness;
 pub mod layout;
 pub mod maintenance;
 pub mod mapping;
 pub mod periods_codec;
 pub mod policy_store;
+pub mod project;
 pub mod refs;
+pub mod replay;
+pub mod singleflight;
 pub mod sync;
+pub mod tree;
 pub mod types;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 pub use error::EngineError;
 pub use gitacl_core::{
@@ -20,6 +30,7 @@ pub use gitacl_core::{
     ProjectOutcome, ProjectRequest, ProjectionMode, ReplayCommitInput, ReplayOutcome,
     ReplayRequest, Sha256,
 };
+pub use project::{classify_event, EventClass};
 
 /// Runtime budgets and storage settings for [`FacetEngine`].
 #[derive(Clone, Debug)]
@@ -59,14 +70,321 @@ impl Default for EngineConfig {
 #[derive(Clone, Debug)]
 pub struct FacetEngine {
     pub config: EngineConfig,
+    gate: freshness::FreshnessGate,
+    flights: singleflight::Singleflight,
+    fanout: fanout::FanoutIndex,
+    repositories: Arc<Mutex<RepositoryMap>>,
+    registered_periods: Arc<Mutex<HashMap<(FacetKey, String), FacetPeriods>>>,
 }
+
+type RepositoryPair = (Arc<layout::MainRepository>, Arc<layout::FacetRepository>);
+type RepositoryMap = HashMap<String, RepositoryPair>;
 
 impl FacetEngine {
     pub fn new(config: EngineConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            gate: freshness::FreshnessGate::new(),
+            flights: singleflight::Singleflight::new(),
+            fanout: fanout::FanoutIndex::new(),
+            repositories: Arc::new(Mutex::new(HashMap::new())),
+            registered_periods: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    async fn register_facet_periods(&self, key: &FacetKey, branch: &str, periods: &FacetPeriods) {
+        self.registered_periods
+            .lock()
+            .await
+            .insert((key.clone(), branch.to_string()), periods.clone());
+        let prefixes = periods
+            .rules
+            .iter()
+            .flat_map(|rule| rule.include_dirs.iter().chain(rule.include_files.iter()))
+            .map(|path| path.trim_end_matches('/').to_string())
+            .collect::<Vec<_>>();
+        self.fanout.register(key, branch, prefixes);
+    }
+
+    async fn repositories(
+        &self,
+        key: &gitacl_core::RepoKey,
+    ) -> Result<(Arc<layout::MainRepository>, Arc<layout::FacetRepository>), EngineError> {
+        let key_string = key.as_str().to_string();
+        if let Some(found) = self.repositories.lock().await.get(&key_string).cloned() {
+            return Ok(found);
+        }
+        let (tenant, repo) = key.as_str().split_once('\0').ok_or(EngineError::Internal)?;
+        let (main, facet) = layout::repositories(
+            &self.config.cache_root,
+            &gitacl_core::TenantContext {
+                id: tenant.to_string(),
+                repo: repo.to_string(),
+                branch: "main".to_string(),
+            },
+        )?;
+        let found = (Arc::new(main), Arc::new(facet));
+        self.repositories
+            .lock()
+            .await
+            .insert(key_string, found.clone());
+        Ok(found)
+    }
+}
+
+impl gitacl_core::FacetStore for FacetEngine {
+    fn main_head(
+        &self,
+        repo: &gitacl_core::RepoKey,
+        branch: &str,
+    ) -> impl std::future::Future<Output = Result<Oid, EngineError>> + Send {
+        let this = self.clone();
+        let repo = repo.clone();
+        let branch = branch.to_string();
+        async move {
+            let (main, _) = this.repositories(&repo).await?;
+            sync::main_head(&main, &branch)
+        }
+    }
+    fn sync_main(
+        &self,
+        repo: &gitacl_core::RepoKey,
+        _expected_remote: Option<Oid>,
+    ) -> impl std::future::Future<Output = Result<MainSync, EngineError>> + Send {
+        let this = self.clone();
+        let repo = repo.clone();
+        async move {
+            let (main, _) = this.repositories(&repo).await?;
+            let branch = "main".to_string();
+            let head = sync::main_head(&main, &branch)?;
+            Ok(MainSync {
+                branch,
+                head,
+                updated: false,
+                removed_branches: Vec::new(),
+            })
+        }
+    }
+    fn facet_ref(
+        &self,
+        key: &FacetKey,
+        branch: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Oid>, EngineError>> + Send {
+        let this = self.clone();
+        let key = key.clone();
+        let branch = branch.to_string();
+        async move {
+            let (_, facets) = this.repositories(&key.repo).await?;
+            refs::ref_oid(facets.path(), &refs::branch_ref(&key.filter_hash, &branch))
+        }
+    }
+    fn project_facet(
+        &self,
+        request: ProjectRequest,
+    ) -> impl std::future::Future<Output = Result<ProjectOutcome, EngineError>> + Send {
+        let this = self.clone();
+        async move {
+            let (main, facets) = this.repositories(&request.key.repo).await?;
+            this.register_facet_periods(&request.key, &request.branch, &request.periods)
+                .await;
+            let key = singleflight::SingleflightKey {
+                repo: request.key.repo.clone(),
+                filter_hash: request.key.filter_hash,
+                branch: request.branch.clone(),
+            };
+            let config = this.config.clone();
+            this.flights
+                .run(key, move || async move {
+                    project::project_facet(&config, &main, &facets, request)
+                })
+                .await
+        }
+    }
+    fn freshness(
+        &self,
+        request: FreshnessRequest,
+    ) -> impl std::future::Future<Output = Result<FreshnessDecision, EngineError>> + Send {
+        let this = self.clone();
+        async move {
+            let (main, facets) = this.repositories(&request.key.repo).await?;
+            this.register_facet_periods(&request.key, &request.branch, &request.periods)
+                .await;
+            this.gate
+                .check(main.path(), facets.path(), &request, &this.config)
+        }
+    }
+    fn replay_onto_head(
+        &self,
+        request: ReplayRequest,
+    ) -> impl std::future::Future<Output = Result<ReplayOutcome, EngineError>> + Send {
+        let this = self.clone();
+        async move {
+            let (main, facets) = this.repositories(&request.key.repo).await?;
+            replay::replay_onto_head(&this.config, &main, &facets, request)
+        }
+    }
+    fn publish_push_and_fanout(
+        &self,
+        request: FanoutRequest,
+    ) -> impl std::future::Future<Output = Result<FanoutOutcome, EngineError>> + Send {
+        let this = self.clone();
+        async move {
+            if request.targets.is_empty() {
+                return Ok(FanoutOutcome::default());
+            }
+            let old_head = None;
+            let config = this.config.clone();
+            let index = this.fanout.clone();
+            let (main, _) = {
+                let first = request.targets.first().ok_or(EngineError::Unavailable)?;
+                this.repositories(&first.key.repo).await?
+            };
+            let registered = this.registered_periods.clone();
+            let gate = this.gate.clone();
+            let upstream_head = request.upstream_head;
+            fanout::fanout(
+                &index,
+                &config,
+                main.path(),
+                old_head,
+                request,
+                move |target| {
+                    let this = this.clone();
+                    let registered = registered.clone();
+                    let gate = gate.clone();
+                    async move {
+                        let (main, facets) = this.repositories(&target.key.repo).await?;
+                        let periods = registered
+                            .lock()
+                            .await
+                            .get(&(target.key.clone(), target.branch.clone()))
+                            .cloned()
+                            .or_else(|| {
+                                let repo = gix::open(facets.path()).ok()?;
+                                let periods_oid = refs::ref_oid(
+                                    facets.path(),
+                                    &refs::periods_ref(&target.key.filter_hash),
+                                )
+                                .ok()??;
+                                let blob = repo
+                                    .find_blob(gix::ObjectId::from_bytes_or_panic(
+                                        periods_oid.as_bytes(),
+                                    ))
+                                    .ok()?;
+                                periods_codec::decode_and_verify(
+                                    &blob.data,
+                                    target.key.filter_hash,
+                                    this.config.max_periods,
+                                    this.config.max_rule_bytes,
+                                )
+                                .ok()
+                                .map(|mut periods| {
+                                    periods.canonical_blob_oid = periods_oid;
+                                    periods
+                                })
+                            })
+                            .ok_or(EngineError::CorruptMetadata)?;
+                        let stored_periods = refs::ref_oid(
+                            facets.path(),
+                            &refs::periods_ref(&target.key.filter_hash),
+                        )?;
+                        let stored_upstream = refs::ref_oid(
+                            facets.path(),
+                            &refs::upstream_ref(&target.key.filter_hash, &target.branch),
+                        )?;
+                        let stored_facet = refs::ref_oid(
+                            facets.path(),
+                            &refs::branch_ref(&target.key.filter_hash, &target.branch),
+                        )?;
+                        let checkpoint = stored_periods.zip(stored_upstream).map(
+                            |(periods_blob_oid, last_upstream)| Checkpoint {
+                                last_upstream,
+                                facet_tip: stored_facet,
+                                periods_blob_oid,
+                                periods_hash: target.key.filter_hash,
+                            },
+                        );
+                        let result = project::project_facet(
+                            &this.config,
+                            &main,
+                            &facets,
+                            ProjectRequest {
+                                key: target.key.clone(),
+                                branch: target.branch.clone(),
+                                target_head: upstream_head,
+                                periods,
+                                checkpoint,
+                                mode: ProjectionMode::Incremental,
+                            },
+                        );
+                        match result {
+                            Ok(_) => {
+                                gate.clear_fence(&target.key);
+                                Ok(())
+                            }
+                            Err(error) => {
+                                gate.arm_fence(&target.key);
+                                Err(error)
+                            }
+                        }
+                    }
+                },
+            )
+            .await
+        }
+    }
+    fn arm_revocation_fence(
+        &self,
+        key: &FacetKey,
+    ) -> impl std::future::Future<Output = Result<(), EngineError>> + Send {
+        let gate = self.gate.clone();
+        let key = key.clone();
+        async move {
+            gate.arm_fence(&key);
+            Ok(())
+        }
+    }
+    fn clear_revocation_fence(
+        &self,
+        key: &FacetKey,
+    ) -> impl std::future::Future<Output = Result<(), EngineError>> + Send {
+        let gate = self.gate.clone();
+        let key = key.clone();
+        async move {
+            gate.clear_fence(&key);
+            Ok(())
+        }
+    }
+    fn health(
+        &self,
+    ) -> impl std::future::Future<Output = Result<EngineHealth, EngineError>> + Send {
+        let this = self.clone();
+        async move {
+            let repos = this.repositories.lock().await;
+            let registered = repos
+                .values()
+                .map(|(main, facets)| (main.path().to_path_buf(), facets.path().to_path_buf()))
+                .collect::<Vec<_>>();
+            let active_readers = repos.values().map(|(main, _)| main.active_readers()).sum();
+            let mut paths = registered.clone();
+            let mut known = registered.into_iter().collect::<HashSet<_>>();
+            for pair in maintenance::scan_repository_pairs(&this.config.cache_root) {
+                if known.insert(pair.clone()) {
+                    paths.push(pair);
+                }
+            }
+            Ok(maintenance::measure_health_many(
+                &this.config.cache_root,
+                paths,
+                this.config.disk_reserve_ratio,
+                this.flights.queue_depth(),
+                active_readers,
+                this.gate.fenced_facets(),
+            ))
+        }
     }
 }

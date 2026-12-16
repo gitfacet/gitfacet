@@ -36,49 +36,52 @@ impl NativePeriodRule {
 
     /// Returns whether `path` is visible under this rule using longest-prefix cell precedence.
     pub fn matches_path(&self, path: &str) -> bool {
+        self.matches_parts(path, "")
+    }
+
+    // Treat base and suffix as a single path so synthetic descendant probes use the
+    // same precedence as real files without constructing a temporary String.
+    fn matches_parts(&self, base: &str, suffix: &str) -> bool {
+        let len = base.len() + suffix.len();
+        let starts_with = |candidate: &str| {
+            base.starts_with(candidate)
+                || candidate
+                    .strip_prefix(base)
+                    .is_some_and(|rest| suffix.starts_with(rest))
+        };
+        let equals = |candidate: &str| candidate.len() == len && starts_with(candidate);
         if self
             .exclude_paths
             .iter()
-            .any(|excluded| excluded.trim_end_matches('/') == path)
+            .any(|path| equals(path.trim_end_matches('/')))
         {
             return false;
         }
-        if self.include_files.iter().any(|file| file == path) {
+        if self.include_files.iter().any(|file| equals(file)) {
             return true;
         }
-        let best_include = self
+        let Some(inc_len) = self
             .include_dirs
             .iter()
-            .filter_map(|dir| {
-                if dir.is_empty() {
-                    Some(0usize)
-                } else if path.starts_with(dir) {
-                    Some(dir.len())
-                } else {
-                    None
-                }
-            })
-            .max();
-        let Some(inc_len) = best_include else {
+            .filter(|dir| starts_with(dir))
+            .map(String::len)
+            .max()
+        else {
             return false;
         };
-        let best_exclude = self
-            .exclude_paths
-            .iter()
-            .filter_map(|excluded| {
-                let prefix = excluded.trim_end_matches('/');
-                if !prefix.is_empty()
-                    && path.len() > prefix.len()
-                    && path.starts_with(prefix)
-                    && path.as_bytes()[prefix.len()] == b'/'
-                {
-                    Some(prefix.len() + 1)
+        !self.exclude_paths.iter().any(|excluded| {
+            let prefix = excluded.trim_end_matches('/');
+            let n = prefix.len();
+            !prefix.is_empty()
+                && n < len
+                && n + 1 >= inc_len
+                && starts_with(prefix)
+                && (if n < base.len() {
+                    base.as_bytes()[n]
                 } else {
-                    None
-                }
-            })
-            .max();
-        best_exclude.is_none_or(|exc_len| inc_len > exc_len)
+                    suffix.as_bytes()[n - base.len()]
+                }) == b'/'
+        })
     }
 
     /// Returns whether a directory prefix (e.g. `"rh"` or `""` for root) can contain any
@@ -88,18 +91,19 @@ impl NativePeriodRule {
         if prefix.is_empty() {
             return !self.include_dirs.is_empty() || !self.include_files.is_empty();
         }
-        let probe = format!("{prefix}/_");
-        if self.matches_path(&probe) {
-            return true;
-        }
-        let prefix_slash = format!("{prefix}/");
-        self.include_dirs
-            .iter()
-            .any(|dir| dir.starts_with(&prefix_slash) && self.matches_path(&format!("{dir}_")))
+        let below = |path: &str| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        self.matches_parts(prefix, "/_")
+            || self
+                .include_dirs
+                .iter()
+                .any(|dir| below(dir) && self.matches_parts(dir, "_"))
             || self
                 .include_files
                 .iter()
-                .any(|file| file.starts_with(&prefix_slash) && self.matches_path(file))
+                .any(|file| below(file) && self.matches_path(file))
     }
 }
 
@@ -922,6 +926,63 @@ mod tests {
         assert!(rule.may_have_visible_descendants("rh"));
         assert!(rule.may_have_visible_descendants("rh/public"));
         assert!(!rule.may_have_visible_descendants("rh/public/secret"));
+    }
+
+    #[test]
+    fn descendant_visibility_matches_exhaustive_path_probes() {
+        let dirs = ["", "a/", "a/b/c/", "foobar/", "é/"];
+        let files = ["a/b/exact", "foo/file", "a/b/_"];
+        let excludes = ["a/", "a/b", "a/b/c/", "a/b/exact", "a/b/_/"];
+        let prefixes = [
+            "", "a", "a/b", "a/b/c", "a/b/c/d", "a/bb", "foo", "foobar", "é", "other",
+        ];
+        // Enumerate all subsets, including ties, exact file overrides and a literal "_" file.
+        for mask in 0..1usize << (dirs.len() + files.len() + excludes.len()) {
+            let mut bits = mask;
+            let mut subset = |values: &[&str]| {
+                values
+                    .iter()
+                    .filter_map(|&value| {
+                        let set = bits & 1 != 0;
+                        bits >>= 1;
+                        set.then(|| value.to_owned())
+                    })
+                    .collect()
+            };
+            let rule = NativePeriodRule {
+                start_main: None,
+                include_dirs: subset(&dirs),
+                include_files: subset(&files),
+                exclude_paths: subset(&excludes),
+                history_no_splice: false,
+            };
+            for prefix in prefixes {
+                let expected = if prefix.is_empty() {
+                    !rule.include_dirs.is_empty() || !rule.include_files.is_empty()
+                } else {
+                    let slash = format!("{prefix}/");
+                    rule.matches_path(&format!("{slash}_"))
+                        || rule.include_dirs.iter().any(|dir| {
+                            dir.starts_with(&slash) && rule.matches_path(&format!("{dir}_"))
+                        })
+                        || rule
+                            .include_files
+                            .iter()
+                            .any(|file| file.starts_with(&slash) && rule.matches_path(file))
+                };
+                for input in [
+                    prefix.to_owned(),
+                    format!("{prefix}/"),
+                    format!("{prefix}//"),
+                ] {
+                    assert_eq!(
+                        rule.may_have_visible_descendants(&input),
+                        expected,
+                        "{input:?} {rule:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

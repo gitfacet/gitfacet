@@ -235,8 +235,11 @@ pub fn generate(out: &Path, profile_name: &str, seed: u64) -> io::Result<Generat
     add_set(&mut importer, &mut initial, "closed-l1/closed-l2/mid.txt", "closed level two\n", true)?;
     add_set(&mut importer, &mut initial, "closed-l1/closed-l2/closed-l3/.permissions", &permissions(false, &[("person0003", "read")]), true)?;
     add_set(&mut importer, &mut initial, "closed-l1/closed-l2/closed-l3/secret.txt", "hidden level three\n", true)?;
+    add_set(&mut importer, &mut initial, "closed-l1/closed-l2/closed-l3/admin-only/.permissions", &permissions(false, &[("@root-admins", "admin")]), true)?;
+    add_set(&mut importer, &mut initial, "closed-l1/closed-l2/closed-l3/admin-only/secret.txt", "admin-only nested level four secret\n", true)?;
     add_set(&mut importer, &mut initial, "hidden-only/secret.txt", "hidden-only content\n", true)?;
     secret_markers.push("hidden level three\n".into());
+    secret_markers.push("admin-only nested level four secret\n".into());
     secret_markers.push("hidden-only content\n".into());
     for spec in &specs {
         add_set(&mut importer, &mut initial, &format!("{}/.permissions", spec.target_folder), &permissions(false, &[(&spec.person, "read")]), true)?;
@@ -312,7 +315,7 @@ pub fn generate(out: &Path, profile_name: &str, seed: u64) -> io::Result<Generat
         let mut it = line.splitn(2, ' ');
         let oid = it.next().unwrap_or_default();
         let path = it.next().unwrap_or_default();
-        if path.contains("closed-l") || path.starts_with("hidden-only/") {
+        if path.starts_with("hidden-only/") || path.starts_with("closed-l1/closed-l2/closed-l3/admin-only/") {
             if !oid.is_empty() && !hidden_oids.iter().any(|x| x == oid) { hidden_oids.push(oid.to_string()); }
         }
     }

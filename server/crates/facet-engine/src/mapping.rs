@@ -2,7 +2,7 @@
 use crate::EngineError;
 use gitacl_core::Oid;
 use gix::bstr::ByteSlice;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 fn gix_oid(oid: Oid) -> gix::ObjectId {
@@ -182,14 +182,19 @@ pub fn stage_mapping_updates(
         }
     }
     let mut touched = std::collections::BTreeSet::new();
+    let mut val_blobs: HashMap<Oid, gix::ObjectId> = HashMap::new();
     for &(key, val) in updates {
         let h = key.to_hex();
         let fan = h[..2].to_string();
         let leaf = h[2..].to_string();
-        let blob = r
-            .write_blob(val.as_bytes())
-            .map_err(|_| EngineError::Internal)?
-            .detach();
+        let blob = match val_blobs.entry(val) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                r.write_blob(val.as_bytes())
+                    .map_err(|_| EngineError::Internal)?
+                    .detach(),
+            ),
+        };
         if !buckets.contains_key(&fan) {
             let existing_entries = bucket_ids
                 .get(&fan)

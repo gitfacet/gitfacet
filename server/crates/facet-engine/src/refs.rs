@@ -51,6 +51,8 @@ pub fn delete_namespace(facets_repo: &Path, hash: &Sha256) -> Result<usize, Engi
         .arg(facets_repo)
         .args(["update-ref", "--stdin"])
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|_| EngineError::Internal)?;
     use std::io::Write;
@@ -160,6 +162,8 @@ pub fn commit_facet_transaction(
         .arg(facets_repo)
         .args(["update-ref", "--stdin"])
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|_| EngineError::Internal)?;
     use std::io::Write;
@@ -273,6 +277,13 @@ pub fn scan_and_validate_namespaces(
                 if let Ok(h) = Sha256::from_hex(hash) {
                     if ref_oid(facets_repo, &periods_ref(&h))?.is_none() {
                         bad.insert(hash.to_string());
+                    } else if let Some(branch) = rest
+                        .strip_prefix(hash)
+                        .and_then(|value| value.strip_prefix("/refs/heads/"))
+                    {
+                        if ref_oid(facets_repo, &upstream_ref(&h, branch))?.is_none() {
+                            bad.insert(hash.to_string());
+                        }
                     }
                 } else {
                     bad.insert(hash.to_string());

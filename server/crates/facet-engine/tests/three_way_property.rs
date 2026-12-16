@@ -1,0 +1,315 @@
+use gitacl_core::{Checkpoint, FacetKey, Oid, PeriodRule, ProjectRequest, ProjectionMode, Sha256};
+use gitfacet_engine::{
+    layout::{FacetRepository, MainRepository},
+    periods_codec,
+    project::classify_event,
+    EngineConfig,
+};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha20Rng;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+/// A small deterministic property harness. The full fixture generator supplies the large DAG
+/// benchmark, while this test keeps the projection invariants cheap enough for every CI run.
+#[test]
+fn seeded_random_periods_round_trip_without_hash_or_oid_drift() {
+    let mut rng = ChaCha20Rng::seed_from_u64(0x43914);
+    for _ in 0..100 {
+        let mut rules = vec![PeriodRule {
+            rule_id: Sha256([0; 32]),
+            start_main: None,
+            include_dirs: vec!["public/".into()],
+            include_files: Vec::new(),
+            exclude_paths: Vec::new(),
+            history_no_splice: false,
+        }];
+        if rng.gen_bool(0.5) {
+            rules.push(PeriodRule {
+                rule_id: Sha256([0; 32]),
+                start_main: Some(Oid([rng.gen(); 20])),
+                include_dirs: vec!["shared/".into()],
+                include_files: Vec::new(),
+                exclude_paths: if rng.gen_bool(0.5) {
+                    vec!["shared/private/".into()]
+                } else {
+                    Vec::new()
+                },
+                history_no_splice: rng.gen_bool(0.5),
+            });
+        }
+        let (bytes, hash) = periods_codec::encode(&rules);
+        let decoded = periods_codec::decode_and_verify(&bytes, hash, 32, 64 * 1024).unwrap();
+        let (again, again_hash) = periods_codec::encode(&decoded.rules);
+        assert_eq!(bytes, again);
+        assert_eq!(hash, again_hash);
+        assert_eq!(
+            classify_event(false, false, false, false, false),
+            gitfacet_engine::EventClass::Content
+        );
+    }
+}
+
+struct PropertyFixture {
+    _dir: TempDir,
+    main: MainRepository,
+    facets: FacetRepository,
+    work: PathBuf,
+}
+
+impl PropertyFixture {
+    fn new(seed: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_name = format!("org/repo-{seed}");
+        let main = MainRepository::new(dir.path(), "tenant", &repo_name).unwrap();
+        let facets = FacetRepository::new(&main).unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-b", "main"]);
+        git(&work, &["config", "user.name", "property"]);
+        git(&work, &["config", "user.email", "property@example.invalid"]);
+        Self {
+            _dir: dir,
+            main,
+            facets,
+            work,
+        }
+    }
+
+    fn commit(&self, message: &str) -> Oid {
+        git(&self.work, &["add", "-A"]);
+        git(&self.work, &["commit", "-m", message]);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.work)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        git(
+            &self.work,
+            &["push", self.main.path().to_str().unwrap(), "main"],
+        );
+        Oid::from_hex(&head).unwrap()
+    }
+}
+
+fn git(work: &Path, args: &[&str]) {
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(work)
+        .args(args)
+        .status()
+        .unwrap()
+        .success());
+}
+
+fn fixture_periods(seed: u64) -> gitacl_core::FacetPeriods {
+    let mut rng = ChaCha20Rng::seed_from_u64(seed);
+    let rule = PeriodRule {
+        rule_id: Sha256([0; 32]),
+        start_main: None,
+        include_dirs: vec!["public/".into()],
+        include_files: if rng.gen_bool(0.5) {
+            vec!["README".into()]
+        } else {
+            vec![]
+        },
+        exclude_paths: if rng.gen_bool(0.5) {
+            vec!["public/private/".into()]
+        } else {
+            vec![]
+        },
+        history_no_splice: rng.gen_bool(0.5),
+    };
+    let (canonical_blob, filter_hash) = periods_codec::encode(std::slice::from_ref(&rule));
+    gitacl_core::FacetPeriods {
+        rules: vec![rule],
+        canonical_blob,
+        canonical_blob_oid: Oid::ZERO,
+        filter_hash,
+    }
+}
+
+fn project(
+    fixture: &PropertyFixture,
+    head: Oid,
+    periods: gitacl_core::FacetPeriods,
+    mode: ProjectionMode,
+    checkpoint: Option<Checkpoint>,
+) -> gitacl_core::ProjectOutcome {
+    let key = FacetKey {
+        repo: gitacl_core::TenantContext {
+            id: "tenant".into(),
+            repo: fixture.main.repo().into(),
+            branch: "main".into(),
+        }
+        .cache_key(),
+        filter_hash: periods.filter_hash,
+    };
+    gitfacet_engine::project::project_facet(
+        &EngineConfig {
+            cache_root: fixture._dir.path().join("cache"),
+            ..EngineConfig::default()
+        },
+        &fixture.main,
+        &fixture.facets,
+        ProjectRequest {
+            key,
+            branch: "main".into(),
+            target_head: head,
+            periods,
+            checkpoint,
+            mode,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn seeded_merge_dags_match_incremental_and_rebuild_projection() {
+    if std::env::var("JOSH_ORACLE").ok().as_deref() == Some("1") {
+        let hook = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle/josh/run.sh");
+        if hook.is_file() {
+            assert!(Command::new(hook).status().unwrap().success());
+        }
+    }
+    for seed in 0..20u64 {
+        let fixture = PropertyFixture::new(seed);
+        std::fs::create_dir_all(fixture.work.join("public/private")).unwrap();
+        std::fs::write(fixture.work.join("public/file"), format!("public-{seed}")).unwrap();
+        std::fs::write(fixture.work.join("public/private/hidden"), b"hidden").unwrap();
+        let root = fixture.commit("root");
+        if seed % 4 == 0 {
+            std::fs::rename(
+                fixture.work.join("public/file"),
+                fixture.work.join("public/renamed"),
+            )
+            .unwrap();
+        } else if seed % 5 == 0 {
+            std::fs::remove_file(fixture.work.join("public/file")).unwrap();
+        }
+        std::fs::write(fixture.work.join("hidden-only"), b"secret").unwrap();
+        let boundary = fixture.commit("hidden-only");
+        git(&fixture.work, &["checkout", "-b", "side", &root.to_hex()]);
+        std::fs::write(fixture.work.join("public/side"), format!("side-{seed}")).unwrap();
+        let side = fixture.commit("side");
+        git(&fixture.work, &["checkout", "main"]);
+        git(
+            &fixture.work,
+            &["merge", "--no-ff", "-m", "merge", &side.to_hex()],
+        );
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&fixture.work)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let head = Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+        git(
+            &fixture.work,
+            &["push", fixture.main.path().to_str().unwrap(), "main"],
+        );
+        let periods = fixture_periods(seed);
+        let first = project(
+            &fixture,
+            boundary,
+            periods.clone(),
+            ProjectionMode::Rebuild,
+            None,
+        );
+        let periods_oid = gitfacet_engine::refs::ref_oid(
+            fixture.facets.path(),
+            &gitfacet_engine::refs::periods_ref(&periods.filter_hash),
+        )
+        .unwrap()
+        .unwrap();
+        let checkpoint = Checkpoint {
+            last_upstream: boundary,
+            facet_tip: first.facet_tip,
+            periods_blob_oid: periods_oid,
+            periods_hash: periods.filter_hash,
+        };
+        let incremental = project(
+            &fixture,
+            head,
+            periods.clone(),
+            ProjectionMode::Incremental,
+            Some(checkpoint),
+        );
+        let incremental_m2f_root = gitfacet_engine::refs::ref_oid(
+            fixture.facets.path(),
+            &gitfacet_engine::refs::m2f_ref(&periods.filter_hash),
+        )
+        .unwrap()
+        .unwrap();
+        let incremental_f2m_root = gitfacet_engine::refs::ref_oid(
+            fixture.facets.path(),
+            &gitfacet_engine::refs::f2m_ref(&periods.filter_hash),
+        )
+        .unwrap()
+        .unwrap();
+        let incremental_m2f =
+            gitfacet_engine::mapping::enumerate(fixture.facets.path(), incremental_m2f_root)
+                .unwrap();
+        let incremental_f2m =
+            gitfacet_engine::mapping::enumerate(fixture.facets.path(), incremental_f2m_root)
+                .unwrap();
+        let periods_hash = periods.filter_hash;
+        let rebuilt = project(&fixture, head, periods, ProjectionMode::Rebuild, None);
+        assert_eq!(incremental.facet_tip, rebuilt.facet_tip, "seed {seed}");
+        let rebuilt_m2f_root = gitfacet_engine::refs::ref_oid(
+            fixture.facets.path(),
+            &gitfacet_engine::refs::m2f_ref(&periods_hash),
+        )
+        .unwrap()
+        .unwrap();
+        let rebuilt_f2m_root = gitfacet_engine::refs::ref_oid(
+            fixture.facets.path(),
+            &gitfacet_engine::refs::f2m_ref(&periods_hash),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            incremental_m2f,
+            gitfacet_engine::mapping::enumerate(fixture.facets.path(), rebuilt_m2f_root).unwrap(),
+            "seed {seed} m2f"
+        );
+        assert_eq!(
+            incremental_f2m,
+            gitfacet_engine::mapping::enumerate(fixture.facets.path(), rebuilt_f2m_root).unwrap(),
+            "seed {seed} f2m"
+        );
+        assert_eq!(
+            incremental_m2f_root, rebuilt_m2f_root,
+            "seed {seed} m2f root"
+        );
+        assert_eq!(
+            incremental_f2m_root, rebuilt_f2m_root,
+            "seed {seed} f2m root"
+        );
+        let output = Command::new("git")
+            .args([
+                "--git-dir",
+                fixture.facets.path().to_str().unwrap(),
+                "rev-list",
+                "--objects",
+                "--glob=refs/namespaces/facets/*/refs/heads/*",
+            ])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("hidden-only"));
+        let advertised = Command::new("git")
+            .env("GIT_NAMESPACE", format!("facets/{periods_hash}"))
+            .args([
+                "upload-pack",
+                "--stateless-rpc",
+                "--advertise-refs",
+                fixture.facets.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&advertised.stdout).contains("refs/facets-meta"));
+    }
+}

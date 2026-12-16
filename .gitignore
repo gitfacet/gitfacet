@@ -15,3 +15,4 @@ node_modules/
 .ci-out/
 __pycache__/
 *.pyc
+tests/facet-engine/synthetic/target/

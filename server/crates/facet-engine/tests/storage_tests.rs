@@ -1,4 +1,9 @@
-use gitfacet_engine::{layout::MainRepository, periods_codec, Oid, PeriodRule};
+use gitfacet_engine::{
+    layout::{FacetRepository, MainRepository},
+    periods_codec, refs, Oid, PeriodRule, Sha256,
+};
+use std::collections::HashSet;
+use std::process::Command;
 use tempfile::tempdir;
 
 #[test]
@@ -76,6 +81,277 @@ fn mapping_lookup_and_incremental_updates_preserve_untouched_buckets() {
     );
     assert_eq!(mapping::enumerate(main.path(), next).unwrap().len(), 2);
     mapping::validate(main.path(), next).unwrap();
+}
+
+#[test]
+fn facet_transaction_has_atomic_cas_and_namespace_deletion() {
+    let dir = tempdir().unwrap();
+    let main = MainRepository::new(dir.path(), "tenant", "org/repo").unwrap();
+    let facets = FacetRepository::new(&main).unwrap();
+    let commit = git_commit(main.path());
+    let hash = Sha256([0x44; 32]);
+    let repo = facets.open().unwrap();
+    let periods = repo.write_blob(b"periods").unwrap().detach();
+    let periods = Oid::from_hex(&periods.to_string()).unwrap();
+    let root =
+        gitfacet_engine::mapping::stage_mapping_updates(facets.path(), None, &[(commit, commit)])
+            .unwrap();
+    refs::commit_facet_transaction(
+        main.path(),
+        facets.path(),
+        &hash,
+        "main",
+        Some(commit),
+        commit,
+        periods,
+        root,
+        root,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        refs::ref_oid(facets.path(), &refs::branch_ref(&hash, "main")).unwrap(),
+        Some(commit)
+    );
+    assert_eq!(
+        refs::commit_facet_transaction(
+            main.path(),
+            facets.path(),
+            &hash,
+            "main",
+            Some(commit),
+            commit,
+            periods,
+            root,
+            root,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        Err(gitfacet_engine::EngineError::ConcurrentConflict)
+    );
+    std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(facets.path())
+        .args(["pack-refs", "--all"])
+        .status()
+        .unwrap();
+    assert_eq!(refs::delete_namespace(facets.path(), &hash).unwrap(), 5);
+    assert!(
+        refs::ref_oid(facets.path(), &refs::branch_ref(&hash, "main"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn git_commit(repo: &std::path::Path) -> Oid {
+    let tree = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["mktree"])
+        .output()
+        .unwrap();
+    let tree = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+    let commit = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["commit-tree", &tree, "-m", "root"])
+        .env("GIT_AUTHOR_NAME", "tests")
+        .env("GIT_AUTHOR_EMAIL", "tests@example.invalid")
+        .env("GIT_COMMITTER_NAME", "tests")
+        .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
+        .output()
+        .unwrap();
+    let commit = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+    std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["update-ref", "refs/heads/main", &commit])
+        .status()
+        .unwrap();
+    Oid::from_hex(&commit).unwrap()
+}
+
+fn namespace_fixture(dir: &std::path::Path) -> (MainRepository, FacetRepository, Oid, Oid, Sha256) {
+    let main = MainRepository::new(dir, "tenant", "org/repo").unwrap();
+    let facets = FacetRepository::new(&main).unwrap();
+    let commit = git_commit(main.path());
+    let rule = PeriodRule {
+        rule_id: Sha256([0; 32]),
+        start_main: None,
+        include_dirs: vec![String::new()],
+        include_files: Vec::new(),
+        exclude_paths: Vec::new(),
+        history_no_splice: false,
+    };
+    let (bytes, computed_hash) = periods_codec::encode(&[rule]);
+    let periods = facets.open().unwrap().write_blob(&bytes).unwrap().detach();
+    let periods = Oid::from_hex(&periods.to_string()).unwrap();
+    let mapping =
+        gitfacet_engine::mapping::stage_mapping_updates(facets.path(), None, &[(commit, commit)])
+            .unwrap();
+    refs::commit_facet_transaction(
+        main.path(),
+        facets.path(),
+        &computed_hash,
+        "main",
+        Some(commit),
+        commit,
+        periods,
+        mapping,
+        mapping,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    (main, facets, commit, periods, computed_hash)
+}
+
+#[test]
+fn scan_and_validate_namespaces_rejects_corrupt_periods() {
+    let dir = tempdir().unwrap();
+    let (main, facets, _, _, hash) = namespace_fixture(dir.path());
+    let corrupt = facets
+        .open()
+        .unwrap()
+        .write_blob(b"corrupt")
+        .unwrap()
+        .detach();
+    let corrupt = Oid::from_hex(&corrupt.to_string()).unwrap();
+    Command::new("git")
+        .args(["--git-dir"])
+        .arg(facets.path())
+        .args(["update-ref", &refs::periods_ref(&hash), &corrupt.to_hex()])
+        .status()
+        .unwrap();
+    let bad = refs::scan_and_validate_namespaces(main.path(), facets.path(), 32, 4096).unwrap();
+    assert!(bad.contains(&hash.to_hex()));
+}
+
+#[test]
+fn scan_and_validate_namespaces_rejects_missing_upstream() {
+    let dir = tempdir().unwrap();
+    let (main, facets, _, _, hash) = namespace_fixture(dir.path());
+    Command::new("git")
+        .args(["--git-dir"])
+        .arg(facets.path())
+        .args(["update-ref", "-d", &refs::upstream_ref(&hash, "main")])
+        .status()
+        .unwrap();
+    let bad = refs::scan_and_validate_namespaces(main.path(), facets.path(), 32, 4096).unwrap();
+    assert!(bad.contains(&hash.to_hex()));
+}
+
+#[test]
+fn scan_and_validate_namespaces_rejects_corrupt_mapping_trees() {
+    for mapping_ref in [true, false] {
+        let dir = tempdir().unwrap();
+        let (main, facets, _, periods, hash) = namespace_fixture(dir.path());
+        let corrupt = facets
+            .open()
+            .unwrap()
+            .write_blob(b"not a mapping tree")
+            .unwrap()
+            .detach();
+        let corrupt = Oid::from_hex(&corrupt.to_string()).unwrap();
+        let name = if mapping_ref {
+            refs::m2f_ref(&hash)
+        } else {
+            refs::f2m_ref(&hash)
+        };
+        Command::new("git")
+            .args(["--git-dir"])
+            .arg(facets.path())
+            .args(["update-ref", &name, &corrupt.to_hex()])
+            .status()
+            .unwrap();
+        let bad = refs::scan_and_validate_namespaces(main.path(), facets.path(), 32, 4096).unwrap();
+        assert!(
+            bad.contains(&hash.to_hex()),
+            "periods object was {periods:?}"
+        );
+    }
+}
+
+#[test]
+fn maintain_repack_does_not_duplicate_main_blobs() {
+    let dir = tempdir().unwrap();
+    let main = MainRepository::new(dir.path(), "tenant", "org/repo").unwrap();
+    let facets = FacetRepository::new(&main).unwrap();
+    let main_repo = main.open().unwrap();
+    let blob = main_repo.write_blob(b"main blob").unwrap().detach();
+    let blob_hex = blob.to_string();
+    facets
+        .open()
+        .unwrap()
+        .write_object(gix::objs::Tree {
+            entries: vec![gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryMode::try_from(0o100644).unwrap(),
+                filename: "README".into(),
+                oid: blob,
+            }],
+        })
+        .unwrap();
+    let report = gitfacet_engine::maintenance::maintain_report(facets.path(), 0);
+    assert!(report.repack_ok || !facets.path().join("objects/pack").exists());
+    let packed = std::fs::read_dir(facets.path().join("objects/pack"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "idx"))
+        .any(|entry| {
+            Command::new("git")
+                .args(["verify-pack", "-v"])
+                .arg(entry.path())
+                .output()
+                .ok()
+                .is_some_and(|out| String::from_utf8_lossy(&out.stdout).contains(&blob_hex))
+        });
+    assert!(!packed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maintain_defers_repack_for_active_readers() {
+    let dir = tempdir().unwrap();
+    let main = MainRepository::new(dir.path(), "tenant", "org/repo").unwrap();
+    let facets = FacetRepository::new(&main).unwrap();
+    let _reader = facets.reader_guard();
+    let report = gitfacet_engine::maintenance::maintain_facet_repository(&facets)
+        .await
+        .unwrap();
+    assert!(report.deferred_due_to_readers);
+    assert!(report.prune_skipped_readers);
+}
+
+#[test]
+fn purge_orphaned_facets_removes_packed_namespace_refs() {
+    let dir = tempdir().unwrap();
+    let (main, facets, _, _, hash) = namespace_fixture(dir.path());
+    Command::new("git")
+        .args(["--git-dir"])
+        .arg(facets.path())
+        .args(["pack-refs", "--all"])
+        .status()
+        .unwrap();
+    let removed =
+        gitfacet_engine::maintenance::purge_orphaned_facets(&facets, &HashSet::new()).unwrap();
+    assert!(removed > 0);
+    assert!(
+        refs::ref_oid(facets.path(), &refs::branch_ref(&hash, "main"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(main.path().join("HEAD").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

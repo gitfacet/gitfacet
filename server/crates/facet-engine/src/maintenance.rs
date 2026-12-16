@@ -2,7 +2,7 @@
 use crate::{layout::FacetRepository, refs, EngineError};
 use gitacl_core::{EngineHealth, Sha256};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -11,6 +11,7 @@ pub struct MaintenanceReport {
     pub multi_pack_index_ok: bool,
     pub repack_ok: bool,
     pub prune_skipped_readers: bool,
+    pub deferred_due_to_readers: bool,
 }
 fn run(path: &Path, args: &[&str]) -> bool {
     Command::new("git")
@@ -60,6 +61,7 @@ pub fn maintain_report(path: &Path, active_readers: usize) -> MaintenanceReport 
         multi_pack_index_ok: midx,
         repack_ok: repack,
         prune_skipped_readers: skipped,
+        deferred_due_to_readers: skipped,
     }
 }
 pub async fn maintain_facet_repository(
@@ -121,6 +123,33 @@ fn size(path: &Path) -> u64 {
         .map(|e| size(&e.path()))
         .sum()
 }
+
+/// Discover repository pairs that were present on disk before the engine was created.
+pub fn scan_repository_pairs(cache_root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    fn visit(path: &Path, pairs: &mut Vec<(PathBuf, PathBuf)>) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if !candidate.is_dir() {
+                continue;
+            }
+            if candidate.file_name().and_then(|name| name.to_str()) == Some("main.git") {
+                let facets = candidate.with_file_name("facets.git");
+                if facets.is_dir() {
+                    pairs.push((candidate, facets));
+                }
+                continue;
+            }
+            visit(&candidate, pairs);
+        }
+    }
+
+    let mut pairs = Vec::new();
+    visit(cache_root, &mut pairs);
+    pairs
+}
 fn prune_empty_dirs(path: &Path) {
     let Ok(entries) = std::fs::read_dir(path) else {
         return;
@@ -146,6 +175,40 @@ fn available(path: &Path) -> u64 {
         })
         .unwrap_or(0)
 }
+
+pub fn measure_health_many(
+    cache_root: &Path,
+    repositories: impl IntoIterator<Item = (std::path::PathBuf, std::path::PathBuf)>,
+    disk_reserve_ratio: f64,
+    queue_depth: usize,
+    active_readers: usize,
+    fenced_facets: usize,
+) -> EngineHealth {
+    let mut main_bytes: u64 = 0;
+    let mut facets_bytes: u64 = 0;
+    for (main, facets) in repositories {
+        main_bytes = main_bytes.saturating_add(size(&main));
+        facets_bytes = facets_bytes.saturating_add(size(&facets));
+    }
+    let staging_bytes = size(&cache_root.join("staging"));
+    let avail = available(cache_root);
+    let total = avail
+        .saturating_add(main_bytes)
+        .saturating_add(facets_bytes)
+        .saturating_add(staging_bytes);
+    let ready = (total == 0) || ((avail as f64) >= ((total as f64) * disk_reserve_ratio));
+    EngineHealth {
+        ready,
+        main_bytes,
+        facets_bytes,
+        staging_bytes,
+        available_bytes: avail,
+        queue_depth,
+        active_readers,
+        fenced_facets,
+    }
+}
+
 pub fn measure_health(
     cache_root: &Path,
     main_repo: &Path,
