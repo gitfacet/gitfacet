@@ -1,7 +1,7 @@
 # reference-repository — specification
 
 ## Purpose
-Defines the gateway's local bare reference repository, shared upstream `ls-refs` branch-snapshot checks, atomic served-head switching tied to permission-rules loading, the loopback read-only Git service used by `josh-proxy`, upstream outage and envelope thresholds, and per-workspace isolation.
+Defines the gateway's local bare reference repository, shared upstream `ls-refs` branch-snapshot checks, atomic served-head switching tied to permission-rules loading, the native `MainRepository` and `FacetRepository`, upstream outage and envelope thresholds, and per-workspace isolation.
 
 ## Requirements
 
@@ -22,18 +22,19 @@ Rights computed at X MUST NEVER be applied to content or a write base whose effe
 - **WHEN** carole pushes again
 - **THEN** every check runs with the rules, rights history, permission files and paths of X', never with those of X
 
-### Requirement: Reference repository held by the gateway
-The gateway SHALL keep, per served repository, a bare reference repository under its reference directory (`<GITACL_REFERENCE_DIR>/<tenant>.git`, mode `0700`, readable only by the unprivileged gateway process: defaulting to `<GITACL_STATE_DIR>/reference/<tenant>.git` in stateless OSS, or stored at `/cache/reference/<tenant>.git` on the encrypted-at-rest Railway Volume mounted at `/cache` in SaaS #119, separate from `/cache/josh` and ephemeral `GITACL_STATE_DIR=/tmp/git-acl`), and never served to a client nor named in a response or the log. At each startup, before `/ready` returns 200, the gateway SHALL either build the bare copy from GitHub (if missing, empty, or invalid) or re-synchronize and strictly reset its refs (including every `refs/heads/*` head) against GitHub with the upstream token, so warm Volume state may shorten startup without ever trusting an unverified local head. Its loss SHALL have no functional consequence: it is rebuilt from the upstream repository. On any difference between the reference repository and the upstream repository, the upstream repository wins.
+### Requirement: MainRepository held by the gateway
+
+The gateway SHALL keep, per served repository, a validated native store under
+`/cache/<tenant>/<repo>/` with `main.git` and `facets.git`, mode `0700`, readable only by the
+unprivileged gateway process. At startup, before `/ready` returns 200, it SHALL build or strictly
+synchronize `main.git` from GitHub and validate or rebuild `facets.git` metadata. Warm state MAY
+shorten startup but MUST never be trusted without a fresh remote head and metadata validation. Loss
+of either local repository has no correctness consequence because the store is reconstructible.
 
 #### Scenario: start with an empty state directory
-- **GIVEN** an instance that starts with an empty reference directory (or cold Volume)
-- **WHEN** it becomes ready
-- **THEN** the reference repository holds the current head of `main` of the upstream repository, and `/ready` answered 503 until then
-
-#### Scenario: upstream rewound outside the gateway
-- **GIVEN** the served head is X and `main` is moved upstream to a commit that does not descend from X (emergency procedure)
-- **WHEN** the next action checks the upstream head
-- **THEN** the reference repository and the served head follow the upstream head, and the log carries an alert line without paths
+- **GIVEN** `/cache/<tenant>/<repo>/` is absent or empty
+- **WHEN** the gateway starts
+- **THEN** it builds `main.git`, initializes `facets.git` and becomes ready only after validation
 
 ### Requirement: Served head advances only with its rules
 The served head SHALL switch from X to a new head X' only once X' is in the reference repository and its rules, rights history and paths are loaded; the switch MUST be atomic. A rules load SHALL happen only if a permission file (any `.permissions` file and any file under `.org/`, deliberately wider than the subset validated by `format-permissions`) changed between X and X'. An action whose head check announced X' MUST wait for the switch and be served at X', never at X.
@@ -108,24 +109,21 @@ Rule-loading failures follow branch-scoped isolation so a broken non-default bra
 - **WHEN** bob runs `git ls-remote` or `git fetch`, sends `git-receive-pack` targeting `feat/broken`, and `/ready` is polled
 - **THEN** `feat/broken` is omitted from reads while `main` remains served, the push targeting `feat/broken` gets generic 503, the log carries `ALERT branch rules unavailable` without paths, and `/ready` stays `200`
 
-### Requirement: No-op reads with one upstream check and no josh call
-A no-op command (`git ls-remote`, or a no-change `git fetch` whose client view is already up to date so Git sends only `GET info/refs?service=git-upload-pack` and no `POST git-upload-pack`) makes one Git HTTP request serving repository data and therefore SHALL make **one** head check in all, shared when requests are simultaneous, and be answered from the advertisement of the view at `(head, filter)`, cached because it never changes. It MUST cause no request to josh-proxy once the view at that head has been advertised once.
+### Requirement: No-op reads with one upstream check and no native projection call
+A no-op command (`git ls-remote`, or a no-change `git fetch` whose client view is already up to date so Git sends only `GET info/refs?service=git-upload-pack` and no `POST git-upload-pack`) makes one Git HTTP request serving repository data and therefore SHALL make **one** head check in all, shared when requests are simultaneous, and be answered from the advertisement of the view at `(head, filter)`, cached because it never changes. It MUST cause no projection rebuild once the view at that head has been advertised once.
 
 #### Scenario: repeated no-op commands
 - **GIVEN** u01 has an up-to-date clone and the upstream answers in 150 ms per request
 - **WHEN** u01 runs `git ls-remote` three times and `git fetch` three times
-- **THEN** each command sends only `GET info/refs?service=git-upload-pack`, makes one head check and no request to josh-proxy, and the median duration is at most 0.6 s (settled; task 3.10 verifies)
+- **THEN** each command sends only `GET info/refs?service=git-upload-pack`, makes one head check and no projection rebuild, and the median duration is at most 0.6 s (settled; task 3.10 verifies)
 
-### Requirement: josh-proxy reads the reference repository
-In the all-in-one image, josh-proxy's upstream SHALL be an internal Git service of the gateway that serves each reference repository for reading only (`upload-pack`), listens on the container's local interface only, and requires a per-`(workspace, repository)` random secret generated at startup and held in memory only (`Authorization: Basic` forwarded through `josh-proxy --require-auth` per request, bound strictly to the requested repository path so one repository's credential cannot read another). josh-proxy MUST NOT receive the upstream token and MUST NOT reach the upstream repository.
+### Requirement: FacetEngine reads native repositories
 
-#### Scenario: josh-proxy isolated from GitHub
-- **WHEN** clients clone, fetch and push through the gateway
-- **THEN** the upstream repository only receives requests from the gateway itself, and josh-proxy's environment and requests carry no upstream token
+The gateway SHALL read and write `main.git` and `facets.git` directly through `FacetStore`. No loopback runtime process, filtered URL, upstream relay or external metadata service is used. The only serving path is a namespaced local upload-pack after the Freshness Gate.
 
-#### Scenario: internal service refuses writes and outsiders
-- **WHEN** a process of the container sends `git-receive-pack` to the internal service, or `git-upload-pack` without a valid secret matching that repository
-- **THEN** it receives 404 or 401/403 and the reference repository is unchanged
+#### Scenario: local native read
+- **WHEN** a client clones an up-to-date facet
+- **THEN** the request uses local Git objects and no runtime projection process or upstream relay
 
 ### Requirement: Reference repository isolated from pushed content
 The temporary repository that receives a push MUST NOT borrow objects from the reference repository (`controle-push`, "Isolated temporary repository"): only the replay repository, which no client reaches, MAY borrow them. No request of a client SHALL obtain an object of the reference repository other than through its own view.
@@ -209,14 +207,16 @@ A repository or a load outside the declared envelope while resources suffice SHA
 - **WHEN** more Git requests are in flight than `GITACL_MAX_CONNECTIONS=150` (the envelope's 100 clients, 8 pushes, margin), `/ready` and `/healthz` not counted
 - **THEN** the extra ones get 503 with `Retry-After` in under 1 s instead of waiting, and the others are served
 
-### Requirement: Workspace isolation
-Each workspace SHALL have its own reference repository (mode `0700`), filled and updated only with that workspace's upstream token, sharing no object with another one. Each `(workspace, repository)` SHALL carry its own in-memory internal secret on `Authorization: Basic` for the internal read-only Git service, which MUST enforce credential-to-path matching on every request so neither a direct loopback caller nor a `josh-proxy` request carrying workspace A's credential can read workspace B's reference repository.
+### Requirement: Tenant and repository isolation
 
-#### Scenario: two workspaces
-- **GIVEN** workspaces A and B on one hosted instance, and an object identifier that exists only in B
-- **WHEN** a member of A requests it, directly or through josh-proxy's route for A (or sends A's internal credential to B's internal route)
-- **THEN** the request is refused and nothing of B is sent
+Each tenant and repository SHALL have its own mode `0700` `main.git` and `facets.git` under
+`/cache/<tenant>/<repo>`. Repositories MUST share no object store, alternate or metadata tree.
+Every lock, reverse index, namespace and mapping key MUST include the tenant and repository key.
 
+#### Scenario: two repositories
+- **GIVEN** tenants A and B have different upstream objects
+- **WHEN** a caller for A requests an object or namespace belonging to B
+- **THEN** the request is refused and nothing from B is sent
 
 ### Requirement: Branch snapshot and all-head synchronization
 The reference repository SHALL obtain one shared upstream `ls-refs` response with `ref-prefix refs/heads/`, parse a `BranchSnapshot` (`BTreeMap<String, String>` of branch name to lower-case 40-hex commit), and synchronize all heads with `+refs/heads/*:refs/heads/*`, `--prune`, and `--no-tags`. Tags and non-head namespaces MUST remain absent. A malformed snapshot, duplicate branch with conflicting OIDs, missing default branch, or `GITACL_MAX_BRANCHES` overflow MUST fail safely before advertising any partial result. The upstream snapshot remains authoritative after rewinds and deletions.
@@ -244,18 +244,35 @@ The reference repository SHALL enforce `GITACL_MAX_BRANCHES`, default `200`, bef
 - **WHEN** a client runs `git ls-remote`
 - **THEN** the gateway returns generic HTTP `503` without exposing any branch list
 
-### Requirement: Branch-aware internal service
-The #90 loopback read-only Git service SHALL serve all synchronized `refs/heads/*` for Josh reads while preserving workspace/repository credential-to-path matching, mode `0700`, no upstream token in Josh, and no receive-pack endpoint. A client-facing request MUST still be authorized against a branch-local view before any object is sent.
+### Requirement: Branch-aware native service
 
-#### Scenario: loopback serves synchronized feature branches with workspace isolation
-- **GIVEN** synchronized `main` and `feat/x` in workspace A
-- **WHEN** loopback `josh-proxy` requests `feat/x` with workspace A's internal credential
-- **THEN** objects are served, whereas a `receive-pack` request or a cross-workspace credential is refused
+The native `FacetRepository` SHALL serve synchronized branch namespaces directly through local
+upload-pack. It MUST preserve tenant and repository isolation, mode `0700`, no upstream token in a
+child process and no receive-pack endpoint. A client request MUST be authorized against a
+branch-local facet before an object is sent.
 
-### Requirement: Multi-want upload staging
-A multi-want upload with at least two distinct `(H, F)` pairs SHALL use a fresh `0700` bare repository below `state_dir/uploads/`, with no alternates to the reference repository. It SHALL fetch each pinned pair through loopback Josh, verify each requested tip with `rev-parse`, and serve `git upload-pack --stateless-rpc` with the hardened configuration described in the design. The staging directory MUST be removed by the upload supervisor when the stream ends, times out, or when `HoldSession`/`ChildUploadStream` is dropped, including cancellation and disconnect.
+#### Scenario: native feature branch isolation
+- **GIVEN** synchronized `main` and `feat/x` in tenant A
+- **WHEN** a client requests `feat/x` through its authorized namespace
+- **THEN** objects are served, while a receive-pack request or cross-tenant path is refused
 
-#### Scenario: two distinct branch views stage in isolated 0700 directory and clean up
-- **GIVEN** a `POST git-upload-pack` wants both `main` and `feat/x` tips with distinct `(H, F)` pairs
-- **WHEN** the gateway fetches both pairs via loopback Josh into `state_dir/uploads/` with no alternates and serves `git upload-pack --stateless-rpc`
-- **THEN** both requested tips are verified via `rev-parse` and the staging directory is deleted on completion or client disconnect
+### Requirement: Multi-want native isolation
+
+A multi-want request with distinct facet tips SHALL be validated against each caller namespace and served only by isolated native upload-pack staging when required. Staging MUST use a private `0700` directory, no alternates to a broader repository, hardened configuration and deterministic cleanup on completion, timeout or disconnect.
+
+#### Scenario: two native facet wants
+- **GIVEN** a request contains two authorized branch tips
+- **WHEN** the gateway stages the request
+- **THEN** each tip is validated in its own namespace and staging is removed after the stream
+
+
+### Requirement: MainRepository and FacetRepository are the native source
+
+The authoritative local repositories SHALL be `main.git` and `facets.git` under the validated
+`/cache/<tenant>/<repo>` layout. `MainRepository` synchronizes GitHub and `FacetRepository` stores
+materialized namespaces with one-way alternates. Runtime Josh, legacy URLs and legacy environment variables MUST NOT be required or started.
+
+#### Scenario: reconstructible facet store
+- **GIVEN** `facets.git` is removed while `main.git` is valid
+- **WHEN** the repository is requested
+- **THEN** the gateway rebuilds the facet and serves it only after atomic metadata validation

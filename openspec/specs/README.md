@@ -8,6 +8,7 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 
 | Capability | Purpose | Status in the code |
 |---|---|---|
+| [`facet-engine`](facet-engine/spec.md) | Native materialized facets, storage, projection, freshness, recovery and security barriers | Clean-break V1 capability; implementation in progress |
 | [`format-permissions`](format-permissions/spec.md) | `.permissions` and `.org/` files: syntax, roles, groups, built-in `@all`, folder granularity | Reading in place; push refusals to build with the push |
 | [`resolution-droits`](resolution-droits/spec.md) | Computing an identity's effective role on each folder | In place (`server/crates/acl`), except built-in `@all` |
 | [`vue-filtree`](vue-filtree/spec.md) | What an identity receives on clone and fetch | In place (`server/crates/gateway`) |
@@ -15,12 +16,15 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 | [`identite`](identite/spec.md) | Who makes the request: `dev` and `oidc` providers, discovery for the CLI | In place |
 | [`cli`](cli/spec.md) | `gfct auth login` and `git` credential helper | In place (`auth login`, device flow, `whoami`, `logout`, credential helper) |
 | [`image-deployable`](image-deployable/spec.md) | Docker image, configuration, log, Railway deployment | In place (`dist/Dockerfile`, `dist/Dockerfile.saas`, Railway) |
-| [`reference-repository`](reference-repository/spec.md) | Local bare reference repo, shared head checks, internal loopback service, capacity & envelope thresholds | In place (`server/modules/reference-repository`) |
-| [`pool-josh`](pool-josh/spec.md) | Managed per-workspace `josh-proxy` process pool and cleanup | In place (`server/modules/josh-pool`) |
+| [`reference-repository`](reference-repository/spec.md) | Native `main.git` and `facets.git`, shared head checks, metadata recovery, capacity and envelope thresholds | Clean-break V1 capability; implementation in progress |
 | [`locataires-saas`](locataires-saas/spec.md) | Multi-organization SaaS tenant resolution, caches, and workspace isolation | In place (`server/modules/tenant-saas`) |
 | [`load-robustness`](load-robustness/spec.md) | Latency, concurrency, shutdown, keepalive, restart, and isolation budgets | In place (`tests/e2e/run-load.sh`) |
 | [`banc-e2e`](banc-e2e/spec.md) | Hermetic end-to-end suite and its 72 scenarios | Suite in place (read); catalog to wire up |
 | [`onboarding-memory-bootstrap`](onboarding-memory-bootstrap/spec.md) | Least-privilege empty-memory creation and existing-repository access bootstrap | In place in `web/` |
+
+## Retired capabilities
+
+`pool-josh` has been removed as a production capability by [ADR-020](../../docs/adr/ADR-020-materialized-facets-engine.md). Josh is retained only by the oracle test toolchain.
 
 ## Decisions reflected everywhere
 
@@ -35,3 +39,11 @@ Format: each capability has a `spec.md` with `## Purpose`, then `### Requirement
 ## Changing a specification
 
 A change goes through a new proposal in `openspec/changes/<name>/`, then through the update of these files. A structuring decision is first written as an ADR in [`docs/adr/`](../../docs/adr/README.md).
+
+
+## Native clean-break note
+
+The production Git path uses `FacetEngine` materialized namespaces and persistent local block
+storage. Runtime Josh URLs, leases, pool settings, `JOSH_*` variables and the 32-pack ceiling are
+retired. The web repository-content and MCP reader cut-over in design specification §6.6 is the
+immediate follow-up wave. Josh references that remain in this repository are test-oracle fixtures.

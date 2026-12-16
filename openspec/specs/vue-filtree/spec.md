@@ -6,14 +6,14 @@
 
 Define what an identity receives when it reads the repository with `git clone`, `git fetch` or `git pull` through the gateway: which branch references, which files, which commits, which objects, since when, and what happens when a right is granted or removed. Also state what the product cannot guarantee on the person's workstation.
 
-Terms: a "move" is, in a commit on branch `B`, a file whose path changes without its content changing (exact rename, `git mv` without modification); a moved folder counts as one move per file. A Git "object" is an element stored in a repository (file content, listing of a folder, commit); its "identifier" is a 40-character fingerprint computed on its content. The "view" of an identity is the filtered repository it receives; its commits have identifiers specific to the view and may differ from the identifiers in every other view. josh-proxy is the software placed behind the gateway that computes the views; a "filter" is the expression that tells it what to keep. The "permissions state" of a commit is the content of its permission files (`.org/` and the `.permissions`); the permissions states of branch `B` are read by following the first parent of each commit, from the root of that branch's history to its head. A "folder with its own permissions" is a folder that carries a `.permissions` in at least one permissions state of this history, even if it no longer carries one at the head. A "period" of an identity's filter starts at each commit where a new path becomes visible to it. A "closed folder" is a folder whose `.permissions` contains `inherit: false`. "Fast-forward": the new version extends the history already received without rewriting it. "Forced update": the received history is replaced. A "Git operation" is a complete `clone`, `fetch` or `push` (`resolution-droits` capability). HTTP codes cited: 403 forbidden, 404 not found, 503 service unavailable.
+Terms: a "move" is, in a commit on branch `B`, a file whose path changes without its content changing (exact rename, `git mv` without modification); a moved folder counts as one move per file. A Git "object" is an element stored in a repository (file content, listing of a folder, commit); its "identifier" is a 40-character fingerprint computed on its content. The "view" of an identity is the filtered repository it receives; its commits have identifiers specific to the view and may differ from the identifiers in every other view. FacetEngine is the software placed behind the gateway that computes the views; a "filter" is the expression that tells it what to keep. The "permissions state" of a commit is the content of its permission files (`.org/` and the `.permissions`); the permissions states of branch `B` are read by following the first parent of each commit, from the root of that branch's history to its head. A "folder with its own permissions" is a folder that carries a `.permissions` in at least one permissions state of this history, even if it no longer carries one at the head. A "period" of an identity's filter starts at each commit where a new path becomes visible to it. A "closed folder" is a folder whose `.permissions` contains `inherit: false`. "Fast-forward": the new version extends the history already received without rewriting it. "Forced update": the received history is replaced. A "Git operation" is a complete `clone`, `fetch` or `push` (`resolution-droits` capability). HTTP codes cited: 403 forbidden, 404 not found, 503 service unavailable.
 
 The numbers in parentheses refer to `tests/phase0/scenarios/NN-…`. Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2 (repository admins `antoine` and `etienne`; built-in `@all`; groups `dev`, `rh`, `rh-directors`, `managers`; folders `company-brain/`, `dev/`, `rh/`, `rh/direction/` closed, `rh/archives/confidentiel/` closed, `users/<name>/`, `juridique/`), also described in the `resolution-droits` capability. Repository address in the examples: `https://git.acme.test/company-brain.git`.
 
 ## Requirements
 
 ### Requirement: Single repository address
-The gateway SHALL serve the repository at the single address `/<repository>.git`, where `<repository>` is the value of `GITACL_REPO` (for example `/acme/company-brain.git`). Any address that starts with `/<repository>.git` without being one of the three Git addresses of the requirement "Served addresses" (`image-deployable` capability), including a josh filter syntax (`:/`, `::`, `:[`) and Git LFS (`/<repository>.git/info/lfs/…`), MUST receive HTTP 404 after authentication (HTTP 401 without a valid token).
+The gateway SHALL serve the repository at the single address `/<repository>.git`, where `<repository>` is the value of `GITACL_REPO` (for example `/acme/company-brain.git`). Any address that starts with `/<repository>.git` without being one of the three Git addresses of the requirement "Served addresses" (`image-deployable` capability), including a legacy filter syntax (`:/`, `::`, `:[`) and Git LFS (`/<repository>.git/info/lfs/…`), MUST receive HTTP 404 after authentication (HTTP 401 without a valid token).
 
 #### Scenario: filter chosen in the address (10)
 - **WHEN** alice runs `git clone https://git.acme.test/company-brain.git:/.git` with a valid token
@@ -119,7 +119,7 @@ A commit that modifies at least one visible path SHALL appear, reduced to its vi
 - **THEN** the merge commit remains as a mixed commit with its original message and metadata, and only the visible change is present
 
 ### Requirement: Served view consistent with the permissions computation
-The view served by a request MUST be the view of the exact branch head `H_B` whose rules and filter were computed for that branch. The gateway SHALL request it through the pinned Josh address `<repository>.git@<H_B in 40 characters><filter>.git`. A branch may advance after its advertisement, but a pack request MUST revalidate its wants against the fresh branch snapshot and either serve the still-authorized pinned view or return HTTP 503 `git-acl: view changed, retry the command`. It MUST NOT serve a newer branch head with a filter computed at an older head.
+The view served by a request MUST be the view of the exact branch head `H_B` whose rules and periods were computed for that branch. The gateway SHALL open `facets.git` with `GIT_NAMESPACE=facets/<filter_hash>` only after the Freshness Gate validates H_B and the facet metadata. A branch may advance after its advertisement, but a pack request MUST revalidate its wants against the fresh branch snapshot and either serve the still-authorized namespace or return HTTP 503 `git-acl: view changed, retry the command`. It MUST NOT serve a newer branch head with periods computed at an older head.
 
 #### Scenario: view pinned to one branch head
 - **GIVEN** bob receives `feat/x` at `H1` and a commit `H2` lands on `feat/x` before the pack request
@@ -381,7 +381,7 @@ For the same state of the upstream repository, an identity's view SHALL have the
 - **THEN** the command receives no commit and `origin/main` keeps the same identifier
 
 ### Requirement: Empty view
-When an authenticated identity has no visible branch to advertise across the repository's served branches (without querying josh-proxy to serve an empty repository), the gateway MUST answer HTTP 403 using the shipped English refusal messages in `server/crates/gateway/src/proxy.rs`:
+When an authenticated identity has no visible branch to advertise across the repository's served branches (without querying FacetEngine to serve an empty repository), the gateway MUST answer HTTP 403 using the shipped English refusal messages in `server/crates/gateway/src/proxy.rs`:
 - If `acl.resolve_person(claimed)` returns `Err(DirectoryError::{Unlisted, NameTaken})` on every served branch, the gateway answers HTTP 403 with `ACCESS_DENIED` (`git-acl: access denied: account not authorized for this repository`).
 - If the identity is listed on at least one served branch, but every listed branch computes an empty view (`None` — `.org/` MUST NOT be served alone and does not count as a visible path), the gateway answers HTTP 403 with `git-acl: no access to this repository`.
 - If at least one served branch computes a non-empty visible view, any empty or unlisted branch is omitted and only the non-empty visible branches are advertised.
@@ -398,27 +398,27 @@ When an authenticated identity has no visible branch to advertise across the rep
 - **THEN** the gateway answers HTTP 403 with `git-acl: access denied: account not authorized for this repository`
 
 ### Requirement: View impossible to compute or to serve
-If a view cannot be computed or served for a technical reason such as a filter that is too long, a Josh error, `ViewError::Period`, or `ViewError::NonLinear`, the gateway MUST answer HTTP 503 for the affected branch or request with the generic unavailable message and MUST NOT serve a wider view. A deterministic failure on `default_branch` also makes `/ready` answer 503, as in the canonical fail-closed behavior. A deterministic failure on a non-default branch MUST omit only that branch and leave healthy branches available. Transient `RulesError::Unavailable` and `UpstreamDenied` remain request-level 503 or 502 outcomes.
+If a view cannot be computed or served for a technical reason such as a filter that is too long, a native projection error, `ViewError::Period`, or `ViewError::NonLinear`, the gateway MUST answer HTTP 503 for the affected branch or request with the generic unavailable message and MUST NOT serve a wider view. A deterministic failure on `default_branch` also makes `/ready` answer 503, as in the canonical fail-closed behavior. A deterministic failure on a non-default branch MUST omit only that branch and leave healthy branches available. Transient `RulesError::Unavailable` and `UpstreamDenied` remain request-level 503 or 502 outcomes.
 
 #### Scenario: non-default failure does not DoS main
 - **GIVEN** `feat/broken` has a non-linear permissions history and `main` is healthy
 - **WHEN** bob fetches
 - **THEN** `main` remains available, `feat/broken` is absent, and a receive-pack request explicitly targeting `feat/broken` gets a generic 503 rules-unavailable response
 
-#### Scenario: filter refused by josh
-- **GIVEN** the filter of zoé, who received rights on many folders in different commits, is refused by josh-proxy because it is too long
+#### Scenario: native period budget exceeded
+- **GIVEN** the filter of zoé, who received rights on many folders in different commits, is refused by FacetEngine because it is too long
 - **WHEN** she clones
 - **THEN** the gateway answers HTTP 503 with this message and zoé receives no object
 - **AND** the other identities read normally
 - **AND** the log gives the cause, the two numbers and the length of the filter, without the filter or any path
 
 #### Scenario: no fallback to a wider view
-- **GIVEN** josh-proxy fails to compute carole's view cut in time
+- **GIVEN** FacetEngine fails to compute carole's view cut in time
 - **WHEN** carole runs `git fetch`
 - **THEN** the gateway answers HTTP 503 and does not retry with a filter without a cut nor with another identity's filter
 
 #### Scenario: no fixed cap on periods or folders
-- **GIVEN** zoé received, one by one, rights on 51 folders in 51 different commits, and josh-proxy accepts her filter
+- **GIVEN** zoé received, one by one, rights on 51 folders in 51 different commits, and FacetEngine accepts her filter
 - **WHEN** she clones
 - **THEN** she receives her view normally
 
@@ -444,9 +444,21 @@ The gateway SHALL cache `PinnedView { tip, caps }` by `(RepoKey, head, filter_sh
 - **THEN** the gateway returns `403 git-acl: unadvertised object`
 
 ### Requirement: Multi-want isolation
-A request with one distinct `(H, F)` pair SHALL use the direct pinned Josh fast path. A request with two or more distinct pairs SHALL use an ephemeral `0700` bare repository under `state_dir/uploads/`, no alternates, hardened upload-pack configuration, `protocol.version=0`, and `--stateless-rpc`; the directory is removed by the upload supervisor when the stream ends, times out, or when `HoldSession`/`ChildUploadStream` drops, and staging exceeding the disk limit aborts with HTTP 413.
+A request with one distinct `(H, F)` pair SHALL use the direct pinned native facet fast path. A request with two or more distinct pairs SHALL use an ephemeral `0700` bare repository under `state_dir/uploads/`, no alternates, hardened upload-pack configuration, `protocol.version=0`, and `--stateless-rpc`; the directory is removed by the upload supervisor when the stream ends, times out, or when `HoldSession`/`ChildUploadStream` drops, and staging exceeding the disk limit aborts with HTTP 413.
 
 #### Scenario: multi-want staging enforces disk limit and cleanup
 - **GIVEN** a `POST git-upload-pack` requests two distinct `(H, F)` pairs
 - **WHEN** the isolated `state_dir/uploads/` staging completes or exceeds the staging disk limit
 - **THEN** normal completion cleans up the staging directory via the upload supervisor and exceeding the limit aborts with HTTP `413` and cleans up
+
+### Requirement: Native materialized facet serving
+
+The gateway SHALL serve reads from the native `FacetEngine` namespace and SHALL run the Freshness
+Gate before exposing any facet ref. It MUST use the namespace barrier, hardened upload-pack barrier
+and exact gateway want barrier. Runtime Josh, pinned legacy URLs and legacy environment-variable configuration MUST NOT
+be part of production reads. Josh MAY be used only by the oracle test suite.
+
+#### Scenario: native read after a revoke
+- **GIVEN** a caller's facet was built before a revoke
+- **WHEN** the caller requests a pack after the latest head check
+- **THEN** the stale namespace is blocked or rebuilt and no revoked object is sent
