@@ -34,6 +34,7 @@ export function DetachInstallationDialog({ installationId, account, open, onClos
     const controller = new AbortController();
     setImpact(null);
     setError(null);
+    setBusy(false);
     setLoading(true);
     void fetch(`/api/org/installations/${installationId}`, { signal: controller.signal })
       .then(async (response) => {
@@ -68,6 +69,7 @@ export function DetachInstallationDialog({ installationId, account, open, onClos
       const response = await fetch(`/api/org/installations/${installationId}`, { method: "DELETE" });
       const data = (await response.json().catch(() => null)) as { error?: string } | null;
       if (!response.ok) throw new Error(data?.error === "not_found" ? "This installation is no longer available. Reload the page." : "Couldn't disconnect this installation. Please try again.");
+      setBusy(false);
       onClose();
       router.refresh();
     } catch (reason) {
@@ -99,7 +101,7 @@ export function DetachInstallationDialog({ installationId, account, open, onClos
                 {error}
               </p>
             )}
-            {impact && !error && (
+            {impact && (
               <>
                 <div className="space-y-2 rounded-lg border bg-muted/30 px-3 py-3">
                   <p className="font-medium">Immediate effect</p>
@@ -159,7 +161,7 @@ export function DetachInstallationDialog({ installationId, account, open, onClos
           <div className="space-y-3 border-t p-4">
             <div className="flex flex-wrap items-center justify-end gap-2">
               <Button variant="ghost" size="sm" disabled={busy} onClick={onClose}>Cancel</Button>
-              <Button variant="destructive" size="sm" disabled={busy || loading || !impact || !!error} onClick={() => void disconnect()}>
+              <Button variant="destructive" size="sm" disabled={busy || loading || !impact} onClick={() => void disconnect()}>
                 {busy ? <Loader2 className="animate-spin" /> : <Unlink />}
                 {busy ? `Disconnecting ${account}…` : `Disconnect ${account}`}
               </Button>
