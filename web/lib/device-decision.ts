@@ -37,9 +37,10 @@ const RESTART = "Run gfct auth login --device again to get a new code.";
 export function deviceErrorMessage(err: Failure): string {
   const code = err?.error ?? "";
   const detail = `${err?.error_description ?? ""} ${err?.message ?? ""}`.toLowerCase();
+  // First: a 401 is about the session, even when its text says "expired".
+  if (err?.status === 401 || code === "unauthorized") return "Your session has ended. Sign in again, then enter the code.";
   if (code === "expired_token" || detail.includes("expired")) return `This code has expired. ${RESTART}`;
   if (detail.includes("already processed")) return `This code has already been used. ${RESTART}`;
-  if (err?.status === 401 || code === "unauthorized") return "Your session has ended. Sign in again, then enter the code.";
   if (code === "access_denied" || err?.status === 403) return `This code is being confirmed by another account. ${RESTART}`;
   if (detail.includes("invalid user code") || code === "invalid_request")
     return "This code is unknown. Check it against the one shown in your terminal, or run gfct auth login --device again.";
