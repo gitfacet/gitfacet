@@ -34,7 +34,9 @@ test("classifyGatewayOutput distinguishes protected branches, conflicts, denials
   assert.equal(conflictOut.status, 409);
   assert.equal(classifyPushFailure(conflictOut.status, conflictOut.message), "conflict");
 
-  const deniedOut = classifyGatewayOutput("remote: git-acl: denied: you don't have write access");
+  const deniedOut = classifyGatewayOutput(
+    "! [remote rejected] HEAD -> main (git-acl: denied: dev/.permissions: unauthorized: write not allowed on this path)",
+  );
   assert.equal(deniedOut.status, 403);
   assert.equal(classifyPushFailure(deniedOut.status, deniedOut.message), "no_write");
 

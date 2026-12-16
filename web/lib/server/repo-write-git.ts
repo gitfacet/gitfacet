@@ -33,11 +33,11 @@ export function classifyGatewayOutput(output: string): { status: number; message
   if (/protected branch|rule violation|ruleset|pull request|status check|required review|signed commit|push declined/i.test(output)) {
     return { status: 409, message: "The upstream branch is protected by a branch protection rule or ruleset." };
   }
-  if (/\b(409)\b|fetch first|non-fast-forward|stale|conflict|rejected/i.test(output)) {
-    return { status: 409, message: "The upstream branch changed before the gateway write completed." };
-  }
-  if (/\b(401|403)\b|access denied|not authorized|refused|denied/i.test(output)) {
+  if (/\b(401|403)\b|access denied|not authorized|unauthorized|refused|denied/i.test(output)) {
     return { status: 403, message: "The GitFacet gateway refused this write." };
+  }
+  if (/\b(409)\b|fetch first|non-fast-forward|stale|conflict/i.test(output)) {
+    return { status: 409, message: "The upstream branch changed before the gateway write completed." };
   }
   return { status: 503, message: "The GitFacet gateway could not complete the write." };
 }
