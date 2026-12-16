@@ -1,0 +1,177 @@
+//! Native Git maintenance with reader and writer safety.
+use crate::{layout::FacetRepository, refs, EngineError};
+use gitacl_core::{EngineHealth, Sha256};
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MaintenanceReport {
+    pub commit_graph_ok: bool,
+    pub multi_pack_index_ok: bool,
+    pub repack_ok: bool,
+    pub prune_skipped_readers: bool,
+}
+fn run(path: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(path)
+        .args(args)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+pub fn maintain(path: &Path) -> Result<(), EngineError> {
+    let _ = maintain_report(path, 0);
+    Ok(())
+}
+pub fn maintain_report(path: &Path, active_readers: usize) -> MaintenanceReport {
+    let graph = run(
+        path,
+        [
+            "commit-graph",
+            "write",
+            "--reachable",
+            "--split",
+            "--changed-paths",
+        ]
+        .as_ref(),
+    );
+    if !graph {
+        tracing::warn!(repository=%path.display(), fallback=true, "commit graph maintenance fell back");
+    }
+    let midx = run(path, ["multi-pack-index", "write", "--bitmap"].as_ref());
+    if !midx {
+        tracing::warn!(repository=%path.display(), fallback=true, "multi-pack-index maintenance fell back");
+    }
+    let skipped = active_readers > 0;
+    let repack = if skipped {
+        tracing::warn!(repository=%path.display(), active_readers, "repack deferred while readers hold pack descriptors");
+        false
+    } else {
+        run(path, ["repack", "-Adl"].as_ref())
+    };
+    let _ = if skipped {
+        true
+    } else {
+        run(path, ["prune", "--expire=1.hour.ago"].as_ref())
+    };
+    MaintenanceReport {
+        commit_graph_ok: graph,
+        multi_pack_index_ok: midx,
+        repack_ok: repack,
+        prune_skipped_readers: skipped,
+    }
+}
+pub async fn maintain_facet_repository(
+    repo: &FacetRepository,
+) -> Result<MaintenanceReport, EngineError> {
+    let _writer = repo.writer_lock.lock().await;
+    Ok(maintain_report(repo.path(), repo.active_readers()))
+}
+pub fn purge_orphaned_facets(
+    repo: &FacetRepository,
+    active_filter_hashes: &HashSet<Sha256>,
+) -> Result<usize, EngineError> {
+    if repo.active_readers() != 0 {
+        return Ok(0);
+    };
+    let mut removed = 0usize;
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(repo.path())
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/namespaces/facets",
+            "refs/facets-meta",
+        ])
+        .output()
+        .map_err(|_| EngineError::Internal)?;
+    if !out.status.success() {
+        return Err(EngineError::Internal);
+    }
+    let mut hashes = HashSet::new();
+    for name in String::from_utf8_lossy(&out.stdout).lines() {
+        let hash = name
+            .strip_prefix("refs/namespaces/facets/")
+            .or_else(|| name.strip_prefix("refs/facets-meta/"))
+            .and_then(|rest| rest.split('/').next());
+        if let Some(hash) = hash.and_then(|value| Sha256::from_hex(value).ok()) {
+            hashes.insert(hash);
+        }
+    }
+    for hash in hashes {
+        if !active_filter_hashes.contains(&hash) && refs::delete_namespace(repo.path(), &hash)? > 0
+        {
+            removed += 1;
+        }
+    }
+    prune_empty_dirs(&repo.path().join("refs/namespaces/facets"));
+    prune_empty_dirs(&repo.path().join("refs/facets-meta"));
+    Ok(removed)
+}
+fn size(path: &Path) -> u64 {
+    if path.is_file() {
+        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    };
+    std::fs::read_dir(path)
+        .ok()
+        .into_iter()
+        .flat_map(|it| it.filter_map(Result::ok))
+        .map(|e| size(&e.path()))
+        .sum()
+}
+fn prune_empty_dirs(path: &Path) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.path().is_dir() {
+            prune_empty_dirs(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(path);
+}
+fn available(path: &Path) -> u64 {
+    Command::new("df")
+        .args(["-Pk", path.to_string_lossy().as_ref()])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| {
+            s.lines()
+                .nth(1)
+                .and_then(|l| l.split_whitespace().nth(3)?.parse::<u64>().ok())
+                .map(|k| k * 1024)
+        })
+        .unwrap_or(0)
+}
+pub fn measure_health(
+    cache_root: &Path,
+    main_repo: &Path,
+    facets_repo: &Path,
+    disk_reserve_ratio: f64,
+    queue_depth: usize,
+    active_readers: usize,
+    fenced_facets: usize,
+) -> EngineHealth {
+    let main_bytes = size(main_repo);
+    let facets_bytes = size(facets_repo);
+    let staging_bytes = size(&cache_root.join("staging"));
+    let avail = available(cache_root);
+    let total = avail
+        .saturating_add(main_bytes)
+        .saturating_add(facets_bytes)
+        .saturating_add(staging_bytes);
+    let ready = (total == 0) || ((avail as f64) >= ((total as f64) * disk_reserve_ratio));
+    EngineHealth {
+        ready,
+        main_bytes,
+        facets_bytes,
+        staging_bytes,
+        available_bytes: avail,
+        queue_depth,
+        active_readers,
+        fenced_facets,
+    }
+}

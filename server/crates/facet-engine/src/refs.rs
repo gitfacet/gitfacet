@@ -1,0 +1,284 @@
+//! Protected facet references and validation.
+use crate::{mapping, periods_codec, EngineError};
+use gitacl_core::{Oid, Sha256};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Command;
+pub fn branch_ref(hash: &Sha256, branch: &str) -> String {
+    format!("refs/namespaces/facets/{}/refs/heads/{branch}", hash)
+}
+pub fn upstream_ref(hash: &Sha256, branch: &str) -> String {
+    format!("refs/facets-meta/{}/upstream/{branch}", hash)
+}
+pub fn periods_ref(hash: &Sha256) -> String {
+    format!("refs/facets-meta/{hash}/periods")
+}
+pub fn f2m_ref(hash: &Sha256) -> String {
+    format!("refs/facets-meta/{hash}/f2m")
+}
+pub fn m2f_ref(hash: &Sha256) -> String {
+    format!("refs/facets-meta/{hash}/m2f")
+}
+pub fn delete_namespace(facets_repo: &Path, hash: &Sha256) -> Result<usize, EngineError> {
+    let prefix_a = format!("refs/namespaces/facets/{hash}");
+    let prefix_b = format!("refs/facets-meta/{hash}");
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(facets_repo)
+        .args(["for-each-ref", "--format=%(refname)", &prefix_a, &prefix_b])
+        .output()
+        .map_err(|_| EngineError::Internal)?;
+    if !out.status.success() {
+        return Err(EngineError::Internal);
+    }
+    let refs: BTreeSet<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if refs.is_empty() {
+        return Ok(0);
+    }
+    let mut input = String::from("start\n");
+    for name in &refs {
+        input.push_str("delete ");
+        input.push_str(name);
+        input.push('\n');
+    }
+    input.push_str("prepare\ncommit\n");
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(facets_repo)
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| EngineError::Internal)?;
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .ok_or(EngineError::Internal)?
+        .write_all(input.as_bytes())
+        .map_err(|_| EngineError::Internal)?;
+    if !child.wait().map_err(|_| EngineError::Internal)?.success() {
+        return Err(EngineError::ConcurrentConflict);
+    }
+    Ok(refs.len())
+}
+pub fn ref_oid(repo: &Path, name: &str) -> Result<Option<Oid>, EngineError> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["rev-parse", "--verify", name])
+        .output()
+        .map_err(|_| EngineError::Internal)?;
+    if !out.status.success() {
+        return Ok(None);
+    };
+    Ok(Some(
+        Oid::from_hex(String::from_utf8_lossy(&out.stdout).trim())
+            .map_err(|_| EngineError::CorruptMetadata)?,
+    ))
+}
+#[allow(clippy::too_many_arguments)]
+pub fn commit_facet_transaction(
+    main_repo: &Path,
+    facets_repo: &Path,
+    hash: &Sha256,
+    branch: &str,
+    facet: Option<Oid>,
+    upstream: Oid,
+    periods: Oid,
+    f2m: Oid,
+    m2f: Oid,
+    old_facet: Option<Oid>,
+    old_upstream: Option<Oid>,
+    old_periods: Option<Oid>,
+    old_f2m: Option<Oid>,
+    old_m2f: Option<Oid>,
+) -> Result<(), EngineError> {
+    let upstream_hex = upstream.to_hex();
+    let check = Command::new("git")
+        .arg("--git-dir")
+        .arg(main_repo)
+        .args(["cat-file", "-e", &format!("{upstream_hex}^{{commit}}")])
+        .status()
+        .map_err(|_| EngineError::Internal)?;
+    if !check.success() {
+        return Err(EngineError::CorruptMetadata);
+    }
+    let br = branch_ref(hash, branch);
+    let up = upstream_ref(hash, branch);
+    let p = periods_ref(hash);
+    let f = f2m_ref(hash);
+    let m = m2f_ref(hash);
+    let old_hex = |oid: Option<Oid>| oid.map(|v| v.to_hex()).unwrap_or_else(|| "0".repeat(40));
+    let mut input = String::from("start\n");
+    match facet {
+        Some(new) => input.push_str(&format!(
+            "update {br} {} {}\n",
+            new.to_hex(),
+            old_hex(old_facet)
+        )),
+        None if old_facet.is_some() => {
+            input.push_str(&format!("delete {br} {}\n", old_hex(old_facet)))
+        }
+        None => {}
+    }
+    input.push_str(&format!(
+        "update {up} {} {}\n",
+        upstream.to_hex(),
+        old_hex(old_upstream)
+    ));
+    input.push_str(&format!(
+        "update {p} {} {}\n",
+        periods.to_hex(),
+        old_hex(old_periods)
+    ));
+    input.push_str(&format!(
+        "update {f} {} {}\n",
+        f2m.to_hex(),
+        old_hex(old_f2m)
+    ));
+    input.push_str(&format!(
+        "update {m} {} {}\n",
+        m2f.to_hex(),
+        old_hex(old_m2f)
+    ));
+    input.push_str("prepare\ncommit\n");
+    for dir in [
+        facets_repo.join("objects"),
+        facets_repo.join("objects/info"),
+        facets_repo.join("objects/pack"),
+    ] {
+        if let Ok(file) = std::fs::File::open(&dir) {
+            let _ = file.sync_all();
+        }
+    }
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(facets_repo)
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| EngineError::Internal)?;
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .ok_or(EngineError::Internal)?
+        .write_all(input.as_bytes())
+        .map_err(|_| EngineError::Internal)?;
+    if !child.wait().map_err(|_| EngineError::Internal)?.success() {
+        return Err(EngineError::ConcurrentConflict);
+    }
+    Ok(())
+}
+
+pub fn scan_and_validate_namespaces(
+    main_repo: &Path,
+    facets_repo: &Path,
+    max_periods: usize,
+    max_rule_bytes: usize,
+) -> Result<Vec<String>, EngineError> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(facets_repo)
+        .args(["for-each-ref", "--format=%(refname)", "refs/facets-meta"])
+        .output()
+        .map_err(|_| EngineError::Internal)?;
+    if !out.status.success() {
+        return Err(EngineError::Internal);
+    }
+    let mut bad = std::collections::BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(hash) = line
+            .strip_prefix("refs/facets-meta/")
+            .and_then(|s| s.split('/').next())
+        else {
+            continue;
+        };
+        let Ok(h) = Sha256::from_hex(hash) else {
+            bad.insert(hash.to_string());
+            continue;
+        };
+        let periods_name = periods_ref(&h);
+        let periods_id = ref_oid(facets_repo, &periods_name)?;
+        let valid_periods = periods_id
+            .and_then(|id| {
+                Command::new("git")
+                    .arg("--git-dir")
+                    .arg(facets_repo)
+                    .args(["cat-file", "blob", &id.to_hex()])
+                    .output()
+                    .ok()
+            })
+            .is_some_and(|o| {
+                o.status.success()
+                    && periods_codec::decode_and_verify(&o.stdout, h, max_periods, max_rule_bytes)
+                        .is_ok()
+            });
+        if !valid_periods {
+            bad.insert(hash.to_string());
+            continue;
+        }
+        for name in [f2m_ref(&h), m2f_ref(&h)] {
+            match ref_oid(facets_repo, &name)? {
+                Some(root) if mapping::validate(facets_repo, root).is_ok() => {}
+                _ => {
+                    bad.insert(hash.to_string());
+                }
+            }
+        }
+        let prefix = format!("refs/facets-meta/{hash}/upstream/");
+        let refs = Command::new("git")
+            .arg("--git-dir")
+            .arg(facets_repo)
+            .args(["for-each-ref", "--format=%(refname)", &prefix])
+            .output()
+            .map_err(|_| EngineError::Internal)?;
+        for rname in String::from_utf8_lossy(&refs.stdout).lines() {
+            if let Some(oid) = ref_oid(facets_repo, rname)? {
+                let ok = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(main_repo)
+                    .args(["cat-file", "-e", &format!("{}^{{commit}}", oid.to_hex())])
+                    .status()
+                    .map_err(|_| EngineError::Internal)?
+                    .success();
+                if !ok {
+                    bad.insert(hash.to_string());
+                }
+            } else {
+                bad.insert(hash.to_string());
+            }
+        }
+    }
+    let branches = Command::new("git")
+        .arg("--git-dir")
+        .arg(facets_repo)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/namespaces/facets",
+        ])
+        .output()
+        .map_err(|_| EngineError::Internal)?;
+    for rname in String::from_utf8_lossy(&branches.stdout).lines() {
+        let Some(rest) = rname.strip_prefix("refs/namespaces/facets/") else {
+            continue;
+        };
+        if let Some(hash) = rest.split('/').next() {
+            if !bad.contains(hash) {
+                if let Ok(h) = Sha256::from_hex(hash) {
+                    if ref_oid(facets_repo, &periods_ref(&h))?.is_none() {
+                        bad.insert(hash.to_string());
+                    }
+                } else {
+                    bad.insert(hash.to_string());
+                }
+            }
+        }
+    }
+    Ok(bad.into_iter().collect())
+}

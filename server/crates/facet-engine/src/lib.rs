@@ -1,6 +1,13 @@
 //! Native Git materialized facet engine.
 
 mod error;
+pub mod layout;
+pub mod maintenance;
+pub mod mapping;
+pub mod periods_codec;
+pub mod policy_store;
+pub mod refs;
+pub mod sync;
 pub mod types;
 
 use std::path::PathBuf;

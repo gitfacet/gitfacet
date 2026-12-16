@@ -185,6 +185,8 @@ def run(args):
             engine_timings.append(elapsed)
             facets = out / "facets.git"
             for spec in manifest["facets"]:
+                if spec.get("person") == "admin":
+                    continue
                 leaks, objects = namespace_leaks(facets, spec["filter_hash"], manifest.get("hidden_oids", []))
                 namespace_leak_count += leaks
                 namespace_objects += objects

@@ -1,0 +1,220 @@
+//! Git fan-out mapping trees backed by the native gix object database.
+use crate::EngineError;
+use gitacl_core::Oid;
+use gix::bstr::ByteSlice;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+fn gix_oid(oid: Oid) -> gix::ObjectId {
+    gix::ObjectId::from_bytes_or_panic(oid.as_bytes())
+}
+fn core_oid(oid: gix::ObjectId) -> Result<Oid, EngineError> {
+    if oid.kind() != gix::hash::Kind::Sha1 {
+        return Err(EngineError::CorruptMetadata);
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(oid.as_bytes());
+    Ok(Oid(out))
+}
+fn repo(path: &Path) -> Result<gix::Repository, EngineError> {
+    gix::open(path).map_err(|_| EngineError::Internal)
+}
+fn key_parts(key: Oid) -> ([u8; 2], String) {
+    let h = key.to_hex();
+    ([h.as_bytes()[0], h.as_bytes()[1]], h[2..].to_string())
+}
+fn valid_fanout(name: &[u8]) -> bool {
+    name.len() == 2 && name.iter().all(|b| b.is_ascii_hexdigit())
+}
+fn valid_leaf(name: &[u8]) -> bool {
+    name.len() == 38 && name.iter().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn lookup(repo_path: &Path, root: Oid, key: Oid) -> Result<Option<Oid>, EngineError> {
+    let r = repo(repo_path)?;
+    let tree = r
+        .find_tree(gix_oid(root))
+        .map_err(|_| EngineError::CorruptMetadata)?;
+    let (fan, leaf) = key_parts(key);
+    let Some(fan_entry) = tree.find_entry(std::str::from_utf8(&fan).unwrap()) else {
+        return Ok(None);
+    };
+    if !fan_entry.mode().is_tree() {
+        return Err(EngineError::CorruptMetadata);
+    };
+    let sub = fan_entry
+        .id()
+        .object()
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .try_into_tree()
+        .map_err(|_| EngineError::CorruptMetadata)?;
+    let leaf_entry = sub.find_entry(leaf.as_str());
+    let Some(leaf_entry) = leaf_entry else {
+        return Ok(None);
+    };
+    if !leaf_entry.mode().is_blob() || !valid_leaf(leaf_entry.filename().as_bytes()) {
+        return Err(EngineError::CorruptMetadata);
+    };
+    let blob = leaf_entry
+        .id()
+        .object()
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .try_into_blob()
+        .map_err(|_| EngineError::CorruptMetadata)?;
+    if blob.data.len() != 20 {
+        return Err(EngineError::CorruptMetadata);
+    };
+    let mut out = [0; 20];
+    out.copy_from_slice(&blob.data);
+    Ok(Some(Oid(out)))
+}
+pub fn lookup_f2m(repo: &Path, root: Oid, key: Oid) -> Result<Option<Oid>, EngineError> {
+    lookup(repo, root, key)
+}
+pub fn lookup_m2f(repo: &Path, root: Oid, key: Oid) -> Result<Option<Oid>, EngineError> {
+    lookup(repo, root, key)
+}
+
+fn enumerate_tree(
+    r: &gix::Repository,
+    tree: &gix::ObjectId,
+    prefix: &str,
+    out: &mut Vec<(Oid, Oid)>,
+) -> Result<(), EngineError> {
+    let t = r
+        .find_tree(*tree)
+        .map_err(|_| EngineError::CorruptMetadata)?;
+    for e in t
+        .decode()
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .entries
+    {
+        let name = e.filename.as_bytes();
+        if prefix.is_empty() {
+            if !valid_fanout(name) || !e.mode.is_tree() {
+                return Err(EngineError::CorruptMetadata);
+            };
+            enumerate_tree(r, &e.oid.to_owned(), &String::from_utf8_lossy(name), out)?;
+        } else {
+            if !valid_leaf(name) || !e.mode.is_blob() {
+                return Err(EngineError::CorruptMetadata);
+            };
+            let blob = r
+                .find_blob(e.oid)
+                .map_err(|_| EngineError::CorruptMetadata)?;
+            if blob.data.len() != 20 {
+                return Err(EngineError::CorruptMetadata);
+            };
+            let keyhex = format!("{}{}", prefix, String::from_utf8_lossy(name));
+            let key = Oid::from_hex(&keyhex).map_err(|_| EngineError::CorruptMetadata)?;
+            let mut val = [0; 20];
+            val.copy_from_slice(&blob.data);
+            out.push((key, Oid(val)));
+        }
+    }
+    Ok(())
+}
+pub fn enumerate(repo_path: &Path, root: Oid) -> Result<Vec<(Oid, Oid)>, EngineError> {
+    let r = repo(repo_path)?;
+    let mut out = Vec::new();
+    enumerate_tree(&r, &gix_oid(root), "", &mut out)?;
+    out.sort_by_key(|x| x.0);
+    Ok(out)
+}
+pub fn validate(repo: &Path, root: Oid) -> Result<(), EngineError> {
+    let _ = enumerate(repo, root)?;
+    Ok(())
+}
+
+fn tree_entries(
+    r: &gix::Repository,
+    id: gix::ObjectId,
+) -> Result<Vec<gix::objs::tree::Entry>, EngineError> {
+    Ok(r.find_tree(id)
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .decode()
+        .map_err(|_| EngineError::CorruptMetadata)?
+        .entries
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+fn entry(name: &str, mode: u32, id: gix::ObjectId) -> gix::objs::tree::Entry {
+    gix::objs::tree::Entry {
+        mode: gix::objs::tree::EntryMode::try_from(mode).unwrap(),
+        filename: gix::bstr::BString::from(name.as_bytes().to_vec()),
+        oid: id,
+    }
+}
+fn write_tree(
+    r: &gix::Repository,
+    mut entries: Vec<gix::objs::tree::Entry>,
+) -> Result<gix::ObjectId, EngineError> {
+    entries.sort();
+    Ok(r.write_object(gix::objs::Tree { entries })
+        .map_err(|_| EngineError::Internal)?
+        .detach())
+}
+
+pub fn stage_mapping_updates(
+    repo_path: &Path,
+    existing: Option<Oid>,
+    updates: &[(Oid, Oid)],
+) -> Result<Oid, EngineError> {
+    let r = repo(repo_path)?;
+    let mut buckets: BTreeMap<String, Vec<gix::objs::tree::Entry>> = BTreeMap::new();
+    let mut bucket_ids: BTreeMap<String, gix::ObjectId> = BTreeMap::new();
+    if let Some(root) = existing {
+        let rt = r
+            .find_tree(gix_oid(root))
+            .map_err(|_| EngineError::CorruptMetadata)?;
+        for e in rt
+            .decode()
+            .map_err(|_| EngineError::CorruptMetadata)?
+            .entries
+        {
+            if !valid_fanout(e.filename.as_bytes()) || !e.mode.is_tree() {
+                return Err(EngineError::CorruptMetadata);
+            }
+            let fan = String::from_utf8_lossy(e.filename.as_bytes()).into_owned();
+            // Decode existing bucket trees only if an update later touches them.
+            bucket_ids.insert(fan, e.oid.to_owned());
+        }
+    }
+    let mut touched = std::collections::BTreeSet::new();
+    for &(key, val) in updates {
+        let h = key.to_hex();
+        let fan = h[..2].to_string();
+        let leaf = h[2..].to_string();
+        let blob = r
+            .write_blob(val.as_bytes())
+            .map_err(|_| EngineError::Internal)?
+            .detach();
+        if !buckets.contains_key(&fan) {
+            let existing_entries = bucket_ids
+                .get(&fan)
+                .copied()
+                .map(|id| tree_entries(&r, id))
+                .transpose()?;
+            buckets.insert(fan.clone(), existing_entries.unwrap_or_default());
+        }
+        let entries = buckets.get_mut(&fan).expect("bucket inserted above");
+        entries.retain(|e| e.filename.as_bytes() != leaf.as_bytes());
+        entries.push(entry(&leaf, 0o100644, blob));
+        entries.sort();
+        touched.insert(fan);
+    }
+    for fan in touched {
+        let entries = buckets.remove(&fan).unwrap_or_default();
+        if entries.is_empty() {
+            bucket_ids.remove(&fan);
+        } else {
+            bucket_ids.insert(fan, write_tree(&r, entries)?);
+        }
+    }
+    let roots = bucket_ids
+        .into_iter()
+        .map(|(fan, id)| entry(&fan, 0o40000, id))
+        .collect();
+    write_tree(&r, roots).map(|id| core_oid(id).unwrap())
+}
