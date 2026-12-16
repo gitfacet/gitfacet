@@ -6,6 +6,7 @@
 //! Depends on no module, neither `axum` nor `jsonwebtoken` (plan §2.1).
 
 pub mod acl_store;
+pub mod facet_types;
 pub mod fsutil;
 pub mod gitcmd;
 pub mod maintenance;
@@ -19,12 +20,20 @@ pub use acl_store::{
     is_commit_id, pair_renames, AclStore, Bounded, CommitRenames, Limits, RightsLogEntry,
     RulesError, ViewError,
 };
+pub use facet_types::{
+    Checkpoint, EngineError, EngineHealth, FacetKey, FacetPeriods, FanoutOutcome, FanoutRequest,
+    FanoutTarget, FreshnessDecision, FreshnessRequest, MainSync, NeverServeReason, ObjectFormat,
+    Oid, PeriodRule, ProjectOutcome, ProjectRequest, ProjectionMode, ReplayCommitInput,
+    ReplayOutcome, ReplayRequest, Sha256,
+};
 pub use fsutil::{private_dir, valid_branch};
 pub use maintenance::{
     Busy, ExclusiveGuard, MaintenanceConfig, OpGuard, PackMaintenance, RepackReport,
 };
 pub use secret::{loggable, mask_credentials, Secret};
-pub use traits::{IdentityProvider, JoshRuntime, PolicyStore, TenantResolver, UpstreamBackend};
+pub use traits::{
+    FacetStore, IdentityProvider, JoshRuntime, PolicyStore, TenantResolver, UpstreamBackend,
+};
 pub use types::{
     is_external_subject, is_person_id, parse_git_path, person_id_from_email_local, valid_tenant_id,
     AuthenticatedIdentity, BranchSnapshot, JoshError, JoshLease, JoshOp, ProtectedResourceMetadata,

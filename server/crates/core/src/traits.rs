@@ -9,6 +9,10 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 
 use crate::acl_store::{CommitRenames, RightsLogEntry};
+use crate::facet_types::{
+    EngineError, EngineHealth, FacetKey, FanoutOutcome, FanoutRequest, FreshnessDecision,
+    FreshnessRequest, MainSync, Oid, ProjectOutcome, ProjectRequest, ReplayOutcome, ReplayRequest,
+};
 use crate::types::{
     AuthenticatedIdentity, BranchSnapshot, JoshError, JoshLease, JoshOp, ProtectedResourceMetadata,
     RepoSession, RequestTarget, Resolution, TenantContext, TenantError, UpstreamAccess, Verdict,
@@ -47,6 +51,62 @@ pub trait UpstreamBackend: Send + Sync {
     fn kind(&self) -> &'static str;
     fn access(&self, tenant: &TenantContext)
         -> impl Future<Output = Result<UpstreamAccess>> + Send;
+}
+
+/// Native materialized-facet storage boundary.
+///
+/// Methods intentionally return `impl Future + Send` so implementations can remain generic and
+/// the core crate does not need an async-trait allocation or runtime dependency.
+pub trait FacetStore: Send + Sync {
+    fn main_head(
+        &self,
+        repo: &crate::types::RepoKey,
+        branch: &str,
+    ) -> impl Future<Output = Result<Oid, EngineError>> + Send;
+
+    fn sync_main(
+        &self,
+        repo: &crate::types::RepoKey,
+        expected_remote: Option<Oid>,
+    ) -> impl Future<Output = Result<MainSync, EngineError>> + Send;
+
+    fn facet_ref(
+        &self,
+        key: &FacetKey,
+        branch: &str,
+    ) -> impl Future<Output = Result<Option<Oid>, EngineError>> + Send;
+
+    fn project_facet(
+        &self,
+        request: ProjectRequest,
+    ) -> impl Future<Output = Result<ProjectOutcome, EngineError>> + Send;
+
+    fn freshness(
+        &self,
+        request: FreshnessRequest,
+    ) -> impl Future<Output = Result<FreshnessDecision, EngineError>> + Send;
+
+    fn replay_onto_head(
+        &self,
+        request: ReplayRequest,
+    ) -> impl Future<Output = Result<ReplayOutcome, EngineError>> + Send;
+
+    fn publish_push_and_fanout(
+        &self,
+        request: FanoutRequest,
+    ) -> impl Future<Output = Result<FanoutOutcome, EngineError>> + Send;
+
+    fn arm_revocation_fence(
+        &self,
+        key: &FacetKey,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    fn clear_revocation_fence(
+        &self,
+        key: &FacetKey,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    fn health(&self) -> impl Future<Output = Result<EngineHealth, EngineError>> + Send;
 }
 
 pub trait JoshRuntime: Send + Sync {
