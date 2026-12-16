@@ -15,8 +15,8 @@ The read-only MCP connector (`add-mcp-connector`) is built but switched off. Its
   - `explain_access` is removed. It could only explain access to paths the person can already read. The role moves into `fetch`'s metadata.
 - **Ranking computed only over what the caller can read.** Word statistics, scores and excerpts come only from the caller's visible content, so ranking reveals nothing about hidden pages.
 - **Helpful errors.** An unknown or missing `repo` answers with the list of repositories the person can read. Required parameters (`query`, `id`) are declared required.
-- **Integrations page.** A new page at `/<workspace>/integrations` that every workspace member can open. It shows the workspace's connector URL with a copy button, plus step-by-step instructions for Claude, for ChatGPT and for any other MCP client. It is linked from the workspace menu, the reader and `/docs`. When the connector is disabled, the page says it is not available yet.
-- **Rollout.** Update the stale Clerk task in `add-mcp-connector`, then check the connector on staging with Claude and ChatGPT, as two people with different rights. After that, enable `MCP_CONNECTOR_ENABLED` in production.
+- **Integrations page.** A new page at `/<workspace>/integrations` that every workspace member can open. It shows the workspace's connector URL with a copy button, plus step-by-step instructions for Claude, for ChatGPT and for any other MCP client. It is linked from the workspace menu, the reader and `/docs`.
+- **Rollout.** Update the stale Clerk task in `add-mcp-connector`, then check the connector on staging with Claude and ChatGPT, as two people with different rights. *Update:* the `MCP_CONNECTOR_ENABLED` flag was removed, so the connector is on for every workspace in staging and production. The staging check still has to be done.
 - **Later, not in this change:** semantic (embedding) search. It depends on choosing an embedding provider that would receive company content.
 
 ## Capabilities
@@ -41,4 +41,4 @@ The read-only MCP connector (`add-mcp-connector`) is built but switched off. Its
 - Clients: none are connected yet (the flag is off everywhere), so renaming and removing tools breaks no one.
 - Dependencies: none new. Ranking is in-process code, with no search service.
 - Gateway (`server/`), CLI (`cli/`) and permission format: unchanged.
-- Operations: enable `MCP_CONNECTOR_ENABLED` on staging, then production, after the checks.
+- Operations: none. The `MCP_CONNECTOR_ENABLED` flag was removed and the connector is always on. Rollback means redeploying the previous web image.
