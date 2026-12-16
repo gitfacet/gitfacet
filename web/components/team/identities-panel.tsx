@@ -12,7 +12,15 @@ import { RemovalDialog } from "./removal-dialog";
 
 const STATE: Record<LinkState, string> = { linked: "", email: "Recognized by email", waiting: "Waiting for first sign-in" };
 
-export type PanelRepo = { id: string; name: string; superAdmin: boolean; myName: string | null; takenNames: string[] };
+export type PanelRepo = {
+  id: string;
+  name: string;
+  superAdmin: boolean;
+  myName: string | null;
+  takenNames: string[];
+  /** Repository admins only: whether someone newly listed, without rules of their own, sees anything (through `@all`). */
+  newcomerSees?: boolean;
+};
 
 /** A service account: it belongs to one repository, so the same name elsewhere is another account. */
 export type AgentRow = { repoId: string; name: string; owner?: string };

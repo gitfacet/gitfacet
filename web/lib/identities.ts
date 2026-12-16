@@ -84,8 +84,8 @@ export type IdentityRequest =
   | { action: "add_user"; name: string; email: string; admin: boolean }
   | { action: "add_member"; name: string; userId: string; admin: boolean }
   | { action: "add_service"; name: string; owner?: string }
-  /** Several invited people in one commit. */
-  | { action: "add_users"; people: { name: string; email: string }[] }
+  /** Several invited people in one commit; `admin` makes all of them repository admins. */
+  | { action: "add_users"; people: { name: string; email: string }[]; admin: boolean }
   /** `digest` is the one of the preview the person reviewed (lib/identity-removal.ts). */
   | { action: "remove"; name: string; digest: string };
 
@@ -113,6 +113,7 @@ export function parseRequest(body: unknown, preview = false): IdentityRequest {
         const one = parseRequest({ ...(p as object), action: "add_user" }) as Extract<IdentityRequest, { action: "add_user" }>;
         return { name: one.name, email: one.email };
       }),
+      admin: b.admin === true,
     };
   }
   const name = typeof b.name === "string" ? b.name.trim().toLowerCase() : "";
@@ -153,10 +154,16 @@ export function applyChange(dir: DirectoryFile | null, change: IdentityChange): 
   if (!dir) throw new IdentityError("no_directory", `This repository has no ${IDENTITIES_PATH}: add one with at least one repository admin first.`);
   if (change.action === "add_users") {
     const [first, ...others] = change.people;
-    const edit = applyChange(dir, { action: "add_user", ...first, admin: false });
-    for (const person of others) edit.files[0] = applyChange({ path: IDENTITIES_PATH, text: edit.files[0].text! }, { action: "add_user", ...person, admin: false }).files[0];
+    const edit = applyChange(dir, { action: "add_user", ...first, admin: change.admin });
+    for (const person of others)
+      edit.files[0] = applyChange({ path: IDENTITIES_PATH, text: edit.files[0].text! }, { action: "add_user", ...person, admin: change.admin }).files[0];
     const details = edit.message.split("\n\n").slice(1); // the rename of a legacy directory
-    if (others.length) edit.message = [`chore(org): add ${change.people.length} people to ${IDENTITIES_PATH}`, change.people.map((p) => `- ${p.name}`).join("\n"), ...details].join("\n\n");
+    if (others.length)
+      edit.message = [
+        `chore(org): add ${change.people.length} people to ${IDENTITIES_PATH}${change.admin ? " as repository admins" : ""}`,
+        change.people.map((p) => `- ${p.name}`).join("\n"),
+        ...details,
+      ].join("\n\n");
     return edit;
   }
   const doc = parseDocument(dir.text);

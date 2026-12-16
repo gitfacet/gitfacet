@@ -181,6 +181,11 @@ export function resolve(repo: RepoModel, user: string, path: string, type: Entry
   return { role: acc.role, steps: acc.steps, pushMode, historyOnGrant };
 }
 
+/** Whether `@all` is granted anything anywhere: a person newly listed in the directory, with no rule of their own, sees something. */
+export function allSeesSomething(repo: RepoModel): boolean {
+  return Object.values(repo.perms).some((p) => [p.folder, ...Object.values(p.files)].some((s) => s.grants.some((g) => g.principal === "@all")));
+}
+
 /** All known users: group members, repository admins, and principals named in grants. */
 export function knownUsers(repo: RepoModel): string[] {
   const users = new Set<string>(repo.org.admins);

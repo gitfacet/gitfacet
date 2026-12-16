@@ -4,7 +4,7 @@ import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { Loader2, Send } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { AddToRepos } from "./add-to-repos";
+import { AddToRepos, RepoPicker, type RepoPick } from "./add-to-repos";
 import type { PanelRepo } from "./identities-panel";
 
 type Result = { sent: string[]; skipped: { email: string; reason: "member" | "pending" | "duplicate" }[] };
@@ -23,7 +23,10 @@ const ERRORS: Record<string, string> = {
   unavailable: "The invitation service isn't responding. Try again in a moment.",
 };
 
-/** Invites people to the workspace, then asks whether to add them to `repos` (those the reader may change). */
+/**
+ * Invites people to the workspace and, in the same go, picks the repositories to add them to (those
+ * the reader is an admin of), as admins or not. Each repository then takes one reviewed commit.
+ */
 export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
   const router = useRouter();
   const [, startTransition] = useTransition();
@@ -33,6 +36,8 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<Result | null>(null);
   const [invited, setInvited] = useState<string[]>([]);
+  const [picked, setPicked] = useState<RepoPick[]>([]);
+  const [sentPicks, setSentPicks] = useState<RepoPick[]>([]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -50,6 +55,8 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
       if (res.ok) {
         setResult(data);
         setInvited(data.sent);
+        setSentPicks(picked);
+        if (data.sent.length) setPicked([]);
         if (data.sent.length) setEmails("");
         startTransition(() => router.refresh());
       } else if (data.error === "invalid_email") {
@@ -82,6 +89,19 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
           />
           <p className="text-xs text-muted-foreground">Separate addresses with commas or new lines.</p>
         </div>
+        <fieldset hidden={invited.length > 0 && repos.length > 0} className="space-y-1.5">
+          <legend className="text-sm font-medium">Add to repositories</legend>
+          {repos.length > 0 ? (
+            <>
+              <p className="text-xs text-muted-foreground">Without a repository they can sign in, but see nothing. You review each commit after sending.</p>
+              <RepoPicker repos={repos} picked={picked} onChange={setPicked} />
+            </>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              You aren&apos;t an admin of any repository here, so you can&apos;t add them to one. A repository admin can, in the Identities tab.
+            </p>
+          )}
+        </fieldset>
         <div className="flex flex-wrap items-end gap-3">
           <div className="space-y-1.5">
             <label htmlFor="invite-role" className="text-sm font-medium">
@@ -117,7 +137,15 @@ export function InviteForm({ repos = [] }: { repos?: PanelRepo[] }) {
           )}
         </div>
       </form>
-      {invited.length > 0 && repos.length > 0 && <AddToRepos key={invited.join()} emails={invited} repos={repos} onClose={() => setInvited([])} />}
+      {invited.length > 0 && repos.length > 0 && (
+        <AddToRepos
+          key={invited.join()}
+          emails={invited}
+          repos={repos}
+          initial={sentPicks}
+          onClose={() => setInvited([])}
+        />
+      )}
     </div>
   );
 }

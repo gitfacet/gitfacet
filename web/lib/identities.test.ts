@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { resolve } from "./acl.ts";
+import { allSeesSomething, resolve } from "./acl.ts";
 import { applyChange, IdentityError, MAX_NAME, NAME_RE, parseIdentities, parseRequest, personIdFromEmail, SERVICE_PREFIX, type IdentityChange } from "./identities.ts";
 import { buildModel } from "./model.ts";
 import { change as serviceChange, createServiceAccount, mintServiceToken, removeIdentity, type MachineClient, type MachineOwnership } from "./service-accounts.ts";
@@ -216,6 +216,8 @@ test("someone who isn't a super-admin of the repository changes nothing", async 
     const out = await saveIdentityChange(deps, { change: { action: "add_user", name: "zoe", email: "zoe@acme.test", admin: true }, caller });
     assert.equal(out.ok, false);
     assert.equal(!out.ok && out.status, 403);
+    const invited = await saveIdentityChange(deps, { change: { action: "add_users", people: [{ name: "zoe", email: "zoe@acme.test" }], admin: true }, caller });
+    assert.equal(!invited.ok && invited.status, 403);
     assert.deepEqual(log, []);
   }
 });
@@ -382,15 +384,24 @@ test("a service account is reviewed before its machine exists, then committed wi
 test("several people are added in one commit, or none of them", async () => {
   const people = [{ name: "zoe", email: "Zoe@acme.test" }, { name: "max", email: "max@acme.test" }];
   const request = parseRequest({ action: "add_users", people });
-  assert.deepEqual(request, { action: "add_users", people: [{ name: "zoe", email: "zoe@acme.test" }, people[1]] });
+  assert.deepEqual(request, { action: "add_users", people: [{ name: "zoe", email: "zoe@acme.test" }, people[1]], admin: false });
   const edit = await apply({ ".org/identities.yaml": IDS }, request as IdentityChange);
   assert.equal(edit.files.length, 1);
   assert.deepEqual(parseIdentities(edit.files[0].text!).slice(-2).map((i) => [i.name, i.admin]), [["zoe", false], ["max", false]]);
   assert.match(edit.message, /^chore\(org\): add 2 people to .*\n\n- zoe\n- max$/);
   const legacy = await apply({ ".org/users.yaml": LEGACY }, request as IdentityChange);
   assert.deepEqual(legacy.files.map((f) => [f.path, f.text === null]), [[".org/identities.yaml", false], [".org/users.yaml", true]]);
-  await assert.rejects(apply({ ".org/identities.yaml": IDS }, { action: "add_users", people: [people[1], { name: "max", email: "m2@acme.test" }] }), err("exists"));
+  await assert.rejects(apply({ ".org/identities.yaml": IDS }, { action: "add_users", people: [people[1], { name: "max", email: "m2@acme.test" }], admin: false }), err("exists"));
   for (const bad of [[], "x", [null], Array(51).fill(people[1])]) assert.throws(() => parseRequest({ action: "add_users", people: bad }), err("invalid"));
+});
+
+test("invited people can be added as repository admins, and only `admin: true` makes them so", async () => {
+  const people = [{ name: "zoe", email: "zoe@acme.test" }, { name: "max", email: "max@acme.test" }];
+  for (const admin of ["yes", 1, null] as unknown[]) assert.equal((parseRequest({ action: "add_users", people, admin }) as { admin: boolean }).admin, false);
+  const request = parseRequest({ action: "add_users", people, admin: true });
+  const edit = await apply({ ".org/identities.yaml": IDS }, request as IdentityChange);
+  assert.deepEqual(parseIdentities(edit.files[0].text!).slice(-2).map((i) => [i.name, i.admin]), [["zoe", true], ["max", true]]);
+  assert.match(edit.message, /^chore\(org\): add 2 people to \.org\/identities\.yaml as repository admins\n/);
 });
 
 test("the preview of a change to a legacy directory shows that the old file goes away", async () => {
@@ -399,4 +410,9 @@ test("the preview of a change to a legacy directory shows that the old file goes
   assert.ok(seen.ok);
   assert.deepEqual(seen.preview.files.map((f) => [f.from, f.path]), [[".org/users.yaml", ".org/identities.yaml"]]);
   assert.match(seen.preview.message, /Rename .org\/users.yaml to .org\/identities.yaml/);
+});
+
+test("a newly listed person sees something only where @all is granted a right", async () => {
+  assert.equal(allSeesSomething(await model({ ".org/identities.yaml": IDS, ".permissions": ROOT })), true);
+  assert.equal(allSeesSomething(await model({ ".org/identities.yaml": IDS, ".permissions": PRIVATE })), false);
 });
