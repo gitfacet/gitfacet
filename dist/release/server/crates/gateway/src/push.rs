@@ -59,13 +59,14 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, Response, StatusCode};
 use gitacl_core::gitcmd::{self, Input};
 use gitacl_core::{
-    is_commit_id, mask_credentials, private_dir, AclStore, AuthenticatedIdentity, IdentityProvider,
-    JoshRuntime, PolicyStore, RepoSession, RulesError, Secret, TenantContext, TenantResolver,
+    is_commit_id, private_dir, AclStore, AuthenticatedIdentity, IdentityProvider, JoshRuntime,
+    PolicyStore, RepoSession, RulesError, Secret, TenantContext, TenantResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::limits::{PushPermit, PUSH_RETRY_AFTER_SECS};
+use crate::log_id;
 use crate::pktline;
 use crate::proxy::{
     advertisement_caps, bad_gateway, no_store, text, unavailable, App, ACCESS_DENIED,
@@ -198,7 +199,7 @@ where
             .iter()
             .map(|(branch, tip)| (branch.as_str(), tip.as_deref()))
             .collect();
-        tracing::info!(user = %identity.person, tenant = %s.tenant.id, branches = refs.len(), rest = %"info/refs", "push: advertise");
+        tracing::info!(user_id = %log_id(&identity.person), tenant = %s.tenant.id, branches = refs.len(), rest = %"info/refs", "push: advertise");
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -277,7 +278,7 @@ where
             identity.external_subject
         );
         if let Err(wait) = self.limits.check_push(&key) {
-            tracing::info!(user = %identity.person, "push refused: rate limit");
+            tracing::info!(user_id = %log_id(&identity.person), "push refused: rate limit");
             let branch_ref = format!("refs/heads/{}", tenant.default_branch());
             return Err(retry_later(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -292,7 +293,7 @@ where
             .limits
             .try_push_for_repo(tenant.cache_key().as_str())
             .ok_or_else(|| {
-                tracing::info!(user = %identity.person, "push refused: too many concurrent pushes");
+                tracing::info!(user_id = %log_id(&identity.person), "push refused: too many concurrent pushes");
                 retry_later(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "git-acl: too many pushes in progress, try again",
@@ -338,7 +339,7 @@ where
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         if declared.is_some_and(|n| n > limit) {
-            tracing::info!(%user, "push too large (declared Content-Length)");
+            tracing::info!(user_id = %log_id(user), "push too large (declared Content-Length)");
             return too_big(&branch_ref);
         }
         let gzip = match parts
@@ -365,8 +366,8 @@ where
         };
         let work = match Work::new(&app.gw.cfg.state_dir, josh_secret(app, s)).await {
             Ok(w) => w,
-            Err(e) => {
-                tracing::error!(%user, "push failed: {e:#}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "push_setup_failed", "push failed");
                 return bad_gateway();
             }
         };
@@ -396,15 +397,15 @@ where
         match read {
             Ok(()) => {}
             Err(BodyError::TooBig) if !may_write => {
-                tracing::info!(%user, "push refused: no write permission (body not read)");
+                tracing::info!(user_id = %log_id(user), "push refused: no write permission (body not read)");
                 return refuse_no_write(&branch_ref);
             }
             Err(BodyError::TooBig) => {
-                tracing::info!(%user, "push too large");
+                tracing::info!(user_id = %log_id(user), "push too large");
                 return too_big(&branch_ref);
             }
-            Err(BodyError::Io(e)) => {
-                tracing::info!(%user, "push interrupted: {e}");
+            Err(BodyError::Io(_e)) => {
+                tracing::info!(user_id = %log_id(user), error_kind = "push_interrupted", "push interrupted");
                 return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         }
@@ -415,12 +416,12 @@ where
                 Ok(Ok(())) => {}
                 Ok(Err(BodyError::TooBig)) if !may_write => return refuse_no_write(&branch_ref),
                 Ok(Err(BodyError::TooBig)) => return too_big(&branch_ref),
-                Ok(Err(BodyError::Io(e))) => {
-                    tracing::info!(%user, "unreadable push: {e}");
+                Ok(Err(BodyError::Io(_e))) => {
+                    tracing::info!(user_id = %log_id(user), error_kind = "push_unreadable", "unreadable push");
                     return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
                 }
-                Err(e) => {
-                    tracing::error!(%user, "decompression failed: {e}");
+                Err(_e) => {
+                    tracing::error!(user_id = %log_id(user), error_kind = "decompression_failed", "decompression failed");
                     return bad_gateway();
                 }
             }
@@ -431,15 +432,15 @@ where
         };
         let total = match std::fs::metadata(&plain_path) {
             Ok(m) => m.len(),
-            Err(e) => {
-                tracing::error!(%user, "push body unreadable: {e}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "push_body_unreadable", "push body unreadable");
                 return bad_gateway();
             }
         };
         let head_bytes = match read_head(&plain_path, COMMANDS_SLACK) {
             Ok(b) => b,
-            Err(e) => {
-                tracing::error!(%user, "push body unreadable: {e}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "push_body_unreadable", "push body unreadable");
                 return bad_gateway();
             }
         };
@@ -449,8 +450,8 @@ where
         }
         let request = match pktline::parse_receive_request(&head_bytes) {
             Ok(r) => r,
-            Err(e) => {
-                tracing::info!(%user, "unreadable push: {e}");
+            Err(_e) => {
+                tracing::info!(user_id = %log_id(user), error_kind = "push_unreadable", "unreadable push");
                 return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         };
@@ -505,7 +506,7 @@ where
             refusals.push(Refusal::new(branch_ref.clone(), Code::FastForward));
         }
         if !refusals.is_empty() {
-            tracing::info!(%user, "push refused: {}", codes(&refusals));
+            tracing::info!(user_id = %log_id(user), refusal_codes = %codes(&refusals), "push refused");
             return outcome.respond(&refusals);
         }
         let command = request.commands[0].clone();
@@ -524,7 +525,7 @@ where
         // any upstream write and the permit is released with the response.
         if let Some(key) = rate_key {
             if let Err(_wait) = app.limits.allow_push(&key) {
-                tracing::info!(%user, "push refused: rate limit");
+                tracing::info!(user_id = %log_id(user), "push refused: rate limit");
                 return outcome.respond(&[Refusal::with(branch_ref, Code::RateLimit, TOO_MANY)]);
             }
         }
@@ -562,7 +563,7 @@ where
             done = &mut task => return done.response(&outcome),
             _ = tokio::time::sleep_until((body_done + every).into()) => {}
         }
-        tracing::info!(%user, "push: processing longer than the keepalive interval, response started");
+        tracing::info!(user_id = %log_id(user), "push: processing longer than the keepalive interval, response started");
         Streamed::response(task, every, outcome, received)
     }
 
@@ -599,8 +600,8 @@ where
         .await;
         let pushed = pushed.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         match pushed {
-            Ok(Verdict::Accepted { head, new, note }) => {
-                tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepted");
+            Ok(Verdict::Accepted { note }) => {
+                tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, "push accepted");
                 let mut messages: Vec<String> = note.iter().map(|n| n.to_string()).collect();
                 if let Some(notice) = self.envelope_notice(&s.tenant).await {
                     messages.push(notice);
@@ -611,7 +612,7 @@ where
                 }
             }
             Ok(Verdict::Unknown) => {
-                tracing::warn!(%user, tenant = %s.tenant.id, "push outcome unknown");
+                tracing::warn!(user_id = %log_id(user), tenant = %s.tenant.id, "push outcome unknown");
                 let branch = command_branch(&command.name).unwrap_or(s.tenant.default_branch());
                 let mut finished = Finished::unknown_for(branch);
                 if let Finished::Report { messages, .. } = &mut finished {
@@ -622,7 +623,7 @@ where
                 finished
             }
             Ok(Verdict::Refused(r)) => {
-                tracing::info!(%user, tenant = %s.tenant.id, "push refused: {}", codes(&r));
+                tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, refusal_codes = %codes(&r), "push refused");
                 let mut finished = Finished::refused(&r);
                 if let Finished::Report { messages, .. } = &mut finished {
                     if let Some(notice) = self.envelope_notice(&s.tenant).await {
@@ -632,8 +633,8 @@ where
                 finished
             }
             Ok(Verdict::Http(resp)) => Finished::http(resp).await,
-            Err(e) => {
-                tracing::error!(%user, "push failed: {e:#}");
+            Err(_e) => {
+                tracing::error!(user_id = %log_id(user), error_kind = "push_failed", "push failed");
                 Finished::http(bad_gateway()).await
             }
         }
@@ -913,8 +914,8 @@ where
             )]))
         };
         if pack.len > 0 {
-            if let Err(e) = work.index_pack(pack, app.gw.cfg.max_push_bytes).await {
-                tracing::info!(%user, "pack rejected: {e:#}");
+            if let Err(_e) = work.index_pack(pack, app.gw.cfg.max_push_bytes).await {
+                tracing::info!(user_id = %log_id(user), error_kind = "pack_rejected", "pack rejected");
                 return bad_pack();
             }
         }
@@ -922,7 +923,7 @@ where
             return refuse(Code::FastForward);
         }
         if !work.is_complete(&cmd.new, base.as_deref()).await? {
-            tracing::info!(%user, "pack rejected: missing objects");
+            tracing::info!(user_id = %log_id(user), "pack rejected: missing objects");
             return bad_pack();
         }
 
@@ -1157,7 +1158,7 @@ where
         // whose response was dropped just before stops here, nothing written: its task is being
         // aborted, which takes effect at this await (nothing recorded, as for any cancellation).
         if !write_starting() {
-            tracing::info!(%user, tenant = %s.tenant.id, "push cancelled before the upstream write: nothing written");
+            tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, "push cancelled before the upstream write: nothing written");
             return std::future::pending().await;
         }
         let write_started = Instant::now();
@@ -1181,13 +1182,8 @@ where
                 &String::from_utf8_lossy(&o.stderr),
                 target_branch,
             ),
-            Err(e) => {
-                tracing::warn!(%user, tenant = %s.tenant.id, %head, "write call to upstream failed");
-                tracing::debug!(
-                    tenant = %s.tenant.id,
-                    "write call: {}",
-                    mask_credentials(&format!("{e:#}"))
-                );
+            Err(_e) => {
+                tracing::warn!(user_id = %log_id(user), tenant = %s.tenant.id, error_kind = "upstream_write_failed", "write call to upstream failed");
                 WriteCall::failed()
             }
         };
@@ -1195,7 +1191,12 @@ where
         if !write.ok && !write.stderr.is_empty() {
             // At warn level, only HTTP status codes reported by josh: the upstream response body
             // is free-form text (T-FUITE-04, SEC-25).
-            tracing::warn!(%user, tenant = %s.tenant.id, %head, answered = write.refusal.is_some(), "write rejected by josh: {}", upstream_summary(&write.stderr));
+            tracing::warn!(
+                user_id = %log_id(user),
+                tenant = %s.tenant.id,
+                answered = write.refusal.is_some(),
+                "write rejected by josh"
+            );
         }
 
         // 10. The upstream decides (#83): read its tip back, whatever the write call returned.
@@ -1255,10 +1256,6 @@ where
         let read_back_ms = read_back_started.elapsed().as_millis() as u64;
         tracing::info!(
             tenant = %s.tenant.id,
-            x = %head,
-            c = %tip,
-            base = %head,
-            replayed = %tip,
             outcome = ?done.outcome,
             queue_wait_ms,
             check_ms,
@@ -1268,8 +1265,7 @@ where
             bytes_sent = pack.len,
             "push outcome"
         );
-        let after = done.after.as_deref().unwrap_or("unreadable");
-        evict_refused_token(&write, done.outcome, &s.tenant.id, &s.tenant.repo, || {
+        evict_refused_token(&write, done.outcome, &s.tenant.id, || {
             app.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -1277,12 +1273,12 @@ where
             PushOutcome::Accepted => {
                 if !write.ok {
                     tracing::warn!(
-                        %user, tenant = %s.tenant.id, base = %head, %tip, %after,
+                        user_id = %log_id(user), tenant = %s.tenant.id,
                         "write call failed but the upstream tip contains the replayed commit: push accepted"
                     );
                 }
                 if done.seen == Observed::Descendant {
-                    tracing::info!(%user, tenant = %s.tenant.id, %tip, %after, "replayed commit already below a newer upstream tip");
+                    tracing::info!(user_id = %log_id(user), tenant = %s.tenant.id, "replayed commit already below a newer upstream tip");
                 }
                 if done.after.is_some() {
                     match app.gw.policy.branches(s).await {
@@ -1291,7 +1287,7 @@ where
                             app.mark_rules_unavailable();
                             tracing::warn!(
                                 tenant = %s.tenant.id,
-                                branch = target_branch,
+                                branch_id = %log_id(target_branch),
                                 "reference repository synchronization unavailable after accepted push"
                             );
                         }
@@ -1303,11 +1299,7 @@ where
                 let note = app
                     .view_check(s, &branch_user, &tip, &cmd.new, target_branch)
                     .await;
-                Ok(Verdict::Accepted {
-                    head,
-                    new: cmd.new.clone(),
-                    note,
-                })
+                Ok(Verdict::Accepted { note })
             }
             PushOutcome::Unknown => Ok(Verdict::Unknown),
             PushOutcome::Refused { .. } => {
@@ -1339,13 +1331,8 @@ where
                 }
                 let cause = done.failure.cause();
                 tracing::warn!(
-                    %user, tenant = %s.tenant.id, repo = %s.tenant.repo, cause,
+                    user_id = %log_id(user), tenant = %s.tenant.id, cause,
                     "write rejected by upstream"
-                );
-                tracing::debug!(
-                    tenant = %s.tenant.id, cause,
-                    "git push output: {}",
-                    mask_credentials(&write.stderr)
                 );
                 let refusal = if code == Code::FastForward {
                     Refusal::new(branch_ref, Code::FastForward)
@@ -1511,7 +1498,7 @@ where
         } else {
             PushOutcome::Unknown
         };
-        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
+        evict_refused_token(&write, outcome, &s.tenant.id, || {
             self.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -1528,11 +1515,7 @@ where
             if let Ok(snapshot) = self.gw.policy.branches(s).await {
                 self.remember_branches(s, snapshot);
             }
-            return Ok(Verdict::Accepted {
-                head,
-                new: ZERO_ID.to_string(),
-                note: None,
-            });
+            return Ok(Verdict::Accepted { note: None });
         }
         if !write.ok && write.refusal.is_some() {
             let failure = write
@@ -2037,19 +2020,11 @@ where
                     if let Ok(synced) = self.gw.policy.branches(s).await {
                         self.remember_branches(s, synced);
                     }
-                    evict_refused_token(
-                        &write,
-                        PushOutcome::Accepted,
-                        &s.tenant.id,
-                        &s.tenant.repo,
-                        || self.gw.tenants.upstream_denied(&s.tenant),
-                    )
+                    evict_refused_token(&write, PushOutcome::Accepted, &s.tenant.id, || {
+                        self.gw.tenants.upstream_denied(&s.tenant)
+                    })
                     .await;
-                    return Ok(Verdict::Accepted {
-                        head: source_head,
-                        new: cmd.new.clone(),
-                        note: None,
-                    });
+                    return Ok(Verdict::Accepted { note: None });
                 }
                 if !write.ok && write.refusal.is_some() {
                     if write.lease_conflict && got.is_some() {
@@ -2084,7 +2059,7 @@ where
         } else {
             PushOutcome::Unknown
         };
-        evict_refused_token(&write, outcome, &s.tenant.id, &s.tenant.repo, || {
+        evict_refused_token(&write, outcome, &s.tenant.id, || {
             self.gw.tenants.upstream_denied(&s.tenant)
         })
         .await;
@@ -2128,13 +2103,13 @@ where
         };
         match view {
             None => {
-                tracing::warn!(%user, tenant = %s.tenant.id, %tip, "view of the written commit not computable after an accepted push");
+                tracing::warn!(user_id = %log_id(user), tenant = %s.tenant.id, "view of the written commit not computable after an accepted push");
                 None
             }
             Some(a) if a.tip.as_deref() == Some(new) => None,
             Some(_) => {
                 tracing::error!(
-                    %user, tenant = %s.tenant.id, %tip, commit = %new,
+                    user_id = %log_id(user), tenant = %s.tenant.id,
                     "ALERT: push written but the identity's view of the written commit is not the pushed commit"
                 );
                 Some(VIEW_DIFFERS)
@@ -2699,23 +2674,6 @@ fn retry_later(status: StatusCode, msg: &str, secs: u64) -> Response<Body> {
     r
 }
 
-/// Log-safe summary of an upstream write refusal: only the "response status" lines added by
-/// josh, without the upstream response body (free-form, potentially sensitive text).
-fn upstream_summary(err: &str) -> String {
-    let statuses: Vec<&str> = err
-        .lines()
-        .filter_map(|l| {
-            let i = l.find("response status:")?;
-            Some(l[i + "response status:".len()..].trim())
-        })
-        .collect();
-    if statuses.is_empty() {
-        "git push failed (upstream detail not logged)".to_string()
-    } else {
-        format!("upstream status {}", statuses.join(", "))
-    }
-}
-
 /// Received packfile, stored in a file inside the temporary repo.
 struct PackFile {
     path: PathBuf,
@@ -2753,7 +2711,7 @@ async fn preflight(user: &str, body: Body, gzip: bool) -> Response<Body> {
     use http_body_util::BodyExt;
     let unreadable = || text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
     if gzip {
-        tracing::info!(%user, "push refused: compressed pre-flight request");
+        tracing::info!(user_id = %log_id(user), "push refused: compressed pre-flight request");
         return unreadable();
     }
     let read = async {
@@ -2788,15 +2746,15 @@ async fn preflight(user: &str, body: Body, gzip: bool) -> Response<Body> {
     match read {
         Ok(b) if b == b"0000" => preflight_ok(),
         Ok(_) => {
-            tracing::info!(%user, "push refused: not a pre-flight request");
+            tracing::info!(user_id = %log_id(user), "push refused: not a pre-flight request");
             unreadable()
         }
         Err(BodyError::TooBig) => {
-            tracing::info!(%user, "push refused: body longer than its pre-flight declaration");
+            tracing::info!(user_id = %log_id(user), "push refused: body longer than its pre-flight declaration");
             unreadable()
         }
-        Err(BodyError::Io(e)) => {
-            tracing::info!(%user, "pre-flight request interrupted: {e}");
+        Err(BodyError::Io(_e)) => {
+            tracing::info!(user_id = %log_id(user), error_kind = "preflight_interrupted", "pre-flight request interrupted");
             unreadable()
         }
     }
@@ -2941,8 +2899,6 @@ fn invalid_branch_ref(name: &str) -> Refusal {
 enum Verdict {
     /// Written: the upstream tip is the replayed commit. `note`: fixed warning for the client.
     Accepted {
-        head: String,
-        new: String,
         note: Option<&'static str>,
     },
     Refused(Vec<Refusal>),
@@ -3174,8 +3130,10 @@ where
     };
     if outcome == PushOutcome::Unknown {
         tracing::error!(
-            tenant, base, tip, after = after.as_deref().unwrap_or("unreadable"),
-            write_ok = write.ok, answered, ?seen,
+            tenant,
+            write_ok = write.ok,
+            answered,
+            seen = ?seen,
             "ALERT: push outcome unknown: upstream tip unreadable, ancestry not checkable, or written commit missing"
         );
     }
@@ -3195,7 +3153,6 @@ async fn evict_refused_token<E, EF>(
     write: &WriteCall,
     outcome: PushOutcome,
     tenant: &str,
-    repo: &str,
     evict: E,
 ) -> bool
 where
@@ -3209,7 +3166,6 @@ where
     }
     tracing::error!(
         tenant,
-        repo,
         "ALERT upstream configuration: service token cannot write to upstream repository"
     );
     evict().await;
@@ -3284,14 +3240,8 @@ where
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     match tokio::time::timeout(left, relate(g.clone())).await {
                         Ok(Ok(o)) => o,
-                        Ok(Err(e)) => {
-                            // Free-form git and upstream text: debug level only (SEC-25).
+                        Ok(Err(_e)) => {
                             tracing::warn!(tenant, "ancestry check failed");
-                            tracing::debug!(
-                                tenant,
-                                "ancestry check: {}",
-                                mask_credentials(&format!("{e:#}"))
-                            );
                             Observed::Unknown
                         }
                         Err(_) => {
@@ -3303,13 +3253,8 @@ where
                 last_tip = Some(g);
                 observed
             }
-            Ok(Err(e)) => {
+            Ok(Err(_e)) => {
                 tracing::warn!(tenant, "tip unreadable after write");
-                tracing::debug!(
-                    tenant,
-                    "tip read-back: {}",
-                    mask_credentials(&format!("{e:#}"))
-                );
                 Observed::Unknown
             }
             Err(_) => {
@@ -3333,7 +3278,7 @@ where
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             if seen == Observed::Unknown {
-                tracing::warn!(tenant, after = last_tip.as_deref().unwrap_or("unreadable"), "upstream tip unreadable or not related to the replayed commit within the budget");
+                tracing::warn!(tenant, "upstream tip unreadable or not related to the replayed commit within the budget");
             }
             return (seen, last_tip);
         }
@@ -4909,7 +4854,7 @@ mod tests {
         assert!(n >= 3, "{n} reads");
         let write = WriteCall::new(false, false, OUT_REJECTED, ERR_TOKEN, "main");
         let evicted = std::sync::atomic::AtomicUsize::new(0);
-        let did = evict_refused_token(&write, c.outcome, "t1", "acme/repo", || async {
+        let did = evict_refused_token(&write, c.outcome, "t1", || async {
             evicted.fetch_add(1, Ordering::SeqCst);
         })
         .await;
@@ -4932,9 +4877,9 @@ mod tests {
         // The client only gets the fixed "unknown" line (`unknown_outcome_is_not_a_refusal`).
         // An accepted push or another failure never evicts the token.
         let none = || async { panic!("evicted") };
-        assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", "r", none).await);
+        assert!(!evict_refused_token(&write, PushOutcome::Accepted, "t1", none).await);
         let other = WriteCall::new(false, false, OUT_REJECTED, ERR_DROPPED, "main");
-        assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", "r", none).await);
+        assert!(!evict_refused_token(&other, PushOutcome::Unknown, "t1", none).await);
     }
 
     /// #83 point 1: only the upstream's own status line for the branch is an explicit answer;
@@ -5844,16 +5789,6 @@ Done\n";
         assert_eq!(resp.status(), StatusCode::OK);
         let accepted = o.reply(&[VIEW_DIFFERS.to_string()], Ok(()));
         assert_eq!(accepted.status(), StatusCode::OK);
-    }
-
-    #[test]
-    fn upstream_body_is_not_logged() {
-        let err = "git push --quiet failed: remote: josh-proxy: pre-receive hook\n\
-                   remote: upstream: response status: 500 Internal Server Error\n\
-                   remote: upstream: response body:\nremote: remote: denied: SECRET-X\n";
-        let s = upstream_summary(err);
-        assert_eq!(s, "upstream status 500 Internal Server Error");
-        assert!(!upstream_summary("remote: SECRET-X").contains("SECRET"));
     }
 
     #[test]

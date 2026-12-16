@@ -325,8 +325,11 @@ async fn main() -> Result<()> {
             tracing::warn!("fixed repository probe returned no repository; starting unready");
             None
         }
-        Err(error) => {
-            tracing::warn!("initial upstream probe unavailable; starting unready: {error:?}");
+        Err(_error) => {
+            tracing::warn!(
+                error_kind = "upstream_probe_unavailable",
+                "initial upstream probe unavailable; starting unready"
+            );
             None
         }
     };
@@ -352,15 +355,16 @@ async fn main() -> Result<()> {
                 josh: lease,
             };
             if let Ok(head) = policy.head(&session).await {
-                if let Err(error) = policy.rules_at(&session, &head).await {
-                    tracing::warn!("initial permission rules unavailable: {error}");
+                if policy.rules_at(&session, &head).await.is_err() {
+                    tracing::warn!(
+                        error_kind = "rules_unavailable",
+                        "initial permission rules unavailable"
+                    );
                 }
             }
         }
     }
     tracing::info!(
-        repo = %tenant.repo,
-        branch = %tenant.branch,
         josh = josh.name(),
         upstream = tenants.upstream().kind(),
         "modules wired"
