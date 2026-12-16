@@ -51,15 +51,18 @@ josh-proxy MUST be started with `uploadpack.allowAnySHA1InWant`, `uploadpack.all
 
 ### Requirement: Maintenance of josh's internal repository
 The gateway MUST repack live the pack files of each managed josh-proxy workspace (in the default
-`/tmp/josh-data` cache) as soon as they reach 20, with a margin below the limit of 32 beyond
-which every push fails (scenario 19), without stopping josh or changing the view identifiers,
-using the verified command cited in `tests/phase0/README.md`. `git repack -a -d` without `--cruft`,
+`/tmp/josh-data` cache) as soon as they reach the soft threshold of 20. At the hard threshold of
+28, below josh's 32-pack failure limit, operations wait for the repack and retry without stopping
+josh or changing view identifiers. A routine repack, retry delay or transient gate wait MUST NOT
+make `/ready` return 503 while the last hardening, head and rules checks remain valid. Genuine
+josh failures and invalid or stale rules still fail `/ready` as specified. Maintenance uses the
+verified command cited in `tests/phase0/README.md`. `git repack -a -d` without `--cruft`,
 which deletes unreferenced objects, MUST NOT be run: it corrupts this repository.
 
 #### Scenario: repack threshold
 - **GIVEN** josh's internal repository has 19 pack files
 - **WHEN** a clone adds a twentieth one
-- **THEN** the gateway starts the repack, and only one pack file remains afterwards
+- **THEN** the gateway starts the repack at the soft threshold of 20, and only one pack file remains afterwards
 
 #### Scenario: long series of pushes on one instance
 - **GIVEN** a new instance
@@ -70,6 +73,11 @@ which deletes unreferenced objects, MUST NOT be run: it corrupts this repository
 - **GIVEN** josh's internal repository has 34 pack files and clones are in progress
 - **WHEN** the gateway starts the repack
 - **THEN** a single pack file remains, the clones in progress succeed, the view heads keep their identifiers and the next push succeeds
+
+#### Scenario: readiness during a routine repack
+- **GIVEN** a ready instance reaches 20 pack files and a repack is in progress or is retrying after a transient gate wait
+- **WHEN** the platform calls `/ready`
+- **THEN** `/ready` answers HTTP 200, while an unhardened josh or invalid rules still answers HTTP 503
 
 ### Requirement: Repacking never concurrent with a push
 The maintenance of the reference repository (repack, pruning of unreachable objects) and the write of a push MUST exclude each other on an instance, through the per-repository write lock: a maintenance waits for the end of the write in progress, and a write waits for the end of the maintenance. Pushes are no longer forwarded to josh-proxy; the repack of josh-proxy's internal repository only runs alongside reads (scenario 19).
@@ -197,7 +205,7 @@ Every response of the gateway MUST carry `Cache-Control: no-store, private` and 
 ### Requirement: No durable state
 The OSS image (`dist/Dockerfile`) MUST NOT require a database, a persistent volume, or an external cache: its reference repository (defaulting to `<GITACL_STATE_DIR>/reference` when `GITACL_REFERENCE_DIR` is unset) and josh-proxy cache live in the rebuildable temporary working folder (`<GITACL_STATE_DIR>` / `/tmp`), whose loss on restart has no functional consequence, and several OSS instances SHALL be able to serve the same upstream repository at the same time, coordinated solely by conditional upstream writes.
 
-The SaaS image (`dist/Dockerfile.saas`), preserving the `saas-josh-pool` exception, mounts a single encrypted-at-rest persistent Railway Volume at `/cache`, holding `/cache/josh` (`JOSH_POOL_CACHE_DIR`) for each workspace's josh cache and `/cache/reference/<tenant>.git` (`GITACL_REFERENCE_DIR=/cache/reference`, mode `0700`, owned by UID 2001, outside `josh-pool`'s `/cache/josh` LRU disk-reclamation scope) for reference repositories, while `GITACL_STATE_DIR=/tmp/git-acl` remains ephemeral for transient push working repositories (`SEC-03`), and the `web` control plane keeps its data in Postgres. The volume MUST remain strictly rebuildable working/cache state: **it MUST NOT hold any token or secret**, at each startup any retained local reference copy MUST be strictly re-synchronized and reset to GitHub's refs (and rebuilt from scratch if missing, empty, or invalid) before `/ready` returns 200, and losing the volume has no correctness consequence (only forfeiting warm startup speed). Because a Railway Volume cannot be shared across replicas, Stage 1 deploys one vertically scaled Railway `gateway` instance (`dist/Dockerfile.saas`), while rolling deploys and stateless conditional-write instances remain safe.
+The SaaS image (`dist/Dockerfile.saas`), preserving the `saas-josh-pool` exception, mounts a single encrypted-at-rest persistent Railway Volume at `/cache`, holding `/cache/josh` (`JOSH_POOL_CACHE_DIR`) for each workspace's josh cache and `/cache/reference/<tenant>.git` (`GITACL_REFERENCE_DIR=/cache/reference`, mode `0700`, owned by UID 2001, outside `josh-pool`'s `/cache/josh` LRU disk-reclamation scope) for reference repositories, while `GITACL_STATE_DIR=/tmp/git-acl` remains ephemeral for transient push working repositories (`SEC-03`), and the `web` control plane keeps its data in Postgres. The volume MUST remain strictly rebuildable working/cache state: **it MUST NOT hold any token or secret**, at each startup any retained local reference copy MUST be strictly re-synchronized and reset to GitHub's refs (and rebuilt from scratch if missing, empty, or invalid) before `/ready` returns 200, and losing the volume has no correctness consequence (only forfeiting warm startup speed). A retained `/cache` volume targets readiness within 3 min. An empty or lost `/cache` volume targets cold-start readiness within 600 s. Because a Railway Volume cannot be shared across replicas, Stage 1 deploys one vertically scaled Railway `gateway` instance (`dist/Dockerfile.saas`), while rolling deploys and stateless conditional-write instances remain safe.
 
 Production SHALL use Railway only; Hetzner VMs are out of scope. A push SHALL be confirmed only once the upstream accepted it.
 

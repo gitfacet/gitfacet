@@ -20,7 +20,7 @@ history) and the upstream state (HEAD, trees, branches, linear history). Gateway
 host in `IDENTITY_PROVIDER=dev` mode (one main gateway, one with a 1 MiB per-file limit for X12,
 one behind a relay that mutates upstream just before writing for X15/X16); josh and upstream run in the
 `gitacl-core` Docker project, torn down at the end unless `KEEP=1`. Between scenarios, josh's
-internal packs are repacked (josh r26.08.28 stops reading its repo past 32 packs). Logs:
+internal packs are repacked at the soft threshold of 20 and gated at the hard threshold of 28 (josh r26.08.28 stops reading its repo past 32 packs). A routine repack keeps `/ready` at 200 while valid readiness state remains fresh. Logs:
 `tests/e2e/.work/core/gateway-*.log`.
 
 Exit code: 0 if all MUST HOLD properties hold; 1 otherwise; 3 if the environment

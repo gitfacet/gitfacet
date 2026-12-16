@@ -24,7 +24,6 @@ use anyhow::{bail, Result};
 use tokio::process::Command;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
-use crate::secret::loggable;
 use crate::types::JoshOp;
 
 pub const DEFAULT_SOFT_PACKS: usize = 20;
@@ -341,19 +340,15 @@ impl PackMaintenance {
         let started = Instant::now();
         let mut cmd = repack_command(&self.cfg, josh_dir);
         let outcome = match cmd.spawn() {
-            Err(e) => Err(format!("could not spawn git: {e}")),
+            Err(_) => Err("spawn_failed"),
             Ok(child) => {
                 match tokio::time::timeout(self.cfg.repack_timeout, child.wait_with_output()).await
                 {
                     // Timed out: dropped child is killed (`kill_on_drop`).
-                    Err(_) => Err(format!("timeout of {:?} exceeded", self.cfg.repack_timeout)),
-                    Ok(Err(e)) => Err(format!("git: {e}")),
+                    Err(_) => Err("timeout"),
+                    Ok(Err(_)) => Err("wait_failed"),
                     Ok(Ok(out)) if out.status.success() => Ok(()),
-                    Ok(Ok(out)) => Err(format!(
-                        "git failed ({}): {}",
-                        out.status,
-                        loggable(String::from_utf8_lossy(&out.stderr).trim(), 300)
-                    )),
+                    Ok(Ok(_)) => Err("nonzero_exit"),
                 }
             }
         };

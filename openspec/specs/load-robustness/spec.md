@@ -6,12 +6,12 @@ Budgets and behavior of an instance under load, restart and long operations. Ter
 ## Requirements
 
 ### Requirement: No-op command cost
-[NEW] A no-op command SHALL cause at most one upstream operation, and its p95 duration MUST stay under 2 s in front of GitHub (incremental fetch: p95 under 5 s).
+[NEW] A no-op command (`git ls-remote` or an up-to-date `git fetch`) SHALL cause at most one upstream operation, with a median duration of at most 0.6 s in front of GitHub.
 
 #### Scenario: repeated no-op commands (A1)
 - **GIVEN** u01 has an up-to-date clone and the upstream answers in 150 ms per request
 - **WHEN** u01 runs `git ls-remote` three times and `git fetch` three times
-- **THEN** each command causes at most one upstream operation, and the median duration is at most 1.0 s
+- **THEN** each command causes at most one upstream operation, and the median duration is at most 0.6 s
 
 ### Requirement: Concurrent reads
 [NEW] Concurrent reads by different identities SHALL be served in parallel: when the head has not changed, the upstream work MUST NOT grow with the number of clients, and no read MUST be refused because the head read or the rules loading waited behind other requests.
@@ -19,7 +19,7 @@ Budgets and behavior of an instance under load, restart and long operations. Ter
 #### Scenario: 20 simultaneous no-op reads (B1)
 - **GIVEN** 20 identities whose views are already computed, and a single read takes T
 - **WHEN** the 20 identities run `git ls-remote` at the same time
-- **THEN** all succeed within 3 x T + 0.5 s, with at most 2 upstream operations in total
+- **THEN** all succeed within 2 s, with at most 2 upstream operations in total
 
 #### Scenario: reads after a new head under load (I1)
 - **GIVEN** a new head, an upstream answering in 300 ms per request and 60 simultaneous readers
@@ -33,6 +33,14 @@ Budgets and behavior of an instance under load, restart and long operations. Ter
 - **GIVEN** a repository of 64 MiB (suite, small profile) or 1.2 GiB (large profile) and u01, whose view weighs V bytes
 - **WHEN** u01 pushes one commit adding a 1 KiB file
 - **THEN** the gateway reads at most 2 x V + 4 MiB from josh-proxy, the push takes at most 15 s, and the peak memory stays under 4 GiB
+
+### Requirement: Josh pack maintenance and readiness
+The managed josh repository SHALL start routine maintenance at the soft threshold of 20 pack files and SHALL gate operations at the hard threshold of 28, below josh's 32-pack failure limit. A transient repack, retry delay or operation waiting at that gate MUST NOT by itself make `/ready` return 503. `/ready` SHALL remain HTTP 200 while the last successful hardening, head and rules checks remain valid. Genuine josh hardening failures and invalid or stale rules SHALL still make `/ready` return 503.
+
+#### Scenario: readiness during a routine repack
+- **GIVEN** a ready instance reaches 20 pack files and a routine repack is in progress, including a transient wait at 28
+- **WHEN** the platform probes `/ready`
+- **THEN** `/ready` remains HTTP 200 while the last valid readiness state is fresh, and the next Git operation retries through the maintenance gate
 
 ### Requirement: Push saturation
 [NEW] When the instance processes as many pushes as allowed (`GITACL_MAX_CONCURRENT_PUSHES`), an additional push MUST be refused in less than 1 s with HTTP 503 and `Retry-After`, before any upstream read; `/ready` MUST answer in less than 1 s; reads MUST stay within their budget.
@@ -91,9 +99,12 @@ Budgets and behavior of an instance under load, restart and long operations. Ter
 - **THEN** `/ready` answers 200 within 120 s, the three commits are upstream, the repository admin's clone has the upstream head and tree, and u01's clone has its three files
 
 ### Requirement: Cold start
-[EXISTING] (`image-deployable`, "Readiness check endpoint") with [NEW] budgets. A fresh instance SHALL answer `/ready` 200 by itself and serve a first full clone; the first clone of a ~22-folder view MUST take less than 2 min in front of GitHub.
+[EXISTING] (`image-deployable`, "Readiness check endpoint") with [NEW] budgets. A fresh instance SHALL answer `/ready` 200 by itself and serve a first full clone. With a retained `/cache` volume, startup readiness MUST be reached within 3 min. When `/cache` is empty or lost, cold-start readiness MUST be reached within 600 s. The first clone of a ~22-folder view MUST take less than 2 min in front of GitHub.
 
 #### Scenario: fresh instance (N1)
 - **GIVEN** a new container, small (64 MiB) or large (1.2 GiB) repository
 - **WHEN** it starts
-- **THEN** `/ready` answers 200 within 60 s (small) or 600 s (large), the first clone of the `wide` view takes at most 30 s (small) or 120 s (large), and the repository admin's full clone matches the upstream tree
+- **THEN** `/ready` answers 200 within 3 min with a retained `/cache` volume or within 600 s when `/cache` is empty or lost, the first clone of the `wide` view takes at most 30 s (small) or 120 s (large), and the repository admin's full clone matches the upstream tree
+
+## Benchmark execution
+End-to-end and heavy-load benchmarks are manual checks (`Q-46=C`), triggered through the load workflow rather than on every change. The 2 GiB push benchmark remains tracked by issue #218 and is intentionally outside this readiness and budget alignment.

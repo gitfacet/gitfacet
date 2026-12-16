@@ -441,7 +441,7 @@ impl<P: PolicyStore> AclStore<P> {
                 let parsed = Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str())));
                 let r = match parsed {
                     Ok(acl) => {
-                        tracing::info!(tenant = %s.tenant.id, %head, %tree, files = files.len(), "rules loaded");
+                        tracing::info!(tenant = %s.tenant.id, files = files.len(), "rules loaded");
                         Ok(Arc::new(acl))
                     }
                     Err(e) => Err(RulesError::Invalid {
@@ -556,7 +556,6 @@ impl<P: PolicyStore> AclStore<P> {
         if truncated {
             log.truncate(self.limits.rights_log);
             tracing::error!(
-                %head,
                 limit = self.limits.rights_log,
                 "rights history truncated: nothing is visible before the oldest read state"
             );
@@ -634,7 +633,7 @@ impl<P: PolicyStore> AclStore<P> {
                 }
                 if c.parents.len() > 1 {
                     if !c.renames.is_empty() || idx > 0 {
-                        tracing::warn!(commit = %c.commit, "merge on branch: earlier moves ignored");
+                        tracing::warn!("merge on branch: earlier moves ignored");
                     }
                     break 'walk;
                 }
@@ -726,8 +725,8 @@ impl<P: PolicyStore> AclStore<P> {
             Some(Err(_)) => None,
             None => match Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))) {
                 Ok(acl) => Some(Arc::new(acl)),
-                Err(e) => {
-                    tracing::warn!(%filtered, "invalid permission state in history (rule D12): {e}");
+                Err(_e) => {
+                    tracing::warn!("invalid permission state in history (rule D12)");
                     None
                 }
             },
@@ -795,7 +794,10 @@ impl<P: PolicyStore> AclStore<P> {
                     break 'walk;
                 }
                 if walked >= self.limits.chain_walk {
-                    tracing::error!(%head, limit = self.limits.chain_walk, "branch history walk aborted");
+                    tracing::error!(
+                        limit = self.limits.chain_walk,
+                        "branch history walk aborted"
+                    );
                     break 'walk;
                 }
                 next = Some(parents[0].clone());

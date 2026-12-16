@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
+#[cfg(test)]
 use gitacl_core::maintenance::pack_count;
 use gitacl_core::{
     JoshError, JoshLease, JoshOp, JoshRuntime, PackMaintenance, TenantContext, JOSH_HARDENED,
@@ -27,12 +28,13 @@ pub struct StaticJosh {
     dir: Option<PathBuf>,
     hardening: Arc<AtomicU8>,
     maintenance: Arc<PackMaintenance>,
-    /// Last pack count of the internal repo and when it was taken (see [`PACK_COUNT_TTL`]).
+    /// Last pack count used by the cache unit tests. Readiness no longer depends on it.
+    #[cfg(test)]
     packs_seen: std::sync::Mutex<Option<(std::time::Instant, usize)>>,
 }
 
-/// How long `/ready` reuses the pack count of josh's internal repo: `/ready` is public and
-/// outside the request limit, so a flood of probes reads the directory at most once per second.
+/// How long the pack-count test helper reuses its directory read.
+#[cfg(test)]
 pub const PACK_COUNT_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl StaticJosh {
@@ -74,12 +76,13 @@ impl StaticJosh {
             dir,
             hardening: Arc::new(AtomicU8::new(gitacl_core::JOSH_UNKNOWN)),
             maintenance,
+            #[cfg(test)]
             packs_seen: std::sync::Mutex::new(None),
         }
     }
 
-    /// Pack count of the internal repo at `now`, read again only when the last count is older
-    /// than [`PACK_COUNT_TTL`].
+    /// Pack count helper used by cache tests.
+    #[cfg(test)]
     fn packs_at(&self, dir: &std::path::Path, now: std::time::Instant) -> usize {
         let mut seen = self.packs_seen.lock().unwrap();
         match *seen {
@@ -129,22 +132,11 @@ impl JoshRuntime for StaticJosh {
         }
     }
 
-    /// Ready: hardening verified, and internal repo below the hard pack threshold.
+    /// Ready when josh is hardened. Pack fragmentation is routine maintenance and is
+    /// deliberately excluded from readiness. Requests coordinate with the repack gate, while
+    /// `/ready` remains green during the transient wait or retry window.
     async fn is_ready(&self) -> bool {
-        if self.hardening.load(Ordering::SeqCst) != JOSH_HARDENED {
-            return false;
-        }
-        match &self.dir {
-            Some(dir) => {
-                let packs = self.packs_at(dir, std::time::Instant::now());
-                if packs >= self.maintenance.config().hard_packs {
-                    tracing::warn!(packs, "josh internal repo too fragmented");
-                    return false;
-                }
-                true
-            }
-            None => true,
-        }
+        self.hardening.load(Ordering::SeqCst) == JOSH_HARDENED
     }
 
     /// Nothing to stop: josh is started by the image (`entrypoint.sh`) or externally.
@@ -237,7 +229,7 @@ mod tests {
             j.packs_at(&dir, later),
             MaintenanceConfig::default().hard_packs
         );
-        assert!(!j.is_ready().await);
+        assert!(j.is_ready().await);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -298,17 +298,20 @@ shipper would send them. Fixing them is a separate change:
 
 | Location | Content |
 |---|---|
-| `proxy.rs`, `advertise` and `upload`, `tracing::debug!(…, %filter, "fetch: filter")` | the josh filter, which contains file and folder paths (debug level) |
-| `proxy.rs`, `handle`, "unknown repository or access denied" | the requested repository path, even when unknown or forbidden |
-| `proxy.rs`, `person` (three `warn!` lines) | `user` (directory name) and `sub` (identity-provider subject) |
-| `proxy.rs` and `push.rs`, most `info!`/`warn!`/`error!` lines | `%user` (directory name), `%head` (commit SHA) |
-| `proxy.rs`, "josh rejected advertisement" / "josh rejected upload-pack request" | up to 300 characters of josh's response body |
-| `push.rs`, `run_push`, "write rejected by josh" | `upstream_summary(&stderr)`: an excerpt of josh/GitHub's error output |
-| `push.rs`, "push failed", "pack rejected", "unreadable push" | interpolated error messages (`{e:#}`), which can name paths |
-| `core/src/acl_store.rs`, "rules loaded" | commit and tree SHAs |
+| `proxy.rs`, `advertise` and `upload` | filter text is excluded; only its length and a SHA-256 correlation id remain |
+| `proxy.rs`, `handle`, "unknown repository or access denied" | repository path is excluded entirely |
+| `proxy.rs`, `person` (three `warn!` lines) | directory names and provider subjects are represented by a truncated SHA-256 identity id |
+| `proxy.rs` and `push.rs`, `info!`/`warn!`/`error!` lines | identities use the same truncated SHA-256 id and commit ids use a separate correlation field |
+| `proxy.rs`, "josh rejected advertisement" / "josh rejected upload-pack request" | response bodies are excluded; only the HTTP status and fixed error kind are logged |
+| `push.rs`, `run_push`, "write rejected by josh" | upstream and GitHub body excerpts are excluded; only the fixed error kind and status flag remain |
+| `push.rs`, "push failed", "pack rejected", "unreadable push" | error displays are excluded; fixed categories such as `processing error`, `filesystem error` and `invalid Git object` are used |
+| `core/src/acl_store.rs`, "rules loaded" | commit and tree SHAs are excluded; only the tenant and file count remain |
+| `core/src/maintenance.rs`, repack failure | git stderr is excluded; only a fixed maintenance error code is logged |
 
-Follow-up: remove `%filter` and the repository path from these lines, replace `user`/`sub` by a
-keyed hash, and log only error kinds instead of upstream excerpts.
+The gateway's `log_id` helper applies a domain-separated SHA-256 digest and emits only its first
+12 bytes in hexadecimal. Filter correlation ids use the full SHA-256 digest without the filter text. It is deterministic for correlation while never emitting a raw identity,
+subject, commit, filter, path or upstream response body. All stdout lines in the table are therefore
+safe for downstream OpenTelemetry log shipping.
 
 ## Overhead
 
