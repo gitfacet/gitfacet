@@ -378,23 +378,21 @@ pub fn build_receive_advertisement_for_branches_with_default(
     let mut out = Vec::new();
     push_data(&mut out, b"# service=git-receive-pack\n");
     push_flush(&mut out);
-    if visible.is_empty() {
+    if let Some((_, tip)) = visible.first() {
+        push_data(
+            &mut out,
+            format!("{tip} HEAD\0{RECEIVE_CAPS} symref=HEAD:refs/heads/{default_branch}\n")
+                .as_bytes(),
+        );
+        push_data(
+            &mut out,
+            format!("{tip} refs/heads/{default_branch}\n").as_bytes(),
+        );
+    } else {
         push_data(
             &mut out,
             format!("{ZERO_ID} capabilities^{{}}\0{RECEIVE_CAPS}\n").as_bytes(),
         );
-    } else {
-        if let Some((_, tip)) = visible.first() {
-            push_data(
-                &mut out,
-                format!("{tip} HEAD\0{RECEIVE_CAPS} symref=HEAD:refs/heads/{default_branch}\n")
-                    .as_bytes(),
-            );
-            push_data(
-                &mut out,
-                format!("{tip} refs/heads/{default_branch}\n").as_bytes(),
-            );
-        }
     }
     push_flush(&mut out);
     out

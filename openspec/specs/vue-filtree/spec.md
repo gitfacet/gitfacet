@@ -21,6 +21,13 @@ The gateway SHALL serve the repository at the single address `/<repository>.git`
 - **WHEN** alice runs `git clone https://git.acme.test/company-brain.git:/.git` with a valid token
 - **THEN** the gateway answers HTTP 404 and `git` displays `repository not found`
 
+### Requirement: Git LFS is unavailable in V1
+The gateway MUST NOT implement Git LFS in V1. Requests below `/<repository>.git/info/lfs/` MUST receive HTTP 404. A Git LFS pointer committed through ordinary Git is treated as a normal text file and follows the same visibility and history rules as every other file.
+
+#### Scenario: LFS endpoint refused
+- **WHEN** bob requests `/<repository>.git/info/lfs/objects/batch` with a valid token
+- **THEN** the gateway answers HTTP 404 and does not contact an object store
+
 ### Requirement: Default branch refs only
 The gateway SHALL advertise and serve only the repository's configured default branch (`main` by default). It SHALL emit exactly `HEAD` with `symref=HEAD:refs/heads/<default_branch>` and `refs/heads/<default_branch>` when that branch is visible. Tags, other branches, and every non-head reference MUST remain invisible and impossible to request.
 

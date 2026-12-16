@@ -237,26 +237,13 @@ where
         post: bool,
     ) -> Result<Option<(PushPermit, String)>, Response<Body>> {
         let repo = tenant.cache_key();
-        // Admission can reject from memory only when every known branch has cached rules and
-        // every cached branch rejects the identity. An uncached head keeps the full check open.
+        // Admission can reject from memory when the configured default branch head has cached rules
+        // and rejects the identity. Any ignored non-default refs in a legacy snapshot never admit a
+        // push; an uncached default head keeps the full check open.
         if let Some((snapshot, _)) = self.last_branches.lock().unwrap().get(&repo) {
-            let mut all_cached = true;
-            let mut any_allowed = false;
-            let mut first_denial = None;
-            for head in snapshot.heads.values() {
-                match self.gw.policy.cached_rules(&repo, head) {
-                    Some(Ok(acl)) => match Self::name_in(&acl, identity) {
-                        Ok(_) => any_allowed = true,
-                        Err(response) => {
-                            first_denial.get_or_insert(response);
-                        }
-                    },
-                    _ => all_cached = false,
-                }
-            }
-            if all_cached && !any_allowed {
-                if let Some(response) = first_denial {
-                    return Err(response);
+            if let Some(default_head) = snapshot.default_head(tenant.default_branch()) {
+                if let Some(Ok(acl)) = self.gw.policy.cached_rules(&repo, default_head) {
+                    Self::name_in(&acl, identity)?;
                 }
             }
         }
@@ -629,77 +616,37 @@ where
         }
     }
 
-    /// Whether `user` may write on the configured default branch, from its current rules.
+    /// Whether `identity` may write on the configured default branch, from its current rules.
     ///
-    /// The pre-body check remains conservative when the branch snapshot or rules are not cached.
-    /// Legacy cached snapshots may still contain ignored refs, but they never authorize a write.
-    /// Authoritative authorization runs in `run_push` after the request has been parsed.
+    /// Legacy cached snapshots may still contain ignored non-default refs, but they never
+    /// authorize a write. Authoritative authorization runs in `run_push` after the request has
+    /// been parsed.
     async fn may_write_somewhere(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
     ) -> Result<bool, Response<Body>> {
-        let repo = s.cache_key();
-        let default_branch = s.tenant.default_branch();
-        let mut snapshot = self
+        let cached_head = self
             .last_branches
             .lock()
             .unwrap()
-            .get(&repo)
-            .map(|(snapshot, _)| snapshot);
-        let default_head = match snapshot
-            .as_ref()
-            .and_then(|snap| snap.default_head(default_branch))
-            .map(str::to_string)
-            .or_else(|| self.known_head(s))
-        {
+            .get(&s.cache_key())
+            .and_then(|(snap, _)| {
+                snap.default_head(s.tenant.default_branch())
+                    .map(str::to_string)
+            })
+            .or_else(|| self.known_head(s));
+        let default_head = match cached_head {
             Some(head) => head,
-            None => {
-                let head = self.current_head(s).await?;
-                snapshot = self
-                    .last_branches
-                    .lock()
-                    .unwrap()
-                    .get(&repo)
-                    .map(|(snapshot, _)| snapshot);
-                head
-            }
+            None => self.current_head(s).await?,
         };
         let default_acl = match self.gw.policy.rules_at(s, &default_head).await {
             Ok(acl) => acl,
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
-        let default_person = Self::resolve_branch_person(&default_acl, identity);
-        if default_person
+        Ok(Self::resolve_branch_person(&default_acl, identity)
             .as_deref()
-            .is_some_and(|person| default_acl.may_write_somewhere(person))
-        {
-            return Ok(true);
-        }
-        let Some(snapshot) = snapshot else {
-            return Ok(true);
-        };
-        if snapshot.heads.is_empty() {
-            return Ok(true);
-        }
-        for (branch, head) in &snapshot.heads {
-            if branch == default_branch || head == &default_head {
-                continue;
-            }
-            match self.gw.policy.cached_rules(&repo, head) {
-                Some(Ok(acl)) => {
-                    if Self::resolve_branch_person(&acl, identity)
-                        .as_deref()
-                        .is_some_and(|person| acl.may_write_somewhere(person))
-                    {
-                        return Ok(true);
-                    }
-                }
-                Some(Err(_)) => return Ok(true),
-                None => return Ok(true),
-            }
-        }
-        Ok(false)
+            .is_some_and(|person| default_acl.may_write_somewhere(person)))
     }
 
     async fn run_push(
@@ -6452,51 +6399,54 @@ Done\n";
         // Populate cache for the default head and a legacy ignored ref; keep H3 uncached.
         app.gw.policy.rules_at(&session, BASE).await.unwrap();
         app.gw.policy.rules_at(&session, TIP).await.unwrap();
+        let _ = app.gw.policy.rules_at(&session, HBAD).await;
 
         let headers = HeaderMap::new();
+        let assert_denied = |res: Result<_, Response<Body>>| async move {
+            let Err(denied) = res else {
+                panic!("expected 403 ACCESS_DENIED");
+            };
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            let denied_body = axum::body::to_bytes(denied.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::str::from_utf8(&denied_body).unwrap().trim_end(),
+                ACCESS_DENIED
+            );
+        };
 
-        // 1. Branch added with uncached head: fail-open on both admission and pre-body cap.
+        // 1. Legacy snapshot with uncached extra branch still refuses/denies based on default head.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), H3.into())]),
             },
         );
-        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
 
-        // 2. A legacy cached ref remains irrelevant to main-only authorization.
+        // 2. Legacy snapshot with cached extra branch permitting write/bob never authorizes a write.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), TIP.into())]),
             },
         );
-        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
 
-        // 3. The default-only snapshot drops the ignored ref immediately without waiting for TTL.
+        // 3. Default branch permitting bob & alice authorizes admission and pre-body write check.
         app.remember_branches(
             &session,
             BranchSnapshot {
-                heads: BTreeMap::from([("main".into(), BASE.into())]),
+                heads: BTreeMap::from([("main".into(), TIP.into())]),
             },
         );
-        let Err(denied) = app.admit_push(&tenant, &bob, &headers, true) else {
-            panic!("expected 403 ACCESS_DENIED after branch deletion");
-        };
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        let denied_body = axum::body::to_bytes(denied.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        assert_eq!(
-            std::str::from_utf8(&denied_body).unwrap().trim_end(),
-            ACCESS_DENIED
-        );
-        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
+        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
 
-        // 4. Default branch rules are always loaded/checked even with uncached extra branches,
-        // and deterministically invalid cached branches do not trigger fail-open.
+        // 4. Invalid default branch rules fail closed with 503.
         app.remember_branches(
             &session,
             BranchSnapshot {
@@ -6506,14 +6456,14 @@ Done\n";
         let err = app.may_write_somewhere(&session, &alice).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        // `HBAD` is now deterministically cached as `RulesError::Invalid`: it is not a valid
-        // rules cache entry, so pre-body admission stays fail-open.
+        // 5. Invalid rules on an ignored extra branch do not interfere with the default branch check.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), HBAD.into())]),
             },
         );
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
     }
 }
