@@ -5128,6 +5128,9 @@ MemAvailable:    1048576 kB\n";
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Starts `sh -c <script>` as the upload child. The supervisor stops that shell only: a
+    /// long-running command must be `exec`ed, or the process the shell forks for it outlives the
+    /// test, holding the descriptors it inherited.
     async fn test_child_upload_stream(
         dir: PathBuf,
         script: &str,
@@ -5263,7 +5266,7 @@ MemAvailable:    1048576 kB\n";
         // supervisor in time.
         let (mut stream, stages) = test_child_upload_stream(
             dir.clone(),
-            "sleep 3600",
+            "exec sleep 3600",
             Duration::from_secs(3600),
             Duration::from_secs(3600),
         )
@@ -5290,7 +5293,7 @@ MemAvailable:    1048576 kB\n";
         // supervisor task directly.
         let (mut stream, stages) = test_child_upload_stream(
             dir.clone(),
-            "sleep 3600",
+            "exec sleep 3600",
             Duration::from_millis(50),
             Duration::from_secs(3600),
         )
@@ -5459,7 +5462,7 @@ MemAvailable:    1048576 kB\n";
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let payload = root.join("payload");
-        let script = format!("printf 1234567890 > '{}'; sleep 30", payload.display());
+        let script = format!("printf 1234567890 > '{}'; exec sleep 30", payload.display());
         let mut command = tokio::process::Command::new("sh");
         command.args(["-c", &script]);
         let started = Instant::now();
