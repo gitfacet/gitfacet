@@ -46,6 +46,12 @@ test("classifyGatewayOutput distinguishes protected branches, conflicts, denials
   assert.equal(gwMovedOut.status, 409);
   assert.equal(classifyPushFailure(gwMovedOut.status, gwMovedOut.message), "conflict");
 
+  const gwTrunkMovedOut = classifyGatewayOutput(
+    "! [remote rejected] HEAD -> trunk (git-acl: denied: refs/heads/trunk: upstream: trunk changed during the push: run git pull --rebase and push again)",
+  );
+  assert.equal(gwTrunkMovedOut.status, 409);
+  assert.equal(classifyPushFailure(gwTrunkMovedOut.status, gwTrunkMovedOut.message), "conflict");
+
   const gwRateLimitOut = classifyGatewayOutput(
     "! [remote rejected] HEAD -> main (git-acl: denied: refs/heads/main: rate-limit: too many pushes, retry in one minute)",
   );
