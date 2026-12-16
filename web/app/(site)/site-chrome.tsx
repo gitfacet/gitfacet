@@ -134,10 +134,11 @@ export function ClosingCta({ title, text }: { title: string; text: string }) {
 }
 
 /** Page header for inner marketing pages. */
-export function PageHero({ label, title, lead }: { label: string; title: React.ReactNode; lead: React.ReactNode }) {
+/** `compact`: less room around the title, for pages whose content must show without scrolling. */
+export function PageHero({ label, title, lead, compact }: { label: string; title: React.ReactNode; lead: React.ReactNode; compact?: boolean }) {
   return (
     <section className="gf-hero">
-      <div className="gf-container gf-page-hero">
+      <div className={`gf-container gf-page-hero${compact ? " gf-page-hero-compact" : ""}`}>
         <p className="gf-label">{label}</p>
         <h1>{title}</h1>
         <p className="gf-lead">{lead}</p>

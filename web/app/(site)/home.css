@@ -501,6 +501,9 @@
 .gf-page-hero { padding-block: var(--space-16); }
 @media (min-width: 62rem) { .gf-page-hero { padding-block: var(--space-24) var(--space-16); } }
 .gf-page-hero h1 { max-width: 48rem; }
+/* Pricing: the plans must show without scrolling. */
+.gf-page-hero.gf-page-hero-compact { padding-block: var(--space-10) var(--space-8); }
+@media (min-width: 62rem) { .gf-page-hero.gf-page-hero-compact { padding-block: var(--space-12) var(--space-10); } }
 
 .gf-cards { display: grid; gap: var(--space-6); margin: var(--space-10) 0 0; padding: 0; list-style: none; }
 .gf-section-head + .gf-cards { margin-top: 0; }
@@ -721,16 +724,8 @@
 }
 .gf-billing button[aria-pressed="true"] .gf-billing-save { background: var(--color-auth); color: var(--color-on-ink); }
 
-.gf-soon {
-  padding: 0 var(--space-2);
-  border-radius: var(--radius);
-  background: var(--color-sunken);
-  border: 1px solid var(--color-line);
-  color: var(--color-muted);
-  font-size: var(--text-xs);
-  white-space: nowrap;
-}
 
+.gf-section.gf-section-plans { padding-top: var(--space-8); }
 .gf-plans { display: grid; gap: var(--space-6); margin: 0; padding: 0; list-style: none; }
 @media (min-width: 52rem) { .gf-plans { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .gf-plans > li {
