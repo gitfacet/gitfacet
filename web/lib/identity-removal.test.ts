@@ -56,6 +56,14 @@ test("the last Full access of a folder that doesn't inherit can't be removed", a
   assert.equal(commits.length, 0);
 });
 
+test("emptying the only admin group of a folder that doesn't inherit is refused", async () => {
+  const files = { ...FILES, ".org/groups/lead.yaml": "version: 1\nmembers: [alice]\n", "vault/.permissions": 'version: 2\ninherit: false\ngrants:\n  "@lead": admin\n', "vault/a.md": "" };
+  await assert.rejects(plan(files, "alice"), (e: unknown) => (e as { code?: string }).code === "last_admin" && /vault/.test((e as Error).message));
+  // Another admin there, or a group that keeps members, lets the removal through.
+  await plan({ ...files, "vault/.permissions": 'version: 2\ninherit: false\ngrants:\n  "@lead": admin\n  bob: admin\n' }, "alice");
+  await plan({ ...files, ".org/groups/lead.yaml": "version: 1\nmembers: [alice, bob]\n" }, "alice");
+});
+
 test("per-file grants are cleared too, the rest of files: is kept", async () => {
   const text = 'version: 2\ngrants:\n  "@dev": write\nfiles:\n  # secret\n  "a.md":\n    inherit: false\n    grants:\n      alice: read\n      bob: read\n';
   const p = await plan({ ...FILES, "x/.permissions": text, "x/a.md": "" }, "alice");

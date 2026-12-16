@@ -102,16 +102,25 @@ export async function planRemoval(read: (path: string) => Promise<string>, dir: 
     changes.push({ path, before, after });
   });
 
+  const changedPerms = new Map<string, PermFile>();
   perms.forEach((p, i) => {
     const after = dropFromPermissions(p.path, permTexts[i], name);
     const now = parsePermissions(p.dir, p.path, after);
     if (grantsTo(now, name)) throw new IdentityError("invalid", `${p.path} can't be edited here: fix it in Git first.`);
-    // Repository admins don't see inside a folder that doesn't inherit: the gateway refuses one
-    // left without Full access in its own file, and nobody could open it again.
-    if (!now.folder.inherit && !now.folder.grants.some((g) => g.role === "admin"))
-      throw new IdentityError("last_admin", `Nobody else has Full access to ${p.dir || "/"}, which doesn't inherit: give someone else Full access there first.`);
+    changedPerms.set(p.path, now);
     changes.push({ path: p.path, before: permTexts[i], after });
   });
+  // Repository admins don't see inside a folder that doesn't inherit: one left without anybody
+  // holding Full access in its own file, directly or through a group this removal doesn't empty,
+  // could never be opened again from GitFacet.
+  for (const p of Object.values(model.perms)) {
+    const now = changedPerms.get(p.path) ?? p;
+    if (now.folder.inherit) continue;
+    const before = p.folder.grants.some((g) => g.role === "admin" && (g.principal === name || emptied.includes(g.principal.replace(/^@/, ""))));
+    const after = now.folder.grants.some((g) => g.role === "admin" && g.principal !== name && !emptied.includes(g.principal.replace(/^@/, "")));
+    if (before && !after)
+      throw new IdentityError("last_admin", `Nobody else has Full access to ${p.dir || "/"}, which doesn't inherit: give someone else Full access there first.`);
+  }
 
   const folders = perms.map((p) => p.dir);
   const details = [
