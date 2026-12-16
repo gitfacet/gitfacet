@@ -73,14 +73,14 @@ sc_T_FUITE_02() {
   not_5xx "zoe advertisement"
   if grep -a -q -E 'direction|confidentiel|managers|juridique' "$BODY"; then ko "zoe: hidden name leaked" "$(head -c 300 "$BODY")"; else ok; fi
   clone bob b; expect_rc0 "clone bob"
-  local d n1 n2; d="$(D b)"
-  put b rh/direction/new.md "x"; commit b "hidden folder"; push bob b
+  local d n1 n2 c1 c2; d="$(D b)"
+  put b rh/direction/new.md "x"; commit b "hidden folder"; c1="$(git -C "$d" rev-parse HEAD | cut -c1-8)"; push bob b
   expect_rcfail "push in hidden folder"
-  n1="$(printf '%s\n' "$OUT" | grep -E 'git-acl: (denied:|refusé :)' | sed 's#rh/direction#<D>#g')"
+  n1="$(printf '%s\n' "$OUT" | grep -E 'git-acl: (denied:|refusé :)' | sed -e 's#rh/direction#<D>#g' -e "s#commit $c1#commit <C>#g")"
   git -C "$d" reset -q --hard origin/main
-  put b zz-nonexistent/new.md "x"; commit b "nonexistent folder"; push bob b
+  put b zz-nonexistent/new.md "x"; commit b "nonexistent folder"; c2="$(git -C "$d" rev-parse HEAD | cut -c1-8)"; push bob b
   expect_rcfail "push in nonexistent folder"
-  n2="$(printf '%s\n' "$OUT" | grep -E 'git-acl: (denied:|refusé :)' | sed 's#zz-nonexistent#<D>#g')"
+  n2="$(printf '%s\n' "$OUT" | grep -E 'git-acl: (denied:|refusé :)' | sed -e 's#zz-nonexistent#<D>#g' -e "s#commit $c2#commit <C>#g")"
   if [ -n "$n1" ] && [ "$n1" = "$n2" ]; then ok; else ko "different messages (hidden vs nonexistent)" "$n1"$'\n---\n'"$n2"; fi
   if grep -q -E 'direction|confidentiel|managers|@' <<<"$n1"; then ko "hidden name in refusal" "$n1"; else ok; fi
 }

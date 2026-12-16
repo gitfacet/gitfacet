@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-use crate::model::{Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, UserEntry};
+use crate::model::{
+    Acl, HistoryOnGrant, IdentityKind, PermFile, PushMode, Role, Scope, UserEntry, ALL_GROUP,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -467,14 +469,28 @@ impl Acl {
                     errors.push(format!("{place}: \"{name}\" missing from {dir_path}"));
                 }
             }
-            // A service account never administers a folder: it could rewrite its own rights.
+            // A service account never administers a folder (neither directly nor through a named
+            // group; `@all` caps services at `write` during resolution).
             for (dir, p) in &acl.perms {
                 for s in std::iter::once(&p.folder).chain(p.files.values()) {
                     for (principal, role) in &s.grants {
-                        if *role == Role::Admin && acl.is_service(principal) {
+                        if *role != Role::Admin {
+                            continue;
+                        }
+                        if acl.is_service(principal) {
                             errors.push(format!(
                                 "/{dir}: service account \"{principal}\" cannot have admin"
                             ));
+                        } else if let Some(group) =
+                            principal.strip_prefix('@').filter(|g| *g != ALL_GROUP)
+                        {
+                            if let Some(members) = acl.groups.get(group) {
+                                for m in members.iter().filter(|m| acl.is_service(m)) {
+                                    errors.push(format!(
+                                        "/{dir}: service account \"{m}\" in group \"{principal}\" cannot have admin"
+                                    ));
+                                }
+                            }
                         }
                     }
                 }

@@ -62,8 +62,8 @@ identities:
 
 Allowed entry keys: \`type\` (\`user\` by default, or \`service\`), \`iss\`, \`sub\`, \`email\`,
 \`owner\` (services only). A legacy \`admin: true\` is accepted and ignored: don't write it. A service
-account has no email, is not part of \`@all\`, can't be a group member and is never granted
-\`admin\`. A legacy \`.org/users.yaml\` (\`version: 2\`, \`users:\`, people only) is still read.
+account has no email, is included in \`@all\`, may join groups, and is never granted
+\`admin\` (capped at \`write\`). A legacy \`.org/users.yaml\` (\`version: 2\`, \`users:\`, people only) is still read.
 Every username used anywhere in \`.org/\` or in \`grants\` must be declared in it. The file can't be
 deleted. There is no \`.org/admins.yaml\` any more.
 
