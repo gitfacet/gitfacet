@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import { headers } from "next/headers";
+import { PLUS_PRICE, currencyFor, formatPrice, type Currency } from "@/lib/pricing";
 import { ClosingCta, PageHero } from "../site-chrome";
+import { PlanCards } from "./plans";
 import { TalkToUs } from "./talk-to-us";
 
 export const metadata: Metadata = {
@@ -14,46 +16,13 @@ type Cell = string | boolean | "talk";
 type Row = { label: React.ReactNode; cells: Record<Plan, Cell> };
 type Group = { title: string; rows: Row[] };
 
-const PLANS: { id: Plan; name: string; price: React.ReactNode; blurb: string; points: string[] }[] = [
-  {
-    id: "free",
-    name: "Free",
-    price: (
-      <>
-        <b>$0</b>
-      </>
-    ),
-    blurb: "For a small team trying GitFacet on one repository.",
-    points: ["Up to 3 people", "1 agent / CI credential", "1 repository, 1 GiB", "GitHub sign-in"],
-  },
-  {
-    id: "plus",
-    name: "Plus",
-    price: (
-      <>
-        <b>$5</b> per seat / month, billed yearly
-        <br />
-        <span>$6 billed monthly</span>
-      </>
-    ),
-    blurb: "For a growing team sharing a few repositories with people and agents.",
-    points: ["Up to 50 people", "Unlimited agents and CI, free", "3 repositories", "Google, Microsoft and OIDC sign-in"],
-  },
-  {
-    id: "business",
-    name: "Business",
-    price: <b>Talk to us</b>,
-    blurb: "For companies that need SSO, security policies and a direct line to the team.",
-    points: ["Unlimited people", "Unlimited repositories", "SAML SSO, enforced", "Shared support channel"],
-  },
-];
-
-const GROUPS: Group[] = [
+/** The comparison table, in the visitor's currency. */
+const groups = (currency: Currency): Group[] => [
   {
     title: "Price",
     rows: [
-      { label: "Monthly billing", cells: { free: "$0", plus: "$6/seat", business: "talk" } },
-      { label: "Yearly billing", cells: { free: "$0", plus: "$5/seat", business: "talk" } },
+      { label: "Monthly billing", cells: { free: formatPrice(0, currency), plus: `${formatPrice(PLUS_PRICE[currency].monthly, currency)}/seat`, business: "talk" } },
+      { label: "Yearly billing", cells: { free: formatPrice(0, currency), plus: `${formatPrice(PLUS_PRICE[currency].yearly, currency)}/seat`, business: "talk" } },
       { label: "Minimum seats", cells: { free: false, plus: false, business: false } },
     ],
   },
@@ -129,8 +98,14 @@ function Mark({ value }: { value: Cell }) {
   return <>{value}</>;
 }
 
-/** /pricing: the three plans, then every feature side by side. Prices are per workspace. */
-export default function PricingPage() {
+/**
+ * /pricing: the three plans, then every feature side by side. Prices are per workspace, in euros
+ * for visitors in a euro country (Cloudflare's CF-IPCountry, else the browser language's region)
+ * and in dollars for everyone else.
+ */
+export default async function PricingPage() {
+  const h = await headers();
+  const currency = currencyFor({ country: h.get("cf-ipcountry"), acceptLanguage: h.get("accept-language") });
   return (
     <>
       <PageHero
@@ -141,29 +116,7 @@ export default function PricingPage() {
 
       <section className="gf-section" aria-label="Plans">
         <div className="gf-container">
-          <ul className="gf-plans">
-            {PLANS.map((p) => (
-              <li key={p.id} data-featured={p.id === "plus" || undefined}>
-                <p className="gf-label">{p.name}</p>
-                <p className="gf-plan-price">{p.price}</p>
-                <p className="gf-plan-blurb">{p.blurb}</p>
-                <ul className="gf-checklist">
-                  {p.points.map((pt) => (
-                    <li key={pt}>{pt}</li>
-                  ))}
-                </ul>
-                <div className="gf-plan-cta">
-                  {p.id === "business" ? (
-                    <TalkToUs />
-                  ) : (
-                    <Link className={`gf-button${p.id === "plus" ? " gf-button-primary" : ""}`} href="/sign-up">
-                      {p.id === "free" ? "Start for free" : "Create a workspace"}
-                    </Link>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
+          <PlanCards currency={currency} />
         </div>
       </section>
 
@@ -196,7 +149,7 @@ export default function PricingPage() {
                   <th scope="col">Business</th>
                 </tr>
               </thead>
-              {GROUPS.map((g) => (
+              {groups(currency).map((g) => (
                 <tbody key={g.title}>
                   <tr className="gf-pricing-group">
                     <th scope="colgroup" colSpan={4}>

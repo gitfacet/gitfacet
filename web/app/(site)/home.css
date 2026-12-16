@@ -688,6 +688,39 @@
 .gf-page-hero .gf-lead a, .gf-hero-grid .gf-lead a { color: var(--color-text); font-weight: var(--weight-semibold); text-decoration: underline; text-decoration-thickness: 2px; text-decoration-color: var(--color-auth); text-underline-offset: 4px; }
 
 /* Pricing (/pricing): plan cards, comparison table, "Talk to us" dialog */
+/* Monthly / yearly switch above the plan cards. */
+.gf-billing {
+  display: inline-flex;
+  margin: 0 0 var(--space-6);
+  padding: var(--space-1);
+  border: var(--border-strong) solid var(--color-line-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+}
+.gf-billing button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
+  cursor: pointer;
+}
+.gf-billing button[aria-checked="true"] { background: var(--color-text); color: var(--color-on-ink); }
+.gf-billing-save {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--color-auth) 22%, var(--color-surface));
+  color: var(--color-auth-text);
+  font-size: var(--text-xs);
+}
+.gf-billing button[aria-checked="true"] .gf-billing-save { background: var(--color-auth); color: var(--color-on-ink); }
+
 .gf-plans { display: grid; gap: var(--space-6); margin: 0; padding: 0; list-style: none; }
 @media (min-width: 52rem) { .gf-plans { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .gf-plans > li {
