@@ -3436,7 +3436,7 @@ mod tests {
         .concat();
         assert!(parse_branch_snapshot(&bad_oid_pkt, "main").is_err());
 
-        let bad_oid_ls = format!("not-an-oid\trefs/heads/main\n");
+        let bad_oid_ls = "not-an-oid\trefs/heads/main\n".to_string();
         assert!(parse_ls_remote_branch_snapshot(
             bad_oid_ls.as_bytes(),
             "main",
