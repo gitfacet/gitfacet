@@ -1105,7 +1105,8 @@ create_app_resume_writes() { # positive control: a complete saved response write
   printf '{"id":1,"slug":"s","pem":"p","webhook_secret":"w","client_id":"c","client_secret":"x"}\n' >"$f"
   : >"$work/fake-gh.log"
   create_app staging --from-file "$f" >/dev/null 2>&1 &&
-    [[ $(grep -c '^secret set GH_APP_' "$work/fake-gh.log") == 6 && ! -e $f ]]
+    [[ $(grep -c '^secret set GH_APP_' "$work/fake-gh.log") == 6 && ! -e $f ]] &&
+    ! grep -Fq 'variable set' "$work/fake-gh.log"
 }
 check "create-app.sh: a complete --from-file writes six secrets (fake gh), then deletes the file" create_app_resume_writes
 
@@ -1338,10 +1339,10 @@ auth_google_pair() {
 }
 check "assert-auth-config.sh: Google client ID and secret only together" auth_google_pair
 auth_names_plan_env() {
-  [[ $(auth_cfg staging AUTH_GITHUB_ENVIRONMENT=staging-plan) == 1 ]] &&
-    grep -Fq 'in the GitHub environment "staging-plan"' "$work/auth.out"
+  [[ $(auth_cfg staging AUTH_GITHUB_ENVIRONMENT=custom-env) == 1 ]] &&
+    grep -Fq 'in the GitHub environment "custom-env"' "$work/auth.out"
 }
-check "assert-auth-config.sh: failure names the GitHub environment given (staging-plan)" auth_names_plan_env
+check "assert-auth-config.sh: failure names the GitHub environment given (custom-env)" auth_names_plan_env
 check "assert-auth-config.sh: unknown environment refused" test "$(auth_cfg stress "${auth_values[@]}")" = 64
 workflows_pinned() {
   local f
@@ -1353,6 +1354,11 @@ workflows_pinned() {
 check "infra-ci and cd-saas: actions pinned to 40-char SHAs, persist-credentials: false" workflows_pinned
 check "infra-ci.yml: plan matrix has oss-demo, apex-bridge, staging, prod" \
   grep -Fq 'root: [oss-demo, apex-bridge, staging, prod]' "$wf/infra-ci.yml"
+infra_ci_direct_plan_environments() {
+  grep -Fq "environment: \${{ matrix.root == 'prod' && 'production' || matrix.root == 'staging' && 'staging' || '' }}" "$wf/infra-ci.yml" &&
+    ! grep -Eq 'staging-[[:alnum:]_-]+|production-[[:alnum:]_-]+' "$wf/infra-ci.yml"
+}
+check "infra-ci.yml: plans directly against staging and production environments" infra_ci_direct_plan_environments
 # shellcheck disable=SC2016 # literal GitHub expressions
 apex_mode_dispatch_only() { # choice input defaulting to keep, read by the plan step and the apply job
   grep -Fq 'options: [none, oss-demo, apex-bridge]' "$wf/infra-ci.yml" &&
