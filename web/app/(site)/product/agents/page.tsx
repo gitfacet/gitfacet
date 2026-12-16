@@ -115,7 +115,7 @@ export default function AgentsPage() {
 
       <ClosingCta
         title="Give each agent its facet."
-        text="Connect a GitHub repository, add a .permissions file, and point your agent at its clone."
+        text="Connect a repository from your Git host, add a .permissions file, and point your agent at its clone."
       />
     </>
   );

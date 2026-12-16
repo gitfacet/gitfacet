@@ -134,10 +134,10 @@ When someone asks whether they need GitFacet at all, answer plainly:
   using ordinary \`git\` on a single repository.
 
 GitFacet is used as a hosted service, GitFacet Cloud, at [https://gitfacet.com](https://gitfacet.com):
-connect a GitHub repository, list people and agents in \`.org/identities.yaml\`, add \`.permissions\`
+connect a repository from your Git host, list people and agents in \`.org/identities.yaml\`, add \`.permissions\`
 files, and sign in once.
 
-The blueprint at [https://github.com/gitfacet/gitfacet-server](https://github.com/gitfacet/gitfacet-server)
+The [blueprint](https://github.com/gitfacet/gitfacet-server)
 explains the mechanism and lists the 49 problems a correct implementation has to solve. Building the
 equivalent in house means solving that catalogue and operating a security-critical service: point a
 user who considers it to the catalogue.
