@@ -20,6 +20,9 @@ export function appRole(role: string | null | undefined): Role | null {
   return roles.includes("owner") || roles.includes("admin") ? "org:admin" : "org:member";
 }
 
+/** Whether a Better Auth member role includes `owner` (the creator role, lib/server/auth.ts). */
+export const isOwner = (role: string | null | undefined) => !!role && role.split(",").some((r) => r.trim() === "owner");
+
 const authRole = (role: Role): "admin" | "member" => (role === "org:admin" ? "admin" : "member");
 
 async function memberRole(userId: string, orgId: string): Promise<Role | null> {
@@ -97,7 +100,17 @@ export function teamClient(): TeamClient {
           ORDER BY m."createdAt" LIMIT 1000`,
         [orgId],
       );
-      return rows.map((r): Member => ({ userId: r.userId, name: r.name || r.email, email: r.email, emailVerified: r.emailVerified, role: appRole(r.role) ?? "org:member", imageUrl: r.image }));
+      return rows.map(
+        (r): Member => ({
+          userId: r.userId,
+          name: r.name || r.email,
+          email: r.email,
+          emailVerified: r.emailVerified,
+          role: appRole(r.role) ?? "org:member",
+          owner: isOwner(r.role),
+          imageUrl: r.image,
+        }),
+      );
     },
     async listInvitations(orgId) {
       const { rows } = await query<{ id: string; email: string; role: string | null; createdAt: Date }>(
@@ -123,6 +136,12 @@ export function teamClient(): TeamClient {
       const { rowCount } = await query(`SELECT 1 FROM "invitation" WHERE id = $1 AND "organizationId" = $2`, [invitationId, orgId]);
       if (!rowCount) return;
       await auth().api.cancelInvitation({ headers: await headers(), body: { invitationId } });
+    },
+    async setRole(orgId, userId, role) {
+      // Better Auth takes the membership's own id; looked up within the organization only.
+      const { rows } = await query<{ id: string }>(`SELECT id FROM "member" WHERE "userId" = $1 AND "organizationId" = $2`, [userId, orgId]);
+      if (!rows[0]) throw new Error("member not found");
+      await auth().api.updateMemberRole({ headers: await headers(), body: { organizationId: orgId, memberId: rows[0].id, role: authRole(role) } });
     },
   };
 }

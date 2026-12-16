@@ -5,7 +5,8 @@ import { checkOrigin, isAdmin, type ApiResult, type OrgSession } from "./org.ts"
 export type Role = "org:member" | "org:admin";
 export const ROLES: Role[] = ["org:member", "org:admin"];
 
-export type Member = { userId: string; name: string; email: string | null; emailVerified?: boolean; role: string; imageUrl: string | null };
+/** `owner`: the workspace's owner (Better Auth's creator role), shown as an admin; their role can't be changed here. */
+export type Member = { userId: string; name: string; email: string | null; emailVerified?: boolean; role: string; owner?: boolean; imageUrl: string | null };
 export type Invitation = { id: string; email: string; role: string; createdAt: number };
 export type Team = { members: Member[]; invitations: Invitation[] };
 
@@ -15,6 +16,8 @@ export interface TeamClient {
   listInvitations(orgId: string): Promise<Invitation[]>;
   invite(orgId: string, inviterUserId: string, email: string, role: Role): Promise<"ok" | "duplicate">;
   revoke(orgId: string, invitationId: string, requestingUserId: string): Promise<void>;
+  /** Sets a member's workspace role. The member must belong to `orgId`. */
+  setRole(orgId: string, userId: string, role: Role): Promise<void>;
 }
 
 export type TeamCtx = { session: OrgSession | null; origin: string | null; appUrl: string | undefined };
@@ -92,6 +95,25 @@ export async function revokeInvitation(ctx: TeamCtx, id: string, client: TeamCli
   if (!pending.some((i) => i.id === id)) return err(404, "not_found");
   await client.revoke(orgId!, id, userId);
   return { status: 200, body: { ok: true } };
+}
+
+/**
+ * Makes a member a workspace admin or a plain member. Admins only; not on yourself (so a workspace
+ * always keeps the admin doing it) and never on the owner.
+ */
+export async function changeMemberRole(ctx: TeamCtx, userId: string, body: unknown, client: TeamClient): Promise<ApiResult> {
+  const g = guard(ctx);
+  if (g) return g;
+  const role = (body as { role?: unknown } | null)?.role;
+  if (typeof role !== "string" || !ROLES.includes(role as Role)) return err(400, "invalid_role");
+  const { orgId, userId: me } = ctx.session!;
+  if (userId === me) return err(400, "own_role");
+  // The member must belong to the active organization.
+  const target = (await client.listMembers(orgId!)).find((m) => m.userId === userId);
+  if (!target) return err(404, "not_found");
+  if (target.owner) return err(403, "owner");
+  if (target.role !== role) await client.setRole(orgId!, userId, role as Role);
+  return { status: 200, body: { ok: true, role } };
 }
 
 /** Sections of the team settings page, in order. The first one opens by default. */

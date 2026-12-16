@@ -1,7 +1,7 @@
 // Team: invitations are reserved to admins of the active organization, Origin is checked.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { getTeam, inviteMembers, isEmail, revokeInvitation, splitEmails, teamTab, type Invitation, type Member, type TeamClient } from "./team.ts";
+import { changeMemberRole, getTeam, inviteMembers, isEmail, revokeInvitation, splitEmails, teamTab, type Invitation, type Member, type TeamClient } from "./team.ts";
 
 const APP = "https://gitfacet.com";
 const admin = { userId: "user_ad", orgId: "org_a", orgRole: "org:admin" };
@@ -9,12 +9,17 @@ const member = { userId: "user_m", orgId: "org_a", orgRole: "org:member" };
 
 function fakeClient() {
   const members: Record<string, Member[]> = {
-    org_a: [{ userId: "user_ad", name: "Ada", email: "ada@acme.io", role: "org:admin", imageUrl: null }],
-    org_b: [],
+    org_a: [
+      { userId: "user_ad", name: "Ada", email: "ada@acme.io", role: "org:admin", imageUrl: null },
+      { userId: "user_m", name: "Max", email: "max@acme.io", role: "org:member", imageUrl: null },
+      { userId: "user_own", name: "Olga", email: "olga@acme.io", role: "org:admin", owner: true, imageUrl: null },
+    ],
+    org_b: [{ userId: "user_b", name: "Bea", email: "bea@b.io", role: "org:member", imageUrl: null }],
   };
   const invitations: Record<string, Invitation[]> = { org_a: [{ id: "Ab3dE5fG7hJ9kL1mN3pQ5rS7", email: "bob@acme.io", role: "org:member", createdAt: 1 }], org_b: [{ id: "Zx9wV7uT5sR3qP1oN9mL7kJ5", email: "x@b.io", role: "org:member", createdAt: 1 }] };
   const sent: { org: string; email: string; role: string }[] = [];
   const revoked: string[] = [];
+  const roles: { org: string; userId: string; role: string }[] = [];
   const client: TeamClient = {
     listMembers: async (o) => members[o] ?? [],
     listInvitations: async (o) => invitations[o] ?? [],
@@ -24,8 +29,13 @@ function fakeClient() {
       return "ok";
     },
     revoke: async (_o, id) => void revoked.push(id),
+    setRole: async (org, userId, role) => {
+      roles.push({ org, userId, role });
+      const m = members[org]?.find((x) => x.userId === userId);
+      if (m) m.role = role;
+    },
   };
-  return { client, sent, revoked };
+  return { client, sent, revoked, roles };
 }
 
 test("splitting and validating addresses", () => {
@@ -93,4 +103,32 @@ test("revocation limited to the active organization's invitations", async () => 
 test("an unknown tab in the URL opens People", () => {
   assert.equal(teamTab("identities"), "identities");
   for (const v of [undefined, "nope", ["services", "people"]]) assert.equal(teamTab(v), "people");
+});
+
+test("an admin promotes a member and demotes them back", async () => {
+  const { client, roles } = fakeClient();
+  const ctx = { session: admin, origin: APP, appUrl: APP };
+  assert.equal((await changeMemberRole(ctx, "user_m", { role: "org:admin" }, client)).status, 200);
+  assert.deepEqual(roles, [{ org: "org_a", userId: "user_m", role: "org:admin" }]);
+  assert.equal((await changeMemberRole(ctx, "user_m", { role: "org:member" }, client)).status, 200);
+  assert.deepEqual(roles, [
+    { org: "org_a", userId: "user_m", role: "org:admin" },
+    { org: "org_a", userId: "user_m", role: "org:member" },
+  ]);
+  // Already a member: nothing to change.
+  assert.equal((await changeMemberRole(ctx, "user_m", { role: "org:member" }, client)).status, 200);
+  assert.equal(roles.length, 2);
+});
+
+test("role changes: refused to members, on yourself, on the owner, across workspaces, for unknown roles", async () => {
+  const { client, roles } = fakeClient();
+  const ctx = { session: admin, origin: APP, appUrl: APP };
+  assert.equal((await changeMemberRole({ ...ctx, session: member }, "user_ad", { role: "org:member" }, client)).status, 403);
+  assert.equal((await changeMemberRole({ ...ctx, origin: "https://evil.com" }, "user_m", { role: "org:admin" }, client)).status, 403);
+  assert.equal((await changeMemberRole(ctx, "user_ad", { role: "org:member" }, client)).status, 400);
+  assert.equal((await changeMemberRole(ctx, "user_own", { role: "org:member" }, client)).status, 403);
+  assert.equal((await changeMemberRole(ctx, "user_b", { role: "org:admin" }, client)).status, 404);
+  assert.equal((await changeMemberRole(ctx, "user_m", { role: "owner" }, client)).status, 400);
+  assert.equal((await changeMemberRole(ctx, "user_m", null, client)).status, 400);
+  assert.deepEqual(roles, []);
 });
