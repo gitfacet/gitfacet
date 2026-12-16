@@ -79,8 +79,11 @@ test("admin: toggle, sync, detach", async () => {
   assert.equal((await syncOrgInstallation(ctx, "7", async (id) => void synced.push(id))).status, 200);
   assert.deepEqual(synced, [7]);
   const forgotten: number[] = [];
-  assert.equal((await detachOrgInstallation(ctx, "7", (id) => void forgotten.push(id))).status, 200);
+  const purged: string[] = [];
+  const detachCtx = { ...ctx, purgeTenant: async (id: string) => { purged.push(id); return true; } };
+  assert.equal((await detachOrgInstallation(detachCtx, "7", (id) => void forgotten.push(id))).status, 200);
   assert.deepEqual(forgotten, [7]);
+  assert.deepEqual(purged, [store.state.workspaces[0].id]);
   assert.equal(store.state.repos.some((r) => r.installationId === 7), false);
 });
 

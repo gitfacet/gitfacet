@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     ffi::CString,
     fs,
@@ -26,6 +27,7 @@ use gitacl_core::{
     JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };
 use gitacl_reference_repository::BranchSnapshot;
+use ring::hmac;
 
 use crate::limits::Limits;
 use crate::pktline::{self, PktError, UploadRequest};
@@ -38,6 +40,36 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn hex_decode(value: &str) -> Option<Vec<u8>> {
+    (value.len() % 2 == 0)
+        .then(|| {
+            value
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| {
+                    let hi = (pair[0] as char).to_digit(16)?;
+                    let lo = (pair[1] as char).to_digit(16)?;
+                    Some(((hi << 4) | lo) as u8)
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten()
+}
+
+fn valid_purge_repo(repo: &str) -> bool {
+    let parts = repo.split('/').collect::<Vec<_>>();
+    parts.len() == 2
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && *part != "."
+                && *part != ".."
+                && !part.starts_with('-')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
 
 /// Duration during which an advertisement made to an identity remains usable for the
 /// following object request (a clone or fetch: a few requests over a few seconds).
@@ -193,6 +225,8 @@ pub struct App<T, I, P, J> {
     pub(crate) last_head: Mutex<Bounded<RepoKey, (String, Instant)>>,
     /// Last complete upstream branch snapshot, replaced atomically after synchronization.
     pub(crate) last_branches: Mutex<Bounded<RepoKey, (BranchSnapshot, Instant)>>,
+    /// Recently accepted internal purge signatures, preventing replay within the timestamp window.
+    internal_replays: Mutex<Bounded<String, Instant>>,
     /// `/ready` state: last background refresh (`readiness` module).
     readiness: Readiness,
 }
@@ -649,8 +683,166 @@ where
             upload_stages: Arc::new(Semaphore::new(MAX_CONCURRENT_STAGED_UPLOADS)),
             last_head: Mutex::new(Bounded::new(HEADS_KEPT)),
             last_branches: Mutex::new(Bounded::new(HEADS_KEPT)),
+            internal_replays: Mutex::new(Bounded::new(1024)),
             readiness: Readiness::default(),
         }
+    }
+
+    /// Handle the authenticated internal cache purge protocol used by the web control plane.
+    pub(crate) async fn internal_purge(&self, request: Request<Body>) -> Response<Body> {
+        let Some(secret) = self.gw.internal_api_secret.as_ref() else {
+            return text(StatusCode::NOT_FOUND, NOT_FOUND);
+        };
+        let timestamp = request
+            .headers()
+            .get("x-gitfacet-timestamp")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<i64>().ok());
+        let Some(timestamp) = timestamp else {
+            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+        };
+        let signature = request
+            .headers()
+            .get("x-gitfacet-signature")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("sha256="))
+            .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_string);
+        let Some(signature) = signature else {
+            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if (now - timestamp).abs() > 60 {
+            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+        }
+        let body = match axum::body::to_bytes(request.into_body(), 64 * 1024).await {
+            Ok(body) => body,
+            Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "git-acl: request too large"),
+        };
+        let mut signed = timestamp.to_string().into_bytes();
+        signed.push(b'.');
+        signed.extend_from_slice(&body);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.expose().as_bytes());
+        let decoded = match hex_decode(&signature) {
+            Some(decoded) => decoded,
+            None => return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized"),
+        };
+        if hmac::verify(&key, &signed, &decoded).is_err() {
+            return text(StatusCode::UNAUTHORIZED, "git-acl: unauthorized");
+        }
+        {
+            let mut replay = self.internal_replays.lock().unwrap();
+            let now = Instant::now();
+            let stale = replay
+                .entries()
+                .into_iter()
+                .filter(|(_, at)| now.saturating_duration_since(*at) > Duration::from_secs(60))
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>();
+            for key in stale {
+                replay.remove(&key);
+            }
+            if replay.get(&signature.to_ascii_lowercase()).is_some() {
+                return text(StatusCode::CONFLICT, "git-acl: replayed request");
+            }
+            replay.insert(signature.to_ascii_lowercase(), now);
+        }
+        let value: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request"),
+        };
+        let operation = value.get("operation").and_then(|v| v.as_str());
+        let tenant_id = value.get("tenant_id").and_then(|v| v.as_str());
+        let Some(tenant_id) = tenant_id.filter(|id| gitacl_core::valid_tenant_id(id)) else {
+            return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request");
+        };
+        let result = match operation {
+            Some("repository") => {
+                let Some(repo) = value.get("repo").and_then(|v| v.as_str()) else {
+                    return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request");
+                };
+                if !valid_purge_repo(repo) {
+                    return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request");
+                }
+                self.purge_repository(tenant_id, repo).await
+            }
+            Some("tenant_uninstall") => self.purge_tenant(tenant_id).await,
+            _ => return text(StatusCode::BAD_REQUEST, "git-acl: invalid purge request"),
+        };
+        match result {
+            Ok(()) => text(StatusCode::OK, "{}"),
+            Err(reason) => {
+                tracing::warn!(tenant = %tenant_id, "cache purge deferred: {reason}");
+                text(StatusCode::CONFLICT, "git-acl: cache purge busy")
+            }
+        }
+    }
+
+    async fn purge_repository(&self, tenant_id: &str, repo: &str) -> Result<(), String> {
+        self.gw.josh.purge_repo(tenant_id, repo).await?;
+        if let Some(reference) = &self.gw.reference_git {
+            reference.purge_repo(tenant_id, repo).await?;
+        }
+        self.gw.tenants.purge_repo(tenant_id, repo).await?;
+        self.gw.policy.purge_repo(tenant_id, repo);
+        self.evict_local(tenant_id, Some(repo));
+        Ok(())
+    }
+
+    async fn purge_tenant(&self, tenant_id: &str) -> Result<(), String> {
+        self.gw.josh.purge_tenant(tenant_id).await?;
+        if let Some(reference) = &self.gw.reference_git {
+            reference.purge_tenant(tenant_id).await?;
+        }
+        self.gw.tenants.purge_tenant(tenant_id).await?;
+        self.gw.policy.purge_tenant(tenant_id);
+        self.evict_local(tenant_id, None);
+        Ok(())
+    }
+
+    fn evict_local(&self, tenant_id: &str, repo: Option<&str>) {
+        let prefix = format!("{tenant_id}\0");
+        let wanted = |key: &RepoKey| {
+            if let Some(repo) = repo {
+                key.as_str() == format!("{tenant_id}\0{repo}")
+            } else {
+                key.as_str().starts_with(&prefix)
+            }
+        };
+        fn remove<K: Eq + std::hash::Hash + Clone, V: Clone>(
+            table: &Mutex<Bounded<K, V>>,
+            select: impl Fn(&K) -> bool,
+        ) {
+            let mut table = table.lock().unwrap();
+            let keys = table
+                .entries()
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| select(key))
+                .collect::<Vec<_>>();
+            for key in keys {
+                table.remove(&key);
+            }
+        }
+        remove(&self.announced, |(key, _, _, _)| wanted(key));
+        remove(&self.advertisements, |(key, _, _)| wanted(key));
+        remove(&self.served, |key| wanted(key));
+        remove(&self.health, |key| wanted(key));
+        remove(&self.envelope_alerts, |(key, _)| wanted(key));
+        remove(&self.requests_in_flight, |key| wanted(key));
+        remove(&self.pushes_in_flight, |key| wanted(key));
+        remove(&self.head_checks, |key| wanted(key));
+        remove(&self.pushes, |key| wanted(key));
+        remove(&self.last_head, |key| wanted(key));
+        remove(&self.last_branches, |key| wanted(key));
+        let branch_prefix = prefix;
+        remove(&self.branch_creations, |key| {
+            key.starts_with(&branch_prefix)
+                && repo.is_none_or(|r| key.starts_with(&format!("{tenant_id}\0{r}\0")))
+        });
     }
 
     /// Compatibility helper for issuer-less development identities.
@@ -2881,6 +3073,123 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cache_purge_paths_reject_traversal() {
+        assert!(valid_purge_repo("acme/docs"));
+        for path in [
+            "../docs",
+            "acme/../../etc",
+            "acme",
+            "-acme/docs",
+            "acme/docs/extra",
+        ] {
+            assert!(!valid_purge_repo(path), "accepted unsafe purge path {path}");
+        }
+    }
+
+    async fn purge_test_app() -> Arc<TestApp> {
+        let (mut app, _, _) = gateway_cfg(
+            false,
+            Who::default(),
+            test_cfg(),
+            crate::Telemetry::disabled(),
+        )
+        .await;
+        Arc::get_mut(&mut app).unwrap().gw.internal_api_secret =
+            Some(Secret::new("cache-purge-test-secret-with-32-bytes-minimum"));
+        app
+    }
+
+    fn signed_purge_request(timestamp: i64, body: &str, secret: &str) -> Request<Body> {
+        let mut message = timestamp.to_string().into_bytes();
+        message.push(b'.');
+        message.extend_from_slice(body.as_bytes());
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let signature = hex_encode(hmac::sign(&key, &message).as_ref());
+        Request::builder()
+            .method(Method::POST)
+            .uri("/internal/cache-purge")
+            .header("x-gitfacet-timestamp", timestamp.to_string())
+            .header("x-gitfacet-signature", format!("sha256={signature}"))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[tokio::test]
+    async fn internal_purge_accepts_hmac_and_rejects_missing_invalid_expired_and_replayed() {
+        let secret = "cache-purge-test-secret-with-32-bytes-minimum";
+        let app = purge_test_app().await;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let body = r#"{"operation":"repository","tenant_id":"tenant-a","repo":"acme/docs"}"#;
+        assert_eq!(
+            app.internal_purge(signed_purge_request(now, body, secret))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.internal_purge(signed_purge_request(now, body, secret))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let missing = Request::builder()
+            .method(Method::POST)
+            .uri("/internal/cache-purge")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            app.internal_purge(missing).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut invalid = signed_purge_request(now, body, secret);
+        *invalid
+            .headers_mut()
+            .get_mut("x-gitfacet-signature")
+            .unwrap() = "sha256=00".parse().unwrap();
+        assert_eq!(
+            app.internal_purge(invalid).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.internal_purge(signed_purge_request(now - 61, body, secret))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_purge_accepts_tenant_uninstall_and_rejects_traversal() {
+        let secret = "cache-purge-test-secret-with-32-bytes-minimum";
+        let app = purge_test_app().await;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let tenant = r#"{"operation":"tenant_uninstall","tenant_id":"tenant-a"}"#;
+        assert_eq!(
+            app.internal_purge(signed_purge_request(now, tenant, secret))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let traversal = r#"{"operation":"repository","tenant_id":"tenant-a","repo":"../outside"}"#;
+        assert_eq!(
+            app.internal_purge(signed_purge_request(now, traversal, secret))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
     fn auth(v: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, v.parse().unwrap());
@@ -3306,6 +3615,7 @@ MemAvailable:    1048576 kB\n";
             http: reqwest::Client::new(),
             telemetry,
             reference_git: None,
+            internal_api_secret: None,
         }));
         (app, seen, deny)
     }
@@ -3334,6 +3644,7 @@ MemAvailable:    1048576 kB\n";
             http: reqwest::Client::new(),
             telemetry: crate::Telemetry::disabled(),
             reference_git: Some(service),
+            internal_api_secret: None,
         }));
         (app, seen)
     }
@@ -4761,6 +5072,7 @@ MemAvailable:    1048576 kB\n";
             http: reqwest::Client::new(),
             telemetry: crate::Telemetry::disabled(),
             reference_git: None,
+            internal_api_secret: None,
         }));
         app.set_capacity_override(Some(1024), Some(1024 * 1024));
 
@@ -4936,6 +5248,7 @@ MemAvailable:    1048576 kB\n";
             http: reqwest::Client::new(),
             telemetry: crate::Telemetry::disabled(),
             reference_git: None,
+            internal_api_secret: None,
         }));
 
         let r = resolution();

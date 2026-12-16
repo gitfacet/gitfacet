@@ -395,6 +395,42 @@ impl<P: PolicyStore> AclStore<P> {
             .get(&(repo.clone(), head.to_string()))
     }
 
+    /// Evict every in-memory ACL, view and loading entry for one repository.
+    pub fn purge_repo(&self, tenant_id: &str, repository: &str) {
+        self.purge_matching(|key| key.as_str() == format!("{tenant_id}\0{repository}"));
+    }
+
+    /// Evict every in-memory ACL, view and loading entry belonging to a tenant.
+    pub fn purge_tenant(&self, tenant_id: &str) {
+        let prefix = format!("{tenant_id}\0");
+        self.purge_matching(|key| key.as_str().starts_with(&prefix));
+    }
+
+    fn purge_matching(&self, matches: impl Fn(&RepoKey) -> bool) {
+        fn remove<K: Eq + std::hash::Hash + Clone, V: Clone>(
+            table: &Mutex<Bounded<K, V>>,
+            select: impl Fn(&K) -> bool,
+        ) {
+            let mut table = table.lock().unwrap();
+            let keys = table
+                .entries()
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| select(key))
+                .collect::<Vec<_>>();
+            for key in keys {
+                table.remove(&key);
+            }
+        }
+        remove(&self.by_head, |(repo, _)| matches(repo));
+        remove(&self.by_tree, |(repo, _)| matches(repo));
+        remove(&self.views, |(repo, _, _)| matches(repo));
+        remove(&self.histories, |(repo, _)| matches(repo));
+        remove(&self.states, |(repo, _)| matches(repo));
+        remove(&self.chains, |(repo, _)| matches(repo));
+        remove(&self.loading, |repo| matches(repo));
+    }
+
     /// Rules at commit `head`.
     pub async fn rules_at(&self, s: &RepoSession, head: &str) -> Rules {
         let started = std::time::Instant::now();

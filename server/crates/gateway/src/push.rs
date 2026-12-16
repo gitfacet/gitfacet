@@ -6437,6 +6437,7 @@ Done\n";
             http: reqwest::Client::new(),
             telemetry: crate::Telemetry::disabled(),
             reference_git: None,
+            internal_api_secret: None,
         }));
 
         let tenant = TenantContext {

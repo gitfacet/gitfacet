@@ -4,6 +4,7 @@ import { currentSession } from "@/lib/server/session";
 import { tokens } from "@/lib/server/github-token";
 import { jsonNoStore } from "@/lib/server/http";
 import { store } from "@/lib/server/store";
+import { purgeGateway } from "@/lib/gateway-purge";
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +12,13 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ installation
   const { installationId } = await ctx.params;
   try {
     const r = await detachOrgInstallation(
-      { session: await currentSession(), origin: req.headers.get("origin"), appUrl: process.env.APP_URL, store },
+      {
+        session: await currentSession(),
+        origin: req.headers.get("origin"),
+        appUrl: process.env.APP_URL,
+        store,
+        purgeTenant: (tenantId) => purgeGateway({ operation: "tenant_uninstall", tenant_id: tenantId }),
+      },
       installationId,
       (id) => {
         try {

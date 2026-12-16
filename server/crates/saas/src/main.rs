@@ -137,14 +137,17 @@ async fn main() -> Result<()> {
 
     let http = http_client(&cfg)?;
     let maintenance = PackMaintenance::new(MaintenanceConfig::from_env()?);
-    let reference_git =
-        ReferenceGitService::bind_with_upstream(cfg.reference.git_port, Some(upstream_base(var)?))
-            .await?;
+    let reference = reference_root(var, &cfg.state_dir);
+    let reference_git = ReferenceGitService::bind_with_upstream_and_root(
+        cfg.reference.git_port,
+        Some(upstream_base(var)?),
+        reference.clone(),
+    )
+    .await?;
     let mut pool_cfg = gitacl_josh_pool::PoolConfig::from_env()?;
     pool_cfg.remote = reference_git.base_url();
     pool_cfg.require_auth = true;
     let josh = JoshPool::from_config(pool_cfg, maintenance)?;
-    let reference = reference_root(var, &cfg.state_dir);
     let mut policy = AclStore::with_source(JoshPolicy::with_reference_root_and_service(
         cfg.state_dir.clone(),
         http.clone(),
@@ -153,6 +156,7 @@ async fn main() -> Result<()> {
         Some(reference_git.clone()),
     ));
     policy.limits.loading_wait = cfg.reference.rules_fail;
+    let internal_api_secret = tenants.config().secret.clone();
     tracing::info!(
         control = %tenants.config().control_url,
         identity = identity.name(),
@@ -168,6 +172,7 @@ async fn main() -> Result<()> {
         http,
         telemetry: gitacl_gateway::Telemetry::from_env(),
         reference_git: Some(reference_git),
+        internal_api_secret: Some(internal_api_secret),
     })
     .await
 }

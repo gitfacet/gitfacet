@@ -843,6 +843,63 @@ impl Inner {
         n
     }
 
+    /// Stop a worker before an external cache purge. A lease is never interrupted: the worker
+    /// is marked stopping only once its lease count reaches zero.
+    async fn purge_worker(self: &Arc<Self>, id: &str, remove_dir: bool) -> Result<(), String> {
+        if !valid_tenant_id(id) {
+            return Err("invalid workspace identifier".into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let idle = {
+                let st = self.state.lock().unwrap();
+                st.workers
+                    .get(id)
+                    .map(|w| w.phase != Phase::Starting && w.in_use == 0)
+                    .unwrap_or(true)
+            };
+            if idle {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("workspace has an active josh lease".into());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if remove_dir {
+            self.state.lock().unwrap().deleting.insert(id.to_string());
+        }
+        let stopping = self.mark_stopping(id, None)
+            || self
+                .state
+                .lock()
+                .unwrap()
+                .workers
+                .get(id)
+                .is_some_and(|worker| worker.phase == Phase::Stopping);
+        if stopping {
+            self.stop(id, "cache purge").await;
+        }
+        if !remove_dir {
+            return Ok(());
+        }
+        let root = self.cfg.cache_dir.clone();
+        let source = root.join(id);
+        let trash = root.join(format!("{TRASH_PREFIX}{id}-{}", unix_now()));
+        let result = {
+            let _exclusive = self.maintenance.exclusive(id).await;
+            match std::fs::rename(&source, &trash) {
+                Ok(()) => remove_any(&trash).map_err(|e| e.to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        self.maintenance.forget(id);
+        self.state.lock().unwrap().deleting.remove(id);
+        self.bump();
+        result
+    }
+
     /// Disk cleanup: above the high threshold, delete directories from least recently used to
     /// most recently used down to the low threshold. Never deletes a directory in use.
     async fn cleanup_disk(self: &Arc<Self>) -> Vec<String> {
@@ -1107,6 +1164,14 @@ impl JoshRuntime for JoshPool {
 
     async fn shutdown(&self) {
         self.inner.shutdown().await;
+    }
+
+    async fn purge_repo(&self, tenant_id: &str, _repo: &str) -> Result<(), String> {
+        self.inner.purge_worker(tenant_id, false).await
+    }
+
+    async fn purge_tenant(&self, tenant_id: &str) -> Result<(), String> {
+        self.inner.purge_worker(tenant_id, true).await
     }
 }
 

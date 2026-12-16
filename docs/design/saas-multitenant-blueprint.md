@@ -651,7 +651,11 @@ Implements `TenantResolver`. Name: `saas`.
 | Upstream tokens | `(workspace_id, repo)` | ready `Authorization` header, expiry | the shorter of 45 min and `expires_at` minus 5 min | 2,000 |
 
 - The token cache is only consulted after a fresh positive membership. A cached token therefore never gives access to someone whose membership has not been rechecked for more than 60 s.
-- **Revocation delay: 60 s at most** (removal of a member, disabled repository, suspended or deleted installation).
+- **Revocation delay: 60 s at most** for ordinary membership changes. GitHub App uninstall,
+  installation detachment and repository removal trigger an immediate signed purge request from
+  `web` to the gateway. The request removes the matching reference/Josh disk cache and all
+  tenant, repository, ACL, head and view caches. Missing paths are idempotent, and a temporary
+  gateway failure never rolls back the database deletion.
 - `upstream_denied(tenant)` removes the entry `(workspace_id, repo)` from the token cache and marks that the next call will carry `"refresh": true`.
 - No token is written on disk nor in the log. The internal type of the token implements neither `Debug` nor `Display`.
 - Two simultaneous requests for the same key share a single network call.
@@ -728,6 +732,9 @@ Implements `JoshRuntime`. Name: `pool`. One `josh-proxy` process per active work
 The disk measurement goes through a small internal interface (`DiskProbe`) in order to simulate a full disk in the unit tests.
 
 **At service startup:** delete the `.trash-*` folders, ignore with a warning any folder whose name is not a valid identifier.
+This bounded scan is also the orphan-cache safety net after an interrupted purge. The signed web
+purge remains the authoritative immediate deletion path, while the regular disk cleanup removes
+only idle, unleased valid tenant folders.
 
 **`is_ready()`**: the root folder is writable, `JOSH_PROXY_BIN` is executable, the disk usage is below the critical threshold. No process needs to be running.
 
@@ -1174,6 +1181,7 @@ The origin comes from `GITACL_PUBLIC_URL`.
 | `INTERNAL_API_SECRET` | secret shared with the gateway, 32 characters at least |
 | `APP_URL` | public origin of `web` (`https://gitfacet.com`) |
 | `GITACL_PUBLIC_URL` | public origin of the gateway (`https://git.gitfacet.com`) |
+| `GITACL_GATEWAY_INTERNAL_URL` | optional private origin used for signed cache purge calls; falls back to `GITACL_PUBLIC_URL` |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG` | identifier and short name of the GitHub App |
 | `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` | exchange of the authorization code |
 | `GITHUB_APP_PRIVATE_KEY` | private key of the application |
@@ -1218,7 +1226,7 @@ Each package writes its deviations in its own `openspec/changes/…` folder; the
 | O2 | Who can connect repositories: administrators of the Clerk organization only, or any member? | Administrators only |
 | O3 | Are the SaaS modules (`tenant-saas`, `josh-pool`, `crates/saas`) delivered in the distributable folder `dist/release/`? | Yes: the dependency lock file is shared |
 | O4 | Should josh's ports be isolated from the other services of the Railway project? | Not in version 1; risk noted in §3.2 |
-| O5 | After uninstalling the GitHub App, should josh's cache of these repositories be erased right away? | No: it is no longer reachable and disappears at the disk cleanup |
+| O5 | After uninstalling the GitHub App, should josh's cache of these repositories be erased right away? | Yes: the signed gateway purge stops the worker safely and deletes the tenant cache immediately |
 
 **Facts to verify with the real preproduction GitHub App and Railway** (packages B and C):
 

@@ -40,6 +40,20 @@ pub trait TenantResolver: Send + Sync {
     /// For `/ready`. `Ok(Some(r))`: fixed repo to probe (single-tenant). `Ok(None)`: no fixed
     /// repo, the tenant source responds (SaaS).
     fn probe(&self) -> impl Future<Output = Result<Option<Resolution>, TenantError>> + Send;
+
+    /// Evict repository-scoped control-plane state after the repository is removed.
+    fn purge_repo(
+        &self,
+        _tenant_id: &str,
+        _repo: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Evict all control-plane state for an uninstalled tenant.
+    fn purge_tenant(&self, _tenant_id: &str) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
 }
 
 pub trait UpstreamBackend: Send + Sync {
@@ -61,6 +75,20 @@ pub trait JoshRuntime: Send + Sync {
     fn is_ready(&self) -> impl Future<Output = bool> + Send;
     /// Clean shutdown of everything the implementation spawned.
     fn shutdown(&self) -> impl Future<Output = ()> + Send;
+
+    /// Stop and evict a tenant worker while retaining tenant-level disk state when possible.
+    fn purge_repo(
+        &self,
+        _tenant_id: &str,
+        _repo: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Stop a tenant worker and remove its tenant-level disk state.
+    fn purge_tenant(&self, _tenant_id: &str) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// Rules source (formerly `RulesSource`), taking the repository session as its first parameter.

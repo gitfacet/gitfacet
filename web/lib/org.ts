@@ -62,7 +62,13 @@ async function ownedInstallation(session: OrgSession, rawId: string, store: Stor
   return ws && inst && inst.workspaceId === ws.id && inst.status !== "deleted" ? inst : null;
 }
 
-export type MutationCtx = { session: OrgSession | null; origin: string | null; appUrl: string | undefined; store: Store };
+export type MutationCtx = {
+  session: OrgSession | null;
+  origin: string | null;
+  appUrl: string | undefined;
+  store: Store;
+  purgeTenant?: (tenantId: string) => Promise<boolean>;
+};
 
 function guard(ctx: MutationCtx): ApiResult | null {
   if (!checkOrigin(ctx.origin, ctx.appUrl)) return err(403, "bad_origin");
@@ -110,5 +116,12 @@ export async function detachOrgInstallation(
   if (!inst) return err(404, "not_found");
   await ctx.store.withTransaction((tx) => tx.detachInstallation(inst.installationId));
   forgetTokens(inst.installationId);
+  if (ctx.purgeTenant) {
+    try {
+      await ctx.purgeTenant(inst.workspaceId);
+    } catch {
+      // Cache invalidation is best effort. Database detachment remains authoritative.
+    }
+  }
   return { status: 200, body: { ok: true } };
 }

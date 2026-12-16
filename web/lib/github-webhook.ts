@@ -16,6 +16,7 @@ export type WebhookDeps = {
   store: Store;
   syncInstallation(installationId: number): Promise<unknown>;
   forgetTokens(installationId: number): void;
+  purgeTenant?(tenantId: string): Promise<boolean>;
   log?: (msg: string) => void;
 };
 
@@ -77,6 +78,13 @@ export async function handleWebhook(input: WebhookInput, secret: string | undefi
       case "deleted":
         await deps.store.withTransaction((tx) => tx.markInstallationDeleted(installationId));
         deps.forgetTokens(installationId);
+        if (deps.purgeTenant) {
+          try {
+            await deps.purgeTenant(known.workspaceId);
+          } catch (err) {
+            (deps.log ?? console.error)(`webhook: gateway purge failed: ${(err as Error).message}`);
+          }
+        }
         break;
       case "suspend":
         await deps.store.updateInstallation(installationId, { status: "suspended" });

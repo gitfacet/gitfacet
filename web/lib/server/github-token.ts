@@ -5,6 +5,7 @@ import type { RepoRow, RepoToken } from "@/lib/repo-token";
 import { syncInstallation as syncLogic } from "@/lib/github-sync";
 import { githubApiUrl, githubWebUrl, requireEnv } from "./env";
 import { store } from "./store";
+import { purgeGateway } from "@/lib/gateway-purge";
 
 // GitHub client and token provider: one per process, in-memory cache only.
 let provider: TokenProvider | null = null;
@@ -45,6 +46,8 @@ export async function syncInstallation(installationId: number) {
     appJwt: () => t.appJwt(),
     metadataToken: (id) => t.metadataToken(id),
     forgetTokens: (id) => t.forgetInstallation(id),
+    purgeTenant: (tenantId) => purgeGateway({ operation: "tenant_uninstall", tenant_id: tenantId }),
+    purgeRepository: (tenantId, repo) => purgeGateway({ operation: "repository", tenant_id: tenantId, repo }),
   });
 }
 

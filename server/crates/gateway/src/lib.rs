@@ -23,7 +23,7 @@ use axum::extract::State;
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
-use gitacl_core::{AclStore, IdentityProvider, JoshRuntime, PolicyStore, TenantResolver};
+use gitacl_core::{AclStore, IdentityProvider, JoshRuntime, PolicyStore, Secret, TenantResolver};
 use gitacl_reference_repository::ReferenceGitService;
 use tokio::sync::Semaphore;
 
@@ -45,6 +45,8 @@ pub struct Gateway<T, I, P, J> {
     pub telemetry: Telemetry,
     /// Internal loopback upstream used by managed JoshPool. `None` preserves composed mode.
     pub reference_git: Option<Arc<ReferenceGitService>>,
+    /// Shared secret for authenticated cache purge requests from the web control plane.
+    pub internal_api_secret: Option<Secret>,
 }
 
 /// HTTP client to josh: bounded timeouts, no redirects followed (SEC-05, SEC-20).
@@ -72,6 +74,14 @@ where
     let probes = app.clone();
     let connection_slots = Arc::new(Semaphore::new(max));
     let limited = axum::Router::new()
+        .route(
+            "/internal/cache-purge",
+            axum::routing::post(
+                |State(app): State<Arc<App<T, I, P, J>>>, req: axum::http::Request<Body>| async move {
+                    app.internal_purge(req).await
+                },
+            ),
+        )
         .fallback(
             |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, J>>>,
              req: axum::http::Request<axum::body::Body>| async move {

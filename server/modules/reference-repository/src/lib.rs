@@ -25,7 +25,8 @@ use axum::Router;
 use base64::Engine;
 use futures_util::StreamExt;
 use gitacl_core::{
-    gitcmd, private_dir, valid_branch, Bounded, Secret, TenantContext, UpstreamDenied,
+    gitcmd, private_dir, valid_branch, valid_tenant_id, Bounded, Secret, TenantContext,
+    UpstreamDenied,
 };
 use reqwest::{Client, StatusCode};
 use ring::digest::{digest, SHA256};
@@ -246,6 +247,7 @@ pub struct ReferenceGitService {
     registry: StdMutex<Bounded<String, Arc<InternalEntry>>>,
     address: SocketAddr,
     upstream_base: Option<String>,
+    root: PathBuf,
 }
 
 struct InternalEntry {
@@ -280,10 +282,19 @@ impl ReferenceGitService {
     /// Bind strictly to loopback and spawn the HTTP server. The returned address includes the
     /// effective kernel-selected port when `port == 0`.
     pub async fn bind(port: u16) -> Result<Arc<Self>> {
-        Self::bind_with_upstream(port, None).await
+        Self::bind_with_upstream_and_root(port, None, PathBuf::from("/cache/reference")).await
     }
 
     pub async fn bind_with_upstream(port: u16, upstream_base: Option<String>) -> Result<Arc<Self>> {
+        Self::bind_with_upstream_and_root(port, upstream_base, PathBuf::from("/cache/reference"))
+            .await
+    }
+
+    pub async fn bind_with_upstream_and_root(
+        port: u16,
+        upstream_base: Option<String>,
+        root: PathBuf,
+    ) -> Result<Arc<Self>> {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
             .await
             .with_context(|| format!("binding reference Git service on 127.0.0.1:{port}"))?;
@@ -295,6 +306,7 @@ impl ReferenceGitService {
             registry: StdMutex::new(Bounded::new(REFERENCE_REGISTRY_ENTRIES)),
             address,
             upstream_base,
+            root,
         });
         let state = service.clone();
         tokio::spawn(async move {
@@ -351,6 +363,98 @@ impl ReferenceGitService {
             .and_then(|r| r.get(&key))
             .map(|entry| authorization_value(&entry.tenant.id, &entry.secret))
     }
+
+    /// Remove one repository and its loopback registry credential. Missing paths are successful.
+    pub async fn purge_repo(&self, tenant_id: &str, repo: &str) -> Result<(), String> {
+        let path = safe_repository_path(&self.root, tenant_id, repo)?;
+        ensure_safe_parent(&self.root, &path)?;
+        let key = format!("{tenant_id}\0{repo}");
+        let entry = self
+            .registry
+            .lock()
+            .map_err(|_| "reference registry lock poisoned".to_string())?
+            .remove(&key);
+        if let Some(entry) = entry {
+            entry.reference.purge().await.map_err(|e| e.to_string())
+        } else {
+            remove_any(&path).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Remove every repository and the tenant directory. Missing paths are successful.
+    pub async fn purge_tenant(&self, tenant_id: &str) -> Result<(), String> {
+        if !valid_tenant_id(tenant_id) {
+            return Err("invalid workspace identifier".into());
+        }
+        let prefix = format!("{tenant_id}\0");
+        let keys = self
+            .registry
+            .lock()
+            .map_err(|_| "reference registry lock poisoned".to_string())?
+            .entries()
+            .into_iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+        let removed = {
+            let mut registry = self
+                .registry
+                .lock()
+                .map_err(|_| "reference registry lock poisoned".to_string())?;
+            keys.iter()
+                .filter_map(|key| registry.remove(key))
+                .collect::<Vec<_>>()
+        };
+        for entry in removed {
+            entry.reference.purge().await.map_err(|e| e.to_string())?;
+        }
+        ensure_safe_parent(&self.root, &self.root.join(tenant_id))?;
+        remove_any(&self.root.join(tenant_id)).map_err(|e| e.to_string())
+    }
+}
+
+fn safe_repository_path(root: &Path, tenant_id: &str, repo: &str) -> Result<PathBuf, String> {
+    if !valid_tenant_id(tenant_id) || repo.is_empty() {
+        return Err("invalid cache purge path".into());
+    }
+    let segments = repo.split('/').collect::<Vec<_>>();
+    if segments.iter().any(|part| !valid_repo_segment(part)) {
+        return Err("invalid cache purge path".into());
+    }
+    let mut path = root.join(tenant_id);
+    for part in &segments[..segments.len() - 1] {
+        path.push(part);
+    }
+    path.push(format!("{}.git", segments.last().unwrap()));
+    Ok(path)
+}
+
+fn ensure_safe_parent(root: &Path, path: &Path) -> Result<(), String> {
+    let root_meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if root_meta.file_type().is_symlink() {
+        return Err("invalid cache purge path".into());
+    }
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "invalid cache purge path".to_string())?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err("invalid cache purge path".into())
+            }
+            Ok(meta) if !meta.is_dir() => return Err("invalid cache purge path".into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -363,6 +467,15 @@ fn authorization_value(tenant: &str, secret: &[u8]) -> String {
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
     )
+}
+
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn path_repo(path: &str) -> Option<(&str, &str)> {
@@ -1362,6 +1475,19 @@ impl ReferenceRepository {
         self.maintain_locked().await
     }
 
+    /// Wait for local Git operations, clear in-memory repository state, and remove the bare
+    /// repository. The registry entry is removed by [`ReferenceGitService`] first.
+    pub async fn purge(&self) -> Result<()> {
+        let _push = self.push_lock.lock().await;
+        let _fetch = self.fetch_lock.lock().await;
+        *self.head.lock().await = None;
+        *self.branches.lock().await = None;
+        *self.paths.lock().await = Bounded::new(PATH_CACHE_ENTRIES);
+        *self.permission_digests.lock().await = Bounded::new(512);
+        *self.permission_files.lock().await = Bounded::new(PERMISSION_FILE_CACHE_ENTRIES);
+        remove_any(&self.path).context("removing reference repository")
+    }
+
     async fn maintain_locked(&self) -> Result<()> {
         if !self.path.join("HEAD").exists() {
             return Ok(());
@@ -2118,6 +2244,51 @@ mod tests {
             Path::new("/cache/reference/tenant-a/org/repo.git")
         );
         assert_ne!(a.path(), b.path());
+    }
+
+    #[tokio::test]
+    async fn purge_removes_repository_and_tenant_directories_idempotently() {
+        let root = test_repository_root("purge").join("reference");
+        let service = ReferenceGitService::bind_with_upstream_and_root(0, None, root.clone())
+            .await
+            .unwrap();
+        let tenant = TenantContext {
+            id: "tenant-purge".into(),
+            repo: "acme/docs".into(),
+            branch: "main".into(),
+        };
+        let reference = Arc::new(ReferenceRepository::new(root.clone(), tenant.clone()).unwrap());
+        std::fs::create_dir_all(reference.path()).unwrap();
+        std::fs::write(reference.path().join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        service.register(reference);
+        service.purge_repo(&tenant.id, &tenant.repo).await.unwrap();
+        assert!(!root.join("tenant-purge/acme/docs.git").exists());
+        service.purge_repo(&tenant.id, &tenant.repo).await.unwrap();
+        std::fs::create_dir_all(root.join("tenant-purge/acme/other.git")).unwrap();
+        service.purge_tenant(&tenant.id).await.unwrap();
+        assert!(!root.join("tenant-purge").exists());
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn purge_rejects_path_traversal_and_symlink_components() {
+        let root = test_repository_root("purge-path").join("reference");
+        let service = ReferenceGitService::bind_with_upstream_and_root(0, None, root.clone())
+            .await
+            .unwrap();
+        assert!(service
+            .purge_repo("tenant-purge", "../outside")
+            .await
+            .is_err());
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = root.parent().unwrap().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("tenant-purge")).unwrap();
+        assert!(service
+            .purge_repo("tenant-purge", "acme/docs")
+            .await
+            .is_err());
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[tokio::test]

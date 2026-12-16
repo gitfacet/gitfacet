@@ -30,15 +30,18 @@ async function setup(opts: { selection?: "all" | "selected"; pages: GhRepo[][]; 
   });
   const f = fakeFetch(routes);
   const forgotten: number[] = [];
+  const purged: [string, string][] = [];
   const deps: SyncDeps = {
     store,
     client: createGitHubClient({ apiUrl: "https://api.test", webUrl: "https://web.test", fetch: f }),
     appJwt: () => "app-jwt",
     metadataToken: async () => "ghs_META",
     forgetTokens: (id) => void forgotten.push(id),
+    purgeRepository: async (tenantId, repo) => { purged.push([tenantId, repo]); return true; },
+    purgeTenant: async (tenantId) => { purged.push([tenantId, "*"]); return true; },
     log: () => {},
   };
-  return { store, deps, forgotten, f };
+  return { store, deps, forgotten, purged, f };
 }
 
 test("adds across multiple pages; enabled = true for selected repositories", async () => {
@@ -77,6 +80,7 @@ test("removal and rename (matched by github_repo_id, enabled preserved)", async 
   assert.equal(s2.store.state.repos[0].id, one.id);
   assert.equal(s2.store.state.repos[0].githubRepo, "acme/renamed");
   assert.equal(s2.store.state.repos[0].enabled, false);
+  assert.deepEqual(s2.purged, [[s.store.state.workspaces[0].id, "acme/two"]]);
 });
 
 test("missing installation (404) -> deleted, repos removed, tokens evicted", async () => {
@@ -89,6 +93,7 @@ test("missing installation (404) -> deleted, repos removed, tokens evicted", asy
   assert.equal(s2.store.state.installations[0].status, "deleted");
   assert.equal(s2.store.state.repos.length, 0);
   assert.deepEqual(s2.forgotten, [7]);
+  assert.deepEqual(s2.purged, [[s.store.state.workspaces[0].id, "*"]]);
 });
 
 test("suspended installation -> status updated, tokens evicted", async () => {

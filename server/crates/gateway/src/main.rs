@@ -374,6 +374,7 @@ async fn main() -> Result<()> {
         http,
         telemetry: Telemetry::from_env(),
         reference_git,
+        internal_api_secret: None,
     })
     .await
 }

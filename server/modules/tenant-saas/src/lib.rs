@@ -850,6 +850,35 @@ impl TenantResolver for ControlPlaneResolver {
         );
     }
 
+    async fn purge_repo(&self, tenant_id: &str, repo: &str) -> Result<(), String> {
+        let mut c = self.caches.lock().unwrap();
+        c.tokens.remove(&(tenant_id.to_string(), repo.to_string()));
+        c.memberships.retain(|(_, key), membership| {
+            let same_repo = key == repo || key.ends_with(&format!("/gh/{repo}"));
+            let same_tenant = membership
+                .grant
+                .as_ref()
+                .is_some_and(|(workspace, granted_repo)| {
+                    workspace == tenant_id && granted_repo == repo
+                });
+            !(same_repo || same_tenant)
+        });
+        c.refresh.remove(repo);
+        drop(c);
+        self.inflight.lock().unwrap().clear();
+        Ok(())
+    }
+
+    async fn purge_tenant(&self, tenant_id: &str) -> Result<(), String> {
+        let mut c = self.caches.lock().unwrap();
+        c.tokens.retain(|(workspace, _), _| workspace != tenant_id);
+        c.memberships.clear();
+        c.refresh.clear();
+        drop(c);
+        self.inflight.lock().unwrap().clear();
+        Ok(())
+    }
+
     async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
         let url = format!("{}/api/health", self.cfg.control_url);
         match self.http.get(&url).send().await {

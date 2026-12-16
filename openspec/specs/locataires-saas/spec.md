@@ -59,6 +59,24 @@ A repository that is unknown, belongs to another organization, is disabled or wh
 - **WHEN** repository A, then a non-existent repository, are requested without credentials
 - **THEN** both answers are identical 401s, and the control plane has received no call
 
+### Requirement: Immediate cache purge on removal
+When a GitHub App installation is deleted or detached, the web control plane MUST request an
+authenticated tenant purge from the gateway. When a repository is removed from an installation,
+it MUST request a repository purge with the workspace ID and normalized `owner/repository` name.
+The gateway MUST authenticate these requests with HMAC-SHA256 over a timestamp and body, reject
+timestamps outside a 60-second window and replayed signatures, stop active tenant workers safely,
+and delete the matching reference and Josh cache directories. It MUST evict tenant, repository,
+ACL, head and view caches before returning success. Missing directories are idempotent. Purge
+failures are non-fatal to the database deletion and are logged without secrets or filesystem paths.
+
+#### Scenario: uninstall removes gateway state
+- **WHEN** the installation is deleted or detached
+- **THEN** the workspace's gateway cache and short-lived installation tokens are removed immediately
+
+#### Scenario: repository removal removes gateway state
+- **WHEN** a repository disappears from the GitHub installation repository list
+- **THEN** its reference cache, authorization cache and ACL/view state are removed immediately
+
 #### Scenario: commit of another repository (M05)
 - **WHEN** bob requests on repository B the head commit of repository A
 - **THEN** the request is refused and no object of A is served

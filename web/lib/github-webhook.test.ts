@@ -21,8 +21,9 @@ async function setup() {
   store.state.writes = 0;
   const synced: number[] = [];
   const forgotten: number[] = [];
-  const deps: WebhookDeps = { store, syncInstallation: async (id) => void synced.push(id), forgetTokens: (id) => void forgotten.push(id), log: () => {} };
-  return { store, deps, synced, forgotten };
+  const purged: string[] = [];
+  const deps: WebhookDeps = { store, syncInstallation: async (id) => void synced.push(id), forgetTokens: (id) => void forgotten.push(id), purgeTenant: async (id) => { purged.push(id); return true; }, log: () => {} };
+  return { store, deps, synced, forgotten, purged };
 }
 
 function delivery(event: string, payload: object, opts: { sig?: string | null; id?: string } = {}) {
@@ -65,6 +66,7 @@ test("event table", async () => {
       assert.equal(s.store.state.installations[0].status, "deleted");
       assert.equal(s.store.state.repos.length, 0);
       assert.deepEqual(s.forgotten, [7]);
+      assert.deepEqual(s.purged, [s.store.state.workspaces[0].id]);
     }],
     ["installation", "suspend", (s) => {
       assert.equal(s.store.state.installations[0].status, "suspended");
