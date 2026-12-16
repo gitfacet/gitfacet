@@ -27,6 +27,25 @@ export interface Identity {
 export const NAME_RE = /^[a-z0-9][a-z0-9._-]*$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const MAX_NAME = 64;
+/** Name given when nothing usable is left of an email's local part (same as the gateway). */
+export const FALLBACK_NAME = "member";
+
+/**
+ * Readable name derived from an email: the same rule as the gateway (`person_id_from_email_local`
+ * in server/crates/core/src/types.rs), checked on both sides against
+ * server/crates/core/src/person_id_vectors.json. The local part (before the first `@`, lowercased)
+ * has every run of characters outside `[a-z0-9._-]` replaced by `-` (`alice+qa` → `alice-qa`),
+ * leading `.`, `_` and `-` dropped, and is cut to 64 characters; `fallback` when nothing is left or
+ * when it would start with `agent-`. A valid name is kept as is.
+ *
+ * Not unique (`a+b` and `a-b` give the same name): a starting point for a directory name, never a
+ * key. Rights follow the directory entry bound to the account's (`iss`, `sub`) or exact email.
+ */
+export function personIdFromEmail(email: string | null | undefined, fallback = FALLBACK_NAME): string {
+  const local = (email ?? "").trim().toLowerCase().split("@")[0];
+  const name = local.replace(/[^a-z0-9._-]+/g, "-").replace(/^[._-]+/, "").slice(0, MAX_NAME);
+  return !name || name.startsWith(SERVICE_PREFIX) ? fallback : name;
+}
 const USER_ID_RE = /^user_[A-Za-z0-9]{1,64}$/;
 
 export const isDirectoryPath = (p: string) => p === IDENTITIES_PATH || p === USERS_PATH;

@@ -118,11 +118,17 @@ The issuer `OIDC_ISSUER` MUST be https. At startup, the gateway SHALL read `<iss
 - **THEN** the gateway reloads the keys and accepts the token
 
 ### Requirement: Token checks (oidc provider)
-A token MUST be refused (HTTP 401) unless all these checks succeed: RS256 algorithm only (`none` and HMAC refused); valid signature for the designated key; `iss` equal to the issuer; `aud` single and present in `OIDC_AUDIENCES`; `exp` not exceeded by more than 60 s; `iat` not in the future by more than 60 s; lifetime `exp - iat` of at most `OIDC_MAX_LIFETIME_SECS` (default `86400` s / 24 h); `email` present and `email_verified` true; `hd`, if present, equal to `ORG_DOMAIN` (mandatory with Google); email of the `ORG_DOMAIN` domain; if `OIDC_ORG_ID` is defined, `org_id` equal to that value. The returned identifier SHALL be the part of the email before `@`, lowercased, subject to the "Shape of the returned identity" requirement.
+A token MUST be refused (HTTP 401) unless all these checks succeed: RS256 algorithm only (`none` and HMAC refused); valid signature for the designated key; `iss` equal to the issuer; `aud` single and present in `OIDC_AUDIENCES`; `exp` not exceeded by more than 60 s; `iat` not in the future by more than 60 s; lifetime `exp - iat` of at most `OIDC_MAX_LIFETIME_SECS` (default `86400` s / 24 h); `email` present and `email_verified` true; `hd`, if present, equal to `ORG_DOMAIN` (mandatory with Google); email of the `ORG_DOMAIN` domain; if `OIDC_ORG_ID` is defined, `org_id` equal to that value. The returned identifier SHALL be derived from the part of the email before `@`, lowercased: a valid identifier of at most 64 characters is kept as is; otherwise every run of characters outside `[a-z0-9._-]` becomes `-`, leading `.`, `_` and `-` are dropped, the result is cut to 64 characters, and it is `member` when nothing is left or when it would start with `agent-`. At sign-up, the web app's onboarding derives the first directory name from the email with the same rule (shared test vectors in `server/crates/core/src/person_id_vectors.json`). The members page only proposes a name that the administrator can edit, with a different rule (accents removed, trailing punctuation dropped, cut to 60 characters: `élodie@x` gives `elodie` there, `lodie` at the gateway); the gateway always uses the directory's name. A verified email MUST NOT be refused because of the characters of its local part: the derived identifier is not unique (`a+b` and `a-b` give `a-b`) and only names the account until the directory resolves it ("Name taken from the directory").
 
 #### Scenario: valid identity
 - **WHEN** alice presents a token whose `email` is `Alice@acme.test`, `email_verified` true, with `ORG_DOMAIN=acme.test`
 - **THEN** her identity is `alice`
+
+#### Scenario: email with a plus sign (issue #187)
+- **GIVEN** the directory binds `asauvage2-qa` to the `sub` `user_qa` of the gateway's issuer
+- **WHEN** a valid token of `ASauvage2+QA@gmail.com` with the `sub` `user_qa` is presented
+- **THEN** the token is accepted with the identifier `asauvage2-qa`, and the account gets the rights of the directory entry `asauvage2-qa`
+- **AND** a valid token of `asauvage2-qa@gmail.com` with another `sub` gets HTTP 403, never those rights
 
 #### Scenario: refused tokens
 - **WHEN** a token signed `alg: none`, a token expired 5 minutes ago, a token whose `aud` is `[client-cli, autre-appli]`, or a token of an email `alice@acme-labs.test` is presented

@@ -698,6 +698,7 @@
     "web": {
       "inputs": [
         "web/**",
+        "server/crates/core/src/person_id_vectors.json",
         "!**/target/**",
         "!**/node_modules/**",
         "!**/.work/**",
