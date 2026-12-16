@@ -6,7 +6,7 @@
 
 Define the single algorithm that gives the effective role of an identity on a path of the repository, in a given permissions state, as well as the rules specific to the `.org/` folder, to the `.permissions` files and to the set of readers of a path. Reading (`vue-filtree` capability) and writing (`controle-push` capability) both use this algorithm.
 
-Terms: a "role" is `none`, `read` (read), `write` (read and modify) or `admin` (read, modify and change permissions). A "repository admin" is a person granted `admin` in the branch-local root `.permissions`, by name, through a group or through `@all`; a service account never is one (ADR-019). "Inherit" means that a folder receives the permissions of its parent folders. The "permissions state" of a commit is the content of all its permission files (`.org/` and the `.permissions`). A "Git operation" is a complete `git clone`, `git fetch` (or `git pull`) or `git push`, which `git` performs in several HTTP requests. The "base commit" of a push is the head of its target branch in the upstream repository read at the start of the request that receives the pushed commits.
+Terms: a "role" is `none`, `read` (read), `write` (read and modify) or `admin` (read, modify and change permissions). A "repository admin" is a person granted `admin` in the default-branch root `.permissions`, by name, through a group or through `@all`; a service account never is one (ADR-019). "Inherit" means that a folder receives the permissions of its parent folders. The "permissions state" of a commit is the content of all its permission files (`.org/` and the `.permissions`). A "Git operation" is a complete `git clone`, `git fetch` (or `git pull`) or `git push`, which `git` performs in several HTTP requests. The "base commit" of a push is the head of the configured default branch in the upstream repository read at the start of the request that receives the pushed commits.
 
 Reference set: the one in `tests/e2e/SCENARIOS.md`, section 2. In short: repository admins `antoine` and `etienne` (granted `admin` in `/.permissions`); built-in `@all`; groups `dev` = {alice, bob, prestataire}, `rh` = {carole, claire}, `rh-directors` = {carole}, `managers` = {alice, julien}; `/.permissions` gives `@all: read`, `antoine: admin` and `etienne: admin`; `company-brain/` gives `@dev: write`; `dev/` gives `@dev: write` and `alice: admin`; `dev/archives/` gives `bob: read`; `rh/` gives `@all: read`, `@rh: write`, `@rh-directors: admin`; `rh/direction/` has `inherit: false` and gives `@rh-directors: admin`; `rh/direction/annonce-publique/` has `inherit: false` and gives `@managers: read`, `@rh-directors: admin`; `rh/archives/confidentiel/` has `inherit: false` and gives `@rh-directors: admin`; `users/<name>/` has `inherit: false` and gives `<name>: admin`; `juridique/` has `inherit: false` and gives `@managers: read`. `zoe` is authenticated and appears in no file.
 
@@ -133,23 +133,22 @@ With (A_P, S_P) and (A_Q, S_Q) the sets of readers of paths P and Q in the same 
 - **WHEN** the gateway compares the readers
 - **THEN** those of `rh/direction/note-interne.md` (false, {antoine, carole, etienne}) are included in those of `rh/note-interne.md` (true, {}), but not the reverse
 
-### Requirement: A single reference state per request
-Each HTTP request of a Git operation MUST resolve the target branch's head commit `H_B` from the upstream branch snapshot (`main` is the default-branch specialization) and make all identity-directory, group, and permission decisions for branch `B` strictly on `H_B`: on read, `H_B` closes the first-parent history of permission states for branch `B`; on push to branch `B`, `H_B` is the base commit valid for all pushed commits. No permission, group, or directory entry may be borrowed from `main` or another branch. If `H_B` changes between two requests of the same operation and alters effective rights, the request that no longer matches MUST be refused (`503 git-acl: view changed, retry the command` on upload-pack, or `fetch first` on receive-pack) rather than serving or writing against stale permissions.
+### Requirement: A single default-branch reference state per request
+Each HTTP request of a Git operation MUST resolve the configured default branch head (normally `refs/heads/main`) and make all identity-directory, group, and permission decisions strictly on that commit. No permission, group, or directory entry may be borrowed from another branch. Branches other than the configured default are not served or writable. If the default head changes between requests of the same operation and alters effective rights, the request that no longer matches MUST be refused (`503 git-acl: view changed, retry the command` on upload-pack, or `fetch first` on receive-pack).
 
-#### Scenario: branch-local reference state
-- **GIVEN** branch `feat/x` at `H_feat` grants `bob` write access in `dev/.permissions` and lists `bob` in `.org/identities.yaml`, while `main` at `H_main` does not list `bob`
-- **WHEN** `bob` fetches or pushes to `feat/x`
-- **THEN** the gateway evaluates `feat/x` strictly at `H_feat` and never borrows permissions or membership from `main`
+#### Scenario: non-default branch is refused
+- **WHEN** a client fetches or pushes `feat/x`
+- **THEN** the ref is not advertised or accepted, and a push receives the `Code::Branch` main-only rebase hint
 
 #### Scenario: revocation effective at the next operation (X14)
-- **GIVEN** antoine removes carole from `.org/groups/rh-directors.yaml` through a push via the gateway
+- **GIVEN** antoine removes carole from `.org/groups/rh-directors.yaml` through a push on `main`
 - **WHEN** carole runs `git fetch` one second later
-- **THEN** the gateway reads the new head, computes the permissions on that state, and `rh/direction/` is no longer in her view
+- **THEN** the gateway reads the new default head and computes permissions on that state
 
 #### Scenario: one cannot grant oneself a right to use it in the same push (M11)
 - **GIVEN** claire has `write` on `rh/` at the base commit
 - **WHEN** she pushes a first commit that adds `"claire": admin` in `rh/.permissions` and a second that creates `rh/prive/.permissions`
-- **THEN** the whole push is refused with `remote: git-acl: denied: rh/.permissions: unauthorized: write not allowed on this path`
+- **THEN** the whole push is refused with `remote: git-acl: denied: rh/.permissions: unauthorized: write not allowed on that path`
 
 ### Requirement: Permissions cache indexed by the head
 A permissions cache indexed by the identifier of the head commit read by the request SHALL be allowed, because it cannot be stale; no other permissions cache MUST exist (no lifetime, no per-user cache independent of the commit).

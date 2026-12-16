@@ -1,4 +1,4 @@
-// Instructions for AI assistants that write or review GitFacet permission files or answer
+// Instructions for AI assistants that write or check GitFacet permission files or answer
 // deployment questions. Served as plain text at /llms.txt and shown (with a copy button) on /docs.
 // Permission rules source of truth: openspec/specs/format-permissions and openspec/specs/resolution-droits.
 

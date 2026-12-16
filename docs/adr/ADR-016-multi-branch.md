@@ -2,7 +2,20 @@
 
 ## Status
 
-Implemented, December 15, 2026 (PR #158, PR #162, PR #169). The maintainers settled the six decisions recorded here for GitHub Issue [#118](https://github.com/gitfacet/gitfacet/issues/118). This ADR is the architectural basis for OpenSpec change [`add-multi-branch-support`](../../openspec/changes/archive/2026-12-15-add-multi-branch-support/proposal.md). It extends ADR-015's directory compatibility rules and is implemented after the local reference repository work in #90.
+**Superseded, December 16, 2026.** The multi-branch implementation described by this ADR is
+retired for V1. GitFacet now exposes and accepts only the repository's configured default branch
+(`main` by default). The gateway, Josh, and the reference repository deliberately hide every
+other branch and all tags. Pushes that target another branch, create or delete a branch, or update
+a tag are refused with `Code::Branch` and a hint to rebase locally onto the default branch and
+push `main`.
+
+This decision keeps the first production version's permission state, filtered view, object
+advertisement, and write base aligned to one upstream head. It removes branch-carried permission
+drift and the associated hidden-branch disclosure, CAS, multi-want staging, and review-workflow
+promises. A future multi-branch design requires a new ADR with an explicit product decision.
+
+The historical implementation and its rationale remain below for reference. They are no longer
+the product contract.
 
 ## Context
 

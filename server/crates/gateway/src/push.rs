@@ -1,11 +1,11 @@
 //! Push handling: full validation by the gateway, local replay, then one conditional upstream
 //! write.
 //!
-//! `GET info/refs?service=git-receive-pack` advertises only the served branch at the
+//! `GET info/refs?service=git-receive-pack` advertises only the configured default branch at the
 //! identity's view commit SHA for commit H (without push options). `POST git-receive-pack`:
 //!
-//! 1. size check, command parsing; refuse push options, any ref other than the served branch,
-//!    and branch deletion (`branch`);
+//! 1. size check, command parsing; refuse push options, any ref other than the default branch,
+//!    branch creation, and branch deletion (`branch`);
 //! 2. read H, rules at H, identity's view at H, all upstream paths at H, and permission files
 //!    at H;
 //! 3. temporary bare repo (`state_dir/pushes/`, mode 0700, removed on completion);
@@ -18,7 +18,7 @@
 //! 9. write: each commit is replayed onto H's full tree (same author, dates, and message;
 //!    first parent H) in a repository borrowing only the temporary push objects and the local
 //!    reference objects. The replay repository pushes once, directly to the upstream URL, with
-//!    `--force-with-lease=refs/heads/<branch>:<H>` and no retry or force override.
+//!    `--force-with-lease=refs/heads/<default_branch>:<H>` and no retry or force override.
 //! 10. after any write attempt (succeeded, failed, or interrupted), read the upstream tip G
 //!     back, uncached, with retries, 10 s in all (#83). G is the written commit C or descends
 //!     from it (bounded ancestry check in the replay repo) → accepted; a view of C that differs
@@ -145,20 +145,14 @@ where
         let mut refs: Vec<(String, Option<String>)> = Vec::new();
         let mut listed = 0usize;
         let mut caps = String::new();
-        for (branch, head) in snapshot.heads {
+        let default = s.tenant.default_branch();
+        for (branch, head) in snapshot
+            .heads
+            .into_iter()
+            .filter(|(branch, _)| branch == default)
+        {
             let acl = match self.gw.policy.rules_at(s, &head).await {
                 Ok(acl) => acl,
-                Err(e) if branch != s.tenant.default_branch() => {
-                    if matches!(e, RulesError::Invalid { .. }) {
-                        let _ = self
-                            .rules_failure_scoped(s, &identity.person, &e, false)
-                            .await;
-                        continue;
-                    }
-                    return self
-                        .rules_failure_scoped(s, &identity.person, &e, false)
-                        .await;
-                }
                 Err(e) => return self.rules_failure(s, &identity.person, &e).await,
             };
             let person = match Self::resolve_branch_person(&acl, identity) {
@@ -243,26 +237,13 @@ where
         post: bool,
     ) -> Result<Option<(PushPermit, String)>, Response<Body>> {
         let repo = tenant.cache_key();
-        // Admission can reject from memory only when every known branch has cached rules and
-        // every cached branch rejects the identity. An uncached head keeps the full check open.
+        // Admission can reject from memory when the configured default branch head has cached rules
+        // and rejects the identity. Any ignored non-default refs in a legacy snapshot never admit a
+        // push; an uncached default head keeps the full check open.
         if let Some((snapshot, _)) = self.last_branches.lock().unwrap().get(&repo) {
-            let mut all_cached = true;
-            let mut any_allowed = false;
-            let mut first_denial = None;
-            for head in snapshot.heads.values() {
-                match self.gw.policy.cached_rules(&repo, head) {
-                    Some(Ok(acl)) => match Self::name_in(&acl, identity) {
-                        Ok(_) => any_allowed = true,
-                        Err(response) => {
-                            first_denial.get_or_insert(response);
-                        }
-                    },
-                    _ => all_cached = false,
-                }
-            }
-            if all_cached && !any_allowed {
-                if let Some(response) = first_denial {
-                    return Err(response);
+            if let Some(default_head) = snapshot.default_head(tenant.default_branch()) {
+                if let Some(Ok(acl)) = self.gw.policy.cached_rules(&repo, default_head) {
+                    Self::name_in(&acl, identity)?;
                 }
             }
         }
@@ -494,12 +475,12 @@ where
                     .map(|c| c.name.clone())
                     .unwrap_or(branch_ref.clone()),
                 Code::Branch,
-                "only one branch command per push is accepted",
+                main_only_hint(s.tenant.default_branch()),
             ));
         }
         for c in &request.commands {
             if command_branch(&c.name).is_none() {
-                refusals.push(invalid_branch_ref(&c.name));
+                refusals.push(invalid_branch_ref(&c.name, s.tenant.default_branch()));
             }
         }
         if request.shallow && refusals.is_empty() {
@@ -510,13 +491,8 @@ where
             return outcome.respond(&refusals);
         }
         let command = request.commands[0].clone();
-        let target_branch = command_branch(&command.name).expect("validated command branch");
-        if command.is_delete() && target_branch == s.tenant.default_branch() {
-            return outcome.respond(&[Refusal::with(
-                command.name,
-                Code::Branch,
-                "the default branch cannot be deleted",
-            )]);
+        if !is_main_only_update(&command, s.tenant.default_branch()) {
+            return outcome.respond(&[main_only_refusal(&command.name, s.tenant.default_branch())]);
         }
         // Count only a push whose body and command have passed the cheap checks above. The
         // admission check was deliberately non-recording, so a saturated permit or malformed
@@ -640,79 +616,37 @@ where
         }
     }
 
-    /// Whether `user` may write somewhere, from the default branch rules (loaded if not yet
-    /// cached) plus any cached rules of other known branches in `last_branches`.
+    /// Whether `identity` may write on the configured default branch, from its current rules.
     ///
-    /// On a multi-branch repository, if the default branch is read-only for `user` and another
-    /// known branch is not yet cached in memory, this fails open (`Ok(true)`) only for the
-    /// pre-body `NO_WRITE_BODY_CAP` sizing check (design §2.1 / §6.6); authoritative branch-local
-    /// authorization still runs in `run_push` once the target branch is parsed.
+    /// Legacy cached snapshots may still contain ignored non-default refs, but they never
+    /// authorize a write. Authoritative authorization runs in `run_push` after the request has
+    /// been parsed.
     async fn may_write_somewhere(
         &self,
         s: &RepoSession,
         identity: &AuthenticatedIdentity,
     ) -> Result<bool, Response<Body>> {
-        let repo = s.cache_key();
-        let default_branch = s.tenant.default_branch();
-        let mut snapshot = self
+        let cached_head = self
             .last_branches
             .lock()
             .unwrap()
-            .get(&repo)
-            .map(|(snapshot, _)| snapshot);
-        let default_head = match snapshot
-            .as_ref()
-            .and_then(|snap| snap.default_head(default_branch))
-            .map(str::to_string)
-            .or_else(|| self.known_head(s))
-        {
+            .get(&s.cache_key())
+            .and_then(|(snap, _)| {
+                snap.default_head(s.tenant.default_branch())
+                    .map(str::to_string)
+            })
+            .or_else(|| self.known_head(s));
+        let default_head = match cached_head {
             Some(head) => head,
-            None => {
-                let head = self.current_head(s).await?;
-                snapshot = self
-                    .last_branches
-                    .lock()
-                    .unwrap()
-                    .get(&repo)
-                    .map(|(snapshot, _)| snapshot);
-                head
-            }
+            None => self.current_head(s).await?,
         };
         let default_acl = match self.gw.policy.rules_at(s, &default_head).await {
             Ok(acl) => acl,
             Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
         };
-        let default_person = Self::resolve_branch_person(&default_acl, identity);
-        if default_person
+        Ok(Self::resolve_branch_person(&default_acl, identity)
             .as_deref()
-            .is_some_and(|person| default_acl.may_write_somewhere(person))
-        {
-            return Ok(true);
-        }
-        let Some(snapshot) = snapshot else {
-            return Ok(true);
-        };
-        if snapshot.heads.is_empty() {
-            return Ok(true);
-        }
-        for (branch, head) in &snapshot.heads {
-            if branch == default_branch || head == &default_head {
-                continue;
-            }
-            match self.gw.policy.cached_rules(&repo, head) {
-                Some(Ok(acl)) => {
-                    if Self::resolve_branch_person(&acl, identity)
-                        .as_deref()
-                        .is_some_and(|person| acl.may_write_somewhere(person))
-                    {
-                        return Ok(true);
-                    }
-                }
-                Some(Err(_)) => return Ok(true),
-                None => return Ok(true),
-            }
-        }
-        Ok(false)
+            .is_some_and(|person| default_acl.may_write_somewhere(person)))
     }
 
     async fn run_push(
@@ -768,6 +702,12 @@ where
         // snapshot is read under the same repository lock as the eventual write, so unrelated
         // branches do not share a false lease.
         let target_branch = command_branch(&cmd.name).context("validated branch command")?;
+        if !is_main_only_update(cmd, s.tenant.default_branch()) {
+            return Ok(Verdict::Refused(vec![main_only_refusal(
+                &cmd.name,
+                s.tenant.default_branch(),
+            )]));
+        }
         let snapshot = match app.gw.policy.branches_locked(s).await {
             Ok(snapshot) => snapshot,
             Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
@@ -927,9 +867,8 @@ where
             return bad_pack();
         }
 
-        // 7. Ancestry and linear history. Rewrites are restricted to branch-local
-        // repository admins on non-default branches and are replayed onto the nearest upstream
-        // anchor, never onto the current branch tip H_B.
+        // 7. Ancestry and linear history. V1 accepts only fast-forward updates to the
+        // configured default branch.
         let mut replay_base = base.clone();
         let rewrite = match base.as_deref() {
             Some(v) => !work.is_ancestor(v, &cmd.new).await?,
@@ -1146,7 +1085,7 @@ where
         .await?;
         let replay_ms = replay_started.elapsed().as_millis() as u64;
         let target = format!("{tip}:refs/heads/{target_branch}");
-        // Condition Git's ref update on `refs/heads/<branch> == H` (catching both prior rollbacks
+        // Condition Git's ref update on `refs/heads/<default_branch> == H` (catching both prior rollbacks
         // and advances before sending any packfile). Still confirm via read-back below: `(stale
         // info)` settles conflicts cleanly, while a positive read-back (`Tip`/`Descendant`) still
         // accepts if the exact same commit landed concurrently.
@@ -1352,9 +1291,8 @@ where
         }
     }
 
-    /// Deletes a non-default branch after branch-local repository admin authorization and a fresh
-    /// exact lease. Absence, hidden branches, and healthy unauthorized branches intentionally
-    /// share the same refusal line.
+    /// Defensive legacy helper for branch deletion. Main-only command validation rejects this
+    /// path before it can reach an upstream write.
     async fn run_branch_deletion(
         &self,
         s: &RepoSession,
@@ -1544,8 +1482,8 @@ where
         Ok(Verdict::Unknown)
     }
 
-    /// Creates a branch from one of the caller's visible source views. The source selection is
-    /// deterministic and the upstream write is create-only (`--force-with-lease=<ref>:`).
+    /// Defensive legacy helper for branch creation. Main-only command validation rejects this
+    /// path before it can reach an upstream write.
     #[allow(clippy::too_many_arguments)]
     async fn run_branch_creation(
         &self,
@@ -2888,12 +2826,24 @@ fn command_branch(name: &str) -> Option<&str> {
     Some(branch)
 }
 
-fn invalid_branch_ref(name: &str) -> Refusal {
-    Refusal::with(
-        name,
-        Code::Branch,
-        "only valid refs/heads/<branch> names are accepted",
+fn invalid_branch_ref(name: &str, default_branch: &str) -> Refusal {
+    main_only_refusal(name, default_branch)
+}
+
+fn main_only_hint(default_branch: &str) -> String {
+    format!(
+        "only refs/heads/{default_branch} is accepted; rebase locally onto {default_branch} and push {default_branch} (for example, git rebase {default_branch} && git push origin HEAD:{default_branch})"
     )
+}
+
+fn main_only_refusal(name: &str, default_branch: &str) -> Refusal {
+    Refusal::with(name, Code::Branch, main_only_hint(default_branch))
+}
+
+fn is_main_only_update(command: &pktline::RefCommand, default_branch: &str) -> bool {
+    command_branch(&command.name) == Some(default_branch)
+        && command.old != ZERO_ID
+        && !command.is_delete()
 }
 
 enum Verdict {
@@ -5585,6 +5535,47 @@ Done\n";
         assert!(command_branch(&long).is_none());
     }
 
+    #[test]
+    fn non_default_refs_use_the_main_only_rebase_hint() {
+        let refusal = main_only_refusal("refs/heads/feature", "main");
+        assert_eq!(refusal.code, Code::Branch);
+        assert!(refusal.explanation.contains("git rebase main"));
+        assert!(refusal.explanation.contains("git push origin HEAD:main"));
+        assert!(invalid_branch_ref("refs/tags/v1", "main")
+            .explanation
+            .contains("push main"));
+    }
+
+    #[test]
+    fn main_only_update_rejects_creation_deletion_and_other_refs() {
+        let valid = pktline::RefCommand {
+            old: "0123456789012345678901234567890123456789".into(),
+            new: "abcdefabcdefabcdefabcdefabcdefabcdefabcd".into(),
+            name: "refs/heads/main".into(),
+        };
+        assert!(is_main_only_update(&valid, "main"));
+        for command in [
+            pktline::RefCommand {
+                old: ZERO_ID.into(),
+                new: valid.new.clone(),
+                name: valid.name.clone(),
+            },
+            pktline::RefCommand {
+                old: valid.old.clone(),
+                new: ZERO_ID.into(),
+                name: valid.name.clone(),
+            },
+            pktline::RefCommand {
+                old: valid.old.clone(),
+                new: valid.new.clone(),
+                name: "refs/heads/feature".into(),
+            },
+        ] {
+            assert!(!is_main_only_update(&command, "main"));
+            assert_eq!(main_only_refusal(&command.name, "main").code, Code::Branch);
+        }
+    }
+
     #[tokio::test]
     async fn relate_direct_rewrite_preserves_unknown_for_deep_descendants() {
         let state = std::env::temp_dir().join(format!("git-acl-rewrite-{}", std::process::id()));
@@ -6405,54 +6396,57 @@ Done\n";
             secret_id: None,
         };
 
-        // Populate cache for BASE (main) and TIP (feat); keep H3 uncached.
+        // Populate cache for the default head and a legacy ignored ref; keep H3 uncached.
         app.gw.policy.rules_at(&session, BASE).await.unwrap();
         app.gw.policy.rules_at(&session, TIP).await.unwrap();
+        let _ = app.gw.policy.rules_at(&session, HBAD).await;
 
         let headers = HeaderMap::new();
+        let assert_denied = |res: Result<_, Response<Body>>| async move {
+            let Err(denied) = res else {
+                panic!("expected 403 ACCESS_DENIED");
+            };
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            let denied_body = axum::body::to_bytes(denied.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::str::from_utf8(&denied_body).unwrap().trim_end(),
+                ACCESS_DENIED
+            );
+        };
 
-        // 1. Branch added with uncached head: fail-open on both admission and pre-body cap.
+        // 1. Legacy snapshot with uncached extra branch still refuses/denies based on default head.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), H3.into())]),
             },
         );
-        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
 
-        // 2. Multi-branch snapshot all cached where feat grants bob membership and alice write.
+        // 2. Legacy snapshot with cached extra branch permitting write/bob never authorizes a write.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), TIP.into())]),
             },
         );
-        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
 
-        // 3. Branch deletion drops feat immediately without waiting for any TTL.
+        // 3. Default branch permitting bob & alice authorizes admission and pre-body write check.
         app.remember_branches(
             &session,
             BranchSnapshot {
-                heads: BTreeMap::from([("main".into(), BASE.into())]),
+                heads: BTreeMap::from([("main".into(), TIP.into())]),
             },
         );
-        let Err(denied) = app.admit_push(&tenant, &bob, &headers, true) else {
-            panic!("expected 403 ACCESS_DENIED after branch deletion");
-        };
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        let denied_body = axum::body::to_bytes(denied.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        assert_eq!(
-            std::str::from_utf8(&denied_body).unwrap().trim_end(),
-            ACCESS_DENIED
-        );
-        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert!(app.admit_push(&tenant, &bob, &headers, true).is_ok());
+        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
 
-        // 4. Default branch rules are always loaded/checked even with uncached extra branches,
-        // and deterministically invalid cached branches do not trigger fail-open.
+        // 4. Invalid default branch rules fail closed with 503.
         app.remember_branches(
             &session,
             BranchSnapshot {
@@ -6462,14 +6456,14 @@ Done\n";
         let err = app.may_write_somewhere(&session, &alice).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        // `HBAD` is now deterministically cached as `RulesError::Invalid`: it is not a valid
-        // rules cache entry, so pre-body admission stays fail-open.
+        // 5. Invalid rules on an ignored extra branch do not interfere with the default branch check.
         app.remember_branches(
             &session,
             BranchSnapshot {
                 heads: BTreeMap::from([("main".into(), BASE.into()), ("feat".into(), HBAD.into())]),
             },
         );
-        assert!(app.may_write_somewhere(&session, &alice).await.unwrap());
+        assert_denied(app.admit_push(&tenant, &bob, &headers, true)).await;
+        assert!(!app.may_write_somewhere(&session, &alice).await.unwrap());
     }
 }
